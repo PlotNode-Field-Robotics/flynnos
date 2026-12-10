@@ -764,9 +764,22 @@ where
             ) {
                 // CLU on the batch's net effect (kernel spec §2.5 step 3)
                 Ok(s) => {
-                    // the hand-off tag is a Portal person's alone (as in the
-                    // interim path's judge_plan)
-                    let tag = crate::rules::handoff_tag_problems(&who, &s.planned);
+                    // the read-me and hand-off tags are a Portal person's
+                    // alone (as in the interim path's judge_plan)
+                    let mut tag = crate::rules::portal_only_tag_problems(
+                        &who,
+                        &s.planned,
+                        view,
+                        flynnos_items::READ_ME_TAG,
+                        "it is Flynn's request to read a file",
+                    );
+                    tag.extend(crate::rules::portal_only_tag_problems(
+                        &who,
+                        &s.planned,
+                        view,
+                        flynnos_items::HANDOFF_TAG,
+                        "it marks Flynn's own hand-off notes",
+                    ));
                     if !tag.is_empty() {
                         return refused(problems_of(tag, None));
                     }

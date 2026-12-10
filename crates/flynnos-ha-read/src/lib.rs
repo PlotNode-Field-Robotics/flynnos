@@ -5,6 +5,8 @@
 //!   tile; the token is named by file, never held in config.
 //! * [`store`]: [`Tiles`], the latest allowlisted values and their freshness,
 //!   and the JSON the Portal serves.
+//! * [`meters`]: the pure rule that turns a run-time counter into a
+//!   maintenance meter reading, or says why not (Portal stage 10).
 //! * [`client`]: the one WebSocket to Home Assistant, subscribed to the
 //!   allowlist.
 //!
@@ -18,8 +20,9 @@
 
 pub mod client;
 pub mod config;
+pub mod meters;
 pub mod store;
 
 pub use client::{Host, Level, Timing, start, start_with};
-pub use config::HaRead;
-pub use store::{Link, Tiles};
+pub use config::{HaRead, MeterCfg};
+pub use store::{Latest, Link, Tiles};

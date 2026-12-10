@@ -41,6 +41,9 @@ pub struct Opts {
     /// A narrow door (`--allow-tools`, `--allow-ops`): only these tools and
     /// plan/apply ops, checked by the server on this connection.
     pub allow: Option<crate::hub::allow::AllowSpec>,
+    /// `--shortcut card|capture` (FT-208): an iPhone Shortcut's door, one
+    /// fixed verb that is not MCP on the wire (see [`crate::shortcut`]).
+    pub shortcut: Option<crate::shortcut::Verb>,
 }
 
 /// What the command line asked for.
@@ -51,7 +54,7 @@ pub enum Parsed {
 }
 
 /// One-line usage, printed for `--help`.
-pub const USAGE: &str = "flynnos-mcp [--data FILE] [--http ADDR] [--agent NAME | --human flynn] [--session LABEL] [--read-only true|false] [--http-token-env VAR] [--allowed-host HOST]... [--allowed-origin ORIGIN]... [--time-zone IANA_NAME] [--hub] [--hub-idle SECS] [--blobs DIR] [--blob-quota BYTES] [--upload-root DIR]... [--allow-tools LIST [--allow-ops LIST]]";
+pub const USAGE: &str = "flynnos-mcp [--data FILE] [--http ADDR] [--agent NAME | --human flynn] [--session LABEL] [--read-only true|false] [--http-token-env VAR] [--allowed-host HOST]... [--allowed-origin ORIGIN]... [--time-zone IANA_NAME] [--hub] [--hub-idle SECS] [--blobs DIR] [--blob-quota BYTES] [--upload-root DIR]... [--allow-tools LIST [--allow-ops LIST]] [--shortcut card|capture]";
 
 pub use crate::gem::FLAGS;
 pub use flynnos_auth::client::HUMAN_NAME;
@@ -103,6 +106,7 @@ where
         upload_roots: Vec::new(),
         blob_quota: None,
         allow: None,
+        shortcut: None,
     };
     if let Some(v) = env.read_only {
         o.read_only = parse_bool("FLYNNOS_READ_ONLY", &v)?;
@@ -176,6 +180,10 @@ where
             }
             "--allow-tools" => allow_tools = Some(val("--allow-tools")?),
             "--allow-ops" => allow_ops = Some(val("--allow-ops")?),
+            "--shortcut" if o.shortcut.is_some() => {
+                return Err("--shortcut is given twice; a key has one verb".into());
+            }
+            "--shortcut" => o.shortcut = Some(crate::shortcut::Verb::parse(&val("--shortcut")?)?),
             "-h" | "--help" => return Ok(Parsed::Help),
             other => return Err(format!("unknown argument {other}; try --help")),
         }
@@ -187,6 +195,27 @@ where
     };
     // the shared service serves many clients: a door narrows its own
     // connection (each client's list travels in its hello), never the hub
+    if o.shortcut.is_some() {
+        // a Shortcut key has one verb and its own narrow door, set by the
+        // verb: nothing else may be asked of it
+        if o.data.is_none() || o.agent.is_none() || o.human {
+            return Err("--shortcut needs --data and --agent NAME (not --human)".into());
+        }
+        if o.hub
+            || o.http.is_some()
+            || o.allow.is_some()
+            || !o.upload_roots.is_empty()
+            || o.blobs.is_some()
+            || o.blob_quota.is_some()
+            || o.token_env.is_some()
+            || !o.allowed_hosts.is_empty()
+            || !o.allowed_origins.is_empty()
+        {
+            return Err(
+                "--shortcut takes only --data, --agent, --session, --time-zone and --read-only true; its door is fixed by the verb".into(),
+            );
+        }
+    }
     if o.hub && o.allow.is_some() {
         return Err("--allow-tools narrows one client's door; it cannot be used with --hub".into());
     }
@@ -526,6 +555,55 @@ mod tests {
         ] {
             let e = parse_args(args.iter().map(|s| s.to_string()), EnvSeed::default()).unwrap_err();
             assert!(e.contains(says), "{args:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_shortcut_door_has_one_verb_and_no_other_options() {
+        use crate::shortcut::Verb;
+        let base = ["--data", "x", "--agent", "phone-card"];
+        let run = |extra: &[&str]| {
+            parse_args(
+                base.iter().chain(extra).map(|s| s.to_string()),
+                EnvSeed::default(),
+            )
+        };
+        let Ok(Parsed::Run(o)) = run(&["--shortcut", "card"]) else {
+            panic!("card");
+        };
+        assert_eq!(o.shortcut, Some(Verb::Card));
+        let Ok(Parsed::Run(o)) = run(&["--shortcut", "capture", "--read-only", "false"]) else {
+            panic!("capture");
+        };
+        assert_eq!(o.shortcut, Some(Verb::Capture));
+        for (extra, says) in [
+            (&["--shortcut", "shell"][..], "card or capture"),
+            (&["--shortcut"], "needs a value"),
+            (
+                &["--shortcut", "card", "--shortcut", "capture"],
+                "given twice",
+            ),
+            (
+                &["--shortcut", "card", "--allow-tools", "find"],
+                "its door is fixed",
+            ),
+            (
+                &["--shortcut", "card", "--http", "127.0.0.1:1"],
+                "its door is fixed",
+            ),
+            (&["--shortcut", "card", "--blobs", "b"], "its door is fixed"),
+        ] {
+            let e = run(extra).unwrap_err();
+            assert!(e.contains(says), "{extra:?}: {e}");
+        }
+        for args in [
+            &["--agent", "phone", "--shortcut", "card"][..],
+            &["--data", "x", "--shortcut", "card"],
+            &["--data", "x", "--human", "flynn", "--shortcut", "card"],
+            &["--hub", "--data", "x", "--agent", "p", "--shortcut", "card"],
+        ] {
+            let e = parse_args(args.iter().map(|s| s.to_string()), EnvSeed::default()).unwrap_err();
+            assert!(e.contains("--shortcut"), "{args:?}: {e}");
         }
     }
 

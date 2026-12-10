@@ -571,7 +571,8 @@ where
     /// owner; nothing in the request can say so.
     fn release_as(who: &Principal, reason: Option<String>) -> ReleaseAs {
         ReleaseAs {
-            owner: who.role() == Role::Owner,
+            // a passkey step-up is the owner for its few ops only (FT-466)
+            owner: who.role() == Role::Owner && !who.is_step_up(),
             reason,
         }
     }
@@ -916,6 +917,7 @@ where
         // the role is part of the record: a later batch reads it to tell a
         // field the owner set (CLU's KR-001)
         let mut blob = json!({"interim": 1, "op": "apply", "key": key, "hash": hash, "plan": format!("pl-{n}"), "digest": rec.planned.digest, "role": who.role().as_str(), "channel": who.channel().as_str()});
+        crate::step_up::marks(&mut blob, who);
         if !rec.plugin_ops.is_empty() {
             blob["plugin_ops"] = Value::Object(
                 rec.plugin_ops
@@ -982,6 +984,17 @@ where
                 }))
             }
         }
+    }
+
+    /// The action digest ([`crate::step_up::action_digest`]) of plan `n`,
+    /// when `who` made it, it is still held and unexpired: what the Portal
+    /// binds a step-up passkey challenge to (FT-466).
+    pub fn step_up_action(&self, who: &Principal, n: u64) -> Option<String> {
+        let now = self.reader.now_ms();
+        let im = self.im();
+        let p = im.plans.get(&n).filter(|p| p.who == *who)?;
+        (p.expires_ms > now)
+            .then(|| crate::step_up::action_digest(who.session(), n, &p.ops, &p.planned.digest))
     }
 
     /// Apply a batch in one call, with no plan first (F-012 #1, F-023: no
@@ -1196,6 +1209,7 @@ where
             .map_err(ApplyErr::Refused)?;
         let now = self.reader.now_ms();
         let mut blob = json!({"interim": 1, "op": "apply", "key": key, "hash": hash, "inline": true, "digest": planned.digest, "role": who.role().as_str(), "channel": who.channel().as_str()});
+        crate::step_up::marks(&mut blob, who);
         if !plugin_ops.is_empty() {
             blob["plugin_ops"] = Value::Object(
                 plugin_ops
@@ -1347,7 +1361,23 @@ where
         planned: &mut Planned,
         reasons: &ByOp,
     ) -> Result<(), Refused> {
-        let tag_problems = crate::rules::handoff_tag_problems(who, planned);
+        let tag_problems = self.reader.read(|v, _| {
+            let mut out = crate::rules::portal_only_tag_problems(
+                who,
+                planned,
+                v,
+                flynnos_items::READ_ME_TAG,
+                "it is Flynn's request to read a file",
+            );
+            out.extend(crate::rules::portal_only_tag_problems(
+                who,
+                planned,
+                v,
+                flynnos_items::HANDOFF_TAG,
+                "it marks Flynn's own hand-off notes",
+            ));
+            out
+        });
         if !tag_problems.is_empty() {
             return Err(Refused {
                 problems: tag_problems,
@@ -1381,6 +1411,12 @@ where
     /// Returns the batch with plugin ops replaced by their core ops and
     /// `reason`s taken off.
     fn expand(&self, who: &Principal, ops: &Value) -> Result<Expanded, Refused> {
+        // a passkey step-up owner runs its few ops and nothing else (FT-466)
+        if who.is_step_up() {
+            let schema = &**self.plugins.schema();
+            self.reader
+                .read(|v, _| crate::step_up::check(schema, v, who, ops))?;
+        }
         let mut reasons = BTreeMap::new();
         let mut plugin_ops = BTreeMap::new();
         let Some(list) = ops.as_array() else {
