@@ -67,8 +67,39 @@ impl Denied {
 }
 
 /// Decides whether a request is from a signed-in person.
+///
+/// A check reads the session store (file I/O), so a caller on an async task
+/// runs it through [`check_blocking`], never inline.
 pub trait Gate: Send + Sync + 'static {
+    /// The check for a request: may slide the session's idle limit.
     fn check(&self, headers: &HeaderMap) -> Result<Access, Denied>;
+
+    /// The same decision with no side effect: the session is not touched, so
+    /// a long-lived stream asking "is my session still alive" does not keep
+    /// the session alive by asking.
+    fn peek(&self, headers: &HeaderMap) -> Result<Access, Denied> {
+        self.check(headers)
+    }
+}
+
+/// Run the gate off the async threads (it reads a file). `touch` false is
+/// [`Gate::peek`]. A gate that panics or is cancelled is a refusal (503).
+pub(crate) async fn check_blocking(
+    gate: &std::sync::Arc<dyn Gate>,
+    headers: &HeaderMap,
+    touch: bool,
+) -> Result<Access, Denied> {
+    let gate = std::sync::Arc::clone(gate);
+    let headers = headers.clone();
+    tokio::task::spawn_blocking(move || {
+        if touch {
+            gate.check(&headers)
+        } else {
+            gate.peek(&headers)
+        }
+    })
+    .await
+    .unwrap_or(Err(Denied::Unavailable))
 }
 
 /// Nobody is signed in and nobody can: every gated route answers 401. The

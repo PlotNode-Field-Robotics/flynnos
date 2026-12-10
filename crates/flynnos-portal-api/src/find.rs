@@ -262,7 +262,7 @@ pub(crate) async fn index(State(s): State<ApiState>, req: Request) -> Response {
         return crate::routes::gated_unknown(State(s), req).await;
     }
     // the gate first: a signed-out caller learns nothing about the query
-    let access = match admit(&s, req.headers()) {
+    let access = match admit(&s, req.headers()).await {
         Ok(a) => a,
         Err(r) => return r,
     };
@@ -441,7 +441,7 @@ pub(crate) async fn capture(State(s): State<ApiState>, req: Request) -> Response
     }
     // the page rules (origin check) ran in the guard layer; the gate is next,
     // before any of the body is read
-    let access = match admit(&s, req.headers()) {
+    let access = match admit(&s, req.headers()).await {
         Ok(a) => a,
         Err(r) => return r,
     };

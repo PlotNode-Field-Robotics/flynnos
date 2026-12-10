@@ -276,8 +276,10 @@ async fn api_rest(State(s): State<ApiState>, req: Request) -> Response {
 }
 
 /// The gate's answer for a request: the person, or the refusal to send.
-pub(crate) fn admit(s: &ApiState, headers: &HeaderMap) -> Result<Access, Response> {
-    s.gate.check(headers).map_err(|d| d.into_response())
+pub(crate) async fn admit(s: &ApiState, headers: &HeaderMap) -> Result<Access, Response> {
+    crate::gate::check_blocking(&s.gate, headers, true)
+        .await
+        .map_err(|d| d.into_response())
 }
 
 async fn health() -> Response {
@@ -309,7 +311,7 @@ async fn build(State(s): State<ApiState>, headers: HeaderMap) -> Response {
 /// Any other `/api/v1` path or method. Signed out it is 401 whether or not
 /// the route exists, so the answer teaches nothing.
 pub(crate) async fn gated_unknown(State(s): State<ApiState>, req: Request) -> Response {
-    match admit(&s, req.headers()) {
+    match admit(&s, req.headers()).await {
         Err(r) => r,
         Ok(a) => with_cookie(
             reply(StatusCode::NOT_FOUND, json!({"error": "not_found"})),
@@ -328,7 +330,7 @@ async fn command(State(s): State<ApiState>, req: Request) -> Response {
         return gated_unknown(State(s), req).await;
     }
     // the gate first: a signed-out caller's body is never read
-    let access = match admit(&s, req.headers()) {
+    let access = match admit(&s, req.headers()).await {
         Ok(a) => a,
         Err(r) => return r,
     };
@@ -390,7 +392,7 @@ fn resync(head: u64) -> Event {
 
 /// `GET /events`: the change stream.
 async fn events(State(s): State<ApiState>, headers: HeaderMap) -> Response {
-    let access = match admit(&s, &headers) {
+    let access = match admit(&s, &headers).await {
         Ok(a) => a,
         Err(r) => return r,
     };
@@ -489,7 +491,7 @@ async fn pump(
             _ = &mut end => return,
             _ = tx.closed() => return,
             // the session may have ended (signed out, revoked, idle): stop
-            _ = tick.tick() => recheck.gate.check(&recheck.headers).is_ok(),
+            _ = tick.tick() => crate::gate::check_blocking(&recheck.gate, &recheck.headers, false).await.is_ok(),
             r = rx.recv() => match r {
                 Ok(e) if e.ord <= skip => true,
                 Ok(e) => send(&tx, changed(&e.notice)).await,
