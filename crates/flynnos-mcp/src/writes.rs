@@ -75,6 +75,19 @@ where
         json!({"receipt": format!("rc-{}", c.no), "first_seq": c.first_seq, "records": c.count, "head": crate::result::short_head(&c.head)})
     }
 
+    /// The write receipt block (FT-204) of a fresh write: seqs, full record
+    /// hash, tree size, checkpoint reference.
+    fn receipt(c: &Committed) -> Value {
+        flynnos_items::receipt::WriteReceipt::new(c.first_seq, c.count, &c.head).to_json()
+    }
+
+    /// The same block for a replayed write, rebuilt from the ledger.
+    fn receipt_of(&self, rc: u64) -> Value {
+        self.store
+            .receipt_for(rc)
+            .map_or(Value::Null, |r| r.to_json())
+    }
+
     fn key_of(args: &Value) -> String {
         args["idempotency_key"].as_str().unwrap_or("").to_owned()
     }
@@ -445,7 +458,7 @@ where
                     "read_with": {"tool": "get", "arguments": {"ids": uniq, "view": "work"}}});
                 write_done(
                     mws,
-                    json!({"ledger": Self::ledger(&c), "comments": ids}),
+                    json!({"ledger": Self::ledger(&c), "receipt": Self::receipt(&c), "comments": ids}),
                     &format!(
                         "Applied: {} comment(s) on {} item(s), all in one batch.\nSend the call again only with the same idempotency_key {key:?}.",
                         list.len(),
@@ -476,7 +489,7 @@ where
         }
         write_done(
             mws,
-            json!({"ledger": Self::ledger(c)}),
+            json!({"ledger": Self::ledger(c), "receipt": Self::receipt(c)}),
             &format!(
                 "Applied: commented on {label}.\nSend the call again only with the same idempotency_key {key:?}."
             ),
@@ -554,7 +567,7 @@ where
                     let mws = json!({"shape": "write-result/0.2", "outcome": "applied", "repeat": "same_key", "operation": "claim", "object": {"type": "claim", "id": format!("cl-{n}")}, "changed": ["/expires"]});
                     write_done(
                         mws,
-                        json!({"claim": format!("cl-{n}"), "expires_in_s": (exp - c.t) / 1000, "ledger": Self::ledger(&c)}),
+                        json!({"claim": format!("cl-{n}"), "expires_in_s": (exp - c.t) / 1000, "ledger": Self::ledger(&c), "receipt": Self::receipt(&c)}),
                         &format!(
                             "Applied: renewed cl-{n} for {} s.\nSend the call again only with the same idempotency_key {key:?}.",
                             (exp - c.t) / 1000
@@ -583,7 +596,7 @@ where
                 write_done(
                     mws,
                     json!({"claim": format!("cl-{}", g.claim), "token": g.token, "token_note": "keep it: it is needed to write and renew. The same call with the same idempotency_key returns it again while the lease is live and the server has not restarted; a lost token cannot release: let the lease run out, or ask the owner to release it.", "generations": gens,
-                        "ttl_s": ttl_ms / 1000, "expires_in_s": (g.expires_ms - g.committed.t) / 1000, "ledger": Self::ledger(&g.committed)}),
+                        "ttl_s": ttl_ms / 1000, "expires_in_s": (g.expires_ms - g.committed.t) / 1000, "ledger": Self::ledger(&g.committed), "receipt": Self::receipt(&g.committed)}),
                     &format!(
                         "Applied: claimed {} as cl-{} for {} s.\nKeep the token; the same call with the same idempotency_key returns it again while the lease is live.\nSend the call again only with the same idempotency_key {key:?}.",
                         gens.keys().cloned().collect::<Vec<_>>().join(", "),
@@ -642,7 +655,7 @@ where
                 let mws = json!({"shape": "write-result/0.2", "outcome": "applied", "repeat": "same_key", "operation": "release", "object": {"type": "claim", "id": format!("cl-{n}")}, "changed": ["/released"]});
                 write_done(
                     mws,
-                    json!({"ledger": Self::ledger(&c)}),
+                    json!({"ledger": Self::ledger(&c), "receipt": Self::receipt(&c)}),
                     &format!(
                         "Applied: released cl-{n}.\nSend the call again only with the same idempotency_key {key:?}."
                     ),
@@ -702,7 +715,7 @@ where
                     "items": labels.iter().map(|l| json!({"id": l, "outcome": "applied"})).collect::<Vec<_>>()});
                 write_done(
                     mws,
-                    json!({"released": labels, "ledger": Self::ledger(&c)}),
+                    json!({"released": labels, "ledger": Self::ledger(&c), "receipt": Self::receipt(&c)}),
                     &format!(
                         "Applied: released {}, all in one batch.\nSend the call again only with the same idempotency_key {key:?}.",
                         labels.join(", ")
@@ -751,7 +764,7 @@ where
             let mws = json!({"shape": "write-result/0.2", "outcome": "applied", "repeat": "same_key", "operation": op, "replayed": true, "items": items,
                 "object": claim.as_ref().map(|c| json!({"type": "claim", "id": c}))});
             let created_ids: Vec<&String> = created.keys().collect();
-            let mut data = json!({"claim": claim, "ledger": ledger, "note": "this call applied nothing; the answer describes the first call with this key. A claim token is repeated only while the lease is live and the server has not restarted."});
+            let mut data = json!({"claim": claim, "ledger": ledger, "receipt": self.receipt_of(rc), "note": "this call applied nothing; the answer describes the first call with this key. A claim token is repeated only while the lease is live and the server has not restarted."});
             if !created_ids.is_empty() {
                 data["created"] = json!(created);
                 data["created_ids"] = json!(created_ids);
@@ -813,6 +826,7 @@ where
         let mut data = json!({"seen": shown, "moved": o.moved});
         if let Some(rc) = o.receipt {
             data["ledger"] = json!({"receipt": format!("rc-{rc}")});
+            data["receipt"] = self.receipt_of(rc);
         }
         write_done(
             mws,
@@ -1207,7 +1221,7 @@ where
                 }
                 // the touched items and their versions are `mws.items` only;
                 // empty lists are left out (write-result/0.2)
-                let mut data = json!({"ledger": Self::ledger(&c)});
+                let mut data = json!({"ledger": Self::ledger(&c), "receipt": Self::receipt(&c)});
                 // empty on an update: omitted rather than sent as {} and []
                 if !ids_created.is_empty() {
                     data["created"] = json!(created);

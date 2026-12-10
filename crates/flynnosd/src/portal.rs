@@ -189,14 +189,20 @@ where
                         body: json!({"error": "invalid_argument", "message": "a plan id looks like pl-3"}),
                     };
                 };
-                done(tron.apply(&me, n, &key))
+                done(tron.apply(&me, n, &key), &tron.reader())
             }
-            (Mode::Apply, None) => done(tron.apply_inline(&me, &ops, &key)),
+            (Mode::Apply, None) => done(tron.apply_inline(&me, &ops, &key), &tron.reader()),
         }
     }
 }
 
-fn done(r: Result<Done<ApplyOk>, ApplyErr>) -> CommandReply {
+fn done<S: disc::Store>(
+    r: Result<Done<ApplyOk>, ApplyErr>,
+    reader: &flynnos_items::ItemReader<S>,
+) -> CommandReply
+where
+    S::Error: std::fmt::Debug,
+{
     let refused = |status: StatusCode, code: &str, message: String, ps: Vec<Value>| CommandReply {
         status,
         body: json!({"error": code, "message": message, "problems": ps}),
@@ -213,12 +219,18 @@ fn done(r: Result<Done<ApplyOk>, ApplyErr>) -> CommandReply {
                 status: StatusCode::OK,
                 body: json!({
                     "ok": true, "applied": a.ops, "created": created, "warnings": a.warnings,
+                    "rc": format!("rc-{}", a.committed.no),
+                    "receipt": flynnos_items::receipt::WriteReceipt::new(
+                        a.committed.first_seq, a.committed.count, &a.committed.head).to_json(),
                 }),
             }
         }
         Ok(Done::Replay { rc, .. }) => CommandReply {
             status: StatusCode::OK,
-            body: json!({"ok": true, "replayed": true, "receipt": format!("rc-{rc}")}),
+            // `receipt` is the chain block of FT-204, the same as the first
+            // answer's; `rc` is the journal number the field used to hold.
+            body: json!({"ok": true, "replayed": true, "rc": format!("rc-{rc}"),
+                "receipt": reader.receipt_for(rc).map_or(Value::Null, |r| r.to_json())}),
         },
         Ok(Done::Reused { .. }) => refused(
             StatusCode::CONFLICT,
@@ -505,6 +517,24 @@ mod tests {
 
     fn problems(r: &CommandReply) -> Vec<Value> {
         r.body["problems"].as_array().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn a_portal_write_carries_a_receipt_and_a_replay_returns_the_same_one() {
+        let t = t("receipt");
+        let ops = json!([{"op": "capture", "subject": "a receipt check"}]);
+        let first = t.run("apply", ops.clone(), "key-rcpt-0001");
+        assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+        let rc = &first.body["receipt"];
+        let (seq, hash) = t.head().unwrap();
+        assert_eq!(rc["seq_last"], json!(seq), "{}", first.body);
+        assert_eq!(rc["tree_size"], json!(seq + 1));
+        assert_eq!(rc["record_hash"], json!(hash));
+        assert!(rc["checkpoint"].is_null());
+        let again = t.run("apply", ops, "key-rcpt-0001");
+        assert_eq!(again.body["replayed"], true, "{}", again.body);
+        assert_eq!(again.body["receipt"], *rc);
+        assert_eq!(again.body["rc"], first.body["rc"]);
     }
 
     #[test]
