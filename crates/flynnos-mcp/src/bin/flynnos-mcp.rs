@@ -450,6 +450,8 @@ async fn run_shortcut(mut o: Opts, verb: flynnos_mcp::shortcut::Verb) -> ! {
     o.session = format!("shortcut-{}-{}", verb.as_str(), std::process::id());
     o.session_set = true;
     let opts = client_options(&o, ledger);
+    // stdout is the answer and stderr is shown only on failure: no chatter
+    hub::quiet();
     if let Err(e) = hub::preflight(&opts.ledger) {
         eprintln!("{e}");
         std::process::exit(1);
