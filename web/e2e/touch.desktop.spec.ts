@@ -13,7 +13,7 @@ test('on a desktop the shortcuts still work as an extra', async ({ page }) => {
   await page.keyboard.press('s');
   await expect(page).toHaveURL(/\/search$/);
   // a plain key typed into a field is not a shortcut
-  const find = page.getByRole('searchbox', { name: 'Find a command' });
+  const find = page.getByRole('searchbox', { name: 'Find or capture' });
   await page.keyboard.press('Control+k');
   await expect(find).toBeVisible();
   await find.focus();

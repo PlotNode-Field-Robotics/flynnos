@@ -15,7 +15,7 @@
 //! - Footer: one short text block appended last to every result.
 //! - Card: `get @card` and `resources/read flynn://orientation/card`.
 
-use crate::core::{Core, Ident};
+use crate::core::{BEFORE_FIRST, Core, Ident, first_unseen};
 use crate::result;
 use crate::sessions::gated;
 use flynnos_items::plan::parse_id;
@@ -111,9 +111,17 @@ where
     /// uses `stale_after_events` as the limit, the footer `drift_quiet - 1`,
     /// so both share one count and one basis.
     fn others_since(&self, sid: &str, cursor: Option<u64>, limit: u64) -> u64 {
+        // `None`: a session that has not briefed, nothing to measure. A
+        // session whose brief was on an empty ledger is `BEFORE_FIRST`: every
+        // seq counts.
         let Some(c) = cursor else { return 0 };
+        let lo = first_unseen(c);
         self.store.read(|v, _| {
-            let dist = v.last_seq.saturating_sub(c);
+            let dist = if v.any_entry {
+                (v.last_seq + 1).saturating_sub(lo)
+            } else {
+                0
+            };
             if dist <= limit {
                 return dist;
             }
@@ -121,13 +129,13 @@ where
                 .items
                 .values()
                 .flat_map(|it| it.history.iter())
-                .filter(|h| h.seq > c && h.meta.session != sid)
+                .filter(|h| h.seq >= lo && h.meta.session != sid)
                 .count();
             let notes = v
                 .comments
                 .values()
                 .flatten()
-                .filter(|n| n.seq > c && n.meta.session != sid)
+                .filter(|n| n.seq >= lo && n.meta.session != sid)
                 .count();
             (hist + notes) as u64
         })
@@ -149,7 +157,7 @@ where
         let resolved = sx.resolve(&p.agent, note.handle.as_deref());
         let (events, open) = match &resolved {
             Resolved::Ok(s) => (
-                self.events_by_others(&s.id, s.cursor),
+                self.events_by_others(&s.id, effective_cursor(s)),
                 sx.open_retractions(&s.id),
             ),
             _ => (0, Vec::new()),
@@ -404,7 +412,7 @@ where
         let drift = session.as_ref().map_or(0, |s| {
             self.others_since(
                 &s.id,
-                s.cursor,
+                effective_cursor(s),
                 self.brief_cfg.drift_quiet.saturating_sub(1),
             )
         });
@@ -415,7 +423,10 @@ where
             head,
             has_session: session.is_some(),
             session_capable,
-            cursor: session.as_ref().and_then(|s| s.cursor),
+            // a brief on an empty ledger shows session:0, as before
+            cursor: session
+                .as_ref()
+                .and_then(|s| effective_cursor(s).map(|c| if c == BEFORE_FIRST { 0 } else { c })),
             open: &open,
             safe: footer_safe,
             drift,
@@ -520,4 +531,10 @@ where
         };
         Ok(self.card_doc(who, handle).to_string())
     }
+}
+
+/// The session's cursor for counting events: `BEFORE_FIRST` when its last
+/// brief was on an empty ledger (no cursor, but `last_brief_ms` set).
+fn effective_cursor(s: &flynnos_sextant::Session) -> Option<u64> {
+    s.cursor.or_else(|| s.last_brief_ms.map(|_| BEFORE_FIRST))
 }

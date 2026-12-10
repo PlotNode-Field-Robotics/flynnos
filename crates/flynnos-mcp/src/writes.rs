@@ -125,6 +125,10 @@ where
         }
         let mut extra = json!({"problems": problems});
         if !f.details.is_null() {
+            // a rule refusal lists its rule ids under `rules`, not `held_by`
+            if let Some(r) = f.details.get("rules") {
+                extra["rules"] = r.clone();
+            }
             let mut held = f.details.clone();
             // a lock says when it ends in the home zone and in seconds, not
             // in epoch milliseconds alone
@@ -134,7 +138,9 @@ where
                 o.insert("t_local".into(), json!(self.local(ms)));
                 o.insert("seconds_left".into(), json!(((ms - now) / 1000).max(0)));
             }
-            extra["held_by"] = held;
+            if f.code == "locked" {
+                extra["held_by"] = held;
+            }
         }
         // the problems are in `error.problems` once; `mws` repeats only the
         // argument errors its shape names
@@ -576,7 +582,7 @@ where
                     "read_with": {"tool": "get", "arguments": {"ids": labels, "view": "work"}}});
                 write_done(
                     mws,
-                    json!({"claim": format!("cl-{}", g.claim), "token": g.token, "token_note": "keep it: it is needed to write and renew. The same call with the same idempotency_key returns it again while the lease is live and the server has not restarted; after a restart, release (without token) as the same agent.", "generations": gens,
+                    json!({"claim": format!("cl-{}", g.claim), "token": g.token, "token_note": "keep it: it is needed to write and renew. The same call with the same idempotency_key returns it again while the lease is live and the server has not restarted; a lost token cannot release: let the lease run out, or ask the owner to release it.", "generations": gens,
                         "ttl_s": ttl_ms / 1000, "expires_in_s": (g.expires_ms - g.committed.t) / 1000, "ledger": Self::ledger(&g.committed)}),
                     &format!(
                         "Applied: claimed {} as cl-{} for {} s.\nKeep the token; the same call with the same idempotency_key returns it again while the lease is live.\nSend the call again only with the same idempotency_key {key:?}.",
@@ -887,17 +893,23 @@ where
                         .collect()
                 });
                 let counts = json!(p.counts);
+                let warnings: Vec<Value> = p.warnings.iter().map(|w| w.to_json()).collect();
                 let mut pv = p.preview;
+                let mut omitted = 0;
                 if args["preview"].as_str() != Some("full") {
                     compact_preview(&mut pv);
+                    (pv, omitted) = slim_preview(pv, &warnings);
                 }
-                let out = json!({
+                let mut out = json!({
                     "plan_id": format!("pl-{n}"), "expires_in_s": out.ttl_ms / 1000, "digest": p.digest, "guarantee": "all_or_nothing",
                     "interim": "plan ids are held in memory and void at restart; replaced when the shared write engine lands",
-                    "counts": counts, "preview": pv, "warnings": p.warnings.iter().map(|w| w.to_json()).collect::<Vec<_>>(), "reads": reads,
+                    "counts": counts, "preview": pv, "warnings": warnings, "reads": reads,
                     "replanned": p.replanned.iter().map(|r| r.to_json()).collect::<Vec<_>>(),
                     "next_call": {"tool": "apply", "arguments": {"plan_id": format!("pl-{n}"), "idempotency_key": format!("k-pl{n}-{}", &p.digest[..8])}}
                 });
+                if omitted > 0 {
+                    out["preview_omitted"] = json!({"no_change_rows": omitted, "send": "preview:\"full\" lists every row"});
+                }
                 self.gate_after_plan(who, note, crate::result::read_ok(out), targets)
             }
         }
@@ -1246,6 +1258,11 @@ where
     /// milliseconds.
     fn humanize_lock_times(&self, problems: &mut [Value], now: i64) {
         for p in problems {
+            // a locked problem carries its holder and expiry as fields
+            if let Some(ms) = p.get("expires_ms").and_then(Value::as_i64) {
+                p["t_local"] = json!(self.local(ms));
+                p["seconds_left"] = json!(((ms - now) / 1000).max(0));
+            }
             if let Some(m) = p["message"].as_str()
                 && let Some(n) = humanize_until(m, now, |ms| self.local(ms))
             {
@@ -1307,6 +1324,44 @@ fn compact_preview(rows: &mut [Value]) {
             }
         }
     }
+}
+
+/// A plan with more rows than this shows only the rows that change or warn
+/// (FT-441); `counts` still has every op. Smaller plans show every row.
+const COMPACT_ROWS: usize = 12;
+
+/// The compact preview of a bulk plan: drops the `no_change` rows that carry
+/// no warning, and the per-item map of a bulk row (its `count` stays; the
+/// item rows follow it). Returns the rows kept and how many were dropped.
+/// `preview:"full"` skips this.
+fn slim_preview(rows: Vec<Value>, warnings: &[Value]) -> (Vec<Value>, usize) {
+    if rows.len() <= COMPACT_ROWS {
+        return (rows, 0);
+    }
+    let warned = |at: &str| {
+        !at.is_empty()
+            && warnings.iter().any(|w| {
+                w["path"]
+                    .as_str()
+                    .is_some_and(|p| p == at || p.starts_with(&format!("{at}/")))
+            })
+    };
+    let mut dropped = 0;
+    let mut kept = Vec::with_capacity(rows.len());
+    for mut row in rows {
+        let idle = row["no_change"] == json!(true);
+        if idle && !warned(row["at"].as_str().unwrap_or("")) {
+            dropped += 1;
+            continue;
+        }
+        if row["op"] == json!("bulk")
+            && let Some(o) = row.as_object_mut()
+        {
+            o.remove("targets");
+        }
+        kept.push(row);
+    }
+    (kept, dropped)
 }
 
 /// One `{field, from, to}` change as `{field, from_len, to_len, ...}` when
@@ -1652,6 +1707,31 @@ mod compact_tests {
         assert!(compact_change(&ch(json!("old"), json!("new"))).is_none());
         assert!(compact_change(&ch(json!(["a"]), json!(["a", "b"]))).is_none());
         assert!(compact_change(&ch(json!(5), json!(6))).is_none());
+    }
+
+    #[test]
+    fn bulk_preview_keeps_only_rows_that_change_or_warn() {
+        let mut rows: Vec<Value> = (0..20)
+            .map(|i| json!({"i": i, "op": "update", "at": format!("/ops/0/targets/FT-{i}"), "no_change": true}))
+            .collect();
+        rows.push(
+            json!({"i": 20, "op": "update", "at": "/ops/1", "changes": [{"field": "status"}]}),
+        );
+        rows.insert(
+            0,
+            json!({"op": "bulk", "at": "/ops/0", "count": 20, "targets": {"FT-1": "v:1"}}),
+        );
+        let warns =
+            vec![json!({"path": "/ops/0/targets/FT-3/fields/x", "code": "w", "message": "m"})];
+        let (kept, dropped) = slim_preview(rows.clone(), &warns);
+        assert_eq!(dropped, 19);
+        assert_eq!(kept.len(), 3, "{kept:?}");
+        assert!(kept[0].get("targets").is_none() && kept[0]["count"] == 20);
+        assert!(kept.iter().any(|r| r["at"] == "/ops/0/targets/FT-3"));
+        assert!(kept.iter().any(|r| r["changes"].is_array()));
+        // a small plan is shown whole
+        let (small, d) = slim_preview(rows[..5].to_vec(), &[]);
+        assert_eq!((small.len(), d), (5, 0));
     }
 
     #[test]

@@ -1158,7 +1158,7 @@ where
                 // the one guarded update the request check let through: the
                 // planner below still refuses a stale version, a held item,
                 // a rule break or a sensitive field exactly as plan does
-                flynnos_items::plan::Op::Update { expected, .. } => *expected != 0,
+                flynnos_items::plan::Op::Update { expected, .. } => expected.is_some(),
                 _ => false,
             };
             if !safe {

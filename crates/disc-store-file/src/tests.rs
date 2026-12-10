@@ -825,3 +825,63 @@ fn drop_syncs_only_when_batches_are_pending_and_the_store_is_healthy() {
     drop(s);
     assert_eq!(drops(), []);
 }
+
+#[cfg(unix)]
+#[test]
+fn read_only_open_reads_a_0444_file_and_changes_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new();
+    let p = dir.file("a.seg");
+    {
+        let mut s = open(&p).unwrap();
+        put(&mut s, &[b"one", b"two"]).unwrap();
+        put(&mut s, &[b"three"]).unwrap();
+    }
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o444)).unwrap();
+    let before = fs::read(&p).unwrap();
+    let mtime = fs::metadata(&p).unwrap().modified().unwrap();
+    let mut s = FileStore::open_read_only(&p).unwrap();
+    assert_eq!(s.len().unwrap(), 3);
+    assert_eq!(s.read(2).unwrap().unwrap(), b"three");
+    // it never writes
+    assert!(s.append_batch(&[b"x".to_vec()]).is_err());
+    drop(s);
+    assert_eq!(fs::read(&p).unwrap(), before);
+    assert_eq!(fs::metadata(&p).unwrap().modified().unwrap(), mtime);
+}
+
+#[test]
+fn read_only_open_refuses_missing_and_zero_length_and_creates_nothing() {
+    let dir = TempDir::new();
+    let missing = dir.file("none.seg");
+    assert!(matches!(
+        FileStore::open_read_only(&missing),
+        Err(StoreError::Io(_))
+    ));
+    assert!(!missing.exists());
+    let empty = dir.file("empty.seg");
+    fs::write(&empty, b"").unwrap();
+    assert!(matches!(
+        FileStore::open_read_only(&empty),
+        Err(StoreError::TornTail { .. })
+    ));
+    assert_eq!(fs::metadata(&empty).unwrap().len(), 0);
+}
+
+#[test]
+fn read_only_open_leaves_a_torn_tail_alone() {
+    let dir = TempDir::new();
+    let p = dir.file("a.seg");
+    {
+        let mut s = open(&p).unwrap();
+        put(&mut s, &[b"one"]).unwrap();
+    }
+    let mut bytes = fs::read(&p).unwrap();
+    bytes.extend_from_slice(&[0, 0, 0, 1, 0, 0]);
+    fs::write(&p, &bytes).unwrap();
+    assert!(matches!(
+        FileStore::open_read_only(&p),
+        Err(StoreError::TornTail { .. })
+    ));
+    assert_eq!(fs::read(&p).unwrap(), bytes);
+}

@@ -193,6 +193,7 @@ fn dispatch(cli: &Cli) -> Result<u8, String> {
             println!("ok: {}", ctx.config_file.display());
             Ok(0)
         }
+        Command::Verify => crate::verify::run(&context(cli)?),
         Command::Install { user, start } => install(&context(cli)?, user.as_deref(), *start),
         Command::Uninstall => {
             let msg = service::uninstall().map_err(|e| e.to_string())?;

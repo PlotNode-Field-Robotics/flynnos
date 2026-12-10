@@ -59,7 +59,7 @@ test('the Commands button opens the palette by touch and runs a command', async 
   await page.getByRole('button', { name: 'Commands' }).tap();
   const palette = page.getByRole('dialog', { name: 'Commands' });
   await expect(palette).toBeVisible();
-  await palette.getByRole('searchbox', { name: 'Find a command' }).fill('search');
+  await palette.getByRole('searchbox', { name: 'Find or capture' }).fill('search');
   await palette.getByRole('button', { name: /Go to Search/ }).tap();
   await expect(page).toHaveURL(/\/search$/);
   await expect(palette).toBeHidden();

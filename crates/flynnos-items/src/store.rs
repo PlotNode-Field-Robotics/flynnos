@@ -1167,7 +1167,8 @@ where
                                     c.no
                                 ),
                             )
-                            .fix("renew your own claim with its token, or wait for expiry"),
+                            .fix("renew your own claim with its token, or wait for expiry")
+                            .extra(serde_json::json!({"holder": c.holder.agent, "session": c.holder.session, "claim": format!("cl-{}", c.no), "expires_ms": c.expires_ms})),
                         );
                     } else {
                         gens.insert(*id, g.view.item_gen.get(id).copied().unwrap_or(0) + 1);

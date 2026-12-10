@@ -915,6 +915,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "flynnos-anchor"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "flynnos-assets"
 version = "0.1.0"
 dependencies = [
@@ -1437,6 +1444,7 @@ name = "gem-check"
 version = "0.1.0"
 dependencies = [
  "disc-sha256",
+ "flynnos-anchor",
  "flynnos-assets",
  "flynnos-bridge",
  "flynnos-codex",

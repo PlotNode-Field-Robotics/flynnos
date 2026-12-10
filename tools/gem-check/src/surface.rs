@@ -321,6 +321,14 @@ fn cli(v: &mut Vec<Item>) {
             format!("flynnos-periscope command: {synopsis} | {help}"),
         ));
     }
+    for (name, synopsis, help) in flynnos_anchor::COMMANDS {
+        v.push(Item::new(
+            "cli",
+            (*name).to_string(),
+            (*synopsis).to_string(),
+            format!("flynnos-anchor command: {synopsis} | {help}"),
+        ));
+    }
     for (name, synopsis, help) in flynnos_exam::COMMANDS {
         v.push(Item::new(
             "cli",
@@ -451,7 +459,7 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
     (
         "search",
         "/search",
-        "Search: a shell until the data routes exist",
+        "Search: find items from the index kept on this device, with answer cards, and capture what you typed",
     ),
     (
         "capture",

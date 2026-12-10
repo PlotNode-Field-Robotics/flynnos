@@ -316,7 +316,9 @@ where
 
 /// Everything the read model contributes, computed under one read.
 struct Gathered {
-    marker: u64,
+    /// `None` on an empty ledger: seq 0 is a real record, so 0 cannot stand
+    /// for "nothing yet" (FT-393)
+    marker: Option<u64>,
     /// the marker as text; `m:none` on an empty ledger (FT-387)
     marker_text: String,
     now: i64,
@@ -455,7 +457,9 @@ where
         {
             match sx.resolve(agent, req.handle.as_deref()) {
                 Resolved::Ok(s) => {
-                    prior_cursor = s.cursor;
+                    // a brief on an empty ledger leaves no cursor but does
+                    // set last_brief_ms: its basis is "from the start"
+                    prior_cursor = s.cursor.or_else(|| s.last_brief_ms.map(|_| BEFORE_FIRST));
                     prior_brief_ms = s.last_brief_ms;
                     sid = Some(s.id);
                 }
@@ -525,7 +529,7 @@ where
 
         // ---- everything the read model gives, under one read
         let limit = req.limit;
-        let g = self.store.read(|v, now| {
+        let mut g = self.store.read(|v, now| {
             self.gather(
                 v,
                 now,
@@ -538,11 +542,19 @@ where
                 &shown,
             )
         });
+        // a session whose last brief was on an empty ledger reads "from the
+        // start", shown as before: m:0 (the count still includes seq 0)
+        if basis_name == "session" && basis == Some(BEFORE_FIRST) {
+            g.changes["since"] = json!("m:0");
+            if let Some(d) = g.drift.as_mut() {
+                d["since"] = json!("m:0");
+            }
+        }
 
         // ---- deliver: retractions, then list what is open
         let mut open: Vec<Retraction> = Vec::new();
         if let (Some(sx), Some(sid)) = (sx, sid.as_deref()) {
-            retract::deliver(sx, sid, &g.computed, g.marker);
+            retract::deliver(sx, sid, &g.computed, g.marker.unwrap_or(0));
             for (loaded, now) in &g.proc_told {
                 self.procedure_loads
                     .told(sid, loaded, now.as_deref(), g.now);
@@ -817,7 +829,7 @@ where
                 .iter()
                 .filter_map(|i| g.versions.get(i).map(|v| (*i, *v)))
                 .collect();
-            sx.record_shown(sid, &items, g.marker);
+            sx.record_shown(sid, &items, g.marker.unwrap_or(0));
             let focus_rec = g
                 .focus
                 .as_ref()
@@ -1369,7 +1381,7 @@ where
         let rules = self.rules_for(v, agent, focus_id.as_deref());
 
         let mut g = Gathered {
-            marker,
+            marker: v.any_entry.then_some(marker),
             marker_text: head_text,
             now,
             now_local: self.local(now),

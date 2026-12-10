@@ -1041,7 +1041,7 @@ where
                     o["holder"] = json!({"agent": c.holder.agent, "session": c.holder.session});
                 }
                 if let Some(r) = reason {
-                    o["reason"] = json!(r);
+                    o["reasons"] = json!([r]);
                 }
             }
             LinkAdded { link } | LinkRemoved { link } => {
@@ -1062,7 +1062,10 @@ where
             if let Some(r) = j.blob.get("role").and_then(Value::as_str) {
                 o["role"] = json!(r);
             }
-            let mut reasons: Vec<&str> = Vec::new();
+            let mut reasons: Vec<&str> = o["reasons"]
+                .as_array()
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
             // only the reasons of the ops that touched this item (FT-347)
             let mine = flynnos_items::store::reasons_of(&j.blob, id);
             reasons.extend(mine.iter().map(String::as_str));
@@ -1073,10 +1076,9 @@ where
                 );
             }
             reasons.dedup();
-            match reasons.as_slice() {
-                [] => {}
-                [one] => o["reason"] = json!(one),
-                many => o["reasons"] = json!(many),
+            // one shape everywhere: `reasons`, a list, left out when empty
+            if !reasons.is_empty() {
+                o["reasons"] = json!(reasons);
             }
         }
         o
