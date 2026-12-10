@@ -39,6 +39,9 @@ export interface MockState {
   /** The body and status GET /tiles answers with. */
   tiles: unknown;
   tilesStatus: number;
+  /** The body and status GET /registry answers with (synthetic kinds and views). */
+  registry: unknown;
+  registryStatus: number;
   /** The body and status GET /github answers with. */
   github: unknown;
   githubStatus: number;
@@ -170,6 +173,77 @@ function newHome(): HomeMock {
 
 const T0 = 1_760_000_000_000;
 
+/** The registry the server sends (same shape as crates/flynnosd/src/portal_registry.rs), synthetic kinds. */
+export function newRegistry() {
+  const columns = [
+    { name: 'id', label: 'ID', type: 'text', sort: true, filter: false },
+    { name: 'title', label: 'Title', type: 'text', sort: true, filter: false },
+    { name: 'kind', label: 'Kind', type: 'text', sort: true, filter: false },
+    { name: 'status', label: 'Status', type: 'select', sort: true, filter: true },
+    { name: 'tags', label: 'Tags', type: 'tags', sort: false, filter: true },
+    { name: 'updated', label: 'Updated', type: 'date', sort: true, filter: false },
+  ];
+  const table = {
+    id: 'table',
+    label: 'Table',
+    layout: 'table',
+    columns: ['id', 'title', 'status', 'tags', 'updated'],
+    sort: { column: 'updated', dir: 'desc' },
+    filters: ['status', 'tags'],
+  };
+  const list = {
+    id: 'list',
+    label: 'List',
+    layout: 'list',
+    columns: ['title', 'status', 'updated'],
+    sort: { column: 'updated', dir: 'desc' },
+    filters: ['status', 'tags'],
+  };
+  // a layout this page cannot draw yet: it must be skipped, not break the page
+  const board = { ...list, id: 'board', label: 'Board', layout: 'board' };
+  return {
+    version: 'synthetic/1',
+    item_path: '/i/{id}',
+    layouts: ['list', 'table'],
+    columns,
+    kinds: [
+      {
+        name: 'task',
+        prefix: 'FT',
+        label: 'Tasks',
+        singular: 'task',
+        accent: 'live',
+        default_view: 'table',
+        views: [table, list, board],
+        fields: [
+          { name: 'subject', type: 'text', required: true },
+          { name: 'status', type: 'select', required: false, options: ['open', 'doing', 'done'] },
+        ],
+      },
+      {
+        name: 'article',
+        prefix: 'CDX',
+        label: 'Codex articles',
+        singular: 'article',
+        accent: 'plain',
+        default_view: 'list',
+        views: [list],
+        fields: [{ name: 'title', type: 'text', required: true }],
+      },
+      {
+        name: 'epic',
+        prefix: 'FT',
+        label: 'Epics',
+        singular: 'epic',
+        accent: 'live',
+        default_view: 'table',
+        views: [table],
+        fields: [],
+      },
+    ],
+  };
+}
+
 export function newState(over: Partial<MockState> = {}): MockState {
   return {
     signedIn: false,
@@ -204,6 +278,8 @@ export function newState(over: Partial<MockState> = {}): MockState {
       tiles: [],
     },
     tilesStatus: 200,
+    registry: newRegistry(),
+    registryStatus: 200,
     // nothing set up: the server's answer when no PERISCOPE state is named
     github: { configured: false, reported: false, stale: false, now_ms: T0, repos: [], errors: [] },
     githubStatus: 200,
@@ -424,6 +500,9 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
     }
 
     switch (`${req.method()} ${path}`) {
+      case 'GET /registry':
+        if (await deny()) return;
+        return json(route, state.registryStatus, state.registry);
       case 'GET /tiles':
         if (await deny()) return;
         return json(route, state.tilesStatus, state.tiles);
