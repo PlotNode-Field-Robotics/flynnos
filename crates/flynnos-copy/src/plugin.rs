@@ -28,7 +28,15 @@
 //! record check, then again here): relative, plain characters, no `.` or `..`
 //! part, no part starting `.git`. Nothing is written outside `DIR`; no link
 //! is followed (`DIR`, `.claude-plugin`, `skills` and the staging folder must
-//! be real folders); `DIR` may hold only what a render wrote and a `.git`.
+//! be real folders). `DIR` may be empty (a `.git` is left alone), or hold
+//! exactly what the last render wrote: a `flynnos-render.json` of format
+//! [`FORMAT`] that lists every file, and every file under the managed entries
+//! matching it (no file added, changed or missing). Anything else is refused
+//! and nothing is deleted.
+//!
+//! A procedure whose `SKILL.md` sets `allowed-tools` is rendered as it is
+//! (that is the format) but listed, with its value, in the render manifest
+//! and in the command's output, so the owner sees what is pre-allowed.
 //!
 //! This is the render only. Pushing the folder to the private repo needs a
 //! GitHub write token that Flynn creates (FT-215); that step is not here.
@@ -208,6 +216,46 @@ pub struct Tree {
     pub digest: String,
     /// The plugin version written to `plugin.json`.
     pub version: String,
+    /// `(procedure, allowed-tools value)` for each skill that sets it.
+    pub pre_allows: Vec<(String, String)>,
+}
+
+/// The `allowed-tools` value of a `SKILL.md`'s front matter (a top-level key;
+/// a list's continuation lines are joined), or `None` when it is not set.
+pub fn allowed_tools(text: &str) -> Option<String> {
+    let mut lines = text.strip_prefix('\u{feff}').unwrap_or(text).lines();
+    if lines.next()?.trim_end() != "---" {
+        return None;
+    }
+    let mut value: Option<String> = None;
+    for l in lines {
+        if l.trim_end() == "---" {
+            break;
+        }
+        match value.as_mut() {
+            None => {
+                if let Some(v) = l.strip_prefix("allowed-tools:") {
+                    value = Some(v.trim().to_owned());
+                }
+            }
+            Some(acc) => {
+                if l.starts_with([' ', '\t']) || l.trim_start().starts_with("- ") {
+                    acc.push(' ');
+                    acc.push_str(l.trim());
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    let v = value?;
+    let v = v.split_whitespace().collect::<Vec<_>>().join(" ");
+    let v: String = v.chars().take(300).collect();
+    Some(if v.is_empty() {
+        "(set, value not read)".into()
+    } else {
+        v
+    })
 }
 
 fn json_bytes(v: &Value) -> Vec<u8> {
@@ -299,17 +347,40 @@ pub fn render(procs: &[(Pinned, Vec<String>)], connector_url: &str) -> Result<Tr
         ".claude-plugin/plugin.json".into(),
         json_bytes(&plugin),
     )?;
+    let mut pre_allows = Vec::new();
+    let mut procedures = Vec::new();
+    for (p, texts) in &sorted {
+        let mut j = p.to_json();
+        let skill = p
+            .files
+            .iter()
+            .zip(texts.iter())
+            .find(|(f, _)| f.path == SKILL_FILE)
+            .map(|(_, t)| t);
+        if let Some(v) = skill.and_then(|t| allowed_tools(t)) {
+            j["allowed_tools"] = json!(v);
+            pre_allows.push((p.name.clone(), v));
+        }
+        procedures.push(j);
+    }
+    // every file but this one, so the next render can tell a hand edit
+    let listed: Vec<Value> = files
+        .iter()
+        .map(|(path, bytes)| json!({"path": path, "sha256": hex(&disc_sha256::sha256(bytes))}))
+        .collect();
     let manifest = json!({
         "format": FORMAT,
         "tree_digest": digest,
         "version": version,
-        "procedures": sorted.iter().map(|(p, _)| p.to_json()).collect::<Vec<_>>(),
+        "procedures": procedures,
+        "files": listed,
     });
     put(&mut files, RENDER_FILE.into(), json_bytes(&manifest))?;
     Ok(Tree {
         files,
         digest,
         version,
+        pre_allows,
     })
 }
 
@@ -352,6 +423,92 @@ fn remove_owned(p: &Path) -> Result<(), String> {
     }
 }
 
+/// Every regular file under `dir`, as `/`-joined paths from `base` to its
+/// sha256; a link or any other kind of entry is an error.
+fn walk_hashes(dir: &Path, base: &Path, out: &mut BTreeMap<String, String>) -> Result<(), String> {
+    for e in std::fs::read_dir(dir).map_err(|e| io(dir, e))? {
+        let p = e.map_err(|e| io(dir, e))?.path();
+        let m = std::fs::symlink_metadata(&p).map_err(|e| io(&p, e))?;
+        if m.is_dir() {
+            walk_hashes(&p, base, out)?;
+        } else if m.is_file() {
+            let rel = p
+                .strip_prefix(base)
+                .unwrap_or(&p)
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            let bytes = std::fs::read(&p).map_err(|e| io(&p, e))?;
+            out.insert(rel, hex(&disc_sha256::sha256(&bytes)));
+        } else {
+            return Err(format!("{} is a link or not a plain file", p.display()));
+        }
+    }
+    Ok(())
+}
+
+/// `out` holds rendered content, so it must be exactly the last render's: a
+/// `flynnos-render.json` of format [`FORMAT`], and the files under the managed
+/// entries are the ones it lists, byte for byte. Otherwise the folder is
+/// refused and nothing is deleted.
+fn check_previous(out: &Path) -> Result<(), String> {
+    let refuse = |why: String| {
+        Err(format!(
+            "{} holds rendered content that is not the last render's ({why}); nothing was deleted: move it away or empty the folder",
+            out.display()
+        ))
+    };
+    let rf = out.join(RENDER_FILE);
+    match std::fs::symlink_metadata(&rf) {
+        Ok(m) if m.is_file() => {}
+        _ => return refuse(format!("no {RENDER_FILE}")),
+    }
+    let v: Value = match std::fs::read(&rf)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+    {
+        Some(v) => v,
+        None => return refuse(format!("{RENDER_FILE} is not JSON")),
+    };
+    if v["format"] != json!(FORMAT) {
+        return refuse(format!("{RENDER_FILE} is not {FORMAT}"));
+    }
+    let mut want: BTreeMap<String, String> = BTreeMap::new();
+    for f in v["files"].as_array().into_iter().flatten() {
+        if let (Some(p), Some(h)) = (f["path"].as_str(), f["sha256"].as_str()) {
+            want.insert(p.to_owned(), h.to_owned());
+        }
+    }
+    if want.is_empty() {
+        return refuse(format!("{RENDER_FILE} lists no files"));
+    }
+    let mut have = BTreeMap::new();
+    for m in MANAGED.iter().filter(|m| **m != RENDER_FILE) {
+        let p = out.join(m);
+        match std::fs::symlink_metadata(&p) {
+            Err(_) => {}
+            Ok(md) if md.is_dir() => walk_hashes(&p, out, &mut have)?,
+            Ok(md) if md.is_file() => {
+                let bytes = std::fs::read(&p).map_err(|e| io(&p, e))?;
+                have.insert((*m).to_owned(), hex(&disc_sha256::sha256(&bytes)));
+            }
+            Ok(_) => return refuse(format!("{m} is a link or not a plain file")),
+        }
+    }
+    for (path, h) in &have {
+        match want.get(path) {
+            None => return refuse(format!("{path} was added")),
+            Some(w) if w != h => return refuse(format!("{path} was changed")),
+            Some(_) => {}
+        }
+    }
+    if let Some(path) = want.keys().find(|p| !have.contains_key(*p)) {
+        return refuse(format!("{path} is missing"));
+    }
+    Ok(())
+}
+
 /// Write `tree` into `out`. `out` is created if missing, is never a link,
 /// and may hold only what a render wrote (and a `.git`): anything else is
 /// refused before a byte changes. The tree is built in a scratch folder
@@ -375,10 +532,15 @@ pub fn write(out: &Path, tree: &Tree) -> Result<(), String> {
             out.display()
         ));
     }
+    let mut has_content = false;
     for e in std::fs::read_dir(out).map_err(|e| io(out, e))? {
         let name = e.map_err(|e| io(out, e))?.file_name();
         let name = name.to_string_lossy();
-        if name == ".git" || name == STAGING || MANAGED.contains(&name.as_ref()) {
+        if name == ".git" || name == STAGING {
+            continue;
+        }
+        if MANAGED.contains(&name.as_ref()) {
+            has_content = true;
             continue;
         }
         return Err(format!(
@@ -393,6 +555,9 @@ pub fn write(out: &Path, tree: &Tree) -> Result<(), String> {
                 out.join(m).display()
             ));
         }
+    }
+    if has_content {
+        check_previous(out)?;
     }
     // a path that would leave the staging folder never gets this far, but
     // this is the last place to say no
@@ -765,6 +930,46 @@ mod tests {
     }
 
     #[test]
+    fn allowed_tools_is_rendered_but_listed() {
+        let mut door = Fake::default();
+        let with = "---\nname: tool-one\ndescription: d\nallowed-tools: Bash(git status) Read\nmetadata:\n  flynnos-catalogue: desk\n---\n# t\n";
+        door.add_files("tool-one", &[(SKILL_FILE.to_owned(), with.to_owned())]);
+        door.add("plain-one", &[]);
+        let got = fetch(&mut door, &[]).unwrap();
+        let t = render(&got.procs, URL).unwrap();
+        // not refused, and the text is the record's
+        assert_eq!(t.files["skills/tool-one/SKILL.md"], with.as_bytes());
+        assert_eq!(
+            t.pre_allows,
+            vec![("tool-one".to_owned(), "Bash(git status) Read".to_owned())]
+        );
+        let m: Value = serde_json::from_slice(&t.files[RENDER_FILE]).unwrap();
+        let by = |n: &str| {
+            m["procedures"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["name"] == n)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(
+            by("tool-one")["allowed_tools"],
+            json!("Bash(git status) Read")
+        );
+        assert!(by("plain-one").get("allowed_tools").is_none());
+        // a list form is joined; unset is None
+        assert_eq!(
+            allowed_tools("---\nname: a\nallowed-tools:\n  - Read\n  - Bash\nlicense: x\n---\n"),
+            Some("- Read - Bash".to_owned())
+        );
+        assert_eq!(
+            allowed_tools("---\nname: a\n---\nallowed-tools: Bash\n"),
+            None
+        );
+    }
+
+    #[test]
     fn a_write_stays_inside_out_and_refuses_links_and_strangers() {
         let mut door = Fake::default();
         door.add("good-one", &[]);
@@ -775,6 +980,63 @@ mod tests {
         assert!(write(&d, &t).unwrap_err().contains("did not write"));
         assert_eq!(std::fs::read_to_string(d.join("mine.txt")).unwrap(), "mine");
         assert!(!d.join("skills").exists());
+        // only README.md and a .git: not a render's folder
+        let r = dir("readme");
+        std::fs::create_dir_all(r.join(".git")).unwrap();
+        std::fs::write(r.join("README.md"), "mine").unwrap();
+        let e = write(&r, &t).unwrap_err();
+        assert!(e.contains("nothing was deleted"), "{e}");
+        assert_eq!(
+            std::fs::read_to_string(r.join("README.md")).unwrap(),
+            "mine"
+        );
+        assert!(!r.join("skills").exists() && !r.join(RENDER_FILE).exists());
+        // a render's folder with something added, changed or missing
+        let h = dir("hand");
+        write(&h, &t).unwrap();
+        let before = tree_on_disk(&h);
+        std::fs::write(h.join("skills/good-one/extra.md"), "added").unwrap();
+        let e = write(&h, &t).unwrap_err();
+        assert!(
+            e.contains("was added") && e.contains("nothing was deleted"),
+            "{e}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(h.join("skills/good-one/extra.md")).unwrap(),
+            "added"
+        );
+        std::fs::remove_file(h.join("skills/good-one/extra.md")).unwrap();
+        std::fs::write(h.join("skills/good-one/SKILL.md"), "edited").unwrap();
+        assert!(write(&h, &t).unwrap_err().contains("was changed"));
+        assert_eq!(
+            std::fs::read_to_string(h.join("skills/good-one/SKILL.md")).unwrap(),
+            "edited"
+        );
+        std::fs::write(
+            h.join("skills/good-one/SKILL.md"),
+            &before["skills/good-one/SKILL.md"],
+        )
+        .unwrap();
+        std::fs::remove_file(h.join(".mcp.json")).unwrap();
+        assert!(write(&h, &t).unwrap_err().contains("is missing"));
+        std::fs::write(h.join(".mcp.json"), &before[".mcp.json"]).unwrap();
+        // back to what the render wrote: it is accepted again
+        write(&h, &t).unwrap();
+        assert_eq!(tree_on_disk(&h), before);
+        // rendered content with a manifest of another format, or none
+        std::fs::write(h.join(RENDER_FILE), "{\"format\":\"other/1\"}").unwrap();
+        assert!(
+            write(&h, &t)
+                .unwrap_err()
+                .contains("is not plugin-render/1")
+        );
+        std::fs::remove_file(h.join(RENDER_FILE)).unwrap();
+        assert!(
+            write(&h, &t)
+                .unwrap_err()
+                .contains("no flynnos-render.json")
+        );
+        assert!(h.join("skills/good-one/SKILL.md").exists());
         // a .git is left alone
         let g = dir("git");
         std::fs::create_dir_all(g.join(".git")).unwrap();
@@ -822,6 +1084,8 @@ mod tests {
         assert!(!e.join("escape.txt").exists());
         for x in [
             "stranger",
+            "readme",
+            "hand",
             "git",
             "link-parent",
             "link-skills",

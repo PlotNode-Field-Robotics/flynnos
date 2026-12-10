@@ -22,8 +22,12 @@ flynnos-copy plugin-render --out ~/plugin-out --config ~/flynnos.toml --name nig
 
 What is rendered: every procedure `get @skill` lists that is in the `desk` catalogue, or exactly the ones named with `--name` (a runbook may be named). Only a version that is live, current and confirmed by the owner is rendered; a proposed, retired or unconfirmed one is skipped (listed) or, if named, refused. Before anything is written every file is checked against its sha256 and size, the manifest digest is worked out again, and each skill passes the same `skill-check` rules CI applies to the repo's own skills. One bad procedure refuses the whole render and nothing new is written.
 
-Paths come from records, so they are checked twice: relative, letters, digits and `. _ -`, no `.` or `..` part, no part starting `.git`. Nothing is written outside `DIR`, and no link is followed. `DIR` may hold only what a render wrote (and a `.git`); anything else is refused, never overwritten. The same input gives the same folder, byte for byte, sorted, with no date in it.
+Paths come from records, so they are checked twice: relative, letters, digits and `. _ -`, no `.` or `..` part, no part starting `.git`. Nothing is written outside `DIR`, and no link is followed. `DIR` must be empty (a `.git` is left alone) or hold exactly what the last render wrote: `flynnos-render.json` (format `plugin-render/1`) lists every file with its sha256, and the files under `.claude-plugin`, `.mcp.json`, `README.md` and `skills` must be those, with none added, changed or missing. Anything else (a folder with only a `README.md`, a hand-added file under `skills/`, a render interrupted half way) is refused with nothing deleted: move it away or empty the folder. The same input gives the same folder, byte for byte, sorted, with no date in it.
 
-It prints `{"rendered":[{name,version,digest}],"skipped":[{name,reason}],"tree_digest":...,"version":...}`. Exit 0 done, 1 refused, 2 usage.
+A skill whose `SKILL.md` sets `allowed-tools` (it asks to run those tools without asking) is rendered as it is, since that is the format, but it is listed with its value, per procedure, in `flynnos-render.json` and in the output (`procedure X pre-allows tools: ...` on stderr, `pre_allows_tools` in the JSON), so the owner sees it.
+
+It prints `{"rendered":[{name,version,digest}],"skipped":[{name,reason}],"pre_allows_tools":[{name,allowed_tools}],"tree_digest":...,"version":...}`. Exit 0 done, 1 refused, 2 usage.
+
+Each render reads every rendered procedure through `get @skill/<name>`, so each render counts as a load in the skill stats (`get @skill` shows loads per digest, FT-177); a scheduled render adds one load per procedure per run.
 
 This is the render only. Pushing the folder to the private repo needs a GitHub write token that Flynn creates (FT-215); that step is not built, and no token is handled here (RL-51).
