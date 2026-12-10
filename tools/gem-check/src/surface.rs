@@ -375,7 +375,10 @@ fn cli(v: &mut Vec<Item>) {
             format!("flynnos-exam command: {synopsis} | {help}"),
         ));
     }
-    for (name, synopsis, help) in flynnos_copy::pin::COMMANDS {
+    for (name, synopsis, help) in flynnos_copy::pin::COMMANDS
+        .iter()
+        .chain(flynnos_copy::plugin::COMMANDS)
+    {
         v.push(Item::new(
             "cli",
             (*name).to_string(),
