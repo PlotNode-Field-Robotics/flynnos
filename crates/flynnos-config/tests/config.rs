@@ -764,6 +764,14 @@ id = "power"
 label = "Power"
 entities = ["sensor.battery_percent", "sensor.solar_power"]
 
+[ha_registry]
+enabled = false
+host = "ha.example"
+port = 80
+token_file = "/etc/flynnos-test/ha-registry-token"
+places = true
+every_min = 360
+
 [sextant]
 gate = "warn"
 stale_after_min = 240
@@ -822,6 +830,7 @@ const ALL_TOP: &[&str] = &[
     "ssh",
     "ha_export",
     "ha_read",
+    "ha_registry",
     "sextant",
     "records",
     "custody",
@@ -842,6 +851,7 @@ const SHOWN: &[&str] = &[
     "[service.ha_export]",
     "[service.ha_read]",
     "[[service.ha_read.tile]]",
+    "[service.ha_registry]",
     "[service.sextant]",
     "[service.sextant.ssh_keys]",
     "[service.records]",
