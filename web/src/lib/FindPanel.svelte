@@ -281,7 +281,7 @@
     border: 1px solid var(--line-strong);
     background: var(--ink-2);
     /* 16px so iOS does not zoom on focus */
-    font-size: 16px;
+    font-size: max(16px, 1rem);
   }
 
   .results {

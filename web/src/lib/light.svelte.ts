@@ -5,6 +5,7 @@
 // and the light says so; when asking fails the last answer stays and the light
 // says it is old.
 
+import { themeColor } from './appearance.svelte';
 import { getDigest, getHealth } from './home';
 import { CHROME, deriveLight, tabTitle, type Light } from './lightState';
 import type { DigestResponse, HealthStrip } from './types';
@@ -105,10 +106,13 @@ export function paintChrome(l: Light): () => void {
   const icon = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
   if (icon) icon.setAttribute('href', c.icon);
   const tint = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
-  if (tint) tint.setAttribute('content', c.tint);
+  // A state that needs a look (or old readings) tints the bar; a quiet or
+  // unknown light leaves the bar to the chosen theme's own colour.
+  const loud = l.state === 'needs' || l.state === 'stale';
+  if (tint) tint.setAttribute('content', loud ? c.tint : themeColor());
   return () => {
     document.title = 'FlynnOS';
     icon?.setAttribute('href', CHROME.ok.icon);
-    tint?.setAttribute('content', CHROME.ok.tint);
+    tint?.setAttribute('content', themeColor());
   };
 }

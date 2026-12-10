@@ -182,7 +182,7 @@ where
 
     fn call_tool(
         &self,
-        request: CallToolRequestParams,
+        mut request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<CallToolResponse, ErrorData>> + MaybeSendFuture + '_ {
         let who = ident_in(
@@ -203,14 +203,27 @@ where
             }
             // counted until the call itself is done, even if this future is dropped
             let flight = crate::core::InFlight::new(&core.calls_in_flight);
-            let r = tokio::task::spawn_blocking(move || {
+            // a handler that has a small question for Flynn (FT-207) reaches
+            // the client through this, by whichever way the revision allows
+            let form = crate::forms::ctx_for(
+                &context,
+                request.input_responses.take(),
+                tokio::runtime::Handle::current(),
+            );
+            let (r, pending) = tokio::task::spawn_blocking(move || {
                 let _flight = flight;
-                core.call_with(&request.name, request.arguments, &who, &meta)
+                crate::forms::run_with(form, || {
+                    core.call_with(&request.name, request.arguments, &who, &meta)
+                })
             })
             .await
             .map_err(|_| {
                 ErrorData::internal_error("the tool call failed inside the server", None)
             })?;
+            // 2026-07-28: the form travels in the result; the retry brings the answer
+            if let Some(ask) = pending.as_ref().and_then(crate::forms::input_required) {
+                return Ok(CallToolResponse::InputRequired(ask));
+            }
             Ok(CallToolResponse::Complete(r))
         }
     }
