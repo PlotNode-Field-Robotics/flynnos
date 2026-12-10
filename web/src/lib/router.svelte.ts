@@ -17,6 +17,7 @@ export const VIEWS = [
   'decisions',
   'github',
   'item',
+  'review',
   'views',
 ] as const;
 export type ViewId = (typeof VIEWS)[number];
@@ -33,6 +34,7 @@ const PATHS: Record<ViewId, string> = {
   decisions: '/decisions',
   github: '/github',
   item: '/i/<id>',
+  review: '/review',
   views: '/views',
 };
 

@@ -74,6 +74,9 @@ pub struct BriefFile {
     /// `[sextant].periscope_state`: PERISCOPE's saved `state.json` (an
     /// absolute path). `None`: no `github` block.
     pub periscope_state: Option<PathBuf>,
+    /// `[sextant].portal_origin` (FT-477): the origin the cockpit links to.
+    /// Only a [`valid_origin`](crate::apps::valid_origin) is kept.
+    pub portal_origin: Option<String>,
 }
 
 impl Default for BriefFile {
@@ -96,6 +99,7 @@ impl Default for BriefFile {
             key_identity: d.keys.mode,
             keys: Vec::new(),
             periscope_state: None,
+            portal_origin: None,
         }
     }
 }
@@ -132,6 +136,9 @@ impl BriefFile {
         // written only when set, so a file without it reads exactly as before
         if let Some(p) = &self.periscope_state {
             v["periscope_state"] = json!(p.to_string_lossy());
+        }
+        if let Some(o) = &self.portal_origin {
+            v["portal_origin"] = json!(o);
         }
         v.to_string() + "\n"
     }
@@ -232,6 +239,12 @@ impl BriefFile {
         {
             f.periscope_state = Some(p);
         }
+        if let Some(o) = v["portal_origin"]
+            .as_str()
+            .filter(|o| crate::apps::valid_origin(o))
+        {
+            f.portal_origin = Some(o.to_string());
+        }
         if let Some(p) = v["prev"].as_array() {
             f.prev_keys = p
                 .iter()
@@ -281,6 +294,7 @@ pub fn build(f: &BriefFile, key: Option<Arc<CardKey>>) -> BriefCfg {
         keys: f.keys.clone(),
     };
     c.periscope_state = f.periscope_state.clone();
+    c.portal_origin = f.portal_origin.clone();
     c
 }
 
