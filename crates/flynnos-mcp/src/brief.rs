@@ -1023,7 +1023,6 @@ where
     ) -> Gathered {
         let schema = self.store.schema().clone();
         let listed = |it: &ItemState| crate::overview::listed(&*schema, it);
-        let open = |it: &&ItemState| it.closed.is_none() && listed(it);
         let mut by_kind: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
         for it in v.items.values().filter(|i| listed(i)) {
             let e = by_kind.entry(it.kind.as_str()).or_default();
