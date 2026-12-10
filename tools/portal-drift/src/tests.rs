@@ -260,7 +260,13 @@ fn every_field_type_needs_all_three_renderers() {
     t.put(RENDERERS, &manifest(None));
     let r = check_repo(t.root());
     assert!(r.failed.is_empty(), "{:?}", r.failed);
-    assert!(r.skipped.is_empty());
+    // nothing about the renderers is skipped (the bare tree has no theme
+    // blocks, so the theme comparison alone is)
+    assert!(
+        r.skipped.iter().all(|(n, _)| n.starts_with("theme")),
+        "{:?}",
+        r.skipped
+    );
 
     t.put(RENDERERS, &manifest(Some("date.editor")));
     assert!(
