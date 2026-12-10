@@ -7,6 +7,7 @@
 //! the `notAfter` date in the DER with a small hand-written walker, and says
 //! how many days are left. std only; no dependency.
 
+use std::io::Read;
 use std::path::Path;
 
 /// What the certificate check says.
@@ -111,7 +112,7 @@ fn check_host(cert_dir: &Path, host: &str, warn_days: u32, now_s: i64) -> (CertS
     for issuer in issuers.flatten() {
         for n in &names {
             let f = issuer.path().join(n).join(format!("{n}.crt"));
-            let Ok(text) = std::fs::read_to_string(&f) else {
+            let Some(text) = read_capped(&f) else {
                 continue;
             };
             found = true;
@@ -135,6 +136,23 @@ fn check_host(cert_dir: &Path, host: &str, warn_days: u32, now_s: i64) -> (CertS
         CertState::Ok
     };
     (state, Some(days))
+}
+
+/// The most of a `.crt` that is read: a real chain is a few KB.
+const MAX_CRT_BYTES: u64 = 64 * 1024;
+
+/// Read a file's first `MAX_CRT_BYTES` as text (bad UTF-8 is replaced, so a
+/// binary file counts as found but unreadable, not as missing). None when
+/// the file does not exist or cannot be opened.
+fn read_capped(f: &Path) -> Option<String> {
+    let mut buf = Vec::new();
+    let file = std::fs::File::open(f).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    // A read error mid-way still means the file is there.
+    let _ = file.take(MAX_CRT_BYTES).read_to_end(&mut buf);
+    Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
 /// `notAfter` of the first certificate in a PEM text, as Unix seconds.
@@ -218,20 +236,47 @@ fn not_after_from_der(der: &[u8]) -> Option<i64> {
     parse_time(t, v)
 }
 
+/// Two ASCII digits at `i`, as a number. Never slices, so any byte is safe.
+fn two(v: &[u8], i: usize) -> Option<i64> {
+    let (a, b) = (*v.get(i)?, *v.get(i + 1)?);
+    if a.is_ascii_digit() && b.is_ascii_digit() {
+        Some(i64::from(a - b'0') * 10 + i64::from(b - b'0'))
+    } else {
+        None
+    }
+}
+
 fn parse_time(tag: u8, v: &[u8]) -> Option<i64> {
-    let s = std::str::from_utf8(v).ok()?;
-    let s = s.strip_suffix('Z')?;
-    let (year, rest) = match tag {
-        0x17 if s.len() == 12 => {
-            let yy: i64 = s[..2].parse().ok()?;
-            (if yy < 50 { 2000 + yy } else { 1900 + yy }, &s[2..])
+    // UTCTime YYMMDDHHMMSSZ, GeneralizedTime YYYYMMDDHHMMSSZ: ASCII digits
+    // and a final Z, nothing else (no signs, no multi-byte text).
+    let (body, last) = v.split_at(v.len().checked_sub(1)?);
+    if last != b"Z" {
+        return None;
+    }
+    let (year, at) = match tag {
+        0x17 if body.len() == 12 => {
+            let yy = two(body, 0)?;
+            (if yy < 50 { 2000 + yy } else { 1900 + yy }, 2)
         }
-        0x18 if s.len() == 14 => (s[..4].parse().ok()?, &s[4..]),
+        0x18 if body.len() == 14 => (two(body, 0)? * 100 + two(body, 2)?, 4),
         _ => return None,
     };
-    let n = |i: usize| -> Option<i64> { rest.get(i..i + 2)?.parse().ok() };
-    let (mo, d, h, mi, se) = (n(0)?, n(2)?, n(4)?, n(6)?, n(8)?);
-    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || se > 60 {
+    let (mo, d, h, mi, se) = (
+        two(body, at)?,
+        two(body, at + 2)?,
+        two(body, at + 4)?,
+        two(body, at + 6)?,
+        two(body, at + 8)?,
+    );
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let max_day = match mo {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if !(1..=max_day).contains(&d) || h > 23 || mi > 59 || se > 60 {
         return None;
     }
     Some(days_from_civil(year, mo, d) * 86_400 + h * 3600 + mi * 60 + se)
@@ -346,8 +391,9 @@ mod tests {
         let p = d.path().join(issuer).join(host);
         fs::create_dir_all(&p).unwrap();
         fs::write(p.join(format!("{host}.crt")), text).unwrap();
-        // The key sits beside it and is never read.
-        fs::write(p.join(format!("{host}.key")), "never read").unwrap();
+        // The key sits beside it and is never read: it holds a valid
+        // certificate that expires much later, so reading it would show.
+        fs::write(p.join(format!("{host}.key")), pem("350301000000Z", false)).unwrap();
         d
     }
 
@@ -455,5 +501,93 @@ mod tests {
             MAR_1 - 20 * 86_400,
         );
         assert_eq!((c.state, c.days_left), (CertState::Missing, Some(20)));
+    }
+
+    #[test]
+    fn hostile_times_never_panic() {
+        // The reviewer's input: a multi-byte char puts a byte index mid-char.
+        for t in [0x17u8, 0x18] {
+            for bad in [
+                "a€12345678Z".as_bytes(),
+                "a€1234567890Z".as_bytes(),
+                "€€€€€€€€€€€€Z".as_bytes(),
+                "+60301000000Z".as_bytes(),
+                "-60301000000Z".as_bytes(),
+                "+0270301000000Z".as_bytes(),
+                "270301000000".as_bytes(),
+                "270301 00000Z".as_bytes(),
+                b"270231000000Z",
+                b"270301000000\xffZ",
+                b"\xff\xfe\xfd",
+                b"Z",
+                b"",
+            ] {
+                assert_eq!(parse_time(t, bad), None, "{t:x} {bad:?}");
+            }
+        }
+        assert_eq!(parse_time(0x17, b"280229000000Z").is_some(), true);
+        assert_eq!(parse_time(0x17, b"270229000000Z"), None);
+        assert_eq!(parse_time(0x17, b"270431000000Z"), None);
+        assert_eq!(parse_time(0x18, b"21000229000000Z"), None);
+        assert_eq!(parse_time(0x18, b"20000229000000Z").is_some(), true);
+    }
+
+    #[test]
+    fn hostile_certificates_do_not_panic() {
+        // A valid shell with a hostile notAfter, both forms.
+        assert_eq!(not_after_from_pem(&pem("a€12345678Z", false)), None);
+        assert_eq!(not_after_from_pem(&pem("a€1234567890Z", true)), None);
+        // Truncations of a good certificate at every length.
+        let good = fake_cert_der("270301000000Z", false);
+        for n in 0..good.len() {
+            let _ = not_after_from_der(&good[..n]);
+        }
+        // Every single-byte corruption of it.
+        for i in 0..good.len() {
+            for v in [0x00u8, 0x7f, 0x80, 0x81, 0x84, 0xff, 0xe2] {
+                let mut d = good.clone();
+                d[i] = v;
+                let _ = not_after_from_der(&d);
+            }
+        }
+        // Huge and absurd lengths, deep nesting, empty and junk input.
+        for d in [
+            &[0x30u8, 0x84, 0xff, 0xff, 0xff, 0xff][..],
+            &[0x30, 0x88, 1, 2, 3, 4, 5, 6, 7, 8],
+            &[0x30, 0x80],
+            &[0x30, 0x81],
+            &[0x30],
+            &[],
+            &[0xff; 64],
+        ] {
+            assert_eq!(not_after_from_der(d), None);
+        }
+        for p in [
+            "-----BEGIN CERTIFICATE-----",
+            "-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----",
+            "-----BEGIN CERTIFICATE-----€€€-----END CERTIFICATE-----",
+            "-----BEGIN CERTIFICATE-----\u{0}\n-----END CERTIFICATE-----",
+        ] {
+            assert_eq!(not_after_from_pem(p), None);
+        }
+    }
+
+    #[test]
+    fn binary_and_oversized_files_are_unreadable_not_missing() {
+        let d = store("portal.example", "i", "x");
+        let f = d.path().join("i/portal.example/portal.example.crt");
+        fs::write(&f, [0xffu8, 0xfe, 0x00, 0x80]).unwrap();
+        let h = hosts(&["portal.example"]);
+        assert_eq!(check(d.path(), &h, 14, 0).state, CertState::Unreadable);
+        // A huge file is read only up to the cap, so a good cert after the
+        // cap is not seen, and nothing blows up.
+        let mut big = vec![b' '; 70 * 1024];
+        big.extend(pem("270301000000Z", false).bytes());
+        fs::write(&f, big).unwrap();
+        assert_eq!(check(d.path(), &h, 14, 0).state, CertState::Unreadable);
+        // A directory named like the file is not a certificate.
+        fs::remove_file(&f).unwrap();
+        fs::create_dir(&f).unwrap();
+        assert_eq!(check(d.path(), &h, 14, 0).state, CertState::Missing);
     }
 }
