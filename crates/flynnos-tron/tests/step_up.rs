@@ -128,9 +128,12 @@ fn a_step_up_undoes_an_agents_change_and_the_journal_shows_flynn_on_the_web() {
     assert_eq!(blob["passkey"], CRED);
     assert_eq!(meta.agent, "flynn");
     assert_eq!(meta.session, "portal:s-1");
-    // a write by anyone else carries neither mark
+    // a write by anyone else carries no passkey, and its own channel (every
+    // record names its channel since main's journal change), never `web`
     let other = t.reader().read(|v, _| v.journal[&rc].blob.clone());
-    assert!(other.get("channel").is_none() && other.get("passkey").is_none());
+    assert!(other.get("passkey").is_none(), "{other}");
+    assert_eq!(other["channel"], "mcp");
+    assert_eq!(other["role"], "agent");
 }
 
 #[test]

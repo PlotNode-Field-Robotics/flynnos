@@ -30,6 +30,9 @@ struct Rig {
     me: PortalPrincipal,
 }
 
+// the file is a `#[cfg(test)]` module of portal.rs, but TRON's one-writer
+// scan reads each file alone, so the kernel boot is marked here too
+#[cfg(test)]
 fn rig() -> Rig {
     let tron = Tron::boot(
         MemStore::new(),
