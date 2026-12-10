@@ -300,6 +300,20 @@ fn renew_extends_a_live_lease_and_comments_are_never_locked() {
         .unwrap_err();
     assert_eq!(f.code, "locked");
     assert_eq!(f.details["held_by"], "a");
+    // the locked problem itself names the holder and the expiry (FT-386)
+    let pj = f.problems[0].to_json();
+    assert_eq!(pj["holder"], "a", "{pj}");
+    assert!(pj["claim"].as_str().unwrap().starts_with("cl-"), "{pj}");
+    assert!(pj["expires_ms"].is_i64(), "{pj}");
+}
+
+#[test]
+fn a_warning_has_a_constructor_with_no_rule() {
+    let w = flynnos_items::schema::Warning::new("/ops/0", "w_code", "msg");
+    assert_eq!(
+        w.to_json(),
+        json!({"path": "/ops/0", "code": "w_code", "message": "msg"})
+    );
 }
 
 #[test]

@@ -17,6 +17,10 @@ commands:
   export <file>       copy the data dir into one verified archive (service must be stopped)
   import <file>       verify an archive and unpack it into an empty data dir
   paths               print the config file and the data, config and log dirs
+  verify              custody check, read-only (safe beside the running service): re-hash the
+                      whole DISC chain, check every blob the chain names against its sha256,
+                      compare the head with every witness; plain report, exit 0 ok, 1 any
+                      mismatch
   check-config        check the config file `run` would use, without starting anything;
                       prints `ok: <file>` (exit 0) or the error `run` would print (exit 1)
   grants <what>       remote MCP access (run as the service's user):
@@ -98,6 +102,7 @@ pub enum Command {
     },
     Paths,
     CheckConfig,
+    Verify,
     Grants(Grants),
     Secrets(Secrets),
     Ca(CaCmd),
@@ -286,6 +291,11 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             exactly(0, "no arguments")?;
             flags_ok(&[])?;
             Command::CheckConfig
+        }
+        "verify" => {
+            exactly(0, "no arguments")?;
+            flags_ok(&[])?;
+            Command::Verify
         }
         "export" => {
             exactly(1, "one argument: the archive file to create")?;
@@ -589,6 +599,17 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn verify_takes_nothing() {
+        assert_eq!(p(&["verify"]).unwrap().command, Command::Verify);
+        assert!(p(&["verify", "x"]).unwrap_err().contains("no arguments"));
+        assert!(
+            p(&["verify", "--all"])
+                .unwrap_err()
+                .contains("does not apply")
+        );
     }
 
     #[test]

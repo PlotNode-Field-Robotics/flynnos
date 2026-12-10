@@ -22,3 +22,5 @@ Freshness gate: `claim` is gated, on the item(s) claimed. Where the server runs 
 Every result of every tool ends with a separate last text block, the drift footer, for example `DISC:1254 · session:1250 · retractions:0 · safe:yes` (head marker, your session's cursor or `none`, open retractions, health). It grows only when relevant (`drift:`, `ack:`, `gate:`, `call brief`) and is at most 160 characters; humans and read-only callers, who never get sessions, are not told `call brief`; `structured_content` is unchanged.
 
 The same `idempotency_key` returns the same token while the lease lives; that memory is lost when the server restarts. A lapsed lease that someone else took is refused as `stale_generation`.
+
+Lock refusals (FT-386): a `locked` problem in `error.problems` carries `holder`, `session`, `claim` (`cl-N`), `expires_ms`, `t_local` and `seconds_left` as fields; `error.held_by` (the first lock) appears only for `locked`. A refusal by a rule lists the rule ids in `error.rules`, never in `held_by`.

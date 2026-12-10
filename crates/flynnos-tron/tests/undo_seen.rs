@@ -1204,7 +1204,8 @@ mod answers {
             )
             .unwrap_err();
         assert_eq!(r.problems[0].code, "not_permitted", "{r:?}");
-        assert_eq!(r.problems[0].path, "/ops/0/undo/0/answer", "{r:?}");
+        // the undo would unset the answer, so the refusal points at its unset
+        assert_eq!(r.problems[0].path, "/ops/0/undo/0/unset", "{r:?}");
         // the owner may
         undo(&t, &owner(&t), rc);
         assert_eq!(field(&t, "FT-1", "answer"), None);

@@ -1443,11 +1443,32 @@ where
     );
 }
 
-fn not_permitted_answer(r: &Refused) {
+/// The refusal is `not_permitted` at exactly `at`: the key the caller sent
+/// (FT-359), so the path is pinned per case, never "either of two".
+fn not_permitted_answer(r: &Refused, at: &str) {
     assert!(
         r.problems
             .iter()
-            .any(|p| p.code == "not_permitted" && p.path.ends_with("/answer")),
+            .any(|p| p.code == "not_permitted" && p.path == at),
+        "expected not_permitted at {at}: {:?}",
+        r.problems
+    );
+}
+
+/// FT-359: the refusal points at the key the caller sent.
+#[test]
+fn ft359_update_set_answer_path_is_under_set() {
+    let (t, _) = mem();
+    answered_question(&t);
+    let r = refused(
+        &t,
+        &agent(),
+        json!([{"op": "update", "id": "FT-2", "expected_version": "v:1", "set": {"answer": "white"}, "reason": "the owner said so in chat"}]),
+    );
+    assert!(
+        r.problems
+            .iter()
+            .any(|p| p.code == "not_permitted" && p.path == "/ops/0/set/answer"),
         "{:?}",
         r.problems
     );
@@ -1460,40 +1481,59 @@ fn f025_only_the_owner_writes_an_answer_by_any_path() {
     let a = agent();
     let why = "the owner said so in chat";
     // update set and unset
-    not_permitted_answer(&refused(
-        &t,
-        &a,
-        json!([{"op": "update", "id": "FT-2", "expected_version": "v:1", "set": {"answer": "white"}, "reason": why}]),
-    ));
-    not_permitted_answer(&refused(
-        &t,
-        &a,
-        json!([{"op": "update", "id": "FT-2", "expected_version": "v:1", "unset": ["answer"], "reason": why}]),
-    ));
+    not_permitted_answer(
+        &refused(
+            &t,
+            &a,
+            json!([{"op": "update", "id": "FT-2", "expected_version": "v:1", "set": {"answer": "white"}, "reason": why}]),
+        ),
+        "/ops/0/set/answer",
+    );
+    not_permitted_answer(
+        &refused(
+            &t,
+            &a,
+            json!([{"op": "update", "id": "FT-2", "expected_version": "v:1", "unset": ["answer"], "reason": why}]),
+        ),
+        "/ops/0/unset",
+    );
     // a create of a question with an answer
-    not_permitted_answer(&refused(
-        &t,
-        &a,
-        json!([{"op": "create", "kind": "question", "fields": {"title": "Q", "answer": "made up"}}]),
-    ));
+    not_permitted_answer(
+        &refused(
+            &t,
+            &a,
+            json!([{"op": "create", "kind": "question", "fields": {"title": "Q", "answer": "made up"}}]),
+        ),
+        "/ops/0/fields/answer",
+    );
     // a kind change out of a question moves the answer away
-    not_permitted_answer(&refused(
-        &t,
-        &a,
-        json!([{"op": "update", "id": "FT-2", "expected_version": "v:1", "set": {"kind": "task"}, "reason": why}]),
-    ));
+    not_permitted_answer(
+        &refused(
+            &t,
+            &a,
+            json!([{"op": "update", "id": "FT-2", "expected_version": "v:1", "set": {"kind": "task"}, "reason": why}]),
+        ),
+        "/ops/0/unset",
+    );
     // a for_each template
-    not_permitted_answer(&refused(
-        &t,
-        &a,
-        json!([{"op": "for_each", "values": ["white"], "template": {"op": "update", "id": "FT-2", "expected_version": "v:1", "set": {"answer": "{value}"}}, "reason": why}]),
-    ));
+    not_permitted_answer(
+        &refused(
+            &t,
+            &a,
+            json!([{"op": "for_each", "values": ["white"], "template": {"op": "update", "id": "FT-2", "expected_version": "v:1", "set": {"answer": "{value}"}}, "reason": why}]),
+        ),
+        "/ops/0/values/0/set/answer",
+    );
     // a bulk where
-    not_permitted_answer(&refused(
-        &t,
-        &a,
-        json!([{"op": "update", "where": {"kinds": ["question"]}, "all": true, "set": {"answer": "white"}, "reason": why}]),
-    ));
+    not_permitted_answer(
+        &refused(
+            &t,
+            &a,
+            json!([{"op": "update", "where": {"kinds": ["question"]}, "all": true, "set": {"answer": "white"}, "reason": why}]),
+        ),
+        // the matched item's index, as for_each names its value's index
+        "/ops/0/where/0/set/answer",
+    );
     // a kind change into a question that brings an answer back from extra
     run(
         &t,
@@ -1501,11 +1541,14 @@ fn f025_only_the_owner_writes_an_answer_by_any_path() {
         json!([{"op": "update", "id": "FT-2", "expected_version": "v:1", "set": {"kind": "task"}}]),
         "o-kind",
     );
-    not_permitted_answer(&refused(
-        &t,
-        &a,
-        json!([{"op": "update", "id": "FT-2", "expected_version": "v:2", "set": {"kind": "question"}, "reason": why}]),
-    ));
+    not_permitted_answer(
+        &refused(
+            &t,
+            &a,
+            json!([{"op": "update", "id": "FT-2", "expected_version": "v:2", "set": {"kind": "question"}, "reason": why}]),
+        ),
+        "/ops/0/set/answer",
+    );
     // other fields stay open, with a reason
     run(
         &t,

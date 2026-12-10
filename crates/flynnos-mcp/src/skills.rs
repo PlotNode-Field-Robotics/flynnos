@@ -10,7 +10,7 @@
 //! - `get @skill`: the names, versions and digests served now.
 //!
 //! With the skills extension (SEP-2640, FT-171) the same versions are served
-//! natively: `skills/list` per key catalogue, `skills/get` and
+//! natively: `skills/list` (one menu for every key, F-074), `skills/get` and
 //! `resources/read` of `skill://<name>/<path>` ([`Core::skills_list`]).
 //!
 //! A load is recorded: the result names the record (`record.id`), so the
@@ -680,15 +680,11 @@ where
         })
     }
 
-    /// `skills/list` (FT-171): the current procedures in the catalogue this
-    /// caller's agent is shown (`desk` or `worker`), by name, at most
-    /// [`MAX_LISTED`]. The phone, the remote connector and anyone not
-    /// configured get none; runbooks are in no catalogue. A procedure that
-    /// fails a check is left out.
+    /// `skills/list` (FT-171, F-074): the current procedures that opt in with
+    /// a `flynnos-catalogue` line, by name, at most [`MAX_LISTED`]. Every key
+    /// sees the same list; runbooks are never listed. A procedure that fails
+    /// a check is left out.
     pub fn skills_list(&self, who: &Ident) -> Vec<SkillEntry> {
-        let Some(cat) = self.catalogue_of(who) else {
-            return Vec::new();
-        };
         if who.missing_scope(false).is_some() {
             return Vec::new();
         }
@@ -707,28 +703,15 @@ where
         names
             .iter()
             .filter_map(|n| self.skill_entry_of(n, who).ok())
-            .filter(|e| e.catalogues.contains(&cat.as_str()))
+            .filter(|e| !e.catalogues.is_empty())
             .take(MAX_LISTED)
             .collect()
     }
 
-    /// The catalogue `who`'s key is shown, if any. A key with none (the
-    /// phone, a remote connector, anything not configured) gets nothing from
-    /// the skills extension: no list, no `skills/get`, no `skill://` read.
-    fn catalogue_of(&self, who: &Ident) -> Option<String> {
-        let agent = who.actor.as_ref().map(|a| a.agent.as_str());
-        self.brief_cfg.catalogue_for(agent).map(str::to_owned)
-    }
-
     /// `skills/get`: the current version of `name`, listed or not (a runbook
-    /// loads here by its URI), for a key that has a catalogue. Recorded as a
+    /// loads here by its URI), for any key. Recorded as a
     /// load (FT-177), on this connection's live sessions too.
     pub fn skills_get(&self, name: &str, who: &Ident) -> Result<SkillEntry, SkillMiss> {
-        if self.catalogue_of(who).is_none() {
-            return Err(SkillMiss::NotServed(
-                "this key has no skills catalogue".into(),
-            ));
-        }
         let e = self.skill_entry_of(name, who)?;
         self.note_load(&e.name, &e.record, &e.digest, who);
         self.note_conn_loads(&e, who);
@@ -766,9 +749,6 @@ where
     /// is recorded as a load.
     pub fn read_skill_file(&self, uri: &str, who: &Ident) -> Result<(String, Vec<u8>), ReadErr> {
         let (name, path) = parse_skill_uri(uri).ok_or(ReadErr::NotFound)?;
-        if self.catalogue_of(who).is_none() {
-            return Err(ReadErr::NotFound); // this key has no skills catalogue
-        }
         let e = match self.skill_entry_of(name, who) {
             Ok(e) => e,
             Err(SkillMiss::NotPermitted) => return Err(ReadErr::NotPermitted),

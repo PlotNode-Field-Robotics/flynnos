@@ -146,6 +146,16 @@ fn s(v: &Value) -> String {
     v.as_str().map(clean).unwrap_or_default()
 }
 
+/// A history row's reasons: the `reasons` list, or an older singular `reason`.
+fn reason_text(r: &Value) -> String {
+    let mut rs = strings(&r["reasons"]);
+    let one = s(&r["reason"]);
+    if !one.is_empty() {
+        rs.push(one);
+    }
+    rs.join("; ")
+}
+
 fn version(v: &Value) -> u32 {
     match v {
         Value::Number(n) => n.as_u64().unwrap_or(0) as u32,
@@ -414,7 +424,7 @@ impl CodexBackend for McpCodex {
                         when: ago(&r["at"]),
                         by: s(&r["by"]),
                         what: strings(&r["fields"]).join(", "),
-                        reason: s(&r["reason"]),
+                        reason: reason_text(r),
                     })
                     .collect()
             })
@@ -702,6 +712,13 @@ mod tests {
         assert_eq!(o["hw_rev"], "B");
         assert_eq!(applies_text(&o), "EG4 6000XP · hw rev B · fw 3.2-3.4");
         assert_eq!(applies_obj(""), json!({}));
+    }
+
+    #[test]
+    fn history_reasons_read_both_shapes() {
+        assert_eq!(reason_text(&json!({"reasons": ["a", "b"]})), "a; b");
+        assert_eq!(reason_text(&json!({"reason": "old"})), "old");
+        assert_eq!(reason_text(&json!({})), "");
     }
 
     #[test]

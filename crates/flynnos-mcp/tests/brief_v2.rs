@@ -428,3 +428,29 @@ fn empty_ledger_marker_is_none_and_since_it_includes_seq_zero() {
     let none_left = t.ok("history", json!({"since": feed["marker"]}), &a);
     assert_eq!(none_left["total"], 0);
 }
+
+// FT-393: a session cursor taken on an empty ledger is "before seq 0", not 0,
+// so the session's next brief still shows seq 0.
+#[test]
+fn session_cursor_on_empty_ledger_does_not_skip_seq_zero() {
+    let t = t(true, false);
+    let a = who("desk-a");
+    let b = who("desk-b");
+    let first = t.ok("brief", json!({}), &a);
+    assert_eq!(first["marker"], "m:none");
+    let s = first["session"].as_str().unwrap().to_owned();
+    let row = t.core.sextant.as_ref().unwrap().session(&s).unwrap();
+    assert_eq!(row.cursor, None, "no seq to point at yet");
+
+    t.create("first ever", "key-ft393-0001", &b);
+
+    let next = t.ok("brief", json!({"session": s}), &a);
+    assert_eq!(next["changes"]["since"], "m:0", "{next}");
+    let seqs: Vec<u64> = next["changes"]["recent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["seq"].as_u64().unwrap())
+        .collect();
+    assert!(seqs.contains(&0), "{next}");
+}

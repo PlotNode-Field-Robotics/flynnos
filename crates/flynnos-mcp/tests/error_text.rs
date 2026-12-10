@@ -303,6 +303,9 @@ fn output_nits_are_fixed() {
     let left = held["seconds_left"].as_i64().unwrap();
     assert!(left > 0 && left <= 900, "{r}");
     assert!(held["expires_ms"].is_i64(), "{r}");
+    let p0 = &r["error"]["problems"][0];
+    assert_eq!(p0["holder"], json!("claude"), "{r}");
+    assert!(p0["seconds_left"].is_i64(), "{r}");
     let (r, err) = call_as(
         &c,
         &other,

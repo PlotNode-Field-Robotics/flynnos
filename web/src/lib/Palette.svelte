@@ -1,32 +1,21 @@
 <script lang="ts">
-  // The command palette: every declared action in one list you can filter.
-  // It opens from the visible Commands button (touch) or from the shortcut
-  // (desktop). A native <dialog>: focus stays inside, Escape closes it.
-  import { actions, isEnabled, palette, shortcutLabel } from './actions.svelte';
+  // The command palette and Find in one box: the visible Commands button opens
+  // it (touch), or the shortcut (desktop). Typing searches the index kept on
+  // this device and lists matching commands; see FindPanel. A native <dialog>:
+  // focus stays inside, Escape closes it.
+  import { palette } from './actions.svelte';
+  import FindPanel from './FindPanel.svelte';
 
   let dlg: HTMLDialogElement | undefined = $state();
-  let input: HTMLInputElement | undefined = $state();
-  let query = $state('');
-
-  const rows = $derived(
-    actions()
-      .filter((a) => isEnabled(a) && a.label.toLowerCase().includes(query.trim().toLowerCase()))
-      .sort((a, b) => a.label.localeCompare(b.label)),
-  );
+  let panel: FindPanel | undefined = $state();
 
   $effect(() => {
     if (!dlg) return;
     if (palette.open && !dlg.open) {
-      query = '';
       dlg.showModal();
-      input?.focus();
+      panel?.focus(true);
     } else if (!palette.open && dlg.open) dlg.close();
   });
-
-  function pick(run: () => void | Promise<void>) {
-    palette.open = false;
-    void run();
-  }
 
   function backdrop(e: MouseEvent) {
     if (e.target === dlg) palette.open = false;
@@ -44,37 +33,16 @@
     if (dlg?.open) return;
     palette.open = false;
     // some browsers keep focus on the hidden field, which would swallow keys
-    input?.blur();
+    (document.activeElement as HTMLElement | null)?.blur();
   }}
   onclick={backdrop}
 >
   <div class="head">
-    <label class="field">
-      <span class="sr-only">Find a command</span>
-      <input
-        bind:this={input}
-        bind:value={query}
-        type="search"
-        placeholder="Find a command"
-        autocomplete="off"
-        autocapitalize="off"
-        spellcheck="false"
-      />
-    </label>
+    <div class="panel">
+      <FindPanel bind:this={panel} commands onrun={() => (palette.open = false)} />
+    </div>
     <button class="btn btn-quiet" type="button" onclick={() => (palette.open = false)}>Close</button>
   </div>
-  <ul class="rows">
-    {#each rows as a (a.id)}
-      <li>
-        <button type="button" data-palette-item={a.id} onclick={() => pick(a.run)}>
-          <span>{a.label}</span>
-          {#if a.shortcut}<kbd class="kbd">{shortcutLabel(a.shortcut)}</kbd>{/if}
-        </button>
-      </li>
-    {:else}
-      <li class="none">No command matches.</li>
-    {/each}
-  </ul>
 </dialog>
 
 <style>
@@ -104,65 +72,33 @@
 
   .head {
     display: flex;
+    align-items: flex-start;
     gap: var(--sp-2);
     padding: var(--sp-3);
-    border-bottom: 1px solid var(--line);
+    min-height: 0;
+    max-height: 80dvh;
   }
 
-  .field {
+  .panel {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    max-height: calc(80dvh - var(--sp-3) * 2);
+  }
+
+  .panel :global(.find) {
     flex: 1;
   }
 
-  input {
-    width: 100%;
+  .head .btn {
     min-height: 44px;
-    padding: 0 var(--sp-3);
-    border-radius: var(--radius-s);
-    border: 1px solid var(--line-strong);
-    background: var(--ink-2);
-    /* 16px so iOS does not zoom on focus */
-    font-size: 16px;
-  }
-
-  .rows {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-    overflow: auto;
-  }
-
-  li + li {
-    border-top: 1px solid var(--line);
-  }
-
-  li button {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--sp-3);
-    width: 100%;
-    min-height: 52px;
-    padding: var(--sp-2) var(--sp-4);
-    background: transparent;
-    border: 0;
-    text-align: left;
-  }
-
-  li button:hover,
-  li button:focus-visible {
-    background: var(--ink-3);
-  }
-
-  .none {
-    padding: var(--sp-4);
-    color: var(--text-dim);
   }
 
   @media (min-width: 900px) {
     dialog {
       inset: 12vh auto auto 50%;
       transform: translateX(-50%);
-      width: min(560px, 92vw);
+      width: min(620px, 92vw);
       border-radius: var(--radius);
     }
   }

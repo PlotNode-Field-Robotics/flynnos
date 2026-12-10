@@ -32,3 +32,4 @@ pub mod secrets;
 pub mod sextant;
 pub mod store;
 pub mod up;
+pub mod verify;

@@ -27,14 +27,14 @@ A changed procedure is a retraction. A session that loaded the version that was 
 
 `brief` with a `focus` names the procedures whose `focus_on` matches the focus item's kind or one of its tags, as `focus.procedures` (name, version, digest and the `get` id).
 
-Clients with the skills extension (`io.modelcontextprotocol/skills`, declared on both protocol eras: `server/discover` on MCP 2026-07-28 and `initialize` before it) get the same procedures natively. The catalogue rules below are safe defaults suggested by the agent that built this, not Flynn's decisions; they fail closed until he decides:
+Clients with the skills extension (`io.modelcontextprotocol/skills`, declared on both protocol eras: `server/discover` on MCP 2026-07-28 and `initialize` before it) get the same procedures natively (F-074: one menu for every key):
 
-- `skills/list` shows each key its catalogue: `desk-a` and `desk-b` the desk catalogue, `code`, `hook` and `runner` the worker catalogue. Any other key (the phone, a remote connector, anything not mapped) gets nothing from the extension: no list, no `skills/get`, no `skill://` read. At most 99 are listed.
-- A procedure is in a catalogue only when its `SKILL.md` says so: `metadata:` with the direct child `flynnos-catalogue: desk`, `worker` or `desk worker`. Without that line (or with `runbook`) it is a runbook: in no list, loaded by URI. `owner show` prints the effective catalogue.
-- `skills/get {"uri": "skill://<name>/SKILL.md"}` loads any current procedure, listed or not, for a key with a catalogue, so `brief` can point at a runbook by URI. It counts as a load. It carries no session handle, so it is also recorded on this connection's live sessions, marked as inferred: their next `brief` gets the retraction when the version changes, but an inferred load never counts as that session having loaded the current version itself, so it never hides a retraction.
+- `skills/list` shows every key the same list: every key (`desk-a`, `desk-b`, `code`, `hook`, `runner`, the phone, a remote connector, any other agent) gets the extension (`skills/list`, `skills/get`, `skill://` reads). At most 99 are listed.
+- A procedure is listed only when its `SKILL.md` says so: `metadata:` with the direct child `flynnos-catalogue: desk`, `worker` or `desk worker` (any of them now just means listed). Without that line (or with `runbook`) it is a runbook: in no list, loaded by URI. `owner show` prints the effective catalogue.
+- `skills/get {"uri": "skill://<name>/SKILL.md"}` loads any current procedure, listed or not, for any key, so `brief` can point at a runbook by URI. It counts as a load. It carries no session handle, so it is also recorded on this connection's live sessions, marked as inferred: their next `brief` gets the retraction when the version changes, but an inferred load never counts as that session having loaded the current version itself, so it never hides a retraction.
 - Each entry carries the manifest: every file's `skill://<name>/<path>` URI, `sha256:` digest and size, which the client checks; `_meta` has the FlynnOS `io.flynnos/digest`, `version` and `record`. `resources/read` of a `skill://` URI returns that file of the current version as text.
-- Plain `get @skill...` is unchanged: any reader gets it. Whether it should follow the catalogues too is open for Flynn.
+- Plain `get @skill...` is unchanged: any reader gets it.
 
-Workers (`claude -p`, the Agent SDK, CI) get no skills from a server: `flynnos-copy pin` writes the current worker-catalogue versions (or the ones it is named) into a clone's `.claude/skills` and `flynnos-copy pin-verify` checks them before the worker starts, against the launcher's expected digests or the server.
+Workers (`claude -p`, the Agent SDK, CI) get no skills from a server: `flynnos-copy pin` writes the current versions of every listed procedure (or the ones it is named) into a clone's `.claude/skills` and `flynnos-copy pin-verify` checks them before the worker starts, against the launcher's expected digests or the server.
 
 Why: every Claude follows the same current procedure wherever it runs (F-061.1).

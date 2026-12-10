@@ -586,6 +586,10 @@ fn merge_safe_changes_still_conflict_when_they_touch_what_the_op_wants() {
         )
         .unwrap_err();
     assert_eq!(e.problems[0].code, "conflict");
+    // FT-401: have and expected are numbers beside the message
+    let x = e.problems[0].to_json();
+    assert_eq!(x["expected"], json!(1), "{x}");
+    assert!(x["have"].as_u64().unwrap() > 1, "{x}");
     // an unrelated change after a merge-safe one is not tolerated: v:2 is stale once a status moved
     run(
         &s,
