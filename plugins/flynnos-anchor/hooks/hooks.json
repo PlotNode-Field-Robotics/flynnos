@@ -1,0 +1,32 @@
+{
+  "description": "FlynnOS anchor: remind the agent to call brief (SessionStart incl. after compaction, SubagentStart); PreCompact, PreToolUse and Stop are silent, side-effect free checks.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [{ "type": "command", "command": "flynnos-anchor hook", "timeout": 5 }]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [{ "type": "command", "command": "flynnos-anchor hook", "timeout": 5 }]
+      }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [{ "type": "command", "command": "flynnos-anchor hook", "timeout": 5 }]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [{ "type": "command", "command": "flynnos-anchor hook", "timeout": 5 }]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [{ "type": "command", "command": "flynnos-anchor hook", "timeout": 5 }]
+      }
+    ]
+  }
+}

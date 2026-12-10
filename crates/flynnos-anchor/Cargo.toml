@@ -1,0 +1,16 @@
+[package]
+name = "flynnos-anchor"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "flynnos-anchor: the small hook binary of the Claude Code plugin flynnos-anchor (orientation Stage 1, FT-199). Reminds an agent to call FlynnOS brief at SessionStart (including after compaction) and SubagentStart, stays silent and side-effect free on PreToolUse, PreCompact and Stop, and prints a status line from local state only. No network, no keys."
+license.workspace = true
+
+[[bin]]
+name = "flynnos-anchor"
+path = "src/main.rs"
+
+[dependencies]
+# Hook input and output are JSON.
+serde_json = "1"

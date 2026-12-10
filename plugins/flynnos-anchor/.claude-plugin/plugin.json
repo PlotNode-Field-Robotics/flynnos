@@ -1,0 +1,7 @@
+{
+  "name": "flynnos-anchor",
+  "version": "0.1.0",
+  "description": "Keeps a Claude Code session oriented to FlynnOS: reminds the agent to call brief at session start, after compaction and in every subagent. Needs the flynnos-anchor binary on PATH.",
+  "license": "MIT OR Apache-2.0",
+  "keywords": ["flynnos", "hooks", "orientation"]
+}
