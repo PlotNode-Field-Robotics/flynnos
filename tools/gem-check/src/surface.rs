@@ -375,7 +375,10 @@ fn cli(v: &mut Vec<Item>) {
             format!("flynnos-exam command: {synopsis} | {help}"),
         ));
     }
-    for (name, synopsis, help) in flynnos_copy::pin::COMMANDS {
+    for (name, synopsis, help) in flynnos_copy::pin::COMMANDS
+        .iter()
+        .chain(flynnos_copy::plugin::COMMANDS)
+    {
         v.push(Item::new(
             "cli",
             (*name).to_string(),
@@ -520,7 +523,7 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
     (
         "more",
         "/more",
-        "More: this build, install, and the way to Review, Views, Security and GitHub",
+        "More: this build, install, the way to Review, Views, Security and GitHub, and Appearance (theme, text size, motion)",
     ),
     (
         "review",

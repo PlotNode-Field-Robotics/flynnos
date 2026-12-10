@@ -12,6 +12,7 @@
 //! the reserved `remote-` agent prefix.
 
 pub mod activity;
+pub mod apps;
 pub mod blobs;
 pub mod brief;
 pub mod brief_cfg;
@@ -19,6 +20,7 @@ pub mod budget;
 pub mod cli;
 pub mod core;
 pub mod devices;
+pub mod forms;
 pub mod gate;
 pub mod gem;
 mod gem_files;
@@ -34,6 +36,7 @@ pub mod result;
 pub mod seen;
 pub mod server;
 pub mod sessions;
+pub mod shortcut;
 pub mod skills;
 pub mod tools;
 pub mod validate;

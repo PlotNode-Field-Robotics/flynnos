@@ -1005,6 +1005,7 @@ dependencies = [
  "flynnos-sextant",
  "flynnos-tron",
  "serde_json",
+ "skill-check",
  "toml",
 ]
 
@@ -1307,6 +1308,7 @@ dependencies = [
  "flynnos-sextant",
  "flynnos-tickets",
  "flynnos-tron",
+ "flynnos-webauthn",
  "flynnosd",
  "iotower",
  "recognizer",

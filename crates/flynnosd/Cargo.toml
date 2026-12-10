@@ -69,5 +69,7 @@ test-owner-uid = []
 [dev-dependencies]
 flynnosd = { path = ".", features = ["test-owner-uid"] }
 flynnos-auth = { path = "../flynnos-auth", features = ["test-util"] }
+# The owner step-up test signs with the software authenticator (a workspace crate).
+flynnos-webauthn = { path = "../flynnos-webauthn", features = ["test-util"] }
 # The integration tests fill a ledger with item records before the daemon starts.
 flynnos-items = { path = "../flynnos-items", features = ["test-writer"] }

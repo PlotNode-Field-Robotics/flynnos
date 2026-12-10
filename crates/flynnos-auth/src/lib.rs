@@ -23,6 +23,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod approval;
 pub mod client;
 pub mod engine;
 pub mod leak_scan;

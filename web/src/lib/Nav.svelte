@@ -298,7 +298,7 @@
     justify-content: center;
     gap: 2px;
     height: 100%;
-    font-size: 12px;
+    font-size: var(--fs-xs);
   }
 
   .bar li {
