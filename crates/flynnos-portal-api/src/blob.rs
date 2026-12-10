@@ -367,12 +367,17 @@ mod tests {
             content_disposition(false, "wiring.pdf"),
             "attachment; filename=\"wiring.pdf\""
         );
-        // quotes and backslashes cannot end the quoted string
-        let d = content_disposition(true, "a\"b\\c.txt");
+        // quotes and percent signs cannot end the quoted string
+        let d = content_disposition(true, "a\"b%c.txt");
         assert_eq!(
             d,
-            "inline; filename=\"a_b_c.txt\"; filename*=UTF-8''a%22b%5Cc.txt"
+            "inline; filename=\"a_b_c.txt\"; filename*=UTF-8''a%22b%25c.txt"
         );
+        // a backslash is a path separator: only the last part is kept, so it
+        // never reaches the quoted string at all
+        let d = content_disposition(true, "a\"b\\c.txt");
+        assert_eq!(d, "inline; filename=\"c.txt\"");
+        assert!(!d.contains('\\'), "{d:?}");
         // CR and LF cannot end the header or start another
         let d = content_disposition(false, "x.txt\r\nSet-Cookie: a=b");
         assert!(!d.contains('\r') && !d.contains('\n'), "{d:?}");

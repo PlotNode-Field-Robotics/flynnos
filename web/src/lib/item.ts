@@ -131,7 +131,8 @@ export interface ItemResponse {
   parent: ItemPeer | null;
   children: ItemPeer[];
   links: ItemLink[];
-  attachments: ItemAttachment[];
+  /** Absent from an answer by a server that does not know attachments yet. */
+  attachments?: ItemAttachment[];
   history: ItemHistoryEntry[];
   /** Only for a Codex article: the reader view. Its `fields` is empty. */
   article?: ArticleView;

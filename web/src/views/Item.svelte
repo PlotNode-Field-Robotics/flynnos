@@ -133,11 +133,11 @@
       </section>
     {/if}
 
-    {#if item.attachments.length}
+    {#if item.attachments?.length}
       <section aria-labelledby="h-files">
         <h2 id="h-files">Files</h2>
         <ul class="rows" data-testid="attachments">
-          {#each item.attachments as a (a.link)}
+          {#each item.attachments ?? [] as a (a.link)}
             <li data-attachment={a.hash}>
               <!-- the server decides how a file is sent: types it can show are opened in a
                    new tab (sandboxed), everything else is saved -->
