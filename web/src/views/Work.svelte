@@ -65,11 +65,12 @@
 
   const asOf = $derived(work ? `Read from the server ${age(work.at_ms)}, ${when.format(new Date(work.at_ms))}.` : '');
 
-  function left(expiresMs: number): string {
-    const s = (expiresMs - now) / 1000;
-    if (s <= 0) return 'The hold has run out';
+  // as of the server's read: its own clock for both numbers, not this device's
+  function left(expiresMs: number, atMs: number): string {
+    const s = (expiresMs - atMs) / 1000;
+    if (s <= 0) return 'The hold had run out when this was read';
     const m = Math.round(s / 60);
-    return m < 1 ? 'Holds for under a minute more' : `Holds for ${m} more minute${m === 1 ? '' : 's'}`;
+    return m < 1 ? 'Holds for under a minute more' : `Holds for ${m} more minute${m === 1 ? '' : 's'} (as read)`;
   }
 
   function meta(r: WorkRow): string {
@@ -142,7 +143,7 @@
           <div class="claim" data-claim={c.claim}>
             <p class="who">
               <strong>{c.agent}</strong>
-              <span class="hint">session {c.session} · {left(c.expires_ms)}</span>
+              <span class="hint">session {c.session} · {left(c.expires_ms, work.at_ms)}</span>
             </p>
             <ul class="rows">
               {#each c.items as r (r.id)}

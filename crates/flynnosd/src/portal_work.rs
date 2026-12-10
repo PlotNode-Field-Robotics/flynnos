@@ -55,7 +55,7 @@ where
 /// (gone, a hidden kind, an unknown kind, or no title that is not sensitive).
 fn row(v: &View, schema: &dyn Schema, projects: &Projects, id: u64) -> Option<Value> {
     let it = v.items.get(&id)?;
-    if it.voided || HIDDEN_KINDS.contains(&it.kind.as_str()) {
+    if it.voided || HIDDEN_KINDS.contains(&it.kind.as_str()) || schema.hidden_unless(it).is_some() {
         return None;
     }
     let spec = schema.kind(&it.kind)?;
@@ -123,6 +123,16 @@ impl Group {
         }
     }
 
+    /// A group of a plugin section: the plugin's own total, less the rows it
+    /// sent that may not be shown (so a capped section still counts truthfully).
+    fn of_section(s: &overview::Section, rows: Vec<Value>) -> Group {
+        let dropped = s.rows.len().saturating_sub(rows.len());
+        Group {
+            total: s.total.saturating_sub(dropped).max(rows.len()),
+            rows,
+        }
+    }
+
     fn json(&self) -> Value {
         json!({"total": self.total, "rows": self.rows.iter().take(MAX_ROWS).collect::<Vec<_>>()})
     }
@@ -181,9 +191,9 @@ fn build(v: &View, schema: &dyn Schema, now: i64) -> Value {
             })
             .collect()
     };
-    let needs = Group::new(rows_of(&d.needs));
-    let overdue = Group::new(rows_of(&d.overdue));
-    let due_soon = Group::new(rows_of(&d.due_soon));
+    let needs = Group::of_section(&d.needs, rows_of(&d.needs));
+    let overdue = Group::of_section(&d.overdue, rows_of(&d.overdue));
+    let due_soon = Group::of_section(&d.due_soon, rows_of(&d.due_soon));
 
     // blocked, with the open item it waits on
     let blocked: Vec<Value> = overview::blocked(schema, v)
@@ -280,7 +290,7 @@ mod tests {
     use super::*;
     use disc_store_file::MemStore;
     use flynnos_items::TestSchema;
-    use flynnos_items::model::Actor;
+    use flynnos_items::model::{Actor, ItemState};
     use flynnos_items::schema::{FieldSpec, FieldType, KindSpec};
     use flynnos_items::store::{Committed, CounterRng, ManualClock};
     use flynnos_mcp::{Core, Ident};
@@ -512,6 +522,17 @@ mod tests {
                     "private title",
                 )],
             });
+            kinds.push(KindSpec {
+                name: "draft".into(),
+                prefix: "FT".into(),
+                parent_kinds: vec![],
+                fields: vec![FieldSpec::new(
+                    "title",
+                    FieldType::Text { max: 200 },
+                    true,
+                    "title",
+                )],
+            });
             Hidden { inner, kinds }
         }
     }
@@ -528,6 +549,10 @@ mod tests {
         }
         fn summary_fields(&self) -> &[&str] {
             self.inner.summary_fields()
+        }
+        /// An unconfirmed import: a draft is hidden everywhere.
+        fn hidden_unless(&self, it: &ItemState) -> Option<String> {
+            (it.kind == "draft").then(|| "unconfirmed".to_owned())
         }
     }
 
@@ -555,6 +580,8 @@ mod tests {
                 {"op":"create","kind":"person","as":"$q","fields":{"title":"another synthetic person"}},
                 {"op":"create","kind":"memo","as":"$s","fields":{"title":"secret-title-synthetic"}},
                 {"op":"create","kind":"memo","as":"$t","fields":{"title":"other-secret-synthetic"}},
+                {"op":"create","kind":"draft","as":"$d","fields":{"title":"unconfirmed-synthetic"}},
+                {"op":"link","from":"$d","type":"blocks","to":"$b"},
                 {"op":"link","from":"$a","type":"blocks","to":"$b"},
                 {"op":"link","from":"$p","type":"blocks","to":"$b"},
                 {"op":"link","from":"$a","type":"blocks","to":"$s"}
@@ -572,6 +599,7 @@ mod tests {
             "another synthetic person",
             "secret-title-synthetic",
             "other-secret-synthetic",
+            "unconfirmed-synthetic",
             "PE-",
             token.as_str(),
             "token",
@@ -589,7 +617,7 @@ mod tests {
             ids(&o["blocked"]["rows"][0]["blocked_by"]),
             vec![display(id(0))]
         );
-        assert_eq!(o["blocked"]["rows"][0]["other_blockers"], 1);
+        assert_eq!(o["blocked"]["rows"][0]["other_blockers"], 2);
         // next: only the plain task; the unclaimed person and memo are left
         // out of the rows and of the count
         assert_eq!(ids(&o["next"]["rows"]), vec![display(id(0))]);
