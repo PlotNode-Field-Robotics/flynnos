@@ -12,8 +12,10 @@
 //! - [`model`]: the stored records (`auth/approvals.json`, format 1).
 //! - [`service`]: the flow: [`propose`], [`open`], [`challenge`],
 //!   [`approve`], [`consume`], [`deny`], [`list_pending`].
-//! - [`evidence`]: [`recheck`], the signature checked again from the stored
-//!   raw answer, without a clock.
+//! - [`evidence`]: [`recheck`] and [`recheck_stored`], the signature
+//!   checked again from the stored raw answer, without a clock (the latter
+//!   with the passkey key kept in the evidence, so it survives the passkey
+//!   being revoked or replaced).
 //! - [`store`]: that file under the auth dir's lock.
 //!
 //! Honest limit: this is a seatbelt, not a lock. While an agent has root on
@@ -52,7 +54,7 @@ pub mod model;
 pub mod service;
 pub mod store;
 
-pub use evidence::recheck;
+pub use evidence::{recheck, recheck_stored};
 pub use model::{
     Approval, ApprovalBook, ApprovalState, ChangeClass, Evidence, ProposedBy, SafetyCase,
 };

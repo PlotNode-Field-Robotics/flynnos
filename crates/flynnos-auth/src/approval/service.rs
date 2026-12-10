@@ -65,6 +65,14 @@ pub enum ApprovalError {
     PlanMismatch,
     /// Re-check: the record holds no evidence.
     NoEvidence,
+    /// A device risk code this crate does not know: refused rather than
+    /// treated as ungated (fail closed).
+    UnknownRiskCode,
+    /// A live record for this plan from this proposer already exists with a
+    /// different summary or case. Flynn would be approving text he never
+    /// saw; wait for it to close (or ask Flynn to deny it) and propose
+    /// again.
+    ProposalChanged,
 }
 
 impl ApprovalError {
@@ -85,6 +93,8 @@ impl ApprovalError {
             ApprovalError::TooManyTries => "too_many_tries",
             ApprovalError::PlanMismatch => "plan_mismatch",
             ApprovalError::NoEvidence => "no_evidence",
+            ApprovalError::UnknownRiskCode => "unknown_risk_code",
+            ApprovalError::ProposalChanged => "proposal_changed",
         }
     }
 }
@@ -300,8 +310,9 @@ pub struct ApprovalChallenge {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Proposed {
     pub id: String,
-    /// True when an identical live proposal already existed and its id is
-    /// returned instead of a new record.
+    /// True when an identical live proposal (same proposer, plan hash,
+    /// summary and case) already existed and its id is returned instead of
+    /// a new record.
     pub existing: bool,
     pub expires_ms: i64,
 }
@@ -310,8 +321,10 @@ pub struct Proposed {
 ///
 /// `origin` is the request's verified principal; `model` is the model the
 /// server has on record for that agent's session. The same proposer
-/// proposing the same `plan_hash` while a record is still live gets that
-/// record's id back, not a second record.
+/// proposing the same `plan_hash` with the same summary and case while a
+/// record is still live gets that record's id back, not a second record;
+/// with a different summary or case it gets
+/// [`ApprovalError::ProposalChanged`] and nothing changes.
 #[allow(clippy::too_many_arguments)] // one flat call per proposal field
 pub fn propose(
     book: &mut ApprovalBook,
@@ -339,6 +352,12 @@ pub fn propose(
         .iter()
         .find(|r| r.state.is_live() && r.plan_hash == plan_hash && r.proposed_by == by)
     {
+        // only an identical proposal (same cleaned summary and case) gets
+        // the live record back: never one whose text changed, so a record
+        // (approved or not) is never handed out for words Flynn did not see
+        if r.summary != summary || r.case != case {
+            return Err(ApprovalError::ProposalChanged);
+        }
         return Ok(Proposed {
             id: r.id.clone(),
             existing: true,
@@ -589,6 +608,8 @@ pub fn approve(
                 authenticator_data: b64::encode(answer.authenticator_data),
                 client_data_json: b64::encode(answer.client_data_json),
                 signature: b64::encode(answer.signature),
+                alg: p.alg.clone(),
+                public_key: p.key.clone(),
                 counter: new_counter,
                 rp_id: rp.rp_id().to_string(),
                 origin: rp.origin().to_string(),

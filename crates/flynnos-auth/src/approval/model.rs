@@ -9,6 +9,7 @@
 //!   format will be read and lifted to the current one; it is tested against
 //!   the v1 fixture in this module's tests.
 
+use super::service::ApprovalError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -27,13 +28,21 @@ pub enum ChangeClass {
 }
 
 impl ChangeClass {
-    /// Map the device hub's risk code (`flynnos_devices::plugin::Risk::as_str`)
-    /// to a class. Only `EG4` is power equipment today.
-    pub fn from_risk_code(code: &str) -> ChangeClass {
+    /// The device hub's risk codes (`flynnos_devices::plugin::Risk::as_str`)
+    /// known not to touch power equipment. Anything else is unknown.
+    pub const ORDINARY_RISK_CODES: [&'static str; 5] = ["R0", "R1", "R2", "R3", "SH"];
+
+    /// Map the device hub's risk code to a class. Fails closed: only the
+    /// codes in [`Self::ORDINARY_RISK_CODES`] are ordinary, `EG4` is power
+    /// equipment, and any other code (a renamed or new class, a typo, a
+    /// different case) is an error, never silently ungated.
+    pub fn from_risk_code(code: &str) -> Result<ChangeClass, ApprovalError> {
         if code == "EG4" {
-            ChangeClass::PowerEquipment
+            Ok(ChangeClass::PowerEquipment)
+        } else if Self::ORDINARY_RISK_CODES.contains(&code) {
+            Ok(ChangeClass::Ordinary)
         } else {
-            ChangeClass::Ordinary
+            Err(ApprovalError::UnknownRiskCode)
         }
     }
 
@@ -133,6 +142,13 @@ pub struct Evidence {
     pub client_data_json: String,
     /// base64url of the signature.
     pub signature: String,
+    /// The approving passkey's algorithm (`es256` or `eddsa`) at approval
+    /// time, so the record can be re-checked after that passkey is revoked
+    /// or replaced by a recovery link.
+    pub alg: String,
+    /// base64url of the approving passkey's raw public key at approval time
+    /// (public data, as the passkey store keeps it).
+    pub public_key: String,
     /// The sign counter in `authenticatorData`.
     pub counter: u32,
     pub rp_id: String,
@@ -284,6 +300,8 @@ pub(super) mod tests {
         "authenticator_data": "AQID",
         "client_data_json": "BAUG",
         "signature": "BwgJ",
+        "alg": "eddsa",
+        "public_key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
         "counter": 7,
         "rp_id": "portal.example.test",
         "origin": "https://portal.example.test",
@@ -369,13 +387,38 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn evidence_without_the_key_fails_closed() {
+        for field in [
+            "\"alg\": \"eddsa\",",
+            "\"public_key\": \"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",",
+        ] {
+            assert!(V1_FIXTURE.contains(field), "{field}");
+            let cut = V1_FIXTURE.replace(field, "");
+            assert!(ApprovalBook::from_json(&cut).is_err(), "no {field}");
+        }
+    }
+
+    #[test]
     fn classes() {
         assert_eq!(
             ChangeClass::from_risk_code("EG4"),
-            ChangeClass::PowerEquipment
+            Ok(ChangeClass::PowerEquipment)
         );
-        for c in ["R0", "R1", "R2", "R3", "SH", "eg4", ""] {
-            assert_eq!(ChangeClass::from_risk_code(c), ChangeClass::Ordinary, "{c}");
+        for c in ["R0", "R1", "R2", "R3", "SH"] {
+            assert_eq!(
+                ChangeClass::from_risk_code(c),
+                Ok(ChangeClass::Ordinary),
+                "{c}"
+            );
+        }
+        // fail closed: an unknown, renamed, miscased or empty code is never
+        // silently ordinary
+        for c in ["eg4", "EG5", "EcoFlow", "BATT", "R4", "sh", " R0", ""] {
+            assert_eq!(
+                ChangeClass::from_risk_code(c),
+                Err(ApprovalError::UnknownRiskCode),
+                "{c}"
+            );
         }
         assert!(ChangeClass::PowerEquipment.needs_owner_ok());
         assert!(!ChangeClass::Ordinary.needs_owner_ok());

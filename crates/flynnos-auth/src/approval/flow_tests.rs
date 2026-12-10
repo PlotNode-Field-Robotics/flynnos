@@ -287,7 +287,14 @@ fn flynn_origin_is_refused_by_propose() {
     assert!(!needs_approval(&flynn, ChangeClass::PowerEquipment));
     assert!(needs_approval(&agent(), ChangeClass::PowerEquipment));
     assert!(!needs_approval(&agent(), ChangeClass::Ordinary));
-    assert!(needs_approval(&agent(), ChangeClass::from_risk_code("EG4")));
+    assert!(needs_approval(
+        &agent(),
+        ChangeClass::from_risk_code("EG4").unwrap()
+    ));
+    assert_eq!(
+        ChangeClass::from_risk_code("EG5"),
+        Err(ApprovalError::UnknownRiskCode)
+    );
 }
 
 #[test]
@@ -443,7 +450,7 @@ fn the_same_live_proposal_returns_the_same_record() {
         MODEL,
         ChangeClass::PowerEquipment,
         &plan(1),
-        "Set Inverter A charge current",
+        "  Set Inverter A charge current from 40 A to 30 A ",
         &case(),
         &w.rng,
         NOW + 1,
@@ -477,6 +484,82 @@ fn the_same_live_proposal_returns_the_same_record() {
         ),
         Err(ApprovalError::TooManyLive)
     );
+}
+
+/// Propose `plan(1)` again with this summary and case.
+fn repropose(
+    w: &mut World,
+    summary: &str,
+    c: &SafetyCase,
+    now: i64,
+) -> Result<Proposed, ApprovalError> {
+    propose(
+        &mut w.book,
+        &agent(),
+        MODEL,
+        ChangeClass::PowerEquipment,
+        &plan(1),
+        summary,
+        c,
+        &w.rng,
+        now,
+    )
+}
+
+#[test]
+fn a_changed_summary_or_case_never_gets_the_live_record_back() {
+    const SUMMARY: &str = "Set Inverter A charge current from 40 A to 30 A";
+    let mut w = world();
+    let a = propose_plan(&mut w, &plan(1), NOW);
+    let before = w.book.clone();
+    let mut other = case();
+    other.new_value = "20 A".into();
+    let mut cited = case();
+    cited.citations.push("FT-2".into());
+    let changed: [(&str, SafetyCase); 3] = [
+        ("Set Inverter A charge current from 40 A to 20 A", case()),
+        (SUMMARY, other.clone()),
+        (SUMMARY, cited),
+    ];
+    for (summary, c) in &changed {
+        assert_eq!(
+            repropose(&mut w, summary, c, NOW + 1),
+            Err(ApprovalError::ProposalChanged),
+            "{summary} / {c:?}"
+        );
+    }
+    // refused calls change nothing
+    assert_eq!(w.book, before);
+
+    // once approved, the same holds: an approved record is never handed
+    // out for a changed case, and stays approved for the case Flynn signed
+    open(&mut w.book, &a, &w.me, &w.rng, NOW + 2).unwrap();
+    let x = sign(&mut w, &a, NOW + 2);
+    submit(&mut w, &a, &x, NOW + 2).unwrap();
+    assert_eq!(state(&w, &a), ApprovalState::Approved);
+    for (summary, c) in &changed {
+        assert_eq!(
+            repropose(&mut w, summary, c, NOW + 3),
+            Err(ApprovalError::ProposalChanged),
+            "approved: {summary} / {c:?}"
+        );
+    }
+    assert_eq!(w.book.records.len(), 1);
+    assert_eq!(w.book.get(&a).unwrap().case, case());
+    assert_eq!(w.book.get(&a).unwrap().summary, SUMMARY);
+    assert_eq!(state(&w, &a), ApprovalState::Approved);
+    // the identical proposal still gets its record back
+    let same = repropose(&mut w, SUMMARY, &case(), NOW + 3).unwrap();
+    assert_eq!(same.id, a);
+    assert!(same.existing);
+
+    // after it closes, a changed case is a new record (with a new opening)
+    deny(&mut w.book, &a, &w.me, NOW + 4).unwrap();
+    let b = repropose(&mut w, SUMMARY, &other, NOW + 5).unwrap();
+    assert!(!b.existing);
+    assert_ne!(b.id, a);
+    assert_eq!(w.book.get(&b.id).unwrap().state, ApprovalState::Pending);
+    assert_eq!(w.book.get(&b.id).unwrap().case.new_value, "20 A");
 }
 
 // ------------------------------------------------------------- the challenge
@@ -1087,4 +1170,90 @@ fn recheck_works_for_an_es256_passkey() {
     let x = laptop.assert(&rp(), &b64::decode(&c.challenge_b64).unwrap());
     submit(&mut w, &id, &x, NOW).unwrap();
     recheck(w.book.get(&id).unwrap(), &laptop.public_key()).unwrap();
+}
+
+#[test]
+fn recheck_uses_the_stored_key_after_the_passkey_is_gone() {
+    let mut w = world();
+    let id = approved(&mut w, &plan(1), NOW);
+    let key = w.phone.public_key();
+    let r = w.book.get(&id).unwrap().clone();
+    let ev = r.evidence.as_ref().unwrap();
+    // the key and algorithm as the passkey store held them when he signed
+    assert_eq!(ev.alg, w.st.passkeys[0].alg);
+    assert_eq!(ev.public_key, w.st.passkeys[0].key);
+    assert_eq!(ev.public_key, b64::encode(key.key_bytes()));
+    recheck_stored(&r).unwrap();
+
+    // the passkey is revoked, then a recovery enrols a different one: the
+    // portal store no longer knows the approving key
+    let mut recovered = w.st.passkeys[0].clone();
+    let fresh = Authenticator::es256(b"approval-test-credential-03");
+    recovered.id = "f0f1f2f3f4f5".into();
+    recovered.credential_id = b64::encode(&fresh.credential_id);
+    recovered.alg = "es256".into();
+    recovered.key = b64::encode(fresh.public_key().key_bytes());
+    w.st.passkeys = vec![recovered];
+    assert!(
+        w.st.passkeys
+            .iter()
+            .all(|p| p.credential_id != ev.credential_id && p.key != ev.public_key)
+    );
+    // the record still re-checks, from the stored evidence alone and after
+    // the store's JSON round trip
+    let back = ApprovalBook::from_json(std::str::from_utf8(&w.book.to_json()).unwrap()).unwrap();
+    recheck_stored(back.get(&id).unwrap()).unwrap();
+    recheck(back.get(&id).unwrap(), &key).unwrap();
+
+    // a swapped stored key fails; so does a bad algorithm or key text
+    let mut bad = r.clone();
+    bad.evidence.as_mut().unwrap().public_key = b64::encode(
+        Authenticator::ed25519(2, b"other-credential-02")
+            .public_key()
+            .key_bytes(),
+    );
+    assert_eq!(
+        recheck_stored(&bad),
+        Err(ApprovalError::Webauthn(WaError::BadSignature))
+    );
+    let mut bad = r.clone();
+    bad.evidence.as_mut().unwrap().alg = "rs256".into();
+    assert_eq!(
+        recheck_stored(&bad),
+        Err(ApprovalError::Webauthn(WaError::UnsupportedAlgorithm))
+    );
+    let mut bad = r.clone();
+    bad.evidence.as_mut().unwrap().alg = "es256".into();
+    assert_eq!(
+        recheck_stored(&bad),
+        Err(ApprovalError::Webauthn(WaError::BadKey))
+    );
+    let mut bad = r.clone();
+    bad.evidence.as_mut().unwrap().public_key = "not base64url!".into();
+    assert_eq!(
+        recheck_stored(&bad),
+        Err(ApprovalError::Webauthn(WaError::BadKey))
+    );
+    let mut bad = r.clone();
+    bad.evidence = None;
+    assert_eq!(recheck_stored(&bad), Err(ApprovalError::NoEvidence));
+}
+
+#[test]
+fn recheck_stored_works_for_an_es256_passkey() {
+    let mut w = world();
+    let mut laptop = Authenticator::es256(b"approval-test-credential-02");
+    let pk = &mut w.st.passkeys[0];
+    pk.credential_id = b64::encode(&laptop.credential_id);
+    pk.alg = "es256".into();
+    pk.key = b64::encode(laptop.public_key().key_bytes());
+    pk.counter = 0;
+    let id = opened(&mut w, &plan(1), NOW);
+    let c = challenge(&w.book, &id, &w.me, NOW).unwrap();
+    let x = laptop.assert(&rp(), &b64::decode(&c.challenge_b64).unwrap());
+    submit(&mut w, &id, &x, NOW).unwrap();
+    w.st.passkeys.clear();
+    let r = w.book.get(&id).unwrap();
+    assert_eq!(r.evidence.as_ref().unwrap().alg, "es256");
+    recheck_stored(r).unwrap();
 }

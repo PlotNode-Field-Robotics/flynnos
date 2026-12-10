@@ -13,6 +13,22 @@ use super::service::{ApprovalError, derive_challenge};
 use crate::secret::ct_eq;
 use flynnos_webauthn::{Error, PublicKey, RelyingParty, authdata, b64, client_data};
 
+/// Re-verify `record`'s evidence with the passkey key stored in the
+/// evidence itself (`alg` and `public_key`, copied at approval time). This
+/// keeps working after the passkey is revoked or a recovery link replaces
+/// every passkey.
+///
+/// The stored key is only as trustworthy as the store: someone who can
+/// write the auth dir can replace key and signature together. When the key
+/// is known from somewhere independent (the enrolment record, a backup),
+/// prefer [`recheck`] with that key.
+pub fn recheck_stored(record: &Approval) -> Result<(), ApprovalError> {
+    let ev = record.evidence.as_ref().ok_or(ApprovalError::NoEvidence)?;
+    let raw = b64::decode(&ev.public_key).ok_or(Error::BadKey)?;
+    let key = PublicKey::from_stored(&ev.alg, &raw)?;
+    recheck(record, &key)
+}
+
 /// Re-verify `record`'s evidence with the public key of the passkey it
 /// names (`evidence.credential_id`). `Ok` means: this key signed, with user
 /// verification, an assertion over exactly this record's plan hash and
