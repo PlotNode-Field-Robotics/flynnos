@@ -681,7 +681,7 @@ fn inline_apply_records_a_reason_on_capture_and_create() {
     );
     seed(&t);
     let a = Principal::mcp("a", "s");
-    let ops = json!([{"op": "capture", "subject": "an idea", "reason": "asked in chat"}]);
+    let ops = json!([{"op": "capture", "title": "an idea", "reason": "asked in chat"}]);
     let made = match t.apply_inline(&a, &ops, "inline-why-1").unwrap() {
         Done::Applied(c) => c.committed.created[0].0,
         other => panic!("{other:?}"),
@@ -697,7 +697,7 @@ fn inline_apply_records_a_reason_on_capture_and_create() {
     });
     assert_eq!(shown, vec!["asked in chat"]);
     // a blank reason is still refused, at the op's reason
-    let bad = json!([{"op": "capture", "subject": "another", "reason": "  "}]);
+    let bad = json!([{"op": "capture", "title": "another", "reason": "  "}]);
     match t.apply_inline(&a, &bad, "inline-why-2") {
         Err(flynnos_tron::ApplyErr::Refused(r)) => {
             assert_eq!(r.problems[0].path, "/ops/0/reason")
