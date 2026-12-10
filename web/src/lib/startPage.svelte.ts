@@ -19,6 +19,7 @@ function read(): ViewId {
 export const start = $state<{ view: ViewId }>({ view: read() });
 
 export function setStart(view: ViewId) {
+  if (!isStartable(view)) return;
   start.view = view;
   try {
     localStorage.setItem(START_KEY, JSON.stringify({ v: 1, view }));

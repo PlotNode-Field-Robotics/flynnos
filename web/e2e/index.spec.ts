@@ -69,11 +69,40 @@ test('the start page is chosen on this device, opens once per load, and Home sti
 
 test('the index can set the start page too', async ({ page }) => {
   await openShell(page, '/index');
-  await page.getByRole('button', { name: 'Start page: Capture' }).click();
+  await page.getByRole('button', { name: 'Make start: Capture' }).click();
   await expect(page.getByRole('button', { name: 'Start page: Capture' })).toHaveAttribute('aria-pressed', 'true');
   await page.goto('/');
   await expect(page).toHaveURL(/\/capture$/);
 });
+
+test('the redirect adds no history entry, and only the bare address is redirected', async ({ page }) => {
+  await page.addInitScript((k) => localStorage.setItem(k, JSON.stringify({ v: 1, view: 'security' })), KEY);
+  await openShell(page, '/');
+  await expect(page).toHaveURL(/\/security$/);
+  // back does not return to the bare address (it replaced the entry)
+  await page.goBack();
+  expect(page.url()).not.toMatch(/\/$/);
+  // an address with a query is a link to somewhere, never redirected
+  await page.goto('/?sheet=x');
+  await expect(page.getByRole('main')).toBeVisible();
+  await expect(page).toHaveURL(/\/\?sheet=x$/);
+});
+
+for (const [name, value] of [
+  ['the index itself', JSON.stringify({ v: 1, view: 'index' })],
+  ['a single item', JSON.stringify({ v: 1, view: 'item' })],
+  ['an unknown name', JSON.stringify({ v: 1, view: 'nowhere' })],
+  ['text that is not JSON', 'not json at all'],
+  ['a bare string', JSON.stringify('security')],
+]) {
+  test(`a stored start page of ${name} falls back to Home`, async ({ page }) => {
+    await page.addInitScript(([k, v]) => localStorage.setItem(k, v), [KEY, value]);
+    await openShell(page, '/');
+    await expect(page).toHaveURL(/\/$/);
+    await page.goto('/more');
+    await expect(page.getByRole('combobox', { name: 'Start page' })).toHaveValue('home');
+  });
+}
 
 test('a bad stored start page falls back to Home', async ({ page }) => {
   await page.addInitScript((k) => localStorage.setItem(k, JSON.stringify({ v: 1, view: 'signin' })), KEY);

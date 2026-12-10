@@ -1,8 +1,8 @@
 ---
 id: more
 kind: web-screen
-summary: More: this build, install, the way to Views, Security and GitHub, and Appearance (theme, text size, motion)
-spec_hash: 2a018ab8a8b71b9a
+summary: More: this build, install, the way to All screens, Views, Security and GitHub, the start page, and Appearance (theme, text size, motion)
+spec_hash: cadea393e362ad17
 ---
 
 # more

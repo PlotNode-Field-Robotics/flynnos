@@ -7,7 +7,7 @@
 
 <div class="page">
   <h1>All screens</h1>
-  <ul class="cards" aria-label="Screens">
+  <ul class="cards" role="list" aria-label="Screens">
     {#each SCREENS as s (s.id)}
       <li class="card">
         <a class="open" href={s.href} data-screen={s.id} onclick={(e) => linkClick(e, s.id)}>
@@ -19,7 +19,7 @@
           class="pin"
           data-start-pin={s.id}
           aria-pressed={start.view === s.id}
-          aria-label={`Start page: ${s.label}`}
+          aria-label={`${start.view === s.id ? 'Start page' : 'Make start'}: ${s.label}`}
           onclick={() => setStart(s.id)}
         >
           {start.view === s.id ? 'Start page' : 'Make start'}
