@@ -119,13 +119,29 @@ test('the appearance controls are visible, named and at least 44 px', async ({ p
 test('the saved look is on the page before the app starts (no flash)', async ({ page }) => {
   await page.addInitScript(() => {
     localStorage.setItem('flynnos.appearance', JSON.stringify({ v: 1, theme: 'amber-bbs', size: 'larger', motion: 'full' }));
-    // what <html> says at the first paint
-    new PerformanceObserver((list) => {
-      const w = window as unknown as { __atPaint?: string };
-      if (w.__atPaint === undefined && list.getEntries().length > 0) {
+    // what <html> says when the body is first created and, where the browser
+    // reports one, at the first paint. Paint entries alone are not enough:
+    // WebKit reports none for a page with nothing to paint (the app's script
+    // is blocked below), so the poll would time out there.
+    const w = window as unknown as { __atPaint?: string };
+    const note = () => {
+      if (w.__atPaint === undefined) {
         w.__atPaint = `${document.documentElement.getAttribute('data-theme')}/${document.documentElement.getAttribute('data-size')}`;
       }
-    }).observe({ type: 'paint', buffered: true });
+    };
+    // <head> scripts run before the body exists: this fires on its creation
+    const mo = new MutationObserver(() => {
+      if (document.body) {
+        note();
+        mo.disconnect();
+      }
+    });
+    mo.observe(document, { childList: true, subtree: true });
+    if (PerformanceObserver.supportedEntryTypes?.includes('paint')) {
+      new PerformanceObserver((list) => {
+        if (list.getEntries().length > 0) note();
+      }).observe({ type: 'paint', buffered: true });
+    }
   });
   // the app's own script never runs: only public/theme-init.js can have set it
   await page.route('**/_app/*.js', (route) => route.abort());
