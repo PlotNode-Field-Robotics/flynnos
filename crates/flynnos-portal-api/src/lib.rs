@@ -19,6 +19,11 @@
 //! configured. The `/api/v1/auth` routes (`auth_routes`) sign in, enrol with
 //! a link, re-check and revoke. Writes through the command route are stamped
 //! from the session ([`Commands`]); no request field names a writer.
+//!
+//! **Owner step-up (FT-466).** `POST /api/v1/owner/begin` and
+//! `POST /api/v1/owner/finish` (`owner`): a fresh passkey check, bound to one
+//! planned action, runs that action as the owner on the web. Only confirming
+//! an asset and undoing an agent's change can be planned this way.
 
 #![forbid(unsafe_code)]
 
@@ -43,6 +48,9 @@ mod hub;
 mod item;
 #[cfg(test)]
 mod item_tests;
+mod owner;
+#[cfg(test)]
+mod owner_tests;
 mod read_me;
 #[cfg(test)]
 mod read_me_tests;
@@ -58,7 +66,7 @@ mod tiles;
 mod tiles_tests;
 
 pub use auth::{Audit, AuthError, Clock, PortalAuth, system_clock};
-pub use commands::{CommandReply, Commands, NoCommands};
+pub use commands::{CommandReply, Commands, NoCommands, OwnerPlanned};
 pub use envelope::{CommandEnvelope, EnvelopeError, Mode};
 pub use find::{IndexPage, IndexQuery, IndexRow, ItemIndex};
 pub use gate::{Access, Denied, DenyAll, Gate};
