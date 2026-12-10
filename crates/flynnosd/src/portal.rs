@@ -528,6 +528,40 @@ pub fn start(
             .map_err(|e| format!("cannot start the portal watcher: {e}"))?;
         handles.push(handle);
     }
+    // "1 thing needs you" (Portal stage 11, FT-318): when the approval store
+    // changes (an agent proposed a power change, or one was decided or
+    // lapsed), the stream says `changed("approval", "", head)` and the open
+    // Portal fetches its waiting list. No outside push service: the link
+    // also goes back to the agent's chat with the proposal. The file's size
+    // and modified time are looked at, not its contents (no lock taken).
+    if rt.portal_auth.is_some() {
+        let hub = Arc::clone(&hub);
+        let shutdown = rt.shutdown.clone();
+        let file = rt
+            .dirs
+            .data
+            .join(AUTH_DIR)
+            .join(flynnos_auth::approval::store::FILE);
+        let stamp = move || {
+            std::fs::metadata(&file)
+                .ok()
+                .map(|m| (m.len(), m.modified().ok()))
+        };
+        let handle = std::thread::Builder::new()
+            .name("portal-approvals".into())
+            .spawn(move || {
+                let mut seen = stamp();
+                while !shutdown.sleep(WATCH_EVERY) {
+                    let now = stamp();
+                    if now != seen {
+                        seen = now;
+                        hub.publish("approval", "", hub.head());
+                    }
+                }
+            })
+            .map_err(|e| format!("cannot start the approvals watcher: {e}"))?;
+        handles.push(handle);
+    }
     let shutdown = rt.shutdown.clone();
     let server = std::thread::Builder::new()
         .name("portal-api".into())

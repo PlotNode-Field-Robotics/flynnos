@@ -1106,7 +1106,10 @@ fn plan_bytes_that_do_not_hash_to_the_plan_hash_are_refused() {
         propose_bytes(&mut w, &plan(1), plan_text(2).as_bytes()),
         Err(ApprovalError::PlanBytesMismatch)
     );
-    // the same plan, not in canonical form (a space, other key order)
+    // the same plan, not in canonical form (a space, other key order): these
+    // bytes do not hash to the plan hash, so they are refused for that
+    // (non-canonical bytes that do hash to their own hash are refused as
+    // not canonical: see `non_canonical_plan_bytes_are_refused`)
     let spaced = plan_text(1).replacen(':', ": ", 1);
     assert_eq!(
         propose_bytes(&mut w, &plan(1), spaced.as_bytes()),
@@ -1571,4 +1574,309 @@ fn recheck_stored_works_for_an_es256_passkey() {
     let r = w.book.get(&id).unwrap();
     assert_eq!(r.evidence.as_ref().unwrap().alg, "es256");
     recheck_stored(r).unwrap();
+}
+
+// ------------------------------------------------- the re-check's SHOULDs
+
+/// `text` as a plan proposal with its own hash.
+fn propose_own(w: &mut World, text: &str) -> Result<Proposed, ApprovalError> {
+    propose_bytes(w, &plan_hash(text.as_bytes()), text.as_bytes())
+}
+
+#[test]
+fn hidden_characters_never_reach_the_page() {
+    let mut w = world();
+    let hidden = [
+        '\u{202E}', // right-to-left override: "\u{202E}03" shows as "30"
+        '\u{202D}', '\u{2066}', '\u{2069}', '\u{200B}', // zero-width space
+        '\u{200D}', '\u{200E}', '\u{2028}', // line separator
+        '\u{2029}', '\u{2060}', '\u{FEFF}', '\u{00AD}', '\u{061C}',
+    ];
+    for h in hidden {
+        // in a plan value, key, device, action or why
+        let plans = [
+            format!(
+                r#"{{"device_ops":[{{"action":"set","args":{{"setting":"limit","to":"{h}03"}},"device":"inverter-a","op":"device","why":"w"}}]}}"#
+            ),
+            format!(
+                r#"{{"device_ops":[{{"action":"set","args":{{"li{h}mit":3}},"device":"inverter-a","op":"device","why":"w"}}]}}"#
+            ),
+            format!(
+                r#"{{"device_ops":[{{"action":"set","device":"inverter{h}-a","op":"device","why":"w"}}]}}"#
+            ),
+            format!(
+                r#"{{"device_ops":[{{"action":"s{h}et","device":"inverter-a","op":"device","why":"w"}}]}}"#
+            ),
+            format!(
+                r#"{{"device_ops":[{{"action":"set","device":"inverter-a","op":"device","why":"w{h}"}}]}}"#
+            ),
+        ];
+        for p in &plans {
+            assert_eq!(
+                propose_own(&mut w, p),
+                Err(ApprovalError::BadPlan),
+                "{:?}",
+                p
+            );
+        }
+        // in the summary, a short case field, a paragraph, a citation
+        let try_case = |w: &mut World, summary: &str, c: SafetyCase| {
+            propose(
+                &mut w.book,
+                &agent(),
+                MODEL,
+                ChangeClass::PowerEquipment,
+                &plan(1),
+                plan_text(1).as_bytes(),
+                summary,
+                &c,
+                &w.rng,
+                NOW,
+            )
+        };
+        assert_eq!(
+            try_case(&mut w, &format!("Set to {h}03 A"), case()),
+            Err(ApprovalError::BadSummary)
+        );
+        let mut c = case();
+        c.new_value = format!("3{h}0 A");
+        assert_eq!(
+            try_case(&mut w, "s", c),
+            Err(ApprovalError::BadCase("new_value"))
+        );
+        let mut c = case();
+        c.why = format!("line one\nline{h}two");
+        assert_eq!(try_case(&mut w, "s", c), Err(ApprovalError::BadCase("why")));
+        let mut c = case();
+        c.citations = vec![format!("man{h}ual")];
+        assert_eq!(
+            try_case(&mut w, "s", c),
+            Err(ApprovalError::BadCase("citations"))
+        );
+    }
+    // a secret split by a zero-width space is refused too (as hidden)
+    let mut c = case();
+    c.rollback = format!("use fos_at_{}\u{200B}{}", "A".repeat(20), "A".repeat(23));
+    assert!(
+        propose(
+            &mut w.book,
+            &agent(),
+            MODEL,
+            ChangeClass::PowerEquipment,
+            &plan(1),
+            plan_text(1).as_bytes(),
+            "s",
+            &c,
+            &w.rng,
+            NOW,
+        )
+        .is_err()
+    );
+    assert!(w.book.records.is_empty(), "nothing was recorded");
+    // a paragraph may still carry plain newlines, and ordinary non-ASCII
+    // text is fine
+    let mut c = case();
+    c.why = "Line one.\nLíne twö, 30 °C.".into();
+    assert!(
+        propose(
+            &mut w.book,
+            &agent(),
+            MODEL,
+            ChangeClass::PowerEquipment,
+            &plan(1),
+            plan_text(1).as_bytes(),
+            "s",
+            &c,
+            &w.rng,
+            NOW,
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn non_canonical_plan_bytes_are_refused() {
+    let mut w = world();
+    let not_canonical = [
+        // a repeated key: the parser keeps the last, the page would show 30
+        r#"{"device_ops":[{"action":"set","args":{"setting":"limit","to":20,"to":30},"device":"inverter-a","op":"device","why":"w"}]}"#.to_string(),
+        // other key order, spaces, a trailing newline, an escaped letter
+        plan_text(1).replace(
+            r#""from":40,"setting":"charge_current_limit""#,
+            r#""setting":"charge_current_limit","from":40"#,
+        ),
+        plan_text(1).replacen(':', ": ", 1),
+        format!("{}\n", plan_text(1)),
+        plan_text(1).replace("inverter-a", "inverter-\\u0061"),
+    ];
+    for t in &not_canonical {
+        assert_ne!(t, &plan_text(1));
+        assert_eq!(
+            propose_own(&mut w, t),
+            Err(ApprovalError::PlanNotCanonical),
+            "{t}"
+        );
+    }
+    assert!(w.book.records.is_empty());
+    assert_eq!(ApprovalError::PlanNotCanonical.code(), "plan_not_canonical");
+    // TRON's own canonical text of the same plan is accepted
+    let v: serde_json::Value = serde_json::from_str(&plan_text(1)).unwrap();
+    assert_eq!(flynnos_items::canon::canonical(&v), plan_text(1));
+    assert!(propose_own(&mut w, &plan_text(1)).is_ok());
+}
+
+#[test]
+fn two_names_for_one_value_are_refused() {
+    let mut w = world();
+    for t in [
+        r#"{"device_ops":[{"action":"set","args":{"setting":"limit","to":20,"value":30},"device":"inverter-a","op":"device","why":"w"}]}"#,
+        r#"{"device_ops":[{"action":"set","args":{"key":"mode","setting":"limit","to":20},"device":"inverter-a","op":"device","why":"w"}]}"#,
+    ] {
+        assert_eq!(propose_own(&mut w, t), Err(ApprovalError::BadPlan), "{t}");
+    }
+}
+
+// ------------------------------------------------------- deny is signed
+
+/// The phone signs record `id`'s challenge for `d`.
+fn sign_for(w: &mut World, id: &str, d: Decision, now: i64) -> Assertion {
+    let c = challenge_for(&w.book, id, &w.me, d, now).unwrap();
+    assert_eq!(c.user_verification, "required");
+    w.phone
+        .assert(&rp(), &b64::decode(&c.challenge_b64).unwrap())
+}
+
+fn submit_deny(
+    w: &mut World,
+    id: &str,
+    x: &Assertion,
+    now: i64,
+) -> Result<SignedDenial, ApprovalError> {
+    let r = deny_signed(
+        &mut w.book,
+        id,
+        &w.me,
+        &answer(x),
+        &rp(),
+        &w.st.passkeys,
+        now,
+    );
+    if let Ok(ok) = &r {
+        assert!(note_deny_use(&mut w.st, ok, now));
+    }
+    r
+}
+
+#[test]
+fn approve_and_deny_sign_different_challenges() {
+    let mut w = world();
+    let id = opened(&mut w, &plan(1), NOW);
+    let r = w.book.get(&id).unwrap().clone();
+    let nonce = r.nonce.clone().unwrap();
+    assert_ne!(
+        derive_decision_challenge(Decision::Approve, &r.plan_hash, &nonce),
+        derive_decision_challenge(Decision::Deny, &r.plan_hash, &nonce)
+    );
+    assert_eq!(
+        derive_challenge(&r.plan_hash, &nonce),
+        derive_decision_challenge(Decision::Approve, &r.plan_hash, &nonce)
+    );
+    // a "no" signature sent as "yes" is refused, and counted
+    let no = sign_for(&mut w, &id, Decision::Deny, NOW);
+    assert_eq!(
+        submit(&mut w, &id, &no, NOW),
+        Err(ApprovalError::Webauthn(WaError::ChallengeMismatch))
+    );
+    assert_eq!(state(&w, &id), ApprovalState::Opened);
+    assert_eq!(w.book.get(&id).unwrap().failures, 1);
+    // a "yes" signature sent as "no" is refused too
+    let yes = sign_for(&mut w, &id, Decision::Approve, NOW);
+    assert_eq!(
+        submit_deny(&mut w, &id, &yes, NOW),
+        Err(ApprovalError::Webauthn(WaError::ChallengeMismatch))
+    );
+    assert_eq!(state(&w, &id), ApprovalState::Opened);
+    // the real "no" denies it, and the passkey's counter moves on
+    let no = sign_for(&mut w, &id, Decision::Deny, NOW);
+    let d = submit_deny(&mut w, &id, &no, NOW).unwrap();
+    assert_eq!(d.id, id);
+    assert_eq!(state(&w, &id), ApprovalState::Denied);
+    assert!(w.book.get(&id).unwrap().evidence.is_none());
+    assert_eq!(w.st.passkeys[0].counter, d.new_counter);
+    // replayed, it is refused: the record is closed
+    assert_eq!(
+        submit_deny(&mut w, &id, &no, NOW),
+        Err(ApprovalError::WrongState(ApprovalState::Denied))
+    );
+    assert_eq!(
+        consume(&mut w.book, &id, &plan(1), NOW),
+        Err(ApprovalError::WrongState(ApprovalState::Denied))
+    );
+}
+
+#[test]
+fn a_signed_deny_needs_an_opened_record_in_its_window() {
+    let mut w = world();
+    // not opened yet: no nonce, no challenge
+    let id = propose_plan(&mut w, &plan(2), NOW);
+    assert_eq!(
+        challenge_for(&w.book, &id, &w.me, Decision::Deny, NOW),
+        Err(ApprovalError::WrongState(ApprovalState::Pending))
+    );
+    open(&mut w.book, &id, &w.me, &w.rng, NOW).unwrap();
+    let no = sign_for(&mut w, &id, Decision::Deny, NOW);
+    // too late
+    assert_eq!(
+        submit_deny(&mut w, &id, &no, NOW + OPENED_TTL_MS),
+        Err(ApprovalError::Expired)
+    );
+    assert_eq!(state(&w, &id), ApprovalState::Expired);
+}
+
+#[test]
+fn a_signed_deny_with_a_wrong_key_is_refused() {
+    let mut w = world();
+    let id = opened(&mut w, &plan(3), NOW);
+    let c = challenge_for(&w.book, &id, &w.me, Decision::Deny, NOW).unwrap();
+    let mut other = Authenticator::ed25519(9, b"approval-test-credential-01");
+    let x = other.assert(&rp(), &b64::decode(&c.challenge_b64).unwrap());
+    assert_eq!(
+        submit_deny(&mut w, &id, &x, NOW),
+        Err(ApprovalError::Webauthn(WaError::BadSignature))
+    );
+    assert_eq!(state(&w, &id), ApprovalState::Opened);
+}
+
+// ------------------------------------------------------ the approval device
+
+#[test]
+fn only_the_bound_session_is_the_approval_device() {
+    let w = world();
+    let owner = OwnerPath::from_local_owner_cli();
+    let mut d = DeviceBook::default();
+    // nothing bound: nobody is
+    assert_eq!(
+        device::require(&d, &w.st, &w.me),
+        Err(ApprovalError::NotApprovalDevice)
+    );
+    device::bind(&owner, &mut d, &w.st, w.me.session_id(), NOW).unwrap();
+    assert_eq!(device::require(&d, &w.st, &w.me), Ok(()));
+    // another session (the Mac, signed in with the same synced passkey) is not
+    let mut other = d.clone();
+    other.device.as_mut().unwrap().session_id = "ffffffffffff".into();
+    assert_eq!(
+        device::require(&other, &w.st, &w.me),
+        Err(ApprovalError::NotApprovalDevice)
+    );
+    // the session ended: refused
+    let mut ended = w.st.clone();
+    ended.sessions.clear();
+    assert_eq!(
+        device::require(&d, &ended, &w.me),
+        Err(ApprovalError::NotApprovalDevice)
+    );
+    assert_eq!(
+        ApprovalError::NotApprovalDevice.code(),
+        "not_approval_device"
+    );
 }

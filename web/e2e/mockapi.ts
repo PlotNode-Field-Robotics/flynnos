@@ -81,6 +81,87 @@ export interface MockState {
   indexGate: Promise<void> | null;
   /** Like indexGate, but only for pages after the first (a request with `after`). */
   laterPageGate: Promise<void> | null;
+  /** The physical OK page (Portal stage 11): one synthetic waiting approval. */
+  approvals: ApprovalMock;
+}
+
+export interface ApprovalMock {
+  /** The record GET /approvals lists and open answers with (null: nothing waits). */
+  record: ApprovalRecordMock | null;
+  /** This session is the approval device (false: the Mac). */
+  thisDevice: boolean;
+  /** The credential ids open names in allowCredentials (the session's own passkey). */
+  allow: string[];
+  /** The two challenges the last open handed out. */
+  challenge: { approve: string; deny: string } | null;
+  /** Every decision that reached the mock, with whether its client data was right. */
+  decided: { which: string; ok: boolean; why: string }[];
+}
+
+export interface ApprovalRecordMock {
+  id: string;
+  summary: string;
+  agent: string;
+  model: string;
+  class: string;
+  plan_short: string;
+  ops: { device: string; action: string; setting: string | null; from: unknown; to: unknown; args: Record<string, unknown>; why: string }[];
+  case: {
+    equipment: string;
+    setting: string;
+    old_value: string;
+    new_value: string;
+    why: string;
+    hazards: string;
+    rollback: string;
+    citations: string[];
+  };
+  state: string;
+  created_ms: number;
+  opened_ms: number | null;
+  expires_ms: number;
+}
+
+export const APPROVAL_ID = '0a0b0c0d.0e0f1011.12131415.16171819';
+
+/**
+ * A synthetic waiting approval whose plan sets the limit to 20 while the
+ * agent's summary and case say 30: the page must show 20 as what will run.
+ */
+export function approvalRecord(): ApprovalRecordMock {
+  return {
+    id: APPROVAL_ID,
+    summary: 'Set Inverter A charge current from 40 A to 30 A',
+    agent: 'code',
+    model: 'test-model-1',
+    class: 'power_equipment',
+    plan_short: '1234abcd5678',
+    ops: [
+      {
+        device: 'inverter-a',
+        action: 'set',
+        setting: 'charge_current_limit',
+        from: 40,
+        to: 20,
+        args: { from: 40, setting: 'charge_current_limit', to: 20 },
+        why: 'battery runs warm',
+      },
+    ],
+    case: {
+      equipment: 'Inverter A',
+      setting: 'battery charge current limit',
+      old_value: '40 A',
+      new_value: '30 A',
+      why: 'The synthetic battery bank runs warm in the afternoon.',
+      hazards: 'Slower charging on cloudy days.',
+      rollback: 'Set it back to 40 A.',
+      citations: ['Synthetic manual p. 12'],
+    },
+    state: 'pending',
+    created_ms: 1_760_000_000_000,
+    opened_ms: null,
+    expires_ms: 1_760_003_600_000,
+  };
 }
 
 export interface MockItem {
@@ -437,6 +518,7 @@ export function newState(over: Partial<MockState> = {}): MockState {
     pageSize: 0,
     indexGate: null,
     laterPageGate: null,
+    approvals: { record: null, thisDevice: true, allow: [], challenge: null, decided: [] },
     ...over,
   };
 }
@@ -575,6 +657,65 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
       if (!/^[A-Z]{1,3}-[0-9]{1,12}$/.test(id)) return json(route, 400, { error: 'bad_id' });
       const found = state.detail[id];
       return found ? json(route, 200, found) : json(route, 404, { error: 'not_found' });
+    }
+
+    // the physical OK page (Portal stage 11)
+    const act = /^\/approvals\/([^/]+)\/(open|approve|deny)$/.exec(path);
+    if (path === '/approvals' && req.method() === 'GET') {
+      if (await deny()) return;
+      const r = state.approvals.record;
+      return json(route, 200, {
+        pending: r ? [{ id: r.id, summary: r.summary, agent: r.agent, model: r.model, state: r.state, created_ms: r.created_ms, expires_ms: r.expires_ms }] : [],
+        device: { bound: true, this_device: state.approvals.thisDevice },
+      });
+    }
+    if (act && req.method() === 'POST') {
+      if (await deny()) return;
+      const a = state.approvals;
+      const [, id, what] = act;
+      if (!a.thisDevice) return json(route, 403, { error: 'not_approval_device' });
+      if (!a.record || a.record.id !== id) return json(route, 404, { error: 'not_found' });
+      if (what === 'open') {
+        if (a.record.state !== 'pending' && a.record.state !== 'opened') {
+          return json(route, 409, { error: 'wrong_state', state: a.record.state });
+        }
+        a.record.state = 'opened';
+        a.challenge = {
+          approve: b64(`synthetic-approve-${id}-0123456789abcdef`),
+          deny: b64(`synthetic-deny-${id}-0123456789abcdef`),
+        };
+        const opts = (challenge: string) => ({
+          challenge_id: id,
+          publicKey: {
+            challenge,
+            rpId: RP_ID,
+            timeout: 120_000,
+            userVerification: 'required',
+            allowCredentials: a.allow.map((c) => ({ type: 'public-key', id: c })),
+          },
+        });
+        return json(route, 200, { ok: true, approval: a.record, approve: opts(a.challenge.approve), deny: opts(a.challenge.deny) });
+      }
+      // approve or deny: the answer must be over that decision's own challenge
+      const x = (body as unknown as { assertion?: Record<string, string> }).assertion ?? {};
+      let why = '';
+      if (a.record.state !== 'opened') why = 'wrong_state';
+      else if (x.challenge_id !== id) why = 'bad_request';
+      else {
+        const cd = clientData(x.client_data_json ?? '');
+        const want = what === 'approve' ? a.challenge?.approve : a.challenge?.deny;
+        if (cd.type !== 'webauthn.get') why = 'wrong_type';
+        else if (cd.challenge !== want) why = 'wrong_challenge';
+        else if (!cd.origin.startsWith('http://localhost')) why = 'wrong_origin';
+        else if (!x.signature || !x.authenticator_data || !x.credential_id) why = 'no_signature';
+      }
+      a.decided.push({ which: what ?? '', ok: why === '', why });
+      if (why === 'wrong_state') return json(route, 409, { error: 'wrong_state', state: a.record.state });
+      if (why) return json(route, 401, { error: 'failed' });
+      a.record.state = what === 'approve' ? 'approved' : 'denied';
+      const done = a.record.state;
+      a.record = null;
+      return json(route, 200, { ok: true, state: done, usable_until_ms: what === 'approve' ? 1_760_000_300_000 : null });
     }
 
     switch (`${req.method()} ${path}`) {

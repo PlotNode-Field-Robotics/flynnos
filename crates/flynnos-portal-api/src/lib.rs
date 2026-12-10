@@ -20,6 +20,12 @@
 //! a link, re-check and revoke. Writes through the command route are stamped
 //! from the session ([`Commands`]); no request field names a writer.
 //!
+//! **The physical OK page (Portal stage 11).** `GET /api/v1/approvals` and
+//! `POST /api/v1/approvals/{id}/{open,approve,deny}` (`approvals`): an
+//! agent-proposed power-equipment change, shown from its stored plan bytes,
+//! approved or denied only from the bound approval device (Flynn's iPhone
+//! session) with a fresh Face ID answer over that decision's challenge.
+//!
 //! **Owner step-up (FT-466).** `POST /api/v1/owner/begin` and
 //! `POST /api/v1/owner/finish` (`owner`): a fresh passkey check, bound to one
 //! planned action, runs that action as the owner on the web. Only confirming
@@ -27,6 +33,9 @@
 
 #![forbid(unsafe_code)]
 
+mod approvals;
+#[cfg(test)]
+mod approvals_tests;
 mod auth;
 mod auth_routes;
 #[cfg(test)]
@@ -65,6 +74,7 @@ mod tiles;
 #[cfg(test)]
 mod tiles_tests;
 
+pub use approvals::{ApprovalFail, ApprovalList, DeviceStatus, OpenedApproval};
 pub use auth::{Audit, AuthError, Clock, PortalAuth, system_clock};
 pub use commands::{CommandReply, Commands, NoCommands, OwnerPlanned};
 pub use envelope::{CommandEnvelope, EnvelopeError, Mode};

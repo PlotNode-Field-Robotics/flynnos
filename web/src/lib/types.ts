@@ -313,3 +313,78 @@ export interface GithubStatus {
   repos: GithubRepo[];
   errors: { repo: string; error: string }[];
 }
+
+/** One device operation of a plan, parsed by the server from the stored plan bytes. */
+export interface PlanOpView {
+  device: string;
+  action: string;
+  /** Lifted from args (`setting`, else `key`), when the op carries one. */
+  setting: string | null;
+  from: unknown;
+  to: unknown;
+  /** The op's whole argument object: nothing the executor sends is hidden. */
+  args: Record<string, unknown>;
+  /** The op's own reason, as recorded in the plan. */
+  why: string;
+}
+
+/** The agent's written safety case (its words, shown beside the plan). */
+export interface SafetyCaseView {
+  equipment: string;
+  setting: string;
+  old_value: string;
+  new_value: string;
+  why: string;
+  hazards: string;
+  rollback: string;
+  citations: string[];
+}
+
+/** An opened approval (crates/flynnos-auth approval::ApprovalView). */
+export interface ApprovalView {
+  id: string;
+  summary: string;
+  agent: string;
+  model: string;
+  class: string;
+  /** The first 12 characters of the plan hash, to match by eye. */
+  plan_short: string;
+  ops: PlanOpView[];
+  case: SafetyCaseView;
+  state: string;
+  created_ms: number;
+  opened_ms: number | null;
+  expires_ms: number;
+}
+
+/** One row of GET /approvals: one line, no case text. */
+export interface PendingApproval {
+  id: string;
+  summary: string;
+  agent: string;
+  model: string;
+  state: string;
+  created_ms: number;
+  expires_ms: number;
+}
+
+/** GET /approvals. */
+export interface ApprovalsList {
+  pending: PendingApproval[];
+  device: { bound: boolean; this_device: boolean };
+}
+
+/** POST /approvals/{id}/open. */
+export interface OpenedApprovalReply {
+  ok: true;
+  approval: ApprovalView;
+  approve: RequestOptionsReply;
+  deny: RequestOptionsReply;
+}
+
+/** POST /approvals/{id}/approve and /deny. */
+export interface DecisionReply {
+  ok: true;
+  state: 'approved' | 'denied';
+  usable_until_ms: number | null;
+}

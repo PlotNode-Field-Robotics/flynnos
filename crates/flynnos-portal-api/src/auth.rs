@@ -87,11 +87,11 @@ pub struct Started {
 }
 
 pub struct PortalAuth {
-    dir: AuthDir,
-    store: PortalStore,
+    pub(crate) dir: AuthDir,
+    pub(crate) store: PortalStore,
     portal: Mutex<Portal>,
     rp: RelyingParty,
-    rng: Arc<dyn Rng>,
+    pub(crate) rng: Arc<dyn Rng>,
     clock: Clock,
     high: AtomicI64,
     proofs: Mutex<HashMap<String, VerifiedAssertion>>,
@@ -154,16 +154,16 @@ impl PortalAuth {
     }
 
     /// The time to hand the library: the highest reading so far.
-    fn now(&self) -> i64 {
+    pub(crate) fn now(&self) -> i64 {
         let t = (self.clock)();
         self.high.fetch_max(t, Ordering::SeqCst).max(t)
     }
 
-    fn note(&self, event: &str, detail: &str) {
+    pub(crate) fn note(&self, event: &str, detail: &str) {
         (self.audit)(event, detail);
     }
 
-    fn read(&self) -> Result<PortalState, AuthError> {
+    pub(crate) fn read(&self) -> Result<PortalState, AuthError> {
         self.store.read().map_err(|e| self.unavailable(&e))
     }
 

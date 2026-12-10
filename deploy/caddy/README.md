@@ -11,6 +11,7 @@
 - The build's hashed files are under `/_app/` and have their own handle: immutable caching, and a missing file is a 404, never `index.html`. Any other path with no file extension and no file is the app (a client-side route).
 - `/trial/` is a temporary handle for the Svelte trial (its own folder `/srv/flynnos-portal/trial`, its own page rules). It is removed before sign-in ships (FT-453); the app's service worker never touches it.
 - Headers use Caddy's deferred `>` form, so a proxied answer never carries one twice.
+- The approval page (`/approve/*`, Portal stage 11) gets its own, stricter rules (`(approve_csp)`: the same as below with `worker-src 'none'`), plus `X-Frame-Options: DENY` and `Cache-Control: no-store`. The service worker never answers for it.
 - The strict page rules are sent on every Portal response: `default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`. The web CI serves the built app with exactly this line (it reads it from the template) and fails on any `securitypolicyviolation`.
 
 ## Set up on ARCADE

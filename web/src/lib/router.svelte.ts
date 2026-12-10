@@ -10,7 +10,7 @@ export type NavView = (typeof NAV_VIEWS)[number];
 /** Screens reachable without a session: nothing else is. */
 export const OPEN_VIEWS = ['signin', 'enrol'] as const;
 
-export const VIEWS = [...NAV_VIEWS, ...OPEN_VIEWS, 'security', 'github', 'item', 'views'] as const;
+export const VIEWS = [...NAV_VIEWS, ...OPEN_VIEWS, 'security', 'github', 'item', 'views', 'approve'] as const;
 export type ViewId = (typeof VIEWS)[number];
 
 const PATHS: Record<ViewId, string> = {
@@ -25,6 +25,7 @@ const PATHS: Record<ViewId, string> = {
   github: '/github',
   item: '/i/<id>',
   views: '/views',
+  approve: '/approve/<id>',
 };
 
 export function isOpenView(v: ViewId | null): boolean {
@@ -39,8 +40,24 @@ export function itemIdOf(pathname: string): string | null {
   return ITEM_PATH.exec(pathname)?.[1] ?? null;
 }
 
+/**
+ * The path this document was loaded at. The approval page must be a document
+ * of its own (the server gives /approve/* stricter page rules and no worker),
+ * so a page that reaches it in place (back, forward, after sign-in) reloads.
+ */
+export const LOADED_PATH = location.pathname;
+
+/** The approval page (Portal stage 11): /approve/<record id>. */
+const APPROVE_PATH = /^\/approve\/([0-9a-f]{8}(?:\.[0-9a-f]{8}){3})$/;
+
+/** The record id in an approval path, or null. */
+export function approvalIdOf(pathname: string): string | null {
+  return APPROVE_PATH.exec(pathname)?.[1] ?? null;
+}
+
 function viewOf(pathname: string): ViewId | null {
   if (pathname.startsWith('/i/')) return 'item';
+  if (pathname.startsWith('/approve/')) return 'approve';
   for (const v of VIEWS) if (PATHS[v] === pathname) return v;
   return null;
 }
@@ -50,8 +67,14 @@ function read() {
   const view = viewOf(location.pathname);
   return {
     view,
-    // null with view 'item': the address is not a valid id (the page says not found)
-    id: view === 'item' ? itemIdOf(location.pathname) : null,
+    // null with view 'item' or 'approve': the address is not a valid id (the
+    // page says not found)
+    id:
+      view === 'item'
+        ? itemIdOf(location.pathname)
+        : view === 'approve'
+          ? approvalIdOf(location.pathname)
+          : null,
     sheet: sheet && /^[a-z-]{1,24}$/.test(sheet) ? sheet : null,
   };
 }
