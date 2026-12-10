@@ -44,12 +44,15 @@
       return;
     }
     pageState = 'loading';
-    ac = new AbortController();
+    const mine = new AbortController();
+    ac = mine;
     try {
-      page = await fetchGemPage(want.kind, want.slug, ac.signal);
+      const got = await fetchGemPage(want.kind, want.slug, mine.signal);
+      if (mine.signal.aborted) return;
+      page = got;
       pageState = 'idle';
     } catch (e) {
-      if (ac.signal.aborted) return;
+      if (mine.signal.aborted) return;
       pageState = e instanceof ApiFailure && e.status === 404 ? 'missing' : 'failed';
     }
   }

@@ -32,6 +32,7 @@ test('a page opens as safe Markdown, in the address, and back returns to the lis
   await expect(body.locator('li')).toHaveCount(2);
   // markup in the text stays characters
   await expect(body.locator('script')).toHaveCount(0);
+  await expect(body).toContainText('<script>');
   expect(await page.evaluate(() => (window as unknown as { __pwned?: number }).__pwned)).toBeUndefined();
   await page.getByRole('link', { name: 'All help pages' }).click();
   await expect(page.getByRole('heading', { name: 'Help', exact: true })).toBeVisible();

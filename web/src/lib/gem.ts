@@ -2,7 +2,7 @@
 // reads one. The server sends them from what it was built with; a name is only
 // ever put in the address after it matched this shape.
 
-import { getJson } from './api';
+import { ApiFailure, getJson } from './api';
 
 export interface GemRow {
   kind: string;
@@ -29,8 +29,8 @@ export function fetchGemList(signal?: AbortSignal): Promise<GemList> {
 }
 
 export function fetchGemPage(kind: string, slug: string, signal?: AbortSignal): Promise<GemPage> {
-  if (!NAME.test(kind) || !NAME.test(slug) || kind === '..' || slug === '..') {
-    return Promise.reject(new Error('bad name'));
+  if (!NAME.test(kind) || !NAME.test(slug) || kind === '.' || kind === '..' || slug === '.' || slug === '..') {
+    return Promise.reject(new ApiFailure(404, 'not_found'));
   }
   return getJson<GemPage>(`/gem/${kind}/${slug}`, signal);
 }
