@@ -342,7 +342,7 @@ mod tests {
             kind: kinds::BLOB_RECORDED,
             sv: 1,
             stream: 900_000,
-            sver: 1,
+            sver: u32::try_from(state.stream_seqs(900_000).len()).unwrap() + 1,
             label: 1,
             credential: false,
             basis: None,
@@ -429,7 +429,9 @@ mod tests {
         assert_eq!(r.exit_code(), 1);
         assert!(r.chain.is_none());
         let text = r.render();
-        assert!(text.contains("does not verify"), "{text}");
+        // the store's own frame check trips first on a flipped payload byte
+        assert!(text.contains("corrupt frame"), "{text}");
+        assert!(text.contains("chain: FAILED"), "{text}");
         assert!(text.contains("result: FAILED"), "{text}");
         assert!(text.contains("blobs: not checked"), "{text}");
         fs::remove_dir_all(&dir).unwrap();
