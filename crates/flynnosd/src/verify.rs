@@ -471,10 +471,12 @@ mod tests {
         let p = blob_path(&dir, &flipped);
         let mut b = fs::read(&p).unwrap();
         b[0] ^= 1; // same size, wrong bytes
+        fs::remove_file(&p).unwrap(); // stored blobs are read-only
         fs::write(&p, b).unwrap();
         let p = blob_path(&dir, &short);
         let mut b = fs::read(&p).unwrap();
         b.pop();
+        fs::remove_file(&p).unwrap(); // stored blobs are read-only
         fs::write(&p, b).unwrap();
         #[cfg(unix)]
         {
