@@ -43,6 +43,9 @@ mod hub;
 mod item;
 #[cfg(test)]
 mod item_tests;
+mod registry;
+#[cfg(test)]
+mod registry_tests;
 mod review;
 #[cfg(test)]
 mod review_tests;
@@ -66,6 +69,7 @@ pub use home::{CaughtUpError, DigestQuery, HomeSource, MAX_HOURS};
 pub use http::StatusCode;
 pub use hub::{Backlog, Hub, Notice};
 pub use item::{ItemAnswer, ItemSource};
+pub use registry::RegistrySource;
 pub use review::{
     ASK_PREFIX, DEFAULT_QUESTION, DEFAULT_REJECT_REASON, MAX_QUESTION_CHARS, MAX_REASON_CHARS,
     ReviewSource,

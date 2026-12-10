@@ -33,6 +33,7 @@
   import Security from './views/Security.svelte';
   import SignIn from './views/SignIn.svelte';
   import Simple from './views/Simple.svelte';
+  import Views from './views/Views.svelte';
 
   onMount(() => {
     // one place for "the server says sign in": any screen that gets a 401
@@ -199,6 +200,8 @@
       <Item />
     {:else if route.view === 'review'}
       <Review />
+    {:else if route.view === 'views'}
+      <Views />
     {:else}
       <div class="lost">
         <h1>Not found</h1>

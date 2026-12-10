@@ -162,11 +162,14 @@ test('a swipe right confirms, left rejects, up asks', async ({ page }) => {
     const box = await page.locator('[data-card]').boundingBox();
     if (!box) throw new Error('no card');
     const x = box.x + box.width / 2;
-    const y = box.y + 40;
+    // start mid-card so an upward drag stays inside the viewport (a pointer
+    // moved off the page is not delivered the same way in every browser)
+    const y = box.y + box.height / 2;
+    const ey = Math.max(y + dy, 8);
     await page.mouse.move(x, y);
     await page.mouse.down();
-    await page.mouse.move(x + dx / 2, y + dy / 2, { steps: 4 });
-    await page.mouse.move(x + dx, y + dy, { steps: 4 });
+    await page.mouse.move(x + dx / 2, (y + ey) / 2, { steps: 4 });
+    await page.mouse.move(x + dx, ey, { steps: 4 });
     await page.mouse.up();
   };
   await swipe(220, 10);

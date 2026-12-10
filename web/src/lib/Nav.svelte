@@ -16,9 +16,14 @@
 
   let { variant }: { variant: 'sidebar' | 'bar' } = $props();
 
-  // the Security, Review and GitHub pages live under More, so More stays lit there
+  // the Security, Review, Views and GitHub pages live under More, so More stays lit there
   const current = $derived(
-    route.view === 'security' || route.view === 'review' || route.view === 'github' ? 'more' : route.view,
+    route.view === 'security' ||
+      route.view === 'review' ||
+      route.view === 'views' ||
+      route.view === 'github'
+      ? 'more'
+      : route.view,
   );
 
   // Light as status (FT-263): the edge, the words and the badge all follow the
