@@ -976,6 +976,10 @@ where
     /// its own ledger write under a key derived from the apply's, so a retry
     /// of the apply with the same key finishes a release that did not land.
     pub(crate) fn apply(&self, args: &Value, who: &Ident) -> CallToolResult {
+        // "is this what you said?": a form to Flynn (FT-207), in its own call
+        if crate::forms::is_confirm_call(args) {
+            return self.confirm_words(args, who);
+        }
         if args.get("release_after") != Some(&json!(true)) {
             return self.apply_inner(args, who);
         }
@@ -1037,6 +1041,18 @@ where
     }
 
     pub(crate) fn apply_inner(&self, args: &Value, who: &Ident) -> CallToolResult {
+        self.apply_core(args, who, false)
+    }
+
+    /// [`Core::apply_inner`]; `form_answered` is true only for the one update
+    /// `confirm_words` makes after Flynn's yes, the only batch allowed to
+    /// carry the reserved form label.
+    pub(crate) fn apply_core(
+        &self,
+        args: &Value,
+        who: &Ident,
+        form_answered: bool,
+    ) -> CallToolResult {
         let op = "apply";
         let actor = match self.writer(op, who, true) {
             Ok(a) => a,
@@ -1058,6 +1074,12 @@ where
             let masked = self.check_placeholders(ops);
             if !masked.is_empty() {
                 return arg_refused(self.def(op), &masked);
+            }
+            if !form_answered && let Some(at) = crate::forms::reserved_label_at(ops) {
+                return arg_refused(
+                    self.def(op),
+                    &[crate::forms::reserved_label_problem(format!("/ops{at}"))],
+                );
             }
             // device ops: only reads apply without a plan
             if flynnos_tron::Tron::<S>::is_device_batch(ops) {
@@ -1509,6 +1531,10 @@ where
         let masked = self.check_placeholders(ops);
         if !masked.is_empty() {
             return masked;
+        }
+        // the label a form answer writes is the server's alone (FT-207)
+        if let Some(at) = crate::forms::reserved_label_at(ops) {
+            return vec![crate::forms::reserved_label_problem(format!("/ops{at}"))];
         }
         self.check_proposals(ops, who)
     }
