@@ -19,6 +19,7 @@ use crate::daemon::Runtime;
 use crate::logging;
 use crate::portal_find::{StoreIndex, refusal_reply};
 use crate::portal_home::StoreHome;
+use crate::portal_item::StoreItem;
 use crate::store::AUTH_DIR;
 use disc_store_file::FileStore;
 use flynnos_auth::AuthDir;
@@ -335,6 +336,8 @@ pub fn start(
             .with_loops(Arc::new(crate::portal_loops::StoreLoops::new(
                 rt.tron.reader(),
             )))
+            // the item page (stage 5): one item, read only
+            .with_items(Arc::new(StoreItem::new(rt.tron.reader())))
             // Home: the digest, the caught-up mark and the health strip (stage 3)
             .with_home(Arc::new(StoreHome::new(
                 Arc::clone(&rt.tron),

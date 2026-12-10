@@ -112,6 +112,22 @@ jobs:
           { echo '### GEM check'; echo '```'; cat gem-check.out; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
 
+  # Runbooks are skills (R9, FT-176): every skill folder (a folder with a
+  # SKILL.md, a runbook included) under docs/, plugins/ and skills/ is checked
+  # against the Agent Skills format, the flynnos-catalogue line and a secrets
+  # tripwire. Nothing here makes a procedure live.
+  skill-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo run --locked -q -p skill-check
+
   deny:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -267,7 +283,7 @@ jobs:
   # summary line); the check stays red because that job's tests did not run.
   ci:
     if: always()
-    needs: [fmt, clippy, test, deny, recur-serde, mcp-conformance, extension, web-changes, web]
+    needs: [fmt, clippy, test, skill-check, deny, recur-serde, mcp-conformance, extension, web-changes, web]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

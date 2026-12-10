@@ -143,6 +143,8 @@ pub struct ApiState {
     pub(crate) home: Option<Arc<dyn crate::home::HomeSource>>,
     /// Checkpoints and open loops behind `GET /api/v1/loops` (`None`: 501 after the gate).
     pub(crate) loops: Option<Arc<dyn crate::loops::LoopsSource>>,
+    /// One item for `GET /api/v1/items/{id}` (`None`: 501 after the gate).
+    pub(crate) items: Option<Arc<dyn crate::item::ItemSource>>,
     hub: Arc<Hub>,
     build: BuildInfo,
     streams: Arc<Semaphore>,
@@ -170,6 +172,7 @@ impl ApiState {
             tiles: None,
             home: None,
             loops: None,
+            items: None,
             hub,
             build,
             streams: Arc::new(Semaphore::new(MAX_STREAMS)),
@@ -219,6 +222,12 @@ impl ApiState {
     /// Where `GET /api/v1/loops` reads checkpoints and open loops from.
     pub fn with_loops(mut self, loops: Arc<dyn crate::loops::LoopsSource>) -> ApiState {
         self.loops = Some(loops);
+        self
+    }
+
+    /// Where `GET /api/v1/items/{id}` reads one item from.
+    pub fn with_items(mut self, items: Arc<dyn crate::item::ItemSource>) -> ApiState {
+        self.items = Some(items);
         self
     }
 
@@ -275,6 +284,8 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/home/health", any(crate::home::health))
         // checkpoints and open loops per project (stage 6): read only
         .route("/api/v1/loops", any(crate::loops::loops))
+        // the item page (stage 5): one item, same gate, read only
+        .route("/api/v1/items/{id}", any(crate::item::item))
         .route("/api/v1", any(gated_unknown))
         .route("/api/v1/{*rest}", any(api_rest))
         .route("/events", get(events))

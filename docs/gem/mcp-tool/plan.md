@@ -2,7 +2,7 @@
 id: plan
 kind: mcp-tool
 summary: Plan a batch of changes (preview, nothing is written)
-spec_hash: 95d7127756485ea6
+spec_hash: 081b00bf12fbd3fc
 ---
 
 # plan
@@ -41,3 +41,5 @@ Limits: one plan may hold at most 50 creates and 100 links (captures and merge-s
 Link example: `{"op":"link","from":"FT-5","type":"blocks","to":"FT-6"}`.
 
 Limits and in-plan versions (FT-404, FT-405): at most 50 creates and 100 links per plan. Only `capture` ops (and merge-safe readings) are left out of the create count; a plain `create` counts, even one shaped like a capture (a task with only subject, body, tags and parent). When a plan sends a version an item has not reached after an earlier op of the same plan wrote it (for example after a `tag` op, which takes no version), the refusal says "an earlier op in this plan writes FT-n" and what version to send, instead of blaming another writer; a real stale version still names who changed it and shows the range of versions since, never a backwards one. A stale plan's refusal has the same `conflict` shape as `apply` (see apply: write-result/0.2).
+
+`for_each` repeats one template per value, with `{i}`, `{value}` and `{prev}` filled in; the full syntax is the resource `flynn://guide/syntax`.
