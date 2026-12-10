@@ -23,7 +23,8 @@ use super::model::{
 };
 use super::{
     APPROVED_TTL_MS, CHALLENGE_TAG, KEEP_CLOSED_MS, MAX_APPROVE_TRIES, MAX_CITATION, MAX_CITATIONS,
-    MAX_LIVE, MAX_LONG_FIELD, MAX_SHORT_FIELD, MAX_SUMMARY, OPENED_TTL_MS, PENDING_TTL_MS,
+    MAX_LIVE, MAX_LONG_FIELD, MAX_PLAN_BYTES, MAX_SHORT_FIELD, MAX_SUMMARY, OPENED_TTL_MS,
+    PENDING_TTL_MS,
 };
 use crate::Rng;
 use crate::leak_scan::token_shaped;
@@ -34,6 +35,7 @@ use flynnos_webauthn::{
     verify_assertion,
 };
 use serde::Serialize;
+use serde_json::{Map, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ApprovalError {
@@ -73,6 +75,15 @@ pub enum ApprovalError {
     /// saw; wait for it to close (or ask Flynn to deny it) and propose
     /// again.
     ProposalChanged,
+    /// The plan bytes are over [`MAX_PLAN_BYTES`].
+    PlanTooLarge,
+    /// The plan bytes are not a device plan this page can show in full
+    /// (not UTF-8 JSON, not `{"device_ops": [...]}` of device ops, an
+    /// unknown key, or text that is control characters or token-shaped).
+    BadPlan,
+    /// The plan bytes do not hash to the plan hash (at propose time, or the
+    /// stored bytes were changed since).
+    PlanBytesMismatch,
 }
 
 impl ApprovalError {
@@ -95,6 +106,9 @@ impl ApprovalError {
             ApprovalError::NoEvidence => "no_evidence",
             ApprovalError::UnknownRiskCode => "unknown_risk_code",
             ApprovalError::ProposalChanged => "proposal_changed",
+            ApprovalError::PlanTooLarge => "plan_too_large",
+            ApprovalError::BadPlan => "bad_plan",
+            ApprovalError::PlanBytesMismatch => "plan_bytes_mismatch",
         }
     }
 }
@@ -243,6 +257,126 @@ fn tidy(book: &mut ApprovalBook, now: i64) {
     });
 }
 
+// ------------------------------------------------------------- the plan
+
+/// One device operation of the plan, parsed from the stored canonical bytes
+/// (never from the agent's summary or case).
+///
+/// `setting`, `from` and `to` are lifted out of `args` where the op carries
+/// them (`setting`, else `key`; `from`; `to`, else `value`), so the page can
+/// show "setting: from -> to" plainly. `args` is always the op's whole
+/// argument object, so nothing the executor will send is hidden.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PlanOp {
+    pub device: String,
+    pub action: String,
+    pub setting: Option<String>,
+    pub from: Option<Value>,
+    pub to: Option<Value>,
+    pub args: Value,
+    /// The op's own one-line reason, as TRON recorded it in the plan.
+    pub why: String,
+}
+
+/// A string safe to put on the page: non-empty, no control characters, not
+/// token-shaped.
+fn page_text(s: &str) -> bool {
+    !s.trim().is_empty() && !s.chars().any(char::is_control) && !token_shaped(s)
+}
+
+/// Every object key in `v` is safe page text, and every string value has no
+/// control characters and is not token-shaped (an empty value is allowed).
+fn page_safe(v: &Value) -> bool {
+    match v {
+        Value::String(s) => s.is_empty() || page_text(s),
+        Value::Array(a) => a.iter().all(page_safe),
+        Value::Object(m) => m.iter().all(|(k, x)| page_text(k) && page_safe(x)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => true,
+    }
+}
+
+/// One device op object of TRON's plan: `op` (always `"device"`),
+/// `device`, `action`, `why`, and an optional `args` object. Anything else
+/// is refused rather than left off the page.
+fn parse_op(o: &Value) -> Result<PlanOp, ApprovalError> {
+    let m: &Map<String, Value> = o.as_object().ok_or(ApprovalError::BadPlan)?;
+    if m.keys()
+        .any(|k| !["op", "device", "action", "args", "why"].contains(&k.as_str()))
+    {
+        return Err(ApprovalError::BadPlan);
+    }
+    if m.get("op").and_then(Value::as_str) != Some("device") {
+        return Err(ApprovalError::BadPlan);
+    }
+    let text = |k: &str| {
+        m.get(k)
+            .and_then(Value::as_str)
+            .filter(|s| page_text(s))
+            .map(str::to_string)
+            .ok_or(ApprovalError::BadPlan)
+    };
+    let (device, action, why) = (text("device")?, text("action")?, text("why")?);
+    let args = match m.get("args") {
+        None => Value::Object(Map::new()),
+        Some(a @ Value::Object(_)) if page_safe(a) => a.clone(),
+        Some(_) => return Err(ApprovalError::BadPlan),
+    };
+    let pick = |keys: &[&str]| keys.iter().find_map(|k| args.get(*k)).cloned();
+    let setting = match pick(&["setting", "key"]) {
+        None => None,
+        Some(Value::String(s)) => Some(s),
+        Some(_) => return Err(ApprovalError::BadPlan),
+    };
+    Ok(PlanOp {
+        device,
+        action,
+        setting,
+        from: pick(&["from"]),
+        to: pick(&["to", "value"]),
+        why,
+        args,
+    })
+}
+
+/// Parse canonical plan bytes into the ops the page shows. Does not check
+/// the hash; see [`plan_ops`].
+fn parse_plan(plan: &[u8]) -> Result<Vec<PlanOp>, ApprovalError> {
+    if plan.len() > MAX_PLAN_BYTES {
+        return Err(ApprovalError::PlanTooLarge);
+    }
+    let text = std::str::from_utf8(plan).map_err(|_| ApprovalError::BadPlan)?;
+    let v: Value = serde_json::from_str(text).map_err(|_| ApprovalError::BadPlan)?;
+    let top = v.as_object().ok_or(ApprovalError::BadPlan)?;
+    if top.len() != 1 {
+        return Err(ApprovalError::BadPlan);
+    }
+    let ops = top
+        .get("device_ops")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .ok_or(ApprovalError::BadPlan)?;
+    ops.iter().map(parse_op).collect()
+}
+
+/// The record's stored plan bytes still hash to its plan hash.
+pub(super) fn plan_intact(r: &Approval) -> Result<(), ApprovalError> {
+    if ct_eq(
+        super::plan_hash(r.plan.as_bytes()).as_bytes(),
+        r.plan_hash.as_bytes(),
+    ) {
+        Ok(())
+    } else {
+        Err(ApprovalError::PlanBytesMismatch)
+    }
+}
+
+/// The record's operations, parsed from its stored plan bytes after
+/// checking they still hash to its plan hash.
+fn plan_ops(r: &Approval) -> Result<Vec<PlanOp>, ApprovalError> {
+    plan_intact(r)?;
+    parse_plan(r.plan.as_bytes())
+}
+
 // ------------------------------------------------------------- the views
 
 /// One row of the pending list: the one-line summary, no case text.
@@ -259,6 +393,11 @@ pub struct PendingRow {
 
 /// What the approval page shows once opened. No nonce, no evidence, and
 /// only the first 12 characters of the plan hash (to match by eye).
+///
+/// `ops` is the exact change: the device operations parsed from the stored
+/// plan bytes, the same bytes the signature is bound to through the plan
+/// hash. The agent's `summary` and `case` are shown beside them, never in
+/// their place; where they disagree, `ops` is what will run.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ApprovalView {
     pub id: String,
@@ -267,6 +406,7 @@ pub struct ApprovalView {
     pub model: String,
     pub class: &'static str,
     pub plan_short: String,
+    pub ops: Vec<PlanOp>,
     pub case: SafetyCase,
     pub state: &'static str,
     pub created_ms: i64,
@@ -274,20 +414,21 @@ pub struct ApprovalView {
     pub expires_ms: i64,
 }
 
-fn view(r: &Approval) -> ApprovalView {
-    ApprovalView {
+fn view(r: &Approval) -> Result<ApprovalView, ApprovalError> {
+    Ok(ApprovalView {
         id: r.id.clone(),
         summary: r.summary.clone(),
         agent: r.proposed_by.agent.clone(),
         model: r.proposed_by.model.clone(),
         class: r.class.as_str(),
         plan_short: r.plan_hash.chars().take(12).collect(),
+        ops: plan_ops(r)?,
         case: r.case.clone(),
         state: r.state.as_str(),
         created_ms: r.created_ms,
         opened_ms: r.opened_ms,
         expires_ms: r.expires_ms,
-    }
+    })
 }
 
 /// The WebAuthn request options the page hands to
@@ -320,7 +461,13 @@ pub struct Proposed {
 /// An agent proposes a change that needs Flynn's physical OK.
 ///
 /// `origin` is the request's verified principal; `model` is the model the
-/// server has on record for that agent's session. The same proposer
+/// server has on record for that agent's session. `plan` is the canonical
+/// plan text TRON hashed into `plan_hash` (`{"device_ops": [...]}` in JCS
+/// form): it must hash to `plan_hash` exactly
+/// ([`ApprovalError::PlanBytesMismatch`]), be at most [`MAX_PLAN_BYTES`]
+/// ([`ApprovalError::PlanTooLarge`]) and parse as device ops the page can
+/// show in full ([`ApprovalError::BadPlan`]). It is stored in the record.
+/// The same proposer
 /// proposing the same `plan_hash` with the same summary and case while a
 /// record is still live gets that record's id back, not a second record;
 /// with a different summary or case it gets
@@ -332,6 +479,7 @@ pub fn propose(
     model: &str,
     class: ChangeClass,
     plan_hash: &str,
+    plan: &[u8],
     summary: &str,
     case: &SafetyCase,
     rng: &dyn Rng,
@@ -344,6 +492,15 @@ pub fn propose(
     if !plan_hash_ok(plan_hash) {
         return Err(ApprovalError::BadPlanHash);
     }
+    if plan.len() > MAX_PLAN_BYTES {
+        return Err(ApprovalError::PlanTooLarge);
+    }
+    if !ct_eq(super::plan_hash(plan).as_bytes(), plan_hash.as_bytes()) {
+        return Err(ApprovalError::PlanBytesMismatch);
+    }
+    parse_plan(plan)?;
+    // parse_plan checked it is UTF-8
+    let plan = String::from_utf8(plan.to_vec()).map_err(|_| ApprovalError::BadPlan)?;
     let summary = line(summary, MAX_SUMMARY).ok_or(ApprovalError::BadSummary)?;
     let case = clean_case(case)?;
     tidy(book, now);
@@ -378,6 +535,7 @@ pub fn propose(
         proposed_by: by,
         class,
         plan_hash: plan_hash.to_string(),
+        plan,
         summary,
         case,
         state: ApprovalState::Pending,
@@ -399,7 +557,8 @@ pub fn propose(
 /// Flynn opens the page. The first open makes the nonce and starts the
 /// [`OPENED_TTL_MS`] window; opening again inside the window shows the same
 /// record without extending it. An expired, approved, denied or used record
-/// never opens.
+/// never opens. A record whose stored plan bytes no longer hash to its plan
+/// hash (or no longer parse) never opens either, and is left as it was.
 pub fn open(
     book: &mut ApprovalBook,
     id: &str,
@@ -409,6 +568,9 @@ pub fn open(
 ) -> Result<ApprovalView, ApprovalError> {
     tidy(book, now);
     let i = find(book, id)?;
+    // the exact change first: never open a record whose page could not
+    // show the plan the signature binds
+    plan_ops(&book.records[i])?;
     let r = &mut book.records[i];
     match r.state {
         ApprovalState::Pending => {
@@ -421,7 +583,7 @@ pub fn open(
         ApprovalState::Expired => return Err(ApprovalError::Expired),
         s => return Err(ApprovalError::WrongState(s)),
     }
-    Ok(view(r))
+    view(r)
 }
 
 /// `SHA-256("flynnos-approval-v1" || 0x00 || plan_hash || 0x00 || nonce)`,
@@ -666,7 +828,8 @@ pub struct Consumed {
 
 /// The executor, right before running the change: succeeds only for an
 /// `approved` record, inside [`APPROVED_TTL_MS`] of the signature, whose
-/// plan hash is exactly the plan about to run. It marks the record `used`;
+/// plan hash is exactly the plan about to run, and whose stored plan bytes
+/// still hash to it. It marks the record `used`;
 /// a second call fails. Run it under the store lock
 /// ([`super::ApprovalStore::consume`]) so of two racing callers one wins.
 /// A refused call leaves the record as it was.
@@ -690,6 +853,7 @@ pub fn consume(
     if !ct_eq(r.plan_hash.as_bytes(), plan_hash.as_bytes()) {
         return Err(ApprovalError::PlanMismatch);
     }
+    plan_intact(r)?;
     let (Some(approved_ms), Some(ev)) = (r.approved_ms, r.evidence.as_ref()) else {
         return Err(ApprovalError::NoEvidence);
     };

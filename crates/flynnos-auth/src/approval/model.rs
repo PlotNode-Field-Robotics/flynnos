@@ -170,6 +170,13 @@ pub struct Approval {
     /// Lowercase hex SHA-256 of the canonical action bytes: the plan digest
     /// the executor will run (see [`super::plan_hash`]).
     pub plan_hash: String,
+    /// The canonical plan text itself (the bytes `plan_hash` is the SHA-256
+    /// of: TRON's `{"device_ops": [...]}` JCS text, at most
+    /// [`super::MAX_PLAN_BYTES`]). The page shows the operations parsed from
+    /// it, so Flynn sees the exact change he signs, not only the agent's
+    /// words. [`super::recheck`] and [`super::consume`] check it still
+    /// hashes to `plan_hash`.
+    pub plan: String,
     /// One line the page can show.
     pub summary: String,
     pub case: SafetyCase,
@@ -275,7 +282,8 @@ pub(super) mod tests {
       "created_ms": 1000,
       "proposed_by": {"agent": "code", "model": "test-model-1"},
       "class": "power_equipment",
-      "plan_hash": "1111111111111111111111111111111111111111111111111111111111111111",
+      "plan_hash": "c1b1692dce17d5a5514c8295d02fc1e7a1b44353c32f18491aacce7b4e4ca6e4",
+      "plan": "{\"device_ops\":[{\"action\":\"set\",\"args\":{\"from\":40,\"setting\":\"charge_current_limit\",\"to\":30},\"device\":\"inverter-a\",\"op\":\"device\",\"why\":\"battery runs warm\"}]}",
       "summary": "Set Inverter A charge current from 40 A to 30 A",
       "case": {
         "equipment": "Inverter A",
@@ -313,7 +321,8 @@ pub(super) mod tests {
       "created_ms": 5000,
       "proposed_by": {"agent": "remote-claude", "model": "test-model-2"},
       "class": "power_equipment",
-      "plan_hash": "3333333333333333333333333333333333333333333333333333333333333333",
+      "plan_hash": "9969cb3cb0c495ab0dd25fc5dc4a10c01cd4c74b6b19ec213e8cd15902204498",
+      "plan": "{\"device_ops\":[{\"action\":\"turn_off\",\"device\":\"charger-b\",\"op\":\"device\",\"why\":\"w\"}]}",
       "summary": "Turn Charger B off",
       "case": {
         "equipment": "Charger B", "setting": "output", "old_value": "on",
@@ -340,6 +349,9 @@ pub(super) mod tests {
         assert_eq!(b.records[0].state, ApprovalState::Used);
         assert_eq!(b.records[0].evidence.as_ref().unwrap().counter, 7);
         assert_eq!(b.records[1].class, ChangeClass::PowerEquipment);
+        for r in &b.records {
+            assert_eq!(super::super::plan_hash(r.plan.as_bytes()), r.plan_hash);
+        }
         let again = ApprovalBook::from_json(std::str::from_utf8(&b.to_json()).unwrap()).unwrap();
         assert_eq!(again, b);
     }
@@ -396,6 +408,16 @@ pub(super) mod tests {
             let cut = V1_FIXTURE.replace(field, "");
             assert!(ApprovalBook::from_json(&cut).is_err(), "no {field}");
         }
+    }
+
+    #[test]
+    fn a_record_without_its_plan_fails_closed() {
+        let field = r#""plan": "{\"device_ops\":[{\"action\":\"turn_off\",\"device\":\"charger-b\",\"op\":\"device\",\"why\":\"w\"}]}","#;
+        assert!(V1_FIXTURE.contains(field), "{field}");
+        let cut = V1_FIXTURE.replace(field, "");
+        assert!(ApprovalBook::from_json(&cut).is_err(), "no plan");
+        let null = V1_FIXTURE.replace(field, "\"plan\": null,");
+        assert!(ApprovalBook::from_json(&null).is_err(), "null plan");
     }
 
     #[test]

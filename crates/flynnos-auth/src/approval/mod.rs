@@ -46,6 +46,11 @@
 //! 8. The stored file fails closed on another format, a truncated file or
 //!    an unknown field.
 //! 9. Nothing returned for a page is token-shaped ([`crate::leak_scan`]).
+//! 10. The record holds the canonical plan bytes, which must hash to the
+//!     plan hash ([`propose`] refuses otherwise, and caps their size). The
+//!     page's operations are parsed from those bytes, never taken from the
+//!     agent's summary or case; [`open`], [`consume`] and [`recheck`] refuse
+//!     a record whose stored bytes no longer hash to its plan hash.
 //!
 //! [`PortalPrincipal`]: crate::portal_session::PortalPrincipal
 
@@ -60,8 +65,8 @@ pub use model::{
 };
 pub use service::{
     ApprovalAnswer, ApprovalChallenge, ApprovalError, ApprovalView, Approved, Consumed, PendingRow,
-    Proposed, approve, challenge, consume, deny, derive_challenge, list_pending, needs_approval,
-    note_passkey_use, open, propose,
+    PlanOp, Proposed, approve, challenge, consume, deny, derive_challenge, list_pending,
+    needs_approval, note_passkey_use, open, propose,
 };
 pub use store::ApprovalStore;
 
@@ -86,6 +91,8 @@ pub const MAX_SHORT_FIELD: usize = 120;
 pub const MAX_LONG_FIELD: usize = 2000;
 pub const MAX_CITATION: usize = 200;
 pub const MAX_CITATIONS: usize = 10;
+/// The canonical plan text a proposal carries, at most this many bytes.
+pub const MAX_PLAN_BYTES: usize = 16 * 1024;
 /// The domain tag of the derived challenge.
 pub const CHALLENGE_TAG: &str = "flynnos-approval-v1";
 

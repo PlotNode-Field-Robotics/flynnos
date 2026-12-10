@@ -104,9 +104,26 @@ fn case() -> SafetyCase {
     }
 }
 
-/// A synthetic plan's hash, as TRON would make it for its digest.
+/// A synthetic plan's canonical text, as TRON would hash it for its digest
+/// (JCS: keys sorted, no whitespace): set Inverter A's charge current limit
+/// from 40 to `n`.
+fn plan_text(n: u32) -> String {
+    format!(
+        r#"{{"device_ops":[{{"action":"set","args":{{"from":40,"setting":"charge_current_limit","to":{n}}},"device":"inverter-a","op":"device","why":"battery runs warm"}}]}}"#
+    )
+}
+
+/// That plan's hash, as TRON would make it for its digest.
 fn plan(n: u32) -> String {
-    plan_hash(format!(r#"{{"device_ops":[{{"device":"inverter-a","n":{n}}}]}}"#).as_bytes())
+    plan_hash(plan_text(n).as_bytes())
+}
+
+/// The plan text whose hash is `hash` (one of `plan(0..1000)`).
+fn plan_text_of(hash: &str) -> String {
+    (0..1000)
+        .map(plan_text)
+        .find(|t| plan_hash(t.as_bytes()) == hash)
+        .expect("a test plan hash")
 }
 
 fn propose_plan(w: &mut World, plan_hash: &str, now: i64) -> String {
@@ -116,6 +133,7 @@ fn propose_plan(w: &mut World, plan_hash: &str, now: i64) -> String {
         MODEL,
         ChangeClass::PowerEquipment,
         plan_hash,
+        plan_text_of(plan_hash).as_bytes(),
         "Set Inverter A charge current from 40 A to 30 A",
         &case(),
         &w.rng,
@@ -257,6 +275,7 @@ fn flynn_origin_is_refused_by_propose() {
             MODEL,
             ChangeClass::PowerEquipment,
             &plan(1),
+            plan_text(1).as_bytes(),
             "Set Inverter A charge current",
             &case(),
             &w.rng,
@@ -276,6 +295,7 @@ fn flynn_origin_is_refused_by_propose() {
             MODEL,
             ChangeClass::Ordinary,
             &plan(1),
+            plan_text(1).as_bytes(),
             "Restart the reader",
             &case(),
             &w.rng,
@@ -310,6 +330,7 @@ fn proposed_by_cannot_be_flynn() {
                 model,
                 ChangeClass::PowerEquipment,
                 &plan(1),
+                plan_text(1).as_bytes(),
                 "Set Inverter A charge current",
                 &case(),
                 &w.rng,
@@ -327,6 +348,7 @@ fn proposed_by_cannot_be_flynn() {
         MODEL,
         ChangeClass::PowerEquipment,
         &plan(1),
+        plan_text(1).as_bytes(),
         "Set Inverter A charge current",
         &case(),
         &w.rng,
@@ -351,6 +373,7 @@ fn no_case_no_record() {
             MODEL,
             ChangeClass::PowerEquipment,
             &plan(1),
+            plan_text(1).as_bytes(),
             "Set Inverter A charge current",
             &c,
             &w.rng,
@@ -408,6 +431,7 @@ fn no_case_no_record() {
             MODEL,
             ChangeClass::PowerEquipment,
             &plan(1),
+            plan_text(1).as_bytes(),
             "",
             &case(),
             &w.rng,
@@ -423,6 +447,7 @@ fn no_case_no_record() {
                 MODEL,
                 ChangeClass::PowerEquipment,
                 bad,
+                plan_text(1).as_bytes(),
                 "Set Inverter A charge current",
                 &case(),
                 &w.rng,
@@ -450,6 +475,7 @@ fn the_same_live_proposal_returns_the_same_record() {
         MODEL,
         ChangeClass::PowerEquipment,
         &plan(1),
+        plan_text(1).as_bytes(),
         "  Set Inverter A charge current from 40 A to 30 A ",
         &case(),
         &w.rng,
@@ -477,6 +503,7 @@ fn the_same_live_proposal_returns_the_same_record() {
             MODEL,
             ChangeClass::PowerEquipment,
             &plan(999),
+            plan_text(999).as_bytes(),
             "Set Inverter A charge current",
             &case(),
             &w.rng,
@@ -499,6 +526,7 @@ fn repropose(
         MODEL,
         ChangeClass::PowerEquipment,
         &plan(1),
+        plan_text(1).as_bytes(),
         summary,
         c,
         &w.rng,
@@ -779,6 +807,7 @@ fn approval_of_a_cannot_satisfy_b() {
         MODEL,
         ChangeClass::PowerEquipment,
         &plan(2),
+        plan_text(2).as_bytes(),
         "Set Inverter A charge current",
         &case(),
         &w.rng,
@@ -1050,6 +1079,286 @@ fn nothing_for_a_page_is_token_shaped() {
     assert!(list_pending(&w.book, &w.me, NOW + PENDING_TTL_MS).is_empty());
 }
 
+// ------------------------------------------------------------- the plan
+
+/// Propose `plan_hash` with these plan bytes (the agent's usual summary and
+/// case).
+fn propose_bytes(w: &mut World, plan_hash: &str, bytes: &[u8]) -> Result<Proposed, ApprovalError> {
+    propose(
+        &mut w.book,
+        &agent(),
+        MODEL,
+        ChangeClass::PowerEquipment,
+        plan_hash,
+        bytes,
+        "Set Inverter A charge current from 40 A to 30 A",
+        &case(),
+        &w.rng,
+        NOW,
+    )
+}
+
+#[test]
+fn plan_bytes_that_do_not_hash_to_the_plan_hash_are_refused() {
+    let mut w = world();
+    // another plan's bytes
+    assert_eq!(
+        propose_bytes(&mut w, &plan(1), plan_text(2).as_bytes()),
+        Err(ApprovalError::PlanBytesMismatch)
+    );
+    // the same plan, not in canonical form (a space, other key order)
+    let spaced = plan_text(1).replacen(':', ": ", 1);
+    assert_eq!(
+        propose_bytes(&mut w, &plan(1), spaced.as_bytes()),
+        Err(ApprovalError::PlanBytesMismatch)
+    );
+    let reordered = plan_text(1).replace(
+        r#""from":40,"setting":"charge_current_limit""#,
+        r#""setting":"charge_current_limit","from":40"#,
+    );
+    assert_ne!(reordered, plan_text(1));
+    assert_eq!(
+        propose_bytes(&mut w, &plan(1), reordered.as_bytes()),
+        Err(ApprovalError::PlanBytesMismatch)
+    );
+    // no bytes at all
+    assert_eq!(
+        propose_bytes(&mut w, &plan(1), b""),
+        Err(ApprovalError::PlanBytesMismatch)
+    );
+    assert!(w.book.records.is_empty(), "nothing was recorded");
+    assert_eq!(
+        ApprovalError::PlanBytesMismatch.code(),
+        "plan_bytes_mismatch"
+    );
+    // the matching bytes are stored as given
+    let id = propose_bytes(&mut w, &plan(1), plan_text(1).as_bytes())
+        .unwrap()
+        .id;
+    let r = w.book.get(&id).unwrap();
+    assert_eq!(r.plan, plan_text(1));
+    assert_eq!(plan_hash(r.plan.as_bytes()), r.plan_hash);
+}
+
+/// A device plan of exactly `len` bytes (padding one argument).
+fn padded_plan(len: usize) -> String {
+    let head = r#"{"device_ops":[{"action":"set","args":{"note":""#;
+    let tail = r#""},"device":"inverter-a","op":"device","why":"w"}]}"#;
+    let t = format!("{head}{}{tail}", "x".repeat(len - head.len() - tail.len()));
+    assert_eq!(t.len(), len);
+    t
+}
+
+#[test]
+fn an_oversized_plan_is_refused() {
+    let mut w = world();
+    let big = padded_plan(MAX_PLAN_BYTES + 1);
+    assert_eq!(
+        propose_bytes(&mut w, &plan_hash(big.as_bytes()), big.as_bytes()),
+        Err(ApprovalError::PlanTooLarge)
+    );
+    let huge = padded_plan(1024 * 1024);
+    assert_eq!(
+        propose_bytes(&mut w, &plan_hash(huge.as_bytes()), huge.as_bytes()),
+        Err(ApprovalError::PlanTooLarge)
+    );
+    assert!(w.book.records.is_empty());
+    assert_eq!(ApprovalError::PlanTooLarge.code(), "plan_too_large");
+    // exactly at the cap is fine
+    let edge = padded_plan(MAX_PLAN_BYTES);
+    let id = propose_bytes(&mut w, &plan_hash(edge.as_bytes()), edge.as_bytes())
+        .unwrap()
+        .id;
+    assert_eq!(w.book.get(&id).unwrap().plan.len(), MAX_PLAN_BYTES);
+}
+
+#[test]
+fn a_plan_the_page_cannot_show_in_full_is_refused() {
+    let mut w = world();
+    let token = format!("abc{}", "1a".repeat(20));
+    assert!(token_shaped(&token));
+    let bad = [
+        "not json".to_string(),
+        "[]".to_string(),
+        r#"{"device_ops":[]}"#.to_string(),
+        r#"{"device_ops":{}}"#.to_string(),
+        r#"{"device_ops":[{"action":"set","device":"inverter-a","op":"device","why":"w"}],"x":1}"#
+            .to_string(),
+        r#"{"ops":[{"action":"set","device":"inverter-a","op":"device","why":"w"}]}"#.to_string(),
+        // an op that is not a device op, or has an unknown key
+        r#"{"device_ops":[{"action":"set","device":"inverter-a","op":"create","why":"w"}]}"#
+            .to_string(),
+        r#"{"device_ops":[{"action":"set","device":"inverter-a","extra":1,"op":"device","why":"w"}]}"#
+            .to_string(),
+        // a required text missing or empty, args not an object
+        r#"{"device_ops":[{"action":"set","op":"device","why":"w"}]}"#.to_string(),
+        r#"{"device_ops":[{"action":"","device":"inverter-a","op":"device","why":"w"}]}"#
+            .to_string(),
+        r#"{"device_ops":[{"action":"set","device":"inverter-a","op":"device"}]}"#.to_string(),
+        r#"{"device_ops":[{"action":"set","args":[1],"device":"inverter-a","op":"device","why":"w"}]}"#
+            .to_string(),
+        // a setting that is not text
+        r#"{"device_ops":[{"action":"set","args":{"setting":7},"device":"inverter-a","op":"device","why":"w"}]}"#
+            .to_string(),
+        // control characters or a pasted secret anywhere
+        r#"{"device_ops":[{"action":"set","args":{"to":"a
+b"},"device":"inverter-a","op":"device","why":"w"}]}"#
+            .to_string(),
+        format!(
+            r#"{{"device_ops":[{{"action":"set","args":{{"to":"{token}"}},"device":"inverter-a","op":"device","why":"w"}}]}}"#
+        ),
+        format!(
+            r#"{{"device_ops":[{{"action":"set","device":"inverter-a","op":"device","why":"{token}"}}]}}"#
+        ),
+    ];
+    for b in &bad {
+        assert_eq!(
+            propose_bytes(&mut w, &plan_hash(b.as_bytes()), b.as_bytes()),
+            Err(ApprovalError::BadPlan),
+            "{b}"
+        );
+    }
+    let not_utf8 = b"{\"device_ops\":[\xff]}";
+    assert_eq!(
+        propose_bytes(&mut w, &plan_hash(not_utf8), not_utf8),
+        Err(ApprovalError::BadPlan)
+    );
+    assert!(w.book.records.is_empty());
+    assert_eq!(ApprovalError::BadPlan.code(), "bad_plan");
+}
+
+#[test]
+fn the_page_shows_the_plan_bytes_not_the_agents_words() {
+    let mut w = world();
+    // the agent's summary and case say 40 A -> 30 A; the plan sets 20
+    let id = opened(&mut w, &plan(20), NOW);
+    let r = w.book.get(&id).unwrap();
+    assert_eq!(r.case.new_value, "30 A");
+    let view = open(&mut w.book, &id, &w.me, &w.rng, NOW).unwrap();
+    assert_eq!(
+        view.ops,
+        vec![PlanOp {
+            device: "inverter-a".into(),
+            action: "set".into(),
+            setting: Some("charge_current_limit".into()),
+            from: Some(serde_json::json!(40)),
+            to: Some(serde_json::json!(20)),
+            args: serde_json::json!({"from": 40, "setting": "charge_current_limit", "to": 20}),
+            why: "battery runs warm".into(),
+        }]
+    );
+    // the agent's words are shown beside the ops, unchanged, never in their
+    // place
+    assert_eq!(
+        view.summary,
+        "Set Inverter A charge current from 40 A to 30 A"
+    );
+    assert_eq!(view.case, case());
+    let v = serde_json::to_value(&view).unwrap();
+    assert_eq!(v["ops"][0]["to"], 20);
+    assert_eq!(v["ops"][0]["from"], 40);
+    assert_eq!(v["ops"][0]["setting"], "charge_current_limit");
+    assert_eq!(v["ops"][0]["device"], "inverter-a");
+    assert!(scan_json(&v).is_empty(), "{:?}", scan_json(&v));
+
+    // `key`/`value` ops (and ops without from or args) show what they have,
+    // several ops in order
+    let two = concat!(
+        r#"{"device_ops":[{"action":"set","args":{"key":"mode","value":"eco"},"device":"charger-b","op":"device","why":"w"},"#,
+        r#"{"action":"turn_off","device":"charger-b","op":"device","why":"w"}]}"#
+    );
+    let id = propose_bytes(&mut w, &plan_hash(two.as_bytes()), two.as_bytes())
+        .unwrap()
+        .id;
+    let view = open(&mut w.book, &id, &w.me, &w.rng, NOW).unwrap();
+    assert_eq!(view.ops.len(), 2);
+    assert_eq!(view.ops[0].setting.as_deref(), Some("mode"));
+    assert_eq!(view.ops[0].from, None);
+    assert_eq!(view.ops[0].to, Some(serde_json::json!("eco")));
+    assert_eq!(view.ops[1].action, "turn_off");
+    assert_eq!(view.ops[1].setting, None);
+    assert_eq!(view.ops[1].to, None);
+    assert_eq!(view.ops[1].args, serde_json::json!({}));
+}
+
+#[test]
+fn the_plan_bytes_survive_the_round_trip() {
+    let p = tmp();
+    let store = ApprovalStore::new(AuthDir::open(&p).unwrap());
+    let mut w = world();
+    let id = propose_plan(&mut w, &plan(20), NOW);
+    let book = w.book.clone();
+    store.update(|b| *b = book).unwrap();
+    let back = store.read().unwrap();
+    assert_eq!(back.records, w.book.records);
+    assert_eq!(back.get(&id).unwrap().plan, plan_text(20));
+    // and the page reads the same ops from the loaded record
+    let mut loaded = back.clone();
+    let from_disk = open(&mut loaded, &id, &w.me, &w.rng, NOW).unwrap();
+    let in_memory = open(&mut w.book, &id, &w.me, &w.rng, NOW).unwrap();
+    assert_eq!(from_disk.ops, in_memory.ops);
+    assert_eq!(from_disk.ops[0].to, Some(serde_json::json!(20)));
+    let _ = std::fs::remove_dir_all(p.parent().unwrap());
+}
+
+#[test]
+fn tampered_plan_bytes_fail_recheck_consume_and_open() {
+    let mut w = world();
+    let id = approved(&mut w, &plan(1), NOW);
+    let key = w.phone.public_key();
+    let good = w.book.get(&id).unwrap().clone();
+    recheck(&good, &key).unwrap();
+    recheck_stored(&good).unwrap();
+    // another value, one changed byte, a trailing space, nothing at all
+    let edits = [
+        plan_text(2),
+        plan_text(1).replace("inverter-a", "inverter-b"),
+        format!("{} ", plan_text(1)),
+        String::new(),
+    ];
+    for bytes in &edits {
+        let mut r = good.clone();
+        r.plan = bytes.clone();
+        assert_eq!(
+            recheck(&r, &key),
+            Err(ApprovalError::PlanBytesMismatch),
+            "{bytes}"
+        );
+        assert_eq!(
+            recheck_stored(&r),
+            Err(ApprovalError::PlanBytesMismatch),
+            "{bytes}"
+        );
+        // and it survives the store's JSON round trip as tampered
+        let mut book = w.book.clone();
+        book.records[0].plan = bytes.clone();
+        let back = ApprovalBook::from_json(std::str::from_utf8(&book.to_json()).unwrap()).unwrap();
+        assert_eq!(
+            recheck_stored(back.get(&id).unwrap()),
+            Err(ApprovalError::PlanBytesMismatch)
+        );
+        // the executor is refused and the record is left as it was
+        assert_eq!(
+            consume(&mut book, &id, &plan(1), NOW),
+            Err(ApprovalError::PlanBytesMismatch)
+        );
+        assert_eq!(book.get(&id).unwrap().state, ApprovalState::Approved);
+    }
+    // a pending record with tampered bytes never opens, and stays pending
+    let p = propose_plan(&mut w, &plan(3), NOW);
+    let i = w.book.records.iter().position(|r| r.id == p).unwrap();
+    w.book.records[i].plan = plan_text(4);
+    assert_eq!(
+        open(&mut w.book, &p, &w.me, &w.rng, NOW),
+        Err(ApprovalError::PlanBytesMismatch)
+    );
+    assert_eq!(state(&w, &p), ApprovalState::Pending);
+    assert!(w.book.get(&p).unwrap().nonce.is_none());
+    // the untouched record still checks and is used once
+    assert_eq!(w.book.get(&id).unwrap(), &good);
+    consume(&mut w.book, &id, &plan(1), NOW).unwrap();
+}
+
 // ------------------------------------------------------------- evidence
 
 fn tamper(field: &mut String, at: usize, f: impl FnOnce(&mut Vec<u8>, usize)) {
@@ -1134,13 +1443,19 @@ fn recheck_passes_on_good_evidence_and_fails_on_any_tampered_byte() {
         );
     }
 
-    // the record's own binding: another plan hash or nonce fails
+    // the record's own binding: another plan hash or nonce fails (another
+    // plan hash with its own matching bytes: the signature does not cover
+    // it; another plan hash alone: the stored bytes no longer match)
     let mut r = good.clone();
     r.plan_hash = plan(2);
+    r.plan = plan_text(2);
     assert_eq!(
         recheck(&r, &key),
         Err(ApprovalError::Webauthn(WaError::ChallengeMismatch))
     );
+    let mut r = good.clone();
+    r.plan_hash = plan(2);
+    assert_eq!(recheck(&r, &key), Err(ApprovalError::PlanBytesMismatch));
     let mut r = good.clone();
     r.nonce = Some("0".repeat(64));
     assert!(recheck(&r, &key).is_err());

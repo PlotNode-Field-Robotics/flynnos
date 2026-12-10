@@ -5,11 +5,12 @@
 //! depend on the moment: the signature over
 //! `authenticatorData || SHA-256(clientDataJSON)` with the passkey's public
 //! key, the challenge (derived again from the stored plan hash and nonce),
-//! the type, origin and RP ID hash, the UP and UV flags and the counter. No
+//! the type, origin and RP ID hash, the UP and UV flags and the counter, and
+//! that the stored plan bytes still hash to the plan hash. No
 //! clock: expiry and counter ordering were judged when it was approved.
 
 use super::model::Approval;
-use super::service::{ApprovalError, derive_challenge};
+use super::service::{ApprovalError, derive_challenge, plan_intact};
 use crate::secret::ct_eq;
 use flynnos_webauthn::{Error, PublicKey, RelyingParty, authdata, b64, client_data};
 
@@ -32,9 +33,12 @@ pub fn recheck_stored(record: &Approval) -> Result<(), ApprovalError> {
 /// Re-verify `record`'s evidence with the public key of the passkey it
 /// names (`evidence.credential_id`). `Ok` means: this key signed, with user
 /// verification, an assertion over exactly this record's plan hash and
-/// nonce, for this relying party.
+/// nonce, for this relying party, and the plan bytes stored in the record
+/// still hash to that plan hash
+/// ([`ApprovalError::PlanBytesMismatch`] otherwise).
 pub fn recheck(record: &Approval, key: &PublicKey) -> Result<(), ApprovalError> {
     let ev = record.evidence.as_ref().ok_or(ApprovalError::NoEvidence)?;
+    plan_intact(record)?;
     let nonce = record.nonce.as_deref().ok_or(ApprovalError::NoEvidence)?;
     let auth_raw = b64::decode(&ev.authenticator_data).ok_or(Error::BadAuthData)?;
     let client_raw = b64::decode(&ev.client_data_json).ok_or(Error::BadClientData)?;
