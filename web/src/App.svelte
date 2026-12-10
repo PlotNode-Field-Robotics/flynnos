@@ -178,8 +178,8 @@
     </div>
   {/if}
   <main id="main" class="main">
-    <FollowBar />
     <div class="top">
+      <FollowBar />
       <Toolbar label="Everywhere" ids={['palette.open']} />
     </div>
     {#if route.view === 'home'}
@@ -227,7 +227,9 @@
 
   .top {
     display: flex;
-    justify-content: flex-end;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-2);
     margin-bottom: var(--sp-3);
   }
 

@@ -48,7 +48,8 @@
     align-items: center;
     justify-content: space-between;
     gap: var(--sp-2);
-    margin-bottom: var(--sp-3);
+    flex: 1 1 auto;
+    min-width: 0;
     padding: var(--sp-1) var(--sp-1) var(--sp-1) var(--sp-3);
     border: 1px solid var(--live);
     border-radius: var(--radius);

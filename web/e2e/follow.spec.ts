@@ -130,14 +130,14 @@ test('typed text holds the tab still: the marker offers Open, and Not now drops 
   await expect(page).toHaveURL(/\/capture$/);
 });
 
-test('a page Flynn must not be moved from only offers the show', async ({ page }) => {
+test('a page Flynn must not be moved from shows nothing and does not move', async ({ page }) => {
   const state = await openShell(page, '/security', FAST);
   await expect(page.getByRole('heading', { level: 1, name: 'Security' })).toBeVisible();
   state.events.push(show('/github', 'Open pull requests', 1));
-  await expect(bar(page)).toContainText('Claude showed you Open pull requests');
+  await page.waitForTimeout(300);
+  await expect(bar(page)).not.toContainText('Claude showed you');
+  await expect(bar(page).getByRole('button', { name: 'Open', exact: true })).toHaveCount(0);
   await expect(page).toHaveURL(/\/security$/);
-  await bar(page).getByRole('button', { name: 'Open', exact: true }).click();
-  await expect(page).toHaveURL(/\/github$/);
 });
 
 test('a show of the page already open says so and adds no step', async ({ page }) => {
