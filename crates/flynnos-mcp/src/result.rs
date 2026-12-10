@@ -29,6 +29,7 @@ pub const CODES: &[&str] = &[
     "not_supported",
     "payload_too_large",
     "orient_required",
+    "not_on_this_door",
 ];
 
 /// What to call next after a code. `args` is a hint, not a promise.

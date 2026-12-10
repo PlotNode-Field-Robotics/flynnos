@@ -10,6 +10,7 @@
   import { connectEvents } from './lib/events';
   import { startQueue } from './lib/captureQueue.svelte';
   import { registerGlobalActions } from './lib/globalActions';
+  import { lightNow, paintChrome, refreshLight, startLight } from './lib/light.svelte';
   import { clearIndex, syncIndex } from './lib/localIndex.svelte';
   import { closeSheet, goTo, here, hrefFor, isOpenView, linkClick, redirect, route } from './lib/router.svelte';
   import {
@@ -89,6 +90,26 @@
       wasOut = false;
       void clearIndex().then(() => syncIndex());
     }
+  });
+
+  // Light as status (FT-263): while signed in, the tab icon, the tab title and
+  // the status-bar tint follow what Home's own routes say. The ask lives here so
+  // it works on every screen, not only on Home.
+  $effect(() => {
+    if (!signedIn) return;
+    return startLight();
+  });
+  $effect(() => {
+    if (!signedIn) return;
+    return paintChrome(lightNow());
+  });
+  $effect(() => {
+    const seq = status.lastSeq;
+    if (!signedIn || seq === null) return;
+    const t = setTimeout(() => {
+      if (document.visibilityState === 'visible') void refreshLight();
+    }, 800);
+    return () => clearTimeout(t);
   });
 
   // Back online: catch up.
