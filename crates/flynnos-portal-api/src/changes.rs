@@ -18,6 +18,14 @@
 //!   what. Undoing an undo is whatever TRON allows (an undo is a receipt like
 //!   any other and is listed the same way).
 //!
+//! **Neither `v` nor "it is listed" is authorisation.** They only make sure the
+//! person acts on what they were shown. Whether the undo happens is TRON's
+//! decision at apply time (writer or owner, the window, every item's version);
+//! a stale or replayed click is refused there as well. A retry of an undo that
+//! already went through finds the row changed (`changed_since_listed`, worded
+//! so that it does not claim someone else moved it); TRON replays the same
+//! idempotency key without writing twice.
+//!
 //! The data comes from a [`ChangeSource`] the daemon supplies; this crate has
 //! no ledger. Without one the routes answer 501 after the gate. The origin
 //! check ran in the guard layer before any of this.
@@ -56,7 +64,9 @@ pub trait ChangeSource: Send + Sync + 'static {
     fn list(&self, who: &Stamp) -> Value;
     /// Whether `who` may be offered undo of `receipt` (`rc-N`) as it was
     /// listed under version `v`. `Ok` only when it is in the list now with
-    /// that very version and TRON's own checks would let it through.
+    /// that very version and TRON's own checks would let it through. This is
+    /// a guard against acting on a stale page, not an authorisation: TRON
+    /// decides again when the undo is applied.
     fn check(&self, who: &Stamp, receipt: &str, v: &str) -> Result<(), ChangeRefusal>;
 }
 

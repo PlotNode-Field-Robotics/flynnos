@@ -8,6 +8,7 @@ export type UndoCode =
   | 'too_late'
   | 'not_permitted'
   | 'not_supported'
+  | 'touches_hidden'
   | 'already_undone'
   | 'not_undoable';
 

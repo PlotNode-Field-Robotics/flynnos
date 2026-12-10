@@ -26,6 +26,18 @@
 //!   any. A row whose items moved on, or that was undone, has a new `v`, so
 //!   an undo click made on a stale page is a conflict, not a surprise.
 //!
+//! **Neither `v` nor "it is listed" is authorisation.** They only make sure the
+//! person is acting on what they were shown. The decision to undo is TRON's,
+//! made again at apply time (writer or owner, the window, every item's
+//! version); a stale or replayed click is refused there too.
+//!
+//! What a row may say is limited the way the item page limits it: a reason is
+//! free text, so it is sent only from a write that ties reasons to items
+//! (`reasons_at`), only for items that are shown (not a hidden kind, not
+//! voided), and only when the change touched plain, known fields. A change
+//! set that also touched a hidden record (a person) is described by its shown
+//! items only and offers no Undo here.
+//!
 //! The undo itself is not here: the route checks with [`ChangeSource::check`]
 //! (the receipt must be in the list now, with the `v` the person saw) and
 //! then runs one `undo` op through the same runner as every Portal write, so
@@ -35,7 +47,8 @@ use crate::portal_find::{HIDDEN_KINDS, TITLE_FIELDS, clip, plain_str};
 use flynnos_auth::portal_session::{Principal as WhoPrincipal, Stamp};
 use flynnos_items::ids::display;
 use flynnos_items::model::{Event, JournalRec, View};
-use flynnos_items::schema::Schema;
+use flynnos_items::schema::{FieldType, KindSpec, Schema};
+use flynnos_items::store::reasons_of;
 use flynnos_portal_api::{ChangeRefusal, ChangeSource, StatusCode};
 use flynnos_tron::{Principal, Tron, UNDO_WINDOW_MS};
 use serde_json::{Value, json};
@@ -119,19 +132,73 @@ fn covered(ev: &Event) -> bool {
     )
 }
 
-/// The reasons recorded with a batch, joined; `None` when none was given.
-fn why_of(j: &JournalRec) -> Option<String> {
-    let mut seen: Vec<&str> = Vec::new();
-    for r in j
-        .blob
-        .get("reasons")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flat_map(|m| m.values())
-        .filter_map(Value::as_str)
-    {
-        if !seen.contains(&r) {
-            seen.push(r);
+/// Does this type, or anything inside it, carry the sensitive mark? (The same
+/// rule the item page uses: a reason is free text and may quote the value.)
+fn holds_sensitive(ty: &FieldType) -> bool {
+    match ty {
+        FieldType::Sensitive(_) => true,
+        FieldType::Object { fields } => fields.iter().any(|f| holds_sensitive(&f.ty)),
+        FieldType::List { item, .. } => holds_sensitive(item),
+        FieldType::OneOf(options) => options.iter().any(holds_sensitive),
+        _ => false,
+    }
+}
+
+/// Is `name` a field of `spec` that is known and not sensitive anywhere inside?
+fn plain_field(spec: &KindSpec, name: &str) -> bool {
+    spec.field(name).is_some_and(|f| !holds_sensitive(&f.ty))
+}
+
+/// May the reasons given for this change of an item be shown? Only when
+/// everything the change touched is a plain, known field. A kind change, a
+/// link record or anything else unknown says no.
+fn reasons_ok(spec: Option<&KindSpec>, ev: &Event) -> bool {
+    let Some(spec) = spec else { return false };
+    match ev {
+        Event::Created { .. }
+        | Event::Moved { .. }
+        | Event::Closed { .. }
+        | Event::Reopened { .. } => true,
+        Event::Patched { set, unset, .. } => {
+            set.keys().chain(unset.iter()).all(|k| plain_field(spec, k))
+        }
+        Event::Tagged { .. } => plain_field(spec, "tags"),
+        _ => false,
+    }
+}
+
+/// The reasons recorded with a batch that may be shown, joined; `None` when
+/// there are none. A reason is free text: it is sent only
+///
+/// * from a record that ties reasons to items (`reasons_at`; an older write
+///   has one pool of reasons that cannot be told apart, so none is sent),
+/// * for an item that is shown (not a hidden kind, not voided), and
+/// * when everything that item's change touched is a plain, known field.
+fn why_of(
+    schema: &dyn Schema,
+    j: &JournalRec,
+    shown: &[(u64, &flynnos_items::model::ItemState)],
+) -> Option<String> {
+    if !j.blob.get("reasons_at").is_some_and(Value::is_object) {
+        return None;
+    }
+    let mut seen: Vec<String> = Vec::new();
+    for (id, it) in shown {
+        let spec = schema.kind(&it.kind);
+        let ok = it
+            .history
+            .iter()
+            .rev()
+            .take_while(|h| h.seq >= j.first_seq)
+            .filter(|h| h.meta.rc == j.no)
+            .all(|h| reasons_ok(spec, &h.ev));
+        if !ok {
+            continue;
+        }
+        for r in reasons_of(&j.blob, *id) {
+            if !seen.contains(&r) {
+                seen.push(r);
+            }
         }
     }
     (!seen.is_empty()).then(|| clip(&seen.join("; "), MAX_WHY))
@@ -159,12 +226,22 @@ fn row_of(
     {
         return None;
     }
-    // the touched items that may be shown, with what this batch did to each
+    // the touched items that may be shown, with what this batch did to each;
+    // actions come from shown items only. A hidden kind (a person record)
+    // among the touched items is never described, and blocks undo here.
     let mut shown: Vec<(u64, &flynnos_items::model::ItemState)> = Vec::new();
     let mut actions: Vec<&'static str> = Vec::new();
     let mut all_covered = true;
+    let mut touched_hidden = false;
     for id in j.touched.keys() {
         let Some(it) = v.items.get(id) else { continue };
+        if HIDDEN_KINDS.contains(&it.kind.as_str()) {
+            touched_hidden = true;
+            continue;
+        }
+        if it.voided {
+            continue;
+        }
         let mine = it
             .history
             .iter()
@@ -177,9 +254,7 @@ fn row_of(
                 actions.push(h.ev.name());
             }
         }
-        if !HIDDEN_KINDS.contains(&it.kind.as_str()) {
-            shown.push((*id, it));
-        }
+        shown.push((*id, it));
     }
     if shown.is_empty() {
         return None;
@@ -212,6 +287,11 @@ fn row_of(
                 UNDO_WINDOW_MS / 60_000,
                 age / 60_000
             ),
+        ))
+    } else if touched_hidden {
+        Err((
+            "touches_hidden",
+            "This change also touched records the Portal doesn't show; undo it from a desk session.".to_string(),
         ))
     } else if let Some((code, msg)) = flynnos_tron::undo::undo_refusal(v, now, me, j.no) {
         let code: &'static str = match code.as_str() {
@@ -247,7 +327,7 @@ fn row_of(
         "who": {"name": j.meta.agent, "role": role},
         "at_ms": j.meta.t,
         "age_s": age.max(0) / 1000,
-        "why": why_of(j),
+        "why": why_of(schema, j, &shown),
         "items": {"count": shown.len(), "sample": sample},
         "actions": actions,
         "undoes": undoes,
@@ -344,7 +424,7 @@ where
             return Err(ChangeRefusal {
                 status: StatusCode::CONFLICT,
                 code: "changed_since_listed",
-                message: "That change has moved on since the list was loaded, so nothing was undone. The list has been refreshed.".into(),
+                message: "That change has changed since the list was loaded (it may already have been undone), so nothing was done this time. See the refreshed list.".into(),
             });
         }
         undo.map_err(|(code, message)| ChangeRefusal {
@@ -669,5 +749,295 @@ mod tests {
         let rows = t.list();
         assert_eq!(rows.len(), MAX_ROWS);
         assert_eq!(rows[0]["receipt"], format!("rc-{last}"));
+    }
+
+    // ---- what a row may say (hand-built views) ----
+
+    use flynnos_items::model::{HistEntry, ItemState, Meta};
+    use flynnos_items::schema::{FieldSpec, LinkType};
+
+    struct Sch(Vec<KindSpec>);
+
+    impl Schema for Sch {
+        fn name(&self) -> &str {
+            "changes-test/1"
+        }
+        fn kinds(&self) -> &[KindSpec] {
+            &self.0
+        }
+        fn link_types(&self) -> &[LinkType] {
+            &[]
+        }
+        fn summary_fields(&self) -> &[&str] {
+            &[]
+        }
+    }
+
+    fn text(name: &str) -> FieldSpec {
+        FieldSpec::new(name, FieldType::Text { max: 4000 }, false, "text")
+    }
+
+    fn schema() -> Sch {
+        Sch(vec![
+            KindSpec {
+                name: "note".into(),
+                prefix: "FT".into(),
+                parent_kinds: vec![],
+                fields: vec![
+                    FieldSpec::new("title", FieldType::Text { max: 200 }, true, "title"),
+                    text("body"),
+                    FieldSpec::new(
+                        "secret",
+                        FieldType::Sensitive(Box::new(FieldType::Text { max: 4000 })),
+                        false,
+                        "sensitive",
+                    ),
+                ],
+            },
+            KindSpec {
+                name: "person".into(),
+                prefix: "PE".into(),
+                parent_kinds: vec![],
+                fields: vec![text("title")],
+            },
+        ])
+    }
+
+    fn meta(rc: u64, agent: &str) -> Meta {
+        Meta {
+            rc,
+            t: 1_000,
+            agent: agent.into(),
+            session: "s".into(),
+        }
+    }
+
+    fn item(n: u64, kind: &str, voided: bool, ev: Vec<(u64, Event)>) -> ItemState {
+        ItemState {
+            id: n,
+            kind: kind.into(),
+            fields: json!({"title": format!("Synthetic {kind} {n}")})
+                .as_object()
+                .unwrap()
+                .clone(),
+            parent: None,
+            links: Vec::new(),
+            closed: None,
+            voided,
+            version: 2,
+            created: meta(1, "desk-a"),
+            updated: meta(2, "desk-a"),
+            history: ev
+                .into_iter()
+                .map(|(seq, ev)| HistEntry {
+                    version: 2,
+                    seq,
+                    meta: meta(RC, "desk-a"),
+                    ev,
+                })
+                .collect(),
+        }
+    }
+
+    const RC: u64 = 7;
+
+    fn patched(set: Value) -> Event {
+        Event::Patched {
+            set: set.as_object().unwrap().clone(),
+            unset: vec![],
+            before: serde_json::Map::new(),
+        }
+    }
+
+    /// One apply by an agent over `items`, with the given reasons record.
+    fn view_with(items: Vec<ItemState>, reasons: Value, reasons_at: Option<Value>) -> View {
+        let mut v = View::default();
+        let mut blob = json!({"interim": 1, "op": "apply", "role": "agent", "reasons": reasons});
+        if let Some(at) = reasons_at {
+            blob["reasons_at"] = at;
+        }
+        let touched = items.iter().map(|i| (i.id, 2)).collect();
+        for i in items {
+            v.items.insert(i.id, i);
+        }
+        v.journal.insert(
+            RC,
+            JournalRec {
+                no: RC,
+                meta: meta(RC, "desk-a"),
+                blob,
+                touched,
+                first_seq: 10,
+                count: 3,
+            },
+        );
+        v
+    }
+
+    fn listed(v: &View) -> Vec<Value> {
+        rows(v, &schema(), 1_000, &flynn())
+            .into_iter()
+            .map(|r| r.json)
+            .collect()
+    }
+
+    fn id_of(n: u64) -> String {
+        display(n)
+    }
+
+    #[test]
+    fn reasons_of_an_old_multi_item_write_are_not_sent() {
+        // a write from before `reasons_at`: one pool of reasons, about a
+        // person record and about the shown item, with no way to tell which
+        let v = view_with(
+            vec![item(
+                1,
+                "note",
+                false,
+                vec![(11, patched(json!({"body": "y"})))],
+            )],
+            json!({"0": "synthetic-old-person-reason-8812", "1": "synthetic-old-own-reason-8813"}),
+            None,
+        );
+        let rows = listed(&v);
+        assert_eq!(rows.len(), 1);
+        let text = rows[0].to_string();
+        assert!(!text.contains("synthetic-old-person-reason-8812"), "{text}");
+        assert!(!text.contains("synthetic-old-own-reason-8813"), "{text}");
+        assert!(rows[0]["why"].is_null(), "{text}");
+    }
+
+    #[test]
+    fn a_reason_for_a_change_to_a_sensitive_or_unknown_field_is_not_sent() {
+        let reason = "rotated to synthetic-reason-secret-4417";
+        for set in [
+            json!({"secret": "x"}),
+            json!({"body": "x", "secret": "x"}),
+            json!({"not_in_schema": "x"}),
+        ] {
+            let at = json!({ id_of(1): [0] });
+            let v = view_with(
+                vec![item(1, "note", false, vec![(11, patched(set.clone()))])],
+                json!({"0": reason}),
+                Some(at),
+            );
+            let rows = listed(&v);
+            let text = rows[0].to_string();
+            assert!(
+                !text.contains("synthetic-reason-secret-4417"),
+                "{set}: {text}"
+            );
+            assert!(rows[0]["why"].is_null(), "{set}");
+        }
+        // the same reason on a change of plain fields only is sent
+        let v = view_with(
+            vec![item(
+                1,
+                "note",
+                false,
+                vec![(11, patched(json!({"body": "z"})))],
+            )],
+            json!({"0": reason}),
+            Some(json!({ id_of(1): [0] })),
+        );
+        assert_eq!(listed(&v)[0]["why"], reason);
+    }
+
+    #[test]
+    fn a_person_record_in_a_mixed_batch_is_not_described_and_blocks_undo() {
+        let v = view_with(
+            vec![
+                item(
+                    1,
+                    "note",
+                    false,
+                    vec![(11, Event::Closed { resolution: None })],
+                ),
+                item(
+                    2,
+                    "person",
+                    false,
+                    vec![(12, patched(json!({"title": "synthetic-person-edit"})))],
+                ),
+                item(3, "note", true, vec![(13, patched(json!({"body": "v"})))]),
+            ],
+            json!({"0": "synthetic-own-reason-1", "1": "synthetic-person-reason-2", "2": "synthetic-voided-reason-3"}),
+            Some(json!({ id_of(1): [0], id_of(2): [1], id_of(3): [2] })),
+        );
+        let rows = listed(&v);
+        assert_eq!(rows.len(), 1);
+        let r = &rows[0];
+        let text = r.to_string();
+        assert!(!text.contains("synthetic-person-reason-2"), "{text}");
+        assert!(!text.contains("synthetic-voided-reason-3"), "{text}");
+        assert!(!text.contains("Synthetic person 2"), "{text}");
+        assert!(!text.contains(&id_of(2)), "{text}");
+        assert!(!text.contains(&id_of(3)), "{text}");
+        assert_eq!(r["why"], "synthetic-own-reason-1");
+        // counts, sample and actions come from the shown item only
+        assert_eq!(r["items"]["count"], 1);
+        assert_eq!(r["items"]["sample"].as_array().unwrap().len(), 1);
+        assert_eq!(r["actions"], json!(["close"]));
+        // and no Undo is offered from the Portal
+        assert_eq!(r["undo"]["allowed"], false);
+        assert_eq!(r["undo"]["code"], "touches_hidden");
+        assert!(
+            r["undo"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("undo it from a desk session"),
+            "{r}"
+        );
+    }
+
+    #[test]
+    fn a_change_that_only_touched_a_person_record_is_not_listed() {
+        let v = view_with(
+            vec![item(
+                2,
+                "person",
+                false,
+                vec![(12, patched(json!({"title": "x"})))],
+            )],
+            json!({"0": "synthetic-person-reason-2"}),
+            Some(json!({ id_of(2): [0] })),
+        );
+        assert!(listed(&v).is_empty());
+    }
+
+    #[test]
+    fn a_retry_with_the_same_key_after_success_replays_and_the_check_message_is_neutral() {
+        let t = boot();
+        let (a, va) = t.create(&flynn(), "Synthetic task", "mk-flynn-0009");
+        let rc = t.write(&flynn(), update(&a, &va, "doing", "r"), "up-flynn-0009");
+        let v = t.row(rc)["v"].as_str().unwrap().to_string();
+        t.src.check_as(&flynn(), &format!("rc-{rc}"), &v).unwrap();
+        let ops = json!([{"op": "undo", "receipt": format!("rc-{rc}"), "reason": "again"}]);
+        let key = "undo-retry-0001";
+        assert!(matches!(
+            t.tron.apply_inline(&flynn(), &ops, key),
+            Ok(Done::Applied(_))
+        ));
+        // the page never heard the answer and sends the same click again: the
+        // list check no longer matches, and its words do not claim "moved on
+        // by someone else"
+        let err = t
+            .src
+            .check_as(&flynn(), &format!("rc-{rc}"), &v)
+            .unwrap_err();
+        assert_eq!(err.code, "changed_since_listed");
+        assert!(
+            err.message.contains("may already have been undone"),
+            "{}",
+            err.message
+        );
+        // TRON itself replays the same key and the same request: nothing is
+        // written twice
+        let head = t.tron.reader().head();
+        assert!(matches!(
+            t.tron.apply_inline(&flynn(), &ops, key),
+            Ok(Done::Replay { .. })
+        ));
+        assert_eq!(t.tron.reader().head(), head);
     }
 }
