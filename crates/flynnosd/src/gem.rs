@@ -242,6 +242,10 @@ pub const KEYS: &[(&str, &str)] = &[
         "absolute path, default none: the web build in use; its build.json names the build id /api/v1/build reports",
     ),
     (
+        "portal.code_folder",
+        "absolute folder path, default none: where a ticket's Claude Code link opens its session; none = the item answer has no code_link",
+    ),
+    (
         "portal.hosts",
         "list of up to 8 host names, default none (loopback names only); any other Host header is refused with 421; the first name is the sign-in host (the passkey relying party, https://NAME), and with none no one can sign in",
     ),

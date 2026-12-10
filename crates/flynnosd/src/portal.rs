@@ -333,7 +333,9 @@ pub fn start(
             // the compact item index for the browser (stage 4)
             .with_index(Arc::new(StoreIndex::new(rt.tron.reader())))
             // the item page (stage 5): one item, read only
-            .with_items(Arc::new(StoreItem::new(rt.tron.reader())))
+            .with_items(Arc::new(
+                StoreItem::new(rt.tron.reader()).with_code_folder(cfg.code_folder.clone()),
+            ))
             // Home: the digest, the caught-up mark and the health strip (stage 3)
             .with_home(Arc::new(StoreHome::new(
                 Arc::clone(&rt.tron),
