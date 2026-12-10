@@ -126,6 +126,21 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "plan and apply a JSON list of ops as the owner (local root only)",
     ),
     (
+        "owner confirm",
+        "owner confirm ID [DIGEST]",
+        "confirm a proposed rule, instruction or procedure as the owner (local root only); a procedure needs the digest from owner show",
+    ),
+    (
+        "owner portal-enrol-link",
+        "owner portal-enrol-link [--recovery] [--keep-other-passkeys]",
+        "print a one-time Portal enrol link as the owner (local root only): the first passkey, or with --recovery a way back in that signs out every session and removes the other passkeys",
+    ),
+    (
+        "owner show",
+        "owner show ID [PATH]",
+        "print a procedure as the owner would confirm it: every file, digest, front-matter keys, hidden characters made visible (local root only)",
+    ),
+    (
         "sextant keygen",
         "sextant keygen [--rotate]",
         "make the card signing key in the secrets store; prints only the key id and the public key",
@@ -163,6 +178,14 @@ pub const FLAGS: &[(&str, &str)] = &[
     (
         "--rotate",
         ": sextant keygen, replace the card key and keep the old public key listed",
+    ),
+    (
+        "--recovery",
+        ": owner portal-enrol-link, make a recovery link (signs out every session and removes the other passkeys) instead of the first-passkey link",
+    ),
+    (
+        "--keep-other-passkeys",
+        ": owner portal-enrol-link --recovery, keep the existing passkeys (add a device) instead of removing them",
     ),
 ];
 
@@ -205,6 +228,18 @@ pub const KEYS: &[(&str, &str)] = &[
         "list of scopes, default scopes",
     ),
     ("remote.client[].enabled", "bool, default true"),
+    (
+        "portal.listen",
+        "address, required in [portal]; loopback only (127.0.0.1:PORT); [portal] absent = no Portal listener",
+    ),
+    (
+        "portal.web_dir",
+        "absolute path, default none: the web build in use; its build.json names the build id /api/v1/build reports",
+    ),
+    (
+        "portal.hosts",
+        "list of up to 8 host names, default none (loopback names only); any other Host header is refused with 421; the first name is the sign-in host (the passkey relying party, https://NAME), and with none no one can sign in",
+    ),
     (
         "ssh.source_address",
         "address(es) of this box as devices see it, comma separated; goes into every cert",

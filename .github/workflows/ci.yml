@@ -225,14 +225,49 @@ jobs:
       - run: npm run guard
       - run: npm run privacy
 
+  # Did this change touch the web app or the Caddy template? The web jobs run
+  # only then (the Rust-only PRs do not wait for npm), but when they run they
+  # are part of `ci`, so a CSP violation in the shell tests blocks (RL-44).
+  web-changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      web: ${{ steps.diff.outputs.web }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Which paths changed
+        id: diff
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          web=true
+          if [ -n "$BASE" ] && [ "${BASE//0/}" != "" ]; then
+            git fetch --no-tags --depth=1 origin "$BASE"
+            changed=$(git diff --name-only "$BASE" HEAD)
+            if ! grep -qE '^(web/|deploy/caddy/|\.github/workflows/(web|ci)\.yml$)' <<< "$changed"; then
+              web=false
+            fi
+          fi
+          echo "web changed: $web"
+          echo "web=$web" >> "$GITHUB_OUTPUT"
+
+  web:
+    needs: web-changes
+    if: ${{ needs.web-changes.outputs.web == 'true' }}
+    uses: ./.github/workflows/web.yml
+
   # The one check branch protection requires. It fails if any job above
-  # failed, was cancelled or was skipped. A job cancelled with nothing failed
-  # (the macOS runner queue timeout, FT-410) is reported as "rerun needed"
-  # (a notice and a step summary line), not as a failure; the check stays red
-  # because that job's tests did not run. Re-run the cancelled jobs.
+  # failed, was cancelled or was skipped, except the web jobs, which are
+  # skipped (and that is fine) only when web-changes says nothing web changed.
+  # A job cancelled with nothing failed (macOS runner queue timeout, FT-410, or
+  # a job timeout-minutes) is reported as "rerun needed" (a notice and a step
+  # summary line); the check stays red because that job's tests did not run.
   ci:
     if: always()
-    needs: [fmt, clippy, test, deny, recur-serde, mcp-conformance, extension]
+    needs: [fmt, clippy, test, deny, recur-serde, mcp-conformance, extension, web-changes, web]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -241,14 +276,24 @@ jobs:
           NEEDS: ${{ toJSON(needs) }}
         run: |
           echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          if echo "$NEEDS" | jq -e 'all(.[]; .result == "success")' > /dev/null; then
+          if echo "$NEEDS" | jq -e '
+              .["web-changes"].outputs.web as $web
+              | all(to_entries[];
+                  .value.result == "success"
+                  or (.key == "web" and .value.result == "skipped" and $web == "false"))
+            ' > /dev/null; then
             exit 0
           fi
-          if echo "$NEEDS" | jq -e 'any(.[]; .result == "failure" or .result == "skipped")' > /dev/null; then
+          if echo "$NEEDS" | jq -e '
+              .["web-changes"].outputs.web as $web
+              | any(to_entries[];
+                  .value.result == "failure"
+                  or (.value.result == "skipped" and (.key != "web" or $web != "false")))
+            ' > /dev/null; then
             echo "::error::a job failed or was skipped"
             exit 1
           fi
-          # only cancelled jobs are left: a queue timeout, not a test failure
-          echo "::notice::RERUN NEEDED: a job was cancelled (runner queue timeout?), none failed. Re-run the cancelled jobs."
-          echo "### Rerun needed: a job was cancelled, none failed" >> "$GITHUB_STEP_SUMMARY"
+          # only cancelled jobs are left: queue or job timeout, not a test failure
+          echo "::notice::RERUN NEEDED: a job was cancelled (queue or job timeout), none failed. Re-run the cancelled jobs."
+          echo "### Rerun needed: a job was cancelled (queue or job timeout), none failed" >> "$GITHUB_STEP_SUMMARY"
           exit 1

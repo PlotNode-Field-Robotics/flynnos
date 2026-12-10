@@ -14,6 +14,11 @@
 //! - the host key is already known (else the first start hangs or fails);
 //! - no two apps share one key (one key per surface).
 //!
+//! Where it runs as the service user (on ARCADE) it also reads that user's
+//! `authorized_keys`: a narrow door (a forced command with `--allow-tools`)
+//! whose options lack `restrict` is a warning, since without `restrict` the
+//! key could forward to the ledger socket and leave its list out.
+//!
 //! `--live` also starts each entry's exact command and does the MCP
 //! handshake, and says in plain words why it failed when it does.
 //!
@@ -674,6 +679,119 @@ pub fn render(f: &[Finding]) -> (String, u8) {
     (s, u8::from(fails > 0))
 }
 
+/// The options field of an `authorized_keys` line: everything before the
+/// first space that is not inside quotes, or `None` when the line starts
+/// with the key type (no options).
+fn key_options(line: &str) -> Option<&str> {
+    let mut quoted = false;
+    let mut esc = false;
+    let mut end = line.len();
+    for (i, c) in line.char_indices() {
+        match c {
+            _ if esc => esc = false,
+            '\\' if quoted => esc = true,
+            '"' => quoted = !quoted,
+            ' ' | '\t' if !quoted => {
+                end = i;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let first = &line[..end];
+    let key_type =
+        first.starts_with("ssh-") || first.starts_with("ecdsa-") || first.starts_with("sk-");
+    (!key_type).then_some(first)
+}
+
+/// One option split at commas outside quotes: `(name lower-case, value)`.
+fn split_options(opts: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    let mut esc = false;
+    let mut push = |cur: &mut String| {
+        let (n, v) = cur.split_once('=').unwrap_or((cur.as_str(), ""));
+        out.push((
+            n.trim().to_ascii_lowercase(),
+            v.trim_matches('"').to_string(),
+        ));
+        cur.clear();
+    };
+    for c in opts.chars() {
+        match c {
+            _ if esc => {
+                esc = false;
+                cur.push(c);
+            }
+            '\\' if quoted => {
+                esc = true;
+                cur.push(c);
+            }
+            '"' => {
+                quoted = !quoted;
+                cur.push(c);
+            }
+            ',' if !quoted => push(&mut cur),
+            _ => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        push(&mut cur);
+    }
+    out
+}
+
+/// Warnings for an `authorized_keys` text: each narrow door (a forced
+/// command with `--allow-tools`) whose options lack `restrict`. Comment and
+/// blank lines are skipped; nothing here ever fails.
+pub fn authorized_keys_findings(text: &str) -> Vec<Finding> {
+    let mut f = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some(opts) = key_options(line) else {
+            continue;
+        };
+        let opts = split_options(opts);
+        let narrow = opts
+            .iter()
+            .any(|(k, v)| k == "command" && v.contains("--allow-tools"));
+        // `port-forwarding` after the last `restrict` turns forwarding back
+        // on (before it, `restrict` resets it; with no `restrict` at all the
+        // warning below covers the line)
+        let reopened = opts
+            .iter()
+            .rposition(|(k, _)| k == "restrict")
+            .is_some_and(|r| opts[r + 1..].iter().any(|(k, _)| k == "port-forwarding"));
+        if narrow && reopened {
+            f.push(Finding {
+                level: Level::Warn,
+                surface: "authorized_keys".into(),
+                check: "narrow door",
+                detail: format!(
+                    "line {}: a forced command with --allow-tools has port-forwarding after restrict: that turns forwarding back on, so the key could reach the ledger socket and skip its list; remove it",
+                    n + 1
+                ),
+            });
+        }
+        if narrow && !opts.iter().any(|(k, _)| k == "restrict") {
+            f.push(Finding {
+                level: Level::Warn,
+                surface: "authorized_keys".into(),
+                check: "narrow door",
+                detail: format!(
+                    "line {}: a forced command with --allow-tools but no `restrict`: the key could forward to the ledger socket and skip its list; start the line with restrict,",
+                    n + 1
+                ),
+            });
+        }
+    }
+    f
+}
+
 /// `flynnos bridge doctor [--live]`.
 pub fn doctor(home: &Path, run_live: bool) -> (String, u8) {
     let mut entries = Vec::new();
@@ -697,6 +815,10 @@ pub fn doctor(home: &Path, run_live: bool) -> (String, u8) {
     }
     let mut f = bad;
     f.extend(check(&entries, &System));
+    // on the service side: narrow doors without `restrict` (a warning only)
+    if let Ok(text) = std::fs::read_to_string(home.join(".ssh/authorized_keys")) {
+        f.extend(authorized_keys_findings(&text));
+    }
     if run_live {
         for e in entries.iter().filter(|e| !e.command.is_empty()) {
             f.push(live(e));
@@ -1052,6 +1174,50 @@ mod tests {
         let f = check(&[e], &fake(&[]));
         assert!(fails(&f).is_empty());
         assert_eq!(f[0].level, Level::Warn);
+    }
+
+    #[test]
+    fn a_narrow_door_without_restrict_is_a_warning() {
+        // synthetic lines, no real keys
+        let text = r#"
+# command="flynnos-mcp --allow-tools get" ssh-ed25519 AAAA commented out
+restrict,from="127.0.0.1",command="/usr/local/bin/flynnos-mcp --agent p --allow-tools brief,comment" ssh-ed25519 AAAA ok
+RESTRICT,command="/usr/local/bin/flynnos-mcp --agent q --allow-tools get" ssh-ed25519 AAAA upper-case ok
+from="127.0.0.1",command="/usr/local/bin/flynnos-mcp --agent r --allow-tools get" ssh-ed25519 AAAA no restrict
+Command="/usr/local/bin/flynnos-mcp --agent s --allow-tools get",no-pty ssh-ed25519 AAAA mixed case
+command="/usr/local/bin/flynnos-mcp --note \"a,restrict b\" --allow-tools get" ssh-ed25519 AAAA quoted
+command="/usr/local/bin/flynnos-mcp --agent copy --read-only true" ssh-ed25519 AAAA wide door
+ssh-ed25519 AAAA plain key
+not a key line at all
+command="unterminated --allow-tools
+"#;
+        let f = authorized_keys_findings(text);
+        let lines: Vec<&str> = f
+            .iter()
+            .map(|x| x.detail.split(':').next().unwrap())
+            .collect();
+        assert_eq!(lines, ["line 5", "line 6", "line 7", "line 11"], "{f:?}");
+        assert!(f.iter().all(|x| x.level == Level::Warn));
+        assert!(authorized_keys_findings("").is_empty());
+        // port-forwarding after the last restrict turns forwarding back on
+        let reopen = r#"
+restrict,port-forwarding,command="/usr/local/bin/flynnos-mcp --allow-tools get" ssh-ed25519 AAAA a
+port-forwarding,restrict,command="/usr/local/bin/flynnos-mcp --allow-tools get" ssh-ed25519 AAAA reset
+restrict,permitopen="127.0.0.1:22",permitlisten="9000",command="/usr/local/bin/flynnos-mcp --allow-tools get" ssh-ed25519 AAAA narrows
+restrict,Port-Forwarding,port-forwarding,command="/usr/local/bin/flynnos-mcp --allow-tools get" ssh-ed25519 AAAA twice
+restrict,port-forwarding,restrict,command="/usr/local/bin/flynnos-mcp --allow-tools get" ssh-ed25519 AAAA reset-again
+restrict,port-forwarding,command="/usr/local/bin/flynnos-mcp --read-only true" ssh-ed25519 AAAA wide
+"#;
+        let f = authorized_keys_findings(reopen);
+        let lines: Vec<&str> = f
+            .iter()
+            .map(|x| x.detail.split(':').next().unwrap())
+            .collect();
+        assert_eq!(lines, ["line 2", "line 5"], "{f:?}");
+        assert!(
+            f[0].detail.contains("port-forwarding after restrict"),
+            "{f:?}"
+        );
     }
 
     #[test]
