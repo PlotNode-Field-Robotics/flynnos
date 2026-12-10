@@ -31,6 +31,9 @@ mod auth;
 mod auth_routes;
 #[cfg(test)]
 mod auth_tests;
+mod blob;
+#[cfg(test)]
+mod blob_tests;
 mod commands;
 mod decisions;
 #[cfg(test)]
@@ -78,6 +81,9 @@ mod work;
 mod work_tests;
 
 pub use auth::{Audit, AuthError, Clock, PortalAuth, system_clock};
+pub use blob::{
+    BlobAnswer, BlobFile, BlobSource, MAX_BLOB_BYTES, MAX_BLOB_STREAMS, markup_name, served_type,
+};
 pub use commands::{CommandReply, Commands, NoCommands, OwnerPlanned};
 pub use decisions::{DecisionQuery, DecisionSource};
 pub use envelope::{CommandEnvelope, EnvelopeError, Mode};

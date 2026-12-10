@@ -20,6 +20,7 @@
 
 use crate::daemon::Runtime;
 use crate::logging;
+use crate::portal_blob::StoreBlob;
 use crate::portal_decisions::StoreDecisions;
 use crate::portal_find::{StoreIndex, refusal_reply};
 use crate::portal_home::StoreHome;
@@ -491,6 +492,11 @@ pub fn start(
             .with_items(Arc::new(
                 StoreItem::new(rt.tron.reader()).with_code_folder(cfg.code_folder.clone()),
             ))
+            // attached files (stage 8): only what the item page may show
+            .with_blobs(Arc::new(StoreBlob::new(
+                rt.tron.reader(),
+                rt.dirs.data.join("blobs"),
+            )))
             // the Review stack: unconfirmed things for a yes or a no (stage 5)
             .with_review(Arc::new(crate::portal_review::StoreReview::new(
                 rt.tron.reader(),

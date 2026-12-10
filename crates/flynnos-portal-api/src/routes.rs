@@ -153,6 +153,10 @@ pub struct ApiState {
     pub(crate) github: Option<Arc<dyn crate::github::GithubSource>>,
     /// One item for `GET /api/v1/items/{id}` (`None`: 501 after the gate).
     pub(crate) items: Option<Arc<dyn crate::item::ItemSource>>,
+    /// Attached files for `GET /api/v1/blob/{hash}` (`None`: 501 after the gate).
+    pub(crate) blobs: Option<Arc<dyn crate::blob::BlobSource>>,
+    /// Slots for downloads in flight (a download holds one until it ends).
+    pub(crate) blob_slots: Arc<Semaphore>,
     /// The Review stack behind `GET /api/v1/review` (`None`: 501 after the gate).
     pub(crate) review: Option<Arc<dyn crate::review::ReviewSource>>,
     hub: Arc<Hub>,
@@ -187,6 +191,8 @@ impl ApiState {
             decisions: None,
             github: None,
             items: None,
+            blobs: None,
+            blob_slots: Arc::new(Semaphore::new(crate::blob::MAX_BLOB_STREAMS)),
             review: None,
             hub,
             build,
@@ -273,6 +279,18 @@ impl ApiState {
         self
     }
 
+    /// Where `GET /api/v1/blob/{hash}` reads an attached file from.
+    pub fn with_blobs(mut self, blobs: Arc<dyn crate::blob::BlobSource>) -> ApiState {
+        self.blobs = Some(blobs);
+        self
+    }
+
+    /// How many downloads may stream at once (default 8); the next gets 503.
+    pub fn with_blob_slots(mut self, n: usize) -> ApiState {
+        self.blob_slots = Arc::new(Semaphore::new(n));
+        self
+    }
+
     /// Where `GET /api/v1/review` reads the Review stack from. The decisions
     /// themselves run through the command runner ([`Self::with_commands`]).
     pub fn with_review(mut self, review: Arc<dyn crate::review::ReviewSource>) -> ApiState {
@@ -346,6 +364,8 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/github", any(crate::github::github))
         // the item page (stage 5): one item, same gate, read only
         .route("/api/v1/items/{id}", any(crate::item::item))
+        // an attached file (stage 8): same gate, only what the item page may show
+        .route("/api/v1/blob/{hash}", any(crate::blob::blob))
         // the Review stack (stage 5): read it, decide on a card
         .route("/api/v1/review", any(crate::review::stack))
         .route("/api/v1/review/act", any(crate::review::act))
