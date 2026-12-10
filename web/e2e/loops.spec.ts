@@ -90,7 +90,7 @@ test('a failed refresh keeps the last answer, marked out of date, with when it w
   const stale = page.getByTestId('stale');
   await expect(stale).toContainText('This is out of date: last read');
   await expect(stale).toHaveAttribute('data-state', 'stale');
-  await expect(page.locator('.body')).toHaveAttribute('data-state', 'stale');
+  await expect(page.getByTestId('loops-body')).toHaveAttribute('data-state', 'stale');
   // the old rows are still there, but no fresh count claims to be current
   await expect(page.locator('[data-loop="OL-3"]')).toBeVisible();
   await expect(page.getByTestId('read')).toHaveCount(0);

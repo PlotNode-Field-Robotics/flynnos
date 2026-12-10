@@ -1,0 +1,53 @@
+{
+  "format": 1,
+  "item_path": "/i/{id}",
+  "layouts": ["list", "table"],
+  "columns": [
+    {"name": "id", "label": "ID", "type": "text", "sort": true, "filter": false},
+    {"name": "title", "label": "Title", "type": "text", "sort": true, "filter": false},
+    {"name": "kind", "label": "Kind", "type": "text", "sort": true, "filter": false},
+    {"name": "status", "label": "Status", "type": "select", "sort": true, "filter": true},
+    {"name": "tags", "label": "Tags", "type": "tags", "sort": false, "filter": true},
+    {"name": "updated", "label": "Updated", "type": "date", "sort": true, "filter": false}
+  ],
+  "default_views": [
+    {
+      "id": "table",
+      "label": "Table",
+      "layout": "table",
+      "columns": ["id", "title", "status", "tags", "updated"],
+      "sort": {"column": "updated", "dir": "desc"},
+      "filters": ["status", "tags"]
+    },
+    {
+      "id": "list",
+      "label": "List",
+      "layout": "list",
+      "columns": ["title", "status", "updated"],
+      "sort": {"column": "updated", "dir": "desc"},
+      "filters": ["status", "tags"]
+    }
+  ],
+  "kinds": {
+    "idea": {"label": "Ideas", "singular": "idea", "accent": "live", "default_view": "list"},
+    "task": {"label": "Tasks", "singular": "task", "accent": "live", "default_view": "table"},
+    "chore": {"label": "Chores", "singular": "chore", "accent": "plain", "default_view": "list"},
+    "errand": {"label": "Errands", "singular": "errand", "accent": "plain", "default_view": "list"},
+    "maintenance": {"label": "Maintenance", "singular": "maintenance job", "accent": "needs", "default_view": "table"},
+    "purchase": {"label": "Purchases", "singular": "purchase", "accent": "plain", "default_view": "table"},
+    "build": {"label": "Builds", "singular": "build", "accent": "live", "default_view": "table"},
+    "bug": {"label": "Bugs", "singular": "bug", "accent": "down", "default_view": "table"},
+    "question": {"label": "Questions", "singular": "question", "accent": "needs", "default_view": "list"},
+    "epic": {"label": "Epics", "singular": "epic", "accent": "live", "default_view": "table"},
+    "asset": {"label": "Assets", "singular": "asset", "accent": "up", "default_view": "table"},
+    "place": {"label": "Places", "singular": "place", "accent": "up", "default_view": "list"},
+    "article": {"label": "Codex articles", "singular": "article", "accent": "plain", "default_view": "list"},
+    "project": {"label": "Projects", "singular": "project", "accent": "live", "default_view": "table"},
+    "stage": {"label": "Stages", "singular": "stage", "accent": "live", "default_view": "table"},
+    "decision": {"label": "Decisions", "singular": "decision", "accent": "plain", "default_view": "list"},
+    "rule": {"label": "Rules", "singular": "rule", "accent": "plain", "default_view": "list"},
+    "open_loop": {"label": "Open loops", "singular": "open loop", "accent": "needs", "default_view": "list"},
+    "service": {"label": "Services", "singular": "service", "accent": "up", "default_view": "table"},
+    "device": {"label": "Devices", "singular": "device", "accent": "up", "default_view": "table"}
+  }
+}

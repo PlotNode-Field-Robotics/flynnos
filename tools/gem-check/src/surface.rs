@@ -520,7 +520,7 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
     (
         "more",
         "/more",
-        "More: this build, install, and the way to Security and GitHub",
+        "More: this build, install, and the way to Loops, Views, Security and GitHub",
     ),
     (
         "signin",
@@ -551,6 +551,11 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
         "item",
         "/i/<id>",
         "Item page: one item at a permanent address, with who made it, its connections and its history",
+    ),
+    (
+        "views",
+        "/views",
+        "Views: the items of one kind as a list or a table, drawn from the registry and the index kept on this device",
     ),
 ];
 

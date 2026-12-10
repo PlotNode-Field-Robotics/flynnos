@@ -147,7 +147,7 @@
   {#if !data}
     {#if !failed}<p class="hint" role="status">Loading</p>{/if}
   {:else}
-    <div class="body" data-state={failed ? 'stale' : 'fresh'}>
+    <div class="body" data-testid="loops-body" data-state={failed ? 'stale' : 'fresh'}>
       {#if !failed}
         <p class="hint" data-testid="read">
           {data.loops_total} open loop{data.loops_total === 1 ? '' : 's'}. Read {readAgo}.
