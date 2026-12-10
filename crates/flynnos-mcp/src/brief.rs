@@ -85,10 +85,6 @@ pub struct BriefCfg {
     /// `(agent, scopes)`. Anyone not listed gets `["all"]`. A rule whose
     /// scope is a project id is added when that project is the `focus`.
     pub rule_scopes: Vec<(String, Vec<String>)>,
-    /// Which skills catalogue `skills/list` shows each principal (FT-171):
-    /// `(agent, "desk" | "worker")`. Anyone not listed (the phone, the
-    /// remote connector) gets none; `skills/get` still loads by URI.
-    pub skill_catalogues: Vec<(String, String)>,
     /// Open handoffs older than this many hours read as expired
     /// (`[records].handoff_expire_h`).
     pub handoff_expire_h: u64,
@@ -122,7 +118,6 @@ impl Default for BriefCfg {
             drift_quiet: flynnos_sextant::footer::DRIFT_QUIET,
             rules: Arc::new(NoRules),
             rule_scopes: default_rule_scopes(),
-            skill_catalogues: default_skill_catalogues(),
             handoff_expire_h: 72,
             card_key: None,
             keys: crate::keyid::KeyTable::default(),
@@ -197,21 +192,6 @@ pub fn default_rule_scopes() -> Vec<(String, Vec<String>)> {
     v
 }
 
-/// The default skills catalogues: the desktop chats get the desk catalogue,
-/// the code surfaces (Claude Code, its hook, workers) the worker catalogue.
-pub fn default_skill_catalogues() -> Vec<(String, String)> {
-    [
-        ("code", "worker"),
-        ("desk-a", "desk"),
-        ("desk-b", "desk"),
-        ("hook", "worker"),
-        ("runner", "worker"),
-    ]
-    .into_iter()
-    .map(|(a, c)| (a.to_owned(), c.to_owned()))
-    .collect()
-}
-
 /// The rules of the daemon's own `card.json`: the live, owner-confirmed rule
 /// records of scope `all` (the file belongs to no surface in particular).
 pub fn card_file_rules(view: &View) -> Vec<RuleRow> {
@@ -231,15 +211,6 @@ pub fn scoped_rules(rows: Vec<RuleRow>, scopes: &[String], focus: Option<&str>) 
 }
 
 impl BriefCfg {
-    /// The skills catalogue `agent` is shown, if any.
-    pub fn catalogue_for(&self, agent: Option<&str>) -> Option<&str> {
-        let a = agent?;
-        self.skill_catalogues
-            .iter()
-            .find(|(n, _)| n == a)
-            .map(|(_, c)| c.as_str())
-    }
-
     /// The scopes `agent` gets (`["all"]` for anyone not listed).
     pub fn scopes_for(&self, agent: Option<&str>) -> Vec<String> {
         agent
