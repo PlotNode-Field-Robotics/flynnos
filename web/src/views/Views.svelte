@@ -8,7 +8,9 @@
   // The choices live in the URL (kind, view, sort, filters, text, smart
   // filter) so a link or a reload comes back to the same place.
   //
-  // Beyond the list and the table (Portal stage 5, Sea views): a board
+  // Beyond the list and the table: a calendar, a gallery and a timeline (layouts
+  // a view names; the pure parts are in viewsLayouts.ts), and (Portal stage 5,
+  // Sea views) a board
   // (columns by status, from the registry), smart filters (named `find`
   // questions the server runs), saved views (on this device), and bulk edit
   // (pick rows, preview the server's plan, apply as one change with undo).
@@ -16,11 +18,15 @@
   import { SvelteSet } from 'svelte/reactivity';
   import Board from '../lib/Board.svelte';
   import BulkBar from '../lib/BulkBar.svelte';
+  import Calendar from '../lib/Calendar.svelte';
   import Empty from '../lib/Empty.svelte';
+  import Gallery from '../lib/Gallery.svelte';
   import SavedViews from '../lib/SavedViews.svelte';
   import { apply, editable, explain, plan, setOp } from '../lib/bulk';
   import { fetchSmart, fetchSmartList, type SmartDef, type SmartRun } from '../lib/smart';
+  import Timeline from '../lib/Timeline.svelte';
   import VirtualRows from '../lib/VirtualRows.svelte';
+  import { dateColumn, dayValue, monthOf, validMonth } from '../lib/viewsLayouts';
   import { day } from '../lib/find';
   import { allItems, localIndex, openIndex, syncIndex, type IndexItem } from '../lib/localIndex.svelte';
   import {
@@ -39,7 +45,7 @@
     type ViewDef,
   } from '../lib/registry';
 
-  const RESERVED = new Set(['kind', 'view', 'sort', 'dir', 'q', 'smart']);
+  const RESERVED = new Set(['kind', 'view', 'sort', 'dir', 'q', 'smart', 'month']);
   /** The view id the page's own board layout uses (it is not in the registry's data). */
   const BOARD = 'board';
   /** What a smart filter's rows are shown in: the index's own columns, across kinds. */
@@ -63,6 +69,8 @@
   let kindName = $state(start.get('kind') ?? '');
   let viewId = $state(start.get('view') ?? '');
   let q = $state(start.get('q') ?? '');
+  /** The calendar's month, `YYYY-MM`; empty is this month. */
+  let month = $state(validMonth(start.get('month') ?? '') ?? '');
   let filters = $state<Record<string, string>>(Object.fromEntries([...start.entries()].filter(([k]) => !RESERVED.has(k))));
   let sortOver = $state<SortSpec | null>(
     start.get('sort') ? { column: start.get('sort') ?? '', dir: start.get('dir') === 'desc' ? 'desc' : 'asc' } : null,
@@ -175,6 +183,16 @@
   });
 
   const colOf = (name: string): ColumnDef | undefined => reg?.columns.find((c) => c.name === name);
+  // The date layouts place an item by the first `date` column the view lists.
+  const dateCol = $derived(view && reg ? dateColumn(view.columns, reg.columns) : null);
+  const dateOf = $derived.by(() => {
+    const name = dateCol?.name ?? '';
+    return (i: IndexItem): string | null => dayValue(cellText(i, name));
+  });
+  const today = $derived(day(Date.now()) ?? '');
+  const showMonth = $derived(month || monthOf(today));
+  /** The date column's own words for "by ...": the index's last change reads "last change". */
+  const dateBy = $derived(dateCol?.name === 'updated' ? 'last change' : (dateCol?.label.toLowerCase() ?? ''));
   const filterCols = $derived((view?.filters ?? []).map(colOf).filter((c): c is ColumnDef => c !== undefined));
   const sortCols = $derived((view?.columns ?? []).map(colOf).filter((c): c is ColumnDef => c !== undefined && c.sort));
 
@@ -186,6 +204,8 @@
       s && (sortCols.some((c) => c.name === s.column) || s.column === view?.sort?.column) ? s : null;
     return ok(sortOver) ?? ok(view?.sort);
   });
+  /** The timeline's days run newest first, unless the view sorts its date column the other way. */
+  const dayDir = $derived<'asc' | 'desc'>(sort && sort.column === dateCol?.name ? sort.dir : 'desc');
   const active = $derived.by(() => {
     const f: Record<string, string> = {};
     for (const c of filterCols) {
@@ -220,6 +240,7 @@
       p.set('kind', kind.name);
       if (board) p.set('view', BOARD);
       else if (view.id !== defaultView(kind).id) p.set('view', view.id);
+      if (view.layout === 'calendar' && !board && month) p.set('month', month);
     }
     if (sortOver && sort?.column === sortOver.column) {
       p.set('sort', sortOver.column);
@@ -241,6 +262,7 @@
     kindName = p.get('kind') ?? '';
     viewId = p.get('view') ?? '';
     q = p.get('q') ?? '';
+    month = validMonth(p.get('month') ?? '') ?? '';
     filters = Object.fromEntries([...p.entries()].filter(([k]) => !RESERVED.has(k)));
     sortOver = p.get('sort') ? { column: p.get('sort') ?? '', dir: p.get('dir') === 'desc' ? 'desc' : 'asc' } : null;
     smartId = p.get('smart') ?? '';
@@ -477,6 +499,18 @@
       {#if narrowed}<div><button class="btn" type="button" onclick={clear}>Clear the filters</button></div>{/if}
     {:else if board && statusField}
       <Board columns={statusField.options ?? []} {rows} href={(id) => itemHref(reg, id)} onmove={move} {moving} {label} />
+    {:else if (view.layout === 'calendar' || view.layout === 'timeline') && !dateCol}
+      <Empty title={`This ${view.layout} has no date to use`} why="The view lists no date column, so there is nothing to place items by. Nothing is guessed." />
+    {:else if view.layout === 'calendar'}
+      <Calendar {rows} {dateOf} by={dateBy} month={showMonth} {today} onmonth={(m) => (month = m)} href={(id) => itemHref(reg, id)} {label} />
+    {:else if view.layout === 'timeline'}
+      <div class="box">
+        <Timeline {rows} {dateOf} dir={dayDir} href={(id) => itemHref(reg, id)} {label} {resetKey} />
+      </div>
+    {:else if view.layout === 'gallery'}
+      <div class="box">
+        <Gallery {rows} href={(id) => itemHref(reg, id)} {label} {resetKey} />
+      </div>
     {:else}
       <div class="box">
         {#if view.layout === 'table'}
@@ -594,6 +628,7 @@
 
   .seg {
     display: flex;
+    flex-wrap: wrap;
     gap: var(--sp-1);
   }
 

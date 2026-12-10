@@ -12,7 +12,7 @@ import { day } from './find';
 import type { IndexItem } from './localIndex.svelte';
 
 /** The layouts this build can draw. The server may list more later; they are skipped. */
-export const DRAWN_LAYOUTS = ['list', 'table'] as const;
+export const DRAWN_LAYOUTS = ['list', 'table', 'calendar', 'gallery', 'timeline'] as const;
 export type Layout = (typeof DRAWN_LAYOUTS)[number];
 
 export interface ColumnDef {
