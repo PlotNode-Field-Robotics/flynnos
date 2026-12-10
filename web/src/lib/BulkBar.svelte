@@ -5,7 +5,7 @@
   // (the command route's plan): it lists each item and what changes, and
   // writes nothing. Only "Apply" commits that plan, as one change with one
   // receipt, and the receipt can be taken back with Undo.
-  import { apply, explain, MAX_BULK, plan, setOp, undo, type Plan } from './bulk';
+  import { apply, editable, explain, MAX_BULK, plan, setOp, undo, type Plan } from './bulk';
   import type { IndexItem } from './localIndex.svelte';
   import type { KindDef } from './registry';
   import Sheet from './Sheet.svelte';
@@ -33,7 +33,8 @@
   const fieldDef = $derived(fields.find((f) => f.name === field) ?? null);
   const options = $derived(fieldDef?.options ?? []);
   // an item that already has the value would make the whole plan refuse ("changes nothing"), so it is left out
-  const targets = $derived(items.filter((i) => !(field === 'status' && i.status === value)));
+  const noVersion = $derived(items.filter((i) => !editable(i)));
+  const targets = $derived(items.filter((i) => editable(i) && !(field === 'status' && i.status === value)));
   const reason = $derived(`bulk edit from Views: set ${field} to ${value}`);
 
   function pickField(name: string) {
@@ -52,7 +53,7 @@
         targets.map((i) => setOp(i, field, value)),
         reason,
       );
-      skipped = items.length - targets.length;
+      skipped = items.length - noVersion.length - targets.length;
       phase = 'preview';
     } catch (e) {
       error = explain(e);
@@ -127,6 +128,9 @@
           {/each}
         </select>
       </label>
+      {#if noVersion.length > 0}
+        <span class="note" data-bulk-noversion>Can't edit (no version): {noVersion.map((i) => i.id).join(', ')}</span>
+      {/if}
       <button class="btn" type="button" disabled={!fieldDef || value === '' || targets.length === 0 || busy} onclick={() => void preview()}>
         Preview changes
       </button>

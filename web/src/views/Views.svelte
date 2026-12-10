@@ -18,7 +18,7 @@
   import BulkBar from '../lib/BulkBar.svelte';
   import Empty from '../lib/Empty.svelte';
   import SavedViews from '../lib/SavedViews.svelte';
-  import { apply, explain, plan, setOp } from '../lib/bulk';
+  import { apply, editable, explain, plan, setOp } from '../lib/bulk';
   import { fetchSmart, fetchSmartList, type SmartDef, type SmartRun } from '../lib/smart';
   import VirtualRows from '../lib/VirtualRows.svelte';
   import { day } from '../lib/find';
@@ -281,6 +281,10 @@
   }
 
   async function move(item: IndexItem, status: string) {
+    if (!editable(item)) {
+      moveError = `${item.id} can't be edited: it has no version. Nothing was written.`;
+      return;
+    }
     moving.add(item.id);
     moveError = '';
     const why = `move ${item.id} to ${status} on the board`;

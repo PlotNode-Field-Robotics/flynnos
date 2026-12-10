@@ -158,6 +158,38 @@ test('a stale pick is refused by the server and nothing is written', async ({ pa
   expect(state.commands.map((c) => c.mode)).toEqual(['plan']);
 });
 
+test('the preview is pinned to the version the page read: a row changed since is refused', async ({ page }) => {
+  const state = await openShell(page, '/views?kind=task', { items: items(), head: 10 });
+  await pick(page, 'FT-1').check();
+  const bar = page.getByRole('group', { name: 'Edit the picked rows' });
+  await bar.getByRole('combobox', { name: 'Field' }).selectOption('status');
+  await bar.getByRole('combobox', { name: 'Set to' }).selectOption('done');
+  // someone else changes FT-1 after the pick and before the preview; the page has not heard yet
+  state.items.find((i) => i.id === 'FT-1')!.v = 'v:3';
+  await bar.getByRole('button', { name: 'Preview changes' }).click();
+  await expect(page.locator('[data-bulk-error]')).toContainText('Nothing was written');
+  // the plan carried the version the page read, not the newer one
+  expect((state.commands[0]!.ops as { expected_version: string }[])[0]!.expected_version).toBe('v:2');
+  expect(state.commands.map((c) => c.mode)).toEqual(['plan']);
+  expect(state.items.find((i) => i.id === 'FT-1')!.status).toBe('open');
+});
+
+test('a row with no version is not edited and is listed as such', async ({ page }) => {
+  const state = await openShell(page, '/views?kind=task', {
+    items: [{ ...task(1, 'open'), v: '' }, task(3, 'open')],
+    head: 10,
+  });
+  await pick(page, 'FT-1').check();
+  await pick(page, 'FT-3').check();
+  const bar = page.getByRole('group', { name: 'Edit the picked rows' });
+  await expect(bar.locator('[data-bulk-noversion]')).toContainText("Can't edit (no version): FT-1");
+  await bar.getByRole('combobox', { name: 'Field' }).selectOption('status');
+  await bar.getByRole('combobox', { name: 'Set to' }).selectOption('done');
+  await bar.getByRole('button', { name: 'Preview changes' }).click();
+  const ops = state.commands[0]!.ops as { id: string; expected_version?: string }[];
+  expect(ops.map((o) => [o.id, o.expected_version])).toEqual([['FT-3', 'v:1']]);
+});
+
 test('pick all picks the shown rows, and clear picks empties the bar', async ({ page }) => {
   await openShell(page, '/views?kind=task&status=open', { items: items(), head: 10 });
   await expect.poll(() => ids(page)).toEqual(['FT-3', 'FT-1']);

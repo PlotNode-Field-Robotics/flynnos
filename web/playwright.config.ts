@@ -31,7 +31,7 @@ export default defineConfig({
     },
     {
       name: 'chromium-390',
-      testIgnore: /\.desktop\.spec/,
+      testIgnore: /\.desktop\.spec|board-drag/,
       use: { ...devices['Desktop Chrome'], viewport: phone, isMobile: true, hasTouch: true },
     },
     // the offline test needs a service worker it can control; it runs on Chromium

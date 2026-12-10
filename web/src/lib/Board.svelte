@@ -67,7 +67,7 @@
       <h3>{lane.title} <span class="count">{lane.rows.length}</span></h3>
       <ul>
         {#each open[lane.name] ? lane.rows : lane.rows.slice(0, CAP) as item (item.id)}
-                <li class="card" class:busy={moving.has(item.id)} draggable="true" ondragstart={(e) => dragStart(e, item)} data-card={item.id}>
+          <li class="card" class:busy={moving.has(item.id)} draggable="true" ondragstart={(e) => dragStart(e, item)} data-card={item.id}>
             <a class="ctitle" href={href(item.id)}>{item.title || '(untitled)'}</a>
             <span class="cid">{item.id}</span>
             <div class="move">

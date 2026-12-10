@@ -514,7 +514,7 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
             }
             const it = state.items.find((x) => x.id === op.id);
             if (!it) return json(route, 404, { error: 'not_found' });
-            if (op.expected_version && op.expected_version !== it.v) return json(route, 409, { error: 'conflict', problems: [] });
+            if (op.expected_version !== it.v) return json(route, 409, { error: 'conflict', problems: [] });
             const set = op.set as Record<string, string>;
             preview.push({
               i,

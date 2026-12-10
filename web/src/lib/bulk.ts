@@ -38,11 +38,16 @@ export function newKey(): string {
   return `pv-${crypto.randomUUID()}`;
 }
 
-/** The update op that sets one field on one item, pinned to the version the page read. */
+/** Whether a row can be edited: only a row with a version can be pinned. */
+export const editable = (item: IndexItem): boolean => !!item.v;
+
+/**
+ * The update op that sets one field on one item, pinned to the version the
+ * page read. An update is never sent unpinned: a row with no version throws.
+ */
 export function setOp(item: IndexItem, field: string, value: string): Record<string, unknown> {
-  const op: Record<string, unknown> = { op: 'update', id: item.id, set: { [field]: value } };
-  if (item.v) op.expected_version = item.v;
-  return op;
+  if (!item.v) throw new Error(`${item.id} has no version, so it cannot be edited`);
+  return { op: 'update', id: item.id, set: { [field]: value }, expected_version: item.v };
 }
 
 /** Shape-check a plan answer. Null when it is not one. */
