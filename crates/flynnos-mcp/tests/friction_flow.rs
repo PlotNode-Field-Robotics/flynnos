@@ -234,7 +234,8 @@ fn capture_takes_category_and_priority() {
         "apply",
         json!({"ops":[{"op":"capture","subject":"a","category":"home","priority":"high"}],"idempotency_key":"k-fl-0020"}),
     );
-    let g = ok(&c, "get", json!({"ids":["FT-1"]}));
+    // the summary view shows only subject and status; full shows every field
+    let g = ok(&c, "get", json!({"ids":["FT-1"],"view":"full"}));
     assert_eq!(g["items"][0]["fields"]["category"], json!("home"), "{g}");
     assert_eq!(g["items"][0]["fields"]["priority"], json!("high"), "{g}");
     let (r, err) = call(
