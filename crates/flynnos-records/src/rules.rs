@@ -24,6 +24,7 @@
 //! | RC-011 | a decided decision says when and has its words, a words article or a source |
 //! | RC-012 | only the owner writes or lowers an `owner` / `owner_confirmed` label |
 //! | RC-013 | `words` come with their `words_label` |
+//! | RC-015 | `words_label` becomes `relayed_form_yes` only by the server's form write (role `agent_form`) |
 //! | RC-014 | a legacy decision or a checkpoint is never changed after it is written |
 //! | RC-020 | a rule's `code` is unique (an instruction's, within its file) |
 //! | RC-021 | a rule's `scope` is `all`, `code`, `pm` or a live project id |
@@ -546,6 +547,30 @@ fn labels_are_the_owners(c: &Change<'_>) -> Option<Witness> {
     touches_owned.then(|| Witness::at(c.field))
 }
 
+/// RC-015: the form label is written only by the form write.
+pub const RC_015: Rule = Rule {
+    id: "RC-015",
+    rev: 1,
+    says: "Only the server's form write sets words_label to relayed_form_yes",
+    fix: "send {\"op\":\"confirm_words\",\"id\":\"F-n\"} in its own apply call to ask the form",
+    gem: "rules/RC-015",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: watch(&[DECISION], &["words_label"], &[]),
+    check: Check::Change(form_label_is_the_forms),
+};
+
+/// Judged on the value the batch finally writes (a `for_each` template is
+/// already expanded), by the role TRON gave the writer: the one role that may
+/// is [`Role::FormAgent`], which only the MCP confirm handler is given.
+fn form_label_is_the_forms(c: &Change<'_>) -> Option<Witness> {
+    if c.field != "words_label" || c.role == Role::FormAgent {
+        return None;
+    }
+    (c.value.and_then(Value::as_str) == Some(crate::kinds::FORM_LABEL))
+        .then(|| Witness::at(c.field))
+}
+
 /// RC-013: words always say who stands behind them.
 pub const RC_013: Rule = Rule {
     id: "RC-013",
@@ -950,8 +975,8 @@ pub fn pack() -> RulePack {
         plugin: "records",
         rules: vec![
             RC_001, RC_002, RC_003, RC_004, RC_005, RC_006, RC_007, RC_008, RC_009, RC_010, RC_011,
-            RC_012, RC_013, RC_014, RC_020, RC_021, RC_022, RC_023, RC_030, RC_031, RC_032, RC_033,
-            RC_034, RC_035, RC_036,
+            RC_012, RC_013, RC_014, RC_015, RC_020, RC_021, RC_022, RC_023, RC_030, RC_031, RC_032,
+            RC_033, RC_034, RC_035, RC_036,
         ],
     }
 }
@@ -995,6 +1020,6 @@ mod tests {
         // RuleSet::add checks ids, says, fix and gem
         let mut set = flynnos_tron::clu::RuleSet::default();
         set.add(pack()).unwrap();
-        assert_eq!(set.rules().len(), 25);
+        assert_eq!(set.rules().len(), 26);
     }
 }

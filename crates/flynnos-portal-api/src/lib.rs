@@ -47,6 +47,9 @@ mod hub;
 mod item;
 #[cfg(test)]
 mod item_tests;
+mod read_me;
+#[cfg(test)]
+mod read_me_tests;
 mod registry;
 #[cfg(test)]
 mod registry_tests;
