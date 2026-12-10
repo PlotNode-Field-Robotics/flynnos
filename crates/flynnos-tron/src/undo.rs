@@ -71,7 +71,7 @@ pub(crate) struct Expansion {
 }
 
 /// A receipt id `rc-N`.
-fn parse_receipt(v: Option<&Value>) -> Option<u64> {
+pub(crate) fn parse_receipt(v: Option<&Value>) -> Option<u64> {
     v?.as_str()?
         .strip_prefix("rc-")?
         .parse::<u64>()

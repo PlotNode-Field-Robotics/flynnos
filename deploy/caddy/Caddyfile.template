@@ -8,6 +8,8 @@
 #   VAULT_HOST=vault.example.invalid       Vaultwarden, a different origin
 #   VAULT_UPSTREAM=127.0.0.1:PORT          where Vaultwarden listens
 #   PORTAL_UPSTREAM=127.0.0.1:PORT         the flynnosd `[portal] listen` address
+#   PERISCOPE_HOOK_UPSTREAM=127.0.0.1:PORT the flynnos-periscope `[webhook] listen` address
+#                                          (optional: 127.0.0.1:8790 when unset)
 #   CF_API_TOKEN=...                       DNS token for the one zone (never here)
 #
 # Three host names, because cookies are not separated by port: the Portal, the
@@ -94,6 +96,22 @@
 			flush_interval -1
 			transport http {
 				versions 1.1
+				keepalive 5s
+			}
+		}
+	}
+
+	# GitHub webhooks for PERISCOPE (FT-181): this one exact path, every
+	# method, goes to flynnos-periscope on loopback. There the HMAC signature
+	# (X-Hub-Signature-256, the shared secret) is the sign-in: only GitHub's
+	# signed posts are taken, and everything else, a wrong method included,
+	# gets a bare 404 from it. A delivery only brings the next poll forward;
+	# it is never a fact by itself. No other path reaches it.
+	@github_hook path /hooks/github
+	handle @github_hook {
+		header >Cache-Control "no-store"
+		reverse_proxy {$PERISCOPE_HOOK_UPSTREAM:127.0.0.1:8790} {
+			transport http {
 				keepalive 5s
 			}
 		}
