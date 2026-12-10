@@ -59,8 +59,12 @@ pub trait Witness {
 
 /// The witnesses that exist today: the signed checkpoints (FT-201). FT-203
 /// (the outside witness kinds) adds its own here.
-pub fn witnesses(data_dir: &Path) -> Vec<Box<dyn Witness>> {
-    vec![Box::new(crate::custody::CheckpointWitness::open(data_dir))]
+/// `card_key` names the card key in the secrets store: the key every
+/// checkpoint must be signed with.
+pub fn witnesses(data_dir: &Path, card_key: &str) -> Vec<Box<dyn Witness>> {
+    vec![Box::new(crate::custody::CheckpointWitness::open(
+        data_dir, card_key,
+    ))]
 }
 
 /// What one witness said about the head.
@@ -361,7 +365,7 @@ fn check_witnesses(state: &State, witnesses: &[Box<dyn Witness>], r: &mut Report
 
 /// The command: print the report, return the exit code.
 pub fn run(ctx: &Ctx) -> Result<u8, String> {
-    let ws = witnesses(&ctx.dirs.data);
+    let ws = witnesses(&ctx.dirs.data, &ctx.config.sextant.card_key);
     let report = verify(&ctx.dirs.data, &ws);
     print!("{}", report.render());
     Ok(report.exit_code())
@@ -456,7 +460,7 @@ mod tests {
         fill(&dir, 3);
         add_blob(&dir, b"synthetic attachment one");
         add_blob(&dir, b"synthetic attachment two");
-        let r = verify(&dir, &witnesses(&dir));
+        let r = verify(&dir, &witnesses(&dir, "sextant-card-key"));
         assert!(r.ok(), "{}", r.render());
         assert_eq!(r.exit_code(), 0);
         assert_eq!(r.blobs, Some((2, 2)));

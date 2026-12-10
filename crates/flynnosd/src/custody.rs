@@ -5,9 +5,13 @@
 //! `flynnosd verify` checks every stored one against the chain
 //! ([`CheckpointWitness`]).
 //!
-//! - **Tree.** The leaves are the chain's record hashes in `seq` order (every
-//!   record, seals included), so the tree size is the record count and the
-//!   RFC 6962 root commits to the whole history up to it.
+//! - **Tree.** One leaf per record in `seq` order (every record, seals
+//!   included), so the tree size is the record count and the RFC 6962 root
+//!   commits to the whole history up to it. A leaf's data is the record's
+//!   chain hash as its raw 32 bytes (not hex), so the leaf hash is
+//!   `SHA-256(0x00 || h)`. The writer copies at most [`MAX_LEAVES`] hashes
+//!   per look while holding the ledger lock and hashes them after letting it
+//!   go, so catching up on a long chain never stalls the service.
 //! - **Extension lines** (signed with the rest of the note text): `time <unix
 //!   ms>`, `head <seq> <hex chain hash>` (the newest record covered, as
 //!   `verify` prints it) and `skills sha256:<hex>`, the digest of the skills
@@ -21,6 +25,11 @@
 //!   a card signature: the card signs bytes that start with its own domain
 //!   prefix, which an origin may not start with, and the key refuses to
 //!   sign a note that does. With no card key, no checkpoint is written.
+//!   `verify` trusts a line of `vkeys` only when its public key is the
+//!   configured card key (read from the secrets store, public half kept) or
+//!   one `flynnosd sextant keygen --rotate` recorded as replaced: never
+//!   `vkeys` alone, which sits beside the files it vouches for. The writer
+//!   likewise reads back only the stored checkpoints its own key signed.
 //! - **Files, not ledger records.** One file per checkpoint under
 //!   `<data>/checkpoints/` (`<size>-<time>.ckpt`, the size zero-padded so
 //!   names sort), a copy of the newest as `checkpoint`, and `vkeys` (the
@@ -53,7 +62,6 @@ use flynnos_sextant::card::CardKey;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -77,6 +85,8 @@ pub const SKILLS_FORMAT: &str = "flynnos-skills/1";
 pub const DEFAULT_ORIGIN: &str = "flynnos/disc";
 /// Default `[custody] checkpoint_every`.
 pub const DEFAULT_EVERY: u32 = 1000;
+/// The most record hashes copied out under the ledger lock in one look.
+pub const MAX_LEAVES: usize = 50_000;
 
 pub fn dir(data: &Path) -> PathBuf {
     data.join(DIR)
@@ -201,12 +211,23 @@ struct Last {
     root: [u8; 32],
 }
 
-/// A checkpoint ready to sign (built under the ledger lock, signed and
-/// written outside it).
+/// A checkpoint ready to sign (signed and written outside the ledger lock).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pending {
     pub cp: Checkpoint,
     pub why: Due,
+}
+
+/// What one look under the ledger lock copies out: a run of record hashes
+/// starting at `from`, the chain's length and head, and the skills digest
+/// when a checkpoint will be due once the hashes are in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    pub from: u64,
+    pub hashes: Vec<[u8; 32]>,
+    pub len: u64,
+    pub head: Option<(u64, [u8; 32])>,
+    pub skills: Option<String>,
 }
 
 /// The service side: follows the chain, decides, signs and writes.
@@ -220,11 +241,16 @@ pub struct Writer {
     /// Set when the chain no longer extends the last checkpoint: nothing is
     /// signed again until a person looks.
     halted: Option<String>,
+    /// The most hashes one [`Writer::snapshot`] copies ([`MAX_LEAVES`]).
+    max_leaves: usize,
 }
 
 impl Writer {
-    /// Open `<data>/checkpoints` (created if missing) and read the newest
-    /// checkpoint already there.
+    /// Open `<data>/checkpoints` (created if missing, never through a
+    /// link) and read back the newest checkpoint already there that this
+    /// key signed. A file it did not sign (forged, damaged, or by another
+    /// key) is skipped with a warning: it can neither delay a checkpoint nor
+    /// stop signing.
     pub fn open(
         data: &Path,
         origin: &str,
@@ -236,10 +262,15 @@ impl Writer {
         }
         let d = dir(data);
         fs::create_dir_all(&d).map_err(|e| format!("cannot create {}: {e}", d.display()))?;
+        let meta =
+            fs::symlink_metadata(&d).map_err(|e| format!("cannot read {}: {e}", d.display()))?;
+        if !meta.is_dir() {
+            return Err(format!("{} is not a plain directory", d.display()));
+        }
         let mut last: Option<Last> = None;
         for (name, text) in stored(&d)? {
-            match own_checkpoint(&text) {
-                Some((cp, ext)) => {
+            match own_checkpoint(&text, key.public_key()) {
+                Ok((cp, ext)) => {
                     let l = Last {
                         size: cp.size,
                         time: ext.time_ms,
@@ -249,9 +280,9 @@ impl Writer {
                         last = Some(l);
                     }
                 }
-                None => logging::warn(
-                    "a stored checkpoint does not read; it is left alone",
-                    &[("file", &name)],
+                Err(why) => logging::warn(
+                    "a stored checkpoint is not this key's; it is skipped",
+                    &[("file", &name), ("reason", &why)],
                 ),
             }
         }
@@ -263,34 +294,57 @@ impl Writer {
             tree: Tree::new(),
             last,
             halted: None,
+            max_leaves: MAX_LEAVES,
         })
     }
 
-    /// Follow the chain to its head and say whether a checkpoint is due.
-    /// `skills` is only called when one is. An error means signing has
-    /// stopped (it repeats on every call).
-    pub fn observe(
-        &mut self,
-        state: &State,
-        now: i64,
-        skills: impl FnOnce() -> String,
-    ) -> Result<Option<Pending>, String> {
+    /// The part that runs under the ledger lock: copy out at most
+    /// `max_leaves` record hashes the tree does not have yet, the length and
+    /// head, and (only when a checkpoint will then be due) the skills
+    /// digest. Cheap: no hashing here.
+    pub fn snapshot(&self, state: &State, now: i64, skills: impl FnOnce() -> String) -> Snapshot {
+        let len = state.len() as u64;
+        let from = self.tree.size();
+        let mut s = Snapshot {
+            from,
+            hashes: Vec::new(),
+            len,
+            head: state.head().map(|h| (h.seq, h.h)),
+            skills: None,
+        };
+        if self.halted.is_some() || from > len {
+            return s;
+        }
+        let upto = len.min(from.saturating_add(self.max_leaves as u64));
+        s.hashes = (from..upto)
+            .filter_map(|q| state.hash_of(q).copied())
+            .collect();
+        let caught_up = from + s.hashes.len() as u64 == len;
+        if caught_up && due(self.last.map(|l| (l.size, l.time)), len, now, self.every).is_some() {
+            s.skills = Some(skills());
+        }
+        s
+    }
+
+    /// The part that runs after the lock is let go: hash the copied leaves
+    /// and say whether a checkpoint is due. `Ok(None)` while still catching
+    /// up. An error means signing has stopped (it repeats on every call).
+    pub fn advance(&mut self, s: Snapshot, now: i64) -> Result<Option<Pending>, String> {
         if let Some(why) = &self.halted {
             return Err(why.clone());
         }
-        let len = state.len() as u64;
         if let Some(l) = self.last
-            && len < l.size
+            && s.len < l.size
         {
             return Err(self.halt(format!(
-                "the chain has {len} records but the last checkpoint covers {}: not signing (history cut short?)",
-                l.size
+                "the chain has {} records but the last checkpoint covers {}: not signing (history cut short?)",
+                s.len, l.size
             )));
         }
-        while self.tree.size() < len {
-            let h = state
-                .hash_of(self.tree.size())
-                .ok_or("the chain has a gap")?;
+        if s.from != self.tree.size() {
+            return Ok(None); // a stale copy: the next look starts at the right place
+        }
+        for h in &s.hashes {
             self.tree.push(h);
             if let Some(l) = self.last
                 && self.tree.size() == l.size
@@ -302,25 +356,42 @@ impl Writer {
                 )));
             }
         }
-        let Some(why) = due(self.last.map(|l| (l.size, l.time)), len, now, self.every) else {
+        if self.tree.size() < s.len {
+            return Ok(None);
+        }
+        let Some(why) = due(self.last.map(|l| (l.size, l.time)), s.len, now, self.every) else {
             return Ok(None);
         };
-        let head = state.head().ok_or("the chain has no head")?;
+        let (Some((head_seq, head)), Some(skills)) = (s.head, s.skills) else {
+            return Ok(None);
+        };
         let ext = Ext {
             time_ms: now,
-            head_seq: head.seq,
-            head: head.h,
-            skills: skills(),
+            head_seq,
+            head,
+            skills,
         };
         Ok(Some(Pending {
             cp: Checkpoint {
                 origin: self.origin.clone(),
-                size: len,
+                size: s.len,
                 root: self.tree.root(),
                 ext: ext.lines(),
             },
             why,
         }))
+    }
+
+    /// [`Writer::snapshot`] then [`Writer::advance`] in one go (tests, and
+    /// any caller that is not holding a lock).
+    pub fn observe(
+        &mut self,
+        state: &State,
+        now: i64,
+        skills: impl FnOnce() -> String,
+    ) -> Result<Option<Pending>, String> {
+        let s = self.snapshot(state, now, skills);
+        self.advance(s, now)
     }
 
     fn halt(&mut self, why: String) -> String {
@@ -348,37 +419,41 @@ impl Writer {
         Ok(path)
     }
 
-    /// Add this key's vkey to `vkeys` unless it is there.
+    /// Add this key's vkey to `vkeys` unless it is there. The file is
+    /// replaced whole (temporary file, then rename), never written through a
+    /// link: a `vkeys` that is not a plain file is an error.
     fn ensure_vkey(&self) -> Result<(), String> {
         let line = Vkey::ed25519(&self.origin, self.key.public_key()).render();
         let path = self.dir.join(VKEYS);
-        let have = fs::read_to_string(&path).unwrap_or_default();
+        let have = match fs::symlink_metadata(&path) {
+            Ok(m) if m.is_file() => fs::read_to_string(&path)
+                .map_err(|e| format!("cannot read {}: {e}", path.display()))?,
+            Ok(_) => return Err(format!("{} is not a plain file", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+        };
         if have.lines().any(|l| l == line) {
             return Ok(());
         }
-        let mut f = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-        let sep = if have.is_empty() || have.ends_with('\n') {
-            ""
-        } else {
-            "\n"
-        };
-        f.write_all(format!("{sep}{line}\n").as_bytes())
-            .and_then(|()| f.sync_all())
+        let mut text = have;
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&line);
+        text.push('\n');
+        crate::sextant::write_atomic(&path, text.as_bytes(), 0o644)
             .map_err(|e| format!("cannot write {}: {e}", path.display()))
     }
 }
 
-/// A checkpoint this service wrote, read back without checking the
-/// signature (the writer only needs its size, time and root).
-fn own_checkpoint(text: &str) -> Option<(Checkpoint, Ext)> {
-    let n = tlog::Note::parse(text).ok()?;
-    let cp = Checkpoint::parse_body(&n.text).ok()?;
-    let ext = Ext::parse(&cp.ext)?;
-    Some((cp, ext))
+/// A stored checkpoint, read back only if `public_key` signed it (under the
+/// checkpoint's own origin, so an origin change keeps the old ones).
+fn own_checkpoint(text: &str, public_key: &[u8; 32]) -> Result<(Checkpoint, Ext), String> {
+    let n = tlog::Note::parse(text)?;
+    let body = Checkpoint::parse_body(&n.text)?;
+    let cp = Checkpoint::open(text, &[Vkey::ed25519(&body.origin, public_key)])?;
+    let ext = Ext::parse(&cp.ext).ok_or("no time, head or skills line")?;
+    Ok((cp, ext))
 }
 
 /// Every `*.ckpt` file in `d` as `(file name, text)`, sorted by name. A
@@ -421,8 +496,11 @@ pub fn spawn(
             let mut said = String::new();
             loop {
                 let now = logging::now_ms();
-                let r = reader.read_chain(|v, s| w.observe(s, now, || skills_digest(v)));
-                match r {
+                // copy under the lock, hash after it is let go
+                let snap = reader.read_chain(|v, s| w.snapshot(s, now, || skills_digest(v)));
+                let more =
+                    !snap.hashes.is_empty() && snap.from + (snap.hashes.len() as u64) < snap.len;
+                match w.advance(snap, now) {
                     Ok(Some(p)) => match w.write(&p) {
                         Ok(path) => {
                             said.clear();
@@ -448,7 +526,13 @@ pub fn spawn(
                     }
                     Err(_) => {}
                 }
-                if shutdown.sleep(TICK) {
+                // still catching up: take the next run soon, not in a tick
+                let pause = if more {
+                    Duration::from_millis(50)
+                } else {
+                    TICK
+                };
+                if shutdown.sleep(pause) {
                     break;
                 }
             }
@@ -458,10 +542,11 @@ pub fn spawn(
 // ---------------------------------------------------------------- the witness
 
 /// The stored checkpoints as a `verify` witness. Every checkpoint file must
-/// be signed by a key in `vkeys` named after its origin, and agree with the
-/// chain: its size no larger than the chain, its root the chain's root at
-/// that size, its head line the chain's record at that seq. The newest one
-/// is the head the witness reports.
+/// be signed by a key in `vkeys` named after its origin whose public key is
+/// pinned ([`pinned_keys`]: the configured card key or a replaced one), and
+/// agree with the chain: its size no larger than the chain, its root the
+/// chain's root at that size, its head line the chain's record at that seq.
+/// The newest one is the head the witness reports.
 pub struct CheckpointWitness {
     found: Result<Found, String>,
 }
@@ -474,30 +559,76 @@ struct Found {
 }
 
 impl CheckpointWitness {
-    pub fn open(data: &Path) -> CheckpointWitness {
+    /// The witness for `data`, its keys pinned to the card key named
+    /// `card_key` in the secrets store.
+    pub fn open(data: &Path, card_key: &str) -> CheckpointWitness {
+        CheckpointWitness::with_keys(data, pinned_keys(data, card_key))
+    }
+
+    /// The witness with the pinned public keys given (or why there are none).
+    pub fn with_keys(data: &Path, pinned: Result<Vec<[u8; 32]>, String>) -> CheckpointWitness {
         CheckpointWitness {
-            found: load(&dir(data)),
+            found: load(&dir(data), &pinned),
         }
     }
 }
 
-fn load(d: &Path) -> Result<Found, String> {
+/// The public keys a checkpoint may be signed with: the card key named
+/// `card_key` in the secrets store (only its public half is kept) and the
+/// replaced card keys `flynnosd sextant keygen --rotate` recorded. Not
+/// `vkeys`: that file sits beside the checkpoints it would vouch for.
+pub fn pinned_keys(data: &Path, card_key: &str) -> Result<Vec<[u8; 32]>, String> {
+    use crate::sextant::{KeyLoad, load_key, prev_keys};
+    let values = crate::devices::secret_paths(data).values;
+    // `open` would create a missing store; verify never writes
+    if !values.is_dir() {
+        return Err("there is no secrets store, so no card key".into());
+    }
+    let creds = flynnos_devices::secrets::SecretStore::open(values)
+        .map_err(|e| format!("the secrets store cannot be opened: {e}"))?;
+    let mut keys = match load_key(&creds, card_key) {
+        KeyLoad::Loaded(k) => vec![*k.public_key()],
+        KeyLoad::Missing => Vec::new(),
+        KeyLoad::Bad(why) => return Err(format!("the card key cannot be used: {why}")),
+    };
+    for (_, p) in prev_keys(&crate::sextant::dir(data)) {
+        if let Some(k) = tlog::b64_decode(&p).and_then(|b| <[u8; 32]>::try_from(b).ok()) {
+            keys.push(k);
+        }
+    }
+    if keys.is_empty() {
+        return Err(format!("no card key named {card_key} is configured"));
+    }
+    Ok(keys)
+}
+
+fn load(d: &Path, pinned: &Result<Vec<[u8; 32]>, String>) -> Result<Found, String> {
     let files = stored(d)?;
     let mut f = Found::default();
     if files.is_empty() {
         return Ok(f);
     }
     let mut keys = Vec::new();
-    match fs::read_to_string(d.join(VKEYS)) {
-        Ok(text) => {
-            for line in text.lines().filter(|l| !l.is_empty()) {
-                match Vkey::parse(line) {
-                    Ok(k) => keys.push(k),
-                    Err(e) => f.problems.push(format!("{VKEYS}: {e}")),
+    match pinned {
+        Err(why) => f
+            .problems
+            .push(format!("the checkpoint key cannot be pinned: {why}")),
+        Ok(pinned) => match fs::read_to_string(d.join(VKEYS)) {
+            Ok(text) => {
+                for line in text.lines().filter(|l| !l.is_empty()) {
+                    match Vkey::parse(line) {
+                        Ok(k) if pinned.iter().any(|p| p.as_slice() == k.key) => keys.push(k),
+                        Ok(k) => f.problems.push(format!(
+                            "{VKEYS}: the key {}+{} is not the configured card key",
+                            k.name,
+                            tlog::hex(&k.id.to_be_bytes())
+                        )),
+                        Err(e) => f.problems.push(format!("{VKEYS}: {e}")),
+                    }
                 }
             }
-        }
-        Err(e) => f.problems.push(format!("{VKEYS} cannot be read: {e}")),
+            Err(e) => f.problems.push(format!("{VKEYS} cannot be read: {e}")),
+        },
     }
     for (name, text) in files {
         let cp = match Checkpoint::open(&text, &keys) {
@@ -641,6 +772,136 @@ mod tests {
         stored(&super::dir(dir)).unwrap().len()
     }
 
+    /// The witnesses, the checkpoint key pinned to the test key.
+    fn ws(dir: &Path) -> Vec<Box<dyn Witness>> {
+        vec![Box::new(CheckpointWitness::with_keys(
+            dir,
+            Ok(vec![*key().public_key()]),
+        ))]
+    }
+
+    /// A checkpoint signed by another synthetic key (what a forger without
+    /// the card key can make), dropped into the checkpoint directory.
+    fn plant_forged(dir: &Path, size: u64, time_ms: i64) {
+        let other = CardKey::from_seed(&Seed::from_bytes([0x66; 32])).unwrap();
+        let cp = Checkpoint {
+            origin: "synthetic.example/disc".into(),
+            size,
+            root: [7; 32],
+            ext: Ext {
+                time_ms,
+                head_seq: size - 1,
+                head: [8; 32],
+                skills: SKILLS.into(),
+            }
+            .lines(),
+        };
+        let d = super::dir(dir);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(
+            d.join(format!("{size:016}-{time_ms}.{EXT}")),
+            cp.sign(&other).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_forged_future_time_file_does_not_stop_the_daily_checkpoint() {
+        let dir = tmpdir("custody-forged-time");
+        let s = grow(&dir, 2, "a");
+        let t0 = 1_796_800_000_000;
+        let mut w = writer(&dir, 1000);
+        assert_eq!(step(&mut w, &s, t0), Some(Due::First));
+        // same size, a time far in the future, another key
+        plant_forged(&dir, s.len() as u64, i64::MAX / 2);
+        let mut w2 = writer(&dir, 1000);
+        assert_eq!(step(&mut w2, &s, t0 + DAY_MS), Some(Due::Daily));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_forged_huge_size_file_does_not_halt_signing() {
+        let dir = tmpdir("custody-forged-size");
+        let s = grow(&dir, 2, "a");
+        plant_forged(&dir, u64::MAX / 2, 1);
+        let mut w = writer(&dir, 1000);
+        assert_eq!(step(&mut w, &s, 10), Some(Due::First));
+        let s = grow(&dir, 1, "a");
+        let mut w2 = writer(&dir, 1);
+        assert_eq!(step(&mut w2, &s, 20), Some(Due::Every));
+        // verify still names the forged file: it is not the card key's
+        let text = verify(&dir, &ws(&dir)).render();
+        assert!(text.contains("no signature by a known key"), "{text}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_swapped_key_in_vkeys_fails_verify() {
+        let dir = tmpdir("custody-swapped");
+        let s = grow(&dir, 2, "a");
+        // checkpoints made with another key, and that key put in vkeys:
+        // vkeys agrees with them, but it is not the configured card key
+        let other = Arc::new(CardKey::from_seed(&Seed::from_bytes([0x77; 32])).unwrap());
+        let mut w = Writer::open(&dir, "synthetic.example/disc", 1000, other).unwrap();
+        let p = w.observe(&s, 1, || SKILLS.into()).unwrap().unwrap();
+        w.write(&p).unwrap();
+        let r = verify(&dir, &ws(&dir));
+        assert_eq!(r.exit_code(), 1);
+        let text = r.render();
+        assert!(text.contains("is not the configured card key"), "{text}");
+        assert!(text.contains("no signature by a known key"), "{text}");
+        // with no card key configured at all, nothing can be pinned
+        let r = verify(&dir, &crate::verify::witnesses(&dir, "sextant-card-key"));
+        assert_eq!(r.exit_code(), 1);
+        assert!(r.render().contains("cannot be pinned"), "{}", r.render());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_long_chain_is_taken_in_runs() {
+        let dir = tmpdir("custody-runs");
+        let s = grow(&dir, 5, "a"); // 10 records
+        let mut w = writer(&dir, 1000);
+        w.max_leaves = 3;
+        let mut looks = 0;
+        let p = loop {
+            looks += 1;
+            let snap = w.snapshot(&s, 1, || SKILLS.into());
+            assert!(snap.hashes.len() <= 3);
+            if let Some(p) = w.advance(snap, 1).unwrap() {
+                break p;
+            }
+            assert!(looks < 10);
+        };
+        assert_eq!(looks, 4);
+        assert_eq!(p.cp.size, 10);
+        // the same root as one pass over the whole chain
+        let mut t = Tree::new();
+        for q in 0..10 {
+            t.push(s.hash_of(q).unwrap());
+        }
+        assert_eq!(p.cp.root, t.root());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vkeys_is_never_written_through_a_link() {
+        let dir = tmpdir("custody-link");
+        let s = grow(&dir, 1, "a");
+        let d = super::dir(&dir);
+        fs::create_dir_all(&d).unwrap();
+        let target = dir.join("elsewhere");
+        fs::write(&target, "untouched\n").unwrap();
+        std::os::unix::fs::symlink(&target, d.join(VKEYS)).unwrap();
+        let mut w = writer(&dir, 1000);
+        let p = w.observe(&s, 1, || SKILLS.into()).unwrap().unwrap();
+        let e = w.write(&p).unwrap_err();
+        assert!(e.contains("not a plain file"), "{e}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "untouched\n");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn the_trigger_rules() {
         assert_eq!(due(None, 0, 0, 10), None);
@@ -705,7 +966,7 @@ mod tests {
         step(&mut w, &s, 2).unwrap();
         let s = grow(&dir, 1, "a"); // the chain moved on past the newest
         drop(s);
-        let r = verify(&dir, &crate::verify::witnesses(&dir));
+        let r = verify(&dir, &ws(&dir));
         assert!(r.ok(), "{}", r.render());
         let text = r.render();
         assert!(
@@ -724,7 +985,7 @@ mod tests {
         // the same length of history, written again with other contents
         fs::remove_file(store_path(&dir)).unwrap();
         let s2 = grow(&dir, 4, "b");
-        let r = verify(&dir, &crate::verify::witnesses(&dir));
+        let r = verify(&dir, &ws(&dir));
         assert_eq!(r.exit_code(), 1);
         let text = r.render();
         assert!(text.contains("witness checkpoints: FAILED"), "{text}");
@@ -745,7 +1006,7 @@ mod tests {
         step(&mut w, &s, 1).unwrap();
         fs::remove_file(store_path(&dir)).unwrap();
         let short = grow(&dir, 1, "a");
-        let text = verify(&dir, &crate::verify::witnesses(&dir)).render();
+        let text = verify(&dir, &ws(&dir)).render();
         assert!(text.contains("cut short"), "{text}");
         let e = writer(&dir, 1)
             .observe(&short, 2, || SKILLS.into())
@@ -755,7 +1016,7 @@ mod tests {
         // back to the full chain: fine again
         fs::remove_file(store_path(&dir)).unwrap();
         grow(&dir, 3, "a");
-        assert!(verify(&dir, &crate::verify::witnesses(&dir)).ok());
+        assert!(verify(&dir, &ws(&dir)).ok());
 
         // a changed byte in a stored checkpoint breaks its signature
         let d = super::dir(&dir);
@@ -763,13 +1024,13 @@ mod tests {
         let forged = body.replace("\ntime 1\n", "\ntime 5\n");
         assert_ne!(forged, body);
         fs::write(d.join(&name), &forged).unwrap();
-        let text = verify(&dir, &crate::verify::witnesses(&dir)).render();
+        let text = verify(&dir, &ws(&dir)).render();
         assert!(text.contains("does not verify"), "{text}");
 
         // the right text, but its key is not in vkeys
         fs::write(d.join(&name), &body).unwrap();
         fs::write(d.join(VKEYS), "").unwrap();
-        let text = verify(&dir, &crate::verify::witnesses(&dir)).render();
+        let text = verify(&dir, &ws(&dir)).render();
         assert!(text.contains("no signature by a known key"), "{text}");
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -778,7 +1039,7 @@ mod tests {
     fn no_checkpoints_is_not_a_failure() {
         let dir = tmpdir("custody-none");
         grow(&dir, 2, "a");
-        let r = verify(&dir, &crate::verify::witnesses(&dir));
+        let r = verify(&dir, &ws(&dir));
         assert!(r.ok(), "{}", r.render());
         assert!(
             r.render()
