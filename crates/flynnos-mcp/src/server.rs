@@ -6,8 +6,8 @@ use rmcp::{
     ServerHandler,
     model::{
         CallToolRequestParams, CallToolResponse, ErrorData, GetSkillRequestParams, GetSkillResult,
-        ListResourceTemplatesResult, ListSkillsResult, ListToolsResult, MetaObject,
-        PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse,
+        ListResourceTemplatesResult, ListResourcesResult, ListSkillsResult, ListToolsResult,
+        MetaObject, PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse,
         ReadResourceResult, ResourceContents, ResourceTemplate, ServerCapabilities, ServerConfig,
         Skill, SkillFrontmatter, SkillResource, SkillResources,
     },
@@ -147,6 +147,9 @@ where
             self.core.door,
             &context.extensions,
         );
+        // MCP Apps (FT-209): the cockpit's link rides on `brief` only for a
+        // client that declares the extension
+        let apps = crate::apps::declares_apps(context.client_capabilities().as_ref());
         let tools = self
             .core
             .catalog
@@ -159,7 +162,14 @@ where
                     .as_ref()
                     .is_none_or(|a| a.lists(t.name))
             })
-            .map(|t| t.to_tool())
+            .map(|t| {
+                let tool = t.to_tool();
+                if apps && t.name == crate::apps::LINKED_TOOL {
+                    crate::apps::link(tool)
+                } else {
+                    tool
+                }
+            })
             .collect();
         std::future::ready(Ok(ListToolsResult {
             tools,
@@ -271,6 +281,29 @@ where
         }
     }
 
+    /// The cockpit view (FT-209), for a client that declares MCP Apps and
+    /// whose door lets `brief` through; nothing else is listed one by one.
+    fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<ListResourcesResult, ErrorData>> + MaybeSendFuture + '_ {
+        let shown = crate::apps::declares_apps(context.client_capabilities().as_ref())
+            && self
+                .core
+                .door_allow
+                .as_ref()
+                .is_none_or(|a| a.lists(crate::apps::LINKED_TOOL));
+        std::future::ready(Ok(ListResourcesResult {
+            resources: if shown {
+                vec![crate::apps::resource()]
+            } else {
+                Vec::new()
+            },
+            ..Default::default()
+        }))
+    }
+
     /// One template: the stored files (`flynn://blob/sha256:<hex>`, the
     /// `resource_link`s `get` returns). Nothing is listed one by one.
     fn list_resource_templates(
@@ -314,6 +347,22 @@ where
         let core = self.core.clone();
         async move {
             let uri = request.uri.clone();
+            // the cockpit view: static text, no ledger data; it needs `brief`
+            // on a narrow door, like the card
+            if uri.starts_with(crate::apps::UI_SCHEME) {
+                if let Err(e) = core.door_read(crate::gate::CARD_URI, &who) {
+                    return Err(ErrorData::invalid_request(e, None));
+                }
+                return if uri == crate::apps::COCKPIT_URI {
+                    let portal = crate::apps::portal_origin();
+                    Ok(ReadResourceResult::new(vec![crate::apps::read(portal.as_deref())]).into())
+                } else {
+                    Err(ErrorData::resource_not_found(
+                        "no such resource",
+                        Some(serde_json::json!({"uri": uri})),
+                    ))
+                };
+            }
             // a narrow door reads what its tools read (FT-452)
             if let Err(e) = core.door_read(&uri, &who) {
                 return Err(ErrorData::invalid_request(e, None));
