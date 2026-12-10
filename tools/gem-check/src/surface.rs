@@ -446,7 +446,7 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
     (
         "home",
         "/",
-        "Home: the state of the door and of your sign-in",
+        "Home: greeting, what changed since you last looked, and the health strip",
     ),
     (
         "search",

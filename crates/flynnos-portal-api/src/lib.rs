@@ -33,6 +33,9 @@ mod find;
 mod find_tests;
 mod gate;
 mod guard;
+mod home;
+#[cfg(test)]
+mod home_tests;
 mod hub;
 mod routes;
 mod serve;
@@ -45,6 +48,7 @@ pub use envelope::{CommandEnvelope, EnvelopeError, Mode};
 pub use find::{IndexPage, IndexQuery, IndexRow, ItemIndex};
 pub use gate::{Access, Denied, DenyAll, Gate};
 pub use guard::HostPolicy;
+pub use home::{CaughtUpError, DigestQuery, HomeSource, MAX_HOURS};
 /// The status type `CommandReply` carries, so a runner needs no `http` crate.
 pub use http::StatusCode;
 pub use hub::{Backlog, Hub, Notice};

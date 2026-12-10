@@ -1,9 +1,164 @@
 <script lang="ts">
-  // Home shows only what is true right now: whether the door answers, who is
-  // signed in, which build this is. No sample numbers, nothing that moves
-  // unless a real value moved (RL-16).
-  import Empty from '../lib/Empty.svelte';
+  // Home answers "is everything OK, what changed, what needs me" at a glance
+  // (F-057.1, F-063.4). Every number and word here comes from the server's
+  // answers (/api/v1/home/*): a value nobody collected is left out, and a
+  // part with nothing to show says why it is empty (RL-16). The greeting is
+  // worked out from this device's clock when the page runs.
+  import { onMount } from 'svelte';
+  import { registerActions } from '../lib/actions.svelte';
+  import { sayError } from '../lib/auth';
+  import { ago, greeting } from '../lib/greeting';
+  import { getDigest, getHealth, markCaughtUp, type LookBack } from '../lib/home';
   import { buildId, status } from '../lib/status.svelte';
+  import Toolbar from '../lib/Toolbar.svelte';
+  import type { DeviceHealth, DigestResponse, HealthStrip, Outcome } from '../lib/types';
+
+  let now = $state(new Date());
+  let digest = $state<DigestResponse | null>(null);
+  let digestFailed = $state(false);
+  let health = $state<HealthStrip | null>(null);
+  let healthFailed = $state(false);
+  let back = $state<LookBack>(null);
+  let busy = $state(false);
+  let note = $state('');
+  let problem = $state('');
+
+  const when = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+
+  // the newest answer wins: an older, slower one never overwrites it
+  let digestSeq = 0;
+  let healthSeq = 0;
+
+  async function loadDigest() {
+    const mine = ++digestSeq;
+    try {
+      const d = await getDigest(back);
+      if (mine !== digestSeq) return;
+      digest = d;
+      digestFailed = false;
+    } catch {
+      // a 401 already sent the person to sign-in (api.ts); anything else is shown
+      if (mine === digestSeq) digestFailed = true;
+    }
+  }
+
+  async function loadHealth() {
+    const mine = ++healthSeq;
+    try {
+      const h = await getHealth();
+      if (mine !== healthSeq) return;
+      health = h;
+      healthFailed = false;
+    } catch {
+      if (mine === healthSeq) healthFailed = true;
+    }
+  }
+
+  const reload = () => {
+    void loadDigest();
+    void loadHealth();
+  };
+
+  async function catchUp() {
+    const d = digest;
+    if (!d || busy) return;
+    busy = true;
+    problem = '';
+    note = '';
+    try {
+      await markCaughtUp(d.head);
+      back = null;
+      note = 'Marked caught up. New changes will show here.';
+      await loadDigest();
+    } catch (e) {
+      problem = sayError(e);
+    } finally {
+      busy = false;
+    }
+  }
+
+  function look(b: LookBack) {
+    back = b;
+    note = '';
+    problem = '';
+    void loadDigest();
+  }
+
+  onMount(() => {
+    reload();
+    const stop = registerActions([
+      {
+        id: 'home.caught-up',
+        label: 'Mark caught up',
+        touch: 'button',
+        enabled: () => digest !== null,
+        run: catchUp,
+      },
+      {
+        id: 'home.look-back-day',
+        label: 'Look back a day',
+        touch: 'button',
+        enabled: () => digest !== null && back?.hours !== 24,
+        run: () => look({ hours: 24 }),
+      },
+      {
+        id: 'home.look-back-week',
+        label: 'Look back a week',
+        touch: 'button',
+        enabled: () => digest !== null && back?.hours !== 168,
+        run: () => look({ hours: 168 }),
+      },
+      {
+        id: 'home.since-mark',
+        label: 'Back to since last caught up',
+        touch: 'button',
+        enabled: () => digest !== null && back !== null,
+        run: () => look(null),
+      },
+    ]);
+    // the clock behind the greeting and the "ago" words, and a slow look at
+    // the server in case a notice was missed
+    const tick = setInterval(() => {
+      now = new Date();
+      if (document.visibilityState === 'visible') reload();
+    }, 30_000);
+    const onVisible = () => {
+      if (document.visibilityState !== 'visible') return;
+      now = new Date();
+      reload();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      stop();
+      clearInterval(tick);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  });
+
+  // a change notice on the stream: look again shortly (one look for a burst)
+  $effect(() => {
+    const seq = status.lastSeq;
+    if (seq === null) return;
+    const t = setTimeout(reload, 800);
+    return () => clearTimeout(t);
+  });
+
+  const hello = $derived(greeting(now));
+
+  const OUTCOME: Record<Outcome, string> = {
+    shipped: 'Shipped',
+    decided: 'Decided',
+    opened: 'Opened',
+    stuck: 'Stuck',
+    updated: 'Updated',
+  };
+
+  const windowText = $derived.by(() => {
+    if (!digest) return '';
+    if (digest.mode === 'hours') return back?.hours === 168 ? 'In the last week' : 'In the last day';
+    if (digest.mode === 'mark' && digest.since_ms) return `Since you marked caught up, ${when.format(new Date(digest.since_ms))}`;
+    return '';
+  });
 
   const door = $derived(
     status.reach === 'up'
@@ -13,36 +168,176 @@
         : { tone: 'none', text: 'Checking' },
   );
 
-  const who = $derived(
-    status.auth === 'signed_in'
-      ? { tone: 'up', text: 'Signed in' }
-      : status.auth === 'signed_out'
-        ? { tone: 'needs', text: 'Not signed in' }
-        : { tone: 'none', text: 'Unknown' },
-  );
+  const ARCADE_WORD = { up: 'Up', needs: 'Needs a look', stale: 'Stale', unknown: 'No readings yet' } as const;
+  const ARCADE_TONE = { up: 'up', needs: 'needs', stale: 'needs', unknown: 'none' } as const;
+
+  const num = (v: number | null, unit: string) => (v === null ? null : `${Math.round(v)}${unit}`);
+
+  const arcadeFacts = $derived.by(() => {
+    const a = health?.arcade;
+    if (!a) return [];
+    const out: string[] = [];
+    const add = (label: string, v: string | null) => v && out.push(`${label} ${v}`);
+    add('CPU', num(a.cpu_pct, '%'));
+    add('Memory', num(a.memory_pct, '%'));
+    add('Disk', num(a.disk_pct, '%'));
+    add('Temperature', num(a.temp_c, '°C'));
+    if (a.updates_pending !== null) out.push(`${a.updates_pending} update${a.updates_pending === 1 ? '' : 's'} waiting`);
+    if (a.backup_ms !== null && health) out.push(`Backup ${ago((health.at_ms - a.backup_ms) / 1000)}`);
+    if (a.age_s !== null) out.push(`Read ${ago(a.age_s)}`);
+    return out;
+  });
+
+  const DEVICE_TONE: Record<string, string> = {
+    up: 'up',
+    down: 'down',
+    key_failed: 'down',
+    stale: 'needs',
+    updating: 'needs',
+  };
+  const deviceTone = (d: DeviceHealth) => DEVICE_TONE[d.state] ?? 'none';
+  const deviceLine = (d: DeviceHealth) =>
+    d.why ?? (d.seen_s_ago !== undefined ? `Last seen ${ago(d.seen_s_ago)}` : d.checked_s_ago !== undefined ? `Checked ${ago(d.checked_s_ago)}` : '');
 </script>
 
 <div class="home-grid">
   <div class="page">
     <h1>Home</h1>
-    <ul class="tiles">
-      <li class="tile" data-tone={door.tone}>
-        <span class="label">The door</span>
-        <span class="value">{door.text}</span>
-      </li>
-      <li class="tile" data-tone={who.tone}>
-        <span class="label">Sign-in</span>
-        <span class="value">{who.text}</span>
-      </li>
-      <li class="tile" data-tone="none">
-        <span class="label">This build</span>
-        <span class="value mono">{buildId}</span>
-      </li>
-    </ul>
-    <Empty
-      title="Nothing else to show yet"
-      why="Your day appears here when the data routes are built. Until then this page shows only the state of the door and of your sign-in."
-    />
+    <p class="greeting" data-testid="greeting">{hello}</p>
+
+    <section aria-labelledby="h-digest" class="block">
+      <h2 id="h-digest">Since you last looked</h2>
+      {#if !digest}
+        {#if digestFailed}
+          <p class="problem" role="alert">Cannot load what changed. Check the connection; this page tries again by itself.</p>
+        {:else}
+          <p class="hint" role="status">Loading</p>
+        {/if}
+      {:else}
+        {#if digestFailed}
+          <p class="problem" role="alert">Cannot refresh what changed. Showing the last answer.</p>
+        {/if}
+        {#if digest.mode === 'none'}
+          <p class="hint">
+            No catch-up point is set, so nothing is compared. Mark caught up to start from now, or look back a day or a week.
+          </p>
+        {:else}
+          <p class="hint" data-testid="window">{windowText}</p>
+          {#if digest.changed_total === 0}
+            <p class="quiet">
+              {digest.mode === 'mark' ? 'Nothing has changed.' : 'Nothing changed in that time.'}
+            </p>
+          {/if}
+        {/if}
+        {#each digest.groups as g (g.name)}
+          <div class="group">
+            <h3>{g.name}</h3>
+            <ul class="lines">
+              {#each g.lines as l (l.outcome)}
+                <li data-outcome={l.outcome}>
+                  <span class="outcome">{OUTCOME[l.outcome]} {l.count}</span>
+                  <span class="items">
+                    {#each l.items as it, i (it.id)}{i > 0 ? ', ' : ''}<span class="mono">{it.id}</span>{it.title ? ` ${it.title}` : ''}{/each}{l.count > l.items.length ? `, and ${l.count - l.items.length} more` : ''}
+                  </span>
+                </li>
+              {/each}
+            </ul>
+          </div>
+        {/each}
+        {#if digest.hidden_groups > 0}
+          <p class="hint">And {digest.hidden_groups} more workstream{digest.hidden_groups === 1 ? '' : 's'} with changes.</p>
+        {/if}
+        {#if note}<p class="msg" role="status">{note}</p>{/if}
+        {#if problem}<p class="problem" role="alert">{problem}</p>{/if}
+        <Toolbar
+          label="Catch up"
+          ids={['home.caught-up', 'home.look-back-day', 'home.look-back-week', 'home.since-mark']}
+          primary={['home.caught-up']}
+          {busy}
+        />
+      {/if}
+    </section>
+
+    {#if digest}
+      <section aria-labelledby="h-needs" class="block">
+        <h2 id="h-needs">Needs you</h2>
+        {#if digest.needs_flynn.total === 0}
+          <p class="quiet">Nothing is waiting on you.</p>
+        {:else}
+          <ul class="rows">
+            {#each digest.needs_flynn.rows as r (r.id)}
+              <li><span class="mono">{r.id}</span> {r.title ?? r.kind}</li>
+            {/each}
+          </ul>
+          {#if digest.needs_flynn.total > digest.needs_flynn.rows.length}
+            <p class="hint">And {digest.needs_flynn.total - digest.needs_flynn.rows.length} more.</p>
+          {/if}
+        {/if}
+      </section>
+
+      <section aria-labelledby="h-loops" class="block">
+        <h2 id="h-loops">Open loops</h2>
+        {#if digest.open_loops.total === 0}
+          <p class="quiet">No open loops.</p>
+        {:else}
+          <ul class="rows">
+            {#each digest.open_loops.rows as r (r.id)}
+              <li><span class="mono">{r.id}</span> {r.text}</li>
+            {/each}
+          </ul>
+          {#if digest.open_loops.total > digest.open_loops.rows.length}
+            <p class="hint">And {digest.open_loops.total - digest.open_loops.rows.length} more.</p>
+          {/if}
+        {/if}
+      </section>
+    {/if}
+
+    <section aria-labelledby="h-health" class="block">
+      <h2 id="h-health">Health</h2>
+      {#if healthFailed}
+        <p class="problem" role="alert">Cannot read health right now.</p>
+      {/if}
+      <ul class="tiles">
+        <li class="tile" data-tone={health ? ARCADE_TONE[health.arcade.state] : 'none'} data-tile="arcade">
+          <span class="label">ARCADE</span>
+          <span class="value">{health ? ARCADE_WORD[health.arcade.state] : 'Checking'}</span>
+          {#each health?.arcade.why ?? [] as w (w)}
+            <span class="fact warn">{w}</span>
+          {/each}
+          {#each arcadeFacts as f (f)}
+            <span class="fact">{f}</span>
+          {/each}
+        </li>
+        <li class="tile" data-tone={door.tone} data-tile="portal">
+          <span class="label">Portal</span>
+          <span class="value">{door.text}</span>
+          {#if health}<span class="fact">{health.portal.server}</span>{/if}
+          <span class="fact">This copy <span class="mono">{buildId}</span>{status.stale ? ', behind the server' : ''}</span>
+          {#if health?.portal.web && health.portal.web !== buildId}
+            <span class="fact">Server has <span class="mono">{health.portal.web}</span></span>
+          {/if}
+        </li>
+      </ul>
+      <h3>Devices</h3>
+      {#if !health}
+        <p class="hint" role="status">Loading</p>
+      {:else if health.devices.targets.length === 0}
+        <p class="quiet">No devices are being watched yet.</p>
+      {:else}
+        <ul class="tiles">
+          {#each health.devices.targets as d (d.id)}
+            <li class="tile" data-tone={deviceTone(d)} data-tile={`device-${d.id}`}>
+              <span class="label">{d.name}</span>
+              <span class="value">{d.word}</span>
+              {#if deviceLine(d)}<span class="fact">{deviceLine(d)}</span>{/if}
+            </li>
+          {/each}
+        </ul>
+        {#if health.devices.off > 0}
+          <p class="hint">{health.devices.off} more switched off.</p>
+        {/if}
+      {/if}
+    </section>
   </div>
 </div>
 
@@ -60,6 +355,85 @@
     display: flex;
     flex-direction: column;
     gap: var(--sp-4);
+    max-width: 90ch;
+  }
+
+  .greeting {
+    font-size: var(--fs-l);
+    color: var(--text-dim);
+  }
+
+  .block {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-2);
+  }
+
+  h3 {
+    font-size: var(--fs-m);
+    font-weight: 600;
+    margin-top: var(--sp-2);
+  }
+
+  .hint,
+  .quiet {
+    color: var(--text-dim);
+    font-size: var(--fs-s);
+  }
+
+  .msg {
+    color: var(--up);
+    font-size: var(--fs-s);
+  }
+
+  .problem {
+    color: var(--needs);
+    font-size: var(--fs-s);
+  }
+
+  .group {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-1);
+    padding: var(--sp-3) var(--sp-4);
+    border-radius: var(--radius);
+    background: var(--ink-2);
+    border: 1px solid var(--line);
+  }
+
+  .lines,
+  .rows {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-1);
+  }
+
+  .lines li {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--sp-2);
+    align-items: baseline;
+  }
+
+  .outcome {
+    font-weight: 600;
+    min-width: 7.5em;
+  }
+
+  .lines li[data-outcome='shipped'] .outcome {
+    color: var(--up);
+  }
+
+  .lines li[data-outcome='stuck'] .outcome {
+    color: var(--needs);
+  }
+
+  .items {
+    color: var(--text-dim);
+    overflow-wrap: anywhere;
   }
 
   .tiles {
@@ -104,6 +478,16 @@
     font-weight: 600;
   }
 
+  .fact {
+    color: var(--text-dim);
+    font-size: var(--fs-s);
+    overflow-wrap: anywhere;
+  }
+
+  .fact.warn {
+    color: var(--needs);
+  }
+
   .tile[data-tone='up'] .value {
     color: var(--up);
   }
@@ -118,7 +502,7 @@
 
   .mono {
     font-family: var(--font-mono);
-    font-size: var(--fs-m);
+    font-size: var(--fs-s);
     overflow-wrap: anywhere;
   }
 </style>

@@ -51,7 +51,7 @@ test('each view opens from the nav and says why it is empty', async ({ page }) =
     ['Capture', '/capture', 'not available yet'],
     ['Assets', '/assets', 'No assets to show'],
     ['More', '/more', 'This build'],
-    ['Home', '/', 'Nothing else to show yet'],
+    ['Home', '/', 'Since you last looked'],
   ] as const) {
     await nav.getByRole('link', { name: label }).click();
     await expect(page).toHaveURL(path);
@@ -63,7 +63,6 @@ test('each view opens from the nav and says why it is empty', async ({ page }) =
 test('Home shows the real state of the door and no sample numbers', async ({ page }) => {
   await openShell(page);
   await expect(page.getByText('Answering')).toBeVisible();
-  await expect(page.getByText('Signed in', { exact: true })).toBeVisible();
   // the build id on the page is the one written to dist/build.json
   const build = await (await page.request.get('/build.json')).json();
   await expect(page.getByRole('main')).toContainText(build.build_id);

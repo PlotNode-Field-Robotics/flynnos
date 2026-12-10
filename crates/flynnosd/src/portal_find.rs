@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use std::ops::Bound;
 
 /// The title fields, in the order tried (the MCP tools use the same three).
-const TITLE_FIELDS: [&str; 3] = ["title", "subject", "name"];
+pub(crate) const TITLE_FIELDS: [&str; 3] = ["title", "subject", "name"];
 const MAX_TITLE_CHARS: usize = 200;
 const MAX_TAGS: usize = 16;
 const MAX_TAG_CHARS: usize = 40;
@@ -88,14 +88,14 @@ pub fn model_fingerprint(schema: &dyn flynnos_items::Schema) -> String {
 }
 
 /// A text field of `it` that the kind does not mark sensitive.
-fn plain_str<'a>(spec: &KindSpec, it: &'a ItemState, name: &str) -> Option<&'a str> {
+pub(crate) fn plain_str<'a>(spec: &KindSpec, it: &'a ItemState, name: &str) -> Option<&'a str> {
     if spec.field(name).is_some_and(|f| is_sensitive(&f.ty)) {
         return None;
     }
     it.fields.get(name)?.as_str()
 }
 
-fn clip(s: &str, max: usize) -> String {
+pub(crate) fn clip(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 
