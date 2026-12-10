@@ -59,6 +59,13 @@ pub enum Role {
     /// that asks "may this role run the op" treats it as an [`Role::Agent`]
     /// ([`Role::gate`]).
     Human,
+    /// An agent whose client returned a yes to a form the server put to it
+    /// (FT-207): the one write `confirm_words` makes. Built only by TRON's
+    /// [`Principal::mcp_form`] for the MCP server's own handler, never from a
+    /// request, an op, the Portal or an import. It has no owner power and
+    /// every op table treats it as an [`Role::Agent`] ([`Role::gate`]); the
+    /// only thing it adds is that RC-015 lets it write the form label.
+    FormAgent,
 }
 
 impl Role {
@@ -71,6 +78,7 @@ impl Role {
             Role::Agent => "agent",
             Role::Connector => "connector",
             Role::Human => "human",
+            Role::FormAgent => "agent_form",
         }
     }
 
@@ -78,7 +86,7 @@ impl Role {
     /// the owner may do what an agent may, and nothing more.
     pub fn gate(self) -> Role {
         match self {
-            Role::Human => Role::Agent,
+            Role::Human | Role::FormAgent => Role::Agent,
             other => other,
         }
     }

@@ -1045,8 +1045,8 @@ where
     }
 
     /// [`Core::apply_inner`]; `form_answered` is true only for the one update
-    /// `confirm_words` makes after Flynn's yes, the only batch allowed to
-    /// carry the reserved form label.
+    /// `confirm_words` makes after the client's yes: it is written as role
+    /// `agent_form`, the only role RC-015 lets set the form label.
     pub(crate) fn apply_core(
         &self,
         args: &Value,
@@ -1074,12 +1074,6 @@ where
             let masked = self.check_placeholders(ops);
             if !masked.is_empty() {
                 return arg_refused(self.def(op), &masked);
-            }
-            if !form_answered && let Some(at) = crate::forms::reserved_label_at(ops) {
-                return arg_refused(
-                    self.def(op),
-                    &[crate::forms::reserved_label_problem(format!("/ops{at}"))],
-                );
             }
             // device ops: only reads apply without a plan
             if flynnos_tron::Tron::<S>::is_device_batch(ops) {
@@ -1122,7 +1116,11 @@ where
             });
         let result = match inline {
             Some(ops) => self.tron.apply_inline_claimed(
-                &self.principal(&actor),
+                &if form_answered {
+                    Principal::mcp_form(actor.agent.clone(), actor.session.clone())
+                } else {
+                    self.principal(&actor)
+                },
                 ops,
                 &key,
                 inline_claim.clone(),
@@ -1531,10 +1529,6 @@ where
         let masked = self.check_placeholders(ops);
         if !masked.is_empty() {
             return masked;
-        }
-        // the label a form answer writes is the server's alone (FT-207)
-        if let Some(at) = crate::forms::reserved_label_at(ops) {
-            return vec![crate::forms::reserved_label_problem(format!("/ops{at}"))];
         }
         self.check_proposals(ops, who)
     }

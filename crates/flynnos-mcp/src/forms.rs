@@ -1,5 +1,7 @@
 //! Forms for small questions (FT-207): when a write needs a small answer only
-//! Flynn can give, the server asks it as an MCP elicitation, form mode.
+//! Flynn can give, the server puts it to the caller's client as an MCP
+//! elicitation, form mode. What comes back is the client's answer: the server
+//! cannot tell Flynn from anything else behind the client.
 //!
 //! Spec: MCP 2025-11-25 `client/elicitation` (the server sends
 //! `elicitation/create` with `mode: "form"` and a flat `requestedSchema`, only
@@ -14,12 +16,20 @@
 //!
 //! The one use built so far is "is this what you said?" for words an agent
 //! relayed (RL-18): `apply {"ops":[{"op":"confirm_words","id":"F-58"}]}`. A
-//! yes moves the decision's `words_label` from `relayed` to `owner_by_form`.
-//! That label sits below a passkey signature (`owner_confirmed`). It is the
-//! server's own record that a form was answered, never owner proof (RL-55):
-//! the write still runs as the calling agent, so every owner-only action
-//! (RL-56, RL-60, rule confirms) stays closed to it. Decline, cancel, "no", a
-//! timeout or a client without the capability write nothing.
+//! yes moves the decision's `words_label` from `relayed` to
+//! `relayed_form_yes`. That label means only that the calling agent's client
+//! returned yes to the form: not signed, not owner proof (RL-55), below a
+//! passkey signature (`owner_confirmed`). The write is the calling agent's,
+//! so every owner-only action (RL-56, RL-60, rule confirms) stays closed to
+//! it, and rule RC-015 refuses the label from any writer but the server's own
+//! form write (role `agent_form`, which no op, Portal route or import can
+//! reach). Decline, cancel, "no", a timeout or a client without the
+//! capability write nothing.
+//!
+//! In 2026-07-28 the server only accepts an `inputResponses` entry for a
+//! question it asked (a random nonce in the key, single use, bound to the
+//! caller, the item and the words), and a retry under the same idempotency key
+//! replays the stored result.
 //!
 //! Only this module's allowlisted schemas are ever sent ([`check_schema`]).
 
@@ -35,12 +45,15 @@ use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// The apply op that starts a "is this what you said?" form.
 pub const OP: &str = "confirm_words";
-/// The label a form answer writes; reserved to this module.
-pub const LABEL: &str = "owner_by_form";
+/// The label a client's yes writes (rule RC-015 guards it).
+pub const LABEL: &str = flynnos_records::kinds::FORM_LABEL;
+/// Why the form write was made, as the ledger keeps it.
+pub const REASON: &str = "the calling agent's client returned yes to the form \"is this what you said?\"; not signed, not owner proof; words unchanged";
 /// How long a session-mode form waits for Flynn before it counts as no answer.
 pub const ASK_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -52,7 +65,11 @@ const MESSAGE_MAX: usize = 1500;
 pub struct FormRequest {
     /// Names the question; the answer comes back under it (multi round trip).
     pub key: String,
+    /// The text shown. It starts with `lead`.
     pub message: String,
+    /// The part of `message` the server wrote itself (the rest quotes a
+    /// record); the secret check scans it.
+    pub lead: String,
     /// A flat object schema; passes [`check_schema`] before it is sent.
     pub schema: Value,
 }
@@ -160,7 +177,8 @@ pub fn ctx_for(
 }
 
 fn params_of(req: &FormRequest) -> Result<ElicitRequestParams, AskErr> {
-    check_schema(&req.message, &req.schema).map_err(|_| AskErr("the form was not allowed"))?;
+    check_schema(&req.lead, &req.message, &req.schema)
+        .map_err(|_| AskErr("the form was not allowed"))?;
     serde_json::from_value(json!({
         "mode": "form",
         "message": req.message,
@@ -221,49 +239,59 @@ pub fn input_required(form: &FormRequest) -> Option<InputRequiredResult> {
 // ---------------------------------------------------------------------------
 // the schema allowlist
 
-/// Words that mark a secret. A form never asks for one (both revisions of the
-/// spec forbid it in form mode), so no property of a form may be named like
-/// one.
-const SECRET_WORDS: &[&str] = &[
+/// Fragments that mark a secret. A form never asks for one (both revisions of
+/// the spec forbid it in form mode), so nothing the server writes into a form
+/// (property names, titles, descriptions, enum values, the lead of the
+/// message) may contain one, as a substring, in any case. Coarse on purpose:
+/// a false refusal costs a rewording, a missed secret costs more.
+const SECRET_FRAGMENTS: &[&str] = &[
     "password",
     "passwd",
     "passcode",
     "passphrase",
     "secret",
     "token",
-    "apikey",
-    "api_key",
     "key",
+    "card",
+    "cvv",
+    "iban",
+    "acct",
+    "account",
+    "routing",
+    "pin",
+    "otp",
+    "code",
+    "ssn",
     "credential",
     "private",
     "seed",
-    "pin",
-    "otp",
-    "cvv",
-    "card",
-    "ssn",
-    "account",
-    "routing",
 ];
 
-fn secret_named(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    SECRET_WORDS.iter().any(|w| {
-        n.split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|p| p == *w)
-            || n == *w
-    })
+fn secret_named(s: &str) -> bool {
+    let n = s.to_ascii_lowercase();
+    SECRET_FRAGMENTS.iter().any(|w| n.contains(w))
 }
 
 /// The only schemas the server sends: a flat object of one to four
 /// properties; each a string with a closed `enum` (two to twelve values), a
 /// short string (`maxLength` at most 200, no `format`), or a boolean. No
 /// defaults (a pre-filled yes is not an answer), no nesting, no arrays, no
-/// numbers, and no property or title that reads like a password, key, token or
-/// card. Checked before every send, so an answer can never be a secret.
-pub fn check_schema(message: &str, schema: &Value) -> Result<(), String> {
-    if message.is_empty() || message.chars().count() > MESSAGE_MAX {
-        return Err(format!("the message must be 1 to {MESSAGE_MAX} characters"));
+/// numbers, and nothing the server wrote into it (`lead`, names, titles,
+/// descriptions, enum values) that reads like a password, key, token or card.
+/// `message` is the whole text shown; `lead` is the server-authored part of
+/// it (the rest quotes a record, which is not scanned). Checked before every
+/// send, so an answer can never be a secret.
+pub fn check_schema(lead: &str, message: &str, schema: &Value) -> Result<(), String> {
+    if lead.is_empty() || !message.starts_with(lead) {
+        return Err("the message must start with its server-written lead".into());
+    }
+    if secret_named(lead) {
+        return Err("the message lead reads like a request for a secret".into());
+    }
+    if message.chars().count() > MESSAGE_MAX {
+        return Err(format!(
+            "the message must be at most {MESSAGE_MAX} characters"
+        ));
     }
     let Some(o) = schema.as_object() else {
         return Err("the schema must be an object".into());
@@ -325,8 +353,10 @@ pub fn check_schema(message: &str, schema: &Value) -> Result<(), String> {
             (Some("string"), Some(e)) if !p.contains_key("maxLength") => {
                 let ok = e.as_array().is_some_and(|a| {
                     (2..=12).contains(&a.len())
-                        && a.iter()
-                            .all(|v| v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 64))
+                        && a.iter().all(|v| {
+                            v.as_str()
+                                .is_some_and(|s| !s.is_empty() && s.len() <= 64 && !secret_named(s))
+                        })
                 });
                 if !ok {
                     return Err(format!(
@@ -361,13 +391,13 @@ pub fn answer_fits(schema: &Value, content: &Value) -> bool {
     if c.keys().any(|k| !props.contains_key(k)) {
         return false;
     }
-    let required = schema
+    let mut required = schema
         .get("required")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(Value::as_str);
-    if required.into_iter().any(|r| !c.contains_key(r)) {
+    if required.any(|r| !c.contains_key(r)) {
         return false;
     }
     c.iter().all(|(k, v)| {
@@ -388,47 +418,72 @@ pub fn answer_fits(schema: &Value, content: &Value) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// the reserved label
+// what the server remembers between a question and its answer
 
-/// The JSON pointer of the first string in `ops` that is the reserved form
-/// label, wherever it sits (a `set`, a create's `fields`, a `for_each`
-/// template). Only [`Core::confirm_words`] may write it, so the planner's
-/// front doors refuse any batch that carries it.
-pub fn reserved_label_at(ops: &Value) -> Option<String> {
-    fn walk(v: &Value, path: &mut Vec<String>) -> Option<String> {
-        match v {
-            Value::String(s) if s == LABEL => Some(
-                path.iter()
-                    .map(|p| format!("/{}", p.replace('~', "~0").replace('/', "~1")))
-                    .collect(),
-            ),
-            Value::Array(a) => a.iter().enumerate().find_map(|(i, x)| {
-                path.push(i.to_string());
-                let r = walk(x, path);
-                path.pop();
-                r
-            }),
-            Value::Object(o) => o.iter().find_map(|(k, x)| {
-                path.push(k.clone());
-                let r = walk(x, path);
-                path.pop();
-                r
-            }),
-            _ => None,
-        }
-    }
-    walk(ops, &mut Vec::new())
+/// How long a 2026-07-28 question stays open for its retry.
+const PENDING_TTL: Duration = Duration::from_secs(600);
+const PENDING_MAX: usize = 256;
+const DONE_MAX: usize = 1024;
+
+/// A question this server put in an `InputRequiredResult`: who it was for and
+/// about what. An `inputResponses` entry counts only if it answers one of
+/// these, once.
+struct Pending {
+    agent: String,
+    session: String,
+    item: u64,
+    words: u32,
+    born: Instant,
 }
 
-/// The refusal for a batch that tries to write the reserved label.
-pub fn reserved_label_problem(at: String) -> crate::validate::ArgError {
-    crate::validate::ArgError {
-        argument: at,
-        code: "not_permitted",
-        message: format!(
-            "{LABEL} is written only by the server, after Flynn answers a form; send {{\"op\":\"{OP}\",\"id\":\"F-n\"}} in its own apply call to ask him"
-        ),
+static PENDING: Mutex<BTreeMap<String, Pending>> = Mutex::new(BTreeMap::new());
+/// Idempotency key (with the writer) to the item and version a form write
+/// used, so a retry of the same call replays the stored result, not a new
+/// question.
+static DONE: Mutex<BTreeMap<String, (u64, u32)>> = Mutex::new(BTreeMap::new());
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// 128 bits from the standard library's randomly seeded hasher.
+fn nonce() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    (0..2u64)
+        .map(|i| {
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_u64(i);
+            h.write_u128(t);
+            format!("{:016x}", h.finish())
+        })
+        .collect()
+}
+
+fn remember_question(nonce: &str, p: Pending) {
+    let mut m = lock(&PENDING);
+    m.retain(|_, v| v.born.elapsed() < PENDING_TTL);
+    while m.len() >= PENDING_MAX {
+        let Some(oldest) = m.iter().min_by_key(|(_, v)| v.born).map(|(k, _)| k.clone()) else {
+            break;
+        };
+        m.remove(&oldest);
     }
+    m.insert(nonce.to_owned(), p);
+}
+
+/// Takes the open question `nonce` names, if it is still open and was asked of
+/// this writer about this item and these words. One use.
+fn take_question(nonce: &str, agent: &str, session: &str, item: u64, words: u32) -> bool {
+    lock(&PENDING).remove(nonce).is_some_and(|p| {
+        p.born.elapsed() < PENDING_TTL
+            && p.agent == agent
+            && p.session == session
+            && p.item == item
+            && p.words == words
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -451,14 +506,13 @@ fn shown(words: &str) -> String {
     format!("{cut} [...cut here; the full words are on the record]")
 }
 
-fn confirm_form(display: &str, title: &str, words: &str) -> FormRequest {
+fn confirm_form(display: &str, title: &str, words: &str, key: String) -> FormRequest {
     let title: String = title.chars().take(120).collect();
+    let lead = format!("Is this what you said? An agent wrote these words down for {display}:");
     FormRequest {
-        key: format!("{OP}-{display}-{:08x}", fnv(words)),
-        message: format!(
-            "Is this what you said? An agent wrote these words down for {display} ({title}):\n\n{}",
-            shown(words)
-        ),
+        key,
+        message: format!("{lead}\n\nTitle: {title}\n\n{}", shown(words)),
+        lead,
         schema: json!({
             "type": "object",
             "properties": {
@@ -474,7 +528,7 @@ fn confirm_form(display: &str, title: &str, words: &str) -> FormRequest {
     }
 }
 
-/// The single `confirm_words` op of an apply call, when there is one.
+/// Is this an apply call that holds a `confirm_words` op?
 pub fn is_confirm_call(args: &Value) -> bool {
     args.get("ops")
         .and_then(Value::as_array)
@@ -497,18 +551,27 @@ fn not_applied(reason: &str, said: &str, extra: Value) -> CallToolResult {
     )
 }
 
+/// The one update a client's yes makes, built the same way every time so a
+/// replay under the same key hashes the same.
+fn confirm_update(display: &str, version: u32) -> Value {
+    json!({"op": "update", "id": display, "expected_version": vtok(version),
+        "set": {"words_label": LABEL}, "reason": REASON})
+}
+
 impl<S: disc::Store> Core<S>
 where
     S::Error: std::fmt::Debug,
 {
     /// `apply {"ops":[{"op":"confirm_words","id":"F-n"}],"idempotency_key":..}`:
-    /// asks Flynn "is this what you said?" for the words of a decision an
-    /// agent relayed, and on his yes records `words_label: owner_by_form`.
+    /// puts the form "is this what you said?" to the caller's client for the
+    /// words of a decision an agent relayed, and when the client returns yes
+    /// records `words_label: relayed_form_yes`: not signed, not owner proof.
     pub(crate) fn confirm_words(&self, args: &Value, who: &Ident) -> CallToolResult {
         let op = "apply";
-        if let Err(r) = self.writer(op, who, true) {
-            return r;
-        }
+        let actor = match self.writer(op, who, true) {
+            Ok(a) => a,
+            Err(r) => return r,
+        };
         let bad = |argument: &str, message: String| {
             arg_refused(
                 self.def(op),
@@ -561,6 +624,23 @@ where
                 json!({}),
             );
         };
+        // a retry of a call that already wrote: the stored result, no new question
+        let done_key = format!(
+            "{}|{}|{}",
+            actor.agent,
+            actor.session,
+            args["idempotency_key"].as_str().unwrap_or("")
+        );
+        let replay_of = lock(&DONE)
+            .get(&done_key)
+            .copied()
+            .filter(|(item, _)| *item == n);
+        if let Some((_, v)) = replay_of {
+            let a = form_args(&confirm_update(&display, v), args);
+            let mut r = self.apply_core(&a, who, true);
+            tag_form(&mut r);
+            return r;
+        }
         let (true, Some(words)) = (kind == "decision", words.filter(|w| !w.is_empty())) else {
             return write_refused(
                 op,
@@ -596,39 +676,93 @@ where
                 );
             }
         }
-        let form = confirm_form(&display, &title, &words);
+        let words_hash = fnv(&words);
         let ctx = current();
+        let form;
         let reply = match ctx.as_deref().map(|c| &c.mode) {
             None | Some(Mode::Unavailable) => return self.no_form_fallback(&display, &title),
-            Some(Mode::Session(ask)) => match ask(&form) {
-                Ok(r) => r,
-                Err(AskErr(why)) => {
-                    return not_applied(
-                        "unavailable",
-                        &format!("the form could not be asked ({why})."),
-                        json!({"legal_next": [self.question_hint(&display, &title)]}),
-                    );
+            Some(Mode::Session(ask)) => {
+                form = confirm_form(&display, &title, &words, format!("{OP}-{display}"));
+                match ask(&form) {
+                    Ok(r) => r,
+                    Err(AskErr(why)) => {
+                        return not_applied(
+                            "unavailable",
+                            &format!("the form could not be asked ({why})."),
+                            json!({"legal_next": [self.question_hint(&display, &title)]}),
+                        );
+                    }
                 }
-            },
+            }
             Some(Mode::Mrtr) => {
-                let answered = ctx
+                let prefix = format!("{OP}-{display}-");
+                let ours: Vec<(&String, &Value)> = ctx
                     .as_ref()
-                    .and_then(|c| c.answers.get(&form.key))
-                    .and_then(reply_from_json);
-                match answered {
-                    Some(r) => r,
-                    None => {
+                    .map(|c| c.answers.iter())
+                    .into_iter()
+                    .flatten()
+                    .filter(|(k, _)| k.starts_with(OP))
+                    .collect();
+                match ours.as_slice() {
+                    [] => {
+                        let nonce = nonce();
+                        remember_question(
+                            &nonce,
+                            Pending {
+                                agent: actor.agent.clone(),
+                                session: actor.session.clone(),
+                                item: n,
+                                words: words_hash,
+                                born: Instant::now(),
+                            },
+                        );
+                        let f = confirm_form(&display, &title, &words, format!("{prefix}{nonce}"));
                         if let Some(c) = &ctx {
-                            *c.pending.borrow_mut() = Some(form);
+                            *c.pending.borrow_mut() = Some(f);
                         }
                         return read_ok(json!({"input_required": true}));
+                    }
+                    [(key, answer)] => {
+                        let asked = key.strip_prefix(prefix.as_str()).is_some_and(|nonce| {
+                            take_question(nonce, &actor.agent, &actor.session, n, words_hash)
+                        });
+                        let reply = reply_from_json(answer).filter(|_| asked);
+                        let Some(reply) = reply else {
+                            return write_refused(
+                                op,
+                                "invalid_argument",
+                                "an inputResponses entry answers a question this server did not ask of this caller about these words, or one already answered or expired; nothing was written. Send the call again without inputResponses to be asked.".into(),
+                                json!({}),
+                                json!({}),
+                            );
+                        };
+                        form = confirm_form(&display, &title, &words, (*key).clone());
+                        reply
+                    }
+                    _ => {
+                        return write_refused(
+                            op,
+                            "invalid_argument",
+                            "send one inputResponses entry for one question; nothing was written"
+                                .into(),
+                            json!({}),
+                            json!({}),
+                        );
                     }
                 }
             }
         };
         match reply {
-            Reply::Decline => not_applied("declined", "Flynn declined the form.", json!({})),
-            Reply::Cancel => not_applied("cancelled", "Flynn dismissed the form.", json!({})),
+            Reply::Decline => not_applied(
+                "declined",
+                "the client returned decline to the form.",
+                json!({}),
+            ),
+            Reply::Cancel => not_applied(
+                "cancelled",
+                "the client returned cancel to the form.",
+                json!({}),
+            ),
             Reply::Accept(content) => {
                 if !answer_fits(&form.schema, &content) {
                     return write_refused(
@@ -642,20 +776,19 @@ where
                 if content["said_it"] != json!("yes") {
                     return not_applied(
                         "not_his_words",
-                        &format!("Flynn said these are not his words ({display})."),
+                        &format!("the client returned no to the form for {display}."),
                         json!({}),
                     );
                 }
-                let mut a = json!({
-                    "ops": [{"op": "update", "id": display, "expected_version": vtok(version),
-                        "set": {"words_label": LABEL},
-                        "reason": "owner-by-form: Flynn answered yes to \"is this what you said?\" in an elicitation form; words unchanged; not owner proof"}],
-                    "idempotency_key": args["idempotency_key"].clone(),
-                });
-                if let Some(c) = args.get("claim") {
-                    a["claim"] = c.clone();
-                }
+                let a = form_args(&confirm_update(&display, version), args);
                 let mut r = self.apply_core(&a, who, true);
+                if r.is_error != Some(true) {
+                    let mut d = lock(&DONE);
+                    if d.len() >= DONE_MAX {
+                        d.clear();
+                    }
+                    d.insert(done_key, (n, version));
+                }
                 tag_form(&mut r);
                 r
             }
@@ -686,6 +819,16 @@ where
     }
 }
 
+/// The inline apply call that carries the form write: the one update, the
+/// caller's key, and the claim it holds if any.
+fn form_args(update: &Value, args: &Value) -> Value {
+    let mut a = json!({"ops": [update], "idempotency_key": args["idempotency_key"].clone()});
+    if let Some(c) = args.get("claim") {
+        a["claim"] = c.clone();
+    }
+    a
+}
+
 /// Says in the result that a form was answered, in the structured result and
 /// in its text mirror alike.
 fn tag_form(r: &mut CallToolResult) {
@@ -696,8 +839,8 @@ fn tag_form(r: &mut CallToolResult) {
         return;
     };
     let mut new = sc.clone();
-    new["mws"]["form"] = json!({"kind": OP, "result": "confirmed", "label": LABEL,
-        "note": "below a passkey signature; not owner proof"});
+    new["mws"]["form"] = json!({"kind": OP, "result": "client_returned_yes", "label": LABEL,
+        "note": "the calling agent's client returned yes to the form; not signed, not owner proof"});
     let (old_text, new_text) = (sc.to_string(), new.to_string());
     for c in &mut r.content {
         if let Some(t) = c.as_text()
@@ -713,21 +856,36 @@ fn tag_form(r: &mut CallToolResult) {
 mod tests {
     use super::*;
 
-    fn form_ok() -> (String, Value) {
-        let f = confirm_form("F-058", "a title", "my words");
-        (f.message, f.schema)
+    fn form_ok() -> FormRequest {
+        confirm_form("F-058", "a title", "my words", "k".into())
     }
 
     #[test]
     fn the_confirm_form_passes_the_allowlist() {
-        let (m, s) = form_ok();
-        assert_eq!(check_schema(&m, &s), Ok(()));
-        assert!(answer_fits(&s, &json!({"said_it": "yes"})));
-        assert!(answer_fits(&s, &json!({"said_it": "no"})));
-        assert!(!answer_fits(&s, &json!({"said_it": "maybe"})));
-        assert!(!answer_fits(&s, &json!({})));
-        assert!(!answer_fits(&s, &json!({"said_it": "yes", "extra": 1})));
-        assert!(!answer_fits(&s, &json!("yes")));
+        let f = form_ok();
+        assert_eq!(check_schema(&f.lead, &f.message, &f.schema), Ok(()));
+        let s = &f.schema;
+        assert!(answer_fits(s, &json!({"said_it": "yes"})));
+        assert!(answer_fits(s, &json!({"said_it": "no"})));
+        assert!(!answer_fits(s, &json!({"said_it": "maybe"})));
+        assert!(!answer_fits(s, &json!({})));
+        assert!(!answer_fits(s, &json!({"said_it": "yes", "extra": 1})));
+        assert!(!answer_fits(s, &json!("yes")));
+    }
+
+    #[test]
+    fn quoted_words_are_not_scanned_but_the_lead_is() {
+        // a decision may well talk about keys and codes
+        let f = confirm_form(
+            "F-058",
+            "the key code",
+            "the password is in the pin box",
+            "k".into(),
+        );
+        assert_eq!(check_schema(&f.lead, &f.message, &f.schema), Ok(()));
+        let ok = f.schema.clone();
+        assert!(check_schema("Enter your password:", "Enter your password: x", &ok).is_err());
+        assert!(check_schema("Is this yours?", "something else", &ok).is_err());
     }
 
     #[test]
@@ -744,43 +902,36 @@ mod tests {
             wrap(json!({"type": "string", "enum": ["only"]})),
             wrap(json!({"type": "string", "enum": ["yes", "no"], "default": "yes"})),
             wrap(json!({"type": "string", "maxLength": 20, "title": "Your password"})),
+            wrap(json!({"type": "string", "maxLength": 20, "description": "the card number"})),
+            wrap(json!({"type": "string", "maxLength": 20, "title": "Your PIN"})),
+            wrap(json!({"type": "string", "enum": ["yes", "token"]})),
             json!({"type": "object", "properties": {}}),
             json!({"type": "object", "properties": {"password": {"type": "string", "maxLength": 20}}}),
             json!({"type": "object", "properties": {"api_key": {"type": "boolean"}}}),
             json!({"type": "object", "properties": {"Token": {"type": "boolean"}}}),
+            json!({"type": "object", "properties": {"my_passwd": {"type": "boolean"}}}),
+            json!({"type": "object", "properties": {"cardnumber": {"type": "boolean"}}}),
+            json!({"type": "object", "properties": {"zip_code": {"type": "boolean"}}}),
+            json!({"type": "object", "properties": {"iban": {"type": "boolean"}}}),
             json!({"type": "object", "properties": {"a": {"type": "boolean"}}, "required": ["b"]}),
             json!({"type": "object", "properties": {"a": {"type": "boolean"}}, "additionalProperties": true}),
             json!({"type": "string"}),
         ];
         for s in bad {
-            assert!(check_schema("ok", &s).is_err(), "{s}");
+            assert!(check_schema("ok", "ok", &s).is_err(), "{s}");
         }
         let fine = json!({"type": "object", "properties": {"a": {"type": "boolean"}}});
-        assert!(check_schema("", &fine).is_err());
-        assert!(check_schema(&"x".repeat(MESSAGE_MAX + 1), &fine).is_err());
-        assert!(check_schema("ok", &fine).is_ok());
+        assert!(check_schema("", "", &fine).is_err());
+        assert!(check_schema("ok", &"x".repeat(MESSAGE_MAX + 1), &fine).is_err());
+        assert!(check_schema("ok", "ok", &fine).is_ok());
         // the ask path refuses before sending
         let req = FormRequest {
             key: "k".into(),
+            lead: "ok".into(),
             message: "ok".into(),
             schema: json!({"type": "object", "properties": {"password": {"type": "boolean"}}}),
         };
         assert!(params_of(&req).is_err());
-    }
-
-    #[test]
-    fn the_reserved_label_is_found_anywhere() {
-        let ops = json!([{"op": "update", "id": "F-1", "set": {"words_label": LABEL}}]);
-        assert_eq!(
-            reserved_label_at(&ops).as_deref(),
-            Some("/0/set/words_label")
-        );
-        let nested = json!([{"op": "for_each", "template": {"fields": {"a": [LABEL]}}}]);
-        assert!(reserved_label_at(&nested).is_some());
-        assert!(
-            reserved_label_at(&json!([{"op": "update", "set": {"words_label": "relayed"}}]))
-                .is_none()
-        );
     }
 
     #[test]
@@ -791,11 +942,40 @@ mod tests {
     }
 
     #[test]
-    fn the_form_key_follows_the_words() {
-        let a = confirm_form("F-058", "t", "one");
-        let b = confirm_form("F-058", "t", "two");
-        assert_ne!(a.key, b.key);
-        assert_eq!(a.key, confirm_form("F-058", "other title", "one").key);
+    fn an_open_question_is_answered_once_by_the_one_it_was_asked_of() {
+        let ask = |item| Pending {
+            agent: "a".into(),
+            session: "s".into(),
+            item,
+            words: 7,
+            born: Instant::now(),
+        };
+        let n = nonce();
+        assert_ne!(n, nonce());
+        assert_eq!(n.len(), 32);
+        remember_question(&n, ask(1));
+        assert!(!take_question(&n, "other", "s", 1, 7), "wrong agent");
+        // taking it (even wrongly) used it up
+        assert!(!take_question(&n, "a", "s", 1, 7));
+        for (agent, session, item, words) in [("a", "s", 2, 7), ("a", "s", 1, 8), ("a", "t", 1, 7)]
+        {
+            let m = nonce();
+            remember_question(&m, ask(1));
+            assert!(!take_question(&m, agent, session, item, words));
+        }
+        let m = nonce();
+        remember_question(&m, ask(1));
+        assert!(take_question(&m, "a", "s", 1, 7));
+        assert!(!take_question(&m, "a", "s", 1, 7), "once");
+        assert!(!take_question("never-asked", "a", "s", 1, 7));
+    }
+
+    #[test]
+    fn the_form_text_follows_the_words() {
+        let a = confirm_form("F-058", "t", "one", "k".into());
+        let b = confirm_form("F-058", "t", "two", "k".into());
+        assert_ne!(a.message, b.message);
+        assert_ne!(fnv("one"), fnv("two"));
     }
 
     #[test]

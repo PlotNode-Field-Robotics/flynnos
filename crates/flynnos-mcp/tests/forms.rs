@@ -2,7 +2,7 @@
 //! client: "is this what you said?" (`apply` op `confirm_words`) asks Flynn
 //! with an elicitation form (MCP form mode) in both revisions, only when the
 //! client declared the capability; accept moves a decision's words from
-//! `relayed` to `owner_by_form`; decline, cancel and "no" write nothing; the
+//! `relayed` to `relayed_form_yes`; decline, cancel and "no" write nothing; the
 //! schema sent is flat and holds no secret; no form answer is ever owner
 //! proof. Synthetic data only.
 
@@ -252,7 +252,7 @@ fn assert_flat_and_clean(ask: &Value) {
 // ---- 2025-11-25 session: the server sends elicitation/create
 
 #[test]
-fn session_accept_moves_relayed_words_to_owner_by_form() {
+fn session_accept_moves_relayed_words_to_relayed_form_yes() {
     let mut s = start("acc", false, json!({"elicitation": {"form": {}}}));
     let id = s.relayed("synthetic words one");
     assert_eq!(s.label(&id), "relayed");
@@ -260,7 +260,7 @@ fn session_accept_moves_relayed_words_to_owner_by_form() {
     assert_ne!(r["isError"], json!(true), "{r}");
     assert_eq!(r["structuredContent"]["mws"]["outcome"], "applied", "{r}");
     assert_eq!(
-        r["structuredContent"]["mws"]["form"]["label"], "owner_by_form",
+        r["structuredContent"]["mws"]["form"]["label"], "relayed_form_yes",
         "{r}"
     );
     assert_eq!(s.asked.len(), 1);
@@ -272,7 +272,7 @@ fn session_accept_moves_relayed_words_to_owner_by_form() {
             .contains("synthetic words one")
     );
     assert_flat_and_clean(&s.asked[0]);
-    assert_eq!(s.label(&id), "owner_by_form");
+    assert_eq!(s.label(&id), "relayed_form_yes");
     // the write is the agent's: the record carries the form's reason and the
     // provenance of an agent, never the owner's
     let g = s.plain("get", json!({"ids": [id], "view": "full"}));
@@ -282,6 +282,11 @@ fn session_accept_moves_relayed_words_to_owner_by_form() {
         panic!("asked again: {v}")
     });
     assert_ne!(again["isError"], json!(true), "{again}");
+    assert_eq!(
+        again["structuredContent"]["mws"]["replayed"],
+        json!(true),
+        "{again}"
+    );
 }
 
 #[test]
@@ -290,7 +295,7 @@ fn empty_elicitation_capability_means_form_mode() {
     let id = s.relayed("synthetic words two");
     let r = s.confirm(&id, "k-confirm-2", json!({}), &mut |_| accept("yes"));
     assert_eq!(r["structuredContent"]["mws"]["outcome"], "applied", "{r}");
-    assert_eq!(s.label(&id), "owner_by_form");
+    assert_eq!(s.label(&id), "relayed_form_yes");
 }
 
 #[test]
@@ -375,22 +380,28 @@ fn without_the_capability_no_form_is_sent_and_a_question_is_suggested() {
 
 // ---- 2026-07-28: the form travels in an InputRequiredResult
 
+/// The first call of a confirm: the question the server asked, its key.
+fn asked_key(s: &mut Srv, id: &str, idem: &str) -> (String, Value) {
+    let first = s.confirm(id, idem, json!({}), &mut |v| {
+        panic!("a request in 2026-07-28: {v}")
+    });
+    assert_eq!(first["resultType"], "input_required", "{first}");
+    let reqs = first["inputRequests"].as_object().unwrap();
+    assert_eq!(reqs.len(), 1, "{first}");
+    let (key, ask) = reqs.iter().next().unwrap();
+    (key.clone(), ask.clone())
+}
+
 #[test]
 fn new_revision_asks_in_the_result_and_writes_on_the_retry() {
     let mut s = start("mrtr", true, json!({"elicitation": {}}));
     let id = s.relayed("synthetic words six");
-    let first = s.confirm(&id, "k-confirm-6", json!({}), &mut |v| {
-        panic!("a request in 2026-07-28: {v}")
-    });
-    assert_eq!(first["resultType"], "input_required", "{first}");
+    let (key, ask) = asked_key(&mut s, &id, "k-confirm-6");
     assert!(s.asked.is_empty());
-    let reqs = first["inputRequests"].as_object().unwrap();
-    assert_eq!(reqs.len(), 1, "{first}");
-    let (key, ask) = reqs.iter().next().unwrap();
-    assert_eq!(ask["method"], "elicitation/create", "{first}");
-    assert_flat_and_clean(ask);
+    assert_eq!(ask["method"], "elicitation/create", "{ask}");
+    assert_flat_and_clean(&ask);
     assert_eq!(s.label(&id), "relayed", "asking writes nothing");
-    // an answer under another key is not this question's answer
+    // an answer under another key is not this question's answer: asked again
     let wrong = s.confirm(
         &id,
         "k-confirm-6",
@@ -398,51 +409,51 @@ fn new_revision_asks_in_the_result_and_writes_on_the_retry() {
         &mut |v| panic!("{v}"),
     );
     assert_eq!(wrong["resultType"], "input_required", "{wrong}");
-    // declined on the retry: nothing written
-    let declined = s.confirm(
-        &id,
-        "k-confirm-6",
-        json!({"inputResponses": {key: {"action": "decline"}}}),
-        &mut |v| panic!("{v}"),
-    );
-    assert_eq!(
-        declined["structuredContent"]["mws"]["form"]["result"], "declined",
-        "{declined}"
-    );
     assert_eq!(s.label(&id), "relayed");
-    // accepted on the retry
+    // accepted on the retry, under the key the server issued
     let done = s.confirm(
         &id,
         "k-confirm-6",
-        json!({"inputResponses": {key: accept("yes")}}),
+        json!({"inputResponses": {key.clone(): accept("yes")}}),
         &mut |v| panic!("{v}"),
     );
     assert_eq!(
         done["structuredContent"]["mws"]["outcome"], "applied",
         "{done}"
     );
-    assert_eq!(s.label(&id), "owner_by_form");
+    assert_eq!(s.label(&id), "relayed_form_yes");
+    // the same call again is the stored result, not a new question
+    let again = s.confirm(
+        &id,
+        "k-confirm-6",
+        json!({"inputResponses": {key: accept("yes")}}),
+        &mut |v| panic!("{v}"),
+    );
+    assert_ne!(again["isError"], json!(true), "{again}");
+    assert_eq!(
+        again["structuredContent"]["mws"]["replayed"],
+        json!(true),
+        "{again}"
+    );
 }
 
 #[test]
-fn new_revision_cancel_and_no_write_nothing() {
+fn new_revision_decline_cancel_and_no_write_nothing() {
     let mut s = start("mrtr-no", true, json!({"elicitation": {"form": {}}}));
     let id = s.relayed("synthetic words seven");
-    let first = s.confirm(&id, "k-confirm-7", json!({}), &mut |v| panic!("{v}"));
-    let key = first["inputRequests"]
-        .as_object()
-        .unwrap()
-        .keys()
-        .next()
-        .unwrap()
-        .clone();
-    for (result, answer) in [
+    for (i, (result, answer)) in [
+        ("declined", json!({"action": "decline"})),
         ("cancelled", json!({"action": "cancel"})),
         ("not_his_words", accept("no")),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let idem = format!("k-confirm-7-{i}");
+        let (key, _) = asked_key(&mut s, &id, &idem);
         let r = s.confirm(
             &id,
-            "k-confirm-7",
+            &idem,
             json!({"inputResponses": {key.clone(): answer}}),
             &mut |v| panic!("{v}"),
         );
@@ -451,53 +462,117 @@ fn new_revision_cancel_and_no_write_nothing() {
             "{r}"
         );
         assert_eq!(s.label(&id), "relayed");
+        // an answered question is used up: the key does not answer twice
+        let twice = s.confirm(
+            &id,
+            &idem,
+            json!({"inputResponses": {key: accept("yes")}}),
+            &mut |v| panic!("{v}"),
+        );
+        assert_eq!(twice["isError"], json!(true), "{twice}");
+        assert_eq!(s.label(&id), "relayed");
     }
-    // changed words make a new question: the old answer does not carry over
-    let other = s.relayed("synthetic words eight");
-    let again = s.confirm(
-        &other,
+}
+
+#[test]
+fn an_unprompted_input_response_is_refused() {
+    let mut s = start("mrtr-un", true, json!({"elicitation": {}}));
+    let id = s.relayed("synthetic words eight");
+    let display = id.clone();
+    // a made-up key on the very first call: the server never asked
+    let guess = format!("confirm_words-{display}-00000000000000000000000000000000");
+    let r = s.confirm(
+        &id,
         "k-confirm-8",
+        json!({"inputResponses": {guess: accept("yes")}}),
+        &mut |v| panic!("{v}"),
+    );
+    assert_eq!(r["isError"], json!(true), "{r}");
+    assert_eq!(code_of(&r), "invalid_argument", "{r}");
+    assert_eq!(s.label(&id), "relayed");
+    // a question asked about one item does not answer for another
+    let other = s.relayed("synthetic words eight b");
+    let (key, _) = asked_key(&mut s, &id, "k-confirm-8b");
+    let r = s.confirm(
+        &other,
+        "k-confirm-8c",
         json!({"inputResponses": {key: accept("yes")}}),
         &mut |v| panic!("{v}"),
     );
-    assert_eq!(again["resultType"], "input_required", "{again}");
+    assert_eq!(r["isError"], json!(true), "{r}");
     assert_eq!(s.label(&other), "relayed");
+    assert_eq!(s.label(&id), "relayed");
 }
 
 // ---- the label and the owner
+
+/// Plans the ops and, if the plan is allowed, applies it: the label must
+/// stay `relayed` either way, and the refusal must be RC-015's.
+fn assert_form_label_refused(s: &mut Srv, ops: Value, what: &str) {
+    let p = s.tool("plan", json!({"ops": ops}), json!({}), &mut |v| {
+        panic!("{v}")
+    });
+    let refused = if p["result"]["isError"] == json!(true) {
+        p["result"].clone()
+    } else {
+        let pid = p["result"]["structuredContent"]["plan_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{what}: {p}"))
+            .to_owned();
+        let a = s.tool(
+            "apply",
+            json!({"plan_id": pid, "idempotency_key": format!("k-resv-{what}")}),
+            json!({}),
+            &mut |v| panic!("{v}"),
+        );
+        a["result"].clone()
+    };
+    assert_eq!(refused["isError"], json!(true), "{what}: {refused}");
+    assert!(refused.to_string().contains("RC-015"), "{what}: {refused}");
+}
 
 #[test]
 fn an_agent_cannot_write_the_form_label_itself() {
     let mut s = start("resv", false, json!({"elicitation": {}}));
     let id = s.relayed("synthetic words nine");
-    // a plan that sets it
-    let r = s.tool(
-        "plan",
-        json!({"ops": [{"op": "update", "id": id, "expected_version": "v:1", "set": {"words_label": "owner_by_form"}}]}),
-        json!({}),
-        &mut |v| panic!("{v}"),
+    // a plain update, by plan
+    assert_form_label_refused(
+        &mut s,
+        json!([{"op": "update", "id": id, "expected_version": "v:1", "set": {"words_label": "relayed_form_yes"}}]),
+        "update",
     );
-    assert_eq!(r["result"]["isError"], json!(true), "{r}");
+    // the same text built by a template, so no string in the request is the label
+    assert_form_label_refused(
+        &mut s,
+        json!([{"op": "for_each", "values": ["form_yes"],
+            "template": {"op": "update", "id": id, "expected_version": "v:1",
+                "set": {"words_label": "relayed_{value}"}}}]),
+        "for_each",
+    );
+    // a create that carries it
+    assert_form_label_refused(
+        &mut s,
+        json!([{"op": "create", "kind": "decision",
+            "fields": {"title": "x", "words": "w", "words_label": "relayed_form_yes"}}]),
+        "create",
+    );
     // an inline apply that sets it
     let r = s.tool(
         "apply",
-        json!({"ops": [{"op": "update", "id": id, "expected_version": "v:1", "set": {"words_label": "owner_by_form"}}],
-            "idempotency_key": "k-resv-1"}),
+        json!({"ops": [{"op": "update", "id": id, "expected_version": "v:1", "set": {"words_label": "relayed_form_yes"}}],
+            "idempotency_key": "k-resv-inline"}),
         json!({}),
         &mut |v| panic!("{v}"),
     );
     assert_eq!(r["result"]["isError"], json!(true), "{r}");
-    assert_eq!(code_of(&r["result"]), "not_permitted", "{r}");
-    // a create that carries it
-    let r = s.tool(
-        "plan",
-        json!({"ops": [{"op": "create", "kind": "decision",
-            "fields": {"title": "x", "words": "w", "words_label": "owner_by_form"}}]}),
-        json!({}),
-        &mut |v| panic!("{v}"),
-    );
-    assert_eq!(r["result"]["isError"], json!(true), "{r}");
+    assert!(r.to_string().contains("RC-015"), "{r}");
     assert_eq!(s.label(&id), "relayed");
+    // a title that merely says the label is not a write of it
+    let p = s.plain(
+        "plan",
+        json!({"ops": [{"op": "create", "kind": "task", "fields": {"subject": "mention relayed_form_yes in a title"}}]}),
+    );
+    assert_ne!(p["isError"], json!(true), "{p}");
 }
 
 #[test]
@@ -521,7 +596,7 @@ fn a_form_answer_never_counts_as_the_owner() {
             &mut |v| panic!("{v}"),
         );
         assert_eq!(r["result"]["isError"], json!(true), "{label}: {r}");
-        assert_eq!(s.label(&id), "owner_by_form", "{label}");
+        assert_eq!(s.label(&id), "relayed_form_yes", "{label}");
     }
     // the answer of a question is the owner's (RL-56): still refused to this caller
     let p = s.plain(
