@@ -9,6 +9,8 @@
   import {
     fieldText,
     getItem,
+    blobId,
+    guessKind,
     isGuess,
     isMarked,
     markForClaude,
@@ -66,18 +68,18 @@
 
   async function readThis(a: ItemAttachment) {
     if (!item || marking) return;
-    marking = a.blob;
+    marking = a.hash;
     markNote = null;
     try {
-      await markForClaude(item.id, a.blob, `portal-readme-${crypto.randomUUID()}`);
-      markNote = { blob: a.blob, ok: true, text: 'Marked. Claude will read it the next time it looks.' };
+      await markForClaude(item.id, blobId(a), `portal-readme-${crypto.randomUUID()}`);
+      markNote = { blob: a.hash, ok: true, text: 'Marked. Claude will read it the next time it looks.' };
       // the change notice refreshes the page; this makes it show at once
       const fresh = await getItem(item.id);
       if (route.id === fresh.id) load = { phase: 'ok', item: fresh };
     } catch (e: unknown) {
       const nothing = e instanceof ApiFailure && e.status === 422;
       markNote = {
-        blob: a.blob,
+        blob: a.hash,
         ok: false,
         text: nothing ? 'Only a photo or a PDF can be read.' : 'Could not mark it. Nothing was written. Try again.',
       };
@@ -86,8 +88,7 @@
     }
   }
 
-  function size(n: number | null): string {
-    if (n === null) return '';
+  function size(n: number): string {
     if (n < 1024) return `${n} B`;
     if (n < 1024 * 1024) return `${Math.round(n / 1024)} KB`;
     return `${(n / (1024 * 1024)).toFixed(1)} MB`;
@@ -132,14 +133,14 @@
             <div>
               <dt>{f.name}</dt>
               <dd data-field={f.name} data-prov={f.prov ?? undefined}>
-                {#if isGuess(f)}<span class="guess" data-testid="ai-guess" title="An AI guess: Claude read this from a file. Not confirmed yet.">{fieldText(f)}</span>{:else}{fieldText(f)}{/if}
+                {#if guessKind(f) === 'guess'}<span class="guess" data-testid="ai-guess" title="An AI guess: an agent wrote this. Not confirmed yet.">{fieldText(f)}</span>{:else if guessKind(f) === 'unknown'}<span class="guess" data-testid="unknown-source" title="Who wrote this is not known. Not confirmed.">{fieldText(f)}</span>{:else}{fieldText(f)}{/if}
               </dd>
             </div>
           {/each}
         </dl>
         {#if guesses > 0}
           <p class="hint" data-testid="guess-note">
-            A dotted underline is an AI guess, not confirmed. Accept or reject guesses in
+            A dotted underline is an AI guess or a value whose writer is not known, not confirmed. Accept or reject guesses in
             <a href="/review">Review</a>.
           </p>
         {/if}
@@ -150,10 +151,10 @@
       <section aria-labelledby="h-files">
         <h2 id="h-files">Files</h2>
         <ul class="rows">
-          {#each item.attachments as a (a.lk)}
-            <li data-attachment={a.lk}>
-              <span class="file">{a.filename ?? a.blob}</span>
-              <span class="hint">{a.mime ?? 'unknown type'}{a.size === null ? '' : `, ${size(a.size)}`}</span>
+          {#each item.attachments as a (a.link)}
+            <li data-attachment={a.link}>
+              <span class="file">{a.filename}</span>
+              <span class="hint">{a.mime}, {size(a.size)}</span>
               {#if a.caption}<span class="hint">{a.caption}</span>{/if}
               {#if readable(a)}
                 {#if marked}
@@ -162,7 +163,7 @@
                   <button type="button" disabled={marking !== null} onclick={() => readThis(a)}>Read this for me</button>
                 {/if}
               {/if}
-              {#if markNote && markNote.blob === a.blob}
+              {#if markNote && markNote.blob === a.hash}
                 <span class="hint" role="status" data-testid="mark-note" data-ok={markNote.ok}>{markNote.text}</span>
               {/if}
             </li>

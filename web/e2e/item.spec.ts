@@ -108,6 +108,17 @@ test('an AI-guessed field has a dotted underline and a link to Review; Flynn-wri
   await expect(page.getByTestId('guess-note').getByRole('link', { name: 'Review' })).toHaveAttribute('href', '/review');
 });
 
+test('a field with no label is drawn as unknown, never as Flynn\'s', async ({ page }) => {
+  await openShell(page, '/i/FT-6');
+  const main = page.getByRole('main');
+  // null and absent labels are both unknown, and both are underlined
+  await expect(main.locator('[data-field="description"] [data-testid="unknown-source"]')).toHaveText('Nobody can say who wrote this');
+  await expect(main.locator('[data-field="status"] [data-testid="unknown-source"]')).toHaveText('todo');
+  await expect(main.locator('[data-testid="ai-guess"]')).toHaveCount(0);
+  expect(await main.locator('[data-testid="unknown-source"]').first().evaluate((el) => getComputedStyle(el).textDecorationStyle)).toBe('dotted');
+  await expect(page.getByTestId('guess-note')).toBeVisible();
+});
+
 test('an item with no guesses shows no guess note and no files', async ({ page }) => {
   await openShell(page, '/i/FT-1');
   await expect(page.getByTestId('item-id')).toHaveText('FT-1');
@@ -128,6 +139,7 @@ test('Read this for me is offered on photos and PDFs only, and marks the item th
   await expect(page.getByTestId('mark-note')).toContainText('Marked');
   expect(state.readMeLog).toHaveLength(1);
   expect(state.readMeLog[0]!.id).toBe('FT-5');
+  // the page sends the blob id in full; the answer's own shape is the bare hash
   expect(state.readMeLog[0]!.blob).toBe(`blob:sha256:${'a'.repeat(64)}`);
   expect(state.readMeLog[0]!.key).toMatch(/^portal-readme-/);
   // the page re-reads the item: it now carries the tag, and the buttons are gone

@@ -300,7 +300,7 @@ pub const PSEUDO_FIELDS: &[&str] = &["kind", "parent", "closed", "voided"];
 
 /// Whether the value of `field` on `item` in `view` was last set by the
 /// owner: the newest history entry that set it belongs to a write whose
-/// engine record names the role `owner`.
+/// engine record names the role `owner` (or a Portal person, below).
 ///
 /// Fields are found by their history pointer (`/fields/<name>`); the
 /// pseudo-fields by theirs (`/kind`, `/parent`, `/closed`, `/voided`).
@@ -310,6 +310,9 @@ pub const PSEUDO_FIELDS: &[&str] = &["kind", "parent", "closed", "voided"];
 /// An undo is not the setter of what it puts back: a value it restored
 /// (listed in its engine record's `restored`) counts as set by whoever set it
 /// before the undone write.
+///
+/// "The owner" here is Flynn: the role `owner`, or a person signed in on the
+/// Portal (see [`written_by_owner`]).
 ///
 /// A stand-in until K-3's per-field provenance labels (`label_of(id, field)
 /// == owner`); only TRON writes the engine record, so the role in it is the
@@ -358,9 +361,23 @@ pub fn set_by_owner(view: &View, item: ItemId, field: &str) -> bool {
         match undone {
             Some(u) if u.first_seq < before => before = u.first_seq,
             _ => {
-                return j.blob.get("role").and_then(|r| r.as_str()) == Some(Role::Owner.as_str());
+                return written_by_owner(&j.blob);
             }
         }
+    }
+}
+
+/// Did the write whose engine record is `blob` come from Flynn? The owner
+/// role, or a person signed in on the Portal (role `human` on channel `web`,
+/// the same pair TRON stamps with the owner's provenance label). A record that
+/// names no channel (a write from before the channel was recorded) is not a
+/// Portal person's: it is counted as not Flynn's.
+pub fn written_by_owner(blob: &serde_json::Value) -> bool {
+    let get = |k: &str| blob.get(k).and_then(|x| x.as_str());
+    match get("role") {
+        Some(r) if r == Role::Owner.as_str() => true,
+        Some(r) if r == Role::Human.as_str() => get("channel") == Some("web"),
+        _ => false,
     }
 }
 
@@ -420,7 +437,7 @@ pub fn link_made_by_owner(view: &View, no: u64) -> bool {
         match was {
             Some(older) => no = older,
             None => {
-                return j.blob.get("role").and_then(|x| x.as_str()) == Some(Role::Owner.as_str());
+                return written_by_owner(&j.blob);
             }
         }
     }
@@ -1472,5 +1489,36 @@ mod tests {
         assert_eq!(s.describe()[1].code, "not_permitted");
         assert_ne!(s.fingerprint(), [0; 32]);
         assert_eq!(RuleSet::default().fingerprint(), [0; 32]);
+    }
+}
+
+#[cfg(test)]
+mod written_by_owner_tests {
+    use super::written_by_owner;
+    use serde_json::json;
+
+    #[test]
+    fn flynn_is_the_owner_role_or_a_person_on_the_portal() {
+        // the owner role, on any door
+        assert!(written_by_owner(&json!({"role": "owner"})));
+        assert!(written_by_owner(
+            &json!({"role": "owner", "channel": "cli"})
+        ));
+        // a person signed in on the Portal
+        assert!(written_by_owner(
+            &json!({"role": "human", "channel": "web"})
+        ));
+        // the same role on another door, or with no channel recorded (older
+        // writes), is not Flynn's
+        assert!(!written_by_owner(
+            &json!({"role": "human", "channel": "mcp"})
+        ));
+        assert!(!written_by_owner(&json!({"role": "human"})));
+        // an agent on the web channel is still an agent
+        assert!(!written_by_owner(
+            &json!({"role": "agent", "channel": "web"})
+        ));
+        assert!(!written_by_owner(&json!({"role": "connector"})));
+        assert!(!written_by_owner(&json!({})));
     }
 }

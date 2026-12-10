@@ -60,6 +60,7 @@ fn readable(mime: &str) -> bool {
 }
 
 /// Is there something to read on this item answer (the one `blob`, or any)?
+/// An attachment row is `{link, hash, filename, caption, size, mime}`.
 fn has_readable(item: &Value, blob: Option<&str>) -> bool {
     item["attachments"]
         .as_array()
@@ -67,8 +68,11 @@ fn has_readable(item: &Value, blob: Option<&str>) -> bool {
         .unwrap_or_default()
         .iter()
         .any(|a| {
-            blob.is_none_or(|b| a["blob"].as_str() == Some(b))
-                && a["mime"].as_str().is_some_and(readable)
+            // attachments carry the bare hash; the request names `blob:sha256:<hex>`
+            blob.is_none_or(|b| {
+                b.strip_prefix("blob:sha256:")
+                    .is_some_and(|h| a["hash"].as_str() == Some(h))
+            }) && a["mime"].as_str().is_some_and(readable)
         })
 }
 

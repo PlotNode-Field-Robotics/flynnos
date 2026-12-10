@@ -37,6 +37,7 @@ pub mod interim;
 pub mod mws;
 pub mod plugin;
 pub mod principal;
+mod read_me;
 mod rules;
 pub mod settings;
 pub mod undo;

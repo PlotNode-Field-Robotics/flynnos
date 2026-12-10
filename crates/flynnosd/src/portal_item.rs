@@ -32,14 +32,16 @@
 //! * **Per-field provenance** (photo to fact, FT-292): each field carries
 //!   `prov`, the label of the write that last set it, so the page can mark an
 //!   AI guess (`agent`) until Flynn writes the field. `tags` has none.
-//! * **Attachments**: the files on the item (link, blob id, file name, caption,
-//!   sniffed type and size), never the bytes.
+//! * **Attachments**: the live `attachment` links out of the item whose blob is
+//!   recorded, as `{link, hash, filename, caption, size, mime}` (the same shape
+//!   as the download step's), never the bytes. Attachment links are not also
+//!   listed under links.
 //!
 //! No comments are sent yet (a later step with the editor).
 
 use crate::portal_find::{HIDDEN_KINDS, TITLE_FIELDS, clip, plain_str};
 use flynnos_items::ids::display;
-use flynnos_items::model::{Event, ItemState, Meta, View, id_of_ref};
+use flynnos_items::model::{ATTACHMENT, Event, ItemState, Meta, View, id_of_ref};
 use flynnos_items::plan::parse_id;
 use flynnos_items::schema::{FieldType, KindSpec, Schema};
 use flynnos_items::store::{ItemReader, reasons_of};
@@ -55,7 +57,8 @@ const MAX_REASON: usize = 300;
 const MAX_RELATED: usize = 100;
 const MAX_EXTERNAL: usize = 300;
 const MAX_ATTACHMENTS: usize = 100;
-const MAX_FILENAME: usize = 200;
+const MAX_FILENAME: usize = 255;
+const MAX_CAPTION: usize = 500;
 
 /// The item source over the store's read model.
 pub struct StoreItem<S: disc::Store>
@@ -167,16 +170,19 @@ fn title_of(spec: Option<&KindSpec>, it: &ItemState) -> Option<String> {
         .map(|t| clip(t, MAX_TITLE))
 }
 
-/// The provenance label of a write: from the role the kernel recorded for it.
+/// The provenance label of a write, from the role and channel the kernel
+/// recorded for it: the same pairs TRON stamps the ledger label with
+/// (`stamp_for`). Only the owner role and a person signed in on the Portal
+/// (role `human` on channel `web`) are `flynn`; the same role on another door,
+/// or on a write that recorded no channel, is an AI guess (`agent`), as is any
+/// write with no record at all.
 fn prov_of(v: &View, m: &Meta) -> &'static str {
-    let role = v
-        .journal
-        .get(&m.rc)
-        .and_then(|j| j.blob.get("role"))
-        .and_then(Value::as_str);
-    match role {
-        Some("owner" | "human") => "flynn",
-        Some("connector" | "outside") => "outside",
+    let blob = v.journal.get(&m.rc).map(|j| &j.blob);
+    let get = |k: &str| blob.and_then(|b| b.get(k)).and_then(Value::as_str);
+    match (get("role"), get("channel")) {
+        (Some("owner"), _) => "flynn",
+        (Some("human"), Some("web")) => "flynn",
+        (Some("connector" | "outside"), _) => "outside",
         _ => "agent",
     }
 }
@@ -184,8 +190,9 @@ fn prov_of(v: &View, m: &Meta) -> &'static str {
 /// Who last wrote each field, as the provenance label of that write (`agent`
 /// means an AI guess until Flynn writes the field himself). Read from the
 /// history: a field set at creation or by a patch takes that write's label, an
-/// unset field has none. Tags are labels, not facts (an agent marking or
-/// clearing "read-me" is bookkeeping), so `tags` never gets one.
+/// unset field has none. Every event that writes a field counts (a create, a
+/// patch, a kind change, a tag change); a field no event wrote has no label,
+/// and the page draws that as unknown, never as Flynn's.
 fn field_provs(v: &View, it: &ItemState) -> BTreeMap<String, &'static str> {
     let mut out: BTreeMap<String, &'static str> = BTreeMap::new();
     for h in &it.history {
@@ -196,7 +203,7 @@ fn field_provs(v: &View, it: &ItemState) -> BTreeMap<String, &'static str> {
                     out.insert(k.clone(), p);
                 }
             }
-            Event::Patched { set, unset, .. } => {
+            Event::Patched { set, unset, .. } | Event::KindChanged { set, unset, .. } => {
                 for k in set.keys() {
                     out.insert(k.clone(), p);
                 }
@@ -204,39 +211,47 @@ fn field_provs(v: &View, it: &ItemState) -> BTreeMap<String, &'static str> {
                     out.remove(k);
                 }
             }
+            Event::Tagged { .. } => {
+                out.insert("tags".into(), p);
+            }
             _ => {}
         }
     }
-    out.remove("tags");
     out
 }
 
-/// The files attached to item `n`, as the page lists them: the link, the blob
-/// id, the file name and caption the attacher gave, and the type and size the
-/// store sniffed from the bytes. Bytes are never sent here.
+/// The hash in a link end that names a blob (`blob:sha256:<hex>`).
+fn blob_hash(end: &impl std::fmt::Display) -> Option<String> {
+    end.to_string()
+        .strip_prefix("blob:sha256:")
+        .map(str::to_owned)
+}
+
+/// A name or caption from an attachment's link metadata, cut to length.
+fn meta_text(meta: Option<&Value>, key: &str, max: usize) -> Option<String> {
+    meta?.get(key)?.as_str().map(|t| clip(t, max))
+}
+
+/// The attachments of a shown item, as the page lists them.
 fn attachments_of(v: &View, n: u64) -> Vec<Value> {
     v.attachments_of(n)
         .into_iter()
-        .take(MAX_ATTACHMENTS)
+        .filter(|r| r.live())
         .filter_map(|r| {
-            let blob = r.to.to_string();
-            let h = blob.strip_prefix("blob:sha256:")?;
-            let meta = r.meta.as_ref();
-            let text = |k: &str| {
-                meta.and_then(|m| m.get(k))
-                    .and_then(Value::as_str)
-                    .map(|t| clip(t, MAX_FILENAME))
-            };
-            let b = v.blobs.get(h);
+            let hash = blob_hash(&r.to)?;
+            let blob = v.blobs.get(&hash)?;
+            let filename = meta_text(r.meta.as_ref(), "filename", MAX_FILENAME)
+                .unwrap_or_else(|| "file".to_string());
             Some(json!({
-                "lk": r.display(),
-                "blob": blob,
-                "filename": text("filename"),
-                "caption": text("caption"),
-                "mime": b.map(|b| b.mime.clone()),
-                "size": b.map(|b| b.size),
+                "link": r.display(),
+                "hash": hash,
+                "filename": filename,
+                "caption": meta_text(r.meta.as_ref(), "caption", MAX_CAPTION),
+                "size": blob.size,
+                "mime": blob.mime,
             }))
         })
+        .take(MAX_ATTACHMENTS)
         .collect()
 }
 
@@ -339,6 +354,10 @@ fn links_of(schema: &dyn Schema, v: &View, n: u64) -> Vec<Value> {
     for (dir, rec, far) in ends {
         if out.len() == MAX_RELATED {
             break;
+        }
+        // files are listed as attachments, not as outside links
+        if rec.ty == ATTACHMENT && blob_hash(far).is_some() {
+            continue;
         }
         match id_of_ref(far) {
             Some(id) => {
@@ -529,6 +548,8 @@ mod tests {
     }
 
     fn journal(no: u64, role: &str, reasons: Value) -> JournalRec {
+        // a person on the Portal is role human on channel web
+        let channel = if role == "human" { "web" } else { "mcp" };
         // reasons are tied to the item they were given for (`reasons_at`)
         let at = if reasons.as_object().is_some_and(|o| !o.is_empty()) {
             json!({"FT-1": [0]})
@@ -538,7 +559,7 @@ mod tests {
         JournalRec {
             no,
             meta: meta(no, 0, "x"),
-            blob: json!({"role": role, "reasons": reasons, "reasons_at": at}),
+            blob: json!({"role": role, "channel": channel, "reasons": reasons, "reasons_at": at}),
             touched: BTreeMap::new(),
             first_seq: 0,
             count: 1,
@@ -888,7 +909,7 @@ mod tests {
         assert_eq!(field_prov(&out, "title"), "agent");
         // Flynn set the body after creation
         assert_eq!(field_prov(&out, "body"), "flynn");
-        // tags are labels, never marked as a guess
+        // a field no event wrote has no label: the page draws it as unknown
         assert!(field_prov(&out, "tags").is_null());
         // Flynn writes the title himself: the mark goes away
         push_change(
@@ -915,7 +936,7 @@ mod tests {
             },
         );
         assert_eq!(field_prov(&render(&s, &v, NOTE).unwrap(), "body"), "agent");
-        // a tag change by an agent leaves the field marks alone
+        // a tag change is a write of the tags field, by whoever made it
         push_change(
             &mut v,
             15,
@@ -925,7 +946,52 @@ mod tests {
                 remove: vec![],
             },
         );
-        assert_eq!(field_prov(&render(&s, &v, NOTE).unwrap(), "body"), "agent");
+        let out = render(&s, &v, NOTE).unwrap();
+        assert_eq!(field_prov(&out, "body"), "agent");
+        assert_eq!(field_prov(&out, "tags"), "agent");
+        // a kind change that sets a field counts too
+        push_change(
+            &mut v,
+            16,
+            2,
+            Event::KindChanged {
+                from: "note".into(),
+                to: "note".into(),
+                set: json!({"body": "moved"}).as_object().unwrap().clone(),
+                unset: vec![],
+                before: serde_json::Map::new(),
+            },
+        );
+        assert_eq!(field_prov(&render(&s, &v, NOTE).unwrap(), "body"), "flynn");
+    }
+
+    #[test]
+    fn only_the_owner_or_a_person_on_the_portal_is_flynn() {
+        let s = schema();
+        let label = |blob: Value| {
+            let mut v = view();
+            v.journal.insert(
+                2,
+                JournalRec {
+                    no: 2,
+                    meta: meta(2, 0, "x"),
+                    blob,
+                    touched: BTreeMap::new(),
+                    first_seq: 0,
+                    count: 1,
+                },
+            );
+            render(&s, &v, NOTE).unwrap()["history"][0]["prov"].clone()
+        };
+        assert_eq!(label(json!({"role": "human", "channel": "web"})), "flynn");
+        assert_eq!(label(json!({"role": "owner", "channel": "cli"})), "flynn");
+        // a person on another door is an AI guess, as TRON stamps it
+        assert_eq!(label(json!({"role": "human", "channel": "mcp"})), "agent");
+        // an older write that recorded no channel is not counted as Flynn's
+        assert_eq!(label(json!({"role": "human"})), "agent");
+        assert_eq!(label(json!({"role": "agent", "channel": "web"})), "agent");
+        assert_eq!(label(json!({"role": "connector"})), "outside");
+        assert_eq!(label(json!({})), "agent");
     }
 
     #[test]
@@ -969,13 +1035,21 @@ mod tests {
         assert_eq!(
             out["attachments"],
             json!([{
-                "lk": "LK-10",
-                "blob": format!("blob:sha256:{hash}"),
+                "link": "LK-10",
+                "hash": hash,
                 "filename": "synthetic-plate.jpg",
                 "caption": "generator nameplate",
-                "mime": "image/jpeg",
                 "size": 2048,
+                "mime": "image/jpeg",
             }])
+        );
+        // the file is listed as an attachment, not as an outside link
+        assert!(
+            out["links"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|l| !l["ref"].as_str().is_some_and(|r| r.starts_with("blob:")))
         );
         // an item with none says so with an empty list
         let child_id = flynnos_items::ids::make_id("FT", 2).unwrap();
@@ -1053,7 +1127,9 @@ mod tests {
     fn the_source_reads_a_real_store_with_the_role_of_each_writer() {
         let t = tron();
         let agent = Principal::mcp("desk-a", "desk-a-s1");
-        let person = Principal::human("flynn", "portal:test");
+        // a person signed in on the Portal, and the same role on the MCP door
+        let person = Principal::web_human("flynn", "portal:test");
+        let mac_app = Principal::human("flynn", "mac:test");
         t.apply_inline(
             &agent,
             &json!([{"op": "capture", "title": "agent thought"}]),
@@ -1066,11 +1142,17 @@ mod tests {
             "key-item-0002",
         )
         .unwrap();
+        t.apply_inline(
+            &mac_app,
+            &json!([{"op": "capture", "title": "mac app thought"}]),
+            "key-item-0003",
+        )
+        .unwrap();
         let src = StoreItem::new(t.reader());
         let ids: Vec<String> = t
             .reader()
             .read(|v, _| v.items.keys().map(|n| display(*n)).collect());
-        assert_eq!(ids.len(), 2, "{ids:?}");
+        assert_eq!(ids.len(), 3, "{ids:?}");
         let ItemAnswer::Found(a) = src.item(&ids[0]) else {
             panic!("{} missing", ids[0])
         };
@@ -1082,6 +1164,11 @@ mod tests {
         };
         assert_eq!(f["provenance"]["prov"], "flynn");
         assert_eq!(f["history"][0]["what"], "created");
+        // the same role on another door is not Flynn's: an AI guess
+        let ItemAnswer::Found(m) = src.item(&ids[2]) else {
+            panic!("{} missing", ids[2])
+        };
+        assert_eq!(m["provenance"]["prov"], "agent");
         // unknown number, unknown prefix, garbage: all the same answer
         for id in ["FT-99", "ZZ-1", "nonsense"] {
             assert_eq!(src.item(id), ItemAnswer::NotFound, "{id}");

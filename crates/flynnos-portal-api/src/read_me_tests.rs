@@ -19,7 +19,10 @@ struct Items;
 
 impl ItemSource for Items {
     fn item(&self, id: &str) -> ItemAnswer {
-        let att = |blob: &str, mime: &str| json!({"blob": blob, "mime": mime, "filename": "f"});
+        let att = |blob: &str, mime: &str| {
+            json!({"link": "LK-1", "hash": blob.trim_start_matches("blob:sha256:"),
+                   "mime": mime, "filename": "f", "size": 1})
+        };
         match id {
             "FT-1" => ItemAnswer::Found(json!({"id": "FT-1", "attachments": [
                 att(PHOTO, "image/jpeg"), att(SHEET, "application/pdf")]})),

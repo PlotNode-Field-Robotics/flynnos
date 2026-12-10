@@ -14,22 +14,23 @@ export interface ItemField {
   value: unknown;
   /**
    * Who last wrote this field, by the kind of source. `agent` is an AI guess
-   * until Flynn writes the field himself. Absent or null: not known (tags never
-   * carry one).
+   * until Flynn writes the field himself. Absent or null: not known, and drawn
+   * as unknown, never as Flynn's.
    */
   prov?: Prov | null;
 }
 
-/** A file attached to an item. The bytes are not in the answer. */
+/** One attached file (PR #431's shape; the bytes are not in the answer). */
 export interface ItemAttachment {
-  lk: string;
-  /** blob:sha256:<64 hex> */
-  blob: string;
-  filename: string | null;
+  link: string;
+  /** 64 lowercase hex digits. */
+  hash: string;
+  filename: string;
   caption: string | null;
-  /** Sniffed from the bytes by the server, never from the file name. */
-  mime: string | null;
-  size: number | null;
+  size: number;
+  mime: string;
+  /** The server shows this type in the browser (image, PDF, plain text); anything else is saved. */
+  inline?: boolean;
 }
 
 export interface ItemPeer {
@@ -87,7 +88,7 @@ export const READ_ME_TAG = 'read-me';
 
 /** A photo or a PDF: what Claude can read. */
 export function readable(a: ItemAttachment): boolean {
-  return a.mime !== null && (a.mime.startsWith('image/') || a.mime === 'application/pdf');
+  return a.mime.startsWith('image/') || a.mime === 'application/pdf';
 }
 
 /** Does the item already carry the mark for Claude? */
@@ -96,9 +97,26 @@ export function isMarked(item: Pick<ItemResponse, 'fields'>): boolean {
   return Array.isArray(tags) && tags.includes(READ_ME_TAG);
 }
 
-/** An AI guess: the field's last writer was an agent. */
+/**
+ * How to mark a field: `guess` when an agent last wrote it (an AI guess until
+ * Flynn writes it), `unknown` when the server could not say who wrote it. Only
+ * a field Flynn wrote (or an outside source, which is not a guess) is plain: a
+ * missing label is never read as Flynn's.
+ */
+export function guessKind(f: ItemField): 'guess' | 'unknown' | null {
+  if (f.prov === 'agent') return 'guess';
+  if (f.prov === 'flynn' || f.prov === 'outside') return null;
+  return 'unknown';
+}
+
+/** Is this field marked at all (a guess, or of unknown source)? */
 export function isGuess(f: ItemField): boolean {
-  return f.prov === 'agent';
+  return guessKind(f) !== null;
+}
+
+/** The blob id the read-me route takes for an attachment. */
+export function blobId(a: ItemAttachment): string {
+  return `blob:sha256:${a.hash}`;
 }
 
 /** POST /api/v1/items/{id}/read-me: mark a photo or PDF on the item for Claude. */

@@ -764,6 +764,12 @@ where
             ) {
                 // CLU on the batch's net effect (kernel spec §2.5 step 3)
                 Ok(s) => {
+                    // the read-me tag is a Portal person's alone (as in the
+                    // interim path's judge_plan)
+                    let tag = crate::read_me::read_me_tag_problems(&who, &s.planned);
+                    if !tag.is_empty() {
+                        return refused(problems_of(tag, None));
+                    }
                     let judged = flynnos_items::rec::resolve(self.schema(), view, &s.planned)
                         .and_then(|r| {
                             let st = crate::rules::steps_of(&s.planned, &reasons);

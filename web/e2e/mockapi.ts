@@ -8,9 +8,9 @@ import type { Page, Route } from '@playwright/test';
 export const LINK = 'fos_el_synthetic_link_0001';
 export const RP_ID = 'localhost';
 
-export const BLOB_PHOTO = `blob:sha256:${'a'.repeat(64)}`;
-export const BLOB_PDF = `blob:sha256:${'b'.repeat(64)}`;
-export const BLOB_ZIP = `blob:sha256:${'c'.repeat(64)}`;
+export const HASH_PHOTO = 'a'.repeat(64);
+export const HASH_PDF = 'b'.repeat(64);
+export const HASH_ZIP = 'c'.repeat(64);
 
 const b64 = (s: string) => btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const fromB64 = (s: string) => atob(s.replace(/-/g, '+').replace(/_/g, '/'));
@@ -224,12 +224,12 @@ export function newState(over: Partial<MockState> = {}): MockState {
         closed: null,
         provenance: { by: 'desk-a', prov: 'agent' },
         fields: [
-          { name: 'title', type: 'text', value: 'Change the synthetic generator oil' },
-          { name: 'status', type: 'enum', value: 'open' },
+          { name: 'title', type: 'text', value: 'Change the synthetic generator oil', prov: 'flynn' },
+          { name: 'status', type: 'enum', value: 'open', prov: 'flynn' },
           // markup-looking text must show as text, never run
-          { name: 'body', type: 'text', value: 'Use <b>synthetic</b> oil <img src=x onerror="window.__pwned=1">' },
-          { name: 'tags', type: 'list', value: ['generator', 'maintenance'] },
-          { name: 'steps', type: 'checklist', value: [{ text: 'drain', done: true }, { text: 'refill', done: false }] },
+          { name: 'body', type: 'text', value: 'Use <b>synthetic</b> oil <img src=x onerror="window.__pwned=1">', prov: 'flynn' },
+          { name: 'tags', type: 'list', value: ['generator', 'maintenance'], prov: 'flynn' },
+          { name: 'steps', type: 'checklist', value: [{ text: 'drain', done: true }, { text: 'refill', done: false }], prov: 'flynn' },
         ],
         parent: { id: 'FT-9', kind: 'epic', title: 'Synthetic upkeep' },
         children: [{ id: 'FT-3', kind: 'task', title: 'Buy synthetic filter' }],
@@ -253,7 +253,28 @@ export function newState(over: Partial<MockState> = {}): MockState {
         updated: T0,
         closed: null,
         provenance: { by: 'flynn', prov: 'flynn' },
-        fields: [{ name: 'title', type: 'text', value: 'Replace the synthetic porch light' }],
+        fields: [{ name: 'title', type: 'text', value: 'Replace the synthetic porch light', prov: 'flynn' }],
+        parent: null,
+        children: [],
+        links: [],
+        attachments: [],
+        history: [],
+      },
+      // a field the server could not attribute (no label): drawn as unknown, never as Flynn's
+      'FT-6': {
+        id: 'FT-6',
+        kind: 'task',
+        v: 'v:1',
+        title: 'Synthetic unattributed field',
+        created: T0,
+        updated: T0,
+        closed: null,
+        provenance: { by: 'flynn', prov: 'flynn' },
+        fields: [
+          { name: 'title', type: 'text', value: 'Synthetic unattributed field', prov: 'flynn' },
+          { name: 'description', type: 'text', value: 'Nobody can say who wrote this', prov: null },
+          { name: 'status', type: 'enum', value: 'todo' },
+        ],
         parent: null,
         children: [],
         links: [],
@@ -275,15 +296,15 @@ export function newState(over: Partial<MockState> = {}): MockState {
           { name: 'title', type: 'text', value: 'Synthetic generator nameplate', prov: 'flynn' },
           { name: 'description', type: 'text', value: 'Rated 3000 W, model SYN-3000', prov: 'agent' },
           { name: 'status', type: 'enum', value: 'todo', prov: 'flynn' },
-          { name: 'tags', type: 'list', value: ['generator'], prov: null },
+          { name: 'tags', type: 'list', value: ['generator'], prov: 'flynn' },
         ],
         parent: null,
         children: [],
         links: [],
         attachments: [
-          { lk: 'LK-1', blob: BLOB_PHOTO, filename: 'plate.jpg', caption: 'left side', mime: 'image/jpeg', size: 204_800 },
-          { lk: 'LK-2', blob: BLOB_PDF, filename: 'manual.pdf', caption: null, mime: 'application/pdf', size: 3_145_728 },
-          { lk: 'LK-3', blob: BLOB_ZIP, filename: 'backup.zip', caption: null, mime: 'application/zip', size: 512 },
+          { link: 'LK-1', hash: HASH_PHOTO, filename: 'plate.jpg', caption: 'left side', mime: 'image/jpeg', size: 204_800 },
+          { link: 'LK-2', hash: HASH_PDF, filename: 'manual.pdf', caption: null, mime: 'application/pdf', size: 3_145_728 },
+          { link: 'LK-3', hash: HASH_ZIP, filename: 'backup.zip', caption: null, mime: 'application/zip', size: 512 },
         ],
         history: [],
       },
@@ -424,7 +445,7 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
       if (tags && Array.isArray(tags.value)) {
         if (!tags.value.includes('read-me')) tags.value = [...tags.value, 'read-me'];
       } else {
-        found.fields.push({ name: 'tags', type: 'list', value: ['read-me'], prov: null });
+        found.fields.push({ name: 'tags', type: 'list', value: ['read-me'], prov: 'flynn' });
       }
       return json(route, 200, { ok: true, applied: 1 });
     }

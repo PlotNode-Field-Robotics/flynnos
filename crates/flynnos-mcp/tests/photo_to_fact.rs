@@ -11,7 +11,7 @@ use flynnos_items::store::{CounterRng, ManualClock};
 use flynnos_mcp::blobs::Uploads;
 use flynnos_mcp::{Config, Core, Ident};
 use flynnos_platform::HomeZone;
-use flynnos_tron::{Plugin, Plugins, RulePack, Tron, TronConfig};
+use flynnos_tron::{Plugin, Plugins, Principal, RulePack, Tron, TronConfig};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -91,6 +91,12 @@ impl T {
         assert!(!r.is_error.unwrap_or(false), "{name} failed: {sc}");
         sc
     }
+    /// What the Portal does for "Read this for me": the tag op, written by a
+    /// person signed in on the Portal (role human, channel web).
+    fn flynn_marks(&self, ops: Value, key: &str) {
+        let p = Principal::web_human("flynn", "portal:test");
+        self.core.tron.apply_inline(&p, &ops, key).unwrap();
+    }
     fn apply(&self, ops: Value, key: &str) -> Value {
         let p = self.ok("plan", json!({"ops": ops}));
         self.ok(
@@ -137,8 +143,27 @@ fn a_marked_photo_is_found_read_filled_as_a_guess_and_cleared() {
     // nothing is marked yet
     assert!(t.marked().is_empty());
 
+    // an agent cannot plant the mark: it is Flynn's request
+    let (sc, err, _) = {
+        let r = t.core.call(
+            "plan",
+            json!({"ops": [{"op":"tag","id":"FT-2","tags":["read-me"]}]})
+                .as_object()
+                .cloned(),
+            &agent(),
+        );
+        (
+            r.structured_content.clone().unwrap_or(Value::Null),
+            r.is_error.unwrap_or(false),
+            r,
+        )
+    };
+    assert!(err, "an agent added read-me: {sc}");
+    assert!(sc.to_string().contains("not_permitted"), "{sc}");
+    assert!(t.marked().is_empty());
+
     // the mark is the existing tag op; the Portal sends exactly this
-    t.apply(
+    t.flynn_marks(
         json!([
             {"op":"tag","id":"FT-1","tags":["read-me"],"reason":format!("Read this for me: {blob}")},
             {"op":"tag","id":"FT-3","tags":["read-me"],"reason":"Read the files on this item for me"}
