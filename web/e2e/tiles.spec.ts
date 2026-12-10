@@ -16,7 +16,7 @@ const entities = (status: 'ok' | 'stale') => [
 test('nothing is shown until tiles are set up, and it says so', async ({ page }) => {
   await openShell(page);
   await expect(page.getByText('No Home Assistant tiles are set up.')).toBeVisible();
-  await expect(page.locator('[data-tile]')).toHaveCount(0);
+  await expect(page.locator('[data-ha-tile]')).toHaveCount(0);
 });
 
 test('a fresh tile shows the real value and says the data is outside', async ({ page }) => {
@@ -29,7 +29,7 @@ test('a fresh tile shows the real value and says the data is outside', async ({ 
       tiles: [{ id: 'power', label: 'Power', state: 'fresh', age_s: null, entities: entities('ok') }],
     },
   });
-  const tile = page.locator('[data-tile="power"]');
+  const tile = page.locator('[data-ha-tile="power"]');
   await expect(tile).toHaveAttribute('data-state', 'fresh');
   await expect(tile).toContainText('Battery');
   await expect(tile).toContainText('84');
@@ -49,7 +49,7 @@ test('a stale tile is grey, says how old, and keeps its last value', async ({ pa
       tiles: [{ id: 'power', label: 'Power', state: 'stale', age_s: 600, entities: entities('stale') }],
     },
   });
-  const tile = page.locator('[data-tile="power"]');
+  const tile = page.locator('[data-ha-tile="power"]');
   await expect(tile).toHaveAttribute('data-state', 'stale');
   await expect(tile).toContainText('Last heard 10 min ago');
   await expect(tile).toContainText('Old.');
@@ -76,7 +76,7 @@ test('a tile with no value says unknown, never a number', async ({ page }) => {
       ],
     },
   });
-  const tile = page.locator('[data-tile="gen"]');
+  const tile = page.locator('[data-ha-tile="gen"]');
   await expect(tile).toHaveAttribute('data-state', 'unknown');
   await expect(tile).toContainText('Unknown');
   await expect(tile).toContainText('No value yet');

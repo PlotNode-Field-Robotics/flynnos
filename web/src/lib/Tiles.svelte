@@ -56,7 +56,7 @@
     <ul class="row">
       {#each tiles.data.tiles as t (t.id)}
         {@const s = look(t)}
-        <li class="tile" data-state={s} data-tile={t.id}>
+        <li class="tile" data-state={s} data-ha-tile={t.id}>
           <h2 class="label">{t.label}</h2>
           <ul class="facts">
             {#each t.entities as e (e.id)}
