@@ -497,7 +497,9 @@ fn history_shows_the_writers_role_and_reason() {
     assert!(!err, "{h}");
     let s = h.to_string();
     assert!(s.contains("\"role\":\"agent\""), "{h}");
-    assert!(s.contains("\"reason\":\"the label says genset\""), "{h}");
+    // one reasons shape everywhere (FT-372): a list, never a singular reason
+    assert!(s.contains("\"reasons\":[\"the label says genset\"]"), "{h}");
+    assert!(!s.contains("\"reason\":"), "{h}");
 }
 
 /// FT-343: one inline update keeps the sensitive-field checks: a placeholder
