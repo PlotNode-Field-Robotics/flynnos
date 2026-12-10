@@ -53,10 +53,8 @@ where
                             if let Some(r) = &x.role {
                                 e["role"] = json!(r);
                             }
-                            match x.reasons.as_slice() {
-                                [] => {}
-                                [one] => e["reason"] = json!(one),
-                                many => e["reasons"] = json!(many),
+                            if !x.reasons.is_empty() {
+                                e["reasons"] = json!(x.reasons);
                             }
                             e
                         })

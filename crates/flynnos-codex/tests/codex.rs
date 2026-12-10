@@ -278,7 +278,7 @@ fn every_version_is_kept_with_diff_and_rollback() {
     assert_eq!(vs["current"], 3);
     assert_eq!(vs["versions"].as_array().unwrap().len(), 3);
     assert_eq!(vs["versions"][1]["by"], "claude");
-    assert_eq!(vs["versions"][1]["reason"], "fix step 2");
+    assert_eq!(vs["versions"][1]["reasons"], json!(["fix step 2"]));
     let d = t.reg(&format!("@codex/diff/{id}/1/3"));
     let body = d["changes"]
         .as_array()

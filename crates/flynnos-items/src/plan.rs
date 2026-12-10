@@ -2658,7 +2658,8 @@ impl<'a> Sim<'a> {
                     self.id_s(id), c.holder.agent, c.holder.session, c.expires_ms, c.no
                 ),
             )
-            .fix("wait for the lease to expire, ask the holder to release, or comment instead (comments are never locked)");
+            .fix("wait for the lease to expire, ask the holder to release, or comment instead (comments are never locked)")
+            .extra(serde_json::json!({"holder": c.holder.agent, "session": c.holder.session, "claim": format!("cl-{}", c.no), "expires_ms": c.expires_ms}));
             p.code = "locked";
             self.errp(p);
             return false;
