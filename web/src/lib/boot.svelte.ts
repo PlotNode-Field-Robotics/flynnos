@@ -69,6 +69,8 @@ export function checks(): Check[] {
       ? ['ok', 'change stream open']
       : boot.stream === 'closed'
         ? ['fail', 'stream closed']
+        : status.auth === 'unreachable'
+          ? ['fail', 'not connected']
         : c
           ? ['fail', 'no answer']
           : ['pending', 'opening'];
@@ -104,7 +106,12 @@ export function startBoot(): () => void {
   boot.visible = true;
   const timers = [
     setTimeout(() => (boot.minElapsed = true), BOOT_MIN_MS),
-    setTimeout(() => (boot.capped = true), CHECK_CAP_MS),
+    setTimeout(() => {
+      boot.capped = true;
+      // the failed lines get their own hold, so "[fail]" is seen before it goes
+      boot.minElapsed = false;
+      timers.push(setTimeout(() => (boot.minElapsed = true), BOOT_MIN_MS));
+    }, CHECK_CAP_MS),
   ];
 
   getDigest().then(
@@ -120,7 +127,9 @@ export function startBoot(): () => void {
     if (!boot.visible) return;
     // the key or tap that skips is not also a shortcut or a click on the page
     e.stopPropagation();
-    if (e.type !== 'pointerdown') e.preventDefault();
+    // browser shortcuts (reload, copy, ...) still work: they only skip it
+    const mod = e instanceof KeyboardEvent && (e.ctrlKey || e.metaKey || e.altKey);
+    if (e.type !== 'pointerdown' && !mod) e.preventDefault();
     skipBoot();
   };
   addEventListener('pointerdown', skip, true);

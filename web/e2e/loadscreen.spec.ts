@@ -45,7 +45,7 @@ test('stays at least 1.8 s even when every check is quick', async ({ page }) => 
   await page.goto('/');
   await expect(page.getByTestId('load-screen')).toBeVisible();
   await expect(page.getByTestId('load-screen')).toHaveCount(0, { timeout: 5000 });
-  expect(Date.now() - t0).toBeGreaterThanOrEqual(1700);
+  expect(Date.now() - t0).toBeGreaterThanOrEqual(1800);
 });
 
 test('any tap skips it, and the Portal is already open behind it', async ({ page }) => {
@@ -110,12 +110,29 @@ test('wide screens get the 63-column art, phones the small line', async ({ page 
 
 test('the glow is on, and off under reduced motion', async ({ page }) => {
   const glow = (p: Page) =>
-    p.getByTestId('boot-art').evaluate((el) => getComputedStyle(el).textShadow);
+    p.locator('.art:visible').evaluate((el) => getComputedStyle(el).textShadow);
   await open(page, (s) => (s.home.gate = new Promise<void>(() => {})));
   await page.emulateMedia({ reducedMotion: 'no-preference' });
   await page.goto('/');
-  await expect(page.getByTestId('boot-art')).toBeVisible();
+  await expect(page.locator('.art:visible')).toBeVisible();
   expect(await glow(page)).not.toBe('none');
   await page.emulateMedia({ reducedMotion: 'reduce' });
   expect(await glow(page)).toBe('none');
+});
+
+test('the 8 s cap shows the waiting checks as failed, then lets go', async ({ page }) => {
+  test.setTimeout(40_000);
+  await open(page, (s) => (s.home.gate = new Promise<void>(() => {})));
+  await page.goto('/');
+  await expect(check(page, 'digest')).toHaveAttribute('data-state', 'pending');
+  await expect(check(page, 'digest')).toHaveAttribute('data-state', 'fail', { timeout: 15_000 });
+  await expect(check(page, 'digest')).toContainText('no answer');
+  await expect(page.getByTestId('load-screen')).toHaveCount(0, { timeout: 8000 });
+});
+
+test('a dead server fails the stream line at once, not at the cap', async ({ page }) => {
+  await open(page);
+  await page.route('**/auth/security', (r) => r.abort());
+  await page.goto('/');
+  await expect(check(page, 'stream')).toHaveAttribute('data-state', 'fail', { timeout: 4000 });
 });

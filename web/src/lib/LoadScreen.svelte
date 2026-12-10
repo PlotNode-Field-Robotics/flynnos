@@ -232,10 +232,16 @@
   :global(html[data-motion='reduced']) .tag {
     text-shadow: none;
   }
+  :global(html[data-motion='reduced']) .rule span {
+    box-shadow: none;
+  }
   @media (prefers-reduced-motion: reduce) {
     .art,
     .tag {
       text-shadow: none;
+    }
+    .rule span {
+      box-shadow: none;
     }
   }
 </style>
