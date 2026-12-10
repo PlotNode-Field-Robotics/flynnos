@@ -319,6 +319,8 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/items/{id}", any(crate::item::item))
         // an attached file (stage 8): same gate, only what the item page may show
         .route("/api/v1/blob/{hash}", any(crate::blob::blob))
+        // photo to fact (stage 8): mark an item's photo or PDF for Claude
+        .route("/api/v1/items/{id}/read-me", any(crate::read_me::read_me))
         .route("/api/v1", any(gated_unknown))
         .route("/api/v1/{*rest}", any(api_rest))
         .route("/events", get(events))
