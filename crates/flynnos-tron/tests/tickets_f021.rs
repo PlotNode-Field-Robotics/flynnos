@@ -1531,7 +1531,8 @@ fn f025_only_the_owner_writes_an_answer_by_any_path() {
             &a,
             json!([{"op": "update", "where": {"kinds": ["question"]}, "all": true, "set": {"answer": "white"}, "reason": why}]),
         ),
-        "/ops/0/set/answer",
+        // the matched item's index, as for_each names its value's index
+        "/ops/0/where/0/set/answer",
     );
     // a kind change into a question that brings an answer back from extra
     run(
