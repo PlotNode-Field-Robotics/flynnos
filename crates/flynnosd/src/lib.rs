@@ -30,6 +30,7 @@ pub mod portal_find;
 pub mod portal_home;
 pub mod portal_item;
 pub mod portal_registry;
+pub mod portal_smart;
 pub mod previews;
 pub mod secrets;
 pub mod sextant;

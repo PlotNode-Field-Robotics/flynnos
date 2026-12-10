@@ -1,0 +1,108 @@
+// Edits from the Views screen: a board move and a bulk edit. Both go through
+// the Portal command route as a plan first (a dry run that writes nothing and
+// answers with a preview) and then an apply of that plan, so the server's
+// checks run before anything is written and one apply is one receipt, which
+// can be taken back with undo. Nothing here writes on its own: the screen
+// calls plan, shows the preview, and calls apply only when the person says so
+// (a board move is one item, so it applies at once after its plan).
+
+import { ApiFailure, postJson } from './api';
+import type { CommandEnvelope } from './types';
+import type { IndexItem } from './localIndex.svelte';
+
+/** The most items one envelope may carry (the server's ceiling). */
+export const MAX_BULK = 200;
+
+export interface Change {
+  field: string;
+  from: string;
+  to: string;
+}
+
+export interface PreviewRow {
+  id: string;
+  changes: Change[];
+}
+
+export interface Plan {
+  planId: string;
+  rows: PreviewRow[];
+  warnings: string[];
+}
+
+const str = (v: unknown): string => (typeof v === 'string' ? v : '');
+const shown = (v: unknown): string => (v === null || v === undefined ? '(none)' : typeof v === 'string' ? v : JSON.stringify(v));
+
+/** A fresh key for one request (8 to 128 visible characters). */
+export function newKey(): string {
+  return `pv-${crypto.randomUUID()}`;
+}
+
+/** The update op that sets one field on one item, pinned to the version the page read. */
+export function setOp(item: IndexItem, field: string, value: string): Record<string, unknown> {
+  const op: Record<string, unknown> = { op: 'update', id: item.id, set: { [field]: value } };
+  if (item.v) op.expected_version = item.v;
+  return op;
+}
+
+/** Shape-check a plan answer. Null when it is not one. */
+export function parsePlan(raw: unknown): Plan | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const o = raw as Record<string, unknown>;
+  const planId = str(o.plan_id);
+  if (!planId) return null;
+  const rows: PreviewRow[] = [];
+  for (const r of Array.isArray(o.preview) ? (o.preview as Record<string, unknown>[]) : []) {
+    if (!r || typeof r !== 'object') continue;
+    const changes: Change[] = (Array.isArray(r.changes) ? (r.changes as Record<string, unknown>[]) : [])
+      .filter((c) => c && typeof c.field === 'string')
+      .map((c) => ({ field: str(c.field), from: shown(c.from), to: shown(c.to) }));
+    rows.push({ id: str(r.id), changes });
+  }
+  const warnings = (Array.isArray(o.warnings) ? (o.warnings as unknown[]) : []).map((w) =>
+    w && typeof w === 'object' && typeof (w as { message?: unknown }).message === 'string' ? str((w as { message: string }).message) : shown(w),
+  );
+  return { planId, rows, warnings };
+}
+
+/** The dry run: validates and previews, writes nothing. */
+export async function plan(ops: Record<string, unknown>[], reason: string, signal?: AbortSignal): Promise<Plan> {
+  const env: CommandEnvelope = { v: 1, mode: 'plan', ops, idempotency_key: newKey(), reason };
+  const p = parsePlan(await postJson<unknown>('/command', env, signal));
+  if (!p) throw new Error('the plan is not in a shape this page knows');
+  return p;
+}
+
+/** Commit a plan. Resolves with the receipt the server gave. */
+export async function apply(planId: string, reason: string, signal?: AbortSignal): Promise<string> {
+  const env: CommandEnvelope = { v: 1, mode: 'apply', plan_id: planId, idempotency_key: newKey(), reason };
+  const r = await postJson<{ receipt?: unknown }>('/command', env, signal);
+  return str(r.receipt);
+}
+
+/** Take a receipt back: plan the undo, then apply it. */
+export async function undo(receipt: string): Promise<void> {
+  const p = await plan([{ op: 'undo', receipt }], 'undo from Views');
+  await apply(p.planId, 'undo from Views');
+}
+
+/** What a failed plan or apply means, in plain words. */
+export function explain(e: unknown): string {
+  if (e instanceof ApiFailure) {
+    switch (e.code) {
+      case 'conflict':
+        return 'Something changed since you picked these. Nothing was written. Reload and try again.';
+      case 'plan_expired':
+      case 'plan_not_found':
+        return 'The preview ran out. Nothing was written. Preview again.';
+      case 'invalid_argument':
+      case 'refused':
+        return 'The server refused one of the changes. Nothing was written.';
+      case 'sign_in_required':
+        return 'You are signed out.';
+      default:
+        return `The server said no (${e.status}). Nothing was written.`;
+    }
+  }
+  return 'Could not reach the server. Nothing was written.';
+}

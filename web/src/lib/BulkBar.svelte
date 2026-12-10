@@ -1,0 +1,264 @@
+<script lang="ts">
+  // Bulk edit for the rows picked on the Views screen: choose a field (the
+  // closed lists the registry gives the kind, so nothing here names a field),
+  // choose a value, then PREVIEW. The preview is the server's own dry run
+  // (the command route's plan): it lists each item and what changes, and
+  // writes nothing. Only "Apply" commits that plan, as one change with one
+  // receipt, and the receipt can be taken back with Undo.
+  import { apply, explain, MAX_BULK, plan, setOp, undo, type Plan } from './bulk';
+  import type { IndexItem } from './localIndex.svelte';
+  import type { KindDef } from './registry';
+  import Sheet from './Sheet.svelte';
+
+  interface Props {
+    /** The picked rows. */
+    items: readonly IndexItem[];
+    /** Their kind, or null when the picked rows are of different kinds. */
+    kind: KindDef | null;
+    /** Called after anything was written (an apply or an undo): refresh what is shown. */
+    onchanged: () => void | Promise<void>;
+    onclear: () => void;
+  }
+  let { items, kind, onchanged, onclear }: Props = $props();
+
+  const fields = $derived((kind?.fields ?? []).filter((f) => f.type === 'select' && (f.options?.length ?? 0) > 0));
+  let field = $state('');
+  let value = $state('');
+  let phase = $state<'idle' | 'planning' | 'preview' | 'applying' | 'undoing'>('idle');
+  let pending = $state<Plan | null>(null);
+  let skipped = $state(0);
+  let error = $state('');
+  let done = $state<{ receipt: string; count: number; undone: boolean } | null>(null);
+
+  const fieldDef = $derived(fields.find((f) => f.name === field) ?? null);
+  const options = $derived(fieldDef?.options ?? []);
+  // an item that already has the value would make the whole plan refuse ("changes nothing"), so it is left out
+  const targets = $derived(items.filter((i) => !(field === 'status' && i.status === value)));
+  const reason = $derived(`bulk edit from Views: set ${field} to ${value}`);
+
+  function pickField(name: string) {
+    field = name;
+    value = '';
+    error = '';
+  }
+
+  async function preview() {
+    if (!fieldDef || value === '' || targets.length === 0) return;
+    phase = 'planning';
+    error = '';
+    done = null;
+    try {
+      pending = await plan(
+        targets.map((i) => setOp(i, field, value)),
+        reason,
+      );
+      skipped = items.length - targets.length;
+      phase = 'preview';
+    } catch (e) {
+      error = explain(e);
+      phase = 'idle';
+    }
+  }
+
+  async function confirm() {
+    if (!pending) return;
+    phase = 'applying';
+    try {
+      const receipt = await apply(pending.planId, reason);
+      done = { receipt, count: targets.length, undone: false };
+      pending = null;
+      phase = 'idle';
+      onclear();
+      await onchanged();
+    } catch (e) {
+      error = explain(e);
+      pending = null;
+      phase = 'idle';
+    }
+  }
+
+  function cancel() {
+    pending = null;
+    phase = 'idle';
+  }
+
+  async function takeBack() {
+    if (!done || done.undone) return;
+    phase = 'undoing';
+    try {
+      await undo(done.receipt);
+      done = { ...done, undone: true };
+      error = '';
+      await onchanged();
+    } catch (e) {
+      error = explain(e);
+    }
+    phase = 'idle';
+  }
+
+  const busy = $derived(phase !== 'idle' && phase !== 'preview');
+</script>
+
+{#if items.length > 0}
+  <div class="bar" role="group" aria-label="Edit the picked rows" data-bulk>
+    <strong class="n" data-bulk-count>{items.length} picked</strong>
+    {#if !kind}
+      <span class="note">Pick rows of one kind to edit them together.</span>
+    {:else if fields.length === 0}
+      <span class="note">This kind has no list-valued field to set in bulk.</span>
+    {:else if items.length > MAX_BULK}
+      <span class="note">Pick at most {MAX_BULK} rows at a time.</span>
+    {:else}
+      <label class="field">
+        <span>Field</span>
+        <select value={field} onchange={(e) => pickField(e.currentTarget.value)}>
+          <option value="">Choose</option>
+          {#each fields as f (f.name)}
+            <option value={f.name}>{f.name}</option>
+          {/each}
+        </select>
+      </label>
+      <label class="field">
+        <span>Set to</span>
+        <select bind:value disabled={!fieldDef}>
+          <option value="">Choose</option>
+          {#each options as o (o)}
+            <option value={o}>{o}</option>
+          {/each}
+        </select>
+      </label>
+      <button class="btn" type="button" disabled={!fieldDef || value === '' || targets.length === 0 || busy} onclick={() => void preview()}>
+        Preview changes
+      </button>
+    {/if}
+    <button class="btn" type="button" onclick={onclear} disabled={busy}>Clear picks</button>
+  </div>
+{/if}
+
+{#if error}
+  <p class="msg bad" role="alert" data-bulk-error>{error}</p>
+{/if}
+{#if done}
+  <p class="msg" role="status" data-bulk-done>
+    {#if done.undone}
+      Undone ({done.receipt}).
+    {:else}
+      Applied to {done.count} {done.count === 1 ? 'item' : 'items'} as one change ({done.receipt}).
+      <button class="btn" type="button" disabled={busy} onclick={() => void takeBack()}>Undo</button>
+    {/if}
+  </p>
+{/if}
+
+<Sheet open={phase === 'preview' || phase === 'applying'} title="Preview of the change" onclose={cancel}>
+  {#if pending}
+    <p class="sum" data-bulk-summary>
+      Set {field} to {value} on {pending.rows.length || targets.length}
+      {(pending.rows.length || targets.length) === 1 ? 'item' : 'items'}. Nothing is written until you apply.
+    </p>
+    {#if skipped > 0}<p class="note">{skipped} already {skipped === 1 ? 'has' : 'have'} this value and {skipped === 1 ? 'is' : 'are'} left out.</p>{/if}
+    <ul class="rows" aria-label="What changes">
+      {#each pending.rows as r (r.id)}
+        <li data-preview-row={r.id}>
+          <span class="rid">{r.id}</span>
+          {#each r.changes as c (c.field)}
+            <span class="chg">{c.field}: {c.from} → {c.to}</span>
+          {/each}
+        </li>
+      {/each}
+    </ul>
+    {#each pending.warnings as w (w)}
+      <p class="msg" role="status">{w}</p>
+    {/each}
+    <div class="actions">
+      <button class="btn btn-primary" type="button" disabled={phase === 'applying'} onclick={() => void confirm()}>
+        Apply to {targets.length} {targets.length === 1 ? 'item' : 'items'}
+      </button>
+      <button class="btn" type="button" disabled={phase === 'applying'} onclick={cancel}>Cancel</button>
+    </div>
+  {/if}
+</Sheet>
+
+<style>
+  .bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: var(--sp-3);
+    padding: var(--sp-3);
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius);
+    background: var(--ink-2);
+  }
+
+  .n {
+    align-self: center;
+  }
+
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-1);
+    font-size: var(--fs-s);
+    color: var(--text-dim);
+  }
+
+  select {
+    min-height: 44px;
+    font-size: 16px;
+    padding: 0 var(--sp-3);
+    border-radius: var(--radius-s);
+    border: 1px solid var(--line-strong);
+    background: var(--ink-3);
+    color: var(--text);
+  }
+
+  .note,
+  .msg {
+    margin: 0;
+    color: var(--text-dim);
+    font-size: var(--fs-s);
+  }
+
+  .msg {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--sp-3);
+  }
+
+  .bad {
+    color: var(--down);
+  }
+
+  .rows {
+    list-style: none;
+    margin: var(--sp-3) 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-2);
+    max-height: 40dvh;
+    overflow: auto;
+  }
+
+  .rows li {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--sp-2) var(--sp-3);
+  }
+
+  .rid {
+    font-family: var(--font-mono);
+    color: var(--text-dim);
+  }
+
+  .actions {
+    display: flex;
+    gap: var(--sp-3);
+    flex-wrap: wrap;
+  }
+
+  .sum {
+    margin: 0;
+  }
+</style>

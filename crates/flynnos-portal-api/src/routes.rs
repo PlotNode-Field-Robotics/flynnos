@@ -141,6 +141,8 @@ pub struct ApiState {
     pub(crate) tiles: Option<Arc<dyn crate::tiles::TileSource>>,
     /// The registry behind `GET /api/v1/registry` (`None`: 501 after the gate).
     pub(crate) registry: Option<Arc<dyn crate::registry::RegistrySource>>,
+    /// The smart filters behind `GET /api/v1/smart` (`None`: 501 after the gate).
+    pub(crate) smart: Option<Arc<dyn crate::smart::SmartSource>>,
     /// Where Home's digest and health strip come from (`None`: 501 after the gate).
     pub(crate) home: Option<Arc<dyn crate::home::HomeSource>>,
     /// One item for `GET /api/v1/items/{id}` (`None`: 501 after the gate).
@@ -171,6 +173,7 @@ impl ApiState {
             index: None,
             tiles: None,
             registry: None,
+            smart: None,
             home: None,
             items: None,
             hub,
@@ -216,6 +219,12 @@ impl ApiState {
     /// Where `GET /api/v1/registry` reads the registry from.
     pub fn with_registry(mut self, registry: Arc<dyn crate::registry::RegistrySource>) -> ApiState {
         self.registry = Some(registry);
+        self
+    }
+
+    /// Where `GET /api/v1/smart` reads the smart filters from.
+    pub fn with_smart(mut self, smart: Arc<dyn crate::smart::SmartSource>) -> ApiState {
+        self.smart = Some(smart);
         self
     }
 
@@ -280,6 +289,9 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/tiles", any(crate::tiles::tiles))
         // the registry (stage 5): kinds, fields and views as data
         .route("/api/v1/registry", any(crate::registry::registry))
+        // the smart filters of the Views screen (stage 5)
+        .route("/api/v1/smart", any(crate::smart::smart))
+        .route("/api/v1/smart/{id}", any(crate::smart::smart))
         // Home (stage 3): digest, caught-up mark, health strip
         .route("/api/v1/home/digest", any(crate::home::digest))
         .route("/api/v1/home/caught-up", any(crate::home::caught_up))

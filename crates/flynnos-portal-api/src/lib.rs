@@ -45,6 +45,9 @@ mod registry;
 mod registry_tests;
 mod routes;
 mod serve;
+mod smart;
+#[cfg(test)]
+mod smart_tests;
 #[cfg(test)]
 mod test_support;
 mod tiles;
@@ -65,6 +68,7 @@ pub use item::{ItemAnswer, ItemSource};
 pub use registry::RegistrySource;
 pub use routes::{ApiState, BuildInfo, PeerAddr, router};
 pub use serve::{Limits, serve};
+pub use smart::SmartSource;
 pub use tiles::TileSource;
 
 /// The API version in every `health` and `build` answer.
