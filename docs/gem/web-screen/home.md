@@ -45,6 +45,6 @@ All need a signed-in session (an agent token is refused), like every route but h
 - `POST /api/v1/home/caught-up` with `{"head": N}`, the `head` the page was looking at. A position ahead of the ledger is refused with 409; a stale tab cannot move the mark backwards.
 - `GET /api/v1/home/health`.
 
-The mark is one small file (`portal-seen.json`) in the data directory. It holds a ledger position and a time, never item data.
+The mark is a TRON setting (`portal_seen`), written as one recorded change with who, when and why, moved only forward, and rebuilt from the ledger when the daemon opens, so backups and a restore keep it. It holds a ledger position and a time, never item data.
 
 Not here yet: tiles for Home Assistant and power (FT-261, FT-54), which wait on a decision about how that data reaches the Portal.

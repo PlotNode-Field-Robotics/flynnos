@@ -8,7 +8,8 @@
 //!   "caught up" mark the owner keeps across devices. With no mark and no
 //!   look-back it lists no changes (it never invents activity, F-054).
 //! * `POST /api/v1/home/caught-up`: body `{"head": N}`, the `head` of the
-//!   digest the person was looking at. Moves the one mark there. A position
+//!   digest the person was looking at. Moves the one mark there (a TRON
+//!   setting, so it is recorded with who and when and kept by backups). A position
 //!   ahead of the ledger (a stale tab after a restore) is refused with 409.
 //! * `GET /api/v1/home/health`: the health strip: the ARCADE machine's own
 //!   readings, this daemon's build, and the reachability of every device the
@@ -20,6 +21,7 @@
 use crate::routes::{ApiState, admit, reply};
 use axum::extract::{Request, State};
 use axum::response::Response;
+use flynnos_auth::portal_session::{Principal, Stamp};
 use http::{HeaderMap, Method, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -52,8 +54,9 @@ pub enum CaughtUpError {
 pub trait HomeSource: Send + Sync + 'static {
     /// The digest as JSON (see the daemon's `portal_home` for the shape).
     fn digest(&self, q: &DigestQuery) -> Value;
-    /// Move the owner's one "caught up" mark to `head`; the new state.
-    fn caught_up(&self, head: u64) -> Result<Value, CaughtUpError>;
+    /// Move the owner's one "caught up" mark to `head`, as the signed-in
+    /// person `who` (the writer comes from the session alone); the new state.
+    fn caught_up(&self, who: &Stamp, head: u64) -> Result<Value, CaughtUpError>;
     /// The health strip as JSON.
     fn health(&self) -> Value;
 }
@@ -182,7 +185,8 @@ pub(crate) async fn caught_up(State(s): State<ApiState>, req: Request) -> Respon
     let r = match serde_json::from_slice::<CaughtUpBody>(&body) {
         Err(e) => bad(format!("not a caught-up body: {e}")),
         Ok(b) => {
-            blocking(move || match home.caught_up(b.head) {
+            let stamp = Stamp::new(Principal::Portal(access.principal.clone()), None);
+            blocking(move || match home.caught_up(&stamp, b.head) {
                 Ok(v) => reply(StatusCode::OK, v),
                 Err(CaughtUpError::Ahead) => reply(
                     StatusCode::CONFLICT,
@@ -218,7 +222,7 @@ pub(crate) mod fixed {
             self.asked.lock().unwrap().push(*q);
             json!({"head": self.head, "since": null, "groups": []})
         }
-        fn caught_up(&self, head: u64) -> Result<Value, CaughtUpError> {
+        fn caught_up(&self, _who: &Stamp, head: u64) -> Result<Value, CaughtUpError> {
             if head > self.head {
                 return Err(CaughtUpError::Ahead);
             }

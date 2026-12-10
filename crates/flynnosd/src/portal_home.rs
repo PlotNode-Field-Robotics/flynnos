@@ -16,27 +16,26 @@
 //!   when its ledger seq is at least `P`, and the head is the last seq plus
 //!   one, 0 for an empty ledger, the convention of the item index).
 //! * The one "caught up" mark, kept across devices (so what was seen on the
-//!   phone is not news on the Mac): a small file `portal-seen.json` in the data
-//!   directory. It is interface state (a bookmark), not a record, so it does
-//!   not go through TRON; it never holds item data.
+//!   phone is not news on the Mac): a TRON setting (`portal_seen`, in
+//!   `flynnos_tron::settings`), written with who, when and why, forward only,
+//!   and rebuilt from the ledger when the daemon opens, so a restore brings
+//!   back the mark that history had.
 //! * The health strip: RECOGNIZER's last reading of this machine, this
 //!   daemon's build, and the Up board (every watched device, worst first).
 
 use crate::portal_find::{HIDDEN_KINDS, TITLE_FIELDS, clip, plain_str};
+use flynnos_auth::portal_session::{Principal as WhoPrincipal, Stamp};
 use flynnos_devices::health::{Board, State};
 use flynnos_items::ids::display;
 use flynnos_items::model::{Event, ItemState, Meta, View};
 use flynnos_items::schema::Schema;
-use flynnos_items::store::ItemReader;
 use flynnos_portal_api::{BuildInfo, CaughtUpError, DigestQuery, HomeSource};
+use flynnos_tron::{Principal, Tron};
 use recognizer::SystemStatus;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-/// The file (in the data directory) holding the owner's one "caught up" mark.
-pub const SEEN_FILE: &str = "portal-seen.json";
 /// The name the owner's own writes carry.
 const OWNER: &str = "flynn";
 /// The most groups, lines' sample titles and rows in the answer.
@@ -210,6 +209,36 @@ pub fn build_digest(v: &View, schema: &dyn Schema, from: Option<u64>) -> Value {
     json!({"groups": groups_json, "hidden_groups": hidden_groups, "changed_total": changed})
 }
 
+/// Rows of "needs you" with the titles run through the same sensitivity
+/// filter as everything else (`plain_str`: never a field the kind marks
+/// sensitive), and rows of hidden kinds (people) dropped. The plugin's own
+/// title is not used. Returns the rows and how many were dropped.
+pub fn clean_needs(v: &View, schema: &dyn Schema, rows: &[Value]) -> (Vec<Value>, usize) {
+    let mut out = Vec::new();
+    let mut dropped = 0;
+    for r in rows {
+        let item = r
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|s| flynnos_items::plan::parse_id(schema, s).ok())
+            .and_then(|n| v.items.get(&n).map(|it| (n, it)));
+        let Some((n, it)) = item else {
+            dropped += 1;
+            continue;
+        };
+        if it.voided || HIDDEN_KINDS.contains(&it.kind.as_str()) {
+            dropped += 1;
+            continue;
+        }
+        out.push(json!({
+            "id": display(n),
+            "kind": it.kind,
+            "title": title_of(schema.kind(&it.kind), it),
+        }));
+    }
+    (out, dropped)
+}
+
 /// What needs the owner (from the tickets plugin's own computation, through
 /// the schema's public `brief`) and the open loops.
 fn needs_and_loops(v: &View, schema: &dyn Schema, now: i64) -> (Value, Value) {
@@ -218,21 +247,15 @@ fn needs_and_loops(v: &View, schema: &dyn Schema, now: i64) -> (Value, Value) {
         .get("needs_flynn_total")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let rows: Vec<Value> = sections
-        .get("needs_flynn")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .map(|r| {
-                    json!({
-                        "id": r.get("id").cloned().unwrap_or(Value::Null),
-                        "kind": r.get("kind").cloned().unwrap_or(Value::Null),
-                        "title": r.get("title").and_then(Value::as_str).map(|t| clip(t, MAX_TITLE)),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let (rows, dropped) = clean_needs(
+        v,
+        schema,
+        sections
+            .get("needs_flynn")
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice),
+    );
+    let total = total.saturating_sub(dropped as u64);
     let mut loops: Vec<(i64, u64, Value)> = v
         .items
         .iter()
@@ -263,42 +286,12 @@ fn needs_and_loops(v: &View, schema: &dyn Schema, now: i64) -> (Value, Value) {
     )
 }
 
-/// The owner's one "caught up" mark, in a file.
-pub struct SeenMark {
-    path: PathBuf,
-    lock: Mutex<()>,
-}
-
-impl SeenMark {
-    pub fn new(path: PathBuf) -> SeenMark {
-        SeenMark {
-            path,
-            lock: Mutex::new(()),
-        }
-    }
-
-    /// `(head, at_ms)` of the mark, if there is a readable one.
-    pub fn load(&self) -> Option<(u64, i64)> {
-        let text = std::fs::read_to_string(&self.path).ok()?;
-        let v: Value = serde_json::from_str(&text).ok()?;
-        Some((v.get("head")?.as_u64()?, v.get("at_ms")?.as_i64()?))
-    }
-
-    /// Save a mark, atomically (a temp file renamed over the old one).
-    fn save(&self, head: u64, at_ms: i64) -> std::io::Result<()> {
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, json!({"head": head, "at_ms": at_ms}).to_string())?;
-        std::fs::rename(&tmp, &self.path)
-    }
-}
-
 /// Home's data over the store, RECOGNIZER and the Up board.
 pub struct StoreHome<S: disc::Store>
 where
     S::Error: std::fmt::Debug,
 {
-    reader: ItemReader<S>,
-    seen: SeenMark,
+    tron: Arc<Tron<S>>,
     system: Arc<SystemStatus>,
     up: Board,
     build: BuildInfo,
@@ -308,19 +301,36 @@ impl<S: disc::Store> StoreHome<S>
 where
     S::Error: std::fmt::Debug,
 {
-    pub fn new(
-        reader: ItemReader<S>,
-        seen: SeenMark,
-        system: Arc<SystemStatus>,
-        up: Board,
-        build: BuildInfo,
-    ) -> Self {
+    pub fn new(tron: Arc<Tron<S>>, system: Arc<SystemStatus>, up: Board, build: BuildInfo) -> Self {
         StoreHome {
-            reader,
-            seen,
+            tron,
             system,
             up,
             build,
+        }
+    }
+}
+
+impl<S: disc::Store> StoreHome<S>
+where
+    S::Error: std::fmt::Debug,
+{
+    /// Move the mark as the person `writer` on `session`: a person on the
+    /// web (the ledger records who, when and why), as the command route does.
+    pub fn caught_up_as(
+        &self,
+        writer: &str,
+        session: &str,
+        head: u64,
+    ) -> Result<Value, CaughtUpError> {
+        let me = Principal::web_human(writer, session);
+        match self
+            .tron
+            .mark_portal_seen(&me, head, "caught up on Home (Portal)")
+        {
+            Ok((since, at)) => Ok(json!({"ok": true, "since": since, "since_ms": at})),
+            Err(f) if f.code == "ahead_of_ledger" => Err(CaughtUpError::Ahead),
+            Err(f) => Err(CaughtUpError::Failed(f.message)),
         }
     }
 }
@@ -349,9 +359,10 @@ where
     S::Error: std::fmt::Debug,
 {
     fn digest(&self, q: &DigestQuery) -> Value {
-        let schema = self.reader.schema().clone();
-        let mark = self.seen.load();
-        self.reader.read(|v, now| {
+        let reader = self.tron.reader();
+        let schema = reader.schema().clone();
+        let mark = self.tron.portal_seen(OWNER);
+        reader.read(|v, now| {
             let head = head_of(v);
             // which window: a look-back asked for, else the one mark, else none
             let (mode, from, since_ms) = if let Some(s) = q.since {
@@ -380,26 +391,20 @@ where
         })
     }
 
-    fn caught_up(&self, head: u64) -> Result<Value, CaughtUpError> {
-        let _g = self.seen.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let now_head = self.reader.read(|v, _| head_of(v));
-        if head > now_head {
-            return Err(CaughtUpError::Ahead);
-        }
-        // the mark only moves forward: a stale tab cannot bring old news back
-        let (keep, at) = match self.seen.load().filter(|(p, _)| *p <= now_head) {
-            Some((p, at)) if p >= head => (p, at),
-            _ => (head, now_ms()),
+    fn caught_up(&self, who: &Stamp, head: u64) -> Result<Value, CaughtUpError> {
+        let WhoPrincipal::Portal(p) = who.principal() else {
+            return Err(CaughtUpError::Failed("not a portal session".into()));
         };
-        self.seen
-            .save(keep, at)
-            .map_err(|e| CaughtUpError::Failed(e.to_string()))?;
-        Ok(json!({"ok": true, "since": keep, "since_ms": at}))
+        self.caught_up_as(
+            who.writer_name(),
+            &format!("portal:{}", p.session_id()),
+            head,
+        )
     }
 
     fn health(&self) -> Value {
         let now = now_ms();
-        let head = self.reader.read(|v, _| head_of(v));
+        let head = self.tron.reader().read(|v, _| head_of(v));
         json!({
             "at_ms": now,
             "arcade": arcade_json(&self.system.json(false), now),
@@ -668,29 +673,33 @@ mod tests {
         assert_eq!(outcome_of(Some(&s), &quiet, &[(4, &own)], 0), None);
     }
 
-    fn tron() -> Tron<MemStore> {
-        Tron::boot(
-            MemStore::new(),
-            Plugins::schema_only(Arc::new(TestSchema::default().with_capture())),
-            TronConfig::default(),
-            Arc::new(ManualClock::new(10_000_000)),
-            Arc::new(CounterRng::default()),
+    fn tron() -> Arc<Tron<MemStore>> {
+        Arc::new(
+            Tron::boot(
+                MemStore::new(),
+                Plugins::schema_only(Arc::new(TestSchema::default().with_capture())),
+                TronConfig::default(),
+                Arc::new(ManualClock::new(10_000_000)),
+                Arc::new(CounterRng::default()),
+            )
+            .unwrap(),
         )
-        .unwrap()
     }
 
-    fn capture(t: &Tron<MemStore>, who: &Principal, subject: &str, key: &str) {
+    fn capture<S: disc::Store>(t: &Tron<S>, who: &Principal, subject: &str, key: &str)
+    where
+        S::Error: std::fmt::Debug,
+    {
         t.apply_inline(who, &json!([{"op": "capture", "title": subject}]), key)
             .unwrap();
     }
 
-    fn home(t: &Tron<MemStore>, tag: &str) -> StoreHome<MemStore> {
-        let dir = std::env::temp_dir().join(format!("fos-home-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+    fn home<S: disc::Store>(t: &Arc<Tron<S>>) -> StoreHome<S>
+    where
+        S::Error: std::fmt::Debug,
+    {
         StoreHome::new(
-            t.reader(),
-            SeenMark::new(dir.join("portal-seen.json")),
+            Arc::clone(t),
             Arc::new(SystemStatus::platform()),
             Board::new(),
             BuildInfo {
@@ -699,6 +708,8 @@ mod tests {
             },
         )
     }
+
+    const SESSION: &str = "portal:s-test-1";
 
     fn all_lines(d: &Value) -> usize {
         d["groups"]
@@ -715,7 +726,7 @@ mod tests {
         let agent = Principal::mcp("desk-a", "desk-a-s1");
         let me = Principal::human("flynn", "portal:test");
         capture(&t, &agent, "before the mark", "key-home-0001");
-        let h = home(&t, "mark");
+        let h = home(&t);
 
         // no mark, no look-back: no activity is invented
         let d = h.digest(&DigestQuery::default());
@@ -727,7 +738,7 @@ mod tests {
         assert!(head > 0);
 
         // the owner marks caught up at the head; then others write
-        let r = h.caught_up(head).unwrap();
+        let r = h.caught_up_as(OWNER, SESSION, head).unwrap();
         assert_eq!(r["since"], head);
         capture(&t, &agent, "after the mark", "key-home-0002");
         capture(&t, &me, "the owner's own", "key-home-0003");
@@ -760,25 +771,163 @@ mod tests {
         let agent = Principal::mcp("desk-a", "desk-a-s1");
         capture(&t, &agent, "one", "key-home-0011");
         capture(&t, &agent, "two", "key-home-0012");
-        let h = home(&t, "fwd");
+        let h = home(&t);
         let head = h.digest(&DigestQuery::default())["head"].as_u64().unwrap();
         assert!(head >= 2);
-        assert_eq!(h.caught_up(head + 1), Err(CaughtUpError::Ahead));
-        assert_eq!(h.caught_up(head).unwrap()["since"], head);
+        assert_eq!(
+            h.caught_up_as(OWNER, SESSION, head + 1),
+            Err(CaughtUpError::Ahead)
+        );
+        assert_eq!(h.caught_up_as(OWNER, SESSION, head).unwrap()["since"], head);
         // a stale tab marks an older position: the mark stays where it was
-        assert_eq!(h.caught_up(head - 1).unwrap()["since"], head);
-        assert_eq!(h.seen.load().unwrap().0, head);
+        assert_eq!(
+            h.caught_up_as(OWNER, SESSION, head - 1).unwrap()["since"],
+            head
+        );
+        assert_eq!(t.portal_seen(OWNER).unwrap().0, head);
     }
 
     #[test]
-    fn a_mark_ahead_of_the_ledger_is_no_mark() {
+    fn a_position_ahead_of_the_ledger_is_refused_and_writes_nothing() {
         let t = tron();
-        let h = home(&t, "ahead");
-        h.seen.save(50, 1).unwrap();
+        let h = home(&t);
+        assert_eq!(
+            h.caught_up_as(OWNER, SESSION, 50),
+            Err(CaughtUpError::Ahead)
+        );
+        assert_eq!(t.portal_seen(OWNER), None);
+        assert_eq!(h.digest(&DigestQuery::default())["mode"], "none");
+    }
+
+    #[test]
+    fn the_mark_is_a_ledger_record_and_a_fresh_open_rebuilds_it() {
+        use disc_store_file::{FileStore, Recovery, SyncPolicy};
+        let dir = std::env::temp_dir().join(format!("fos-home-rebuild-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ledger.disc");
+        let boot = || {
+            Tron::boot(
+                FileStore::open(&path, SyncPolicy::Always, Recovery::Refuse).unwrap(),
+                Plugins::schema_only(Arc::new(TestSchema::default().with_capture())),
+                TronConfig::default(),
+                Arc::new(ManualClock::new(10_000_000)),
+                Arc::new(CounterRng::default()),
+            )
+            .unwrap()
+        };
+        let agent = Principal::mcp("desk-a", "desk-a-s1");
+        let marked = {
+            let t = Arc::new(boot());
+            capture(&t, &agent, "before", "key-home-0021");
+            let h = StoreHome::new(
+                Arc::clone(&t),
+                Arc::new(SystemStatus::platform()),
+                Board::new(),
+                BuildInfo {
+                    server: "flynnosd test".into(),
+                    web_dir: None,
+                },
+            );
+            let head = h.digest(&DigestQuery::default())["head"].as_u64().unwrap();
+            h.caught_up_as(OWNER, SESSION, head).unwrap();
+            // the write is in the ledger with who and why, not in a side file
+            let (who, why) = t.reader().read(|v, _| {
+                let j = v
+                    .journal
+                    .values()
+                    .rfind(|j| j.blob.get("ns").and_then(Value::as_str) == Some("portal_seen"))
+                    .expect("the mark is journaled");
+                (
+                    j.meta.agent.clone(),
+                    j.blob["why"].as_str().unwrap().to_owned(),
+                )
+            });
+            assert_eq!(who, OWNER);
+            assert!(why.contains("caught up"));
+            t.sync().unwrap();
+            t.portal_seen(OWNER).unwrap()
+        };
+        // a new process: the mark comes back from the ledger alone
+        let t = Arc::new(boot());
+        assert_eq!(t.portal_seen(OWNER), Some(marked));
+        capture(&t, &agent, "after", "key-home-0022");
+        let h = home(&t);
         let d = h.digest(&DigestQuery::default());
-        assert_eq!(d["mode"], "none");
-        // and a caught-up does not keep it
-        assert_eq!(h.caught_up(0).unwrap()["since"], 0);
+        assert_eq!(d["mode"], "mark");
+        assert_eq!(d["since"], marked.0);
+        assert_eq!(d["changed_total"], 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_person_record_never_appears_in_the_digest_or_in_needs_you() {
+        // a synthetic person, created by an agent after the mark: the strictest
+        // privacy class (RL-53), never listed
+        let mut person = item("", vec![hist(9, "desk-a", created())]);
+        person.id = 7;
+        person.kind = "person".into();
+        person.fields =
+            fields(json!({"full_name": "Synthetic Person", "title": "Synthetic Person"}));
+        let mut task = item("todo", vec![hist(9, "desk-a", created())]);
+        task.id = 8;
+        let mut v = View::default();
+        v.items.insert(7, person);
+        v.items.insert(8, task);
+        let schema = TestSchema::default();
+        let d = build_digest(&v, &schema, Some(0));
+        let text = d.to_string();
+        assert!(!text.contains("Synthetic Person"), "{text}");
+        assert!(!text.contains(&display(7)), "{text}");
+        // the task is still there (the filter is the kind, not the whole digest)
+        assert_eq!(d["changed_total"], 1);
+        // and a person row handed in by the plugin's needs list is dropped
+        let rows = vec![
+            json!({"id": display(7), "kind": "person", "title": "Synthetic Person"}),
+            json!({"id": display(8), "kind": "task", "title": "plugin title"}),
+        ];
+        let (out, dropped) = clean_needs(&v, &schema, &rows);
+        assert_eq!(dropped, 1);
+        assert_eq!(out.len(), 1);
+        assert!(!json!(out).to_string().contains("Synthetic Person"));
+    }
+
+    #[test]
+    fn needs_you_titles_never_use_a_sensitive_field() {
+        // the kind marks `title` sensitive and it is the only title field
+        let mut sp = spec();
+        sp.fields[0] = FieldSpec::new(
+            "title",
+            FieldType::Sensitive(Box::new(FieldType::Text { max: 200 })),
+            true,
+            "title",
+        );
+        let mut it = item("todo", vec![]);
+        it.id = 8;
+        it.fields = fields(json!({"title": "hunter2-synthetic", "status": "todo"}));
+        let mut v = View::default();
+        v.items.insert(8, it);
+        struct One(Vec<KindSpec>);
+        impl Schema for One {
+            fn name(&self) -> &str {
+                "one/1"
+            }
+            fn kinds(&self) -> &[KindSpec] {
+                &self.0
+            }
+            fn link_types(&self) -> &[flynnos_items::schema::LinkType] {
+                &[]
+            }
+            fn summary_fields(&self) -> &[&str] {
+                &[]
+            }
+        }
+        let schema = One(vec![sp]);
+        let rows = vec![json!({"id": display(8), "kind": "task", "title": "hunter2-synthetic"})];
+        let (out, dropped) = clean_needs(&v, &schema, &rows);
+        assert_eq!(dropped, 0);
+        assert_eq!(out[0]["title"], Value::Null);
+        assert!(!json!(out).to_string().contains("hunter2"));
     }
 
     #[test]
