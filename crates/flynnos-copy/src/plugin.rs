@@ -36,7 +36,8 @@
 //!
 //! A procedure whose `SKILL.md` sets `allowed-tools` (tools pre-approved for
 //! Claude) is refused: the render fails, naming each such procedure, before
-//! anything is deleted or written.
+//! anything is deleted or written. So is one whose front matter the record's
+//! parser cannot read, since `allowed-tools` could hide in it.
 //!
 //! This is the render only. Pushing the folder to the private repo needs a
 //! GitHub write token that Flynn creates (FT-215); that step is not here.
@@ -226,7 +227,8 @@ pub fn sets_allowed_tools(text: &str) -> bool {
         return false;
     }
     for l in lines {
-        if l.trim_end() == "---" {
+        // the front matter ends at `---` or `...`, as the record's parser does
+        if matches!(l.trim_end(), "---" | "...") {
             return false;
         }
         let k = l.trim_end();
@@ -287,17 +289,42 @@ pub fn render(procs: &[(Pinned, Vec<String>)], connector_url: &str) -> Result<Tr
     }
     let mut sorted: Vec<&(Pinned, Vec<String>)> = procs.iter().collect();
     sorted.sort_by(|a, b| a.0.name.cmp(&b.0.name));
-    // a skill that pre-approves tools for Claude is refused, whole render
-    let pre: Vec<&str> = sorted
-        .iter()
-        .filter(|(p, texts)| {
-            p.files
-                .iter()
-                .zip(texts.iter())
-                .any(|(f, t)| f.path == SKILL_FILE && sets_allowed_tools(t))
-        })
-        .map(|(p, _)| p.name.as_str())
-        .collect();
+    // a skill that pre-approves tools for Claude is refused, whole render.
+    // The record's own front-matter parser has the last word: a SKILL.md it
+    // cannot read is refused (so a key written in a form the quick check
+    // above would miss never gets through), and so is one whose other keys
+    // include allowed-tools in any case.
+    let mut pre: Vec<&str> = Vec::new();
+    let mut unreadable: Vec<String> = Vec::new();
+    for (p, texts) in &sorted {
+        for (f, t) in p.files.iter().zip(texts.iter()) {
+            if f.path != SKILL_FILE {
+                continue;
+            }
+            if sets_allowed_tools(t) {
+                pre.push(p.name.as_str());
+                continue;
+            }
+            match procedure::parse_skill_md(t) {
+                Err(e) => unreadable.push(format!("{}: {e}", p.name)),
+                Ok(fm)
+                    if fm
+                        .other_keys
+                        .iter()
+                        .any(|k| k.eq_ignore_ascii_case("allowed-tools")) =>
+                {
+                    pre.push(p.name.as_str());
+                }
+                Ok(_) => {}
+            }
+        }
+    }
+    if !unreadable.is_empty() {
+        return Err(format!(
+            "refused: the front matter of SKILL.md cannot be read, so allowed-tools cannot be ruled out: {}",
+            unreadable.join("; ")
+        ));
+    }
     if !pre.is_empty() {
         return Err(format!(
             "refused: {} set allowed-tools in SKILL.md, which pre-approves tools for Claude; the plugin never renders such a procedure (remove the field and confirm a new version): {}",
@@ -570,6 +597,12 @@ pub fn write(out: &Path, tree: &Tree) -> Result<(), String> {
             std::fs::create_dir_all(parent).map_err(|e| io(parent, e))?;
         }
         create_new(&dest, bytes)?;
+    }
+    // building the stage took time: a hand edit made meanwhile must be
+    // refused, not lost. Check again just before the first delete.
+    if has_content && let Err(e) = check_previous(out) {
+        let _ = remove_owned(&stage);
+        return Err(e);
     }
     remove_owned(&out.join(RENDER_FILE))?;
     for m in MANAGED.iter().filter(|m| **m != RENDER_FILE) {
@@ -920,7 +953,7 @@ mod tests {
     }
 
     #[test]
-    fn allowed_tools_is_refused_and_nothing_is_written() {
+    fn allowed_tools_is_refused_for_the_whole_render() {
         let mut door = Fake::default();
         let with = "---\nname: tool-one\ndescription: d\nallowed-tools: Bash(git status) Read\nmetadata:\n  flynnos-catalogue: desk\n---\n# t\n";
         door.add_files("tool-one", &[(SKILL_FILE.to_owned(), with.to_owned())]);
@@ -929,17 +962,67 @@ mod tests {
         let e = render(&got.procs, URL).unwrap_err();
         assert!(e.contains("tool-one") && e.contains("allowed-tools"), "{e}");
         assert!(!e.contains("plain-one"), "{e}");
-        // render is the step before any delete or write, and it failed whole
-        // a list form and a quoted key are refused too; a body line is not a key
+        // render is the step before any delete or write, and it failed whole:
+        // a folder a render filled is exactly as it was after the refusal
+        let mut good = Fake::default();
+        good.add("plain-one", &[]);
+        let t = render(&fetch(&mut good, &[]).unwrap().procs, URL).unwrap();
+        let d = dir("refused-render");
+        write(&d, &t).unwrap();
+        let before = tree_on_disk(&d);
+        assert!(render(&got.procs, URL).is_err());
+        assert_eq!(tree_on_disk(&d), before, "the folder was not touched");
+        let _ = std::fs::remove_dir_all(&d);
+        // a list form, a quoted key and CRLF line ends are refused too; a
+        // body line is not a key, and `...` closes the front matter too
         for text in [
             "---\nname: a\nallowed-tools:\n  - Read\nlicense: x\n---\n",
             "---\nname: a\n\"allowed-tools\": Bash\n---\n",
+            "---\r\nname: a\r\nallowed-tools: Bash\r\n---\r\n",
         ] {
-            assert!(sets_allowed_tools(text), "{text}");
+            assert!(sets_allowed_tools(text), "{text:?}");
         }
-        assert!(!sets_allowed_tools(
-            "---\nname: a\n---\nallowed-tools: Bash\n"
-        ));
+        for text in [
+            "---\nname: a\n---\nallowed-tools: Bash\n",
+            "---\nname: a\n...\nallowed-tools: Bash\n",
+        ] {
+            assert!(!sets_allowed_tools(text), "{text:?}");
+        }
+    }
+
+    /// A hand-built procedure with this one `SKILL.md`, as `render` is
+    /// public and takes what it is given.
+    fn hand_built(text: &str) -> (Pinned, Vec<String>) {
+        let f = vec![file(SKILL_FILE, text)];
+        let p = Pinned {
+            name: "good-one".into(),
+            version: 1,
+            id: "PRC-1".into(),
+            digest: Manifest::new("good-one", 1, &[], &f).digest(),
+            focus_on: Vec::new(),
+            files: f,
+        };
+        (p, vec![text.to_owned()])
+    }
+
+    #[test]
+    fn allowed_tools_in_a_form_the_quick_check_misses_is_still_refused() {
+        // capitals and an all-indented front matter: the quick check does
+        // not see them, the record's parser refuses them, and `render` and
+        // `fetch` both say no
+        for bad in [
+            "---\nname: good-one\ndescription: d\nAllowed-Tools: Bash\n---\n# x\n",
+            "---\n  name: good-one\n  description: d\n  allowed-tools: Bash\n---\n# x\n",
+        ] {
+            assert!(!sets_allowed_tools(bad), "{bad:?}");
+            assert!(render(&[hand_built(bad)], URL).is_err(), "{bad:?}");
+            let mut door = Fake::default();
+            door.add_files("good-one", &[(SKILL_FILE.to_owned(), bad.to_owned())]);
+            assert!(fetch(&mut door, &[]).is_err(), "{bad:?}");
+        }
+        // a good one through the same path renders
+        let ok = skill("good-one", Some("desk"));
+        assert!(render(&[hand_built(&ok)], URL).is_ok());
     }
 
     #[test]
@@ -1058,6 +1141,27 @@ mod tests {
             assert!(write(&s, &t).unwrap_err().contains("is a link"));
             assert!(std::fs::read_dir(&elsewhere).unwrap().next().is_none());
             let _ = std::fs::remove_dir_all(&elsewhere);
+            // a link below the top level: a file in a render's own folder
+            // swapped for a link to a file outside
+            let outside = dir("deep-outside");
+            let target = outside.join("keep.txt");
+            std::fs::write(&target, "keep").unwrap();
+            let deep = dir("link-deep");
+            write(&deep, &t).unwrap();
+            let skill_md = deep.join("skills/good-one/SKILL.md");
+            std::fs::remove_file(&skill_md).unwrap();
+            symlink(&target, &skill_md).unwrap();
+            let e = write(&deep, &t).unwrap_err();
+            assert!(e.contains("is a link"), "{e}");
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+            assert!(
+                std::fs::symlink_metadata(&skill_md)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "the link was left as it was"
+            );
+            assert!(deep.join(".mcp.json").exists(), "nothing was deleted");
         }
         // a tree with a climbing path never reaches the disk
         let mut evil = t.clone();
@@ -1074,6 +1178,9 @@ mod tests {
             "link-parent",
             "link-skills",
             "link-stage",
+            "link-deep",
+            "deep-outside",
+            "refused-render",
             "escape",
         ] {
             let _ = std::fs::remove_dir_all(

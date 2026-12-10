@@ -24,9 +24,9 @@ What is rendered: every procedure `get @skill` lists that is in the `desk` catal
 
 Paths come from records, so they are checked twice: relative, letters, digits and `. _ -`, no `.` or `..` part, no part starting `.git`. Nothing is written outside `DIR`, and no link is followed. `DIR` must be empty (a `.git` is left alone) or hold exactly what the last render wrote: `flynnos-render.json` (format `plugin-render/1`) lists every file with its sha256, and the files under `.claude-plugin`, `.mcp.json`, `README.md` and `skills` must be those, with none added, changed or missing. Anything else (a folder with only a `README.md`, a hand-added file under `skills/`, a render interrupted half way) is refused with nothing deleted: move it away or empty the folder. The same input gives the same folder, byte for byte, sorted, with no date in it.
 
-A procedure whose `SKILL.md` sets `allowed-tools` (it pre-approves tools for Claude) is refused: the command exits 1 with an error naming each such procedure and why, before anything is deleted or written, so no partial folder is left. Remove the field and confirm a new version of the procedure to render it.
+A procedure whose `SKILL.md` sets `allowed-tools` (it pre-approves tools for Claude) is refused: the command exits 1 with an error naming each such procedure and why, before anything is deleted or written, so no partial folder is left. A `SKILL.md` whose front matter cannot be read (for example capitals in a key, or every line indented) is refused the same way. Remove the field and confirm a new version of the procedure to render it. If a hand edit lands in `DIR` while a render is being built, the folder is checked again just before the first delete and the render is refused with nothing deleted.
 
-It prints `{"rendered":[{name,version,digest}],"skipped":[{name,reason}],"pre_allows_tools":[{name,allowed_tools}],"tree_digest":...,"version":...}`. Exit 0 done, 1 refused, 2 usage.
+It prints `{"rendered":[{name,version,digest}],"skipped":[{name,reason}],"tree_digest":...,"version":...}`. Exit 0 done, 1 refused, 2 usage.
 
 Each render reads every rendered procedure through `get @skill/<name>`, so each render counts as a load in the skill stats (`get @skill` shows loads per digest, FT-177); a scheduled render adds one load per procedure per run.
 
