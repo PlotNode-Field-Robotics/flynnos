@@ -18,8 +18,11 @@
 
 pub mod client;
 pub mod config;
+pub mod registry;
+pub mod registry_config;
 pub mod store;
 
 pub use client::{Host, Level, Timing, start, start_with};
 pub use config::HaRead;
+pub use registry_config::HaRegistry;
 pub use store::{Link, Tiles};
