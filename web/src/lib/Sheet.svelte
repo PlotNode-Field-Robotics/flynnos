@@ -99,7 +99,7 @@
   }
 
   dialog::backdrop {
-    background: rgb(5 6 8 / 0.6);
+    background: var(--scrim);
   }
 
   .handle {

@@ -39,6 +39,7 @@ pub mod plugin;
 pub mod principal;
 mod rules;
 pub mod settings;
+pub mod step_up;
 pub mod undo;
 
 /// CLU, the rules layer, for plugins and tests that build rule packs.
@@ -349,7 +350,7 @@ pub(crate) fn stamp_for(who: &Principal, rules: [u8; 32]) -> Stamp {
         // provenance (RL-78, "Flynn"). This is a label only: the role the
         // gates see is still an agent's, and nothing here makes an owner.
         (Role::Human, Channel::Web) => disc::LABEL_OWNER,
-        (Role::Agent | Role::Human, _) => disc::LABEL_AI_GUESS,
+        (Role::Agent | Role::Human | Role::FormAgent, _) => disc::LABEL_AI_GUESS,
     };
     Stamp {
         label,

@@ -1339,3 +1339,78 @@ fn owner_writes_carry_the_owner_label_on_the_chain() {
         .unwrap();
     assert!(rec.header.basis.is_some());
 }
+
+/// RC-015 (FT-207): `relayed_form_yes` is written only by the server's own
+/// form write (role `agent_form`). Every other writer and every path, a
+/// plain update, a `for_each` template that builds the text, a create, the
+/// Portal's person, the owner, a connector, is refused on the value written.
+#[test]
+fn the_form_label_is_the_form_writes_alone() {
+    let t = boot();
+    let c = ok(run(
+        &t,
+        &agent(),
+        json!([{"op":"create","kind":"decision","fields":{"title":"d","words":"his words","words_label":"relayed"}}]),
+    ));
+    let d = flynnos_items::ids::display(c.created[0].0);
+    let writers = [
+        agent(),
+        human(),
+        Principal::web_human("flynn", "w1"),
+        connector(),
+        owner(&t),
+    ];
+    for who in &writers {
+        refused(
+            run(
+                &t,
+                who,
+                json!([upd(&t, &d, json!({"words_label":"relayed_form_yes"}))]),
+            ),
+            &["RC-015"],
+        );
+        refused(
+            run(
+                &t,
+                who,
+                json!([{"op":"for_each","values":["form_yes"],"template":
+                    {"op":"update","id":d,"expected_version":ver(&t,&d),
+                     "set":{"words_label":"relayed_{value}"}}}]),
+            ),
+            &["RC-015"],
+        );
+        refused(
+            run(
+                &t,
+                who,
+                json!([{"op":"create","kind":"decision","fields":
+                    {"title":"e","words":"w","words_label":"relayed_form_yes"}}]),
+            ),
+            &["RC-015"],
+        );
+    }
+    assert_eq!(field(&t, &d, "words_label"), json!("relayed"));
+    // the form write: the one role that may
+    let form = Principal::mcp_form("claude", "s1");
+    ok(run(
+        &t,
+        &form,
+        json!([upd(&t, &d, json!({"words_label":"relayed_form_yes"}))]),
+    ));
+    assert_eq!(field(&t, &d, "words_label"), json!("relayed_form_yes"));
+    // it is no owner: the owner labels stay the owner's (RC-012)
+    refused(
+        run(
+            &t,
+            &form,
+            json!([upd(&t, &d, json!({"words_label":"owner_confirmed"}))]),
+        ),
+        &["RC-012"],
+    );
+    // and a title that only mentions the label is no write of it
+    ok(run(
+        &t,
+        &agent(),
+        json!([{"op":"create","kind":"decision","fields":{"title":"about relayed_form_yes"}}]),
+    ));
+}

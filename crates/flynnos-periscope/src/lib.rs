@@ -1321,12 +1321,45 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "run",
         "run --config FILE",
-        "poll the configured GitHub repositories every interval_s seconds, each with its owner's read-only token, keep state.json (pull requests, runs, jobs and runners as outside facts) and append new events to events.jsonl in state_dir; with [ledger], link each ticket a pull request names and comment merges on it through the MCP door as agent periscope",
+        "poll the configured GitHub repositories every interval_s seconds, each with its owner's read-only token, keep state.json (pull requests, runs, jobs and runners as outside facts) and append new events to events.jsonl in state_dir; with [ledger], link each ticket a pull request names and comment merges on it through the MCP door as agent periscope; with [webhook], take GitHub's HMAC-signed webhook deliveries on a loopback port (behind Caddy's one path /hooks/github) and poll the named repository's token early, never closer than min_gap_s to its last poll",
     ),
     (
         "check-config",
         "check-config --config FILE",
         "check the config file and every token file's owner and mode, print a one-line summary, never a token",
+    ),
+];
+
+/// The one path GitHub posts webhook deliveries to (Caddy proxies exactly
+/// this path, every method, to `[webhook] listen`).
+pub const WEBHOOK_PATH: &str = "/hooks/github";
+
+/// The webhook events that hurry the poll. `ping` (sent when the hook is
+/// made) is answered too; every other event is refused like a stranger.
+pub const WEBHOOK_EVENTS: &[&str] = &[
+    "pull_request",
+    "workflow_run",
+    "workflow_job",
+    "check_suite",
+    "push",
+    "release",
+];
+
+/// The `[webhook]` keys of the `flynnos-periscope` config (name, help), for
+/// the GEM pages. The parser refuses any other key (a test keeps the two
+/// equal).
+pub const WEBHOOK_KEYS: &[(&str, &str)] = &[
+    (
+        "listen",
+        "string, required: a loopback address and port such as 127.0.0.1:8790 where PERISCOPE takes GitHub webhook deliveries; Caddy proxies the one path /hooks/github on the Portal host to it, and any address beyond loopback is refused",
+    ),
+    (
+        "secret_file",
+        "absolute path, required: the file holding the webhook secret GitHub signs each delivery with (HMAC-SHA256, X-Hub-Signature-256); one word of at least 20 characters, mode 0600 or 0400, owned by the service user; never logged",
+    ),
+    (
+        "min_gap_s",
+        "whole seconds, default 30 (10 to interval_s): the closest a delivery may bring a token's next poll to its last one; the rate cap and the job budget count with it",
     ),
 ];
 
@@ -1340,6 +1373,8 @@ pub mod deliver;
 pub mod https;
 #[cfg(feature = "service")]
 pub mod service;
+#[cfg(feature = "service")]
+pub mod webhook;
 
 #[cfg(test)]
 mod tests;

@@ -133,12 +133,27 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-CI (`.github/workflows/ci.yml`) runs these checks: `cargo fmt --all --check` and
-`cargo clippy --workspace --all-targets --locked -- -D warnings` on Linux x86_64
-(the `cargo build` line above is not a separate CI job), `cargo test --workspace
---locked` on Linux x86_64, Linux aarch64 and macOS arm64, and `cargo deny check`
-(licenses, advisories, sources). ARCADE is aarch64 Debian and the development
-machines are arm64 Macs, so both are covered.
+CI (`.github/workflows/ci.yml`) runs these checks. One job, `checks`, runs the
+small ones in sequence (each its own named step, all reported even when one
+fails): `cargo fmt --all --check`, `cargo deny check` (licenses, advisories,
+sources), `skill-check`, the optional-feature builds and tests of
+`flynnos-recur` and `flynnos-periscope` (`recur-serde`), the Chrome extension
+checks, and the MCP conformance suite for both spec revisions. `clippy`
+(`cargo clippy --workspace --all-targets --locked -- -D warnings`) is its own job
+on Linux x86_64 (the `cargo build` line above is not a separate CI job). `cargo
+test --workspace --locked` runs on Linux x86_64 and Linux aarch64 on every pull
+request, and on macOS arm64 on pushes to main and by hand (`workflow_dispatch`)
+and in the nightly workflow, not on pull requests. A pull request that changes
+only documentation text (`docs/` outside `docs/gem/`, `skills/`, top-level
+`*.md`) skips the test legs (`rust-changes`); the web jobs run only when `web/`
+or the Caddy template changed. The single required check `ci` treats those
+skips as passes. A red macOS test on main opens or updates an issue labelled
+`nightly`. ARCADE is aarch64 Debian and the development machines are arm64
+Macs, so both are covered.
+
+The add-on image builds (`addon-images.yml`) build only the apps a pull request
+touches (see `addons/README.md`), and `arcade-build.yml` (the shipping build and
+its browser suite) runs on pushes to main, not on web-only pull requests.
 
 Background testing that never blocks a pull request:
 

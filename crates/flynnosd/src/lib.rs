@@ -23,6 +23,7 @@ pub mod devices;
 pub mod gem;
 pub mod grants;
 pub mod ha_export;
+pub mod ha_meters;
 pub mod ha_read;
 pub mod health;
 pub mod logging;

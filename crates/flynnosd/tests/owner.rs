@@ -230,7 +230,19 @@ fn portal_box(name: &str) -> (Box_, u16) {
 /// One HTTP/1.1 request to the Portal listener, the whole answer as text.
 fn http(port: u16, req: &str) -> String {
     use std::io::{Read, Write};
-    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    // the daemon opens the Portal listener just after its socket: wait for
+    // it (a slow runner can be a moment behind), then fail as before
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    let mut s = loop {
+        match std::net::TcpStream::connect(("127.0.0.1", port)) {
+            Ok(s) => break s,
+            Err(e) if std::time::Instant::now() < until => {
+                let _ = e;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => panic!("the Portal listener never came up: {e}"),
+        }
+    };
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     s.write_all(req.as_bytes()).unwrap();
     let mut out = String::new();
