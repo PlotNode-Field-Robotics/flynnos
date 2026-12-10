@@ -994,7 +994,7 @@ where
         let im = self.im();
         let p = im.plans.get(&n).filter(|p| p.who == *who)?;
         (p.expires_ms > now)
-            .then(|| crate::step_up::action_digest(who.session(), &p.ops, &p.planned.digest))
+            .then(|| crate::step_up::action_digest(who.session(), n, &p.ops, &p.planned.digest))
     }
 
     /// Apply a batch in one call, with no plan first (F-012 #1, F-023: no

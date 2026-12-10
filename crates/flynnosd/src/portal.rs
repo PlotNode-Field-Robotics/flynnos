@@ -141,15 +141,15 @@ where
     fn owner_plan(
         &self,
         who: &Stamp,
-        credential: &str,
+        passkey: &str,
         env: CommandEnvelope,
     ) -> Result<OwnerPlanned, CommandReply> {
-        let me = web_owner(who, credential).ok_or_else(forbidden)?;
+        let me = web_owner(who, passkey).ok_or_else(forbidden)?;
         self.owner_plan_as(&me, env)
     }
 
-    fn owner_action(&self, who: &Stamp, credential: &str, plan_id: &str) -> Option<String> {
-        let me = web_owner(who, credential)?;
+    fn owner_action(&self, who: &Stamp, passkey: &str, plan_id: &str) -> Option<String> {
+        let me = web_owner(who, passkey)?;
         self.core.tron.step_up_action(&me, plan_number(plan_id)?)
     }
 
@@ -176,14 +176,14 @@ fn plan_number(id: &str) -> Option<u64> {
 
 /// The owner-on-the-web principal for a Portal session and the passkey it
 /// signed in with (FT-466). Never for anything but a Portal session.
-fn web_owner(who: &Stamp, credential: &str) -> Option<Principal> {
+fn web_owner(who: &Stamp, passkey: &str) -> Option<Principal> {
     let WhoPrincipal::Portal(p) = who.principal() else {
         return None;
     };
     Some(Principal::web_owner(
         who.writer_name(),
         format!("portal:{}", p.session_id()),
-        credential,
+        passkey,
     ))
 }
 
@@ -224,7 +224,7 @@ where
 
     /// Step-up part 2: apply plan `plan_id` as the owner on the web, only
     /// with a fresh step-up from this session that approved this plan's
-    /// action. The principal carries the passkey's credential id, so only a
+    /// action. The principal carries the passkey's short id, so only a
     /// plan made for that passkey applies (TRON matches the principal).
     fn owner_apply_as(
         &self,
@@ -235,11 +235,7 @@ where
         key: &str,
         now: i64,
     ) -> CommandReply {
-        let me = Principal::web_owner(
-            writer,
-            format!("portal:{session_id}"),
-            proof.credential_id(),
-        );
+        let me = Principal::web_owner(writer, format!("portal:{session_id}"), proof.passkey_id());
         let tron = &self.core.tron;
         let Some(n) = plan_number(plan_id) else {
             return forbidden();

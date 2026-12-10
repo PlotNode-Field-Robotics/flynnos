@@ -10,7 +10,8 @@ use flynnos_tron::{Done, Principal, Tron, TronConfig};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-const CRED: &str = "Y3JlZGVudGlhbC0wMDAx";
+/// A passkey short id (`Passkey.id`).
+const CRED: &str = "pk-0001";
 
 fn boot() -> Tron<MemStore> {
     let mut b = flynnos_tron::Plugins::builder();
@@ -94,7 +95,7 @@ fn a_fresh_passkey_confirms_a_guess_as_the_owner_on_the_web() {
     let blob = t.reader().read(|v, _| v.journal[&rc].blob.clone());
     assert_eq!(blob["role"], "owner");
     assert_eq!(blob["channel"], "web");
-    assert_eq!(blob["credential"], CRED);
+    assert_eq!(blob["passkey"], CRED);
     // the same principal cannot do the other asset things an owner may:
     // edit the asset, ignore it, or assess it
     for ops in [

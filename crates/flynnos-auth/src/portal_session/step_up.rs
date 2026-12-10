@@ -69,15 +69,23 @@ pub(super) fn issue_bytes(random: &[u8; 48], action: &str) -> [u8; 48] {
 pub struct StepUp {
     session_id: String,
     credential_id: String,
+    passkey_id: String,
     action: String,
     at_ms: i64,
 }
 
 impl StepUp {
-    pub(super) fn new(session_id: &str, credential_id: String, action: &str, at_ms: i64) -> Self {
+    pub(super) fn new(
+        session_id: &str,
+        credential_id: String,
+        passkey_id: String,
+        action: &str,
+        at_ms: i64,
+    ) -> Self {
         StepUp {
             session_id: session_id.to_string(),
             credential_id,
+            passkey_id,
             action: action.to_string(),
             at_ms,
         }
@@ -88,9 +96,15 @@ impl StepUp {
         &self.session_id
     }
 
-    /// The passkey's credential id, base64url (what the journal records).
+    /// The passkey's credential id, base64url.
     pub fn credential_id(&self) -> &str {
         &self.credential_id
+    }
+
+    /// The passkey's short id (`Passkey.id`): what the journal records, so
+    /// the authenticator's own credential id is never written to history.
+    pub fn passkey_id(&self) -> &str {
+        &self.passkey_id
     }
 
     /// The action digest it approves.
@@ -133,7 +147,7 @@ mod tests {
 
     #[test]
     fn a_step_up_ages_out() {
-        let s = StepUp::new("s", "c".into(), "aa", 1000);
+        let s = StepUp::new("s", "c".into(), "k".into(), "aa", 1000);
         assert!(s.fresh(1000));
         assert!(s.fresh(1000 + STEP_UP_TTL_MS));
         assert!(!s.fresh(1001 + STEP_UP_TTL_MS));

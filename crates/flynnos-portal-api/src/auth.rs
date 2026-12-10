@@ -335,8 +335,15 @@ impl PortalAuth {
 
     // ------------------------------------------------- step-up (FT-466)
 
-    /// The credential id of the passkey `who` signed in with: the one a
-    /// step-up offers and accepts.
+    /// The short id (`Passkey.id`) of the passkey `who` signed in with: the
+    /// one a step-up offers and accepts, and the one its write records.
+    pub fn step_up_passkey_id(&self, who: &PortalPrincipal) -> Result<String, AuthError> {
+        let st = self.read()?;
+        Portal::session_passkey_id(&st, who)
+            .ok_or(AuthError::Portal(PortalError::NeedsExistingPasskey))
+    }
+
+    /// The credential id of the passkey `who` signed in with.
     pub fn step_up_credential(&self, who: &PortalPrincipal) -> Result<String, AuthError> {
         let st = self.read()?;
         Portal::session_credential(&st, who)

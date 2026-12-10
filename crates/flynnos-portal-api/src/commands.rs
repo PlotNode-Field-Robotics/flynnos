@@ -30,22 +30,22 @@ pub trait Commands: Send + Sync + 'static {
     fn run(&self, who: &Stamp, envelope: CommandEnvelope) -> CommandReply;
 
     /// Step-up, part 1 (FT-466): plan `envelope` (mode `plan`) as the owner
-    /// on the web for the session's passkey `credential`. A dry run: nothing
+    /// on the web for the session's passkey `passkey` (its short id). A dry run: nothing
     /// is written until [`Commands::owner_apply`] gets a verified step-up.
     /// Only the ops a step-up may run plan at all (TRON refuses the rest).
     /// `Err` is the refusal to send.
     fn owner_plan(
         &self,
         _who: &Stamp,
-        _credential: &str,
+        _passkey: &str,
         _envelope: CommandEnvelope,
     ) -> Result<OwnerPlanned, CommandReply> {
         Err(not_implemented())
     }
 
     /// The action digest of plan `plan_id`, when this session made it for
-    /// `credential` and it is still held.
-    fn owner_action(&self, _who: &Stamp, _credential: &str, _plan_id: &str) -> Option<String> {
+    /// `passkey` and it is still held.
+    fn owner_action(&self, _who: &Stamp, _passkey: &str, _plan_id: &str) -> Option<String> {
         None
     }
 

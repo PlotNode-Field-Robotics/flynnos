@@ -782,6 +782,16 @@ impl Portal {
             .map(|p| p.credential_id.clone())
     }
 
+    /// The short id (`Passkey.id`) of the passkey `who` signed in with: what
+    /// a step-up's write records in the journal, never the credential id.
+    pub fn session_passkey_id(st: &PortalState, who: &PortalPrincipal) -> Option<String> {
+        st.sessions
+            .iter()
+            .find(|s| s.id == who.session_id())
+            .and_then(|s| st.passkey(&s.passkey_id))
+            .map(|p| p.id.clone())
+    }
+
     /// Start a step-up for one action (see [`super::step_up`]). `action` is
     /// the digest TRON gave for the planned action. The challenge is bound
     /// to this session and that digest, and its bytes commit to the digest.
@@ -842,6 +852,13 @@ impl Portal {
         if !ct_eq(cid.as_bytes(), own.as_bytes()) {
             return Err(self.note_failure(PortalError::UnknownCredential));
         }
-        Ok(StepUp::new(who.session_id(), cid, action, v.at_ms()))
+        let passkey_id = st.passkeys[i].id.clone();
+        Ok(StepUp::new(
+            who.session_id(),
+            cid,
+            passkey_id,
+            action,
+            v.at_ms(),
+        ))
     }
 }

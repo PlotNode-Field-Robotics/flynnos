@@ -57,6 +57,11 @@ fn a_step_up_approves_its_one_action_with_the_sessions_own_passkey() {
         Some(ok.credential_id().to_string()),
         Portal::session_credential(&st, &me)
     );
+    assert_eq!(
+        Some(ok.passkey_id().to_string()),
+        Portal::session_passkey_id(&st, &me)
+    );
+    assert_ne!(ok.passkey_id(), ok.credential_id());
 }
 
 #[test]
@@ -176,4 +181,26 @@ fn a_step_up_needs_a_plain_hex_action() {
         p.begin_step_up(&st, &me, "not:hex", &rng, NOW + 2, ADDR)
             .is_err()
     );
+}
+
+#[test]
+fn a_step_up_signed_without_user_verification_is_refused() {
+    let (mut p, mut st, rng, mut a, s) = enrolled();
+    let me = who(&p, &st, &s, NOW + 1).unwrap().principal;
+    let act = action('a');
+    let i = p
+        .begin_step_up(&st, &me, &act, &rng, NOW + 2, ADDR)
+        .unwrap();
+    // the passkey signs, but the user was not verified (no Face ID / PIN)
+    a.uv = false;
+    let x = answer_for(&mut a, &i);
+    assert_eq!(
+        finish(&mut p, &mut st, &me, &act, &i.id, &x, NOW + 3).err(),
+        Some(PortalError::Webauthn(Error::UserNotVerified)),
+        "a touch without user verification approves nothing"
+    );
+    // and the challenge is used up, so the same answer, now verified, fails
+    a.uv = true;
+    let x = answer_for(&mut a, &i);
+    assert!(finish(&mut p, &mut st, &me, &act, &i.id, &x, NOW + 4).is_err());
 }

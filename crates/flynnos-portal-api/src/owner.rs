@@ -20,9 +20,9 @@
 //!    another; a replay or a late answer is refused before anything runs.
 //! 2. User verification is required, and only the passkey the session signed
 //!    in with is offered or accepted.
-//! 3. The principal that plans and applies carries that passkey's credential
+//! 3. The principal that plans and applies carries that passkey's short
 //!    id; TRON lets only that principal apply the plan and records role
-//!    `owner`, channel `web` and the credential id with the write.
+//!    `owner`, channel `web` and the passkey's short id with the write.
 //! 4. The command route (`/api/v1/command`) is unchanged: without a step-up a
 //!    Portal session is a person, role `human`.
 
@@ -107,14 +107,14 @@ pub(crate) async fn begin(State(s): State<ApiState>, req: Request) -> Response {
     let r = async {
         let a = Arc::clone(&auth);
         let w = who.clone();
-        let cred = match blocking(move || a.step_up_credential(&w)).await {
+        let passkey = match blocking(move || a.step_up_passkey_id(&w)).await {
             Some(Ok(c)) => c,
             Some(Err(e)) => return fail(e, false),
             None => return internal(),
         };
         let stamp = Stamp::new(Principal::Portal(who.clone()), None);
         let commands = Arc::clone(&s.commands);
-        let planned = match blocking(move || commands.owner_plan(&stamp, &cred, env)).await {
+        let planned = match blocking(move || commands.owner_plan(&stamp, &passkey, env)).await {
             Some(Ok(p)) => p,
             Some(Err(refusal)) => return reply(refusal.status, refusal.body),
             None => return internal(),
@@ -178,7 +178,7 @@ pub(crate) async fn finish(State(s): State<ApiState>, req: Request) -> Response 
     let r = async {
         let a = Arc::clone(&auth);
         let w = who.clone();
-        let cred = match blocking(move || a.step_up_credential(&w)).await {
+        let passkey = match blocking(move || a.step_up_passkey_id(&w)).await {
             Some(Ok(c)) => c,
             Some(Err(e)) => return fail(e, false),
             None => return internal(),
@@ -187,7 +187,7 @@ pub(crate) async fn finish(State(s): State<ApiState>, req: Request) -> Response 
         let stamp = Stamp::new(Principal::Portal(who.clone()), None);
         let commands = Arc::clone(&s.commands);
         let (st2, plan_id) = (stamp.clone(), b.plan_id.clone());
-        let action = match blocking(move || commands.owner_action(&st2, &cred, &plan_id)).await {
+        let action = match blocking(move || commands.owner_action(&st2, &passkey, &plan_id)).await {
             Some(Some(a)) => a,
             Some(None) => return plan_gone(),
             None => return internal(),

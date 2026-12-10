@@ -23,7 +23,7 @@
 //! One narrow exception (FT-466, RL-55): [`Principal::web_owner`] is the
 //! owner on the web channel, made by the Portal's step-up route only after a
 //! fresh passkey assertion for that very action verified. It carries the
-//! passkey's credential id, and TRON lets it run only the ops in
+//! passkey's short id, and TRON lets it run only the ops in
 //! [`crate::step_up`] (confirm an asset, undo an agent's change).
 
 use flynnos_items::Actor;
@@ -80,7 +80,7 @@ pub struct Principal {
     session: String,
     role: Role,
     channel: Channel,
-    /// The passkey credential id (base64url) of a step-up owner
+    /// The passkey's short id (the Portal's `Passkey.id`) of a step-up owner
     /// ([`Principal::web_owner`]); `None` for every other principal.
     passkey: Option<String>,
 }
@@ -128,7 +128,7 @@ impl Principal {
 
     /// Flynn as the owner on the Portal, for one action approved by a fresh
     /// passkey check (FT-466, RL-55): role `owner`, channel `web`, and the
-    /// credential id of the passkey that signed. Only the Portal's step-up
+    /// short id of the passkey that signed. Only the Portal's step-up
     /// route makes one, after the assertion for that action verified; no MCP
     /// or agent path does. TRON refuses every op outside
     /// [`crate::step_up::STEP_UP_OPS`] for it, so it is the owner for
@@ -136,10 +136,10 @@ impl Principal {
     pub fn web_owner(
         agent: impl Into<String>,
         session: impl Into<String>,
-        credential_id: impl Into<String>,
+        passkey_id: impl Into<String>,
     ) -> Self {
         Principal {
-            passkey: Some(credential_id.into()),
+            passkey: Some(passkey_id.into()),
             ..Self::make(agent, session, Role::Owner, Channel::Web)
         }
     }
@@ -182,7 +182,7 @@ impl Principal {
         self.channel
     }
 
-    /// The passkey credential id of a step-up owner
+    /// The passkey's short id of a step-up owner
     /// ([`Principal::web_owner`]), else `None`.
     pub fn passkey(&self) -> Option<&str> {
         self.passkey.as_deref()

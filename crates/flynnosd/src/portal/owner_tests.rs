@@ -112,7 +112,7 @@ impl Rig {
     }
 
     fn cred(&self) -> String {
-        Portal::session_credential(&self.st, &self.me).unwrap()
+        Portal::session_passkey_id(&self.st, &self.me).unwrap()
     }
 
     fn env(&self, ops: Value) -> CommandEnvelope {
@@ -234,7 +234,17 @@ fn a_fresh_passkey_confirms_a_guessed_asset_as_flynn_on_the_web() {
     });
     assert_eq!(blob["role"], "owner");
     assert_eq!(blob["channel"], "web");
-    assert_eq!(blob["credential"], t.cred());
+    assert_eq!(blob["passkey"], t.cred());
+    // the short id, never the authenticator's credential id
+    assert_ne!(
+        blob["passkey"],
+        json!(Portal::session_credential(&t.st, &t.me).unwrap())
+    );
+    assert!(
+        !blob
+            .to_string()
+            .contains(&Portal::session_credential(&t.st, &t.me).unwrap())
+    );
 }
 
 #[test]

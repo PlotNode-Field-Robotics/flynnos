@@ -91,7 +91,7 @@ impl Commands for Runner {
         self.0.lock().unwrap().applied.push((
             plan_id.to_string(),
             proof.session_id().to_string(),
-            proof.credential_id().to_string(),
+            proof.passkey_id().to_string(),
             proof.action().to_string(),
             proof.at_ms(),
         ));
@@ -187,7 +187,8 @@ async fn a_fresh_passkey_check_runs_the_planned_action_as_the_owner() {
         let b = s.runner.0.lock().unwrap();
         (b.plans[0].3.clone(), b.plans[0].2.clone())
     };
-    assert_eq!(planned_cred, cred);
+    // the runner is given the passkey's short id, never its credential id
+    assert_ne!(planned_cred, cred);
     assert_eq!(s.applied(), 0, "nothing runs before the passkey");
 
     let body = finish_body("pl-1", &opts, &mut s.phone, &s.rig);
@@ -197,7 +198,13 @@ async fn a_fresh_passkey_check_runs_the_planned_action_as_the_owner() {
     let b = s.runner.0.lock().unwrap();
     assert_eq!(
         b.applied,
-        vec![("pl-1".to_string(), session, cred, "a".repeat(64), T0)]
+        vec![(
+            "pl-1".to_string(),
+            session,
+            planned_cred,
+            "a".repeat(64),
+            T0
+        )]
     );
     assert!(s.rig.audit_has("step_up session="));
 }

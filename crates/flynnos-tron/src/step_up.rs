@@ -4,7 +4,8 @@
 //! Portal's step-up route after a fresh passkey assertion for one action.
 //! It is not the owner for everything: TRON lets it run exactly these ops,
 //! each in exactly this shape, and refuses any batch with anything else
-//! (`not_permitted`, nothing planned):
+//! (`not_permitted`, nothing planned). One step-up approves exactly one op: a
+//! list of two or more is refused, so one touch never approves a batch:
 //!
 //! | op | shape | what it is |
 //! |---|---|---|
@@ -19,7 +20,7 @@
 //! check did not name.
 //!
 //! The action a step-up approves is named by [`action_digest`]: the session,
-//! each op with its target, and the digest of the plan TRON made for them
+//! the plan id, each op with its target, and the digest of the plan TRON made for them
 //! (which covers the ops and every version the plan read). The Portal binds
 //! the passkey challenge to it, so an assertion for one action cannot
 //! approve another, and a change to the items in between changes nothing
@@ -61,10 +62,11 @@ fn op_target(op: &Value) -> Option<(&'static str, String)> {
     Some((op, o.get(key)?.as_str()?.to_owned()))
 }
 
-/// The digest a step-up approves: hex SHA-256 over the session, each op with
-/// its target, and the plan digest. Two different actions, or the same
-/// action planned against other versions, never share one.
-pub fn action_digest(session: &str, ops: &Value, plan_digest: &str) -> String {
+/// The digest a step-up approves: hex SHA-256 over the session, the plan id
+/// `n`, each op with its target, and the plan digest. Two different actions,
+/// the same action planned against other versions, or two identical plans
+/// (different ids), never share one.
+pub fn action_digest(session: &str, n: u64, ops: &Value, plan_digest: &str) -> String {
     let named: Vec<Value> = ops
         .as_array()
         .map(|l| {
@@ -80,6 +82,7 @@ pub fn action_digest(session: &str, ops: &Value, plan_digest: &str) -> String {
         "v": 1,
         "what": "flynnos/owner-step-up",
         "session": session,
+        "plan_id": n,
         "ops": named,
         "plan": plan_digest,
     }))
@@ -111,6 +114,15 @@ pub(crate) fn check(
     let mut problems = Vec::new();
     if list.is_empty() {
         problems.push(not_permitted("/ops".into(), "a step-up needs an op"));
+    }
+    if list.len() > 1 {
+        return Err(Refused::one(not_permitted(
+            "/ops".into(),
+            format!(
+                "a passkey step-up approves exactly one op; this list has {}",
+                list.len()
+            ),
+        )));
     }
     for (i, op) in list.iter().enumerate() {
         let path = format!("/ops/{i}");
@@ -167,13 +179,13 @@ pub(crate) fn check(
 }
 
 /// A passkey step-up owner's write says so in its journal record: the
-/// channel (`web`) and the passkey's credential id, beside the role
+/// channel (`web`) and the passkey's short id, beside the role
 /// (`owner`), so history and the brief show Flynn's own act. Other writes
 /// are unchanged.
 pub(crate) fn marks(blob: &mut Value, who: &Principal) {
-    if let Some(cid) = who.passkey() {
+    if let Some(id) = who.passkey() {
         blob["channel"] = json!(who.channel().as_str());
-        blob["credential"] = json!(cid);
+        blob["passkey"] = json!(id);
     }
 }
 
@@ -209,17 +221,19 @@ mod tests {
     #[test]
     fn the_action_digest_names_the_session_the_targets_and_the_plan() {
         let a = json!([{"op": "confirm", "id": "AS-1"}]);
-        let d = action_digest("s1", &a, "p1");
+        let d = action_digest("s1", 1, &a, "p1");
         assert_eq!(d.len(), 64);
-        assert_eq!(d, action_digest("s1", &a, "p1"));
+        assert_eq!(d, action_digest("s1", 1, &a, "p1"));
         // a reason is not part of what is approved; everything else is
         let with_reason = json!([{"op": "confirm", "id": "AS-1", "reason": "x"}]);
-        assert_eq!(d, action_digest("s1", &with_reason, "p1"));
+        assert_eq!(d, action_digest("s1", 1, &with_reason, "p1"));
         for other in [
-            action_digest("s2", &a, "p1"),
-            action_digest("s1", &json!([{"op": "confirm", "id": "AS-2"}]), "p1"),
-            action_digest("s1", &json!([{"op": "undo", "receipt": "AS-1"}]), "p1"),
-            action_digest("s1", &a, "p2"),
+            action_digest("s2", 1, &a, "p1"),
+            action_digest("s1", 1, &json!([{"op": "confirm", "id": "AS-2"}]), "p1"),
+            action_digest("s1", 1, &json!([{"op": "undo", "receipt": "AS-1"}]), "p1"),
+            action_digest("s1", 1, &a, "p2"),
+            // the same ops and plan digest under another plan id
+            action_digest("s1", 2, &a, "p1"),
         ] {
             assert_ne!(d, other);
         }

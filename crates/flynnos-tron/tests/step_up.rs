@@ -12,7 +12,8 @@ use flynnos_tron::{
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-const CRED: &str = "Y3JlZGVudGlhbC0wMDAx";
+/// A passkey short id (`Passkey.id`), not a credential id.
+const CRED: &str = "pk-0001";
 
 struct TestVerifier;
 impl OwnerVerifier for TestVerifier {
@@ -124,12 +125,12 @@ fn a_step_up_undoes_an_agents_change_and_the_journal_shows_flynn_on_the_web() {
         .read(|v, _| (v.journal[&un].blob.clone(), v.journal[&un].meta.clone()));
     assert_eq!(blob["role"], "owner");
     assert_eq!(blob["channel"], "web");
-    assert_eq!(blob["credential"], CRED);
+    assert_eq!(blob["passkey"], CRED);
     assert_eq!(meta.agent, "flynn");
     assert_eq!(meta.session, "portal:s-1");
     // a write by anyone else carries neither mark
     let other = t.reader().read(|v, _| v.journal[&rc].blob.clone());
-    assert!(other.get("channel").is_none() && other.get("credential").is_none());
+    assert!(other.get("channel").is_none() && other.get("passkey").is_none());
 }
 
 #[test]
@@ -193,6 +194,33 @@ fn a_step_up_runs_nothing_but_its_two_ops() {
 }
 
 #[test]
+fn a_step_up_approves_exactly_one_op() {
+    let t = boot();
+    let rc = changed_by(&t, &agent());
+    for ops in [
+        // two confirms in one step-up
+        json!([{"op": "confirm", "id": "AS-1"}, {"op": "confirm", "id": "AS-2"}]),
+        // two ops that are each fine alone
+        json!([{"op": "undo", "receipt": format!("rc-{rc}")}, {"op": "undo", "receipt": format!("rc-{rc}")}]),
+    ] {
+        let r = t.plan(&step_up(), &ops, None).unwrap_err();
+        assert_eq!(codes(&r), ["not_permitted"], "{ops}");
+        assert!(
+            r.problems[0].message.contains("exactly one op"),
+            "{:?}",
+            r.problems
+        );
+        assert!(
+            t.apply_inline(&step_up(), &ops, "k-inline-two").is_err(),
+            "{ops}"
+        );
+    }
+    assert_eq!(status(&t, "FT-1"), json!("doing"), "nothing was written");
+    // the same undo alone still plans
+    assert!(t.plan(&step_up(), &undo(rc), None).is_ok());
+}
+
+#[test]
 fn a_step_up_cannot_release_anothers_claim() {
     let t = boot();
     changed_by(&t, &agent());
@@ -222,7 +250,7 @@ fn the_action_digest_is_for_the_planner_only_and_names_the_plan() {
     let d = t.step_up_action(&step_up(), p.n).expect("held");
     assert_eq!(
         d,
-        flynnos_tron::step_up::action_digest("portal:s-1", &undo(rc), &p.planned.digest)
+        flynnos_tron::step_up::action_digest("portal:s-1", p.n, &undo(rc), &p.planned.digest)
     );
     // nobody else sees it: another passkey, the person, an agent
     for who in [
@@ -232,12 +260,12 @@ fn the_action_digest_is_for_the_planner_only_and_names_the_plan() {
     ] {
         assert_eq!(t.step_up_action(&who, p.n), None, "{who:?}");
     }
-    // a plan of the same ops by the same principal is a different plan
+    // a plan of the same ops by the same principal is a different plan, and
+    // its challenge cannot apply the first (the plan id is in the digest)
     let q = t.plan(&step_up(), &undo(rc), None).unwrap();
-    assert_eq!(
-        t.step_up_action(&step_up(), q.n).as_deref(),
-        Some(d.as_str())
-    );
+    assert_ne!(q.n, p.n);
+    let dq = t.step_up_action(&step_up(), q.n).expect("held");
+    assert_ne!(dq, d, "two identical plans never share an action digest");
     // gone once applied
     match t.apply(&step_up(), p.n, "k-apply-1").unwrap() {
         Done::Applied(_) => {}
