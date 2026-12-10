@@ -8,6 +8,13 @@ import type { Page, Route } from '@playwright/test';
 export const LINK = 'fos_el_synthetic_link_0001';
 export const RP_ID = 'localhost';
 
+/** Synthetic attached files for the item page (hash to the bytes and headers the mock sends). */
+export const PNG_HASH = '1'.repeat(64);
+export const ZIP_HASH = '2'.repeat(64);
+const BLOBS: Record<string, { type: string; disposition: string; body: string }> = {
+  [PNG_HASH]: { type: 'image/png', disposition: 'inline; filename="wiring diagram.png"', body: 'synthetic png bytes' },
+  [ZIP_HASH]: { type: 'application/octet-stream', disposition: 'attachment; filename="parts list.zip"', body: 'synthetic zip bytes' },
+};
 export const HASH_PHOTO = 'a'.repeat(64);
 export const HASH_PDF = 'b'.repeat(64);
 export const HASH_ZIP = 'c'.repeat(64);
@@ -51,6 +58,11 @@ export interface MockState {
   githubStatus: number;
   /** What /api/v1/home answers (synthetic data). */
   home: HomeMock;
+  /** What GET /work answers: the body, or `fail` for a 500 (synthetic data). */
+  work: { fail: boolean; body: Record<string, unknown> };
+  /** The body and status GET /loops answers with (synthetic checkpoints and loops). */
+  loops: unknown;
+  loopsStatus: number;
   /** The item index the mock serves (synthetic rows; `seq` is the ledger position of the last change). */
   epoch: string;
   head: number;
@@ -98,6 +110,8 @@ export interface MockItem {
 export interface HomeMock {
   /** Answer every Home call with a 500. */
   fail: boolean;
+  /** Home calls wait for this before they answer (to look at the load screen). */
+  gate?: Promise<void>;
   /** The digest a call with no look-back gets. */
   digest: Record<string, unknown>;
   /** The digest a call with ?hours= gets. */
@@ -180,6 +194,103 @@ function newHome(): HomeMock {
 }
 
 const T0 = 1_760_000_000_000;
+
+function newWork(): Record<string, unknown> {
+  const at = Date.now() - 20_000;
+  const row = (id: string, title: string, extra: Record<string, unknown> = {}) => ({
+    id,
+    kind: 'task',
+    title,
+    status: 'todo',
+    updated_ms: at - 3 * 3_600_000,
+    project: null,
+    ...extra,
+  });
+  const proj = { id: 'PJ-1', name: 'Synthetic rover' };
+  return {
+    at_ms: at,
+    head: 50,
+    working: [
+      {
+        claim: 'cl-7',
+        agent: 'synthetic-agent',
+        session: 'syn-s1',
+        expires_ms: at + 20 * 60_000,
+        expires_in_s: 1200,
+        items: [row('FT-31', 'Synthetic wiring job', { status: 'doing', project: proj })],
+      },
+    ],
+    waiting_on_flynn: { total: 1, rows: [row('FT-40', 'Synthetic question for Flynn', { kind: 'question' })] },
+    blocked: {
+      total: 1,
+      rows: [
+        row('FT-32', 'Synthetic blocked thing', {
+          blocked_by: [row('FT-31', 'Synthetic wiring job')],
+          other_blockers: 1,
+        }),
+      ],
+    },
+    next: { total: 3, rows: [row('FT-33', 'Synthetic next thing', { project: proj, urgency: 4.5 })] },
+    overdue: { total: 1, rows: [row('FT-34', 'Synthetic late thing', { due: '2026-01-02' })] },
+    due_soon: { total: 0, rows: [] },
+    projects: [
+      {
+        id: 'PJ-1',
+        name: 'Synthetic rover',
+        status: 'active',
+        progress: 0.25,
+        counts: { working: 1, waiting_on_flynn: 0, blocked: 0, next: 1, overdue: 0, due_soon: 0 },
+      },
+    ],
+  };
+}
+
+/** What GET /loops answers: two projects, one of them with no checkpoint, and a no-project bucket. */
+export function newLoops(): Record<string, unknown> {
+  const DAY = 86_400_000;
+  return {
+    now_ms: T0,
+    head: 40,
+    loops_total: 3,
+    projects_total: 2,
+    projects: [
+      {
+        id: 'PJ-1',
+        name: 'Synthetic shed',
+        status: 'active',
+        checkpoint: {
+          id: 'CP-2',
+          summary: 'Walls are up, roof next',
+          done: ['Walls framed'],
+          decided: ['F-9'],
+          next: ['Order roofing'],
+          blocked: ['Waiting on timber'],
+          by: 'desk-a',
+          by_kind: 'written',
+          at_ms: T0 - 3 * 3_600_000,
+          count: 2,
+        },
+        loops: {
+          total: 2,
+          more: false,
+          rows: [
+            { id: 'OL-3', text: 'Check the permit', owes: 'owner', item: 'SP-1', opened_ms: T0 - 4 * DAY, age_ms: 4 * DAY },
+            { id: 'OL-7', text: 'Call the supplier', owes: 'agent:desk-b', item: null, opened_ms: T0 - 90_000, age_ms: 90_000 },
+          ],
+        },
+      },
+      { id: 'PJ-2', name: 'Synthetic fence', status: null, checkpoint: null, loops: { total: 0, more: false, rows: [] } },
+    ],
+    no_project: {
+      checkpoint: null,
+      loops: {
+        total: 1,
+        more: false,
+        rows: [{ id: 'OL-4', text: '<b>not bold</b> water the plants', owes: null, item: null, opened_ms: T0 - 2 * DAY, age_ms: 2 * DAY }],
+      },
+    },
+  };
+}
 
 /** The registry the server sends (same shape as crates/flynnosd/src/portal_registry.rs), synthetic kinds. */
 export function newRegistry() {
@@ -292,6 +403,9 @@ export function newState(over: Partial<MockState> = {}): MockState {
     github: { configured: false, reported: false, stale: false, now_ms: T0, repos: [], errors: [] },
     githubStatus: 200,
     home: newHome(),
+    work: { fail: false, body: newWork() },
+    loops: newLoops(),
+    loopsStatus: 200,
     epoch: 'e1',
     head: 10,
     items: [
@@ -323,6 +437,11 @@ export function newState(over: Partial<MockState> = {}): MockState {
         links: [
           { ty: 'blocks', dir: 'out', id: 'FT-2', kind: 'task', title: 'Replace the synthetic porch light' },
           { ty: 'references', dir: 'out', ref: 'url:https://example.test/manual', external: true },
+        ],
+        // one file the browser shows (an image) and one it only saves (an archive)
+        attachments: [
+          { link: 'LK-10', hash: PNG_HASH, filename: 'wiring diagram.png', caption: 'Synthetic caption', size: 19, mime: 'image/png', inline: true },
+          { link: 'LK-11', hash: ZIP_HASH, filename: 'parts list.zip', caption: null, size: 2048, mime: 'application/zip', inline: false },
         ],
         history: [
           { seq: 9, t: T0 + 3_600_000, by: 'flynn', prov: 'flynn', what: 'changed', fields: ['status'], why: [] },
@@ -388,9 +507,9 @@ export function newState(over: Partial<MockState> = {}): MockState {
         children: [],
         links: [],
         attachments: [
-          { link: 'LK-1', hash: HASH_PHOTO, filename: 'plate.jpg', caption: 'left side', mime: 'image/jpeg', size: 204_800 },
-          { link: 'LK-2', hash: HASH_PDF, filename: 'manual.pdf', caption: null, mime: 'application/pdf', size: 3_145_728 },
-          { link: 'LK-3', hash: HASH_ZIP, filename: 'backup.zip', caption: null, mime: 'application/zip', size: 512 },
+          { link: 'LK-1', hash: HASH_PHOTO, filename: 'plate.jpg', caption: 'left side', mime: 'image/jpeg', size: 204_800, inline: true },
+          { link: 'LK-2', hash: HASH_PDF, filename: 'manual.pdf', caption: null, mime: 'application/pdf', size: 3_145_728, inline: true },
+          { link: 'LK-3', hash: HASH_ZIP, filename: 'backup.zip', caption: null, mime: 'application/zip', size: 512, inline: false },
         ],
         history: [],
       },
@@ -550,6 +669,25 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
       return json(route, 415, { error: 'json_only' });
     }
 
+    if (req.method() === 'GET' && path.startsWith('/blob/')) {
+      if (await deny()) return;
+      const hash = decodeURIComponent(path.slice('/blob/'.length));
+      if (!/^[0-9a-f]{64}$/.test(hash)) return json(route, 400, { error: 'bad_hash' });
+      const f = BLOBS[hash];
+      if (!f) return json(route, 404, { error: 'not_found' });
+      return route.fulfill({
+        status: 200,
+        headers: {
+          'content-type': f.type,
+          'content-disposition': f.disposition,
+          'x-content-type-options': 'nosniff',
+          'content-security-policy': "default-src 'none'; sandbox",
+          'cache-control': 'private, no-store',
+        },
+        body: f.body,
+      });
+    }
+
     const readMe = /^\/items\/([A-Z]{1,3}-[0-9]{1,12})\/read-me$/.exec(path);
     if (req.method() === 'POST' && readMe) {
       if (await deny()) return;
@@ -584,6 +722,13 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
       case 'GET /tiles':
         if (await deny()) return;
         return json(route, state.tilesStatus, state.tiles);
+      case 'GET /work':
+        if (await deny()) return;
+        if (state.work.fail) return json(route, 500, { error: 'internal' });
+        return json(route, 200, state.work.body);
+      case 'GET /loops':
+        if (await deny()) return;
+        return json(route, state.loopsStatus, state.loops);
       case 'GET /github':
         if (await deny()) return;
         return json(route, state.githubStatus, state.github);
@@ -717,6 +862,7 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
       case 'GET /home/health':
       case 'POST /home/caught-up': {
         if (await deny()) return;
+        if (state.home.gate) await state.home.gate;
         if (state.home.fail) return json(route, 500, { error: 'internal' });
         if (path === '/home/health') return json(route, 200, state.home.health);
         if (path === '/home/digest') {

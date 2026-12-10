@@ -102,8 +102,8 @@ fn up_entries(board: &[TargetStatus]) -> Vec<UpEntry> {
         .collect()
 }
 
-struct DaemonHost {
-    shutdown: Shutdown,
+pub(crate) struct DaemonHost {
+    pub(crate) shutdown: Shutdown,
 }
 
 impl Host for DaemonHost {

@@ -297,6 +297,9 @@ fn status(ctx: &Ctx) -> Result<u8, String> {
     match health::query(ctx.config.health_listen) {
         Ok(body) => {
             println!("health:   {body}");
+            if let Some(w) = cert_warning(&body) {
+                println!("warning:  {w}");
+            }
             Ok(0)
         }
         Err(e) => {
@@ -307,6 +310,25 @@ fn status(ctx: &Ctx) -> Result<u8, String> {
             Ok(3)
         }
     }
+}
+
+/// A plain line when `/health` says the Portal certificate needs attention.
+fn cert_warning(body: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    let c = v.get("portal_cert")?;
+    let state = c.get("state")?.as_str()?;
+    if state == "ok" {
+        return None;
+    }
+    let days = c.get("days_left").and_then(|d| d.as_i64());
+    Some(match (state, days) {
+        ("warn", Some(d)) => {
+            format!("the Portal certificate has {d} days left; renewal may be failing")
+        }
+        ("expired", _) => "the Portal certificate has expired".to_string(),
+        ("missing", _) => "no Portal certificate found in the certificate folder".to_string(),
+        _ => "the Portal certificate could not be read".to_string(),
+    })
 }
 
 fn process_exists(pid: u32) -> bool {
@@ -520,6 +542,25 @@ mod tests {
     use super::*;
 
     const SYS: &str = "/etc/flynnos/flynnosd.toml";
+
+    #[test]
+    fn cert_warning_speaks_only_when_something_is_wrong() {
+        let j = |c: &str| format!("{{\"status\":\"ok\",\"portal_cert\":{c}}}");
+        assert_eq!(cert_warning("{\"status\":\"ok\"}"), None);
+        assert_eq!(
+            cert_warning(&j("{\"state\":\"ok\",\"days_left\":40}")),
+            None
+        );
+        let w = cert_warning(&j("{\"state\":\"warn\",\"days_left\":9}")).unwrap();
+        assert!(w.contains("9 days"), "{w}");
+        assert!(
+            cert_warning(&j("{\"state\":\"expired\",\"days_left\":-2}"))
+                .unwrap()
+                .contains("expired")
+        );
+        assert!(cert_warning(&j("{\"state\":\"missing\",\"days_left\":null}")).is_some());
+        assert_eq!(cert_warning("not json"), None);
+    }
 
     fn pick(user: &str, existing: &[&str]) -> (PathBuf, bool) {
         let have: Vec<PathBuf> = existing.iter().map(PathBuf::from).collect();

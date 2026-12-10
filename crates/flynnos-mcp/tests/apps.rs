@@ -30,10 +30,14 @@ impl Drop for Srv {
     }
 }
 
-fn start_with(tag: &str, env: &[(&str, &str)]) -> Srv {
+fn start_cfg(tag: &str, env: &[(&str, &str)], brief_json: Option<&str>) -> Srv {
     let dir = std::env::temp_dir().join(format!("fmapps-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    if let Some(j) = brief_json {
+        std::fs::create_dir_all(dir.join("sextant")).unwrap();
+        std::fs::write(dir.join("sextant").join("brief.json"), j).unwrap();
+    }
     let ledger = dir.join("disc.seg");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_flynnos-mcp"));
     cmd.args([
@@ -72,7 +76,7 @@ fn start_with(tag: &str, env: &[(&str, &str)]) -> Srv {
 }
 
 fn start(tag: &str) -> Srv {
-    start_with(tag, &[])
+    start_cfg(tag, &[], None)
 }
 
 impl Srv {
@@ -274,36 +278,57 @@ fn the_resource_is_listed_and_read_with_the_app_mime_and_a_tight_csp() {
 }
 
 #[test]
-fn the_page_takes_its_portal_origin_from_config_only() {
-    let mut s = start_with(
+fn the_page_takes_its_portal_origin_from_owner_config_only() {
+    let read = |s: &mut Srv| {
+        let g = s.req(
+            "resources/read",
+            json!({"uri": URI, "_meta": meta(apps_caps())}),
+        );
+        g["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    // the owner's settings file (what the service writes from `[sextant]`)
+    let mut s = start_cfg(
         "portal",
-        &[("FLYNNOS_PORTAL_ORIGIN", "https://portal.example")],
+        &[],
+        Some(r#"{"portal_origin":"https://portal.example"}"#),
     );
-    let g = s.req(
-        "resources/read",
-        json!({"uri": URI, "_meta": meta(apps_caps())}),
-    );
-    let html = g["result"]["contents"][0]["text"].as_str().unwrap();
+    let html = read(&mut s);
     assert!(
         html.contains("<meta name=\"portal-origin\" content=\"https://portal.example\">"),
-        "{g}"
+        "{html}"
     );
     // the configured origin is the only absolute URL in the page
     assert_eq!(html.matches("https://").count(), 1);
 
-    let mut s = start_with(
-        "portalbad",
-        &[(
-            "FLYNNOS_PORTAL_ORIGIN",
-            "https://portal.example/x\"><script>",
-        )],
+    // a client's environment never sets it (FT-477): the shared hub would
+    // show every client the first client's links
+    let mut s = start_cfg(
+        "portalenv",
+        &[("FLYNNOS_PORTAL_ORIGIN", "https://env.example")],
+        None,
     );
-    let g = s.req(
-        "resources/read",
-        json!({"uri": URI, "_meta": meta(apps_caps())}),
+    assert!(!read(&mut s).contains("portal-origin"));
+    let mut s = start_cfg(
+        "portalboth",
+        &[("FLYNNOS_PORTAL_ORIGIN", "https://env.example")],
+        Some(r#"{"portal_origin":"https://portal.example"}"#),
     );
-    let html = g["result"]["contents"][0]["text"].as_str().unwrap();
-    assert!(!html.contains("portal-origin"), "{g}");
+    let html = read(&mut s);
+    assert!(html.contains("https://portal.example") && !html.contains("env.example"));
+
+    // an invalid origin in the file is dropped
+    for bad in [
+        "https://portal.example/x\\\"><script>",
+        "https://:443",
+        "http://portal.example",
+    ] {
+        let file = format!("{{\"portal_origin\":\"{bad}\"}}");
+        let mut s = start_cfg("portalbad", &[], Some(&file));
+        assert!(!read(&mut s).contains("portal-origin"), "{bad}");
+    }
 }
 
 #[test]
