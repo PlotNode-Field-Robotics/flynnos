@@ -240,6 +240,7 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
       }
       case 'POST /auth/sessions/revoke':
         if (await deny()) return;
+        if (!state.sessions.some((s) => s.id === body.id)) return json(route, 404, { error: 'not_found' });
         state.sessions = state.sessions.filter((s) => s.id !== body.id);
         return json(route, 200, { ok: true });
       case 'POST /auth/signout':

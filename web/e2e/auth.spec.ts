@@ -7,7 +7,6 @@ import { LINK, mockApi, newState } from './mockapi';
 // because a passkey's site name cannot be an IP address.
 test.use({ baseURL: 'http://localhost:4173' });
 
-const WRONG = 'fos_el_synthetic_wrong_0002';
 
 test('enrol reads the link from the # part, clears it, and sends it nowhere yet', async ({ page }) => {
   const state = await mockApi(page);
@@ -29,24 +28,11 @@ test('enrol with no link, or a cut-short one, says so and offers sign-in', async
   await mockApi(page);
   await page.goto('/enrol');
   await expect(page.getByRole('alert')).toContainText('needs a one-time link');
-  await page.goto('about:blank'); // a new load, as opening a link is (a # change alone is not)
+  // a # change alone in the same tab is read too
   await page.goto('/enrol#abc');
   await expect(page.getByRole('alert')).toContainText('not shaped like an enrol link');
   await page.getByRole('button', { name: 'Back to sign in' }).click();
   await expect(page).toHaveURL(/\/signin$/);
-});
-
-test('a link the server refuses is said in plain words and goes only in the request body', async ({ page }) => {
-  const state = await mockApi(page);
-  await page.goto(`/enrol#${WRONG}`);
-  await page.getByRole('button', { name: 'Make the passkey' }).click();
-  // (a browser with no passkeys, like this WebKit, also shows its own notice)
-  await expect(page.getByRole('alert').filter({ hasText: 'does not work' })).toBeVisible();
-  expect(state.calls.filter((c) => c.startsWith('POST'))).toEqual(['POST /auth/enrol/begin']);
-  for (const u of state.urls) expect(u).not.toContain(WRONG);
-  expect(state.bodies.join('\n')).toContain(WRONG);
-  // a failed try does not put the link back in the address bar
-  expect(page.url()).not.toContain('#');
 });
 
 test('the Security page lists passkeys, sessions and tokens, and ends another session without a re-check', async ({

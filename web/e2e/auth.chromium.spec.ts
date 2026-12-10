@@ -9,6 +9,20 @@ import { LINK, addVirtualAuthenticator, mockApi, newState } from './mockapi';
 test.use({ baseURL: 'http://localhost:4173' });
 
 
+const WRONG = 'fos_el_synthetic_wrong_0002';
+
+test('a link the server refuses is said in plain words and goes only in the request body', async ({ page }) => {
+  const state = await mockApi(page);
+  await page.goto(`/enrol#${WRONG}`);
+  await page.getByRole('button', { name: 'Make the passkey' }).click();
+  await expect(page.getByRole('alert')).toContainText('does not work');
+  expect(state.calls.filter((c) => c.startsWith('POST'))).toEqual(['POST /auth/enrol/begin']);
+  for (const u of state.urls) expect(u).not.toContain(WRONG);
+  expect(state.bodies.join('\n')).toContain(WRONG);
+  // a failed try does not put the link back in the address bar
+  expect(page.url()).not.toContain('#');
+});
+
 test('enrol, sign out, discoverable sign-in, add and remove with a fresh check, revoke a token', async ({
   page,
 }) => {

@@ -22,17 +22,26 @@
   let problem = $state('');
   const supported = passkeysSupported();
 
-  onMount(() => {
+  /** Read the fragment, clear it from this history entry, check its shape. */
+  function readFragment() {
     const raw = location.hash.slice(1);
     // remove the fragment from this history entry before anything else runs
     if (location.hash) history.replaceState(null, '', location.pathname + location.search);
-    if (!raw) found = 'none';
-    else if (!LINK.test(raw)) found = 'malformed';
-    else {
+    // a # change alone (a link pasted into this tab) is a new link: start fresh
+    problem = '';
+    if (!raw) {
+      // an empty change after we cleared it ourselves must not forget a link we hold
+      if (!link) found = 'none';
+    } else if (!LINK.test(raw)) {
+      link = null;
+      found = 'malformed';
+    } else {
       link = raw;
       found = 'yes';
     }
-  });
+  }
+
+  onMount(readFragment);
 
   async function go(e: SubmitEvent) {
     e.preventDefault();
@@ -59,6 +68,8 @@
     }
   }
 </script>
+
+<svelte:window onhashchange={readFragment} />
 
 <AuthFrame>
   <h2 class="title">Make a passkey on this device</h2>

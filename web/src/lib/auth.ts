@@ -9,12 +9,18 @@ import type {
   RequestOptionsReply,
   SecurityPage,
 } from './types';
-import { createAttestation, getAssertion } from './webauthn';
+import { createAttestation, getAssertion, passkeysSupported } from './webauthn';
 
 const A = '/auth';
 
+/** No begin call is spent on a browser that cannot do the passkey step. */
+function needPasskeys() {
+  if (!passkeysSupported()) throw new DOMException('no passkeys here', 'NotSupportedError');
+}
+
 /** Sign in with a passkey (discoverable: no name is typed). */
 export async function signIn(): Promise<void> {
+  needPasskeys();
   const opts = await postJson<RequestOptionsReply>(`${A}/signin/begin`);
   const out = await getAssertion(opts);
   await postJson(`${A}/signin/finish`, { challenge_id: opts.challenge_id, ...out });
@@ -25,6 +31,7 @@ export async function signIn(): Promise<void> {
  * in the body of these two calls and nowhere else.
  */
 export async function enrol(link: string, label: string): Promise<void> {
+  needPasskeys();
   const opts = await postJson<CreationOptionsReply>(`${A}/enrol/begin`, { link });
   const out = await createAttestation(opts);
   await postJson(`${A}/enrol/finish`, { link, challenge_id: opts.challenge_id, label, ...out });
@@ -32,6 +39,7 @@ export async function enrol(link: string, label: string): Promise<void> {
 
 /** A fresh passkey check, good for one add or revoke (the server uses it up). */
 export async function reauth(): Promise<void> {
+  needPasskeys();
   const opts = await postJson<RequestOptionsReply>(`${A}/reauth/begin`);
   const out = await getAssertion(opts);
   await postJson(`${A}/reauth/finish`, { challenge_id: opts.challenge_id, ...out });
