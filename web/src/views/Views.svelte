@@ -278,7 +278,15 @@
 
   // ---- bulk edit and the board move ----
 
-  const pickedRows = $derived(rows.filter((r) => picked.has(r.id)));
+  // In the order the rows were picked (a set remembers it), so the change is
+  // planned in that order whatever way the list is sorted.
+  const pickedRows = $derived.by(() => {
+    const byId = new Map(rows.map((r) => [r.id, r]));
+    return [...picked].flatMap((id) => {
+      const r = byId.get(id);
+      return r ? [r] : [];
+    });
+  });
   /** The one kind the picked rows share, or null (several kinds have different fields, so no bulk edit). */
   const pickedKind = $derived.by((): KindDef | null => {
     const first = pickedRows[0];
