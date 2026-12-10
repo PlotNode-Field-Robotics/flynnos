@@ -24,7 +24,9 @@ use flynnos_sextant::card::{Card, CardInput, CardKey, CardSafe};
 use flynnos_sextant::footer::Safe;
 use flynnos_sextant::gate::GateMode;
 use flynnos_sextant::retract::{self, CheckState};
-use flynnos_sextant::rules::{NoRules, RuleRow, RuleSource, gather, rules_json, rules_v};
+use flynnos_sextant::rules::{
+    NoRules, RuleRow, RuleSource, RuleStrength, gather, rules_json, rules_v,
+};
 use flynnos_sextant::{AckResult, Ordered, RClass, Resolved, Retraction};
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::{Map, Value, json};
@@ -97,6 +99,9 @@ pub struct BriefCfg {
     /// Session handle to the model hash last sent to it (memory only: after a
     /// restart the model is simply sent again).
     model_sent: Arc<Mutex<HashMap<String, String>>>,
+    /// FT-442: session handle to the `rules_v` last sent in full (memory
+    /// only: after a restart the rules are simply sent again).
+    rules_sent: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl Default for BriefCfg {
@@ -118,6 +123,7 @@ impl Default for BriefCfg {
             keys: crate::keyid::KeyTable::default(),
             periscope_state: None,
             model_sent: Arc::default(),
+            rules_sent: Arc::default(),
         }
     }
 }
@@ -677,8 +683,41 @@ where
                 )),
             );
         }
-        o.push("rules_v", json!(rules_v(&g.rules)));
-        o.push("rules", rules_json(&g.rules));
+        // FT-442: the full rules go once per session while `rules_v` is
+        // unchanged; a later brief (with `since`) lists only the safety-
+        // strength rules, which are never dropped. The card is unaffected.
+        let rv = rules_v(&g.rules);
+        let rules_unchanged = match (&sid, req.since) {
+            (Some(sid), Some(_)) if !is_new => cfg
+                .rules_sent
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(sid)
+                .is_some_and(|h| *h == rv),
+            _ => false,
+        };
+        o.push("rules_v", json!(rv));
+        if rules_unchanged {
+            let safety: Vec<RuleRow> = g
+                .rules
+                .iter()
+                .filter(|r| r.strength() == RuleStrength::Safety)
+                .cloned()
+                .collect();
+            o.push("rules", rules_json(&safety));
+            o.push(
+                "rules_note",
+                json!(format!("rules unchanged, rules_v {rv}; safety rules only")),
+            );
+        } else {
+            if let Some(sid) = &sid {
+                cfg.rules_sent
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(sid.clone(), rv.clone());
+            }
+            o.push("rules", rules_json(&g.rules));
+        }
         o.push("goal", json!(cfg.goal));
         o.push("marker", json!(marker_text));
         o.push("session", json!(sid));
@@ -1136,14 +1175,18 @@ where
         } else {
             format!("m:{floor}")
         };
+        // FT-412: `more` is a bool and `next_since` the marker, as in the log
+        // feeds. `more_call` is the old {tool, arguments} pointer, kept for
+        // one release.
         let mut changes = json!({"since": basis.map(marker_text), "total": total,
-            "shown": recent.len(), "recent": recent,
-            "more": if total > limit {
-                if lo == 0 { json!({"tool": "history", "arguments": {"limit": 50}}) }
-                else { json!({"tool": "history", "arguments": {"since": next_since, "limit": 50}}) }
-            } else { Value::Null }});
+            "shown": recent.len(), "recent": recent, "more": total > limit});
         if total > limit {
             changes["next_since"] = json!(next_since);
+            changes["more_call"] = if lo == 0 {
+                json!({"tool": "history", "arguments": {"limit": 50}})
+            } else {
+                json!({"tool": "history", "arguments": {"since": next_since, "limit": 50}})
+            };
         }
         let drift = (basis.is_some() && n_others as u64 >= self.brief_cfg.drift_quiet).then(|| {
             json!({"changes": n_others, "since": basis.map(marker_text),
