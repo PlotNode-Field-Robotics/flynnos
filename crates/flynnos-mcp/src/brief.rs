@@ -324,6 +324,9 @@ struct Gathered {
     today: String,
     rules: Vec<RuleRow>,
     computed: retract::Computed,
+    /// Procedure loads told of a change by these retractions: (digest
+    /// loaded, digest current now).
+    proc_told: Vec<(String, Option<String>)>,
     you: Vec<Value>,
     others: Vec<Value>,
     needs: Vec<(String, Value)>,
@@ -540,6 +543,10 @@ where
         let mut open: Vec<Retraction> = Vec::new();
         if let (Some(sx), Some(sid)) = (sx, sid.as_deref()) {
             retract::deliver(sx, sid, &g.computed, g.marker);
+            for (loaded, now) in &g.proc_told {
+                self.procedure_loads
+                    .told(sid, loaded, now.as_deref(), g.now);
+            }
             open = sx.open_retractions(sid);
         }
         let ack_open: Vec<Retraction> = open
@@ -1350,9 +1357,14 @@ where
             }
         }
 
-        let computed = match sid {
+        let mut computed = match sid {
             Some(s) => retract::compute(s, shown, v),
             None => retract::Computed::default(),
+        };
+        // a changed procedure is a retraction for whoever loaded it (FT-177)
+        let proc_told = match sid {
+            Some(s) => self.procedure_retractions(s, v, &mut computed),
+            None => Vec::new(),
         };
         let rules = self.rules_for(v, agent, focus_id.as_deref());
 
@@ -1364,6 +1376,7 @@ where
             today: self.cfg.time_zone.date(now),
             rules,
             computed,
+            proc_told,
             you,
             others,
             needs,

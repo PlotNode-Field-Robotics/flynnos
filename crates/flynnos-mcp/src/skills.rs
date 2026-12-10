@@ -21,9 +21,13 @@
 use crate::blobs::{ReadErr, blob_uri};
 use crate::core::{Core, Ident, id_str, vtok};
 use crate::validate::ArgError;
+use flynnos_items::model::View;
 use flynnos_records::kinds::PROCEDURE;
 use flynnos_records::procedure::{self, SKILL_FILE};
+use flynnos_sextant::retract;
+use flynnos_sextant::{RState, Retraction};
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 /// The registry's name in `get`.
 pub const REGISTRY: &str = "@skill";
@@ -101,8 +105,17 @@ where
                     .into_iter()
                     .filter_map(|n| procedure::current(v, n))
                     .map(|s| {
+                        // how often this digest was loaded (FT-177): distinct
+                        // agent and connection pairs, first and last
+                        let loads = self.procedure_loads.of_digest(&s.digest).map_or(
+                            json!({"loads": 0}),
+                            |x| {
+                                json!({"loads": x.loads, "agents": x.agents.len(),
+                                "first": x.first_ms, "last": x.last_ms})
+                            },
+                        );
                         json!({"name": s.name, "version": s.version, "digest": s.digest,
-                            "get": format!("{REGISTRY}/{}", s.name)})
+                            "get": format!("{REGISTRY}/{}", s.name), "loads": loads})
                     })
                     .collect::<Vec<_>>()
             });
@@ -156,6 +169,7 @@ where
             "pin": format!("{REGISTRY}/{}@{}", s.name, s.digest),
             "record": record,
             "confirmed_by": s.confirmed_by,
+            "focus_on": s.focus_on,
             "files": files,
         });
         // the text gets what is left of the budget
@@ -176,17 +190,22 @@ where
         } else {
             fields["skill_md"] = json!(text);
         }
-        self.note_load(&s.name, &s.digest, who);
+        let rid = record["id"].as_str().unwrap_or("").to_owned();
+        self.note_load(&s.name, &rid, &s.digest, who);
         Some(json!({"id": id, "kind": "registry", "fields": fields}))
     }
 
-    /// One `procedure loaded` line on the log feed: name, digest, agent and
-    /// session (the session's read log also keeps the record and version).
-    fn note_load(&self, name: &str, digest: &str, who: &Ident) {
+    /// One `procedure loaded` line on the log feed (name, digest, agent and
+    /// connection) and the load in the persistent record (FT-177). The
+    /// session's read log also keeps the record and version.
+    fn note_load(&self, name: &str, id: &str, digest: &str, who: &Ident) {
         let (agent, session) = who
             .actor
             .as_ref()
             .map_or(("-", "-"), |a| (a.agent.as_str(), a.session.as_str()));
+        let now = self.store.read(|_, now| now);
+        self.procedure_loads
+            .loaded(name, id, digest, agent, session, now);
         self.logs.log(
             "mcp",
             iotower::Level::Info,
@@ -348,6 +367,54 @@ where
                     hex: hex.to_owned(),
                 });
             }
+        }
+    }
+}
+
+impl<S: disc::Store> Core<S>
+where
+    S::Error: std::fmt::Debug,
+{
+    /// The procedure versions a read served to session `handle`, kept for
+    /// its retractions (FT-177): every served `@skill/...` row in the result.
+    pub(crate) fn note_session_loads(&self, handle: &str, sc: &Value) {
+        let mut rows = Vec::new();
+        served_rows(sc, &mut rows);
+        if rows.is_empty() {
+            return;
+        }
+        let now = self.store.read(|_, now| now);
+        for f in rows {
+            let g = |k: &str| f.get(k).and_then(Value::as_str).unwrap_or("");
+            let id = f["record"]["id"].as_str().unwrap_or("");
+            let current = f.get("current").and_then(Value::as_bool) == Some(true);
+            self.procedure_loads
+                .seen(handle, g("name"), id, g("digest"), current, now);
+        }
+    }
+}
+
+/// The `fields` of every served procedure in a `get` result: only the
+/// top-level `items` whose id is `@skill/...` (never a row nested inside
+/// some other item's text or fields).
+fn served_rows<'a>(v: &'a Value, out: &mut Vec<&'a Value>) {
+    for it in v
+        .get("items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if it.get("kind").and_then(Value::as_str) == Some("registry")
+            && it
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|i| i.starts_with("@skill/"))
+            && let Some(f) = it.get("fields")
+            && f.get("served") == Some(&Value::Bool(true))
+            && f.get("pin").is_some_and(Value::is_string)
+            && f.get("digest").is_some_and(Value::is_string)
+        {
+            out.push(f);
         }
     }
 }
@@ -515,5 +582,103 @@ fn front_matter(text: &str, name: &str) -> Value {
             }
             v
         }
+    }
+}
+
+impl<S: disc::Store> Core<S>
+where
+    S::Error: std::fmt::Debug,
+{
+    /// Keep the procedure-load record in a file (FT-177), shared by every
+    /// client of this kernel.
+    pub fn with_procedure_loads(mut self, l: Arc<crate::loads::Loads>) -> Self {
+        self.procedure_loads = l;
+        self
+    }
+
+    /// A changed procedure is a retraction (FT-177): for each version
+    /// session `sid` loaded while it was current, when another version is
+    /// current now (or none is live), one retraction on the record it
+    /// loaded, told once per change. Added to `computed`; what to record as
+    /// told once delivered comes back as (digest, the current digest).
+    pub(crate) fn procedure_retractions(
+        &self,
+        sid: &str,
+        v: &View,
+        computed: &mut retract::Computed,
+    ) -> Vec<(String, Option<String>)> {
+        let schema = self.store.schema();
+        let mut told = Vec::new();
+        let loaded = self.procedure_loads.of_session(sid);
+        for l in &loaded {
+            if !l.was_current {
+                continue; // a pin of an older version was asked for
+            }
+            let cur = procedure::current(v, &l.name);
+            let now = cur.as_ref().map(|c| c.digest.clone());
+            if now.as_deref() == Some(l.digest.as_str()) || l.told.as_ref() == Some(&now) {
+                continue;
+            }
+            // the session already loaded the version that is current now
+            if now
+                .as_deref()
+                .is_some_and(|d| loaded.iter().any(|x| x.digest == d))
+            {
+                continue;
+            }
+            let Some(old) = flynnos_items::plan::parse_id(&**schema, &l.id)
+                .ok()
+                .and_then(|n| v.items.get(&n))
+            else {
+                continue;
+            };
+            told.push((l.digest.clone(), now.clone()));
+            // the record's own change (retired, voided) is retracted already
+            if computed.retractions.iter().any(|r| r.item == old.id) {
+                continue;
+            }
+            // the change: the confirm of what is current, else the old
+            // record's own last change
+            let cause = cur.as_ref().and_then(|c| v.items.get(&c.id)).unwrap_or(old);
+            let (seq, by) = cause
+                .history
+                .last()
+                .map_or((v.last_seq, String::new()), |h| {
+                    (h.seq, h.meta.agent.clone())
+                });
+            let short = |d: &str| d.chars().take(19).collect::<String>();
+            let is = match &cur {
+                Some(c) => format!(
+                    "{} version {} ({}) {}; get @skill/{}",
+                    c.name,
+                    c.version,
+                    flynnos_items::ids::display(c.id),
+                    short(&c.digest),
+                    c.name
+                ),
+                None => format!("{}: no version is live", l.name),
+            };
+            computed.retractions.push(Retraction {
+                id: format!("r:{seq}:{}", l.id),
+                session: sid.to_owned(),
+                item: old.id,
+                class: retract::classify(old),
+                seen_v: old.version,
+                seen_m: 0,
+                now_v: old.version,
+                seq,
+                changed: vec!["current".into()],
+                was: format!("{} {} (the version loaded)", l.name, short(&l.digest)),
+                is: is.chars().take(retract::WAS_IS_MAX).collect(),
+                by,
+                state: RState::Undelivered,
+                delivered_ms: None,
+                acked_ms: None,
+            });
+        }
+        computed
+            .retractions
+            .sort_by(|a, b| (a.class, a.seq, &a.id).cmp(&(b.class, b.seq, &b.id)));
+        told
     }
 }

@@ -2,6 +2,8 @@
 #[rustfmt::skip]
 pub static PAGES: &[(&str, &str, &str)] = &[
     ("cli", "flynnos-bridge", include_str!("../../../docs/gem/cli/flynnos-bridge.md")),
+    ("cli", "flynnos-copy_pin", include_str!("../../../docs/gem/cli/flynnos-copy_pin.md")),
+    ("cli", "flynnos-copy_pin-verify", include_str!("../../../docs/gem/cli/flynnos-copy_pin-verify.md")),
     ("cli", "flynnos-exam_run", include_str!("../../../docs/gem/cli/flynnos-exam_run.md")),
     ("cli", "flynnos-mcp_--agent", include_str!("../../../docs/gem/cli/flynnos-mcp_--agent.md")),
     ("cli", "flynnos-mcp_--allow-ops", include_str!("../../../docs/gem/cli/flynnos-mcp_--allow-ops.md")),

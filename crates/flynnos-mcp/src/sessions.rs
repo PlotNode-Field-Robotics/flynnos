@@ -182,6 +182,9 @@ where
         let Some(sc) = r.structured_content.as_ref() else {
             return;
         };
+        if name == "get" {
+            self.note_session_loads(handle, sc);
+        }
         let mut found = Vec::new();
         collect_ids(sc, &mut found);
         let schema = self.store.schema();
