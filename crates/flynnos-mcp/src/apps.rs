@@ -89,9 +89,13 @@ pub fn valid_origin(s: &str) -> bool {
 
 /// The configured Portal origin, if it is valid.
 pub fn portal_origin() -> Option<String> {
-    std::env::var(PORTAL_ORIGIN_ENV)
-        .ok()
-        .map(|s| s.trim().trim_end_matches('/').to_owned())
+    origin_from(std::env::var(PORTAL_ORIGIN_ENV).ok().as_deref())
+}
+
+/// A raw origin setting made safe: trimmed, with no trailing `/`, and `None`
+/// unless [`valid_origin`].
+fn origin_from(raw: Option<&str>) -> Option<String> {
+    raw.map(|s| s.trim().trim_end_matches('/').to_owned())
         .filter(|s| valid_origin(s))
 }
 
@@ -267,6 +271,26 @@ pub fn read(portal: Option<&str>) -> ResourceContents {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_setting_gives_a_clean_origin_or_none() {
+        assert_eq!(origin_from(None), None);
+        assert_eq!(
+            origin_from(Some(" https://portal.example.test/ ")).as_deref(),
+            Some("https://portal.example.test")
+        );
+        // a path, query, quote or login in the setting never reaches a link
+        for hostile in [
+            "https://h/x?t=1",
+            "https://h\"onload=",
+            "https://user@h",
+            "https://h/#t",
+            "http://portal.example.test",
+            "",
+        ] {
+            assert_eq!(origin_from(Some(hostile)), None, "{hostile}");
+        }
+    }
 
     #[test]
     fn origins() {
