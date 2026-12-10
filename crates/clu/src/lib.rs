@@ -199,6 +199,9 @@ pub struct Change<'a> {
     /// The link record (`LK-n` number) a removal takes away.
     pub link: Option<u64>,
     pub role: Role,
+    /// The writer is Flynn on the Portal (role `human` on channel `web`): a
+    /// person editing his own words is never asked for a reason (RL-59).
+    pub writer_is_flynn: bool,
     /// The reason the op that made the change gave, if any.
     pub reason: Option<&'a str>,
     /// The item's kind when this batch creates it (it is not in `before`).
@@ -291,7 +294,8 @@ pub const KR_001: Rule = Rule {
 
 fn owner_field_needs_reason(c: &Change<'_>) -> Option<Witness> {
     let blank = c.reason.is_none_or(|r| r.trim().is_empty());
-    (c.role != Role::Owner && blank && c.set_by_owner()).then(|| Witness::at(c.field))
+    (c.role != Role::Owner && !c.writer_is_flynn && blank && c.set_by_owner())
+        .then(|| Witness::at(c.field))
 }
 
 /// The pseudo-fields: an item's own state, which change rules see as
@@ -595,6 +599,7 @@ impl RuleSet {
                         field,
                         link,
                         role: b.role,
+                        writer_is_flynn: b.writer_is_flynn,
                         reason: b.steps.get(i).and_then(|s| s.reason.as_deref()),
                         created_kind,
                         value,
@@ -737,6 +742,8 @@ pub struct Batch<'a> {
     /// One per record (missing steps point at the request root).
     pub steps: &'a [Step],
     pub role: Role,
+    /// The writer is Flynn on the Portal (role `human` on channel `web`).
+    pub writer_is_flynn: bool,
     /// The batch time.
     pub now: i64,
     pub table: &'a LinkTable,

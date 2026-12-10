@@ -766,7 +766,13 @@ where
                 Ok(s) => {
                     // the read-me tag is a Portal person's alone (as in the
                     // interim path's judge_plan)
-                    let tag = crate::read_me::read_me_tag_problems(&who, &s.planned);
+                    let tag = crate::rules::portal_only_tag_problems(
+                        &who,
+                        &s.planned,
+                        view,
+                        flynnos_items::READ_ME_TAG,
+                        "it is Flynn's request to read a file",
+                    );
                     if !tag.is_empty() {
                         return refused(problems_of(tag, None));
                     }

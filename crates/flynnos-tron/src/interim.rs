@@ -1347,7 +1347,15 @@ where
         planned: &mut Planned,
         reasons: &ByOp,
     ) -> Result<(), Refused> {
-        let read_me = crate::read_me::read_me_tag_problems(who, planned);
+        let read_me = self.reader.read(|v, _| {
+            crate::rules::portal_only_tag_problems(
+                who,
+                planned,
+                v,
+                flynnos_items::READ_ME_TAG,
+                "it is Flynn's request to read a file",
+            )
+        });
         if !read_me.is_empty() {
             return Err(Refused {
                 problems: read_me,

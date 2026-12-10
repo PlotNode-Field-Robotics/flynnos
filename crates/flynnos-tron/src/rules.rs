@@ -32,6 +32,84 @@ fn top_op(src: &str) -> Option<usize> {
 
 /// One CLU step per write record of `planned`: the op's pointer, where it
 /// keeps fields, and the reason its request op gave.
+/// A person signed in on the Portal: role `human` on channel `web`.
+pub(crate) fn is_portal_person(who: &Principal) -> bool {
+    use crate::principal::{Channel, Role};
+    who.role() == Role::Human && who.channel() == Channel::Web
+}
+
+/// A write that newly adds `tag` from anyone but a signed-in Portal person or
+/// the owner. Some tags are Flynn's own marks (the read-me request, the
+/// hand-off note), so an agent must not be able to plant one. This reads the
+/// planned effects, so it holds after `for_each`, `where` and `undo` have
+/// expanded, and for every way a tag can arrive: a create or capture, an
+/// update or kind change that sets `tags`, a `tag` op. Only a NEWLY added tag
+/// is flagged: an item that already carries it (as `view` has it before the
+/// write) may be rewritten, tagged again or changed in kind by anyone, and
+/// anyone may take the tag off. `purpose` finishes the message ("it is ...").
+/// Both write paths (the interim one and the MWS domain) call it.
+pub(crate) fn portal_only_tag_problems(
+    who: &Principal,
+    planned: &Planned,
+    view: &View,
+    tag: &str,
+    purpose: &str,
+) -> Vec<flynnos_items::schema::Problem> {
+    use crate::principal::Role;
+    use flynnos_items::plan::Effect;
+    use flynnos_items::schema::{FieldMap, Problem};
+    if is_portal_person(who) || who.role() == Role::Owner {
+        return Vec::new();
+    }
+    let sets = |m: &FieldMap| {
+        m.get("tags")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|a| a.iter().any(|t| t.as_str() == Some(tag)))
+    };
+    let held = |id: u64| {
+        view.items
+            .get(&id)
+            .and_then(|it| it.fields.get("tags"))
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|a| a.iter().any(|t| t.as_str() == Some(tag)))
+    };
+    let mut out = Vec::new();
+    for (i, e) in planned.effects.iter().enumerate() {
+        let (bad, fix) = match e {
+            Effect::Create { fields, .. } => (sets(fields), "use another tag"),
+            Effect::Patch { id, set, .. } | Effect::KindChange { id, set, .. } => (
+                sets(set) && !held(*id),
+                "use tag/untag for tag changes; this tag is added only from the Portal",
+            ),
+            Effect::Tag { id, add, .. } => (
+                add.iter().any(|t| t == tag) && !held(*id),
+                "use another tag; you may untag it once the work is done",
+            ),
+            _ => (false, ""),
+        };
+        if bad {
+            let at = planned
+                .effect_op
+                .get(i)
+                .and_then(|n| planned.ops.get(*n))
+                .map_or_else(String::new, |o| o.src.clone());
+            out.push(
+                Problem::new(
+                    at,
+                    "not_permitted",
+                    format!(
+                        "the tag {tag} is added only from the Portal ({purpose}); this caller is {} on {}",
+                        who.role().as_str(),
+                        who.channel().as_str()
+                    ),
+                )
+                .fix(fix),
+            );
+        }
+    }
+    out
+}
+
 pub(crate) fn steps_of(planned: &Planned, reasons: &BTreeMap<usize, String>) -> Vec<Step> {
     (0..planned.effects.len())
         .map(|i| {
@@ -79,6 +157,7 @@ pub(crate) fn judge(
         recs,
         steps,
         role: who.role(),
+        writer_is_flynn: is_portal_person(who),
         now,
         table: &table,
         meta: &m,
@@ -162,5 +241,168 @@ mod tests {
         assert_eq!(super::top_op("/ops/3"), Some(3));
         assert_eq!(super::top_op("/ops/1/values/2"), Some(1));
         assert_eq!(super::top_op(""), None);
+    }
+
+    use super::portal_only_tag_problems as check;
+    use crate::principal::Principal;
+    use flynnos_items::model::{ItemState, Meta, View};
+    use flynnos_items::plan::{Effect, Planned};
+    use flynnos_items::schema::FieldMap;
+    use serde_json::json;
+
+    const TAG: &str = flynnos_items::READ_ME_TAG;
+
+    fn planned_with(effects: Vec<Effect>) -> Planned {
+        Planned {
+            ops: Vec::new(),
+            reads: Default::default(),
+            effects,
+            preview: Vec::new(),
+            warnings: Vec::new(),
+            counts: Default::default(),
+            digest: String::new(),
+            handles: Default::default(),
+            created_kinds: Vec::new(),
+            would_assign: Vec::new(),
+            effect_op: Vec::new(),
+            replanned: Vec::new(),
+            owner: false,
+        }
+    }
+
+    fn tags(t: &[&str]) -> FieldMap {
+        let mut m = FieldMap::new();
+        m.insert("tags".into(), json!(t));
+        m
+    }
+
+    /// Item 1 carries `tags`; item 2 has none.
+    fn view_with(tags_of_1: &[&str]) -> View {
+        let meta = Meta {
+            rc: 1,
+            t: 0,
+            agent: "x".into(),
+            session: "s".into(),
+        };
+        let item = |id: u64, fields: serde_json::Value| ItemState {
+            id,
+            kind: "task".into(),
+            fields: fields.as_object().unwrap().clone(),
+            parent: None,
+            links: Vec::new(),
+            closed: None,
+            voided: false,
+            version: 1,
+            created: meta.clone(),
+            updated: meta.clone(),
+            history: Vec::new(),
+        };
+        let mut v = View::default();
+        v.items
+            .insert(1, item(1, json!({"title": "a", "tags": tags_of_1})));
+        v.items.insert(2, item(2, json!({"title": "b"})));
+        v
+    }
+
+    fn adding(id: u64) -> Planned {
+        planned_with(vec![
+            Effect::Create {
+                idx: 0,
+                kind: "task".into(),
+                fields: tags(&[TAG]),
+                parent: None,
+                links: Vec::new(),
+            },
+            Effect::Patch {
+                id,
+                set: tags(&[TAG]),
+                unset: Vec::new(),
+            },
+            Effect::KindChange {
+                id,
+                to: "task".into(),
+                set: tags(&[TAG]),
+                unset: Vec::new(),
+            },
+            Effect::Tag {
+                id,
+                add: vec![TAG.into()],
+                remove: Vec::new(),
+            },
+        ])
+    }
+
+    #[test]
+    fn a_portal_only_tag_is_a_portal_persons_alone() {
+        let (v, p) = (view_with(&[]), adding(1));
+        for who in [
+            Principal::mcp("claude", "s"),
+            Principal::human("flynn", "s"),
+            Principal::cli("x", "s"),
+            Principal::connector("conn:x", "s"),
+            Principal::web("a", "s"),
+        ] {
+            let ps = check(&who, &p, &v, TAG, "a test");
+            assert_eq!(ps.len(), 4, "{:?}", who.role());
+            assert!(ps.iter().all(|x| x.code == "not_permitted"));
+        }
+        assert!(check(&Principal::web_human("flynn", "s"), &p, &v, TAG, "a test").is_empty());
+        // any other tag is nobody's business here
+        assert!(check(&Principal::mcp("a", "s"), &p, &v, "garage", "a test").is_empty());
+    }
+
+    #[test]
+    fn only_a_newly_added_tag_is_flagged() {
+        let agent = Principal::mcp("claude", "s");
+        // the item already carries the tag: a kind change or a rewrite of
+        // `tags` that keeps it, and a repeated tag op, all pass for an agent
+        let held = view_with(&["home", TAG]);
+        let keeps = planned_with(vec![
+            Effect::KindChange {
+                id: 1,
+                to: "task".into(),
+                set: tags(&["home", TAG]),
+                unset: Vec::new(),
+            },
+            Effect::Patch {
+                id: 1,
+                set: tags(&[TAG, "garage"]),
+                unset: Vec::new(),
+            },
+            Effect::Tag {
+                id: 1,
+                add: vec![TAG.into()],
+                remove: Vec::new(),
+            },
+        ]);
+        assert!(check(&agent, &keeps, &held, TAG, "a test").is_empty());
+        // the same writes on an item that does not carry it are refused
+        let bare = view_with(&["home"]);
+        assert_eq!(check(&agent, &keeps, &bare, TAG, "a test").len(), 3);
+        // and so is adding it to a second item in the same batch
+        let two = planned_with(vec![Effect::Patch {
+            id: 2,
+            set: tags(&[TAG]),
+            unset: Vec::new(),
+        }]);
+        assert_eq!(check(&agent, &two, &held, TAG, "a test").len(), 1);
+    }
+
+    #[test]
+    fn an_agent_may_take_the_tag_off() {
+        let p = planned_with(vec![
+            Effect::Tag {
+                id: 1,
+                add: Vec::new(),
+                remove: vec![TAG.into()],
+            },
+            Effect::Patch {
+                id: 1,
+                set: tags(&["home"]),
+                unset: Vec::new(),
+            },
+        ]);
+        let v = view_with(&["home", TAG]);
+        assert!(check(&Principal::mcp("claude", "s"), &p, &v, TAG, "a test").is_empty());
     }
 }
