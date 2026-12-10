@@ -214,7 +214,9 @@ pub fn legal_next_for(tool: &str, ids: &[String], err: &Value) -> Vec<Value> {
         ],
         "not_permitted" => {
             if let Some(n) = err["needs_scope"].as_str() {
-                return vec![only_owner(format!("only the owner can grant this connection {n}"))];
+                return vec![only_owner(format!(
+                    "this connection's grant lacks {n}. Only the owner can add it: reconnect the connector so a consent page opens and tick {n}, or on the box run `flynnosd grants pending`, then `flynnosd grants approve <display id> --scopes \"<every scope to keep> {n}\"`. Nothing is granted automatically."
+                ))];
             }
             let owner_text = fix
                 .as_deref()
@@ -452,6 +454,27 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// FT-340: the needs_scope refusal names a procedure that works:
+    /// `grants pending` lists the display ids `grants approve` takes.
+    #[test]
+    fn needs_scope_names_pending_then_approve_without_a_duplicate_scope() {
+        for n in ["devices:read", "flynnos:read"] {
+            let err = json!({"code": "not_permitted", "needs_scope": n});
+            let next = legal_next_for("get", &[], &err);
+            assert_eq!(next.len(), 1);
+            assert_eq!(next[0]["owner_only"], true);
+            let why = next[0]["why"].as_str().unwrap();
+            assert!(why.contains("`flynnosd grants pending`"), "{why}");
+            assert!(why.contains("grants approve <display id>"), "{why}");
+            assert!(
+                why.contains(&format!("\"<every scope to keep> {n}\"")),
+                "{why}"
+            );
+            assert!(!why.contains("grants list"), "{why}");
+            assert!(!why.contains("flynnos:read flynnos:read"), "{why}");
         }
     }
 
