@@ -159,6 +159,9 @@ pub struct Core<S: disc::Store> {
     pub key: Option<(Option<String>, crate::keyid::KeyCheck)>,
     /// Owner configuration for `brief` (goal, budget, rules, card key).
     pub brief_cfg: crate::brief::BriefCfg,
+    /// The Portal origin to build record links from (FT-284); `None` reads
+    /// the owner's `FLYNNOS_PORTAL_ORIGIN` setting at call time.
+    pub portal: Option<String>,
     /// A narrow door's allowlist (FT-452): when set, only these tools and
     /// plan/apply ops pass dispatch on this connection.
     pub door_allow: Option<Arc<crate::hub::allow::DoorAllow>>,
@@ -278,6 +281,7 @@ where
             door: Door::Local,
             key: None,
             brief_cfg: Default::default(),
+            portal: None,
             door_allow: None,
             procedure_loads: Arc::new(crate::loads::Loads::memory()),
         }
@@ -307,11 +311,26 @@ where
             door: self.door,
             key: self.key.clone(),
             brief_cfg: self.brief_cfg.clone(),
+            portal: self.portal.clone(),
             // a client's own door narrows that client; a fresh client of a
             // narrowed core stays as narrow (its own plan list)
             door_allow: self.door_allow.as_ref().map(|a| Arc::new(a.renewed())),
             procedure_loads: Arc::clone(&self.procedure_loads),
         }
+    }
+
+    /// Fix the Portal origin used for record links (ignored unless valid).
+    pub fn with_portal_origin(mut self, origin: &str) -> Self {
+        self.portal =
+            Some(origin.trim_end_matches('/').to_owned()).filter(|o| crate::apps::valid_origin(o));
+        self
+    }
+
+    /// The permanent Portal address of a record, `<origin>/i/<ID>`, or `None`
+    /// when no valid Portal origin is configured. Never carries a token.
+    pub(crate) fn portal_url(&self, id: &str) -> Option<String> {
+        let origin = self.portal.clone().or_else(crate::apps::portal_origin)?;
+        Some(format!("{origin}/i/{id}"))
     }
 
     /// Narrow this core to a door's allowlist (`None` leaves it as it is).

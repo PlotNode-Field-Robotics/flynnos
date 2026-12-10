@@ -763,7 +763,12 @@ where
                             let mut j = self.item_json(v, it, view, &sel, now);
                             // who wrote the item's text (FT-168): computed, never stored
                             j["prov"] = json!(self.item_prov(v, it));
-                            (id_str(self, v, *id), j)
+                            let label = id_str(self, v, *id);
+                            // permanent Portal address (FT-284), only when configured
+                            if let Some(u) = self.portal_url(&label) {
+                                j["url"] = json!(u);
+                            }
+                            (label, j)
                         }
                     },
                 };
