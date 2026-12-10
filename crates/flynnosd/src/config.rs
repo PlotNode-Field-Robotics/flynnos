@@ -39,6 +39,7 @@
 //! web_dir = "/srv/flynnos-portal/current"  # optional: the web build in use (its build.json)
 //! hosts = ["portal.example"]        # Host names answered besides localhost (the proxy passes the public name)
 //! code_folder = "/work/repo"        # optional: the folder a ticket's Claude Code link opens in
+//! show = true                       # "Show me": Claude may put a look-only page on the open tab
 //!
 //! [sextant]                         # orientation: sessions, the freshness gate, the signed card
 //! gate = "warn"                     # off | warn | enforce (needs a restart)
@@ -267,6 +268,9 @@ pub struct Portal {
     /// The folder a ticket's "open in Claude Code" link starts the session in
     /// (FT-196). Absent: the item answer carries no `code_link`.
     pub code_folder: Option<String>,
+    /// "Show me" (FT-283): whether show requests in `<data>/show/requests.jsonl`
+    /// go out to the open Portal tabs. Default on; `false` reads nothing.
+    pub show: bool,
 }
 
 pub use crate::gem::KEYS;
@@ -342,6 +346,7 @@ verify_on_start = true     # replay the whole hash chain at start
 # web_dir = \"/srv/flynnos-portal/current\"   # optional: names the web build in use
 # hosts = [\"portal.example\"]               # Host names answered besides localhost
 # code_folder = \"/work/repo\"               # optional: where a ticket's Claude Code link opens
+# show = true                              # \"Show me\": Claude may put a look-only page on the open tab
 #
 # Records: the mechanical checkpoint and who may update imported decisions
 # (defaults shown). A session that wrote and was quiet this long gets one.
@@ -632,12 +637,14 @@ fn portal(mut t: toml::Table) -> Result<Portal, ConfigError> {
             "an absolute folder path (no `..`, no hidden characters)",
         ));
     }
+    let show = boolean(&mut t, "show", "portal.show")?.unwrap_or(true);
     no_leftovers(&t, "portal.")?;
     Ok(Portal {
         listen,
         web_dir,
         hosts,
         code_folder,
+        show,
     })
 }
 
@@ -1265,6 +1272,19 @@ mod tests {
             let text = format!("[portal]\nlisten = \"127.0.0.1:8791\"\ncode_folder = {bad}");
             assert!(Config::parse(&text).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn portal_show_is_on_unless_turned_off() {
+        let base = "[portal]\nlisten = \"127.0.0.1:8791\"";
+        assert!(Config::parse(base).unwrap().portal.unwrap().show);
+        let off = format!("{base}\nshow = false");
+        assert!(!Config::parse(&off).unwrap().portal.unwrap().show);
+        let bad = format!("{base}\nshow = \"no\"");
+        assert!(matches!(
+            Config::parse(&bad),
+            Err(ConfigError::Invalid { .. })
+        ));
     }
 
     #[test]

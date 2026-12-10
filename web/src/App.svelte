@@ -3,11 +3,13 @@
   import { startShortcuts } from './lib/actions.svelte';
   import { setSignedOutHandler } from './lib/api';
   import Details from './lib/Details.svelte';
+  import FollowBar from './lib/FollowBar.svelte';
   import Nav from './lib/Nav.svelte';
   import Palette from './lib/Palette.svelte';
   import Sheet from './lib/Sheet.svelte';
   import Toolbar from './lib/Toolbar.svelte';
   import { connectEvents } from './lib/events';
+  import { follow, onShow } from './lib/follow.svelte';
   import { startQueue } from './lib/captureQueue.svelte';
   import { registerGlobalActions } from './lib/globalActions';
   import { lightNow, paintChrome, refreshLight, startLight } from './lib/light.svelte';
@@ -149,6 +151,8 @@
         status.lastSeq = n.seq;
         void syncIndex();
       },
+      // "Show me" (FT-283): follow.svelte.ts decides whether this tab moves
+      show: onShow,
       closed: () => void checkSession(),
     });
   });
@@ -174,6 +178,7 @@
     </div>
   {/if}
   <main id="main" class="main">
+    <FollowBar />
     <div class="top">
       <Toolbar label="Everywhere" ids={['palette.open']} />
     </div>
@@ -198,7 +203,8 @@
     {:else if route.view === 'item'}
       <Item />
     {:else if route.view === 'views'}
-      <Views />
+      <!-- Views reads its address once: a show, or Back or Forward across one, redraws it -->
+      {#key follow.moves}<Views />{/key}
     {:else}
       <div class="lost">
         <h1>Not found</h1>

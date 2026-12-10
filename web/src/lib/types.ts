@@ -49,6 +49,19 @@ export interface ResyncNotice {
   seq: number;
 }
 
+/**
+ * `show` on /events (FT-283): Claude put a Portal page on this device. Generic
+ * on purpose ("open this route"), so other surfaces can follow later. Untrusted:
+ * checked again by followAllowed and parseShow before anything moves.
+ */
+export interface ShowNotice {
+  path: string;
+  /** Plain text, at most 80 characters; may be empty. */
+  label: string;
+  /** Grows with each show; a tab acts on one seq once. */
+  seq: number;
+}
+
 // ---- /api/v1/auth (crates/flynnos-portal-api, auth_routes.rs) ----
 // Every byte string in these bodies is base64url, no padding. Times are
 // milliseconds since 1970 (UTC).

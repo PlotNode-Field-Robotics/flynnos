@@ -14,6 +14,10 @@
 //! A command from a signed-in session runs through TRON as the person `flynn`
 //! (role human, never the owner): the writer is made here from the session
 //! alone.
+//!
+//! "Show me" (stage 7, FT-283): with `[portal] show` on (the default) a
+//! thread follows `<data>/show/requests.jsonl` ([`crate::portal_show`]) and
+//! puts each allowed show on the stream as a `show` event.
 
 use crate::daemon::Runtime;
 use crate::logging;
@@ -414,6 +418,26 @@ pub fn start(
             })
             .map_err(|e| format!("cannot start the portal watcher: {e}"))?;
         handles.push(handle);
+    }
+    // "Show me" (FT-283): show requests from the drop file go out as `show`
+    // events. A fault here is a log line and no shows, never a daemon that
+    // will not start.
+    if !cfg.show {
+        logging::info("portal show off", &[("reason", "portal.show = false")]);
+    } else {
+        match crate::portal_show::ShowWatcher::open(&rt.dirs.data, Arc::clone(&hub)) {
+            Ok(w) => {
+                let shutdown = rt.shutdown.clone();
+                match std::thread::Builder::new()
+                    .name("portal-show".into())
+                    .spawn(move || crate::portal_show::run(w, shutdown))
+                {
+                    Ok(handle) => handles.push(handle),
+                    Err(e) => logging::warn("portal show off", &[("reason", &e.to_string())]),
+                }
+            }
+            Err(e) => logging::warn("portal show off", &[("reason", &e)]),
+        }
     }
     let shutdown = rt.shutdown.clone();
     let server = std::thread::Builder::new()

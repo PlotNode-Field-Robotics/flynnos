@@ -254,6 +254,10 @@ pub const KEYS: &[(&str, &str)] = &[
         "list of up to 8 host names, default none (loopback names only); any other Host header is refused with 421; the first name is the sign-in host (the passkey relying party, https://NAME), and with none no one can sign in",
     ),
     (
+        "portal.show",
+        "bool, default true: \"Show me\" (FT-283); show requests appended to <data>/show/requests.jsonl go to the open Portal tabs as a show event (look-only pages only, at most one per 2 s and 30 an hour); false = the file is not read",
+    ),
+    (
         "ssh.source_address",
         "address(es) of this box as devices see it, comma separated; goes into every cert",
     ),

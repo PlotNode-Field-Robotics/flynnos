@@ -73,6 +73,14 @@ export interface MockState {
   indexGate: Promise<void> | null;
   /** Like indexGate, but only for pages after the first (a request with `after`). */
   laterPageGate: Promise<void> | null;
+  /**
+   * SSE frames the next /events answer carries (then it ends and the browser
+   * reconnects). Taken off the list as they are sent. Empty: the plain
+   * synthetic stream.
+   */
+  events: string[];
+  /** A `retry:` line (ms) on every /events answer, so a test need not wait out the browser default. */
+  eventsRetryMs: number | null;
 }
 
 export interface MockItem {
@@ -377,6 +385,8 @@ export function newState(over: Partial<MockState> = {}): MockState {
     pageSize: 0,
     indexGate: null,
     laterPageGate: null,
+    events: [],
+    eventsRetryMs: null,
     ...over,
   };
 }
@@ -471,7 +481,9 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
   // server would answer 401 and the page would re-check the session)
   await page.route('**/events', async (route) => {
     if (!state.signedIn) return json(route, 401, { error: 'sign_in_required' });
-    return route.fulfill({ status: 200, contentType: 'text/event-stream', body: ': synthetic\n\n' });
+    const retry = state.eventsRetryMs === null ? '' : `retry: ${state.eventsRetryMs}\n\n`;
+    const frames = state.events.splice(0).join('');
+    return route.fulfill({ status: 200, contentType: 'text/event-stream', body: `${retry}${frames}: synthetic\n\n` });
   });
 
   await page.route('**/api/v1/**', async (route) => {
