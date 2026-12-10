@@ -9,6 +9,7 @@
   import Toolbar from './lib/Toolbar.svelte';
   import { connectEvents } from './lib/events';
   import { registerGlobalActions } from './lib/globalActions';
+  import { clearIndex, syncIndex } from './lib/localIndex.svelte';
   import { closeSheet, goTo, here, hrefFor, isOpenView, linkClick, redirect, route } from './lib/router.svelte';
   import {
     applyUpdate,
@@ -22,6 +23,7 @@
   import Enrol from './views/Enrol.svelte';
   import Home from './views/Home.svelte';
   import More from './views/More.svelte';
+  import Search from './views/Search.svelte';
   import Security from './views/Security.svelte';
   import SignIn from './views/SignIn.svelte';
   import Simple from './views/Simple.svelte';
@@ -69,13 +71,35 @@
     return registerGlobalActions();
   });
 
+  // The copy of the item index on this device belongs to the signed-in
+  // person: when the server says signed out, it is dropped. (Unreachable is
+  // not signed out: offline, the copy stays and stays searchable.)
+  $effect(() => {
+    if (status.auth === 'signed_out') void clearIndex();
+  });
+
+  // Back online: catch up.
+  onMount(() => {
+    const on = () => {
+      if (status.auth === 'signed_in') void syncIndex();
+    };
+    addEventListener('online', on);
+    return () => removeEventListener('online', on);
+  });
+
   // The change stream runs only for a signed-in person; each notice is a cue
   // to refetch what the page shows (no view fetches data yet).
   $effect(() => {
     if (!signedIn) return;
     return connectEvents({
-      changed: (n) => (status.lastSeq = n.seq),
-      resync: (n) => (status.lastSeq = n.seq),
+      changed: (n) => {
+        status.lastSeq = n.seq;
+        void syncIndex();
+      },
+      resync: (n) => {
+        status.lastSeq = n.seq;
+        void syncIndex();
+      },
       closed: () => void checkSession(),
     });
   });
@@ -107,12 +131,7 @@
     {#if route.view === 'home'}
       <Home />
     {:else if route.view === 'search'}
-      <Simple
-        heading="Search"
-        title="Search is not available yet"
-        why="Search reads your records, and the data routes for it are not built yet."
-        field="Search"
-      />
+      <Search />
     {:else if route.view === 'capture'}
       <Simple
         heading="Capture"

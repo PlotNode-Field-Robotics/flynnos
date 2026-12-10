@@ -1,0 +1,327 @@
+// The compact item index, kept in the browser (Portal stage 4, FT-265/FT-456).
+//
+// What it holds: for each item only what GET /api/v1/index sends (id, kind,
+// title, status, tags, updated, version). The copy lives in IndexedDB so the
+// palette answers with no round trip and keeps answering when the network is
+// gone. The server stays the source of truth: the copy is only ever replaced
+// from the server's answers, never edited here.
+//
+// The marker is the server's `epoch` and `head` together. The copy is thrown
+// away, not repaired, when:
+//   - the server says `reset` (our head is ahead of its: a restored ledger),
+//   - the epoch in an answer is not the epoch we hold (the daemon restarted,
+//     or the model changed what a row holds, so old rows may hold fields that
+//     are now sensitive),
+//   - there are rows but no marker (a walk that never finished),
+//   - the person signs out (clearIndex).
+// A walk writes its marker only when it has seen the last page.
+//
+// People records (kind `person`) are never kept: the server leaves them out
+// and this file drops them again if one ever arrives (RL-53).
+
+import { ApiFailure, getJson } from './api';
+
+export interface IndexItem {
+  id: string;
+  kind: string;
+  title: string;
+  status: string | null;
+  tags: string[];
+  updated: number | null;
+  v: string | null;
+  /** Lower-cased copies for matching, built on load; never stored. */
+  lc: { id: string; title: string; tags: string[]; kind: string; status: string };
+}
+
+interface WireRow {
+  id: string;
+  gone?: boolean;
+  kind?: string;
+  title?: string;
+  status?: string;
+  tags?: string[];
+  updated?: number;
+  v?: string;
+}
+
+interface WirePage {
+  epoch: string;
+  head: number;
+  rows: WireRow[];
+  next: string | null;
+  reset: boolean;
+}
+
+interface Marker {
+  epoch: string;
+  head: number;
+  at: number;
+}
+
+/** Kinds that never enter the browser copy. */
+const NEVER = new Set(['person']);
+
+export const localIndex = $state({
+  /** Bumps whenever the rows change, so a search re-runs. */
+  version: 0,
+  count: 0,
+  /** When the last sync finished (ms), or null if never. */
+  syncedAt: null as number | null,
+  state: 'idle' as 'idle' | 'syncing' | 'ok' | 'offline' | 'unavailable',
+  /** The answer of navigator.storage.persist(), once asked. */
+  persisted: null as boolean | null,
+});
+
+// plain Maps on purpose: `localIndex.version` is the reactive signal, so a
+// sync of thousands of rows does not make thousands of reactive writes
+// eslint-disable-next-line svelte/prefer-svelte-reactivity
+let rows = new Map<string, IndexItem>();
+let marker: Marker | null = null;
+let loaded: Promise<void> | null = null;
+let running: Promise<void> | null = null;
+
+/** Every item now in the copy. */
+export function allItems(): IndexItem[] {
+  void localIndex.version;
+  return [...rows.values()];
+}
+
+function build(r: WireRow): IndexItem | null {
+  if (r.gone || !r.id || !r.kind || NEVER.has(r.kind)) return null;
+  const title = r.title ?? '';
+  const tags = Array.isArray(r.tags) ? r.tags.filter((t) => typeof t === 'string') : [];
+  return {
+    id: r.id,
+    kind: r.kind,
+    title,
+    status: r.status ?? null,
+    tags,
+    updated: typeof r.updated === 'number' ? r.updated : null,
+    v: r.v ?? null,
+    lc: {
+      id: r.id.toLowerCase(),
+      title: title.toLowerCase(),
+      tags: tags.map((t) => t.toLowerCase()),
+      kind: r.kind.toLowerCase(),
+      status: (r.status ?? '').toLowerCase(),
+    },
+  };
+}
+
+/** What is written to IndexedDB: the wire fields only. */
+function stored(i: IndexItem): WireRow {
+  const o: WireRow = { id: i.id, kind: i.kind, title: i.title, tags: i.tags };
+  if (i.status !== null) o.status = i.status;
+  if (i.updated !== null) o.updated = i.updated;
+  if (i.v !== null) o.v = i.v;
+  return o;
+}
+
+// ---- IndexedDB (best effort: with none, the copy lives for this page only) ----
+
+const DB = 'flynn-index';
+const ROWS = 'rows';
+const META = 'meta';
+
+let dbp: Promise<IDBDatabase | null> | null = null;
+
+function db(): Promise<IDBDatabase | null> {
+  dbp ??= new Promise((resolve) => {
+    if (typeof indexedDB === 'undefined') return resolve(null);
+    try {
+      const open = indexedDB.open(DB, 1);
+      open.onupgradeneeded = () => {
+        open.result.createObjectStore(ROWS, { keyPath: 'id' });
+        open.result.createObjectStore(META);
+      };
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => resolve(null);
+      open.onblocked = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+  return dbp;
+}
+
+function done(tx: IDBTransaction): Promise<boolean> {
+  return new Promise((resolve) => {
+    tx.oncomplete = () => resolve(true);
+    tx.onerror = () => resolve(false);
+    tx.onabort = () => resolve(false);
+  });
+}
+
+interface Write {
+  clear?: boolean;
+  put?: WireRow[];
+  del?: string[];
+  marker?: Marker | null;
+}
+
+async function persist(w: Write): Promise<void> {
+  const d = await db();
+  if (!d) return;
+  try {
+    const tx = d.transaction([ROWS, META], 'readwrite');
+    const r = tx.objectStore(ROWS);
+    const m = tx.objectStore(META);
+    if (w.clear) r.clear();
+    for (const id of w.del ?? []) r.delete(id);
+    for (const row of w.put ?? []) r.put(row);
+    if (w.marker === null) m.delete('marker');
+    else if (w.marker) m.put(w.marker, 'marker');
+    await done(tx);
+  } catch {
+    // the copy then lives for this page only; the next sync refills it
+  }
+}
+
+function isMarker(x: unknown): x is Marker {
+  return (
+    !!x &&
+    typeof x === 'object' &&
+    typeof (x as Marker).epoch === 'string' &&
+    typeof (x as Marker).head === 'number'
+  );
+}
+
+async function load(): Promise<void> {
+  const d = await db();
+  if (!d) return;
+  try {
+    const tx = d.transaction([ROWS, META], 'readonly');
+    const all = tx.objectStore(ROWS).getAll();
+    const m = tx.objectStore(META).get('marker');
+    if (!(await done(tx))) return;
+    marker = isMarker(m.result) ? m.result : null;
+    rows = new Map();
+    for (const w of all.result as WireRow[]) {
+      const i = build(w);
+      if (i) rows.set(i.id, i);
+    }
+    publish();
+    // a copy with no marker is a walk that never finished: not trusted
+    if (!marker && rows.size > 0) await wipe();
+    if (marker) localIndex.syncedAt = marker.at;
+  } catch {
+    // unreadable: start empty
+  }
+}
+
+function publish() {
+  localIndex.count = rows.size;
+  localIndex.version += 1;
+}
+
+async function wipe() {
+  rows = new Map();
+  marker = null;
+  localIndex.syncedAt = null;
+  publish();
+  await persist({ clear: true, marker: null });
+}
+
+/** Drop the copy (sign-out). Memory and IndexedDB. */
+export async function clearIndex(): Promise<void> {
+  await (loaded ??= load());
+  await wipe();
+  localIndex.state = 'idle';
+}
+
+/** Load the stored copy so a search works before (or without) a network. */
+export function openIndex(): Promise<void> {
+  return (loaded ??= load());
+}
+
+/**
+ * Bring the copy up to date: a delta from the marker, or a full listing when
+ * there is no marker or the server says the marker is not ours. Safe to call
+ * often; a call while one runs shares it.
+ */
+export function syncIndex(): Promise<void> {
+  running ??= walk().finally(() => {
+    running = null;
+  });
+  return running;
+}
+
+async function walk(): Promise<void> {
+  await openIndex();
+  localIndex.state = 'syncing';
+  let since = marker;
+  let after: string | null = null;
+  let first = true;
+  let firstHead = 0;
+  let epoch = '';
+  try {
+    for (;;) {
+      // eslint-disable-next-line svelte/prefer-svelte-reactivity
+      const q = new URLSearchParams();
+      if (since) {
+        q.set('since', String(since.head));
+        q.set('epoch', since.epoch);
+      }
+      if (after) q.set('after', after);
+      const page = await getJson<WirePage>(`/index${q.size ? `?${q}` : ''}`);
+      if (typeof page.epoch !== 'string' || !Array.isArray(page.rows)) throw new ApiFailure(502, 'bad_index');
+
+      if (first) {
+        first = false;
+        firstHead = page.head;
+        epoch = page.epoch;
+        const foreign = marker !== null && marker.epoch !== page.epoch;
+        if (page.reset || foreign || !marker) {
+          // everything we hold is dropped, and until the last page arrives we
+          // hold no marker: an interrupted walk starts over
+          await wipe();
+          since = null;
+        }
+      } else if (page.epoch !== epoch) {
+        // the server changed under the walk: start again from nothing
+        await wipe();
+        since = null;
+        after = null;
+        first = true;
+        continue;
+      }
+
+      const put: WireRow[] = [];
+      const del: string[] = [];
+      for (const r of page.rows) {
+        const item = build(r);
+        if (item) {
+          rows.set(item.id, item);
+          put.push(stored(item));
+        } else {
+          rows.delete(r.id);
+          del.push(r.id);
+        }
+      }
+      after = page.next;
+      const last = after === null;
+      const next: Marker | undefined = last ? { epoch, head: firstHead, at: Date.now() } : undefined;
+      await persist({ put, del, marker: next });
+      if (next) marker = next;
+      publish();
+      if (last) break;
+    }
+    localIndex.syncedAt = marker?.at ?? Date.now();
+    localIndex.state = 'ok';
+    void askPersist();
+  } catch (e) {
+    // a half-done walk keeps no marker, so the next sync starts clean; what
+    // is held stays searchable
+    if (e instanceof ApiFailure && (e.status === 501 || e.status === 404)) localIndex.state = 'unavailable';
+    else localIndex.state = 'offline';
+  }
+}
+
+async function askPersist() {
+  if (localIndex.persisted !== null) return;
+  try {
+    localIndex.persisted = (await navigator.storage?.persist?.()) ?? false;
+  } catch {
+    localIndex.persisted = false;
+  }
+}

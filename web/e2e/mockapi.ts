@@ -36,6 +36,24 @@ export interface MockState {
   allowIds: string[];
   /** The allowCredentials of the last sign-in or re-check begin. */
   lastAllow: string[] | null;
+  /** The item index the mock serves (synthetic rows; `seq` is the ledger position of the last change). */
+  epoch: string;
+  head: number;
+  items: MockItem[];
+  /** Captures received: idempotency key to the id given. */
+  captured: Map<string, string>;
+}
+
+export interface MockItem {
+  id: string;
+  kind: string;
+  title: string;
+  status?: string;
+  tags: string[];
+  updated: number;
+  v: string;
+  seq: number;
+  gone?: boolean;
 }
 
 const T0 = 1_760_000_000_000;
@@ -63,6 +81,14 @@ export function newState(over: Partial<MockState> = {}): MockState {
     discoverable: true,
     allowIds: [],
     lastAllow: null,
+    epoch: 'e1',
+    head: 10,
+    items: [
+      { id: 'FT-1', kind: 'task', title: 'Change the synthetic generator oil', status: 'open', tags: ['generator', 'maintenance'], updated: T0, v: 'v:2', seq: 3 },
+      { id: 'FT-2', kind: 'task', title: 'Replace the synthetic porch light', status: 'doing', tags: ['house'], updated: T0 + 86_400_000, v: 'v:1', seq: 4 },
+      { id: 'CDX-1', kind: 'article', title: 'Synthetic generator manual notes', tags: ['generator'], updated: T0 + 2 * 86_400_000, v: 'v:1', seq: 5 },
+    ],
+    captured: new Map(),
     ...over,
   };
 }
@@ -243,6 +269,26 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         if (!state.sessions.some((s) => s.id === body.id)) return json(route, 404, { error: 'not_found' });
         state.sessions = state.sessions.filter((s) => s.id !== body.id);
         return json(route, 200, { ok: true });
+      case 'GET /index': {
+        if (await deny()) return;
+        const q = new URL(req.url()).searchParams;
+        const since = q.get('since');
+        const delta = since !== null && q.get('epoch') === state.epoch && Number(since) <= state.head;
+        const reset = since !== null && !delta;
+        const rows = state.items
+          .filter((i) => (delta ? i.seq > Number(since) : !i.gone))
+          .map((i) => (i.gone ? { id: i.id, gone: true } : { id: i.id, kind: i.kind, title: i.title, status: i.status, tags: i.tags, updated: i.updated, v: i.v }));
+        return json(route, 200, { epoch: state.epoch, head: state.head, rows, next: null, reset });
+      }
+      case 'POST /capture': {
+        if (await deny()) return;
+        const key = body.idempotency_key ?? '';
+        const had = state.captured.get(key);
+        if (had) return json(route, 200, { ok: true, replayed: true, created: [] });
+        const id = `FT-${900 + state.captured.size}`;
+        state.captured.set(key, id);
+        return json(route, 200, { ok: true, applied: 1, created: [id] });
+      }
       case 'POST /auth/signout':
         if (await deny()) return;
         state.signedIn = false;
