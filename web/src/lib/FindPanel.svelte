@@ -6,6 +6,7 @@
   // copy is.
   import { isEnabled, actions, shortcutLabel, type ActionSpec } from './actions.svelte';
   import { ApiFailure, postJson } from './api';
+  import { keyFor, markUncertain, MAX_SUBJECT, maybeFiled, settle } from './captureKeys.svelte';
   import { day, parseQuery, searchItems } from './find';
   import { itemHref, openItem } from './router.svelte';
   import { allItems, localIndex, openIndex, syncIndex, type IndexItem } from './localIndex.svelte';
@@ -60,7 +61,6 @@
   });
 
   // ---- capture ----
-  const MAX_SUBJECT = 500;
   const cap = $state({
     phase: 'idle' as 'idle' | 'sending' | 'done' | 'failed',
     text: '',
@@ -72,12 +72,9 @@
   const canCapture = $derived(parsed.scope === 'all' && parsed.text.length > 0);
   const tooLong = $derived(parsed.text.length > MAX_SUBJECT);
 
-  // The keys of tries that may have been filed (no answer came back), by the
-  // text they carried. A retry of the same text reuses its key, so the server
-  // can say "already captured" instead of filing it twice; other text gets a
-  // new key, with a warning that the earlier try may have gone through.
-  let uncertain = $state<Record<string, string>>({});
-  const warn = $derived(Object.keys(uncertain).find((t) => t !== parsed.text) ?? null);
+  // A try that may have been filed keeps its key (captureKeys.svelte.ts), so a
+  // retry of the same text cannot file it twice; other text warns about it.
+  const warn = $derived(maybeFiled(parsed.text));
 
   // typing again after a finished or failed capture starts a new one
   $effect(() => {
@@ -87,7 +84,7 @@
   async function capture() {
     if (!canCapture || tooLong || cap.phase === 'sending') return;
     const text = parsed.text;
-    const key = uncertain[text] ?? `portal-cap-${crypto.randomUUID()}`;
+    const key = keyFor(text);
     cap.text = text;
     cap.phase = 'sending';
     try {
@@ -95,7 +92,7 @@
         subject: text,
         idempotency_key: key,
       });
-      delete uncertain[text];
+      settle(text);
       cap.id = r.created?.[0] ?? null;
       cap.replayed = r.replayed === true;
       cap.phase = 'done';
@@ -104,10 +101,10 @@
       cap.phase = 'failed';
       if (e instanceof ApiFailure) {
         // the server answered: it did not write this
-        delete uncertain[text];
+        settle(text);
         cap.why = e.status === 401 ? 'You are signed out.' : `The server refused it (${e.code}).`;
       } else {
-        uncertain[text] = key;
+        markUncertain(text, key);
         cap.why = 'It may not have been sent. Trying again is safe: it cannot be filed twice.';
       }
     }

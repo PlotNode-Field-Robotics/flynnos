@@ -12,7 +12,6 @@ server:
   - resources-read-text
   - resources-read-binary
   - resources-templates-read
-  - prompts-list
   - prompts-get-simple
   - prompts-get-with-args
   - prompts-get-embedded-resource
@@ -38,7 +37,6 @@ server:
   - server-stateless:sep-2575-server-rejects-undeclared-capability
   - server-stateless:sep-2575-missing-capability-http-400
   # prompts are not offered; list-caching hints for them cannot be shown.
-  - caching:sep-2549-prompts-list-caching-hints
   # These pass but report SHOULD-level warnings (the suite counts a warning as a failure here): FlynnOS takes
   # no client-supplied input responses.
   - input-required-result-missing-input-response

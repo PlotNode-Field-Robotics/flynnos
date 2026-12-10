@@ -1,0 +1,10 @@
+[package]
+name = "flynnos-supervisor"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "FlynnOS worker supervisor, phase 1 (FT-198): the job state machine as pure functions over an event list, the evidence checker (the lie detector) over observed facts, and the record shape each transition would write. std only; no I/O, no process spawning, no clock."
+license.workspace = true
+
+[dependencies]

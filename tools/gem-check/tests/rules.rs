@@ -80,6 +80,8 @@ fn the_surface_covers_every_kind_with_unique_paths() {
         "ui-lens",
         "config-key",
         "web-screen",
+        "mcp-prompt",
+        "mcp-resource",
     ] {
         assert!(all.iter().any(|i| i.kind == kind), "no {kind} items");
     }
@@ -312,5 +314,54 @@ fn stamp_stale_restamps_one_kind_with_one_reason_and_skips_current_pages() {
             .is_empty()
     );
     assert!(stamp_stale(&root, &its, "no-such-kind", &lookup, None).is_err());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// The orient prompt and every wake resource (FT-178 follow-up).
+fn wake_items() -> Vec<Item> {
+    surface::collect()
+        .into_iter()
+        .filter(|i| i.kind == "mcp-prompt" || i.kind == "mcp-resource")
+        .collect()
+}
+
+#[test]
+fn the_wake_kinds_list_orient_and_the_resources() {
+    let its = wake_items();
+    let orient = its.iter().find(|i| i.key() == "mcp-prompt/orient").unwrap();
+    assert_eq!(orient.path(), "docs/gem/mcp-prompt/orient.md");
+    assert!(its.iter().any(|i| i.kind == "mcp-resource"));
+}
+
+#[test]
+fn a_wake_item_with_no_page_or_a_stale_hash_is_flagged() {
+    let root = scratch("wake");
+    let its = wake_items();
+    seed(&root, &its).unwrap();
+    let base = base_of(&root, &its);
+    assert!(check_pr(&root, &its, &base).problems.is_empty());
+    for it in &its {
+        let p = root.join(it.path());
+        let text = std::fs::read_to_string(&p).unwrap();
+        // a stale hash
+        std::fs::write(
+            &p,
+            Page::parse(&text).unwrap().with_hash("3333333333333333"),
+        )
+        .unwrap();
+        let r = check_pr(&root, &its, &base);
+        assert!(
+            texts(&r).contains(&format!("update the GEM page for {}", it.key())),
+            "{r:?}"
+        );
+        // a missing page
+        std::fs::remove_file(&p).unwrap();
+        let r = check_pr(&root, &its, &base);
+        assert!(
+            texts(&r).contains(&format!("no GEM page. Create {}", it.path())),
+            "{r:?}"
+        );
+        std::fs::write(&p, text).unwrap();
+    }
     std::fs::remove_dir_all(&root).unwrap();
 }

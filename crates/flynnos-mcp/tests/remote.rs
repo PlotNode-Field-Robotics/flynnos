@@ -70,6 +70,12 @@ fn clients() -> Vec<ClientConfig> {
 }
 
 fn h() -> H {
+    h_with(false)
+}
+
+/// `scoped`: the remote door runs the scoped profile (FT-138), over a schema
+/// that has the `capture` op.
+fn h_with(scoped: bool) -> H {
     let mut b = [0u8; 8];
     flynnos_auth::Rng::fill(&OsRng, &mut b);
     let base = std::env::temp_dir().join(format!("flynnos-remote-{}", secret::hex(&b)));
@@ -77,9 +83,14 @@ fn h() -> H {
     let dir = AuthDir::open(base.join("auth")).unwrap();
     let ph = pin::hash(PIN, &OsRng, pin::TEST_COST).unwrap();
     dir.set_pin(&ph, |_| ()).unwrap();
+    let schema = if scoped {
+        TestSchema::default().with_capture()
+    } else {
+        TestSchema::default()
+    };
     let tron = Tron::boot(
         MemStore::new(),
-        Plugins::schema_only(Arc::new(TestSchema::default())),
+        Plugins::schema_only(Arc::new(schema)),
         TronConfig::default(),
         Arc::new(ManualClock::new(10_000_000)),
         Arc::new(CounterRng::default()),
@@ -95,7 +106,8 @@ fn h() -> H {
             time_zone: HomeZone::default(),
         },
     )
-    .with_logs(logs.clone());
+    .with_logs(logs.clone())
+    .with_remote_scoped(scoped);
     let clock = Arc::new(AtomicI64::new(1_000_000));
     let c2 = clock.clone();
     let remote = Arc::new(Remote::new(
@@ -1063,4 +1075,216 @@ async fn others_on_a_shared_address_cannot_lock_the_owner_out() {
         )
         .await;
     assert_eq!(n.status, StatusCode::OK, "{}", n.body);
+}
+
+// ---- the scoped profile of the remote door (FT-138, F-061.2)
+
+/// A refusal on the scoped door: `not_on_this_door`, saying so, pointing at SSH.
+fn assert_not_on_this_door(r: &Value) {
+    assert_eq!(r["isError"], json!(true), "{r}");
+    let e = &r["structuredContent"]["error"];
+    assert_eq!(e["code"], "not_on_this_door", "{r}");
+    assert!(
+        e["message"].as_str().unwrap().contains("not on this door"),
+        "{r}"
+    );
+    assert_eq!(e["legal_next"][0]["door"], "ssh", "{r}");
+    assert!(
+        e["message"].as_str().unwrap().contains("nothing was done"),
+        "{r}"
+    );
+}
+
+#[tokio::test]
+async fn the_default_profile_is_full() {
+    let h = h();
+    let t = h
+        .connect("scope=flynnos%3Aread&scope=flynnos%3Awrite", "main")
+        .await;
+    let at = t["access_token"].as_str().unwrap();
+    let sid = h.session(at).await;
+    let names = h.tool_names(at, &sid).await;
+    for want in ["plan", "apply", "claim", "release", "comment", "upload"] {
+        assert!(names.contains(&want.to_string()), "{want} in {names:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_scoped_profile_lists_only_its_tools() {
+    let h = h_with(true);
+    let t = h
+        .connect("scope=flynnos%3Aread&scope=flynnos%3Awrite", "main")
+        .await;
+    let at = t["access_token"].as_str().unwrap();
+    let sid = h.session(at).await;
+    assert_eq!(
+        h.tool_names(at, &sid).await,
+        ["brief", "find", "get", "history", "apply", "comment"]
+    );
+    // a read-only grant (bots, Grok) keeps only the reads of that list
+    let t = h.connect("scope=flynnos%3Aread", "bot").await;
+    let at = t["access_token"].as_str().unwrap();
+    let sid = h.session(at).await;
+    assert_eq!(
+        h.tool_names(at, &sid).await,
+        ["brief", "find", "get", "history"]
+    );
+}
+
+#[tokio::test]
+async fn the_scoped_profile_allows_reads_capture_and_comment() {
+    let h = h_with(true);
+    let t = h
+        .connect("scope=flynnos%3Aread&scope=flynnos%3Awrite", "main")
+        .await;
+    let at = t["access_token"].as_str().unwrap();
+    let sid = h.session(at).await;
+    let ok = |r: &Value, what: &str| assert_eq!(r["isError"], json!(false), "{what}: {r}");
+    ok(&h.call(at, &sid, "brief", json!({}), &[]).await, "brief");
+    ok(
+        &h.call(at, &sid, "find", json!({"queries":[{}]}), &[]).await,
+        "find",
+    );
+    // a capture op through apply
+    let a = h
+        .call(
+            at,
+            &sid,
+            "apply",
+            json!({"ops":[{"op":"capture","title":"From the phone"}],"idempotency_key":"key-scoped-0001"}),
+            &[],
+        )
+        .await;
+    ok(&a, "capture");
+    ok(
+        &h.call(at, &sid, "get", json!({"ids":["FT-1"]}), &[]).await,
+        "get",
+    );
+    ok(
+        &h.call(at, &sid, "history", json!({"id":"FT-1"}), &[]).await,
+        "history",
+    );
+    let c = h
+        .call(
+            at,
+            &sid,
+            "comment",
+            json!({"id":"FT-1","body":"a note","idempotency_key":"key-scoped-0002"}),
+            &[],
+        )
+        .await;
+    ok(&c, "comment");
+}
+
+#[tokio::test]
+async fn the_scoped_profile_refuses_the_rest_even_when_sent() {
+    let h = h_with(true);
+    let t = h
+        .connect("scope=flynnos%3Aread&scope=flynnos%3Awrite", "main")
+        .await;
+    let at = t["access_token"].as_str().unwrap();
+    let sid = h.session(at).await;
+    let call = |name: &'static str, args: Value| {
+        let (h, sid) = (&h, &sid);
+        async move { h.call(at, sid, name, args, &[]).await }
+    };
+    // seed FT-1 through the door's own capture, and remember how it stands
+    let seed = call(
+        "apply",
+        json!({"ops":[{"op":"capture","title":"seed"}],"idempotency_key":"key-scoped-0009"}),
+    )
+    .await;
+    assert_eq!(seed["isError"], json!(false), "{seed}");
+    let before = call("get", json!({"ids":["FT-1"],"view":"full"})).await;
+    assert!(before.to_string().contains("FT-1"), "{before}");
+    // tools off the list
+    assert_not_on_this_door(&call("plan", json!({"ops":[{"op":"capture","title":"x"}]})).await);
+    assert_not_on_this_door(
+        &call(
+            "claim",
+            json!({"ids":["FT-1"],"idempotency_key":"key-scoped-0010"}),
+        )
+        .await,
+    );
+    assert_not_on_this_door(
+        &call(
+            "release",
+            json!({"claim":"cl-1","token":"t","idempotency_key":"key-scoped-0011"}),
+        )
+        .await,
+    );
+    assert_not_on_this_door(
+        &call(
+            "upload",
+            json!({"files":[{"base64":"aGk=","filename":"a.txt"}],"idempotency_key":"key-scoped-0012"}),
+        )
+        .await,
+    );
+    // apply with anything but capture ops: other ops, a device op, a
+    // for_each that wraps one, a plan id, and capture mixed with another op
+    for (n, ops) in [
+        json!([{"op":"close","id":"FT-1"}]),
+        json!([{"op":"update","id":"FT-1","expected_version":"v:1","set":{"title":"y"}}]),
+        json!([{"op":"device","device":"d","action":"a","args":{},"why":"w"}]),
+        json!([{"op":"for_each","values":["FT-1"],"template":{"op":"close","id":"{value}"}}]),
+        json!([{"op":"capture","title":"x"},{"op":"close","id":"FT-1"}]),
+        // a for_each inside a for_each, with a close at the bottom
+        json!([{"op":"for_each","values":["FT-1"],"template":{"op":"for_each","values":["FT-1"],"template":{"op":"close","id":"{value}"}}}]),
+        // ops that is not a list
+        json!({"op":"close","id":"FT-1"}),
+        json!("close"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = call(
+            "apply",
+            json!({"ops": ops, "idempotency_key": format!("key-scoped-002{n}")}),
+        )
+        .await;
+        assert_not_on_this_door(&r);
+    }
+    assert_not_on_this_door(
+        &call(
+            "apply",
+            json!({"plan_id":"pl-1","idempotency_key":"key-scoped-0030"}),
+        )
+        .await,
+    );
+    // nothing was written by any of it: FT-1 is exactly as it was (same
+    // version, same fields) and no second item appeared
+    let after = call("get", json!({"ids":["FT-1"],"view":"full"})).await;
+    assert_eq!(before, after, "FT-1 changed");
+    let f = call("find", json!({"queries":[{"state":"any"}]})).await;
+    assert!(!f.to_string().contains("FT-2"), "{f}");
+}
+
+#[tokio::test]
+async fn the_scoped_profile_leaves_read_only_grants_read_only() {
+    let h = h_with(true);
+    let t = h.connect("scope=flynnos%3Aread", "bot").await;
+    let at = t["access_token"].as_str().unwrap();
+    let sid = h.session(at).await;
+    // a capture is on the door's list, but the grant has no write scope
+    let r = h
+        .call(
+            at,
+            &sid,
+            "apply",
+            json!({"ops":[{"op":"capture","title":"x"}],"idempotency_key":"key-scoped-0040"}),
+            &[],
+        )
+        .await;
+    assert_eq!(r["isError"], json!(true), "{r}");
+    assert_eq!(
+        r["structuredContent"]["error"]["code"], "not_permitted",
+        "{r}"
+    );
+    assert_eq!(
+        r["structuredContent"]["error"]["needs_scope"],
+        "flynnos:write"
+    );
+    // and reads still work
+    let b = h.call(at, &sid, "brief", json!({}), &[]).await;
+    assert_eq!(b["isError"], json!(false), "{b}");
 }
