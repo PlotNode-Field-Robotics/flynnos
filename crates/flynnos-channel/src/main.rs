@@ -14,7 +14,7 @@ use flynnos_channel::{ReadOnly, Tracker, poll, respond};
 use flynnos_copy::door::LineRpc;
 use serde_json::Value;
 use std::io::{BufRead, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 const USAGE: &str = "usage: flynnos-channel run --config FILE";
@@ -57,12 +57,20 @@ fn main() {
 
     let out = Arc::new(Mutex::new(std::io::stdout()));
     // Claude Code ends the session by closing our stdin.
-    let out2 = Arc::clone(&out);
+    // no notice goes out before the `initialize` answer has been written
+    let ready = Arc::new((Mutex::new(false), Condvar::new()));
+    let (out2, ready2) = (Arc::clone(&out), Arc::clone(&ready));
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines() {
             let Ok(line) = line else { break };
             if let Some(r) = respond(&line) {
                 send(&out2, &r);
+                if r["result"]["capabilities"].is_object()
+                    && let Ok(mut up) = ready2.0.lock()
+                {
+                    *up = true;
+                    ready2.1.notify_all();
+                }
             }
         }
         std::process::exit(0);
@@ -70,6 +78,14 @@ fn main() {
 
     let (mut session, mut tracker) = (None, Tracker::default());
     let mut door: Option<ReadOnly<LineRpc>> = None;
+    if let Ok(mut up) = ready.0.lock() {
+        while !*up {
+            match ready.1.wait(up) {
+                Ok(g) => up = g,
+                Err(_) => break,
+            }
+        }
+    }
     loop {
         // a door that dropped (sleep, network) is opened again next round;
         // the chain is the source, so nothing is lost by waiting
@@ -83,7 +99,11 @@ fn main() {
                         send(&out, &n.notification());
                     }
                 }
-                Err(_) => door = None,
+                Err(_) => {
+                    // a fixed word only: no text from the door or its reply
+                    eprintln!("flynnos-channel: door-error");
+                    door = None;
+                }
             }
         }
         std::thread::sleep(interval);
