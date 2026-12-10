@@ -456,7 +456,7 @@ test('calendar: Today goes to the current month and its day', async ({ page }) =
   // a leap year
   await expect(cal.locator('button[data-day]')).toHaveCount(29);
   await cal.getByRole('button', { name: 'Today' }).click();
-  await expect(cal.getByRole('heading', { name: month })).toBeVisible();
+  await expect(cal.getByRole('heading', { name: month, exact: true })).toBeVisible();
   await expect(cal.locator(`[data-day="${today}"]`)).toHaveAttribute('aria-pressed', 'true');
   await expect(cal.locator(`[data-day="${today}"]`)).toHaveAccessibleName(/, today$/);
   await expect(page.locator('[data-day-list]')).toContainText('Nothing in this view is on this day.');
