@@ -385,8 +385,9 @@ fn others_show_a_fresh_focus_with_its_age_and_drop_a_stale_one() {
     t.ok("brief", json!({"session": sa}), &a);
     let later = t.ok("brief", json!({"session": seen["session"]}), &b);
     let o = row(&later);
-    assert_eq!(o["focus"], Value::Null, "a stale focus is not shown: {o}");
-    assert_eq!(o["focus_age_s"], Value::Null);
+    // a stale focus is dropped from the row, not sent as null
+    assert!(o.get("focus").is_none(), "a stale focus is not shown: {o}");
+    assert!(o.get("focus_age_s").is_none(), "{o}");
 }
 
 #[test]
