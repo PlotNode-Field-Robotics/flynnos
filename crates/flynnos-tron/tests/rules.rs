@@ -847,3 +847,45 @@ fn kr001_covers_closing_what_the_owner_created_and_removing_the_owners_links() {
         "close",
     );
 }
+
+/// RL-59: Flynn editing, on the Portal, a field he set there is never asked
+/// for a reason. The same edit from an agent is refused by KR-001 (RL-70), and
+/// so is a person on another door.
+#[test]
+fn a_portal_person_may_change_his_own_field_without_a_reason_an_agent_may_not() {
+    let t = boot(vec![]);
+    let flynn = Principal::web_human("flynn", "portal:1");
+    run(
+        &t,
+        &flynn,
+        json!([{"op": "create", "kind": "task", "fields": {"title": "Flynn words", "status": "todo"}}]),
+        "p1",
+    );
+    // an agent's change without a reason is refused
+    let r = t
+        .plan(
+            &agent(),
+            &json!([{"op": "update", "id": "FT-1", "expected_version": "v:1", "set": {"title": "Agent words"}}]),
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(r.problems.len(), 1, "{r:?}");
+    assert!(r.problems[0].rule.as_deref() == Some("KR-001"), "{r:?}");
+    // so is the same role on another door (a person's Mac app is not the Portal)
+    let mac = Principal::human("flynn", "mac:1");
+    let r = t
+        .plan(
+            &mac,
+            &json!([{"op": "update", "id": "FT-1", "expected_version": "v:1", "set": {"title": "Mac words"}}]),
+            None,
+        )
+        .unwrap_err();
+    assert!(r.problems[0].rule.as_deref() == Some("KR-001"), "{r:?}");
+    // the Portal person edits his own words with no reason, and it applies
+    run(
+        &t,
+        &flynn,
+        json!([{"op": "update", "id": "FT-1", "expected_version": "v:1", "set": {"title": "Flynn edits"}}]),
+        "p2",
+    );
+}
