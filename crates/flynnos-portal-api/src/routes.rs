@@ -145,10 +145,16 @@ pub struct ApiState {
     pub(crate) home: Option<Arc<dyn crate::home::HomeSource>>,
     /// The work overview behind `GET /api/v1/work` (`None`: 501 after the gate).
     pub(crate) work: Option<Arc<dyn crate::work::WorkSource>>,
+    /// Checkpoints and open loops behind `GET /api/v1/loops` (`None`: 501 after the gate).
+    pub(crate) loops: Option<Arc<dyn crate::loops::LoopsSource>>,
+    /// The decision register behind `GET /api/v1/decisions` (`None`: 501 after the gate).
+    pub(crate) decisions: Option<Arc<dyn crate::decisions::DecisionSource>>,
     /// GitHub status from PERISCOPE behind `GET /api/v1/github` (`None`: 501).
     pub(crate) github: Option<Arc<dyn crate::github::GithubSource>>,
     /// One item for `GET /api/v1/items/{id}` (`None`: 501 after the gate).
     pub(crate) items: Option<Arc<dyn crate::item::ItemSource>>,
+    /// The Review stack behind `GET /api/v1/review` (`None`: 501 after the gate).
+    pub(crate) review: Option<Arc<dyn crate::review::ReviewSource>>,
     hub: Arc<Hub>,
     build: BuildInfo,
     streams: Arc<Semaphore>,
@@ -177,8 +183,11 @@ impl ApiState {
             registry: None,
             home: None,
             work: None,
+            loops: None,
+            decisions: None,
             github: None,
             items: None,
+            review: None,
             hub,
             build,
             streams: Arc::new(Semaphore::new(MAX_STREAMS)),
@@ -243,9 +252,31 @@ impl ApiState {
         self
     }
 
+    /// Where `GET /api/v1/loops` reads checkpoints and open loops from.
+    pub fn with_loops(mut self, loops: Arc<dyn crate::loops::LoopsSource>) -> ApiState {
+        self.loops = Some(loops);
+        self
+    }
+
+    /// Where `GET /api/v1/decisions` reads the decision register from.
+    pub fn with_decisions(
+        mut self,
+        decisions: Arc<dyn crate::decisions::DecisionSource>,
+    ) -> ApiState {
+        self.decisions = Some(decisions);
+        self
+    }
+
     /// Where `GET /api/v1/items/{id}` reads one item from.
     pub fn with_items(mut self, items: Arc<dyn crate::item::ItemSource>) -> ApiState {
         self.items = Some(items);
+        self
+    }
+
+    /// Where `GET /api/v1/review` reads the Review stack from. The decisions
+    /// themselves run through the command runner ([`Self::with_commands`]).
+    pub fn with_review(mut self, review: Arc<dyn crate::review::ReviewSource>) -> ApiState {
+        self.review = Some(review);
         self
     }
 
@@ -306,10 +337,18 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/home/health", any(crate::home::health))
         // the work overview (stage 6): same gate, read only
         .route("/api/v1/work", any(crate::work::work))
+        // checkpoints and open loops per project (stage 6): read only
+        .route("/api/v1/loops", any(crate::loops::loops))
+        // the decision register (stage 6): read only
+        .route("/api/v1/decisions", any(crate::decisions::list))
+        .route("/api/v1/decisions/{id}", any(crate::decisions::detail))
         // GitHub status (stage 6): same gate, read only
         .route("/api/v1/github", any(crate::github::github))
         // the item page (stage 5): one item, same gate, read only
         .route("/api/v1/items/{id}", any(crate::item::item))
+        // the Review stack (stage 5): read it, decide on a card
+        .route("/api/v1/review", any(crate::review::stack))
+        .route("/api/v1/review/act", any(crate::review::act))
         // the owner step-up (FT-466): a fresh passkey for one planned action
         .route("/api/v1/owner/begin", any(crate::owner::begin))
         .route("/api/v1/owner/finish", any(crate::owner::finish))

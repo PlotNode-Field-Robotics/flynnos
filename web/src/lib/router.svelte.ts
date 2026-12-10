@@ -15,8 +15,11 @@ export const VIEWS = [
   ...OPEN_VIEWS,
   'security',
   'work',
+  'decisions',
+  'loops',
   'github',
   'item',
+  'review',
   'views',
 ] as const;
 export type ViewId = (typeof VIEWS)[number];
@@ -31,8 +34,11 @@ const PATHS: Record<ViewId, string> = {
   enrol: '/enrol',
   security: '/security',
   work: '/work',
+  loops: '/loops',
+  decisions: '/decisions',
   github: '/github',
   item: '/i/<id>',
+  review: '/review',
   views: '/views',
 };
 
@@ -55,12 +61,20 @@ function viewOf(pathname: string): ViewId | null {
 }
 
 function read() {
-  const sheet = new URLSearchParams(location.search).get('sheet');
+  const q = new URLSearchParams(location.search);
+  const sheet = q.get('sheet');
+  const qid = q.get('id');
   const view = viewOf(location.pathname);
   return {
     view,
-    // null with view 'item': the address is not a valid id (the page says not found)
-    id: view === 'item' ? itemIdOf(location.pathname) : null,
+    // an item page: the id in the path (null: not a valid id, the page says not found).
+    // the decision register: F-58, D-90 in the query
+    id:
+      view === 'item'
+        ? itemIdOf(location.pathname)
+        : qid && /^[FD]-\d{1,6}$/.test(qid)
+          ? qid
+          : null,
     sheet: sheet && /^[a-z-]{1,24}$/.test(sheet) ? sheet : null,
   };
 }
@@ -74,8 +88,8 @@ function sync() {
   route.sheet = r.sheet;
 }
 
-export function hrefFor(view: ViewId, sheet: string | null = null): string {
-  return PATHS[view] + (sheet ? `?sheet=${sheet}` : '');
+export function hrefFor(view: ViewId, sheet: string | null = null, id: string | null = null): string {
+  return PATHS[view] + (sheet ? `?sheet=${sheet}` : id ? `?id=${id}` : '');
 }
 
 /** The permanent address of an item. */
@@ -91,8 +105,8 @@ export function openItem(e: MouseEvent, id: string) {
   sync();
 }
 
-export function navigate(view: ViewId, sheet: string | null = null) {
-  history.pushState(null, '', hrefFor(view, sheet));
+export function navigate(view: ViewId, sheet: string | null = null, id: string | null = null) {
+  history.pushState(null, '', hrefFor(view, sheet, id));
   sync();
 }
 
@@ -124,10 +138,10 @@ export function closeSheet() {
 }
 
 /** For <a href> links: plain left-clicks navigate in place. */
-export function linkClick(e: MouseEvent, view: ViewId, sheet: string | null = null) {
+export function linkClick(e: MouseEvent, view: ViewId, sheet: string | null = null, id: string | null = null) {
   if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
   e.preventDefault();
-  navigate(view, sheet);
+  navigate(view, sheet, id);
 }
 
 addEventListener('popstate', sync);

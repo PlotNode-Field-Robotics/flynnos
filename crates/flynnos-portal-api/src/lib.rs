@@ -32,6 +32,9 @@ mod auth_routes;
 #[cfg(test)]
 mod auth_tests;
 mod commands;
+mod decisions;
+#[cfg(test)]
+mod decisions_tests;
 mod envelope;
 mod find;
 #[cfg(test)]
@@ -48,6 +51,9 @@ mod hub;
 mod item;
 #[cfg(test)]
 mod item_tests;
+mod loops;
+#[cfg(test)]
+mod loops_tests;
 mod owner;
 #[cfg(test)]
 mod owner_tests;
@@ -57,6 +63,9 @@ mod read_me_tests;
 mod registry;
 #[cfg(test)]
 mod registry_tests;
+mod review;
+#[cfg(test)]
+mod review_tests;
 mod routes;
 mod serve;
 #[cfg(test)]
@@ -70,6 +79,7 @@ mod work_tests;
 
 pub use auth::{Audit, AuthError, Clock, PortalAuth, system_clock};
 pub use commands::{CommandReply, Commands, NoCommands, OwnerPlanned};
+pub use decisions::{DecisionQuery, DecisionSource};
 pub use envelope::{CommandEnvelope, EnvelopeError, Mode};
 pub use find::{IndexPage, IndexQuery, IndexRow, ItemIndex};
 pub use gate::{Access, Denied, DenyAll, Gate};
@@ -80,7 +90,12 @@ pub use home::{CaughtUpError, DigestQuery, HomeSource, MAX_HOURS};
 pub use http::StatusCode;
 pub use hub::{Backlog, Hub, Notice};
 pub use item::{ItemAnswer, ItemSource};
+pub use loops::LoopsSource;
 pub use registry::RegistrySource;
+pub use review::{
+    ASK_PREFIX, DEFAULT_QUESTION, DEFAULT_REJECT_REASON, MAX_QUESTION_CHARS, MAX_REASON_CHARS,
+    ReviewSource,
+};
 pub use routes::{ApiState, BuildInfo, PeerAddr, router};
 pub use serve::{Limits, serve};
 pub use tiles::TileSource;

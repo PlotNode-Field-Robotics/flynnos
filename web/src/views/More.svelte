@@ -13,6 +13,18 @@
       </button>
     </li>
     <li>
+      <button type="button" onclick={() => navigate('review')}>
+        <span>Review</span>
+        <span class="hint">Unconfirmed guesses and proposals: swipe to confirm, reject or ask</span>
+      </button>
+    </li>
+    <li>
+      <button type="button" onclick={() => navigate('loops')}>
+        <span>Checkpoints and open loops</span>
+        <span class="hint">Where each project stands and what is still owed</span>
+      </button>
+    </li>
+    <li>
       <button type="button" onclick={() => navigate('views')}>
         <span>Views</span>
         <span class="hint">Items of one kind as a list or a table</span>
@@ -22,6 +34,12 @@
       <button type="button" onclick={() => navigate('security')}>
         <span>Security</span>
         <span class="hint">Passkeys, signed-in devices, agent tokens, sign out</span>
+      </button>
+    </li>
+    <li>
+      <button type="button" onclick={() => navigate('decisions')}>
+        <span>Decisions</span>
+        <span class="hint">What Flynn decided, in his words, and what replaced what</span>
       </button>
     </li>
     <li>

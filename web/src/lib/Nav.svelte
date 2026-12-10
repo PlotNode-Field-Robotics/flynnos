@@ -16,10 +16,13 @@
 
   let { variant }: { variant: 'sidebar' | 'bar' } = $props();
 
-  // the Security, Work, Views and GitHub pages live under More, so More stays lit there
+  // the Security, Work, Decisions, Loops, Review, Views and GitHub pages live under More, so More stays lit there
   const current = $derived(
     route.view === 'security' ||
       route.view === 'work' ||
+      route.view === 'decisions' ||
+      route.view === 'loops' ||
+      route.view === 'review' ||
       route.view === 'views' ||
       route.view === 'github'
       ? 'more'
@@ -266,6 +269,8 @@
 
   .sidebar a {
     gap: var(--sp-3);
+    /* a touch target is 44px on the desktop sidebar too (touchscreen laptops) */
+    min-height: 44px;
     padding: 10px var(--sp-3);
     border-radius: var(--radius-s);
   }
