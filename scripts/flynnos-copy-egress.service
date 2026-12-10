@@ -2,7 +2,7 @@
 # Run weekly by flynnos-copy-egress.timer. The script is root-owned and not
 # writable by the copy user (installed at /usr/local/sbin, 0755 root:root), so
 # the sandboxed service cannot widen its own network allow list.
-# Runbook: docs/runbooks/nightly-copy.md.
+# Runbook: docs/runbooks/nightly-copy/SKILL.md.
 [Unit]
 Description=FlynnOS: refresh the GitHub address ranges for the nightly copy
 Documentation=https://github.com/PlotNode-Field-Robotics/flynnos
