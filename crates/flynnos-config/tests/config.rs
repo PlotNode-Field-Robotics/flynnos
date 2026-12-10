@@ -803,6 +803,10 @@ desk-a = ["all", "pm"]
 origin = "log.example/disc"
 checkpoint_every = 500
 
+[notify]
+ha_service = "notify.mobile_app_example_phone"
+ha_event_entity = "event.example_flynnos_alert"
+
 [up]
 interval_s = 40
 
@@ -840,6 +844,7 @@ const ALL_TOP: &[&str] = &[
     "sextant",
     "records",
     "custody",
+    "notify",
     "up",
     "target",
     "device",
@@ -863,6 +868,7 @@ const SHOWN: &[&str] = &[
     "[service.sextant.ssh_keys]",
     "[service.records]",
     "[service.custody]",
+    "[service.notify]",
     "[service.up]",
     "[[service.target]]",
     "[[device]]",

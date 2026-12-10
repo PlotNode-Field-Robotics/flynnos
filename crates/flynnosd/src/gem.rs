@@ -576,6 +576,14 @@ pub const KEYS: &[(&str, &str)] = &[
         "list of Home Assistant entity ids (like sensor.battery_percent), each a string or { id, label }; the allowlist, at most 8 per tile and 64 in all; none listed = the tile shows nothing",
     ),
     (
+        "notify.ha_service",
+        "string like notify.mobile_app_example_phone, default none; the Home Assistant notify service of the iPhone's Companion app (none = the iPhone gets nothing from the HA path)",
+    ),
+    (
+        "notify.ha_event_entity",
+        "string, default event.arcade_flynnos_alert; the entity id of the FlynnOS alert event in Home Assistant that the iPhone automation listens to",
+    ),
+    (
         "ha_read.meter[].entity",
         "Home Assistant entity id (like sensor.pump_runtime), required: the counter to read; added to the allowlist; one entity feeds one meter",
     ),
