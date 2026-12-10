@@ -124,9 +124,26 @@ fn is_timeout(e: &WsError) -> bool {
     matches!(e, WsError::Io(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut))
 }
 
-/// Read until a text message arrives, or the stream timeout passes.
-fn read_json(ws: &mut Ws, host: &dyn Host, tiles: &Tiles) -> Result<Value, String> {
+/// Read until a text message arrives. The whole setup (handshake aside) shares
+/// one deadline, and shutdown is looked at on every frame, so a peer that
+/// keeps sending pings or other frames cannot keep the reader here for ever.
+fn read_json(
+    ws: &mut Ws,
+    host: &dyn Host,
+    tiles: &Tiles,
+    deadline: Instant,
+) -> Result<Value, String> {
     loop {
+        if host.stopping() {
+            return Err("stopping".into());
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("setup took too long".into());
+        }
+        ws.get_ref()
+            .set_read_timeout(Some(left))
+            .map_err(|e| format!("socket: {}", e.kind()))?;
         match ws.read() {
             Ok(Message::Text(t)) => {
                 tiles.heard(host.now_ms());
@@ -135,7 +152,7 @@ fn read_json(ws: &mut Ws, host: &dyn Host, tiles: &Tiles) -> Result<Value, Strin
             }
             Ok(Message::Close(_)) => return Err("home assistant closed the connection".into()),
             Ok(_) => {}
-            Err(e) if is_timeout(&e) => return Err("timed out waiting for home assistant".into()),
+            Err(e) if is_timeout(&e) => return Err("setup took too long".into()),
             Err(e) => return Err(why(&e)),
         }
     }
@@ -160,6 +177,7 @@ fn session(
     host: &dyn Host,
     t: &Timing,
 ) -> Result<Ended, String> {
+    let deadline = Instant::now() + t.setup;
     let addr = (host_name, port)
         .to_socket_addrs()
         .map_err(|e| format!("cannot resolve the host: {}", e.kind()))?
@@ -188,21 +206,25 @@ fn session(
         };
 
     // Home Assistant speaks first: auth_required.
-    let hello = read_json(&mut ws, host, tiles)?;
+    let hello = read_json(&mut ws, host, tiles, deadline)?;
     if hello["type"] != "auth_required" {
         return Err("home assistant did not ask for auth first".into());
     }
     send(&mut ws, Outgoing::Auth(token))?;
-    let answer = read_json(&mut ws, host, tiles)?;
+    let answer = read_json(&mut ws, host, tiles, deadline)?;
     match answer["type"].as_str() {
         Some("auth_ok") => {}
         Some("auth_invalid") => return Err("home assistant refused the token".into()),
         _ => return Err("unexpected answer to auth".into()),
     }
+    // A new session starts from what Home Assistant says now: nothing kept
+    // from an earlier one may show as fresh if this session's first answer
+    // leaves it out (RL-16).
+    tiles.clear_values();
     send(&mut ws, Outgoing::Subscribe { id: 1, entities })?;
     // events may arrive before the result; the result is the one with id 1
     loop {
-        let m = read_json(&mut ws, host, tiles)?;
+        let m = read_json(&mut ws, host, tiles, deadline)?;
         match m["type"].as_str() {
             Some("result") if m["id"] == 1 => {
                 if m["success"] == true {
@@ -323,7 +345,7 @@ pub fn start_with(
                     }
                     Err(e) => {
                         // say it once per outage, not once per try
-                        if noisy {
+                        if noisy && !host.stopping() {
                             host.log(
                                 Level::Warn,
                                 &format!("home assistant read: not connected: {e}; retrying"),

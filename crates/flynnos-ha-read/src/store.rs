@@ -120,6 +120,13 @@ impl Tiles {
         self.inner().heard_ms = Some(now);
     }
 
+    /// Forget every reading. Called at the start of each subscription, so a
+    /// value Home Assistant does not send again in the new session is unknown,
+    /// not an old number that looks fresh.
+    pub fn clear_values(&self) {
+        self.inner().values.clear();
+    }
+
     /// Milliseconds since Home Assistant was last heard, if ever.
     pub fn silent_for(&self, now: i64) -> Option<i64> {
         self.inner().heard_ms.map(|h| (now - h).max(0))
@@ -427,6 +434,19 @@ entities = ["binary_sensor.gen"]
         t.heard(T0 + 610_000);
         assert_eq!(t.view(T0 + 611_000)["tiles"][0]["state"], "fresh");
         assert_eq!(t.silent_for(T0 + 611_000), Some(1_000));
+    }
+
+    #[test]
+    fn clearing_forgets_every_reading() {
+        let t = tiles();
+        t.apply_event(&added());
+        t.set_link(Link::Up);
+        t.heard(T0);
+        t.clear_values();
+        let v = t.view(T0);
+        assert_eq!(v["tiles"][0]["entities"][0]["status"], "unknown");
+        assert!(v["tiles"][0]["entities"][0]["state"].is_null());
+        assert_eq!(v["tiles"][0]["state"], "unknown");
     }
 
     #[test]

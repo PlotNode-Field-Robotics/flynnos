@@ -336,7 +336,6 @@ pub fn parse(mut t: toml::Table) -> Result<HaRead, ConfigError> {
 }
 
 /// A Home Assistant token. `Debug` never shows it; there is no `Display`.
-#[derive(Clone, PartialEq, Eq)]
 pub struct Token(String);
 
 impl Token {
@@ -380,8 +379,9 @@ pub fn read_token(path: &Path) -> Result<Token, String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // a FIFO put in its place must not hang the start
-        open.custom_flags(libc::O_NONBLOCK);
+        // a FIFO put in its place must not hang the start, and a symlink put
+        // in its place is refused (the open fails)
+        open.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
     }
     let f = open.open(path).map_err(cannot)?;
     let md = f.metadata().map_err(cannot)?;

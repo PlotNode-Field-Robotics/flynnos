@@ -438,3 +438,96 @@ fn an_unreadable_token_file_is_an_error_and_the_tiles_stay_empty() {
     assert_eq!(tiles.link(), Link::Down);
     assert_eq!(tiles.view(0)["tiles"][0]["state"], "unknown");
 }
+
+#[test]
+fn a_value_the_new_session_does_not_resend_is_not_shown_as_fresh() {
+    let dir = tmp("gen");
+    let tok = token_file(&dir);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let (drop_tx, drop_rx): (Sender<()>, Receiver<()>) = channel();
+    let server = {
+        let seen = seen.clone();
+        std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            serve_one(
+                s,
+                &seen,
+                true,
+                json!({"a": {
+                    "sensor.battery": {"s": "84", "a": {"unit_of_measurement": "%"}},
+                    "sensor.solar": {"s": "1250", "a": {"unit_of_measurement": "W"}}
+                }}),
+                Some(&drop_rx),
+            );
+            // the second session leaves the battery out of its first answer
+            loop {
+                let (s, _) = listener.accept().unwrap();
+                if serve_one(
+                    s,
+                    &seen,
+                    true,
+                    json!({"a": {"sensor.solar": {"s": "900", "a": {"unit_of_measurement": "W"}}}}),
+                    None,
+                ) {
+                    break;
+                }
+            }
+        })
+    };
+    let c = cfg(port, &tok);
+    let tiles = Arc::new(Tiles::new(&c));
+    let host = TestHost::new();
+    let handles = start_with(&c, tiles.clone(), host.clone(), fast()).unwrap();
+    wait_for("fresh 84", || battery(&tiles)["state"] == "84");
+    drop_tx.send(()).unwrap();
+    wait_for("second session solar", || {
+        let v = tiles.view(host.now_ms());
+        v["tiles"][0]["entities"][1]["state"] == "900"
+            && v["tiles"][0]["entities"][1]["status"] == "ok"
+    });
+    let b = battery(&tiles);
+    assert_eq!(b["status"], "unknown", "{b}");
+    assert!(b["state"].is_null(), "{b}");
+    stop(&host, handles);
+    server.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_chatty_peer_cannot_hold_setup_open_or_block_shutdown() {
+    let dir = tmp("chatty");
+    let tok = token_file(&dir);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (s, _) = listener.accept().unwrap();
+        let mut ws = accept(s).unwrap();
+        put(&mut ws, json!({"type": "auth_required"}));
+        // never answers the auth: only pings, for as long as the client stays
+        while ws.send(Message::Ping(vec![1].into())).is_ok() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    let c = cfg(port, &tok);
+    let tiles = Arc::new(Tiles::new(&c));
+    let host = TestHost::new();
+    let mut t = fast();
+    t.setup = Duration::from_millis(300);
+    let handles = start_with(&c, tiles.clone(), host.clone(), t).unwrap();
+    wait_for("the setup deadline", || {
+        host.logs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("setup took too long"))
+    });
+    assert_ne!(tiles.view(host.now_ms())["link"], "up");
+    // and shutdown still ends the thread promptly
+    let began = Instant::now();
+    stop(&host, handles);
+    assert!(began.elapsed() < Duration::from_secs(3));
+    let _ = server.join();
+    let _ = std::fs::remove_dir_all(&dir);
+}
