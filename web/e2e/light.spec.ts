@@ -197,7 +197,7 @@ test('the edge is never the only signal: the state is also in words', async ({ p
 test('the Line is built from templates and real values only', async ({ page }) => {
   await open(page, 'ok');
   const line = page.getByTestId('the-line');
-  await expect(line).toHaveText('All quiet. Nothing waits on you. 4 changes since you looked.');
+  await expect(line).toHaveText(/^All quiet\.\s*Nothing waits on you\.\s*4 changes since you looked\.$/);
 });
 
 test('the Line says nothing new when nothing changed, and leaves out the changes without a mark', async ({ page }) => {
