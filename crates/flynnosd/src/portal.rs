@@ -350,6 +350,10 @@ pub fn start(
         }
         Err(e) => logging::warn("portal registry is off", &[("reason", &e)]),
     }
+    // GitHub status (stage 6), read from PERISCOPE's saved state
+    state = state.with_github(Arc::new(crate::portal_github::GithubView::new(
+        rt.config.sextant.periscope_state.clone(),
+    )));
     // sign-in, when a host names it; otherwise DenyAll stays the gate
     if let Some(auth) = rt.portal_auth.as_ref() {
         state = state
