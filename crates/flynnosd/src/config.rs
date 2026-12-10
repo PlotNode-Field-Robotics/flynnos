@@ -39,6 +39,8 @@
 //! web_dir = "/srv/flynnos-portal/current"  # optional: the web build in use (its build.json)
 //! hosts = ["portal.example"]        # Host names answered besides localhost (the proxy passes the public name)
 //! code_folder = "/work/repo"        # optional: the folder a ticket's Claude Code link opens in
+//! cert_dir = "/var/lib/caddy/.local/share/caddy/certificates"  # optional: Caddy's certificate store, for the days-left health check
+//! cert_warn_days = 14               # warn when fewer days are left (default 14)
 //!
 //! [sextant]                         # orientation: sessions, the freshness gate, the signed card
 //! gate = "warn"                     # off | warn | enforce (needs a restart)
@@ -267,6 +269,11 @@ pub struct Portal {
     /// The folder a ticket's "open in Claude Code" link starts the session in
     /// (FT-196). Absent: the item answer carries no `code_link`.
     pub code_folder: Option<String>,
+    /// Caddy's `certificates` storage folder. Set: `/health` reports the
+    /// Portal certificate's days left (reads only the public `.crt` files).
+    pub cert_dir: Option<PathBuf>,
+    /// Warn when fewer days than this are left.
+    pub cert_warn_days: u32,
 }
 
 pub use crate::gem::KEYS;
@@ -342,6 +349,8 @@ verify_on_start = true     # replay the whole hash chain at start
 # web_dir = \"/srv/flynnos-portal/current\"   # optional: names the web build in use
 # hosts = [\"portal.example\"]               # Host names answered besides localhost
 # code_folder = \"/work/repo\"               # optional: where a ticket's Claude Code link opens
+# cert_dir = \"/var/lib/caddy/.local/share/caddy/certificates\"  # optional: days-left check
+# cert_warn_days = 14                       # warn under this many days left
 #
 # Records: the mechanical checkpoint and who may update imported decisions
 # (defaults shown). A session that wrote and was quiet this long gets one.
@@ -378,6 +387,25 @@ verify_on_start = true     # replay the whole hash chain at start
 # password_file = \"/etc/flynnos/mqtt-password\"   # chown flynnos, chmod 600
 # topic_prefix = \"flynnos/arcade\"
 # discovery_prefix = \"homeassistant\"
+
+# Publish live CI to Home Assistant over MQTT: per watched repository the queue
+# depth, the running jobs (name and runner label), and each workflow's colour
+# on main, from PERISCOPE's saved state (off while enabled is false). Only
+# measured values, retained, with an availability topic that goes offline when
+# the data is stale. Read-only. The password is never written here:
+# password_file names a file that holds it, owned by the service user
+# (flynnos) and mode 0600.
+# [ci_mqtt]
+# enabled = false
+# host = \"mqtt.example\"             # the broker (plain MQTT, LAN only)
+# port = 1883
+# username = \"flynnos-ci\"
+# password_file = \"/etc/flynnos/mqtt-ci-password\"   # chown flynnos, chmod 600
+# topic_prefix = \"flynnos/ci\"
+# discovery_prefix = \"homeassistant\"
+# interval_s = 60                   # 15..=3600
+# stale_after_s = 600               # 60..=86400
+# state_file = \"/var/lib/flynnos-periscope/state.json\"  # default: [sextant].periscope_state
 
 # The Portal's Home tiles read these Home Assistant entities, and only these
 # (off while enabled is false; nothing shows until entities are listed).
@@ -435,6 +463,9 @@ pub struct Config {
     pub ssh: SshSettings,
     /// `[ha_export]`: the Home Assistant status publisher. Off by default.
     pub ha_export: flynnos_ha_export::HaExport,
+    /// `[ci_mqtt]`: live CI (from PERISCOPE) to Home Assistant over MQTT.
+    /// Off by default.
+    pub ci_mqtt: flynnos_ha_export::CiMqtt,
     /// `[ha_read]`: the Home Assistant read path for the Portal tiles. Off
     /// by default, and nothing shows until entities are allowlisted.
     pub ha_read: flynnos_ha_read::HaRead,
@@ -487,6 +518,7 @@ impl Default for Config {
             targets: flynnos_devices::health::seed_targets(),
             ssh: SshSettings::default(),
             ha_export: flynnos_ha_export::HaExport::default(),
+            ci_mqtt: flynnos_ha_export::CiMqtt::default(),
             ha_read: flynnos_ha_read::HaRead::default(),
             sextant: Sextant::default(),
             records: Records::default(),
@@ -645,12 +677,34 @@ fn portal(mut t: toml::Table) -> Result<Portal, ConfigError> {
             "an absolute folder path (no `..`, no hidden characters)",
         ));
     }
+    let cert_dir = match string(&mut t, "cert_dir", "portal.cert_dir")? {
+        None => None,
+        Some(d) => {
+            let p = PathBuf::from(d);
+            if !p.is_absolute() {
+                return Err(invalid("portal.cert_dir", "an absolute path"));
+            }
+            Some(p)
+        }
+    };
+    let cert_warn_days = match int(&mut t, "cert_warn_days", "portal.cert_warn_days")? {
+        None => 14,
+        Some(n) if (1..=60).contains(&n) => n as u32,
+        Some(_) => {
+            return Err(invalid(
+                "portal.cert_warn_days",
+                "a whole number from 1 to 60",
+            ));
+        }
+    };
     no_leftovers(&t, "portal.")?;
     Ok(Portal {
         listen,
         web_dir,
         hosts,
         code_folder,
+        cert_dir,
+        cert_warn_days,
     })
 }
 
@@ -985,6 +1039,14 @@ fn custody(mut t: toml::Table) -> Result<Custody, ConfigError> {
     Ok(c)
 }
 
+fn int(t: &mut toml::Table, key: &str, full: &str) -> Result<Option<i64>, ConfigError> {
+    match t.remove(key) {
+        None => Ok(None),
+        Some(toml::Value::Integer(n)) => Ok(Some(n)),
+        Some(_) => Err(invalid(full, "a whole number")),
+    }
+}
+
 fn boolean(t: &mut toml::Table, key: &str, full: &str) -> Result<Option<bool>, ConfigError> {
     match t.remove(key) {
         None => Ok(None),
@@ -1116,6 +1178,15 @@ impl Config {
                     E::Unknown(k) => ConfigError::Unknown(k),
                     E::Invalid { key, want } => ConfigError::Invalid { key, want },
                 })?;
+        }
+        if root.contains_key("ci_mqtt") {
+            use flynnos_ha_export::config::ConfigError as E;
+            c.ci_mqtt = flynnos_ha_export::ci::parse(section(&mut root, "ci_mqtt")?).map_err(
+                |e| match e {
+                    E::Unknown(k) => ConfigError::Unknown(k),
+                    E::Invalid { key, want } => ConfigError::Invalid { key, want },
+                },
+            )?;
         }
         if root.contains_key("ha_read") {
             use flynnos_ha_read::config::ConfigError as E;
@@ -1293,6 +1364,29 @@ mod tests {
     }
 
     #[test]
+    fn portal_cert_check_keys() {
+        let c = Config::parse("[portal]\nlisten = \"127.0.0.1:8791\"").unwrap();
+        let p = c.portal.unwrap();
+        assert_eq!((p.cert_dir, p.cert_warn_days), (None, 14));
+        let c = Config::parse(
+            "[portal]\nlisten = \"127.0.0.1:8791\"\ncert_dir = \"/certs\"\ncert_warn_days = 21",
+        )
+        .unwrap();
+        let p = c.portal.unwrap();
+        assert_eq!(p.cert_dir.as_deref(), Some(std::path::Path::new("/certs")));
+        assert_eq!(p.cert_warn_days, 21);
+        for bad in [
+            "cert_dir = \"certs\"",
+            "cert_warn_days = 0",
+            "cert_warn_days = 99",
+            "cert_warn_days = \"14\"",
+        ] {
+            let text = format!("[portal]\nlisten = \"127.0.0.1:8791\"\n{bad}");
+            assert!(Config::parse(&text).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn portal_is_off_when_absent_and_loopback_only() {
         assert_eq!(Config::parse("").unwrap().portal, None);
         let c = Config::parse("[portal]\nlisten = \"127.0.0.1:8791\"\nweb_dir = \"/w/current\"")
@@ -1387,6 +1481,44 @@ mod tests {
     #[test]
     fn ha_export_keys_are_listed_for_gem() {
         for (k, help) in flynnos_ha_export::config::KEYS {
+            assert!(
+                KEYS.iter().any(|(kk, h)| kk == k && h == help),
+                "{k} is not in gem.rs KEYS with the same text"
+            );
+        }
+    }
+
+    #[test]
+    fn ci_mqtt_is_off_by_default_and_parsed_when_present() {
+        let c = Config::parse("").unwrap();
+        assert!(!c.ci_mqtt.enabled);
+        let c = Config::parse(
+            "[ci_mqtt]\nenabled = true\nhost = \"mqtt.example\"\nusername = \"u\"\npassword_file = \"/etc/p\"\ninterval_s = 30\n",
+        )
+        .unwrap();
+        assert!(c.ci_mqtt.enabled);
+        assert_eq!(c.ci_mqtt.host, "mqtt.example");
+        assert_eq!(c.ci_mqtt.interval_s, 30);
+        assert_eq!(c.ci_mqtt.topic_prefix, "flynnos/ci");
+        assert_eq!(
+            Config::parse("[ci_mqtt]\nnope = 1"),
+            Err(ConfigError::Unknown("ci_mqtt.nope".into()))
+        );
+        assert!(matches!(
+            Config::parse("[ci_mqtt]\ninterval_s = 1"),
+            Err(ConfigError::Invalid { key, .. }) if key == "ci_mqtt.interval_s"
+        ));
+        assert!(Config::parse("ci_mqtt = 1").is_err());
+        // the password itself has no key here (RL-51)
+        assert!(matches!(
+            Config::parse("[ci_mqtt]\npassword = \"x\""),
+            Err(ConfigError::Unknown(_))
+        ));
+    }
+
+    #[test]
+    fn ci_mqtt_keys_are_listed_for_gem() {
+        for (k, help) in flynnos_ha_export::ci::KEYS {
             assert!(
                 KEYS.iter().any(|(kk, h)| kk == k && h == help),
                 "{k} is not in gem.rs KEYS with the same text"

@@ -437,7 +437,7 @@ mod tests {
     use flynnos_items::store::{CounterRng, ManualClock};
     use flynnos_platform::HomeZone;
     use flynnos_tron::TronConfig;
-    use flynnos_tron::interim::Done;
+    use flynnos_tron::interim::{ApplyOk, Done};
 
     struct T {
         tron: Arc<Tron<MemStore>>,
@@ -475,14 +475,33 @@ mod tests {
     impl T {
         /// Write `ops` inline as `who`; the receipt.
         fn write(&self, who: &Principal, ops: Value, key: &str) -> u64 {
-            match self.tron.apply_inline(who, &ops, key) {
+            match self.run(who, &ops, key) {
                 Ok(Done::Applied(a)) => a.committed.no,
                 other => panic!("write refused: {:?}", other.map(|_| ())),
             }
         }
 
+        /// The way the Portal runs a write: one update of one item goes in
+        /// one call (apply, FT-343); anything else (an undo, a batch of
+        /// updates) is planned first and then applied.
+        fn run(&self, who: &Principal, ops: &Value, key: &str) -> Result<Done<ApplyOk>, String> {
+            if Tron::<MemStore>::is_inline_update(ops) {
+                return self
+                    .tron
+                    .apply_inline(who, ops, key)
+                    .map_err(|e| format!("{e:?}"));
+            }
+            let planned = self
+                .tron
+                .plan(who, ops, None)
+                .map_err(|e| format!("plan refused: {e:?}"))?;
+            self.tron
+                .apply(who, planned.n, key)
+                .map_err(|e| format!("{e:?}"))
+        }
+
         fn create(&self, who: &Principal, subject: &str, key: &str) -> (String, String) {
-            let ops = json!([{"op": "capture", "subject": subject}]);
+            let ops = json!([{"op": "capture", "kind": "task", "subject": subject}]);
             match self.tron.apply_inline(who, &ops, key) {
                 Ok(Done::Applied(a)) => {
                     let id = display(a.committed.created[0].0);
@@ -644,11 +663,7 @@ mod tests {
         assert_eq!(err.code, "too_late");
         // and TRON itself refuses it the same way
         let ops = json!([{"op": "undo", "receipt": format!("rc-{rc}")}]);
-        assert!(
-            t.tron
-                .apply_inline(&flynn(), &ops, "undo-flynn-0002")
-                .is_err()
-        );
+        assert!(t.run(&flynn(), &ops, "undo-flynn-0002").is_err());
     }
 
     #[test]
@@ -675,11 +690,7 @@ mod tests {
             .check_as(&flynn(), &format!("rc-{rc}"), &now_v)
             .unwrap();
         let ops = json!([{"op": "undo", "receipt": format!("rc-{rc}")}]);
-        assert!(
-            t.tron
-                .apply_inline(&flynn(), &ops, "undo-flynn-0003")
-                .is_err()
-        );
+        assert!(t.run(&flynn(), &ops, "undo-flynn-0003").is_err());
     }
 
     #[test]
@@ -981,8 +992,9 @@ mod tests {
         t.src.check_as(&flynn(), &format!("rc-{rc}"), &v).unwrap();
         let ops = json!([{"op": "undo", "receipt": format!("rc-{rc}"), "reason": "again"}]);
         let key = "undo-retry-0001";
+        let planned = t.tron.plan(&flynn(), &ops, None).unwrap();
         assert!(matches!(
-            t.tron.apply_inline(&flynn(), &ops, key),
+            t.tron.apply(&flynn(), planned.n, key),
             Ok(Done::Applied(_))
         ));
         // the page never heard the answer and sends the same click again: the
@@ -1002,7 +1014,7 @@ mod tests {
         // written twice
         let head = t.tron.reader().head();
         assert!(matches!(
-            t.tron.apply_inline(&flynn(), &ops, key),
+            t.tron.apply(&flynn(), planned.n, key),
             Ok(Done::Replay { .. })
         ));
         assert_eq!(t.tron.reader().head(), head);

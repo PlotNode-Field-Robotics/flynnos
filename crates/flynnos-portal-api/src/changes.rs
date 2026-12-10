@@ -10,8 +10,9 @@
 //!   receipt that is not in the list is refused (404 `not_listed`), and a `v`
 //!   that no longer matches (the items moved on, or it was undone) is a 409
 //!   `changed_since_listed` that tells the page to refresh. After that the
-//!   undo is one inline `undo` op run through the same [`Commands`] runner as
-//!   every other Portal write, so TRON's own undo (its window, its rights, its
+//!   undo is one `undo` op, planned and then applied (TRON takes an undo only
+//!   as plan then apply) through the same [`Commands`] runner as every other
+//!   Portal write, so TRON's own undo (its window, its rights, its
 //!   per-item version pins) decides, the shared write checks run, and the
 //!   result is an ordinary recorded change by the signed-in person with a
 //!   reason. There is no second undo here, and no way to widen who may undo
@@ -30,7 +31,7 @@
 //! no ledger. Without one the routes answer 501 after the gate. The origin
 //! check ran in the guard layer before any of this.
 
-use crate::envelope::CommandEnvelope;
+use crate::envelope::{CommandEnvelope, Mode};
 use crate::routes::{ApiState, admit, reply};
 use axum::extract::{Request, State};
 use axum::response::Response;
@@ -170,7 +171,21 @@ pub(crate) async fn undo(State(s): State<ApiState>, req: Request) -> Response {
                             json!({"error": no.code, "message": no.message, "refresh": true}),
                         );
                     }
-                    let done = commands.run(&stamp, env);
+                    // an undo is never an inline apply: plan it (TRON checks
+                    // the window and every field it would put back), then
+                    // apply that plan under the same key
+                    let planned = commands.run(&stamp, env.clone());
+                    let plan_id = planned.body.get("plan_id").and_then(Value::as_str);
+                    let Some(plan_id) = plan_id.filter(|_| planned.status == StatusCode::OK) else {
+                        return reply(planned.status, planned.body);
+                    };
+                    let apply = CommandEnvelope {
+                        mode: Mode::Apply,
+                        ops: vec![],
+                        plan_id: Some(plan_id.to_string()),
+                        ..env
+                    };
+                    let done = commands.run(&stamp, apply);
                     reply(done.status, done.body)
                 })
                 .await
@@ -181,7 +196,7 @@ pub(crate) async fn undo(State(s): State<ApiState>, req: Request) -> Response {
     crate::gate::with_cookie(r, &access)
 }
 
-/// The inline envelope an undo runs as, and the receipt and version to check
+/// The plan envelope an undo starts as, and the receipt and version to check
 /// first.
 fn envelope_for(b: UndoBody) -> Result<(String, String, CommandEnvelope), Response> {
     let receipt = b.receipt.trim().to_string();
@@ -207,7 +222,7 @@ fn envelope_for(b: UndoBody) -> Result<(String, String, CommandEnvelope), Respon
     };
     let env = json!({
         "v": crate::envelope::VERSION,
-        "mode": "apply",
+        "mode": "plan",
         "ops": [{"op": "undo", "receipt": receipt}],
         "idempotency_key": b.idempotency_key,
         "reason": reason,

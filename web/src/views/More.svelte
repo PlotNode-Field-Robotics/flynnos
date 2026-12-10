@@ -7,6 +7,12 @@
   <h1>More</h1>
   <ul class="list">
     <li>
+      <button type="button" onclick={() => navigate('review')}>
+        <span>Review</span>
+        <span class="hint">Unconfirmed guesses and proposals: swipe to confirm, reject or ask</span>
+      </button>
+    </li>
+    <li>
       <button type="button" onclick={() => navigate('views')}>
         <span>Views</span>
         <span class="hint">Items of one kind as a list or a table</span>

@@ -1471,6 +1471,7 @@ dependencies = [
  "flynnos-tickets",
  "flynnos-ui-core",
  "flynnosd",
+ "portal-drift",
  "portal-live",
  "skill-check",
 ]
@@ -2767,6 +2768,14 @@ dependencies = [
  "swash",
  "wgpu",
  "winit",
+]
+
+[[package]]
+name = "portal-drift"
+version = "0.1.0"
+dependencies = [
+ "flynnosd",
+ "serde_json",
 ]
 
 [[package]]

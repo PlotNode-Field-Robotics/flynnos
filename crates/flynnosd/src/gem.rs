@@ -250,6 +250,14 @@ pub const KEYS: &[(&str, &str)] = &[
         "absolute folder path, default none: where a ticket's Claude Code link opens its session; none = the item answer has no code_link",
     ),
     (
+        "portal.cert_dir",
+        "absolute folder path, default none: Caddy's certificate storage (its `certificates` folder); set, /health reports the Portal certificate's days left under portal_cert, read from the public .crt files only",
+    ),
+    (
+        "portal.cert_warn_days",
+        "whole number 1 to 60, default 14: /health, flynnosd status and the service log warn when the Portal certificate has fewer days left",
+    ),
+    (
         "portal.hosts",
         "list of up to 8 host names, default none (loopback names only); any other Host header is refused with 421; the first name is the sign-in host (the passkey relying party, https://NAME), and with none no one can sign in",
     ),
@@ -490,6 +498,46 @@ pub const KEYS: &[(&str, &str)] = &[
     (
         "ha_export.discovery_prefix",
         "string, default homeassistant; Home Assistant's MQTT discovery prefix",
+    ),
+    (
+        "ci_mqtt.enabled",
+        "true or false, default false; publish live CI (from PERISCOPE) to Home Assistant over MQTT",
+    ),
+    (
+        "ci_mqtt.host",
+        "string, required when enabled; the MQTT broker's host name or address (plain MQTT, no TLS)",
+    ),
+    (
+        "ci_mqtt.port",
+        "integer 1 to 65535, default 1883; the broker's port",
+    ),
+    (
+        "ci_mqtt.username",
+        "string, default none; the broker login (the password comes from password_file)",
+    ),
+    (
+        "ci_mqtt.password_file",
+        "absolute path, default none; a file holding only the broker password, not readable by group or others (needs username)",
+    ),
+    (
+        "ci_mqtt.topic_prefix",
+        "string, default flynnos/ci; the state and availability topics sit under it (no wildcards, no leading or trailing /)",
+    ),
+    (
+        "ci_mqtt.discovery_prefix",
+        "string, default homeassistant; Home Assistant's MQTT discovery prefix",
+    ),
+    (
+        "ci_mqtt.interval_s",
+        "integer 15 to 3600, default 60; seconds between reads and publishes of PERISCOPE's saved state",
+    ),
+    (
+        "ci_mqtt.stale_after_s",
+        "integer 60 to 86400, default 600, at least twice interval_s; a repository whose last PERISCOPE poll is older than this, or failed, is shown as unavailable and no state is published for it",
+    ),
+    (
+        "ci_mqtt.state_file",
+        "absolute path, default [sextant].periscope_state; PERISCOPE's saved state.json",
     ),
     (
         "ha_read.enabled",

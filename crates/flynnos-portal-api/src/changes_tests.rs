@@ -3,7 +3,7 @@
 use crate::changes::fixed::FixedChanges;
 use crate::test_support::{HOST, ORIGIN, Rig, get, phone, post, rq, send};
 use crate::{
-    ChangeRefusal, CommandEnvelope, CommandReply, Commands, DEFAULT_REASON, MAX_REASON_CHARS,
+    ChangeRefusal, CommandEnvelope, CommandReply, Commands, DEFAULT_REASON, MAX_REASON_CHARS, Mode,
     PeerAddr, StatusCode, router,
 };
 use axum::Router;
@@ -27,12 +27,19 @@ impl Commands for Runner {
             .lock()
             .unwrap()
             .push((who.writer_name().to_string(), who.role(), env));
-        let (status, body) = self
-            .fixed
+        let planning = self
+            .seen
             .lock()
             .unwrap()
-            .clone()
-            .unwrap_or((StatusCode::OK, json!({"ok": true, "applied": 1})));
+            .last()
+            .is_some_and(|s| s.2.mode == Mode::Plan);
+        let (status, body) = self.fixed.lock().unwrap().clone().unwrap_or_else(|| {
+            if planning {
+                (StatusCode::OK, json!({"ok": true, "plan_id": "pl-7"}))
+            } else {
+                (StatusCode::OK, json!({"ok": true, "applied": 1}))
+            }
+        });
         CommandReply { status, body }
     }
 }
@@ -128,7 +135,7 @@ async fn the_list_is_the_sources_answer_for_this_session_and_takes_no_query() {
 }
 
 #[tokio::test]
-async fn an_undo_is_checked_then_run_as_one_inline_undo_by_the_session_person() {
+async fn an_undo_is_checked_then_planned_and_applied_by_the_session_person() {
     let r = rigged().await;
     let resp = send(
         &r.app,
@@ -149,14 +156,22 @@ async fn an_undo_is_checked_then_run_as_one_inline_undo_by_the_session_person() 
         )]
     );
     let seen = r.run.seen.lock().unwrap();
-    assert_eq!(seen.len(), 1);
+    assert_eq!(seen.len(), 2);
     let (who, _role, env) = &seen[0];
     // who: the session's person; why: the default reason, recorded
     assert_eq!(who, "flynn");
+    assert_eq!(env.mode, Mode::Plan);
     assert_eq!(env.ops, [json!({"op": "undo", "receipt": "rc-4"})]);
     assert_eq!(env.reason.as_deref(), Some(DEFAULT_REASON));
     assert_eq!(env.idempotency_key, "undo-0000-0002");
     assert!(env.plan_id.is_none());
+    // then that plan, applied by the same person under the same key
+    let (who, _role, env) = &seen[1];
+    assert_eq!(who, "flynn");
+    assert_eq!(env.mode, Mode::Apply);
+    assert_eq!(env.plan_id.as_deref(), Some("pl-7"));
+    assert_eq!(env.reason.as_deref(), Some(DEFAULT_REASON));
+    assert_eq!(env.idempotency_key, "undo-0000-0002");
 }
 
 #[tokio::test]
@@ -173,7 +188,7 @@ async fn a_persons_own_reason_is_kept_and_a_long_one_is_refused() {
     b["reason"] = json!("x".repeat(MAX_REASON_CHARS + 1));
     let resp = send(&r.app, post("/api/v1/changes/undo", &b, Some(&r.cookie))).await;
     assert_eq!(resp.status, StatusCode::BAD_REQUEST);
-    assert_eq!(r.run.seen.lock().unwrap().len(), 1);
+    assert_eq!(r.run.seen.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]
