@@ -125,6 +125,8 @@ pub static PAGES: &[(&str, &str, &str)] = &[
     ("config-key", "flynnos.portal.terminal.host", include_str!("../../../docs/gem/config-key/flynnos.portal.terminal.host.md")),
     ("config-key", "flynnos.schema", include_str!("../../../docs/gem/config-key/flynnos.schema.md")),
     ("config-key", "flynnos.service", include_str!("../../../docs/gem/config-key/flynnos.service.md")),
+    ("config-key", "flynnosd.custody.checkpoint_every", include_str!("../../../docs/gem/config-key/flynnosd.custody.checkpoint_every.md")),
+    ("config-key", "flynnosd.custody.origin", include_str!("../../../docs/gem/config-key/flynnosd.custody.origin.md")),
     ("config-key", "flynnosd.data_dir", include_str!("../../../docs/gem/config-key/flynnosd.data_dir.md")),
     ("config-key", "flynnosd.device.arcade.backup_dir", include_str!("../../../docs/gem/config-key/flynnosd.device.arcade.backup_dir.md")),
     ("config-key", "flynnosd.device.arcade.backup_unit", include_str!("../../../docs/gem/config-key/flynnosd.device.arcade.backup_unit.md")),

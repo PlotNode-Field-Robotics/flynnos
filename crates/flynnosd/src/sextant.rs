@@ -121,7 +121,7 @@ pub fn prev_keys(sextant_dir: &Path) -> Vec<(String, String)> {
 
 /// Write `bytes` to `path` through a temporary file in the same directory,
 /// then rename, so a reader never sees half a file.
-fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let name = path
         .file_name()
@@ -328,6 +328,11 @@ impl Service {
     /// card key. Rules stay empty until the rule source exists.
     pub fn brief_cfg(&self) -> flynnos_mcp::brief::BriefCfg {
         self.brief.clone()
+    }
+
+    /// The loaded card key, if any (the custody checkpoints sign with it).
+    pub fn key(&self) -> Option<Arc<CardKey>> {
+        self.key.clone()
     }
 
     /// The loaded key's id, if any.

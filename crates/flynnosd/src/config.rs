@@ -58,6 +58,10 @@
 //! [records.rule_scopes]             # principal -> rule scopes (others get ["all"])
 //! desk-a = ["all", "pm"]
 //! code = ["all", "code"]
+//!
+//! [custody]                         # signed C2SP checkpoints of the chain (needs the card key)
+//! origin = "flynnos/disc"           # the log's name on every checkpoint and its key
+//! checkpoint_every = 1000           # records between checkpoints (and one a day regardless)
 //! ```
 
 use crate::logging::{Format, Level};
@@ -188,6 +192,24 @@ impl Records {
     }
 }
 
+/// `[custody]`: the signed checkpoints (FT-201). Every field has a default.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Custody {
+    /// The checkpoint origin, also the signed-note key name.
+    pub origin: String,
+    /// Records between two checkpoints (one a day is written regardless).
+    pub checkpoint_every: u32,
+}
+
+impl Default for Custody {
+    fn default() -> Custody {
+        Custody {
+            origin: crate::custody::DEFAULT_ORIGIN.to_string(),
+            checkpoint_every: crate::custody::DEFAULT_EVERY,
+        }
+    }
+}
+
 /// `[remote]`: the remote MCP endpoints (off unless the section is present
 /// and `enabled`). Checked as a whole when parsed: a bad client, a
 /// non-loopback listen address or a bad public URL refuses the config.
@@ -298,6 +320,13 @@ verify_on_start = true     # replay the whole hash chain at start
 # [records.rule_scopes]               # principal -> scopes; others get [\"all\"]
 # desk-a = [\"all\", \"pm\"]
 #
+# Custody: signed C2SP checkpoints of the chain under <data dir>/checkpoints,
+# signed with the card key (defaults shown). One every checkpoint_every
+# records and one a day regardless; `flynnosd verify` checks them all.
+# [custody]
+# origin = \"flynnos/disc\"            # the log's name; changing it starts a new key name
+# checkpoint_every = 1000
+#
 # [[remote.client]]
 # client_id = \"https://...\"          # the app's exact client id URL
 # name = \"Claude\"
@@ -368,6 +397,8 @@ pub struct Config {
     pub sextant: Sextant,
     /// `[records]`: checkpoints, rule scopes, who may update imports.
     pub records: Records,
+    /// `[custody]`: the signed C2SP checkpoints.
+    pub custody: Custody,
 }
 
 /// `[ssh]`. Paths default under `<data dir>/secrets/`.
@@ -410,6 +441,7 @@ impl Default for Config {
             ha_read: flynnos_ha_read::HaRead::default(),
             sextant: Sextant::default(),
             records: Records::default(),
+            custody: Custody::default(),
         }
     }
 }
@@ -829,6 +861,29 @@ fn records(mut t: toml::Table) -> Result<Records, ConfigError> {
     Ok(c)
 }
 
+fn custody(mut t: toml::Table) -> Result<Custody, ConfigError> {
+    let mut c = Custody::default();
+    if let Some(o) = string(&mut t, "origin", "custody.origin")? {
+        if !crate::custody::valid_origin(&o) {
+            return Err(invalid(
+                "custody.origin",
+                "a log name like example.org/log: up to 200 characters, no spaces, no +, not starting with flynnos-card",
+            ));
+        }
+        c.origin = o;
+    }
+    c.checkpoint_every = ranged(
+        &mut t,
+        "checkpoint_every",
+        "custody.checkpoint_every",
+        1,
+        10_000_000,
+        c.checkpoint_every,
+    )?;
+    no_leftovers(&t, "custody.")?;
+    Ok(c)
+}
+
 fn boolean(t: &mut toml::Table, key: &str, full: &str) -> Result<Option<bool>, ConfigError> {
     match t.remove(key) {
         None => Ok(None),
@@ -963,6 +1018,7 @@ impl Config {
         }
         c.sextant = sextant(section(&mut root, "sextant")?)?;
         c.records = records(section(&mut root, "records")?)?;
+        c.custody = custody(section(&mut root, "custody")?)?;
 
         // [[device]] is the device hub's own section; it checks its own keys
         if root.remove("device").is_some() {
@@ -1066,6 +1122,37 @@ mod tests {
         assert!(unknown("[log]\nno_such_key = 1"));
         assert!(unknown(
             "[remote]\npublic_url = \"https://m.example\"\nno_such_key = 1"
+        ));
+    }
+
+    #[test]
+    fn custody_defaults_and_limits() {
+        let c = Config::parse("").unwrap().custody;
+        assert_eq!(c, Custody::default());
+        assert_eq!(c.origin, "flynnos/disc");
+        assert_eq!(c.checkpoint_every, 1000);
+        let c = Config::parse("[custody]\norigin = \"log.example/a\"\ncheckpoint_every = 5\n")
+            .unwrap()
+            .custody;
+        assert_eq!(
+            (c.origin.as_str(), c.checkpoint_every),
+            ("log.example/a", 5)
+        );
+        for bad in [
+            "[custody]\norigin = \"\"",
+            "[custody]\norigin = \"a b\"",
+            "[custody]\norigin = \"a+b\"",
+            "[custody]\norigin = \"flynnos-card/1\"",
+            "[custody]\ncheckpoint_every = 0",
+        ] {
+            assert!(
+                matches!(Config::parse(bad), Err(ConfigError::Invalid { .. })),
+                "{bad}"
+            );
+        }
+        assert!(matches!(
+            Config::parse("[custody]\nevery = 3"),
+            Err(ConfigError::Unknown(_))
         ));
     }
 
