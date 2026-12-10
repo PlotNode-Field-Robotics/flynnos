@@ -317,7 +317,9 @@ mod tests {
         assert_eq!(parse_date("2027-13-01"), None);
         assert_eq!(parse_date("27-01-01"), None);
         assert_eq!(parse_date("2027-1-01x"), None);
-        assert_eq!(date_days("1970-01-01"), Some(0));
+        // expiry dates before 2000 are refused on purpose
+        assert_eq!(date_days("1970-01-01"), None);
+        assert_eq!(date_days("2000-01-01"), Some(10_957));
         assert_eq!(date_days("2000-03-01"), Some(11_017));
         assert_eq!(expiry_value("2027-01-31").as_deref(), Some("20270131"));
         assert_eq!(expiry_value("2027-02-30"), None);
