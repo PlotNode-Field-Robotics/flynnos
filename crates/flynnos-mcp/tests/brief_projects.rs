@@ -103,4 +103,18 @@ fn the_projects_list_keeps_its_row_cap() {
         brief["projects"].as_array().unwrap().len(),
         flynnos_mcp::brief::LIST_ROWS
     );
+    assert_eq!(brief["projects_total"], json!(25));
+}
+
+#[test]
+fn focus_by_name_finds_a_project() {
+    let core = core();
+    let id = make(
+        &core,
+        json!({"name":"Synthetic Rover","confirm":"confirmed"}),
+        "k-proj-f1",
+    );
+    let brief = call(&core, "brief", json!({"focus":"synthetic rover"}));
+    assert_eq!(brief["focus"]["id"], json!(id));
+    assert_eq!(brief["focus"]["kind"], json!("project"));
 }

@@ -344,6 +344,7 @@ struct Gathered {
     others: Vec<Value>,
     needs: Vec<(String, Value)>,
     projects: Vec<Value>,
+    projects_total: usize,
     focus: Option<(Value, Vec<Value>, Option<String>)>,
     decisions: Vec<Value>,
     changes: Value,
@@ -801,6 +802,7 @@ where
             o.push("github", gh);
         }
         o.push("projects", json!(g.projects));
+        o.push("projects_total", json!(g.projects_total));
         if let Some((row, items, _)) = &g.focus {
             o.push("focus", row.clone());
             o.push("focus_items", json!(items));
@@ -1257,6 +1259,7 @@ where
         // unconfirmed project (an agent's suggestion) waits for the owner, and
         // a project from before the field has none.
         let mut projects = Vec::new();
+        let mut projects_total = 0usize;
         for it in flynnos_projects::computed::projects(v).filter(|i| {
             i.closed.is_none()
                 && !matches!(
@@ -1265,6 +1268,10 @@ where
                 )
                 && i.fields.get("confirm").and_then(Value::as_str) != Some("unconfirmed")
         }) {
+            projects_total += 1;
+            if projects.len() >= LIST_ROWS {
+                continue;
+            }
             let progress = if schema.computes(&it.kind, "progress") {
                 schema.computed(v, it, now).get("progress").cloned()
             } else {
@@ -1272,9 +1279,6 @@ where
             };
             projects.push(json!({"id": id_str(self, v, it.id), "name": title_of(it),
                 "status": status_of(it), "progress": progress.unwrap_or(Value::Null)}));
-            if projects.len() >= LIST_ROWS {
-                break;
-            }
         }
 
         // focus: an id, or a name matched case-insensitively
@@ -1292,7 +1296,7 @@ where
                     };
                     v.items
                         .values()
-                        .filter(|i| !i.voided && listed(i))
+                        .filter(|i| !i.voided && (listed(i) || i.kind == "project"))
                         .filter(named)
                         .min_by_key(|i| (i.kind != "project", i.id))
                 });
@@ -1426,6 +1430,7 @@ where
             others,
             needs,
             projects,
+            projects_total,
             focus,
             decisions,
             changes,
