@@ -25,7 +25,7 @@ Links (FT-361): an item's `links` are the links it starts and `linked_from` the 
 
 `get {"ids":["@card"]}` returns the signed orientation card for your session (`card`), the current key's `kid` and `pubkey`, and `prev`, the public halves of replaced keys (empty when the server was not given any). With no good `session` the card has no session. The same document is served by `resources/read flynn://orientation/card` (optionally `?session=<handle>`).
 
-Portal links (FT-284): when the owner has configured the Portal origin (`FLYNNOS_PORTAL_ORIGIN`), each item `get` returns carries `url`, its permanent address `<origin>/i/<ID>`. It is built from the id alone, never carries a token or session, and is absent when no valid origin is set. Give it in a reply when you name the record.
+Portal links (FT-284): when the owner has configured the Portal origin (`[sextant].portal_origin`), each item `get` returns carries `url`, its permanent address `<origin>/i/<ID>`. It is built from the id alone, never carries a token or session, and is absent when no valid origin is set. Give it in a reply when you name the record.
 
 Every result of every tool ends with a separate last text block, the drift footer, for example `DISC:1254 · session:1250 · retractions:0 · safe:yes` (head marker, your session's cursor or `none`, open retractions, health). It grows only when relevant (`drift:`, `ack:`, `gate:`, `call brief`) and is at most 160 characters; humans and read-only callers, who never get sessions, are not told `call brief`; `structured_content` is unchanged.
 

@@ -106,6 +106,9 @@ pub struct BriefCfg {
     /// PERISCOPE's saved `state.json` (`[sextant].periscope_state`). When
     /// set and readable, `brief` shows its `github` block. `None`: off.
     pub periscope_state: Option<std::path::PathBuf>,
+    /// The Portal origin the MCP Apps cockpit links to
+    /// (`[sextant].portal_origin`, FT-477). `None`: no links.
+    pub portal_origin: Option<String>,
     /// Session handle to the model hash last sent to it (memory only: after a
     /// restart the model is simply sent again).
     model_sent: Arc<Mutex<HashMap<String, String>>>,
@@ -133,6 +136,7 @@ impl Default for BriefCfg {
             card_key: None,
             keys: crate::keyid::KeyTable::default(),
             periscope_state: None,
+            portal_origin: None,
             model_sent: Arc::default(),
             rules_sent: Arc::default(),
         }
