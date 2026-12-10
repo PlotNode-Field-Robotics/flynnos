@@ -523,4 +523,32 @@ pub const KEYS: &[(&str, &str)] = &[
         "ha_read.tile[].entities",
         "list of Home Assistant entity ids (like sensor.battery_percent), each a string or { id, label }; the allowlist, at most 8 per tile and 64 in all; none listed = the tile shows nothing",
     ),
+    (
+        "ha_read.meter[].entity",
+        "Home Assistant entity id (like sensor.pump_runtime), required: the counter to read; added to the allowlist; one entity feeds one meter",
+    ),
+    (
+        "ha_read.meter[].asset",
+        "asset id like AS-1, required: the asset that owns the meter (it must exist when a reading is written)",
+    ),
+    (
+        "ha_read.meter[].meter",
+        "string, required: the asset's meter name (a-z, 0-9 and -, up to 40), like runtime; the meter must already exist on the asset",
+    ),
+    (
+        "ha_read.meter[].unit",
+        "string, optional (up to 16 characters): the unit the readings are written in; must match the meter's unit, else the write is refused and the meter is parked",
+    ),
+    (
+        "ha_read.meter[].step",
+        "number above 0, default 1: the smallest rise over the last reading worth recording (in the meter's unit)",
+    ),
+    (
+        "ha_read.meter[].every_min",
+        "integer 15 to 10080, default 60: at most one reading per this many minutes",
+    ),
+    (
+        "ha_read.meter[].scale",
+        "decimal number above 0, default 1: Home Assistant's value times scale is the value in the meter's unit (seconds to hours: 0.000277778)",
+    ),
 ];

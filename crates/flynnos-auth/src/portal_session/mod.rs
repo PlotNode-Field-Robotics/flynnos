@@ -10,6 +10,7 @@
 //! - [`service`]: [`Portal`], every flow (sign in, enrol, add, sessions).
 //! - [`principal`]: who is asking, and the two route guards.
 //! - [`security`]: the security page's rows and the revoke actions.
+//! - [`step_up`]: a fresh passkey check that approves one action as Flynn.
 //!
 //! Invariants a reviewer should check (each has a test):
 //!
@@ -42,6 +43,10 @@
 //! 10. Revoking a passkey or an agent token needs a fresh passkey check bound
 //!     to the session; sign out everywhere needs only the cookie.
 //! 11. Nothing the security page returns is token-shaped ([`leak_scan`]).
+//! 12. A session is never the owner. A step-up ([`step_up`]) is a fresh,
+//!     single-use, user-verified assertion by the session's own passkey,
+//!     bound to one action's digest; it approves that action and nothing
+//!     else (FT-466).
 //!
 //! The HTTP stage must request attestation `"none"` and user verification
 //! `"required"` from the browser (see `flynnos-webauthn`), and pass Caddy's
@@ -51,6 +56,7 @@ pub mod model;
 pub mod principal;
 pub mod security;
 pub mod service;
+pub mod step_up;
 pub mod store;
 
 pub use model::{EnrolLink, LinkKind, Passkey, PortalState, Session};
@@ -62,6 +68,7 @@ pub use service::{
     AssertionAnswer, Authenticated, OwnerPath, Portal, PortalConfig, PortalError,
     RegistrationAnswer, SignedIn, client_key,
 };
+pub use step_up::{STEP_UP_TTL_MS, StepUp};
 pub use store::PortalStore;
 
 /// The session cookie's name. The `__Host-` prefix makes browsers require
