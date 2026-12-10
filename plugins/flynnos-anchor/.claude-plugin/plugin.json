@@ -1,0 +1,7 @@
+{
+  "name": "flynnos-anchor",
+  "version": "0.1.0",
+  "description": "Keeps a Claude Code session oriented to FlynnOS: reminds the agent to call brief at session start, after compaction and in every subagent. This plugin does NOT install its binary: build flynnos-anchor (cargo install --path crates/flynnos-anchor) and put it on PATH, or copy it to this plugin's bin/ folder. Without it the hooks say so at each start. See README.md.",
+  "license": "MIT OR Apache-2.0",
+  "keywords": ["flynnos", "hooks", "orientation"]
+}

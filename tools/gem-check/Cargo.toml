@@ -22,6 +22,7 @@ portal-live = { path = "../../crates/portal-live" }
 flynnos-bridge = { path = "../../crates/flynnos-bridge" }
 # the flynnos-periscope commands (core only, no `service` feature)
 flynnos-periscope = { path = "../../crates/flynnos-periscope" }
+flynnos-anchor = { path = "../../crates/flynnos-anchor" }
 flynnos-exam = { path = "../../crates/flynnos-exam" }
 # the flynnos-copy pin commands
 flynnos-copy = { path = "../../crates/flynnos-copy" }
