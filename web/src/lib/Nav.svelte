@@ -16,8 +16,10 @@
 
   let { variant }: { variant: 'sidebar' | 'bar' } = $props();
 
-  // the Security page and the decision register live under More, so More stays lit there
-  const current = $derived(route.view === 'security' || route.view === 'decisions' ? 'more' : route.view);
+  // the Security, decision register and GitHub pages live under More, so More stays lit there
+  const current = $derived(
+    route.view === 'security' || route.view === 'decisions' || route.view === 'github' ? 'more' : route.view,
+  );
 
   // Light as status (FT-263): the edge, the words and the badge all follow the
   // same real answer. The edge flashes once when that answer changes, and never

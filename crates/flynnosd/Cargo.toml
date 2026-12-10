@@ -14,6 +14,8 @@ disc-store-file = { path = "../disc-store-file" }
 flynnos-platform = { path = "../flynnos-platform" }
 # The kernel: flynnosd opens the store through it and never writes itself.
 flynnos-items = { path = "../flynnos-items" }
+# The item page reads attachment links (a workspace crate, no new outside code).
+flynnos-links = { path = "../flynnos-links" }
 flynnos-tron = { path = "../flynnos-tron" }
 # I/O TOWER: the shared log feed (M-2). Its journald and usb adapters start
 # here when the machine has them.
@@ -45,6 +47,9 @@ flynnos-ha-export = { path = "../flynnos-ha-export" }
 flynnos-ha-read = { path = "../flynnos-ha-read" }
 # The Portal's API listener: /api/v1 and /events (`[portal]`, off by default).
 flynnos-portal-api = { path = "../flynnos-portal-api" }
+# The Portal's GitHub screen reads PERISCOPE's saved state through its own
+# view (the same state `brief` reads). A workspace crate, no new outside code.
+flynnos-periscope = { path = "../flynnos-periscope" }
 # `verify` reads the blob store's layout (BlobStore::path_in, BlobId) so the
 # nightly check hashes exactly the files upload wrote. Already in the tree
 # through flynnos-mcp, so no new crate.
