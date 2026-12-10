@@ -143,6 +143,8 @@ pub struct ApiState {
     pub(crate) home: Option<Arc<dyn crate::home::HomeSource>>,
     /// Checkpoints and open loops behind `GET /api/v1/loops` (`None`: 501 after the gate).
     pub(crate) loops: Option<Arc<dyn crate::loops::LoopsSource>>,
+    /// GitHub status from PERISCOPE behind `GET /api/v1/github` (`None`: 501).
+    pub(crate) github: Option<Arc<dyn crate::github::GithubSource>>,
     /// One item for `GET /api/v1/items/{id}` (`None`: 501 after the gate).
     pub(crate) items: Option<Arc<dyn crate::item::ItemSource>>,
     hub: Arc<Hub>,
@@ -172,6 +174,7 @@ impl ApiState {
             tiles: None,
             home: None,
             loops: None,
+            github: None,
             items: None,
             hub,
             build,
@@ -210,6 +213,12 @@ impl ApiState {
     /// Where `GET /api/v1/tiles` reads the Home tiles from.
     pub fn with_tiles(mut self, tiles: Arc<dyn crate::tiles::TileSource>) -> ApiState {
         self.tiles = Some(tiles);
+        self
+    }
+
+    /// Where `GET /api/v1/github` reads PERISCOPE's GitHub status from.
+    pub fn with_github(mut self, github: Arc<dyn crate::github::GithubSource>) -> ApiState {
+        self.github = Some(github);
         self
     }
 
@@ -284,6 +293,8 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/home/health", any(crate::home::health))
         // checkpoints and open loops per project (stage 6): read only
         .route("/api/v1/loops", any(crate::loops::loops))
+        // GitHub status (stage 6): same gate, read only
+        .route("/api/v1/github", any(crate::github::github))
         // the item page (stage 5): one item, same gate, read only
         .route("/api/v1/items/{id}", any(crate::item::item))
         .route("/api/v1", any(gated_unknown))

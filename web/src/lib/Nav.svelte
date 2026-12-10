@@ -17,7 +17,9 @@
   let { variant }: { variant: 'sidebar' | 'bar' } = $props();
 
   // the Security page lives under More, so More stays lit there
-  const current = $derived(route.view === 'security' || route.view === 'loops' ? 'more' : route.view);
+  const current = $derived(
+    route.view === 'security' || route.view === 'loops' || route.view === 'github' ? 'more' : route.view,
+  );
 
   // Light as status (FT-263): the edge, the words and the badge all follow the
   // same real answer. The edge flashes once when that answer changes, and never

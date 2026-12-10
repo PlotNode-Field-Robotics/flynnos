@@ -39,6 +39,9 @@ export interface MockState {
   /** The body and status GET /tiles answers with. */
   tiles: unknown;
   tilesStatus: number;
+  /** The body and status GET /github answers with. */
+  github: unknown;
+  githubStatus: number;
   /** What /api/v1/home answers (synthetic data). */
   home: HomeMock;
   /** The body and status GET /loops answers with (synthetic checkpoints and loops). */
@@ -247,6 +250,9 @@ export function newState(over: Partial<MockState> = {}): MockState {
       tiles: [],
     },
     tilesStatus: 200,
+    // nothing set up: the server's answer when no PERISCOPE state is named
+    github: { configured: false, reported: false, stale: false, now_ms: T0, repos: [], errors: [] },
+    githubStatus: 200,
     home: newHome(),
     loops: newLoops(),
     loopsStatus: 200,
@@ -440,6 +446,9 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
       case 'GET /loops':
         if (await deny()) return;
         return json(route, state.loopsStatus, state.loops);
+      case 'GET /github':
+        if (await deny()) return;
+        return json(route, state.githubStatus, state.github);
       case 'GET /auth/security':
         if (await deny()) return;
         return json(route, 200, { passkeys: state.passkeys, sessions: state.sessions, tokens: state.tokens });
