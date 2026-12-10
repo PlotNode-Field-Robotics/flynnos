@@ -142,11 +142,9 @@ pub fn check_line(raw: &[u8]) -> Result<String, String> {
         if c == '\n' || c == '\r' || c == '\u{2028}' || c == '\u{2029}' {
             return Err(bad("one line only"));
         }
-        if c.is_control()
-            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
-        {
-            return Err(bad("the input is not plain text"));
-        }
+    }
+    if !flynnos_links::display_text_ok(text) {
+        return Err(bad("the input is not plain text"));
     }
     let text = text.trim();
     if text.is_empty() {
@@ -429,6 +427,8 @@ mod tests {
             (b"\xff\xfe\x00binary", "not plain text"),
             ("a\u{202e}b".as_bytes(), "not plain text"),
             ("a\u{2028}b".as_bytes(), "one line only"),
+            ("a\u{200f}b".as_bytes(), "not plain text"),
+            ("a\u{e0049}b".as_bytes(), "not plain text"),
         ] {
             let e = check_line(raw).unwrap_err();
             assert!(e.contains(why), "{raw:?}: {e}");
