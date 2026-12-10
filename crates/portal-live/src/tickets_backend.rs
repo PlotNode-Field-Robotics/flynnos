@@ -163,7 +163,21 @@ pub struct McpTickets {
     /// Set when the server refused a write as `read_only`.
     read_only: Arc<AtomicBool>,
     today: Mutex<String>,
+    /// Saved views, kept on this Mac (the server has no such ops yet).
+    saved: crate::saved_views::ViewStore,
+    /// Plans made here for view ops, by id.
+    local_plans: Vec<LocalPlan>,
+    next_local: u64,
 }
+
+/// A plan made here for view ops: its id, the ops as planned, when it lapses.
+struct LocalPlan {
+    id: String,
+    ops: Vec<crate::saved_views::ViewOp>,
+    until: std::time::Instant,
+}
+
+const LOCAL_PLAN_SECS: u64 = 600;
 
 impl McpTickets {
     pub fn new(spec: CommandSpec) -> McpTickets {
@@ -172,7 +186,17 @@ impl McpTickets {
             client: None,
             read_only: Arc::new(AtomicBool::new(false)),
             today: Mutex::new(String::new()),
+            saved: crate::saved_views::ViewStore::open(crate::saved_views::default_path()),
+            local_plans: Vec::new(),
+            next_local: 1,
         }
+    }
+
+    /// Keeps the saved views in this file (tests; PORTAL uses the config folder).
+    #[doc(hidden)]
+    pub fn with_views_file(mut self, path: Option<std::path::PathBuf>) -> McpTickets {
+        self.saved = crate::saved_views::ViewStore::open(path);
+        self
     }
 
     /// One raw tool call on this link (for tests and tooling).
@@ -739,13 +763,11 @@ fn op_json(op: &Op) -> Res<Value> {
             set("expected_version", json!(vtok(*version)));
             set("answer", json!(answer));
         }
-        // ARCADE has no saved-view ops yet (spec 8.1 lists them, the service
-        // does not): refuse here, in words, rather than send an op it can only
-        // call an invalid argument.
+        // saved views are kept on this Mac (saved_views.rs), never sent
         Op::SaveView { .. } | Op::DeleteView { .. } => {
             return Err(BackendError::new(
-                "unsupported",
-                "saved views are not on this server yet; the built-in views still work",
+                "internal",
+                "a saved-view op reached the server path",
             ));
         }
         Op::Undo { receipt } => {
@@ -1320,7 +1342,8 @@ impl TicketsBackend for McpTickets {
     }
 
     fn views(&mut self) -> Res<Vec<SavedView>> {
-        Ok(vec![
+        self.saved.reload();
+        let mut v = vec![
             builtin("inbox", "inbox", &[("lane", "ideas")]),
             builtin("ready", "ready", &[("ready", "true")]),
             builtin("overdue", "overdue", &[("overdue", "true")]),
@@ -1329,7 +1352,9 @@ impl TicketsBackend for McpTickets {
                 "waiting on Flynn",
                 &[("lane", "needs_flynn")],
             ),
-        ])
+        ];
+        v.extend(self.saved.list().iter().cloned());
+        Ok(v)
     }
 
     fn capture(&mut self, subjects: &[String], key: &str) -> Res<Receipt> {
@@ -1481,12 +1506,113 @@ impl TicketsBackend for McpTickets {
     }
 
     fn plan(&mut self, ops: &[Op]) -> Res<Plan> {
+        let is_view = |o: &Op| matches!(o, Op::SaveView { .. } | Op::DeleteView { .. });
+        if ops.iter().any(is_view) {
+            if !ops.iter().all(is_view) {
+                return Err(BackendError::new(
+                    "unsupported",
+                    "saved views are kept on this Mac: change them on their own",
+                ));
+            }
+            let now = std::time::Instant::now();
+            self.local_plans.retain(|p| p.until > now);
+            self.saved.reload();
+            let mut preview = Vec::new();
+            let mut planned = Vec::new();
+            for o in ops {
+                match o {
+                    Op::SaveView {
+                        name,
+                        query,
+                        shared,
+                        ..
+                    } => {
+                        preview.push(format!("save view {name}"));
+                        planned.push(crate::saved_views::ViewOp::Save {
+                            name: name.clone(),
+                            query: query.clone(),
+                            shared: *shared,
+                            expect: self.saved.version_of_name(name),
+                        });
+                    }
+                    Op::DeleteView { id, version, .. } => {
+                        let name = self
+                            .saved
+                            .find(id)
+                            .map_or_else(|| id.clone(), |v| v.name.clone());
+                        preview.push(format!("delete view {name}"));
+                        planned.push(crate::saved_views::ViewOp::Delete {
+                            id: id.clone(),
+                            expect: *version,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            // ids only ever count up, so a lapsed or applied plan's id is never reused
+            let plan_id = format!("local-{}", self.next_local);
+            self.next_local += 1;
+            self.local_plans.push(LocalPlan {
+                id: plan_id.clone(),
+                ops: planned,
+                until: now + Duration::from_secs(LOCAL_PLAN_SECS),
+            });
+            return Ok(Plan {
+                plan_id,
+                expires_in_s: LOCAL_PLAN_SECS as u32,
+                preview,
+                ..Plan::default()
+            });
+        }
         let ops: Vec<Value> = ops.iter().map(op_json).collect::<Res<_>>()?;
         let b = self.call("plan", json!({"ops": ops}))?;
         Ok(plan_of(&b))
     }
 
     fn apply(&mut self, plan_id: &str, key: &str) -> Res<Receipt> {
+        if plan_id.starts_with("local-") {
+            let now = std::time::Instant::now();
+            let Some(i) = self.local_plans.iter().position(|p| p.id == plan_id) else {
+                return Err(BackendError::new(
+                    "not_found",
+                    "that plan is gone or was already applied; make the change again",
+                ));
+            };
+            let plan = self.local_plans.remove(i);
+            if plan.until <= now {
+                return Err(BackendError::new(
+                    "expired",
+                    "that plan lapsed; make the change again",
+                ));
+            }
+            let done = self.saved.apply(&plan.ops).map_err(|e| {
+                let code = if e.starts_with("conflict") {
+                    "conflict"
+                } else {
+                    "invalid_argument"
+                };
+                BackendError::new(code, &e)
+            })?;
+            let mut created = Vec::new();
+            let mut said = Vec::new();
+            for d in done {
+                match d {
+                    crate::saved_views::Done::Saved { id, name } => {
+                        said.push(format!("saved view {name}"));
+                        created.push(id);
+                    }
+                    crate::saved_views::Done::Deleted { name } => {
+                        said.push(format!("deleted view {name}"));
+                    }
+                }
+            }
+            return Ok(Receipt {
+                id: format!("rc-{plan_id}"),
+                summary: said.join(", "),
+                created,
+                undoable: false,
+            });
+        }
         let b = self.call("apply", json!({"plan_id": plan_id, "idempotency_key": key}))?;
         Ok(receipt_of(&b, "applied", true))
     }
@@ -1730,5 +1856,107 @@ mod tests {
         assert_eq!(e.overlap[0].field, "priority");
         assert_eq!(e.overlap[0].current, "urgent");
         assert_eq!(e.overlap[0].at, "15:40");
+    }
+}
+
+#[cfg(test)]
+mod saved_view_tests {
+    use super::*;
+
+    fn backend(name: &str) -> (McpTickets, std::path::PathBuf) {
+        let d = std::env::temp_dir().join(format!("portal-sv-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let p = d.join("saved-views.json");
+        let spec = CommandSpec {
+            program: "/nonexistent/flynnos-mcp".into(),
+            args: vec![],
+        };
+        (McpTickets::new(spec).with_views_file(Some(p.clone())), p)
+    }
+
+    fn save(name: &str) -> Op {
+        Op::SaveView {
+            name: name.into(),
+            query: Query::default(),
+            shared: false,
+            reason: None,
+        }
+    }
+
+    #[test]
+    fn a_saved_view_is_planned_and_applied_here_and_listed() {
+        let (mut b, p) = backend("a");
+        // no server is needed: the link is never opened
+        let plan = b.plan(&[save("my tasks")]).unwrap();
+        assert_eq!(plan.preview, ["save view my tasks"]);
+        assert!(!plan.needs_preview());
+        let rc = b.apply(&plan.plan_id, "k1").unwrap();
+        assert_eq!(rc.created, ["VW-1"]);
+        let views = b.views().unwrap();
+        assert!(
+            views
+                .iter()
+                .any(|v| v.id == "VW-1" && v.name == "my tasks" && !v.builtin)
+        );
+        assert!(views.iter().any(|v| v.builtin), "the built-ins stay");
+        // it outlives the backend
+        let (c, _) = (
+            McpTickets::new(CommandSpec {
+                program: "x".into(),
+                args: vec![],
+            })
+            .with_views_file(Some(p.clone())),
+            (),
+        );
+        let mut c = c;
+        assert!(c.views().unwrap().iter().any(|v| v.name == "my tasks"));
+        // and deletes
+        let plan = b
+            .plan(&[Op::DeleteView {
+                id: "VW-1".into(),
+                version: 1,
+                reason: None,
+            }])
+            .unwrap();
+        assert_eq!(plan.preview, ["delete view my tasks"]);
+        b.apply(&plan.plan_id, "k2").unwrap();
+        assert!(!b.views().unwrap().iter().any(|v| v.id == "VW-1"));
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn local_plan_ids_are_never_reused_and_an_applied_plan_is_gone() {
+        let (mut b, p) = backend("ids");
+        let a = b.plan(&[save("a")]).unwrap().plan_id;
+        let bb = b.plan(&[save("b")]).unwrap().plan_id;
+        b.apply(&a, "k").unwrap();
+        let c = b.plan(&[save("c")]).unwrap().plan_id;
+        assert!(c != bb && c != a, "{a} {bb} {c}");
+        // applying c saves c, not b
+        b.apply(&c, "k").unwrap();
+        let names: Vec<String> = b.views().unwrap().into_iter().map(|v| v.name).collect();
+        assert!(names.contains(&"c".to_string()) && names.contains(&"a".to_string()));
+        assert!(!names.contains(&"b".to_string()));
+        // a plan applies once
+        assert!(b.apply(&a, "k").is_err());
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn a_view_op_mixed_with_a_server_op_is_refused_in_words() {
+        let (mut b, p) = backend("m");
+        let mixed = [
+            save("x"),
+            Op::Close {
+                id: "FT-1".into(),
+                version: 1,
+                status: None,
+                resolution: "done".into(),
+                reason: None,
+            },
+        ];
+        let e = b.plan(&mixed).unwrap_err();
+        assert!(e.to_string().contains("on their own"), "{e}");
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 }

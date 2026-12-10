@@ -428,11 +428,12 @@ impl State {
             }
             Committed::Preview(_) => msg("saving a view needs no preview"),
             Committed::Failed(e) => {
+                self.last = Last::Failed(e.clone());
                 self.modal = Modal::SaveView {
                     input: name,
-                    error: Some(e),
+                    error: Some(e.clone()),
                 };
-                LensOutcome::None
+                msg(e)
             }
         }
     }
