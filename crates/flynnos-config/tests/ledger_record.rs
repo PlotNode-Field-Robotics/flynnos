@@ -340,9 +340,27 @@ fn the_owner_socket_client_sends_the_checkpoint_and_reads_the_answer() {
             .unwrap()
             .contains("because")
     );
+    // the service runs as its own user: new() trusts the data dir's owner
+    // (here, this test's uid), so the same socket records through new()
+    assert_eq!(
+        OwnerSocket::new(data.clone()).owner_uid,
+        flynnos_mcp::hub::euid()
+    );
     // nobody listening: an error, which stops the apply
     let none = OwnerSocket::new(t.path("nothing")).record(&c).unwrap_err();
     assert!(none.contains("cannot look at"), "{none}");
+}
+
+#[test]
+fn a_linked_or_missing_data_dir_trusts_no_one() {
+    let t = Tmp::new();
+    let real = t.path("real");
+    std::fs::create_dir_all(&real).unwrap();
+    let link = t.path("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    assert_eq!(OwnerSocket::new(link).owner_uid, u32::MAX);
+    assert_eq!(OwnerSocket::new(t.path("missing")).owner_uid, u32::MAX);
+    assert_eq!(OwnerSocket::new(real).owner_uid, flynnos_mcp::hub::euid());
 }
 
 #[test]

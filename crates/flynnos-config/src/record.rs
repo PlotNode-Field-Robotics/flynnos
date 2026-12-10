@@ -166,19 +166,30 @@ pub fn recording_required(is_root_linux: bool, paths: &[&Path]) -> bool {
     is_root_linux || paths.iter().any(|p| p.starts_with("/etc/flynnos"))
 }
 
-/// Records through flynnosd's owner socket (local root only).
+/// Records through flynnosd's owner socket (local root only: the service
+/// checks the caller's uid on its side).
 #[derive(Clone, Debug)]
 pub struct OwnerSocket {
     /// The service's data dir (the ledger's folder).
     pub data: PathBuf,
     /// The uid the socket and its folder must belong to, and the peer must
-    /// be: 0 for real use (tests name their own uid).
+    /// be: the service's own user, the owner of its data dir (tests name
+    /// their own uid).
     pub owner_uid: u32,
 }
 
 impl OwnerSocket {
+    /// The trusted uid is whoever owns the data dir: flynnosd runs as its own
+    /// service user (not root), so its socket belongs to that user. The data
+    /// dir comes from root's config; a link or an unreadable dir trusts no
+    /// one (u32::MAX), so the record fails before anything is written.
     pub fn new(data: PathBuf) -> OwnerSocket {
-        OwnerSocket { data, owner_uid: 0 }
+        use std::os::unix::fs::MetadataExt;
+        let owner_uid = match std::fs::symlink_metadata(&data) {
+            Ok(m) if m.is_dir() => m.uid(),
+            _ => u32::MAX,
+        };
+        OwnerSocket { data, owner_uid }
     }
 }
 
