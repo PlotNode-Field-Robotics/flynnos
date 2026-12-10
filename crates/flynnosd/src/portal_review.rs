@@ -117,8 +117,14 @@ fn unconfirmed_assets(v: &View, schema: &dyn Schema, _now: i64) -> Vec<Card> {
                 .map(|t| clip(t, 80));
             // asked, and nothing has changed since: waiting on an agent
             let asked = v.comments.get(n).is_some_and(|cs| {
-                cs.iter()
-                    .any(|c| c.body.starts_with(ASK_PREFIX) && c.meta.t >= it.updated.t)
+                cs.iter().any(|c| {
+                    // only Flynn's own ask counts: the Portal writer on a
+                    // portal session, never another comment with the prefix
+                    c.body.starts_with(ASK_PREFIX)
+                        && c.meta.agent == "flynn"
+                        && c.meta.session.starts_with("portal:")
+                        && c.meta.t >= it.updated.t
+                })
             });
             Card {
                 json: json!({
@@ -346,6 +352,28 @@ mod tests {
         let s = stack(&t);
         assert_eq!(ids(&s), vec![c, b, a]);
         assert_eq!(s["asked"], 0);
+    }
+
+    #[test]
+    fn an_agent_comment_with_the_ask_prefix_does_not_mark_a_card() {
+        let (t, _clock) = tron();
+        let a = import(&t, "dev-1", "Synthetic one", "key-rv-0040");
+        t.apply_inline(
+            &agent(),
+            &json!([{"op": "comment", "id": a, "body": format!("{ASK_PREFIX}faked")}]),
+            "key-rv-0041",
+        )
+        .unwrap();
+        // a person on the MCP door (not the Portal) is not the Portal writer either
+        t.apply_inline(
+            &Principal::human("flynn", "mcp-s1"),
+            &json!([{"op": "comment", "id": a, "body": format!("{ASK_PREFIX}also faked")}]),
+            "key-rv-0042",
+        )
+        .unwrap();
+        let s = stack(&t);
+        assert_eq!(s["asked"], 0);
+        assert_eq!(s["items"][0]["asked"], false);
     }
 
     #[test]

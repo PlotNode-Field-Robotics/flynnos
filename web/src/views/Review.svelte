@@ -60,7 +60,11 @@
       if (e.code === 'not_permitted') {
         return action === 'undo'
           ? 'That cannot be undone any more. Nothing changed.'
-          : 'The ledger would not take that confirm: it confirms a guess only when it was assessed at 90% or more, or by the owner. Nothing changed. You can reject it, or ask for a better check.';
+          : action === 'confirm'
+            ? 'The ledger would not take that confirm: it confirms a guess only when it was assessed at 90% or more, or by the owner. Nothing changed. You can reject it, or ask for a better check.'
+            : action === 'reject'
+              ? 'The ledger would not take that reject. Nothing changed. You can ask about it instead.'
+              : 'The ledger would not take that question. Nothing changed.';
       }
       if (e.code === 'illegal_state' || e.code === 'not_supported') return 'That cannot be undone any more. Nothing changed.';
       if (e.code === 'not_found') return 'That is already gone. Showing the latest.';
