@@ -340,27 +340,73 @@ fn the_owner_socket_client_sends_the_checkpoint_and_reads_the_answer() {
             .unwrap()
             .contains("because")
     );
-    // the service runs as its own user: new() trusts the data dir's owner
-    // (here, this test's uid), so the same socket records through new()
-    assert_eq!(
-        OwnerSocket::new(data.clone()).owner_uid,
-        flynnos_mcp::hub::euid()
-    );
     // nobody listening: an error, which stops the apply
     let none = OwnerSocket::new(t.path("nothing")).record(&c).unwrap_err();
     assert!(none.contains("cannot look at"), "{none}");
 }
 
 #[test]
-fn a_linked_or_missing_data_dir_trusts_no_one() {
+fn a_linked_missing_or_user_controlled_data_dir_trusts_no_one() {
+    use flynnos_config::record::trusted_owner;
     let t = Tmp::new();
     let real = t.path("real");
     std::fs::create_dir_all(&real).unwrap();
     let link = t.path("link");
     std::os::unix::fs::symlink(&real, &link).unwrap();
-    assert_eq!(OwnerSocket::new(link).owner_uid, u32::MAX);
+    // a temp dir sits under folders root does not control alone (/tmp is
+    // world-writable; $TMPDIR is the user's), so new() trusts no one there:
+    // `sudo flynnos apply --ledger-data ~/fake` cannot fake the record
+    assert_eq!(OwnerSocket::new(real.clone()).owner_uid, u32::MAX);
+    assert_eq!(OwnerSocket::new(link.clone()).owner_uid, u32::MAX);
     assert_eq!(OwnerSocket::new(t.path("missing")).owner_uid, u32::MAX);
-    assert_eq!(OwnerSocket::new(real).owner_uid, flynnos_mcp::hub::euid());
+    assert_eq!(OwnerSocket::new("relative/dir".into()).owner_uid, u32::MAX);
+    // a missing dir or a link is refused whoever "root" is
+    let me = flynnos_mcp::hub::euid();
+    let top = t.path("");
+    assert_eq!(trusted_owner(&link, me, &top), None);
+    assert_eq!(trusted_owner(&t.path("missing"), me, &top), None);
+}
+
+/// The ancestor rule, on a tree this test owns end to end (it plays root).
+#[test]
+fn the_data_dirs_owner_is_trusted_only_under_root_controlled_folders() {
+    use flynnos_config::record::trusted_owner;
+    use std::os::unix::fs::PermissionsExt;
+    let t = Tmp::new();
+    let me = flynnos_mcp::hub::euid();
+    let top = t.path("top");
+    let lib = top.join("lib");
+    let data = lib.join("flynnos");
+    std::fs::create_dir_all(&data).unwrap();
+    let mode = |d: &std::path::Path, m: u32| {
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(m)).unwrap()
+    };
+    mode(&top, 0o755);
+    mode(&lib, 0o755);
+    mode(&data, 0o700);
+    // root-controlled chain: the data dir's owner is trusted
+    assert_eq!(trusted_owner(&data, me, &top), Some(me));
+    // a group-writable folder in the chain: no one
+    mode(&lib, 0o775);
+    assert_eq!(trusted_owner(&data, me, &top), None);
+    // world-writable top (like /tmp): no one
+    mode(&lib, 0o755);
+    mode(&top, 0o777);
+    assert_eq!(trusted_owner(&data, me, &top), None);
+    mode(&top, 0o755);
+    // a chain owned by someone other than "root": no one
+    assert_eq!(trusted_owner(&data, me.wrapping_add(1), &top), None);
+    // outside the top, or the top itself: no one
+    assert_eq!(trusted_owner(&top, me, &top), None);
+    assert_eq!(trusted_owner(&t.path("elsewhere"), me, &top), None);
+    // a link in the chain: no one
+    let other = t.path("other");
+    std::fs::create_dir_all(other.join("flynnos")).unwrap();
+    std::os::unix::fs::symlink(&other, top.join("via")).unwrap();
+    assert_eq!(
+        trusted_owner(&top.join("via").join("flynnos"), me, &top),
+        None
+    );
 }
 
 #[test]

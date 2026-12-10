@@ -180,17 +180,46 @@ pub struct OwnerSocket {
 
 impl OwnerSocket {
     /// The trusted uid is whoever owns the data dir: flynnosd runs as its own
-    /// service user (not root), so its socket belongs to that user. The data
-    /// dir comes from root's config; a link or an unreadable dir trusts no
-    /// one (u32::MAX), so the record fails before anything is written.
+    /// service user (not root), so its socket belongs to that user.
+    ///
+    /// The data dir can come from a command-line flag, so its owner is only
+    /// trusted when root controls the whole path above it: every ancestor
+    /// from `/` down is a real directory owned by root and not writable by
+    /// group or others. Otherwise (a dir under someone's home, under /tmp,
+    /// a link, missing) it trusts no one (u32::MAX) and the record fails
+    /// before anything is written. `/var/lib/flynnos` under root's 0755
+    /// `/var/lib` passes.
     pub fn new(data: PathBuf) -> OwnerSocket {
-        use std::os::unix::fs::MetadataExt;
-        let owner_uid = match std::fs::symlink_metadata(&data) {
-            Ok(m) if m.is_dir() => m.uid(),
-            _ => u32::MAX,
-        };
+        let owner_uid = trusted_owner(&data, 0, Path::new("/")).unwrap_or(u32::MAX);
         OwnerSocket { data, owner_uid }
     }
+}
+
+/// The owner of `data` when it is a real directory and every ancestor from
+/// `top` (included) down is a real directory owned by `root_uid` and not
+/// group- or other-writable. `data` must be absolute and under `top`. Real
+/// use passes uid 0 and `/`; tests pass their own uid and a temp folder.
+pub fn trusted_owner(data: &Path, root_uid: u32, top: &Path) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    if !data.is_absolute() || !data.starts_with(top) || data == top {
+        return None;
+    }
+    let me = std::fs::symlink_metadata(data).ok()?;
+    if !me.is_dir() {
+        return None;
+    }
+    let mut cur = data.parent();
+    while let Some(dir) = cur {
+        let m = std::fs::symlink_metadata(dir).ok()?;
+        if !m.is_dir() || m.uid() != root_uid || m.mode() & 0o022 != 0 {
+            return None;
+        }
+        if dir == top {
+            return Some(me.uid());
+        }
+        cur = dir.parent();
+    }
+    None
 }
 
 impl Recorder for OwnerSocket {
