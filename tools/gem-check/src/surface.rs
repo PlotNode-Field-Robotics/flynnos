@@ -520,7 +520,7 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
     (
         "more",
         "/more",
-        "More: this build, install, and the way to Security",
+        "More: this build, install, and the way to Views, Security and GitHub",
     ),
     (
         "signin",
@@ -536,6 +536,11 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
         "security",
         "/security",
         "Passkeys, signed-in devices and agent tokens; revoke; sign out",
+    ),
+    (
+        "github",
+        "/github",
+        "GitHub status from PERISCOPE: open pull requests, runs and red main branches, read only",
     ),
     (
         "item",

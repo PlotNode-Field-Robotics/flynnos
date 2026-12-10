@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! -> {"v":1,"op":"hello"}
-//! <- {"v":1,"pdfium_id":"…"|null,"deriver_version":2}
+//! <- {"v":1,"pdfium_id":"…"|null,"deriver_version":3}
 //! -> {"v":1,"op":"preview","media":"image/png"}   + fd
 //! <- {"v":1,"result":{…},"jail":{…}}               (or result.kind "failed")
 //! ```
