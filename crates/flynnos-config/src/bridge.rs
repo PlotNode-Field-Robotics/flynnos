@@ -19,6 +19,10 @@
 //! whose options lack `restrict` is a warning, since without `restrict` the
 //! key could forward to the ledger socket and leave its list out.
 //!
+//! `crate::keys` adds the key limits to that read (FT-191): a managed line
+//! without `from=`, with a `from=` outside `[ssh] allowed_from`, or a worker
+//! key past or near its end date is a warning.
+//!
 //! `--live` also starts each entry's exact command and does the MCP
 //! handshake, and says in plain words why it failed when it does.
 //!
@@ -682,7 +686,7 @@ pub fn render(f: &[Finding]) -> (String, u8) {
 /// The options field of an `authorized_keys` line: everything before the
 /// first space that is not inside quotes, or `None` when the line starts
 /// with the key type (no options).
-fn key_options(line: &str) -> Option<&str> {
+pub(crate) fn key_options(line: &str) -> Option<&str> {
     let mut quoted = false;
     let mut esc = false;
     let mut end = line.len();
@@ -705,7 +709,7 @@ fn key_options(line: &str) -> Option<&str> {
 }
 
 /// One option split at commas outside quotes: `(name lower-case, value)`.
-fn split_options(opts: &str) -> Vec<(String, String)> {
+pub(crate) fn split_options(opts: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quoted = false;
@@ -794,6 +798,16 @@ pub fn authorized_keys_findings(text: &str) -> Vec<Finding> {
 
 /// `flynnos bridge doctor [--live]`.
 pub fn doctor(home: &Path, run_live: bool) -> (String, u8) {
+    doctor_with(home, run_live, None)
+}
+
+/// `doctor`, plus the key limits (`from=`, expiry; FT-191). `Some(Err)` is
+/// the reason the service config could not be read: it becomes one warning.
+pub fn doctor_with(
+    home: &Path,
+    run_live: bool,
+    limits: Option<&Result<crate::keys::Policy, String>>,
+) -> (String, u8) {
     let mut entries = Vec::new();
     let mut bad = Vec::new();
     for (surface, path) in config_files(home) {
@@ -818,6 +832,20 @@ pub fn doctor(home: &Path, run_live: bool) -> (String, u8) {
     // on the service side: narrow doors without `restrict` (a warning only)
     if let Ok(text) = std::fs::read_to_string(home.join(".ssh/authorized_keys")) {
         f.extend(authorized_keys_findings(&text));
+        match limits {
+            Some(Ok(p)) => f.extend(crate::keys::policy_findings(
+                &text,
+                p,
+                &crate::keys::Clock::system(),
+            )),
+            Some(Err(why)) => f.push(Finding {
+                level: Level::Warn,
+                surface: "authorized_keys".into(),
+                check: "key limits",
+                detail: format!("from= and expiry limits were NOT checked: {why}"),
+            }),
+            None => {}
+        }
     }
     if run_live {
         for e in entries.iter().filter(|e| !e.command.is_empty()) {

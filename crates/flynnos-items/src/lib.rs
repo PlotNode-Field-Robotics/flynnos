@@ -11,6 +11,7 @@
 
 pub mod blobs;
 pub mod canon;
+pub mod code_link;
 pub mod engine;
 pub mod gem;
 pub mod ids;
@@ -18,9 +19,16 @@ pub mod model;
 pub mod plan;
 pub mod query;
 pub mod rec;
+pub mod receipt;
 pub mod registry;
 pub mod schema;
 pub mod store;
+
+/// The tag a Portal hand-off (Hand to Claude, the drop box) carries. Only a
+/// Portal person (or the owner) may add it, and the brief's `handed` list is
+/// the open ideas that hold it. The one definition: the Portal route, TRON's
+/// check and the tickets brief all use this.
+pub const HANDOFF_TAG: &str = "handoff";
 
 pub use model::{Actor, View};
 pub use plan::{Planned, Presented, Refused};

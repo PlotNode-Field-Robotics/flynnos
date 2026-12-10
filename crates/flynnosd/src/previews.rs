@@ -192,7 +192,7 @@ mod tests {
                 let req = String::from_utf8_lossy(&b[..n]).to_string();
                 let a = if req.contains("hello") {
                     let n = HELLOS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    format!(r#"{{"v":1,"pdfium_id":"pdfium-test-{n}","deriver_version":2}}"#)
+                    format!(r#"{{"v":1,"pdfium_id":"pdfium-test-{n}","deriver_version":3}}"#)
                 } else if req.contains("x-fail") {
                     j.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     r#"{"v":1,"result":{"kind":"failed","reason":"boom"}}"#.to_owned()

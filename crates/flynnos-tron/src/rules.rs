@@ -52,6 +52,72 @@ pub(crate) fn steps_of(planned: &Planned, reasons: &BTreeMap<usize, String>) -> 
         .collect()
 }
 
+/// A write that adds the hand-off tag ([`flynnos_items::HANDOFF_TAG`]) from
+/// anyone but a signed-in Portal person or the owner. The tag is what makes a
+/// note show in the brief as Flynn's words, so an agent must not be able to
+/// plant one. This reads the planned effects, so it holds after `for_each`,
+/// `where` and `undo` have expanded, and for every way a tag can arrive: a
+/// create or capture, an update or kind change that sets `tags`, a `tag` op.
+/// Both write paths (the interim one and the MWS domain) call it.
+pub(crate) fn handoff_tag_problems(
+    who: &Principal,
+    planned: &Planned,
+) -> Vec<flynnos_items::schema::Problem> {
+    use crate::principal::{Channel, Role};
+    use flynnos_items::plan::Effect;
+    use flynnos_items::schema::{FieldMap, Problem};
+    let portal = who.role() == Role::Human && who.channel() == Channel::Web;
+    if portal || who.role() == Role::Owner {
+        return Vec::new();
+    }
+    let has = |m: &FieldMap| {
+        m.get("tags")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|a| {
+                a.iter()
+                    .any(|t| t.as_str() == Some(flynnos_items::HANDOFF_TAG))
+            })
+    };
+    let mut out = Vec::new();
+    for (i, e) in planned.effects.iter().enumerate() {
+        let (bad, fix) = match e {
+            Effect::Create { fields, .. } => {
+                (has(fields), "use another tag, or comment on the item")
+            }
+            Effect::Patch { set, .. } | Effect::KindChange { set, .. } => (
+                has(set),
+                "use tag/untag for tag changes; the handoff tag itself is the Portal's",
+            ),
+            Effect::Tag { add, .. } => (
+                add.iter().any(|t| t == flynnos_items::HANDOFF_TAG),
+                "use another tag, or comment on the item",
+            ),
+            _ => (false, ""),
+        };
+        if bad {
+            let at = planned
+                .effect_op
+                .get(i)
+                .and_then(|n| planned.ops.get(*n))
+                .map_or_else(String::new, |o| o.src.clone());
+            out.push(
+                Problem::new(
+                    at,
+                    "not_permitted",
+                    format!(
+                        "the tag {} is added only from the Portal (it marks Flynn's own hand-off notes); this caller is {} on {}",
+                        flynnos_items::HANDOFF_TAG,
+                        who.role().as_str(),
+                        who.channel().as_str()
+                    ),
+                )
+                .fix(fix),
+            );
+        }
+    }
+    out
+}
+
 /// The meta the batch's events would carry, for the after state.
 fn meta(view: &View, who: &Principal, now: i64) -> Meta {
     Meta {
@@ -162,5 +228,74 @@ mod tests {
         assert_eq!(super::top_op("/ops/3"), Some(3));
         assert_eq!(super::top_op("/ops/1/values/2"), Some(1));
         assert_eq!(super::top_op(""), None);
+    }
+
+    fn planned_with(effects: Vec<flynnos_items::plan::Effect>) -> flynnos_items::plan::Planned {
+        flynnos_items::plan::Planned {
+            ops: Vec::new(),
+            reads: Default::default(),
+            effects,
+            preview: Vec::new(),
+            warnings: Vec::new(),
+            counts: Default::default(),
+            digest: String::new(),
+            handles: Default::default(),
+            created_kinds: Vec::new(),
+            would_assign: Vec::new(),
+            effect_op: Vec::new(),
+            replanned: Vec::new(),
+            owner: false,
+        }
+    }
+
+    /// The check both write paths (interim `judge_plan` and the MWS domain's
+    /// `validate_batch`) call: the tag comes only from a Portal person.
+    #[test]
+    fn the_handoff_tag_is_a_portal_persons_alone() {
+        use crate::principal::Principal;
+        use flynnos_items::plan::Effect;
+        let tags = |t: &str| {
+            let mut m = flynnos_items::schema::FieldMap::new();
+            m.insert("tags".into(), serde_json::json!([t]));
+            m
+        };
+        let bad = |t: &str| {
+            planned_with(vec![
+                Effect::Create {
+                    idx: 0,
+                    kind: "idea".into(),
+                    fields: tags(t),
+                    parent: None,
+                    links: Vec::new(),
+                },
+                Effect::Patch {
+                    id: 1,
+                    set: tags(t),
+                    unset: Vec::new(),
+                },
+                Effect::Tag {
+                    id: 1,
+                    add: vec![t.into()],
+                    remove: Vec::new(),
+                },
+            ])
+        };
+        let p = bad(flynnos_items::HANDOFF_TAG);
+        for who in [
+            Principal::mcp("claude", "s"),
+            Principal::human("flynn", "s"),
+            Principal::cli("x", "s"),
+            Principal::connector("conn:x", "s"),
+            Principal::web("a", "s"),
+        ] {
+            let ps = super::handoff_tag_problems(&who, &p);
+            assert_eq!(ps.len(), 3, "{:?}", who.role());
+            assert!(ps.iter().all(|x| x.code == "not_permitted"));
+            // an update's refusal points at tag/untag
+            assert!(ps[1].fix.as_deref().unwrap().contains("tag/untag"));
+        }
+        assert!(super::handoff_tag_problems(&Principal::web_human("flynn", "s"), &p).is_empty());
+        // any other tag is nobody's business here
+        assert!(super::handoff_tag_problems(&Principal::mcp("a", "s"), &bad("garage")).is_empty());
     }
 }

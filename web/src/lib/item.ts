@@ -55,6 +55,68 @@ export interface ItemHistoryEntry {
   why: string[];
 }
 
+/** The four marks a Codex claim can carry (RL-78). */
+export type ClaimMark = 'source-says' | 'flynn-saw' | 'tested' | 'disputed';
+
+export interface ArticleApplies {
+  model?: string;
+  hw_rev?: string;
+  firmware?: string;
+}
+
+export interface ArticleClaim {
+  text: string;
+  /** null: the stored mark was not one of the four, so none is claimed. */
+  mark: ClaimMark | null;
+  applies: ArticleApplies;
+  source: string | null;
+  at: number | null;
+}
+
+export interface ArticleFileVersion {
+  blob: string;
+  size: number;
+  mime: string;
+  at: number;
+  by: string;
+  caption: string | null;
+}
+
+/** One attached file: the newest version, how many there are, and the older ones. */
+export interface ArticleFile extends ArticleFileVersion {
+  name: string;
+  versions: number;
+  older: ArticleFileVersion[];
+}
+
+export interface ArticleVersion {
+  v: number;
+  t: number;
+  by: string;
+  prov: Prov;
+  what: string;
+  fields: string[];
+}
+
+/** The reader section of a Codex article (kind article). Text is plain Markdown source, never HTML. */
+export interface ArticleView {
+  type: string;
+  area: string | null;
+  why: string | null;
+  body: string | null;
+  notes: string | null;
+  tags: string[];
+  need: string[];
+  applies: ArticleApplies;
+  claims: ArticleClaim[];
+  pinned: boolean;
+  favorite: boolean;
+  label: string | null;
+  files: ArticleFile[];
+  current: number;
+  versions: ArticleVersion[];
+}
+
 /** GET /api/v1/items/{id} */
 export interface ItemResponse {
   id: string;
@@ -71,6 +133,8 @@ export interface ItemResponse {
   links: ItemLink[];
   attachments: ItemAttachment[];
   history: ItemHistoryEntry[];
+  /** Only for a Codex article: the reader view. Its `fields` is empty. */
+  article?: ArticleView;
 }
 
 export function getItem(id: string, signal?: AbortSignal): Promise<ItemResponse> {
@@ -95,6 +159,14 @@ export const PROV: Record<Prov, { word: string; means: string }> = {
   flynn: { word: 'Flynn', means: 'Written by Flynn' },
   agent: { word: 'Agent', means: 'Written by an agent: a guess until Flynn confirms it' },
   outside: { word: 'Outside', means: 'Came from an outside source (a connector or a service)' },
+};
+
+/** The visible label of a claim mark, and what it means. */
+export const MARK: Record<ClaimMark, { word: string; means: string }> = {
+  'source-says': { word: 'Source says', means: 'Taken from a manual, page or other source; not checked here' },
+  'flynn-saw': { word: 'Flynn saw', means: 'Flynn saw this himself' },
+  tested: { word: 'Tested', means: 'Tried and confirmed on the real equipment' },
+  disputed: { word: 'Disputed', means: 'Sources or tests disagree about this' },
 };
 
 export const WHAT: Record<string, string> = {

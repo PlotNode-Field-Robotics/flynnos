@@ -21,6 +21,9 @@ flynnos: the one environment file (flynnos.toml)
   flynnos gen list | gen show N
   flynnos keep | revert-due | revert-now
   flynnos bridge doctor [--live]
+  flynnos bridge keyline DOOR PUBKEY-FILE [--from LIST] [--expires YYYY-MM-DD] [--worker] [--no-limits]
+                         [--read-only true|false] [--allow-tools LIST] [--allow-ops LIST]
+                         [--exe PATH] [--data FILE]
   flynnos migrate [--flynnosd FILE] [--portal FILE] [--out FILE] [--force]
   flynnos config migrate [--flynnosd FILE] [--out FILE] [--why TEXT] [--undo] [--dry-run]
                          [--unrecorded] [--ledger-data DIR]
@@ -43,6 +46,13 @@ const VALUE_FLAGS: &[&str] = &[
     "--portal",
     "--out",
     "--ledger-data",
+    "--from",
+    "--expires",
+    "--read-only",
+    "--allow-tools",
+    "--allow-ops",
+    "--exe",
+    "--data",
 ];
 const BOOL_FLAGS: &[&str] = &[
     "--dry-run",
@@ -52,6 +62,8 @@ const BOOL_FLAGS: &[&str] = &[
     "--restart",
     "--unrecorded",
     "--undo",
+    "--worker",
+    "--no-limits",
 ];
 
 #[derive(Debug, Default)]
@@ -274,6 +286,25 @@ fn load(env: &Env) -> Result<Config, String> {
     Config::parse(&text).map_err(|e| e.to_string())
 }
 
+/// The key limits from the generated flynnosd.toml (`--flynnosd-target`, else
+/// the default place), or `None` when it cannot be read or does not parse.
+fn key_limits(a: &Args) -> Result<crate::keys::Policy, String> {
+    let file = a
+        .val("--flynnosd-target")
+        .map(PathBuf::from)
+        .or_else(|| {
+            flynnos_platform::paths::current(&flynnos_platform::paths::Overrides::default())
+                .ok()
+                .map(|d| flynnos_platform::paths::config_file(&d.config))
+        })
+        .ok_or("cannot find flynnosd.toml: give --flynnosd-target FILE")?;
+    let text = std::fs::read_to_string(&file)
+        .map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+    flynnosd::config::Config::parse(&text)
+        .map(|c| crate::keys::Policy::from_config(&c))
+        .map_err(|e| format!("{} does not parse: {e}", file.display()))
+}
+
 pub fn main(args: &[String]) -> ExitCode {
     match run(args) {
         Ok(code) => ExitCode::from(code),
@@ -318,9 +349,66 @@ fn run(args: &[String]) -> Res {
         }
         ["bridge", "doctor"] => {
             let home = env_var("HOME").ok_or((2, "HOME is not set".to_string()))?;
-            let (text, code) = crate::bridge::doctor(std::path::Path::new(&home), a.flag("--live"));
+            let limits = key_limits(&a);
+            let (text, code) = crate::bridge::doctor_with(
+                std::path::Path::new(&home),
+                a.flag("--live"),
+                Some(&limits),
+            );
             print!("{text}");
             Ok(code)
+        }
+        ["bridge", "keyline"] | ["bridge", "keyline", _] => Err((
+            2,
+            "usage: flynnos bridge keyline DOOR PUBKEY-FILE [--from LIST] [--expires YYYY-MM-DD] [--worker] [--no-limits]".to_string(),
+        )),
+        ["bridge", "keyline", door, file] => {
+            let pubkey = std::fs::read_to_string(file)
+                .map_err(|e| (2, format!("cannot read {file}: {e}")))?;
+            // no silent default policy: either the real limits, or --no-limits
+            let limits = if a.flag("--no-limits") {
+                crate::keys::Policy::default()
+            } else {
+                key_limits(&a).map_err(|e| {
+                    (
+                        1,
+                        format!(
+                            "the key limits could not be read ({e}); fix that, or give --no-limits and --from (and --expires for a worker key) yourself"
+                        ),
+                    )
+                })?
+            };
+            let door = crate::keys::Door {
+                name: (*door).to_string(),
+                read_only: match a.val("--read-only") {
+                    None => None,
+                    Some("true") => Some(true),
+                    Some("false") => Some(false),
+                    Some(_) => return Err((2, "--read-only takes true or false".into())),
+                },
+                allow_tools: a.val("--allow-tools").map(String::from),
+                allow_ops: a.val("--allow-ops").map(String::from),
+                exe: a.val("--exe").map(String::from),
+                data: a.val("--data").map(String::from),
+                from: a
+                    .val("--from")
+                    .map(|l| {
+                        l.split(',')
+                            .map(|p| p.trim().to_string())
+                            .filter(|p| !p.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                expires: a.val("--expires").map(String::from),
+                worker: a.flag("--worker"),
+            };
+            let (line, notes) =
+                crate::keys::keyline(&door, &pubkey, &limits).map_err(|e| (1, e))?;
+            for n in notes {
+                eprintln!("# {n}");
+            }
+            println!("{line}");
+            Ok(0)
         }
         ["apply"] => change(&a, None),
         ["rollback"] => change(&a, Some(None)),
