@@ -786,9 +786,13 @@ mod tests {
                 .unwrap_err()
                 .contains("manifest gives")
         );
+        // any listed word (desk too) is pinned without a name (F-074)
+        let mut desk = Fake::new(&[("SKILL.md", SKILL)]);
+        desk.fields["catalogues"] = json!(["desk"]);
+        assert_eq!(fetch(&mut desk, &[]).unwrap().len(), 1);
         // a runbook (not listed): only by name
         let mut door = Fake::new(&[("SKILL.md", SKILL)]);
-        door.fields["catalogues"] = json!(["desk"]);
+        door.fields["catalogues"] = json!([]);
         assert!(
             fetch(&mut door, &[])
                 .unwrap_err()
