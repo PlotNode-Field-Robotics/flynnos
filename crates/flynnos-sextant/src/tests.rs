@@ -273,11 +273,14 @@ fn decode_rejects_junk_unknown_and_incomplete() {
         "{\"k\":\"s\",\"s\":\"s-1-0123\"",
         r#"{"k":"zz","s":"x","t":1}"#,
         r#"{"s":"x","t":1}"#,
-        r#"{"k":"b","s":"x","t":1}"#,
+        r#"{"k":"b","t":1}"#,
         r#"{"k":"r","s":"x","i":1,"v":99999999999,"m":1}"#,
     ] {
         assert_eq!(Line::decode(bad), None, "{bad}");
     }
+    // a brief with no marker is a brief on an empty ledger (FT-393), not junk
+    let b = Line::decode(r#"{"k":"b","s":"x","t":1}"#);
+    assert!(matches!(b, Some(Line::Brief { m: None, .. })), "{b:?}");
     // a missing door means local
     let l = Line::decode(r#"{"k":"s","s":"s-1-0123","a":"a","d":"zzz","c":"c","t":1}"#);
     assert!(matches!(l, Some(Line::Mint { d: Door::Local, .. })));
