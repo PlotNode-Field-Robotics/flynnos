@@ -250,6 +250,14 @@ pub const KEYS: &[(&str, &str)] = &[
         "absolute folder path, default none: where a ticket's Claude Code link opens its session; none = the item answer has no code_link",
     ),
     (
+        "portal.cert_dir",
+        "absolute folder path, default none: Caddy's certificate storage (its `certificates` folder); set, /health reports the Portal certificate's days left under portal_cert, read from the public .crt files only",
+    ),
+    (
+        "portal.cert_warn_days",
+        "whole number 1 to 60, default 14: /health, flynnosd status and the service log warn when the Portal certificate has fewer days left",
+    ),
+    (
         "portal.hosts",
         "list of up to 8 host names, default none (loopback names only); any other Host header is refused with 421; the first name is the sign-in host (the passkey relying party, https://NAME), and with none no one can sign in",
     ),

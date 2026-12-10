@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 pub mod archive;
+pub mod cert;
 pub mod checkpoint;
 pub mod cli;
 pub mod commands;

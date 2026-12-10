@@ -39,6 +39,8 @@
 //! web_dir = "/srv/flynnos-portal/current"  # optional: the web build in use (its build.json)
 //! hosts = ["portal.example"]        # Host names answered besides localhost (the proxy passes the public name)
 //! code_folder = "/work/repo"        # optional: the folder a ticket's Claude Code link opens in
+//! cert_dir = "/var/lib/caddy/.local/share/caddy/certificates"  # optional: Caddy's certificate store, for the days-left health check
+//! cert_warn_days = 14               # warn when fewer days are left (default 14)
 //!
 //! [sextant]                         # orientation: sessions, the freshness gate, the signed card
 //! gate = "warn"                     # off | warn | enforce (needs a restart)
@@ -267,6 +269,11 @@ pub struct Portal {
     /// The folder a ticket's "open in Claude Code" link starts the session in
     /// (FT-196). Absent: the item answer carries no `code_link`.
     pub code_folder: Option<String>,
+    /// Caddy's `certificates` storage folder. Set: `/health` reports the
+    /// Portal certificate's days left (reads only the public `.crt` files).
+    pub cert_dir: Option<PathBuf>,
+    /// Warn when fewer days than this are left.
+    pub cert_warn_days: u32,
 }
 
 pub use crate::gem::KEYS;
@@ -342,6 +349,8 @@ verify_on_start = true     # replay the whole hash chain at start
 # web_dir = \"/srv/flynnos-portal/current\"   # optional: names the web build in use
 # hosts = [\"portal.example\"]               # Host names answered besides localhost
 # code_folder = \"/work/repo\"               # optional: where a ticket's Claude Code link opens
+# cert_dir = \"/var/lib/caddy/.local/share/caddy/certificates\"  # optional: days-left check
+# cert_warn_days = 14                       # warn under this many days left
 #
 # Records: the mechanical checkpoint and who may update imported decisions
 # (defaults shown). A session that wrote and was quiet this long gets one.
@@ -645,12 +654,34 @@ fn portal(mut t: toml::Table) -> Result<Portal, ConfigError> {
             "an absolute folder path (no `..`, no hidden characters)",
         ));
     }
+    let cert_dir = match string(&mut t, "cert_dir", "portal.cert_dir")? {
+        None => None,
+        Some(d) => {
+            let p = PathBuf::from(d);
+            if !p.is_absolute() {
+                return Err(invalid("portal.cert_dir", "an absolute path"));
+            }
+            Some(p)
+        }
+    };
+    let cert_warn_days = match int(&mut t, "cert_warn_days", "portal.cert_warn_days")? {
+        None => 14,
+        Some(n) if (1..=60).contains(&n) => n as u32,
+        Some(_) => {
+            return Err(invalid(
+                "portal.cert_warn_days",
+                "a whole number from 1 to 60",
+            ));
+        }
+    };
     no_leftovers(&t, "portal.")?;
     Ok(Portal {
         listen,
         web_dir,
         hosts,
         code_folder,
+        cert_dir,
+        cert_warn_days,
     })
 }
 
@@ -985,6 +1016,14 @@ fn custody(mut t: toml::Table) -> Result<Custody, ConfigError> {
     Ok(c)
 }
 
+fn int(t: &mut toml::Table, key: &str, full: &str) -> Result<Option<i64>, ConfigError> {
+    match t.remove(key) {
+        None => Ok(None),
+        Some(toml::Value::Integer(n)) => Ok(Some(n)),
+        Some(_) => Err(invalid(full, "a whole number")),
+    }
+}
+
 fn boolean(t: &mut toml::Table, key: &str, full: &str) -> Result<Option<bool>, ConfigError> {
     match t.remove(key) {
         None => Ok(None),
@@ -1288,6 +1327,29 @@ mod tests {
         assert_eq!(c.portal.unwrap().code_folder.as_deref(), Some("/work/repo"));
         for bad in ["\"rel/dir\"", "\"/a/../b\"", "\"\"", "3"] {
             let text = format!("[portal]\nlisten = \"127.0.0.1:8791\"\ncode_folder = {bad}");
+            assert!(Config::parse(&text).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn portal_cert_check_keys() {
+        let c = Config::parse("[portal]\nlisten = \"127.0.0.1:8791\"").unwrap();
+        let p = c.portal.unwrap();
+        assert_eq!((p.cert_dir, p.cert_warn_days), (None, 14));
+        let c = Config::parse(
+            "[portal]\nlisten = \"127.0.0.1:8791\"\ncert_dir = \"/certs\"\ncert_warn_days = 21",
+        )
+        .unwrap();
+        let p = c.portal.unwrap();
+        assert_eq!(p.cert_dir.as_deref(), Some(std::path::Path::new("/certs")));
+        assert_eq!(p.cert_warn_days, 21);
+        for bad in [
+            "cert_dir = \"certs\"",
+            "cert_warn_days = 0",
+            "cert_warn_days = 99",
+            "cert_warn_days = \"14\"",
+        ] {
+            let text = format!("[portal]\nlisten = \"127.0.0.1:8791\"\n{bad}");
             assert!(Config::parse(&text).is_err(), "{bad}");
         }
     }
