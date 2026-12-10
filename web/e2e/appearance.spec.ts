@@ -1,4 +1,4 @@
-import { expect, test } from './fixtures';
+import { expect, openShell, test } from './fixtures';
 import { mockApi, newState } from './mockapi';
 
 // Appearance (FT-55): theme, text size and motion are chosen on More, kept in

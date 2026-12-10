@@ -55,6 +55,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "check each Claude app's FlynnOS door on this Mac (key, options, user, host key, one key each); --live also connects and does the MCP handshake",
     ),
     (
+        "bridge keyline",
+        "bridge keyline DOOR PUBKEY-FILE [--from LIST] [--expires YYYY-MM-DD] [--worker] [--no-limits] [--read-only true|false] [--allow-tools LIST] [--allow-ops LIST] [--exe PATH] [--data FILE]",
+        "print the full recommended authorized_keys line for a door and a public key (restrict, from=, the forced command, expiry-time for a worker key); never edits authorized_keys",
+    ),
+    (
         "migrate",
         "migrate [--flynnosd FILE] [--portal FILE] [--out FILE] [--force]",
         "read today's flynnosd.toml and PORTAL flynnos.toml into a starting flynnos.toml",
@@ -133,6 +138,42 @@ pub const FLAGS: &[(&str, &str)] = &[
         "FILE: migrate, where to write the new flynnos.toml (default: print it); config migrate: default is --config",
     ),
     ("--force", ": migrate, overwrite an existing --out file"),
+    (
+        "--from",
+        "LIST: bridge keyline, comma-separated addresses, CIDR blocks or host patterns for from= (default: all of [ssh] allowed_from; each must be inside it)",
+    ),
+    (
+        "--expires",
+        "DATE: bridge keyline, YYYY-MM-DD the key stops working (default: [sextant.ssh_expires] for that door)",
+    ),
+    (
+        "--worker",
+        ": bridge keyline, a worker key: refused unless it has an end date",
+    ),
+    (
+        "--no-limits",
+        ": bridge keyline, do not read the service config: --from is then required (and --expires for a worker key); without it, an unreadable flynnosd.toml makes the command refuse",
+    ),
+    (
+        "--read-only",
+        "true|false: bridge keyline, the door's --read-only in the forced command",
+    ),
+    (
+        "--allow-tools",
+        "LIST: bridge keyline, make a narrow door (flynnos-mcp --allow-tools)",
+    ),
+    (
+        "--allow-ops",
+        "LIST: bridge keyline, with --allow-tools, the op kinds plan and apply may carry",
+    ),
+    (
+        "--exe",
+        "PATH: bridge keyline, the flynnos-mcp program in the forced command (default /usr/local/bin/flynnos-mcp)",
+    ),
+    (
+        "--data",
+        "FILE: bridge keyline, the ledger file in the forced command (default /var/lib/flynnos/disc.seg)",
+    ),
     (
         "--live",
         ": bridge doctor, also start each app's line once and wait for its first reply",
