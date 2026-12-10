@@ -58,8 +58,8 @@ fn holds(outer: (IpAddr, u8), inner: (IpAddr, u8)) -> bool {
 /// the pattern `allowed`. The characters of `from` are tokens: a literal is
 /// matched by the same literal (any case), `?` or `*` in `allowed`; a `?` in
 /// `from` only by `?` or `*`; a `*` in `from` only by `*`. Iterative
-/// two-pointer match with one backtrack point: linear in the product of the
-/// lengths at worst, never exponential.
+/// two-pointer match with one backtrack point: O(n*m) in the lengths of the
+/// two patterns at worst, never exponential.
 fn pattern_contains(allowed: &[u8], from: &[u8]) -> bool {
     let (mut p, mut t) = (0, 0);
     let mut star: Option<(usize, usize)> = None;
@@ -168,14 +168,21 @@ pub fn expiry_value(date: &str) -> Option<String> {
 }
 
 /// An sshd `expiry-time` read strictly: `YYYYMMDD`, `YYYYMMDDHHMM` or
-/// `YYYYMMDDHHMMSS`, each with an optional trailing `Z` (UTC; otherwise the
-/// system time zone). Returns the time padded to 14 digits and whether it is
+/// `YYYYMMDDHHMMSS`, each with an optional trailing `Z` or `UTC`, in any case
+/// (UTC; otherwise the system time zone), as sshd's `parse_absolute_time`
+/// (misc.c) matches the suffix with `strcasecmp`. Returns the time padded to 14 digits and whether it is
 /// UTC. Anything else (signs, spaces, other lengths, impossible dates or
 /// times) is `None`.
 pub fn parse_expiry(v: &str) -> Option<(String, bool)> {
-    let (digits, utc) = match v.strip_suffix('Z') {
-        Some(d) => (d, true),
-        None => (v, false),
+    let (digits, utc) = if let Some(d) = v.strip_suffix(['Z', 'z']) {
+        (d, true)
+    } else if v.len() > 3
+        && v.is_char_boundary(v.len() - 3)
+        && v[v.len() - 3..].eq_ignore_ascii_case("UTC")
+    {
+        (&v[..v.len() - 3], true)
+    } else {
+        (v, false)
     };
     if !matches!(digits.len(), 8 | 12 | 14) || !digits.bytes().all(|c| c.is_ascii_digit()) {
         return None;
@@ -331,6 +338,15 @@ mod tests {
             parse_expiry("202701311230Z"),
             Some(("20270131123000".into(), true))
         );
+        // sshd matches the suffix without regard to case: `z`, `utc`
+        assert_eq!(
+            parse_expiry("202701311230z"),
+            Some(("20270131123000".into(), true))
+        );
+        assert_eq!(
+            parse_expiry("20270131utc"),
+            Some(("20270131000000".into(), true))
+        );
         assert_eq!(
             parse_expiry("20270131235959"),
             Some(("20270131235959".into(), false))
@@ -347,8 +363,10 @@ mod tests {
             "202701312460",
             "202701311260",
             "20270131235960",
-            "20270131z",
             "20270131ZZ",
+            "20270131zz",
+            "20270131 UTC",
+            "UTC",
             "\u{0661}\u{0662}\u{0662}\u{0667}0131",
         ] {
             assert_eq!(parse_expiry(bad), None, "{bad:?}");
