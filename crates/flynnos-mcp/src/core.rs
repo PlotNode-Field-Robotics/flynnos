@@ -550,7 +550,7 @@ where
         let Some(a) = &self.door_allow else {
             return Ok(());
         };
-        a.check_read(uri.starts_with(crate::gate::CARD_URI))
+        a.check_read(crate::wake::is_wake_uri(uri))
             .inspect_err(|_| self.note_refused("resources/read", who, "not_permitted"))
     }
 
@@ -1124,9 +1124,10 @@ pub(crate) fn size_of(v: &Value) -> usize {
     bytes(v)
 }
 
-/// The server instructions (sent at initialize; counted in the token budget).
+/// The server instructions: the fixed wake contract (sent at initialize;
+/// counted in the token budget). See [`crate::wake`].
 pub fn server_instructions() -> String {
-    "FlynnOS items. Loop: brief, find/get, plan, apply, wait. Every read returns v; send it back as expected_version. Claim before long work. Every write needs idempotency_key. plan and apply are INTERIM until the shared write engine lands. find: queries is a list of 1-10 (one is fine); text needs all words; count_only returns counts. filters: {field: value} or {field: {op: value}}; fields are item fields plus lane, ready, urgency, kind, parent, closed, claimed, blocked, has_children; ops eq ne in lt lte gt gte exists contains; updated takes ms or a home-zone date. plan: where {...} selects items (\"all\":true selects all; over 200 is too_many); for_each {values, template} repeats a template per value ({i}, {value}, {prev}); undo takes a receipt (\"rc-12\", within 15 min); max_bytes (default 24000) caps a read response. Errors carry legal_next. Call brief first; pass its session on every call. get warns on unknown fields.".into()
+    crate::wake::WAKE_CONTRACT.into()
 }
 
 fn now_ms() -> i64 {

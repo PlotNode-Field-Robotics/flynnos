@@ -37,12 +37,14 @@
 //! listen = "127.0.0.1:8791"         # loopback only; the reverse proxy connects here
 //! web_dir = "/srv/flynnos-portal/current"  # optional: the web build in use (its build.json)
 //! hosts = ["portal.example"]        # Host names answered besides localhost (the proxy passes the public name)
+//! code_folder = "/work/repo"        # optional: the folder a ticket's Claude Code link opens in
 //!
 //! [sextant]                         # orientation: sessions, the freshness gate, the signed card
 //! gate = "warn"                     # off | warn | enforce (needs a restart)
 //! stale_after_min = 240
 //! stale_after_events = 200
 //! drift_quiet = 20
+//! peers_window_min = 30
 //! retention_days = 90
 //! budget_default = 8000
 //! goal = ""                         # owner text on the card, up to 200 characters
@@ -94,6 +96,8 @@ pub struct Sextant {
     pub stale_after_events: u32,
     /// The drift count the footer stays quiet below.
     pub drift_quiet: u32,
+    /// Another session is listed in the brief's `others` only if heard from within this many minutes.
+    pub peers_window_min: u32,
     /// Day files older than this are pruned.
     pub retention_days: u32,
     /// The token budget `brief` uses when it is not given one.
@@ -123,6 +127,7 @@ impl Default for Sextant {
             stale_after_min: 240,
             stale_after_events: 200,
             drift_quiet: 20,
+            peers_window_min: 30,
             retention_days: 90,
             budget_default: 8000,
             goal: String::new(),
@@ -240,6 +245,9 @@ pub struct Portal {
     /// The public host names the listener answers to besides the loopback
     /// names (lowercase, no port). Any other `Host` header is refused (421).
     pub hosts: Vec<String>,
+    /// The folder a ticket's "open in Claude Code" link starts the session in
+    /// (FT-196). Absent: the item answer carries no `code_link`.
+    pub code_folder: Option<String>,
 }
 
 pub use crate::gem::KEYS;
@@ -292,6 +300,7 @@ verify_on_start = true     # replay the whole hash chain at start
 # stale_after_min = 240
 # stale_after_events = 200
 # drift_quiet = 20
+# peers_window_min = 30
 # retention_days = 90
 # budget_default = 8000
 # goal = \"\"                         # owner text on the card, up to 200 characters
@@ -310,6 +319,7 @@ verify_on_start = true     # replay the whole hash chain at start
 # listen = \"127.0.0.1:8791\"
 # web_dir = \"/srv/flynnos-portal/current\"   # optional: names the web build in use
 # hosts = [\"portal.example\"]               # Host names answered besides localhost
+# code_folder = \"/work/repo\"               # optional: where a ticket's Claude Code link opens
 #
 # Records: the mechanical checkpoint and who may update imported decisions
 # (defaults shown). A session that wrote and was quiet this long gets one.
@@ -587,11 +597,21 @@ fn portal(mut t: toml::Table) -> Result<Portal, ConfigError> {
         return Err(invalid("portal.hosts", want));
     }
     let hosts = hosts.into_iter().map(|h| h.to_ascii_lowercase()).collect();
+    let code_folder = string(&mut t, "code_folder", "portal.code_folder")?;
+    if let Some(f) = &code_folder
+        && flynnos_items::code_link::code_link("FT-1", None, f).is_none()
+    {
+        return Err(invalid(
+            "portal.code_folder",
+            "an absolute folder path (no `..`, no hidden characters)",
+        ));
+    }
     no_leftovers(&t, "portal.")?;
     Ok(Portal {
         listen,
         web_dir,
         hosts,
+        code_folder,
     })
 }
 
@@ -736,6 +756,14 @@ fn sextant(mut t: toml::Table) -> Result<Sextant, ConfigError> {
         1,
         1_000_000,
         c.drift_quiet,
+    )?;
+    c.peers_window_min = ranged(
+        &mut t,
+        "peers_window_min",
+        "sextant.peers_window_min",
+        1,
+        30,
+        c.peers_window_min,
     )?;
     c.retention_days = ranged(
         &mut t,
@@ -1154,6 +1182,20 @@ mod tests {
             Config::parse("[custody]\nevery = 3"),
             Err(ConfigError::Unknown(_))
         ));
+    }
+
+    #[test]
+    fn portal_code_folder_is_optional_and_must_be_a_safe_absolute_path() {
+        let c = Config::parse("[portal]\nlisten = \"127.0.0.1:8791\"").unwrap();
+        assert_eq!(c.portal.unwrap().code_folder, None);
+        let c =
+            Config::parse("[portal]\nlisten = \"127.0.0.1:8791\"\ncode_folder = \"/work/repo\"")
+                .unwrap();
+        assert_eq!(c.portal.unwrap().code_folder.as_deref(), Some("/work/repo"));
+        for bad in ["\"rel/dir\"", "\"/a/../b\"", "\"\"", "3"] {
+            let text = format!("[portal]\nlisten = \"127.0.0.1:8791\"\ncode_folder = {bad}");
+            assert!(Config::parse(&text).is_err(), "{bad}");
+        }
     }
 
     #[test]

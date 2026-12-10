@@ -11,6 +11,7 @@
 
 pub mod blobs;
 pub mod canon;
+pub mod code_link;
 pub mod engine;
 pub mod gem;
 pub mod ids;

@@ -115,7 +115,8 @@ pub fn retired_name(card_key: &str) -> Result<String, String> {
 
 /// The retired card keys `(kid, public key base64)`, oldest first, read
 /// from the secrets store. The store directory and the file must be plain (no
-/// link), private (0700, 0600) and owned by this user; a missing file is an
+/// link), private (0700, 0600) and owned by this user (or read by root,
+/// for `sudo flynnosd verify`); a missing file is an
 /// empty list.
 pub fn retired_keys(data: &Path, card_key: &str) -> Result<Vec<(String, String)>, String> {
     use std::os::unix::fs::MetadataExt;
@@ -129,9 +130,12 @@ pub fn retired_keys(data: &Path, card_key: &str) -> Result<Vec<(String, String)>
             Err(e) => return Err(format!("cannot read {}: {e}", p.display())),
         };
         let kind_ok = if dir { m.is_dir() } else { m.is_file() };
-        if !kind_ok || m.mode() & 0o077 != 0 || m.uid() != me {
+        // owned by this user; root (`sudo flynnosd verify`) may read the
+        // service user's store, since root could rewrite it anyway
+        let owner_ok = m.uid() == me || me == 0;
+        if !kind_ok || m.mode() & 0o077 != 0 || !owner_ok {
             return Err(format!(
-                "{} must be a private {} owned by this user (no link)",
+                "{} must be a private {} owned by this user (no link); run as the service user or root",
                 p.display(),
                 if dir { "directory" } else { "file" }
             ));
@@ -213,6 +217,7 @@ pub fn brief_file(
         gate: c.gate,
         principals: c.principals.clone(),
         drift_quiet: u64::from(c.drift_quiet),
+        peers_window_min: c.peers_window_min,
         card_key: c.card_key.clone(),
         stale_after_min: c.stale_after_min,
         stale_after_events: u64::from(c.stale_after_events),
@@ -836,6 +841,7 @@ mod tests {
         c.config.sextant.goal = "keep the lights on".into();
         c.config.sextant.budget_default = 4321;
         c.config.sextant.drift_quiet = 9;
+        c.config.sextant.peers_window_min = 12;
         c.config.sextant.principals = vec!["desk-a".into()];
         c.config.sextant.gate = flynnos_sextant::gate::GateMode::Off;
         c.config.sextant.stale_after_min = 33;
@@ -851,6 +857,7 @@ mod tests {
         assert_eq!(b.goal, "keep the lights on");
         assert_eq!(b.budget_default, 4321);
         assert_eq!(b.drift_quiet, 9);
+        assert_eq!(b.peers_window_min, 12);
         assert_eq!(b.principals, vec!["desk-a".to_string()]);
         assert_eq!(b.gate, flynnos_sextant::gate::GateMode::Off);
         assert!(b.card_key.is_none());

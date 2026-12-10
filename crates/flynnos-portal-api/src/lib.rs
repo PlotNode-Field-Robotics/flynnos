@@ -37,6 +37,9 @@ mod home;
 #[cfg(test)]
 mod home_tests;
 mod hub;
+mod item;
+#[cfg(test)]
+mod item_tests;
 mod routes;
 mod serve;
 #[cfg(test)]
@@ -55,6 +58,7 @@ pub use home::{CaughtUpError, DigestQuery, HomeSource, MAX_HOURS};
 /// The status type `CommandReply` carries, so a runner needs no `http` crate.
 pub use http::StatusCode;
 pub use hub::{Backlog, Hub, Notice};
+pub use item::{ItemAnswer, ItemSource};
 pub use routes::{ApiState, BuildInfo, PeerAddr, router};
 pub use serve::{Limits, serve};
 pub use tiles::TileSource;
