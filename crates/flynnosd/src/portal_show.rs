@@ -402,6 +402,8 @@ impl ShowWatcher {
             && self.tail.partial.is_empty()
             && !self.tail.skipping
             && let Ok(f) = OpenOptions::new().write(true).open(&p)
+            // the file we read is still the one opened now (not swapped for a link)
+            && f.metadata().is_ok_and(|m| (m.dev(), m.ino()) == id)
             && f.set_len(0).is_ok()
         {
             self.tail.pos = 0;

@@ -177,7 +177,10 @@ export function onShow(n: ShowNotice) {
     follow.shown = { ...to, at: screenKey() };
     return;
   }
-  if (!MOVABLE_FROM.includes(route.view as ViewId) || midEdit()) {
+  // a page Flynn must not be moved from (Security, anything unknown): no move and
+  // no offer either, so nothing appears there at a moment Claude picks
+  if (!MOVABLE_FROM.includes(route.view as ViewId)) return;
+  if (midEdit()) {
     follow.pending = to;
     return;
   }
