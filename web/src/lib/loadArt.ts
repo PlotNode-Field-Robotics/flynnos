@@ -1,26 +1,21 @@
-// The FlynnOS wordmark for the load screen, drawn in block characters. The
-// letterforms are original (a plain 5 by 5 grid per letter), not taken from
-// any film or brand. One string per row; LoadScreen colours each row.
-const GLYPHS: Record<string, string[]> = {
-  F: ['█████', '█    ', '████ ', '█    ', '█    '],
-  L: ['█    ', '█    ', '█    ', '█    ', '█████'],
-  Y: ['█   █', ' █ █ ', '  █  ', '  █  ', '  █  '],
-  N: ['█   █', '██  █', '█ █ █', '█  ██', '█   █'],
-  O: [' ███ ', '█   █', '█   █', '█   █', ' ███ '],
-  S: [' ████', '█    ', ' ███ ', '    █', '████ '],
-};
+// The load-screen block art ("FLYNN OS"), 63 cells wide: ported unchanged from
+// the old Mac PORTAL boot screen (BOOT_ART there). Plain box-drawing text.
+export const BOOT_ART: readonly string[] = [
+  '███████╗██╗  ██╗   ██╗███╗   ██╗███╗   ██╗     ██████╗ ███████╗',
+  '██╔════╝██║  ╚██╗ ██╔╝████╗  ██║████╗  ██║    ██╔═══██╗██╔════╝',
+  '█████╗  ██║   ╚████╔╝ ██╔██╗ ██║██╔██╗ ██║    ██║   ██║███████╗',
+  '██╔══╝  ██║    ╚██╔╝  ██║╚██╗██║██║╚██╗██║    ██║   ██║╚════██║',
+  '██║     ███████╗██║   ██║ ╚████║██║ ╚████║    ╚██████╔╝███████║',
+  '╚═╝     ╚══════╝╚═╝   ╚═╝  ╚═══╝╚═╝  ╚═══╝     ╚═════╝ ╚══════╝',
+];
 
-export function wordmark(word = 'FLYNNOS'): string[] {
-  return Array.from({ length: 5 }, (_, row) =>
-    [...word].map((ch) => GLYPHS[ch]?.[row] ?? '     ').join('  '),
-  );
-}
+/** The small line used when the screen is under 63 columns wide. */
+export const BOOT_SMALL = 'FLYNN OS';
 
-/** A thin perspective floor under the word: rails and cross lines, in text. */
-export function floor(width: number): string[] {
-  const rail = (gap: number) => {
-    const cells = Array.from({ length: width }, (_, i) => (i % gap === 0 ? '┼' : '─'));
-    return cells.join('');
-  };
-  return [rail(4), rail(6), rail(10)];
+export const TAGLINE = 'ENTER THE GRID';
+export const FOOTER = 'PLOTNODE FIELD ROBOTICS  ·  tap or any key to skip';
+
+/** The tagline with a space after every letter and two for a gap, as the old screen drew it. */
+export function spaced(text: string): string {
+  return [...text].map((c) => (c === ' ' ? '  ' : `${c} `)).join('').trimEnd();
 }

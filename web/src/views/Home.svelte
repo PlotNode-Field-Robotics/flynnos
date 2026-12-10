@@ -9,7 +9,6 @@
   import { sayError } from '../lib/auth';
   import { ago, greeting } from '../lib/greeting';
   import Line from '../lib/Line.svelte';
-  import LoadScreen from '../lib/LoadScreen.svelte';
   import { getDigest, getHealth, markCaughtUp, type LookBack } from '../lib/home';
   import { itemHref, openItem } from '../lib/router.svelte';
   import { buildId, status } from '../lib/status.svelte';
@@ -204,11 +203,6 @@
     d.why ?? (d.seen_s_ago !== undefined ? `Last seen ${ago(d.seen_s_ago)}` : d.checked_s_ago !== undefined ? `Checked ${ago(d.checked_s_ago)}` : '');
 </script>
 
-<!-- First data not here yet (neither answered nor failed): the load screen, and
-     nothing else, gone the moment either arrives -->
-{#if !digest && !health && !digestFailed && !healthFailed}
-  <LoadScreen />
-{:else}
 <div class="home-grid">
   <div class="page">
     <h1>Home</h1>
@@ -355,7 +349,6 @@
     </section>
   </div>
 </div>
-{/if}
 
 <style>
   .home-grid {

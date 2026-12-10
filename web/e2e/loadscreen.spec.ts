@@ -1,57 +1,121 @@
+import type { Page } from '@playwright/test';
 import { expect, test } from './fixtures';
 import { mockApi, newState } from './mockapi';
 
-// The load screen (FT-52): shown only while Home's first data is on its way,
-// gone as soon as it arrives, and still when the person wants less motion.
-// Synthetic data; the answer is held by a gate the test opens.
+// The boot screen (FT-52), ported from the old Mac PORTAL load screen. Its
+// check lines are the Portal's real start-up answers. All data is synthetic.
 
-async function held(page: import('@playwright/test').Page) {
-  let open!: () => void;
+test.use({ bootSeen: false });
+
+async function open(page: Page, tweak: (s: ReturnType<typeof newState>) => void = () => {}) {
   const state = newState({ signedIn: true });
-  state.home.gate = new Promise<void>((r) => (open = r));
+  tweak(state);
   await mockApi(page, state);
-  return { open };
+  return state;
 }
 
-test('shows while the first data loads, with a plain label, and goes when it arrives', async ({ page }) => {
-  const { open } = await held(page);
+const check = (page: Page, id: string) => page.locator(`[data-check="${id}"]`);
+
+test('shows the art, tagline, checks and footer with the plain label, then goes', async ({ page }) => {
+  let release!: () => void;
+  await open(page, (s) => (s.home.gate = new Promise<void>((r) => (release = r))));
   await page.goto('/');
   const screen = page.getByTestId('load-screen');
-  await expect(screen).toBeVisible();
   await expect(page.getByRole('status', { name: 'Loading FlynnOS' })).toBeVisible();
-  // the art is text, hidden from screen readers
-  await expect(screen.locator('[aria-hidden="true"]').first()).toContainText('█');
-  await expect(page.getByRole('heading', { name: 'Since you last looked' })).toHaveCount(0);
-  open();
+  await expect(screen.getByTestId('boot-art')).toContainText('███████╗██╗  ██╗');
+  await expect(screen).toContainText('E N T E R   T H E   G R I D');
+  await expect(screen).toContainText('PLOTNODE FIELD ROBOTICS');
+  await expect(screen).toContainText('tap or any key to skip');
+  // a held answer shows as pending, and the bar is not full
+  await expect(check(page, 'digest')).toHaveAttribute('data-state', 'pending');
+  await expect(check(page, 'digest')).toContainText('[ .. ]');
+  await expect(screen.getByTestId('boot-bar')).not.toHaveAttribute('data-p', '100');
+  release();
+  // real answers: every check is ok, the bar is full, then it waits out 1.8 s and goes
+  for (const id of ['session', 'api', 'digest', 'health', 'stream'])
+    await expect(check(page, id)).toHaveAttribute('data-state', 'ok');
+  await expect(screen.getByTestId('boot-bar')).toHaveAttribute('data-p', '100');
+  await expect(screen).toHaveCount(0, { timeout: 5000 });
   await expect(page.getByRole('heading', { name: 'Since you last looked' })).toBeVisible();
-  await expect(screen).toHaveCount(0);
 });
 
-test('a failed first load also removes it (no fake waiting)', async ({ page }) => {
-  const state = newState({ signedIn: true });
-  state.home.fail = true;
-  await mockApi(page, state);
+test('stays at least 1.8 s even when every check is quick', async ({ page }) => {
+  await open(page);
+  const t0 = Date.now();
   await page.goto('/');
-  await expect(page.getByRole('alert').first()).toBeVisible();
+  await expect(page.getByTestId('load-screen')).toBeVisible();
+  await expect(page.getByTestId('load-screen')).toHaveCount(0, { timeout: 5000 });
+  expect(Date.now() - t0).toBeGreaterThanOrEqual(1700);
+});
+
+test('any tap skips it, and the Portal is already open behind it', async ({ page }) => {
+  await open(page, (s) => (s.home.gate = new Promise<void>(() => {})));
+  await page.goto('/');
+  await expect(page.getByTestId('load-screen')).toBeVisible();
+  await page.mouse.click(5, 5);
+  await expect(page.getByTestId('load-screen')).toHaveCount(0);
+  await expect(page.getByRole('main')).toBeVisible();
+});
+
+test('any key skips it', async ({ page }) => {
+  await open(page, (s) => (s.home.gate = new Promise<void>(() => {})));
+  await page.goto('/');
+  await expect(page.getByTestId('load-screen')).toBeVisible();
+  await page.keyboard.press('x');
   await expect(page.getByTestId('load-screen')).toHaveCount(0);
 });
 
-test('under reduced motion nothing on it animates', async ({ page }) => {
-  await page.emulateMedia({ reducedMotion: 'reduce' });
-  const { open } = await held(page);
+test('a failed check shows [fail] and the Portal still opens', async ({ page }) => {
+  await open(page, (s) => (s.home.fail = true));
   await page.goto('/');
-  const art = page.getByTestId('load-screen').locator('.art');
-  await expect(art).toBeVisible();
-  expect(await art.evaluate((el) => getComputedStyle(el).animationName)).toBe('none');
-  open();
+  await expect(check(page, 'digest')).toHaveAttribute('data-state', 'fail');
+  await expect(check(page, 'digest')).toContainText('[fail]');
+  await expect(check(page, 'health')).toContainText('[fail]');
+  await expect(page.getByTestId('load-screen')).toHaveCount(0, { timeout: 5000 });
+  await expect(page.getByRole('main')).toBeVisible();
 });
 
-test('with full motion the glow animates', async ({ page }) => {
-  await page.emulateMedia({ reducedMotion: 'no-preference' });
-  const { open } = await held(page);
+test('signed out it never holds the sign-in page', async ({ page }) => {
+  const state = newState({ signedIn: false });
+  await mockApi(page, state);
   await page.goto('/');
-  const art = page.getByTestId('load-screen').locator('.art');
-  await expect(art).toBeVisible();
-  expect(await art.evaluate((el) => getComputedStyle(el).animationName)).not.toBe('none');
-  open();
+  await expect(page.getByRole('button', { name: 'Sign in with a passkey' })).toBeVisible();
+  await expect(page.getByTestId('load-screen')).toHaveCount(0, { timeout: 1500 });
+});
+
+test('it shows once per tab session', async ({ page }) => {
+  await open(page);
+  await page.goto('/');
+  await expect(page.getByTestId('load-screen')).toHaveCount(0, { timeout: 5000 });
+  await page.reload();
+  await expect(page.getByRole('main')).toBeVisible();
+  await expect(page.getByTestId('load-screen')).toHaveCount(0);
+});
+
+test('wide screens get the 63-column art, phones the small line', async ({ page }) => {
+  let release!: () => void;
+  await open(page, (s) => (s.home.gate = new Promise<void>((r) => (release = r))));
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/');
+  await expect(page.getByTestId('boot-art')).toBeVisible();
+  await expect(page.getByTestId('boot-small')).toBeHidden();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.getByTestId('boot-art')).toBeHidden();
+  await expect(page.getByTestId('boot-small')).toBeVisible();
+  // nothing runs off the side of a phone
+  const wide = await page.getByTestId('load-screen').evaluate((el) => el.scrollWidth > el.clientWidth);
+  expect(wide).toBe(false);
+  release();
+});
+
+test('the glow is on, and off under reduced motion', async ({ page }) => {
+  const glow = (p: Page) =>
+    p.getByTestId('boot-art').evaluate((el) => getComputedStyle(el).textShadow);
+  await open(page, (s) => (s.home.gate = new Promise<void>(() => {})));
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  await page.goto('/');
+  await expect(page.getByTestId('boot-art')).toBeVisible();
+  expect(await glow(page)).not.toBe('none');
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  expect(await glow(page)).toBe('none');
 });
