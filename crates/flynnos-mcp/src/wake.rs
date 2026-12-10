@@ -59,16 +59,29 @@ pub fn prompts() -> Vec<Prompt> {
     ]
 }
 
+/// The shapes `focus` may take: an item or project id (`FT-12`, `PJ-3`:
+/// capital letters, a dash, digits) or a landing id (`@codex`). Anything
+/// else is dropped, so no free text from a client reaches the prompt.
+pub fn is_focus_id(f: &str) -> bool {
+    if let Some(name) = f.strip_prefix('@') {
+        return (1..=24).contains(&name.len())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    }
+    let Some((letters, digits)) = f.split_once('-') else {
+        return false;
+    };
+    (1..=6).contains(&letters.len())
+        && letters.bytes().all(|b| b.is_ascii_uppercase())
+        && (1..=9).contains(&digits.len())
+        && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// `prompts/get orient`: the text, with the optional `focus`. `None` for any
 /// other name.
 pub fn orient_prompt(focus: Option<&str>) -> Option<Vec<PromptMessage>> {
-    let focus = focus
-        .map(str::trim)
-        .filter(|f| !f.is_empty() && f.len() <= 48)
-        .filter(|f| {
-            f.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        });
+    let focus = focus.map(str::trim).filter(|f| is_focus_id(f));
     let call = match focus {
         Some(f) => format!("Call the FlynnOS brief tool with focus \"{f}\"."),
         None => "Call the FlynnOS brief tool.".to_owned(),
