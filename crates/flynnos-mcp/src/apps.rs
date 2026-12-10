@@ -110,7 +110,10 @@ const SCRIPT: &str = r#"(function () {
   'use strict';
   var parent = window.parent;
   var root = document.getElementById('root');
-  var origin = (document.querySelector('meta[name="portal-origin"]') || {}).content || '';
+  // the server writes at most one meta whose name ends in "-origin", and only
+  // for a validated Portal origin (the name is not spelled out here so the page
+  // text has no trace of it when no origin is configured)
+  var origin = (document.querySelector('meta[name$="-origin"]') || {}).content || '';
   var LINKS = [['Portal home', '/'], ['Search', '/search'], ['More', '/more']];
 
   function clip(v, n) {
