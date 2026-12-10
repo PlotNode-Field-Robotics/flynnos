@@ -443,6 +443,19 @@ verify_on_start = true     # replay the whole hash chain at start
 # step = 1                  # smallest rise worth recording
 # every_min = 60            # 15 or more
 # scale = 1                 # Home Assistant's value times this is the meter's unit
+
+# Home Assistant's device, area and floor registries, read once in a while:
+# each device with no asset yet is suggested as an unconfirmed asset (Flynn
+# confirms by swipe), and floors and areas are imported as places once. Read
+# only. The registry lists need an administrator's token in Home Assistant, so
+# token_file is its own file (owner flynnos, mode 0600), not the tiles' one.
+# [ha_registry]
+# enabled = false
+# host = \"ha.example\"
+# port = 80
+# token_file = \"/etc/flynnos/ha-registry-token\"
+# places = true
+# every_min = 360
 ";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -476,6 +489,9 @@ pub struct Config {
     /// `[ha_read]`: the Home Assistant read path for the Portal tiles. Off
     /// by default, and nothing shows until entities are allowlisted.
     pub ha_read: flynnos_ha_read::HaRead,
+    /// `[ha_registry]`: Home Assistant's device, area and floor registries
+    /// read for asset suggestions and the places import. Off by default.
+    pub ha_registry: flynnos_ha_read::HaRegistry,
     /// `[sextant]`: orientation (docs/design: sessions, gate, signed card).
     pub sextant: Sextant,
     /// `[records]`: checkpoints, rule scopes, who may update imports.
@@ -527,6 +543,7 @@ impl Default for Config {
             ha_export: flynnos_ha_export::HaExport::default(),
             ci_mqtt: flynnos_ha_export::CiMqtt::default(),
             ha_read: flynnos_ha_read::HaRead::default(),
+            ha_registry: flynnos_ha_read::HaRegistry::default(),
             sextant: Sextant::default(),
             records: Records::default(),
             custody: Custody::default(),
@@ -1214,6 +1231,15 @@ impl Config {
                 },
             )?;
         }
+        if root.contains_key("ha_registry") {
+            use flynnos_ha_read::config::ConfigError as E;
+            c.ha_registry =
+                flynnos_ha_read::registry_config::parse(section(&mut root, "ha_registry")?)
+                    .map_err(|e| match e {
+                        E::Unknown(k) => ConfigError::Unknown(k),
+                        E::Invalid { key, want } => ConfigError::Invalid { key, want },
+                    })?;
+        }
         c.sextant = sextant(section(&mut root, "sextant")?)?;
         c.records = records(section(&mut root, "records")?)?;
         c.custody = custody(section(&mut root, "custody")?)?;
@@ -1568,6 +1594,26 @@ mod tests {
     #[test]
     fn ha_read_keys_are_listed_for_gem() {
         for (k, help) in flynnos_ha_read::config::KEYS {
+            assert!(
+                KEYS.iter().any(|(kk, h)| kk == k && h == help),
+                "{k} is not in gem.rs KEYS with the same text"
+            );
+        }
+    }
+
+    #[test]
+    fn ha_registry_is_off_by_default_and_keys_are_listed_for_gem() {
+        assert!(!Config::parse("").unwrap().ha_registry.enabled);
+        let c = Config::parse(
+            "[ha_registry]\nenabled = true\nhost = \"ha.example\"\nport = 80\ntoken_file = \"/etc/t\"\n",
+        )
+        .unwrap();
+        assert!(c.ha_registry.enabled && c.ha_registry.places);
+        assert_eq!(
+            Config::parse("[ha_registry]\nnope = 1"),
+            Err(ConfigError::Unknown("ha_registry.nope".into()))
+        );
+        for (k, help) in flynnos_ha_read::registry_config::KEYS {
             assert!(
                 KEYS.iter().any(|(kk, h)| kk == k && h == help),
                 "{k} is not in gem.rs KEYS with the same text"

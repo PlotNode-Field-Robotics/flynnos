@@ -26,6 +26,7 @@ pub mod grants;
 pub mod ha_export;
 pub mod ha_meters;
 pub mod ha_read;
+pub mod ha_registry;
 pub mod health;
 pub mod logging;
 pub mod owner;
