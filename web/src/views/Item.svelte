@@ -9,6 +9,7 @@
   import { ApiFailure } from '../lib/api';
   import Article from '../lib/Article.svelte';
   import Empty from '../lib/Empty.svelte';
+  import HandOff from '../lib/HandOff.svelte';
   import {
     fieldText,
     getItem,
@@ -211,6 +212,12 @@
           {/each}
         </ul>
       </section>
+    {/if}
+
+    <!-- an idea cannot have children, a closed item takes no new ones, and only
+         tickets (FT-) are handed off: the server refuses the rest -->
+    {#if item.id.startsWith('FT-') && item.kind !== 'idea' && !item.closed}
+      <HandOff id={item.id} />
     {/if}
 
     <section aria-labelledby="h-history">

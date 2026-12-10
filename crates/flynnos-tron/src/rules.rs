@@ -405,4 +405,65 @@ mod tests {
         let v = view_with(&["home", TAG]);
         assert!(check(&Principal::mcp("claude", "s"), &p, &v, TAG, "a test").is_empty());
     }
+
+    /// The hand-off tag ([`flynnos_items::HANDOFF_TAG`]) is Flynn's alone on
+    /// the Portal; both write paths call the shared check with it.
+    #[test]
+    fn the_handoff_tag_is_a_portal_persons_alone() {
+        const HANDOFF: &str = flynnos_items::HANDOFF_TAG;
+        let purpose = "it marks Flynn's own hand-off notes";
+        let p = planned_with(vec![
+            Effect::Create {
+                idx: 0,
+                kind: "idea".into(),
+                fields: tags(&[HANDOFF]),
+                parent: None,
+                links: Vec::new(),
+            },
+            Effect::Patch {
+                id: 1,
+                set: tags(&[HANDOFF]),
+                unset: Vec::new(),
+            },
+            Effect::Tag {
+                id: 1,
+                add: vec![HANDOFF.into()],
+                remove: Vec::new(),
+            },
+        ]);
+        let v = view_with(&[]);
+        for who in [
+            Principal::mcp("claude", "s"),
+            Principal::human("flynn", "s"),
+            Principal::cli("x", "s"),
+            Principal::connector("conn:x", "s"),
+            Principal::web("a", "s"),
+        ] {
+            let ps = check(&who, &p, &v, HANDOFF, purpose);
+            assert_eq!(ps.len(), 3, "{:?}", who.role());
+            assert!(ps.iter().all(|x| x.code == "not_permitted"));
+            // an update's refusal points at tag/untag
+            assert!(ps[1].fix.as_deref().unwrap().contains("tag/untag"));
+        }
+        assert!(
+            check(
+                &Principal::web_human("flynn", "s"),
+                &p,
+                &v,
+                HANDOFF,
+                purpose
+            )
+            .is_empty()
+        );
+        // any other tag is nobody's business here
+        assert!(check(&Principal::mcp("a", "s"), &p, &v, "garage", purpose).is_empty());
+        // anyone may take the tag off
+        let off = planned_with(vec![Effect::Tag {
+            id: 1,
+            add: Vec::new(),
+            remove: vec![HANDOFF.into()],
+        }]);
+        let held = view_with(&[HANDOFF]);
+        assert!(check(&Principal::mcp("a", "s"), &off, &held, HANDOFF, purpose).is_empty());
+    }
 }
