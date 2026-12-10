@@ -6,6 +6,7 @@
   // lists it as waiting.
   import { ApiFailure, postJson } from './api';
 
+  // bytes, as the server counts them (a wide script uses more per character)
   const MAX_NOTE = 3000;
   let { id }: { id: string } = $props();
 
@@ -21,7 +22,7 @@
   let uncertain: { text: string; key: string } | null = null;
 
   const note = $derived(text.trim());
-  const tooLong = $derived(note.length > MAX_NOTE);
+  const tooLong = $derived(new TextEncoder().encode(note).length > MAX_NOTE);
 
   // typing again after a finished or failed try starts a new one
   function typed() {
@@ -79,7 +80,7 @@
         autocapitalize="sentences"
         placeholder="What should Claude do or look at? Dictate with the keyboard mic."
       ></textarea>
-      {#if tooLong}<p class="bad">Too long: {MAX_NOTE} characters at most.</p>{/if}
+      {#if tooLong}<p class="bad">Too long: {MAX_NOTE} bytes at most (about {MAX_NOTE} letters).</p>{/if}
       {#if phase === 'failed'}<p role="alert" class="bad">{why}</p>{/if}
       <div class="row">
         <button class="btn btn-primary" type="submit" disabled={!note || tooLong || phase === 'sending'}>

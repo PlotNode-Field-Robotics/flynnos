@@ -20,7 +20,7 @@ An id that is not there, a voided item, an address that is not an id, and every 
 
 ## Hand to Claude (the drop box)
 
-A ticket that is open and is not an idea has a "Hand to Claude" button. It opens a plain note box (on a phone, dictate with the keyboard's mic) and a Send button. The note is filed as an idea under the item, tagged `handoff`, and the next agent `brief` lists it as `handed`, waiting for the agent. Nothing on the item itself is changed, so an item an agent has claimed can still be handed over. It is written by you as Flynn, with the same rights as Capture and no more. Sending again after a dropped connection is safe: the same note is filed once. An agent clears a hand-off by taking the `handoff` tag off (or closing the idea). Ideas, closed items and records that are not tickets have no button.
+A ticket that is open and is not an idea has a "Hand to Claude" button. It opens a plain note box (on a phone, dictate with the keyboard's mic) and a Send button. The note is filed as an idea under the item, tagged `handoff`, and the next agent `brief` lists it as `handed`, waiting for the agent. Nothing on the item itself is changed, so an item an agent has claimed can still be handed over. It is written by you as Flynn, with the same rights as Capture and no more. Sending again after a dropped connection is safe: the same note is filed once. Only a signed-in Portal person (or the owner) can add the `handoff` tag; TRON refuses it from any agent, by any op. An agent clears a hand-off by taking the `handoff` tag off (or closing the idea). Ideas, closed items and records that are not tickets have no button.
 
 ## Who made it (F-065.2)
 
@@ -43,6 +43,6 @@ Needs a signed-in session (an agent token is refused), like every route but heal
 - `GET /api/v1/items/{id}`: the id must look like `FT-21` (one to three capital letters, a dash, digits), else 400 `bad_id`; no query is taken (400 `bad_query`). Unknown, voided or hidden: 404 `not_found`.
 - Answer: `id`, `kind`, `v` (the version token), `title`, `created`, `updated` (milliseconds, UTC), `closed` (or null), `provenance` (`by`, `prov`), `fields` (`name`, `type`, `value`), `parent`, `children` and `links` (id, kind, title of the other end; `dir` and `ty` for links), and `history` (up to 50 entries: `seq`, `t`, `by`, `prov`, `what`, `fields`, `why`).
 - No comments are sent yet.
-- `POST /api/v1/handoff`: `{about, note, idempotency_key}` and nothing else (400 `bad_capture` otherwise). Runs one `capture` op as you (an idea, parent `about`, tag `handoff`, subject the note's first line, body the whole note). The id must look like `FT-21`; the note is 1 to 3000 characters. An item that cannot take a child is refused 422.
+- `POST /api/v1/handoff`: `{about, note, idempotency_key}` and nothing else (400 `bad_capture` otherwise). Runs one `capture` op as you (an idea, parent `about`, tag `handoff`, subject the note's first line, body the whole note). The id must look like `FT-21`; the note is 1 to 3000 bytes (a wide script gets fewer characters). An item that cannot take a child is refused 422.
 
 Why: a permanent address is what stickers, the extension and Claude's links point at, and the page must never be a way around what Find and the sensitive-field rules keep out. A page shows only what the server sent, never sample data (RL-16).

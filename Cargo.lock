@@ -1151,6 +1151,7 @@ dependencies = [
  "axum",
  "flate2",
  "flynnos-auth",
+ "flynnos-items",
  "flynnos-webauthn",
  "http",
  "http-body-util",

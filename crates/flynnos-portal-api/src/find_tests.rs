@@ -677,7 +677,9 @@ async fn a_handoff_refuses_anything_but_about_note_and_a_key() {
         ok(json!({"about": "21"})),
         ok(json!({"about": ""})),
         ok(json!({"note": "   "})),
-        ok(json!({"note": "n".repeat(crate::find::MAX_HANDOFF_NOTE_CHARS + 1)})),
+        ok(json!({"note": "n".repeat(crate::find::MAX_HANDOFF_NOTE_BYTES + 1)})),
+        // wide characters count as bytes: 1600 of them are 3200 bytes
+        ok(json!({"note": "\u{e9}".repeat(1600)})),
         ok(json!({"idempotency_key": "short"})),
         json!({"about": "FT-21", "idempotency_key": "hand-0000-0003"}),
         json!({"note": "x", "idempotency_key": "hand-0000-0003"}),

@@ -27,6 +27,8 @@ serde_json = "1"
 # for its base64url helper and the relying-party type.
 flynnos-auth = { path = "../flynnos-auth" }
 flynnos-webauthn = { path = "../flynnos-webauthn" }
+# Reason: the one HANDOFF_TAG constant (a core workspace crate, no outside code).
+flynnos-items = { path = "../flynnos-items" }
 # Reason: the item index answer is gzip when the browser accepts it (a few
 # thousand titles shrink about five-fold); flate2 with the pure-Rust backend is
 # already in the tree through flynnos-blobs and flynnos-preview.

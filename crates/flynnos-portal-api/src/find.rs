@@ -468,11 +468,10 @@ struct HandoffBody {
     idempotency_key: String,
 }
 
-/// The tag a hand-off carries. The brief's `handed` list is the open ideas
-/// that hold it; an agent clears one by taking the tag off.
-pub const HANDOFF_TAG: &str = "handoff";
-/// The longest hand-off note, in characters (an idea's body holds 4 KiB).
-pub const MAX_HANDOFF_NOTE_CHARS: usize = 3_000;
+/// The longest hand-off note, in bytes: an idea's body holds 4 KiB, and bytes
+/// are what that limit counts, so a long note in a wide script is a clean 400
+/// here rather than a refusal from the runner.
+pub const MAX_HANDOFF_NOTE_BYTES: usize = 3_000;
 /// The idea's subject is the note's first line, cut to this many characters.
 pub const MAX_HANDOFF_SUBJECT_CHARS: usize = 120;
 
@@ -497,9 +496,9 @@ fn handoff_envelope(h: HandoffBody) -> Result<CommandEnvelope, Response> {
         return Err(bad("about is an item id like FT-21", "about"));
     }
     let note = h.note.trim();
-    if note.is_empty() || note.chars().count() > MAX_HANDOFF_NOTE_CHARS {
+    if note.is_empty() || note.len() > MAX_HANDOFF_NOTE_BYTES {
         return Err(bad(
-            format!("note is 1 to {MAX_HANDOFF_NOTE_CHARS} characters"),
+            format!("note is 1 to {MAX_HANDOFF_NOTE_BYTES} bytes"),
             "note",
         ));
     }
@@ -510,7 +509,7 @@ fn handoff_envelope(h: HandoffBody) -> Result<CommandEnvelope, Response> {
         .take(MAX_HANDOFF_SUBJECT_CHARS)
         .collect();
     let mut op = json!({"op": "capture", "subject": subject,
-        "parent": h.about, "tags": [HANDOFF_TAG]});
+        "parent": h.about, "tags": [flynnos_items::HANDOFF_TAG]});
     if note != subject {
         op["body"] = json!(note);
     }
