@@ -42,6 +42,9 @@ export interface MockState {
   /** The body and status GET /registry answers with (synthetic kinds and views). */
   registry: unknown;
   registryStatus: number;
+  /** The body and status GET /github answers with. */
+  github: unknown;
+  githubStatus: number;
   /** What /api/v1/home answers (synthetic data). */
   home: HomeMock;
   /** The item index the mock serves (synthetic rows; `seq` is the ledger position of the last change). */
@@ -54,6 +57,16 @@ export interface MockState {
   itemFail: boolean;
   /** Captures received: idempotency key to the id given. */
   captured: Map<string, string>;
+  /** Hand-offs received (idempotency key, item, note), in order. */
+  handoffs: { key: string; about: string; note: string }[];
+  /** How POST /handoff answers: normally, a 422 refusal, or no answer at all (a dropped connection). */
+  handoffMode: 'ok' | 'refused' | 'drop';
+  /** Every capture request that reached the mock, in order (even replays and refusals). */
+  captureLog: { subject: string; key: string }[];
+  /** Subjects the mock refuses with a 422 (nothing is filed). */
+  captureRefuse: string[];
+  /** Subjects the mock answers 409 idempotency_key_reused (nothing was written). */
+  captureConflict: string[];
   /** Rows per /index page; 0 means all in one page. */
   pageSize: number;
   /** An /index request waits for this before it answers (it still answers as signed in if it arrived signed in). */
@@ -267,6 +280,9 @@ export function newState(over: Partial<MockState> = {}): MockState {
     tilesStatus: 200,
     registry: newRegistry(),
     registryStatus: 200,
+    // nothing set up: the server's answer when no PERISCOPE state is named
+    github: { configured: false, reported: false, stale: false, now_ms: T0, repos: [], errors: [] },
+    githubStatus: 200,
     home: newHome(),
     epoch: 'e1',
     head: 10,
@@ -320,9 +336,44 @@ export function newState(over: Partial<MockState> = {}): MockState {
         links: [],
         history: [],
       },
+      'FT-5': {
+        id: 'FT-5',
+        kind: 'idea',
+        v: 'v:1',
+        title: 'A synthetic idea',
+        created: T0,
+        updated: T0,
+        closed: null,
+        provenance: { by: 'flynn', prov: 'flynn' },
+        fields: [{ name: 'title', type: 'text', value: 'A synthetic idea' }],
+        parent: null,
+        children: [],
+        links: [],
+        history: [],
+      },
+      'FT-6': {
+        id: 'FT-6',
+        kind: 'task',
+        v: 'v:3',
+        title: 'A synthetic finished task',
+        created: T0,
+        updated: T0,
+        closed: { t: T0, by: 'flynn' },
+        provenance: { by: 'flynn', prov: 'flynn' },
+        fields: [{ name: 'title', type: 'text', value: 'A synthetic finished task' }],
+        parent: null,
+        children: [],
+        links: [],
+        history: [],
+      },
     },
     itemFail: false,
     captured: new Map(),
+    handoffs: [],
+    handoffMode: 'ok',
+    captureLog: [],
+    captureRefuse: [],
+    captureConflict: [],
     pageSize: 0,
     indexGate: null,
     laterPageGate: null,
@@ -455,6 +506,9 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
       case 'GET /tiles':
         if (await deny()) return;
         return json(route, state.tilesStatus, state.tiles);
+      case 'GET /github':
+        if (await deny()) return;
+        return json(route, state.githubStatus, state.github);
       case 'GET /auth/security':
         if (await deny()) return;
         return json(route, 200, { passkeys: state.passkeys, sessions: state.sessions, tokens: state.tokens });
@@ -553,11 +607,25 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
       case 'POST /capture': {
         if (await deny()) return;
         const key = body.idempotency_key ?? '';
+        const subject = body.subject ?? '';
+        state.captureLog.push({ subject, key });
+        if (state.captureRefuse.includes(subject)) return json(route, 422, { error: 'bad_subject' });
+        if (state.captureConflict.includes(subject)) return json(route, 409, { error: 'idempotency_key_reused' });
         const had = state.captured.get(key);
         if (had) return json(route, 200, { ok: true, replayed: true, created: [] });
         const id = `FT-${900 + state.captured.size}`;
         state.captured.set(key, id);
         return json(route, 200, { ok: true, applied: 1, created: [id] });
+      }
+      case 'POST /handoff': {
+        if (await deny()) return;
+        const b = body as unknown as { about: string; note: string; idempotency_key: string };
+        if (state.handoffMode === 'refused') return json(route, 422, { error: 'invalid_argument' });
+        const had = state.handoffs.find((h) => h.key === b.idempotency_key);
+        // a dropped connection: the write happened, the answer never arrived
+        if (!had) state.handoffs.push({ key: b.idempotency_key, about: b.about, note: b.note });
+        if (state.handoffMode === 'drop') return route.abort('connectionreset');
+        return json(route, 200, had ? { ok: true, replayed: true, receipt: 'rc-1' } : { ok: true, applied: 1, created: ['FT-950'] });
       }
       case 'POST /auth/signout':
         if (await deny()) return;

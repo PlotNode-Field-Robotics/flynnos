@@ -29,6 +29,8 @@ flynnos-copy = { path = "../../crates/flynnos-copy" }
 disc-sha256 = { path = "../../crates/disc-sha256" }
 # the portal-drift commands' GEM entries
 portal-drift = { path = "../portal-drift" }
+# the skill-check command's GEM entry
+skill-check = { path = "../skill-check" }
 
 [[bin]]
 name = "gem-check"

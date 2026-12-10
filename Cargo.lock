@@ -1151,6 +1151,7 @@ dependencies = [
  "axum",
  "flate2",
  "flynnos-auth",
+ "flynnos-items",
  "flynnos-webauthn",
  "http",
  "http-body-util",
@@ -1227,6 +1228,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "flynnos-supervisor"
+version = "0.1.0"
+
+[[package]]
 name = "flynnos-tickets"
 version = "0.1.0"
 dependencies = [
@@ -1294,6 +1299,7 @@ dependencies = [
  "flynnos-items",
  "flynnos-links",
  "flynnos-mcp",
+ "flynnos-periscope",
  "flynnos-platform",
  "flynnos-portal-api",
  "flynnos-preview",
@@ -1462,6 +1468,7 @@ dependencies = [
  "flynnosd",
  "portal-drift",
  "portal-live",
+ "skill-check",
 ]
 
 [[package]]
@@ -3404,6 +3411,13 @@ name = "simdutf8"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
+
+[[package]]
+name = "skill-check"
+version = "0.1.0"
+dependencies = [
+ "flynnos-records",
+]
 
 [[package]]
 name = "skrifa"
