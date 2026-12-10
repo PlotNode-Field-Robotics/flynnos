@@ -79,6 +79,12 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
         Ok(h) => handles.extend(h),
         Err(e) => logging::error("home assistant read off", &[("error", &e)]),
     }
+    // Home Assistant registries: asset suggestions and the one-time places
+    // import. Off unless `[ha_registry] enabled = true`.
+    match crate::ha_registry::start(rt) {
+        Ok(h) => handles.extend(h),
+        Err(e) => logging::error("home assistant registry off", &[("error", &e)]),
+    }
     match serve_mcp_socket(rt, Arc::clone(&system)) {
         Ok(h) => handles.push(h),
         // the service runs on without it; stdio clients then say why

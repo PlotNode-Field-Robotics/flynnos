@@ -32,6 +32,6 @@ One ticket, one claim, one PR. Keep the ticket current as you go (RL-88).
 
 ## Naming the ticket in a reply (FT-284)
 
-When a reply names a record (a ticket, PR note, decision), give its permanent address `<portal origin>/i/<ID>`, for example `<portal origin>/i/FT-12`. The origin is the one the owner configured; the brief or cockpit supplies it. If you do not have it, give the id only and never invent a host. Never put a token, session id, cookie or one-time link in a URL. Approval pages are linked only by the approval flow itself.
+When a reply names a record (a ticket, PR note, decision), give its permanent address `<portal origin>/i/<ID>`, for example `<portal origin>/i/FT-12`. The origin is the one the owner configured; `get` returns it as each item's `url`; the cockpit supplies the origin too when it is set. If you do not have it, give the id only and never invent a host. Never put a token, session id, cookie or one-time link in a URL. Approval pages are linked only by the approval flow itself.
 
 Steps in more detail and the evidence list: [reference.md](reference.md).

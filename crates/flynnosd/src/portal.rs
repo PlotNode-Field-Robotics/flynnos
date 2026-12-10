@@ -20,9 +20,12 @@
 
 use crate::daemon::Runtime;
 use crate::logging;
+use crate::portal_blob::StoreBlob;
+use crate::portal_decisions::StoreDecisions;
 use crate::portal_find::{StoreIndex, refusal_reply};
 use crate::portal_home::StoreHome;
 use crate::portal_item::StoreItem;
+use crate::portal_work::StoreWork;
 use crate::store::AUTH_DIR;
 use disc_store_file::FileStore;
 use flynnos_auth::AuthDir;
@@ -67,7 +70,8 @@ pub fn open_auth(config: &crate::config::Config, data: &Path) -> Option<Arc<Port
         logging::info("portal auth", &[("event", event), ("detail", detail)]);
     });
     match PortalAuth::for_host(dir, host, audit) {
-        Ok(a) => Some(Arc::new(a)),
+        // the browser extension ids Flynn registered (F-064.5)
+        Ok(a) => Some(Arc::new(a.with_extensions(cfg.extension_ids.clone()))),
         Err(e) => {
             logging::error("portal sign-in off", &[("error", &e)]);
             None
@@ -477,10 +481,23 @@ pub fn start(
             }))
             // the compact item index for the browser (stage 4)
             .with_index(Arc::new(StoreIndex::new(rt.tron.reader())))
+            // the work overview (stage 6): one index over the ledger
+            .with_work(Arc::new(StoreWork::new(rt.tron.reader())))
+            // checkpoints and open loops per project (stage 6)
+            .with_loops(Arc::new(crate::portal_loops::StoreLoops::new(
+                rt.tron.reader(),
+            )))
+            // the decision register, read only (stage 6)
+            .with_decisions(Arc::new(StoreDecisions::new(rt.tron.reader())))
             // the item page (stage 5): one item, read only
             .with_items(Arc::new(
                 StoreItem::new(rt.tron.reader()).with_code_folder(cfg.code_folder.clone()),
             ))
+            // attached files (stage 8): only what the item page may show
+            .with_blobs(Arc::new(StoreBlob::new(
+                rt.tron.reader(),
+                rt.dirs.data.join("blobs"),
+            )))
             // the Review stack: unconfirmed things for a yes or a no (stage 5)
             .with_review(Arc::new(crate::portal_review::StoreReview::new(
                 rt.tron.reader(),
