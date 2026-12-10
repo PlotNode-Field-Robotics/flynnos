@@ -289,22 +289,22 @@ test('a view is saved under a name, kept on this device, and puts the choices ba
   await page.getByRole('textbox', { name: 'Name for this view' }).fill('Open tasks');
   await page.getByRole('button', { name: 'Save', exact: true }).click();
   const saved = page.getByRole('group', { name: 'Saved views' });
-  await expect(saved.getByRole('button', { name: 'Open tasks' })).toBeVisible();
+  await expect(saved.getByRole('button', { name: 'Open tasks', exact: true })).toBeVisible();
   await expect(saved).toContainText('Saved on this device only');
 
   // change the screen, then open the saved view
   await page.getByRole('combobox', { name: 'Status' }).selectOption('');
   await page.getByRole('group', { name: 'Layout' }).getByRole('button', { name: 'Table' }).click();
   await expect.poll(() => ids(page)).toEqual(['FT-4', 'FT-3', 'FT-2', 'FT-1']);
-  await saved.getByRole('button', { name: 'Open tasks' }).click();
+  await saved.getByRole('button', { name: 'Open tasks', exact: true }).click();
   await expect(page.getByRole('combobox', { name: 'Status' })).toHaveValue('open');
   await expect(page.getByRole('list', { name: 'Tasks, list' }).getByRole('listitem')).toHaveCount(2);
 
   // it is still there after a reload, then it can be removed
   await page.reload();
-  await expect(saved.getByRole('button', { name: 'Open tasks' })).toBeVisible();
+  await expect(saved.getByRole('button', { name: 'Open tasks', exact: true })).toBeVisible();
   await saved.getByRole('button', { name: 'Remove the saved view Open tasks' }).click();
-  await expect(saved.getByRole('button', { name: 'Open tasks' })).toHaveCount(0);
+  await expect(saved.getByRole('button', { name: 'Open tasks', exact: true })).toHaveCount(0);
 });
 
 test('a smart filter can be saved too', async ({ page }) => {
@@ -315,7 +315,7 @@ test('a smart filter can be saved too', async ({ page }) => {
   await page.getByRole('button', { name: 'Save', exact: true }).click();
   await page.getByRole('button', { name: 'Due this week' }).click();
   await expect(page.getByRole('combobox', { name: 'Kind' })).toBeVisible();
-  await page.getByRole('button', { name: 'This week' }).click();
+  await page.getByRole('button', { name: 'This week', exact: true }).click();
   await expect.poll(() => ids(page)).toEqual(['FT-13', 'FT-12']);
 });
 
