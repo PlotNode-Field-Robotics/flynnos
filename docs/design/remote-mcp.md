@@ -16,6 +16,7 @@ exposes anything to the internet.
 
 **Not built:**
 - Area scopes enforced in the MCP core (§10 step 7, #170, deferred until a client needs limited write).
+- The scoped profile (FT-138, F-061.2): `[remote] profile = "scoped"` limits the door to the reads, `comment`, and `apply` with capture ops only; the rest answers `not_on_this_door` and points at SSH. Default `full` (today's behaviour) because live remote sessions plan, apply and claim; the owner flips it with `flynnos apply` (needs a restart). See `docs/gem/config-key/flynnosd.remote.profile.md`.
 - I/O TOWER events for local grant changes (#161): the audit today is the grant store and the sudo log.
 - Turning it on: the PIN, the Cloudflare tunnel and rules, and adding the connector (§13 is the owner's checklist). The one-year cap (F-030 #7, `grant_max_days = 365`, §11) is built and takes effect only once a grant exists.
 
