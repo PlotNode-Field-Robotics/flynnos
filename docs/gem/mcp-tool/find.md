@@ -27,4 +27,6 @@ Every result of every tool ends with a separate last text block, the drift foote
 
 The tool description stays short to fit the token budget, so the detail is here: filters also take `blocked` and `closed`, and `{"queries":[{"text":"login"}]}` is the simplest search. Rows carry `v`, which you send back as `expected_version`.
 
+Items Flynn marked for Claude to read (a photo or PDF, Portal item page, "Read this for me") carry the tag `read-me`: `find {"queries":[{"filter":{"tags":{"contains":"read-me"}},"state":"open"}]}`. Open one with `get` (its `attachments` rows have the file), fill what you read with ordinary `update` ops (written as AI guesses, never as Flynn's) and clear the mark with `untag`, giving a reason.
+
 The filter operators are `eq ne in lt lte gt gte exists contains`, for example `{"filter":{"status":{"in":["doing","review"]}}}`; the full syntax is the resource `flynn://guide/syntax`.

@@ -29,6 +29,12 @@
 //!   hidden kinds. An end outside the store (a URL, a GitHub issue) is sent as
 //!   its text, marked `external`.
 //!
+//! * **Per-field provenance** (photo to fact, FT-292): each field carries
+//!   `prov`, the label of the write that last set it, so the page can mark an
+//!   AI guess (`agent`) until Flynn writes the field. `tags` has none.
+//! * **Attachments**: the files on the item (link, blob id, file name, caption,
+//!   sniffed type and size), never the bytes.
+//!
 //! No comments are sent yet (a later step with the editor).
 
 use crate::portal_find::{HIDDEN_KINDS, TITLE_FIELDS, clip, plain_str};
@@ -39,6 +45,7 @@ use flynnos_items::schema::{FieldType, KindSpec, Schema};
 use flynnos_items::store::{ItemReader, reasons_of};
 use flynnos_portal_api::{ItemAnswer, ItemSource};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 const MAX_TITLE: usize = 200;
 const MAX_TEXT: usize = 20_000;
@@ -47,6 +54,8 @@ const MAX_REASONS: usize = 3;
 const MAX_REASON: usize = 300;
 const MAX_RELATED: usize = 100;
 const MAX_EXTERNAL: usize = 300;
+const MAX_ATTACHMENTS: usize = 100;
+const MAX_FILENAME: usize = 200;
 
 /// The item source over the store's read model.
 pub struct StoreItem<S: disc::Store>
@@ -141,6 +150,65 @@ fn prov_of(v: &View, m: &Meta) -> &'static str {
         Some("connector" | "outside") => "outside",
         _ => "agent",
     }
+}
+
+/// Who last wrote each field, as the provenance label of that write (`agent`
+/// means an AI guess until Flynn writes the field himself). Read from the
+/// history: a field set at creation or by a patch takes that write's label, an
+/// unset field has none. Tags are labels, not facts (an agent marking or
+/// clearing "read-me" is bookkeeping), so `tags` never gets one.
+fn field_provs(v: &View, it: &ItemState) -> BTreeMap<String, &'static str> {
+    let mut out: BTreeMap<String, &'static str> = BTreeMap::new();
+    for h in &it.history {
+        let p = prov_of(v, &h.meta);
+        match &h.ev {
+            Event::Created { fields, .. } => {
+                for k in fields.keys() {
+                    out.insert(k.clone(), p);
+                }
+            }
+            Event::Patched { set, unset, .. } => {
+                for k in set.keys() {
+                    out.insert(k.clone(), p);
+                }
+                for k in unset {
+                    out.remove(k);
+                }
+            }
+            _ => {}
+        }
+    }
+    out.remove("tags");
+    out
+}
+
+/// The files attached to item `n`, as the page lists them: the link, the blob
+/// id, the file name and caption the attacher gave, and the type and size the
+/// store sniffed from the bytes. Bytes are never sent here.
+fn attachments_of(v: &View, n: u64) -> Vec<Value> {
+    v.attachments_of(n)
+        .into_iter()
+        .take(MAX_ATTACHMENTS)
+        .filter_map(|r| {
+            let blob = r.to.to_string();
+            let h = blob.strip_prefix("blob:sha256:")?;
+            let meta = r.meta.as_ref();
+            let text = |k: &str| {
+                meta.and_then(|m| m.get(k))
+                    .and_then(Value::as_str)
+                    .map(|t| clip(t, MAX_FILENAME))
+            };
+            let b = v.blobs.get(h);
+            Some(json!({
+                "lk": r.display(),
+                "blob": blob,
+                "filename": text("filename"),
+                "caption": text("caption"),
+                "mime": b.map(|b| b.mime.clone()),
+                "size": b.map(|b| b.size),
+            }))
+        })
+        .collect()
 }
 
 /// `{id, kind, title}` of another item, or `None` when the page must not name
@@ -269,6 +337,7 @@ pub fn render(schema: &dyn Schema, v: &View, n: u64) -> Option<Value> {
         return None;
     }
     let spec = schema.kind(&it.kind);
+    let provs = field_provs(v, it);
     let fields: Vec<Value> = spec
         .map(|s| {
             s.fields
@@ -280,6 +349,7 @@ pub fn render(schema: &dyn Schema, v: &View, n: u64) -> Option<Value> {
                         "name": f.name,
                         "type": type_word(&f.ty),
                         "value": clip_value(val),
+                        "prov": provs.get(&f.name),
                     }))
                 })
                 .collect()
@@ -318,6 +388,7 @@ pub fn render(schema: &dyn Schema, v: &View, n: u64) -> Option<Value> {
         "parent": it.parent.and_then(|p| peer(schema, v, p)),
         "children": children,
         "links": links_of(schema, v, n),
+        "attachments": attachments_of(v, n),
         "history": history_of(schema, v, it, spec),
     }))
 }
@@ -753,6 +824,133 @@ mod tests {
             out["history"][0]["why"],
             json!(["rotated to synthetic-reason-secret-4417"])
         );
+    }
+
+    fn field_prov<'a>(out: &'a Value, name: &str) -> &'a Value {
+        out["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == name)
+            .map(|f| &f["prov"])
+            .unwrap_or_else(|| panic!("no field {name} in {out}"))
+    }
+
+    #[test]
+    fn each_field_carries_the_label_of_the_write_that_last_set_it() {
+        let s = schema();
+        let mut v = view();
+        // rc 1 is an agent's write, rc 2 a person's (see `view`)
+        push_change(
+            &mut v,
+            12,
+            1,
+            Event::Patched {
+                set: json!({"title": "Read from the nameplate"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                unset: vec![],
+                before: serde_json::Map::new(),
+            },
+        );
+        let out = render(&s, &v, NOTE).unwrap();
+        // the agent last set the title: an AI guess until Flynn writes it
+        assert_eq!(field_prov(&out, "title"), "agent");
+        // Flynn set the body after creation
+        assert_eq!(field_prov(&out, "body"), "flynn");
+        // tags are labels, never marked as a guess
+        assert!(field_prov(&out, "tags").is_null());
+        // Flynn writes the title himself: the mark goes away
+        push_change(
+            &mut v,
+            13,
+            2,
+            Event::Patched {
+                set: json!({"title": "Confirmed"}).as_object().unwrap().clone(),
+                unset: vec![],
+                before: serde_json::Map::new(),
+            },
+        );
+        let out = render(&s, &v, NOTE).unwrap();
+        assert_eq!(field_prov(&out, "title"), "flynn");
+        // a field the agent set and then cleared has no value to mark
+        push_change(
+            &mut v,
+            14,
+            1,
+            Event::Patched {
+                set: json!({"body": "guess"}).as_object().unwrap().clone(),
+                unset: vec![],
+                before: serde_json::Map::new(),
+            },
+        );
+        assert_eq!(field_prov(&render(&s, &v, NOTE).unwrap(), "body"), "agent");
+        // a tag change by an agent leaves the field marks alone
+        push_change(
+            &mut v,
+            15,
+            1,
+            Event::Tagged {
+                add: vec!["read-me".into()],
+                remove: vec![],
+            },
+        );
+        assert_eq!(field_prov(&render(&s, &v, NOTE).unwrap(), "body"), "agent");
+    }
+
+    #[test]
+    fn attachments_are_listed_with_names_and_sniffed_types_and_no_bytes() {
+        use flynnos_items::model::BlobState;
+        let s = schema();
+        let mut v = view();
+        let hash = "a".repeat(64);
+        v.blobs.insert(
+            hash.clone(),
+            BlobState {
+                no: 1,
+                hash: hash.clone(),
+                size: 2048,
+                mime: "image/jpeg".into(),
+                seq: 20,
+                meta: meta(5, 400, "desk-a"),
+            },
+        );
+        v.links.add(LinkRecord {
+            no: 10,
+            from: Ref::Item {
+                prefix: "FT".into(),
+                num: 1,
+            },
+            ty: "attachment".into(),
+            to: Ref::Blob(hash.clone()),
+            note: None,
+            anchor: None,
+            meta: Some(
+                json!({"filename": "synthetic-plate.jpg", "caption": "generator nameplate"}),
+            ),
+            by: "flynn".into(),
+            session: "s".into(),
+            at: 0,
+            seq: 10,
+            removed: None,
+            unverified: false,
+        });
+        let out = render(&s, &v, NOTE).unwrap();
+        assert_eq!(
+            out["attachments"],
+            json!([{
+                "lk": "LK-10",
+                "blob": format!("blob:sha256:{hash}"),
+                "filename": "synthetic-plate.jpg",
+                "caption": "generator nameplate",
+                "mime": "image/jpeg",
+                "size": 2048,
+            }])
+        );
+        // an item with none says so with an empty list
+        let child_id = flynnos_items::ids::make_id("FT", 2).unwrap();
+        assert_eq!(render(&s, &v, child_id).unwrap()["attachments"], json!([]));
     }
 
     #[test]

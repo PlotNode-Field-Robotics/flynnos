@@ -8,6 +8,10 @@ import type { Page, Route } from '@playwright/test';
 export const LINK = 'fos_el_synthetic_link_0001';
 export const RP_ID = 'localhost';
 
+export const BLOB_PHOTO = `blob:sha256:${'a'.repeat(64)}`;
+export const BLOB_PDF = `blob:sha256:${'b'.repeat(64)}`;
+export const BLOB_ZIP = `blob:sha256:${'c'.repeat(64)}`;
+
 const b64 = (s: string) => btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const fromB64 = (s: string) => atob(s.replace(/-/g, '+').replace(/_/g, '/'));
 
@@ -49,6 +53,10 @@ export interface MockState {
   detail: Record<string, unknown>;
   /** Answer every /items call with a 500. */
   itemFail: boolean;
+  /** "Read this for me" requests that reached the mock: item, blob and key, in order. */
+  readMeLog: { id: string; blob: string | undefined; key: string }[];
+  /** Answer a read-me request with this status (and an error code) instead of marking. */
+  readMeRefuse: { status: number; error: string } | null;
   /** Captures received: idempotency key to the id given. */
   captured: Map<string, string>;
   /** Every capture request that reached the mock, in order (even replays and refusals). */
@@ -225,6 +233,7 @@ export function newState(over: Partial<MockState> = {}): MockState {
         ],
         parent: { id: 'FT-9', kind: 'epic', title: 'Synthetic upkeep' },
         children: [{ id: 'FT-3', kind: 'task', title: 'Buy synthetic filter' }],
+        attachments: [],
         links: [
           { ty: 'blocks', dir: 'out', id: 'FT-2', kind: 'task', title: 'Replace the synthetic porch light' },
           { ty: 'references', dir: 'out', ref: 'url:https://example.test/manual', external: true },
@@ -248,10 +257,40 @@ export function newState(over: Partial<MockState> = {}): MockState {
         parent: null,
         children: [],
         links: [],
+        attachments: [],
+        history: [],
+      },
+      // an item with a nameplate photo, a manual PDF and a zip; the description
+      // was read from the photo by an agent (an AI guess), the title is Flynn's
+      'FT-5': {
+        id: 'FT-5',
+        kind: 'task',
+        v: 'v:3',
+        title: 'Synthetic generator nameplate',
+        created: T0,
+        updated: T0 + 60_000,
+        closed: null,
+        provenance: { by: 'flynn', prov: 'flynn' },
+        fields: [
+          { name: 'title', type: 'text', value: 'Synthetic generator nameplate', prov: 'flynn' },
+          { name: 'description', type: 'text', value: 'Rated 3000 W, model SYN-3000', prov: 'agent' },
+          { name: 'status', type: 'enum', value: 'todo', prov: 'flynn' },
+          { name: 'tags', type: 'list', value: ['generator'], prov: null },
+        ],
+        parent: null,
+        children: [],
+        links: [],
+        attachments: [
+          { lk: 'LK-1', blob: BLOB_PHOTO, filename: 'plate.jpg', caption: 'left side', mime: 'image/jpeg', size: 204_800 },
+          { lk: 'LK-2', blob: BLOB_PDF, filename: 'manual.pdf', caption: null, mime: 'application/pdf', size: 3_145_728 },
+          { lk: 'LK-3', blob: BLOB_ZIP, filename: 'backup.zip', caption: null, mime: 'application/zip', size: 512 },
+        ],
         history: [],
       },
     },
     itemFail: false,
+    readMeLog: [],
+    readMeRefuse: null,
     captured: new Map(),
     captureLog: [],
     captureRefuse: [],
@@ -370,6 +409,24 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
     };
     if (req.method() === 'POST' && req.headers()['content-type'] !== 'application/json') {
       return json(route, 415, { error: 'json_only' });
+    }
+
+    const readMe = /^\/items\/([A-Z]{1,3}-[0-9]{1,12})\/read-me$/.exec(path);
+    if (req.method() === 'POST' && readMe) {
+      if (await deny()) return;
+      const id = readMe[1]!;
+      state.readMeLog.push({ id, blob: body.blob, key: body.idempotency_key ?? '' });
+      if (state.readMeRefuse) return json(route, state.readMeRefuse.status, { error: state.readMeRefuse.error });
+      const found = state.detail[id] as { fields: { name: string; type: string; value: unknown; prov?: string | null }[] } | undefined;
+      if (!found) return json(route, 404, { error: 'not_found' });
+      // the server marks the item with the tag, as the real route does
+      const tags = found.fields.find((f) => f.name === 'tags');
+      if (tags && Array.isArray(tags.value)) {
+        if (!tags.value.includes('read-me')) tags.value = [...tags.value, 'read-me'];
+      } else {
+        found.fields.push({ name: 'tags', type: 'list', value: ['read-me'], prov: null });
+      }
+      return json(route, 200, { ok: true, applied: 1 });
     }
 
     if (req.method() === 'GET' && path.startsWith('/items/')) {

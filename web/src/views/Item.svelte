@@ -6,7 +6,18 @@
   // send, so a field nobody set is simply not there (RL-16).
   import { ApiFailure } from '../lib/api';
   import Empty from '../lib/Empty.svelte';
-  import { fieldText, getItem, PROV, WHAT, type ItemResponse } from '../lib/item';
+  import {
+    fieldText,
+    getItem,
+    isGuess,
+    isMarked,
+    markForClaude,
+    PROV,
+    readable,
+    WHAT,
+    type ItemAttachment,
+    type ItemResponse,
+  } from '../lib/item';
   import { hrefFor, itemHref, linkClick, openItem, route } from '../lib/router.svelte';
   import { status } from '../lib/status.svelte';
 
@@ -45,6 +56,42 @@
   const heading = $derived(item ? (item.title ?? item.id) : (route.id ?? 'Item'));
   // the title is the heading; the other fields are the body
   const body = $derived(item ? item.fields.filter((f) => f.name !== 'title' && fieldText(f) !== '') : []);
+  const guesses = $derived(body.filter(isGuess).length);
+
+  // "Read this for me": one tag, written through the Portal session. The
+  // server says whether it worked; nothing is shown as marked until it has.
+  let marking = $state<string | null>(null);
+  let markNote = $state<{ blob: string; text: string; ok: boolean } | null>(null);
+  const marked = $derived(item ? isMarked(item) : false);
+
+  async function readThis(a: ItemAttachment) {
+    if (!item || marking) return;
+    marking = a.blob;
+    markNote = null;
+    try {
+      await markForClaude(item.id, a.blob, `portal-readme-${crypto.randomUUID()}`);
+      markNote = { blob: a.blob, ok: true, text: 'Marked. Claude will read it the next time it looks.' };
+      // the change notice refreshes the page; this makes it show at once
+      const fresh = await getItem(item.id);
+      if (route.id === fresh.id) load = { phase: 'ok', item: fresh };
+    } catch (e: unknown) {
+      const nothing = e instanceof ApiFailure && e.status === 422;
+      markNote = {
+        blob: a.blob,
+        ok: false,
+        text: nothing ? 'Only a photo or a PDF can be read.' : 'Could not mark it. Nothing was written. Try again.',
+      };
+    } finally {
+      marking = null;
+    }
+  }
+
+  function size(n: number | null): string {
+    if (n === null) return '';
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${Math.round(n / 1024)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  }
 </script>
 
 <div class="page">
@@ -84,10 +131,43 @@
           {#each body as f (f.name)}
             <div>
               <dt>{f.name}</dt>
-              <dd data-field={f.name}>{fieldText(f)}</dd>
+              <dd data-field={f.name} data-prov={f.prov ?? undefined}>
+                {#if isGuess(f)}<span class="guess" data-testid="ai-guess" title="An AI guess: Claude read this from a file. Not confirmed yet.">{fieldText(f)}</span>{:else}{fieldText(f)}{/if}
+              </dd>
             </div>
           {/each}
         </dl>
+        {#if guesses > 0}
+          <p class="hint" data-testid="guess-note">
+            A dotted underline is an AI guess, not confirmed. Accept or reject guesses in
+            <a href="/review">Review</a>.
+          </p>
+        {/if}
+      </section>
+    {/if}
+
+    {#if item.attachments.length}
+      <section aria-labelledby="h-files">
+        <h2 id="h-files">Files</h2>
+        <ul class="rows">
+          {#each item.attachments as a (a.lk)}
+            <li data-attachment={a.lk}>
+              <span class="file">{a.filename ?? a.blob}</span>
+              <span class="hint">{a.mime ?? 'unknown type'}{a.size === null ? '' : `, ${size(a.size)}`}</span>
+              {#if a.caption}<span class="hint">{a.caption}</span>{/if}
+              {#if readable(a)}
+                {#if marked}
+                  <span class="marked" data-testid="marked">Marked for Claude</span>
+                {:else}
+                  <button type="button" disabled={marking !== null} onclick={() => readThis(a)}>Read this for me</button>
+                {/if}
+              {/if}
+              {#if markNote && markNote.blob === a.blob}
+                <span class="hint" role="status" data-testid="mark-note" data-ok={markNote.ok}>{markNote.text}</span>
+              {/if}
+            </li>
+          {/each}
+        </ul>
       </section>
     {/if}
 
@@ -188,6 +268,22 @@
     color: var(--text-dim);
     font-size: var(--fs-s);
     border-bottom: 1px dotted var(--line-strong);
+  }
+
+  /* an AI guess: a dotted underline on the value itself, nothing louder */
+  .guess {
+    text-decoration: underline dotted;
+    text-underline-offset: 3px;
+    text-decoration-thickness: 1px;
+  }
+
+  .file {
+    overflow-wrap: anywhere;
+  }
+
+  .marked {
+    color: var(--text-dim);
+    font-size: var(--fs-s);
   }
 
   .hint,
