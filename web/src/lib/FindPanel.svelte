@@ -63,7 +63,6 @@
   const cap = $state({
     phase: 'idle' as 'idle' | 'sending' | 'done' | 'failed',
     text: '',
-    key: '',
     id: null as string | null,
     replayed: false,
     why: '',
@@ -72,39 +71,44 @@
   const canCapture = $derived(parsed.scope === 'all' && parsed.text.length > 0);
   const tooLong = $derived(parsed.text.length > MAX_SUBJECT);
 
+  // The keys of tries that may have been filed (no answer came back), by the
+  // text they carried. A retry of the same text reuses its key, so the server
+  // can say "already captured" instead of filing it twice; other text gets a
+  // new key, with a warning that the earlier try may have gone through.
+  let uncertain = $state<Record<string, string>>({});
+  const warn = $derived(Object.keys(uncertain).find((t) => t !== parsed.text) ?? null);
+
   // typing again after a finished or failed capture starts a new one
   $effect(() => {
-    if (parsed.text !== cap.text && cap.phase !== 'sending') {
-      cap.phase = 'idle';
-      cap.key = '';
-    }
+    if (parsed.text !== cap.text && cap.phase !== 'sending') cap.phase = 'idle';
   });
 
   async function capture() {
     if (!canCapture || tooLong || cap.phase === 'sending') return;
     const text = parsed.text;
-    // the key is kept across a retry of the same text, so a send whose answer
-    // was lost cannot write twice (the server remembers the key)
-    if (!cap.key || cap.text !== text) cap.key = `portal-cap-${crypto.randomUUID()}`;
+    const key = uncertain[text] ?? `portal-cap-${crypto.randomUUID()}`;
     cap.text = text;
     cap.phase = 'sending';
     try {
       const r = await postJson<{ created?: string[]; replayed?: boolean }>('/capture', {
         subject: text,
-        idempotency_key: cap.key,
+        idempotency_key: key,
       });
+      delete uncertain[text];
       cap.id = r.created?.[0] ?? null;
       cap.replayed = r.replayed === true;
       cap.phase = 'done';
       void syncIndex();
     } catch (e) {
       cap.phase = 'failed';
-      cap.why =
-        e instanceof ApiFailure
-          ? e.status === 401
-            ? 'You are signed out.'
-            : `The server refused it (${e.code}).`
-          : 'Could not reach the server. Nothing was sent.';
+      if (e instanceof ApiFailure) {
+        // the server answered: it did not write this
+        delete uncertain[text];
+        cap.why = e.status === 401 ? 'You are signed out.' : `The server refused it (${e.code}).`;
+      } else {
+        uncertain[text] = key;
+        cap.why = 'It may not have been sent. Trying again is safe: it cannot be filed twice.';
+      }
     }
   }
 
@@ -141,6 +145,11 @@
   });
 
   const note = $derived.by(() => {
+    if (localIndex.state === 'error') {
+      return age
+        ? `The index could not be brought up to date. Searching the copy from ${age}.`
+        : 'The index could not be loaded.';
+    }
     if (localIndex.state === 'unavailable') return 'The server has no index to give yet, so only commands work.';
     if (localIndex.state === 'syncing' && localIndex.count === 0) return 'Loading the index';
     if (localIndex.state === 'offline') {
@@ -230,6 +239,7 @@
           </p>
         {:else}
           {#if cap.phase === 'failed'}<p role="alert" class="bad">{cap.why}</p>{/if}
+          {#if warn}<p class="bad" role="status">An earlier try, “{warn}”, may have been filed. Search for it before capturing again.</p>{/if}
           {#if tooLong}<p class="bad">Too long: {MAX_SUBJECT} characters at most.</p>{/if}
           <button
             class="btn btn-primary"

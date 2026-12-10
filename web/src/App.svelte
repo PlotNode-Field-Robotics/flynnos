@@ -74,8 +74,18 @@
   // The copy of the item index on this device belongs to the signed-in
   // person: when the server says signed out, it is dropped. (Unreachable is
   // not signed out: offline, the copy stays and stays searchable.)
+  // Signing in starts from nothing too, so a copy can never carry over from
+  // one person's session to the next (the API has no stable identity to tie
+  // it to).
+  let wasOut = false;
   $effect(() => {
-    if (status.auth === 'signed_out') void clearIndex();
+    if (status.auth === 'signed_out') {
+      wasOut = true;
+      void clearIndex();
+    } else if (status.auth === 'signed_in' && wasOut) {
+      wasOut = false;
+      void clearIndex().then(() => syncIndex());
+    }
   });
 
   // Back online: catch up.

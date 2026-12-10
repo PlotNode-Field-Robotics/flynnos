@@ -12,6 +12,32 @@ async function openFind(page: Page) {
   return { dlg, box: dlg.getByRole('searchbox', { name: 'Find or capture' }) };
 }
 
+/** What IndexedDB holds now, or null if the app has not made the database yet. */
+async function idb(page: Page): Promise<{ rows: number; marker: number } | null> {
+  return page.evaluate(async () => {
+    const dbs = await indexedDB.databases();
+    if (!dbs.some((d) => d.name === 'flynn-index')) return null;
+    return new Promise<{ rows: number; marker: number } | null>((resolve) => {
+      const open = indexedDB.open('flynn-index');
+      open.onsuccess = () => {
+        const db = open.result;
+        if (!db.objectStoreNames.contains('rows')) {
+          db.close();
+          return resolve(null);
+        }
+        const tx = db.transaction(['rows', 'meta'], 'readonly');
+        const r = tx.objectStore('rows').count();
+        const m = tx.objectStore('meta').count();
+        tx.oncomplete = () => {
+          db.close();
+          resolve({ rows: r.result, marker: m.result });
+        };
+      };
+      open.onerror = () => resolve(null);
+    });
+  });
+}
+
 test('a typed query answers from the local index with a card', async ({ page }) => {
   await openShell(page, '/');
   const { dlg, box } = await openFind(page);
@@ -89,7 +115,7 @@ test('capture that cannot reach the server says nothing was sent, then a retry w
   // the network fails for capture only (a later route wins over the mock)
   await page.route('**/api/v1/capture', (r) => r.abort('internetdisconnected'));
   await dlg.getByRole('button', { name: 'Capture it' }).click();
-  await expect(dlg.getByRole('alert')).toContainText('Nothing was sent');
+  await expect(dlg.getByRole('alert')).toContainText('may not have been sent');
   expect(state.captured.size).toBe(0);
   // the card still answers from the copy
   await expect(dlg.locator('[data-find-card]')).toHaveAttribute('data-find-card', 'FT-2');
@@ -134,4 +160,73 @@ test('the Search screen is the same box', async ({ page }) => {
   const box = page.getByRole('main').getByRole('searchbox', { name: 'Search' });
   await box.fill('generator');
   await expect(page.getByRole('main').locator('[data-find-card]')).toHaveCount(1);
+});
+
+test('a failed capture keeps its key for a retry of the same text, and warns when the text changes', async ({ page }) => {
+  const state = await openShell(page, '/');
+  const { dlg, box } = await openFind(page);
+  await box.fill('order a synthetic bulb');
+  await page.route('**/api/v1/capture', (r) => r.abort('internetdisconnected'));
+  await dlg.getByRole('button', { name: 'Capture it' }).click();
+  await expect(dlg.getByRole('alert')).toContainText('Trying again is safe');
+  // other text: a new try, with a warning about the first
+  await box.fill('order a synthetic switch');
+  await expect(dlg.getByText('may have been filed')).toBeVisible();
+  // the first text again: same key, no warning, and the server files it once
+  await box.fill('order a synthetic bulb');
+  await expect(dlg.getByText('may have been filed')).toHaveCount(0);
+  await page.unroute('**/api/v1/capture');
+  await dlg.getByRole('button', { name: /Capture it|Try again/ }).click();
+  await expect(dlg.getByRole('status').filter({ hasText: 'Captured' })).toBeVisible();
+  const keys = state.bodies
+    .filter((b) => b.includes('order a synthetic bulb'))
+    .map((b) => (JSON.parse(b) as { idempotency_key: string }).idempotency_key);
+  expect(keys).toHaveLength(2);
+  expect(keys[0]).toBe(keys[1]);
+  expect(state.captured.size).toBe(1);
+});
+
+test('signing out empties the copy on the device', async ({ page }) => {
+  const state = await openShell(page, '/more');
+  await expect.poll(() => idb(page)).toEqual({ rows: 3, marker: 1 });
+  state.signedIn = false; // the session ended on the server
+  await page.getByRole('button', { name: /Security/ }).click();
+  await expect(page).toHaveURL(/\/signin$/);
+  await expect.poll(() => idb(page)).toEqual({ rows: 0, marker: 0 });
+});
+
+test('an index answer that arrives after sign-out writes nothing', async ({ page }) => {
+  let release = () => {};
+  const gate = new Promise<void>((r) => (release = r));
+  const state = await openShell(page, '/more', { indexGate: gate });
+  // the first sync is on the wire and held
+  await expect.poll(() => state.calls.includes('GET /index')).toBe(true);
+  state.signedIn = false;
+  await page.getByRole('button', { name: /Security/ }).click();
+  await expect(page).toHaveURL(/\/signin$/);
+  // the old request now gets a good answer (it arrived while signed in)
+  release();
+  await page.waitForTimeout(500);
+  expect(await idb(page)).toEqual({ rows: 0, marker: 0 });
+});
+
+test('the marker is written only after the last page', async ({ page }) => {
+  let release = () => {};
+  const gate = new Promise<void>((r) => (release = r));
+  const state = await openShell(page, '/', { pageSize: 2, laterPageGate: gate });
+  // page one is in: its rows are kept, but there is no marker yet
+  await expect.poll(() => idb(page)).toEqual({ rows: 2, marker: 0 });
+  expect(state.urls.some((u) => /\/api\/v1\/index\?after=2$/.test(u))).toBe(true);
+  release();
+  await expect.poll(() => idb(page)).toEqual({ rows: 3, marker: 1 });
+});
+
+test('a change notice during a walk owes one more pass', async ({ page }) => {
+  let release = () => {};
+  const gate = new Promise<void>((r) => (release = r));
+  const state = await openShell(page, '/', { indexGate: gate });
+  await expect.poll(() => state.calls.filter((c) => c === 'GET /index').length).toBe(1);
+  await page.evaluate(() => dispatchEvent(new Event('online')));
+  release();
+  await expect.poll(() => state.calls.filter((c) => c === 'GET /index').length).toBeGreaterThanOrEqual(2);
 });

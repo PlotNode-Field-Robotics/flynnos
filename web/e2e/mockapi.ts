@@ -42,6 +42,12 @@ export interface MockState {
   items: MockItem[];
   /** Captures received: idempotency key to the id given. */
   captured: Map<string, string>;
+  /** Rows per /index page; 0 means all in one page. */
+  pageSize: number;
+  /** An /index request waits for this before it answers (it still answers as signed in if it arrived signed in). */
+  indexGate: Promise<void> | null;
+  /** Like indexGate, but only for pages after the first (a request with `after`). */
+  laterPageGate: Promise<void> | null;
 }
 
 export interface MockItem {
@@ -89,6 +95,9 @@ export function newState(over: Partial<MockState> = {}): MockState {
       { id: 'CDX-1', kind: 'article', title: 'Synthetic generator manual notes', tags: ['generator'], updated: T0 + 2 * 86_400_000, v: 'v:1', seq: 5 },
     ],
     captured: new Map(),
+    pageSize: 0,
+    indexGate: null,
+    laterPageGate: null,
     ...over,
   };
 }
@@ -270,15 +279,33 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         state.sessions = state.sessions.filter((s) => s.id !== body.id);
         return json(route, 200, { ok: true });
       case 'GET /index': {
-        if (await deny()) return;
+        // who was signed in when the request arrived decides the answer, even
+        // if the gate holds it past a sign-out (a stale answer)
+        const allowed = state.signedIn;
         const q = new URL(req.url()).searchParams;
+        if (state.indexGate) await state.indexGate;
+        if (q.get('after') !== null && state.laterPageGate) await state.laterPageGate;
+        if (!allowed) return json(route, 401, { error: 'sign_in_required' });
         const since = q.get('since');
         const delta = since !== null && q.get('epoch') === state.epoch && Number(since) <= state.head;
         const reset = since !== null && !delta;
-        const rows = state.items
-          .filter((i) => (delta ? i.seq > Number(since) : !i.gone))
-          .map((i) => (i.gone ? { id: i.id, gone: true } : { id: i.id, kind: i.kind, title: i.title, status: i.status, tags: i.tags, updated: i.updated, v: i.v }));
-        return json(route, 200, { epoch: state.epoch, head: state.head, rows, next: null, reset });
+        // order key n: the position in the item list, 1 based
+        const after = Number(q.get('after') ?? 0);
+        const all = state.items
+          .map((i, k) => ({ i, n: k + 1 }))
+          .filter(({ i, n }) => n > after && (delta ? i.seq > Number(since) : !i.gone));
+        const size = state.pageSize > 0 ? state.pageSize : all.length;
+        const part = all.slice(0, size);
+        const rows = part.map(({ i }) =>
+          i.gone ? { id: i.id, gone: true } : { id: i.id, kind: i.kind, title: i.title, status: i.status, tags: i.tags, updated: i.updated, v: i.v },
+        );
+        const next = all.length > size ? String(part[part.length - 1]!.n) : null;
+        try {
+          return await json(route, 200, { epoch: state.epoch, head: state.head, rows, next, reset });
+        } catch {
+          // the page gave up on this request (an aborted fetch): nothing to answer
+          return;
+        }
       }
       case 'POST /capture': {
         if (await deny()) return;

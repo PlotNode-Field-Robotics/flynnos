@@ -67,7 +67,7 @@ export const localIndex = $state({
   count: 0,
   /** When the last sync finished (ms), or null if never. */
   syncedAt: null as number | null,
-  state: 'idle' as 'idle' | 'syncing' | 'ok' | 'offline' | 'unavailable',
+  state: 'idle' as 'idle' | 'syncing' | 'ok' | 'offline' | 'unavailable' | 'error',
   /** The answer of navigator.storage.persist(), once asked. */
   persisted: null as boolean | null,
 });
@@ -79,6 +79,16 @@ let rows = new Map<string, IndexItem>();
 let marker: Marker | null = null;
 let loaded: Promise<void> | null = null;
 let running: Promise<void> | null = null;
+/** A sync was asked for while one ran: one more pass is owed. */
+let dirty = false;
+/**
+ * The generation of the copy. clearIndex (sign-out, a 401) bumps it; every
+ * step of a walk checks it after each await and before each write, and a walk
+ * of an older generation drops what it holds and writes nothing, so a sync in
+ * flight at sign-out cannot put rows or a marker back.
+ */
+let gen = 0;
+let ctl: AbortController | null = null;
 
 /** Every item now in the copy. */
 export function allItems(): IndexItem[] {
@@ -159,7 +169,18 @@ interface Write {
   marker?: Marker | null;
 }
 
-async function persist(w: Write): Promise<void> {
+// writes to IndexedDB run one after another, and each carries the generation
+// it was made for: one made for an older generation is dropped when its turn
+// comes, so it cannot land after a clear
+let chain: Promise<void> = Promise.resolve();
+
+function persist(w: Write, g: number): Promise<void> {
+  const p = chain.then(() => (g === gen ? write(w) : undefined));
+  chain = p.catch(() => undefined);
+  return p;
+}
+
+async function write(w: Write): Promise<void> {
   const d = await db();
   if (!d) return;
   try {
@@ -187,13 +208,14 @@ function isMarker(x: unknown): x is Marker {
 }
 
 async function load(): Promise<void> {
+  const g = gen;
   const d = await db();
   if (!d) return;
   try {
     const tx = d.transaction([ROWS, META], 'readonly');
     const all = tx.objectStore(ROWS).getAll();
     const m = tx.objectStore(META).get('marker');
-    if (!(await done(tx))) return;
+    if (!(await done(tx)) || g !== gen) return;
     marker = isMarker(m.result) ? m.result : null;
     rows = new Map();
     for (const w of all.result as WireRow[]) {
@@ -202,7 +224,7 @@ async function load(): Promise<void> {
     }
     publish();
     // a copy with no marker is a walk that never finished: not trusted
-    if (!marker && rows.size > 0) await wipe();
+    if (!marker && rows.size > 0) await wipe(g);
     if (marker) localIndex.syncedAt = marker.at;
   } catch {
     // unreadable: start empty
@@ -214,18 +236,24 @@ function publish() {
   localIndex.version += 1;
 }
 
-async function wipe() {
+async function wipe(g: number) {
   rows = new Map();
   marker = null;
   localIndex.syncedAt = null;
   publish();
-  await persist({ clear: true, marker: null });
+  await persist({ clear: true, marker: null }, g);
 }
 
-/** Drop the copy (sign-out). Memory and IndexedDB. */
+/**
+ * Drop the copy (sign-out, a 401): memory and IndexedDB. A sync in flight is
+ * aborted and, whatever it still holds, writes nothing after this.
+ */
 export async function clearIndex(): Promise<void> {
-  await (loaded ??= load());
-  await wipe();
+  gen += 1;
+  ctl?.abort();
+  dirty = false;
+  loaded ??= Promise.resolve();
+  await wipe(gen);
   localIndex.state = 'idle';
 }
 
@@ -240,20 +268,43 @@ export function openIndex(): Promise<void> {
  * often; a call while one runs shares it.
  */
 export function syncIndex(): Promise<void> {
-  running ??= walk().finally(() => {
-    running = null;
-  });
+  if (running) {
+    // a change that arrives mid-walk may be after the page it was reading:
+    // one more pass is owed when this one ends
+    dirty = true;
+    return running;
+  }
+  running = (async () => {
+    try {
+      // bounded: a busy ledger cannot keep this loop going for ever
+      for (let pass = 0; pass < 3; pass++) {
+        dirty = false;
+        await walk();
+        if (!dirty) break;
+      }
+    } finally {
+      running = null;
+    }
+  })();
   return running;
 }
 
+/** A walk restarts at most this many times when the server changes under it. */
+const MAX_RESTARTS = 2;
+
 async function walk(): Promise<void> {
+  const g = gen;
   await openIndex();
+  if (g !== gen) return;
+  ctl = new AbortController();
+  const signal = ctl.signal;
   localIndex.state = 'syncing';
   let since = marker;
   let after: string | null = null;
   let first = true;
   let firstHead = 0;
   let epoch = '';
+  let restarts = 0;
   try {
     for (;;) {
       // eslint-disable-next-line svelte/prefer-svelte-reactivity
@@ -263,7 +314,8 @@ async function walk(): Promise<void> {
         q.set('epoch', since.epoch);
       }
       if (after) q.set('after', after);
-      const page = await getJson<WirePage>(`/index${q.size ? `?${q}` : ''}`);
+      const page = await getJson<WirePage>(`/index${q.size ? `?${q}` : ''}`, signal);
+      if (g !== gen) return;
       if (typeof page.epoch !== 'string' || !Array.isArray(page.rows)) throw new ApiFailure(502, 'bad_index');
 
       if (first) {
@@ -274,12 +326,20 @@ async function walk(): Promise<void> {
         if (page.reset || foreign || !marker) {
           // everything we hold is dropped, and until the last page arrives we
           // hold no marker: an interrupted walk starts over
-          await wipe();
+          await wipe(g);
+          if (g !== gen) return;
           since = null;
         }
       } else if (page.epoch !== epoch) {
-        // the server changed under the walk: start again from nothing
-        await wipe();
+        // the server changed under the walk: start again from nothing, but
+        // only twice; a server that keeps changing is an error, not a loop
+        if (++restarts > MAX_RESTARTS) {
+          await wipe(g);
+          if (g === gen) localIndex.state = 'error';
+          return;
+        }
+        await wipe(g);
+        if (g !== gen) return;
         since = null;
         after = null;
         first = true;
@@ -301,7 +361,8 @@ async function walk(): Promise<void> {
       after = page.next;
       const last = after === null;
       const next: Marker | undefined = last ? { epoch, head: firstHead, at: Date.now() } : undefined;
-      await persist({ put, del, marker: next });
+      await persist({ put, del, marker: next }, g);
+      if (g !== gen) return;
       if (next) marker = next;
       publish();
       if (last) break;
@@ -310,10 +371,17 @@ async function walk(): Promise<void> {
     localIndex.state = 'ok';
     void askPersist();
   } catch (e) {
+    // a walk of an older generation (or an aborted fetch) says nothing
+    if (g !== gen) return;
     // a half-done walk keeps no marker, so the next sync starts clean; what
     // is held stays searchable
-    if (e instanceof ApiFailure && (e.status === 501 || e.status === 404)) localIndex.state = 'unavailable';
-    else localIndex.state = 'offline';
+    if (e instanceof ApiFailure) {
+      // 401: the app is signing the person out (and clearing this copy); that
+      // is not "offline"
+      if (e.status === 401) localIndex.state = 'idle';
+      else if (e.status === 501 || e.status === 404) localIndex.state = 'unavailable';
+      else localIndex.state = 'error';
+    } else localIndex.state = 'offline';
   }
 }
 
