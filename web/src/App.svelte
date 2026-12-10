@@ -14,7 +14,7 @@
   import { registerGlobalActions } from './lib/globalActions';
   import { lightNow, paintChrome, refreshLight, startLight } from './lib/light.svelte';
   import { clearIndex, syncIndex } from './lib/localIndex.svelte';
-  import { closeSheet, goTo, here, hrefFor, isOpenView, linkClick, redirect, route } from './lib/router.svelte';
+  import { closeSheet, goTo, here, hrefFor, isApprovePath, isOpenView, linkClick, redirect, route } from './lib/router.svelte';
   import {
     applyUpdate,
     checkBuild,
@@ -54,7 +54,7 @@
     void checkSession();
     // the approval page runs under its own rules, with no worker at all
     // (worker-src 'none'): it never registers one
-    if (!location.pathname.startsWith('/approve/')) void startWorker();
+    if (!isApprovePath(location.pathname)) void startWorker();
     startWatching();
     const stop = startShortcuts();
     return () => {

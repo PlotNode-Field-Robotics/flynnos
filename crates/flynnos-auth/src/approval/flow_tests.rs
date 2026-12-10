@@ -20,7 +20,8 @@ fn rp() -> RelyingParty {
     RelyingParty::new("portal.example.test", "https://portal.example.test").unwrap()
 }
 
-/// Flynn's enrolled phone, his signed-in session, and an empty book.
+/// Flynn's enrolled phone, his signed-in session (bound as the approval
+/// device), and an empty book.
 struct World {
     portal: Portal,
     st: PortalState,
@@ -28,6 +29,20 @@ struct World {
     phone: Authenticator,
     me: PortalPrincipal,
     book: ApprovalBook,
+    dev: DeviceBook,
+    limits: SessionLimits,
+}
+
+/// The world's approval device check (field borrows, so `&mut w.book` can
+/// sit beside it).
+macro_rules! dev {
+    ($w:expr) => {
+        DeviceCheck {
+            binding: &$w.dev,
+            portal: &$w.st,
+            limits: $w.limits,
+        }
+    };
 }
 
 fn world() -> World {
@@ -77,6 +92,17 @@ fn world() -> World {
         )
         .unwrap()
         .principal;
+    let limits = SessionLimits::of(portal.config());
+    let mut dev = DeviceBook::default();
+    device::bind(
+        &OwnerPath::from_local_owner_cli(),
+        &mut dev,
+        &st,
+        limits,
+        me.session_id(),
+        NOW,
+    )
+    .unwrap();
     World {
         portal,
         st,
@@ -84,6 +110,8 @@ fn world() -> World {
         phone,
         me,
         book: ApprovalBook::default(),
+        dev,
+        limits,
     }
 }
 
@@ -145,7 +173,7 @@ fn propose_plan(w: &mut World, plan_hash: &str, now: i64) -> String {
 
 fn opened(w: &mut World, plan_hash: &str, now: i64) -> String {
     let id = propose_plan(w, plan_hash, now);
-    open(&mut w.book, &id, &w.me, &w.rng, now).unwrap();
+    open(&mut w.book, &id, &w.me, dev!(w), &w.rng, now).unwrap();
     id
 }
 
@@ -167,15 +195,7 @@ fn answer(x: &Assertion) -> ApprovalAnswer<'_> {
 }
 
 fn submit(w: &mut World, id: &str, x: &Assertion, now: i64) -> Result<Approved, ApprovalError> {
-    let r = approve(
-        &mut w.book,
-        id,
-        &w.me,
-        &answer(x),
-        &rp(),
-        &w.st.passkeys,
-        now,
-    );
+    let r = approve(&mut w.book, id, &w.me, dev!(w), &answer(x), &rp(), now);
     if let Ok(ok) = &r {
         assert!(note_passkey_use(&mut w.st, ok, now));
     }
@@ -561,7 +581,7 @@ fn a_changed_summary_or_case_never_gets_the_live_record_back() {
 
     // once approved, the same holds: an approved record is never handed
     // out for a changed case, and stays approved for the case Flynn signed
-    open(&mut w.book, &a, &w.me, &w.rng, NOW + 2).unwrap();
+    open(&mut w.book, &a, &w.me, dev!(w), &w.rng, NOW + 2).unwrap();
     let x = sign(&mut w, &a, NOW + 2);
     submit(&mut w, &a, &x, NOW + 2).unwrap();
     assert_eq!(state(&w, &a), ApprovalState::Approved);
@@ -638,7 +658,7 @@ fn no_approval_without_a_fresh_assertion() {
         submit(&mut w, &id, &x, NOW),
         Err(ApprovalError::WrongState(ApprovalState::Pending))
     );
-    open(&mut w.book, &id, &w.me, &w.rng, NOW).unwrap();
+    open(&mut w.book, &id, &w.me, dev!(w), &w.rng, NOW).unwrap();
     // the session alone, or a consume, is not an approval
     assert_eq!(
         consume(&mut w.book, &id, &plan(1), NOW),
@@ -869,7 +889,7 @@ fn the_open_window_ends_at_exactly_two_minutes() {
     assert_eq!(w.book.get(&late).unwrap().failures, 0, "not a failure");
     // and it never opens again
     assert_eq!(
-        open(&mut w.book, &late, &w.me, &w.rng, t + 1),
+        open(&mut w.book, &late, &w.me, dev!(w), &w.rng, t + 1),
         Err(ApprovalError::Expired)
     );
 }
@@ -879,7 +899,7 @@ fn opening_again_does_not_extend_the_window() {
     let mut w = world();
     let id = opened(&mut w, &plan(1), NOW);
     let nonce = w.book.get(&id).unwrap().nonce.clone();
-    let v = open(&mut w.book, &id, &w.me, &w.rng, NOW + 60_000).unwrap();
+    let v = open(&mut w.book, &id, &w.me, dev!(w), &w.rng, NOW + 60_000).unwrap();
     assert_eq!(v.expires_ms, NOW + OPENED_TTL_MS);
     assert_eq!(v.opened_ms, Some(NOW));
     assert_eq!(w.book.get(&id).unwrap().nonce, nonce, "same nonce");
@@ -887,18 +907,18 @@ fn opening_again_does_not_extend_the_window() {
     let x = sign(&mut w, &id, NOW);
     submit(&mut w, &id, &x, NOW).unwrap();
     assert_eq!(
-        open(&mut w.book, &id, &w.me, &w.rng, NOW),
+        open(&mut w.book, &id, &w.me, dev!(w), &w.rng, NOW),
         Err(ApprovalError::WrongState(ApprovalState::Approved))
     );
     consume(&mut w.book, &id, &plan(1), NOW).unwrap();
     assert_eq!(
-        open(&mut w.book, &id, &w.me, &w.rng, NOW),
+        open(&mut w.book, &id, &w.me, dev!(w), &w.rng, NOW),
         Err(ApprovalError::WrongState(ApprovalState::Used))
     );
     let d = propose_plan(&mut w, &plan(2), NOW);
     deny(&mut w.book, &d, &w.me, NOW).unwrap();
     assert_eq!(
-        open(&mut w.book, &d, &w.me, &w.rng, NOW),
+        open(&mut w.book, &d, &w.me, dev!(w), &w.rng, NOW),
         Err(ApprovalError::WrongState(ApprovalState::Denied))
     );
     assert_eq!(
@@ -912,10 +932,25 @@ fn a_pending_record_lapses_after_the_long_cap() {
     let mut w = world();
     let id = propose_plan(&mut w, &plan(1), NOW);
     assert_eq!(w.book.get(&id).unwrap().expires_ms, NOW + PENDING_TTL_MS);
-    open(&mut w.book, &id, &w.me, &w.rng, NOW + PENDING_TTL_MS - 1).unwrap();
+    open(
+        &mut w.book,
+        &id,
+        &w.me,
+        dev!(w),
+        &w.rng,
+        NOW + PENDING_TTL_MS - 1,
+    )
+    .unwrap();
     let late = propose_plan(&mut w, &plan(2), NOW);
     assert_eq!(
-        open(&mut w.book, &late, &w.me, &w.rng, NOW + PENDING_TTL_MS),
+        open(
+            &mut w.book,
+            &late,
+            &w.me,
+            dev!(w),
+            &w.rng,
+            NOW + PENDING_TTL_MS
+        ),
         Err(ApprovalError::Expired)
     );
 }
@@ -1064,7 +1099,7 @@ fn nothing_for_a_page_is_token_shaped() {
     let text = v.to_string();
     assert!(!text.contains("Slower charging"));
     assert!(!text.contains(&plan(1)));
-    let view = open(&mut w.book, &b, &w.me, &w.rng, NOW).unwrap();
+    let view = open(&mut w.book, &b, &w.me, dev!(w), &w.rng, NOW).unwrap();
     let v = serde_json::to_value(&view).unwrap();
     assert!(scan_json(&v).is_empty(), "{:?}", scan_json(&v));
     let text = v.to_string();
@@ -1237,7 +1272,7 @@ fn the_page_shows_the_plan_bytes_not_the_agents_words() {
     let id = opened(&mut w, &plan(20), NOW);
     let r = w.book.get(&id).unwrap();
     assert_eq!(r.case.new_value, "30 A");
-    let view = open(&mut w.book, &id, &w.me, &w.rng, NOW).unwrap();
+    let view = open(&mut w.book, &id, &w.me, dev!(w), &w.rng, NOW).unwrap();
     assert_eq!(
         view.ops,
         vec![PlanOp {
@@ -1273,7 +1308,7 @@ fn the_page_shows_the_plan_bytes_not_the_agents_words() {
     let id = propose_bytes(&mut w, &plan_hash(two.as_bytes()), two.as_bytes())
         .unwrap()
         .id;
-    let view = open(&mut w.book, &id, &w.me, &w.rng, NOW).unwrap();
+    let view = open(&mut w.book, &id, &w.me, dev!(w), &w.rng, NOW).unwrap();
     assert_eq!(view.ops.len(), 2);
     assert_eq!(view.ops[0].setting.as_deref(), Some("mode"));
     assert_eq!(view.ops[0].from, None);
@@ -1297,8 +1332,8 @@ fn the_plan_bytes_survive_the_round_trip() {
     assert_eq!(back.get(&id).unwrap().plan, plan_text(20));
     // and the page reads the same ops from the loaded record
     let mut loaded = back.clone();
-    let from_disk = open(&mut loaded, &id, &w.me, &w.rng, NOW).unwrap();
-    let in_memory = open(&mut w.book, &id, &w.me, &w.rng, NOW).unwrap();
+    let from_disk = open(&mut loaded, &id, &w.me, dev!(w), &w.rng, NOW).unwrap();
+    let in_memory = open(&mut w.book, &id, &w.me, dev!(w), &w.rng, NOW).unwrap();
     assert_eq!(from_disk.ops, in_memory.ops);
     assert_eq!(from_disk.ops[0].to, Some(serde_json::json!(20)));
     let _ = std::fs::remove_dir_all(p.parent().unwrap());
@@ -1352,7 +1387,7 @@ fn tampered_plan_bytes_fail_recheck_consume_and_open() {
     let i = w.book.records.iter().position(|r| r.id == p).unwrap();
     w.book.records[i].plan = plan_text(4);
     assert_eq!(
-        open(&mut w.book, &p, &w.me, &w.rng, NOW),
+        open(&mut w.book, &p, &w.me, dev!(w), &w.rng, NOW),
         Err(ApprovalError::PlanBytesMismatch)
     );
     assert_eq!(state(&w, &p), ApprovalState::Pending);
@@ -1588,9 +1623,47 @@ fn hidden_characters_never_reach_the_page() {
     let mut w = world();
     let hidden = [
         '\u{202E}', // right-to-left override: "\u{202E}03" shows as "30"
-        '\u{202D}', '\u{2066}', '\u{2069}', '\u{200B}', // zero-width space
-        '\u{200D}', '\u{200E}', '\u{2028}', // line separator
-        '\u{2029}', '\u{2060}', '\u{FEFF}', '\u{00AD}', '\u{061C}',
+        '\u{202D}',
+        '\u{2066}',
+        '\u{2069}',
+        '\u{200B}', // zero-width space
+        '\u{200D}',
+        '\u{200E}',
+        '\u{2028}', // line separator
+        '\u{2029}',
+        '\u{2060}',
+        '\u{FEFF}',
+        '\u{00AD}',
+        '\u{061C}',
+        // the ones the first list missed (stage 11 review): TAG characters,
+        // deprecated format controls, interlinear annotation, number signs,
+        // musical format controls, variation selectors, Hangul fillers, the
+        // combining grapheme joiner, a Mongolian variation selector
+        '\u{E0001}',
+        '\u{E0020}',
+        '\u{E0041}',
+        '\u{E007F}',
+        '\u{206A}',
+        '\u{206F}',
+        '\u{FFF9}',
+        '\u{FFFB}',
+        '\u{0600}',
+        '\u{0605}',
+        '\u{06DD}',
+        '\u{070F}',
+        '\u{08E2}',
+        '\u{1D173}',
+        '\u{1D17A}',
+        '\u{FE00}',
+        '\u{FE0F}',
+        '\u{E0100}',
+        '\u{E01EF}',
+        '\u{115F}',
+        '\u{1160}',
+        '\u{3164}',
+        '\u{FFA0}',
+        '\u{034F}',
+        '\u{180B}',
     ];
     for h in hidden {
         // in a plan value, key, device, action or why
@@ -1752,15 +1825,7 @@ fn submit_deny(
     x: &Assertion,
     now: i64,
 ) -> Result<SignedDenial, ApprovalError> {
-    let r = deny_signed(
-        &mut w.book,
-        id,
-        &w.me,
-        &answer(x),
-        &rp(),
-        &w.st.passkeys,
-        now,
-    );
+    let r = deny_signed(&mut w.book, id, &w.me, dev!(w), &answer(x), &rp(), now);
     if let Ok(ok) = &r {
         assert!(note_deny_use(&mut w.st, ok, now));
     }
@@ -1823,7 +1888,7 @@ fn a_signed_deny_needs_an_opened_record_in_its_window() {
         challenge_for(&w.book, &id, &w.me, Decision::Deny, NOW),
         Err(ApprovalError::WrongState(ApprovalState::Pending))
     );
-    open(&mut w.book, &id, &w.me, &w.rng, NOW).unwrap();
+    open(&mut w.book, &id, &w.me, dev!(w), &w.rng, NOW).unwrap();
     let no = sign_for(&mut w, &id, Decision::Deny, NOW);
     // too late
     assert_eq!(
@@ -1856,27 +1921,358 @@ fn only_the_bound_session_is_the_approval_device() {
     let mut d = DeviceBook::default();
     // nothing bound: nobody is
     assert_eq!(
-        device::require(&d, &w.st, &w.me),
+        device::require(&d, &w.st, w.limits, &w.me, NOW),
         Err(ApprovalError::NotApprovalDevice)
     );
-    device::bind(&owner, &mut d, &w.st, w.me.session_id(), NOW).unwrap();
-    assert_eq!(device::require(&d, &w.st, &w.me), Ok(()));
+    device::bind(&owner, &mut d, &w.st, w.limits, w.me.session_id(), NOW).unwrap();
+    assert_eq!(device::require(&d, &w.st, w.limits, &w.me, NOW), Ok(()));
     // another session (the Mac, signed in with the same synced passkey) is not
     let mut other = d.clone();
     other.device.as_mut().unwrap().session_id = "ffffffffffff".into();
     assert_eq!(
-        device::require(&other, &w.st, &w.me),
+        device::require(&other, &w.st, w.limits, &w.me, NOW),
         Err(ApprovalError::NotApprovalDevice)
     );
     // the session ended: refused
     let mut ended = w.st.clone();
     ended.sessions.clear();
     assert_eq!(
-        device::require(&d, &ended, &w.me),
+        device::require(&d, &ended, w.limits, &w.me, NOW),
         Err(ApprovalError::NotApprovalDevice)
     );
     assert_eq!(
         ApprovalError::NotApprovalDevice.code(),
         "not_approval_device"
     );
+}
+
+// --------------------------------------- hidden characters, from the tables
+
+#[test]
+fn every_code_point_in_the_hidden_tables_is_refused() {
+    use super::service::HIDDEN_TABLES;
+    let in_any = |c: u32| {
+        HIDDEN_TABLES
+            .iter()
+            .any(|(_, t)| t.iter().any(|&(lo, hi)| lo <= c && c <= hi))
+    };
+    let mut walked = 0usize;
+    for (name, table) in HIDDEN_TABLES {
+        assert!(!table.is_empty(), "{name}");
+        // sorted, non-overlapping, each range the right way round: the
+        // binary search depends on it
+        for &(lo, hi) in *table {
+            assert!(lo <= hi, "{name}: {lo:X}..{hi:X}");
+        }
+        for pair in table.windows(2) {
+            assert!(pair[0].1 < pair[1].0, "{name}: {:X?}", pair);
+        }
+        for &(lo, hi) in *table {
+            // every code point in the range, one by one
+            for cp in lo..=hi {
+                let c = char::from_u32(cp).expect("no surrogates in the tables");
+                assert!(super::service::hidden(c), "{name}: U+{cp:04X}");
+                walked += 1;
+            }
+            // just outside the range: hidden only if another range or Cc
+            // covers it (the tables are not wider than they say)
+            for cp in [lo.wrapping_sub(1), hi + 1] {
+                if let Some(c) = char::from_u32(cp) {
+                    assert_eq!(
+                        super::service::hidden(c),
+                        c.is_control() || in_any(cp),
+                        "{name}: U+{cp:04X} next to {lo:04X}..{hi:04X}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        walked > 4096 + 240,
+        "the tag block and the variation selectors alone"
+    );
+    // and the ends of each range reach the page through the whole flow:
+    // a plan value, an argument key, the op's reason, the summary, a case
+    // field
+    let mut w = world();
+    for (_, table) in HIDDEN_TABLES {
+        for &(lo, hi) in *table {
+            for cp in [lo, hi] {
+                let h = char::from_u32(cp).unwrap();
+                for p in [
+                    format!(
+                        r#"{{"device_ops":[{{"action":"set","args":{{"setting":"limit","to":"3{h}0"}},"device":"inverter-a","op":"device","why":"w"}}]}}"#
+                    ),
+                    format!(
+                        r#"{{"device_ops":[{{"action":"set","args":{{"to{h}":30}},"device":"inverter-a","op":"device","why":"w"}}]}}"#
+                    ),
+                    format!(
+                        r#"{{"device_ops":[{{"action":"set","device":"inverter-a","op":"device","why":"w{h}w"}}]}}"#
+                    ),
+                ] {
+                    assert_eq!(
+                        propose_own(&mut w, &p),
+                        Err(ApprovalError::BadPlan),
+                        "U+{cp:04X}"
+                    );
+                }
+                let mut c = case();
+                c.hazards = format!("none{h}known");
+                let r = propose(
+                    &mut w.book,
+                    &agent(),
+                    MODEL,
+                    ChangeClass::PowerEquipment,
+                    &plan(1),
+                    plan_text(1).as_bytes(),
+                    &format!("Set to 3{h}0 A"),
+                    &case(),
+                    &w.rng,
+                    NOW,
+                );
+                assert_eq!(r, Err(ApprovalError::BadSummary), "U+{cp:04X}");
+                let r = propose(
+                    &mut w.book,
+                    &agent(),
+                    MODEL,
+                    ChangeClass::PowerEquipment,
+                    &plan(1),
+                    plan_text(1).as_bytes(),
+                    "s",
+                    &c,
+                    &w.rng,
+                    NOW,
+                );
+                assert_eq!(r, Err(ApprovalError::BadCase("hazards")), "U+{cp:04X}");
+            }
+        }
+    }
+    assert!(w.book.records.is_empty());
+}
+
+#[test]
+fn ordinary_visible_text_is_not_hidden() {
+    use super::service::hidden;
+    for c in [
+        'a',
+        'Z',
+        '0',
+        ' ',
+        '-',
+        '_',
+        '\u{00E9}',
+        '\u{00B0}',
+        '\u{03A9}',
+        '\u{4E2D}',
+        '\u{0627}',
+        '\u{0606}',
+        '\u{2065}',
+        '\u{FE10}',
+        '\u{1F50B}',
+        '\u{00A0}',
+        '\u{2030}',
+        '\u{FFFC}',
+    ] {
+        // U+2065 is unassigned but default-ignorable: it must be refused
+        if c == '\u{2065}' {
+            assert!(hidden(c));
+            continue;
+        }
+        assert!(!hidden(c), "U+{:04X}", u32::from(c));
+    }
+    // the control characters still are, but a paragraph keeps its newlines
+    assert!(hidden('\n') && hidden('\u{0000}') && hidden('\u{009F}'));
+}
+
+// ------------------------------------------------------- plain argument keys
+
+#[test]
+fn argument_keys_must_be_plain_and_cannot_look_alike() {
+    let mut w = world();
+    let with_args = |args: &str| {
+        format!(
+            r#"{{"device_ops":[{{"action":"set","args":{args},"device":"inverter-a","op":"device","why":"w"}}]}}"#
+        )
+    };
+    for args in [
+        // two rows that both read "to"
+        r#"{"setting":"limit","to":20,"to ":30}"#.to_string(),
+        // "to" with a Cyrillic o
+        "{\"setting\":\"limit\",\"t\u{043E}\":30,\"to\":20}".to_string(),
+        // a leading space, upper case, a digit first, a hyphen, a dot, empty
+        r#"{" to":30}"#.to_string(),
+        r#"{"To":30}"#.to_string(),
+        r#"{"1to":30}"#.to_string(),
+        r#"{"charge-limit":30}"#.to_string(),
+        r#"{"a.b":30}"#.to_string(),
+        r#"{"":30}"#.to_string(),
+        // too long
+        format!(r#"{{"{}":30}}"#, "a".repeat(65)),
+        // nested keys are held to the same rule
+        r#"{"limits":{"To":30}}"#.to_string(),
+        r#"{"limits":[{"t\u043e":30}]}"#.to_string(),
+    ] {
+        let p = with_args(&args);
+        assert_eq!(propose_own(&mut w, &p), Err(ApprovalError::BadPlan), "{p}");
+    }
+    assert!(w.book.records.is_empty());
+    // plain keys pass, up to 64 characters, nested too
+    for args in [
+        r#"{"from":40,"setting":"charge_current_limit","to":30}"#.to_string(),
+        format!(r#"{{"{}":30}}"#, "a".repeat(64)),
+        r#"{"limits":{"a1_b2":[{"x":1}]}}"#.to_string(),
+    ] {
+        let p = with_args(&args);
+        assert!(propose_own(&mut w, &p).is_ok(), "{p}");
+    }
+}
+
+// ------------------------------------- the device check inside the library
+
+#[test]
+fn open_approve_and_deny_check_the_device_themselves() {
+    let mut w = world();
+    let id = propose_plan(&mut w, &plan(1), NOW);
+    // nothing bound: open refuses and changes nothing
+    let none = DeviceBook::default();
+    let nobody = DeviceCheck {
+        binding: &none,
+        portal: &w.st,
+        limits: w.limits,
+    };
+    let before = w.book.clone();
+    assert_eq!(
+        open(&mut w.book, &id, &w.me, nobody, &w.rng, NOW),
+        Err(ApprovalError::NotApprovalDevice)
+    );
+    assert_eq!(w.book, before, "not opened, no nonce");
+    // another session bound (the Mac): the same
+    let mut mac = w.dev.clone();
+    mac.device.as_mut().unwrap().session_id = "ffffffffffff".into();
+    let elsewhere = DeviceCheck {
+        binding: &mac,
+        portal: &w.st,
+        limits: w.limits,
+    };
+    assert_eq!(
+        open(&mut w.book, &id, &w.me, elsewhere, &w.rng, NOW),
+        Err(ApprovalError::NotApprovalDevice)
+    );
+    assert_eq!(w.book, before);
+
+    // the device opens; a good answer sent with the wrong device check is
+    // refused before the signature check: no failure is counted
+    open(&mut w.book, &id, &w.me, dev!(w), &w.rng, NOW).unwrap();
+    let opened_book = w.book.clone();
+    let yes = sign(&mut w, &id, NOW);
+    let no = sign_for(&mut w, &id, Decision::Deny, NOW);
+    for binding in [&none, &mac] {
+        let check = DeviceCheck {
+            binding,
+            portal: &w.st,
+            limits: w.limits,
+        };
+        assert_eq!(
+            approve(&mut w.book, &id, &w.me, check, &answer(&yes), &rp(), NOW),
+            Err(ApprovalError::NotApprovalDevice)
+        );
+        assert_eq!(
+            deny_signed(&mut w.book, &id, &w.me, check, &answer(&no), &rp(), NOW),
+            Err(ApprovalError::NotApprovalDevice)
+        );
+    }
+    assert_eq!(w.book, opened_book, "still opened, no failure counted");
+    // an idle session (still stored) is not the device either
+    let idle = DeviceCheck {
+        binding: &w.dev,
+        portal: &w.st,
+        limits: SessionLimits {
+            idle_ms: 0,
+            absolute_ms: None,
+        },
+    };
+    assert_eq!(
+        approve(&mut w.book, &id, &w.me, idle, &answer(&yes), &rp(), NOW + 1),
+        Err(ApprovalError::NotApprovalDevice)
+    );
+    assert_eq!(w.book, opened_book);
+    // with the right check the same answer goes through
+    submit(&mut w, &id, &yes, NOW).unwrap();
+}
+
+#[test]
+fn another_enrolled_passkey_cannot_sign_for_the_device() {
+    let mut w = world();
+    // a second passkey on the account, not synced to the phone: say a
+    // security key enrolled later. The device signed in with the first.
+    let mut key = Authenticator::ed25519(7, b"approval-test-credential-07");
+    let mut other = w.st.passkeys[0].clone();
+    other.id = "e0e1e2e3e4e5".into();
+    other.credential_id = b64::encode(&key.credential_id);
+    other.key = b64::encode(key.public_key().key_bytes());
+    other.counter = 0;
+    w.st.passkeys.push(other);
+    let id = opened(&mut w, &plan(1), NOW);
+    for d in [Decision::Approve, Decision::Deny] {
+        let c = challenge_for(&w.book, &id, &w.me, d, NOW).unwrap();
+        let x = key.assert(&rp(), &b64::decode(&c.challenge_b64).unwrap());
+        let r = match d {
+            Decision::Approve => submit(&mut w, &id, &x, NOW).map(|_| ()),
+            Decision::Deny => submit_deny(&mut w, &id, &x, NOW).map(|_| ()),
+        };
+        assert_eq!(r, Err(ApprovalError::UnknownCredential), "{d:?}");
+    }
+    let r = w.book.get(&id).unwrap();
+    assert_eq!(r.state, ApprovalState::Opened);
+    assert_eq!(r.failures, 2, "each try counts");
+    // the device's own passkey still approves
+    let x = sign(&mut w, &id, NOW);
+    submit(&mut w, &id, &x, NOW).unwrap();
+}
+
+#[test]
+fn the_store_checks_the_device_in_the_same_lock_as_the_decision() {
+    let p = tmp();
+    let dir = AuthDir::open(&p).unwrap();
+    let mut w = world();
+    let id = propose_plan(&mut w, &plan(1), NOW);
+    let store = ApprovalStore::new(dir.clone());
+    let devices = DeviceStore::new(dir.clone());
+    let (book, binding, st) = (w.book.clone(), w.dev.clone(), w.st.clone());
+    store.update(|b| *b = book).unwrap();
+    devices.update(|b| *b = binding).unwrap();
+    crate::portal_session::PortalStore::new(dir.clone())
+        .update(|s| *s = st)
+        .unwrap();
+    let open_it = |store: &ApprovalStore| {
+        store
+            .update_on_device(w.limits, |b, d| {
+                open(b, &id, &w.me, d, &w.rng, NOW).map(|v| v.state)
+            })
+            .unwrap()
+    };
+    // the binding cleared on disk: refused, nothing written
+    devices
+        .update(|b| device::clear(&OwnerPath::from_local_owner_cli(), b))
+        .unwrap();
+    let gen0 = store.read().unwrap().generation;
+    assert_eq!(open_it(&store), Err(ApprovalError::NotApprovalDevice));
+    assert_eq!(store.read().unwrap().generation, gen0);
+    // bound again: it opens, and the change is saved
+    let binding = w.dev.clone();
+    devices.update(|b| *b = binding).unwrap();
+    assert_eq!(open_it(&store), Ok("opened"));
+    assert_eq!(
+        store.read().unwrap().get(&id).unwrap().state,
+        ApprovalState::Opened
+    );
+    // the session signed out on disk: refused
+    crate::portal_session::PortalStore::new(dir.clone())
+        .update(|s| s.sessions.clear())
+        .unwrap();
+    assert_eq!(open_it(&store), Err(ApprovalError::NotApprovalDevice));
+    // a damaged binding file fails closed (an error, not "no device")
+    std::fs::write(p.join(device::FILE), "{\"format\": 1,").unwrap();
+    assert!(store.update_on_device(w.limits, |_, _| ()).is_err());
+    let _ = std::fs::remove_dir_all(p.parent().unwrap());
 }

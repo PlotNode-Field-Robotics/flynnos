@@ -102,8 +102,8 @@
     <h1>{phase.state === 'approved' ? 'Approved' : 'Denied'}</h1>
     <p role="status">
       {#if phase.state === 'approved'}
-        The agent may now run exactly this plan, once{phase.until ? `, until ${when.format(new Date(phase.until))}` : ''}.
-        Any other plan is refused.
+        Approved for exactly this plan, once{phase.until ? `, until ${when.format(new Date(phase.until))}` : ''}.
+        Any other plan is refused. Nothing has been sent to the device: the step that makes the change is not built yet.
       {:else}
         Nothing will run. The agent has been told no.
       {/if}

@@ -60,6 +60,21 @@ test('the page shows what the plan will run, with the agent\'s words apart', asy
   expect(await page.evaluate(() => navigator.serviceWorker?.controller ?? null)).toBeNull();
 });
 
+test('the bare /approve path registers no worker either (its page rules forbid one)', async ({ page }) => {
+  // Caddy, the service worker and the app all treat /approve itself like
+  // /approve/<id>; a worker registered here would break worker-src 'none'
+  // (the fixture fails the test on any CSP violation)
+  const state = await mockApi(page, newState({ signedIn: true }));
+  const res = await page.goto('/approve');
+  expect(res?.headers()['content-security-policy']).toContain("worker-src 'none'");
+  // the app has started (it asks for the waiting list once signed in)
+  await expect.poll(() => state.calls.includes('GET /approvals')).toBe(true);
+  const workers = await page.evaluate(async () =>
+    navigator.serviceWorker ? (await navigator.serviceWorker.getRegistrations()).length : 0,
+  );
+  expect(workers).toBe(0);
+});
+
 test('on another device the page says to use the iPhone and offers no buttons', async ({ page }) => {
   await mockApi(
     page,

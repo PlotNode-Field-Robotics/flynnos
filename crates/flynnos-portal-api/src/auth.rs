@@ -149,6 +149,12 @@ impl PortalAuth {
         lock(&self.portal).config().absolute_ms
     }
 
+    /// The session limits in force (idle and absolute), for the approval
+    /// device check: a stored session past them is not signed in.
+    pub(crate) fn session_limits(&self) -> flynnos_auth::approval::SessionLimits {
+        flynnos_auth::approval::SessionLimits::of(lock(&self.portal).config())
+    }
+
     pub fn rp(&self) -> &RelyingParty {
         &self.rp
     }

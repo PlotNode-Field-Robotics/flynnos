@@ -28,6 +28,9 @@ test('approve signs the approve challenge with the session\'s own passkey', asyn
   await page.getByRole('button', { name: 'Approve with Face ID' }).click();
   await expect(page.getByRole('heading', { name: 'Approved' })).toBeVisible();
   await expect(page.getByRole('status')).toContainText('exactly this plan');
+  // no executor exists yet: the page never says the change will run
+  await expect(page.getByRole('status')).toContainText('Nothing has been sent to the device');
+  await expect(page.getByRole('status')).not.toContainText('may now run');
   expect(state.approvals.decided).toEqual([{ which: 'approve', ok: true, why: '' }]);
   const body = state.bodies.find((b) => b.includes('"assertion"')) ?? '';
   expect(body).toContain(`"challenge_id":"${APPROVAL_ID}"`);

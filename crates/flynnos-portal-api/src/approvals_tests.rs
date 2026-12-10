@@ -3,7 +3,7 @@
 //! devices, plans and keys only; nothing here can change a device (there is
 //! no executor: approving only marks the record).
 
-use crate::test_support::{HOST, ORIGIN, Resp, Rig, T0, get, phone, post, rq, send};
+use crate::test_support::{HOST, ORIGIN, Resp, Rig, T0, get, laptop, phone, post, rq, send};
 use axum::Router;
 use axum::body::Body;
 use flynnos_auth::CounterRng;
@@ -77,6 +77,8 @@ struct Setup {
     app: Router,
     /// Flynn's iPhone: its session is the approval device.
     iphone: String,
+    /// The iPhone's session id (the one bound).
+    iphone_session: String,
     /// Flynn's Mac, signed in with the same synced passkey: not the device.
     mac: String,
     phone: Authenticator,
@@ -104,6 +106,7 @@ async fn setup() -> Setup {
         rig,
         app,
         iphone,
+        iphone_session: session,
         mac,
         phone,
     }
@@ -273,21 +276,26 @@ async fn nothing_is_the_device_until_flynn_binds_one() {
     );
     let r = open(&s, &id, &s.iphone).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
-    // signing in again makes a new session: an old binding never carries over
-    let session = s
-        .rig
-        .auth
-        .approval_device_status()
-        .unwrap()
-        .sessions
-        .first()
-        .unwrap()
-        .0
-        .clone();
+    // Flynn binds the iPhone's own session again (by its id, not whichever
+    // session happens to be listed first): it opens again, the Mac still not
+    let status = s.rig.auth.approval_device_status().unwrap();
+    assert!(
+        status.sessions.iter().any(|x| x.0 == s.iphone_session),
+        "the iPhone's session is listed"
+    );
     s.rig
         .auth
-        .approval_device_bind(&OwnerPath::from_local_owner_cli(), &session)
+        .approval_device_bind(&OwnerPath::from_local_owner_cli(), &s.iphone_session)
         .unwrap();
+    assert_eq!(
+        s.rig.auth.approval_device_status().unwrap().bound,
+        Some((s.iphone_session.clone(), true))
+    );
+    let r = open(&s, &id, &s.mac).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    let r = open(&s, &id, &s.iphone).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    // signing in again makes a new session: an old binding never carries over
     let r = s.rig.signin(&s.app, &mut s.phone, Some(&s.iphone)).await;
     let fresh = r.cookie().unwrap();
     let r = open(&s, &id, &fresh).await;
@@ -517,4 +525,98 @@ async fn unknown_records_and_methods_answer_plainly() {
     .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
     let _ = T0;
+}
+
+#[tokio::test]
+async fn another_passkey_on_the_bound_session_is_refused() {
+    // the phone enrols; later a second passkey that is not synced to it (a
+    // laptop's own) is added by recovery, which signs every session out
+    let rig = Rig::new();
+    let app = rig.app();
+    let mut phone = phone();
+    let link = rig.link(LinkKind::First, true);
+    assert_eq!(rig.enrol(&app, &link, &phone).await.status, StatusCode::OK);
+    let keep = rig.link(LinkKind::Recovery, false);
+    let mut laptop = laptop();
+    assert_eq!(rig.enrol(&app, &keep, &laptop).await.status, StatusCode::OK);
+    // the iPhone signs in again with its own passkey and is bound
+    let r = rig.signin(&app, &mut phone, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let iphone = r.cookie().unwrap();
+    let session = r.json()["session_id"].as_str().unwrap().to_string();
+    rig.auth
+        .approval_device_bind(&OwnerPath::from_local_owner_cli(), &session)
+        .unwrap();
+    let id = propose(&rig, 30);
+    let o = send(
+        &app,
+        post(
+            &format!("/api/v1/approvals/{id}/open"),
+            &json!({}),
+            Some(&iphone),
+        ),
+    )
+    .await;
+    assert_eq!(o.status, StatusCode::OK, "{}", o.body);
+    let o = o.json();
+    // the page is only offered the session's own passkey
+    for d in ["approve", "deny"] {
+        assert_eq!(
+            o[d]["publicKey"]["allowCredentials"],
+            json!([{"type": "public-key", "id": b64::encode(&phone.credential_id)}])
+        );
+    }
+    // a good signature by the laptop's passkey (enrolled, valid, user
+    // verified) over the right challenge, sent from the iPhone's session
+    for what in ["approve", "deny"] {
+        let body = answer(&o[what], &mut laptop, &rig);
+        let r = send(
+            &app,
+            post(
+                &format!("/api/v1/approvals/{id}/{what}"),
+                &body,
+                Some(&iphone),
+            ),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{what}: {}", r.body);
+        assert_eq!(r.json()["error"], "failed");
+    }
+    assert_eq!(state_of(&rig, &id), ApprovalState::Opened);
+    // the phone's own passkey still approves
+    let body = answer(&o["approve"], &mut phone, &rig);
+    let r = send(
+        &app,
+        post(
+            &format!("/api/v1/approvals/{id}/approve"),
+            &body,
+            Some(&iphone),
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(state_of(&rig, &id), ApprovalState::Approved);
+}
+
+#[tokio::test]
+async fn an_idle_session_is_neither_the_device_nor_listed_as_signed_in() {
+    let s = setup().await;
+    let id = propose(&s.rig, 30);
+    // past the idle limit: the session is still stored (nothing tidied it)
+    let idle = i64::from(flynnos_auth::portal_session::DEFAULT_IDLE_DAYS) * flynnos_auth::DAY_MS;
+    s.rig.advance(idle + 1);
+    let st = s.rig.auth.approval_device_status().unwrap();
+    assert_eq!(st.bound, Some((s.iphone_session.clone(), false)));
+    assert!(st.sessions.is_empty(), "no session is signed in");
+    assert!(
+        s.rig
+            .auth
+            .approval_device_bind(&OwnerPath::from_local_owner_cli(), &s.iphone_session)
+            .is_err(),
+        "an idle session cannot be bound"
+    );
+    // and its cookie no longer opens anything
+    let r = open(&s, &id, &s.iphone).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.body);
+    assert_eq!(state_of(&s.rig, &id), ApprovalState::Pending);
 }

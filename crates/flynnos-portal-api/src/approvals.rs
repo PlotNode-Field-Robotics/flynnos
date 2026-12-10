@@ -15,7 +15,11 @@
 //!    same-origin guard. Open, approve and deny also need the session to be
 //!    the approval device ([`flynnos_auth::approval::device`]): the one
 //!    session Flynn bound on his iPhone through the owner path. The Mac's
-//!    session, or any other, is refused with 403 `not_approval_device`.
+//!    session, or any other, is refused with 403 `not_approval_device`. The
+//!    library makes that check itself, inside the same lock section that
+//!    reads and writes the record
+//!    ([`ApprovalStore::update_on_device`]), so this layer cannot skip it
+//!    and a binding cleared meanwhile cannot let a decision through.
 //! 2. **What is shown.** Everything comes from the stored record, never from
 //!    the request: the request carries only the record id. `ops` is parsed
 //!    from the stored plan bytes (the bytes the signature is bound to); the
@@ -42,7 +46,7 @@ use flynnos_auth::approval::{
     self, ApprovalAnswer, ApprovalChallenge, ApprovalError, ApprovalStore, ApprovalView, Decision,
     DeviceStore, PendingRow, device,
 };
-use flynnos_auth::portal_session::{OwnerPath, PortalPrincipal, PortalState};
+use flynnos_auth::portal_session::{OwnerPath, Portal, PortalPrincipal};
 use flynnos_auth::store::StoreError;
 use http::{HeaderValue, Method, StatusCode, header};
 use serde::Deserialize;
@@ -91,7 +95,8 @@ pub struct OpenedApproval {
 pub struct DeviceStatus {
     /// The bound session id, if any, and whether it is still signed in.
     pub bound: Option<(String, bool)>,
-    /// The signed-in sessions: `(id, passkey label, source, last seen)`.
+    /// The signed-in sessions (inside the session limits now): `(id,
+    /// passkey label, source, last seen)`.
     pub sessions: Vec<(String, String, String, i64)>,
 }
 
@@ -109,21 +114,20 @@ impl PortalAuth {
         ApprovalFail::Unavailable
     }
 
-    /// The portal state and the device check for `who`.
-    fn approval_device(&self, who: &PortalPrincipal) -> Result<PortalState, ApprovalFail> {
-        let st = self.read()?;
-        let book = self
-            .device_store()
-            .read()
-            .map_err(|e| self.store_failed(&e))?;
-        if let Err(e) = device::require(&book, &st, who) {
+    /// Audit a refusal: a session that is not the approval device gets its
+    /// own line (`approval_refused`), anything else `event`.
+    fn approval_refused(&self, who: &PortalPrincipal, event: &str, e: ApprovalError, id: &str) {
+        if e == ApprovalError::NotApprovalDevice {
             self.note(
                 "approval_refused",
                 &format!("{} session={}", e.code(), who.session_id()),
             );
-            return Err(e.into());
+        } else {
+            self.note(
+                event,
+                &format!("{} id={id} session={}", e.code(), who.session_id()),
+            );
         }
-        Ok(st)
     }
 
     /// The changes waiting for Flynn. Any signed-in session may see the
@@ -140,10 +144,11 @@ impl PortalAuth {
             .read()
             .map_err(|e| self.store_failed(&e))?;
         let now = self.now();
+        let limits = self.session_limits();
         Ok(ApprovalList {
             pending: approval::list_pending(&book, who, now),
-            device_bound: device::live(&dev, &st).is_some(),
-            this_device: device::require(&dev, &st, who).is_ok(),
+            device_bound: device::live(&dev, &st, limits, now).is_some(),
+            this_device: device::require(&dev, &st, limits, who, now).is_ok(),
         })
     }
 
@@ -153,22 +158,23 @@ impl PortalAuth {
         who: &PortalPrincipal,
         id: &str,
     ) -> Result<OpenedApproval, ApprovalFail> {
-        let st = self.approval_device(who)?;
-        let credential_id = flynnos_auth::portal_session::Portal::session_credential(&st, who)
-            .ok_or(ApprovalFail::Approval(ApprovalError::NotApprovalDevice))?;
         let now = self.now();
         let rng = Arc::clone(&self.rng);
         let r = self
             .approval_store()
-            .update(|b| {
-                let view = approval::open(b, id, who, &*rng, now)?;
+            .update_on_device(self.session_limits(), |b, dev| {
+                // open checks the device first, so the credential is the
+                // approval device's own
+                let view = approval::open(b, id, who, dev, &*rng, now)?;
+                let credential_id = Portal::session_credential(dev.portal, who)
+                    .ok_or(ApprovalError::NotApprovalDevice)?;
                 let approve = approval::challenge_for(b, id, who, Decision::Approve, now)?;
                 let deny = approval::challenge_for(b, id, who, Decision::Deny, now)?;
-                Ok::<_, ApprovalError>((view, approve, deny))
+                Ok::<_, ApprovalError>((view, approve, deny, credential_id))
             })
             .map_err(|e| self.store_failed(&e))?;
         match r {
-            Ok((view, approve, deny)) => {
+            Ok((view, approve, deny, credential_id)) => {
                 self.note("approval_opened", &format!("id={id}"));
                 Ok(OpenedApproval {
                     view,
@@ -178,7 +184,7 @@ impl PortalAuth {
                 })
             }
             Err(e) => {
-                self.note("approval_open_refused", &format!("{} id={id}", e.code()));
+                self.approval_refused(who, "approval_open_refused", e, id);
                 Err(e.into())
             }
         }
@@ -194,30 +200,26 @@ impl PortalAuth {
         decision: Decision,
         answer: &ApprovalAnswer<'_>,
     ) -> Result<(&'static str, Option<i64>), ApprovalFail> {
-        let st = self.approval_device(who)?;
-        // only the passkey this session signed in with may sign: a synced
-        // passkey's other copies, and any other passkey, are not offered
-        let passkeys: Vec<_> = st
-            .passkeys
-            .iter()
-            .filter(|p| p.id == who.passkey_id())
-            .cloned()
-            .collect();
+        // the library checks the device and signs only with the passkey
+        // this session signed in with (any other passkey, enrolled or a
+        // synced copy elsewhere, is refused), under the store lock
         let now = self.now();
         let rp = self.rp().clone();
         let r = self
             .approval_store()
-            .update(|b| match decision {
-                Decision::Approve => approval::approve(b, id, who, answer, &rp, &passkeys, now)
-                    .map(|ok| {
+            .update_on_device(self.session_limits(), |b, dev| match decision {
+                Decision::Approve => {
+                    approval::approve(b, id, who, dev, answer, &rp, now).map(|ok| {
                         let used = (ok.passkey_id.clone(), ok.credential_id.clone());
                         (used, ok.new_counter, "approved", Some(ok.expires_ms))
-                    }),
-                Decision::Deny => approval::deny_signed(b, id, who, answer, &rp, &passkeys, now)
-                    .map(|ok| {
+                    })
+                }
+                Decision::Deny => {
+                    approval::deny_signed(b, id, who, dev, answer, &rp, now).map(|ok| {
                         let used = (ok.passkey_id.clone(), ok.credential_id.clone());
                         (used, ok.new_counter, "denied", None)
-                    }),
+                    })
+                }
             })
             .map_err(|e| self.store_failed(&e))?;
         match r {
@@ -244,10 +246,8 @@ impl PortalAuth {
                 Ok((state, until))
             }
             Err(e) => {
-                self.note(
-                    &format!("approval_{}_failed", decision.as_str()),
-                    &format!("{} id={id} session={}", e.code(), who.session_id()),
-                );
+                let event = format!("approval_{}_failed", decision.as_str());
+                self.approval_refused(who, &event, e, id);
                 Err(e.into())
             }
         }
@@ -263,12 +263,17 @@ impl PortalAuth {
             .device_store()
             .read()
             .map_err(|e| self.store_failed(&e))?;
-        let live = device::live(&dev, &st).is_some();
+        let (limits, now) = (self.session_limits(), self.now());
+        let live = device::live(&dev, &st, limits, now).is_some();
         Ok(DeviceStatus {
             bound: dev.device.as_ref().map(|d| (d.session_id.clone(), live)),
+            // only sessions that could still sign a request: one past its
+            // idle or age limit is still stored until the next sign-in
+            // tidies it, but it is not signed in and cannot be bound
             sessions: st
                 .sessions
                 .iter()
+                .filter(|s| limits.alive(s, now))
                 .map(|s| {
                     let label = st
                         .passkey(&s.passkey_id)
@@ -290,7 +295,7 @@ impl PortalAuth {
         let now = self.now();
         let r = self
             .device_store()
-            .update(|b| device::bind(owner, b, &st, session_id, now))
+            .update(|b| device::bind(owner, b, &st, self.session_limits(), session_id, now))
             .map_err(|e| self.store_failed(&e))?;
         r?;
         self.note("approval_device_bound", &format!("session={session_id}"));

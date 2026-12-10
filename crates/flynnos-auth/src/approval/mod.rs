@@ -35,7 +35,10 @@
 //!    from the agent's words, and can never be `flynn`.
 //! 2. No case, no record: every safety-case field is required.
 //! 3. Opening, approving and denying take a [`PortalPrincipal`]; an agent
-//!    credential cannot become one.
+//!    credential cannot become one. [`open`], [`approve`] and
+//!    [`deny_signed`] also take a [`DeviceCheck`] and refuse anyone but the
+//!    approval device themselves, first; [`ApprovalStore::update_on_device`]
+//!    reads the binding in the same lock section as the decision.
 //! 4. The challenge is derived, not random: `SHA-256("flynnos-approval-v1"
 //!    || 0x00 || plan_hash || 0x00 || nonce)`, with a fresh nonce made when
 //!    the record is opened. A signature for one record or plan never
@@ -50,8 +53,10 @@
 //! 8. The stored file fails closed on another format, a truncated file or
 //!    an unknown field.
 //! 9. Nothing returned for a page is token-shaped ([`crate::leak_scan`]),
-//!    and no text on it holds a control or invisible format character (bidi
-//!    overrides, zero-width spaces, line separators: `service::hidden`).
+//!    no text on it holds a control character, a format character (Cf), a
+//!    default-ignorable code point or a line separator (`service::hidden`,
+//!    from Unicode 16.0.0 data tables), and every argument key is plain
+//!    ASCII (`[a-z][a-z0-9_]{0,63}`), so no two keys look alike.
 //! 10. The record holds the canonical plan bytes, which must hash to the
 //!     plan hash ([`propose`] refuses otherwise, and caps their size) and
 //!     must be exactly the JCS text of what they parse to
@@ -73,7 +78,7 @@ pub mod model;
 pub mod service;
 pub mod store;
 
-pub use device::{ApprovalDevice, DeviceBook, DeviceStore};
+pub use device::{ApprovalDevice, DeviceBook, DeviceCheck, DeviceStore, SessionLimits};
 pub use evidence::{recheck, recheck_stored};
 pub use model::{
     Approval, ApprovalBook, ApprovalState, ChangeClass, Evidence, ProposedBy, SafetyCase,

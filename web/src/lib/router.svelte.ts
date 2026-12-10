@@ -63,6 +63,16 @@ export function itemIdOf(pathname: string): string | null {
  */
 export const LOADED_PATH = location.pathname;
 
+/**
+ * The paths that get the approval page's own rules: the same test as the
+ * service worker's (web/sw/sw.template.js) and Caddy's `@approve` matcher
+ * (`/approve` and everything under `/approve/`). No worker is registered
+ * on them: the server sends `worker-src 'none'` there.
+ */
+export function isApprovePath(pathname: string): boolean {
+  return pathname === '/approve' || pathname.startsWith('/approve/');
+}
+
 /** The approval page (Portal stage 11): /approve/<record id>. */
 const APPROVE_PATH = /^\/approve\/([0-9a-f]{8}(?:\.[0-9a-f]{8}){3})$/;
 
@@ -95,7 +105,7 @@ function read() {
           ? approvalIdOf(location.pathname)
           : qid && /^[FD]-\d{1,6}$/.test(qid)
             ? qid
-          : null,
+            : null,
     sheet: sheet && /^[a-z-]{1,24}$/.test(sheet) ? sheet : null,
   };
 }
