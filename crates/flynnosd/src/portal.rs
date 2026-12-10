@@ -219,18 +219,19 @@ where
                 status: StatusCode::OK,
                 body: json!({
                     "ok": true, "applied": a.ops, "created": created, "warnings": a.warnings,
-                    "rc": format!("rc-{}", a.committed.no),
-                    "receipt": flynnos_items::receipt::WriteReceipt::new(
+                    "receipt": format!("rc-{}", a.committed.no),
+                    "proof": flynnos_items::receipt::WriteReceipt::new(
                         a.committed.first_seq, a.committed.count, &a.committed.head).to_json(),
                 }),
             }
         }
         Ok(Done::Replay { rc, .. }) => CommandReply {
             status: StatusCode::OK,
-            // `receipt` is the chain block of FT-204, the same as the first
-            // answer's; `rc` is the journal number the field used to hold.
-            body: json!({"ok": true, "replayed": true, "rc": format!("rc-{rc}"),
-                "receipt": reader.receipt_for(rc).map_or(Value::Null, |r| r.to_json())}),
+            // `receipt` stays the journal number as a string (Portal undo
+            // reads it); `proof` is the chain block of FT-204, the same as
+            // the first answer's.
+            body: json!({"ok": true, "replayed": true, "receipt": format!("rc-{rc}"),
+                "proof": reader.receipt_for(rc).map_or(Value::Null, |r| r.to_json())}),
         },
         Ok(Done::Reused { .. }) => refused(
             StatusCode::CONFLICT,
@@ -525,7 +526,7 @@ mod tests {
         let ops = json!([{"op": "capture", "subject": "a receipt check"}]);
         let first = t.run("apply", ops.clone(), "key-rcpt-0001");
         assert_eq!(first.status, StatusCode::OK, "{}", first.body);
-        let rc = &first.body["receipt"];
+        let rc = &first.body["proof"];
         let (seq, hash) = t.head().unwrap();
         assert_eq!(rc["seq_last"], json!(seq), "{}", first.body);
         assert_eq!(rc["tree_size"], json!(seq + 1));
@@ -533,8 +534,9 @@ mod tests {
         assert!(rc["checkpoint"].is_null());
         let again = t.run("apply", ops, "key-rcpt-0001");
         assert_eq!(again.body["replayed"], true, "{}", again.body);
-        assert_eq!(again.body["receipt"], *rc);
-        assert_eq!(again.body["rc"], first.body["rc"]);
+        assert_eq!(again.body["proof"], *rc);
+        assert!(first.body["receipt"].as_str().unwrap().starts_with("rc-"));
+        assert_eq!(again.body["receipt"], first.body["receipt"]);
     }
 
     #[test]

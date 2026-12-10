@@ -732,6 +732,9 @@ where
     /// The first answer again, rebuilt from the ledger. A claim token is
     /// never stored, so it is not repeated.
     pub(crate) fn replay(&self, op: &str, rc: u64, token: Option<String>) -> CallToolResult {
+        // built before the read below: `receipt_of` takes the store lock
+        // itself, and the lock is not re-entrant
+        let receipt = self.receipt_of(rc);
         let (mut mws, data, text) = self.store.read(|v, now| {
             let j = v.journal.get(&rc);
             let ledger = j.map(|j| json!({"receipt": format!("rc-{rc}"), "first_seq": j.first_seq, "records": j.count})).unwrap_or(Value::Null);
@@ -764,7 +767,7 @@ where
             let mws = json!({"shape": "write-result/0.2", "outcome": "applied", "repeat": "same_key", "operation": op, "replayed": true, "items": items,
                 "object": claim.as_ref().map(|c| json!({"type": "claim", "id": c}))});
             let created_ids: Vec<&String> = created.keys().collect();
-            let mut data = json!({"claim": claim, "ledger": ledger, "receipt": self.receipt_of(rc), "note": "this call applied nothing; the answer describes the first call with this key. A claim token is repeated only while the lease is live and the server has not restarted."});
+            let mut data = json!({"claim": claim, "ledger": ledger, "receipt": receipt, "note": "this call applied nothing; the answer describes the first call with this key. A claim token is repeated only while the lease is live and the server has not restarted."});
             if !created_ids.is_empty() {
                 data["created"] = json!(created);
                 data["created_ids"] = json!(created_ids);
