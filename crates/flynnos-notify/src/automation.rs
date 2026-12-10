@@ -121,6 +121,28 @@ mod tests {
     }
 
     #[test]
+    fn a_name_that_skipped_validation_renders_nothing() {
+        let good = synthetic();
+        for service in [
+            "notify.persistent_notification",
+            "notify.mobile_app_x\nservice: shell_command.x",
+        ] {
+            let c = Config {
+                ha_service: Some(service.into()),
+                ..good.clone()
+            };
+            assert_eq!(render(&c), None, "{service:?}");
+        }
+        for entity in ["sensor.x", "event.x\n  - trigger: time", "event."] {
+            let c = Config {
+                ha_event_entity: entity.into(),
+                ..good.clone()
+            };
+            assert_eq!(render(&c), None, "{entity:?}");
+        }
+    }
+
+    #[test]
     fn the_example_file_is_what_the_code_renders() {
         let want = include_str!("../examples/ha-automation.yaml");
         assert_eq!(render(&synthetic()).unwrap(), want);

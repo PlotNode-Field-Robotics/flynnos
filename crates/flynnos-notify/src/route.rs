@@ -16,7 +16,7 @@
 //! Both kinds go to every device by default; there is no per-kind or
 //! time-of-day filtering yet. The text is the same everywhere ([`crate::text`]).
 
-use crate::config::Config;
+use crate::config::{Config, valid_service};
 use crate::kinds::{DeviceKind, Kind};
 use crate::registry::Registry;
 use crate::text;
@@ -82,10 +82,12 @@ pub fn plan(kind: Kind, count: u32, registry: &Registry, config: &Config) -> Pla
     let mut ha_routed = false;
     let phones: Vec<_> = registry.of_kind(DeviceKind::Iphone).collect();
     if !phones.is_empty() {
-        match &config.ha_service {
+        // `Config` has public fields, so a service that never went through
+        // `from_values` counts as not set rather than reaching a delivery
+        match config.ha_service.as_deref().filter(|s| valid_service(s)) {
             Some(service) => {
                 out.deliveries.push(make(Path::HaApp {
-                    service: service.clone(),
+                    service: service.to_owned(),
                 }));
                 ha_routed = true;
             }
@@ -150,6 +152,30 @@ mod tests {
         );
         assert!(p.deliveries.iter().all(|d| d.body == "1 thing needs you"));
         assert!(p.skipped.is_empty());
+    }
+
+    #[test]
+    fn a_service_that_skipped_validation_is_not_routed() {
+        let r = reg(&[("phone-1", DeviceKind::Iphone)]);
+        for bad in [
+            "notify.persistent_notification",
+            "notify.mobile_app_x\nservice: shell_command.x",
+            "",
+        ] {
+            let c = Config {
+                ha_service: Some(bad.into()),
+                ..Config::default()
+            };
+            let p = plan(Kind::NeedsYou, 1, &r, &c);
+            assert!(p.deliveries.is_empty(), "{bad:?}");
+            assert_eq!(
+                p.skipped,
+                [Skip {
+                    device: "phone-1".into(),
+                    reason: SkipReason::NoHaService
+                }]
+            );
+        }
     }
 
     #[test]

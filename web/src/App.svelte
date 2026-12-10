@@ -28,6 +28,7 @@
   import Home from './views/Home.svelte';
   import Item from './views/Item.svelte';
   import More from './views/More.svelte';
+  import Review from './views/Review.svelte';
   import Search from './views/Search.svelte';
   import Security from './views/Security.svelte';
   import SignIn from './views/SignIn.svelte';
@@ -197,6 +198,8 @@
       <Github />
     {:else if route.view === 'item'}
       <Item />
+    {:else if route.view === 'review'}
+      <Review />
     {:else if route.view === 'views'}
       <Views />
     {:else}

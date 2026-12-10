@@ -12,7 +12,9 @@
 #![forbid(unsafe_code)]
 
 pub mod archive;
+pub mod cert;
 pub mod checkpoint;
+pub mod ci_mqtt;
 pub mod cli;
 pub mod commands;
 pub mod config;
@@ -22,6 +24,7 @@ pub mod devices;
 pub mod gem;
 pub mod grants;
 pub mod ha_export;
+pub mod ha_meters;
 pub mod ha_read;
 pub mod health;
 pub mod logging;
@@ -32,6 +35,7 @@ pub mod portal_github;
 pub mod portal_home;
 pub mod portal_item;
 pub mod portal_registry;
+pub mod portal_review;
 pub mod previews;
 pub mod secrets;
 pub mod sextant;

@@ -2,7 +2,7 @@
    theme is picked by data-theme on <html> (set before first paint by
    public/theme-init.js, changed by lib/appearance.svelte.ts). Field Kit is the
    default and is also what :root alone gives, so a page with no attribute
-   looks right. Every block defines the same names; scripts/contrast-check.mjs
+   looks right. Every block defines the same names (the font and the corner radii too); scripts/contrast-check.mjs
    reads this file and fails CI when a text or UI pair falls below WCAG
    (4.5:1 text, 3:1 large text and UI). Add a theme by adding a block, then
    its id in lib/appearance.svelte.ts and public/theme-init.js.
@@ -14,6 +14,12 @@
 :root,
 :root[data-theme='field-kit'] {
   color-scheme: dark;
+
+  --font:
+    Inter, 'SF Pro Text', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto,
+    system-ui, sans-serif;
+  --radius: 14px;
+  --radius-s: 9px;
 
   --ink: #0e1014;
   --ink-2: #151922;
@@ -87,6 +93,9 @@
 :root[data-theme='neon-tiling'] {
   color-scheme: dark;
 
+  --font:
+    Inter, 'SF Pro Text', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto,
+    system-ui, sans-serif;
   --radius: 3px;
   --radius-s: 3px;
 

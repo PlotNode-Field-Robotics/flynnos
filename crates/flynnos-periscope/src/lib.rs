@@ -276,6 +276,11 @@ pub struct RepoState {
     /// The jobs of the newest unfinished runs (as far as the job budget
     /// reached): live state only.
     pub jobs: Vec<Job>,
+    /// Whether `jobs` is the complete picture: the jobs of every unfinished
+    /// run were read in the last full poll (none skipped for the job budget
+    /// or the run cap, none failed, none cut). When false, an empty or short
+    /// `jobs` means "not read", never "nothing is running".
+    pub jobs_read: bool,
     /// When the last poll that read everything finished.
     pub polled_ms: Option<i64>,
     /// The last poll's problem, if it had one.
@@ -610,6 +615,12 @@ pub fn parse_jobs(body: &str, run: &Run) -> Result<Vec<Job>, String> {
         .collect())
 }
 
+/// The `total_count` of a jobs reply: how many jobs the run has, which can
+/// exceed the page that came back. `None` when the reply does not say.
+pub fn jobs_total(body: &str) -> Option<u64> {
+    serde_json::from_str::<Value>(body).ok()?["total_count"].as_u64()
+}
+
 fn red(conclusion: &str) -> bool {
     matches!(conclusion, "failure" | "timed_out" | "startup_failure")
 }
@@ -698,12 +709,15 @@ impl Periscope {
         cfg: &RepoCfg,
         runs: &[Run],
         budget: &mut usize,
-    ) -> Vec<Job> {
+    ) -> (Vec<Job>, bool) {
         let mut open: Vec<&Run> = runs.iter().filter(|r| r.status != "completed").collect();
         open.sort_by_key(|r| std::cmp::Reverse((r.created_ms, r.id)));
         let mut out = Vec::new();
+        // complete only if every unfinished run's jobs were read
+        let mut complete = open.len() <= MAX_JOB_RUNS;
         for run in open.into_iter().take(MAX_JOB_RUNS) {
             if *budget == 0 {
+                complete = false;
                 break;
             }
             *budget -= 1;
@@ -713,11 +727,20 @@ impl Periscope {
             if let Ok((body, _)) = self.fetch(http, &path)
                 && let Ok(jobs) = parse_jobs(&body, run)
             {
+                // the page is cut when the run has more jobs than it holds
+                if jobs_total(&body).is_some_and(|t| t > jobs.len() as u64) {
+                    complete = false;
+                }
                 out.extend(jobs);
+            } else {
+                complete = false;
             }
         }
+        if out.len() > MAX_JOBS {
+            complete = false;
+        }
         out.truncate(MAX_JOBS);
-        out
+        (out, complete)
     }
 
     /// GET one list; `Ok((body, fresh))`, fresh when it came with a 200.
@@ -791,7 +814,7 @@ impl Periscope {
             let st = self.state.entry(cfg.repo.clone()).or_default();
             match got {
                 Err(e) => st.error = Some(e),
-                Ok(((open, closed, main_runs, runs, releases), jobs)) => {
+                Ok(((open, closed, main_runs, runs, releases), (jobs, jobs_read))) => {
                     let horizon = st
                         .polled_ms
                         .map_or(now_ms - FIRST_LOOK_MS, |t| t - SLACK_MS);
@@ -802,6 +825,7 @@ impl Periscope {
                         runs,
                         releases,
                         jobs,
+                        jobs_read,
                         polled_ms: Some(now_ms),
                         error: None,
                     };
@@ -1101,6 +1125,8 @@ impl Periscope {
                             "id": r.id, "workflow": r.workflow, "status": r.status,
                         })).collect::<Vec<_>>(),
                         // what each runner is building (unfinished jobs only)
+                        // additive: absent in older files, which read as "not read"
+                        "jobs_read": s.jobs_read,
                         "jobs": s.jobs.iter().filter(|j| j.status != "completed").map(|j| json!({
                             "run": j.run_id, "workflow": j.workflow, "branch": j.branch,
                             "job": j.name, "status": j.status, "runner": j.runner,
@@ -1230,6 +1256,7 @@ impl Periscope {
                     open,
                     runs,
                     jobs,
+                    jobs_read: s["jobs_read"].as_bool().unwrap_or(false),
                     polled_ms: s["polled"].as_i64(),
                     error: s["error"].as_str().map(clean),
                     ..RepoState::default()
@@ -1294,12 +1321,45 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "run",
         "run --config FILE",
-        "poll the configured GitHub repositories every interval_s seconds, each with its owner's read-only token, keep state.json (pull requests, runs, jobs and runners as outside facts) and append new events to events.jsonl in state_dir; with [ledger], link each ticket a pull request names and comment merges on it through the MCP door as agent periscope",
+        "poll the configured GitHub repositories every interval_s seconds, each with its owner's read-only token, keep state.json (pull requests, runs, jobs and runners as outside facts) and append new events to events.jsonl in state_dir; with [ledger], link each ticket a pull request names and comment merges on it through the MCP door as agent periscope; with [webhook], take GitHub's HMAC-signed webhook deliveries on a loopback port (behind Caddy's one path /hooks/github) and poll the named repository's token early, never closer than min_gap_s to its last poll",
     ),
     (
         "check-config",
         "check-config --config FILE",
         "check the config file and every token file's owner and mode, print a one-line summary, never a token",
+    ),
+];
+
+/// The one path GitHub posts webhook deliveries to (Caddy proxies exactly
+/// this path, every method, to `[webhook] listen`).
+pub const WEBHOOK_PATH: &str = "/hooks/github";
+
+/// The webhook events that hurry the poll. `ping` (sent when the hook is
+/// made) is answered too; every other event is refused like a stranger.
+pub const WEBHOOK_EVENTS: &[&str] = &[
+    "pull_request",
+    "workflow_run",
+    "workflow_job",
+    "check_suite",
+    "push",
+    "release",
+];
+
+/// The `[webhook]` keys of the `flynnos-periscope` config (name, help), for
+/// the GEM pages. The parser refuses any other key (a test keeps the two
+/// equal).
+pub const WEBHOOK_KEYS: &[(&str, &str)] = &[
+    (
+        "listen",
+        "string, required: a loopback address and port such as 127.0.0.1:8790 where PERISCOPE takes GitHub webhook deliveries; Caddy proxies the one path /hooks/github on the Portal host to it, and any address beyond loopback is refused",
+    ),
+    (
+        "secret_file",
+        "absolute path, required: the file holding the webhook secret GitHub signs each delivery with (HMAC-SHA256, X-Hub-Signature-256); one word of at least 20 characters, mode 0600 or 0400, owned by the service user; never logged",
+    ),
+    (
+        "min_gap_s",
+        "whole seconds, default 30 (10 to interval_s): the closest a delivery may bring a token's next poll to its last one; the rate cap and the job budget count with it",
     ),
 ];
 
@@ -1313,6 +1373,8 @@ pub mod deliver;
 pub mod https;
 #[cfg(feature = "service")]
 pub mod service;
+#[cfg(feature = "service")]
+pub mod webhook;
 
 #[cfg(test)]
 mod tests;
