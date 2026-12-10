@@ -110,14 +110,21 @@ pub fn clean(assets: &[AssetFacts]) -> Vec<Clean> {
         for m in &a.meters {
             let ms = slug(&m.name);
             let ok = match &m.value {
-                MeterValue::Number(n) => n.is_finite(),
+                // a number leaves only with a unit on the list ("text" is the
+                // unit of a text meter, never of a number)
+                MeterValue::Number(n) => {
+                    n.is_finite()
+                        && m.unit
+                            .as_deref()
+                            .is_some_and(|u| u != "text" && UNITS.contains(&u))
+                }
                 MeterValue::Text(_) => TEXT_METERS.contains(&m.name.as_str()),
             };
             if ms.is_empty() || !ok || !keys.insert(ms.clone()) {
                 continue;
             }
             let unit = match (&m.value, m.unit.as_deref()) {
-                (MeterValue::Number(_), Some(u)) if UNITS.contains(&u) => Some(u.to_string()),
+                (MeterValue::Number(_), Some(u)) => Some(u.to_string()),
                 _ => None,
             };
             let value = match &m.value {
@@ -374,14 +381,17 @@ mod tests {
         a.lifecycle = Some("stolen".into());
         let c = &clean(&[a])[0];
         let names: Vec<&str> = c.meters.iter().map(|(_, m)| m.name.as_str()).collect();
-        assert_eq!(names, ["odometer", "firmware", "weird"]);
+        assert_eq!(names, ["odometer", "firmware"]);
         assert_eq!(c.meters[0].1.unit.as_deref(), Some("mi"), "first wins");
         assert_eq!(
             c.meters[1].1.value,
             MeterValue::Text("1.2.3".into()),
             "control characters are dropped"
         );
-        assert_eq!(c.meters[2].1.unit, None, "an unknown unit is not passed on");
+        assert!(
+            !format!("{:?}{}", discovery(&cfg(), c, "x"), state_json(c)).contains("furlongs"),
+            "a number with an unknown unit is dropped, not sent without it"
+        );
         assert_eq!(
             c.facts.lifecycle, None,
             "an unknown lifecycle is not passed on"
@@ -389,6 +399,39 @@ mod tests {
         // nothing outside the allowlist appears anywhere in what is sent
         let all = format!("{:?}{}", discovery(&cfg(), c, "x"), state_json(c));
         assert!(!all.contains("hostname") && !all.contains("pi5"));
+    }
+
+    #[test]
+    fn a_number_never_leaves_as_text_or_with_the_text_unit() {
+        let mut a = generator();
+        a.meters = vec![
+            // a text meter's name on a number, and "text" as its unit
+            MeterFact {
+                name: "firmware".into(),
+                unit: Some("text".into()),
+                value: MeterValue::Number(4821.0),
+                at: None,
+            },
+            // a number with no unit at all
+            MeterFact {
+                name: "alarm_code".into(),
+                unit: None,
+                value: MeterValue::Number(4821.0),
+                at: None,
+            },
+            // free text under a name that is not allowlisted
+            MeterFact {
+                name: "alarm_code2".into(),
+                unit: Some("text".into()),
+                value: MeterValue::Text("4821".into()),
+                at: None,
+            },
+            num("odometer", "mi", 1.0),
+        ];
+        let c = &clean(&[a])[0];
+        let names: Vec<&str> = c.meters.iter().map(|(_, m)| m.name.as_str()).collect();
+        assert_eq!(names, ["odometer"]);
+        assert!(!state_json(c).to_string().contains("4821"));
     }
 
     #[test]

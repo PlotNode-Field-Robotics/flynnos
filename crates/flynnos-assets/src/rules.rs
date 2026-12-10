@@ -377,12 +377,32 @@ fn import_unique(l: &Look<'_>, id: ItemId) -> Option<Witness> {
     (!others.is_empty()).then(|| Witness::with("import", others))
 }
 
+/// AS-010 (F-012): only the owner switches `show_in_ha` on. It decides what
+/// of the owner's belongings is sent out of FlynnOS, so an agent or a
+/// connector may not, and may not create an asset with it already on.
+pub const AS_010: Rule = Rule {
+    id: "AS-010",
+    rev: 1,
+    says: "Only the owner switches show_in_ha on",
+    fix: "leave show_in_ha off; the owner decides what is shown in Home Assistant",
+    gem: "rules/AS-010",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: watch(&[ASSET], &["show_in_ha"]),
+    check: Check::Change(only_owner_shows_in_ha),
+};
+
+fn only_owner_shows_in_ha(c: &Change<'_>) -> Option<Witness> {
+    (c.role != Role::Owner && c.value.and_then(Value::as_bool) == Some(true))
+        .then(|| Witness::at("show_in_ha"))
+}
+
 /// The pack.
 pub fn pack() -> RulePack {
     RulePack {
         plugin: "assets",
         rules: vec![
-            AS_001, AS_002, AS_003, AS_004, AS_005, AS_006, AS_007, AS_008, AS_009,
+            AS_001, AS_002, AS_003, AS_004, AS_005, AS_006, AS_007, AS_008, AS_009, AS_010,
         ],
     }
 }

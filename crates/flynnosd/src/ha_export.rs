@@ -108,13 +108,16 @@ pub fn asset_facts(view: &View, off: &OffsetFn) -> Vec<AssetFacts> {
         }
         let rs = asset_readings(view, it.id, off);
         let mut meters = Vec::new();
-        for (name, (unit, _kind)) in meter_defs(it) {
+        for (name, (unit, kind)) in meter_defs(it) {
             let Some(r) = rs.latest(&name) else {
                 continue;
             };
-            let value = match r.fields.get("value") {
-                Some(Value::Number(n)) => n.as_f64().map(MeterValue::Number),
-                Some(Value::String(s)) => Some(MeterValue::Text(s.clone())),
+            // The meter's declared kind decides what may leave: a number only
+            // from a counter or gauge, text only from a text meter. A reading
+            // of the other sort (a number on a text meter) is not sent.
+            let value = match (kind.as_str(), r.fields.get("value")) {
+                ("counter" | "gauge", Some(Value::Number(n))) => n.as_f64().map(MeterValue::Number),
+                ("text", Some(Value::String(s))) => Some(MeterValue::Text(s.clone())),
                 _ => None,
             };
             if let Some(value) = value {
@@ -170,7 +173,7 @@ impl SystemctlInstaller {
 impl Installer for SystemctlInstaller {
     fn start(&self) -> Result<(), String> {
         self.runner
-            .run("systemctl", &["start", "--no-block", &self.unit])
+            .run("/usr/bin/systemctl", &["start", "--no-block", &self.unit])
             .map(|_| ())
             .map_err(|e| match e {
                 RunError::NotFound => "systemctl is not available".to_string(),
@@ -632,6 +635,54 @@ mod tests {
     }
 
     #[test]
+    fn a_reading_of_the_wrong_sort_for_its_meter_is_not_handed_over() {
+        let t = boot_assets();
+        owner_run(
+            &t,
+            1,
+            json!([{"op":"create","kind":"asset","fields":{
+                "name":"Test generator","confirm":"confirmed","show_in_ha":true}}]),
+        );
+        owner_run(
+            &t,
+            2,
+            json!([{"op":"add_meter","id":"AS-1","name":"alarm-code","unit":"mi","kind":"counter"}]),
+        );
+        owner_run(
+            &t,
+            3,
+            json!([{"op":"add_meter","id":"AS-1","name":"firmware","unit":"text","kind":"text"}]),
+        );
+        owner_run(
+            &t,
+            4,
+            json!([
+                {"op":"record_meter","asset":"AS-1","meter":"alarm-code","value":4821},
+                {"op":"record_meter","asset":"AS-1","meter":"firmware","value":"1.4.2"},
+            ]),
+        );
+        // the meter is later redefined as a text meter: the number already
+        // recorded under it must not go out as a text reading's stand-in
+        owner_run(
+            &t,
+            5,
+            json!([{"op":"update","id":"AS-1","expected_version":"v:3","set":{"meter_defs":[
+                {"name":"alarm-code","unit":"text","kind":"text"},
+                {"name":"firmware","unit":"text","kind":"text"},
+            ]}}]),
+        );
+        let f = facts(&t);
+        let names: Vec<&str> = f[0].meters.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["firmware"], "{:?}", f[0].meters);
+        let all = format!(
+            "{:?}{}",
+            f,
+            flynnos_ha_export::assets::state_json(&flynnos_ha_export::assets::clean(&f)[0])
+        );
+        assert!(!all.contains("4821") && !all.contains("alarm"), "{all}");
+    }
+
+    #[test]
     fn the_switch_comes_off_and_the_asset_is_gone() {
         let t = boot_assets();
         owner_run(
@@ -676,7 +727,7 @@ mod tests {
         i.start().unwrap();
         assert_eq!(
             *fake.0.lock().unwrap(),
-            ["systemctl start --no-block flynnos-update.service"]
+            ["/usr/bin/systemctl start --no-block flynnos-update.service"]
         );
         let bad = SystemctlInstaller {
             unit: "x.service".into(),

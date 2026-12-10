@@ -25,6 +25,8 @@ What it adds is one **update** entity on the ARCADE FlynnOS device. It shows the
 
 The name must end in `.service`, use only letters, digits and `- _ . @`, and not start with `-`. A bad name stops flynnosd from starting, with a message naming this key. Changing it needs a restart of flynnosd. The user flynnosd runs as must be allowed to start that one unit (for example a polkit rule for it); that is set up on the box, not here.
 
+The broker link is plain TCP and the press is a fixed word, so anyone who can publish to that topic can press Install (it still installs only the latest signed build, at most once in ten minutes). Limit publishing on `<topic_prefix>/update/install` to Home Assistant's own broker user with a broker ACL.
+
 Turning it off again removes the update entity from Home Assistant at the next start.
 
 Why: Updating ARCADE from the Home Assistant screen you already have open beats finding a terminal. Keeping the command to one topic and one word means a stray or hostile message on the broker cannot make the box do anything else.

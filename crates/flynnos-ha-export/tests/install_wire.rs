@@ -91,7 +91,13 @@ fn push(s: &mut TcpStream, topic: &str, payload: &[u8], retain: bool) {
     s.write_all(&body).unwrap();
 }
 
-fn serve(listener: TcpListener, wire: Arc<Mutex<Wire>>, go: Arc<AtomicBool>, trigger: &str) {
+fn serve(
+    listener: TcpListener,
+    wire: Arc<Mutex<Wire>>,
+    go: Arc<AtomicBool>,
+    trigger: &str,
+    flood: bool,
+) {
     let Ok((mut s, _)) = listener.accept() else {
         return;
     };
@@ -114,6 +120,11 @@ fn serve(listener: TcpListener, wire: Arc<Mutex<Wire>>, go: Arc<AtomicBool>, tri
             push(&mut s, t, b"INSTALL", true); // a retained press
             push(&mut s, "homeassistant/status", b"online", false);
             push(&mut s, t, b"INSTALL", false); // the one real press
+            if flood {
+                for _ in 0..300 {
+                    push(&mut s, t, b"INSTALL", false);
+                }
+            }
         }
         let Some((h, body)) = (match read_packet(&mut s) {
             Some(p) => Some(p),
@@ -162,11 +173,12 @@ fn serve(listener: TcpListener, wire: Arc<Mutex<Wire>>, go: Arc<AtomicBool>, tri
     }
 }
 
-fn run(install_unit: Option<&str>) -> (Arc<Mutex<Wire>>, u32, Vec<String>) {
+fn run(install_unit: Option<&str>, flood: bool) -> (Arc<Mutex<Wire>>, u32, Vec<String>) {
     let dir = std::env::temp_dir().join(format!(
-        "ha-export-wire-{}-{}",
+        "ha-export-wire-{}-{}-{}",
         std::process::id(),
-        install_unit.is_some()
+        install_unit.is_some(),
+        flood
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -187,7 +199,7 @@ fn run(install_unit: Option<&str>) -> (Arc<Mutex<Wire>>, u32, Vec<String>) {
         } else {
             "flynnos/arcade/state"
         };
-        std::thread::spawn(move || serve(listener, w, g, trigger))
+        std::thread::spawn(move || serve(listener, w, g, trigger, flood))
     };
     let cfg = HaExport {
         enabled: true,
@@ -256,7 +268,7 @@ fn run(install_unit: Option<&str>) -> (Arc<Mutex<Wire>>, u32, Vec<String>) {
 
 #[test]
 fn only_the_exact_press_on_the_one_topic_starts_the_install() {
-    let (wire, starts, logs) = run(Some("flynnos-update.service"));
+    let (wire, starts, logs) = run(Some("flynnos-update.service"), false);
     let w = wire.lock().unwrap();
     assert_eq!(
         w.subscribed,
@@ -268,6 +280,19 @@ fn only_the_exact_press_on_the_one_topic_starts_the_install() {
         logs.iter().any(|l| l.contains("Install pressed")),
         "the press is logged: {logs:?}"
     );
+    // exactly one real press was accepted: had a retained or odd press been
+    // taken, the real one would have met the cooldown and this would differ
+    let started = logs
+        .iter()
+        .filter(|l| l.contains("the update was started"))
+        .count();
+    assert_eq!(started, 1, "{logs:?}");
+    assert!(
+        !logs
+            .iter()
+            .any(|l| l.contains("too soon") || l.contains("nothing started")),
+        "a wrong message was accepted before the real press: {logs:?}"
+    );
     // what arrived is never echoed into the log
     for l in &logs {
         assert!(!l.contains("{\"install\""), "{l}");
@@ -276,10 +301,27 @@ fn only_the_exact_press_on_the_one_topic_starts_the_install() {
 
 #[test]
 fn with_the_button_off_nothing_is_subscribed_to_and_nothing_starts() {
-    let (wire, starts, _) = run(None);
+    let (wire, starts, _) = run(None, false);
     assert!(wire.lock().unwrap().subscribed.is_empty());
     assert_eq!(
         starts, 0,
         "a press pushed at a client that never subscribed"
     );
+}
+
+#[test]
+fn a_flood_of_presses_starts_one_install_and_cannot_flood_the_log() {
+    let (_, starts, logs) = run(Some("flynnos-update.service"), true);
+    assert_eq!(starts, 1, "{logs:?}");
+    let pressed: Vec<&String> = logs
+        .iter()
+        .filter(|l| l.contains("Install pressed"))
+        .collect();
+    let started = pressed
+        .iter()
+        .filter(|l| l.contains("the update was started"))
+        .count();
+    assert_eq!(started, 1, "{logs:?}");
+    // 300 more presses: the refused ones are logged at most once a minute
+    assert!(pressed.len() <= 2, "{} lines: {logs:?}", pressed.len());
 }

@@ -42,7 +42,7 @@
 //!
 //! No device control through HA (RL-62), and only allowlisted values leave.
 //! Publishing is read-only by construction: the [`publish::Sink`] trait has
-//! no subscribe and the only commands run are `systemctl show`. There is
+//! no subscribe and the only commands run are `systemctl show` (collecting) and, for the Install button only, the daemon's `systemctl start --no-block <unit>`. There is
 //! exactly **one** inbound MQTT command, the Install button (F-067.1): with
 //! `[ha_export] install_unit` unset (the default) the crate subscribes to
 //! nothing; with it set, it subscribes to the one topic

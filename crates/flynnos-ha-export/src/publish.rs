@@ -37,6 +37,9 @@ pub struct Exporter<S: Sink> {
     /// Per-asset discovery configs announced (FT-304): topic to payload, so a
     /// changed one is sent again and one that is gone is removed.
     announced_assets: BTreeMap<String, String>,
+    /// The retained state topics written for those assets: one that is gone
+    /// is cleared too, so the last readings do not stay on the broker.
+    asset_states: BTreeSet<String>,
     /// Set on every status tick: a newer signed build is known (FT-310). The
     /// Install gate reads it.
     update_available: Option<Arc<AtomicBool>>,
@@ -58,6 +61,7 @@ impl<S: Sink> Exporter<S> {
             logged_up: BTreeSet::new(),
             watch: events::Watch::default(),
             announced_assets: BTreeMap::new(),
+            asset_states: BTreeSet::new(),
             update_available: None,
         }
     }
@@ -220,10 +224,17 @@ impl<S: Sink> Exporter<S> {
         let topic = state_topic(&self.cfg, Group::Status);
         self.put(&topic, &status_json(&snap, now).to_string(), true);
         // the asset devices (FT-304)
+        let mut live = BTreeSet::new();
         for c in self.sync_assets() {
             let topic = assets::state_topic(&self.cfg, &c);
             self.put(&topic, &assets::state_json(&c).to_string(), true);
+            live.insert(topic);
         }
+        let gone: Vec<String> = self.asset_states.difference(&live).cloned().collect();
+        for topic in gone {
+            self.put(&topic, "", true);
+        }
+        self.asset_states = live;
         // the alert event (FT-307): not retained, so a restart never replays
         // one; only a rise in a count fires
         let needs = snap.sea.map(|c| c.waiting_on_flynn);
@@ -260,6 +271,10 @@ impl<S: Sink> Exporter<S> {
             self.put(&topic, "", true);
         }
         self.announced_assets.clear();
+        let topics: Vec<String> = std::mem::take(&mut self.asset_states).into_iter().collect();
+        for topic in topics {
+            self.put(&topic, "", true);
+        }
         for topic in [
             events::discovery_topic(&self.cfg),
             update::discovery_topic(&self.cfg),
@@ -778,12 +793,45 @@ mod tests {
             empties(&rec).iter().filter(|t| t.contains("_as_7")).count(),
             2
         );
+        // and its last readings do not stay retained on the broker either
+        let state = on(&rec, "flynnos/arcade/asset/as_7/state");
+        assert_eq!(state.last().unwrap(), &(String::new(), true));
+        assert_eq!(
+            state.iter().filter(|(p, _)| p.is_empty()).count(),
+            1,
+            "cleared once"
+        );
         // a reconnect announces what is on again, and retire removes it
         st.lock().unwrap().assets = vec![gen_asset(12.0)];
         ex.on_connect(360);
         ex.retire();
         let n = empties(&rec).iter().filter(|t| t.contains("_as_7")).count();
         assert_eq!(n, 4);
+    }
+
+    #[test]
+    fn retire_clears_the_retained_asset_state_too() {
+        use crate::assets::{AssetFacts, MeterFact, MeterValue};
+        let (mut ex, rec, st) = live(base(), "/nonexistent/s", None);
+        ex.on_connect(0);
+        st.lock().unwrap().assets = vec![AssetFacts {
+            id: "AS-7".into(),
+            name: "Test generator".into(),
+            make: None,
+            model: None,
+            lifecycle: Some("in_service".into()),
+            area: None,
+            meters: vec![MeterFact {
+                name: "run-hours".into(),
+                unit: Some("h".into()),
+                value: MeterValue::Number(1.0),
+                at: None,
+            }],
+        }];
+        ex.tick_status(60);
+        ex.retire();
+        let state = on(&rec, "flynnos/arcade/asset/as_7/state");
+        assert_eq!(state.last().unwrap(), &(String::new(), true));
     }
 
     #[test]

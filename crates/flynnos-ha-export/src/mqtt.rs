@@ -77,6 +77,8 @@ pub(crate) fn why(e: &rumqttc::ConnectionError) -> String {
 }
 
 /// The first reconnect wait and the longest, in tenths of a second.
+/// The most often a refused Install press is written to the log.
+const REFUSAL_LOG_EVERY: Duration = Duration::from_secs(60);
 const RETRY_FIRST_100MS: u32 = 50;
 const RETRY_MAX_100MS: u32 = 600;
 
@@ -202,7 +204,50 @@ pub fn start(
         let installer = installer.ok_or("install_unit is set but there is no installer")?;
         let gate = Arc::new(Gate::new(&cfg, installer, available.clone()));
         let command_topic = update::command_topic(&cfg);
+        let (queue, work) = std::sync::mpsc::sync_channel::<(String, Vec<u8>, bool, bool)>(1);
         let log_host = host.clone();
+        std::thread::Builder::new()
+            .name("ha-export-install".into())
+            .spawn(move || {
+                // the "refused" lines (no newer build, too soon) are logged
+                // once per window, so they cannot flood the log either
+                let mut last_refusal: Option<Instant> = None;
+                while let Ok((topic, payload, retain, dup)) = work.recv() {
+                    let (level, msg) = match gate.handle(&topic, &payload, retain, dup, now_epoch())
+                    {
+                        Outcome::Ignored => continue,
+                        Outcome::Started => (
+                            Level::Info,
+                            "home assistant export: Install pressed; the update was started"
+                                .to_string(),
+                        ),
+                        o @ (Outcome::NoUpdate | Outcome::Cooling) => {
+                            let now = Instant::now();
+                            if last_refusal
+                                .is_some_and(|t| now.duration_since(t) < REFUSAL_LOG_EVERY)
+                            {
+                                continue;
+                            }
+                            last_refusal = Some(now);
+                            let why = if o == Outcome::NoUpdate {
+                                "no newer build is known; nothing started"
+                            } else {
+                                "pressed again too soon; ignored"
+                            };
+                            (
+                                Level::Warn,
+                                format!("home assistant export: Install pressed but {why}"),
+                            )
+                        }
+                        Outcome::Failed(e) => (
+                            Level::Error,
+                            format!("home assistant export: could not start the update: {e}"),
+                        ),
+                    };
+                    log_host.log(level, &msg);
+                }
+            })
+            .map_err(|e| format!("could not start the install worker: {e}"))?;
         Some(Inbox {
             client: client.clone(),
             topics,
@@ -215,43 +260,10 @@ pub fn start(
                 {
                     return;
                 }
-                let (gate, host, topic, payload) = (
-                    gate.clone(),
-                    log_host.clone(),
-                    p.topic.clone(),
-                    p.payload.clone(),
-                );
-                let (retain, dup) = (p.retain, p.dup);
-                let _ = std::thread::Builder::new()
-                    .name("ha-export-install".into())
-                    .spawn(move || {
-                        let (level, msg) =
-                            match gate.handle(&topic, &payload, retain, dup, now_epoch()) {
-                                Outcome::Ignored => return,
-                                Outcome::Started => (
-                                    Level::Info,
-                                    "home assistant export: Install pressed; the update was started"
-                                        .to_string(),
-                                ),
-                                Outcome::NoUpdate => (
-                                    Level::Warn,
-                                    "home assistant export: Install pressed but no newer build is known; nothing started"
-                                        .to_string(),
-                                ),
-                                Outcome::Cooling => (
-                                    Level::Warn,
-                                    "home assistant export: Install pressed again too soon; ignored"
-                                        .to_string(),
-                                ),
-                                Outcome::Failed(e) => (
-                                    Level::Error,
-                                    format!(
-                                        "home assistant export: could not start the update: {e}"
-                                    ),
-                                ),
-                            };
-                        host.log(level, &msg);
-                    });
+                // one worker and a one-place queue: a flood of presses from a
+                // broker client cannot start threads or fill the log, it just
+                // finds the queue full and is dropped
+                let _ = queue.try_send((p.topic.clone(), p.payload.to_vec(), p.retain, p.dup));
             }),
         })
     };

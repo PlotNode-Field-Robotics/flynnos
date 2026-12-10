@@ -129,10 +129,12 @@ impl UpdateInfo {
     /// downgrade, so it is not offered).
     pub fn available(&self) -> bool {
         match (&self.installed.sha, &self.latest.sha) {
-            (Some(i), Some(l)) if i != l => match (self.installed.epoch, self.latest.epoch) {
-                (Some(ie), Some(le)) => le > ie,
-                _ => true,
-            },
+            (Some(i), Some(l)) if !i.eq_ignore_ascii_case(l) => {
+                match (self.installed.epoch, self.latest.epoch) {
+                    (Some(ie), Some(le)) => le > ie,
+                    _ => true,
+                }
+            }
             _ => false,
         }
     }
