@@ -42,6 +42,10 @@ flynnos-records = { path = "../flynnos-records" }
 flynnos-ha-export = { path = "../flynnos-ha-export" }
 # The Portal's API listener: /api/v1 and /events (`[portal]`, off by default).
 flynnos-portal-api = { path = "../flynnos-portal-api" }
+# `verify` reads the blob store's layout (BlobStore::path_in, BlobId) so the
+# nightly check hashes exactly the files upload wrote. Already in the tree
+# through flynnos-mcp, so no new crate.
+flynnos-blobs = { path = "../flynnos-blobs" }
 # The runtime the MCP socket is served on (already in the tree via flynnos-mcp).
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync"] }
 tokio-util = "0.7"
@@ -59,5 +63,3 @@ flynnosd = { path = ".", features = ["test-owner-uid"] }
 flynnos-auth = { path = "../flynnos-auth", features = ["test-util"] }
 # The integration tests fill a ledger with item records before the daemon starts.
 flynnos-items = { path = "../flynnos-items", features = ["test-writer"] }
-# The preview job test stores a blob the way upload does.
-flynnos-blobs = { path = "../flynnos-blobs" }

@@ -107,6 +107,7 @@ pub static PAGES: &[(&str, &str, &str)] = &[
     ("cli", "flynnosd_sextant_keygen", include_str!("../../../docs/gem/cli/flynnosd_sextant_keygen.md")),
     ("cli", "flynnosd_status", include_str!("../../../docs/gem/cli/flynnosd_status.md")),
     ("cli", "flynnosd_uninstall", include_str!("../../../docs/gem/cli/flynnosd_uninstall.md")),
+    ("cli", "flynnosd_verify", include_str!("../../../docs/gem/cli/flynnosd_verify.md")),
     ("cli", "flynnosd_version", include_str!("../../../docs/gem/cli/flynnosd_version.md")),
     ("config-key", "flynnos.connectors", include_str!("../../../docs/gem/config-key/flynnos.connectors.md")),
     ("config-key", "flynnos.connectors.arcade.args", include_str!("../../../docs/gem/config-key/flynnos.connectors.arcade.args.md")),
