@@ -176,6 +176,7 @@ pub static PAGES: &[(&str, &str, &str)] = &[
     ("config-key", "flynnosd.remote.enabled", include_str!("../../../docs/gem/config-key/flynnosd.remote.enabled.md")),
     ("config-key", "flynnosd.remote.grant_max_days", include_str!("../../../docs/gem/config-key/flynnosd.remote.grant_max_days.md")),
     ("config-key", "flynnosd.remote.listen", include_str!("../../../docs/gem/config-key/flynnosd.remote.listen.md")),
+    ("config-key", "flynnosd.remote.profile", include_str!("../../../docs/gem/config-key/flynnosd.remote.profile.md")),
     ("config-key", "flynnosd.remote.public_url", include_str!("../../../docs/gem/config-key/flynnosd.remote.public_url.md")),
     ("config-key", "flynnosd.sextant.budget_default", include_str!("../../../docs/gem/config-key/flynnosd.sextant.budget_default.md")),
     ("config-key", "flynnosd.sextant.card_key", include_str!("../../../docs/gem/config-key/flynnosd.sextant.card_key.md")),

@@ -215,6 +215,10 @@ pub const KEYS: &[(&str, &str)] = &[
         "0..3650, default 365; 0 is no limit",
     ),
     (
+        "remote.profile",
+        "full|scoped, default full; scoped limits the remote door to reads, comment and capture; the rest is on the SSH door",
+    ),
+    (
         "remote.client[].client_id",
         "string, required: the exact client id URL",
     ),

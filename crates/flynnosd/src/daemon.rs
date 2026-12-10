@@ -327,6 +327,7 @@ fn serve_remote(
         },
     )
     .with_logs(Arc::clone(&rt.logs))
+    .with_remote_scoped(cfg.profile == crate::config::RemoteProfile::Scoped)
     .with_system(system, true);
     let core = match &rt.sextant {
         Some(x) => core
