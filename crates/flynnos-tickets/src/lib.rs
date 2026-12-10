@@ -131,20 +131,25 @@ fn has_tag(it: &ItemState, tag: &str) -> bool {
         .is_some_and(|a| a.iter().any(|t| t.as_str() == Some(tag)))
 }
 
-/// The role TRON recorded for the write that made `meta`.
-fn role_of<'a>(view: &'a View, meta: &flynnos_items::model::Meta) -> Option<&'a str> {
-    view.journal
-        .get(&meta.rc)
-        .and_then(|j| j.blob.get("role"))
-        .and_then(Value::as_str)
+/// The role and channel TRON recorded for the write that made `meta`. A
+/// write from before the channel was recorded has none.
+fn who_of<'a>(
+    view: &'a View,
+    meta: &flynnos_items::model::Meta,
+) -> (Option<&'a str>, Option<&'a str>) {
+    let blob = view.journal.get(&meta.rc).map(|j| &j.blob);
+    let get = |k: &str| blob.and_then(|b| b.get(k)).and_then(Value::as_str);
+    (get("role"), get("channel"))
 }
 
-/// The prov label of a write role the hand-off list trusts: `owner` or
-/// `flynn` (a Portal person). Anything else is not Flynn's.
-fn flynn_prov(role: Option<&str>) -> Option<&'static str> {
-    match role {
-        Some("owner") => Some("owner"),
-        Some("human") => Some("flynn"),
+/// The prov label of a write the hand-off list trusts: `owner`, or a person
+/// signed in to the Portal (role human on the web channel) as `flynn`. The
+/// same role on another door (the MCP `--human` connection) is not Flynn's,
+/// and neither is a write that recorded no channel.
+fn flynn_prov(who: (Option<&str>, Option<&str>)) -> Option<&'static str> {
+    match who {
+        (Some("owner"), _) => Some("owner"),
+        (Some("human"), Some("web")) => Some("flynn"),
         _ => None,
     }
 }
@@ -156,7 +161,7 @@ fn flynn_prov(role: Option<&str>) -> Option<&'static str> {
 fn handoff_prov(view: &View, it: &ItemState) -> Option<&'static str> {
     use flynnos_items::model::Event;
     let first = it.history.first()?;
-    let prov = flynn_prov(role_of(view, &first.meta))?;
+    let prov = flynn_prov(who_of(view, &first.meta))?;
     for h in it.history.iter().skip(1) {
         let edit = match &h.ev {
             Event::Patched { set, unset, .. } | Event::KindChanged { set, unset, .. } => {
@@ -168,7 +173,7 @@ fn handoff_prov(view: &View, it: &ItemState) -> Option<&'static str> {
             Event::Tagged { add, .. } => add.iter().any(|t| t == flynnos_items::HANDOFF_TAG),
             _ => false,
         };
-        if edit && flynn_prov(role_of(view, &h.meta)).is_none() {
+        if edit && flynn_prov(who_of(view, &h.meta)).is_none() {
             return None;
         }
     }

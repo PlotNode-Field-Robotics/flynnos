@@ -1795,3 +1795,44 @@ fn ft285_an_agent_cannot_plant_tag_or_rewrite_a_handoff() {
     assert!(b.get("handed").is_none(), "{b:?}");
     assert!(!format!("{b:?}").contains("wire money"));
 }
+
+/// FT-285: "human" alone is not Flynn. A person on the MCP `--human`
+/// connection editing a Portal hand-off drops it from the list.
+#[test]
+fn ft285_an_mcp_human_edit_drops_the_row() {
+    let t = boot();
+    let flynn = Principal::web_human("flynn", "portal:test");
+    let task = t.create(&agent(), "task", json!({"subject":"a task"}));
+    let done = t
+        .tron
+        .apply_inline(
+            &flynn,
+            &json!([{"op":"capture","subject":"look at the pump","parent":task,"tags":["handoff"]}]),
+            &t.key(),
+        )
+        .unwrap();
+    let Done::Applied(ok) = done else { panic!() };
+    let h = flynnos_items::ids::display(ok.committed.created[0].0);
+    let listed = |t: &T| {
+        let schema = t.tron.reader().schema().clone();
+        t.tron
+            .reader()
+            .read(|v, now| schema.brief(v, now, 10, None))
+            .get("handed")
+            .is_some()
+    };
+    assert!(listed(&t));
+    // a Portal edit by Flynn keeps it
+    t.run(
+        &flynn,
+        json!([{"op":"update","id":h,"expected_version":t.v(&h),"set":{"body":"more detail"}}]),
+    );
+    assert!(listed(&t));
+    // the same role on the MCP door does not
+    let mcp_human = Principal::human("flynn", "mcp-1");
+    t.run(
+        &mcp_human,
+        json!([{"op":"update","id":h,"expected_version":t.v(&h),"set":{"subject":"do something else"}}]),
+    );
+    assert!(!listed(&t));
+}

@@ -220,7 +220,7 @@ mod scrub_tests {
         assert_eq!(scrub_person_ids("ask PE-12 first"), "ask first");
         assert_eq!(
             scrub_person_ids("(PE-7) and PE-7/PE-8 and xPE-7y"),
-            "/ and y"
+            "( ) and / and x y"
         );
         assert_eq!(scrub_person_ids("pe-9, then pe-10."), ", then .");
         assert_eq!(

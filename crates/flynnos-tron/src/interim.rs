@@ -915,7 +915,7 @@ where
         }
         // the role is part of the record: a later batch reads it to tell a
         // field the owner set (CLU's KR-001)
-        let mut blob = json!({"interim": 1, "op": "apply", "key": key, "hash": hash, "plan": format!("pl-{n}"), "digest": rec.planned.digest, "role": who.role().as_str()});
+        let mut blob = json!({"interim": 1, "op": "apply", "key": key, "hash": hash, "plan": format!("pl-{n}"), "digest": rec.planned.digest, "role": who.role().as_str(), "channel": who.channel().as_str()});
         if !rec.plugin_ops.is_empty() {
             blob["plugin_ops"] = Value::Object(
                 rec.plugin_ops
@@ -1195,7 +1195,7 @@ where
         self.judge_plan(who, &mut planned, &reasons)
             .map_err(ApplyErr::Refused)?;
         let now = self.reader.now_ms();
-        let mut blob = json!({"interim": 1, "op": "apply", "key": key, "hash": hash, "inline": true, "digest": planned.digest, "role": who.role().as_str()});
+        let mut blob = json!({"interim": 1, "op": "apply", "key": key, "hash": hash, "inline": true, "digest": planned.digest, "role": who.role().as_str(), "channel": who.channel().as_str()});
         if !plugin_ops.is_empty() {
             blob["plugin_ops"] = Value::Object(
                 plugin_ops
@@ -1347,7 +1347,7 @@ where
         planned: &mut Planned,
         reasons: &ByOp,
     ) -> Result<(), Refused> {
-        let tag_problems = handoff_tag_problems(who, planned);
+        let tag_problems = crate::rules::handoff_tag_problems(who, planned);
         if !tag_problems.is_empty() {
             return Err(Refused {
                 problems: tag_problems,
@@ -1677,56 +1677,6 @@ fn is_format(c: char) -> bool {
         | 0x1D173..=0x1D17A
         | 0xE0001
         | 0xE0020..=0xE007F)
-}
-
-/// A write that adds the hand-off tag ([`flynnos_items::HANDOFF_TAG`]) from
-/// anyone but a signed-in Portal person or the owner. The tag is what makes a
-/// note show in the brief as Flynn's words, so an agent must not be able to
-/// plant one. This reads the planned effects, so it holds after `for_each`,
-/// `where` and `undo` have expanded, and for every way a tag can arrive: a
-/// create or capture, an update or kind change that sets `tags`, a `tag` op.
-fn handoff_tag_problems(who: &Principal, planned: &Planned) -> Vec<Problem> {
-    use flynnos_items::plan::Effect;
-    let portal = who.role() == Role::Human && who.channel() == crate::principal::Channel::Web;
-    if portal || who.role() == Role::Owner {
-        return Vec::new();
-    }
-    let has = |m: &flynnos_items::schema::FieldMap| {
-        m.get("tags").and_then(Value::as_array).is_some_and(|a| {
-            a.iter()
-                .any(|t| t.as_str() == Some(flynnos_items::HANDOFF_TAG))
-        })
-    };
-    let mut out = Vec::new();
-    for (i, e) in planned.effects.iter().enumerate() {
-        let bad = match e {
-            Effect::Create { fields, .. } => has(fields),
-            Effect::Patch { set, .. } | Effect::KindChange { set, .. } => has(set),
-            Effect::Tag { add, .. } => add.iter().any(|t| t == flynnos_items::HANDOFF_TAG),
-            _ => false,
-        };
-        if bad {
-            let at = planned
-                .effect_op
-                .get(i)
-                .and_then(|n| planned.ops.get(*n))
-                .map_or_else(String::new, |o| o.src.clone());
-            out.push(
-                Problem::new(
-                    at,
-                    "not_permitted",
-                    format!(
-                        "the tag {} is added only from the Portal (it marks Flynn's own hand-off notes); this caller is {} on {}",
-                        flynnos_items::HANDOFF_TAG,
-                        who.role().as_str(),
-                        who.channel().as_str()
-                    ),
-                )
-                .fix("use another tag, or comment on the item"),
-            );
-        }
-    }
-    out
 }
 
 #[cfg(test)]
