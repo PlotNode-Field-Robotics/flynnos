@@ -167,7 +167,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     (
         "copy",
-        "table: [copy], read by flynnos-copy (the nightly copy): mode, repo_dir, remote, branch, public_repo, door_read, door_write, on_hand_edit, push_retries, switch_marker, state_dir, deploy_key_path, known_hosts_path, sea_ticket; no file is generated from it",
+        "table: [copy], read by flynnos-copy (the nightly copy): mode, repo_dir, remote, branch, public_repo, door_read, door_write, on_hand_edit, push_retries, switch_marker, state_dir, deploy_key_path, known_hosts_path, sea_ticket, plugin_connector_url; no file is generated from it",
     ),
     (
         "machine.NAME",
