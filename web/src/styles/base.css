@@ -106,11 +106,11 @@ button {
 .btn-primary {
   background: var(--live);
   border-color: var(--live);
-  color: var(--ink);
+  color: var(--on-live);
 }
 
 .btn-primary:hover {
-  background: #6ff0f3;
+  background: var(--live-hover);
 }
 
 .btn-quiet {
@@ -135,7 +135,7 @@ button {
    keyboard-like pointer (a phone). */
 .kbd {
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: var(--fs-xs);
   color: var(--text-dim);
   border: 1px solid var(--line-strong);
   border-radius: 6px;
@@ -158,14 +158,15 @@ button {
 }
 
 /* Animation is decoration, and decoration stops when the person asks for less
-   motion. Nothing here conveys data. */
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
-    scroll-behavior: auto !important;
-  }
+   motion. Nothing here conveys data. The device's own preference
+   (prefers-reduced-motion) is only the first-visit default for this setting:
+   public/theme-init.js reads it once, and from then on the saved choice
+   (data-motion on <html>) decides. */
+html[data-motion='reduced'] *,
+html[data-motion='reduced'] *::before,
+html[data-motion='reduced'] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
 }
