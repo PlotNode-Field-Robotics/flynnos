@@ -423,6 +423,9 @@ pub fn answer_fits(schema: &Value, content: &Value) -> bool {
 /// How long a 2026-07-28 question stays open for its retry.
 const PENDING_TTL: Duration = Duration::from_secs(600);
 const PENDING_MAX: usize = 256;
+/// Open questions one caller (agent and session) may hold; its oldest goes
+/// first, so one caller cannot push another's out.
+const PENDING_PER_CALLER: usize = 4;
 const DONE_MAX: usize = 1024;
 
 /// A question this server put in an `InputRequiredResult`: who it was for and
@@ -465,6 +468,22 @@ fn nonce() -> String {
 fn remember_question(nonce: &str, p: Pending) {
     let mut m = lock(&PENDING);
     m.retain(|_, v| v.born.elapsed() < PENDING_TTL);
+    while m
+        .values()
+        .filter(|v| v.agent == p.agent && v.session == p.session)
+        .count()
+        >= PENDING_PER_CALLER
+    {
+        let Some(oldest) = m
+            .iter()
+            .filter(|(_, v)| v.agent == p.agent && v.session == p.session)
+            .min_by_key(|(_, v)| v.born)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        m.remove(&oldest);
+    }
     while m.len() >= PENDING_MAX {
         let Some(oldest) = m.iter().min_by_key(|(_, v)| v.born).map(|(k, _)| k.clone()) else {
             break;
@@ -472,6 +491,28 @@ fn remember_question(nonce: &str, p: Pending) {
         m.remove(&oldest);
     }
     m.insert(nonce.to_owned(), p);
+}
+
+fn done_key(agent: &str, session: &str, idem: &str) -> String {
+    format!("{}:{agent}|{}:{session}|{idem}", agent.len(), session.len())
+}
+
+/// The version a form write used for this caller's call under this key, if
+/// it already wrote for `item`. Another caller's key never answers.
+fn done_version(agent: &str, session: &str, idem: &str, item: u64) -> Option<u32> {
+    lock(&DONE)
+        .get(&done_key(agent, session, idem))
+        .copied()
+        .filter(|(i, _)| *i == item)
+        .map(|(_, v)| v)
+}
+
+fn remember_done(agent: &str, session: &str, idem: &str, item: u64, version: u32) {
+    let mut d = lock(&DONE);
+    if d.len() >= DONE_MAX {
+        d.clear();
+    }
+    d.insert(done_key(agent, session, idem), (item, version));
 }
 
 /// Takes the open question `nonce` names, if it is still open and was asked of
@@ -625,17 +666,8 @@ where
             );
         };
         // a retry of a call that already wrote: the stored result, no new question
-        let done_key = format!(
-            "{}|{}|{}",
-            actor.agent,
-            actor.session,
-            args["idempotency_key"].as_str().unwrap_or("")
-        );
-        let replay_of = lock(&DONE)
-            .get(&done_key)
-            .copied()
-            .filter(|(item, _)| *item == n);
-        if let Some((_, v)) = replay_of {
+        let idem = args["idempotency_key"].as_str().unwrap_or("");
+        if let Some(v) = done_version(&actor.agent, &actor.session, idem, n) {
             let a = form_args(&confirm_update(&display, v), args);
             let mut r = self.apply_core(&a, who, true);
             tag_form(&mut r);
@@ -783,11 +815,7 @@ where
                 let a = form_args(&confirm_update(&display, version), args);
                 let mut r = self.apply_core(&a, who, true);
                 if r.is_error != Some(true) {
-                    let mut d = lock(&DONE);
-                    if d.len() >= DONE_MAX {
-                        d.clear();
-                    }
-                    d.insert(done_key, (n, version));
+                    remember_done(&actor.agent, &actor.session, idem, n, version);
                 }
                 tag_form(&mut r);
                 r
@@ -968,6 +996,51 @@ mod tests {
         assert!(take_question(&m, "a", "s", 1, 7));
         assert!(!take_question(&m, "a", "s", 1, 7), "once");
         assert!(!take_question("never-asked", "a", "s", 1, 7));
+    }
+
+    #[test]
+    fn another_caller_cannot_use_a_nonce_and_one_caller_cannot_crowd_out_another() {
+        let ask = |agent: &str, session: &str| Pending {
+            agent: agent.into(),
+            session: session.into(),
+            item: 5,
+            words: 9,
+            born: Instant::now(),
+        };
+        // a second agent, and a second session of the same agent, present
+        // the first caller's nonce: refused, and the question is spent
+        for (agent, session) in [("b-agent", "s1"), ("a-agent", "s2")] {
+            let n = nonce();
+            remember_question(&n, ask("a-agent", "s1"));
+            assert!(!take_question(&n, agent, session, 5, 9));
+            assert!(!take_question(&n, "a-agent", "s1", 5, 9));
+        }
+        // one caller opens many questions: it keeps its newest few, and
+        // another caller's open question is never pushed out
+        let theirs = nonce();
+        remember_question(&theirs, ask("c-agent", "s1"));
+        let mine: Vec<String> = (0..PENDING_PER_CALLER + 3).map(|_| nonce()).collect();
+        for n in &mine {
+            remember_question(n, ask("d-agent", "s1"));
+        }
+        let open = mine
+            .iter()
+            .filter(|n| lock(&PENDING).contains_key(*n))
+            .count();
+        assert_eq!(open, PENDING_PER_CALLER);
+        assert!(take_question(&theirs, "c-agent", "s1", 5, 9));
+    }
+
+    #[test]
+    fn a_stored_replay_answers_only_the_caller_that_made_it() {
+        remember_done("r-agent", "s1", "k-replay-test", 11, 3);
+        assert_eq!(done_version("r-agent", "s1", "k-replay-test", 11), Some(3));
+        assert_eq!(done_version("other", "s1", "k-replay-test", 11), None);
+        assert_eq!(done_version("r-agent", "s2", "k-replay-test", 11), None);
+        assert_eq!(done_version("r-agent", "s1", "k-other-key", 11), None);
+        assert_eq!(done_version("r-agent", "s1", "k-replay-test", 12), None);
+        // names that would run together under a bare separator stay apart
+        assert_ne!(done_key("a", "b|c", "k"), done_key("a|b", "c", "k"));
     }
 
     #[test]
