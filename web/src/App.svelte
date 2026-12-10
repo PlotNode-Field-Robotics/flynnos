@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { startShortcuts } from './lib/actions.svelte';
   import { setSignedOutHandler } from './lib/api';
   import Details from './lib/Details.svelte';
@@ -108,7 +108,8 @@
   // or sent while signed in.
   $effect(() => {
     if (!signedIn) return;
-    return startQueue();
+    // untracked: starting reads the queue, and a change to it must not restart the queue
+    return untrack(startQueue);
   });
 
   // The change stream runs only for a signed-in person; each notice is a cue

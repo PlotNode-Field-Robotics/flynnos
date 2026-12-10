@@ -218,6 +218,9 @@ test('signing out warns that unsent captures will be lost, and Cancel keeps them
   await expect(page.getByRole('heading', { name: 'Waiting to send (2)' })).toBeVisible();
 
   await page.goto('/security');
+  // the page has settled (its lists are in) and the queue was read back
+  await expect(page.getByText('Synthetic phone').first()).toBeVisible();
+  await expect.poll(() => held(page)).toHaveLength(2);
   await page.getByRole('button', { name: 'Sign out', exact: true }).click();
   await expect(page.getByRole('alert').filter({ hasText: '2 unsent captures will be lost' })).toBeVisible();
   // still signed in; nothing was called
