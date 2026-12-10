@@ -719,12 +719,10 @@ fn running_jobs_are_unknown_not_zero_when_jobs_were_not_read() {
     let m = discovery_messages(&cfg(), &s, "0.1.0");
     let t = "homeassistant/sensor/flynnos_ci_example_org_alpha/running_jobs/config";
     let p: Value = serde_json::from_str(&m[t]).unwrap();
-    assert!(
-        p["value_template"]
-            .as_str()
-            .unwrap()
-            .contains("is not none else 'unknown'")
-    );
+    // a plain template: Jinja renders null as the text `None`, which HA's MQTT
+    // sensor takes as no value (PAYLOAD_NONE clears the state to unknown); an
+    // invented word would be an invalid number for a numeric sensor
+    assert_eq!(p["value_template"], "{{ value_json.running_jobs }}");
 }
 
 /// A sink that refuses while `down` is set.

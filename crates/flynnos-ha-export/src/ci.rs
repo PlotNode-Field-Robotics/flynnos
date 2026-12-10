@@ -289,7 +289,10 @@ impl CiMqtt {
 
 const MAX_REPOS: usize = 100;
 const MAX_WORKFLOWS: usize = 30;
-const MAX_JOBS: usize = 20;
+/// The same cap as PERISCOPE's own (`MAX_JOBS`, 30): it saves no more than
+/// this and marks the list as not fully read when it cut it, so this cap is
+/// never the one that hides a job.
+const MAX_JOBS: usize = 30;
 const TEXT_CHARS: usize = 80;
 /// The largest state file read (a few hundred repositories' worth).
 const STATE_MAX_BYTES: u64 = 8 * 1024 * 1024;
@@ -634,9 +637,6 @@ fn specs(r: &RepoCi) -> Vec<Spec> {
         counter("in_progress", "Runs in progress", "runs"),
     ];
     let mut jobs = counter("running_jobs", "Running jobs", "jobs");
-    jobs.template =
-        "{{ value_json.running_jobs if value_json.running_jobs is not none else 'unknown' }}"
-            .into();
     jobs.attributes = Some("{{ {'jobs': value_json.jobs} | tojson }}".into());
     v.push(jobs);
     v.push(Spec {

@@ -896,6 +896,144 @@ fn a_job_list_that_fails_does_not_fail_the_repository() {
     assert_eq!(st.open.len(), 1);
 }
 
+/// One poll of `example/app` with the given runs and job pages (run id,
+/// reply body); whether the jobs came out as fully read.
+fn jobs_read_after(runs: Vec<Value>, pages: Vec<(u64, Value)>, budget: usize) -> bool {
+    let mut gh = Fake::default();
+    gh.set("example/app", json!([]), Value::Array(runs), json!([]));
+    let cfg = RepoCfg::new("example/app", "core");
+    for (id, body) in pages {
+        gh.put(cfg.jobs_path(id), body.to_string());
+    }
+    let mut p = Periscope::new(vec![cfg]);
+    p.set_job_budget(budget);
+    p.poll(&mut gh, ms(T0));
+    p.state["example/app"].jobs_read
+}
+
+fn open_run(id: u64) -> Value {
+    run(
+        id,
+        "feature",
+        "in_progress",
+        None,
+        &format!("2026-01-10T11:5{id}:00Z"),
+    )
+}
+
+#[test]
+fn jobs_read_is_true_only_when_every_unfinished_run_was_read_whole() {
+    let one = json!({"total_count": 1, "jobs": [job("test", "in_progress", "r")]});
+    // no unfinished runs: nothing to read, and that is a real "none", even with no budget
+    let done = run(
+        5,
+        "main",
+        "completed",
+        Some("success"),
+        "2026-01-10T11:50:00Z",
+    );
+    assert!(jobs_read_after(vec![done], vec![], 0));
+    assert!(jobs_read_after(vec![], vec![], 0));
+    // an unfinished run and every read succeeding
+    assert!(jobs_read_after(
+        vec![open_run(1)],
+        vec![(1, one.clone())],
+        5
+    ));
+    // budget 0 (the default): the jobs were not read
+    assert!(!jobs_read_after(
+        vec![open_run(1)],
+        vec![(1, one.clone())],
+        0
+    ));
+    // a budget too small for the unfinished runs
+    assert!(!jobs_read_after(
+        vec![open_run(1), open_run(2)],
+        vec![(1, one.clone()), (2, one.clone())],
+        1
+    ));
+    // more unfinished runs than MAX_JOB_RUNS, with budget and pages for all
+    let many: Vec<Value> = (1..=(MAX_JOB_RUNS as u64 + 1)).map(open_run).collect();
+    let pages: Vec<(u64, Value)> = (1..=(MAX_JOB_RUNS as u64 + 1))
+        .map(|i| (i, one.clone()))
+        .collect();
+    assert!(!jobs_read_after(many, pages, 50));
+    // exactly MAX_JOB_RUNS is still whole
+    let some: Vec<Value> = (1..=MAX_JOB_RUNS as u64).map(open_run).collect();
+    let pages: Vec<(u64, Value)> = (1..=MAX_JOB_RUNS as u64)
+        .map(|i| (i, one.clone()))
+        .collect();
+    assert!(jobs_read_after(some, pages, 50));
+    // a failed fetch (no page: a 404)
+    assert!(!jobs_read_after(vec![open_run(1)], vec![], 5));
+    // one of two fetches fails
+    assert!(!jobs_read_after(
+        vec![open_run(1), open_run(2)],
+        vec![(1, one.clone())],
+        5
+    ));
+    // a reply that is not a job list
+    assert!(!jobs_read_after(
+        vec![open_run(1)],
+        vec![(1, json!({"message": "oops"}))],
+        5
+    ));
+}
+
+#[test]
+fn a_cut_job_list_is_not_fully_read() {
+    // the run has 3 jobs, the page holds 1: total_count says so
+    let cut = json!({"total_count": 3, "jobs": [job("test", "in_progress", "r")]});
+    assert!(!jobs_read_after(vec![open_run(1)], vec![(1, cut)], 5));
+    // total_count equal to what came back: whole
+    let whole = json!({"total_count": 2, "jobs": [
+        job("test", "in_progress", "r"), job("lint", "queued", "")]});
+    assert!(jobs_read_after(vec![open_run(1)], vec![(1, whole)], 5));
+    // more jobs than PERISCOPE keeps: cut at MAX_JOBS
+    let jobs: Vec<Value> = (0..MAX_JOBS + 1)
+        .map(|i| job(&format!("j{i}"), "queued", ""))
+        .collect();
+    let big = json!({"total_count": jobs.len(), "jobs": jobs});
+    assert!(!jobs_read_after(vec![open_run(1)], vec![(1, big)], 5));
+    assert_eq!(
+        jobs_total(&json!({"total_count": 7, "jobs": []}).to_string()),
+        Some(7)
+    );
+    assert_eq!(jobs_total("{\"jobs\": []}"), None);
+    assert_eq!(jobs_total("not json"), None);
+}
+
+#[test]
+fn jobs_read_survives_a_save_and_an_older_file_reads_as_not_read() {
+    let mut gh = Fake::default();
+    gh.set("example/app", json!([]), json!([open_run(1)]), json!([]));
+    let cfg = RepoCfg::new("example/app", "core");
+    gh.put(
+        cfg.jobs_path(1),
+        json!({"total_count": 1, "jobs": [job("test", "in_progress", "r")]}).to_string(),
+    );
+    let mut p = Periscope::new(vec![cfg]);
+    p.set_job_budget(5);
+    p.poll(&mut gh, ms(T0));
+    let mut saved = p.to_json();
+    assert_eq!(saved["state"]["example/app"]["jobs_read"], true);
+    let q = Periscope::from_saved(&saved);
+    assert!(q.state["example/app"].jobs_read);
+    assert_eq!(q.to_json()["state"], saved["state"]);
+    // not read saves as false and loads as false
+    p.set_job_budget(0);
+    p.poll(&mut gh, ms(T0) + 60_000);
+    let saved_false = p.to_json();
+    assert_eq!(saved_false["state"]["example/app"]["jobs_read"], false);
+    assert!(!Periscope::from_saved(&saved_false).state["example/app"].jobs_read);
+    // a file written before the key existed: absent reads as false, never as true
+    saved["state"]["example/app"]
+        .as_object_mut()
+        .unwrap()
+        .remove("jobs_read");
+    assert!(!Periscope::from_saved(&saved).state["example/app"].jobs_read);
+}
+
 // ------------------------------------------------ ledger (FT-182, FT-185)
 
 mod ledger_writes {

@@ -611,6 +611,12 @@ pub fn parse_jobs(body: &str, run: &Run) -> Result<Vec<Job>, String> {
         .collect())
 }
 
+/// The `total_count` of a jobs reply: how many jobs the run has, which can
+/// exceed the page that came back. `None` when the reply does not say.
+pub fn jobs_total(body: &str) -> Option<u64> {
+    serde_json::from_str::<Value>(body).ok()?["total_count"].as_u64()
+}
+
 fn red(conclusion: &str) -> bool {
     matches!(conclusion, "failure" | "timed_out" | "startup_failure")
 }
@@ -717,6 +723,10 @@ impl Periscope {
             if let Ok((body, _)) = self.fetch(http, &path)
                 && let Ok(jobs) = parse_jobs(&body, run)
             {
+                // the page is cut when the run has more jobs than it holds
+                if jobs_total(&body).is_some_and(|t| t > jobs.len() as u64) {
+                    complete = false;
+                }
                 out.extend(jobs);
             } else {
                 complete = false;
