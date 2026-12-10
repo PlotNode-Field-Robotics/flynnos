@@ -22,3 +22,5 @@ Freshness gate: `comment` is gated, on the item(s) commented. Where the server r
 Every result of every tool ends with a separate last text block, the drift footer, for example `DISC:1254 · session:1250 · retractions:0 · safe:yes` (head marker, your session's cursor or `none`, open retractions, health). It grows only when relevant (`drift:`, `ack:`, `gate:`, `call brief`) and is at most 160 characters; humans and read-only callers, who never get sessions, are not told `call brief`; `structured_content` is unchanged.
 
 A batch is all or nothing under one key: one bad id or body refuses all of them and names each problem, and the same item may appear more than once. Comments are never locked.
+
+The result carries a write receipt in `data.receipt` (seq range, full record hash, tree size, checkpoint reference); see `apply`.
