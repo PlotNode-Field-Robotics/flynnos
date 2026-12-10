@@ -15,7 +15,8 @@
 //! - no two apps share one key (one key per surface).
 //!
 //! Where it runs as the service user (on ARCADE) it also reads that user's
-//! `authorized_keys`: a narrow door (a forced command with `--allow-tools`)
+//! `authorized_keys`: a narrow door (a forced command with `--allow-tools`
+//! or `--shortcut`)
 //! whose options lack `restrict` is a warning, since without `restrict` the
 //! key could forward to the ledger socket and leave its list out.
 //!
@@ -756,9 +757,20 @@ pub fn authorized_keys_findings(text: &str) -> Vec<Finding> {
             continue;
         };
         let opts = split_options(opts);
-        let narrow = opts
-            .iter()
-            .any(|(k, v)| k == "command" && v.contains("--allow-tools"));
+        // a Shortcut door (`--shortcut`, FT-208) is narrow by its verb
+        let flag = opts.iter().find_map(|(k, v)| {
+            (k == "command").then(|| {
+                if v.contains("--allow-tools") {
+                    Some("--allow-tools")
+                } else if v.contains("--shortcut") {
+                    Some("--shortcut")
+                } else {
+                    None
+                }
+            })?
+        });
+        let narrow = flag.is_some();
+        let flag = flag.unwrap_or("--allow-tools");
         // `port-forwarding` after the last `restrict` turns forwarding back
         // on (before it, `restrict` resets it; with no `restrict` at all the
         // warning below covers the line)
@@ -772,8 +784,9 @@ pub fn authorized_keys_findings(text: &str) -> Vec<Finding> {
                 surface: "authorized_keys".into(),
                 check: "narrow door",
                 detail: format!(
-                    "line {}: a forced command with --allow-tools has port-forwarding after restrict: that turns forwarding back on, so the key could reach the ledger socket and skip its list; remove it",
-                    n + 1
+                    "line {}: a forced command with {} has port-forwarding after restrict: that turns forwarding back on, so the key could reach the ledger socket and skip its list; remove it",
+                    n + 1,
+                    flag
                 ),
             });
         }
@@ -783,8 +796,9 @@ pub fn authorized_keys_findings(text: &str) -> Vec<Finding> {
                 surface: "authorized_keys".into(),
                 check: "narrow door",
                 detail: format!(
-                    "line {}: a forced command with --allow-tools but no `restrict`: the key could forward to the ledger socket and skip its list; start the line with restrict,",
-                    n + 1
+                    "line {}: a forced command with {} but no `restrict`: the key could forward to the ledger socket and skip its list; start the line with restrict,",
+                    n + 1,
+                    flag
                 ),
             });
         }
@@ -1216,6 +1230,26 @@ restrict,port-forwarding,command="/usr/local/bin/flynnos-mcp --read-only true" s
         assert_eq!(lines, ["line 2", "line 5"], "{f:?}");
         assert!(
             f[0].detail.contains("port-forwarding after restrict"),
+            "{f:?}"
+        );
+    }
+
+    #[test]
+    fn a_shortcut_door_without_restrict_is_a_warning() {
+        // synthetic lines, no real keys
+        let text = r#"
+restrict,from="10.0.0.0/8",command="/usr/local/bin/flynnos-mcp --agent phone-card --shortcut card" ssh-ed25519 AAAA ok
+from="10.0.0.0/8",command="/usr/local/bin/flynnos-mcp --agent phone-capture --shortcut capture" ssh-ed25519 AAAA no restrict
+restrict,port-forwarding,command="/usr/local/bin/flynnos-mcp --agent phone-card --shortcut card" ssh-ed25519 AAAA reopened
+"#;
+        let f = authorized_keys_findings(text);
+        let lines: Vec<&str> = f
+            .iter()
+            .map(|x| x.detail.split(':').next().unwrap())
+            .collect();
+        assert_eq!(lines, ["line 3", "line 4"], "{f:?}");
+        assert!(
+            f[0].detail.contains("--shortcut but no `restrict`"),
             "{f:?}"
         );
     }

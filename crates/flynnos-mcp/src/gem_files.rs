@@ -24,6 +24,7 @@ pub static PAGES: &[(&str, &str, &str)] = &[
     ("cli", "flynnos-mcp_--human", include_str!("../../../docs/gem/cli/flynnos-mcp_--human.md")),
     ("cli", "flynnos-mcp_--read-only", include_str!("../../../docs/gem/cli/flynnos-mcp_--read-only.md")),
     ("cli", "flynnos-mcp_--session", include_str!("../../../docs/gem/cli/flynnos-mcp_--session.md")),
+    ("cli", "flynnos-mcp_--shortcut", include_str!("../../../docs/gem/cli/flynnos-mcp_--shortcut.md")),
     ("cli", "flynnos-mcp_--time-zone", include_str!("../../../docs/gem/cli/flynnos-mcp_--time-zone.md")),
     ("cli", "flynnos-mcp_--upload-root", include_str!("../../../docs/gem/cli/flynnos-mcp_--upload-root.md")),
     ("cli", "flynnos-periscope_check-config", include_str!("../../../docs/gem/cli/flynnos-periscope_check-config.md")),
