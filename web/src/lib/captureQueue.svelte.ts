@@ -1,0 +1,306 @@
+// The offline capture queue (Portal stage 4, FT-268).
+//
+// Only one safe action is queued: a capture (create-only, idempotent). Every
+// press on the Capture screen goes in here first and is then sent, so a
+// capture is on this device before the network is asked and a reload, a
+// crash or a dead connection cannot lose it. Entries are sent one at a time,
+// oldest first, each with the idempotency key it was made with.
+//
+// An answer decides what happens to an entry:
+//   - sent, or "already captured" (a replay, or 409): done, removed;
+//   - unreachable, 5xx, 408, 429, or 401: kept, waiting; the pass stops so
+//     later captures never overtake it. It is tried again when the browser
+//     says it is online, when the person signs in, after a short wait, or on
+//     "Send now". A 401 does not clear the queue: only the person signing out
+//     does, after a warning (Security);
+//   - any other 4xx: the server will not take it as written. Kept, marked
+//     refused, with the reason; the person edits it or discards it. A
+//     refused entry never blocks the ones after it.
+//
+// The queue lives in its own IndexedDB database, never in the index's. With
+// no IndexedDB it lives for this page only and the screen says so. Two tabs
+// may both send an entry: the key makes the second one a replay.
+
+import { ApiFailure, postJson } from './api';
+import { keyFor, settle } from './captureKeys.svelte';
+import { syncIndex } from './localIndex.svelte';
+
+export interface QueuedCapture {
+  /** Order of arrival (ms, strictly rising): also the IndexedDB key. */
+  n: number;
+  text: string;
+  key: string;
+  state: 'waiting' | 'refused';
+  /** Plain words for a refusal. */
+  why: string | null;
+}
+
+export type Trouble = 'offline' | 'server' | 'signed_out' | null;
+
+export const queue = $state({
+  items: [] as QueuedCapture[],
+  loaded: false,
+  /** False when IndexedDB is not usable: the queue then lives for this page only. */
+  durable: true,
+  sending: false,
+  /** Why the last pass stopped early, or null. */
+  trouble: null as Trouble,
+});
+
+export type Outcome =
+  | { kind: 'sent'; id: string | null; replayed: boolean }
+  | { kind: 'queued' }
+  | { kind: 'refused'; why: string };
+
+export const waiting = () => queue.items.filter((i) => i.state === 'waiting');
+export const refused = () => queue.items.filter((i) => i.state === 'refused');
+
+// ---- IndexedDB (best effort) ----
+
+const DB = 'flynn-capture';
+const STORE = 'queue';
+
+let dbp: Promise<IDBDatabase | null> | null = null;
+
+function db(): Promise<IDBDatabase | null> {
+  dbp ??= new Promise((resolve) => {
+    if (typeof indexedDB === 'undefined') return resolve(null);
+    try {
+      const open = indexedDB.open(DB, 1);
+      open.onupgradeneeded = () => open.result.createObjectStore(STORE, { keyPath: 'n' });
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => resolve(null);
+      open.onblocked = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+  return dbp;
+}
+
+function done(tx: IDBTransaction): Promise<boolean> {
+  return new Promise((resolve) => {
+    tx.oncomplete = () => resolve(true);
+    tx.onerror = () => resolve(false);
+    tx.onabort = () => resolve(false);
+  });
+}
+
+// writes run one after another, so a put then a delete of one entry land in order
+let chain: Promise<void> = Promise.resolve();
+
+function store(work: (s: IDBObjectStore) => void): Promise<void> {
+  const p = chain.then(async () => {
+    const d = await db();
+    if (!d) {
+      queue.durable = false;
+      return;
+    }
+    try {
+      const tx = d.transaction(STORE, 'readwrite');
+      work(tx.objectStore(STORE));
+      if (!(await done(tx))) queue.durable = false;
+    } catch {
+      queue.durable = false;
+    }
+  });
+  chain = p.catch(() => undefined);
+  return p;
+}
+
+const plain = (e: QueuedCapture): QueuedCapture => ({ n: e.n, text: e.text, key: e.key, state: e.state, why: e.why });
+
+let opening: Promise<void> | null = null;
+
+/** Read the queue from this device (once). Safe to call from anywhere, any time. */
+export function openQueue(): Promise<void> {
+  opening ??= (async () => {
+    const d = await db();
+    if (!d) {
+      queue.durable = false;
+      queue.loaded = true;
+      return;
+    }
+    try {
+      const tx = d.transaction(STORE, 'readonly');
+      const all = tx.objectStore(STORE).getAll();
+      if (await done(tx)) {
+        const held = all.result as QueuedCapture[];
+        for (const e of held) {
+          if (queue.items.some((i) => i.n === e.n) || typeof e.text !== 'string' || typeof e.key !== 'string') continue;
+          queue.items.push({ n: e.n, text: e.text, key: e.key, state: e.state === 'refused' ? 'refused' : 'waiting', why: e.why ?? null });
+        }
+        queue.items.sort((a, b) => a.n - b.n);
+      } else queue.durable = false;
+    } catch {
+      queue.durable = false;
+    }
+    queue.loaded = true;
+  })();
+  return opening;
+}
+
+let lastN = 0;
+
+function nextN(): number {
+  lastN = Math.max(lastN + 1, Date.now());
+  return lastN;
+}
+
+// ---- sending ----
+
+const RETRY_MS = 20_000;
+let timer: ReturnType<typeof setTimeout> | undefined;
+let running: Promise<void> | null = null;
+let again = false;
+/** What the last send of each entry answered, for the screen that pressed. */
+// plain Map on purpose: nothing renders from it
+// eslint-disable-next-line svelte/prefer-svelte-reactivity
+const answers = new Map<number, { id: string | null; replayed: boolean }>();
+
+function retryLater() {
+  clearTimeout(timer);
+  timer = setTimeout(() => void flush(), RETRY_MS);
+}
+
+/** Send one entry. Returns false if the pass must stop (it stays waiting). */
+async function sendOne(e: QueuedCapture): Promise<boolean> {
+  const gone = () => !queue.items.some((i) => i.n === e.n);
+  try {
+    const r = await postJson<{ created?: string[]; replayed?: boolean }>('/capture', {
+      subject: e.text,
+      idempotency_key: e.key,
+    });
+    answers.set(e.n, { id: r.created?.[0] ?? null, replayed: r.replayed === true });
+    await remove(e.n);
+    return true;
+  } catch (err) {
+    if (gone()) return true;
+    if (err instanceof ApiFailure) {
+      // 409 is the server saying this key was already used: it has the capture
+      if (err.status === 409) {
+        answers.set(e.n, { id: null, replayed: true });
+        await remove(e.n);
+        return true;
+      }
+      if (err.status === 401) {
+        queue.trouble = 'signed_out';
+        return false;
+      }
+      if (err.status >= 500 || err.status === 408 || err.status === 429) {
+        queue.trouble = 'server';
+        return false;
+      }
+      e.state = 'refused';
+      e.why = `The server refused it (${err.code}).`;
+      await store((s) => void s.put(plain(e)));
+      return true;
+    }
+    queue.trouble = 'offline';
+    return false;
+  }
+}
+
+async function pass() {
+  await openQueue();
+  queue.trouble = null;
+  let sent = 0;
+  for (;;) {
+    const e = queue.items.find((i) => i.state === 'waiting');
+    if (!e) break;
+    const before = queue.items.length;
+    if (!(await sendOne(e))) break;
+    if (queue.items.length < before) sent += 1;
+  }
+  if (sent > 0) void syncIndex();
+  if (queue.trouble === 'offline' || queue.trouble === 'server') retryLater();
+}
+
+/** Send what is waiting, oldest first. One pass at a time; a call during a pass owes one more. */
+export function flush(): Promise<void> {
+  if (running) {
+    again = true;
+    return running;
+  }
+  clearTimeout(timer);
+  queue.sending = true;
+  running = (async () => {
+    try {
+      do {
+        again = false;
+        await pass();
+      } while (again);
+    } finally {
+      queue.sending = false;
+      running = null;
+    }
+  })();
+  return running;
+}
+
+/**
+ * Keep the queue going while the person is signed in: read it, send what is
+ * waiting, and send again when the browser comes back online. Returns the
+ * function that stops it.
+ */
+export function startQueue(): () => void {
+  const on = () => void flush();
+  addEventListener('online', on);
+  void flush();
+  return () => {
+    removeEventListener('online', on);
+    clearTimeout(timer);
+  };
+}
+
+// ---- what the screens do ----
+
+async function remove(n: number) {
+  const at = queue.items.findIndex((i) => i.n === n);
+  if (at >= 0) queue.items.splice(at, 1);
+  await store((s) => void s.delete(n));
+}
+
+/**
+ * File a capture: put it on this device, then send. The answer says whether it
+ * reached the server, is waiting for it, or was refused (kept to edit).
+ */
+export async function submit(text: string): Promise<Outcome> {
+  await openQueue();
+  const key = keyFor(text);
+  // the queue owns the key from here on
+  settle(text);
+  const e: QueuedCapture = { n: nextN(), text, key, state: 'waiting', why: null };
+  queue.items.push(e);
+  await store((s) => void s.put(plain(e)));
+  await flush();
+  const held = queue.items.find((i) => i.n === e.n);
+  if (!held) {
+    const a = answers.get(e.n);
+    answers.delete(e.n);
+    return { kind: 'sent', id: a?.id ?? null, replayed: a?.replayed ?? false };
+  }
+  return held.state === 'refused' ? { kind: 'refused', why: held.why ?? 'The server refused it.' } : { kind: 'queued' };
+}
+
+/** Take a kept capture back to change it: it leaves the queue, its text is returned. */
+export async function edit(n: number): Promise<string | null> {
+  const e = queue.items.find((i) => i.n === n);
+  if (!e) return null;
+  await remove(n);
+  return e.text;
+}
+
+/** Throw a kept capture away. */
+export function discard(n: number): Promise<void> {
+  return remove(n);
+}
+
+/** Drop everything (signing out, after the warning). */
+export async function clearQueue(): Promise<void> {
+  queue.items.splice(0, queue.items.length);
+  answers.clear();
+  clearTimeout(timer);
+  queue.trouble = null;
+  await store((s) => void s.clear());
+}

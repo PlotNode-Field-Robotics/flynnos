@@ -8,6 +8,7 @@
   import Sheet from './lib/Sheet.svelte';
   import Toolbar from './lib/Toolbar.svelte';
   import { connectEvents } from './lib/events';
+  import { startQueue } from './lib/captureQueue.svelte';
   import { registerGlobalActions } from './lib/globalActions';
   import { clearIndex, syncIndex } from './lib/localIndex.svelte';
   import { closeSheet, goTo, here, hrefFor, isOpenView, linkClick, redirect, route } from './lib/router.svelte';
@@ -20,6 +21,7 @@
     status,
     updateReady,
   } from './lib/status.svelte';
+  import Capture from './views/Capture.svelte';
   import Enrol from './views/Enrol.svelte';
   import Home from './views/Home.svelte';
   import More from './views/More.svelte';
@@ -97,6 +99,15 @@
     return () => removeEventListener('online', on);
   });
 
+  // The offline capture queue runs while signed in: it sends what waited (on
+  // sign-in, when the browser is back online, after a pause). It is not
+  // cleared by being signed out; only signing out on purpose clears it, after
+  // a warning (views/Security.svelte).
+  $effect(() => {
+    if (!signedIn) return;
+    return startQueue();
+  });
+
   // The change stream runs only for a signed-in person; each notice is a cue
   // to refetch what the page shows (no view fetches data yet).
   $effect(() => {
@@ -143,12 +154,7 @@
     {:else if route.view === 'search'}
       <Search />
     {:else if route.view === 'capture'}
-      <Simple
-        heading="Capture"
-        title="Capture is not available yet"
-        why="Capturing writes a record as you. It is not built yet."
-        field="Capture a thought"
-      />
+      <Capture />
     {:else if route.view === 'assets'}
       <Simple
         heading="Assets"

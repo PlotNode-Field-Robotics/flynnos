@@ -464,7 +464,7 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
     (
         "capture",
         "/capture",
-        "Capture: a shell until the data routes exist",
+        "Capture: one box, one press, with an offline queue that sends in order when the server is back",
     ),
     (
         "assets",
