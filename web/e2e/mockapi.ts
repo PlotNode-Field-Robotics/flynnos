@@ -54,6 +54,10 @@ export interface MockState {
   itemFail: boolean;
   /** Captures received: idempotency key to the id given. */
   captured: Map<string, string>;
+  /** Hand-offs received (idempotency key, item, note), in order. */
+  handoffs: { key: string; about: string; note: string }[];
+  /** How POST /handoff answers: normally, a 422 refusal, or no answer at all (a dropped connection). */
+  handoffMode: 'ok' | 'refused' | 'drop';
   /** Every capture request that reached the mock, in order (even replays and refusals). */
   captureLog: { subject: string; key: string }[];
   /** Subjects the mock refuses with a 422 (nothing is filed). */
@@ -256,9 +260,41 @@ export function newState(over: Partial<MockState> = {}): MockState {
         links: [],
         history: [],
       },
+      'FT-5': {
+        id: 'FT-5',
+        kind: 'idea',
+        v: 'v:1',
+        title: 'A synthetic idea',
+        created: T0,
+        updated: T0,
+        closed: null,
+        provenance: { by: 'flynn', prov: 'flynn' },
+        fields: [{ name: 'title', type: 'text', value: 'A synthetic idea' }],
+        parent: null,
+        children: [],
+        links: [],
+        history: [],
+      },
+      'FT-6': {
+        id: 'FT-6',
+        kind: 'task',
+        v: 'v:3',
+        title: 'A synthetic finished task',
+        created: T0,
+        updated: T0,
+        closed: { t: T0, by: 'flynn' },
+        provenance: { by: 'flynn', prov: 'flynn' },
+        fields: [{ name: 'title', type: 'text', value: 'A synthetic finished task' }],
+        parent: null,
+        children: [],
+        links: [],
+        history: [],
+      },
     },
     itemFail: false,
     captured: new Map(),
+    handoffs: [],
+    handoffMode: 'ok',
     captureLog: [],
     captureRefuse: [],
     captureConflict: [],
@@ -501,6 +537,16 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         const id = `FT-${900 + state.captured.size}`;
         state.captured.set(key, id);
         return json(route, 200, { ok: true, applied: 1, created: [id] });
+      }
+      case 'POST /handoff': {
+        if (await deny()) return;
+        const b = body as unknown as { about: string; note: string; idempotency_key: string };
+        if (state.handoffMode === 'refused') return json(route, 422, { error: 'invalid_argument' });
+        const had = state.handoffs.find((h) => h.key === b.idempotency_key);
+        // a dropped connection: the write happened, the answer never arrived
+        if (!had) state.handoffs.push({ key: b.idempotency_key, about: b.about, note: b.note });
+        if (state.handoffMode === 'drop') return route.abort('connectionreset');
+        return json(route, 200, had ? { ok: true, replayed: true, receipt: 'rc-1' } : { ok: true, applied: 1, created: ['FT-950'] });
       }
       case 'POST /auth/signout':
         if (await deny()) return;
