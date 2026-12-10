@@ -110,6 +110,9 @@ pub struct Sextant {
     /// Stage 6: `[sextant.ssh_keys]`, agent name to the SHA256 fingerprint of
     /// its one SSH key (`ssh-keygen -lf key.pub`). Public, never a key.
     pub keys: Vec<(String, String)>,
+    /// FT-191: `[sextant.ssh_expires]`, agent name to the `YYYY-MM-DD` a
+    /// worker key stops being accepted (written into its `expiry-time`).
+    pub key_expires: Vec<(String, String)>,
     /// PERISCOPE's saved `state.json` (absolute); `brief` shows its
     /// `github` block. `None`: no block.
     pub periscope_state: Option<PathBuf>,
@@ -134,6 +137,7 @@ impl Default for Sextant {
             card_key: DEFAULT_CARD_KEY.to_string(),
             key_identity: flynnos_mcp::keyid::KeyMode::Warn,
             keys: Vec::new(),
+            key_expires: Vec::new(),
             periscope_state: None,
         }
     }
@@ -285,6 +289,8 @@ verify_on_start = true     # replay the whole hash chain at start
 # periscope_state = \"/var/lib/flynnos-periscope/state.json\"  # GitHub in brief; absent = off
 # [sextant.ssh_keys]                 # agent = fingerprint (ssh-keygen -lf key.pub)
 # code = \"SHA256:...\"
+# [sextant.ssh_expires]              # agent = YYYY-MM-DD a worker key stops working
+# runner = \"2027-01-31\"
 #
 # The Portal's API listener (off while this section is absent). Loopback only:
 # the reverse proxy (deploy/caddy) is the only door. Until sign-in lands every
@@ -391,6 +397,10 @@ pub struct SshSettings {
     /// for devices named by host name. IP-literal hosts are added by
     /// themselves.
     pub allow_addresses: Vec<String>,
+    /// FT-191: where an SSH key may be used from: addresses, CIDR blocks or
+    /// host-name patterns. Every FlynnOS-managed `authorized_keys` line
+    /// should carry a `from=` inside this list (`flynnos bridge doctor`).
+    pub allowed_from: Vec<String>,
 }
 
 impl Default for Config {
@@ -680,6 +690,31 @@ fn key_table(v: toml::Value) -> Result<Vec<(String, String)>, ConfigError> {
     Ok(out)
 }
 
+/// `[sextant.ssh_expires]`: `agent = "YYYY-MM-DD"`, only for an agent that
+/// has a key in `[sextant.ssh_keys]`.
+fn expires_table(
+    v: toml::Value,
+    keys: &[(String, String)],
+) -> Result<Vec<(String, String)>, ConfigError> {
+    let want = "a table of agent = \"YYYY-MM-DD\" for agents listed in sextant.ssh_keys";
+    let toml::Value::Table(t) = v else {
+        return Err(invalid("sextant.ssh_expires", want));
+    };
+    let mut out = Vec::new();
+    for (agent, d) in t {
+        let at = format!("sextant.ssh_expires.{agent}");
+        let date = d
+            .as_str()
+            .filter(|d| crate::sshpolicy::parse_date(d).is_some())
+            .ok_or_else(|| invalid(&at, want))?;
+        if !keys.iter().any(|(a, _)| *a == agent) {
+            return Err(invalid(&at, want));
+        }
+        out.push((agent, date.to_string()));
+    }
+    Ok(out)
+}
+
 fn sextant(mut t: toml::Table) -> Result<Sextant, ConfigError> {
     let mut c = Sextant::default();
     if let Some(s) = string(&mut t, "gate", "sextant.gate")? {
@@ -764,6 +799,9 @@ fn sextant(mut t: toml::Table) -> Result<Sextant, ConfigError> {
     }
     if let Some(v) = t.remove("ssh_keys") {
         c.keys = key_table(v)?;
+    }
+    if let Some(v) = t.remove("ssh_expires") {
+        c.key_expires = expires_table(v, &c.keys)?;
     }
     if let Some(p) = string(&mut t, "periscope_state", "sextant.periscope_state")? {
         let p = PathBuf::from(p);
@@ -954,6 +992,15 @@ impl Config {
                 ));
             }
             c.ssh.allow_addresses = list;
+        }
+        if let Some(list) = strings(&mut ssh, "allowed_from", "ssh.allowed_from")? {
+            if list.len() > 32 || !list.iter().all(|a| crate::sshpolicy::valid_allowed_from(a)) {
+                return Err(invalid(
+                    "ssh.allowed_from",
+                    "up to 32 addresses, CIDR blocks or host-name patterns (no !)",
+                ));
+            }
+            c.ssh.allowed_from = list;
         }
         no_leftovers(&ssh, "ssh.")?;
 
@@ -1498,5 +1545,34 @@ enabled = false
         assert!(bad(&format!(
             "[sextant.ssh_keys]\ncode = \"{fp_a}\"\nhook = \"{fp_a}\""
         )));
+    }
+
+    #[test]
+    fn ssh_limits_parse_and_refuse() {
+        let fp_a = "SHA256:ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0";
+        let c = Config::parse(&format!(
+            "[ssh]\nallowed_from = [\"192.0.2.0/24\", \"100.64.0.0/10\", \"*.lan.example\"]\n[sextant.ssh_keys]\nrunner = \"{fp_a}\"\n[sextant.ssh_expires]\nrunner = \"2027-01-31\"\n"
+        ))
+        .unwrap();
+        assert_eq!(c.ssh.allowed_from.len(), 3);
+        assert_eq!(
+            c.sextant.key_expires,
+            vec![("runner".to_string(), "2027-01-31".to_string())]
+        );
+        assert!(Config::default().ssh.allowed_from.is_empty());
+        let bad = |text: &str| matches!(Config::parse(text), Err(ConfigError::Invalid { .. }));
+        assert!(bad("[ssh]\nallowed_from = [\"192.0.2.0/33\"]"));
+        assert!(bad("[ssh]\nallowed_from = [\"!192.0.2.0/24\"]"));
+        assert!(bad("[ssh]\nallowed_from = \"192.0.2.1\""));
+        let keyed = format!("[sextant.ssh_keys]\nrunner = \"{fp_a}\"\n");
+        for e in [
+            "runner = \"2027-02-30\"",
+            "runner = \"20270131\"",
+            "runner = 5",
+            "other = \"2027-01-31\"",
+        ] {
+            assert!(bad(&format!("{keyed}[sextant.ssh_expires]\n{e}")), "{e}");
+        }
+        assert!(bad("[sextant]\nssh_expires = 1"));
     }
 }

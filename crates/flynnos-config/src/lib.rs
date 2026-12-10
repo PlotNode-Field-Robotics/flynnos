@@ -31,6 +31,7 @@ pub mod apply;
 pub mod bridge;
 pub mod cli;
 pub mod gem;
+pub mod keys;
 pub mod migrate;
 pub mod model;
 pub mod plan;

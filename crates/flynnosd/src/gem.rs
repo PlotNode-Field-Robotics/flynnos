@@ -266,6 +266,10 @@ pub const KEYS: &[(&str, &str)] = &[
         "forced command of -logs certs, default /usr/local/bin/flynnos-run logs",
     ),
     (
+        "ssh.allowed_from",
+        "list of addresses, CIDR blocks or host-name patterns, default empty: where an SSH key line may be pinned to with from= (flynnos bridge doctor warns on any managed line outside it)",
+    ),
+    (
         "ssh.allow_addresses",
         "list of IPs or CIDRs the service unit may reach besides the devices' own",
     ),
@@ -320,6 +324,10 @@ pub const KEYS: &[(&str, &str)] = &[
     (
         "sextant.ssh_keys",
         "table of agent = \"SHA256:...\" (ssh-keygen -lf key.pub), default empty: which SSH key is which surface, one key each; flynn = the --human door",
+    ),
+    (
+        "sextant.ssh_expires",
+        "table of agent = \"YYYY-MM-DD\", default empty: the day a worker key stops being accepted (the expiry-time option of its authorized_keys line); the agent must be in ssh_keys",
     ),
     (
         "sextant.periscope_state",

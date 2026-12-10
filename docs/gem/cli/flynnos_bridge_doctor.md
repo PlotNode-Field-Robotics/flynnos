@@ -17,6 +17,8 @@ spec_hash: e5f635834554704c
 
 Run as the service user (on ARCADE), it also reads that user's `~/.ssh/authorized_keys` and warns about any narrow door (a forced command with `--allow-tools`) whose options lack `restrict`, or list `port-forwarding` after the last `restrict` (which turns forwarding back on): either way the key could forward a connection to the ledger socket and leave its allowlist out. Comment lines are skipped and option names match in any case; it only ever warns.
 
+On the same read it checks the key limits (FT-191), for every FlynnOS-managed line (its forced command runs `flynnos-mcp`, or its key is listed in `[sextant.ssh_keys]`): a line with no `from=` is a warning, so is a `from=` pattern that is not inside `[ssh] allowed_from`, and so is a worker key (one with an end date in `[sextant.ssh_expires]` or an `expiry-time=` option) that is past its date, ends within 14 days, or whose line lacks the `expiry-time` the config asks for. The limits are read from the generated flynnosd.toml (`--flynnosd-target`, else the default place); if it cannot be read, only the older checks run. A warning names the line number and the agent, never the key.
+
 An entry wrapped as `flynnos-bridge -- ssh …` is checked through to its ssh line. The fingerprint comes from the `.pub` file next to the key; only `--live` proves ARCADE accepts the key itself.
 
 ```sh

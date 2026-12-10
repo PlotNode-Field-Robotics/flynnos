@@ -31,6 +31,7 @@ pub mod portal_home;
 pub mod previews;
 pub mod secrets;
 pub mod sextant;
+pub mod sshpolicy;
 pub mod store;
 pub mod up;
 pub mod verify;
