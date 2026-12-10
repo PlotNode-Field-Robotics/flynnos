@@ -26,7 +26,7 @@
 //! host hands it, as text (`textContent`, never `innerHTML`), loads nothing
 //! from outside (CSP `default-src 'none'`, `connect-src 'none'`), and builds
 //! its Portal links only from the one Portal origin the owner configured
-//! ([`PORTAL_ORIGIN_ENV`]) and fixed paths; with none set it shows no links.
+//! (`[sextant].portal_origin`, owner config) and fixed paths; with none set it shows no links.
 
 use rmcp::model::{ClientCapabilities, MetaObject, Resource, ResourceContents, Tool};
 use serde_json::{Value, json};
@@ -39,9 +39,6 @@ pub const MIME: &str = "text/html;profile=mcp-app";
 pub const COCKPIT_URI: &str = "ui://flynnos/cockpit";
 /// The URI scheme of views.
 pub const UI_SCHEME: &str = "ui://";
-/// Where the owner sets the Portal's origin (`https://host`, or `http://`
-/// on loopback). Unset or invalid: the view shows no Portal links.
-pub const PORTAL_ORIGIN_ENV: &str = "FLYNNOS_PORTAL_ORIGIN";
 /// The tool the view is linked from.
 pub const LINKED_TOOL: &str = "brief";
 
@@ -84,15 +81,14 @@ pub fn valid_origin(s: &str) -> bool {
         _ => host,
     };
     let loopback = matches!(name, "localhost" | "127.0.0.1" | "[::1]");
-    plain && (scheme == "https" || (scheme == "http" && loopback))
-}
-
-/// The configured Portal origin, if it is valid.
-pub fn portal_origin() -> Option<String> {
-    std::env::var(PORTAL_ORIGIN_ENV)
-        .ok()
-        .map(|s| s.trim().trim_end_matches('/').to_owned())
-        .filter(|s| valid_origin(s))
+    // a real host: a name that starts with a letter, a digit or `[`, so
+    // `https://:443`, `https://.` and `https://-` are not origins
+    let real = match name.as_bytes() {
+        [b'[', .., b']'] => name.len() > 2,
+        [b, ..] => b.is_ascii_alphanumeric(),
+        [] => false,
+    };
+    plain && real && (scheme == "https" || (scheme == "http" && loopback))
 }
 
 const STYLE: &str = "\
@@ -215,12 +211,33 @@ pub fn page_csp() -> String {
     )
 }
 
+/// `s` with `& " < > '` escaped, for an attribute value.
+fn escape_attr(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => o.push_str("&amp;"),
+            '"' => o.push_str("&quot;"),
+            '\'' => o.push_str("&#39;"),
+            '<' => o.push_str("&lt;"),
+            '>' => o.push_str("&gt;"),
+            c => o.push(c),
+        }
+    }
+    o
+}
+
 /// The view's HTML. `portal` is used only if it is a [`valid_origin`]: it is
 /// the only place a link target can come from.
 pub fn cockpit_html(portal: Option<&str>) -> String {
     let portal_meta = portal
         .filter(|p| valid_origin(p))
-        .map(|p| format!("<meta name=\"portal-origin\" content=\"{p}\">\n"))
+        .map(|p| {
+            format!(
+                "<meta name=\"portal-origin\" content=\"{}\">\n",
+                escape_attr(p)
+            )
+        })
         .unwrap_or_default();
     format!(
         "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
@@ -284,6 +301,11 @@ mod tests {
             "https://portal.example\"><script>",
             "javascript:alert(1)",
             "https://",
+            "https://:443",
+            "https://.",
+            "https://-x.example",
+            "https://[",
+            "http://:80",
             "portal.example",
             "https://a b",
         ] {
@@ -310,6 +332,23 @@ mod tests {
         }
         assert_eq!(h.matches("<script>").count(), 1);
         assert_eq!(h.matches("<style>").count(), 1);
+    }
+
+    #[test]
+    fn the_meta_tag_escapes_what_an_attribute_needs_escaped() {
+        assert_eq!(
+            escape_attr("a&b\"c<d>e'f"),
+            "a&amp;b&quot;c&lt;d&gt;e&#39;f"
+        );
+        assert_eq!(
+            escape_attr("https://p.example:8443"),
+            "https://p.example:8443"
+        );
+        // a valid origin passes through unchanged, so links still work
+        assert!(
+            cockpit_html(Some("https://p.example:8443"))
+                .contains("content=\"https://p.example:8443\"")
+        );
     }
 
     #[test]

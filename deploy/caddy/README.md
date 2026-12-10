@@ -9,7 +9,8 @@
 - On the Portal host: `/api/v1` and `/events` go to the daemon's loopback listener (`PORTAL_UPSTREAM`, the `[portal] listen` address in `flynnosd.toml`); everything else is the static web app from `/srv/flynnos-portal/current`, precompressed (`.br`, `.gz`, written by `npm run build`), with unknown paths falling back to `index.html`.
 - `/events` is proxied with `flush_interval -1`, so Server-Sent Events are not buffered. Both proxies set `keepalive 5s`, below the daemon's 10 s header-read timeout.
 - The build's hashed files are under `/_app/` and have their own handle: immutable caching, and a missing file is a 404, never `index.html`. Any other path with no file extension and no file is the app (a client-side route).
-- `/trial/` is a temporary handle for the Svelte trial (its own folder `/srv/flynnos-portal/trial`, its own page rules). It is removed before sign-in ships (FT-453); the app's service worker never touches it.
+- `/manifest.webmanifest` has its own handle that sends `Content-Type: application/manifest+json` (Caddy knows no type for the extension, so it would send none; FT-478) and `no-cache`.
+- The Svelte trial no longer has a route on this host (FT-453): it shared the Portal's origin, and sign-in has shipped. `/trial/` is now just an unknown client-side route. The trial stays in the repository (`trials/svelte-iphone`) and can be served again only from its own host name. A leftover `/srv/flynnos-portal/trial` folder on ARCADE is unused and can be deleted.
 - Headers use Caddy's deferred `>` form, so a proxied answer never carries one twice.
 - The strict page rules are sent on every Portal response: `default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`. The web CI serves the built app with exactly this line (it reads it from the template) and fails on any `securitypolicyviolation`.
 
@@ -43,6 +44,6 @@ sudo install -m 0755 caddy-linux-arm64 /usr/bin/caddy
 sudo systemctl restart caddy
 ```
 
-`deploy/caddy/test-routes.sh` runs a Caddy binary against the template on loopback (no certificates) and checks, with curl, that a missing file is a 404, a client-side route is the app, hashed files are immutable, `/trial/` is its own, and every answer, error pages included, carries the security headers once. `caddy-build.yml` runs it on the Caddy it builds.
+`deploy/caddy/test-routes.sh` runs a Caddy binary against the template on loopback (no certificates) and checks, with curl, that a missing file is a 404, a client-side route is the app, hashed files are immutable, the manifest has its own type, `/trial/` is no longer a separate route, and every answer, error pages included, carries the security headers once. `caddy-build.yml` runs it on the Caddy it builds.
 
 A Caddy upgrade is a change to the three version lines in the workflow, nothing else.
