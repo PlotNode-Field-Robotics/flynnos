@@ -17,6 +17,7 @@
 
 use crate::daemon::Runtime;
 use crate::logging;
+use crate::portal_blob::StoreBlob;
 use crate::portal_find::{StoreIndex, refusal_reply};
 use crate::portal_home::StoreHome;
 use crate::portal_item::StoreItem;
@@ -334,6 +335,11 @@ pub fn start(
             .with_index(Arc::new(StoreIndex::new(rt.tron.reader())))
             // the item page (stage 5): one item, read only
             .with_items(Arc::new(StoreItem::new(rt.tron.reader())))
+            // attached files (stage 8): only what the item page may show
+            .with_blobs(Arc::new(StoreBlob::new(
+                rt.tron.reader(),
+                rt.dirs.data.join("blobs"),
+            )))
             // Home: the digest, the caught-up mark and the health strip (stage 3)
             .with_home(Arc::new(StoreHome::new(
                 Arc::clone(&rt.tron),

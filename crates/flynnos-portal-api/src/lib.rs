@@ -26,6 +26,9 @@ mod auth;
 mod auth_routes;
 #[cfg(test)]
 mod auth_tests;
+mod blob;
+#[cfg(test)]
+mod blob_tests;
 mod commands;
 mod envelope;
 mod find;
@@ -49,6 +52,7 @@ mod tiles;
 mod tiles_tests;
 
 pub use auth::{Audit, AuthError, Clock, PortalAuth, system_clock};
+pub use blob::{BlobAnswer, BlobFile, BlobSource, MAX_BLOB_BYTES, served_type};
 pub use commands::{CommandReply, Commands, NoCommands};
 pub use envelope::{CommandEnvelope, EnvelopeError, Mode};
 pub use find::{IndexPage, IndexQuery, IndexRow, ItemIndex};

@@ -1,0 +1,273 @@
+//! Tests for the blob route (stage 8). Synthetic data only. Which blobs are
+//! visible is the daemon's rule and is tested there; here a fixed source
+//! stands in and these tests check the gate, the shape checks, the headers
+//! and the streamed bytes.
+
+use crate::test_support::{Rig, phone, rq, send};
+use crate::{BlobAnswer, BlobFile, BlobSource, StatusCode, router};
+use axum::Router;
+use axum::body::Body;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+const PNG_HASH: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+const SVG_HASH: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+const ODD_HASH: &str = "3333333333333333333333333333333333333333333333333333333333333333";
+const BIG_HASH: &str = "4444444444444444444444444444444444444444444444444444444444444444";
+/// Known to the source as hidden: the source answers `NotFound`, as the daemon does.
+const HIDDEN_HASH: &str = "5555555555555555555555555555555555555555555555555555555555555555";
+
+struct Fixed {
+    dir: PathBuf,
+    /// hash to (file name on disk, media type, attachment file name)
+    known: HashMap<&'static str, (&'static str, &'static str, &'static str)>,
+    asked: Mutex<Vec<String>>,
+}
+
+impl Fixed {
+    fn new() -> Fixed {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "portal-blob-test-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a"), b"synthetic png bytes").unwrap();
+        std::fs::write(dir.join("b"), b"<svg onload=alert(1)></svg>").unwrap();
+        std::fs::write(dir.join("c"), b"synthetic odd bytes").unwrap();
+        // a file longer than one chunk, to prove the stream is whole
+        std::fs::write(dir.join("d"), vec![b'x'; 200_000]).unwrap();
+        let mut known = HashMap::new();
+        known.insert(PNG_HASH, ("a", "image/png", "wiring diagram.png"));
+        known.insert(SVG_HASH, ("b", "text/plain", "logo.svg"));
+        known.insert(
+            ODD_HASH,
+            (
+                "c",
+                "application/zip",
+                "bad\"name\r\nX-Evil: 1\u{202E}\u{e9}.zip",
+            ),
+        );
+        known.insert(BIG_HASH, ("d", "text/plain", "big.txt"));
+        Fixed {
+            dir,
+            known,
+            asked: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl Drop for Fixed {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl BlobSource for Fixed {
+    fn blob(&self, hex: &str) -> BlobAnswer {
+        self.asked.lock().unwrap().push(hex.to_string());
+        let Some((file, mt, name)) = self.known.get(hex) else {
+            return BlobAnswer::NotFound;
+        };
+        let f = std::fs::File::open(self.dir.join(file)).unwrap();
+        let size = f.metadata().unwrap().len();
+        BlobAnswer::Found(BlobFile {
+            file: f,
+            size,
+            media_type: (*mt).to_string(),
+            filename: (*name).to_string(),
+        })
+    }
+}
+
+struct Rigged {
+    _rig: Rig,
+    app: Router,
+    cookie: String,
+    src: Arc<Fixed>,
+}
+
+async fn rigged() -> Rigged {
+    let rig = Rig::new();
+    let src = Arc::new(Fixed::new());
+    let app = router(rig.state().with_blobs(src.clone()));
+    let cookie = rig.first_session(&app, &phone()).await;
+    Rigged {
+        _rig: rig,
+        app,
+        cookie,
+        src,
+    }
+}
+
+fn get(path: &str, cookie: Option<&str>) -> http::Request<Body> {
+    let mut b = rq("GET", path);
+    if let Some(c) = cookie {
+        b = b.header("cookie", c);
+    }
+    b.body(Body::empty()).unwrap()
+}
+
+fn h<'a>(r: &'a crate::test_support::Resp, k: &str) -> &'a str {
+    r.headers[k].to_str().unwrap()
+}
+
+#[tokio::test]
+async fn signed_out_is_401_and_reads_nothing() {
+    let r = rigged().await;
+    for p in [
+        format!("/api/v1/blob/{PNG_HASH}"),
+        "/api/v1/blob/nonsense".to_string(),
+        format!("/api/v1/blob/{HIDDEN_HASH}"),
+    ] {
+        let resp = send(&r.app, get(&p, None)).await;
+        assert_eq!(resp.status, StatusCode::UNAUTHORIZED, "{p}");
+        assert!(resp.body.contains("sign_in_required"), "{}", resp.body);
+        assert!(!resp.body.contains("synthetic png bytes"));
+    }
+    assert!(r.src.asked.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_visible_image_is_served_with_strict_headers() {
+    let r = rigged().await;
+    let resp = send(
+        &r.app,
+        get(&format!("/api/v1/blob/{PNG_HASH}"), Some(&r.cookie)),
+    )
+    .await;
+    assert_eq!(resp.status, StatusCode::OK, "{}", resp.body);
+    assert_eq!(resp.body, "synthetic png bytes");
+    assert_eq!(h(&resp, "content-type"), "image/png");
+    assert_eq!(h(&resp, "content-length"), "19");
+    assert_eq!(h(&resp, "x-content-type-options"), "nosniff");
+    assert_eq!(
+        h(&resp, "content-security-policy"),
+        "default-src 'none'; sandbox"
+    );
+    assert!(h(&resp, "cache-control").starts_with("private"));
+    assert_eq!(
+        h(&resp, "content-disposition"),
+        "inline; filename=\"wiring diagram.png\""
+    );
+    assert_eq!(*r.src.asked.lock().unwrap(), [PNG_HASH]);
+}
+
+#[tokio::test]
+async fn anything_off_the_allowlist_is_a_download_of_octet_stream() {
+    let r = rigged().await;
+    // text that is really an SVG, by its name
+    let svg = send(
+        &r.app,
+        get(&format!("/api/v1/blob/{SVG_HASH}"), Some(&r.cookie)),
+    )
+    .await;
+    assert_eq!(svg.status, StatusCode::OK);
+    assert_eq!(h(&svg, "content-type"), "application/octet-stream");
+    assert!(h(&svg, "content-disposition").starts_with("attachment;"));
+    assert_eq!(h(&svg, "x-content-type-options"), "nosniff");
+    // an archive
+    let zip = send(
+        &r.app,
+        get(&format!("/api/v1/blob/{ODD_HASH}"), Some(&r.cookie)),
+    )
+    .await;
+    assert_eq!(h(&zip, "content-type"), "application/octet-stream");
+    assert!(h(&zip, "cache-control").starts_with("private"));
+}
+
+#[tokio::test]
+async fn a_hostile_file_name_cannot_split_the_header_or_leave_the_quotes() {
+    let r = rigged().await;
+    let resp = send(
+        &r.app,
+        get(&format!("/api/v1/blob/{ODD_HASH}"), Some(&r.cookie)),
+    )
+    .await;
+    let d = h(&resp, "content-disposition");
+    assert!(
+        d.is_ascii() && !d.contains('\r') && !d.contains('\n'),
+        "{d:?}"
+    );
+    assert!(
+        resp.headers.get("x-evil").is_none(),
+        "the name started a header"
+    );
+    assert_eq!(
+        d,
+        "attachment; filename=\"bad_nameX-Evil: 1_.zip\"; filename*=UTF-8''bad%22nameX-Evil%3A%201%C3%A9.zip"
+    );
+}
+
+#[tokio::test]
+async fn a_big_file_arrives_whole() {
+    let r = rigged().await;
+    let resp = send(
+        &r.app,
+        get(&format!("/api/v1/blob/{BIG_HASH}"), Some(&r.cookie)),
+    )
+    .await;
+    assert_eq!(resp.status, StatusCode::OK);
+    assert_eq!(resp.body.len(), 200_000);
+    assert_eq!(h(&resp, "content-length"), "200000");
+    assert_eq!(h(&resp, "content-type"), "text/plain; charset=utf-8");
+}
+
+#[tokio::test]
+async fn unknown_and_hidden_are_the_same_404() {
+    let r = rigged().await;
+    let unknown = format!("/api/v1/blob/{}", "9".repeat(64));
+    let a = send(&r.app, get(&unknown, Some(&r.cookie))).await;
+    let b = send(
+        &r.app,
+        get(&format!("/api/v1/blob/{HIDDEN_HASH}"), Some(&r.cookie)),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::NOT_FOUND);
+    assert_eq!(b.status, StatusCode::NOT_FOUND);
+    assert_eq!(a.body, b.body);
+    assert_eq!(h(&a, "cache-control"), "no-store");
+}
+
+#[tokio::test]
+async fn a_bad_hash_or_a_query_is_400_and_never_reaches_the_source() {
+    let r = rigged().await;
+    for p in [
+        "/api/v1/blob/nonsense".to_string(),
+        format!("/api/v1/blob/{}", "A".repeat(64)),
+        format!("/api/v1/blob/{}", "a".repeat(63)),
+        format!("/api/v1/blob/{PNG_HASH}?x=1"),
+    ] {
+        let resp = send(&r.app, get(&p, Some(&r.cookie))).await;
+        assert_eq!(resp.status, StatusCode::BAD_REQUEST, "{p}");
+    }
+    assert!(r.src.asked.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn other_methods_are_not_this_route() {
+    let r = rigged().await;
+    let req = rq("DELETE", &format!("/api/v1/blob/{PNG_HASH}"))
+        .header("cookie", &r.cookie)
+        .body(Body::empty())
+        .unwrap();
+    let resp = send(&r.app, req).await;
+    assert_ne!(resp.status, StatusCode::OK);
+    assert!(r.src.asked.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn without_a_source_it_says_not_implemented_after_the_gate() {
+    let rig = Rig::new();
+    let app = router(rig.state());
+    let cookie = rig.first_session(&app, &phone()).await;
+    let resp = send(
+        &app,
+        get(&format!("/api/v1/blob/{PNG_HASH}"), Some(&cookie)),
+    )
+    .await;
+    assert_eq!(resp.status, StatusCode::NOT_IMPLEMENTED);
+}

@@ -26,6 +26,7 @@ pub mod health;
 pub mod logging;
 pub mod owner;
 pub mod portal;
+pub mod portal_blob;
 pub mod portal_find;
 pub mod portal_home;
 pub mod portal_item;

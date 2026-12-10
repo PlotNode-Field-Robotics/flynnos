@@ -8,6 +8,14 @@ import type { Page, Route } from '@playwright/test';
 export const LINK = 'fos_el_synthetic_link_0001';
 export const RP_ID = 'localhost';
 
+/** Synthetic attached files for the item page (hash to the bytes and headers the mock sends). */
+export const PNG_HASH = '1'.repeat(64);
+export const ZIP_HASH = '2'.repeat(64);
+const BLOBS: Record<string, { type: string; disposition: string; body: string }> = {
+  [PNG_HASH]: { type: 'image/png', disposition: 'inline; filename="wiring diagram.png"', body: 'synthetic png bytes' },
+  [ZIP_HASH]: { type: 'application/octet-stream', disposition: 'attachment; filename="parts list.zip"', body: 'synthetic zip bytes' },
+};
+
 const b64 = (s: string) => btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const fromB64 = (s: string) => atob(s.replace(/-/g, '+').replace(/_/g, '/'));
 
@@ -229,6 +237,11 @@ export function newState(over: Partial<MockState> = {}): MockState {
           { ty: 'blocks', dir: 'out', id: 'FT-2', kind: 'task', title: 'Replace the synthetic porch light' },
           { ty: 'references', dir: 'out', ref: 'url:https://example.test/manual', external: true },
         ],
+        // one file the browser shows (an image) and one it only saves (an archive)
+        attachments: [
+          { link: 'LK-10', hash: PNG_HASH, filename: 'wiring diagram.png', caption: 'Synthetic caption', size: 19, mime: 'image/png', inline: true },
+          { link: 'LK-11', hash: ZIP_HASH, filename: 'parts list.zip', caption: null, size: 2048, mime: 'application/zip', inline: false },
+        ],
         history: [
           { seq: 9, t: T0 + 3_600_000, by: 'flynn', prov: 'flynn', what: 'changed', fields: ['status'], why: [] },
           { seq: 5, t: T0, by: 'desk-a', prov: 'agent', what: 'created', fields: [], why: ['Found in the synthetic manual'] },
@@ -248,6 +261,7 @@ export function newState(over: Partial<MockState> = {}): MockState {
         parent: null,
         children: [],
         links: [],
+        attachments: [],
         history: [],
       },
     },
@@ -370,6 +384,25 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
     };
     if (req.method() === 'POST' && req.headers()['content-type'] !== 'application/json') {
       return json(route, 415, { error: 'json_only' });
+    }
+
+    if (req.method() === 'GET' && path.startsWith('/blob/')) {
+      if (await deny()) return;
+      const hash = decodeURIComponent(path.slice('/blob/'.length));
+      if (!/^[0-9a-f]{64}$/.test(hash)) return json(route, 400, { error: 'bad_hash' });
+      const f = BLOBS[hash];
+      if (!f) return json(route, 404, { error: 'not_found' });
+      return route.fulfill({
+        status: 200,
+        headers: {
+          'content-type': f.type,
+          'content-disposition': f.disposition,
+          'x-content-type-options': 'nosniff',
+          'content-security-policy': "default-src 'none'; sandbox",
+          'cache-control': 'private, no-cache',
+        },
+        body: f.body,
+      });
     }
 
     if (req.method() === 'GET' && path.startsWith('/items/')) {

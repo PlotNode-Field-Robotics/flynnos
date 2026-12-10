@@ -6,7 +6,7 @@
   // send, so a field nobody set is simply not there (RL-16).
   import { ApiFailure } from '../lib/api';
   import Empty from '../lib/Empty.svelte';
-  import { fieldText, getItem, PROV, WHAT, type ItemResponse } from '../lib/item';
+  import { blobHref, fieldText, getItem, PROV, sizeText, WHAT, type ItemResponse } from '../lib/item';
   import { hrefFor, itemHref, linkClick, openItem, route } from '../lib/router.svelte';
   import { status } from '../lib/status.svelte';
 
@@ -120,6 +120,27 @@
               {:else}
                 <span class="mono">{l.ref}</span> <span class="hint">outside</span>
               {/if}
+            </li>
+          {/each}
+        </ul>
+      </section>
+    {/if}
+
+    {#if item.attachments.length}
+      <section aria-labelledby="h-files">
+        <h2 id="h-files">Files</h2>
+        <ul class="rows" data-testid="attachments">
+          {#each item.attachments as a (a.link)}
+            <li data-attachment={a.hash}>
+              <!-- the server decides how a file is sent: types it can show are opened in a
+                   new tab (sandboxed), everything else is saved -->
+              {#if a.inline}
+                <a href={blobHref(a.hash)} target="_blank" rel="noopener noreferrer" data-testid="attachment-open">{a.filename}</a>
+              {:else}
+                <a href={blobHref(a.hash)} download={a.filename} data-testid="attachment-download">{a.filename}</a>
+              {/if}
+              <span class="hint">{a.inline ? 'Open' : 'Download'}, {sizeText(a.size)}</span>
+              {#if a.caption}<span class="why">{a.caption}</span>{/if}
             </li>
           {/each}
         </ul>

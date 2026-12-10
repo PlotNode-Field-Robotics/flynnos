@@ -143,6 +143,8 @@ pub struct ApiState {
     pub(crate) home: Option<Arc<dyn crate::home::HomeSource>>,
     /// One item for `GET /api/v1/items/{id}` (`None`: 501 after the gate).
     pub(crate) items: Option<Arc<dyn crate::item::ItemSource>>,
+    /// Attached files for `GET /api/v1/blob/{hash}` (`None`: 501 after the gate).
+    pub(crate) blobs: Option<Arc<dyn crate::blob::BlobSource>>,
     hub: Arc<Hub>,
     build: BuildInfo,
     streams: Arc<Semaphore>,
@@ -170,6 +172,7 @@ impl ApiState {
             tiles: None,
             home: None,
             items: None,
+            blobs: None,
             hub,
             build,
             streams: Arc::new(Semaphore::new(MAX_STREAMS)),
@@ -219,6 +222,12 @@ impl ApiState {
     /// Where `GET /api/v1/items/{id}` reads one item from.
     pub fn with_items(mut self, items: Arc<dyn crate::item::ItemSource>) -> ApiState {
         self.items = Some(items);
+        self
+    }
+
+    /// Where `GET /api/v1/blob/{hash}` reads an attached file from.
+    pub fn with_blobs(mut self, blobs: Arc<dyn crate::blob::BlobSource>) -> ApiState {
+        self.blobs = Some(blobs);
         self
     }
 
@@ -275,6 +284,8 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/home/health", any(crate::home::health))
         // the item page (stage 5): one item, same gate, read only
         .route("/api/v1/items/{id}", any(crate::item::item))
+        // an attached file (stage 8): same gate, only what the item page may show
+        .route("/api/v1/blob/{hash}", any(crate::blob::blob))
         .route("/api/v1", any(gated_unknown))
         .route("/api/v1/{*rest}", any(api_rest))
         .route("/events", get(events))

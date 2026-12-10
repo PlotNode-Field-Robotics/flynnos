@@ -1,0 +1,384 @@
+//! Download of an attached file (Portal stage 8).
+//!
+//! `GET /api/v1/blob/{sha256 hex}`: the bytes of one stored blob, for a
+//! signed-in person, when the blob is attached to at least one item the Portal
+//! may show. Same gate as every other `/api/v1` route (an agent token is
+//! refused), and the same rule for what "may show" means as the item page
+//! (the daemon's [`BlobSource`] decides; this crate has no ledger).
+//!
+//! * The hash must be 64 lowercase hex digits: anything else is 400
+//!   `bad_hash`, after the gate.
+//! * A blob that does not exist, is attached to nothing, or only to items the
+//!   Portal never shows (voided, hidden kinds, people records) is the same 404
+//!   `not_found`, so the answer never says that a hidden file exists.
+//! * Headers are strict. `Content-Type` is the stored media type only when it
+//!   is on a short allowlist (PNG, JPEG, GIF, WebP, PDF, plain text); anything
+//!   else is `application/octet-stream` with `Content-Disposition: attachment`.
+//!   Always `X-Content-Type-Options: nosniff`, a sandboxing CSP and
+//!   `Cache-Control: private`. The file name in `Content-Disposition` comes
+//!   from the attachment, cut to one safe name (see [`content_disposition`]).
+//! * The body is streamed from the file in small chunks, never read whole,
+//!   and a file over [`MAX_BLOB_BYTES`] is refused (413).
+
+use crate::routes::{ApiState, admit, reply};
+use axum::body::{Body, Bytes};
+use axum::extract::{Request, State};
+use axum::response::Response;
+use http::{HeaderValue, Method, StatusCode, header};
+use serde_json::json;
+use std::fs::File;
+use std::io::Read;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+
+/// The biggest file this route will stream.
+pub const MAX_BLOB_BYTES: u64 = 256 * 1024 * 1024;
+/// How much is read from the file at a time.
+const CHUNK: usize = 64 * 1024;
+/// The longest file name sent, in characters.
+const MAX_NAME_CHARS: usize = 120;
+
+/// An open blob file the source found visible.
+#[derive(Debug)]
+pub struct BlobFile {
+    pub file: File,
+    /// Bytes to send (the file's length).
+    pub size: u64,
+    /// The media type stored for the blob (sniffed from its bytes at upload).
+    pub media_type: String,
+    /// The name the attachment gave it. Untrusted text: this crate sanitises it.
+    pub filename: String,
+}
+
+/// What the source says about one hash.
+#[derive(Debug)]
+pub enum BlobAnswer {
+    Found(BlobFile),
+    /// Unknown, unattached, or attached only to things the Portal never shows.
+    NotFound,
+}
+
+/// Where a visible blob's bytes come from. Blocking.
+pub trait BlobSource: Send + Sync + 'static {
+    /// The blob with this hash (the route has checked it is 64 lowercase hex
+    /// digits), only if it is attached to an item the Portal may show.
+    fn blob(&self, hex: &str) -> BlobAnswer;
+}
+
+/// 64 lowercase hex digits.
+pub(crate) fn hash_shape_ok(h: &str) -> bool {
+    h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Extensions of files that run or draw markup: a download even when the
+/// bytes sniffed as plain text.
+const MARKUP_EXT: &[&str] = &[
+    "svg", "svgz", "html", "htm", "xhtml", "shtml", "xml", "xsl", "xslt", "js", "mjs", "cjs",
+    "jsx", "ts", "wasm", "hta", "mht", "mhtml", "php", "jsp", "asp", "aspx",
+];
+
+/// The `Content-Type` to send and whether the browser may show the file
+/// itself (inline). Only the allowlist is ever shown; the rest is bytes to save.
+/// `name` is the attachment's file name (a markup name is never shown as text).
+pub fn served_type(media_type: &str, name: &str) -> (&'static str, bool) {
+    let mt = media_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let ext = name
+        .rsplit(['/', '\\'])
+        .next()
+        .and_then(|n| n.rsplit_once('.'))
+        .map(|(_, e)| e.to_ascii_lowercase());
+    match mt.as_str() {
+        "image/png" => ("image/png", true),
+        "image/jpeg" => ("image/jpeg", true),
+        "image/gif" => ("image/gif", true),
+        "image/webp" => ("image/webp", true),
+        "application/pdf" => ("application/pdf", true),
+        "text/plain" if !ext.as_deref().is_some_and(|e| MARKUP_EXT.contains(&e)) => {
+            ("text/plain; charset=utf-8", true)
+        }
+        _ => ("application/octet-stream", false),
+    }
+}
+
+/// Characters that never belong in a file name sent to a browser: controls
+/// (CR, LF, NUL, DEL and the rest), line and paragraph separators, the
+/// zero-width and byte-order marks, and every bidirectional override.
+fn bad_name_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+/// One safe file name: the last path part, no control or direction
+/// characters, not empty, not `.` or `..`, at most 120 characters.
+pub(crate) fn clean_name(name: &str) -> String {
+    let last = name.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = last.chars().filter(|c| !bad_name_char(*c)).collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        return "file".to_string();
+    }
+    cleaned.chars().take(MAX_NAME_CHARS).collect()
+}
+
+/// A `Content-Disposition` value (RFC 6266): `inline` or `attachment`, a plain
+/// ASCII `filename` for old clients and, whenever the name had anything else
+/// in it, `filename*` (RFC 8187) with the real name percent-encoded as UTF-8.
+/// The whole value is printable ASCII, so no name can end the header or start
+/// another (CRLF), or break out of the quotes.
+pub(crate) fn content_disposition(inline: bool, name: &str) -> String {
+    let clean = clean_name(name);
+    let ascii: String = clean
+        .chars()
+        .map(|c| {
+            if c.is_ascii() && c != '"' && c != '\\' && c != '%' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let mut out = format!(
+        "{}; filename=\"{ascii}\"",
+        if inline { "inline" } else { "attachment" }
+    );
+    if ascii != clean {
+        let mut enc = String::new();
+        for b in clean.bytes() {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                enc.push(b as char);
+            } else {
+                enc.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out.push_str(&format!("; filename*=UTF-8''{enc}"));
+    }
+    out
+}
+
+/// `GET /api/v1/blob/{hex}`.
+pub(crate) async fn blob(State(s): State<ApiState>, req: Request) -> Response {
+    if req.method() != Method::GET {
+        return crate::routes::gated_unknown(State(s), req).await;
+    }
+    // the gate first: a signed-out caller learns nothing
+    let access = match admit(&s, req.headers()).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let Some(source) = s.blobs.clone() else {
+        return crate::gate::with_cookie(
+            reply(
+                StatusCode::NOT_IMPLEMENTED,
+                json!({"error": "not_implemented"}),
+            ),
+            &access,
+        );
+    };
+    let hex = req
+        .uri()
+        .path()
+        .strip_prefix("/api/v1/blob/")
+        .unwrap_or("")
+        .to_string();
+    let r = if !hash_shape_ok(&hex) {
+        reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "bad_hash", "message": "a file id is 64 lowercase hex digits"}),
+        )
+    } else if req.uri().query().is_some() {
+        reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "bad_query", "message": "this route takes no query"}),
+        )
+    } else {
+        match tokio::task::spawn_blocking(move || source.blob(&hex)).await {
+            Ok(BlobAnswer::Found(f)) => stream(f),
+            Ok(BlobAnswer::NotFound) => reply(StatusCode::NOT_FOUND, json!({"error": "not_found"})),
+            Err(_) => reply(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": "internal"}),
+            ),
+        }
+    };
+    crate::gate::with_cookie(r, &access)
+}
+
+fn stream(f: BlobFile) -> Response {
+    if f.size > MAX_BLOB_BYTES {
+        return reply(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            json!({"error": "too_large", "message": "this file is too big to download here"}),
+        );
+    }
+    let (ctype, inline) = served_type(&f.media_type, &f.filename);
+    let disposition = content_disposition(inline, &f.filename);
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+    let BlobFile { file, size, .. } = f;
+    // a blocking reader feeds a small channel: memory stays at a few chunks,
+    // and a client that goes away ends the read at the next send
+    tokio::task::spawn_blocking(move || {
+        let mut src = file.take(size);
+        let mut buf = vec![0u8; CHUNK];
+        loop {
+            match src.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx
+                        .blocking_send(Ok(Bytes::copy_from_slice(&buf[..n])))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    let _ = tx.blocking_send(Err(e));
+                    break;
+                }
+            }
+        }
+    });
+    let mut r = Response::new(Body::from_stream(ReceiverStream::new(rx)));
+    let h = r.headers_mut();
+    let put = |h: &mut http::HeaderMap, k: header::HeaderName, v: &str| {
+        // every value is printable ASCII by construction
+        if let Ok(v) = HeaderValue::from_str(v) {
+            h.insert(k, v);
+        }
+    };
+    put(h, header::CONTENT_TYPE, ctype);
+    put(h, header::CONTENT_LENGTH, &size.to_string());
+    put(h, header::CONTENT_DISPOSITION, &disposition);
+    put(h, header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    put(
+        h,
+        header::CONTENT_SECURITY_POLICY,
+        "default-src 'none'; sandbox",
+    );
+    // the same bytes may become hidden later: ask again each time
+    put(h, header::CACHE_CONTROL, "private, no-cache");
+    put(
+        h,
+        header::HeaderName::from_static("cross-origin-resource-policy"),
+        "same-origin",
+    );
+    put(h, header::REFERRER_POLICY, "no-referrer");
+    r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_hash_shape() {
+        assert!(hash_shape_ok(&"a1".repeat(32)));
+        for bad in [
+            "".to_string(),
+            "a".repeat(63),
+            "a".repeat(65),
+            "A".repeat(64),
+            "g".repeat(64),
+            format!("{}/", "a".repeat(63)),
+        ] {
+            assert!(!hash_shape_ok(&bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_the_allowlist_is_shown() {
+        for (mt, want) in [
+            ("image/png", "image/png"),
+            ("image/jpeg", "image/jpeg"),
+            ("image/gif", "image/gif"),
+            ("image/webp", "image/webp"),
+            ("application/pdf", "application/pdf"),
+            ("text/plain", "text/plain; charset=utf-8"),
+            ("TEXT/PLAIN; charset=utf-16", "text/plain; charset=utf-8"),
+        ] {
+            assert_eq!(served_type(mt, "a.bin"), (want, true), "{mt}");
+        }
+        for mt in [
+            "image/svg+xml",
+            "text/html",
+            "application/xml",
+            "application/javascript",
+            "application/zip",
+            "image/heic",
+            "",
+            "nonsense",
+        ] {
+            assert_eq!(
+                served_type(mt, "a.bin"),
+                ("application/octet-stream", false),
+                "{mt}"
+            );
+        }
+        // text that is really markup, by its name, is a download
+        for n in ["x.svg", "x.HTML", "dir/x.js"] {
+            assert_eq!(
+                served_type("text/plain", n),
+                ("application/octet-stream", false),
+                "{n}"
+            );
+        }
+    }
+
+    #[test]
+    fn names_are_one_safe_ascii_header_value() {
+        assert_eq!(
+            content_disposition(false, "wiring.pdf"),
+            "attachment; filename=\"wiring.pdf\""
+        );
+        // quotes and backslashes cannot end the quoted string
+        let d = content_disposition(true, "a\"b\\c.txt");
+        assert_eq!(
+            d,
+            "inline; filename=\"a_b_c.txt\"; filename*=UTF-8''a%22b%5Cc.txt"
+        );
+        // CR and LF cannot end the header or start another
+        let d = content_disposition(false, "x.txt\r\nSet-Cookie: a=b");
+        assert!(!d.contains('\r') && !d.contains('\n'), "{d:?}");
+        assert!(
+            d.starts_with("attachment; filename=\"x.txtSet-Cookie: a=b\""),
+            "{d}"
+        );
+        assert!(HeaderValue::from_str(&d).is_ok());
+        // unicode goes to filename* as UTF-8, the plain name is ASCII
+        let d = content_disposition(false, "r\u{e9}sum\u{e9} \u{65e5}\u{672c}.pdf");
+        assert_eq!(
+            d,
+            "attachment; filename=\"r_sum_ __.pdf\"; filename*=UTF-8''r%C3%A9sum%C3%A9%20%E6%97%A5%E6%9C%AC.pdf"
+        );
+        assert!(d.is_ascii());
+        // direction overrides and zero-width marks are dropped, not sent
+        let d = content_disposition(false, "evil\u{202E}fdp.exe\u{200B}");
+        assert!(!d.contains("%E2%80"), "{d}");
+        assert!(d.contains("filename=\"evilfdp.exe\""), "{d}");
+        // path parts, dots and nothing
+        assert!(content_disposition(false, "../../etc/passwd").contains("filename=\"passwd\""));
+        assert!(content_disposition(false, "C:\\x\\y.txt").contains("filename=\"y.txt\""));
+        for n in ["", "..", ".", "/", "\r\n"] {
+            assert!(
+                content_disposition(false, n).contains("filename=\"file\""),
+                "{n:?}"
+            );
+        }
+        // long names are cut by characters, never in the middle of one
+        let long = "\u{e9}".repeat(500);
+        let d = content_disposition(false, &long);
+        assert!(d.is_ascii() && d.len() < 1000, "{}", d.len());
+    }
+}

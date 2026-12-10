@@ -14,6 +14,7 @@ It shows:
 - **Header:** the id, the kind, whether it is closed, and a quiet "Made by" mark (below), with when it was created and last changed, and its version.
 - **Details:** the item's fields as plain text, in the order its kind lists them. Text that looks like markup is shown as the characters it is; nothing from an item is ever drawn as HTML. A field nobody set is not shown.
 - **Connected:** the item it belongs to, the items it contains, and its live links in both directions, each a link to that item's page. An end outside the system (a web address, a GitHub issue) is shown as text and marked outside.
+- **Files:** the files attached to it (only when there are some), each a link by its file name with its size and caption. A picture, a PDF or a plain text file opens in a new tab; anything else is saved to the device under its own name. Nothing is drawn from the file's contents on this page.
 - **History:** the newest changes first, each with what kind of change, which fields, who, the source mark and when, and the reasons the writer gave (only when the reason is tied to this item and the change touched plain fields only; reasons from older multi-item writes, or about a sensitive or unknown field, are not sent).
 
 An id that is not there, a voided item, an address that is not an id, and every people record all give the same plain "Not found". Signed out, the address goes to sign-in and comes back here after.
@@ -38,6 +39,15 @@ Needs a signed-in session (an agent token is refused), like every route but heal
 
 - `GET /api/v1/items/{id}`: the id must look like `FT-21` (one to three capital letters, a dash, digits), else 400 `bad_id`; no query is taken (400 `bad_query`). Unknown, voided or hidden: 404 `not_found`.
 - Answer: `id`, `kind`, `v` (the version token), `title`, `created`, `updated` (milliseconds, UTC), `closed` (or null), `provenance` (`by`, `prov`), `fields` (`name`, `type`, `value`), `parent`, `children` and `links` (id, kind, title of the other end; `dir` and `ty` for links), and `history` (up to 50 entries: `seq`, `t`, `by`, `prov`, `what`, `fields`, `why`).
+- `attachments` in the answer: the item's live file attachments (`link`, `hash`, `filename`, `caption`, `size`, `mime`, and `inline`, whether the browser may show the type). Attached files are not repeated under `links`.
 - No comments are sent yet.
+
+### Downloading a file
+
+- `GET /api/v1/blob/{hash}`: the bytes of one attached file. Same gate as the rest (a signed-in person; an agent token is refused). The hash is 64 lowercase hex digits, else 400 `bad_hash`; no query (400 `bad_query`).
+- The file is sent only while at least one item this page may show has it attached. A hash nobody stored, a file attached to nothing, and a file attached only to voided items or people records all give the same 404 `not_found`, so the route never says that a hidden file exists. (Files are attached with links, never held in fields, so a sensitive field cannot carry one.)
+- Headers: `Content-Type` is the stored type only for PNG, JPEG, GIF, WebP, PDF and plain text (shown inline); everything else, and plain text whose name says markup (`.svg`, `.html`, `.js` and the like), is `application/octet-stream` with `Content-Disposition: attachment`. Always `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, `Cache-Control: private, no-cache`, and `Content-Length`.
+- The file name in `Content-Disposition` is the attachment's, cut to its last path part, with control and direction characters dropped, at most 120 characters, as a plain ASCII `filename` plus `filename*` (UTF-8, percent-encoded) when anything else was in it. A name can never end the header or start another.
+- The body is streamed in small chunks, never read whole. A file over 256 MiB is 413 `too_large`.
 
 Why: a permanent address is what stickers, the extension and Claude's links point at, and the page must never be a way around what Find and the sensitive-field rules keep out. A page shows only what the server sent, never sample data (RL-16).

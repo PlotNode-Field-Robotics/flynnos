@@ -32,6 +32,19 @@ export interface ItemLink {
   external?: boolean;
 }
 
+/** One attached file (the bytes come from GET /api/v1/blob/{hash}). */
+export interface ItemAttachment {
+  link: string;
+  /** 64 lowercase hex digits. */
+  hash: string;
+  filename: string;
+  caption: string | null;
+  size: number;
+  mime: string;
+  /** The server shows this type in the browser (image, PDF, plain text); anything else is saved. */
+  inline: boolean;
+}
+
 export interface ItemHistoryEntry {
   seq: number;
   t: number;
@@ -56,11 +69,25 @@ export interface ItemResponse {
   parent: ItemPeer | null;
   children: ItemPeer[];
   links: ItemLink[];
+  attachments: ItemAttachment[];
   history: ItemHistoryEntry[];
 }
 
 export function getItem(id: string, signal?: AbortSignal): Promise<ItemResponse> {
   return getJson<ItemResponse>(`/items/${encodeURIComponent(id)}`, signal);
+}
+
+/** The address of an attached file. The hash comes from the server and is plain hex. */
+export function blobHref(hash: string): string {
+  return `/api/v1/blob/${encodeURIComponent(hash)}`;
+}
+
+/** A byte count in plain words: "12 bytes", "3.4 KB", "2.0 MB". */
+export function sizeText(n: number): string {
+  if (n < 1024) return `${n} ${n === 1 ? 'byte' : 'bytes'}`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(1)} GB`;
 }
 
 /** The quiet "who made this" mark: a short word and what it means. */
