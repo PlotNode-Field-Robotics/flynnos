@@ -78,6 +78,19 @@ const server = createServer((req, res) => {
       client_stale: web && typeof mine === 'string' ? web !== mine : null,
     });
   }
+  // One synthetic file for the item-page download test. A browser download
+  // cannot come from a mocked (page.route) answer, so e2e/mockapi.ts lets that
+  // one request through to here. The real route is tested in Rust.
+  if (p === `/api/v1/blob/${'2'.repeat(64)}`) {
+    res.writeHead(200, {
+      ...HEADERS,
+      'Content-Type': 'application/octet-stream',
+      'Content-Disposition': 'attachment; filename="parts list.zip"',
+      'Content-Security-Policy': "default-src 'none'; sandbox",
+      'Cache-Control': 'private, no-store',
+    });
+    return res.end('synthetic zip bytes');
+  }
   if (p.startsWith('/api/v1') || p === '/events') return json(res, 401, { error: 'sign_in_required' });
 
   // static files, as Caddy serves them (deploy/caddy/Caddyfile.template):

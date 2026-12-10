@@ -753,6 +753,11 @@ enabled = false
 host = "mqtt.example"
 port = 1883
 
+[ci_mqtt]
+enabled = false
+host = "mqtt.example"
+port = 1883
+
 [ha_read]
 enabled = false
 host = "ha.example"
@@ -763,6 +768,14 @@ token_file = "/etc/flynnos-test/ha-read-token"
 id = "power"
 label = "Power"
 entities = ["sensor.battery_percent", "sensor.solar_power"]
+
+[ha_registry]
+enabled = false
+host = "ha.example"
+port = 80
+token_file = "/etc/flynnos-test/ha-registry-token"
+places = true
+every_min = 360
 
 [sextant]
 gate = "warn"
@@ -821,7 +834,9 @@ const ALL_TOP: &[&str] = &[
     "portal",
     "ssh",
     "ha_export",
+    "ci_mqtt",
     "ha_read",
+    "ha_registry",
     "sextant",
     "records",
     "custody",
@@ -840,8 +855,10 @@ const SHOWN: &[&str] = &[
     "[service.portal]",
     "[service.ssh]",
     "[service.ha_export]",
+    "[service.ci_mqtt]",
     "[service.ha_read]",
     "[[service.ha_read.tile]]",
+    "[service.ha_registry]",
     "[service.sextant]",
     "[service.sextant.ssh_keys]",
     "[service.records]",
