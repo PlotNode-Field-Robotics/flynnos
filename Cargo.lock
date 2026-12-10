@@ -1227,6 +1227,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "flynnos-supervisor"
+version = "0.1.0"
+
+[[package]]
 name = "flynnos-tickets"
 version = "0.1.0"
 dependencies = [
