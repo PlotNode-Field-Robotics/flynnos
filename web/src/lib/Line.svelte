@@ -90,7 +90,7 @@
 
 <p class="line" data-testid="the-line" data-light={lightNow().state}>
   {#each phrases as p (p.key)}
-    <a href={`#${p.target}`} data-phrase={p.key} onclick={(e) => jump(e, p.target)}>{p.text}</a>
+    <a href={`#${p.target}`} data-phrase={p.key} onclick={(e) => jump(e, p.target)}>{p.text}</a>{' '}
   {/each}
 </p>
 

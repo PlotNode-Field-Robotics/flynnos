@@ -14,7 +14,7 @@ test('the sidebar says the state in words and links to Home', async ({ page }) =
   await expect(status).toHaveText('2 need a look');
   const box = await status.boundingBox();
   expect(box?.height ?? 0).toBeGreaterThanOrEqual(44);
-  await expect(page.getByTestId('light-badge')).toContainText('2');
+  await expect(page.locator('nav.sidebar').getByTestId('light-badge')).toContainText('2');
   await expect(page.locator('nav.sidebar')).toHaveAttribute('data-light', 'needs');
 });
 
@@ -26,7 +26,7 @@ test('the sidebar says all quiet only when both answers say so', async ({ page }
   await mockApi(page, state);
   await page.goto('/');
   await expect(page.getByTestId('light-status')).toHaveText('All quiet');
-  await expect(page.getByTestId('light-badge')).toHaveCount(0);
+  await expect(page.locator('nav.sidebar').getByTestId('light-badge')).toHaveCount(0);
 });
 
 test('with no answers the sidebar says no readings yet', async ({ page }) => {

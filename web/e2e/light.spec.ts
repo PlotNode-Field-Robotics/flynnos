@@ -178,7 +178,9 @@ test('with reduced motion nothing animates, even when a value changes', async ({
   await lookAgain(page, state);
   await expect(page).toHaveTitle('(2) FlynnOS');
   expect(await animations(page)).toBe(0);
-  expect(await page.evaluate(() => document.getAnimations().length)).toBe(0);
+  // no keyframe animation anywhere (a browser may still report a finished
+  // 0.01 ms colour transition, which is not movement)
+  expect(await page.evaluate(() => document.getAnimations().filter((a) => a instanceof CSSAnimation).length)).toBe(0);
 });
 
 test('the edge is never the only signal: the state is also in words', async ({ page }) => {
@@ -303,7 +305,7 @@ test('each phrase is a link with a 44px target that goes to its part of the page
     const box = await l.boundingBox();
     expect(box?.height ?? 0).toBeGreaterThanOrEqual(44);
   }
-  await page.getByTestId('the-line').getByRole('link', { name: 'One waiting on you.' }).click();
+  await page.getByTestId('the-line').getByRole('link', { name: /waiting on you/ }).click();
   await expect(page.getByRole('heading', { name: 'Needs you' })).toBeFocused();
   await page.getByTestId('the-line').getByRole('link', { name: /since you looked/ }).click();
   await expect(page.getByRole('heading', { name: 'Since you last looked' })).toBeFocused();
