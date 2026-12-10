@@ -15,6 +15,10 @@
 //! [ledger]                                          # optional: write into the ledger
 //! door = ["/usr/bin/ssh", "-F", "/var/lib/flynnos-periscope/door/config", "flynnos-periscope-door"]
 //! events_ticket = "FT-1"                            # optional: one comment per meaningful event
+//! [webhook]                                         # optional: GitHub webhooks hurry the poll
+//! listen = "127.0.0.1:8790"                         # loopback only; Caddy proxies one path here
+//! secret_file = "/etc/flynnos/secrets/github-webhook"  # absolute; mode 0600 or 0400, ours
+//! min_gap_s = 30                                    # optional; 10..=interval_s
 //! ```
 //!
 //! A fine-grained GitHub token covers one owner, so each `[[tokens]]` entry
@@ -97,6 +101,73 @@ pub struct LedgerCfg {
 /// The most arguments a door command may have.
 pub const MAX_DOOR_ARGS: usize = 16;
 
+/// The shortest webhook secret accepted (GitHub signs with whatever it is
+/// given; a short one could be guessed).
+pub const WEBHOOK_SECRET_MIN: usize = 20;
+/// `[webhook] min_gap_s`: the default and the smallest allowed.
+pub const MIN_GAP_DEFAULT: u64 = 30;
+pub const MIN_GAP_MIN: u64 = 10;
+
+/// `[webhook]`: the GitHub webhook intake (see [`crate::webhook`]). A signed
+/// delivery only brings the next poll forward, never closer than
+/// `min_gap_s` after the last poll of the same token; the poll stays the
+/// only source of facts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WebhookCfg {
+    /// A loopback address and port; Caddy proxies one exact path to it.
+    pub listen: std::net::SocketAddr,
+    /// The shared secret GitHub signs each delivery with.
+    pub secret_file: PathBuf,
+    pub min_gap_s: u64,
+}
+
+fn parse_webhook(v: Option<toml::Value>, interval_s: u64) -> Result<Option<WebhookCfg>, String> {
+    let mut t = match v {
+        None => return Ok(None),
+        Some(toml::Value::Table(t)) => t,
+        Some(_) => return Err("`[webhook]` must be a table".into()),
+    };
+    let listen = match t.remove("listen") {
+        Some(toml::Value::String(s)) => match s.parse::<std::net::SocketAddr>() {
+            Ok(a) if a.ip().is_loopback() && a.port() != 0 => a,
+            _ => {
+                return Err(
+                    "webhook: `listen` must be a loopback address and port, like \
+                     \"127.0.0.1:8790\" (no listener beyond loopback; Caddy is the door)"
+                        .into(),
+                );
+            }
+        },
+        Some(_) => return Err("webhook: `listen` must be a string".into()),
+        None => return Err("webhook: `listen` is required".into()),
+    };
+    let secret_file = required(
+        abs_path(&mut t, "secret_file").map_err(|e| format!("webhook: {e}"))?,
+        "secret_file",
+    )
+    .map_err(|e| format!("webhook: {e}"))?;
+    let min_gap_s = match t.remove("min_gap_s") {
+        None => MIN_GAP_DEFAULT.min(interval_s),
+        Some(toml::Value::Integer(n)) if (MIN_GAP_MIN as i64..=interval_s as i64).contains(&n) => {
+            n as u64
+        }
+        Some(_) => {
+            return Err(format!(
+                "webhook: `min_gap_s` must be a whole number from {MIN_GAP_MIN} to \
+                 `interval_s` ({interval_s})"
+            ));
+        }
+    };
+    if let Some(k) = t.keys().next() {
+        return Err(format!("webhook: unknown key `{}`", crate::clean(k)));
+    }
+    Ok(Some(WebhookCfg {
+        listen,
+        secret_file,
+        min_gap_s,
+    }))
+}
+
 fn parse_ledger(v: Option<toml::Value>) -> Result<Option<LedgerCfg>, String> {
     let mut t = match v {
         None => return Ok(None),
@@ -147,6 +218,8 @@ pub struct Config {
     pub repos: Vec<RepoCfg>,
     /// `[ledger]`, when PERISCOPE writes links and comments.
     pub ledger: Option<LedgerCfg>,
+    /// `[webhook]`, when GitHub's signed deliveries hurry the poll.
+    pub webhook: Option<WebhookCfg>,
 }
 
 fn abs_path(t: &mut toml::Table, key: &str) -> Result<Option<PathBuf>, String> {
@@ -224,6 +297,7 @@ impl Config {
         let token_file = abs_path(&mut t, "token_file")?;
         let tokens = parse_tokens(t.remove("tokens"))?;
         let ledger = parse_ledger(t.remove("ledger"))?;
+        let webhook = parse_webhook(t.remove("webhook"), interval_s)?;
         let repos = match t.remove("repos") {
             Some(toml::Value::Table(r)) => r,
             Some(_) => return Err("`[repos]` must be a table of \"owner/name\" = \"team\"".into()),
@@ -264,6 +338,7 @@ impl Config {
             tokens,
             repos: out,
             ledger,
+            webhook,
         };
         cfg.check_tokens()?;
         cfg.check_rate()?;
@@ -356,9 +431,18 @@ impl Config {
     /// [`MAX_REQUESTS_PER_HOUR`].
     pub fn check_rate(&self) -> Result<(), String> {
         let n = self.repos.len();
-        let rate = requests_per_hour(n, self.interval_s);
+        let rate = requests_per_hour(n, self.poll_spacing_s());
         if rate > MAX_REQUESTS_PER_HOUR {
             let min_interval = (n as u64 * 5 * 3600).div_ceil(MAX_REQUESTS_PER_HOUR);
+            if let Some(w) = &self.webhook {
+                return Err(format!(
+                    "{n} repositories polled as often as every {}s (`[webhook] min_gap_s`) is \
+                     {rate} requests an hour (5 lists each, all tokens together), over the \
+                     limit of {MAX_REQUESTS_PER_HOUR}; use `min_gap_s` of {min_interval} or \
+                     more (and `interval_s` at least that), or fewer repositories",
+                    w.min_gap_s
+                ));
+            }
             return Err(format!(
                 "{n} repositories every {}s is {rate} requests an hour (5 lists each, all \
                  tokens together), over the limit of {MAX_REQUESTS_PER_HOUR}; use `interval_s` \
@@ -388,6 +472,16 @@ impl Config {
         self.state_dir.join("outbox.json")
     }
 
+    /// The closest two polls of one token can be: `interval_s`, or with
+    /// `[webhook]` its `min_gap_s` (a delivery can bring a poll that far
+    /// forward). The rate cap and the job budget count with this, so
+    /// webhooks never push a config past the cap.
+    pub fn poll_spacing_s(&self) -> u64 {
+        self.webhook
+            .as_ref()
+            .map_or(self.interval_s, |w| w.min_gap_s.min(self.interval_s))
+    }
+
     /// Job lists a poll of `polled` repositories may read: its share
     /// (rounded down) of [`Config::job_budget`]. Each token's repositories
     /// are polled on their own schedule, so each poll takes only the share
@@ -403,9 +497,10 @@ impl Config {
     /// [`MAX_JOB_READS`]. So adding jobs never makes a config the cap
     /// accepted send more than the cap.
     pub fn job_budget(&self) -> usize {
-        let used = requests_per_hour(self.repos.len(), self.interval_s);
+        let spacing = self.poll_spacing_s();
+        let used = requests_per_hour(self.repos.len(), spacing);
         let spare_per_hour = MAX_REQUESTS_PER_HOUR.saturating_sub(used);
-        let per_poll = spare_per_hour * self.interval_s / 3600;
+        let per_poll = spare_per_hour * spacing / 3600;
         usize::try_from(per_poll)
             .unwrap_or(usize::MAX)
             .min(MAX_JOB_READS)
@@ -437,14 +532,22 @@ impl fmt::Debug for Secret {
 /// user `me`: nobody else may read or write it (0600 or 0400), and it is
 /// ours.
 pub fn token_file_ok(mode: u32, uid: u32, me: u32) -> Result<(), String> {
+    private_file_ok(mode, uid, me, "token file")
+}
+
+/// [`token_file_ok`] for any private file; `what` names it in the error
+/// ("token file", "webhook secret file").
+pub fn private_file_ok(mode: u32, uid: u32, me: u32, what: &str) -> Result<(), String> {
     if mode & 0o177 != 0 {
         return Err(format!(
-            "the token file must be mode 0600 or 0400 (it is {:04o})",
+            "the {what} must be mode 0600 or 0400 (it is {:04o})",
             mode & 0o7777
         ));
     }
     if uid != me {
-        return Err("the token file must belong to the user running the service".into());
+        return Err(format!(
+            "the {what} must belong to the user running the service"
+        ));
     }
     Ok(())
 }
@@ -452,12 +555,16 @@ pub fn token_file_ok(mode: u32, uid: u32, me: u32) -> Result<(), String> {
 /// The token text checked: one line of visible ASCII, no spaces (so it can
 /// never break a header). The error never quotes it.
 pub fn token_from_text(text: &str) -> Result<Secret, String> {
+    secret_from_text(text, "token file")
+}
+
+fn secret_from_text(text: &str, what: &str) -> Result<Secret, String> {
     let t = text.trim();
     if t.is_empty() {
-        return Err("the token file is empty".into());
+        return Err(format!("the {what} is empty"));
     }
     if !t.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err("the token file holds more than one token-shaped line".into());
+        return Err(format!("the {what} holds more than one token-shaped line"));
     }
     Ok(Secret::new(t))
 }
@@ -484,26 +591,44 @@ pub fn read_limited(file: std::fs::File, max: u64) -> std::io::Result<Option<Vec
 /// Read the token file: one open (no symlink), then the owner, mode, type
 /// and size are checked on that open file, then it is read through a limit.
 pub fn read_token(path: &Path) -> Result<Secret, String> {
+    read_private(path, "token file")
+}
+
+/// Read the webhook secret file the same way as a token file (one word,
+/// mode 0600 or 0400, ours, no symlink), and at least
+/// [`WEBHOOK_SECRET_MIN`] characters long. The error never quotes it.
+pub fn read_webhook_secret(path: &Path) -> Result<Secret, String> {
+    let s = read_private(path, "webhook secret file")?;
+    if s.expose().len() < WEBHOOK_SECRET_MIN {
+        return Err(format!(
+            "the webhook secret file must hold at least {WEBHOOK_SECRET_MIN} characters \
+             (make one with `openssl rand -hex 32`)"
+        ));
+    }
+    Ok(s)
+}
+
+fn read_private(path: &Path, what: &str) -> Result<Secret, String> {
     use std::os::unix::fs::MetadataExt;
     let file =
-        open_nofollow(path).map_err(|e| format!("cannot read the token file ({:?})", e.kind()))?;
+        open_nofollow(path).map_err(|e| format!("cannot read the {what} ({:?})", e.kind()))?;
     let m = file
         .metadata()
-        .map_err(|e| format!("cannot read the token file ({:?})", e.kind()))?;
+        .map_err(|e| format!("cannot read the {what} ({:?})", e.kind()))?;
     if !m.is_file() {
-        return Err("the token file is not a regular file".into());
+        return Err(format!("the {what} is not a regular file"));
     }
     if m.len() > MAX_TOKEN_FILE {
-        return Err("the token file is too large".into());
+        return Err(format!("the {what} is too large"));
     }
     // SAFETY: geteuid has no preconditions and cannot fail.
     let me = unsafe { libc::geteuid() };
-    token_file_ok(m.mode(), m.uid(), me)?;
+    private_file_ok(m.mode(), m.uid(), me, what)?;
     let bytes = read_limited(file, MAX_TOKEN_FILE)
-        .map_err(|e| format!("cannot read the token file ({:?})", e.kind()))?
-        .ok_or("the token file is too large")?;
-    let text = String::from_utf8(bytes).map_err(|_| "the token file is not text".to_string())?;
-    token_from_text(&text)
+        .map_err(|e| format!("cannot read the {what} ({:?})", e.kind()))?
+        .ok_or_else(|| format!("the {what} is too large"))?;
+    let text = String::from_utf8(bytes).map_err(|_| format!("the {what} is not text"))?;
+    secret_from_text(&text, what)
 }
 
 /// The tokens in use, each under its [`TokenId`], and which ids the config
@@ -1095,5 +1220,149 @@ token_file = "/etc/flynnos/secrets/github-example-user"
                 assert!(per_hour <= MAX_REQUESTS_PER_HOUR, "{n} {interval}");
             }
         }
+    }
+
+    #[test]
+    fn the_webhook_section_is_checked() {
+        assert_eq!(Config::parse(OK).unwrap().webhook, None);
+        let with = |w: &str| Config::parse(&format!("{OK}[webhook]\n{w}\n"));
+        let good =
+            "listen = \"127.0.0.1:8790\"\nsecret_file = \"/etc/flynnos/secrets/github-webhook\"";
+        let w = with(good).unwrap().webhook.unwrap();
+        assert_eq!(w.listen, "127.0.0.1:8790".parse().unwrap());
+        assert_eq!(
+            w.secret_file,
+            PathBuf::from("/etc/flynnos/secrets/github-webhook")
+        );
+        assert_eq!(w.min_gap_s, MIN_GAP_DEFAULT);
+        let v6 = good.replace("127.0.0.1:8790", "[::1]:8790");
+        assert!(with(&v6).unwrap().webhook.is_some());
+        let gap = with(&format!("{good}\nmin_gap_s = 15")).unwrap();
+        assert_eq!(gap.webhook.unwrap().min_gap_s, 15);
+        for (bad, says) in [
+            (good.replace("127.0.0.1:8790", "0.0.0.0:8790"), "loopback"),
+            (
+                good.replace("127.0.0.1:8790", "192.0.2.10:8790"),
+                "loopback",
+            ),
+            (good.replace("127.0.0.1:8790", "[::]:8790"), "loopback"),
+            (good.replace("127.0.0.1:8790", "127.0.0.1:0"), "loopback"),
+            (good.replace("127.0.0.1:8790", "localhost:8790"), "loopback"),
+            (
+                good.replace("\"127.0.0.1:8790\"", "8790"),
+                "must be a string",
+            ),
+            (good.replace("listen", "address"), "`listen` is required"),
+            (
+                good.replace("\"/etc/flynnos/secrets/github-webhook\"", "\"secret\""),
+                "absolute path",
+            ),
+            (
+                "listen = \"127.0.0.1:8790\"".to_string(),
+                "`secret_file` is required",
+            ),
+            (format!("{good}\nmin_gap_s = 9"), "`min_gap_s`"),
+            (format!("{good}\nmin_gap_s = 121"), "`min_gap_s`"),
+            (format!("{good}\nmin_gap_s = \"30\""), "`min_gap_s`"),
+            (format!("{good}\npath = \"/x\""), "unknown key `path`"),
+        ] {
+            let e = with(&bad).unwrap_err();
+            assert!(e.starts_with("webhook: ") && e.contains(says), "{bad}: {e}");
+        }
+        let e = Config::parse(&format!("webhook = 1\n{OK}")).unwrap_err();
+        assert!(e.contains("`[webhook]` must be a table"), "{e}");
+    }
+
+    #[test]
+    fn the_webhook_keys_list_is_the_parser() {
+        let value = |k: &str| match k {
+            "listen" => "\"127.0.0.1:8790\"",
+            "secret_file" => "\"/etc/flynnos/secrets/github-webhook\"",
+            "min_gap_s" => "20",
+            other => panic!("a listed key the test does not know: {other}"),
+        };
+        let all: String = crate::WEBHOOK_KEYS
+            .iter()
+            .map(|(k, _)| format!("{k} = {}\n", value(k)))
+            .collect();
+        let w = Config::parse(&format!("{OK}[webhook]\n{all}"))
+            .unwrap()
+            .webhook
+            .unwrap();
+        assert_eq!(w.min_gap_s, 20);
+        // every listed key is one the parser reads: dropping it changes the
+        // result (an error for a required key, the default for min_gap_s)
+        for (k, help) in crate::WEBHOOK_KEYS {
+            assert!(!help.is_empty());
+            let without: String = crate::WEBHOOK_KEYS
+                .iter()
+                .filter(|(o, _)| o != k)
+                .map(|(o, _)| format!("{o} = {}\n", value(o)))
+                .collect();
+            let r = Config::parse(&format!("{OK}[webhook]\n{without}"));
+            assert_ne!(r.map(|c| c.webhook), Ok(Some(w.clone())), "{k}");
+        }
+    }
+
+    #[test]
+    fn webhooks_count_against_the_rate_cap() {
+        let repos: String = (0..20)
+            .map(|i| format!("\"example-org/r{i}\" = \"core\"\n"))
+            .collect();
+        let base = format!(
+            "interval_s = 90\nstate_dir = \"/var/lib/p\"\ntoken_file = \"/etc/t\"\n[repos]\n{repos}"
+        );
+        let plain = Config::parse(&base).unwrap();
+        assert_eq!(plain.poll_spacing_s(), 90);
+        // with webhooks a poll can come every min_gap_s: 20 repositories at
+        // 30 s is 12000 an hour, refused, and the error says what to change
+        let hook = "[webhook]\nlisten = \"127.0.0.1:8790\"\nsecret_file = \"/etc/w\"\n";
+        let e = Config::parse(&format!("{base}{hook}")).unwrap_err();
+        assert!(
+            e.contains("min_gap_s") && e.contains("of 90 or more"),
+            "{e}"
+        );
+        let ok = Config::parse(&format!("{base}{hook}min_gap_s = 90\n")).unwrap();
+        assert_eq!(ok.poll_spacing_s(), 90);
+        // a small config: the job budget counts with the shorter spacing
+        let small = OK.replace("interval_s = 120", "interval_s = 60");
+        let c = Config::parse(&small).unwrap();
+        let h = Config::parse(&format!("{small}{hook}min_gap_s = 10\n")).unwrap();
+        assert_eq!(h.poll_spacing_s(), 10);
+        assert!(h.job_budget() <= c.job_budget());
+        let per_hour = requests_per_hour(h.repos.len(), 10) + h.job_budget() as u64 * 360;
+        assert!(per_hour <= MAX_REQUESTS_PER_HOUR, "{per_hour}");
+    }
+
+    #[test]
+    fn the_webhook_secret_file_is_private_long_and_never_quoted() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("periscope-whs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("secret");
+        let secret = "synthetic-webhook-secret-0123456789";
+        std::fs::write(&f, format!("{secret}\n")).unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let e = read_webhook_secret(&f).unwrap_err();
+        assert!(
+            e.contains("webhook secret file") && e.contains("0600"),
+            "{e}"
+        );
+        assert!(!e.contains(secret));
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o400)).unwrap();
+        assert_eq!(read_webhook_secret(&f).unwrap().expose(), secret);
+        let short = dir.join("short");
+        std::fs::write(&short, "synthetic-short").unwrap();
+        std::fs::set_permissions(&short, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let e = read_webhook_secret(&short).unwrap_err();
+        assert!(
+            e.contains("at least 20") && !e.contains("synthetic-short"),
+            "{e}"
+        );
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&f, &link).unwrap();
+        assert!(read_webhook_secret(&link).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

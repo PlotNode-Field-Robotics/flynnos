@@ -7,7 +7,7 @@ spec_hash: ae8066d28c355475
 
 # flynnosd.sextant.portal_origin
 
-`[sextant] portal_origin` is the origin the MCP Apps cockpit card links to, for example `https://portal.example`. It must be `https://host[:port]` (or `http://` on loopback) with a real host and no path, query or credentials; a trailing `/` is removed. Absent (the default) means the cockpit shows no Portal links.
+`[sextant] portal_origin` is the origin the MCP Apps cockpit card links to, for example `https://portal.example`. It must be `https://host[:port]` (or `http://` on loopback) with a real host and no path, query or credentials; a trailing `/` is removed. Absent (the default) means the cockpit shows no Portal links. The port, when given, is 1 to 65535. A running hub reads it once at start, so after `flynnos apply` it takes the new value at its next restart.
 
 ```toml
 [sextant]

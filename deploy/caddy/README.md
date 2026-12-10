@@ -7,6 +7,7 @@
 - HTTPS only, with HSTS. Certificates come from the DNS challenge, so nothing is forwarded from the router and nothing is exposed through a public tunnel.
 - Three site blocks, one origin each (cookies are not separated by port): the Portal (`PORTAL_HOST`), the files host (`FILES_HOST`, empty until Stage 8) and Vaultwarden (`VAULT_HOST`).
 - On the Portal host: `/api/v1` and `/events` go to the daemon's loopback listener (`PORTAL_UPSTREAM`, the `[portal] listen` address in `flynnosd.toml`); everything else is the static web app from `/srv/flynnos-portal/current`, precompressed (`.br`, `.gz`, written by `npm run build`), with unknown paths falling back to `index.html`.
+- `/hooks/github` (that exact path, every method) goes to PERISCOPE's webhook listener on loopback (`PERISCOPE_HOOK_UPSTREAM`, the `[webhook] listen` address in the periscope config; `127.0.0.1:8790` when unset). There the GitHub signature is the sign-in: only signed posts are taken and everything else gets a bare 404 (FT-181, see `docs/gem/cli/flynnos-periscope_run.md`).
 - `/events` is proxied with `flush_interval -1`, so Server-Sent Events are not buffered. Both proxies set `keepalive 5s`, below the daemon's 10 s header-read timeout.
 - The build's hashed files are under `/_app/` and have their own handle: immutable caching, and a missing file is a 404, never `index.html`. Any other path with no file extension and no file is the app (a client-side route).
 - `/manifest.webmanifest` has its own handle that sends `Content-Type: application/manifest+json` (Caddy knows no type for the extension, so it would send none; FT-478) and `no-cache`.
@@ -22,6 +23,7 @@
    ```
    PORTAL_HOST=...        PORTAL_UPSTREAM=127.0.0.1:PORT   (the [portal] listen address)
    FILES_HOST=...         VAULT_HOST=...    VAULT_UPSTREAM=127.0.0.1:PORT
+   PERISCOPE_HOOK_UPSTREAM=127.0.0.1:PORT   (optional; the periscope [webhook] listen address)
    CF_API_TOKEN=...       (a DNS token scoped to the one zone; never written in the repo)
    ```
 

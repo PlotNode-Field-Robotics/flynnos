@@ -75,10 +75,27 @@ pub fn valid_origin(s: &str) -> bool {
         && host
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-.:[]".contains(&b));
-    // the host without its port: for `[::1]:80` the port follows the `]`
-    let name = match host.rsplit_once(':') {
-        Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
-        _ => host,
+    // the host without its port: a bracketed host (`[::1]`) may be followed by
+    // `:port`; any other host holds at most one `:`, and a port is 1 to 5
+    // digits that fit a port, so `https://a:b`, `https://a:b:c` and `https://example.com:`
+    // are not origins
+    let port_ok = |p: &str| {
+        (1..=5).contains(&p.len())
+            && p.bytes().all(|b| b.is_ascii_digit())
+            && p.parse::<u16>().is_ok()
+    };
+    let name = if host.starts_with('[') {
+        match host.rfind(']') {
+            Some(i) if host.len() == i + 1 => host,
+            Some(i) if host[i + 1..].strip_prefix(':').is_some_and(port_ok) => &host[..=i],
+            _ => return false,
+        }
+    } else {
+        match host.split_once(':') {
+            None => host,
+            Some((h, p)) if port_ok(p) => h,
+            Some(_) => return false,
+        }
     };
     let loopback = matches!(name, "localhost" | "127.0.0.1" | "[::1]");
     // a real host: a name that starts with a letter, a digit or `[`, so
@@ -291,7 +308,16 @@ mod tests {
         assert!(valid_origin("https://portal.example:8443"));
         assert!(valid_origin("http://localhost:5173"));
         assert!(valid_origin("http://127.0.0.1:8080"));
+        assert!(valid_origin("http://[::1]:8080"));
+        assert!(valid_origin("http://[::1]"));
         for bad in [
+            "https://a:b",
+            "https://a:b:c",
+            "https://example.com:",
+            "https://a:99999999",
+            "https://a:70000",
+            "http://[::1]:",
+            "http://[::1]:x",
             "http://portal.example",
             "http://127.0.0.1.evil.example",
             "http://[::1]x.example",

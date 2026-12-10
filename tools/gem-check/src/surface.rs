@@ -386,6 +386,14 @@ fn cli(v: &mut Vec<Item>) {
             format!("flynnos-copy command: {synopsis} | {help}"),
         ));
     }
+    for (name, synopsis, help) in portal_drift::COMMANDS {
+        v.push(Item::new(
+            "cli",
+            (*name).to_string(),
+            (*synopsis).to_string(),
+            format!("portal-drift command: {synopsis} | {help}"),
+        ));
+    }
     for (name, synopsis, help) in skill_check::COMMANDS {
         v.push(Item::new(
             "cli",
@@ -523,7 +531,12 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
     (
         "more",
         "/more",
-        "More: this build, install, the way to Views, Security and GitHub, and Appearance (theme, text size, motion)",
+        "More: this build, install, the way to Review, Views, Security and GitHub, and Appearance (theme, text size, motion)",
+    ),
+    (
+        "review",
+        "/review",
+        "Review: one stack of unconfirmed guesses and proposals, swipe or tap to confirm, reject or ask",
     ),
     (
         "signin",
@@ -588,5 +601,9 @@ fn config(v: &mut Vec<Item>) {
     }
     for (k, what) in portal_live::config::TERMINAL_KEYS {
         add("flynnos", format!("portal.terminal.{k}"), what);
+    }
+    // the flynnos-periscope service's own config file (`[webhook]`, FT-181)
+    for (k, what) in flynnos_periscope::WEBHOOK_KEYS {
+        add("periscope", format!("webhook.{k}"), what);
     }
 }
