@@ -9,6 +9,7 @@
 //! password_file = "/etc/flynnos/mqtt-password"  # absolute; owned by the service user, 0600
 //! topic_prefix = "flynnos/arcade"  # state and availability topics live under it
 //! discovery_prefix = "homeassistant"  # Home Assistant's MQTT discovery prefix
+//! portal_url = "https://portal.example.test/"  # optional; the device page's link to the Portal
 //! ```
 //!
 //! The password is never in this file: only the path of a file that holds it.
@@ -53,6 +54,10 @@ pub const KEYS: &[(&str, &str)] = &[
         "ha_export.discovery_prefix",
         "string, default homeassistant; Home Assistant's MQTT discovery prefix",
     ),
+    (
+        "ha_export.portal_url",
+        "https URL, default none; the Portal's address, shown as the Visit link on the FlynnOS device page in Home Assistant (no query, no fragment, no login in it; none means no link)",
+    ),
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,6 +70,8 @@ pub struct HaExport {
     pub password_file: Option<PathBuf>,
     pub topic_prefix: String,
     pub discovery_prefix: String,
+    /// The Portal's address, for the device page's link. `None`: no link.
+    pub portal_url: Option<String>,
 }
 
 impl Default for HaExport {
@@ -77,6 +84,7 @@ impl Default for HaExport {
             password_file: None,
             topic_prefix: DEFAULT_TOPIC_PREFIX.into(),
             discovery_prefix: DEFAULT_DISCOVERY_PREFIX.into(),
+            portal_url: None,
         }
     }
 }
@@ -137,6 +145,37 @@ pub(crate) fn valid_host(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
 }
 
+/// The Portal link on the device page: `https://host[:port][/path]`. Only
+/// https, a plain host, no login, no query and no fragment (the link is
+/// shown to anyone who can open the device page, so nothing secret may ride
+/// in it).
+pub(crate) fn valid_portal_url(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("https://") else {
+        return false;
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(i) => rest.split_at(i),
+        None => (rest, ""),
+    };
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    s.len() <= 256
+        && valid_host(host)
+        && !host.contains(':')
+        && !host.starts_with(['.', '-'])
+        && port.is_none_or(|p| {
+            !p.is_empty()
+                && p.len() <= 5
+                && p.bytes().all(|b| b.is_ascii_digit())
+                && p.parse::<u32>().is_ok_and(|n| (1..=65_535).contains(&n))
+        })
+        && path
+            .chars()
+            .all(|c| c.is_ascii_graphic() && !matches!(c, '?' | '#' | '\\' | '"' | '<' | '>'))
+}
+
 /// Parse the `[ha_export]` table (already taken out of the config file).
 pub fn parse(mut t: toml::Table) -> Result<HaExport, ConfigError> {
     let mut c = HaExport::default();
@@ -192,6 +231,15 @@ pub fn parse(mut t: toml::Table) -> Result<HaExport, ConfigError> {
             ));
         }
         c.discovery_prefix = p;
+    }
+    if let Some(u) = string(&mut t, "portal_url")? {
+        if !valid_portal_url(&u) {
+            return Err(invalid(
+                "portal_url",
+                "an https address like https://portal.example.test/ (no login, no ? query, no # fragment)",
+            ));
+        }
+        c.portal_url = Some(u);
     }
     if let Some(k) = t.keys().next() {
         return Err(ConfigError::Unknown(format!("ha_export.{k}")));
@@ -346,9 +394,14 @@ mod tests {
     fn full_section() {
         let c = parse(table(
             "enabled = true\nhost = \"mqtt.example\"\nport = 1884\nusername = \"u\"\n\
-             password_file = \"/etc/x/pw\"\ntopic_prefix = \"a/b\"\ndiscovery_prefix = \"ha\"",
+             password_file = \"/etc/x/pw\"\ntopic_prefix = \"a/b\"\ndiscovery_prefix = \"ha\"\n\
+             portal_url = \"https://portal.example.test/\"",
         ))
         .unwrap();
+        assert_eq!(
+            c.portal_url.as_deref(),
+            Some("https://portal.example.test/")
+        );
         assert!(c.enabled);
         assert_eq!(c.host, "mqtt.example");
         assert_eq!(c.port, 1884);
@@ -399,6 +452,51 @@ mod tests {
     }
 
     #[test]
+    fn portal_url_is_https_only_and_plain() {
+        assert_eq!(
+            parse(table("")).unwrap().portal_url,
+            None,
+            "absent: no link"
+        );
+        for ok in [
+            "https://portal.example.test",
+            "https://portal.example.test/",
+            "https://portal.example.test:8443/",
+            "https://192.0.2.7/portal/home",
+        ] {
+            let c = parse(table(&format!("portal_url = \"{ok}\""))).unwrap();
+            assert_eq!(c.portal_url.as_deref(), Some(ok));
+        }
+        for bad in [
+            "",
+            "portal.example.test",
+            "http://portal.example.test/",
+            "ftp://portal.example.test/",
+            "javascript:alert(1)",
+            "https://",
+            "https:///x",
+            "https://portal.example.test/?token=x",
+            "https://portal.example.test/#frag",
+            "https://user:pw@portal.example.test/",
+            "https://portal.example.test:0/",
+            "https://portal.example.test:99999/",
+            "https://portal.example.test:/",
+            "https://portal example.test/",
+            "https://portal.example.test/a b",
+            "https://portal.example.test/\\x",
+        ] {
+            let err = parse(table(&format!("portal_url = {bad:?}"))).unwrap_err();
+            assert!(
+                matches!(&err, ConfigError::Invalid { key, .. } if key == "ha_export.portal_url"),
+                "`{bad}` should be refused: {err:?}"
+            );
+        }
+        let long = format!("https://portal.example.test/{}", "a".repeat(300));
+        assert!(parse(table(&format!("portal_url = {long:?}"))).is_err());
+        assert!(parse(table("portal_url = 5")).is_err());
+    }
+
+    #[test]
     fn keys_list_is_what_the_parser_reads() {
         for (k, _) in KEYS {
             let key = k.strip_prefix("ha_export.").unwrap();
@@ -406,7 +504,7 @@ mod tests {
             let err = parse(table(&format!("{key} = 0.5"))).unwrap_err();
             assert!(matches!(err, ConfigError::Invalid { .. }), "{k}: {err:?}");
         }
-        assert_eq!(KEYS.len(), 7);
+        assert_eq!(KEYS.len(), 8);
     }
 
     fn scratch(name: &str) -> PathBuf {

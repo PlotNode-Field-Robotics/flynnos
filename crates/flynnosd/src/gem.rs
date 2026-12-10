@@ -492,6 +492,10 @@ pub const KEYS: &[(&str, &str)] = &[
         "string, default homeassistant; Home Assistant's MQTT discovery prefix",
     ),
     (
+        "ha_export.portal_url",
+        "https URL, default none; the Portal's address, shown as the Visit link on the FlynnOS device page in Home Assistant (no query, no fragment, no login in it; none means no link)",
+    ),
+    (
         "ci_mqtt.enabled",
         "true or false, default false; publish live CI (from PERISCOPE) to Home Assistant over MQTT",
     ),

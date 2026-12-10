@@ -15,6 +15,13 @@ pub fn iso_utc(epoch_s: i64) -> String {
     )
 }
 
+/// Days since 1970-01-01 as a plain date: `19_782` becomes `2024-02-29`.
+/// (HA's `date` device class.)
+pub fn iso_date(days: i64) -> String {
+    let (y, m, d) = civil_from_days(days);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
 /// Days since 1970-01-01 to (year, month, day), proleptic Gregorian
 /// (Howard Hinnant's `civil_from_days`).
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
@@ -44,5 +51,13 @@ mod tests {
         assert_eq!(iso_utc(1_709_251_200), "2024-03-01T00:00:00+00:00");
         // before the epoch
         assert_eq!(iso_utc(-1), "1969-12-31T23:59:59+00:00");
+    }
+
+    #[test]
+    fn plain_dates() {
+        assert_eq!(iso_date(0), "1970-01-01");
+        assert_eq!(iso_date(19_782), "2024-02-29");
+        assert_eq!(iso_date(19_783), "2024-03-01");
+        assert_eq!(iso_date(-1), "1969-12-31");
     }
 }

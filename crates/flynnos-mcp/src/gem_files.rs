@@ -169,6 +169,7 @@ pub static PAGES: &[(&str, &str, &str)] = &[
     ("config-key", "flynnosd.ha_export.host", include_str!("../../../docs/gem/config-key/flynnosd.ha_export.host.md")),
     ("config-key", "flynnosd.ha_export.password_file", include_str!("../../../docs/gem/config-key/flynnosd.ha_export.password_file.md")),
     ("config-key", "flynnosd.ha_export.port", include_str!("../../../docs/gem/config-key/flynnosd.ha_export.port.md")),
+    ("config-key", "flynnosd.ha_export.portal_url", include_str!("../../../docs/gem/config-key/flynnosd.ha_export.portal_url.md")),
     ("config-key", "flynnosd.ha_export.topic_prefix", include_str!("../../../docs/gem/config-key/flynnosd.ha_export.topic_prefix.md")),
     ("config-key", "flynnosd.ha_export.username", include_str!("../../../docs/gem/config-key/flynnosd.ha_export.username.md")),
     ("config-key", "flynnosd.ha_read.enabled", include_str!("../../../docs/gem/config-key/flynnosd.ha_read.enabled.md")),

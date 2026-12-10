@@ -378,6 +378,7 @@ verify_on_start = true     # replay the whole hash chain at start
 # password_file = \"/etc/flynnos/mqtt-password\"   # chown flynnos, chmod 600
 # topic_prefix = \"flynnos/arcade\"
 # discovery_prefix = \"homeassistant\"
+# portal_url = \"https://portal.example.test/\"   # optional: the device page links here
 
 # Publish live CI to Home Assistant over MQTT: per watched repository the queue
 # depth, the running jobs (name and runner label), and each workflow's colour
@@ -1388,6 +1389,21 @@ mod tests {
         assert!(matches!(
             Config::parse("[ha_export]\npassword = \"x\""),
             Err(ConfigError::Unknown(_))
+        ));
+    }
+
+    #[test]
+    fn ha_export_portal_url_is_optional_and_https_only() {
+        assert_eq!(Config::parse("").unwrap().ha_export.portal_url, None);
+        let c =
+            Config::parse("[ha_export]\nportal_url = \"https://portal.example.test/\"\n").unwrap();
+        assert_eq!(
+            c.ha_export.portal_url.as_deref(),
+            Some("https://portal.example.test/")
+        );
+        assert!(matches!(
+            Config::parse("[ha_export]\nportal_url = \"http://portal.example.test/\"\n"),
+            Err(ConfigError::Invalid { key, .. }) if key == "ha_export.portal_url"
         ));
     }
 

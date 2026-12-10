@@ -85,6 +85,13 @@ pub struct SeaCounts {
     pub active: u32,
     /// Questions with no answer yet that are not closed.
     pub unanswered_questions: u32,
+    /// Open tickets due today (home zone) that are not yet overdue.
+    pub due_today: u32,
+    /// Open tickets FlynnOS itself computes as overdue.
+    pub overdue: u32,
+    /// The earliest `due` day among open, not-overdue tickets, as days since
+    /// 1970-01-01 (home zone). `None` when there is none: never a made-up date.
+    pub next_due: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -13,8 +13,11 @@ use flynnos_ha_export::model::{SeaCounts, UpEntry};
 use flynnos_ha_export::mqtt::{Host, Level};
 use flynnos_items::model::View;
 use flynnos_platform::Shutdown;
-use flynnos_tickets::computed::{group_of, lane_of};
+use flynnos_tickets::computed::{
+    DAY_MS, DayFn, Weights, When, computed, day_number, group_of, lane_of, parse_when,
+};
 use flynnos_tickets::kinds::{Group, is_ticket};
+use serde_json::Value;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -25,9 +28,20 @@ use std::time::Duration;
 /// - waiting on Flynn: open tickets in the `needs_flynn` lane (the same lane
 ///   `brief` lists: `waiting_on = owner`, or a question that was asked);
 /// - active: open tickets in the active group (doing, exploring, discussing);
-/// - unanswered questions: open questions with no `answer` (TK-015's meaning).
-pub fn sea_counts(view: &View) -> SeaCounts {
+/// - unanswered questions: open questions with no `answer` (TK-015's meaning);
+/// - overdue: open tickets the tickets plugin itself computes as `overdue`
+///   (a bare date is overdue from the next day, home zone, F-013);
+/// - due today: open, not overdue tickets whose `due` falls on today's home
+///   date (an exact time later today counts);
+/// - next due: the earliest `due` day among open, not overdue tickets, if any.
+///
+/// `now` is milliseconds since the epoch and `day` turns one into the home
+/// zone's date, the same two inputs the plugin's own computed fields use.
+/// Counts and one date: no title, id or text of any ticket is kept.
+pub fn sea_counts(view: &View, now: i64, day: &DayFn) -> SeaCounts {
     let mut c = SeaCounts::default();
+    let today = day_number(&day(now)).unwrap_or(now.div_euclid(DAY_MS));
+    let weights = Weights::default();
     for it in view
         .items
         .values()
@@ -47,6 +61,25 @@ pub fn sea_counts(view: &View) -> SeaCounts {
         if it.kind == "question" && !it.fields.contains_key("answer") {
             c.unanswered_questions += 1;
         }
+        if computed(view, it, now, day, &weights).get("overdue") == Some(&Value::Bool(true)) {
+            c.overdue += 1;
+            continue;
+        }
+        let due = it
+            .fields
+            .get("due")
+            .and_then(Value::as_str)
+            .and_then(parse_when)
+            .map(|w| match w {
+                When::Day(d) => d,
+                When::At(t) => day_number(&day(t)).unwrap_or(t.div_euclid(DAY_MS)),
+            });
+        if let Some(d) = due {
+            if d == today {
+                c.due_today += 1;
+            }
+            c.next_due = Some(c.next_due.map_or(d, |n| n.min(d)));
+        }
     }
     c
 }
@@ -57,6 +90,8 @@ fn secs(ms: u64) -> i64 {
 }
 
 struct DaemonInputs {
+    /// The home zone's date for an instant (the plugin's own `DayFn`).
+    day: DayFn,
     rt_tron: flynnos_items::ItemReader<disc_store_file::FileStore>,
     status: Arc<Status>,
     system: Arc<recognizer::SystemStatus>,
@@ -65,7 +100,10 @@ struct DaemonInputs {
 
 impl Inputs for DaemonInputs {
     fn sea_counts(&self) -> Option<SeaCounts> {
-        Some(self.rt_tron.read(|view, _| sea_counts(view)))
+        Some(
+            self.rt_tron
+                .read(|view, now| sea_counts(view, now, &self.day)),
+        )
     }
 
     fn apt_pending(&self) -> Option<u32> {
@@ -130,7 +168,9 @@ pub fn start(
     if !cfg.enabled {
         return Ok(Vec::new());
     }
+    let zone = rt.config.time_zone.clone();
     let inputs = DaemonInputs {
+        day: Arc::new(move |ms| zone.date(ms)),
         rt_tron: rt.tron.reader(),
         status: Arc::clone(&rt.status),
         system,
@@ -188,10 +228,123 @@ mod tests {
         }
     }
 
+    /// The ledger's counts at the test clock, days in UTC.
+    fn counts(t: &Tron<MemStore>) -> SeaCounts {
+        let day = flynnos_tickets::computed::utc_day();
+        t.reader().read(|v, now| sea_counts(v, now, &day))
+    }
+
+    /// Today (the test clock's UTC date) as a day number, and a date `n`
+    /// days from it as text.
+    fn today() -> i64 {
+        1_800_000_000_000i64.div_euclid(DAY_MS)
+    }
+
+    fn date(offset: i64) -> String {
+        let (y, m, d) = flynnos_tickets::computed::civil_from_days(today() + offset);
+        format!("{y:04}-{m:02}-{d:02}")
+    }
+
+    fn task_due(subject: &str, due: Option<String>) -> Value {
+        let mut f = json!({"subject": subject});
+        if let Some(d) = due {
+            f["due"] = json!(d);
+        }
+        json!({"op":"create","kind":"task","fields":f})
+    }
+
+    #[test]
+    fn due_and_overdue_counts_and_the_next_due_day() {
+        let t = boot();
+        run(
+            &t,
+            1,
+            json!([
+                task_due("Pump A late", Some(date(-1))),       // FT-1 overdue
+                task_due("Pump B today", Some(date(0))),       // FT-2 due today
+                task_due("Pump C tomorrow", Some(date(1))),    // FT-3 later
+                task_due("Pump D undated", None),              // FT-4
+                task_due("Pump E closed", Some(date(-2))),     // FT-5 closed
+                task_due("Pump F voided", Some(date(0))),      // FT-6 voided
+                task_due("Pump G much later", Some(date(30))), // FT-7
+                task_due("Pump H also today", Some(date(0))),  // FT-8
+            ]),
+        );
+        run(
+            &t,
+            2,
+            json!([
+                {"op":"close","id":"FT-5","expected_version":"v:1"},
+                {"op":"void","id":"FT-6","expected_version":"v:1"},
+            ]),
+        );
+        let c = counts(&t);
+        assert_eq!(c.open, 6, "closed and voided are not open");
+        assert_eq!(c.overdue, 1, "only the one due yesterday and still open");
+        assert_eq!(c.due_today, 2, "two open tickets due today");
+        assert_eq!(
+            c.next_due,
+            Some(today()),
+            "today, not the overdue yesterday or the closed day before"
+        );
+    }
+
+    #[test]
+    fn next_due_skips_overdue_and_closed_and_is_none_without_a_date() {
+        let t = boot();
+        assert_eq!(counts(&t).next_due, None, "an empty ledger has no next due");
+        run(
+            &t,
+            1,
+            json!([
+                task_due("Pump A late", Some(date(-3))),
+                task_due("Pump B undated", None),
+                task_due("Pump C closed", Some(date(2))),
+            ]),
+        );
+        run(
+            &t,
+            2,
+            json!([{"op":"close","id":"FT-3","expected_version":"v:1"}]),
+        );
+        let c = counts(&t);
+        assert_eq!(c.overdue, 1);
+        assert_eq!(c.due_today, 0);
+        assert_eq!(c.next_due, None, "nothing open is due in the future");
+        run(&t, 3, json!([task_due("Pump D tomorrow", Some(date(1)))]));
+        assert_eq!(counts(&t).next_due, Some(today() + 1));
+    }
+
+    #[test]
+    fn today_is_the_home_zone_day_and_a_time_today_counts() {
+        let t = boot();
+        // 2027-01-15 08:00 UTC; nine hours earlier it is still the 14th
+        let late = date(0) + "T20:00:00Z";
+        let early = date(0) + "T01:00:00Z";
+        run(
+            &t,
+            1,
+            json!([
+                task_due("Pump A on the 14th", Some(date(-1))),
+                task_due("Pump B later today UTC", Some(late)),
+                task_due("Pump C earlier today UTC", Some(early)),
+            ]),
+        );
+        let utc = counts(&t);
+        assert_eq!(utc.overdue, 2, "the 14th and 01:00 today have passed");
+        assert_eq!(utc.due_today, 1, "20:00 today has not");
+        let west = flynnos_tickets::computed::utc_day();
+        let west: DayFn = Arc::new(move |ms| west(ms - 9 * 3_600_000));
+        let c = t.reader().read(|v, now| sea_counts(v, now, &west));
+        // home date is the 14th: Pump A is due today, not overdue
+        assert_eq!(c.due_today, 1);
+        assert_eq!(c.next_due, Some(today() - 1));
+    }
+
     #[test]
     fn counts_from_a_real_ledger() {
         let t = boot();
-        assert_eq!(t.reader().read(|v, _| sea_counts(v)), SeaCounts::default());
+        assert_eq!(counts(&t), SeaCounts::default());
         let ops = json!([
             {"op":"create","kind":"task","fields":{"subject":"backlog item"}},
             {"op":"create","kind":"task","fields":{"subject":"in progress","status":"doing"}},
@@ -207,7 +360,7 @@ mod tests {
             2,
             json!([{"op":"close","id":"FT-7","expected_version":"v:1"}]),
         );
-        let c = t.reader().read(|v, _| sea_counts(v));
+        let c = counts(&t);
         assert_eq!(
             c,
             SeaCounts {
@@ -215,6 +368,7 @@ mod tests {
                 waiting_on_flynn: 2,
                 active: 1,
                 unanswered_questions: 2,
+                ..SeaCounts::default()
             },
             "the finished task is not open; the owner-waiting task and the asked question wait on Flynn"
         );
