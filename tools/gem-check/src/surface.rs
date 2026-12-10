@@ -9,7 +9,7 @@ use flynnos_ui_core::Model;
 pub struct Item {
     /// The page folder: `mcp-tool`, `plan-op`, `registry`, `item-kind`,
     /// `status`, `link-type`, `cli`, `ui-action`, `ui-screen`, `ui-lens`,
-    /// `config-key`, `web-screen`.
+    /// `config-key`, `web-screen`, `mcp-prompt`, `mcp-resource`.
     pub kind: &'static str,
     pub id: String,
     /// One line for the page's `summary`.
@@ -79,6 +79,7 @@ pub fn slug(id: &str) -> String {
 pub fn collect() -> Vec<Item> {
     let mut v = Vec::new();
     mcp_tools(&mut v);
+    mcp_wake(&mut v);
     plan_ops(&mut v);
     let schema = flynnos_items::Registry::new()
         .with(std::sync::Arc::new(flynnos_tickets::TicketSchema::default()))
@@ -124,6 +125,43 @@ fn mcp_tools(v: &mut Vec<Item>) {
             t.always_load
         );
         v.push(Item::new("mcp-tool", t.name, t.title, spec));
+    }
+}
+
+/// The MCP prompt and the read-only resources of the wake contract (FT-178).
+fn mcp_wake(v: &mut Vec<Item>) {
+    for p in flynnos_mcp::wake::prompts() {
+        let args: Vec<String> = p
+            .arguments
+            .iter()
+            .flatten()
+            .map(|a| format!("{}:required={:?}", a.name, a.required))
+            .collect();
+        let spec = format!(
+            "prompt {} title={:?} description={:?} arguments={}",
+            p.name,
+            p.title,
+            p.description,
+            args.join(",")
+        );
+        v.push(Item::new(
+            "mcp-prompt",
+            p.name.clone(),
+            p.title.clone().unwrap_or_else(|| p.name.clone()),
+            spec,
+        ));
+    }
+    for r in flynnos_mcp::wake::resources() {
+        let spec = format!(
+            "resource {} uri={} mime={:?} title={:?} description={:?}",
+            r.name, r.uri, r.mime_type, r.title, r.description
+        );
+        v.push(Item::new(
+            "mcp-resource",
+            r.name.clone(),
+            r.title.clone().unwrap_or_else(|| r.name.clone()),
+            spec,
+        ));
     }
 }
 
@@ -345,6 +383,14 @@ fn cli(v: &mut Vec<Item>) {
             format!("flynnos-copy command: {synopsis} | {help}"),
         ));
     }
+    for (name, synopsis, help) in skill_check::COMMANDS {
+        v.push(Item::new(
+            "cli",
+            (*name).to_string(),
+            (*synopsis).to_string(),
+            format!("skill-check command: {synopsis} | {help}"),
+        ));
+    }
     for (f, value, help) in flynnos_mcp::cli::FLAGS {
         v.push(Item::new(
             "cli",
@@ -464,7 +510,7 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
     (
         "capture",
         "/capture",
-        "Capture: a shell until the data routes exist",
+        "Capture: one box, one press, with an offline queue that sends in order when the server is back",
     ),
     (
         "assets",
@@ -495,6 +541,11 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
         "work",
         "/work",
         "Work: who is working on what, what waits on Flynn, blocked, next, due and overdue, per project (read only)",
+    ),
+    (
+        "item",
+        "/i/<id>",
+        "Item page: one item at a permanent address, with who made it, its connections and its history",
     ),
 ];
 

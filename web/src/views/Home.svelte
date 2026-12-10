@@ -9,6 +9,7 @@
   import { sayError } from '../lib/auth';
   import { ago, greeting } from '../lib/greeting';
   import { getDigest, getHealth, markCaughtUp, type LookBack } from '../lib/home';
+  import { itemHref, openItem } from '../lib/router.svelte';
   import { buildId, status } from '../lib/status.svelte';
   import Tiles from '../lib/Tiles.svelte';
   import Toolbar from '../lib/Toolbar.svelte';
@@ -241,7 +242,7 @@
                 <li data-outcome={l.outcome}>
                   <span class="outcome">{OUTCOME[l.outcome]} {l.count}</span>
                   <span class="items">
-                    {#each l.items as it, i (it.id)}{i > 0 ? ', ' : ''}<span class="mono">{it.id}</span>{it.title ? ` ${it.title}` : ''}{/each}{l.count > l.items.length ? `, and ${l.count - l.items.length} more` : ''}
+                    {#each l.items as it, i (it.id)}{i > 0 ? ', ' : ''}<a class="mono" href={itemHref(it.id)} onclick={(e) => openItem(e, it.id)}>{it.id}</a>{it.title ? ` ${it.title}` : ''}{/each}{l.count > l.items.length ? `, and ${l.count - l.items.length} more` : ''}
                   </span>
                 </li>
               {/each}
