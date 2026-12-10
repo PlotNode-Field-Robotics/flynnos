@@ -143,6 +143,8 @@ pub struct ApiState {
     pub(crate) home: Option<Arc<dyn crate::home::HomeSource>>,
     /// The recent change sets behind `/api/v1/changes` (`None`: 501 after the gate).
     pub(crate) changes: Option<Arc<dyn crate::changes::ChangeSource>>,
+    /// GitHub status from PERISCOPE behind `GET /api/v1/github` (`None`: 501).
+    pub(crate) github: Option<Arc<dyn crate::github::GithubSource>>,
     /// One item for `GET /api/v1/items/{id}` (`None`: 501 after the gate).
     pub(crate) items: Option<Arc<dyn crate::item::ItemSource>>,
     hub: Arc<Hub>,
@@ -172,6 +174,7 @@ impl ApiState {
             tiles: None,
             home: None,
             changes: None,
+            github: None,
             items: None,
             hub,
             build,
@@ -210,6 +213,12 @@ impl ApiState {
     /// Where `GET /api/v1/tiles` reads the Home tiles from.
     pub fn with_tiles(mut self, tiles: Arc<dyn crate::tiles::TileSource>) -> ApiState {
         self.tiles = Some(tiles);
+        self
+    }
+
+    /// Where `GET /api/v1/github` reads PERISCOPE's GitHub status from.
+    pub fn with_github(mut self, github: Arc<dyn crate::github::GithubSource>) -> ApiState {
+        self.github = Some(github);
         self
     }
 
@@ -285,6 +294,8 @@ pub fn router(state: ApiState) -> Router {
         // recent changes and undo by change set (stage 5)
         .route("/api/v1/changes", any(crate::changes::list))
         .route("/api/v1/changes/undo", any(crate::changes::undo))
+        // GitHub status (stage 6): same gate, read only
+        .route("/api/v1/github", any(crate::github::github))
         // the item page (stage 5): one item, same gate, read only
         .route("/api/v1/items/{id}", any(crate::item::item))
         .route("/api/v1", any(gated_unknown))
