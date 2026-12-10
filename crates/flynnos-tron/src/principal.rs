@@ -108,6 +108,15 @@ impl Principal {
         Self::make(agent, session, Role::Agent, Channel::Web)
     }
 
+    /// A person signed in to the Portal with a passkey: role `human`, channel
+    /// `web` (never `mcp`), never the owner (every op and rule gate treats it
+    /// as an agent, [`Role::gate`]). The caller is the Portal's own checked
+    /// session, so the ledger stamps its writes with the person's own
+    /// provenance (`stamp_for`), not an agent's.
+    pub fn web_human(agent: impl Into<String>, session: impl Into<String>) -> Self {
+        Self::make(agent, session, Role::Human, Channel::Web)
+    }
+
     /// TRON's own writes (spawned copies, rights records).
     #[allow(dead_code)]
     pub(crate) fn kernel(session: impl Into<String>) -> Self {
@@ -159,11 +168,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_person_on_the_portal_is_stamped_with_their_own_provenance() {
+        let label = |p: &Principal| {
+            let s = crate::stamp_for(p, [0; 32]);
+            assert_eq!(s.label, s.ceiling, "the label is the ceiling");
+            s.label
+        };
+        // a passkey session: the top label, as a label only
+        assert_eq!(
+            label(&Principal::web_human("flynn", "s")),
+            disc::LABEL_OWNER
+        );
+        // everything else keeps the label of its role
+        assert_eq!(
+            label(&Principal::human("flynn", "s")),
+            disc::LABEL_AI_GUESS,
+            "a person through the MCP server is not a signed-in Portal session"
+        );
+        assert_eq!(label(&Principal::mcp("a", "s")), disc::LABEL_AI_GUESS);
+        assert_eq!(label(&Principal::web("a", "s")), disc::LABEL_AI_GUESS);
+        assert_eq!(label(&Principal::cli("a", "s")), disc::LABEL_AI_GUESS);
+        assert_eq!(
+            label(&Principal::connector("conn:x", "s")),
+            disc::LABEL_OUTSIDE
+        );
+        assert_eq!(
+            label(&Principal::cli("a", "s").as_owner()),
+            disc::LABEL_OWNER
+        );
+    }
+
+    #[test]
     fn roles_come_from_the_channel() {
         assert_eq!(Principal::mcp("owner", "s").role(), Role::Agent);
         assert_eq!(Principal::web("owner", "s").role(), Role::Agent);
         assert_eq!(Principal::human("flynn", "s").role(), Role::Human);
         assert_eq!(Principal::human("flynn", "s").role().gate(), Role::Agent);
+        let w = Principal::web_human("flynn", "s");
+        assert_eq!((w.role(), w.channel()), (Role::Human, Channel::Web));
+        assert_eq!(w.role().gate(), Role::Agent);
+        assert_eq!(Principal::human("flynn", "s").channel(), Channel::Mcp);
         assert_eq!(Principal::cli("x", "s").role(), Role::Agent);
         assert_eq!(Principal::cli("x", "s").as_owner().role(), Role::Owner);
         assert_eq!(Principal::connector("conn:x", "s").role(), Role::Connector);

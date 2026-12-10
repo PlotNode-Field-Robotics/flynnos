@@ -157,7 +157,18 @@ fn cred_list(ids: &[String]) -> Vec<Value> {
 }
 
 /// `PublicKeyCredentialRequestOptionsJSON` for a sign-in or a re-check.
-fn request_options(a: &PortalAuth, st: &Started) -> Value {
+///
+/// `list` is false for the sign-in, which anyone can ask for: it carries an
+/// empty `allowCredentials`, so it names no credential id and says nothing
+/// about whether a passkey exists. The browser offers the discoverable
+/// passkeys for this site and the server finds the credential by the id the
+/// answer carries. A re-check is for a signed-in session, so it lists.
+fn request_options(a: &PortalAuth, st: &Started, list: bool) -> Value {
+    let allow = if list {
+        cred_list(&st.credential_ids)
+    } else {
+        Vec::new()
+    };
     json!({
         "challenge_id": st.issued.id,
         "publicKey": {
@@ -165,7 +176,7 @@ fn request_options(a: &PortalAuth, st: &Started) -> Value {
             "rpId": a.rp().rp_id(),
             "timeout": DEFAULT_TTL_MS,
             "userVerification": "required",
-            "allowCredentials": cred_list(&st.credential_ids),
+            "allowCredentials": allow,
         },
     })
 }
@@ -190,8 +201,9 @@ fn creation_options(a: &PortalAuth, st: &Started) -> Value {
             "timeout": DEFAULT_TTL_MS,
             "attestation": "none",
             "authenticatorSelection": {
-                "residentKey": "preferred",
-                "requireResidentKey": false,
+                // discoverable passkeys only: sign-in lists no credential ids
+                "residentKey": "required",
+                "requireResidentKey": true,
                 "userVerification": "required",
             },
             "excludeCredentials": cred_list(&st.credential_ids),
@@ -343,9 +355,9 @@ pub(crate) async fn dispatch(s: ApiState, req: Request) -> Response {
         let req = Request::from_parts(parts, body);
         return gated_unknown(axum::extract::State(s), req).await;
     };
-    let access = match s.gate.check(&parts.headers) {
+    let access = match crate::routes::admit(&s, &parts.headers).await {
         Ok(a) => a,
-        Err(d) => return d.into_response(),
+        Err(r) => return r,
     };
     let Some(auth) = s.auth.clone() else {
         // a gate with no sign-in service behind it (tests): nothing to do
@@ -357,7 +369,7 @@ pub(crate) async fn dispatch(s: ApiState, req: Request) -> Response {
 
 fn signin_begin(auth: &PortalAuth, addr: &str) -> Response {
     match auth.signin_begin(addr) {
-        Ok(st) => reply(StatusCode::OK, request_options(auth, &st)),
+        Ok(st) => reply(StatusCode::OK, request_options(auth, &st, false)),
         Err(e) => fail(e, false),
     }
 }
@@ -432,7 +444,7 @@ async fn authed(
     let who = &access.principal;
     let r = match route {
         Authed::ReauthBegin => match auth.reauth_begin(who, addr) {
-            Ok(st) => reply(StatusCode::OK, request_options(auth, &st)),
+            Ok(st) => reply(StatusCode::OK, request_options(auth, &st, true)),
             Err(e) => fail(e, false),
         },
         Authed::ReauthFinish => {
@@ -495,12 +507,15 @@ async fn authed(
             if b.id.is_empty() || b.id.len() > 64 {
                 return bad("bad_request");
             }
+            // ending the session this request came on also ends its cookie
+            let own = matches!(route, Authed::RevokeSession) && b.id == who.session_id();
             let r = match route {
                 Authed::RevokePasskey => auth.revoke_passkey(who, &b.id),
                 Authed::RevokeToken => auth.revoke_token(who, &b.id),
                 _ => auth.revoke_session(&b.id),
             };
             match r {
+                Ok(()) if own => return cleared(json!({"ok": true})),
                 Ok(()) => ok(),
                 Err(e) => fail(e, false),
             }

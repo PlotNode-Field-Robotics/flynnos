@@ -996,9 +996,8 @@ where
     ///   are their own append-only batch, so a list of comments may not mix
     ///   with other ops.
     ///
-    /// `reason` is taken on `tag`/`untag` (recorded, as KR-001 asks when the
-    /// owner set the tags) and refused on a capture, which changes nothing
-    /// that exists. Anything else is refused `not_supported` at its op, with the fix
+    /// `reason` is taken on any op (recorded, as plan does; KR-001 asks for
+    /// one on a tag of an owner-set list). Anything else is refused `not_supported` at its op, with the fix
     /// "plan, then apply". Inside it is the same engine call as plan then
     /// apply: caps and plugin ops, the planner, CLU at plan and again under
     /// the writer lock, one DISC batch, the same idempotency and journal.
@@ -1104,19 +1103,6 @@ where
                 // what it stands for is checked again once parsed below
                 n => self.append_only_op(n),
             };
-            // a reason belongs to a change of something that exists (a tag
-            // on an owner-set list needs one, KR-001); a capture makes a new
-            // item, so a reason on it is refused rather than dropped
-            if ok && matches!(name, "capture" | "create") && has("reason") {
-                problems.push(
-                    Problem::new(
-                        format!("/ops/{i}/reason"),
-                        "invalid_argument",
-                        "a capture makes a new item and takes no reason; reason goes on tag or untag",
-                    )
-                    .fix("drop reason from this op"),
-                );
-            }
             if !ok {
                 problems.push(
                     Problem::new(

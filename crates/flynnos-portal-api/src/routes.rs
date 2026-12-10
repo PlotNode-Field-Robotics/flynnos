@@ -134,7 +134,9 @@ pub struct ApiState {
     pub(crate) gate: Arc<dyn Gate>,
     /// The sign-in service behind the gate, when there is one.
     pub(crate) auth: Option<Arc<PortalAuth>>,
-    commands: Arc<dyn Commands>,
+    pub(crate) commands: Arc<dyn Commands>,
+    /// The item index behind `GET /api/v1/index` (`None`: 501 after the gate).
+    pub(crate) index: Option<Arc<dyn crate::find::ItemIndex>>,
     hub: Arc<Hub>,
     build: BuildInfo,
     streams: Arc<Semaphore>,
@@ -158,6 +160,7 @@ impl ApiState {
             gate,
             auth: None,
             commands: Arc::new(NoCommands),
+            index: None,
             hub,
             build,
             streams: Arc::new(Semaphore::new(MAX_STREAMS)),
@@ -183,6 +186,12 @@ impl ApiState {
     /// command route answers 501 after the gate and the shape check.
     pub fn with_commands(mut self, commands: Arc<dyn Commands>) -> ApiState {
         self.commands = commands;
+        self
+    }
+
+    /// Where `GET /api/v1/index` reads the compact item index from.
+    pub fn with_index(mut self, index: Arc<dyn crate::find::ItemIndex>) -> ApiState {
+        self.index = Some(index);
         self
     }
 
@@ -228,6 +237,9 @@ pub fn router(state: ApiState) -> Router {
         // not a 405 with an `Allow` header that would name it: the handler
         // itself tells the methods apart (a method router adds `Allow`)
         .route("/api/v1/command", any(command))
+        // find and capture (stage 4): same gate, same page rules
+        .route("/api/v1/index", any(crate::find::index))
+        .route("/api/v1/capture", any(crate::find::capture))
         .route("/api/v1", any(gated_unknown))
         .route("/api/v1/{*rest}", any(api_rest))
         .route("/events", get(events))
@@ -264,8 +276,10 @@ async fn api_rest(State(s): State<ApiState>, req: Request) -> Response {
 }
 
 /// The gate's answer for a request: the person, or the refusal to send.
-fn admit(s: &ApiState, headers: &HeaderMap) -> Result<Access, Response> {
-    s.gate.check(headers).map_err(|d| d.into_response())
+pub(crate) async fn admit(s: &ApiState, headers: &HeaderMap) -> Result<Access, Response> {
+    crate::gate::check_blocking(&s.gate, headers, true)
+        .await
+        .map_err(|d| d.into_response())
 }
 
 async fn health() -> Response {
@@ -297,7 +311,7 @@ async fn build(State(s): State<ApiState>, headers: HeaderMap) -> Response {
 /// Any other `/api/v1` path or method. Signed out it is 401 whether or not
 /// the route exists, so the answer teaches nothing.
 pub(crate) async fn gated_unknown(State(s): State<ApiState>, req: Request) -> Response {
-    match admit(&s, req.headers()) {
+    match admit(&s, req.headers()).await {
         Err(r) => r,
         Ok(a) => with_cookie(
             reply(StatusCode::NOT_FOUND, json!({"error": "not_found"})),
@@ -316,7 +330,7 @@ async fn command(State(s): State<ApiState>, req: Request) -> Response {
         return gated_unknown(State(s), req).await;
     }
     // the gate first: a signed-out caller's body is never read
-    let access = match admit(&s, req.headers()) {
+    let access = match admit(&s, req.headers()).await {
         Ok(a) => a,
         Err(r) => return r,
     };
@@ -378,7 +392,7 @@ fn resync(head: u64) -> Event {
 
 /// `GET /events`: the change stream.
 async fn events(State(s): State<ApiState>, headers: HeaderMap) -> Response {
-    let access = match admit(&s, &headers) {
+    let access = match admit(&s, &headers).await {
         Ok(a) => a,
         Err(r) => return r,
     };
@@ -477,7 +491,7 @@ async fn pump(
             _ = &mut end => return,
             _ = tx.closed() => return,
             // the session may have ended (signed out, revoked, idle): stop
-            _ = tick.tick() => recheck.gate.check(&recheck.headers).is_ok(),
+            _ = tick.tick() => crate::gate::check_blocking(&recheck.gate, &recheck.headers, false).await.is_ok(),
             r = rx.recv() => match r {
                 Ok(e) if e.ord <= skip => true,
                 Ok(e) => send(&tx, changed(&e.notice)).await,

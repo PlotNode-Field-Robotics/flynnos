@@ -41,7 +41,7 @@
     </ul>
     <Empty
       title="Nothing else to show yet"
-      why="Your day appears here once you can sign in. Sign-in is not built yet, so this page shows only the state of the door."
+      why="Your day appears here when the data routes are built. Until then this page shows only the state of the door and of your sign-in."
     />
   </div>
 </div>

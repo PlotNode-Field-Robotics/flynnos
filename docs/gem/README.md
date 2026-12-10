@@ -17,6 +17,7 @@ GEM is FlynnOS's help system (design: `docs/design/ui.md` section 6). This folde
 | `cli` | `flynnosd` command and flag, `flynnos-mcp` flag | `flynnosd::cli::{COMMANDS, FLAGS}`, `flynnos_mcp::cli::FLAGS` (each with its help text) |
 | `ui-action`, `ui-screen`, `ui-lens` | UI action (with its keys), screen, lens | `flynnos_ui_core::Model` registry plus the installed lenses |
 | `config-key` | config key | `flynnosd::config::KEYS`, `flynnos_config::gem::KEYS`, `portal_live::config::{CONNECTOR_KEYS, TERMINAL_KEYS}` (each with type and default) |
+| `web-screen` | Portal web screen (an address in the app) | `gem_check::surface::WEB_SCREENS`, kept equal to `PATHS` in `web/src/lib/router.svelte.ts` by a test |
 
 A thing the code does not yet list anywhere (device plugins and their ops, `[ssh]`, `[[device]]`: design only in `docs/design/devices.md`) is not checked until its registry exists. When you add a registry-less thing, add it to a registry list with a unit test that keeps the list true to the parser, like the lists above.
 

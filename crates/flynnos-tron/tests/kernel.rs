@@ -59,9 +59,14 @@ fn flag(_: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
 }
 
 fn plugins() -> Plugins {
+    plugins_from(TestSchema::default())
+}
+
+/// The test plugins over `base` (the default, or one with quick capture on).
+fn plugins_from(base: TestSchema) -> Plugins {
     let mut b = Plugins::builder();
     b.add(Plugin {
-        schema: Arc::new(TestSchema::default()),
+        schema: Arc::new(base),
         ops: vec![],
         rules: RulePack::default(),
     })
@@ -100,9 +105,16 @@ fn boot<S: disc::Store>(s: S) -> Tron<S>
 where
     S::Error: std::fmt::Debug,
 {
+    boot_with(s, plugins())
+}
+
+fn boot_with<S: disc::Store>(s: S, plugins: Plugins) -> Tron<S>
+where
+    S::Error: std::fmt::Debug,
+{
     Tron::boot(
         s,
-        plugins(),
+        plugins,
         TronConfig {
             owner_verifier: Some(Arc::new(TestVerifier)),
             exporter: None,
@@ -658,4 +670,38 @@ fn a_stuck_random_source_refuses_a_plan_instead_of_hanging() {
         .unwrap_err();
     assert_eq!(e.problems.len(), 1);
     assert_eq!(e.problems[0].code, "unavailable");
+}
+
+#[test]
+fn inline_apply_records_a_reason_on_capture_and_create() {
+    // capture needs a model with a capture kind: the test schema's, turned on
+    let t = boot_with(
+        MemStore::new(),
+        plugins_from(TestSchema::default().with_capture()),
+    );
+    seed(&t);
+    let a = Principal::mcp("a", "s");
+    let ops = json!([{"op": "capture", "title": "an idea", "reason": "asked in chat"}]);
+    let made = match t.apply_inline(&a, &ops, "inline-why-1").unwrap() {
+        Done::Applied(c) => c.committed.created[0].0,
+        other => panic!("{other:?}"),
+    };
+    t.reader().read(|v, _| {
+        let j = v.journal.values().last().unwrap();
+        assert_eq!(j.blob["reasons"]["0"], "asked in chat");
+    });
+    // and it is what history shows for the new item
+    let shown = t.reader().read(|v, _| {
+        let rc = v.items[&made].history.last().unwrap().meta.rc;
+        flynnos_items::store::reasons_of(&v.journal[&rc].blob, made)
+    });
+    assert_eq!(shown, vec!["asked in chat"]);
+    // a blank reason is still refused, at the op's reason
+    let bad = json!([{"op": "capture", "title": "another", "reason": "  "}]);
+    match t.apply_inline(&a, &bad, "inline-why-2") {
+        Err(flynnos_tron::ApplyErr::Refused(r)) => {
+            assert_eq!(r.problems[0].path, "/ops/0/reason")
+        }
+        _ => panic!("blank reason should be refused"),
+    }
 }

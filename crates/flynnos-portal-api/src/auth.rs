@@ -26,6 +26,7 @@
 //!    `Unavailable` (503); it never reads as "no sessions, no passkeys".
 
 use crate::gate::{Access, Denied, Gate};
+use flynnos_auth::portal_session::DAY_MS;
 use flynnos_auth::portal_session::security::{self, SecurityPage};
 use flynnos_auth::portal_session::{
     AssertionAnswer, LinkKind, OwnerPath, Portal, PortalConfig, PortalError, PortalPrincipal,
@@ -54,6 +55,11 @@ pub fn system_clock() -> Clock {
             .unwrap_or(0)
     })
 }
+
+/// The age past which no session lives, whatever its use (days). A suggestion
+/// for Flynn to confirm or change, not a decision: the idle limit alone lets a
+/// session that is used every month live forever.
+pub const DEFAULT_ABSOLUTE_DAYS: u32 = 90;
 
 /// Re-checks kept at most this many at once (one per live session anyway).
 const MAX_PROOFS: usize = 64;
@@ -125,13 +131,22 @@ impl PortalAuth {
     pub fn for_host(dir: AuthDir, host: &str, audit: Audit) -> Result<PortalAuth, String> {
         let rp = RelyingParty::new(host, &format!("https://{host}"))
             .map_err(|e| format!("{host} cannot be the sign-in host: {e}"))?;
+        let mut cfg = PortalConfig::new(rp);
+        // A suggestion, not a decision: whatever the idle limit, no session
+        // lives past this age and the person signs in again.
+        cfg.absolute_ms = Some(i64::from(DEFAULT_ABSOLUTE_DAYS) * DAY_MS);
         Ok(PortalAuth::new(
             dir,
-            PortalConfig::new(rp),
+            cfg,
             Arc::new(flynnos_auth::OsRng),
             system_clock(),
             audit,
         ))
+    }
+
+    /// The absolute session age in force, in milliseconds.
+    pub fn absolute_ms(&self) -> Option<i64> {
+        lock(&self.portal).config().absolute_ms
     }
 
     pub fn rp(&self) -> &RelyingParty {
@@ -434,6 +449,18 @@ fn creds_of(headers: &HeaderMap) -> (Option<String>, Option<String>) {
 
 impl Gate for PortalAuth {
     fn check(&self, headers: &HeaderMap) -> Result<Access, Denied> {
+        self.gate(headers, true)
+    }
+
+    fn peek(&self, headers: &HeaderMap) -> Result<Access, Denied> {
+        self.gate(headers, false)
+    }
+}
+
+impl PortalAuth {
+    /// The one check behind [`Gate::check`] and [`Gate::peek`]; `touch` false
+    /// never writes the store and never asks for a renewing cookie.
+    fn gate(&self, headers: &HeaderMap, touch: bool) -> Result<Access, Denied> {
         let (cookie, auth) = creds_of(headers);
         let creds = RequestCreds {
             cookie: cookie.as_deref(),
@@ -446,7 +473,7 @@ impl Gate for PortalAuth {
             .authenticate(&st, &creds, now)
             .map_err(Denied::SignIn)?;
         let mut set_cookie = None;
-        if a.touch {
+        if touch && a.touch {
             // slide the idle limit and re-send the cookie; a failed write is
             // not a failed request, the next one tries again
             let sid = a.principal.session_id().to_string();

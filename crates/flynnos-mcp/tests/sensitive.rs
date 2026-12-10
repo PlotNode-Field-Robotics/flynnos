@@ -412,7 +412,8 @@ fn brief_more_then_history_returns_the_whole_young_ledger() {
     assert!(!err);
     let (sc, _, _) = call(&c, "brief", json!({"limit": 5}));
     assert_eq!(sc["changes"]["total"], 15, "{sc}");
-    let more = &sc["changes"]["more"];
+    assert_eq!(sc["changes"]["more"], true);
+    let more = &sc["changes"]["more_call"];
     assert_eq!(more["tool"], "history");
     assert!(more["arguments"].get("since").is_none(), "{more}");
     let (h, err, _) = call(&c, "history", more["arguments"].clone());

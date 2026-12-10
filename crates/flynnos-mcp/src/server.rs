@@ -5,9 +5,11 @@ use flynnos_items::model::Actor;
 use rmcp::{
     ServerHandler,
     model::{
-        CallToolRequestParams, CallToolResponse, ErrorData, ListResourceTemplatesResult,
-        ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse,
+        CallToolRequestParams, CallToolResponse, ErrorData, GetSkillRequestParams, GetSkillResult,
+        ListResourceTemplatesResult, ListSkillsResult, ListToolsResult, MetaObject,
+        PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse,
         ReadResourceResult, ResourceContents, ResourceTemplate, ServerCapabilities, ServerConfig,
+        Skill, SkillFrontmatter, SkillResource, SkillResources,
     },
     service::{MaybeSendFuture, RequestContext, RoleServer},
 };
@@ -84,6 +86,35 @@ pub fn ident_in(default: &Option<Actor>, door: Door, ext: &rmcp::model::Extensio
     }
 }
 
+/// A served procedure as the skills extension's entry: `SKILL.md`'s URI,
+/// its front matter, and every file with its `sha256:` digest and size.
+/// `_meta` carries the FlynnOS digest, version and record, so a client can
+/// pin the version with `get @skill/<name>@<digest>`.
+fn to_skill(e: &crate::skills::SkillEntry) -> Skill {
+    use crate::skills::skill_uri;
+    let files = e
+        .files
+        .iter()
+        .map(|f| {
+            SkillResource::new(
+                skill_uri(&e.name, &f.path),
+                format!("sha256:{}", f.sha256),
+                f.size,
+            )
+        })
+        .collect();
+    let mut meta = serde_json::Map::new();
+    meta.insert("io.flynnos/digest".into(), e.digest.clone().into());
+    meta.insert("io.flynnos/version".into(), e.version.into());
+    meta.insert("io.flynnos/record".into(), e.record.clone().into());
+    Skill::new(
+        skill_uri(&e.name, crate::skills::SKILL_FILE_NAME),
+        SkillFrontmatter::new(e.name.clone(), e.description.clone()),
+        SkillResources::Files(files),
+    )
+    .with_meta(MetaObject(meta))
+}
+
 impl<S> ServerHandler for FlynnServer<S>
 where
     S: disc::Store + Send + 'static,
@@ -94,6 +125,8 @@ where
             ServerCapabilities::builder()
                 .enable_tools()
                 .enable_resources()
+                // SEP-2640 (FT-171): skills/list per key, skills/get by URI
+                .enable_skills()
                 .build(),
         );
         info.server_info.name = "flynnos-mcp".into();
@@ -169,6 +202,75 @@ where
         }
     }
 
+    /// `skills/list` (FT-171): the listed procedures (the same for every
+    /// key, F-074), each with its manifest (sha256 and size per
+    /// file, which the client checks).
+    fn list_skills(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<ListSkillsResult, ErrorData>> + MaybeSendFuture + '_ {
+        let who = ident_in(
+            &self.core.cfg.default_actor,
+            self.core.door,
+            &context.extensions,
+        );
+        let core = self.core.clone();
+        async move {
+            let list = tokio::task::spawn_blocking(move || core.skills_list(&who))
+                .await
+                .map_err(|_| {
+                    ErrorData::internal_error("the list failed inside the server", None)
+                })?;
+            Ok(ListSkillsResult::with_all_items(
+                list.iter().map(to_skill).collect(),
+            ))
+        }
+    }
+
+    /// `skills/get`: any current procedure by the URI of its `SKILL.md`,
+    /// listed or not (runbooks load here).
+    fn get_skill(
+        &self,
+        request: GetSkillRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<GetSkillResult, ErrorData>> + MaybeSendFuture + '_ {
+        let who = ident_in(
+            &self.core.cfg.default_actor,
+            self.core.door,
+            &context.extensions,
+        );
+        let core = self.core.clone();
+        async move {
+            let uri = request.uri;
+            let name = match crate::skills::parse_skill_uri(&uri) {
+                Some((n, crate::skills::SKILL_FILE_NAME)) => n.to_owned(),
+                _ => {
+                    return Err(ErrorData::invalid_params(
+                        "not a skill URI: skill://<name>/SKILL.md",
+                        Some(serde_json::json!({"uri": uri})),
+                    ));
+                }
+            };
+            let r = tokio::task::spawn_blocking(move || core.skills_get(&name, &who))
+                .await
+                .map_err(|_| {
+                    ErrorData::internal_error("the read failed inside the server", None)
+                })?;
+            match r {
+                Ok(e) => Ok(GetSkillResult::new(to_skill(&e))),
+                Err(crate::skills::SkillMiss::NotPermitted) => Err(ErrorData::invalid_request(
+                    "this connection's grant does not include read",
+                    None,
+                )),
+                Err(crate::skills::SkillMiss::NotServed(why)) => Err(ErrorData::invalid_params(
+                    format!("no skill is served at {uri}: {why}"),
+                    Some(serde_json::json!({"uri": uri})),
+                )),
+            }
+        }
+    }
+
     /// One template: the stored files (`flynn://blob/sha256:<hex>`, the
     /// `resource_link`s `get` returns). Nothing is listed one by one.
     fn list_resource_templates(
@@ -220,6 +322,8 @@ where
                 if request.uri.starts_with(crate::gate::CARD_URI) {
                     core.read_card(&request.uri, &who)
                         .map(|t| ("application/json".to_owned(), t.into_bytes()))
+                } else if request.uri.starts_with(crate::skills::SKILL_SCHEME) {
+                    core.read_skill_file(&request.uri, &who)
                 } else if request.uri.starts_with("flynn://view/") {
                     core.read_view_page(&request.uri, &who)
                 } else {
@@ -231,6 +335,15 @@ where
             match r {
                 Ok((mime, bytes)) if uri.starts_with(crate::gate::CARD_URI) => {
                     let text = String::from_utf8(bytes).unwrap_or_default();
+                    Ok(ReadResourceResult::new(vec![
+                        ResourceContents::text(text, uri).with_mime_type(mime),
+                    ])
+                    .into())
+                }
+                Ok((mime, bytes)) if uri.starts_with(crate::skills::SKILL_SCHEME) => {
+                    // checked UTF-8 text when it was served
+                    let text = String::from_utf8(bytes)
+                        .map_err(|_| ErrorData::internal_error("a skill file is not text", None))?;
                     Ok(ReadResourceResult::new(vec![
                         ResourceContents::text(text, uri).with_mime_type(mime),
                     ])
