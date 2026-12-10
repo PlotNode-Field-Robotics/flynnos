@@ -620,10 +620,26 @@ fn apply_without_a_plan_takes_only_merge_safe_ops() {
         .unwrap();
     assert!(matches!(done, Done::Applied(_)));
     assert_eq!(t.item(&task).fields["tags"], json!(["garage"]));
-    // reason: refused on a capture, recorded on a tag
-    let r = refused(json!([{"op":"capture","subject":"x","reason":"because"}]));
-    assert_eq!(codes(&r), ["invalid_argument"]);
-    assert_eq!(r.problems[0].path, "/ops/0/reason");
+    // reason: recorded on a capture (shown in the item's history) and on a tag
+    let done = t
+        .tron
+        .apply_inline(
+            &a,
+            &json!([{"op":"capture","subject":"why","reason":"because"}]),
+            &t.key(),
+        )
+        .unwrap();
+    assert!(matches!(done, Done::Applied(_)));
+    let seen = t.tron.reader().read(|v, _| {
+        let (id, it) = v
+            .items
+            .iter()
+            .find(|(_, it)| it.fields["subject"] == json!("why"))
+            .unwrap();
+        let rc = it.history.last().unwrap().meta.rc;
+        flynnos_items::store::reasons_of(&v.journal[&rc].blob, *id)
+    });
+    assert_eq!(seen, vec!["because"]);
     let done = t
         .tron
         .apply_inline(

@@ -30,7 +30,7 @@ Detail kept off the tool description to fit the token budget: `where` selects it
 
 Preview ids: each create row in `preview` has `would_assign` (for example `FT-41`) with `advisory: true`: the id it would get if applied now. Another writer may take it first; `apply` re-checks and, if any moved, lists them in `data.would_assign_moved` as `{was, now}`.
 
-Per-op `reason`: every op may carry `"reason":"why"` (1 to 500 characters), kept in the item's history next to the change. `apply` with inline ops (no plan) refuses a reason on a capture or create. Example: `{"op":"update","id":"FT-5","expected_version":"v:2","set":{"status":"doing"},"reason":"started the bench test"}`. The importer sets `import: <source path>` on its ops.
+Per-op `reason`: every op may carry `"reason":"why"` (1 to 500 characters), kept in the item's history next to the change. Inline `apply` (no plan) takes it on capture and create too. Example: `{"op":"update","id":"FT-5","expected_version":"v:2","set":{"status":"doing"},"reason":"started the bench test"}`. The importer sets `import: <source path>` on its ops.
 
 Limits: one plan may hold at most 50 creates and 100 links (captures and merge-safe creates count only against the 200-op limit). Past either, the plan is refused with one problem at `/ops` carrying `limit: {creates: 50, links: 100}` and `got: {creates: n, links: m}`; its fix says to split the batch.
 
