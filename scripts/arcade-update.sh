@@ -63,7 +63,7 @@ STATUS_TRIES=${STATUS_TRIES:-10}
 WEB=${WEB:-1}
 WEB_ROOT=${WEB_ROOT:-/srv/flynnos-portal}
 WEB_KEEP=${WEB_KEEP:-4}
-BINS="flynnosd flynnos-mcp flynnos-preview flynnos-previewd flynnos-copy flynnos-periscope flynnos"
+BINS="flynnosd flynnos-mcp flynnos-preview flynnos-previewd flynnos-copy flynnos-periscope flynnos-resolver flynnos"
 # The one libpdfium build ARCADE runs: bblanchon/pdfium-binaries chromium/8193
 # (linux-arm64) lib/libpdfium.so. Same pin as arcade-build.yml and
 # flynnos-platform (PDFIUM_SHA256, which `flynnosd install` checks).
@@ -280,6 +280,10 @@ fi
 # PERISCOPE (its own unit, installed by hand) runs the new binary from now
 if systemctl cat flynnos-periscope.service > /dev/null 2>&1; then
   sudo systemctl try-restart flynnos-periscope.service || err "note: flynnos-periscope.service did not restart"
+fi
+# the offline resolver (its own unit, installed by hand, off until configured)
+if systemctl cat flynnos-resolver.service > /dev/null 2>&1; then
+  sudo systemctl try-restart flynnos-resolver.service || err "note: flynnos-resolver.service did not restart"
 fi
 # the preview service (socket-activated) picks up the new worker and library
 # on its next start; restart it now if it is running

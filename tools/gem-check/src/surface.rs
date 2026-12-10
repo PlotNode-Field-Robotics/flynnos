@@ -359,6 +359,14 @@ fn cli(v: &mut Vec<Item>) {
             format!("flynnos-periscope command: {synopsis} | {help}"),
         ));
     }
+    for (name, synopsis, help) in flynnos_resolver::COMMANDS {
+        v.push(Item::new(
+            "cli",
+            format!("flynnos-resolver {name}"),
+            format!("flynnos-resolver {synopsis}"),
+            format!("flynnos-resolver command: {synopsis} | {help}"),
+        ));
+    }
     for (name, synopsis, help) in flynnos_anchor::COMMANDS {
         v.push(Item::new(
             "cli",
@@ -592,5 +600,9 @@ fn config(v: &mut Vec<Item>) {
     // the flynnos-periscope service's own config file (`[webhook]`, FT-181)
     for (k, what) in flynnos_periscope::WEBHOOK_KEYS {
         add("periscope", format!("webhook.{k}"), what);
+    }
+    // the flynnos-resolver service's own config file (`[resolver]`, FT-242)
+    for (k, what) in flynnos_resolver::KEYS {
+        add("resolver", (*k).to_string(), what);
     }
 }
