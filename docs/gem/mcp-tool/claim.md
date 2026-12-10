@@ -24,3 +24,5 @@ Every result of every tool ends with a separate last text block, the drift foote
 The same `idempotency_key` returns the same token while the lease lives; that memory is lost when the server restarts. A lapsed lease that someone else took is refused as `stale_generation`.
 
 Lock refusals (FT-386): a `locked` problem in `error.problems` carries `holder`, `session`, `claim` (`cl-N`), `expires_ms`, `t_local` and `seconds_left` as fields; `error.held_by` (the first lock) appears only for `locked`. A refusal by a rule lists the rule ids in `error.rules`, never in `held_by`.
+
+The result carries a write receipt in `data.receipt` (seq range, full record hash, tree size, checkpoint reference); see `apply`.

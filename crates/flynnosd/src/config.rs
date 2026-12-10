@@ -23,6 +23,7 @@
 //! listen = "127.0.0.1:8790"         # loopback only
 //! public_url = "https://mcp.example"
 //! grant_max_days = 365              # absolute grant lifetime; 0 = none
+//! profile = "full"                  # full | scoped (reads, comment, capture only)
 //!
 //! [[remote.client]]                 # one per client app
 //! client_id = "https://…"           # the exact CIMD URL
@@ -224,7 +225,21 @@ pub struct Remote {
     pub listen: SocketAddr,
     pub public_url: String,
     pub grant_max_days: u32,
+    /// What tools the remote door offers (`remote.profile`, FT-138).
+    pub profile: RemoteProfile,
     pub clients: Vec<ClientConfig>,
+}
+
+/// `remote.profile`: the tool set behind the remote door.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RemoteProfile {
+    /// Every tool the grant's scopes allow (the behaviour before the key
+    /// existed, and the default).
+    #[default]
+    Full,
+    /// Reads, `comment` and `apply` with capture ops only; the rest is on
+    /// the SSH door.
+    Scoped,
 }
 
 impl Remote {
@@ -284,6 +299,7 @@ verify_on_start = true     # replay the whole hash chain at start
 # listen = \"127.0.0.1:8790\"          # loopback only; the tunnel connects here
 # public_url = \"https://mcp.example\"
 # grant_max_days = 365
+# profile = \"full\"                    # full | scoped: scoped offers reads, comment and capture only
 #
 # [up]                               # the Up checker (docs/design/plugins.md)
 # interval_s = 30                    # 30..60
@@ -639,6 +655,11 @@ fn remote(mut t: toml::Table) -> Result<Remote, ConfigError> {
             ));
         }
     };
+    let profile = match string(&mut t, "profile", "remote.profile")?.as_deref() {
+        None | Some("full") => RemoteProfile::Full,
+        Some("scoped") => RemoteProfile::Scoped,
+        Some(_) => return Err(invalid("remote.profile", "full or scoped")),
+    };
     let clients = match t.remove("client") {
         None => vec![],
         Some(toml::Value::Array(a)) => a
@@ -657,6 +678,7 @@ fn remote(mut t: toml::Table) -> Result<Remote, ConfigError> {
         listen,
         public_url,
         grant_max_days,
+        profile,
         clients,
     };
     r.engine()
@@ -1528,6 +1550,23 @@ enabled = false
             e.client("https://cli.example/oauth/client.json").is_none(),
             "disabled"
         );
+    }
+
+    #[test]
+    fn remote_profile_defaults_to_full_and_takes_scoped() {
+        let with = |extra: &str| {
+            Config::parse(&REMOTE.replace("[remote]\n", &format!("[remote]\n{extra}\n")))
+        };
+        let profile = |extra: &str| with(extra).unwrap().remote.unwrap().profile;
+        assert_eq!(profile(""), RemoteProfile::Full);
+        assert_eq!(profile("profile = \"full\""), RemoteProfile::Full);
+        assert_eq!(profile("profile = \"scoped\""), RemoteProfile::Scoped);
+        for bad in ["profile = \"narrow\"", "profile = true", "profile = \"\""] {
+            assert!(
+                matches!(with(bad), Err(ConfigError::Invalid { .. })),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

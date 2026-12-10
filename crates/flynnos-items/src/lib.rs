@@ -19,6 +19,7 @@ pub mod model;
 pub mod plan;
 pub mod query;
 pub mod rec;
+pub mod receipt;
 pub mod registry;
 pub mod schema;
 pub mod store;

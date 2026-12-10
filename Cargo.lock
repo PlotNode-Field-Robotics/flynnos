@@ -1298,6 +1298,7 @@ dependencies = [
  "flynnos-items",
  "flynnos-links",
  "flynnos-mcp",
+ "flynnos-periscope",
  "flynnos-platform",
  "flynnos-portal-api",
  "flynnos-preview",
