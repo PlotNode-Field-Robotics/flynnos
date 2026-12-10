@@ -491,6 +491,11 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
         "/security",
         "Passkeys, signed-in devices and agent tokens; revoke; sign out",
     ),
+    (
+        "item",
+        "/i/<id>",
+        "Item page: one item at a permanent address, with who made it, its connections and its history",
+    ),
 ];
 
 fn web_screens(v: &mut Vec<Item>) {

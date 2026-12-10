@@ -1292,6 +1292,7 @@ dependencies = [
  "flynnos-ha-export",
  "flynnos-ha-read",
  "flynnos-items",
+ "flynnos-links",
  "flynnos-mcp",
  "flynnos-platform",
  "flynnos-portal-api",
