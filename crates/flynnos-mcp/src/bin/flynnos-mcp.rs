@@ -289,6 +289,9 @@ async fn main() {
     if o.hub {
         run_hub(&o).await;
     }
+    if let Some(verb) = o.shortcut {
+        run_shortcut(o, verb).await;
+    }
     let r = match &o.data {
         None => serve(MemStore::new(), &o).await,
         Some(p) if o.http.is_none() => {
@@ -313,10 +316,10 @@ async fn main() {
 /// How long a started hub stays up with no client, unless `--hub-idle`.
 const DEFAULT_HUB_IDLE_SECS: u64 = 60;
 
-/// stdio with `--data`: forward to the ledger's shared service, starting it
-/// when none is running. Never returns.
-async fn run_client(o: &Opts, ledger: std::path::PathBuf) -> ! {
-    use flynnos_mcp::hub::{self, ClientOptions, Hello};
+/// How a client of the ledger's shared service connects: its hello and how to
+/// start the service when none is running.
+fn client_options(o: &Opts, ledger: std::path::PathBuf) -> flynnos_mcp::hub::ClientOptions {
+    use flynnos_mcp::hub::{ClientOptions, Hello};
     let exe = std::env::current_exe().unwrap_or_else(|e| {
         die(&format!(
             "cannot find this program to start the ledger service: {e}"
@@ -367,7 +370,7 @@ async fn run_client(o: &Opts, ledger: std::path::PathBuf) -> ! {
         }
         _ => None,
     };
-    let opts = ClientOptions {
+    ClientOptions {
         ledger,
         hello: Hello {
             agent: o.agent.clone(),
@@ -381,7 +384,14 @@ async fn run_client(o: &Opts, ledger: std::path::PathBuf) -> ! {
         },
         start: Some((exe, args)),
         patience: std::time::Duration::from_secs(30),
-    };
+    }
+}
+
+/// stdio with `--data`: forward to the ledger's shared service, starting it
+/// when none is running. Never returns.
+async fn run_client(o: &Opts, ledger: std::path::PathBuf) -> ! {
+    use flynnos_mcp::hub;
+    let opts = client_options(o, ledger);
     if let Err(e) = hub::preflight(&opts.ledger) {
         die(&e);
     }
@@ -392,6 +402,92 @@ async fn run_client(o: &Opts, ledger: std::path::PathBuf) -> ! {
     match hub::proxy(opts).await {
         Ok(()) => std::process::exit(0),
         Err(e) => die(&e),
+    }
+}
+
+/// `--shortcut card|capture` (FT-208): one fixed verb for an iPhone Shortcut.
+/// Prints the card or the new id on stdout and nothing else; a refusal is one
+/// line on stderr and exit code 2 (bad input or a verb this key does not run)
+/// or 1 (the service could not do it). Never returns.
+async fn run_shortcut(mut o: Opts, verb: flynnos_mcp::shortcut::Verb) -> ! {
+    use flynnos_mcp::{hub, shortcut};
+    use std::time::Duration;
+    // The only thing read from the SSH command is a check that it names this
+    // key's verb (or nothing); it is never an argument.
+    if let Err(e) =
+        shortcut::check_original(verb, std::env::var_os("SSH_ORIGINAL_COMMAND").as_deref())
+    {
+        eprintln!("{e}");
+        std::process::exit(2);
+    }
+    // capture: the one line, checked before anything is connected
+    let line = match verb {
+        shortcut::Verb::Card => None,
+        shortcut::Verb::Capture => {
+            let raw = shortcut::read_bounded(tokio::io::stdin())
+                .await
+                .unwrap_or_else(|e| {
+                    eprintln!("{e}");
+                    std::process::exit(2)
+                });
+            match shortcut::check_line(&raw) {
+                Ok(l) => Some(l),
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(2)
+                }
+            }
+        }
+    };
+    let ledger = match o.data.as_deref().map(std::path::absolute) {
+        Some(Ok(p)) => p,
+        _ => die("--data is not a usable path"),
+    };
+    // the door is the verb's, whatever else was asked
+    o.allow = Some(verb.allow());
+    o.read_only = verb.read_only() || o.read_only;
+    o.human = false;
+    o.session = format!("shortcut-{}-{}", verb.as_str(), std::process::id());
+    o.session_set = true;
+    let opts = client_options(&o, ledger);
+    // stdout is the answer and stderr is shown only on failure: no chatter
+    hub::quiet();
+    if let Err(e) = hub::preflight(&opts.ledger) {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let key = line
+        .as_deref()
+        .map(|l| shortcut::capture_key(l, now))
+        .unwrap_or_default();
+    let run = async {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let conn = hub::connect(&opts).await?;
+        let (rd, mut wr) = conn.stream.into_split();
+        let mut rd = BufReader::new(rd).lines();
+        shortcut::exchange(verb, line.as_deref(), &key, &mut rd, &mut wr).await
+    };
+    match tokio::time::timeout(Duration::from_secs(shortcut::TIMEOUT_SECS), run).await {
+        Ok(Ok(out)) => {
+            use std::io::Write;
+            let mut so = std::io::stdout().lock();
+            let _ = writeln!(so, "{out}");
+            let _ = so.flush();
+            std::process::exit(0)
+        }
+        Ok(Err(e)) => {
+            eprintln!("{e}");
+            std::process::exit(1)
+        }
+        Err(_) => {
+            eprintln!(
+                "the ledger service did not answer in time; nothing is known to have been filed"
+            );
+            std::process::exit(1)
+        }
     }
 }
 

@@ -531,3 +531,76 @@ fn a_chatty_peer_cannot_hold_setup_open_or_block_shutdown() {
     let _ = server.join();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_meter_entity_is_subscribed_and_read_and_nothing_new_is_sent() {
+    const ENTITY: &str = "sensor.example_runtime";
+    let dir = tmp("meter");
+    let tok = token_file(&dir);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let (_keep, rel) = channel::<()>();
+    let server = {
+        let seen = seen.clone();
+        std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            serve_one(
+                s,
+                &seen,
+                true,
+                json!({"a": {
+                    "sensor.example_runtime": {"s": "104.5", "a": {"unit_of_measurement": "h"}},
+                    "sensor.other": {"s": "7", "a": {}},
+                    "switch.garage_door": {"s": "on", "a": {}}
+                }}),
+                Some(&rel),
+            );
+        })
+    };
+    // a meter and no tile: the meter's entity is the whole allowlist
+    let c = parse(
+        format!(
+            "enabled = true\nhost = \"127.0.0.1\"\nport = {port}\ntoken_file = \"{}\"\n\
+             [[meter]]\nentity = \"{ENTITY}\"\nasset = \"AS-1\"\nmeter = \"runtime\"\n",
+            tok.display()
+        )
+        .parse::<toml::Table>()
+        .unwrap(),
+    )
+    .unwrap();
+    let tiles = Arc::new(Tiles::new(&c));
+    assert!(tiles.configured());
+    let host = TestHost::new();
+    let handles = start_with(&c, tiles.clone(), host.clone(), fast()).unwrap();
+    wait_for("a fresh meter value", || {
+        tiles.latest(ENTITY, host.now_ms()).is_some_and(|l| l.fresh)
+    });
+    let l = tiles.latest(ENTITY, host.now_ms()).unwrap();
+    assert_eq!(l.state, "104.5");
+    assert_eq!(l.unit.as_deref(), Some("h"));
+    // nothing else crossed, and no tile is made for the meter
+    assert!(tiles.latest("sensor.other", host.now_ms()).is_none());
+    assert!(tiles.latest("switch.garage_door", host.now_ms()).is_none());
+    assert_eq!(tiles.view(host.now_ms())["tiles"], json!([]));
+    wait_for("a ping", || {
+        seen.lock().unwrap().types.iter().any(|t| t == "ping")
+    });
+    stop(&host, handles);
+    drop(_keep);
+    server.join().unwrap();
+    let s = seen.lock().unwrap();
+    assert_eq!(s.token_ok, vec![true]);
+    assert_eq!(
+        s.subscribed,
+        vec![vec![ENTITY.to_string()]],
+        "the subscription is the meter's entity and nothing else"
+    );
+    for t in &s.types {
+        assert!(
+            ["auth", "subscribe_entities", "ping"].contains(&t.as_str()),
+            "sent {t}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

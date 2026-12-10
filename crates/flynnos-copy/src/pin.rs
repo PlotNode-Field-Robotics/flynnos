@@ -37,7 +37,7 @@ pub const PIN_FILE: &str = "flynnos-pin.json";
 /// Where Claude Code finds a project's skills.
 pub const SKILLS_DIR: &str = ".claude/skills";
 /// The most bytes asked for in one `get`.
-const MAX_BYTES: u64 = 200_000;
+pub(crate) const MAX_BYTES: u64 = 200_000;
 
 /// The command's GEM entries: name, synopsis, help.
 pub const COMMANDS: &[(&str, &str, &str)] = &[
@@ -66,17 +66,17 @@ pub struct Pinned {
 }
 
 impl Pinned {
-    fn manifest(&self) -> Manifest {
+    pub(crate) fn manifest(&self) -> Manifest {
         Manifest::new(&self.name, self.version, &self.focus_on, &self.files)
     }
 
-    fn to_json(&self) -> Value {
+    pub(crate) fn to_json(&self) -> Value {
         json!({"name": self.name, "version": self.version, "id": self.id,
             "digest": self.digest, "focus_on": self.focus_on,
             "files": self.files.iter().map(ManifestFile::to_json).collect::<Vec<_>>()})
     }
 
-    fn from_json(v: &Value) -> Result<Pinned, String> {
+    pub(crate) fn from_json(v: &Value) -> Result<Pinned, String> {
         let s = |k: &str| {
             v.get(k)
                 .and_then(Value::as_str)
@@ -110,7 +110,7 @@ impl Pinned {
 }
 
 /// One file's bytes against its manifest entry and the server's checks.
-fn check_bytes(p: &Pinned, f: &ManifestFile, bytes: &[u8]) -> Result<String, String> {
+pub(crate) fn check_bytes(p: &Pinned, f: &ManifestFile, bytes: &[u8]) -> Result<String, String> {
     if bytes.len() as u64 != f.size {
         return Err(format!(
             "{}/{}: {} bytes, the manifest says {}",
@@ -135,12 +135,12 @@ fn check_bytes(p: &Pinned, f: &ManifestFile, bytes: &[u8]) -> Result<String, Str
     Ok(text)
 }
 
-fn hex(b: &[u8]) -> String {
+pub(crate) fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 /// The digest of `p`'s manifest is the digest it names.
-fn digest_ok(p: &Pinned) -> Result<(), String> {
+pub(crate) fn digest_ok(p: &Pinned) -> Result<(), String> {
     let d = p.manifest().digest();
     if d == p.digest {
         Ok(())

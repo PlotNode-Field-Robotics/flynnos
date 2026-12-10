@@ -11,7 +11,7 @@ license.workspace = true
 # The HTTPS transport, the config file and the `flynnos-periscope` binary.
 # Off by default, so the core (and `brief`, which reads the saved state) stays
 # std + serde_json.
-service = ["dep:ureq", "dep:rustls", "dep:toml", "dep:libc", "dep:flynnos-copy"]
+service = ["dep:ureq", "dep:rustls", "dep:toml", "dep:libc", "dep:flynnos-copy", "dep:ring"]
 
 [[bin]]
 name = "flynnos-periscope"
@@ -38,6 +38,10 @@ ureq = { version = "3", default-features = false, features = ["rustls-no-provide
 # instead and hand it to ureq in src/https.rs. ring has C and assembly inside:
 # allowed with this written reason (F-051.4), as for eero-reader.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+# HMAC-SHA256 for the webhook signature (X-Hub-Signature-256), checked in
+# constant time by ring::hmac::verify. Not a new crate: ring is already in
+# the tree and in this binary as rustls's crypto provider (reason above).
+ring = { version = "0.17", default-features = false, optional = true }
 # geteuid(2): the token file must belong to the user running the service, and
 # std has no binding. Already in the tree through tokio.
 libc = { version = "0.2", optional = true }

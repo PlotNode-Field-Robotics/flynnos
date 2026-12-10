@@ -395,6 +395,19 @@ verify_on_start = true     # replay the whole hash chain at start
 # id = \"power\"
 # label = \"Power\"
 # entities = [\"sensor.battery_percent\", { id = \"sensor.solar_power\", label = \"Solar\" }]
+#
+# A run-time counter can become maintenance meter readings (\"hours nobody
+# typed\"): at most one reading per every_min, only a rise of at least step,
+# never a stale, unknown or lower value (a reset is for a person to record).
+# The asset and its meter must already exist. The entity joins the allowlist.
+# [[ha_read.meter]]
+# entity = \"sensor.example_runtime\"
+# asset = \"AS-1\"
+# meter = \"runtime\"
+# unit = \"h\"              # optional; must match the meter's unit
+# step = 1                  # smallest rise worth recording
+# every_min = 60            # 15 or more
+# scale = 1                 # Home Assistant's value times this is the meter's unit
 ";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1186,6 +1199,18 @@ mod tests {
                 } else {
                     format!("[[ha_read.tile]]\nid = \"a\"\n{key} = 0.5")
                 }
+            } else if let Some(key) = k.strip_prefix("ha_read.meter[].") {
+                // everything else valid, so an unread key reaches the leftovers check
+                let rest = [
+                    ("entity", "\"sensor.x\""),
+                    ("asset", "\"AS-1\""),
+                    ("meter", "\"runtime\""),
+                ]
+                .iter()
+                .filter(|(n, _)| *n != key)
+                .map(|(n, v)| format!("{n} = {v}\n"))
+                .collect::<String>();
+                format!("[[ha_read.meter]]\n{rest}{key} = 0.5")
             } else if let Some(key) = k.strip_prefix("remote.") {
                 format!("[remote]\npublic_url = \"https://m.example\"\n{key} = 0.5")
             } else {

@@ -13,6 +13,9 @@
 #   gem      gem-check audit: every registered thing has a GEM page, no stale or
 #            orphan page, and the stub count. Findings open or update the issue
 #            "nightly: GEM audit".
+#   test-macos  the workspace tests on macOS arm64 (FT-479): pull requests no
+#            longer run that leg, so it runs here and on every push to main (ci.yml).
+#            A red run opens or updates the issue "nightly: job failing" via `report`.
 #   report   the only job with issues: write. Files the issues above.
 name: nightly
 
@@ -212,8 +215,27 @@ jobs:
           path: ${{ runner.temp }}/gem
           retention-days: 14
 
+  # The workspace tests on macOS arm64. Pull requests skip this leg (ci.yml runs
+  # it on main); this keeps it running on a schedule too. `report` files the
+  # issue when it is red.
+  test-macos:
+    runs-on: macos-15
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      FLYNNOS_REQUIRE_EXEC: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test --workspace --locked --no-fail-fast
+
   report:
-    needs: [mutants, kani, gem]
+    needs: [mutants, kani, gem, test-macos]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 10
