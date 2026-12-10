@@ -98,6 +98,8 @@ export interface MockItem {
 export interface HomeMock {
   /** Answer every Home call with a 500. */
   fail: boolean;
+  /** Home calls wait for this before they answer (to look at the load screen). */
+  gate?: Promise<void>;
   /** The digest a call with no look-back gets. */
   digest: Record<string, unknown>;
   /** The digest a call with ?hours= gets. */
@@ -717,6 +719,7 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
       case 'GET /home/health':
       case 'POST /home/caught-up': {
         if (await deny()) return;
+        if (state.home.gate) await state.home.gate;
         if (state.home.fail) return json(route, 500, { error: 'internal' });
         if (path === '/home/health') return json(route, 200, state.home.health);
         if (path === '/home/digest') {
