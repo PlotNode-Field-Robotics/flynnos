@@ -4,7 +4,7 @@
 //! and the streamed bytes.
 
 use crate::test_support::{Rig, phone, rq, send};
-use crate::{BlobAnswer, BlobFile, BlobSource, StatusCode, router};
+use crate::{BlobAnswer, BlobFile, BlobSource, StatusCode, markup_name, router};
 use axum::Router;
 use axum::body::Body;
 use std::collections::HashMap;
@@ -15,6 +15,10 @@ const PNG_HASH: &str = "11111111111111111111111111111111111111111111111111111111
 const SVG_HASH: &str = "2222222222222222222222222222222222222222222222222222222222222222";
 const ODD_HASH: &str = "3333333333333333333333333333333333333333333333333333333333333333";
 const BIG_HASH: &str = "4444444444444444444444444444444444444444444444444444444444444444";
+const PDF_HASH: &str = "6666666666666666666666666666666666666666666666666666666666666666";
+/// Over a megabyte: more than the stream's channel holds, so a download that
+/// is not read keeps its slot.
+const HUGE_HASH: &str = "7777777777777777777777777777777777777777777777777777777777777777";
 /// Known to the source as hidden: the source answers `NotFound`, as the daemon does.
 const HIDDEN_HASH: &str = "5555555555555555555555555555555555555555555555555555555555555555";
 
@@ -40,6 +44,7 @@ impl Fixed {
         std::fs::write(dir.join("c"), b"synthetic odd bytes").unwrap();
         // a file longer than one chunk, to prove the stream is whole
         std::fs::write(dir.join("d"), vec![b'x'; 200_000]).unwrap();
+        std::fs::write(dir.join("e"), vec![b'y'; 2_000_000]).unwrap();
         let mut known = HashMap::new();
         known.insert(PNG_HASH, ("a", "image/png", "wiring diagram.png"));
         known.insert(SVG_HASH, ("b", "text/plain", "logo.svg"));
@@ -52,6 +57,8 @@ impl Fixed {
             ),
         );
         known.insert(BIG_HASH, ("d", "text/plain", "big.txt"));
+        known.insert(PDF_HASH, ("a", "application/pdf", "manual.pdf"));
+        known.insert(HUGE_HASH, ("e", "text/plain", "huge.txt"));
         Fixed {
             dir,
             known,
@@ -79,6 +86,7 @@ impl BlobSource for Fixed {
             size,
             media_type: (*mt).to_string(),
             filename: (*name).to_string(),
+            show: !markup_name(name),
         })
     }
 }
@@ -148,7 +156,7 @@ async fn a_visible_image_is_served_with_strict_headers() {
         h(&resp, "content-security-policy"),
         "default-src 'none'; sandbox"
     );
-    assert!(h(&resp, "cache-control").starts_with("private"));
+    assert_eq!(h(&resp, "cache-control"), "private, no-store");
     assert_eq!(
         h(&resp, "content-disposition"),
         "inline; filename=\"wiring diagram.png\""
@@ -176,7 +184,19 @@ async fn anything_off_the_allowlist_is_a_download_of_octet_stream() {
     )
     .await;
     assert_eq!(h(&zip, "content-type"), "application/octet-stream");
-    assert!(h(&zip, "cache-control").starts_with("private"));
+    assert_eq!(h(&zip, "cache-control"), "private, no-store");
+    // a PDF is a download too: the sandbox CSP breaks the inline viewer
+    let pdf = send(
+        &r.app,
+        get(&format!("/api/v1/blob/{PDF_HASH}"), Some(&r.cookie)),
+    )
+    .await;
+    assert_eq!(pdf.status, StatusCode::OK);
+    assert_eq!(h(&pdf, "content-type"), "application/octet-stream");
+    assert_eq!(
+        h(&pdf, "content-disposition"),
+        "attachment; filename=\"manual.pdf\""
+    );
 }
 
 #[tokio::test]
@@ -229,6 +249,8 @@ async fn unknown_and_hidden_are_the_same_404() {
     assert_eq!(a.status, StatusCode::NOT_FOUND);
     assert_eq!(b.status, StatusCode::NOT_FOUND);
     assert_eq!(a.body, b.body);
+    // every header the same, so nothing tells a hidden file from an unknown one
+    assert_eq!(a.headers, b.headers);
     assert_eq!(h(&a, "cache-control"), "no-store");
 }
 
@@ -270,4 +292,41 @@ async fn without_a_source_it_says_not_implemented_after_the_gate() {
     )
     .await;
     assert_eq!(resp.status, StatusCode::NOT_IMPLEMENTED);
+}
+
+#[tokio::test]
+async fn too_many_downloads_at_once_get_503_and_a_slot_comes_back() {
+    let rig = Rig::new();
+    let src = Arc::new(Fixed::new());
+    let app = router(rig.state().with_blobs(src.clone()).with_blob_slots(1));
+    let cookie = rig.first_session(&app, &phone()).await;
+    let path = format!("/api/v1/blob/{HUGE_HASH}");
+    // the first download is started and its body is not read: it holds the slot
+    let first = tower::ServiceExt::oneshot(app.clone(), get(&path, Some(&cookie)))
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    let second = send(&app, get(&path, Some(&cookie))).await;
+    assert_eq!(second.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(second.body.contains("busy"));
+    assert!(second.headers.contains_key("retry-after"));
+    // a refused request did not reach the source
+    assert_eq!(src.asked.lock().unwrap().len(), 1);
+    // drop the first (the client went away): the reader stops and frees the slot
+    drop(first);
+    let mut ok = false;
+    for _ in 0..50 {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let r = send(
+            &app,
+            get(&format!("/api/v1/blob/{PNG_HASH}"), Some(&cookie)),
+        )
+        .await;
+        if r.status == StatusCode::OK {
+            ok = true;
+            break;
+        }
+        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+    assert!(ok, "the slot was never given back");
 }

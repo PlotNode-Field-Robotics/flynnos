@@ -399,7 +399,7 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
           'content-disposition': f.disposition,
           'x-content-type-options': 'nosniff',
           'content-security-policy': "default-src 'none'; sandbox",
-          'cache-control': 'private, no-cache',
+          'cache-control': 'private, no-store',
         },
         body: f.body,
       });

@@ -145,6 +145,8 @@ pub struct ApiState {
     pub(crate) items: Option<Arc<dyn crate::item::ItemSource>>,
     /// Attached files for `GET /api/v1/blob/{hash}` (`None`: 501 after the gate).
     pub(crate) blobs: Option<Arc<dyn crate::blob::BlobSource>>,
+    /// Slots for downloads in flight (a download holds one until it ends).
+    pub(crate) blob_slots: Arc<Semaphore>,
     hub: Arc<Hub>,
     build: BuildInfo,
     streams: Arc<Semaphore>,
@@ -173,6 +175,7 @@ impl ApiState {
             home: None,
             items: None,
             blobs: None,
+            blob_slots: Arc::new(Semaphore::new(crate::blob::MAX_BLOB_STREAMS)),
             hub,
             build,
             streams: Arc::new(Semaphore::new(MAX_STREAMS)),
@@ -228,6 +231,12 @@ impl ApiState {
     /// Where `GET /api/v1/blob/{hash}` reads an attached file from.
     pub fn with_blobs(mut self, blobs: Arc<dyn crate::blob::BlobSource>) -> ApiState {
         self.blobs = Some(blobs);
+        self
+    }
+
+    /// How many downloads may stream at once (default 8); the next gets 503.
+    pub fn with_blob_slots(mut self, n: usize) -> ApiState {
+        self.blob_slots = Arc::new(Semaphore::new(n));
         self
     }
 

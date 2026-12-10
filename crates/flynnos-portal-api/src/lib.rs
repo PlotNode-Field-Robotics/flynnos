@@ -52,7 +52,9 @@ mod tiles;
 mod tiles_tests;
 
 pub use auth::{Audit, AuthError, Clock, PortalAuth, system_clock};
-pub use blob::{BlobAnswer, BlobFile, BlobSource, MAX_BLOB_BYTES, served_type};
+pub use blob::{
+    BlobAnswer, BlobFile, BlobSource, MAX_BLOB_BYTES, MAX_BLOB_STREAMS, markup_name, served_type,
+};
 pub use commands::{CommandReply, Commands, NoCommands};
 pub use envelope::{CommandEnvelope, EnvelopeError, Mode};
 pub use find::{IndexPage, IndexQuery, IndexRow, ItemIndex};

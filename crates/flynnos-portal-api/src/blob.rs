@@ -12,13 +12,14 @@
 //!   Portal never shows (voided, hidden kinds, people records) is the same 404
 //!   `not_found`, so the answer never says that a hidden file exists.
 //! * Headers are strict. `Content-Type` is the stored media type only when it
-//!   is on a short allowlist (PNG, JPEG, GIF, WebP, PDF, plain text); anything
+//!   is on a short allowlist (PNG, JPEG, GIF, WebP, plain text); anything
 //!   else is `application/octet-stream` with `Content-Disposition: attachment`.
 //!   Always `X-Content-Type-Options: nosniff`, a sandboxing CSP and
-//!   `Cache-Control: private`. The file name in `Content-Disposition` comes
+//!   `Cache-Control: private, no-store`. The file name in `Content-Disposition` comes
 //!   from the attachment, cut to one safe name (see [`content_disposition`]).
 //! * The body is streamed from the file in small chunks, never read whole,
-//!   and a file over [`MAX_BLOB_BYTES`] is refused (413).
+//!   and a file over [`MAX_BLOB_BYTES`] is refused (413). At most
+//!   [`MAX_BLOB_STREAMS`] downloads run at once; the next gets 503 `busy`.
 
 use crate::routes::{ApiState, admit, reply};
 use axum::body::{Body, Bytes};
@@ -28,11 +29,13 @@ use http::{HeaderValue, Method, StatusCode, header};
 use serde_json::json;
 use std::fs::File;
 use std::io::Read;
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
 /// The biggest file this route will stream.
 pub const MAX_BLOB_BYTES: u64 = 256 * 1024 * 1024;
+/// At most this many downloads stream at once, in all.
+pub const MAX_BLOB_STREAMS: usize = 8;
 /// How much is read from the file at a time.
 const CHUNK: usize = 64 * 1024;
 /// The longest file name sent, in characters.
@@ -48,6 +51,10 @@ pub struct BlobFile {
     pub media_type: String,
     /// The name the attachment gave it. Untrusted text: this crate sanitises it.
     pub filename: String,
+    /// The source's say-so that the browser may show this file: true unless any
+    /// name it is attached under is markup ([`markup_name`]). The route shows a
+    /// file only when this and [`served_type`] both allow it.
+    pub show: bool,
 }
 
 /// What the source says about one hash.
@@ -77,30 +84,34 @@ const MARKUP_EXT: &[&str] = &[
     "jsx", "ts", "wasm", "hta", "mht", "mhtml", "php", "jsp", "asp", "aspx",
 ];
 
-/// The `Content-Type` to send and whether the browser may show the file
-/// itself (inline). Only the allowlist is ever shown; the rest is bytes to save.
-/// `name` is the attachment's file name (a markup name is never shown as text).
-pub fn served_type(media_type: &str, name: &str) -> (&'static str, bool) {
+/// Is this file name one of markup or script? Such a file is a download even
+/// when its bytes sniffed as plain text.
+pub fn markup_name(name: &str) -> bool {
+    name.rsplit(['/', '\\'])
+        .next()
+        .and_then(|n| n.rsplit_once('.'))
+        .is_some_and(|(_, e)| MARKUP_EXT.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// The `Content-Type` to send for a stored media type and whether the type may
+/// be shown by the browser itself (inline): PNG, JPEG, GIF, WebP and plain
+/// text only. A PDF is a download (the sandbox CSP breaks the browser's PDF
+/// viewer), and so is everything else. The decision depends on the stored type
+/// alone, plus [`markup_name`] over the attachments' names, which the source
+/// folds into [`BlobFile::show`] so the item page and this route agree.
+pub fn served_type(media_type: &str) -> (&'static str, bool) {
     let mt = media_type
         .split(';')
         .next()
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    let ext = name
-        .rsplit(['/', '\\'])
-        .next()
-        .and_then(|n| n.rsplit_once('.'))
-        .map(|(_, e)| e.to_ascii_lowercase());
     match mt.as_str() {
         "image/png" => ("image/png", true),
         "image/jpeg" => ("image/jpeg", true),
         "image/gif" => ("image/gif", true),
         "image/webp" => ("image/webp", true),
-        "application/pdf" => ("application/pdf", true),
-        "text/plain" if !ext.as_deref().is_some_and(|e| MARKUP_EXT.contains(&e)) => {
-            ("text/plain; charset=utf-8", true)
-        }
+        "text/plain" => ("text/plain; charset=utf-8", true),
         _ => ("application/octet-stream", false),
     }
 }
@@ -186,6 +197,16 @@ pub(crate) async fn blob(State(s): State<ApiState>, req: Request) -> Response {
             &access,
         );
     };
+    // a slot for the whole download, taken before anything is opened
+    let Ok(permit) = s.blob_slots.clone().try_acquire_owned() else {
+        let mut r = reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "busy", "message": "too many downloads at once; try again"}),
+        );
+        r.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
+        return crate::gate::with_cookie(r, &access);
+    };
     let hex = req
         .uri()
         .path()
@@ -204,7 +225,7 @@ pub(crate) async fn blob(State(s): State<ApiState>, req: Request) -> Response {
         )
     } else {
         match tokio::task::spawn_blocking(move || source.blob(&hex)).await {
-            Ok(BlobAnswer::Found(f)) => stream(f),
+            Ok(BlobAnswer::Found(f)) => stream(f, permit),
             Ok(BlobAnswer::NotFound) => reply(StatusCode::NOT_FOUND, json!({"error": "not_found"})),
             Err(_) => reply(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -215,20 +236,28 @@ pub(crate) async fn blob(State(s): State<ApiState>, req: Request) -> Response {
     crate::gate::with_cookie(r, &access)
 }
 
-fn stream(f: BlobFile) -> Response {
+fn stream(f: BlobFile, permit: OwnedSemaphorePermit) -> Response {
     if f.size > MAX_BLOB_BYTES {
         return reply(
             StatusCode::PAYLOAD_TOO_LARGE,
             json!({"error": "too_large", "message": "this file is too big to download here"}),
         );
     }
-    let (ctype, inline) = served_type(&f.media_type, &f.filename);
+    let (ctype, allowed) = served_type(&f.media_type);
+    let inline = allowed && f.show;
+    let ctype = if inline {
+        ctype
+    } else {
+        "application/octet-stream"
+    };
     let disposition = content_disposition(inline, &f.filename);
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
     let BlobFile { file, size, .. } = f;
     // a blocking reader feeds a small channel: memory stays at a few chunks,
     // and a client that goes away ends the read at the next send
     tokio::task::spawn_blocking(move || {
+        // the slot is held until the last byte is read or the client is gone
+        let _permit = permit;
         let mut src = file.take(size);
         let mut buf = vec![0u8; CHUNK];
         loop {
@@ -267,8 +296,8 @@ fn stream(f: BlobFile) -> Response {
         header::CONTENT_SECURITY_POLICY,
         "default-src 'none'; sandbox",
     );
-    // the same bytes may become hidden later: ask again each time
-    put(h, header::CACHE_CONTROL, "private, no-cache");
+    // the same bytes may become hidden later: never kept
+    put(h, header::CACHE_CONTROL, "private, no-store");
     put(
         h,
         header::HeaderName::from_static("cross-origin-resource-policy"),
@@ -304,13 +333,14 @@ mod tests {
             ("image/jpeg", "image/jpeg"),
             ("image/gif", "image/gif"),
             ("image/webp", "image/webp"),
-            ("application/pdf", "application/pdf"),
             ("text/plain", "text/plain; charset=utf-8"),
             ("TEXT/PLAIN; charset=utf-16", "text/plain; charset=utf-8"),
         ] {
-            assert_eq!(served_type(mt, "a.bin"), (want, true), "{mt}");
+            assert_eq!(served_type(mt), (want, true), "{mt}");
         }
+        // a PDF is a download: the sandbox CSP breaks the inline viewer
         for mt in [
+            "application/pdf",
             "image/svg+xml",
             "text/html",
             "application/xml",
@@ -320,19 +350,14 @@ mod tests {
             "",
             "nonsense",
         ] {
-            assert_eq!(
-                served_type(mt, "a.bin"),
-                ("application/octet-stream", false),
-                "{mt}"
-            );
+            assert_eq!(served_type(mt), ("application/octet-stream", false), "{mt}");
         }
         // text that is really markup, by its name, is a download
         for n in ["x.svg", "x.HTML", "dir/x.js"] {
-            assert_eq!(
-                served_type("text/plain", n),
-                ("application/octet-stream", false),
-                "{n}"
-            );
+            assert!(markup_name(n), "{n}");
+        }
+        for n in ["x.txt", "x", "svg", "a.svg.txt", ""] {
+            assert!(!markup_name(n), "{n}");
         }
     }
 

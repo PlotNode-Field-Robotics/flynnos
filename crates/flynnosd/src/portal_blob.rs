@@ -9,15 +9,17 @@
 //!
 //! The bytes are read from the blob store's own files
 //! (`<data>/blobs/blobs/sha256/ab/<hex>`) by path, without taking the store's
-//! lock (the service already holds it for uploads). A path that is not a plain
-//! file (a link, a directory) is refused, and the route streams the open file
-//! in chunks, so nothing here reads a file whole.
+//! lock (the service already holds it for uploads). The file is opened with
+//! `O_NOFOLLOW` (a link is refused at the open, not checked beforehand), then
+//! `fstat`ed on the open descriptor: it must be a plain file whose length is
+//! the size the ledger recorded for the blob. Anything else is `NotFound`. The
+//! route streams the open file in chunks, so nothing here reads a file whole.
 
-use crate::portal_item::visible_blob;
+use crate::portal_item::{VisibleBlob, visible_blob};
 use flynnos_blobs::{BlobId, BlobStore};
 use flynnos_items::store::ItemReader;
 use flynnos_portal_api::{BlobAnswer, BlobFile, BlobSource};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The blob source over the item store's read model and the blob store's files.
 pub struct StoreBlob<S: disc::Store>
@@ -46,31 +48,33 @@ where
         let Some(vis) = self.reader.read(|v, _| visible_blob(v, hex)) else {
             return BlobAnswer::NotFound;
         };
-        let Ok(id) = format!("sha256:{hex}").parse::<BlobId>() else {
-            return BlobAnswer::NotFound;
-        };
-        let path = BlobStore::path_in(&self.root, &id);
-        // a plain file only: never follow a link out of the store
-        match std::fs::symlink_metadata(&path) {
-            Ok(m) if m.is_file() => {}
-            _ => return BlobAnswer::NotFound,
-        }
-        let Ok(file) = std::fs::File::open(&path) else {
-            return BlobAnswer::NotFound;
-        };
-        let Ok(meta) = file.metadata() else {
-            return BlobAnswer::NotFound;
-        };
-        if !meta.is_file() {
-            return BlobAnswer::NotFound;
-        }
-        BlobAnswer::Found(BlobFile {
-            file,
-            size: meta.len(),
-            media_type: vis.mime,
-            filename: vis.filename,
-        })
+        open_visible(&self.root, hex, vis)
     }
+}
+
+/// Open the stored file for a blob the ledger says may be served.
+fn open_visible(root: &Path, hex: &str, vis: VisibleBlob) -> BlobAnswer {
+    let Ok(id) = format!("sha256:{hex}").parse::<BlobId>() else {
+        return BlobAnswer::NotFound;
+    };
+    let path = BlobStore::path_in(root, &id);
+    // O_NOFOLLOW at the open, then look at the open descriptor, never the path
+    let Ok(file) = flynnos_mcp::blobs::open_nofollow(&path) else {
+        return BlobAnswer::NotFound;
+    };
+    let Ok(meta) = file.metadata() else {
+        return BlobAnswer::NotFound;
+    };
+    if !meta.is_file() || meta.len() != vis.size {
+        return BlobAnswer::NotFound;
+    }
+    BlobAnswer::Found(BlobFile {
+        file,
+        size: meta.len(),
+        media_type: vis.mime,
+        filename: vis.filename,
+        show: vis.show,
+    })
 }
 
 #[cfg(test)]
@@ -115,5 +119,80 @@ mod tests {
         let src = StoreBlob::new(t.reader(), dir.clone());
         assert!(matches!(src.blob(&hex), BlobAnswer::NotFound));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("pblob-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn vis(size: u64) -> VisibleBlob {
+        VisibleBlob {
+            mime: "text/plain".into(),
+            size,
+            filename: "note.txt".into(),
+            show: true,
+        }
+    }
+
+    fn place(root: &Path, hex: &str) -> PathBuf {
+        let p = BlobStore::path_in(root, &format!("sha256:{hex}").parse::<BlobId>().unwrap());
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        p
+    }
+
+    #[test]
+    fn a_plain_file_of_the_recorded_size_is_opened() {
+        let root = scratch("ok");
+        let hex = "cd".repeat(32);
+        std::fs::write(place(&root, &hex), b"synthetic").unwrap();
+        let BlobAnswer::Found(f) = open_visible(&root, &hex, vis(9)) else {
+            panic!("not found")
+        };
+        assert_eq!((f.size, f.show, f.filename.as_str()), (9, true, "note.txt"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_size_that_differs_from_the_ledger_is_refused() {
+        let root = scratch("size");
+        let hex = "ef".repeat(32);
+        std::fs::write(place(&root, &hex), b"synthetic").unwrap();
+        for recorded in [0, 8, 10, 1 << 20] {
+            assert!(
+                matches!(
+                    open_visible(&root, &hex, vis(recorded)),
+                    BlobAnswer::NotFound
+                ),
+                "{recorded}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_place_of_the_blob_file_is_refused() {
+        let root = scratch("link");
+        let outside = scratch("link-outside");
+        std::fs::write(outside.join("secret.txt"), b"synthetic").unwrap();
+        let hex = "12".repeat(32);
+        // same length as the record, so only the link itself can be the reason
+        std::os::unix::fs::symlink(outside.join("secret.txt"), place(&root, &hex)).unwrap();
+        assert!(matches!(
+            open_visible(&root, &hex, vis(9)),
+            BlobAnswer::NotFound
+        ));
+        // a directory is refused too
+        let hex2 = "34".repeat(32);
+        std::fs::create_dir(place(&root, &hex2)).unwrap();
+        assert!(matches!(
+            open_visible(&root, &hex2, vis(0)),
+            BlobAnswer::NotFound
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }
