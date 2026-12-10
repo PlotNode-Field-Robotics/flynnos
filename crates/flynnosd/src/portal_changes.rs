@@ -44,10 +44,11 @@
 //! TRON's undo is the only undo.
 
 use crate::portal_find::{HIDDEN_KINDS, TITLE_FIELDS, clip, plain_str};
+use crate::portal_item::reasons_may_show;
 use flynnos_auth::portal_session::{Principal as WhoPrincipal, Stamp};
 use flynnos_items::ids::display;
 use flynnos_items::model::{Event, JournalRec, View};
-use flynnos_items::schema::{FieldType, KindSpec, Schema};
+use flynnos_items::schema::Schema;
 use flynnos_items::store::reasons_of;
 use flynnos_portal_api::{ChangeRefusal, ChangeSource, StatusCode};
 use flynnos_tron::{Principal, Tron, UNDO_WINDOW_MS};
@@ -132,41 +133,6 @@ fn covered(ev: &Event) -> bool {
     )
 }
 
-/// Does this type, or anything inside it, carry the sensitive mark? (The same
-/// rule the item page uses: a reason is free text and may quote the value.)
-fn holds_sensitive(ty: &FieldType) -> bool {
-    match ty {
-        FieldType::Sensitive(_) => true,
-        FieldType::Object { fields } => fields.iter().any(|f| holds_sensitive(&f.ty)),
-        FieldType::List { item, .. } => holds_sensitive(item),
-        FieldType::OneOf(options) => options.iter().any(holds_sensitive),
-        _ => false,
-    }
-}
-
-/// Is `name` a field of `spec` that is known and not sensitive anywhere inside?
-fn plain_field(spec: &KindSpec, name: &str) -> bool {
-    spec.field(name).is_some_and(|f| !holds_sensitive(&f.ty))
-}
-
-/// May the reasons given for this change of an item be shown? Only when
-/// everything the change touched is a plain, known field. A kind change, a
-/// link record or anything else unknown says no.
-fn reasons_ok(spec: Option<&KindSpec>, ev: &Event) -> bool {
-    let Some(spec) = spec else { return false };
-    match ev {
-        Event::Created { .. }
-        | Event::Moved { .. }
-        | Event::Closed { .. }
-        | Event::Reopened { .. } => true,
-        Event::Patched { set, unset, .. } => {
-            set.keys().chain(unset.iter()).all(|k| plain_field(spec, k))
-        }
-        Event::Tagged { .. } => plain_field(spec, "tags"),
-        _ => false,
-    }
-}
-
 /// The reasons recorded with a batch that may be shown, joined; `None` when
 /// there are none. A reason is free text: it is sent only
 ///
@@ -191,7 +157,7 @@ fn why_of(
             .rev()
             .take_while(|h| h.seq >= j.first_seq)
             .filter(|h| h.meta.rc == j.no)
-            .all(|h| reasons_ok(spec, &h.ev));
+            .all(|h| reasons_may_show(spec, &h.ev));
         if !ok {
             continue;
         }
@@ -467,6 +433,7 @@ where
 mod tests {
     use super::*;
     use disc_store_file::MemStore;
+    use flynnos_items::schema::{FieldType, KindSpec};
     use flynnos_items::store::{CounterRng, ManualClock};
     use flynnos_platform::HomeZone;
     use flynnos_tron::TronConfig;
@@ -515,7 +482,7 @@ mod tests {
         }
 
         fn create(&self, who: &Principal, subject: &str, key: &str) -> (String, String) {
-            let ops = json!([{"op": "create", "kind": "task", "fields": {"subject": subject}}]);
+            let ops = json!([{"op": "capture", "title": subject}]);
             match self.tron.apply_inline(who, &ops, key) {
                 Ok(Done::Applied(a)) => {
                     let id = display(a.committed.created[0].0);

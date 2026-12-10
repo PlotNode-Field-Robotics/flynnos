@@ -97,7 +97,7 @@ async function open(page: Page, rows: Row[]) {
   await mockApi(page, newState({ signedIn: true }));
   await mockChanges(page, m);
   await page.goto('/changes');
-  await expect(page.getByRole('heading', { name: 'Recent changes' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Recent changes', exact: true })).toBeVisible();
   return m;
 }
 
@@ -213,5 +213,5 @@ test('with nothing changed it says so, and More links to the page', async ({ pag
   await page.goto('/more');
   await page.getByRole('button', { name: /Recent changes/ }).click();
   await expect(page).toHaveURL(/\/changes$/);
-  await expect(page.getByRole('heading', { name: 'Recent changes' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Recent changes', exact: true })).toBeVisible();
 });

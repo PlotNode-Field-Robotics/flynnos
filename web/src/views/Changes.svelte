@@ -137,7 +137,7 @@
           </div>
           <p class="why" data-testid="why">{c.why ?? 'No reason was recorded.'}</p>
           <p class="what">
-            {items(c)}{#if c.actions.length} ({c.actions.join(', ')}){/if}
+            {items(c)}{c.actions.length ? ` (${c.actions.join(', ')})` : ''}
           </p>
           {#if c.undoes.length}<p class="tag">Undid {c.undoes.join(', ')}</p>{/if}
           {#if c.undone_by}<p class="tag">Undone by {c.undone_by}</p>{/if}

@@ -1,3 +1,9 @@
+---
+name: restore-sea
+description: Restore the Sea ledger from a verified backup export into an empty data dir. Use when ARCADE's data is lost or damaged, when moving FlynnOS to a new box, and for the restore drill.
+metadata:
+  flynnos-catalogue: runbook
+---
 # Runbook: restore the Sea ledger from a backup
 
 Use this when ARCADE's data is lost or damaged, when moving FlynnOS to a new box, and for the restore drill (`docs/design/backups.md`). It restores the ledger (tickets, assets, links, attachments' records). It does not restore secrets or remote grants: those are never in a backup (F-039 #5).

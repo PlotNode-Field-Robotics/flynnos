@@ -143,6 +143,8 @@ pub struct ApiState {
     pub(crate) home: Option<Arc<dyn crate::home::HomeSource>>,
     /// The recent change sets behind `/api/v1/changes` (`None`: 501 after the gate).
     pub(crate) changes: Option<Arc<dyn crate::changes::ChangeSource>>,
+    /// One item for `GET /api/v1/items/{id}` (`None`: 501 after the gate).
+    pub(crate) items: Option<Arc<dyn crate::item::ItemSource>>,
     hub: Arc<Hub>,
     build: BuildInfo,
     streams: Arc<Semaphore>,
@@ -170,6 +172,7 @@ impl ApiState {
             tiles: None,
             home: None,
             changes: None,
+            items: None,
             hub,
             build,
             streams: Arc::new(Semaphore::new(MAX_STREAMS)),
@@ -219,6 +222,12 @@ impl ApiState {
     /// Where `/api/v1/changes` reads the recent change sets from.
     pub fn with_changes(mut self, changes: Arc<dyn crate::changes::ChangeSource>) -> ApiState {
         self.changes = Some(changes);
+        self
+    }
+
+    /// Where `GET /api/v1/items/{id}` reads one item from.
+    pub fn with_items(mut self, items: Arc<dyn crate::item::ItemSource>) -> ApiState {
+        self.items = Some(items);
         self
     }
 
@@ -276,6 +285,8 @@ pub fn router(state: ApiState) -> Router {
         // recent changes and undo by change set (stage 5)
         .route("/api/v1/changes", any(crate::changes::list))
         .route("/api/v1/changes/undo", any(crate::changes::undo))
+        // the item page (stage 5): one item, same gate, read only
+        .route("/api/v1/items/{id}", any(crate::item::item))
         .route("/api/v1", any(gated_unknown))
         .route("/api/v1/{*rest}", any(api_rest))
         .route("/events", get(events))
