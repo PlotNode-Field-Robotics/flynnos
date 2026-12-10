@@ -150,6 +150,9 @@ where
             self.core.door,
             &context.extensions,
         );
+        // MCP Apps (FT-209): the cockpit's link rides on `brief` only for a
+        // client that declares the extension
+        let apps = crate::apps::declares_apps(context.client_capabilities().as_ref());
         let tools = self
             .core
             .catalog
@@ -162,7 +165,14 @@ where
                     .as_ref()
                     .is_none_or(|a| a.lists(t.name))
             })
-            .map(|t| t.to_tool())
+            .map(|t| {
+                let tool = t.to_tool();
+                if apps && t.name == crate::apps::LINKED_TOOL {
+                    crate::apps::link(tool)
+                } else {
+                    tool
+                }
+            })
             .collect();
         std::future::ready(Ok(ListToolsResult {
             tools,
@@ -172,7 +182,7 @@ where
 
     fn call_tool(
         &self,
-        request: CallToolRequestParams,
+        mut request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<CallToolResponse, ErrorData>> + MaybeSendFuture + '_ {
         let who = ident_in(
@@ -193,14 +203,27 @@ where
             }
             // counted until the call itself is done, even if this future is dropped
             let flight = crate::core::InFlight::new(&core.calls_in_flight);
-            let r = tokio::task::spawn_blocking(move || {
+            // a handler that has a small question for Flynn (FT-207) reaches
+            // the client through this, by whichever way the revision allows
+            let form = crate::forms::ctx_for(
+                &context,
+                request.input_responses.take(),
+                tokio::runtime::Handle::current(),
+            );
+            let (r, pending) = tokio::task::spawn_blocking(move || {
                 let _flight = flight;
-                core.call_with(&request.name, request.arguments, &who, &meta)
+                crate::forms::run_with(form, || {
+                    core.call_with(&request.name, request.arguments, &who, &meta)
+                })
             })
             .await
             .map_err(|_| {
                 ErrorData::internal_error("the tool call failed inside the server", None)
             })?;
+            // 2026-07-28: the form travels in the result; the retry brings the answer
+            if let Some(ask) = pending.as_ref().and_then(crate::forms::input_required) {
+                return Ok(CallToolResponse::InputRequired(ask));
+            }
             Ok(CallToolResponse::Complete(r))
         }
     }
@@ -314,14 +337,26 @@ where
     }
 
     /// `resources/list` (FT-178): the card, the current rules and the syntax
-    /// guide. Stored files stay a template, never listed one by one.
+    /// guide, plus the cockpit view (FT-209) for a client that declares MCP
+    /// Apps and whose door lets `brief` through. Stored files stay a
+    /// template, never listed one by one.
     fn list_resources(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<ListResourcesResult, ErrorData>> + MaybeSendFuture + '_ {
+        let shown = crate::apps::declares_apps(context.client_capabilities().as_ref())
+            && self
+                .core
+                .door_allow
+                .as_ref()
+                .is_none_or(|a| a.lists(crate::apps::LINKED_TOOL));
+        let mut resources = crate::wake::resources();
+        if shown {
+            resources.push(crate::apps::resource());
+        }
         std::future::ready(Ok(ListResourcesResult {
-            resources: crate::wake::resources(),
+            resources,
             ..Default::default()
         }))
     }
@@ -369,6 +404,22 @@ where
         let core = self.core.clone();
         async move {
             let uri = request.uri.clone();
+            // the cockpit view: static text, no ledger data; it needs `brief`
+            // on a narrow door, like the card
+            if uri.starts_with(crate::apps::UI_SCHEME) {
+                if let Err(e) = core.door_read(crate::gate::CARD_URI, &who) {
+                    return Err(ErrorData::invalid_request(e, None));
+                }
+                return if uri == crate::apps::COCKPIT_URI {
+                    let portal = crate::apps::portal_origin();
+                    Ok(ReadResourceResult::new(vec![crate::apps::read(portal.as_deref())]).into())
+                } else {
+                    Err(ErrorData::resource_not_found(
+                        "no such resource",
+                        Some(serde_json::json!({"uri": uri})),
+                    ))
+                };
+            }
             // a narrow door reads what its tools read (FT-452)
             if let Err(e) = core.door_read(&uri, &who) {
                 return Err(ErrorData::invalid_request(e, None));
