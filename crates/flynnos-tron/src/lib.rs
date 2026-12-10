@@ -39,6 +39,7 @@ pub mod plugin;
 pub mod principal;
 mod rules;
 pub mod settings;
+pub mod step_up;
 pub mod undo;
 
 /// CLU, the rules layer, for plugins and tests that build rule packs.

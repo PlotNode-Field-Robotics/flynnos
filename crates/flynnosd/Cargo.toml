@@ -45,6 +45,10 @@ flynnos-ha-export = { path = "../flynnos-ha-export" }
 # The Home Assistant read path for the Portal tiles ([ha_read], off by
 # default): one WebSocket, an allowlist of entities, read-only.
 flynnos-ha-read = { path = "../flynnos-ha-read" }
+# The run-time counters of [[ha_read.meter]] become readings on an asset's
+# meter: the meter's latest reading is read through its computed helpers (a
+# workspace crate, already built through flynnos-mcp; no new outside code).
+flynnos-assets = { path = "../flynnos-assets" }
 # The Portal's API listener: /api/v1 and /events (`[portal]`, off by default).
 flynnos-portal-api = { path = "../flynnos-portal-api" }
 # The Portal's GitHub screen reads PERISCOPE's saved state through its own
@@ -69,5 +73,12 @@ test-owner-uid = []
 [dev-dependencies]
 flynnosd = { path = ".", features = ["test-owner-uid"] }
 flynnos-auth = { path = "../flynnos-auth", features = ["test-util"] }
+# The owner step-up test signs with the software authenticator (a workspace crate).
+flynnos-webauthn = { path = "../flynnos-webauthn", features = ["test-util"] }
 # The integration tests fill a ledger with item records before the daemon starts.
 flynnos-items = { path = "../flynnos-items", features = ["test-writer"] }
+# The decision register and item page tests build link records by hand (a workspace crate, no new dependency).
+flynnos-links = { path = "../flynnos-links" }
+# The Home meters test feeds the readings it wrote to the recurring-work
+# planner (a workspace crate, tests only).
+flynnos-recur = { path = "../flynnos-recur" }

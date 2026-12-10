@@ -13,23 +13,28 @@
 //!
 //! A command from a signed-in session runs through TRON as the person `flynn`
 //! (role human, never the owner): the writer is made here from the session
-//! alone.
+//! alone. The one exception is the owner step-up (FT-466): a plan made on
+//! `/api/v1/owner/begin` and applied on `/api/v1/owner/finish` with a fresh
+//! passkey check for that exact plan runs as `Principal::web_owner`, which
+//! TRON limits to confirming an asset and undoing an agent's change.
 
 use crate::daemon::Runtime;
 use crate::logging;
 use crate::portal_blob::StoreBlob;
+use crate::portal_decisions::StoreDecisions;
 use crate::portal_find::{StoreIndex, refusal_reply};
 use crate::portal_home::StoreHome;
 use crate::portal_item::StoreItem;
+use crate::portal_work::StoreWork;
 use crate::store::AUTH_DIR;
 use disc_store_file::FileStore;
 use flynnos_auth::AuthDir;
-use flynnos_auth::portal_session::{Principal as WhoPrincipal, Stamp};
+use flynnos_auth::portal_session::{Principal as WhoPrincipal, Stamp, StepUp};
 use flynnos_items::ids::display;
 use flynnos_mcp::{Core, Ident};
 use flynnos_portal_api::{
     ApiState, BuildInfo, CommandEnvelope, CommandReply, Commands, DenyAll, Hub, Limits, Mode,
-    PortalAuth, StatusCode,
+    OwnerPlanned, PortalAuth, StatusCode,
 };
 use flynnos_tron::Principal;
 use flynnos_tron::interim::{ApplyErr, ApplyOk, Done};
@@ -127,10 +132,7 @@ where
 {
     fn run(&self, who: &Stamp, env: CommandEnvelope) -> CommandReply {
         let WhoPrincipal::Portal(p) = who.principal() else {
-            return CommandReply {
-                status: StatusCode::FORBIDDEN,
-                body: json!({"error": "not_permitted"}),
-            };
+            return forbidden();
         };
         self.run_as(
             who.writer_name(),
@@ -138,12 +140,130 @@ where
             env,
         )
     }
+
+    fn owner_plan(
+        &self,
+        who: &Stamp,
+        passkey: &str,
+        env: CommandEnvelope,
+    ) -> Result<OwnerPlanned, CommandReply> {
+        let me = web_owner(who, passkey).ok_or_else(forbidden)?;
+        self.owner_plan_as(&me, env)
+    }
+
+    fn owner_action(&self, who: &Stamp, passkey: &str, plan_id: &str) -> Option<String> {
+        let me = web_owner(who, passkey)?;
+        self.core.tron.step_up_action(&me, plan_number(plan_id)?)
+    }
+
+    fn owner_apply(&self, who: &Stamp, proof: StepUp, plan_id: &str, key: &str) -> CommandReply {
+        let WhoPrincipal::Portal(p) = who.principal() else {
+            return forbidden();
+        };
+        let now = self.core.tron.reader().now_ms();
+        self.owner_apply_as(who.writer_name(), p.session_id(), &proof, plan_id, key, now)
+    }
+}
+
+fn forbidden() -> CommandReply {
+    CommandReply {
+        status: StatusCode::FORBIDDEN,
+        body: json!({"error": "not_permitted"}),
+    }
+}
+
+/// `pl-3` -> 3.
+fn plan_number(id: &str) -> Option<u64> {
+    id.strip_prefix("pl-").and_then(|n| n.parse::<u64>().ok())
+}
+
+/// The owner-on-the-web principal for a Portal session and the passkey it
+/// signed in with (FT-466). Never for anything but a Portal session.
+fn web_owner(who: &Stamp, passkey: &str) -> Option<Principal> {
+    let WhoPrincipal::Portal(p) = who.principal() else {
+        return None;
+    };
+    Some(Principal::web_owner(
+        who.writer_name(),
+        format!("portal:{}", p.session_id()),
+        passkey,
+    ))
 }
 
 impl<S: disc::Store> TronCommands<S>
 where
     S::Error: std::fmt::Debug,
 {
+    /// Step-up part 1: plan as the owner on the web (TRON refuses every op
+    /// a step-up may not run) and name the action the passkey must approve.
+    fn owner_plan_as(
+        &self,
+        me: &Principal,
+        env: CommandEnvelope,
+    ) -> Result<OwnerPlanned, CommandReply> {
+        if env.mode != Mode::Plan {
+            return Err(CommandReply {
+                status: StatusCode::BAD_REQUEST,
+                body: json!({"error": "invalid_argument", "message": "a step-up starts with a plan"}),
+            });
+        }
+        let ops = self.with_reason(env.ops, env.reason.as_deref());
+        if let Some(refusal) = self.refuse_bad_ops(&ops) {
+            return Err(refusal);
+        }
+        let tron = &self.core.tron;
+        let out = tron
+            .plan(me, &ops, None)
+            .map_err(|r| refusal_reply(StatusCode::UNPROCESSABLE_ENTITY, &r))?;
+        let action = tron.step_up_action(me, out.n).ok_or_else(|| CommandReply {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            body: json!({"error": "internal"}),
+        })?;
+        Ok(OwnerPlanned {
+            action,
+            reply: plan_reply(&out),
+        })
+    }
+
+    /// Step-up part 2: apply plan `plan_id` as the owner on the web, only
+    /// with a fresh step-up from this session that approved this plan's
+    /// action. The principal carries the passkey's short id, so only a
+    /// plan made for that passkey applies (TRON matches the principal).
+    fn owner_apply_as(
+        &self,
+        writer: &str,
+        session_id: &str,
+        proof: &StepUp,
+        plan_id: &str,
+        key: &str,
+        now: i64,
+    ) -> CommandReply {
+        let me = Principal::web_owner(writer, format!("portal:{session_id}"), proof.passkey_id());
+        let tron = &self.core.tron;
+        let Some(n) = plan_number(plan_id) else {
+            return forbidden();
+        };
+        let approved = proof.session_id() == session_id
+            && proof.fresh(now)
+            && tron.step_up_action(&me, n).as_deref() == Some(proof.action());
+        if !approved {
+            return forbidden();
+        }
+        done(tron.apply(&me, n, key), &tron.reader())
+    }
+
+    /// The envelope's `reason` copied onto each op that takes one.
+    fn with_reason(&self, mut ops: Vec<Value>, reason: Option<&str>) -> Value {
+        if let Some(reason) = reason {
+            for op in ops.iter_mut().filter(|o| takes_reason(o)) {
+                if let Some(m) = op.as_object_mut() {
+                    m.entry("reason").or_insert_with(|| json!(reason));
+                }
+            }
+        }
+        Value::Array(ops)
+    }
+
     /// The envelope as the signed-in person `writer` on `session`. The name
     /// is `flynn` and the session is the sign-in's own: the same person on
     /// the same session can apply what they planned. The channel is `web`
@@ -152,15 +272,7 @@ where
     fn run_as(&self, writer: &str, session: &str, env: CommandEnvelope) -> CommandReply {
         let me = Principal::web_human(writer, session);
         let tron = &self.core.tron;
-        let mut ops = env.ops;
-        if let Some(reason) = env.reason.as_deref() {
-            for op in ops.iter_mut().filter(|o| takes_reason(o)) {
-                if let Some(m) = op.as_object_mut() {
-                    m.entry("reason").or_insert_with(|| json!(reason));
-                }
-            }
-        }
-        let ops = Value::Array(ops);
+        let ops = self.with_reason(env.ops, env.reason.as_deref());
         let key = env.idempotency_key;
         // a plan id applies a plan that was checked when it was made
         if (env.mode == Mode::Plan || env.plan_id.is_none())
@@ -170,18 +282,7 @@ where
         }
         match (env.mode, env.plan_id) {
             (Mode::Plan, _) => match tron.plan(&me, &ops, None) {
-                Ok(out) => {
-                    let (n, pl) = (out.n, out.planned);
-                    CommandReply {
-                        status: StatusCode::OK,
-                        body: json!({
-                            "ok": true, "plan_id": format!("pl-{n}"),
-                            "expires_in_s": out.ttl_ms / 1000, "digest": pl.digest,
-                            "counts": pl.counts, "preview": pl.preview,
-                            "warnings": pl.warnings.iter().map(|w| w.to_json()).collect::<Vec<_>>(),
-                        }),
-                    }
-                }
+                Ok(out) => plan_reply(&out),
                 Err(r) => refusal_reply(StatusCode::UNPROCESSABLE_ENTITY, &r),
             },
             (Mode::Apply, Some(id)) => {
@@ -195,6 +296,20 @@ where
             }
             (Mode::Apply, None) => done(tron.apply_inline(&me, &ops, &key), &tron.reader()),
         }
+    }
+}
+
+/// A plan's answer: its id, life, digest, counts, preview and warnings.
+fn plan_reply(out: &flynnos_tron::interim::PlanOut) -> CommandReply {
+    let pl = &out.planned;
+    CommandReply {
+        status: StatusCode::OK,
+        body: json!({
+            "ok": true, "plan_id": format!("pl-{}", out.n),
+            "expires_in_s": out.ttl_ms / 1000, "digest": pl.digest,
+            "counts": pl.counts, "preview": pl.preview,
+            "warnings": pl.warnings.iter().map(|w| w.to_json()).collect::<Vec<_>>(),
+        }),
     }
 }
 
@@ -221,6 +336,7 @@ where
                 status: StatusCode::OK,
                 body: json!({
                     "ok": true, "applied": a.ops, "created": created, "warnings": a.warnings,
+                    // what `undo` takes, inside its window (the Review stack's Undo uses it)
                     "receipt": format!("rc-{}", a.committed.no),
                     "proof": flynnos_items::receipt::WriteReceipt::new(
                         a.committed.first_seq, a.committed.count, &a.committed.head).to_json(),
@@ -364,6 +480,14 @@ pub fn start(
             }))
             // the compact item index for the browser (stage 4)
             .with_index(Arc::new(StoreIndex::new(rt.tron.reader())))
+            // the work overview (stage 6): one index over the ledger
+            .with_work(Arc::new(StoreWork::new(rt.tron.reader())))
+            // checkpoints and open loops per project (stage 6)
+            .with_loops(Arc::new(crate::portal_loops::StoreLoops::new(
+                rt.tron.reader(),
+            )))
+            // the decision register, read only (stage 6)
+            .with_decisions(Arc::new(StoreDecisions::new(rt.tron.reader())))
             // the item page (stage 5): one item, read only
             .with_items(Arc::new(
                 StoreItem::new(rt.tron.reader()).with_code_folder(cfg.code_folder.clone()),
@@ -372,6 +496,10 @@ pub fn start(
             .with_blobs(Arc::new(StoreBlob::new(
                 rt.tron.reader(),
                 rt.dirs.data.join("blobs"),
+            )))
+            // the Review stack: unconfirmed things for a yes or a no (stage 5)
+            .with_review(Arc::new(crate::portal_review::StoreReview::new(
+                rt.tron.reader(),
             )))
             // Home: the digest, the caught-up mark and the health strip (stage 3)
             .with_home(Arc::new(StoreHome::new(
@@ -448,6 +576,10 @@ pub fn start(
     handles.push(server);
     Ok(handles)
 }
+
+/// The owner step-up through the real runner and TRON (FT-466).
+#[cfg(test)]
+mod owner_tests;
 
 #[cfg(test)]
 mod tests {
@@ -723,5 +855,179 @@ mod tests {
         let me = Principal::web_human("flynn", "portal:s-test-1");
         assert_eq!(me.channel(), flynnos_tron::Channel::Web);
         assert_ne!(me.channel(), Principal::human("flynn", "x").channel());
+    }
+
+    /// What the Review stack's act route sends the runner: plan, then apply
+    /// the plan; the reason rides on the plan's envelope.
+    fn decide(t: &T, ops: Value, reason: &str, key: &str) -> CommandReply {
+        let env = |mode: &str, ops: Option<&Value>, plan: Option<&str>, reason: Option<&str>| {
+            let mut b = json!({"v": 1, "mode": mode, "idempotency_key": key});
+            if let Some(o) = ops {
+                b["ops"] = o.clone();
+            }
+            if let Some(p) = plan {
+                b["plan_id"] = json!(p);
+            }
+            if let Some(r) = reason {
+                b["reason"] = json!(r);
+            }
+            CommandEnvelope::parse(b.to_string().as_bytes()).unwrap()
+        };
+        let planned = t.cmds.run_as(
+            "flynn",
+            "portal:s-test-1",
+            env("plan", Some(&ops), None, Some(reason)),
+        );
+        if planned.status != StatusCode::OK {
+            return planned;
+        }
+        let pid = planned.body["plan_id"].as_str().unwrap().to_owned();
+        t.cmds.run_as(
+            "flynn",
+            "portal:s-test-1",
+            env("apply", None, Some(&pid), None),
+        )
+    }
+
+    fn stack(t: &T) -> Value {
+        flynnos_portal_api::ReviewSource::stack(&crate::portal_review::StoreReview::new(
+            t.cmds.core.tron.reader(),
+        ))
+    }
+
+    fn card_of(t: &T, id: &str) -> Option<Value> {
+        stack(t)["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == json!(id))
+            .cloned()
+    }
+
+    /// An agent imports an unconfirmed asset: its id.
+    fn import(t: &T, ext: &str, key: &str) -> String {
+        let agent = Principal::mcp("desk-a", "desk-a-s1");
+        let tron = &t.cmds.core.tron;
+        let out = tron
+            .plan(
+                &agent,
+                &json!([{"op": "import_asset", "source": "ha", "external_id": ext,
+                         "fields": {"name": "Synthetic pump"}}]),
+                None,
+            )
+            .unwrap_or_else(|r| panic!("{r:?}"));
+        match tron.apply(&agent, out.n, key) {
+            Ok(Done::Applied(a)) => display(a.committed.created[0].0),
+            _ => panic!("import not applied"),
+        }
+    }
+
+    #[test]
+    fn review_decisions_run_as_flynn_on_the_web_with_a_reason_and_can_be_undone() {
+        let t = t("review");
+        // an unassessed guess: a Portal confirm is refused by AS-002 (never
+        // assessed, or below 0.9), and nothing is written
+        let a = import(&t, "dev-1", "key-rvw-0001");
+        let v = card_of(&t, &a).unwrap()["v"].as_str().unwrap().to_owned();
+        let before = t.head();
+        let r = decide(
+            &t,
+            json!([{"op": "confirm", "id": a, "expected_version": v}]),
+            "Confirmed in the Review stack (Portal)",
+            "key-rvw-0002",
+        );
+        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
+        assert_eq!(r.body["error"], "not_permitted", "{}", r.body);
+        assert_eq!(t.head(), before, "nothing was written");
+
+        // a reject (ignore) works, and records who, as what, and why
+        let r = decide(
+            &t,
+            json!([{"op": "ignore", "id": a, "expected_version": v}]),
+            "a guest's pump, seen once",
+            "key-rvw-0003",
+        );
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        let receipt = r.body["receipt"].as_str().unwrap().to_owned();
+        let rc: u64 = receipt.strip_prefix("rc-").unwrap().parse().unwrap();
+        let (role, who, reasons, confirm) = t.cmds.core.tron.reader().read(|view, _| {
+            let j = view.journal.get(&rc).expect("the decision is journaled");
+            let it = view.items.values().find(|i| display(i.id) == a).unwrap();
+            (
+                j.blob["role"].as_str().unwrap().to_owned(),
+                j.meta.clone(),
+                flynnos_items::store::reasons_of(&j.blob, it.id),
+                it.fields["confirm"].clone(),
+            )
+        });
+        assert_eq!(role, "human");
+        assert_eq!(
+            (who.agent.as_str(), who.session.as_str()),
+            ("flynn", "portal:s-test-1")
+        );
+        assert_eq!(reasons, vec!["a guest's pump, seen once".to_string()]);
+        assert_eq!(confirm, json!("ignored"));
+        assert!(card_of(&t, &a).is_none(), "it left the stack");
+
+        // undo, with the receipt the answer gave: back in the stack
+        let r = decide(
+            &t,
+            json!([{"op": "undo", "receipt": receipt}]),
+            "Undone from the Review stack (Portal)",
+            "key-rvw-0004",
+        );
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert!(card_of(&t, &a).is_some(), "it is back in the stack");
+
+        // a stale version is a conflict, nothing written
+        let before = t.head();
+        let r = decide(
+            &t,
+            json!([{"op": "ignore", "id": a, "expected_version": "v:99"}]),
+            "x",
+            "key-rvw-0006",
+        );
+        assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+        assert_eq!(t.head(), before);
+
+        // an agent assesses it at 0.95: a Portal confirm then works
+        let agent = Principal::mcp("desk-a", "desk-a-s1");
+        let tron = &t.cmds.core.tron;
+        let out = tron
+            .plan(
+                &agent,
+                &json!([{"op": "assess", "id": a, "confidence": 0.95,
+                         "reason": "model seen on the box"}]),
+                None,
+            )
+            .unwrap_or_else(|r| panic!("{r:?}"));
+        assert!(tron.apply(&agent, out.n, "key-rvw-0007").is_ok());
+        let v = card_of(&t, &a).unwrap()["v"].as_str().unwrap().to_owned();
+        let r = decide(
+            &t,
+            json!([{"op": "confirm", "id": a, "expected_version": v}]),
+            "Confirmed in the Review stack (Portal)",
+            "key-rvw-0008",
+        );
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert!(card_of(&t, &a).is_none());
+    }
+
+    #[test]
+    fn an_ask_is_a_comment_by_flynn_that_marks_the_card_and_changes_nothing_else() {
+        let t = t("ask");
+        let a = import(&t, "dev-1", "key-ask-0001");
+        let v = card_of(&t, &a).unwrap()["v"].as_str().unwrap().to_owned();
+        let r = t.run(
+            "apply",
+            json!([{"op": "comment", "id": a,
+                    "body": format!("{}Which model is it?", flynnos_portal_api::ASK_PREFIX)}]),
+            "key-ask-0002",
+        );
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        let card = card_of(&t, &a).unwrap();
+        assert_eq!(card["asked"], true, "{card}");
+        // the asset itself is unchanged: still in the stack, same version
+        assert_eq!(card["v"].as_str().unwrap(), v);
     }
 }

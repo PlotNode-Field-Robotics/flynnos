@@ -19,6 +19,11 @@
 //! configured. The `/api/v1/auth` routes (`auth_routes`) sign in, enrol with
 //! a link, re-check and revoke. Writes through the command route are stamped
 //! from the session ([`Commands`]); no request field names a writer.
+//!
+//! **Owner step-up (FT-466).** `POST /api/v1/owner/begin` and
+//! `POST /api/v1/owner/finish` (`owner`): a fresh passkey check, bound to one
+//! planned action, runs that action as the owner on the web. Only confirming
+//! an asset and undoing an agent's change can be planned this way.
 
 #![forbid(unsafe_code)]
 
@@ -30,6 +35,9 @@ mod blob;
 #[cfg(test)]
 mod blob_tests;
 mod commands;
+mod decisions;
+#[cfg(test)]
+mod decisions_tests;
 mod envelope;
 mod find;
 #[cfg(test)]
@@ -46,12 +54,21 @@ mod hub;
 mod item;
 #[cfg(test)]
 mod item_tests;
+mod loops;
+#[cfg(test)]
+mod loops_tests;
+mod owner;
+#[cfg(test)]
+mod owner_tests;
 mod read_me;
 #[cfg(test)]
 mod read_me_tests;
 mod registry;
 #[cfg(test)]
 mod registry_tests;
+mod review;
+#[cfg(test)]
+mod review_tests;
 mod routes;
 mod serve;
 #[cfg(test)]
@@ -59,12 +76,16 @@ mod test_support;
 mod tiles;
 #[cfg(test)]
 mod tiles_tests;
+mod work;
+#[cfg(test)]
+mod work_tests;
 
 pub use auth::{Audit, AuthError, Clock, PortalAuth, system_clock};
 pub use blob::{
     BlobAnswer, BlobFile, BlobSource, MAX_BLOB_BYTES, MAX_BLOB_STREAMS, markup_name, served_type,
 };
-pub use commands::{CommandReply, Commands, NoCommands};
+pub use commands::{CommandReply, Commands, NoCommands, OwnerPlanned};
+pub use decisions::{DecisionQuery, DecisionSource};
 pub use envelope::{CommandEnvelope, EnvelopeError, Mode};
 pub use find::{IndexPage, IndexQuery, IndexRow, ItemIndex};
 pub use gate::{Access, Denied, DenyAll, Gate};
@@ -75,10 +96,16 @@ pub use home::{CaughtUpError, DigestQuery, HomeSource, MAX_HOURS};
 pub use http::StatusCode;
 pub use hub::{Backlog, Hub, Notice};
 pub use item::{ItemAnswer, ItemSource};
+pub use loops::LoopsSource;
 pub use registry::RegistrySource;
+pub use review::{
+    ASK_PREFIX, DEFAULT_QUESTION, DEFAULT_REJECT_REASON, MAX_QUESTION_CHARS, MAX_REASON_CHARS,
+    ReviewSource,
+};
 pub use routes::{ApiState, BuildInfo, PeerAddr, router};
 pub use serve::{Limits, serve};
 pub use tiles::TileSource;
+pub use work::WorkSource;
 
 /// The API version in every `health` and `build` answer.
 pub const API_VERSION: u32 = 1;

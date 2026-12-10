@@ -47,7 +47,8 @@ use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -717,10 +718,9 @@ fn start_hub(opts: &ClientOptions) -> io::Result<Option<Started>> {
     // FLYNNOS_* settings (read-only, agent, session, zone) may leak into the
     // one service every client shares.
     for (k, _) in std::env::vars_os() {
-        // The one exception is the Portal origin: it is owner config for the
-        // cockpit card the hub serves, not a client's identity, and the hub
-        // reads it only through `apps::valid_origin`.
-        if k.to_string_lossy().starts_with("FLYNNOS_") && k != crate::apps::PORTAL_ORIGIN_ENV {
+        // That includes the Portal origin (FT-477): the cockpit's links come
+        // from `[sextant].portal_origin` in brief.json, never this env.
+        if k.to_string_lossy().starts_with("FLYNNOS_") {
             cmd.env_remove(k);
         }
     }
@@ -943,14 +943,25 @@ async fn try_connect(sock: &Path, hello: &Hello) -> Result<Attempt, String> {
                     .into(),
             );
         }
-        eprintln!(
-            "flynnos-mcp: connected to the ledger service (pid {hub_pid}, read_only={read_only})"
-        );
+        if !QUIET.load(Ordering::Relaxed) {
+            eprintln!(
+                "flynnos-mcp: connected to the ledger service (pid {hub_pid}, read_only={read_only})"
+            );
+        }
         Ok(Attempt::Ready(Connected { stream, hub_pid }))
     } else {
         let e = v.get("error").and_then(Value::as_str).unwrap_or("refused");
         Err(format!("the ledger service refused this client: {e}"))
     }
+}
+
+/// Set by an iPhone Shortcut door (FT-208), whose stderr is shown to Flynn
+/// only when something goes wrong: the "connected" line stays off.
+static QUIET: AtomicBool = AtomicBool::new(false);
+
+/// Stop the "connected to the ledger service" line on stderr.
+pub fn quiet() {
+    QUIET.store(true, Ordering::Relaxed);
 }
 
 /// The JSON-RPC id of a request (a message with a method and an id).

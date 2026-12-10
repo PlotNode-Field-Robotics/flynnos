@@ -228,6 +228,7 @@ pub fn brief_file(
         key_identity: c.key_identity,
         keys: c.keys.clone(),
         periscope_state: c.periscope_state.clone(),
+        portal_origin: c.portal_origin.clone(),
     }
 }
 
@@ -851,9 +852,11 @@ mod tests {
         c.config.records.rule_scopes = vec![("desk-a".into(), vec!["all".into(), "PJ-2".into()])];
         let state = std::path::PathBuf::from("/var/lib/flynnos-periscope/state.json");
         c.config.sextant.periscope_state = Some(state.clone());
+        c.config.sextant.portal_origin = Some("https://portal.example".into());
         let svc = service(&c, None);
         let b = svc.brief_cfg();
         assert_eq!(b.periscope_state.as_ref(), Some(&state));
+        assert_eq!(b.portal_origin.as_deref(), Some("https://portal.example"));
         assert_eq!(b.goal, "keep the lights on");
         assert_eq!(b.budget_default, 4321);
         assert_eq!(b.drift_quiet, 9);
@@ -885,6 +888,7 @@ mod tests {
         assert_eq!(f.handoff_expire_h, 12);
         assert_eq!(f.rule_scopes, c.config.records.rule_scopes);
         assert_eq!(f.periscope_state, Some(state));
+        assert_eq!(f.portal_origin.as_deref(), Some("https://portal.example"));
     }
 
     #[test]
