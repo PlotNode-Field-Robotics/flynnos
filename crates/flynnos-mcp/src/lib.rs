@@ -39,6 +39,7 @@ pub mod skills;
 pub mod tools;
 pub mod validate;
 pub mod view;
+pub mod wake;
 pub mod writes;
 
 pub use activity::CallMeta;
