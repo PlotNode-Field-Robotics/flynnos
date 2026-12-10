@@ -78,10 +78,12 @@ pub fn valid_origin(s: &str) -> bool {
         && host
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-.:[]".contains(&b));
-    let loopback = host == "localhost"
-        || host.starts_with("localhost:")
-        || host.starts_with("127.0.0.1")
-        || host.starts_with("[::1]");
+    // the host without its port: for `[::1]:80` the port follows the `]`
+    let name = match host.rsplit_once(':') {
+        Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
+        _ => host,
+    };
+    let loopback = matches!(name, "localhost" | "127.0.0.1" | "[::1]");
     plain && (scheme == "https" || (scheme == "http" && loopback))
 }
 
@@ -271,6 +273,9 @@ mod tests {
         assert!(valid_origin("http://127.0.0.1:8080"));
         for bad in [
             "http://portal.example",
+            "http://127.0.0.1.evil.example",
+            "http://[::1]x.example",
+            "http://localhost.evil.example:80",
             "https://portal.example/x",
             "https://u@portal.example",
             "https://portal.example\"><script>",
@@ -281,6 +286,27 @@ mod tests {
         ] {
             assert!(!valid_origin(bad), "{bad}");
         }
+    }
+
+    fn between<'a>(h: &'a str, open: &str, close: &str) -> &'a str {
+        let a = h.find(open).expect(open) + open.len();
+        let b = a + h[a..].find(close).expect(close);
+        &h[a..b]
+    }
+
+    #[test]
+    fn the_csp_hashes_match_the_served_script_and_style() {
+        let h = cockpit_html(None);
+        let csp = between(&h, "Content-Security-Policy\" content=\"", "\">");
+        for (body, dir) in [
+            (between(&h, "<script>", "</script>"), "script-src"),
+            (between(&h, "<style>", "</style>"), "style-src"),
+        ] {
+            let want = format!("{dir} {}", csp_hash(body));
+            assert!(csp.contains(&want), "{dir} hash does not match the page");
+        }
+        assert_eq!(h.matches("<script>").count(), 1);
+        assert_eq!(h.matches("<style>").count(), 1);
     }
 
     #[test]
