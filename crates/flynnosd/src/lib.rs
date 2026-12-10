@@ -28,6 +28,7 @@ pub mod owner;
 pub mod portal;
 pub mod portal_find;
 pub mod portal_home;
+pub mod portal_loops;
 pub mod previews;
 pub mod secrets;
 pub mod sextant;

@@ -6,6 +6,12 @@
   <h1>More</h1>
   <ul class="list">
     <li>
+      <button type="button" onclick={() => navigate('loops')}>
+        <span>Checkpoints and open loops</span>
+        <span class="hint">Where each project stands and what is still owed</span>
+      </button>
+    </li>
+    <li>
       <button type="button" onclick={() => navigate('security')}>
         <span>Security</span>
         <span class="hint">Passkeys, signed-in devices, agent tokens, sign out</span>

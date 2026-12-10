@@ -41,6 +41,9 @@ export interface MockState {
   tilesStatus: number;
   /** What /api/v1/home answers (synthetic data). */
   home: HomeMock;
+  /** The body and status GET /loops answers with (synthetic checkpoints and loops). */
+  loops: unknown;
+  loopsStatus: number;
   /** The item index the mock serves (synthetic rows; `seq` is the ledger position of the last change). */
   epoch: string;
   head: number;
@@ -153,6 +156,53 @@ function newHome(): HomeMock {
 
 const T0 = 1_760_000_000_000;
 
+/** What GET /loops answers: two projects, one of them with no checkpoint, and a no-project bucket. */
+export function newLoops(): Record<string, unknown> {
+  const DAY = 86_400_000;
+  return {
+    now_ms: T0,
+    head: 40,
+    loops_total: 3,
+    projects_total: 2,
+    projects: [
+      {
+        id: 'PJ-1',
+        name: 'Synthetic shed',
+        status: 'active',
+        checkpoint: {
+          id: 'CP-2',
+          summary: 'Walls are up, roof next',
+          done: ['Walls framed'],
+          decided: ['F-9'],
+          next: ['Order roofing'],
+          blocked: ['Waiting on timber'],
+          by: 'desk-a',
+          by_kind: 'written',
+          at_ms: T0 - 3 * 3_600_000,
+          count: 2,
+        },
+        loops: {
+          total: 2,
+          more: false,
+          rows: [
+            { id: 'OL-3', text: 'Check the permit', owes: 'owner', item: 'SP-1', opened_ms: T0 - 4 * DAY, age_ms: 4 * DAY },
+            { id: 'OL-7', text: 'Call the supplier', owes: 'agent:desk-b', item: null, opened_ms: T0 - 90_000, age_ms: 90_000 },
+          ],
+        },
+      },
+      { id: 'PJ-2', name: 'Synthetic fence', status: null, checkpoint: null, loops: { total: 0, more: false, rows: [] } },
+    ],
+    no_project: {
+      checkpoint: null,
+      loops: {
+        total: 1,
+        more: false,
+        rows: [{ id: 'OL-4', text: '<b>not bold</b> water the plants', owes: null, item: null, opened_ms: T0 - 2 * DAY, age_ms: 2 * DAY }],
+      },
+    },
+  };
+}
+
 export function newState(over: Partial<MockState> = {}): MockState {
   return {
     signedIn: false,
@@ -188,6 +238,8 @@ export function newState(over: Partial<MockState> = {}): MockState {
     },
     tilesStatus: 200,
     home: newHome(),
+    loops: newLoops(),
+    loopsStatus: 200,
     epoch: 'e1',
     head: 10,
     items: [
@@ -316,6 +368,9 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
       case 'GET /tiles':
         if (await deny()) return;
         return json(route, state.tilesStatus, state.tiles);
+      case 'GET /loops':
+        if (await deny()) return;
+        return json(route, state.loopsStatus, state.loops);
       case 'GET /auth/security':
         if (await deny()) return;
         return json(route, 200, { passkeys: state.passkeys, sessions: state.sessions, tokens: state.tokens });

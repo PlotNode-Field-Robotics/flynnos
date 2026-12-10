@@ -491,6 +491,11 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
         "/security",
         "Passkeys, signed-in devices and agent tokens; revoke; sign out",
     ),
+    (
+        "loops",
+        "/loops",
+        "Checkpoints and open loops per project: the latest checkpoint and the open loops with their ages, read only",
+    ),
 ];
 
 fn web_screens(v: &mut Vec<Item>) {

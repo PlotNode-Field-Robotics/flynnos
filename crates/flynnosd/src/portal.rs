@@ -331,6 +331,10 @@ pub fn start(
             }))
             // the compact item index for the browser (stage 4)
             .with_index(Arc::new(StoreIndex::new(rt.tron.reader())))
+            // checkpoints and open loops per project (stage 6)
+            .with_loops(Arc::new(crate::portal_loops::StoreLoops::new(
+                rt.tron.reader(),
+            )))
             // Home: the digest, the caught-up mark and the health strip (stage 3)
             .with_home(Arc::new(StoreHome::new(
                 Arc::clone(&rt.tron),
