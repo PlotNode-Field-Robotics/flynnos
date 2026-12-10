@@ -14,7 +14,7 @@
     ],
     "Stop": [
       {
-        "hooks": [{ "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/run.sh", "timeout": 5 }]
+        "hooks": [{ "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/run.sh quiet", "timeout": 5 }]
       }
     ]
   }

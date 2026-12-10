@@ -9,7 +9,7 @@ Install it one of two ways:
 1. On `PATH`: `cargo install --path crates/flynnos-anchor` (puts `flynnos-anchor` in `~/.cargo/bin`).
 2. Prebuilt, inside the plugin: copy the binary to `bin/flynnos-anchor` in this plugin's folder (`${CLAUDE_PLUGIN_ROOT}/bin`). `hooks/run.sh` looks there first, then on `PATH`.
 
-If neither is found, the hook prints a one-line warning ("the flynnos-anchor binary is not installed") at every session start and subagent start, and does nothing else. It never blocks the work. Check with `flynnos-anchor version`.
+If neither is found, the hook prints a one-line warning ("the flynnos-anchor binary is not installed") at every session start and subagent start (the Stop hook stays quiet), and does nothing else. The plugin's own `bin/` is used only when Claude Code sets `CLAUDE_PLUGIN_ROOT`; a `bin/` in the working directory is never run. It never blocks the work. Check with `flynnos-anchor version`.
 
 ## What is registered
 

@@ -23,7 +23,7 @@ It never touches the network, never writes a file and never reads a key or token
 echo '{"hook_event_name":"SessionStart","source":"startup"}' | flynnos-anchor hook
 ```
 
-Install: the plugin does not install the binary. Run `cargo install --path crates/flynnos-anchor` (puts it on `PATH`), or copy a prebuilt binary to `bin/flynnos-anchor` inside the plugin folder (`${CLAUDE_PLUGIN_ROOT}/bin`). The plugin's `hooks/run.sh` looks in that `bin/` first, then on `PATH`; if it finds neither, it prints a one-line "not installed" message at every session and subagent start and exits 0. Check with `flynnos-anchor version`.
+Install: the plugin does not install the binary. Run `cargo install --path crates/flynnos-anchor` (puts it on `PATH`), or copy a prebuilt binary to `bin/flynnos-anchor` inside the plugin folder (`${CLAUDE_PLUGIN_ROOT}/bin`). The plugin's `hooks/run.sh` looks in that `bin/` first, then on `PATH`; if it finds neither, it prints a one-line "not installed" message at every session and subagent start (Stop stays quiet) and exits 0. The plugin `bin/` is used only when Claude Code sets `CLAUDE_PLUGIN_ROOT`, never a `bin/` in the working directory. Check with `flynnos-anchor version`.
 
 The plugin folder `plugins/flynnos-anchor` registers SessionStart, SubagentStart and Stop (`hooks/hooks.json`). Event schema follows Claude Code's hooks reference (https://code.claude.com/docs/en/hooks): `hookSpecificOutput.additionalContext` for SessionStart and SubagentStart, `systemMessage` for Stop.
 

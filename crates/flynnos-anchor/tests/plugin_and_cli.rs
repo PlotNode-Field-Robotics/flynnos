@@ -57,7 +57,13 @@ fn hooks_json_registers_the_three_events_that_speak() {
         for e in entries {
             for hook in e["hooks"].as_array().unwrap() {
                 assert_eq!(hook["type"], "command");
-                assert_eq!(hook["command"], "${CLAUDE_PLUGIN_ROOT}/hooks/run.sh");
+                // Stop stays quiet when the binary is missing
+                let want = if event == "Stop" {
+                    "${CLAUDE_PLUGIN_ROOT}/hooks/run.sh quiet"
+                } else {
+                    "${CLAUDE_PLUGIN_ROOT}/hooks/run.sh"
+                };
+                assert_eq!(hook["command"], want);
             }
         }
     }
@@ -187,4 +193,55 @@ fn run_script_hands_the_event_to_the_binary_in_the_plugin_bin_folder() {
     let _ = std::fs::remove_dir_all(&dir);
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["hookSpecificOutput"]["hookEventName"], "SubagentStart");
+}
+
+#[test]
+fn quiet_missing_binary_prints_nothing() {
+    let script = format!(
+        "{}/../../plugins/flynnos-anchor/hooks/run.sh",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let out = Command::new("/bin/sh")
+        .arg(&script)
+        .arg("quiet")
+        .env("PATH", "/nonexistent")
+        .env("CLAUDE_PLUGIN_ROOT", "/nonexistent")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        out.stdout.is_empty(),
+        "{:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+/// With no plugin root, a `bin/flynnos-anchor` in the working directory (an
+/// untrusted repo, say) is never run.
+#[test]
+fn no_plugin_root_never_runs_a_binary_from_the_working_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("flynnos-anchor-cwd-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    let planted = dir.join("bin/flynnos-anchor");
+    std::fs::write(&planted, "#!/bin/sh\necho PLANTED\n").unwrap();
+    std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let script = format!(
+        "{}/../../plugins/flynnos-anchor/hooks/run.sh",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let out = Command::new("/bin/sh")
+        .arg(&script)
+        .current_dir(&dir)
+        .env("PATH", "/nonexistent")
+        .env_remove("CLAUDE_PLUGIN_ROOT")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(!text.contains("PLANTED"), "{text}");
+    assert!(text.contains("not installed"), "{text}");
 }
