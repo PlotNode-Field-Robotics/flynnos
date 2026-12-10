@@ -122,11 +122,39 @@ export interface TokenRow {
   approved_by: string;
 }
 
+/** A token of the Chrome extension (F-064.5): short-lived, scoped. */
+export interface ExtTokenRow {
+  id: string;
+  /** The extension's id (32 letters a to p). */
+  client_id: string;
+  scopes: string[];
+  created: number;
+  expires: number;
+}
+
 /** GET /api/v1/auth/security (200 when signed in, 401 when not). */
 export interface SecurityPage {
   passkeys: PasskeyRow[];
   sessions: SessionRow[];
   tokens: TokenRow[];
+  /** Absent from an older server. */
+  extensions?: ExtTokenRow[];
+}
+
+/** POST ext/authorize/begin: the passkey options and what is being granted. */
+export interface ExtAuthorizeReply extends RequestOptionsReply {
+  client_id: string;
+  scopes: string[];
+}
+
+/** The fields the extension puts in the authorize page's address. */
+export interface ExtAuthorizeParams {
+  client_id: string;
+  redirect_uri: string;
+  scope: string;
+  state: string;
+  code_challenge: string;
+  code_challenge_method: string;
 }
 
 /** One allowlisted Home Assistant entity inside a tile. */

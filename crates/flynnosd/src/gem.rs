@@ -262,6 +262,10 @@ pub const KEYS: &[(&str, &str)] = &[
         "list of up to 8 host names, default none (loopback names only); any other Host header is refused with 421; the first name is the sign-in host (the passkey relying party, https://NAME), and with none no one can sign in",
     ),
     (
+        "portal.extension_ids",
+        "list of up to 4 Chrome extension ids (32 letters a to p), default none: the extensions that may open the authorize page and get a 15-minute scoped token after a passkey tap; none = no extension can connect",
+    ),
+    (
         "ssh.source_address",
         "address(es) of this box as devices see it, comma separated; goes into every cert",
     ),

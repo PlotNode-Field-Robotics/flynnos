@@ -8,7 +8,7 @@ export const NAV_VIEWS = ['home', 'search', 'capture', 'assets', 'more'] as cons
 export type NavView = (typeof NAV_VIEWS)[number];
 
 /** Screens reachable without a session: nothing else is. */
-export const OPEN_VIEWS = ['signin', 'enrol'] as const;
+export const OPEN_VIEWS = ['signin', 'enrol', 'ext-authorize'] as const;
 
 export const VIEWS = [
   ...NAV_VIEWS,
@@ -32,6 +32,7 @@ const PATHS: Record<ViewId, string> = {
   more: '/more',
   signin: '/signin',
   enrol: '/enrol',
+  'ext-authorize': '/ext/authorize',
   security: '/security',
   work: '/work',
   loops: '/loops',
@@ -43,7 +44,7 @@ const PATHS: Record<ViewId, string> = {
 };
 
 export function isOpenView(v: ViewId | null): boolean {
-  return v === 'signin' || v === 'enrol';
+  return v === 'signin' || v === 'enrol' || v === 'ext-authorize';
 }
 
 /** The one shape of a stable item address: /i/FT-21 (the id as the server shows it). */

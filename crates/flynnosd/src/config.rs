@@ -39,6 +39,7 @@
 //! web_dir = "/srv/flynnos-portal/current"  # optional: the web build in use (its build.json)
 //! hosts = ["portal.example"]        # Host names answered besides localhost (the proxy passes the public name)
 //! code_folder = "/work/repo"        # optional: the folder a ticket's Claude Code link opens in
+//! extension_ids = []                # Chrome extension ids that may ask for a scoped token (F-064.5)
 //! cert_dir = "/var/lib/caddy/.local/share/caddy/certificates"  # optional: Caddy's certificate store, for the days-left health check
 //! cert_warn_days = 14               # warn when fewer days are left (default 14)
 //!
@@ -275,6 +276,10 @@ pub struct Portal {
     /// The folder a ticket's "open in Claude Code" link starts the session in
     /// (FT-196). Absent: the item answer carries no `code_link`.
     pub code_folder: Option<String>,
+    /// The browser extension ids that may connect (F-064.5): each may open
+    /// the authorize page and get a short-lived scoped token after a
+    /// passkey tap. Empty: no extension can connect.
+    pub extension_ids: Vec<String>,
     /// Caddy's `certificates` storage folder. Set: `/health` reports the
     /// Portal certificate's days left (reads only the public `.crt` files).
     pub cert_dir: Option<PathBuf>,
@@ -356,6 +361,7 @@ verify_on_start = true     # replay the whole hash chain at start
 # web_dir = \"/srv/flynnos-portal/current\"   # optional: names the web build in use
 # hosts = [\"portal.example\"]               # Host names answered besides localhost
 # code_folder = \"/work/repo\"               # optional: where a ticket's Claude Code link opens
+# extension_ids = []                        # Chrome extension ids that may connect (F-064.5)
 # cert_dir = \"/var/lib/caddy/.local/share/caddy/certificates\"  # optional: days-left check
 # cert_warn_days = 14                       # warn under this many days left
 #
@@ -701,6 +707,18 @@ fn portal(mut t: toml::Table) -> Result<Portal, ConfigError> {
             "an absolute folder path (no `..`, no hidden characters)",
         ));
     }
+    let extension_ids =
+        strings(&mut t, "extension_ids", "portal.extension_ids")?.unwrap_or_default();
+    if extension_ids.len() > flynnos_auth::portal_session::ext::MAX_EXTENSIONS
+        || !extension_ids
+            .iter()
+            .all(|id| flynnos_auth::portal_session::ext::extension_id_ok(id))
+    {
+        return Err(invalid(
+            "portal.extension_ids",
+            "a list of up to 4 Chrome extension ids (32 letters a to p each)",
+        ));
+    }
     let cert_dir = match string(&mut t, "cert_dir", "portal.cert_dir")? {
         None => None,
         Some(d) => {
@@ -727,6 +745,7 @@ fn portal(mut t: toml::Table) -> Result<Portal, ConfigError> {
         web_dir,
         hosts,
         code_folder,
+        extension_ids,
         cert_dir,
         cert_warn_days,
     })
@@ -1403,6 +1422,31 @@ mod tests {
         for bad in ["\"rel/dir\"", "\"/a/../b\"", "\"\"", "3"] {
             let text = format!("[portal]\nlisten = \"127.0.0.1:8791\"\ncode_folder = {bad}");
             assert!(Config::parse(&text).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn portal_extension_ids_are_optional_and_checked() {
+        let c = Config::parse("[portal]\nlisten = \"127.0.0.1:8791\"").unwrap();
+        assert!(c.portal.unwrap().extension_ids.is_empty());
+        let id = "abcdefghijklmnopabcdefghijklmnop";
+        let c = Config::parse(&format!(
+            "[portal]\nlisten = \"127.0.0.1:8791\"\nextension_ids = [\"{id}\"]"
+        ))
+        .unwrap();
+        assert_eq!(c.portal.unwrap().extension_ids, vec![id.to_string()]);
+        for bad in [
+            "[\"abc\"]".to_string(),
+            "[\"ABCDEFGHIJKLMNOPABCDEFGHIJKLMNOP\"]".to_string(),
+            "[\"abcdefghijklmnopabcdefghijklmnoz\"]".to_string(),
+            format!("\"{id}\""),
+            format!("[{}]", vec![format!("\"{id}\""); 5].join(", ")),
+        ] {
+            let text = format!("[portal]\nlisten = \"127.0.0.1:8791\"\nextension_ids = {bad}");
+            assert!(
+                matches!(Config::parse(&text), Err(ConfigError::Invalid { .. })),
+                "{bad}"
+            );
         }
     }
 

@@ -24,6 +24,7 @@
   } from './lib/status.svelte';
   import Capture from './views/Capture.svelte';
   import Enrol from './views/Enrol.svelte';
+  import ExtAuthorize from './views/ExtAuthorize.svelte';
   import Decisions from './views/Decisions.svelte';
   import Github from './views/Github.svelte';
   import Home from './views/Home.svelte';
@@ -162,9 +163,11 @@
 </script>
 
 {#if open || !signedIn}
-  <!-- no session: sign-in, enrol, or the door while the answer is pending -->
+  <!-- no session: sign-in, enrol, the extension's authorize tap, or the door while the answer is pending -->
   {#if route.view === 'enrol'}
     <Enrol />
+  {:else if route.view === 'ext-authorize'}
+    <ExtAuthorize />
   {:else}
     <SignIn />
   {/if}
