@@ -17,8 +17,9 @@
 //!   places once: a floor is a place of type `area`, an area a `room` inside
 //!   its floor. A place Flynn already has with the same name in the same
 //!   spot is adopted rather than doubled. Every place the import made or
-//!   adopted carries `ha_id`; once any place does, the import never runs
-//!   again, so after the first read FlynnOS is the source. Nothing is ever
+//!   adopted carries `ha_id`; the first one is marked last, and once it is
+//!   marked the import never runs again, so after the first read FlynnOS is
+//!   the source. A run that stopped half way is finished by the next one. Nothing is ever
 //!   written to Home Assistant from here: see the PR for what the FlynnOS to
 //!   Home Assistant half would need.
 //!
@@ -69,6 +70,10 @@ where
     keys: AtomicU64,
     tag: String,
 }
+
+/// One floor or area of the places import: name, parent floor id, mark, type,
+/// and its own floor id when it is a floor.
+type Step<'a> = (&'a str, Option<&'a str>, String, &'a str, Option<&'a str>);
 
 struct Placed {
     id: u64,
@@ -198,49 +203,104 @@ where
     }
 
     fn import_places(&self, reg: &Registry, r: &mut Report) -> Result<(), String> {
-        // once: any place with a Home Assistant mark means it has run
-        if self.places().iter().any(|p| p.ha_id.is_some()) {
+        // The first floor or area (the first in the plan) is marked last, so
+        // its mark means the whole import finished. A run that stopped half
+        // way has no such mark: the next run reuses what carries a mark,
+        // adopts the first one it made without, and writes what is missing.
+        // (name, parent floor, mark, type, this one's floor id)
+        let mut plan: Vec<Step<'_>> = Vec::new();
+        for f in &reg.floors {
+            plan.push((
+                &f.name,
+                None,
+                format!("floor:{}", f.id),
+                "area",
+                Some(&f.id),
+            ));
+        }
+        for a in &reg.areas {
+            plan.push((
+                &a.name,
+                a.floor_id.as_deref(),
+                format!("area:{}", a.id),
+                "room",
+                None,
+            ));
+        }
+        let Some(first) = plan.first().map(|p| p.2.clone()) else {
+            return Ok(());
+        };
+        if self
+            .places()
+            .iter()
+            .any(|p| p.ha_id.as_deref() == Some(first.as_str()))
+        {
             return Ok(());
         }
         let mut floor_place: BTreeMap<&str, u64> = BTreeMap::new();
-        for f in &reg.floors {
-            let id = self.place_for(&f.name, None, &format!("floor:{}", f.id), "area", r)?;
-            floor_place.insert(&f.id, id);
+        let mut first_id = None;
+        for (i, (name, floor, mark, kind, own)) in plan.iter().enumerate() {
+            let parent = floor.and_then(|f| floor_place.get(f)).copied();
+            let id = self.place_for(name, parent, mark, kind, i == 0, r)?;
+            if i == 0 {
+                first_id = Some(id);
+            }
+            if let Some(f) = own {
+                floor_place.insert(f, id);
+            }
         }
-        for a in &reg.areas {
-            let parent = a
-                .floor_id
-                .as_deref()
-                .and_then(|f| floor_place.get(f))
-                .copied();
-            self.place_for(&a.name, parent, &format!("area:{}", a.id), "room", r)?;
+        if let Some(id) = first_id {
+            self.mark_place(id, &first)?;
         }
         Ok(())
     }
 
-    /// Adopt Flynn's own place of this name in this spot, or make one.
+    fn mark_place(&self, id: u64, mark: &str) -> Result<(), String> {
+        let Some(p) = self.places().into_iter().find(|p| p.id == id) else {
+            return Ok(());
+        };
+        if p.ha_id.as_deref() == Some(mark) {
+            return Ok(());
+        }
+        self.run(json!([{
+            "op": "update", "id": display(p.id),
+            "expected_version": format!("v:{}", p.version),
+            "set": {"ha_id": mark},
+        }]))?;
+        Ok(())
+    }
+
+    /// Reuse the place this mark made, adopt Flynn's own place of this name
+    /// in this spot, or make one. With `defer`, the mark is left for
+    /// [`Self::mark_place`] (the first place of the plan).
     fn place_for(
         &self,
         name: &str,
         parent: Option<u64>,
         mark: &str,
         kind: &str,
+        defer: bool,
         r: &mut Report,
     ) -> Result<u64, String> {
-        let mine = self.places().into_iter().find(|p| {
+        let all = self.places();
+        if let Some(p) = all.iter().find(|p| p.ha_id.as_deref() == Some(mark)) {
+            return Ok(p.id);
+        }
+        let mine = all.iter().find(|p| {
             p.parent == parent && p.ha_id.is_none() && p.name.to_lowercase() == name.to_lowercase()
         });
         if let Some(p) = mine {
-            self.run(json!([{
-                "op": "update", "id": display(p.id),
-                "expected_version": format!("v:{}", p.version),
-                "set": {"ha_id": mark},
-            }]))?;
+            if !defer {
+                self.mark_place(p.id, mark)?;
+            }
             r.places_adopted += 1;
             return Ok(p.id);
         }
-        let mut op = json!({"op": "create", "kind": "place",
-            "fields": {"name": name, "type": kind, "ha_id": mark}});
+        let mut fields = json!({"name": name, "type": kind});
+        if !defer {
+            fields["ha_id"] = json!(mark);
+        }
+        let mut op = json!({"op": "create", "kind": "place", "fields": fields});
         if let Some(p) = parent {
             op["parent"] = json!(display(p));
         }
@@ -257,8 +317,8 @@ where
 
     /// Apply one registry read. A failed write stops the run; what was
     /// already written stays, and the next run carries on (suggestions skip
-    /// devices that have an asset; the places import is made in one pass and
-    /// is not repeated once any place carries its mark).
+    /// devices that have an asset; the places import is finished by the next run
+    /// and not repeated once its first place carries the mark).
     pub fn sync(&self, reg: &Registry, places: bool) -> Result<Report, String> {
         let mut r = Report::default();
         if places {

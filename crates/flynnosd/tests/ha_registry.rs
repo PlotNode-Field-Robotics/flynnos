@@ -191,3 +191,40 @@ fn a_place_flynn_already_has_is_adopted_not_doubled() {
     assert_eq!(yard.1["ha_id"], "area:yard");
     assert_eq!(yard.1["type"], "outdoor");
 }
+
+#[test]
+fn a_half_done_places_import_is_finished_by_the_next_run() {
+    let (tron, s) = rig();
+    let flynn = Principal::cli("test", "t");
+    let mut n = 0;
+    let mut make = |fields: Value, parent: Option<&str>| {
+        n += 1;
+        let mut op = json!({"op":"create","kind":"place","fields":fields});
+        if let Some(p) = parent {
+            op["parent"] = json!(p);
+        }
+        let p = tron.plan(&flynn, &json!([op]), None).unwrap();
+        tron.apply(&flynn, p.n, &format!("k-half-{n}")).unwrap();
+    };
+    // what a stopped run leaves: the first place made but not yet marked, and
+    // the area under it already marked
+    make(json!({"name": "Ground floor", "type": "area"}), None);
+    let floor_id = items(&tron, "place")[0].0;
+    make(
+        json!({"name": "Garage", "type": "room", "ha_id": "area:garage"}),
+        Some(&flynnos_items::ids::display(floor_id)),
+    );
+    let r = s.sync(&registry(), true).unwrap();
+    // only the yard is new; nothing is doubled
+    assert_eq!(r.places_created, 1);
+    let places = items(&tron, "place");
+    assert_eq!(places.len(), 3);
+    let floor = places
+        .iter()
+        .find(|(_, f)| f["name"] == "Ground floor")
+        .unwrap();
+    assert_eq!(floor.1["ha_id"], "floor:ground");
+    // and now it is finished: a second run adds nothing
+    let r = s.sync(&registry(), true).unwrap();
+    assert_eq!((r.places_created, r.places_adopted), (0, 0));
+}

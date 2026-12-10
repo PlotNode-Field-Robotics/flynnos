@@ -70,8 +70,18 @@ impl Registry {
 /// characters. None when nothing is left.
 pub fn clean(v: &Value, max: usize) -> Option<String> {
     let s = v.as_str()?;
-    let s: String = s.chars().filter(|c| !c.is_control()).collect();
+    // controls, and the characters that reorder or hide text (bidi marks and
+    // overrides, zero-width, line/paragraph separators, BOM) which could
+    // spoof a name in the swipe stack
+    let s: String = s
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(*c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+        })
+        .collect();
     let s: String = s.trim().chars().take(max).collect();
+    let s = s.trim().to_string();
     (!s.is_empty()).then_some(s)
 }
 
@@ -233,6 +243,7 @@ pub fn fetch(
         .map_err(|e| format!("cannot connect: {}", e.kind()))?;
     stream
         .set_write_timeout(Some(t.setup))
+        .and_then(|()| stream.set_read_timeout(Some(t.setup)))
         .map_err(|e| format!("socket: {}", e.kind()))?;
     let bracketed = if host_name.contains(':') {
         format!("[{host_name}]")
@@ -288,6 +299,14 @@ pub fn fetch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clean_drops_text_spoofing_characters_and_trims_after_the_cut() {
+        let v = json!("a\u{202E}b\u{200B}c\u{2066}d\u{FEFF}e\u{2028}f");
+        assert_eq!(clean(&v, 80).as_deref(), Some("abcdef"));
+        assert_eq!(clean(&json!("ab cd"), 3).as_deref(), Some("ab"));
+        assert_eq!(clean(&json!("\u{202E}\u{200F}"), 80), None);
+    }
 
     fn sample() -> Registry {
         parse(
