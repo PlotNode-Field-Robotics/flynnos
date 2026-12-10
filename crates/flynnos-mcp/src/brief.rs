@@ -1251,14 +1251,20 @@ where
         }
         needs.sort_by_key(|(k, _)| k != "needs_flynn_total");
 
-        // open projects
+        // open projects (FT-472): the projects plugin lists no kind in the
+        // ticket views, so filtering on `listed` hid every project; read them
+        // by kind. Open = not closed and not done or dropped; an explicitly
+        // unconfirmed project (an agent's suggestion) waits for the owner, and
+        // a project from before the field has none.
         let mut projects = Vec::new();
-        for it in v
-            .items
-            .values()
-            .filter(open)
-            .filter(|i| i.kind == "project")
-        {
+        for it in flynnos_projects::computed::projects(v).filter(|i| {
+            i.closed.is_none()
+                && !matches!(
+                    i.fields.get("status").and_then(Value::as_str),
+                    Some("done" | "dropped")
+                )
+                && i.fields.get("confirm").and_then(Value::as_str) != Some("unconfirmed")
+        }) {
             let progress = if schema.computes(&it.kind, "progress") {
                 schema.computed(v, it, now).get("progress").cloned()
             } else {
