@@ -709,7 +709,7 @@ where
                     "items": blobs.iter().map(|b| json!({"id": b["blob"], "outcome": "applied"})).collect::<Vec<_>>()});
                 write_done(
                     mws,
-                    json!({"ledger": {"receipt": format!("rc-{}", c.no), "first_seq": c.first_seq, "records": c.count, "head": crate::result::short_head(&c.head)}, "blobs": blobs}),
+                    json!({"ledger": {"receipt": format!("rc-{}", c.no), "first_seq": c.first_seq, "records": c.count, "head": crate::result::short_head(&c.head)}, "receipt": flynnos_items::receipt::WriteReceipt::new(c.first_seq, c.count, &c.head).to_json(), "blobs": blobs}),
                     &format!(
                         "Stored {} file(s). Attach one with plan: {{\"op\":\"attach\",\"id\":\"FT-1\",\"blob\":\"<blob>\",\"filename\":\"<name>\"}}.\nSend the call again only with the same idempotency_key {key:?}.",
                         recs.len()
@@ -723,7 +723,7 @@ where
                     "first_receipt": format!("rc-{rc}")});
                 write_done(
                     mws,
-                    json!({"blobs": blobs}),
+                    json!({"receipt": self.store.receipt_for(rc).map_or(Value::Null, |r| r.to_json()), "blobs": blobs}),
                     &format!(
                         "Already done under this key (receipt rc-{rc}); nothing new was written."
                     ),
