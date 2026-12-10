@@ -40,9 +40,9 @@ use serde::{Deserialize, Serialize};
 pub const FILE: &str = "ext.json";
 pub const FORMAT: u32 = 1;
 
-/// A token lives 15 minutes (the extension API's suggestion; the decision
-/// says "short-lived").
-pub const EXT_TOKEN_TTL_MS: i64 = 15 * 60 * 1000;
+/// A token lives 30 minutes (the owner's decision, 2026-12-10, F-064.5: short
+/// enough to be short-lived, long enough for a working session).
+pub const EXT_TOKEN_TTL_MS: i64 = 30 * 60 * 1000;
 /// A code lives 60 seconds and is single use.
 pub const EXT_CODE_TTL_MS: i64 = 60 * 1000;
 /// Live tokens kept at most (the oldest go first).

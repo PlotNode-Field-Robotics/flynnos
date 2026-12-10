@@ -156,7 +156,7 @@ async fn one_tap_gives_a_short_lived_scoped_token() {
     let v = t.json();
     let token = v["access_token"].as_str().unwrap();
     assert!(secret::shaped(token, secret::EXT_TOKEN));
-    assert_eq!(v["expires_in"], 900);
+    assert_eq!(v["expires_in"], 1800);
     assert_eq!(v["scope"], ALL);
     assert_eq!(v["token_type"], "Bearer");
     assert!(
@@ -320,7 +320,7 @@ async fn a_token_expires_and_one_tap_brings_a_new_one() {
     let rig = Rig::new();
     let app = rig.app();
     let (token, _c, mut a) = connected(&rig, &app, ALL).await;
-    rig.advance(15 * 60 * 1000);
+    rig.advance(30 * 60 * 1000);
     let r = send(&app, ext_get("/api/ext/v1/digest", Some(&token))).await;
     assert_eq!(
         r.status,
@@ -407,6 +407,20 @@ async fn the_security_page_lists_and_revokes_tokens() {
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
     let r = send(&app, get("/api/v1/auth/ext-tokens", Some(&cookie))).await;
     assert_eq!(r.json()["extensions"], json!([]));
+}
+
+#[tokio::test]
+async fn a_damaged_extension_file_does_not_hide_the_security_page() {
+    let rig = Rig::new();
+    let app = rig.app();
+    let (token, cookie, _a) = connected(&rig, &app, ALL).await;
+    std::fs::write(rig.dir.join("auth").join("ext.json"), b"{ not json").unwrap();
+    let r = send(&app, get("/api/v1/auth/security", Some(&cookie))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.json()["extensions"].as_array().unwrap().len(), 0);
+    // the token door still fails closed: nothing is served
+    let r = send(&app, ext_get("/api/ext/v1/digest", Some(&token))).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.body);
 }
 
 #[tokio::test]

@@ -223,7 +223,7 @@ fn a_code_trades_once_for_a_token_with_its_scopes() {
     .unwrap();
     assert!(secret::shaped(t.value(), secret::EXT_TOKEN));
     assert_eq!(t.scopes, vec![ExtScope::Capture, ExtScope::DigestRead]);
-    assert_eq!(t.expires_in_s, 900, "15 minutes");
+    assert_eq!(t.expires_in_s, 1800, "30 minutes");
     assert!(
         !format!("{t:?}").contains(t.value()),
         "Debug hides the value"

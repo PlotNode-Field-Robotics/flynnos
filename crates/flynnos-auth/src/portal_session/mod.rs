@@ -49,7 +49,7 @@
 //!     bound to one action's digest; it approves that action and nothing
 //!     else (FT-466).
 //! 13. An extension token (`fos_xt_`, [`ext`]) is minted only after a
-//!     passkey tap bound to that exact request, lives 15 minutes, is stored
+//!     passkey tap bound to that exact request, lives 30 minutes, is stored
 //!     only as its SHA-256, carries only its scopes, and works only on the
 //!     extension routes ([`ext_bearer`]): never as a session or an agent.
 //!

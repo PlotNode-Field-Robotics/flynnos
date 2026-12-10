@@ -456,9 +456,15 @@ impl PortalAuth {
     pub fn page(&self, who: &PortalPrincipal) -> Result<SecurityPage, AuthError> {
         let ps = self.read()?;
         let grants = self.dir.read().map_err(|e| self.unavailable(&e))?;
-        let es = self.ext.read().map_err(|e| self.unavailable(&e))?;
         let mut page = security::security_page(&ps, &grants, who.session_id());
-        page.extensions = ext::rows(&es, self.now());
+        // a damaged extension file must not hide the page that revokes things:
+        // log it and show no extension rows (token checks still fail closed)
+        match self.ext.read() {
+            Ok(es) => page.extensions = ext::rows(&es, self.now()),
+            Err(e) => {
+                let _ = self.unavailable(&e);
+            }
+        }
         Ok(page)
     }
 

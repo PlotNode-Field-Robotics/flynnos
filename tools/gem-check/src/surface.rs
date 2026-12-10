@@ -543,7 +543,7 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
     (
         "ext-authorize",
         "/ext/authorize",
-        "Connect the Chrome extension: one passkey tap approves its listed scopes for 15 minutes",
+        "Connect the Chrome extension: one passkey tap approves its listed scopes for 30 minutes",
     ),
     (
         "github",

@@ -90,7 +90,7 @@
     <p role="status">Connected. You can close this window.</p>
   {:else}
     {#if opts}
-      <p>The extension will be able to, for 15 minutes:</p>
+      <p>The extension will be able to, for 30 minutes:</p>
       <ul class="scopes">
         {#each opts.scopes as s (s)}
           <li>{WHAT[s] ?? s}</li>

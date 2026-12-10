@@ -140,7 +140,9 @@ pub(crate) async fn guard(
     }
     let safe = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
     // the extension's door takes a bearer token only, which a browser never
-    // sends by itself; it checks its own origin rule (ext_routes)
+    // sends by itself; it checks its own origin rule (ext_routes). Every path
+    // under this prefix goes to an extension handler: never add a route that
+    // trusts the Portal cookie under `/api/ext/v1/`, it would skip this check.
     let ext_door = req.uri().path().starts_with("/api/ext/v1/");
     if !safe
         && !ext_door

@@ -41,10 +41,10 @@ The passkey stays on the Portal. The extension never sees it.
    ```
    reply `200`:
    ```json
-   {"access_token":"opaque","expires_in":900,"scope":"capture codex-upload digest-read"}
+   {"access_token":"opaque","expires_in":1800,"scope":"capture codex-upload digest-read"}
    ```
    No refresh token. Refresh means repeating step 1 (one passkey tap).
-   Suggested lifetime: 15 minutes. The token is revocable on the Portal
+   Lifetime: 30 minutes. The token is revocable on the Portal
    security page and the Portal checks revocation on every call.
 
 The extension keeps the token only in `chrome.storage.session`.
@@ -55,7 +55,7 @@ app. It sends the fields above to `POST /api/v1/auth/ext/authorize/begin`
 `https://<id>.chromiumapp.org/` redirect, known scopes, S256), asks for one
 passkey tap bound to exactly that request, and gets the redirect with the code
 from `POST /api/v1/auth/ext/authorize/finish`. The token is `fos_xt_` plus 256
-random bits, lives 15 minutes, is stored only as its SHA-256 in
+random bits, lives 30 minutes, is stored only as its SHA-256 in
 `auth/ext.json`, and is listed and ended under Security. Token errors use the
 OAuth codes (`invalid_grant`, `invalid_scope`, `unauthorized_client`,
 `invalid_request`, `unsupported_grant_type`). On `/api/ext/v1/*` a request
