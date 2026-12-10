@@ -137,7 +137,8 @@ export interface ItemResponse {
   parent: ItemPeer | null;
   children: ItemPeer[];
   links: ItemLink[];
-  attachments: ItemAttachment[];
+  /** Absent from an answer older than photo to fact (FT-292): no files. */
+  attachments?: ItemAttachment[];
   history: ItemHistoryEntry[];
   /** Only for a Codex article: the reader view. Its `fields` is empty. */
   article?: ArticleView;

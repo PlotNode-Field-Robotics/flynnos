@@ -186,11 +186,12 @@ fn a_marked_photo_is_found_read_filled_as_a_guess_and_cleared() {
     );
 
     // it fills what it read with an ordinary update, then clears the mark
+    let v = g["items"][0]["v"].clone();
     t.apply(
         json!([
-            {"op":"update","id":"FT-1","set":{"description":"Rated 3000 W, model SYN-3000 (read from the photo)"},
+            {"op":"update","id":"FT-1","expected_version":v,"set":{"description":"Rated 3000 W, model SYN-3000 (read from the photo)"},
              "reason":"read from the nameplate photo"},
-            {"op":"untag","id":"FT-1","tags":["read-me"]}
+            {"op":"untag","id":"FT-1","tags":["read-me"],"reason":"read the photo"}
         ]),
         "key-p2f-0005",
     );

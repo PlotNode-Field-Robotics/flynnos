@@ -347,8 +347,8 @@ export function newState(over: Partial<MockState> = {}): MockState {
         history: [],
       },
       // a field the server could not attribute (no label): drawn as unknown, never as Flynn's
-      'FT-6': {
-        id: 'FT-6',
+      'FT-8': {
+        id: 'FT-8',
         kind: 'task',
         v: 'v:1',
         title: 'Synthetic unattributed field',
@@ -369,8 +369,8 @@ export function newState(over: Partial<MockState> = {}): MockState {
       },
       // an item with a nameplate photo, a manual PDF and a zip; the description
       // was read from the photo by an agent (an AI guess), the title is Flynn's
-      'FT-5': {
-        id: 'FT-5',
+      'FT-7': {
+        id: 'FT-7',
         kind: 'task',
         v: 'v:3',
         title: 'Synthetic generator nameplate',

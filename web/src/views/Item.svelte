@@ -63,6 +63,8 @@
   // the title is the heading; the other fields are the body
   const body = $derived(item ? item.fields.filter((f) => f.name !== 'title' && fieldText(f) !== '') : []);
   const guesses = $derived(body.filter(isGuess).length);
+  // an answer without the list (an older server, a Codex article mock) has no files
+  const files = $derived(item?.attachments ?? []);
 
   // "Read this for me": one tag, written through the Portal session. The
   // server says whether it worked; nothing is shown as marked until it has.
@@ -154,11 +156,11 @@
       </section>
     {/if}
 
-    {#if item.attachments.length}
+    {#if files.length}
       <section aria-labelledby="h-files">
         <h2 id="h-files">Files</h2>
         <ul class="rows">
-          {#each item.attachments as a (a.link)}
+          {#each files as a (a.link)}
             <li data-attachment={a.link}>
               <span class="file">{a.filename}</span>
               <span class="hint">{a.mime}, {size(a.size)}</span>

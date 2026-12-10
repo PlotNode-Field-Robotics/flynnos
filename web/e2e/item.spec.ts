@@ -94,7 +94,7 @@ test('Home digest rows link to the item page', async ({ page }) => {
 // tag as the real route does; the route itself is tested in Rust.
 
 test('an AI-guessed field has a dotted underline and a link to Review; Flynn-written fields have none', async ({ page }) => {
-  await openShell(page, '/i/FT-5');
+  await openShell(page, '/i/FT-7');
   const main = page.getByRole('main');
   const guess = main.locator('[data-field="description"] [data-testid="ai-guess"]');
   await expect(guess).toHaveText('Rated 3000 W, model SYN-3000');
@@ -109,7 +109,7 @@ test('an AI-guessed field has a dotted underline and a link to Review; Flynn-wri
 });
 
 test('a field with no label is drawn as unknown, never as Flynn\'s', async ({ page }) => {
-  await openShell(page, '/i/FT-6');
+  await openShell(page, '/i/FT-8');
   const main = page.getByRole('main');
   // null and absent labels are both unknown, and both are underlined
   await expect(main.locator('[data-field="description"] [data-testid="unknown-source"]')).toHaveText('Nobody can say who wrote this');
@@ -127,7 +127,7 @@ test('an item with no guesses shows no guess note and no files', async ({ page }
 });
 
 test('Read this for me is offered on photos and PDFs only, and marks the item through the API', async ({ page }) => {
-  const state = await openShell(page, '/i/FT-5');
+  const state = await openShell(page, '/i/FT-7');
   const main = page.getByRole('main');
   await expect(main.locator('[data-attachment="LK-1"]')).toContainText('plate.jpg');
   await expect(main.locator('[data-attachment="LK-1"]')).toContainText('image/jpeg, 200 KB');
@@ -138,7 +138,7 @@ test('Read this for me is offered on photos and PDFs only, and marks the item th
   await main.locator('[data-attachment="LK-1"]').getByRole('button', { name: 'Read this for me' }).click();
   await expect(page.getByTestId('mark-note')).toContainText('Marked');
   expect(state.readMeLog).toHaveLength(1);
-  expect(state.readMeLog[0]!.id).toBe('FT-5');
+  expect(state.readMeLog[0]!.id).toBe('FT-7');
   // the page sends the blob id in full; the answer's own shape is the bare hash
   expect(state.readMeLog[0]!.blob).toBe(`blob:sha256:${'a'.repeat(64)}`);
   expect(state.readMeLog[0]!.key).toMatch(/^portal-readme-/);
@@ -149,7 +149,7 @@ test('Read this for me is offered on photos and PDFs only, and marks the item th
 });
 
 test('a refused or failed mark says so and shows nothing as marked', async ({ page }) => {
-  const state = await openShell(page, '/i/FT-5', { readMeRefuse: { status: 422, error: 'nothing_to_read' } });
+  const state = await openShell(page, '/i/FT-7', { readMeRefuse: { status: 422, error: 'nothing_to_read' } });
   const main = page.getByRole('main');
   await main.locator('[data-attachment="LK-2"]').getByRole('button', { name: 'Read this for me' }).click();
   await expect(page.getByTestId('mark-note')).toContainText('Only a photo or a PDF can be read.');
