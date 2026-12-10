@@ -141,6 +141,8 @@ pub struct ApiState {
     pub(crate) tiles: Option<Arc<dyn crate::tiles::TileSource>>,
     /// Where Home's digest and health strip come from (`None`: 501 after the gate).
     pub(crate) home: Option<Arc<dyn crate::home::HomeSource>>,
+    /// The recent change sets behind `/api/v1/changes` (`None`: 501 after the gate).
+    pub(crate) changes: Option<Arc<dyn crate::changes::ChangeSource>>,
     hub: Arc<Hub>,
     build: BuildInfo,
     streams: Arc<Semaphore>,
@@ -167,6 +169,7 @@ impl ApiState {
             index: None,
             tiles: None,
             home: None,
+            changes: None,
             hub,
             build,
             streams: Arc::new(Semaphore::new(MAX_STREAMS)),
@@ -210,6 +213,12 @@ impl ApiState {
     /// Where `GET /api/v1/home/*` reads Home's data from.
     pub fn with_home(mut self, home: Arc<dyn crate::home::HomeSource>) -> ApiState {
         self.home = Some(home);
+        self
+    }
+
+    /// Where `/api/v1/changes` reads the recent change sets from.
+    pub fn with_changes(mut self, changes: Arc<dyn crate::changes::ChangeSource>) -> ApiState {
+        self.changes = Some(changes);
         self
     }
 
@@ -264,6 +273,9 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/home/digest", any(crate::home::digest))
         .route("/api/v1/home/caught-up", any(crate::home::caught_up))
         .route("/api/v1/home/health", any(crate::home::health))
+        // recent changes and undo by change set (stage 5)
+        .route("/api/v1/changes", any(crate::changes::list))
+        .route("/api/v1/changes/undo", any(crate::changes::undo))
         .route("/api/v1", any(gated_unknown))
         .route("/api/v1/{*rest}", any(api_rest))
         .route("/events", get(events))

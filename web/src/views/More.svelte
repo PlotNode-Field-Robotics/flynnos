@@ -12,6 +12,12 @@
       </button>
     </li>
     <li>
+      <button type="button" onclick={() => navigate('changes')}>
+        <span>Recent changes</span>
+        <span class="hint">Who changed what, and undo a change</span>
+      </button>
+    </li>
+    <li>
       <button type="button" onclick={() => navigate('more', 'build')}>
         <span>This build</span>
         <span class="hint">Version, server and update state</span>

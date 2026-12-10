@@ -1,0 +1,32 @@
+---
+id: changes
+kind: web-screen
+summary: Recent changes: who, when and why, with undo by change set inside the window
+spec_hash: 39b5721f4befb31c
+---
+
+# changes
+
+The recent change sets, at `/changes` (More, then Recent changes). A change set is one batch of writes that went in together (one TRON receipt, `rc-12`): an agent's tidy-up of ten tickets is one row, not ten. Each row shows who made it, when, why (the reason recorded with it, or "No reason was recorded"), how many items it touched with a few titles, and what kinds of change it made (update, close, tag).
+
+Where undo is allowed the row has an **Undo** button and says how long it has left. Where it is not, the row says why in plain words instead of a dead button:
+
+- **Too late.** Undo works for 15 minutes after a change (the window TRON already uses for the `undo` op). After that the row stays, marked too late, with how old it is.
+- **Someone else's change.** Only a change's own writer, or the owner, may undo it. You are signed in on the Portal as a person (`flynn`, role human), not as the owner, so an agent's change shows the rule and no button. The page does not widen anyone's rights; to take back an agent's batch, ask the agent to undo it, or change the items by hand.
+- **Already undone.** The row names the undo that took it back.
+- **Not covered.** Undo covers edits, closes, reopens, tags and links; a batch that created, moved or removed items has no button.
+
+An undo is itself a recorded change: written as you (`flynn`, on the web), with a reason ("Undone from Recent changes (Portal)"), listed in the same list as its own row. Undoing an undo is whatever TRON allows (it puts the first change back, if nothing has touched those fields since). Nothing is erased: history stays, and the undo is a new entry that puts the old values back.
+
+You can only undo what you were shown. The click sends the receipt and the version of the row the page read; if the items have moved on since (someone edited one, or it was already undone), the server answers with a conflict, nothing is undone, and the page says so and reads the list again. A change that has dropped off the list (older than a day, or beyond the newest 30) cannot be undone from here.
+
+Example: you close three tickets on your phone by mistake. Recent changes shows "You (Portal), 1 minute ago, 3 items (close)". Tap **Undo**: they reopen, and a new row "Undid rc-12" appears.
+
+Why: a batch of writes should be one thing you can take back in one tap, without opening each item (F-065.2, F-024.6), and the page must never offer an undo the rules would refuse or pretend a change can be undone after its window.
+
+## The routes behind it
+
+Both need a signed-in session (an agent token is refused), like every route but health and build, and the write is checked for same-origin like every other Portal write.
+
+- `GET /api/v1/changes`: `{now_ms, window_s, changes: [...]}`, newest first, the last day and at most 30. Each change: `receipt`, `v` (a version of what the row showed), `who {name, role}`, `at_ms`, `age_s`, `why`, `items {count, sample[]}`, `actions`, `undoes`, `undone_by`, and `undo`: either `{allowed: true, expires_in_s}` or `{allowed: false, code, reason}` (`too_late`, `not_permitted`, `not_supported`, `already_undone`). Takes no parameters. Claims, uploads and settings writes are not change sets and are not listed.
+- `POST /api/v1/changes/undo` with `{receipt, v, idempotency_key, reason?}`. The receipt must be in the list now with that very `v`: not listed is 404 `not_listed`, a moved-on row is 409 `changed_since_listed`, too late is 409 `too_late`, not yours is 403 `not_permitted`; each answer carries a plain `message` and `refresh: true`. Otherwise it runs one `undo` op through the same runner as every Portal write: the shared write checks, TRON's own undo (its window, its rights, its per-item version pins, so a field that changed since is a `conflict` and nothing is half-undone), and the same provenance as a command from the Portal. There is no second undo implementation.

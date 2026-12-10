@@ -26,6 +26,9 @@ mod auth;
 mod auth_routes;
 #[cfg(test)]
 mod auth_tests;
+mod changes;
+#[cfg(test)]
+mod changes_tests;
 mod commands;
 mod envelope;
 mod find;
@@ -46,6 +49,7 @@ mod tiles;
 mod tiles_tests;
 
 pub use auth::{Audit, AuthError, Clock, PortalAuth, system_clock};
+pub use changes::{ChangeRefusal, ChangeSource, DEFAULT_REASON, MAX_REASON_CHARS};
 pub use commands::{CommandReply, Commands, NoCommands};
 pub use envelope::{CommandEnvelope, EnvelopeError, Mode};
 pub use find::{IndexPage, IndexQuery, IndexRow, ItemIndex};

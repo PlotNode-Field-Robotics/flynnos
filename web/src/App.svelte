@@ -20,6 +20,7 @@
     status,
     updateReady,
   } from './lib/status.svelte';
+  import Changes from './views/Changes.svelte';
   import Enrol from './views/Enrol.svelte';
   import Home from './views/Home.svelte';
   import More from './views/More.svelte';
@@ -159,6 +160,8 @@
       <More />
     {:else if route.view === 'security'}
       <Security />
+    {:else if route.view === 'changes'}
+      <Changes />
     {:else}
       <div class="lost">
         <h1>Not found</h1>

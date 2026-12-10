@@ -17,6 +17,7 @@
 
 use crate::daemon::Runtime;
 use crate::logging;
+use crate::portal_changes::StoreChanges;
 use crate::portal_find::{StoreIndex, refusal_reply};
 use crate::portal_home::StoreHome;
 use crate::store::AUTH_DIR;
@@ -331,6 +332,8 @@ pub fn start(
             }))
             // the compact item index for the browser (stage 4)
             .with_index(Arc::new(StoreIndex::new(rt.tron.reader())))
+            // recent changes and undo by change set (stage 5)
+            .with_changes(Arc::new(StoreChanges::new(Arc::clone(&rt.tron))))
             // Home: the digest, the caught-up mark and the health strip (stage 3)
             .with_home(Arc::new(StoreHome::new(
                 Arc::clone(&rt.tron),
