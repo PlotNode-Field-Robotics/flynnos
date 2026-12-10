@@ -407,7 +407,9 @@ fn concurrent_agents_on_other_fields_both_apply_and_on_the_same_field_conflict()
         c.get("changed").is_none() && c.get("wanted").is_none(),
         "{c}"
     );
-    assert_eq!(c["changed_by"]["versions"], "v:2");
+    // the version the other agent's apply made, read back after it
+    let now_v = t.ok("get", json!({"ids": ["FT-1"]}), &a)["items"][0]["v"].clone();
+    assert_eq!(c["changed_by"]["versions"], now_v, "{c}");
     // legal_next names the conflicting item although the call had no ids (FT-407)
     assert_eq!(
         sc["error"]["legal_next"][0]["args"]["ids"],
