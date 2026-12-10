@@ -166,20 +166,67 @@ pub fn recording_required(is_root_linux: bool, paths: &[&Path]) -> bool {
     is_root_linux || paths.iter().any(|p| p.starts_with("/etc/flynnos"))
 }
 
-/// Records through flynnosd's owner socket (local root only).
+/// Records through flynnosd's owner socket (local root only: the service
+/// checks the caller's uid on its side).
 #[derive(Clone, Debug)]
 pub struct OwnerSocket {
     /// The service's data dir (the ledger's folder).
     pub data: PathBuf,
     /// The uid the socket and its folder must belong to, and the peer must
-    /// be: 0 for real use (tests name their own uid).
+    /// be: the service's own user, the owner of its data dir (tests name
+    /// their own uid).
     pub owner_uid: u32,
 }
 
 impl OwnerSocket {
+    /// The trusted uid is whoever owns the data dir: flynnosd runs as its own
+    /// service user (not root), so its socket belongs to that user.
+    ///
+    /// The data dir can come from a command-line flag, so its owner is only
+    /// trusted when root controls the whole path above it: every ancestor
+    /// from `/` down is a real directory owned by root and not writable by
+    /// group or others. Otherwise (a dir under someone's home, under /tmp,
+    /// a link, missing) it trusts no one (u32::MAX) and the record fails
+    /// before anything is written. The data dir itself must belong to root
+    /// or the service user (from root's /etc/passwd), so a user's own folder
+    /// directly under a root-owned one (`/home/u`) is refused too.
+    /// `/var/lib/flynnos` (owned by the service user, under root's 0755
+    /// `/var/lib`) passes.
     pub fn new(data: PathBuf) -> OwnerSocket {
-        OwnerSocket { data, owner_uid: 0 }
+        let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+        let mut owners = vec![0];
+        owners.extend(passwd_uid(&passwd, crate::bridge::SERVICE_USER));
+        let owner_uid = trusted_owner(&data, 0, Path::new("/"), &owners).unwrap_or(u32::MAX);
+        OwnerSocket { data, owner_uid }
     }
+}
+
+/// The owner of `data` when it is a real directory and every ancestor from
+/// `top` (included) down is a real directory owned by `root_uid` and not
+/// group- or other-writable. `data` must be absolute and under `top`. Real
+/// use passes uid 0 and `/`; tests pass their own uid and a temp folder.
+/// The data dir's own owner must be one of `owners`.
+pub fn trusted_owner(data: &Path, root_uid: u32, top: &Path, owners: &[u32]) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    if !data.is_absolute() || !data.starts_with(top) || data == top {
+        return None;
+    }
+    let me = std::fs::symlink_metadata(data).ok()?;
+    if !me.is_dir() || !owners.contains(&me.uid()) {
+        return None;
+    }
+    let mut cur = data.parent();
+    while let Some(dir) = cur {
+        let m = std::fs::symlink_metadata(dir).ok()?;
+        if !m.is_dir() || m.uid() != root_uid || m.mode() & 0o022 != 0 {
+            return None;
+        }
+        if dir == top {
+            return Some(me.uid());
+        }
+        cur = dir.parent();
+    }
+    None
 }
 
 impl Recorder for OwnerSocket {
@@ -294,4 +341,13 @@ pub fn resolve_author(
         (None, Some(n)) => Ok(format!("{n} (as reported by sudo)")),
         (None, None) => Ok("root (login user unknown)".into()),
     }
+}
+
+/// The uid of `user` in a passwd file's text, if it is listed.
+pub fn passwd_uid(passwd: &str, user: &str) -> Option<u32> {
+    passwd.lines().find_map(|l| {
+        let mut f = l.split(':');
+        (f.next()? == user).then_some(())?;
+        f.nth(1)?.parse().ok()
+    })
 }
