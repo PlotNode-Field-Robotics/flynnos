@@ -2851,7 +2851,11 @@ impl<'a> Sim<'a> {
         // a range only when the item is ahead of the version sent; a version
         // from the future has no changes since (never a backwards range)
         if expected < it.version {
-            changed_by["versions"] = json!(format!("v:{}..v:{}", expected + 1, it.version));
+            changed_by["versions"] = json!(if expected + 1 == it.version {
+                format!("v:{}", it.version)
+            } else {
+                format!("v:{}..v:{}", expected + 1, it.version)
+            });
         }
         let overlap = self.overlap_of(it, &newer, &changed, &wanted);
         let both: Vec<String> = overlap

@@ -262,7 +262,7 @@ where
                     .collect();
                 let mut row = json!({
                     "id": label, "at": c.path, "expected_version": vtok(c.expected),
-                    "changed_by": c.changed_by, "changed": c.changed, "wanted": c.wanted, "overlap": overlap
+                    "changed_by": c.changed_by, "overlap": overlap
                 });
                 if let Some(st) = state {
                     row["current_state"] = st;
@@ -745,7 +745,11 @@ where
             let mws = json!({"shape": "write-result/0.2", "outcome": "applied", "repeat": "same_key", "operation": op, "replayed": true, "items": items,
                 "object": claim.as_ref().map(|c| json!({"type": "claim", "id": c}))});
             let created_ids: Vec<&String> = created.keys().collect();
-            let data = json!({"created": created, "created_ids": created_ids, "claim": claim, "ledger": ledger, "note": "this call applied nothing; the answer describes the first call with this key. A claim token is repeated only while the lease is live and the server has not restarted."});
+            let mut data = json!({"claim": claim, "ledger": ledger, "note": "this call applied nothing; the answer describes the first call with this key. A claim token is repeated only while the lease is live and the server has not restarted."});
+            if !created_ids.is_empty() {
+                data["created"] = json!(created);
+                data["created_ids"] = json!(created_ids);
+            }
             let data = {
                 let mut d = data;
                 if !released.is_empty() {
@@ -1213,7 +1217,12 @@ where
                 }
                 // the touched items and their versions are `mws.items` only;
                 // empty lists are left out (write-result/0.2)
-                let mut data = json!({"created": created, "created_ids": ids_created, "ledger": Self::ledger(&c)});
+                let mut data = json!({"ledger": Self::ledger(&c)});
+                // empty on an update: omitted rather than sent as {} and []
+                if !ids_created.is_empty() {
+                    data["created"] = json!(created);
+                    data["created_ids"] = json!(ids_created);
+                }
                 if !done.warnings.is_empty() {
                     data["warnings"] = json!(done.warnings);
                 }

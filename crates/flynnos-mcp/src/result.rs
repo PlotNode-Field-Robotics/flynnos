@@ -274,6 +274,25 @@ pub fn refine(tool: &str, ids: &[String], mut r: CallToolResult) -> CallToolResu
         return r;
     }
     let mut new = sc.clone();
+    // a conflict names its items in the refusal, not in the call's arguments
+    let from_conflicts: Vec<String> = if ids.is_empty() && code == "conflict" {
+        let mut v: Vec<String> = Vec::new();
+        for c in sc["error"]["conflicts"].as_array().into_iter().flatten() {
+            if let Some(id) = c["id"].as_str()
+                && !v.iter().any(|x| x == id)
+            {
+                v.push(id.to_owned());
+            }
+        }
+        v
+    } else {
+        Vec::new()
+    };
+    let ids = if from_conflicts.is_empty() {
+        ids
+    } else {
+        &from_conflicts[..]
+    };
     new["error"]["legal_next"] = Value::Array(legal_next_for(tool, ids, &sc["error"]));
     let (old_text, new_text) = (mirror(&sc), mirror(&new));
     for c in &mut r.content {
@@ -476,6 +495,21 @@ mod tests {
             assert!(!why.contains("grants list"), "{why}");
             assert!(!why.contains("flynnos:read flynnos:read"), "{why}");
         }
+    }
+
+    #[test]
+    fn refine_conflict_reads_ids_from_the_conflicts() {
+        let r = error(
+            "conflict",
+            "x",
+            json!({"conflicts": [{"id": "FT-7"}, {"id": "FT-7"}, {"id": "FT-9"}]}),
+            &[],
+        );
+        let out = refine("apply", &[], r).structured_content.unwrap();
+        assert_eq!(
+            out["error"]["legal_next"][0]["args"]["ids"],
+            json!(["FT-7", "FT-9"])
+        );
     }
 
     #[test]
