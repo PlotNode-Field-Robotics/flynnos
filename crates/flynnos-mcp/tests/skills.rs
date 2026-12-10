@@ -635,13 +635,12 @@ fn skill_in(cat: &str) -> String {
     )
 }
 
-/// FT-171: `skills/list` shows each key its catalogue (desk or worker; the
-/// phone none), a procedure without a catalogue line is a runbook (listed
-/// nowhere, loaded by URI by a key with a catalogue), a key with no
-/// catalogue gets nothing from the extension, and every file's sha256 and
+/// FT-171, F-074: `skills/list` shows every key the same menu (the procedures
+/// with a catalogue line, whatever its word), a procedure without one is a
+/// runbook (listed nowhere, loaded by URI by any key), and every file's sha256 and
 /// size is in the manifest and matches what `resources/read` returns.
 #[test]
-fn skills_are_listed_per_key_and_runbooks_load_by_uri() {
+fn skills_are_one_menu_for_every_key_and_runbooks_load_by_uri() {
     let t = t("catalogues");
     let v1 = propose(&t, &skill_in("desk worker"), 1);
     t.confirm(&v1);
@@ -661,25 +660,34 @@ fn skills_are_listed_per_key_and_runbooks_load_by_uri() {
             .map(|e| e.name)
             .collect()
     };
-    assert_eq!(names("desk-a"), ["work-ticket"]);
-    assert_eq!(names("desk-b"), ["work-ticket"]);
-    assert_eq!(names("code"), ["fix-ci", "work-ticket"]);
-    assert_eq!(names("runner"), ["fix-ci", "work-ticket"]);
-    assert!(names("phone").is_empty());
-    assert!(names("remote-claude").is_empty());
-    assert!(names("someone-else").is_empty());
-    // a key with no catalogue gets nothing, not even by URI
+    // one menu for every key: any catalogue word lists the procedure
+    let menu = ["fix-ci", "work-ticket"];
+    for agent in [
+        "desk-a",
+        "desk-b",
+        "code",
+        "hook",
+        "runner",
+        "phone",
+        "remote-claude",
+        "someone-else",
+    ] {
+        assert_eq!(names(agent), menu, "{agent}");
+    }
+    assert_eq!(names("someone-else"), names("desk-a"));
+    // and every key loads by name and by URI, runbooks too
     for agent in ["phone", "remote-claude", "someone-else"] {
         let w = as_agent(agent);
-        assert!(t.core.skills_get("work-ticket", &w).is_err(), "{agent}");
+        assert!(t.core.skills_get("work-ticket", &w).is_ok(), "{agent}");
+        assert!(t.core.skills_get("oil-change", &w).is_ok(), "{agent}");
         assert!(
             t.core
                 .read_skill_file("skill://work-ticket/SKILL.md", &w)
-                .is_err(),
+                .is_ok(),
             "{agent}"
         );
     }
-    // a runbook loads by its URI for a key with a catalogue, and is a load
+    // a runbook loads by its URI for any key, and is a load
     let desk = as_agent("desk-a");
     let e = t.core.skills_get("oil-change", &desk).unwrap();
     assert!(e.catalogues.is_empty());

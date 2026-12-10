@@ -202,8 +202,8 @@ where
         }
     }
 
-    /// `skills/list` (FT-171): the current procedures in the catalogue this
-    /// caller's key is shown, each with its manifest (sha256 and size per
+    /// `skills/list` (FT-171): the listed procedures (the same for every
+    /// key, F-074), each with its manifest (sha256 and size per
     /// file, which the client checks).
     fn list_skills(
         &self,
