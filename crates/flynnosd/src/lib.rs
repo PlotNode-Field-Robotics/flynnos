@@ -25,6 +25,7 @@ pub mod health;
 pub mod logging;
 pub mod owner;
 pub mod portal;
+pub mod portal_find;
 pub mod previews;
 pub mod secrets;
 pub mod sextant;

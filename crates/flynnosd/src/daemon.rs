@@ -196,6 +196,7 @@ fn serve_mcp_socket(
     let core = match &rt.sextant {
         Some(x) => core
             .with_sextant(Arc::clone(&x.sextant))
+            .with_procedure_loads(Arc::clone(&x.loads))
             .with_brief_cfg(x.brief_cfg()),
         None => core,
     };
@@ -321,6 +322,7 @@ fn serve_remote(
     let core = match &rt.sextant {
         Some(x) => core
             .with_sextant(Arc::clone(&x.sextant))
+            .with_procedure_loads(Arc::clone(&x.loads))
             .with_brief_cfg(x.brief_cfg()),
         None => core,
     };

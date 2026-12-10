@@ -151,7 +151,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     (
         "service",
-        "table: flynnosd.toml's keys (data_dir, log, health, store, remote, ssh, sextant, records, ha_export) except time_zone and device",
+        "table: flynnosd.toml's keys (data_dir, log, health, store, remote, portal, ssh, ha_export, sextant with sextant.ssh_keys, records, up, [[target]]: whatever flynnosd reads) except time_zone and device",
     ),
     (
         "device",

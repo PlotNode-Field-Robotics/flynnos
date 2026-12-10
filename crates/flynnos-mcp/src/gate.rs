@@ -416,9 +416,13 @@ where
                 self.brief_cfg.drift_quiet.saturating_sub(1),
             )
         });
+        let session_capable = self
+            .principal_of(who)
+            .is_none_or(|p| p.can_write && !p.human);
         let text = footer(&FooterIn {
             head,
             has_session: session.is_some(),
+            session_capable,
             // a brief on an empty ledger shows session:0, as before
             cursor: session
                 .as_ref()

@@ -45,6 +45,9 @@ pub struct FooterIn<'a> {
     pub head: Seq,
     /// False when the call carried no usable session.
     pub has_session: bool,
+    /// False for a principal that never gets sessions (a human, or a
+    /// read-only caller): its sessionless footer omits `call brief`.
+    pub session_capable: bool,
     /// The session's cursor (marker of its last delivered brief).
     pub cursor: Option<Seq>,
     /// The session's open retractions, in display order.
@@ -84,8 +87,13 @@ pub fn footer(f: &FooterIn<'_>) -> String {
                 format!(" · gate:{word}({})", g.reason_names().join(","))
             })
             .unwrap_or_default();
+        let tail = if f.session_capable {
+            " · call brief"
+        } else {
+            ""
+        };
         return format!(
-            "DISC:{} · session:none · retractions:0 · safe:no{gate} · call brief",
+            "DISC:{} · session:none · retractions:0 · safe:no{gate}{tail}",
             f.head
         );
     }
@@ -176,6 +184,7 @@ mod tests {
 
     fn base<'a>(open: &'a [Retraction]) -> FooterIn<'a> {
         FooterIn {
+            session_capable: true,
             head: 1254,
             has_session: true,
             cursor: Some(1250),

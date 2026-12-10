@@ -214,7 +214,9 @@ pub fn legal_next_for(tool: &str, ids: &[String], err: &Value) -> Vec<Value> {
         ],
         "not_permitted" => {
             if let Some(n) = err["needs_scope"].as_str() {
-                return vec![only_owner(format!("only the owner can grant this connection {n}"))];
+                return vec![only_owner(format!(
+                    "this connection's grant lacks {n}. Only the owner can add it: reconnect the connector so a consent page opens and tick {n}, or on the box run `flynnosd grants pending`, then `flynnosd grants approve <display id> --scopes \"<every scope to keep> {n}\"`. Nothing is granted automatically."
+                ))];
             }
             let owner_text = fix
                 .as_deref()
@@ -272,6 +274,25 @@ pub fn refine(tool: &str, ids: &[String], mut r: CallToolResult) -> CallToolResu
         return r;
     }
     let mut new = sc.clone();
+    // a conflict names its items in the refusal, not in the call's arguments
+    let from_conflicts: Vec<String> = if ids.is_empty() && code == "conflict" {
+        let mut v: Vec<String> = Vec::new();
+        for c in sc["error"]["conflicts"].as_array().into_iter().flatten() {
+            if let Some(id) = c["id"].as_str()
+                && !v.iter().any(|x| x == id)
+            {
+                v.push(id.to_owned());
+            }
+        }
+        v
+    } else {
+        Vec::new()
+    };
+    let ids = if from_conflicts.is_empty() {
+        ids
+    } else {
+        &from_conflicts[..]
+    };
     new["error"]["legal_next"] = Value::Array(legal_next_for(tool, ids, &sc["error"]));
     let (old_text, new_text) = (mirror(&sc), mirror(&new));
     for c in &mut r.content {
@@ -453,6 +474,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// FT-340: the needs_scope refusal names a procedure that works:
+    /// `grants pending` lists the display ids `grants approve` takes.
+    #[test]
+    fn needs_scope_names_pending_then_approve_without_a_duplicate_scope() {
+        for n in ["devices:read", "flynnos:read"] {
+            let err = json!({"code": "not_permitted", "needs_scope": n});
+            let next = legal_next_for("get", &[], &err);
+            assert_eq!(next.len(), 1);
+            assert_eq!(next[0]["owner_only"], true);
+            let why = next[0]["why"].as_str().unwrap();
+            assert!(why.contains("`flynnosd grants pending`"), "{why}");
+            assert!(why.contains("grants approve <display id>"), "{why}");
+            assert!(
+                why.contains(&format!("\"<every scope to keep> {n}\"")),
+                "{why}"
+            );
+            assert!(!why.contains("grants list"), "{why}");
+            assert!(!why.contains("flynnos:read flynnos:read"), "{why}");
+        }
+    }
+
+    #[test]
+    fn refine_conflict_reads_ids_from_the_conflicts() {
+        let r = error(
+            "conflict",
+            "x",
+            json!({"conflicts": [{"id": "FT-7"}, {"id": "FT-7"}, {"id": "FT-9"}]}),
+            &[],
+        );
+        let out = refine("apply", &[], r).structured_content.unwrap();
+        assert_eq!(
+            out["error"]["legal_next"][0]["args"]["ids"],
+            json!(["FT-7", "FT-9"])
+        );
     }
 
     #[test]

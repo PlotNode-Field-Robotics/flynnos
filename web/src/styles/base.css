@@ -124,6 +124,39 @@ button {
   opacity: 0.55;
 }
 
+/* The shared action row (lib/Toolbar.svelte): wraps, never scrolls sideways. */
+.toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+}
+
+/* A shortcut hint: a desktop extra, so it is not drawn where there is no
+   keyboard-like pointer (a phone). */
+.kbd {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-dim);
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  padding: 0 6px;
+}
+
+@media (hover: none) {
+  .kbd {
+    display: none;
+  }
+}
+
+.btn-danger {
+  border-color: var(--down);
+  color: var(--down);
+}
+
+.btn-danger:hover {
+  background: var(--down-soft);
+}
+
 /* Animation is decoration, and decoration stops when the person asks for less
    motion. Nothing here conveys data. */
 @media (prefers-reduced-motion: reduce) {

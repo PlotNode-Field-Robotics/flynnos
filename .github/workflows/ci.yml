@@ -262,6 +262,9 @@ jobs:
   # The one check branch protection requires. It fails if any job above
   # failed, was cancelled or was skipped, except the web jobs, which are
   # skipped (and that is fine) only when web-changes says nothing web changed.
+  # A job cancelled with nothing failed (macOS runner queue timeout, FT-410, or
+  # a job timeout-minutes) is reported as "rerun needed" (a notice and a step
+  # summary line); the check stays red because that job's tests did not run.
   ci:
     if: always()
     needs: [fmt, clippy, test, deny, recur-serde, mcp-conformance, extension, web-changes, web]
@@ -273,9 +276,24 @@ jobs:
           NEEDS: ${{ toJSON(needs) }}
         run: |
           echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          echo "$NEEDS" | jq -e '
-            .["web-changes"].outputs.web as $web
-            | all(to_entries[];
-                .value.result == "success"
-                or (.key == "web" and .value.result == "skipped" and $web == "false"))
-          ' > /dev/null
+          if echo "$NEEDS" | jq -e '
+              .["web-changes"].outputs.web as $web
+              | all(to_entries[];
+                  .value.result == "success"
+                  or (.key == "web" and .value.result == "skipped" and $web == "false"))
+            ' > /dev/null; then
+            exit 0
+          fi
+          if echo "$NEEDS" | jq -e '
+              .["web-changes"].outputs.web as $web
+              | any(to_entries[];
+                  .value.result == "failure"
+                  or (.value.result == "skipped" and (.key != "web" or $web != "false")))
+            ' > /dev/null; then
+            echo "::error::a job failed or was skipped"
+            exit 1
+          fi
+          # only cancelled jobs are left: queue or job timeout, not a test failure
+          echo "::notice::RERUN NEEDED: a job was cancelled (queue or job timeout), none failed. Re-run the cancelled jobs."
+          echo "### Rerun needed: a job was cancelled (queue or job timeout), none failed" >> "$GITHUB_STEP_SUMMARY"
+          exit 1

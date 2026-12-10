@@ -12,23 +12,33 @@ export default defineConfig({
   forbidOnly: true,
   retries: 0,
   reporter: [['list'], ['html', { outputFolder: 'e2e-report', open: 'never' }]],
-  use: { baseURL: 'http://127.0.0.1:4173', trace: 'retain-on-failure' },
+  // 'block': page.route() cannot see requests of a page a service worker
+  // controls (WebKit), so the app's own worker is off except in offline.spec.ts
+  use: { baseURL: 'http://127.0.0.1:4173', trace: 'retain-on-failure', serviceWorkers: 'block' },
   webServer: {
     command: 'node scripts/serve-dist.mjs --port 4173',
     url: 'http://127.0.0.1:4173/api/v1/health',
     reuseExistingServer: !process.env.CI,
   },
   projects: [
-    { name: 'chromium-1440', use: { ...devices['Desktop Chrome'], viewport: desktop } },
+    // File names say where a spec runs: *.phone.spec.ts only at 390 px,
+    // *.desktop.spec.ts only at 1440 px, *.chromium.spec.ts only on Chromium
+    // (the virtual authenticator is a DevTools feature).
+    {
+      name: 'chromium-1440',
+      testIgnore: /\.phone\.spec/,
+      use: { ...devices['Desktop Chrome'], viewport: desktop },
+    },
     {
       name: 'chromium-390',
+      testIgnore: /\.desktop\.spec/,
       use: { ...devices['Desktop Chrome'], viewport: phone, isMobile: true, hasTouch: true },
     },
     // the offline test needs a service worker it can control; it runs on Chromium
-    { name: 'webkit-1440', testIgnore: /offline/, use: { ...devices['Desktop Safari'], viewport: desktop } },
+    { name: 'webkit-1440', testIgnore: /offline|\.phone\.spec|\.chromium\.spec/, use: { ...devices['Desktop Safari'], viewport: desktop } },
     {
       name: 'webkit-390',
-      testIgnore: /offline/,
+      testIgnore: /offline|\.desktop\.spec|\.chromium\.spec/,
       use: { ...devices['Desktop Safari'], viewport: phone, isMobile: true, hasTouch: true },
     },
   ],

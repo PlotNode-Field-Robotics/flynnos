@@ -1,0 +1,281 @@
+import type { Page, Route } from '@playwright/test';
+
+// A mocked /api/v1/auth for the e2e tests. The real routes (and their crypto)
+// are tested in Rust; this stand-in checks what the browser sends (shape,
+// order, the WebAuthn client data) and answers with the same JSON shapes
+// (crates/flynnos-portal-api, auth_routes.rs). All data here is synthetic.
+
+export const LINK = 'fos_el_synthetic_link_0001';
+export const RP_ID = 'localhost';
+
+const b64 = (s: string) => btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const fromB64 = (s: string) => atob(s.replace(/-/g, '+').replace(/_/g, '/'));
+
+export interface MockState {
+  signedIn: boolean;
+  /** Set by reauth/finish, used up by the next add or revoke (as the server does). */
+  fresh: boolean;
+  passkeys: { id: string; label: string; alg: string; created: number; last_used: number | null; backup_eligible: boolean }[];
+  sessions: { id: string; passkey_label: string; created: number; last_seen: number; source: string; current: boolean }[];
+  tokens: { id: string; agent: string; client_id: string; label: string; scopes: string[]; created: number; last_used: number; approved_by: string }[];
+  /** Every call the page made, in order: "POST /auth/signin/begin". */
+  calls: string[];
+  /** Every request URL (with query) and body the page sent anywhere. */
+  urls: string[];
+  bodies: string[];
+  /** The challenge each begin handed out, by challenge id. */
+  challenges: Map<string, string>;
+  seq: number;
+  /**
+   * How signin/begin answers. `discoverable`: an empty allowCredentials and
+   * residentKey required (the hardened server). Otherwise the full list in
+   * `allowIds` and residentKey preferred (the server on main today). The page
+   * must work with both.
+   */
+  discoverable: boolean;
+  allowIds: string[];
+  /** The allowCredentials of the last sign-in or re-check begin. */
+  lastAllow: string[] | null;
+}
+
+const T0 = 1_760_000_000_000;
+
+export function newState(over: Partial<MockState> = {}): MockState {
+  return {
+    signedIn: false,
+    fresh: false,
+    passkeys: [
+      { id: 'pk-1', label: 'Synthetic phone', alg: 'ES256', created: T0, last_used: T0 + 60_000, backup_eligible: true },
+      { id: 'pk-2', label: 'Synthetic laptop', alg: 'ES256', created: T0 + 1000, last_used: null, backup_eligible: false },
+    ],
+    sessions: [
+      { id: 'se-1', passkey_label: 'Synthetic phone', created: T0, last_seen: T0 + 5000, source: 'phone', current: true },
+      { id: 'se-2', passkey_label: 'Spare slate', created: T0, last_seen: T0 + 9000, source: 'laptop', current: false },
+    ],
+    tokens: [
+      { id: 'gr-1', agent: 'claude', client_id: 'cli-1', label: 'Synthetic agent', scopes: ['read'], created: T0, last_used: T0 + 2000, approved_by: 'owner' },
+    ],
+    calls: [],
+    urls: [],
+    bodies: [],
+    challenges: new Map(),
+    seq: 0,
+    discoverable: true,
+    allowIds: [],
+    lastAllow: null,
+    ...over,
+  };
+}
+
+function json(route: Route, status: number, body: unknown) {
+  return route.fulfill({
+    status,
+    contentType: 'application/json',
+    headers: { 'cache-control': 'no-store' },
+    body: JSON.stringify(body),
+  });
+}
+
+/** What the browser's own client data says, so the mock can check it. */
+function clientData(s: string): { type: string; challenge: string; origin: string } {
+  return JSON.parse(fromB64(s)) as { type: string; challenge: string; origin: string };
+}
+
+/**
+ * Install the mock on a page. `/build` and `/health` fall through to the
+ * static stand-in (scripts/serve-dist.mjs). Returns the state so a test can
+ * look at what was sent, or change who is signed in.
+ */
+export async function mockApi(page: Page, state: MockState = newState()): Promise<MockState> {
+  page.on('request', (r) => {
+    state.urls.push(r.url());
+    const body = r.postData();
+    if (body) state.bodies.push(body);
+  });
+
+  const challenge = (): { id: string; value: string } => {
+    state.seq += 1;
+    const id = `ch-${state.seq}`;
+    const value = b64(`synthetic-challenge-${state.seq}-0123456789abcdef`);
+    state.challenges.set(id, value);
+    return { id, value };
+  };
+
+  const requestOptions = () => {
+    const c = challenge();
+    const allow = state.discoverable ? [] : state.allowIds.map((id) => ({ type: 'public-key', id }));
+    state.lastAllow = allow.map((a) => a.id);
+    return {
+      challenge_id: c.id,
+      publicKey: {
+        challenge: c.value,
+        rpId: RP_ID,
+        timeout: 60000,
+        userVerification: 'required',
+        allowCredentials: allow,
+      },
+    };
+  };
+
+  const creationOptions = () => {
+    const c = challenge();
+    return {
+      challenge_id: c.id,
+      publicKey: {
+        rp: { id: RP_ID, name: 'FlynnOS Portal' },
+        user: { id: b64('flynn-owner'), name: 'flynn', displayName: 'Flynn' },
+        challenge: c.value,
+        pubKeyCredParams: [
+          { type: 'public-key', alg: -7 },
+          { type: 'public-key', alg: -8 },
+        ],
+        timeout: 60000,
+        attestation: 'none',
+        authenticatorSelection: {
+          residentKey: state.discoverable ? 'required' : 'preferred',
+          requireResidentKey: state.discoverable,
+          userVerification: 'required',
+        },
+        excludeCredentials: [],
+      },
+    };
+  };
+
+  /** Check an assertion or attestation answer the way the server would look at it. */
+  const checkAnswer = (body: Record<string, string>, type: 'webauthn.get' | 'webauthn.create'): string | null => {
+    const want = state.challenges.get(body.challenge_id ?? '');
+    if (!want) return 'unknown_challenge';
+    const cd = clientData(body.client_data_json ?? '');
+    if (cd.type !== type) return 'wrong_type';
+    if (cd.challenge !== want) return 'wrong_challenge';
+    if (!cd.origin.startsWith('http://localhost')) return 'wrong_origin';
+    state.challenges.delete(body.challenge_id ?? '');
+    return null;
+  };
+
+  // the change stream: an empty, valid stream while signed in (the stand-in
+  // server would answer 401 and the page would re-check the session)
+  await page.route('**/events', async (route) => {
+    if (!state.signedIn) return json(route, 401, { error: 'sign_in_required' });
+    return route.fulfill({ status: 200, contentType: 'text/event-stream', body: ': synthetic\n\n' });
+  });
+
+  await page.route('**/api/v1/**', async (route) => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname.replace('/api/v1', '');
+    if (path === '/build' || path === '/health') return route.fallback();
+    state.calls.push(`${req.method()} ${path}`);
+    const body = req.method() === 'POST' ? (JSON.parse(req.postData() || '{}') as Record<string, string>) : {};
+
+    const deny = async () => {
+      if (state.signedIn) return false;
+      await json(route, 401, { error: 'sign_in_required' });
+      return true;
+    };
+    if (req.method() === 'POST' && req.headers()['content-type'] !== 'application/json') {
+      return json(route, 415, { error: 'json_only' });
+    }
+
+    switch (`${req.method()} ${path}`) {
+      case 'GET /auth/security':
+        if (await deny()) return;
+        return json(route, 200, { passkeys: state.passkeys, sessions: state.sessions, tokens: state.tokens });
+      case 'POST /auth/signin/begin':
+        return json(route, 200, requestOptions());
+      case 'POST /auth/signin/finish': {
+        const bad = checkAnswer(body, 'webauthn.get');
+        if (bad || !body.credential_id || !body.signature || !body.authenticator_data) return json(route, 401, { error: 'failed' });
+        state.signedIn = true;
+        return json(route, 200, { ok: true, session_id: 'se-1', passkey_id: 'pk-1' });
+      }
+      case 'POST /auth/enrol/begin':
+        if (body.link !== LINK) return json(route, 400, { error: 'bad_link' });
+        return json(route, 200, creationOptions());
+      case 'POST /auth/enrol/finish': {
+        const bad = checkAnswer(body, 'webauthn.create');
+        if (body.link !== LINK || bad || !body.attestation_object) return json(route, 400, { error: 'failed' });
+        state.signedIn = true;
+        state.passkeys = [
+          { id: 'pk-new', label: body.label ?? '', alg: 'ES256', created: T0, last_used: null, backup_eligible: true },
+          ...state.passkeys,
+        ];
+        return json(route, 200, { ok: true, session_id: 'se-1', passkey_id: 'pk-new' });
+      }
+      case 'POST /auth/reauth/begin':
+        if (await deny()) return;
+        return json(route, 200, requestOptions());
+      case 'POST /auth/reauth/finish': {
+        const denied = await deny();
+        if (denied) return;
+        if (checkAnswer(body, 'webauthn.get')) return json(route, 401, { error: 'failed' });
+        state.fresh = true;
+        return json(route, 200, { ok: true, fresh_for_s: 120 });
+      }
+      case 'POST /auth/passkeys/add/begin':
+        if (await deny()) return;
+        if (!state.fresh) return json(route, 403, { error: 'reauth_required' });
+        return json(route, 200, creationOptions());
+      case 'POST /auth/passkeys/add/finish': {
+        if (await deny()) return;
+        if (!state.fresh) return json(route, 403, { error: 'reauth_required' });
+        if (checkAnswer(body, 'webauthn.create') || !body.attestation_object) return json(route, 400, { error: 'failed' });
+        state.fresh = false;
+        state.passkeys = [...state.passkeys, { id: 'pk-added', label: body.label ?? '', alg: 'ES256', created: T0 + 5000, last_used: null, backup_eligible: true }];
+        return json(route, 200, { ok: true, passkey_id: 'pk-added' });
+      }
+      case 'POST /auth/passkeys/revoke':
+      case 'POST /auth/tokens/revoke': {
+        if (await deny()) return;
+        if (!state.fresh) return json(route, 403, { error: 'reauth_required' });
+        state.fresh = false;
+        if (path.includes('tokens')) {
+          if (!state.tokens.some((t) => t.id === body.id)) return json(route, 404, { error: 'not_found' });
+          state.tokens = state.tokens.filter((t) => t.id !== body.id);
+        } else {
+          if (!state.passkeys.some((p) => p.id === body.id)) return json(route, 404, { error: 'not_found' });
+          if (state.passkeys.length <= 1) return json(route, 409, { error: 'last_passkey' });
+          state.passkeys = state.passkeys.filter((p) => p.id !== body.id);
+        }
+        return json(route, 200, { ok: true });
+      }
+      case 'POST /auth/sessions/revoke':
+        if (await deny()) return;
+        if (!state.sessions.some((s) => s.id === body.id)) return json(route, 404, { error: 'not_found' });
+        state.sessions = state.sessions.filter((s) => s.id !== body.id);
+        return json(route, 200, { ok: true });
+      case 'POST /auth/signout':
+        if (await deny()) return;
+        state.signedIn = false;
+        return json(route, 200, { ok: true });
+      case 'POST /auth/signout-everywhere':
+        if (await deny()) return;
+        state.signedIn = false;
+        return json(route, 200, { ok: true, ended: state.sessions.length });
+      default:
+        if (await deny()) return;
+        return json(route, 404, { error: "not_found" });
+    }
+  });
+  return state;
+}
+
+/** A virtual authenticator (Chromium only, over CDP): Face ID stand-in that always passes. */
+export async function addVirtualAuthenticator(page: Page): Promise<() => Promise<string[]>> {
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send('WebAuthn.enable');
+  const { authenticatorId } = await cdp.send('WebAuthn.addVirtualAuthenticator', {
+    options: {
+      protocol: 'ctap2',
+      transport: 'internal',
+      hasResidentKey: true,
+      hasUserVerification: true,
+      isUserVerified: true,
+      automaticPresenceSimulation: true,
+    },
+  });
+  // the ids of the credentials it holds, base64url (for an allow list)
+  return async () => {
+    const { credentials } = await cdp.send('WebAuthn.getCredentials', { authenticatorId });
+    return credentials.map((c) => c.credentialId.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''));
+  };
+}

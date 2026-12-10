@@ -17,17 +17,19 @@
 
 use crate::daemon::Runtime;
 use crate::logging;
+use crate::portal_find::{StoreIndex, refusal_reply};
 use crate::store::AUTH_DIR;
 use disc_store_file::FileStore;
 use flynnos_auth::AuthDir;
 use flynnos_auth::portal_session::{Principal as WhoPrincipal, Stamp};
 use flynnos_items::ids::display;
+use flynnos_mcp::{Core, Ident};
 use flynnos_portal_api::{
     ApiState, BuildInfo, CommandEnvelope, CommandReply, Commands, DenyAll, Hub, Limits, Mode,
     PortalAuth, StatusCode,
 };
+use flynnos_tron::Principal;
 use flynnos_tron::interim::{ApplyErr, ApplyOk, Done};
-use flynnos_tron::{Principal, Tron};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::Arc;
@@ -69,8 +71,38 @@ pub fn open_auth(config: &crate::config::Config, data: &Path) -> Option<Arc<Port
 }
 
 /// Runs a signed-in person's envelope through TRON as `flynn` (role human).
-struct TronCommands {
-    tron: Arc<Tron<FileStore>>,
+///
+/// Before TRON sees a plan or an inline apply, the same server-side checks the
+/// MCP `plan` makes run here (`Core::check_write_ops`, one function for both
+/// doors): a masked placeholder or read mask is not a value, and a proposed
+/// procedure's `SKILL.md` and files are read from the blob store and checked.
+struct TronCommands<S: disc::Store> {
+    core: Arc<Core<S>>,
+}
+
+impl<S: disc::Store> TronCommands<S>
+where
+    S::Error: std::fmt::Debug,
+{
+    /// The refusal for ops the shared checks turn down, or `None`.
+    fn refuse_bad_ops(&self, ops: &Value) -> Option<CommandReply> {
+        let bad = self.core.check_write_ops(ops, &Ident::local(None));
+        if bad.is_empty() {
+            return None;
+        }
+        let problems: Vec<Value> = bad
+            .iter()
+            .map(|e| json!({"path": e.argument, "code": e.code, "message": e.message}))
+            .collect();
+        Some(CommandReply {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            body: json!({
+                "error": "invalid_argument",
+                "message": format!("{} problem(s); nothing was written", problems.len()),
+                "problems": problems,
+            }),
+        })
+    }
 }
 
 /// An op the envelope's `reason` is not copied onto: a capture changes
@@ -86,7 +118,10 @@ fn problem_list(ps: &[flynnos_items::schema::Problem]) -> Vec<Value> {
     ps.iter().map(|p| p.to_json()).collect()
 }
 
-impl Commands for TronCommands {
+impl<S: disc::Store + Send + 'static> Commands for TronCommands<S>
+where
+    S::Error: std::fmt::Debug,
+{
     fn run(&self, who: &Stamp, env: CommandEnvelope) -> CommandReply {
         let WhoPrincipal::Portal(p) = who.principal() else {
             return CommandReply {
@@ -94,9 +129,26 @@ impl Commands for TronCommands {
                 body: json!({"error": "not_permitted"}),
             };
         };
-        // the name is `flynn` and the session is the sign-in's own: the same
-        // person on the same session can apply what they planned
-        let me = Principal::human(who.writer_name(), format!("portal:{}", p.session_id()));
+        self.run_as(
+            who.writer_name(),
+            &format!("portal:{}", p.session_id()),
+            env,
+        )
+    }
+}
+
+impl<S: disc::Store> TronCommands<S>
+where
+    S::Error: std::fmt::Debug,
+{
+    /// The envelope as the signed-in person `writer` on `session`. The name
+    /// is `flynn` and the session is the sign-in's own: the same person on
+    /// the same session can apply what they planned. The channel is `web`
+    /// and the role `human`: the ledger records a person on the Portal,
+    /// never an MCP agent, and stamps it with the person's own provenance.
+    fn run_as(&self, writer: &str, session: &str, env: CommandEnvelope) -> CommandReply {
+        let me = Principal::web_human(writer, session);
+        let tron = &self.core.tron;
         let mut ops = env.ops;
         if let Some(reason) = env.reason.as_deref() {
             for op in ops.iter_mut().filter(|o| takes_reason(o)) {
@@ -107,8 +159,14 @@ impl Commands for TronCommands {
         }
         let ops = Value::Array(ops);
         let key = env.idempotency_key;
+        // a plan id applies a plan that was checked when it was made
+        if (env.mode == Mode::Plan || env.plan_id.is_none())
+            && let Some(refusal) = self.refuse_bad_ops(&ops)
+        {
+            return refusal;
+        }
         match (env.mode, env.plan_id) {
-            (Mode::Plan, _) => match self.tron.plan(&me, &ops, None) {
+            (Mode::Plan, _) => match tron.plan(&me, &ops, None) {
                 Ok(out) => {
                     let (n, pl) = (out.n, out.planned);
                     CommandReply {
@@ -121,14 +179,7 @@ impl Commands for TronCommands {
                         }),
                     }
                 }
-                Err(r) => CommandReply {
-                    status: StatusCode::UNPROCESSABLE_ENTITY,
-                    body: json!({
-                        "error": r.lead.or_else(|| r.problems.first().map(|p| p.code)).unwrap_or("invalid_argument"),
-                        "message": format!("{} problem(s); nothing was written", r.problems.len()),
-                        "problems": problem_list(&r.problems),
-                    }),
-                },
+                Err(r) => refusal_reply(StatusCode::UNPROCESSABLE_ENTITY, &r),
             },
             (Mode::Apply, Some(id)) => {
                 let Some(n) = id.strip_prefix("pl-").and_then(|n| n.parse::<u64>().ok()) else {
@@ -137,9 +188,9 @@ impl Commands for TronCommands {
                         body: json!({"error": "invalid_argument", "message": "a plan id looks like pl-3"}),
                     };
                 };
-                done(self.tron.apply(&me, n, &key))
+                done(tron.apply(&me, n, &key))
             }
-            (Mode::Apply, None) => done(self.tron.apply_inline(&me, &ops, &key)),
+            (Mode::Apply, None) => done(tron.apply_inline(&me, &ops, &key)),
         }
     }
 }
@@ -192,13 +243,45 @@ fn done(r: Result<Done<ApplyOk>, ApplyErr>) -> CommandReply {
             failure.message,
             problem_list(&failure.problems),
         ),
-        Err(ApplyErr::Refused(r)) => refused(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "invalid_argument",
-            format!("{} problem(s); nothing was written", r.problems.len()),
-            problem_list(&r.problems),
-        ),
+        Err(ApplyErr::Refused(r)) => refusal_reply(StatusCode::UNPROCESSABLE_ENTITY, &r),
     }
+}
+
+/// The MCP core the Portal's command route borrows its checks from: the same
+/// code, the same blob store beside the ledger. When the blob store cannot be
+/// opened, a proposed procedure is refused (its files cannot be read), never
+/// let through unchecked. (That holds for content never checked before: the
+/// check remembers a pass by name and hash for the life of the process.)
+fn guard_core(rt: &Runtime) -> Arc<Core<FileStore>> {
+    let core = Core::new(
+        Arc::clone(&rt.tron),
+        flynnos_mcp::Config {
+            read_only: false,
+            human: false,
+            default_actor: None,
+            time_zone: rt.config.time_zone.clone(),
+        },
+    );
+    let ledger = rt.dirs.data.join(crate::store::STORE_FILE);
+    let core = match ledger.parent() {
+        Some(d) => match flynnos_mcp::blobs::Uploads::new(
+            d.join("blobs"),
+            &[],
+            Some(d),
+            flynnos_mcp::blobs::DEFAULT_QUOTA,
+        ) {
+            Ok(u) => core.with_uploads(u),
+            Err(e) => {
+                logging::warn(
+                    "portal: procedures cannot be proposed, the blob store cannot be opened",
+                    &[("reason", &e)],
+                );
+                core
+            }
+        },
+        None => core,
+    };
+    Arc::new(core)
 }
 
 /// Start the listener and the change watcher, if `[portal]` is configured.
@@ -237,8 +320,10 @@ pub fn start(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
         state = state
             .with_auth(Arc::clone(auth))
             .with_commands(Arc::new(TronCommands {
-                tron: Arc::clone(&rt.tron),
-            }));
+                core: guard_core(rt),
+            }))
+            // the compact item index for the browser (stage 4)
+            .with_index(Arc::new(StoreIndex::new(rt.tron.reader())));
     }
     let app = flynnos_portal_api::router(state);
     logging::info(
@@ -306,4 +391,262 @@ pub fn start(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
         .map_err(|e| format!("cannot start the portal thread: {e}"))?;
     handles.push(server);
     Ok(handles)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use disc_store_file::MemStore;
+    use flynnos_items::store::{CounterRng, ManualClock};
+    use flynnos_platform::HomeZone;
+    use flynnos_tron::{Tron, TronConfig};
+
+    struct T {
+        cmds: TronCommands<MemStore>,
+        dir: std::path::PathBuf,
+    }
+
+    impl Drop for T {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn t(tag: &str) -> T {
+        let dir = std::env::temp_dir().join(format!("fdportal-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tron = Tron::boot(
+            MemStore::new(),
+            flynnos_mcp::default_plugins(&HomeZone::default()).unwrap(),
+            TronConfig::default(),
+            Arc::new(ManualClock::new(1_800_000_000_000)),
+            Arc::new(CounterRng::default()),
+        )
+        .unwrap();
+        let core = Core::new(
+            Arc::new(tron),
+            flynnos_mcp::Config {
+                read_only: false,
+                human: false,
+                default_actor: None,
+                time_zone: HomeZone::default(),
+            },
+        )
+        .with_uploads(
+            flynnos_mcp::blobs::Uploads::new(
+                dir.join("blobs"),
+                &[],
+                None,
+                flynnos_mcp::blobs::DEFAULT_QUOTA,
+            )
+            .unwrap(),
+        );
+        T {
+            cmds: TronCommands {
+                core: Arc::new(core),
+            },
+            dir,
+        }
+    }
+
+    /// An agent connection to upload with: writes need an agent identity.
+    fn uploader() -> Ident {
+        Ident::local(Some(flynnos_items::model::Actor {
+            agent: "desk-a".into(),
+            session: "desk-a-s1".into(),
+        }))
+    }
+
+    impl T {
+        fn run(&self, mode: &str, ops: Value, key: &str) -> CommandReply {
+            let body = json!({"v": 1, "mode": mode, "ops": ops, "idempotency_key": key});
+            let env = CommandEnvelope::parse(body.to_string().as_bytes()).unwrap();
+            self.cmds.run_as("flynn", "portal:s-test-1", env)
+        }
+
+        /// Upload text through the MCP tool, the way a client stores a file;
+        /// the `blob:sha256:<hex>` it is stored as.
+        fn upload(&self, text: &str, name: &str, key: &str) -> String {
+            let b64 = flynnos_mcp::blobs::base64_encode(text.as_bytes());
+            let args =
+                json!({"files": [{"base64": b64, "filename": name}], "idempotency_key": key});
+            let r = self
+                .cmds
+                .core
+                .call("upload", args.as_object().cloned(), &uploader());
+            let sc = r.structured_content.unwrap();
+            sc["data"]["blobs"][0]["blob"]
+                .as_str()
+                .unwrap_or_else(|| panic!("upload refused: {sc}"))
+                .to_owned()
+        }
+
+        fn head(&self) -> Option<(u64, String)> {
+            self.cmds.core.tron.reader().head()
+        }
+    }
+
+    const SKILL: &str = "---\nname: work-ticket\ndescription: Work one Sea ticket from claim to PR.\n---\n# Work a ticket\n\n1. Claim it.\n";
+
+    fn problems(r: &CommandReply) -> Vec<Value> {
+        r.body["problems"].as_array().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn a_masked_placeholder_is_refused_on_plan_and_inline_apply_and_nothing_is_written() {
+        let t = t("mask");
+        let before = t.head();
+        for (mode, key) in [("plan", "key-mask-0001"), ("apply", "key-mask-0002")] {
+            let ops = json!([{"op": "create", "kind": "task",
+                "fields": {"subject": "<sensitive>"}}]);
+            let r = t.run(mode, ops, key);
+            assert_eq!(
+                r.status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{mode}: {}",
+                r.body
+            );
+            assert_eq!(r.body["error"], "invalid_argument");
+            let p = problems(&r);
+            assert_eq!(p[0]["path"], "/ops/0/fields/subject", "{mode}: {}", r.body);
+            assert!(
+                p[0]["message"].as_str().unwrap().contains("placeholder"),
+                "{}",
+                r.body
+            );
+        }
+        // the read mask in a for_each values list is refused too
+        let ops = json!([{"op": "for_each", "values": ["ok", "<sensitive>"],
+            "template": {"op": "capture", "subject": "{value}"}}]);
+        let r = t.run("plan", ops, "key-mask-0003");
+        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
+        assert_eq!(problems(&r)[0]["path"], "/ops/0/values/1");
+        assert_eq!(t.head(), before, "nothing was written");
+        // a real value passes the check (and the plan is made)
+        let r = t.run(
+            "plan",
+            json!([{"op": "capture", "subject": "a real value"}]),
+            "key-mask-0004",
+        );
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    }
+
+    #[test]
+    fn a_proposed_procedure_is_checked_before_tron_sees_it() {
+        let t = t("skill");
+        // a SKILL.md with no front matter
+        let bad = t.upload("# no front matter\n", "SKILL.md", "key-sk-0001");
+        let ops = json!([{"op": "propose", "name": "work-ticket",
+            "files": [{"path": "SKILL.md", "sha256": bad}]}]);
+        for (mode, key) in [("plan", "key-sk-0010"), ("apply", "key-sk-0011")] {
+            let r = t.run(mode, ops.clone(), key);
+            assert_eq!(
+                r.status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{mode}: {}",
+                r.body
+            );
+            let p = problems(&r);
+            assert_eq!(p[0]["path"], "/ops/0/files/0/sha256", "{}", r.body);
+            assert!(
+                p[0]["message"].as_str().unwrap().contains("SKILL.md"),
+                "{}",
+                r.body
+            );
+        }
+        // a hidden character in a reference file
+        let good = t.upload(SKILL, "SKILL.md", "key-sk-0002");
+        let sneaky = t.upload("do \u{2066}this\u{2069}", "notes.md", "key-sk-0003");
+        let ops = json!([{"op": "propose", "name": "work-ticket", "files": [
+            {"path": "SKILL.md", "sha256": good.clone()},
+            {"path": "references/notes.md", "sha256": sneaky}]}]);
+        let after_uploads = t.head();
+        let r = t.run("plan", ops, "key-sk-0012");
+        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
+        let p = problems(&r);
+        assert_eq!(p[0]["path"], "/ops/0/files/1/sha256", "{}", r.body);
+        assert!(
+            p[0]["message"].as_str().unwrap().contains("U+2066"),
+            "{}",
+            r.body
+        );
+        assert_eq!(t.head(), after_uploads, "nothing was proposed");
+        // a clean proposal is planned and applies
+        let plain = t.upload("plain notes", "notes.md", "key-sk-0004");
+        let ok = json!([{"op": "propose", "name": "work-ticket", "files": [
+            {"path": "SKILL.md", "sha256": good},
+            {"path": "references/notes.md", "sha256": plain}]}]);
+        let r = t.run("plan", ok, "key-sk-0013");
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    }
+
+    #[test]
+    fn with_no_blob_store_a_proposal_is_refused_not_waved_through() {
+        // The same Core without uploads: the files cannot be read. A refusal
+        // holds only for content never checked before: a pass is remembered
+        // process-wide by name and hash, so this test uses a name and text no
+        // other test uses (tests share the process and run in any order).
+        let t0 = t("noblobs");
+        let skill = "---\nname: no-blob-skill\ndescription: Used by one test only.\n---\n# Never uploaded elsewhere\n";
+        let blob = t0.upload(skill, "SKILL.md", "key-nb-0001");
+        let tron = Arc::clone(&t0.cmds.core.tron);
+        let core = Core::new(
+            tron,
+            flynnos_mcp::Config {
+                read_only: false,
+                human: false,
+                default_actor: None,
+                time_zone: HomeZone::default(),
+            },
+        );
+        let cmds = TronCommands {
+            core: Arc::new(core),
+        };
+        let body = json!({"v": 1, "mode": "plan", "idempotency_key": "key-nb-0002",
+            "ops": [{"op": "propose", "name": "no-blob-skill",
+                "files": [{"path": "SKILL.md", "sha256": blob}]}]});
+        let env = CommandEnvelope::parse(body.to_string().as_bytes()).unwrap();
+        let r = cmds.run_as("flynn", "portal:s-test-1", env);
+        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
+    }
+
+    #[test]
+    fn a_portal_write_is_recorded_as_a_person_on_the_web_not_an_mcp_agent() {
+        let t = t("prov");
+        // a first write by an agent, so the ledger has a record the person's
+        // top-label write can rest on
+        let agent = Principal::mcp("desk-a", "desk-a-s1");
+        t.cmds
+            .core
+            .tron
+            .apply_inline(
+                &agent,
+                &json!([{"op": "capture", "subject": "agent first"}]),
+                "key-pv-0001",
+            )
+            .unwrap();
+        let r = t.run(
+            "apply",
+            json!([{"op": "capture", "subject": "from the phone"}]),
+            "key-pv-0002",
+        );
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        // the journal says human; the item is flynn's, session portal:...
+        let (role, who) = t.cmds.core.tron.reader().read(|v, _| {
+            let j = v
+                .journal
+                .values()
+                .rfind(|j| j.blob.get("key").and_then(Value::as_str) == Some("key-pv-0002"))
+                .expect("the portal write is journaled");
+            (j.blob["role"].as_str().unwrap().to_owned(), j.meta.clone())
+        });
+        assert_eq!(role, "human");
+        assert_eq!(who.agent, "flynn");
+        assert_eq!(who.session, "portal:s-test-1");
+        // the channel is the web's, never mcp
+        let me = Principal::web_human("flynn", "portal:s-test-1");
+        assert_eq!(me.channel(), flynnos_tron::Channel::Web);
+        assert_ne!(me.channel(), Principal::human("flynn", "x").channel());
+    }
 }

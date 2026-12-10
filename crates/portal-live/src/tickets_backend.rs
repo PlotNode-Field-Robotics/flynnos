@@ -340,32 +340,29 @@ fn refusal(body: &Value) -> BackendError {
                     // a field that is not a stored field
                     let cur = c["current_state"]["fields"].clone();
                     let ov = c["overlap"].clone();
-                    c["changed"]
+                    c["overlap"]
                         .as_array()
                         .cloned()
                         .unwrap_or_default()
                         .into_iter()
-                        .filter_map(|f| f.as_str().map(str::to_owned))
-                        .map(move |p| {
-                            let field = p.rsplit('/').next().unwrap_or(&p).to_string();
-                            Overlap {
-                                original: String::new(),
-                                current: cur[&field]
-                                    .as_str()
-                                    .or_else(|| {
-                                        ov.as_array()?
+                        .filter_map(|o| o["field"].as_str().map(str::to_owned))
+                        .map(move |field| Overlap {
+                            original: String::new(),
+                            current: cur[&field]
+                                .as_str()
+                                .or_else(|| {
+                                    ov.as_array()?
                                             .iter()
                                             .find(|o| o["field"].as_str() == Some(field.as_str()))?
                                             ["value"]
                                             .as_str()
-                                    })
-                                    .unwrap_or("")
-                                    .to_string(),
-                                by: by.clone(),
-                                at: at.clone(),
-                                reason: None,
-                                field,
-                            }
+                                })
+                                .unwrap_or("")
+                                .to_string(),
+                            by: by.clone(),
+                            at: at.clone(),
+                            reason: None,
+                            field,
                         })
                         .collect::<Vec<_>>()
                 })
@@ -1717,5 +1714,21 @@ mod tests {
         // no problems: the message as before
         let e = refusal(&json!({"error": {"code": "x", "message": "plain"}}));
         assert_eq!(e.message, "plain");
+    }
+
+    /// A conflict row now carries `overlap` (no `changed`); the portal's
+    /// overlap rows come from it.
+    #[test]
+    fn a_conflict_row_overlap_fills_the_portal_overlap() {
+        let body = json!({"error": {"code": "conflict", "message": "changed",
+            "conflicts": [{"at": "/ops/0", "changed_by": {"agent": "claude",
+                "t_local": "2026-12-06T15:40:00.000-07:00"},
+                "overlap": [{"field": "priority", "by": "claude"}],
+                "current_state": {"fields": {"priority": "urgent"}}}]}});
+        let e = refusal(&body);
+        assert_eq!(e.overlap.len(), 1);
+        assert_eq!(e.overlap[0].field, "priority");
+        assert_eq!(e.overlap[0].current, "urgent");
+        assert_eq!(e.overlap[0].at, "15:40");
     }
 }

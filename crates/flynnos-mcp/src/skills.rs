@@ -9,6 +9,10 @@
 //!   live or retired, as long as the owner confirmed it;
 //! - `get @skill`: the names, versions and digests served now.
 //!
+//! With the skills extension (SEP-2640, FT-171) the same versions are served
+//! natively: `skills/list` (one menu for every key, F-074), `skills/get` and
+//! `resources/read` of `skill://<name>/<path>` ([`Core::skills_list`]).
+//!
 //! A load is recorded: the result names the record (`record.id`), so the
 //! session's read log keeps which version (and so which digest) it loaded,
 //! and the log feed gets one `procedure loaded` line (name, digest, agent).
@@ -21,12 +25,62 @@
 use crate::blobs::{ReadErr, blob_uri};
 use crate::core::{Core, Ident, id_str, vtok};
 use crate::validate::ArgError;
+use flynnos_items::model::View;
 use flynnos_records::kinds::PROCEDURE;
 use flynnos_records::procedure::{self, SKILL_FILE};
+use flynnos_sextant::retract;
+use flynnos_sextant::{RState, Retraction};
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 /// The registry's name in `get`.
 pub const REGISTRY: &str = "@skill";
+
+/// The skills extension's URIs (FT-171): `skill://<name>/<path>`, the
+/// current version's file at that path.
+pub const SKILL_SCHEME: &str = "skill://";
+
+/// `SKILL.md`, for matching in patterns.
+pub const SKILL_FILE_NAME: &str = "SKILL.md";
+
+/// The most skills one `skills/list` names (the format's advice: under 100
+/// per server).
+pub const MAX_LISTED: usize = 99;
+
+/// A file's URI in the skills extension.
+pub fn skill_uri(name: &str, path: &str) -> String {
+    format!("{SKILL_SCHEME}{name}/{path}")
+}
+
+/// `skill://<name>/<path>` split, or `None` when it is not one.
+pub fn parse_skill_uri(uri: &str) -> Option<(&str, &str)> {
+    let (name, path) = uri.strip_prefix(SKILL_SCHEME)?.split_once('/')?;
+    (procedure::name_ok(name).is_ok() && procedure::path_ok(path).is_ok()).then_some((name, path))
+}
+
+/// One skill as the skills extension serves it: the current version,
+/// every check passed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkillEntry {
+    pub name: String,
+    pub description: String,
+    pub version: i64,
+    pub digest: String,
+    /// The `PRC-n` that holds it.
+    pub record: String,
+    /// The catalogues it is listed in (none: a runbook).
+    pub catalogues: Vec<&'static str>,
+    pub files: Vec<procedure::ManifestFile>,
+}
+
+/// Why a skill or skill file is not served.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SkillMiss {
+    /// No current version passes its checks (the text says why).
+    NotServed(String),
+    /// The connection may not read.
+    NotPermitted,
+}
 
 fn why(e: &ReadErr) -> String {
     match e {
@@ -101,8 +155,17 @@ where
                     .into_iter()
                     .filter_map(|n| procedure::current(v, n))
                     .map(|s| {
+                        // how often this digest was loaded (FT-177): distinct
+                        // agent and connection pairs, first and last
+                        let loads = self.procedure_loads.of_digest(&s.digest).map_or(
+                            json!({"loads": 0}),
+                            |x| {
+                                json!({"loads": x.loads, "agents": x.agents.len(),
+                                "first": x.first_ms, "last": x.last_ms})
+                            },
+                        );
                         json!({"name": s.name, "version": s.version, "digest": s.digest,
-                            "get": format!("{REGISTRY}/{}", s.name)})
+                            "get": format!("{REGISTRY}/{}", s.name), "loads": loads})
                     })
                     .collect::<Vec<_>>()
             });
@@ -156,6 +219,8 @@ where
             "pin": format!("{REGISTRY}/{}@{}", s.name, s.digest),
             "record": record,
             "confirmed_by": s.confirmed_by,
+            "focus_on": s.focus_on,
+            "catalogues": procedure::catalogues(&front),
             "files": files,
         });
         // the text gets what is left of the budget
@@ -176,17 +241,22 @@ where
         } else {
             fields["skill_md"] = json!(text);
         }
-        self.note_load(&s.name, &s.digest, who);
+        let rid = record["id"].as_str().unwrap_or("").to_owned();
+        self.note_load(&s.name, &rid, &s.digest, who);
         Some(json!({"id": id, "kind": "registry", "fields": fields}))
     }
 
-    /// One `procedure loaded` line on the log feed: name, digest, agent and
-    /// session (the session's read log also keeps the record and version).
-    fn note_load(&self, name: &str, digest: &str, who: &Ident) {
+    /// One `procedure loaded` line on the log feed (name, digest, agent and
+    /// connection) and the load in the persistent record (FT-177). The
+    /// session's read log also keeps the record and version.
+    fn note_load(&self, name: &str, id: &str, digest: &str, who: &Ident) {
         let (agent, session) = who
             .actor
             .as_ref()
             .map_or(("-", "-"), |a| (a.agent.as_str(), a.session.as_str()));
+        let now = self.store.read(|_, now| now);
+        self.procedure_loads
+            .loaded(name, id, digest, agent, session, now);
         self.logs.log(
             "mcp",
             iotower::Level::Info,
@@ -352,6 +422,54 @@ where
     }
 }
 
+impl<S: disc::Store> Core<S>
+where
+    S::Error: std::fmt::Debug,
+{
+    /// The procedure versions a read served to session `handle`, kept for
+    /// its retractions (FT-177): every served `@skill/...` row in the result.
+    pub(crate) fn note_session_loads(&self, handle: &str, sc: &Value) {
+        let mut rows = Vec::new();
+        served_rows(sc, &mut rows);
+        if rows.is_empty() {
+            return;
+        }
+        let now = self.store.read(|_, now| now);
+        for f in rows {
+            let g = |k: &str| f.get(k).and_then(Value::as_str).unwrap_or("");
+            let id = f["record"]["id"].as_str().unwrap_or("");
+            let current = f.get("current").and_then(Value::as_bool) == Some(true);
+            self.procedure_loads
+                .seen(handle, g("name"), id, g("digest"), current, now);
+        }
+    }
+}
+
+/// The `fields` of every served procedure in a `get` result: only the
+/// top-level `items` whose id is `@skill/...` (never a row nested inside
+/// some other item's text or fields).
+fn served_rows<'a>(v: &'a Value, out: &mut Vec<&'a Value>) {
+    for it in v
+        .get("items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if it.get("kind").and_then(Value::as_str) == Some("registry")
+            && it
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|i| i.starts_with("@skill/"))
+            && let Some(f) = it.get("fields")
+            && f.get("served") == Some(&Value::Bool(true))
+            && f.get("pin").is_some_and(Value::is_string)
+            && f.get("digest").is_some_and(Value::is_string)
+        {
+            out.push(f);
+        }
+    }
+}
+
 /// The checks that passed, by what they covered: `skill:<name>:<hex>`,
 /// `file:<hex>` and `files:<digest>`. Content-addressed, so a pass holds for
 /// every store; a failure is never kept (the blob may be uploaded later).
@@ -506,8 +624,14 @@ fn front_matter(text: &str, name: &str) -> Value {
     match procedure::parse_skill_md(text) {
         Err(e) => json!({"ok": false, "error": e}),
         Ok(fm) => {
+            let cats = procedure::catalogues(&fm);
+            let catalogue = if cats.is_empty() {
+                "runbook (listed in no catalogue)".to_owned()
+            } else {
+                cats.join(" ")
+            };
             let mut v = json!({"ok": true, "name": fm.name, "description": fm.description,
-                "other_keys": fm.other_keys,
+                "other_keys": fm.other_keys, "catalogue": catalogue,
                 "allowed_tools": fm.other_keys.iter().any(|k| k == "allowed-tools")});
             if let Err(e) = procedure::check_skill_md(text, name) {
                 v["ok"] = json!(false);
@@ -515,5 +639,235 @@ fn front_matter(text: &str, name: &str) -> Value {
             }
             v
         }
+    }
+}
+
+impl<S: disc::Store> Core<S>
+where
+    S::Error: std::fmt::Debug,
+{
+    /// The current version of `name` for the skills extension, checked as
+    /// `get @skill/<name>` checks it (owner-confirmed digest, `SKILL.md`
+    /// against the format and the name, every file text). Not a load.
+    fn skill_entry_of(&self, name: &str, who: &Ident) -> Result<SkillEntry, SkillMiss> {
+        if who.missing_scope(false).is_some() {
+            return Err(SkillMiss::NotPermitted);
+        }
+        let (s, record) = self
+            .store
+            .read(|v, _| {
+                procedure::current(v, name).map(|s| {
+                    let r = id_str(self, v, s.id);
+                    (s, r)
+                })
+            })
+            .ok_or_else(|| SkillMiss::NotServed(format!("no live procedure is named {name}")))?;
+        let text = self
+            .blob_text(&s.skill_file().sha256, who)
+            .map_err(|m| SkillMiss::NotServed(format!("{SKILL_FILE}: {m}")))?;
+        let front = procedure::check_skill_md(&text, &s.name)
+            .map_err(|m| SkillMiss::NotServed(format!("{SKILL_FILE}: {m}")))?;
+        self.other_files_ok(&s.digest, &s.files, who)
+            .map_err(SkillMiss::NotServed)?;
+        Ok(SkillEntry {
+            catalogues: procedure::catalogues(&front),
+            name: s.name,
+            description: front.description,
+            version: s.version,
+            digest: s.digest,
+            record,
+            files: s.files,
+        })
+    }
+
+    /// `skills/list` (FT-171, F-074): the current procedures that opt in with
+    /// a `flynnos-catalogue` line, by name, at most [`MAX_LISTED`]. Every key
+    /// sees the same list; runbooks are never listed. A procedure that fails
+    /// a check is left out.
+    pub fn skills_list(&self, who: &Ident) -> Vec<SkillEntry> {
+        if who.missing_scope(false).is_some() {
+            return Vec::new();
+        }
+        let names = self.store.read(|v, _| {
+            let mut n: Vec<String> = v
+                .items
+                .values()
+                .filter(|it| it.kind == PROCEDURE && !it.voided)
+                .filter_map(|it| it.fields.get("name").and_then(Value::as_str))
+                .map(str::to_owned)
+                .collect();
+            n.sort_unstable();
+            n.dedup();
+            n
+        });
+        names
+            .iter()
+            .filter_map(|n| self.skill_entry_of(n, who).ok())
+            .filter(|e| !e.catalogues.is_empty())
+            .take(MAX_LISTED)
+            .collect()
+    }
+
+    /// `skills/get`: the current version of `name`, listed or not (a runbook
+    /// loads here by its URI), for any key. Recorded as a
+    /// load (FT-177), on this connection's live sessions too.
+    pub fn skills_get(&self, name: &str, who: &Ident) -> Result<SkillEntry, SkillMiss> {
+        let e = self.skill_entry_of(name, who)?;
+        self.note_load(&e.name, &e.record, &e.digest, who);
+        self.note_conn_loads(&e, who);
+        Ok(e)
+    }
+
+    /// A load through the skills extension carries no session handle, so it
+    /// is recorded on every live session of this agent minted on this
+    /// connection (and on the handle itself if the connection is one): their
+    /// next `brief` then gets the retraction when the version changes.
+    fn note_conn_loads(&self, e: &SkillEntry, who: &Ident) {
+        let (Some(sx), Some(a)) = (self.sextant.as_ref(), who.actor.as_ref()) else {
+            return;
+        };
+        let now = self.store.read(|_, now| now);
+        for s in sx.live_sessions() {
+            if s.agent != a.agent {
+                continue;
+            }
+            if s.id == a.session {
+                // the connection is this session: its own load
+                self.procedure_loads
+                    .seen(&s.id, &e.name, &e.record, &e.digest, true, now);
+            } else if s.conn == a.session {
+                // another session on the label: it gets the retraction,
+                // but this is not its own load of the version
+                self.procedure_loads
+                    .seen_inferred(&s.id, &e.name, &e.record, &e.digest, now);
+            }
+        }
+    }
+
+    /// `resources/read` of `skill://<name>/<path>`: that file of the current
+    /// version, its bytes checked against the manifest. Reading `SKILL.md`
+    /// is recorded as a load.
+    pub fn read_skill_file(&self, uri: &str, who: &Ident) -> Result<(String, Vec<u8>), ReadErr> {
+        let (name, path) = parse_skill_uri(uri).ok_or(ReadErr::NotFound)?;
+        let e = match self.skill_entry_of(name, who) {
+            Ok(e) => e,
+            Err(SkillMiss::NotPermitted) => return Err(ReadErr::NotPermitted),
+            Err(SkillMiss::NotServed(_)) => return Err(ReadErr::NotFound),
+        };
+        let f = e
+            .files
+            .iter()
+            .find(|f| f.path == path)
+            .ok_or(ReadErr::NotFound)?;
+        let (_, bytes) = self.read_blob(&blob_uri(&f.sha256), who)?;
+        if bytes.len() as u64 != f.size {
+            return Err(ReadErr::Unavailable(
+                "the stored file is not its manifest's size".into(),
+            ));
+        }
+        if path == SKILL_FILE {
+            self.note_load(&e.name, &e.record, &e.digest, who);
+            self.note_conn_loads(&e, who);
+        }
+        let mime = if path.ends_with(".md") {
+            "text/markdown"
+        } else {
+            "text/plain"
+        };
+        Ok((mime.to_owned(), bytes))
+    }
+
+    /// Keep the procedure-load record in a file (FT-177), shared by every
+    /// client of this kernel.
+    pub fn with_procedure_loads(mut self, l: Arc<crate::loads::Loads>) -> Self {
+        self.procedure_loads = l;
+        self
+    }
+
+    /// A changed procedure is a retraction (FT-177): for each version
+    /// session `sid` loaded while it was current, when another version is
+    /// current now (or none is live), one retraction on the record it
+    /// loaded, told once per change. Added to `computed`; what to record as
+    /// told once delivered comes back as (digest, the current digest).
+    pub(crate) fn procedure_retractions(
+        &self,
+        sid: &str,
+        v: &View,
+        computed: &mut retract::Computed,
+    ) -> Vec<(String, Option<String>)> {
+        let schema = self.store.schema();
+        let mut told = Vec::new();
+        let loaded = self.procedure_loads.of_session(sid);
+        for l in &loaded {
+            if !l.was_current {
+                continue; // a pin of an older version was asked for
+            }
+            let cur = procedure::current(v, &l.name);
+            let now = cur.as_ref().map(|c| c.digest.clone());
+            if now.as_deref() == Some(l.digest.as_str()) || l.told.as_ref() == Some(&now) {
+                continue;
+            }
+            // the session itself already loaded the version that is current
+            // now (a load inferred from the connection does not count)
+            if now
+                .as_deref()
+                .is_some_and(|d| loaded.iter().any(|x| x.digest == d && !x.inferred))
+            {
+                continue;
+            }
+            let Some(old) = flynnos_items::plan::parse_id(&**schema, &l.id)
+                .ok()
+                .and_then(|n| v.items.get(&n))
+            else {
+                continue;
+            };
+            told.push((l.digest.clone(), now.clone()));
+            // the record's own change (retired, voided) is retracted already
+            if computed.retractions.iter().any(|r| r.item == old.id) {
+                continue;
+            }
+            // the change: the confirm of what is current, else the old
+            // record's own last change
+            let cause = cur.as_ref().and_then(|c| v.items.get(&c.id)).unwrap_or(old);
+            let (seq, by) = cause
+                .history
+                .last()
+                .map_or((v.last_seq, String::new()), |h| {
+                    (h.seq, h.meta.agent.clone())
+                });
+            let short = |d: &str| d.chars().take(19).collect::<String>();
+            let is = match &cur {
+                Some(c) => format!(
+                    "{} version {} ({}) {}; get @skill/{}",
+                    c.name,
+                    c.version,
+                    flynnos_items::ids::display(c.id),
+                    short(&c.digest),
+                    c.name
+                ),
+                None => format!("{}: no version is live", l.name),
+            };
+            computed.retractions.push(Retraction {
+                id: format!("r:{seq}:{}", l.id),
+                session: sid.to_owned(),
+                item: old.id,
+                class: retract::classify(old),
+                seen_v: old.version,
+                seen_m: 0,
+                now_v: old.version,
+                seq,
+                changed: vec!["current".into()],
+                was: format!("{} {} (the version loaded)", l.name, short(&l.digest)),
+                is: is.chars().take(retract::WAS_IS_MAX).collect(),
+                by,
+                state: RState::Undelivered,
+                delivered_ms: None,
+                acked_ms: None,
+            });
+        }
+        computed
+            .retractions
+            .sort_by(|a, b| (a.class, a.seq, &a.id).cmp(&(b.class, b.seq, &b.id)));
+        told
     }
 }
