@@ -543,6 +543,11 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
         "GitHub status from PERISCOPE: open pull requests, runs and red main branches, read only",
     ),
     (
+        "help",
+        "/help",
+        "Help: the GEM help pages in a list grouped by kind with a filter, and one page read as Markdown, read only",
+    ),
+    (
         "item",
         "/i/<id>",
         "Item page: one item at a permanent address, with who made it, its connections and its history",

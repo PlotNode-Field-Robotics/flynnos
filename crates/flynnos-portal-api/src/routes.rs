@@ -145,6 +145,8 @@ pub struct ApiState {
     pub(crate) home: Option<Arc<dyn crate::home::HomeSource>>,
     /// GitHub status from PERISCOPE behind `GET /api/v1/github` (`None`: 501).
     pub(crate) github: Option<Arc<dyn crate::github::GithubSource>>,
+    /// The help pages behind `GET /api/v1/gem` (`None`: 501 after the gate).
+    pub(crate) gem: Option<Arc<dyn crate::gem::GemSource>>,
     /// One item for `GET /api/v1/items/{id}` (`None`: 501 after the gate).
     pub(crate) items: Option<Arc<dyn crate::item::ItemSource>>,
     hub: Arc<Hub>,
@@ -175,6 +177,7 @@ impl ApiState {
             registry: None,
             home: None,
             github: None,
+            gem: None,
             items: None,
             hub,
             build,
@@ -225,6 +228,12 @@ impl ApiState {
     /// Where `GET /api/v1/github` reads PERISCOPE's GitHub status from.
     pub fn with_github(mut self, github: Arc<dyn crate::github::GithubSource>) -> ApiState {
         self.github = Some(github);
+        self
+    }
+
+    /// Where `GET /api/v1/gem*` reads the help pages from.
+    pub fn with_gem(mut self, gem: Arc<dyn crate::gem::GemSource>) -> ApiState {
+        self.gem = Some(gem);
         self
     }
 
@@ -297,6 +306,9 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/home/health", any(crate::home::health))
         // GitHub status (stage 6): same gate, read only
         .route("/api/v1/github", any(crate::github::github))
+        // the help pages: same gate, read only, compiled in
+        .route("/api/v1/gem", any(crate::gem::list))
+        .route("/api/v1/gem/{kind}/{name}", any(crate::gem::page))
         // the item page (stage 5): one item, same gate, read only
         .route("/api/v1/items/{id}", any(crate::item::item))
         .route("/api/v1", any(gated_unknown))

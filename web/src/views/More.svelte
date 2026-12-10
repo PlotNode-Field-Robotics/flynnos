@@ -24,6 +24,12 @@
       </button>
     </li>
     <li>
+      <button type="button" onclick={() => navigate('help')}>
+        <span>Help</span>
+        <span class="hint">What each screen, tool and setting does</span>
+      </button>
+    </li>
+    <li>
       <button type="button" onclick={() => navigate('more', 'build')}>
         <span>This build</span>
         <span class="hint">Version, server and update state</span>

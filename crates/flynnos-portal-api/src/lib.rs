@@ -32,6 +32,9 @@ mod find;
 #[cfg(test)]
 mod find_tests;
 mod gate;
+mod gem;
+#[cfg(test)]
+mod gem_tests;
 mod github;
 #[cfg(test)]
 mod github_tests;
@@ -59,6 +62,7 @@ pub use commands::{CommandReply, Commands, NoCommands};
 pub use envelope::{CommandEnvelope, EnvelopeError, Mode};
 pub use find::{IndexPage, IndexQuery, IndexRow, ItemIndex};
 pub use gate::{Access, Denied, DenyAll, Gate};
+pub use gem::GemSource;
 pub use github::GithubSource;
 pub use guard::HostPolicy;
 pub use home::{CaughtUpError, DigestQuery, HomeSource, MAX_HOURS};
