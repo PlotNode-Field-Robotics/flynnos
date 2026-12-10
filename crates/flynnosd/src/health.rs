@@ -28,6 +28,17 @@ pub struct Status {
     system: OnceLock<Arc<SystemStatus>>,
     /// 0 off, 1 unsigned, 2 signed (the sextant anchor card).
     card: AtomicU8,
+    /// Where Caddy keeps the Portal certificate, the host names to look for
+    /// and the warning threshold in days. Absent: `/health` has no `portal_cert`.
+    cert: OnceLock<CertWatch>,
+}
+
+/// What `/health` needs to report the Portal certificate's days left.
+#[derive(Clone, Debug)]
+pub struct CertWatch {
+    pub dir: std::path::PathBuf,
+    pub hosts: Vec<String>,
+    pub warn_days: u32,
 }
 
 impl Status {
@@ -39,6 +50,7 @@ impl Status {
             head_seq: AtomicU64::new(NONE),
             system: OnceLock::new(),
             card: AtomicU8::new(0),
+            cert: OnceLock::new(),
         })
     }
 
@@ -73,6 +85,21 @@ impl Status {
         self.card.store(n, Ordering::SeqCst);
     }
 
+    /// Report the Portal certificate's days left in `/health`. First call wins.
+    pub fn watch_cert(&self, w: CertWatch) {
+        let _ = self.cert.set(w);
+    }
+
+    /// The certificate check now, or None when no check is set up.
+    pub fn cert_health(&self) -> Option<crate::cert::CertHealth> {
+        self.cert_health_at(crate::up::now_ms() / 1000)
+    }
+
+    fn cert_health_at(&self, now_s: i64) -> Option<crate::cert::CertHealth> {
+        let w = self.cert.get()?;
+        Some(crate::cert::check(&w.dir, &w.hosts, w.warn_days, now_s))
+    }
+
     pub fn set_ready(&self, ready: bool) {
         self.ready.store(ready, Ordering::SeqCst);
     }
@@ -83,8 +110,12 @@ impl Status {
             NONE => "null".to_string(),
             n => n.to_string(),
         };
+        let cert = match self.cert_health() {
+            Some(c) => format!(",\"portal_cert\":{}", c.json()),
+            None => String::new(),
+        };
         format!(
-            "{{\"status\":\"{}\",\"version\":\"{}\",\"uptime_s\":{},\"records\":{},\"head_seq\":{head},\"card\":\"{card}\"}}",
+            "{{\"status\":\"{}\",\"version\":\"{}\",\"uptime_s\":{},\"records\":{},\"head_seq\":{head},\"card\":\"{card}\"{cert}}}",
             if self.ready.load(Ordering::SeqCst) {
                 "ok"
             } else {
@@ -250,6 +281,27 @@ mod tests {
                 && j.contains("\"records\":10")
                 && j.contains("\"head_seq\":9")
         );
+    }
+
+    #[test]
+    fn json_carries_the_portal_cert_only_when_watched() {
+        let s = Status::new();
+        assert!(!s.json().contains("portal_cert"));
+        let dir = std::env::temp_dir().join(format!("flynnosd-health-cert-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        s.watch_cert(CertWatch {
+            dir: dir.clone(),
+            hosts: vec!["portal.example".into()],
+            warn_days: 14,
+        });
+        // Nothing stored under the folder: reported as missing, not hidden.
+        assert!(
+            s.json()
+                .contains("\"portal_cert\":{\"state\":\"missing\",\"days_left\":null}"),
+            "{}",
+            s.json()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
