@@ -2,7 +2,7 @@
 id: find
 kind: mcp-tool
 summary: Find items: filters plus text, compact rows
-spec_hash: 0e116152d2495a50
+spec_hash: 628629fe53db3d67
 ---
 
 # find
@@ -26,3 +26,5 @@ Row shape (FT-367): each query result sits at `results[i]`, its rows at `results
 Every result of every tool ends with a separate last text block, the drift footer, for example `DISC:1254 · session:1250 · retractions:0 · safe:yes` (head marker, your session's cursor or `none`, open retractions, health). It grows only when relevant (`drift:`, `ack:`, `gate:`, `call brief`) and is at most 160 characters; humans and read-only callers, who never get sessions, are not told `call brief`; `structured_content` is unchanged.
 
 The tool description stays short to fit the token budget, so the detail is here: filters also take `blocked` and `closed`, and `{"queries":[{"text":"login"}]}` is the simplest search. Rows carry `v`, which you send back as `expected_version`.
+
+The filter operators are `eq ne in lt lte gt gte exists contains`, for example `{"filter":{"status":{"in":["doing","review"]}}}`; the full syntax is the resource `flynn://guide/syntax`.
