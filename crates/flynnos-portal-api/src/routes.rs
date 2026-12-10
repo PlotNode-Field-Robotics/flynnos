@@ -143,6 +143,8 @@ pub struct ApiState {
     pub(crate) registry: Option<Arc<dyn crate::registry::RegistrySource>>,
     /// Where Home's digest and health strip come from (`None`: 501 after the gate).
     pub(crate) home: Option<Arc<dyn crate::home::HomeSource>>,
+    /// The work overview behind `GET /api/v1/work` (`None`: 501 after the gate).
+    pub(crate) work: Option<Arc<dyn crate::work::WorkSource>>,
     /// Checkpoints and open loops behind `GET /api/v1/loops` (`None`: 501 after the gate).
     pub(crate) loops: Option<Arc<dyn crate::loops::LoopsSource>>,
     /// The decision register behind `GET /api/v1/decisions` (`None`: 501 after the gate).
@@ -180,6 +182,7 @@ impl ApiState {
             tiles: None,
             registry: None,
             home: None,
+            work: None,
             loops: None,
             decisions: None,
             github: None,
@@ -240,6 +243,12 @@ impl ApiState {
     /// Where `GET /api/v1/home/*` reads Home's data from.
     pub fn with_home(mut self, home: Arc<dyn crate::home::HomeSource>) -> ApiState {
         self.home = Some(home);
+        self
+    }
+
+    /// Where `GET /api/v1/work` reads the work overview from.
+    pub fn with_work(mut self, work: Arc<dyn crate::work::WorkSource>) -> ApiState {
+        self.work = Some(work);
         self
     }
 
@@ -326,6 +335,8 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/home/digest", any(crate::home::digest))
         .route("/api/v1/home/caught-up", any(crate::home::caught_up))
         .route("/api/v1/home/health", any(crate::home::health))
+        // the work overview (stage 6): same gate, read only
+        .route("/api/v1/work", any(crate::work::work))
         // checkpoints and open loops per project (stage 6): read only
         .route("/api/v1/loops", any(crate::loops::loops))
         // the decision register (stage 6): read only

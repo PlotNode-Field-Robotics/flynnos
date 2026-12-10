@@ -24,6 +24,7 @@ use crate::portal_decisions::StoreDecisions;
 use crate::portal_find::{StoreIndex, refusal_reply};
 use crate::portal_home::StoreHome;
 use crate::portal_item::StoreItem;
+use crate::portal_work::StoreWork;
 use crate::store::AUTH_DIR;
 use disc_store_file::FileStore;
 use flynnos_auth::AuthDir;
@@ -478,6 +479,8 @@ pub fn start(
             }))
             // the compact item index for the browser (stage 4)
             .with_index(Arc::new(StoreIndex::new(rt.tron.reader())))
+            // the work overview (stage 6): one index over the ledger
+            .with_work(Arc::new(StoreWork::new(rt.tron.reader())))
             // checkpoints and open loops per project (stage 6)
             .with_loops(Arc::new(crate::portal_loops::StoreLoops::new(
                 rt.tron.reader(),

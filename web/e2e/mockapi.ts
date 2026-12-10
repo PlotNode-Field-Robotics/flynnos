@@ -51,6 +51,8 @@ export interface MockState {
   githubStatus: number;
   /** What /api/v1/home answers (synthetic data). */
   home: HomeMock;
+  /** What GET /work answers: the body, or `fail` for a 500 (synthetic data). */
+  work: { fail: boolean; body: Record<string, unknown> };
   /** The body and status GET /loops answers with (synthetic checkpoints and loops). */
   loops: unknown;
   loopsStatus: number;
@@ -183,6 +185,56 @@ function newHome(): HomeMock {
 }
 
 const T0 = 1_760_000_000_000;
+
+function newWork(): Record<string, unknown> {
+  const at = Date.now() - 20_000;
+  const row = (id: string, title: string, extra: Record<string, unknown> = {}) => ({
+    id,
+    kind: 'task',
+    title,
+    status: 'todo',
+    updated_ms: at - 3 * 3_600_000,
+    project: null,
+    ...extra,
+  });
+  const proj = { id: 'PJ-1', name: 'Synthetic rover' };
+  return {
+    at_ms: at,
+    head: 50,
+    working: [
+      {
+        claim: 'cl-7',
+        agent: 'synthetic-agent',
+        session: 'syn-s1',
+        expires_ms: at + 20 * 60_000,
+        expires_in_s: 1200,
+        items: [row('FT-31', 'Synthetic wiring job', { status: 'doing', project: proj })],
+      },
+    ],
+    waiting_on_flynn: { total: 1, rows: [row('FT-40', 'Synthetic question for Flynn', { kind: 'question' })] },
+    blocked: {
+      total: 1,
+      rows: [
+        row('FT-32', 'Synthetic blocked thing', {
+          blocked_by: [row('FT-31', 'Synthetic wiring job')],
+          other_blockers: 1,
+        }),
+      ],
+    },
+    next: { total: 3, rows: [row('FT-33', 'Synthetic next thing', { project: proj, urgency: 4.5 })] },
+    overdue: { total: 1, rows: [row('FT-34', 'Synthetic late thing', { due: '2026-01-02' })] },
+    due_soon: { total: 0, rows: [] },
+    projects: [
+      {
+        id: 'PJ-1',
+        name: 'Synthetic rover',
+        status: 'active',
+        progress: 0.25,
+        counts: { working: 1, waiting_on_flynn: 0, blocked: 0, next: 1, overdue: 0, due_soon: 0 },
+      },
+    ],
+  };
+}
 
 /** What GET /loops answers: two projects, one of them with no checkpoint, and a no-project bucket. */
 export function newLoops(): Record<string, unknown> {
@@ -342,6 +394,7 @@ export function newState(over: Partial<MockState> = {}): MockState {
     github: { configured: false, reported: false, stale: false, now_ms: T0, repos: [], errors: [] },
     githubStatus: 200,
     home: newHome(),
+    work: { fail: false, body: newWork() },
     loops: newLoops(),
     loopsStatus: 200,
     epoch: 'e1',
@@ -636,6 +689,10 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
       case 'GET /tiles':
         if (await deny()) return;
         return json(route, state.tilesStatus, state.tiles);
+      case 'GET /work':
+        if (await deny()) return;
+        if (state.work.fail) return json(route, 500, { error: 'internal' });
+        return json(route, 200, state.work.body);
       case 'GET /loops':
         if (await deny()) return;
         return json(route, state.loopsStatus, state.loops);

@@ -7,6 +7,12 @@
   <h1>More</h1>
   <ul class="list">
     <li>
+      <button type="button" onclick={() => navigate('work')}>
+        <span>Work</span>
+        <span class="hint">Who is working on what, what waits on Flynn, blocked, next, due</span>
+      </button>
+    </li>
+    <li>
       <button type="button" onclick={() => navigate('review')}>
         <span>Review</span>
         <span class="hint">Unconfirmed guesses and proposals: swipe to confirm, reject or ask</span>

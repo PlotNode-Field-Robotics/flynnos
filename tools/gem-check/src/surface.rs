@@ -531,7 +531,7 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
     (
         "more",
         "/more",
-        "More: this build, install, the way to Review, Views, Security, Decisions, Loops and GitHub, and Appearance (theme, text size, motion)",
+        "More: Work, this build, install, the way to Review, Views, Security, Decisions, Loops and GitHub, and Appearance (theme, text size, motion)",
     ),
     (
         "review",
@@ -552,6 +552,11 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
         "security",
         "/security",
         "Passkeys, signed-in devices and agent tokens; revoke; sign out",
+    ),
+    (
+        "work",
+        "/work",
+        "Work: who is working on what, what waits on Flynn, blocked, next, due and overdue, per project (read only)",
     ),
     (
         "loops",
