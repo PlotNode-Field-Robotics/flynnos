@@ -916,7 +916,7 @@ where
         }
         // the role is part of the record: a later batch reads it to tell a
         // field the owner set (CLU's KR-001)
-        let mut blob = json!({"interim": 1, "op": "apply", "key": key, "hash": hash, "plan": format!("pl-{n}"), "digest": rec.planned.digest, "role": who.role().as_str()});
+        let mut blob = json!({"interim": 1, "op": "apply", "key": key, "hash": hash, "plan": format!("pl-{n}"), "digest": rec.planned.digest, "role": who.role().as_str(), "channel": who.channel().as_str()});
         crate::step_up::marks(&mut blob, who);
         if !rec.plugin_ops.is_empty() {
             blob["plugin_ops"] = Value::Object(
@@ -1208,7 +1208,7 @@ where
         self.judge_plan(who, &mut planned, &reasons)
             .map_err(ApplyErr::Refused)?;
         let now = self.reader.now_ms();
-        let mut blob = json!({"interim": 1, "op": "apply", "key": key, "hash": hash, "inline": true, "digest": planned.digest, "role": who.role().as_str()});
+        let mut blob = json!({"interim": 1, "op": "apply", "key": key, "hash": hash, "inline": true, "digest": planned.digest, "role": who.role().as_str(), "channel": who.channel().as_str()});
         crate::step_up::marks(&mut blob, who);
         if !plugin_ops.is_empty() {
             blob["plugin_ops"] = Value::Object(
@@ -1361,6 +1361,14 @@ where
         planned: &mut Planned,
         reasons: &ByOp,
     ) -> Result<(), Refused> {
+        let tag_problems = crate::rules::handoff_tag_problems(who, planned);
+        if !tag_problems.is_empty() {
+            return Err(Refused {
+                problems: tag_problems,
+                lead: Some("not_permitted"),
+                ..Default::default()
+            });
+        }
         let rules = self.plugins.rules();
         let schema = &**self.plugins.schema();
         let steps = crate::rules::steps_of(planned, reasons);
