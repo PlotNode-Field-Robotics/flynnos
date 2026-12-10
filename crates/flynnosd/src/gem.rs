@@ -21,6 +21,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "service manager state plus the health endpoint; exit 3 if not running",
     ),
     (
+        "verify",
+        "verify",
+        "custody check, read-only: re-hash the DISC chain, check every blob against its sha256, compare the head with every witness; exit 0 ok, 1 on any mismatch",
+    ),
+    (
         "export",
         "export FILE",
         "copy the data dir into one verified archive",

@@ -303,6 +303,90 @@ WantedBy=multi-user.target
     )
 }
 
+/// The nightly custody check (FT-202): a oneshot service and the timer that
+/// starts it. Templates only: `flynnosd install` does not write them yet, so
+/// turning them on is an ops step (copy, `systemctl enable --now
+/// flynnos-verify.timer`). They are not pinned by golden files.
+pub const VERIFY_SERVICE_UNIT: &str = "flynnos-verify.service";
+pub const VERIFY_TIMER_UNIT: &str = "flynnos-verify.timer";
+
+/// `flynnosd verify` as a oneshot: read-only (nothing writable, no network),
+/// as the service's own user so it can read the data dir. A failed check
+/// makes the unit fail, which systemd and `health` can see. Pure.
+pub fn verify_service_unit(spec: &ServiceSpec) -> String {
+    let exe = systemd_word(&spec.exe.display().to_string());
+    let cfg = systemd_word(&spec.config_file.display().to_string());
+    let data = systemd_word(&spec.data_dir.display().to_string());
+    let user = &spec.user;
+    format!(
+        "\
+[Unit]
+Description=FlynnOS nightly custody check (flynnosd verify)
+Documentation=https://github.com/PlotNode-Field-Robotics/flynnos
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User={user}
+Group={user}
+ExecStart={exe} verify --config {cfg} --data-dir {data}
+UMask=0077
+LogNamespace={LOG_NAMESPACE}
+# Re-hashing the chain and every blob takes as long as the history is big.
+TimeoutStartSec=infinity
+Nice=10
+IOSchedulingClass=idle
+
+# Hardening: it only reads.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+MemoryMax=512M
+TasksMax=16
+"
+    )
+}
+
+/// The timer for [`verify_service_unit`]: every night, a little after the
+/// small hours, with a random delay so it does not line up with other jobs;
+/// `Persistent` runs a missed night when the box comes back. Pure.
+pub fn verify_timer_unit() -> String {
+    format!(
+        "\
+[Unit]
+Description=FlynnOS nightly custody check (timer)
+Documentation=https://github.com/PlotNode-Field-Robotics/flynnos
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+RandomizedDelaySec=20m
+Persistent=true
+Unit={VERIFY_SERVICE_UNIT}
+
+[Install]
+WantedBy=timers.target
+"
+    )
+}
+
 /// Check a libpdfium before the preview service may load it: absent is fine
 /// (`Ok(false)`: PDFs are `deferred`); present, its directory must be owned
 /// by `owner_uid` and not group/other writable, and the file, opened once
@@ -782,6 +866,24 @@ mod tests {
             user: "flynnos".into(),
             allow_addresses: Vec::new(),
         }
+    }
+
+    #[test]
+    fn verify_units_are_a_read_only_oneshot_and_a_nightly_timer() {
+        let s = verify_service_unit(&spec());
+        assert!(s.contains("Type=oneshot"));
+        assert!(s.contains(
+            "ExecStart=/usr/local/bin/flynnosd verify --config /etc/flynnos/flynnosd.toml --data-dir /var/lib/flynnos\n"
+        ));
+        assert!(s.contains("ProtectSystem=strict"));
+        assert!(s.contains("PrivateNetwork=yes"));
+        assert!(!s.contains("ReadWritePaths"));
+        assert!(!s.contains("[Install]"));
+        let t = verify_timer_unit();
+        assert!(t.contains("OnCalendar=*-*-* 03:30:00"));
+        assert!(t.contains("Persistent=true"));
+        assert!(t.contains(&format!("Unit={VERIFY_SERVICE_UNIT}")));
+        assert!(t.contains("WantedBy=timers.target"));
     }
 
     fn mac_spec() -> ServiceSpec {
