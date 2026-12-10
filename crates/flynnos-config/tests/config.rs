@@ -786,6 +786,10 @@ import_agents = ["copy"]
 [records.rule_scopes]
 desk-a = ["all", "pm"]
 
+[custody]
+origin = "log.example/disc"
+checkpoint_every = 500
+
 [up]
 interval_s = 40
 
@@ -820,6 +824,7 @@ const ALL_TOP: &[&str] = &[
     "ha_read",
     "sextant",
     "records",
+    "custody",
     "up",
     "target",
     "device",
@@ -840,6 +845,7 @@ const SHOWN: &[&str] = &[
     "[service.sextant]",
     "[service.sextant.ssh_keys]",
     "[service.records]",
+    "[service.custody]",
     "[service.up]",
     "[[service.target]]",
     "[[device]]",

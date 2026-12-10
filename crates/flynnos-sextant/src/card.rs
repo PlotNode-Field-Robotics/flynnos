@@ -388,6 +388,27 @@ impl CardKey {
     fn sign_b64(&self, bytes: &[u8]) -> String {
         b64::encode(self.pair.sign(bytes).as_ref())
     }
+
+    /// Sign the text of a C2SP signed note (the custody checkpoints, FT-201)
+    /// with the same key. Refused for text that starts with the card's
+    /// domain prefix, so a note signature can never stand in for a card's.
+    pub fn sign_note(&self, text: &str) -> Option<[u8; 64]> {
+        if text.starts_with(DOMAIN_PREFIX) {
+            return None;
+        }
+        self.pair.sign(text.as_bytes()).as_ref().try_into().ok()
+    }
+}
+
+/// Check an Ed25519 signature (RFC 8032) over `msg` with a raw 32-byte
+/// public key: what a signed-note reader needs, without its own crypto
+/// dependency.
+#[cfg(feature = "sign")]
+pub fn verify_ed25519(public_key: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+    use ring::signature::{ED25519, UnparsedPublicKey};
+    UnparsedPublicKey::new(&ED25519, public_key)
+        .verify(msg, sig)
+        .is_ok()
 }
 
 #[cfg(feature = "sign")]
@@ -565,6 +586,23 @@ mod tests {
                     "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
                 )
             );
+        }
+
+        #[test]
+        fn note_signatures_verify_and_never_cover_card_bytes() {
+            let k = test_key();
+            let sig = k.sign_note("synthetic.example/log\n1\n").unwrap();
+            assert!(verify_ed25519(
+                k.public_key(),
+                b"synthetic.example/log\n1\n",
+                &sig
+            ));
+            assert!(!verify_ed25519(
+                k.public_key(),
+                b"synthetic.example/log\n2\n",
+                &sig
+            ));
+            assert!(k.sign_note("flynnos-card/1\n{}").is_none());
         }
 
         #[test]
