@@ -24,7 +24,7 @@
     place-items: center;
     overflow: hidden;
     padding: calc(var(--safe-t) + var(--sp-4)) var(--sp-4) calc(var(--safe-b) + var(--sp-4));
-    background: radial-gradient(120% 80% at 50% 0%, #10161f 0%, var(--ink) 60%);
+    background: radial-gradient(120% 80% at 50% 0%, var(--ink-glow) 0%, var(--ink) 60%);
   }
 
   /* a perspective floor of lines drifting toward the viewer */
@@ -67,7 +67,7 @@
   }
 
   .mark {
-    font-size: 34px;
+    font-size: 2.125rem;
     letter-spacing: 0.04em;
     font-weight: 700;
     text-shadow: 0 0 22px var(--live-soft);
