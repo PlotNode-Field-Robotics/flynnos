@@ -17,6 +17,7 @@ pub mod git;
 pub mod import;
 pub mod lock;
 pub mod pin;
+pub mod plugin;
 pub mod report;
 pub mod source;
 pub mod state;
