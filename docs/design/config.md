@@ -61,6 +61,7 @@ gate = "warn"                  # off | warn | enforce
 stale_after_min = 240          # 1..10080
 stale_after_events = 200       # 1..1000000
 drift_quiet = 20               # 1..1000000
+peers_window_min = 30          # 1..30
 retention_days = 90            # 1..3650
 budget_default = 8000          # 400..100000
 goal = ""                      # owner text on the card, one line, up to 200 characters
