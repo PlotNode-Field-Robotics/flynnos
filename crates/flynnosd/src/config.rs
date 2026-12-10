@@ -388,6 +388,25 @@ verify_on_start = true     # replay the whole hash chain at start
 # topic_prefix = \"flynnos/arcade\"
 # discovery_prefix = \"homeassistant\"
 
+# Publish live CI to Home Assistant over MQTT: per watched repository the queue
+# depth, the running jobs (name and runner label), and each workflow's colour
+# on main, from PERISCOPE's saved state (off while enabled is false). Only
+# measured values, retained, with an availability topic that goes offline when
+# the data is stale. Read-only. The password is never written here:
+# password_file names a file that holds it, owned by the service user
+# (flynnos) and mode 0600.
+# [ci_mqtt]
+# enabled = false
+# host = \"mqtt.example\"             # the broker (plain MQTT, LAN only)
+# port = 1883
+# username = \"flynnos-ci\"
+# password_file = \"/etc/flynnos/mqtt-ci-password\"   # chown flynnos, chmod 600
+# topic_prefix = \"flynnos/ci\"
+# discovery_prefix = \"homeassistant\"
+# interval_s = 60                   # 15..=3600
+# stale_after_s = 600               # 60..=86400
+# state_file = \"/var/lib/flynnos-periscope/state.json\"  # default: [sextant].periscope_state
+
 # The Portal's Home tiles read these Home Assistant entities, and only these
 # (off while enabled is false; nothing shows until entities are listed).
 # Read-only: one WebSocket, subscribe only. The token is never written here:
@@ -444,6 +463,9 @@ pub struct Config {
     pub ssh: SshSettings,
     /// `[ha_export]`: the Home Assistant status publisher. Off by default.
     pub ha_export: flynnos_ha_export::HaExport,
+    /// `[ci_mqtt]`: live CI (from PERISCOPE) to Home Assistant over MQTT.
+    /// Off by default.
+    pub ci_mqtt: flynnos_ha_export::CiMqtt,
     /// `[ha_read]`: the Home Assistant read path for the Portal tiles. Off
     /// by default, and nothing shows until entities are allowlisted.
     pub ha_read: flynnos_ha_read::HaRead,
@@ -496,6 +518,7 @@ impl Default for Config {
             targets: flynnos_devices::health::seed_targets(),
             ssh: SshSettings::default(),
             ha_export: flynnos_ha_export::HaExport::default(),
+            ci_mqtt: flynnos_ha_export::CiMqtt::default(),
             ha_read: flynnos_ha_read::HaRead::default(),
             sextant: Sextant::default(),
             records: Records::default(),
@@ -1156,6 +1179,15 @@ impl Config {
                     E::Invalid { key, want } => ConfigError::Invalid { key, want },
                 })?;
         }
+        if root.contains_key("ci_mqtt") {
+            use flynnos_ha_export::config::ConfigError as E;
+            c.ci_mqtt = flynnos_ha_export::ci::parse(section(&mut root, "ci_mqtt")?).map_err(
+                |e| match e {
+                    E::Unknown(k) => ConfigError::Unknown(k),
+                    E::Invalid { key, want } => ConfigError::Invalid { key, want },
+                },
+            )?;
+        }
         if root.contains_key("ha_read") {
             use flynnos_ha_read::config::ConfigError as E;
             c.ha_read = flynnos_ha_read::config::parse(section(&mut root, "ha_read")?).map_err(
@@ -1449,6 +1481,44 @@ mod tests {
     #[test]
     fn ha_export_keys_are_listed_for_gem() {
         for (k, help) in flynnos_ha_export::config::KEYS {
+            assert!(
+                KEYS.iter().any(|(kk, h)| kk == k && h == help),
+                "{k} is not in gem.rs KEYS with the same text"
+            );
+        }
+    }
+
+    #[test]
+    fn ci_mqtt_is_off_by_default_and_parsed_when_present() {
+        let c = Config::parse("").unwrap();
+        assert!(!c.ci_mqtt.enabled);
+        let c = Config::parse(
+            "[ci_mqtt]\nenabled = true\nhost = \"mqtt.example\"\nusername = \"u\"\npassword_file = \"/etc/p\"\ninterval_s = 30\n",
+        )
+        .unwrap();
+        assert!(c.ci_mqtt.enabled);
+        assert_eq!(c.ci_mqtt.host, "mqtt.example");
+        assert_eq!(c.ci_mqtt.interval_s, 30);
+        assert_eq!(c.ci_mqtt.topic_prefix, "flynnos/ci");
+        assert_eq!(
+            Config::parse("[ci_mqtt]\nnope = 1"),
+            Err(ConfigError::Unknown("ci_mqtt.nope".into()))
+        );
+        assert!(matches!(
+            Config::parse("[ci_mqtt]\ninterval_s = 1"),
+            Err(ConfigError::Invalid { key, .. }) if key == "ci_mqtt.interval_s"
+        ));
+        assert!(Config::parse("ci_mqtt = 1").is_err());
+        // the password itself has no key here (RL-51)
+        assert!(matches!(
+            Config::parse("[ci_mqtt]\npassword = \"x\""),
+            Err(ConfigError::Unknown(_))
+        ));
+    }
+
+    #[test]
+    fn ci_mqtt_keys_are_listed_for_gem() {
+        for (k, help) in flynnos_ha_export::ci::KEYS {
             assert!(
                 KEYS.iter().any(|(kk, h)| kk == k && h == help),
                 "{k} is not in gem.rs KEYS with the same text"
