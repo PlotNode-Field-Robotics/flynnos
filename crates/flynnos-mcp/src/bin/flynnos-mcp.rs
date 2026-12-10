@@ -198,6 +198,10 @@ where
         Some(b) => core.with_brief_cfg(b),
         None => core,
     };
+    let core = match &data_dir {
+        Some(d) => core.with_show_dir(d),
+        None => core,
+    };
     Ok(Arc::new(core))
 }
 

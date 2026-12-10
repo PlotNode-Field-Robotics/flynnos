@@ -132,6 +132,7 @@ pub fn catalog() -> Vec<ToolDef> {
                 "view":{"type":"string","enum":["summary","work","full","history"]},
                 "fields":{"type":"array","items":{"type":"string"},"maxItems":20,"description":"Limit the fields object to these names."},
                 "seen":{"type":"boolean"},
+                "show":{"type":"boolean","description":"One item id: also put it on Flynn's open Portal screen."},
                 "max_bytes": max_bytes(),
                 "cost_hint":{"type":"boolean"}
             }), vec!["ids"]),

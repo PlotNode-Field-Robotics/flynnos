@@ -64,6 +64,37 @@ const SUMMARY_EVERY: Duration = Duration::from_secs(600);
 /// only (a flood of bad lines must not flood the log).
 const DROP_LOGS: u32 = 20;
 
+/// Leave (`off`) or remove the marker the MCP side reads to know `[portal]
+/// show` is false (`flynnos_mcp::show::OFF_FILE`). A fault is a log line: the
+/// MCP side then still has the drop file's absence or this service's own
+/// refusal to rely on.
+pub fn mark_off(data: &Path, off: bool) {
+    let dir = data.join(SHOW_DIR);
+    let marker = dir.join(flynnos_mcp::show::OFF_FILE);
+    let r = if off {
+        flynnos_platform::lock::create_private_dir(&dir).and_then(|_| {
+            OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&marker)
+                .map(|_| ())
+        })
+    } else {
+        match fs::remove_file(&marker) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    };
+    if let Err(e) = r {
+        logging::warn(
+            "portal show marker not updated",
+            &[("reason", &e.to_string())],
+        );
+    }
+}
+
 /// What happened to the lines read so far.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counts {

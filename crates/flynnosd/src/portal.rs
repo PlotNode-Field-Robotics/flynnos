@@ -422,6 +422,9 @@ pub fn start(
     // "Show me" (FT-283): show requests from the drop file go out as `show`
     // events. A fault here is a log line and no shows, never a daemon that
     // will not start.
+    // the MCP side reads the `off` marker: with show off, `get show:true` is a
+    // no-op with a note (it never has to read the config)
+    crate::portal_show::mark_off(&rt.dirs.data, !cfg.show);
     if !cfg.show {
         logging::info("portal show off", &[("reason", "portal.show = false")]);
     } else {
