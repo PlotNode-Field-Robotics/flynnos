@@ -19,6 +19,6 @@ port = 80
 token_file = "/etc/flynnos/ha-read-token"
 ```
 
-In `flynnos.toml` it sits under `[service.ha_read]`. Changing it needs a restart of flynnosd. It only reads: the one connection sends the login, a subscription to the listed entities and a keep-alive ping, and nothing else.
+In `flynnos.toml` it sits under `[service.ha_read]`. Changing it needs a restart of flynnosd. It only reads: the one connection sends the login, a subscription to the listed entities and a keep-alive ping, and nothing else. The `[[ha_read.meter]]` counters (hours written onto a maintenance meter) use this same connection and are off with it.
 
 Why: The Portal draws its own tiles from the same Home Assistant data (F-073). Off by default means a fresh install never talks to a Home Assistant you did not name.

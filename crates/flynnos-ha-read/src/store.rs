@@ -42,6 +42,17 @@ struct Reading {
     changed_ms: Option<i64>,
 }
 
+/// One entity's latest state as the maintenance meters read it: the text as
+/// Home Assistant sent it, and whether the link says it is still true.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Latest {
+    pub state: String,
+    pub unit: Option<String>,
+    /// Same rule as the tiles' `ok`: the link is up and was heard from
+    /// within [`STALE_AFTER_MS`]. A stale value is never recorded (RL-16).
+    pub fresh: bool,
+}
+
 struct Inner {
     link: Link,
     /// Any frame from Home Assistant: the last time the link was known alive.
@@ -125,6 +136,18 @@ impl Tiles {
     /// not an old number that looks fresh.
     pub fn clear_values(&self) {
         self.inner().values.clear();
+    }
+
+    /// The latest state of one allowlisted entity, with its freshness as of
+    /// `now`; `None` when it has no value (never reported, or removed).
+    pub fn latest(&self, id: &str, now: i64) -> Option<Latest> {
+        let g = self.inner();
+        let fresh = Self::fresh(&g, now);
+        g.values.get(id).map(|r| Latest {
+            state: r.state.clone(),
+            unit: r.unit.clone(),
+            fresh,
+        })
     }
 
     /// Milliseconds since Home Assistant was last heard, if ever.
@@ -434,6 +457,32 @@ entities = ["binary_sensor.gen"]
         t.heard(T0 + 610_000);
         assert_eq!(t.view(T0 + 611_000)["tiles"][0]["state"], "fresh");
         assert_eq!(t.silent_for(T0 + 611_000), Some(1_000));
+    }
+
+    #[test]
+    fn latest_gives_the_raw_state_and_its_freshness() {
+        let t = tiles();
+        assert_eq!(t.latest("sensor.battery", T0), None, "no value yet");
+        t.apply_event(&added());
+        t.set_link(Link::Up);
+        t.heard(T0);
+        let l = t.latest("sensor.battery", T0).unwrap();
+        assert_eq!(
+            (l.state.as_str(), l.unit.as_deref(), l.fresh),
+            ("84", Some("%"), true)
+        );
+        // HA's own words come through as they are; the caller decides
+        assert_eq!(t.latest("sensor.solar", T0).unwrap().state, "unavailable");
+        // not on the allowlist: nothing
+        assert_eq!(t.latest("sensor.not_listed", T0), None);
+        // silent past the limit: the value is kept, and says it is stale
+        assert!(
+            !t.latest("sensor.battery", T0 + STALE_AFTER_MS + 1)
+                .unwrap()
+                .fresh
+        );
+        t.set_link(Link::Down);
+        assert!(!t.latest("sensor.battery", T0).unwrap().fresh);
     }
 
     #[test]

@@ -7,7 +7,10 @@
 #   prerelease `arcade-latest` (assets replaced) plus the per-commit file name
 #   `flynnos-aarch64-linux-<shortsha>.tar.gz`.
 # - Pull requests, and manual runs on any other branch: build and check only; the
-#   tarball is kept as a workflow artifact and nothing is published.
+#   tarball is kept as a workflow artifact and nothing is published. A pull
+#   request runs this only when it changes this workflow or one of the listed
+#   scripts (FT-479): a web-only pull request does not (web.yml tests it, and the
+#   shipping build with its browser suite runs on every push to main).
 #
 # The Portal web app (web/) is built here too and goes into the same tarball,
 # under web/, so the UI and the API are one signed release and switch together
@@ -37,7 +40,6 @@ on:
       - "scripts/flynnos-copy*"
       - "scripts/tests/flynnos-copy*"
       - "scripts/flynnos-periscope*"
-      - "web/**"
   workflow_dispatch:
 
 permissions:

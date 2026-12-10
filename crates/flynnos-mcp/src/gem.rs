@@ -90,4 +90,9 @@ pub const FLAGS: &[(&str, &str, &str)] = &[
         "LIST",
         "with plan or apply in --allow-tools: the only op kinds their ops may carry (comma-separated); apply takes only this connection's own plans",
     ),
+    (
+        "--shortcut",
+        "card|capture",
+        "an iPhone Shortcut's door: one fixed verb, a narrow door set by the verb (card prints the signed card; capture files one line of text); not MCP on the wire",
+    ),
 ];

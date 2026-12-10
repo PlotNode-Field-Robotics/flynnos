@@ -13,6 +13,8 @@
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <link rel="manifest" href="/manifest.webmanifest" />
     <title>FlynnOS</title>
+    <!-- applies the saved theme, text size and motion before first paint; a file, not inline, for the CSP -->
+    <script src="/theme-init.js"></script>
   </head>
   <body>
     <div id="app"></div>
