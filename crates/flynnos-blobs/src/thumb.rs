@@ -10,9 +10,11 @@ use crate::error::{Error, Result};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Thumbnail {
-    /// Size of the original image.
+    /// Size of the original image, as stored (not turned by EXIF).
     pub orig_width: u32,
     pub orig_height: u32,
+    /// Size of the thumbnail itself: upright, and never larger than the
+    /// original.
     pub width: u32,
     pub height: u32,
     /// PNG bytes.
@@ -88,7 +90,14 @@ pub(crate) fn make_thumbnail<R: Read + Seek>(
         1
     };
     let (img, w, h) = decode_capped(src, media_type, max_pixels, max_alloc)?;
-    let small = img.thumbnail(max_dim.max(1), max_dim.max(1));
+    // shrink only: an image already inside the bound keeps its own size
+    // (`thumbnail` would scale a small one up), as the page image does
+    let max_dim = max_dim.max(1);
+    let small = if img.width() > max_dim || img.height() > max_dim {
+        img.thumbnail(max_dim, max_dim)
+    } else {
+        img
+    };
     let small = crate::photo::apply_orientation(small, orientation);
     // PNG can store 8 and 16 bit grey/rgb(a); normalise everything else.
     let small = DynamicImage::ImageRgba8(small.to_rgba8());
