@@ -29,6 +29,7 @@ fn file() -> BriefFile {
         gate: GateMode::Enforce,
         principals: vec!["desk-a".into()],
         drift_quiet: 7,
+        peers_window_min: 20,
         card_key: "sextant-card-key".into(),
         stale_after_min: 90,
         stale_after_events: 55,
@@ -127,6 +128,7 @@ fn the_settings_land_in_the_cfg() {
     let c = build(&file(), None);
     assert_eq!(c.budget_default, 3000);
     assert_eq!(c.drift_quiet, 7);
+    assert_eq!(c.peers_window_min, 20);
     assert_eq!(c.principals, vec!["desk-a".to_string()]);
     assert!(c.card_key.is_none());
     assert_eq!(c.stale_after_min, 90);

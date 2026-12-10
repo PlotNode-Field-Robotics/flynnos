@@ -183,6 +183,7 @@ pub static PAGES: &[(&str, &str, &str)] = &[
     ("config-key", "flynnosd.sextant.exempt_agents", include_str!("../../../docs/gem/config-key/flynnosd.sextant.exempt_agents.md")),
     ("config-key", "flynnosd.sextant.gate", include_str!("../../../docs/gem/config-key/flynnosd.sextant.gate.md")),
     ("config-key", "flynnosd.sextant.goal", include_str!("../../../docs/gem/config-key/flynnosd.sextant.goal.md")),
+    ("config-key", "flynnosd.sextant.peers_window_min", include_str!("../../../docs/gem/config-key/flynnosd.sextant.peers_window_min.md")),
     ("config-key", "flynnosd.sextant.periscope_state", include_str!("../../../docs/gem/config-key/flynnosd.sextant.periscope_state.md")),
     ("config-key", "flynnosd.sextant.principals", include_str!("../../../docs/gem/config-key/flynnosd.sextant.principals.md")),
     ("config-key", "flynnosd.sextant.retention_days", include_str!("../../../docs/gem/config-key/flynnosd.sextant.retention_days.md")),

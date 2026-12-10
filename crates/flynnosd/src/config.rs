@@ -43,6 +43,7 @@
 //! stale_after_min = 240
 //! stale_after_events = 200
 //! drift_quiet = 20
+//! peers_window_min = 30
 //! retention_days = 90
 //! budget_default = 8000
 //! goal = ""                         # owner text on the card, up to 200 characters
@@ -90,6 +91,8 @@ pub struct Sextant {
     pub stale_after_events: u32,
     /// The drift count the footer stays quiet below.
     pub drift_quiet: u32,
+    /// Another session is listed in the brief's `others` only if heard from within this many minutes.
+    pub peers_window_min: u32,
     /// Day files older than this are pruned.
     pub retention_days: u32,
     /// The token budget `brief` uses when it is not given one.
@@ -119,6 +122,7 @@ impl Default for Sextant {
             stale_after_min: 240,
             stale_after_events: 200,
             drift_quiet: 20,
+            peers_window_min: 30,
             retention_days: 90,
             budget_default: 8000,
             goal: String::new(),
@@ -270,6 +274,7 @@ verify_on_start = true     # replay the whole hash chain at start
 # stale_after_min = 240
 # stale_after_events = 200
 # drift_quiet = 20
+# peers_window_min = 30
 # retention_days = 90
 # budget_default = 8000
 # goal = \"\"                         # owner text on the card, up to 200 characters
@@ -704,6 +709,14 @@ fn sextant(mut t: toml::Table) -> Result<Sextant, ConfigError> {
         1,
         1_000_000,
         c.drift_quiet,
+    )?;
+    c.peers_window_min = ranged(
+        &mut t,
+        "peers_window_min",
+        "sextant.peers_window_min",
+        1,
+        30,
+        c.peers_window_min,
     )?;
     c.retention_days = ranged(
         &mut t,

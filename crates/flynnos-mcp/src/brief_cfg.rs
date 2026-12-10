@@ -49,6 +49,8 @@ pub struct BriefFile {
     pub gate: GateMode,
     pub principals: Vec<String>,
     pub drift_quiet: u64,
+    /// Minutes of quiet after which another session is not listed in `others`.
+    pub peers_window_min: u32,
     /// The NAME of the card key secret (never the key).
     pub card_key: String,
     /// Gate: minutes since the last brief before a write is stale.
@@ -83,6 +85,7 @@ impl Default for BriefFile {
             gate: d.gate,
             principals: Vec::new(),
             drift_quiet: d.drift_quiet,
+            peers_window_min: d.peers_window_min,
             card_key: DEFAULT_CARD_KEY.to_string(),
             stale_after_min: d.stale_after_min,
             stale_after_events: d.stale_after_events,
@@ -106,6 +109,7 @@ impl BriefFile {
             "gate": self.gate.as_str(),
             "principals": self.principals,
             "drift_quiet": self.drift_quiet,
+            "peers_window_min": self.peers_window_min,
             "card_key": self.card_key,
             "stale_after_min": self.stale_after_min,
             "stale_after_events": self.stale_after_events,
@@ -157,6 +161,12 @@ impl BriefFile {
         }
         if let Some(d) = v["drift_quiet"].as_u64() {
             f.drift_quiet = d;
+        }
+        if let Some(m) = v["peers_window_min"]
+            .as_u64()
+            .and_then(|m| u32::try_from(m).ok())
+        {
+            f.peers_window_min = m;
         }
         if let Some(k) = v["card_key"].as_str().filter(|k| !k.is_empty()) {
             f.card_key = k.to_string();
@@ -257,6 +267,7 @@ pub fn build(f: &BriefFile, key: Option<Arc<CardKey>>) -> BriefCfg {
     c.gate = f.gate;
     c.principals = f.principals.clone();
     c.drift_quiet = f.drift_quiet;
+    c.peers_window_min = f.peers_window_min;
     c.card_key = key;
     c.stale_after_min = f.stale_after_min;
     c.stale_after_events = f.stale_after_events;
