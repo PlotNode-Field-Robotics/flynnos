@@ -3,8 +3,11 @@
   // item as the server sends it (fields as text, never as HTML), who made it
   // and from what kind of source (F-065.2: a quiet mark, no banners), the
   // connected items and the history. Nothing is drawn that the server did not
-  // send, so a field nobody set is simply not there (RL-16).
+  // send, so a field nobody set is simply not there (RL-16). A Codex article
+  // (CDX-n) is read in the article reader (lib/Article.svelte) instead of the
+  // plain field list.
   import { ApiFailure } from '../lib/api';
+  import Article from '../lib/Article.svelte';
   import Empty from '../lib/Empty.svelte';
   import HandOff from '../lib/HandOff.svelte';
   import { fieldText, getItem, PROV, WHAT, type ItemResponse } from '../lib/item';
@@ -78,7 +81,10 @@
       </p>
     </header>
 
-    {#if body.length}
+    {#if item.article}
+      <!-- a Codex article reads as an article: a reading column, files, claims, versions -->
+      <Article article={item.article} />
+    {:else if body.length}
       <section aria-labelledby="h-fields">
         <h2 id="h-fields">Details</h2>
         <dl>

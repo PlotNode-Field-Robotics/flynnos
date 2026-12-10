@@ -309,10 +309,7 @@ where
             brief_cfg: self.brief_cfg.clone(),
             // a client's own door narrows that client; a fresh client of a
             // narrowed core stays as narrow (its own plan list)
-            door_allow: self
-                .door_allow
-                .as_ref()
-                .map(|a| Arc::new(crate::hub::allow::DoorAllow::new(a.spec().clone()))),
+            door_allow: self.door_allow.as_ref().map(|a| Arc::new(a.renewed())),
             procedure_loads: Arc::clone(&self.procedure_loads),
         }
     }
@@ -321,6 +318,17 @@ where
     pub fn with_door_allow(mut self, spec: Option<crate::hub::allow::AllowSpec>) -> Self {
         if let Some(s) = spec {
             self.door_allow = Some(Arc::new(crate::hub::allow::DoorAllow::new(s)));
+        }
+        self
+    }
+
+    /// The scoped profile of the remote door (FT-138, F-061.2): reads,
+    /// `comment` and `apply` with capture ops only; everything else answers
+    /// `not_on_this_door` and points at the SSH door. `false` leaves the
+    /// door as it is.
+    pub fn with_remote_scoped(mut self, scoped: bool) -> Self {
+        if scoped {
+            self.door_allow = Some(Arc::new(crate::hub::allow::DoorAllow::remote_scoped()));
         }
         self
     }
@@ -446,6 +454,23 @@ where
         if let Some(a) = &self.door_allow
             && let Err(m) = a.check(name, args.as_ref())
         {
+            if a.ssh_elsewhere() {
+                // the scoped remote profile: say it is not on this door and
+                // point at the SSH door, where the full tool set lives
+                return error(
+                    "not_on_this_door",
+                    m,
+                    json!({
+                        "door": "remote",
+                        "door_allow": a.spec().to_json(),
+                        "legal_next": [{
+                            "door": "ssh",
+                            "why": "this is on the SSH door (flynnos-mcp over ssh): do it there, or ask the owner; on this door use brief, find, get, history, comment, or apply with capture ops only"
+                        }],
+                    }),
+                    &[],
+                );
+            }
             return error(
                 "not_permitted",
                 m,

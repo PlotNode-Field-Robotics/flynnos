@@ -183,11 +183,20 @@ fn ops_in(ops: &Value, out: &mut Vec<String>) {
     }
 }
 
+/// The tools the scoped remote profile lists (FT-138, F-061.2): the reads,
+/// `comment`, and `apply` limited to [`REMOTE_SCOPED_OPS`].
+pub const REMOTE_SCOPED_TOOLS: &str = "brief,find,get,history,comment,apply";
+/// The only op kinds the scoped remote profile lets `apply` carry.
+pub const REMOTE_SCOPED_OPS: &str = "capture";
+
 /// One connection's narrow door: the list, and the plans it made.
 #[derive(Debug)]
 pub struct DoorAllow {
     spec: AllowSpec,
     plans: Mutex<VecDeque<String>>,
+    /// The scoped remote profile: a refusal is `not_on_this_door` and points
+    /// at the SSH door, instead of a plain `not_permitted`.
+    ssh_elsewhere: bool,
 }
 
 impl DoorAllow {
@@ -195,7 +204,33 @@ impl DoorAllow {
         DoorAllow {
             spec,
             plans: Mutex::new(VecDeque::new()),
+            ssh_elsewhere: false,
         }
+    }
+
+    /// The scoped profile of the remote door: [`REMOTE_SCOPED_TOOLS`] and
+    /// [`REMOTE_SCOPED_OPS`]. What it refuses lives on the SSH door.
+    pub fn remote_scoped() -> DoorAllow {
+        let spec = AllowSpec::parse(REMOTE_SCOPED_TOOLS, Some(REMOTE_SCOPED_OPS))
+            .expect("the scoped remote profile names real tools and ops");
+        DoorAllow {
+            ssh_elsewhere: true,
+            ..DoorAllow::new(spec)
+        }
+    }
+
+    /// A fresh copy for another connection (an empty plan list).
+    pub fn renewed(&self) -> DoorAllow {
+        DoorAllow {
+            spec: self.spec.clone(),
+            plans: Mutex::new(VecDeque::new()),
+            ssh_elsewhere: self.ssh_elsewhere,
+        }
+    }
+
+    /// Does a refusal say "not on this door" (and point at SSH)?
+    pub fn ssh_elsewhere(&self) -> bool {
+        self.ssh_elsewhere
     }
 
     pub fn spec(&self) -> &AllowSpec {
@@ -205,6 +240,22 @@ impl DoorAllow {
     /// Whether `tools/list` shows this tool.
     pub fn lists(&self, tool: &str) -> bool {
         self.spec.tools.contains(tool)
+    }
+
+    fn lead(&self) -> &'static str {
+        if self.ssh_elsewhere {
+            "not on this door: the remote connector "
+        } else {
+            "this door "
+        }
+    }
+
+    fn tail(&self) -> &'static str {
+        if self.ssh_elsewhere {
+            " (it is on the SSH door)"
+        } else {
+            ""
+        }
     }
 
     fn knows_plan(&self, id: &str) -> bool {
@@ -218,9 +269,11 @@ impl DoorAllow {
     pub fn check(&self, tool: &str, args: Option<&Map<String, Value>>) -> Result<(), String> {
         if !self.spec.tools.contains(tool) {
             return Err(format!(
-                "this door allows only the tools {}; {} is not one of them; nothing was done",
+                "{}allows only the tools {}; {} is not one of them{}; nothing was done",
+                self.lead(),
                 AllowSpec::list(&self.spec.tools),
-                clean_name(tool)
+                clean_name(tool),
+                self.tail()
             ));
         }
         if tool != "plan" && tool != "apply" {
@@ -234,29 +287,35 @@ impl DoorAllow {
         }
         if let Some(bad) = ops.iter().find(|o| !self.spec.ops.contains(o.as_str())) {
             return Err(format!(
-                "this door allows only the ops {} in plan and apply; {} is not one of them; nothing was done",
+                "{}allows only the ops {} in plan and apply; {} is not one of them{}; nothing was done",
+                self.lead(),
                 AllowSpec::list(&self.spec.ops),
-                clean_name(bad)
+                clean_name(bad),
+                self.tail()
             ));
         }
         if tool == "apply"
             && let Some(id) = args.get("plan_id")
             && !id.as_str().is_some_and(|i| self.knows_plan(i))
         {
-            return Err(
+            return Err(if self.ssh_elsewhere {
+                "not on this door: the remote connector applies no plans (plan is on the SSH door); nothing was done"
+                    .into()
+            } else {
                 "this door applies only a plan it made itself on this connection; plan the ops first; nothing was done"
-                    .into(),
-            );
+                    .into()
+            });
         }
         if args
             .get("release_after")
             .is_some_and(|v| v != &Value::Bool(false))
             && !self.spec.tools.contains("release")
         {
-            return Err(
-                "this door does not allow release, so apply cannot release_after; nothing was done"
-                    .into(),
-            );
+            return Err(format!(
+                "{}does not allow release, so apply cannot release_after{}; nothing was done",
+                self.lead(),
+                self.tail()
+            ));
         }
         Ok(())
     }
@@ -269,8 +328,10 @@ impl DoorAllow {
             Ok(())
         } else {
             Err(format!(
-                "this door allows only the tools {}; reading this resource needs {need}",
-                AllowSpec::list(&self.spec.tools)
+                "{}allows only the tools {}; reading this resource needs {need}{}",
+                self.lead(),
+                AllowSpec::list(&self.spec.tools),
+                self.tail()
             ))
         }
     }
