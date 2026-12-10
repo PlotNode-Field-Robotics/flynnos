@@ -28,6 +28,7 @@ pub mod keyid;
 pub mod loads;
 pub mod logs;
 pub mod orientation;
+pub mod overview;
 pub mod reads;
 pub mod remote;
 pub mod result;

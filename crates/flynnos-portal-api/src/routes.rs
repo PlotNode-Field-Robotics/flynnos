@@ -141,6 +141,8 @@ pub struct ApiState {
     pub(crate) tiles: Option<Arc<dyn crate::tiles::TileSource>>,
     /// Where Home's digest and health strip come from (`None`: 501 after the gate).
     pub(crate) home: Option<Arc<dyn crate::home::HomeSource>>,
+    /// The work overview behind `GET /api/v1/work` (`None`: 501 after the gate).
+    pub(crate) work: Option<Arc<dyn crate::work::WorkSource>>,
     hub: Arc<Hub>,
     build: BuildInfo,
     streams: Arc<Semaphore>,
@@ -167,6 +169,7 @@ impl ApiState {
             index: None,
             tiles: None,
             home: None,
+            work: None,
             hub,
             build,
             streams: Arc::new(Semaphore::new(MAX_STREAMS)),
@@ -210,6 +213,12 @@ impl ApiState {
     /// Where `GET /api/v1/home/*` reads Home's data from.
     pub fn with_home(mut self, home: Arc<dyn crate::home::HomeSource>) -> ApiState {
         self.home = Some(home);
+        self
+    }
+
+    /// Where `GET /api/v1/work` reads the work overview from.
+    pub fn with_work(mut self, work: Arc<dyn crate::work::WorkSource>) -> ApiState {
+        self.work = Some(work);
         self
     }
 
@@ -264,6 +273,8 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/home/digest", any(crate::home::digest))
         .route("/api/v1/home/caught-up", any(crate::home::caught_up))
         .route("/api/v1/home/health", any(crate::home::health))
+        // the work overview (stage 6): same gate, read only
+        .route("/api/v1/work", any(crate::work::work))
         .route("/api/v1", any(gated_unknown))
         .route("/api/v1/{*rest}", any(api_rest))
         .route("/events", get(events))

@@ -44,6 +44,9 @@ mod test_support;
 mod tiles;
 #[cfg(test)]
 mod tiles_tests;
+mod work;
+#[cfg(test)]
+mod work_tests;
 
 pub use auth::{Audit, AuthError, Clock, PortalAuth, system_clock};
 pub use commands::{CommandReply, Commands, NoCommands};
@@ -58,6 +61,7 @@ pub use hub::{Backlog, Hub, Notice};
 pub use routes::{ApiState, BuildInfo, PeerAddr, router};
 pub use serve::{Limits, serve};
 pub use tiles::TileSource;
+pub use work::WorkSource;
 
 /// The API version in every `health` and `build` answer.
 pub const API_VERSION: u32 = 1;

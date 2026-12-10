@@ -474,7 +474,7 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
     (
         "more",
         "/more",
-        "More: this build, install, and the way to Security",
+        "More: Work, this build, install, and the way to Security",
     ),
     (
         "signin",
@@ -490,6 +490,11 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
         "security",
         "/security",
         "Passkeys, signed-in devices and agent tokens; revoke; sign out",
+    ),
+    (
+        "work",
+        "/work",
+        "Work: who is working on what, what waits on Flynn, blocked, next, due and overdue, per project (read only)",
     ),
 ];
 

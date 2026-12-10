@@ -261,3 +261,69 @@ export interface HealthStrip {
   portal: { server: string; web: string | null; ledger_head: number };
   devices: { worst: string | null; checked: number; off: number; targets: DeviceHealth[] };
 }
+
+// ---- /api/v1/work (crates/flynnos-portal-api, work.rs; data from flynnosd's portal_work.rs) ----
+
+export interface WorkProjectRef {
+  id: string;
+  name: string;
+}
+
+/** One item in a group. Only its id, kind, plain title and status are ever sent. */
+export interface WorkRow {
+  id: string;
+  kind: string;
+  title: string;
+  status: string | null;
+  /** When it last changed, ms since 1970. */
+  updated_ms: number;
+  project: WorkProjectRef | null;
+  /** Overdue and due soon: the date it is due. */
+  due?: string;
+  /** Next up: the ranking number the brief uses. */
+  urgency?: number;
+  /** Blocked: the open items it waits on. */
+  blocked_by?: WorkRow[];
+  /** Blocked: blockers that are not shown (people and private records). */
+  other_blockers?: number;
+}
+
+export interface WorkGroup {
+  /** Every item in the group; `rows` is the first few. */
+  total: number;
+  rows: WorkRow[];
+}
+
+/** A live claim: who holds which items, and until when. Never its token. */
+export interface WorkClaim {
+  claim: string;
+  agent: string;
+  session: string;
+  expires_ms: number;
+  expires_in_s: number;
+  items: WorkRow[];
+}
+
+export interface WorkProject {
+  id: string;
+  name: string;
+  status: string | null;
+  /** 0 to 1, or null when it cannot be worked out. */
+  progress: number | null;
+  /** How many items of each group belong to it. */
+  counts: Record<string, number>;
+}
+
+/** GET /api/v1/work */
+export interface WorkResponse {
+  /** When the server read the ledger, ms since 1970. */
+  at_ms: number;
+  head: number;
+  working: WorkClaim[];
+  waiting_on_flynn: WorkGroup;
+  blocked: WorkGroup;
+  next: WorkGroup;
+  overdue: WorkGroup;
+  due_soon: WorkGroup;
+  projects: WorkProject[];
+}
