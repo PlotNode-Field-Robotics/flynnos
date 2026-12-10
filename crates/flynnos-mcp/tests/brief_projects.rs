@@ -8,18 +8,39 @@ use flynnos_items::store::{CounterRng, ManualClock};
 use flynnos_mcp::{Config, Core, Ident};
 use flynnos_platform::HomeZone;
 use flynnos_sextant::Door;
-use flynnos_tron::{Tron, TronConfig};
+use flynnos_tron::{Done, OwnerProof, OwnerVerifier, Principal, Tron, TronConfig};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
 mod common;
+
+struct Verifier;
+impl OwnerVerifier for Verifier {
+    fn verify(&self, session: &str, p: &OwnerProof) -> bool {
+        p.key_id == "owner-key" && p.signature == b"ok" && p.signed == session.as_bytes()
+    }
+}
+
+fn owner(core: &Core<MemStore>) -> Principal {
+    let cli = Principal::cli("owner", "cli:local-root:01");
+    let proof = OwnerProof {
+        key_id: "owner-key".into(),
+        signed: b"cli:local-root:01".to_vec(),
+        signature: b"ok".to_vec(),
+    };
+    core.tron.owner(&cli, &proof).unwrap()
+}
 
 fn core() -> Core<MemStore> {
     let zone = HomeZone::default();
     let tron = Tron::boot(
         MemStore::new(),
         flynnos_mcp::default_plugins(&zone).expect("the plugins load"),
-        TronConfig::default(),
+        TronConfig {
+            owner_verifier: Some(Arc::new(Verifier)),
+            exporter: None,
+            devices: None,
+        },
         Arc::new(ManualClock::new(10_000_000)),
         Arc::new(CounterRng::default()),
     )
@@ -52,7 +73,15 @@ fn call(core: &Core<MemStore>, name: &str, args: Value) -> Value {
     r.structured_content.clone().unwrap_or(Value::Null)
 }
 
-fn make(core: &Core<MemStore>, fields: Value, key: &str) -> String {
+/// Creates a project as the agent (always unconfirmed: only the owner
+/// confirms), then, when `fields` asks for `confirm: confirmed`, confirms it
+/// as the owner.
+fn make(core: &Core<MemStore>, mut fields: Value, key: &str) -> String {
+    let confirm = fields
+        .as_object_mut()
+        .unwrap()
+        .remove("confirm")
+        .is_some_and(|c| c == json!("confirmed"));
     let plan = call(
         core,
         "plan",
@@ -63,7 +92,23 @@ fn make(core: &Core<MemStore>, fields: Value, key: &str) -> String {
         "apply",
         json!({"plan_id":plan["plan_id"],"idempotency_key":key}),
     );
-    common::first_created(&r)
+    let id = common::first_created(&r);
+    if confirm {
+        let got = call(core, "get", json!({"ids":[id]}));
+        let v = got["items"][0]["v"].clone();
+        let o = owner(core);
+        let ops =
+            json!([{"op":"update","id":id,"expected_version":v,"set":{"confirm":"confirmed"}}]);
+        let p = core
+            .tron
+            .plan(&o, &ops, None)
+            .unwrap_or_else(|r| panic!("{:?}", r.problems));
+        assert!(matches!(
+            core.tron.apply(&o, p.n, &format!("{key}-confirm")),
+            Ok(Done::Applied(_))
+        ));
+    }
+    id
 }
 
 #[test]
