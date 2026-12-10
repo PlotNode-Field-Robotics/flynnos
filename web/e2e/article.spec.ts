@@ -162,3 +162,42 @@ test('a phone shows the column at the screen width', async ({ page }) => {
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
   expect(overflow).toBe(false);
 });
+
+const withBody = (body: string) => ({ ...article, article: { ...article.article, body } });
+
+test('hostile link forms never become links', async ({ page }) => {
+  const body = [
+    '[a](JaVaScRiPt:window.__pwned=1)',
+    '[b](&#106;avascript:window.__pwned=2)',
+    '[c](\tjavascript:window.__pwned=3)',
+    '[d](\u0001javascript:window.__pwned=4)',
+    '[e](//evil.test/x)',
+    '[f](data:text/html,x)',
+    '[g [h]](https://example.test/nested)',
+    '![i](http://t.test/img.png)',
+    '[ok](https://example.test/fine)',
+  ].join('\n\n');
+  await open(page, withBody(body));
+  const main = page.getByTestId('article-body');
+  await expect(main).toContainText('ok');
+  // only the plain http(s) links are links; an image form is at most a link, never an image
+  const hrefs = await main.locator('a').evaluateAll((as) => as.map((a) => a.getAttribute('href')));
+  expect(hrefs.sort()).toEqual(['http://t.test/img.png', 'https://example.test/fine']);
+  await expect(main.locator('img, script, iframe')).toHaveCount(0);
+  // a refused link keeps its words as plain text and loses the address
+  for (const label of ['a', 'b', 'e', 'f']) {
+    await expect(main.locator('p', { hasText: new RegExp(`^${label}$`) })).toHaveCount(1);
+  }
+  expect(await page.evaluate(() => (window as unknown as { __pwned?: number }).__pwned)).toBeUndefined();
+});
+
+test('a large hostile body renders quickly', async ({ page }) => {
+  // 64 KB of unmatched markers, in one paragraph and in many lines
+  const one = '[`*'.repeat(21_000);
+  const many = Array.from({ length: 2_000 }, () => '[x `y *z').join('\n');
+  const start = Date.now();
+  await open(page, withBody(`${one}\n\n${many}`));
+  await expect(page.getByTestId('article-body')).toBeVisible();
+  await expect(page.getByTestId('claim')).toHaveCount(5);
+  expect(Date.now() - start).toBeLessThan(5_000);
+});

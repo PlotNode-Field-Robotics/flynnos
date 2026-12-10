@@ -21,15 +21,30 @@ export type Block =
 /** An address a link may point to: http(s) or an item page of ours. */
 export function safeHref(href: string): string | null {
   const h = href.trim();
-  if (/^https?:\/\/[^\s<>"']+$/i.test(h)) return h;
+  if (/^https?:\/\/[^\s<>"'\p{Cc}]{1,2000}$/iu.test(h)) return h;
   if (/^\/i\/[A-Z]{1,3}-[0-9]{1,12}$/.test(h)) return h;
   return null;
 }
 
-const INLINE = /`([^`]+)`|\*\*([^*]+)\*\*|(?<![\w*])\*([^*\s][^*]*)\*(?![\w*])|\[([^\]]+)\]\(([^)\s]+)\)/g;
+// Every pattern is bounded, so a long run of unmatched markers costs at most
+// (length x bound) steps and can never freeze the page.
+const INLINE =
+  /`([^`]{1,300})`|\*\*([^*]{1,300})\*\*|(?<![\w*])\*([^*\s][^*]{0,299})\*(?![\w*])|\[([^[\]]{1,300})\]\(([^)\s]{1,500})\)/g;
 
-/** Inline spans of one line or paragraph. */
+/** The longest piece handed to the inline pattern at once. */
+const CHUNK = 2000;
+/** The most blocks one body is turned into. */
+const MAX_BLOCKS = 3000;
+
+/** Inline spans of one line or paragraph (long text is read in pieces). */
 export function inline(src: string): Span[] {
+  if (src.length <= CHUNK) return inlineChunk(src);
+  const out: Span[] = [];
+  for (let at = 0; at < src.length; at += CHUNK) out.push(...inlineChunk(src.slice(at, at + CHUNK)));
+  return out;
+}
+
+function inlineChunk(src: string): Span[] {
   const out: Span[] = [];
   let last = 0;
   for (const m of src.matchAll(INLINE)) {
@@ -66,7 +81,7 @@ export function blocks(src: string): Block[] {
     quote = [];
   };
 
-  for (let i = 0; i < lines.length; i++) {
+  for (let i = 0; i < lines.length && out.length < MAX_BLOCKS; i++) {
     const line = lines[i] ?? '';
     if (/^\s*```/.test(line)) {
       flush();

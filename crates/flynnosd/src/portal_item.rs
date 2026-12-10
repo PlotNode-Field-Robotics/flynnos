@@ -325,6 +325,11 @@ pub fn render(schema: &dyn Schema, v: &View, n: u64) -> Option<Value> {
     } else {
         fields
     };
+    let mut links = links_of(schema, v, n);
+    if article.is_some() {
+        // an article's files are shown in its attachment strip, not as links
+        links.retain(|l| l["ty"] != flynnos_items::model::ATTACHMENT);
+    }
     let title = title_of(spec, it);
     let title = if article.is_some() {
         title.map(|t| scrub(&t, &hidden_prefixes(schema)))
@@ -349,11 +354,16 @@ pub fn render(schema: &dyn Schema, v: &View, n: u64) -> Option<Value> {
         "fields": fields,
         "parent": it.parent.and_then(|p| peer(schema, v, p)),
         "children": children,
-        "links": links_of(schema, v, n),
+        "links": links,
         "history": history_of(schema, v, it, spec),
     });
-    if let (Some(a), Some(o)) = (article, out.as_object_mut()) {
-        o.insert("article".into(), a);
+    if let Some(a) = article {
+        if let Some(o) = out.as_object_mut() {
+            o.insert("article".into(), a);
+        }
+        // one place for the whole answer: reasons, peer and child titles,
+        // link text and the article itself never name a hidden-kind record
+        scrub_value(&mut out, &hidden_prefixes(schema));
     }
     Some(out)
 }
@@ -410,6 +420,20 @@ fn scrub(text: &str, prefixes: &[String]) -> String {
     }
     out.push_str(&text[last..]);
     out
+}
+
+/// Scrub every string in `v` (see [`scrub`]).
+fn scrub_value(v: &mut Value, prefixes: &[String]) {
+    match v {
+        Value::String(s) => {
+            if !s.is_empty() {
+                *s = scrub(s, prefixes);
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(|x| scrub_value(x, prefixes)),
+        Value::Object(o) => o.values_mut().for_each(|x| scrub_value(x, prefixes)),
+        _ => {}
+    }
 }
 
 /// The reader view of a Codex article: only plain fields, only the ones a
@@ -489,7 +513,8 @@ fn article_of(schema: &dyn Schema, spec: Option<&KindSpec>, v: &View, it: &ItemS
             .and_then(Value::as_str)
             .filter(|n| !n.is_empty())
             .unwrap_or("file");
-        let name = scrub(&clip(name, 200), &hidden);
+        // grouped by the raw name; scrubbed only for display (below)
+        let name = clip(name, 200);
         let b = v.blobs.get(h);
         by_name.entry(name).or_default().push((
             l.no,
@@ -514,7 +539,7 @@ fn article_of(schema: &dyn Schema, spec: Option<&KindSpec>, v: &View, it: &ItemS
             let mut vs = vs.into_iter().map(|(_, j)| j);
             let mut cur = vs.next().unwrap_or(Value::Null);
             if let Some(o) = cur.as_object_mut() {
-                o.insert("name".into(), json!(name));
+                o.insert("name".into(), json!(scrub(&name, &hidden)));
                 o.insert("versions".into(), json!(count));
                 o.insert("older".into(), Value::Array(vs.take(MAX_OLDER).collect()));
             }
@@ -538,7 +563,13 @@ fn article_of(schema: &dyn Schema, spec: Option<&KindSpec>, v: &View, it: &ItemS
                     }
                     ("changed", f)
                 }
-                Event::Tagged { .. } => ("tagged", vec!["tags".to_string()]),
+                Event::Tagged { .. } => {
+                    let f = plain_names(spec, ["tags".to_string()].iter());
+                    if f.is_empty() {
+                        return None;
+                    }
+                    ("tagged", f)
+                }
                 _ => return None,
             };
             Some(json!({
@@ -1254,6 +1285,129 @@ mod tests {
         let out = render(&s, &view(), NOTE).unwrap();
         assert!(out.get("article").is_none());
         assert!(!out["fields"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_article_answer_names_no_hidden_record_anywhere() {
+        let s = article_schema();
+        let (mut v, id) = article_view();
+        // a reason and a child title that quote a person id
+        v.journal
+            .insert(7, journal(7, "agent", json!({"0": "asked PE-7 about it"})));
+        v.journal.get_mut(&7).unwrap().blob["reasons_at"] = json!({"CDX-5": [0]});
+        v.items
+            .get_mut(&id)
+            .unwrap()
+            .history
+            .push(flynnos_items::model::HistEntry {
+                version: 4,
+                seq: 30,
+                meta: meta(7, 400, "desk-a"),
+                ev: Event::Patched {
+                    set: json!({"body": "y"}).as_object().unwrap().clone(),
+                    unset: vec![],
+                    before: serde_json::Map::new(),
+                },
+            });
+        let child = flynnos_items::ids::make_id("FT", 40).unwrap();
+        let mut c = item(child, "note", json!({"title": "Call PE-7 back"}));
+        c.parent = Some(id);
+        v.items.insert(child, c);
+        v.children.entry(id).or_default().insert(child);
+        let out = render(&s, &v, id).unwrap();
+        let text = out.to_string();
+        assert!(!text.contains("PE-"), "{text}");
+        assert_eq!(out["history"][0]["why"], json!(["asked [hidden] about it"]));
+        assert_eq!(out["children"][0]["title"], "Call [hidden] back");
+    }
+
+    #[test]
+    fn voided_and_hidden_peers_stay_out_of_an_article() {
+        let s = article_schema();
+        let (mut v, id) = article_view();
+        let person = flynnos_items::ids::make_id("PE", 7).unwrap();
+        let gone = flynnos_items::ids::make_id("FT", 3).unwrap();
+        let live = flynnos_items::ids::make_id("FT", 2).unwrap();
+        for n in [person, gone, live] {
+            v.items.get_mut(&n).unwrap().parent = Some(id);
+        }
+        v.children
+            .entry(id)
+            .or_default()
+            .extend([person, gone, live]);
+        let item_ref = |p: &str, n: u64| Ref::Item {
+            prefix: p.into(),
+            num: n,
+        };
+        for (no, to) in [(30, item_ref("PE", 7)), (31, item_ref("FT", 3))] {
+            let mut r = blob_link(no, &"aa".repeat(32), "x", false);
+            r.ty = "relates".into();
+            r.from = item_ref("CDX", 5);
+            r.to = to;
+            v.links.add(r);
+        }
+        v.items.get_mut(&id).unwrap().parent = Some(person);
+        let out = render(&s, &v, id).unwrap();
+        let text = out.to_string();
+        for leak in ["Synthetic Person Name", "Synthetic voided", "PE-", "FT-3\""] {
+            assert!(!text.contains(leak), "{leak} in {text}");
+        }
+        assert_eq!(out["parent"], Value::Null);
+        let kids = out["children"].as_array().unwrap();
+        assert_eq!(kids.len(), 1, "{kids:?}");
+        assert_eq!(kids[0]["id"], "FT-2");
+        assert!(
+            out["links"].as_array().unwrap().is_empty(),
+            "{}",
+            out["links"]
+        );
+    }
+
+    #[test]
+    fn files_with_different_hidden_names_stay_separate() {
+        let s = article_schema();
+        let (mut v, id) = article_view();
+        for (no, name, hash) in [(20, "PE-1.pdf", "aa"), (21, "PE-2.pdf", "bb")] {
+            let mut rec = blob_link(no, &hash.repeat(32), name, false);
+            rec.from = Ref::Item {
+                prefix: "CDX".into(),
+                num: 5,
+            };
+            v.links.add(rec);
+        }
+        let out = render(&s, &v, id).unwrap();
+        let files = out["article"]["files"].as_array().unwrap();
+        let hidden: Vec<&Value> = files
+            .iter()
+            .filter(|f| f["name"] == "[hidden].pdf")
+            .collect();
+        assert_eq!(hidden.len(), 2, "{files:?}");
+        assert!(hidden.iter().all(|f| f["versions"] == 1));
+    }
+
+    #[test]
+    fn a_tag_change_of_a_hidden_tags_field_is_not_a_version() {
+        // `tags` is sensitive in this schema: the version list must not name it
+        let mut s = article_schema();
+        let a = s.0.iter_mut().find(|k| k.name == "article").unwrap();
+        a.fields.retain(|f| f.name != "tags");
+        a.fields.push(sensitive("tags"));
+        let (mut v, id) = article_view();
+        v.items
+            .get_mut(&id)
+            .unwrap()
+            .history
+            .push(flynnos_items::model::HistEntry {
+                version: 4,
+                seq: 31,
+                meta: meta(2, 500, "desk-a"),
+                ev: Event::Tagged {
+                    add: vec!["x".into()],
+                    remove: vec![],
+                },
+            });
+        let out = render(&s, &v, id).unwrap();
+        assert!(!out["article"]["versions"].to_string().contains("tagged"));
     }
 
     #[test]
