@@ -9,6 +9,8 @@ use serde_json::json;
 use std::sync::Arc;
 
 struct Rigged {
+    /// kept alive: it owns the sign-in service the app's gate talks to
+    _rig: Rig,
     app: Router,
     cookie: String,
     home: Arc<FixedHome>,
@@ -22,7 +24,12 @@ async fn rigged(head: u64) -> Rigged {
     });
     let app = router(rig.state().with_home(home.clone()));
     let cookie = rig.first_session(&app, &phone()).await;
-    Rigged { app, cookie, home }
+    Rigged {
+        _rig: rig,
+        app,
+        cookie,
+        home,
+    }
 }
 
 fn get_home(path: &str, cookie: &str) -> http::Request<Body> {
