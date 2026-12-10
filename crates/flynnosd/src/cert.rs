@@ -525,11 +525,11 @@ mod tests {
                 assert_eq!(parse_time(t, bad), None, "{t:x} {bad:?}");
             }
         }
-        assert_eq!(parse_time(0x17, b"280229000000Z").is_some(), true);
+        assert!(parse_time(0x17, b"280229000000Z").is_some());
         assert_eq!(parse_time(0x17, b"270229000000Z"), None);
         assert_eq!(parse_time(0x17, b"270431000000Z"), None);
         assert_eq!(parse_time(0x18, b"21000229000000Z"), None);
-        assert_eq!(parse_time(0x18, b"20000229000000Z").is_some(), true);
+        assert!(parse_time(0x18, b"20000229000000Z").is_some());
     }
 
     #[test]
