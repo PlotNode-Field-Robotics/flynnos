@@ -20,6 +20,23 @@ fn capture_and_make_item_return_ids_and_the_door_records_every_call() {
     assert_eq!(door.calls()[0].args["ops"][0]["op"], "capture");
 }
 
+/// FT-413: the capture helper can name the text field.
+#[test]
+fn capture_with_sends_the_named_field() {
+    let core = core_of(rich_schema());
+    let door = RecordingDoor::new(&core, agent("helper"));
+    assert_eq!(door.capture_with("title", "named", "key-cap-0004"), "FT-1");
+    assert_eq!(door.calls()[0].args["ops"][0]["title"], "named");
+}
+
+#[test]
+#[should_panic(expected = "apply failed")]
+fn capture_with_a_field_the_schema_lacks_fails() {
+    let core = core_of(rich_schema());
+    let door = RecordingDoor::new(&core, agent("helper"));
+    door.capture_with("subject", "wrong field", "key-cap-0005");
+}
+
 #[test]
 fn the_ref_field_takes_an_item_id_and_refuses_a_bad_one() {
     let core = core_of(rich_schema());
