@@ -753,6 +753,11 @@ enabled = false
 host = "mqtt.example"
 port = 1883
 
+[ci_mqtt]
+enabled = false
+host = "mqtt.example"
+port = 1883
+
 [ha_read]
 enabled = false
 host = "ha.example"
@@ -786,6 +791,10 @@ import_agents = ["copy"]
 [records.rule_scopes]
 desk-a = ["all", "pm"]
 
+[custody]
+origin = "log.example/disc"
+checkpoint_every = 500
+
 [up]
 interval_s = 40
 
@@ -817,9 +826,11 @@ const ALL_TOP: &[&str] = &[
     "portal",
     "ssh",
     "ha_export",
+    "ci_mqtt",
     "ha_read",
     "sextant",
     "records",
+    "custody",
     "up",
     "target",
     "device",
@@ -835,11 +846,13 @@ const SHOWN: &[&str] = &[
     "[service.portal]",
     "[service.ssh]",
     "[service.ha_export]",
+    "[service.ci_mqtt]",
     "[service.ha_read]",
     "[[service.ha_read.tile]]",
     "[service.sextant]",
     "[service.sextant.ssh_keys]",
     "[service.records]",
+    "[service.custody]",
     "[service.up]",
     "[[service.target]]",
     "[[device]]",

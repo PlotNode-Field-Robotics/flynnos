@@ -706,6 +706,62 @@ fn a_saved_file_alone_gives_the_same_brief_block() {
     assert!(Periscope::from_saved(&json!("junk")).repos().is_empty());
 }
 
+/// The Portal's view: red mains first, PRs newest first, runs counted,
+/// the age is the oldest poll, and nothing is shown that was not saved.
+#[test]
+fn the_portal_section_lists_red_first_and_only_what_was_saved() {
+    let mut gh = Fake::default();
+    let mut lab_red = run(
+        7,
+        "main",
+        "completed",
+        Some("failure"),
+        "2026-01-10T11:50:00Z",
+    );
+    lab_red["head_repository"] = json!({"full_name": "example/lab"});
+    gh.set(
+        "example/app",
+        json!([
+            pr(2, "older", "open", None),
+            pr(9, "newer\u{7}x", "open", None)
+        ]),
+        json!([
+            run(
+                5,
+                "main",
+                "completed",
+                Some("success"),
+                "2026-01-10T11:50:00Z"
+            ),
+            run(6, "feature", "in_progress", None, "2026-01-10T11:55:00Z")
+        ]),
+        json!([]),
+    );
+    gh.set("example/lab", json!([]), json!([lab_red]), json!([]));
+    let mut p = Periscope::new(two());
+    p.poll(&mut gh, ms(T0));
+    let saved: Value = serde_json::from_str(&p.to_json().to_string()).unwrap();
+    let q = Periscope::from_saved(&saved);
+    let now = ms(T0) + 90_000;
+    let v = q.portal_section(now);
+    assert_eq!(v["provenance"], "outside");
+    assert_eq!(v["age_s"], 90);
+    let repos = v["repos"].as_array().unwrap();
+    assert_eq!(repos[0]["repo"], "example/lab", "red main first");
+    assert_eq!(repos[0]["main_state"], "red");
+    assert_eq!(repos[1]["main_state"], "green");
+    let prs = repos[1]["open_prs"].as_array().unwrap();
+    assert_eq!(prs[0]["pr"], 9, "newest first");
+    assert_eq!(prs[0]["title"], "newer x", "outside text is cleaned");
+    assert_eq!(repos[1]["runs"], json!({"running": 1, "queued": 0}));
+    assert_eq!(repos[1]["open_prs_total"], 2);
+    // never polled: no age, no invented state
+    let cold = Periscope::new(two()).portal_section(now);
+    assert_eq!(cold["age_s"], Value::Null);
+    assert_eq!(cold["repos"][0]["main_state"], "unknown");
+    assert_eq!(cold["repos"][0]["polled_age_s"], Value::Null);
+}
+
 #[test]
 fn repo_names_refuse_dots_dots_anywhere() {
     for ok in ["example/app", "a-b/c_d.e", "a/b.c", "a/.hidden"] {

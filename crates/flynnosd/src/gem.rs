@@ -23,7 +23,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "verify",
         "verify",
-        "custody check, read-only: re-hash the DISC chain, check every blob against its sha256, compare the head with every witness; exit 0 ok, 1 on any mismatch",
+        "custody check, read-only: re-hash the DISC chain, check every blob against its sha256, check every signed checkpoint against the chain, compare the head with every witness; exit 0 ok, 1 on any mismatch",
     ),
     (
         "export",
@@ -215,6 +215,10 @@ pub const KEYS: &[(&str, &str)] = &[
         "0..3650, default 365; 0 is no limit",
     ),
     (
+        "remote.profile",
+        "full|scoped, default full; scoped limits the remote door to reads, comment and capture; the rest is on the SSH door",
+    ),
+    (
         "remote.client[].client_id",
         "string, required: the exact client id URL",
     ),
@@ -242,6 +246,10 @@ pub const KEYS: &[(&str, &str)] = &[
         "absolute path, default none: the web build in use; its build.json names the build id /api/v1/build reports",
     ),
     (
+        "portal.code_folder",
+        "absolute folder path, default none: where a ticket's Claude Code link opens its session; none = the item answer has no code_link",
+    ),
+    (
         "portal.hosts",
         "list of up to 8 host names, default none (loopback names only); any other Host header is refused with 421; the first name is the sign-in host (the passkey relying party, https://NAME), and with none no one can sign in",
     ),
@@ -264,6 +272,10 @@ pub const KEYS: &[(&str, &str)] = &[
     (
         "ssh.logs_command",
         "forced command of -logs certs, default /usr/local/bin/flynnos-run logs",
+    ),
+    (
+        "ssh.allowed_from",
+        "list of addresses, CIDR blocks or host-name patterns, default empty: where an SSH key line may be pinned to with from= (flynnos bridge doctor warns on any managed line outside it)",
     ),
     (
         "ssh.allow_addresses",
@@ -322,6 +334,10 @@ pub const KEYS: &[(&str, &str)] = &[
         "table of agent = \"SHA256:...\" (ssh-keygen -lf key.pub), default empty: which SSH key is which surface, one key each; flynn = the --human door",
     ),
     (
+        "sextant.ssh_expires",
+        "table of agent = \"YYYY-MM-DD\", default empty: the day a worker key stops being accepted (the expiry-time option of its authorized_keys line); the agent must be in ssh_keys",
+    ),
+    (
         "sextant.periscope_state",
         "absolute path, default none: PERISCOPE's state.json; when set, brief shows a github block from it",
     ),
@@ -340,6 +356,14 @@ pub const KEYS: &[(&str, &str)] = &[
     (
         "records.rule_scopes",
         "table of principal = list of scopes (all, code, pm or PJ-n), default desk-a/desk-b/phone all+pm, code/hook/runner all+code",
+    ),
+    (
+        "custody.origin",
+        "log name (signed-note key name: no spaces, no +, up to 200 characters, not starting with flynnos-card), default flynnos/disc: the origin line of every signed checkpoint and the name of its key",
+    ),
+    (
+        "custody.checkpoint_every",
+        "1..10000000 records, default 1000: a signed checkpoint every this many records, plus one a day regardless",
     ),
     (
         "device[].id",

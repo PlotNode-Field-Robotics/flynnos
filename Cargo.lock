@@ -1151,6 +1151,7 @@ dependencies = [
  "axum",
  "flate2",
  "flynnos-auth",
+ "flynnos-items",
  "flynnos-webauthn",
  "http",
  "http-body-util",
@@ -1227,6 +1228,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "flynnos-supervisor"
+version = "0.1.0"
+
+[[package]]
 name = "flynnos-tickets"
 version = "0.1.0"
 dependencies = [
@@ -1294,6 +1299,7 @@ dependencies = [
  "flynnos-items",
  "flynnos-links",
  "flynnos-mcp",
+ "flynnos-periscope",
  "flynnos-platform",
  "flynnos-portal-api",
  "flynnos-preview",

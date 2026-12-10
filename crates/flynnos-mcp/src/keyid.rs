@@ -102,6 +102,15 @@ pub fn fingerprint_of_blob(b64: &str) -> Option<String> {
     Some(format!("SHA256:{}", enc.trim_end_matches('=')))
 }
 
+/// The key type written inside a public key blob (`ssh-ed25519`, ...): the
+/// first length-prefixed string of the decoded base64 field.
+pub fn blob_key_type(b64: &str) -> Option<String> {
+    let blob = flynnos_sextant::b64::decode(b64)?;
+    let len = u32::from_be_bytes(blob.get(..4)?.try_into().ok()?) as usize;
+    let t = blob.get(4..4usize.checked_add(len)?)?;
+    std::str::from_utf8(t).ok().map(str::to_string)
+}
+
 /// The one public key in an auth-info file's text. `Err` when there is none,
 /// a line does not parse, or two different keys signed in.
 pub fn fp_from_auth_info(text: &str) -> Result<String, String> {

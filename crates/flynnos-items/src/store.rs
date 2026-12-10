@@ -402,6 +402,18 @@ where
         self.s.head()
     }
 
+    /// Run `f` over the read model and the DISC chain state under one lock,
+    /// so both are at the same head. Read-only (the custody checkpoints,
+    /// FT-201, take the record hashes from it).
+    pub fn read_chain<R>(&self, f: impl FnOnce(&View, &State) -> R) -> R {
+        self.s.read_chain(f)
+    }
+
+    /// The write receipt of journal entry `rc`, rebuilt from the ledger.
+    pub fn receipt_for(&self, rc: u64) -> Option<crate::receipt::WriteReceipt> {
+        self.s.receipt_for(rc)
+    }
+
     /// Validate a batch of item operations against the current state. Changes
     /// nothing.
     pub fn plan(
@@ -800,6 +812,26 @@ where
     /// The chain head `(seq, hash hex)`, if the ledger has records.
     pub fn head(&self) -> Option<(u64, String)> {
         self.lock().state.head().map(|h| (h.seq, hex(&h.h)))
+    }
+
+    /// Run `f` over the read model and the chain state under one lock.
+    pub fn read_chain<R>(&self, f: impl FnOnce(&View, &State) -> R) -> R {
+        let g = self.lock();
+        f(&g.view, &g.state)
+    }
+
+    /// The write receipt of journal entry `rc`: its seqs from the journal,
+    /// the hash of its last record from the chain. None if `rc` is unknown.
+    pub fn receipt_for(&self, rc: u64) -> Option<crate::receipt::WriteReceipt> {
+        let g = self.lock();
+        let j = g.view.journal.get(&rc)?;
+        let last = j.first_seq + u64::from(j.count.max(1)) - 1;
+        let h = g.state.hash_of(last)?;
+        Some(crate::receipt::WriteReceipt::new(
+            j.first_seq,
+            j.count,
+            &hex(h),
+        ))
     }
 
     /// Validate a batch of item operations against the current state. Changes
