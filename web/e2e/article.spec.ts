@@ -86,7 +86,9 @@ test('an article reads in a column of about 640 px, with its header facts', asyn
   const box = await page.getByTestId('article-body').boundingBox();
   expect(box).not.toBeNull();
   expect(box!.width).toBeLessThanOrEqual(641);
-  expect(box!.width).toBeGreaterThan(400);
+  // a wide screen gets the ~640 px column; a phone gets nearly its full width
+  const vw = page.viewportSize()!.width;
+  expect(box!.width).toBeGreaterThan(Math.min(400, vw - 48));
   await expect(page.getByTestId('article-body').getByRole('heading', { name: 'Wiring' })).toBeVisible();
   await expect(page.getByTestId('article-body').locator('strong')).toHaveText('synthetic');
   await expect(page.getByTestId('article-body').locator('li')).toHaveCount(2);
