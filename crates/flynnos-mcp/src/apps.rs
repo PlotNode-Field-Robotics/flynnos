@@ -108,6 +108,13 @@ pub fn valid_origin(s: &str) -> bool {
     plain && real && (scheme == "https" || (scheme == "http" && loopback))
 }
 
+/// A raw Portal origin setting made safe: trimmed, with no trailing `/`, and
+/// `None` unless [`valid_origin`].
+pub(crate) fn origin_from(raw: Option<&str>) -> Option<String> {
+    raw.map(|s| s.trim().trim_end_matches('/').to_owned())
+        .filter(|s| valid_origin(s))
+}
+
 const STYLE: &str = "\
 :root{color-scheme:light dark;font:13px/1.4 system-ui,sans-serif}\
 body{margin:0;padding:10px 12px}\
@@ -301,6 +308,26 @@ pub fn read(portal: Option<&str>) -> ResourceContents {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_setting_gives_a_clean_origin_or_none() {
+        assert_eq!(origin_from(None), None);
+        assert_eq!(
+            origin_from(Some(" https://portal.example.test/ ")).as_deref(),
+            Some("https://portal.example.test")
+        );
+        // a path, query, quote or login in the setting never reaches a link
+        for hostile in [
+            "https://h/x?t=1",
+            "https://h\"onload=",
+            "https://user@h",
+            "https://h/#t",
+            "http://portal.example.test",
+            "",
+        ] {
+            assert_eq!(origin_from(Some(hostile)), None, "{hostile}");
+        }
+    }
 
     #[test]
     fn origins() {
