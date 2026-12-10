@@ -13,6 +13,12 @@
       </button>
     </li>
     <li>
+      <button type="button" onclick={() => navigate('github')}>
+        <span>GitHub</span>
+        <span class="hint">Open pull requests, runs and red branches (read only)</span>
+      </button>
+    </li>
+    <li>
       <button type="button" onclick={() => navigate('more', 'build')}>
         <span>This build</span>
         <span class="hint">Version, server and update state</span>

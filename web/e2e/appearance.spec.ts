@@ -1,4 +1,5 @@
-import { expect, openShell, test } from './fixtures';
+import { expect, test } from './fixtures';
+import { mockApi, newState } from './mockapi';
 
 // Appearance (FT-55): theme, text size and motion are chosen on More, kept in
 // this browser only, and applied before first paint on every screen. A CSP
@@ -30,7 +31,13 @@ test('the default is Field Kit at the default size', async ({ page }) => {
 });
 
 test('a theme choice sticks across reload and shows on every screen', async ({ page }) => {
-  await openShell(page, '/more');
+  // A quiet light: the browser bar then wears the theme's colour. (When
+  // something needs a look, the light's own tint wins; light.spec.ts checks that.)
+  const state = newState({ signedIn: true });
+  (state.home.digest as { needs_flynn: unknown }).needs_flynn = { total: 0, rows: [] };
+  await mockApi(page, state);
+  await page.goto('/more');
+  await expect(page.getByRole('main')).toBeVisible();
   for (const [id, name] of [
     ['amber-bbs', /Amber BBS/],
     ['neon-tiling', /Neon Tiling/],

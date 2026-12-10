@@ -66,15 +66,19 @@ function read(): Appearance {
 
 export const appearance = $state<Appearance>(read());
 
+/** The browser-bar colour of the chosen theme. */
+export function themeColor(): string {
+  return THEMES.find((t) => t.id === appearance.theme)?.color ?? '#0e1014';
+}
+
 /** Put the current choice on <html> and the browser-bar meta tags. */
 function apply() {
   const root = document.documentElement;
   root.setAttribute('data-theme', appearance.theme);
   root.setAttribute('data-size', appearance.size);
   root.setAttribute('data-motion', appearance.motion);
-  const theme = THEMES.find((t) => t.id === appearance.theme);
-  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', theme?.color ?? '#0e1014');
-  }
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', themeColor());
+}
 
 function save() {
   try {

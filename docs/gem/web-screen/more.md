@@ -1,13 +1,13 @@
 ---
 id: more
 kind: web-screen
-summary: More: this build, install, the way to Security, and Appearance (theme, text size, motion)
-spec_hash: 284484e01aec61e8
+summary: More: this build, install, the way to Security and GitHub, and Appearance (theme, text size, motion)
+spec_hash: d7214a76f205ccbc
 ---
 
 # more
 
-The rest, at `/more`: **Security** (see `web-screen/security`), **This build** (the app's version, the server's, and whether an update is ready) and **Install on a device** (how to add FlynnOS to an iPhone Home Screen: Safari, Share, Add to Home Screen; or the install icon in Chrome).
+The rest, at `/more`: **Security** (see `web-screen/security`), **GitHub** (see `web-screen/github`), **This build** (the app's version, the server's, and whether an update is ready) and **Install on a device** (how to add FlynnOS to an iPhone Home Screen: Safari, Share, Add to Home Screen; or the install icon in Chrome).
 
 **Appearance** is a section on the same screen. Three choices, each a row of big buttons (at least 44 px) that you tap to change at once:
 
