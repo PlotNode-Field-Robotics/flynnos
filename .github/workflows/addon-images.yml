@@ -97,10 +97,10 @@ jobs:
           }
           pick="$apps"
           if [ -n "$BASE" ]; then
-            git fetch --no-tags --depth=1 origin "$BASE"
-            changed=$(git diff --name-only "$BASE" HEAD)
-            # the shared inputs: they change every image
-            if ! grep -qE '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|\.dockerignore|\.github/workflows/addon-images\.yml)$' <<< "$changed"; then
+            # if the base can't be read, fall back to building every app;
+            # a change to a shared input (the grep) also builds every app
+            if git fetch --no-tags --depth=1 origin "$BASE" && changed=$(git diff --no-renames --name-only "$BASE" HEAD) && \
+              ! grep -qE '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|\.dockerignore|\.github/workflows/addon-images\.yml)$' <<< "$changed"; then
               pick=""
               for app in $apps; do
                 for d in $(inputs "$app"); do

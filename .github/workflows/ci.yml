@@ -63,7 +63,7 @@ jobs:
           if [ -n "$BASE" ]; then
             git fetch --no-tags --depth=1 origin "$BASE"
             # any changed path that is not plain documentation text means tests run
-            changed=$(git diff --name-only "$BASE" HEAD)
+            changed=$(git diff --no-renames --name-only "$BASE" HEAD)
             rust=false
             [ -n "$changed" ] || rust=true
             while IFS= read -r f; do
@@ -412,7 +412,7 @@ jobs:
           web=true
           if [ -n "$BASE" ] && [ "${BASE//0/}" != "" ]; then
             git fetch --no-tags --depth=1 origin "$BASE"
-            changed=$(git diff --name-only "$BASE" HEAD)
+            changed=$(git diff --no-renames --name-only "$BASE" HEAD)
             if ! grep -qE '^(web/|deploy/caddy/|\.github/workflows/(web|ci)\.yml$)' <<< "$changed"; then
               web=false
             fi
