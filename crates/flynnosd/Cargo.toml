@@ -45,6 +45,9 @@ flynnos-ha-export = { path = "../flynnos-ha-export" }
 flynnos-ha-read = { path = "../flynnos-ha-read" }
 # The Portal's API listener: /api/v1 and /events (`[portal]`, off by default).
 flynnos-portal-api = { path = "../flynnos-portal-api" }
+# The Portal's GitHub screen reads PERISCOPE's saved state through its own
+# view (the same state `brief` reads). A workspace crate, no new outside code.
+flynnos-periscope = { path = "../flynnos-periscope" }
 # `verify` reads the blob store's layout (BlobStore::path_in, BlobId) so the
 # nightly check hashes exactly the files upload wrote. Already in the tree
 # through flynnos-mcp, so no new crate.

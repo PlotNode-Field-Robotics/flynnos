@@ -12,7 +12,9 @@ import { extname, join, relative } from 'node:path';
 
 const dist = process.argv[2] ?? new URL('../dist/', import.meta.url).pathname;
 const TEXT = new Set(['.html', '.js', '.css', '.svg', '.json', '.webmanifest', '.txt']);
-const ALLOWED_HOSTS = new Set(['www.w3.org', 'svelte.dev', 'bit.ly']);
+// github.com: the GitHub screen's plain links out (anchors, built from a
+// repository name and a number); nothing is loaded from it (the CSP is unchanged).
+const ALLOWED_HOSTS = new Set(['www.w3.org', 'svelte.dev', 'bit.ly', 'github.com']);
 
 const CHECKS = [
   ['private key block', /-----BEGIN [A-Z ]*PRIVATE KEY-----/],
