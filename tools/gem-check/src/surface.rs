@@ -459,7 +459,7 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
     (
         "search",
         "/search",
-        "Search: a shell until the data routes exist",
+        "Search: find items from the index kept on this device, with answer cards, and capture what you typed",
     ),
     (
         "capture",

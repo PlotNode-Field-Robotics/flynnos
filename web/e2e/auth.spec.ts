@@ -71,6 +71,9 @@ test('sign out goes to sign-in; sign out everywhere asks first', async ({ page }
 
 test('a 401 from the server mid-session sends the person to sign-in', async ({ page }) => {
   const state = await openShell(page, '/more');
+  // the background index sync (Find) has been answered before the session ends,
+  // so this test's own click is what meets the 401
+  await expect.poll(() => state.calls.includes('GET /index')).toBe(true);
   state.signedIn = false; // the session ended on the server
   await page.getByRole('button', { name: /Security/ }).click();
   await expect(page).toHaveURL(/\/signin$/);

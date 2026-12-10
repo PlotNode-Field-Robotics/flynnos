@@ -1,0 +1,232 @@
+import { expect, openShell, test } from './fixtures';
+import type { Page } from '@playwright/test';
+
+// Portal stage 4: Find. The palette answers from the index kept on this
+// device (IndexedDB), shows answer cards, and offers to capture what was
+// typed. The server is the mock in mockapi.ts; every row is synthetic.
+
+async function openFind(page: Page) {
+  await page.getByRole('button', { name: 'Commands' }).first().click();
+  const dlg = page.getByRole('dialog', { name: 'Commands' });
+  await expect(dlg).toBeVisible();
+  return { dlg, box: dlg.getByRole('searchbox', { name: 'Find or capture' }) };
+}
+
+/** What IndexedDB holds now, or null if the app has not made the database yet. */
+async function idb(page: Page): Promise<{ rows: number; marker: number } | null> {
+  return page.evaluate(async () => {
+    const dbs = await indexedDB.databases();
+    if (!dbs.some((d) => d.name === 'flynn-index')) return null;
+    return new Promise<{ rows: number; marker: number } | null>((resolve) => {
+      const open = indexedDB.open('flynn-index');
+      open.onsuccess = () => {
+        const db = open.result;
+        if (!db.objectStoreNames.contains('rows')) {
+          db.close();
+          return resolve(null);
+        }
+        const tx = db.transaction(['rows', 'meta'], 'readonly');
+        const r = tx.objectStore('rows').count();
+        const m = tx.objectStore('meta').count();
+        tx.oncomplete = () => {
+          db.close();
+          resolve({ rows: r.result, marker: m.result });
+        };
+      };
+      open.onerror = () => resolve(null);
+    });
+  });
+}
+
+test('a typed query answers from the local index with a card', async ({ page }) => {
+  await openShell(page, '/');
+  const { dlg, box } = await openFind(page);
+  await box.fill('generator oil');
+  const card = dlg.locator('[data-find-card]');
+  await expect(card).toHaveAttribute('data-find-card', 'FT-1');
+  await expect(card).toContainText('Change the synthetic generator oil');
+  await expect(card).toContainText('open');
+  await expect(card).toContainText('Updated');
+  // the copy is on this device
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () =>
+          new Promise<number>((resolve) => {
+            const open = indexedDB.open('flynn-index');
+            open.onsuccess = () => {
+              const req = open.result.transaction('rows').objectStore('rows').count();
+              req.onsuccess = () => resolve(req.result);
+            };
+          }),
+      ),
+    )
+    .toBe(3);
+});
+
+test('prefixes narrow the search: t: tickets, n: notes, > commands', async ({ page }) => {
+  await openShell(page, '/');
+  const { dlg, box } = await openFind(page);
+  await box.fill('t: generator');
+  await expect(dlg.locator('[data-find-card]')).toHaveAttribute('data-find-card', 'FT-1');
+  await expect(dlg.locator('[data-find-item]')).toHaveCount(0);
+  await box.fill('n: generator');
+  await expect(dlg.locator('[data-find-card]')).toHaveAttribute('data-find-card', 'CDX-1');
+  await box.fill('> search');
+  await expect(dlg.locator('[data-find-card]')).toHaveCount(0);
+  await expect(dlg.getByRole('button', { name: /Go to Search/ })).toBeVisible();
+  // no capture offer for a command search
+  await expect(dlg.locator('[data-find-capture]')).toHaveCount(0);
+});
+
+test('a result row becomes the card, and arrow keys move between rows', async ({ page }) => {
+  await openShell(page, '/');
+  const { dlg, box } = await openFind(page);
+  await box.fill('generator');
+  const card = dlg.locator('[data-find-card]');
+  await expect(card).toHaveCount(1);
+  await expect(dlg.locator('[data-find-item]')).toHaveCount(1);
+  const first = await card.getAttribute('data-find-card');
+  await box.press('ArrowDown');
+  await expect(dlg.locator('[data-find-item]')).toBeFocused();
+  await dlg.locator('[data-find-item]').click();
+  await expect(card).not.toHaveAttribute('data-find-card', first ?? '');
+});
+
+test('capture this: one press files it with no kind', async ({ page }) => {
+  const state = await openShell(page, '/');
+  const { dlg, box } = await openFind(page);
+  await box.fill('buy a synthetic fuse');
+  await dlg.getByRole('button', { name: 'Capture it' }).click();
+  await expect(dlg.getByRole('status').filter({ hasText: 'Captured as FT-900' })).toBeVisible();
+  expect(state.captured.size).toBe(1);
+  const sent = state.bodies.filter((b) => b.includes('buy a synthetic fuse'));
+  expect(sent).toHaveLength(1);
+  const body = JSON.parse(sent[0]!) as Record<string, unknown>;
+  // one field: no kind, no parent
+  expect(Object.keys(body).sort()).toEqual(['idempotency_key', 'subject']);
+});
+
+test('capture that cannot reach the server says nothing was sent, then a retry works', async ({ page }) => {
+  const state = await openShell(page, '/');
+  const { dlg, box } = await openFind(page);
+  await box.fill('porch');
+  await expect(dlg.locator('[data-find-card]')).toHaveAttribute('data-find-card', 'FT-2');
+  // the network fails for capture only (a later route wins over the mock)
+  await page.route('**/api/v1/capture', (r) => r.abort('internetdisconnected'));
+  await dlg.getByRole('button', { name: 'Capture it' }).click();
+  await expect(dlg.getByRole('alert')).toContainText('may not have been sent');
+  expect(state.captured.size).toBe(0);
+  // the card still answers from the copy
+  await expect(dlg.locator('[data-find-card]')).toHaveAttribute('data-find-card', 'FT-2');
+  await page.unroute('**/api/v1/capture');
+  await dlg.getByRole('button', { name: 'Try again' }).click();
+  await expect(dlg.getByRole('status').filter({ hasText: 'Captured' })).toBeVisible();
+  expect(state.captured.size).toBe(1);
+});
+
+test('the copy follows the server: a delta adds, a new epoch resets, people never show', async ({ page }) => {
+  const state = await openShell(page, '/');
+  const { dlg, box } = await openFind(page);
+  await box.fill('lamp');
+  await expect(dlg.locator('[data-find-card]')).toHaveCount(0);
+  // the first listing has landed before the marker is used
+  await expect(dlg.getByRole('status').filter({ hasText: '3 items' })).toBeVisible();
+
+  // a change after the marker arrives as a delta
+  state.head = 11;
+  state.items.push({ id: 'FT-3', kind: 'task', title: 'Fix the synthetic lamp', status: 'open', tags: [], updated: 1_760_000_000_000, v: 'v:1', seq: 11 });
+  await page.evaluate(() => dispatchEvent(new Event('online')));
+  await expect(dlg.locator('[data-find-card]')).toHaveAttribute('data-find-card', 'FT-3');
+  expect(state.urls.some((u) => /\/api\/v1\/index\?since=10&epoch=e1$/.test(u))).toBe(true);
+
+  // a restore or a model change: a new epoch drops the old copy; a person row
+  // that a server sent anyway is not kept
+  state.epoch = 'e2';
+  state.items = state.items.filter((i) => i.id !== 'FT-2');
+  state.items.push({ id: 'PE-1', kind: 'person', title: 'Synthetic person', tags: [], updated: 1, v: 'v:1', seq: 1 });
+  await page.evaluate(() => dispatchEvent(new Event('online')));
+  await expect.poll(() => state.urls.some((u) => /\/api\/v1\/index\?since=11&epoch=e1$/.test(u))).toBe(true);
+  await box.fill('porch');
+  await expect(dlg.locator('[data-find-card]')).toHaveCount(0);
+  await box.fill('synthetic person');
+  await expect(dlg.locator('[data-find-card]')).toHaveCount(0);
+  await box.fill('lamp');
+  await expect(dlg.locator('[data-find-card]')).toHaveAttribute('data-find-card', 'FT-3');
+});
+
+test('the Search screen is the same box', async ({ page }) => {
+  await openShell(page, '/search');
+  const box = page.getByRole('main').getByRole('searchbox', { name: 'Search' });
+  await box.fill('generator');
+  await expect(page.getByRole('main').locator('[data-find-card]')).toHaveCount(1);
+});
+
+test('a failed capture keeps its key for a retry of the same text, and warns when the text changes', async ({ page }) => {
+  const state = await openShell(page, '/');
+  const { dlg, box } = await openFind(page);
+  await box.fill('order a synthetic bulb');
+  await page.route('**/api/v1/capture', (r) => r.abort('internetdisconnected'));
+  await dlg.getByRole('button', { name: 'Capture it' }).click();
+  await expect(dlg.getByRole('alert')).toContainText('Trying again is safe');
+  // other text: a new try, with a warning about the first
+  await box.fill('order a synthetic switch');
+  await expect(dlg.getByText('may have been filed')).toBeVisible();
+  // the first text again: same key, no warning, and the server files it once
+  await box.fill('order a synthetic bulb');
+  await expect(dlg.getByText('may have been filed')).toHaveCount(0);
+  await page.unroute('**/api/v1/capture');
+  await dlg.getByRole('button', { name: /Capture it|Try again/ }).click();
+  await expect(dlg.getByRole('status').filter({ hasText: 'Captured' })).toBeVisible();
+  const keys = state.bodies
+    .filter((b) => b.includes('order a synthetic bulb'))
+    .map((b) => (JSON.parse(b) as { idempotency_key: string }).idempotency_key);
+  expect(keys).toHaveLength(2);
+  expect(keys[0]).toBe(keys[1]);
+  expect(state.captured.size).toBe(1);
+});
+
+test('signing out empties the copy on the device', async ({ page }) => {
+  const state = await openShell(page, '/more');
+  await expect.poll(() => idb(page)).toEqual({ rows: 3, marker: 1 });
+  state.signedIn = false; // the session ended on the server
+  await page.getByRole('button', { name: /Security/ }).click();
+  await expect(page).toHaveURL(/\/signin$/);
+  await expect.poll(() => idb(page)).toEqual({ rows: 0, marker: 0 });
+});
+
+test('an index answer that arrives after sign-out writes nothing', async ({ page }) => {
+  let release = () => {};
+  const gate = new Promise<void>((r) => (release = r));
+  const state = await openShell(page, '/more', { indexGate: gate });
+  // the first sync is on the wire and held
+  await expect.poll(() => state.calls.includes('GET /index')).toBe(true);
+  state.signedIn = false;
+  await page.getByRole('button', { name: /Security/ }).click();
+  await expect(page).toHaveURL(/\/signin$/);
+  // the old request now gets a good answer (it arrived while signed in)
+  release();
+  await page.waitForTimeout(500);
+  expect(await idb(page)).toEqual({ rows: 0, marker: 0 });
+});
+
+test('the marker is written only after the last page', async ({ page }) => {
+  let release = () => {};
+  const gate = new Promise<void>((r) => (release = r));
+  const state = await openShell(page, '/', { pageSize: 2, laterPageGate: gate });
+  // page one is in: its rows are kept, but there is no marker yet
+  await expect.poll(() => idb(page)).toEqual({ rows: 2, marker: 0 });
+  expect(state.urls.some((u) => /\/api\/v1\/index\?after=2$/.test(u))).toBe(true);
+  release();
+  await expect.poll(() => idb(page)).toEqual({ rows: 3, marker: 1 });
+});
+
+test('a change notice during a walk owes one more pass', async ({ page }) => {
+  let release = () => {};
+  const gate = new Promise<void>((r) => (release = r));
+  const state = await openShell(page, '/', { indexGate: gate });
+  await expect.poll(() => state.calls.filter((c) => c === 'GET /index').length).toBe(1);
+  await page.evaluate(() => dispatchEvent(new Event('online')));
+  release();
+  await expect.poll(() => state.calls.filter((c) => c === 'GET /index').length).toBeGreaterThanOrEqual(2);
+});
