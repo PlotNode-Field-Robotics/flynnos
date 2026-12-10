@@ -753,6 +753,11 @@ enabled = false
 host = "mqtt.example"
 port = 1883
 
+[ci_mqtt]
+enabled = false
+host = "mqtt.example"
+port = 1883
+
 [ha_read]
 enabled = false
 host = "ha.example"
@@ -829,6 +834,7 @@ const ALL_TOP: &[&str] = &[
     "portal",
     "ssh",
     "ha_export",
+    "ci_mqtt",
     "ha_read",
     "ha_registry",
     "sextant",
@@ -849,6 +855,7 @@ const SHOWN: &[&str] = &[
     "[service.portal]",
     "[service.ssh]",
     "[service.ha_export]",
+    "[service.ci_mqtt]",
     "[service.ha_read]",
     "[[service.ha_read.tile]]",
     "[service.ha_registry]",
