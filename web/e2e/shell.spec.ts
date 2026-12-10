@@ -48,7 +48,7 @@ test('each view opens from the nav and says why it is empty', async ({ page }) =
   });
   for (const [label, path, text] of [
     ['Search', '/search', 'items in the index on this device'],
-    ['Capture', '/capture', 'not available yet'],
+    ['Capture', '/capture', 'Capture it'],
     ['Assets', '/assets', 'No assets to show'],
     ['More', '/more', 'This build'],
     ['Home', '/', 'Since you last looked'],

@@ -16,6 +16,7 @@
     signOut,
     signOutEverywhere,
   } from '../lib/auth';
+  import { clearQueue, openQueue, queue } from '../lib/captureQueue.svelte';
   import { checkSession } from '../lib/status.svelte';
   import Toolbar from '../lib/Toolbar.svelte';
   import type { SecurityPage } from '../lib/types';
@@ -25,6 +26,7 @@
   type Pending =
     | { kind: 'passkey' | 'token' | 'session'; id: string }
     | { kind: 'everywhere' }
+    | { kind: 'signout' }
     | { kind: 'add' }
     | null;
 
@@ -63,10 +65,11 @@
         label: 'Sign out',
         touch: 'button',
         run: async () => {
-          await step('Signed out.', async () => {
-            await signOut();
-            await checkSession();
-          });
+          // captures that never reached the server live only on this device:
+          // signing out drops them, so ask first
+          await openQueue();
+          if (unsent() > 0) ask({ kind: 'signout' });
+          else await doSignOut();
         },
       },
       {
@@ -77,6 +80,17 @@
       },
     ]);
   });
+
+  const unsent = () => queue.items.length;
+  const lost = (n: number) => `${n} unsent ${n === 1 ? 'capture' : 'captures'}`;
+
+  const doSignOut = () =>
+    step('Signed out.', async () => {
+      await signOut();
+      await checkSession();
+      // not awaited: the page must not wait on the disk
+      void clearQueue();
+    });
 
   function ask(p: Pending) {
     problem = '';
@@ -114,9 +128,16 @@
         if (!name) throw new NameMissing();
         await addPasskey(name);
       }
-      else {
+      else if (p.kind === 'signout') {
+        await signOut();
+        await checkSession();
+        // not awaited: the page must not wait on the disk
+        void clearQueue();
+      } else {
         await signOutEverywhere();
         await checkSession();
+        // not awaited: the page must not wait on the disk
+        void clearQueue();
       }
     });
 
@@ -135,7 +156,7 @@
   <div class="msg" role="status" aria-live="polite">{note}</div>
   {#if problem}<p class="problem" role="alert">{problem}</p>{/if}
 
-  {#if pending && (pending.kind === 'add' || pending.kind === 'everywhere')}
+  {#if pending && (pending.kind === 'add' || pending.kind === 'everywhere' || pending.kind === 'signout')}
     <section class="confirm" aria-label="Confirm">
       {#if pending.kind === 'add'}
         <label class="field">
@@ -149,8 +170,21 @@
           </button>
           <button class="btn btn-quiet" type="button" disabled={busy} onclick={() => (pending = null)}>Cancel</button>
         </div>
+      {:else if pending.kind === 'signout'}
+        <p role="alert">
+          {lost(unsent())} will be lost. They have not reached the server and are kept only on this device.
+        </p>
+        <div class="toolbar">
+          <button class="btn btn-danger" type="button" disabled={busy} onclick={runPending}>
+            Sign out and lose them
+          </button>
+          <button class="btn btn-quiet" type="button" disabled={busy} onclick={() => (pending = null)}>Cancel</button>
+        </div>
       {:else}
         <p>Every signed-in device, including this one, is signed out. Passkeys stay.</p>
+        {#if unsent() > 0}
+          <p role="alert">{lost(unsent())} on this device will be lost.</p>
+        {/if}
         <div class="toolbar">
           <button class="btn btn-danger" type="button" disabled={busy} onclick={runPending}>
             Yes, sign out everywhere
