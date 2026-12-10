@@ -523,7 +523,7 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
     (
         "more",
         "/more",
-        "More: this build, install, and the way to Security",
+        "More: this build, install, and the way to Views, Security and GitHub",
     ),
     (
         "signin",
@@ -541,9 +541,19 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
         "Passkeys, signed-in devices and agent tokens; revoke; sign out",
     ),
     (
+        "github",
+        "/github",
+        "GitHub status from PERISCOPE: open pull requests, runs and red main branches, read only",
+    ),
+    (
         "item",
         "/i/<id>",
         "Item page: one item at a permanent address, with who made it, its connections and its history",
+    ),
+    (
+        "views",
+        "/views",
+        "Views: the items of one kind as a list or a table, drawn from the registry and the index kept on this device",
     ),
 ];
 

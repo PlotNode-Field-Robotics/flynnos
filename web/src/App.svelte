@@ -24,6 +24,7 @@
   } from './lib/status.svelte';
   import Capture from './views/Capture.svelte';
   import Enrol from './views/Enrol.svelte';
+  import Github from './views/Github.svelte';
   import Home from './views/Home.svelte';
   import Item from './views/Item.svelte';
   import More from './views/More.svelte';
@@ -31,6 +32,7 @@
   import Security from './views/Security.svelte';
   import SignIn from './views/SignIn.svelte';
   import Simple from './views/Simple.svelte';
+  import Views from './views/Views.svelte';
 
   onMount(() => {
     // one place for "the server says sign in": any screen that gets a 401
@@ -191,8 +193,12 @@
       <More />
     {:else if route.view === 'security'}
       <Security />
+    {:else if route.view === 'github'}
+      <Github />
     {:else if route.view === 'item'}
       <Item />
+    {:else if route.view === 'views'}
+      <Views />
     {:else}
       <div class="lost">
         <h1>Not found</h1>
