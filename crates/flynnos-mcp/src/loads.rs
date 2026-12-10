@@ -69,6 +69,11 @@ pub struct SessionLoad {
     pub t: i64,
     /// What the session was last told is current (`Some(None)`: none).
     pub told: Option<Option<String>>,
+    /// Recorded for this session because another session on the same
+    /// connection loaded it (a skills-extension load has no handle): it
+    /// earns this session a retraction, but never stands in for this
+    /// session having loaded a version itself.
+    pub inferred: bool,
 }
 
 #[derive(Default)]
@@ -229,6 +234,26 @@ impl Loads {
 
     /// Session `handle` read `digest` (first time only).
     pub fn seen(&self, handle: &str, name: &str, id: &str, digest: &str, current: bool, t: i64) {
+        self.seen_as(handle, name, id, digest, current, t, false);
+    }
+
+    /// [`Loads::seen`] for a load by another session on the same connection
+    /// ([`SessionLoad::inferred`]).
+    pub fn seen_inferred(&self, handle: &str, name: &str, id: &str, digest: &str, t: i64) {
+        self.seen_as(handle, name, id, digest, true, t, true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn seen_as(
+        &self,
+        handle: &str,
+        name: &str,
+        id: &str,
+        digest: &str,
+        current: bool,
+        t: i64,
+        inferred: bool,
+    ) {
         let l = SessionLoad {
             name: name.to_owned(),
             id: id.to_owned(),
@@ -236,11 +261,13 @@ impl Loads {
             was_current: current,
             t,
             told: None,
+            inferred,
         };
         let line = seen_line(handle, &l);
         let mut st = self.lock();
         let m = st.sessions.entry(handle.to_owned()).or_default();
-        if m.contains_key(digest) {
+        // first load only; a direct load replaces an inferred one
+        if m.get(digest).is_some_and(|x| !x.inferred || inferred) {
             return;
         }
         m.insert(digest.to_owned(), l);
@@ -276,8 +303,12 @@ impl Loads {
 }
 
 fn seen_line(handle: &str, l: &SessionLoad) -> Value {
-    json!({"f": FORMAT, "k": "seen", "t": l.t, "s": handle, "name": l.name, "id": l.id,
-        "digest": l.digest, "cur": l.was_current})
+    let mut v = json!({"f": FORMAT, "k": "seen", "t": l.t, "s": handle, "name": l.name,
+        "id": l.id, "digest": l.digest, "cur": l.was_current});
+    if l.inferred {
+        v["inf"] = json!(true);
+    }
+    v
 }
 
 fn told_line(t: i64, handle: &str, digest: &str, now: Option<&str>) -> Value {
@@ -353,12 +384,12 @@ fn replay(st: &mut State, v: &Value) {
                 was_current: v.get("cur").and_then(Value::as_bool).unwrap_or(false),
                 t,
                 told: None,
+                inferred: v.get("inf").and_then(Value::as_bool).unwrap_or(false),
             };
-            st.sessions
-                .entry(s(v, "s"))
-                .or_default()
-                .entry(l.digest.clone())
-                .or_insert(l);
+            let m = st.sessions.entry(s(v, "s")).or_default();
+            if m.get(&l.digest).is_none_or(|x| x.inferred && !l.inferred) {
+                m.insert(l.digest.clone(), l);
+            }
         }
         Some("told") => {
             if let Some(l) = st
@@ -482,6 +513,25 @@ mod tests {
         l.seen("s", "orient", "PRC-1", "sha256:aa", true, 1);
         assert!(std::fs::metadata(&p).unwrap().len() < 4096);
         assert_eq!(l.of_session("s").len(), 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_inferred_load_is_kept_apart_and_a_direct_one_replaces_it() {
+        let d = dir("inferred");
+        let p = d.join(FILE);
+        let l = Loads::open(&p, 0).unwrap();
+        l.seen_inferred("s", "orient", "PRC-1", "sha256:aa", 1);
+        assert!(l.of_session("s")[0].inferred);
+        l.seen_inferred("s", "orient", "PRC-1", "sha256:aa", 2);
+        l.seen("s", "orient", "PRC-1", "sha256:aa", true, 3);
+        assert!(!l.of_session("s")[0].inferred);
+        drop(l);
+        let l = Loads::open(&p, 0).unwrap();
+        let s = l.of_session("s");
+        assert_eq!(s.len(), 1);
+        assert!(!s[0].inferred);
+        assert_eq!(s[0].t, 3);
         let _ = std::fs::remove_dir_all(&d);
     }
 

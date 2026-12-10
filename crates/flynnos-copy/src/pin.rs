@@ -2,7 +2,8 @@
 //! CI get no skills from an MCP server, so a worker clone carries a copy of
 //! the current procedures on disk, pinned by digest and checked before use.
 //!
-//! `flynnos-copy pin <dir> [--name N]... -- <door>` reads the current
+//! `flynnos-copy pin <dir> [--name N]... -- <door>` reads the current (worker
+//! catalogue, unless names are given)
 //! version of each procedure through the normal door (`get @skill` and
 //! `get @skill/<name>`, every file by `resources/read`, its bytes checked
 //! against their hash), checks every file the way the server does, works
@@ -43,7 +44,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "flynnos-copy pin",
         "flynnos-copy pin DIR [--name NAME]... -- DOOR...",
-        "write the current procedures into a worker clone's .claude/skills, pinned by digest and checked (claude -p gets no server skills)",
+        "write the current worker-catalogue procedures (or the ones named) into a worker clone's .claude/skills, pinned by digest and checked (claude -p gets no server skills)",
     ),
     (
         "flynnos-copy pin-verify",
@@ -151,9 +152,13 @@ fn digest_ok(p: &Pinned) -> Result<(), String> {
     }
 }
 
-/// Read the current version of each procedure (all, or `names`) through
-/// `door`, every file checked. Returns each version with its files' text.
+/// Read the current version of each procedure through `door`, every file
+/// checked: with no `names`, every procedure in the worker catalogue
+/// (`metadata: flynnos-catalogue: worker`); with names, exactly those.
+/// Returns each version with its files' text.
 pub fn fetch(door: &mut dyn Door, names: &[String]) -> Result<Vec<(Pinned, Vec<String>)>, String> {
+    // without names, only the worker catalogue is pinned
+    let worker_only = names.is_empty();
     let names: Vec<String> = if names.is_empty() {
         let r = door
             .call("get", json!({"ids": ["@skill"], "max_bytes": MAX_BYTES}))
@@ -190,6 +195,13 @@ pub fn fetch(door: &mut dyn Door, names: &[String]) -> Result<Vec<(Pinned, Vec<S
         if p.name != n {
             return Err(format!("{id} answered with {}", p.name));
         }
+        if worker_only
+            && !f["catalogues"]
+                .as_array()
+                .is_some_and(|c| c.iter().any(|x| x == "worker"))
+        {
+            continue; // not in the worker catalogue: pinned only by --name
+        }
         digest_ok(&p)?;
         let mut texts = Vec::new();
         for file in &p.files {
@@ -199,6 +211,11 @@ pub fn fetch(door: &mut dyn Door, names: &[String]) -> Result<Vec<(Pinned, Vec<S
             texts.push(check_bytes(&p, file, &bytes)?);
         }
         out.push((p, texts));
+    }
+    if out.is_empty() {
+        return Err(
+            "no procedure to pin (none is in the worker catalogue; name one with --name)".into(),
+        );
     }
     Ok(out)
 }
@@ -560,7 +577,7 @@ mod tests {
             Fake {
                 fields: json!({"served": true, "current": true, "name": "work-ticket",
                     "version": 2, "digest": digest, "focus_on": ["task"],
-                    "record": {"id": "PRC-7"},
+                    "record": {"id": "PRC-7"}, "catalogues": ["worker"],
                     "files": mf.iter().map(ManifestFile::to_json).collect::<Vec<_>>()}),
                 blobs: files
                     .iter()
@@ -774,6 +791,18 @@ mod tests {
             fetch(&mut door, &[])
                 .unwrap_err()
                 .contains("manifest gives")
+        );
+        // not in the worker catalogue: only by name
+        let mut door = Fake::new(&[("SKILL.md", SKILL)]);
+        door.fields["catalogues"] = json!(["desk"]);
+        assert!(
+            fetch(&mut door, &[])
+                .unwrap_err()
+                .contains("worker catalogue")
+        );
+        assert_eq!(
+            fetch(&mut door, &["work-ticket".to_owned()]).unwrap().len(),
+            1
         );
         // not served
         let mut door = Fake::new(&[("SKILL.md", SKILL)]);
