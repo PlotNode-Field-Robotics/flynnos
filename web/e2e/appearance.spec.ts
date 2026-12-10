@@ -35,6 +35,14 @@ test('a theme choice sticks across reload and shows on every screen', async ({ p
   // something needs a look, the light's own tint wins; light.spec.ts checks that.)
   const state = newState({ signedIn: true });
   (state.home.digest as { needs_flynn: unknown }).needs_flynn = { total: 0, rows: [] };
+  // ...and no machine down either (the default mock has a router down)
+  const health = state.home.health as { devices: unknown };
+  health.devices = {
+    worst: null,
+    checked: 1,
+    off: 0,
+    targets: [{ id: 'dev-b', name: 'Synthetic panel', state: 'up', word: 'Up', important: false, seen_s_ago: 5 }],
+  };
   await mockApi(page, state);
   await page.goto('/more');
   await expect(page.getByRole('main')).toBeVisible();
