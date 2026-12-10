@@ -32,11 +32,20 @@ mod find;
 #[cfg(test)]
 mod find_tests;
 mod gate;
+mod github;
+#[cfg(test)]
+mod github_tests;
 mod guard;
 mod home;
 #[cfg(test)]
 mod home_tests;
 mod hub;
+mod item;
+#[cfg(test)]
+mod item_tests;
+mod registry;
+#[cfg(test)]
+mod registry_tests;
 mod routes;
 mod serve;
 #[cfg(test)]
@@ -50,11 +59,14 @@ pub use commands::{CommandReply, Commands, NoCommands};
 pub use envelope::{CommandEnvelope, EnvelopeError, Mode};
 pub use find::{IndexPage, IndexQuery, IndexRow, ItemIndex};
 pub use gate::{Access, Denied, DenyAll, Gate};
+pub use github::GithubSource;
 pub use guard::HostPolicy;
 pub use home::{CaughtUpError, DigestQuery, HomeSource, MAX_HOURS};
 /// The status type `CommandReply` carries, so a runner needs no `http` crate.
 pub use http::StatusCode;
 pub use hub::{Backlog, Hub, Notice};
+pub use item::{ItemAnswer, ItemSource};
+pub use registry::RegistrySource;
 pub use routes::{ApiState, BuildInfo, PeerAddr, router};
 pub use serve::{Limits, serve};
 pub use tiles::TileSource;

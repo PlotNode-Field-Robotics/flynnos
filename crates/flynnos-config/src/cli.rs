@@ -358,6 +358,10 @@ fn run(args: &[String]) -> Res {
             print!("{text}");
             Ok(code)
         }
+        ["bridge", "keyline"] | ["bridge", "keyline", _] => Err((
+            2,
+            "usage: flynnos bridge keyline DOOR PUBKEY-FILE [--from LIST] [--expires YYYY-MM-DD] [--worker] [--no-limits]".to_string(),
+        )),
         ["bridge", "keyline", door, file] => {
             let pubkey = std::fs::read_to_string(file)
                 .map_err(|e| (2, format!("cannot read {file}: {e}")))?;

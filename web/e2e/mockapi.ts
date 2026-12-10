@@ -39,14 +39,34 @@ export interface MockState {
   /** The body and status GET /tiles answers with. */
   tiles: unknown;
   tilesStatus: number;
+  /** The body and status GET /registry answers with (synthetic kinds and views). */
+  registry: unknown;
+  registryStatus: number;
+  /** The body and status GET /github answers with. */
+  github: unknown;
+  githubStatus: number;
   /** What /api/v1/home answers (synthetic data). */
   home: HomeMock;
   /** The item index the mock serves (synthetic rows; `seq` is the ledger position of the last change). */
   epoch: string;
   head: number;
   items: MockItem[];
+  /** What GET /items/{id} answers, by id (synthetic); an id not here is a 404. */
+  detail: Record<string, unknown>;
+  /** Answer every /items call with a 500. */
+  itemFail: boolean;
   /** Captures received: idempotency key to the id given. */
   captured: Map<string, string>;
+  /** Hand-offs received (idempotency key, item, note), in order. */
+  handoffs: { key: string; about: string; note: string }[];
+  /** How POST /handoff answers: normally, a 422 refusal, or no answer at all (a dropped connection). */
+  handoffMode: 'ok' | 'refused' | 'drop';
+  /** Every capture request that reached the mock, in order (even replays and refusals). */
+  captureLog: { subject: string; key: string }[];
+  /** Subjects the mock refuses with a 422 (nothing is filed). */
+  captureRefuse: string[];
+  /** Subjects the mock answers 409 idempotency_key_reused (nothing was written). */
+  captureConflict: string[];
   /** Rows per /index page; 0 means all in one page. */
   pageSize: number;
   /** An /index request waits for this before it answers (it still answers as signed in if it arrived signed in). */
@@ -153,6 +173,77 @@ function newHome(): HomeMock {
 
 const T0 = 1_760_000_000_000;
 
+/** The registry the server sends (same shape as crates/flynnosd/src/portal_registry.rs), synthetic kinds. */
+export function newRegistry() {
+  const columns = [
+    { name: 'id', label: 'ID', type: 'text', sort: true, filter: false },
+    { name: 'title', label: 'Title', type: 'text', sort: true, filter: false },
+    { name: 'kind', label: 'Kind', type: 'text', sort: true, filter: false },
+    { name: 'status', label: 'Status', type: 'select', sort: true, filter: true },
+    { name: 'tags', label: 'Tags', type: 'tags', sort: false, filter: true },
+    { name: 'updated', label: 'Updated', type: 'date', sort: true, filter: false },
+  ];
+  const table = {
+    id: 'table',
+    label: 'Table',
+    layout: 'table',
+    columns: ['id', 'title', 'status', 'tags', 'updated'],
+    sort: { column: 'updated', dir: 'desc' },
+    filters: ['status', 'tags'],
+  };
+  const list = {
+    id: 'list',
+    label: 'List',
+    layout: 'list',
+    columns: ['title', 'status', 'updated'],
+    sort: { column: 'updated', dir: 'desc' },
+    filters: ['status', 'tags'],
+  };
+  // a layout this page cannot draw yet: it must be skipped, not break the page
+  const board = { ...list, id: 'board', label: 'Board', layout: 'board' };
+  return {
+    version: 'synthetic/1',
+    item_path: '/i/{id}',
+    layouts: ['list', 'table'],
+    columns,
+    kinds: [
+      {
+        name: 'task',
+        prefix: 'FT',
+        label: 'Tasks',
+        singular: 'task',
+        accent: 'live',
+        default_view: 'table',
+        views: [table, list, board],
+        fields: [
+          { name: 'subject', type: 'text', required: true },
+          { name: 'status', type: 'select', required: false, options: ['open', 'doing', 'done'] },
+        ],
+      },
+      {
+        name: 'article',
+        prefix: 'CDX',
+        label: 'Codex articles',
+        singular: 'article',
+        accent: 'plain',
+        default_view: 'list',
+        views: [list],
+        fields: [{ name: 'title', type: 'text', required: true }],
+      },
+      {
+        name: 'epic',
+        prefix: 'FT',
+        label: 'Epics',
+        singular: 'epic',
+        accent: 'live',
+        default_view: 'table',
+        views: [table],
+        fields: [],
+      },
+    ],
+  };
+}
+
 export function newState(over: Partial<MockState> = {}): MockState {
   return {
     signedIn: false,
@@ -187,6 +278,11 @@ export function newState(over: Partial<MockState> = {}): MockState {
       tiles: [],
     },
     tilesStatus: 200,
+    registry: newRegistry(),
+    registryStatus: 200,
+    // nothing set up: the server's answer when no PERISCOPE state is named
+    github: { configured: false, reported: false, stale: false, now_ms: T0, repos: [], errors: [] },
+    githubStatus: 200,
     home: newHome(),
     epoch: 'e1',
     head: 10,
@@ -195,7 +291,89 @@ export function newState(over: Partial<MockState> = {}): MockState {
       { id: 'FT-2', kind: 'task', title: 'Replace the synthetic porch light', status: 'doing', tags: ['house'], updated: T0 + 86_400_000, v: 'v:1', seq: 4 },
       { id: 'CDX-1', kind: 'article', title: 'Synthetic generator manual notes', tags: ['generator'], updated: T0 + 2 * 86_400_000, v: 'v:1', seq: 5 },
     ],
+    detail: {
+      'FT-1': {
+        id: 'FT-1',
+        kind: 'task',
+        v: 'v:2',
+        title: 'Change the synthetic generator oil',
+        created: T0,
+        updated: T0 + 3_600_000,
+        closed: null,
+        provenance: { by: 'desk-a', prov: 'agent' },
+        fields: [
+          { name: 'title', type: 'text', value: 'Change the synthetic generator oil' },
+          { name: 'status', type: 'enum', value: 'open' },
+          // markup-looking text must show as text, never run
+          { name: 'body', type: 'text', value: 'Use <b>synthetic</b> oil <img src=x onerror="window.__pwned=1">' },
+          { name: 'tags', type: 'list', value: ['generator', 'maintenance'] },
+          { name: 'steps', type: 'checklist', value: [{ text: 'drain', done: true }, { text: 'refill', done: false }] },
+        ],
+        parent: { id: 'FT-9', kind: 'epic', title: 'Synthetic upkeep' },
+        children: [{ id: 'FT-3', kind: 'task', title: 'Buy synthetic filter' }],
+        links: [
+          { ty: 'blocks', dir: 'out', id: 'FT-2', kind: 'task', title: 'Replace the synthetic porch light' },
+          { ty: 'references', dir: 'out', ref: 'url:https://example.test/manual', external: true },
+        ],
+        history: [
+          { seq: 9, t: T0 + 3_600_000, by: 'flynn', prov: 'flynn', what: 'changed', fields: ['status'], why: [] },
+          { seq: 5, t: T0, by: 'desk-a', prov: 'agent', what: 'created', fields: [], why: ['Found in the synthetic manual'] },
+          { seq: 4, t: T0 - 1000, by: 'conn:synthetic', prov: 'outside', what: 'tagged', fields: ['tags'], why: [] },
+        ],
+      },
+      'FT-2': {
+        id: 'FT-2',
+        kind: 'task',
+        v: 'v:1',
+        title: 'Replace the synthetic porch light',
+        created: T0,
+        updated: T0,
+        closed: null,
+        provenance: { by: 'flynn', prov: 'flynn' },
+        fields: [{ name: 'title', type: 'text', value: 'Replace the synthetic porch light' }],
+        parent: null,
+        children: [],
+        links: [],
+        history: [],
+      },
+      'FT-5': {
+        id: 'FT-5',
+        kind: 'idea',
+        v: 'v:1',
+        title: 'A synthetic idea',
+        created: T0,
+        updated: T0,
+        closed: null,
+        provenance: { by: 'flynn', prov: 'flynn' },
+        fields: [{ name: 'title', type: 'text', value: 'A synthetic idea' }],
+        parent: null,
+        children: [],
+        links: [],
+        history: [],
+      },
+      'FT-6': {
+        id: 'FT-6',
+        kind: 'task',
+        v: 'v:3',
+        title: 'A synthetic finished task',
+        created: T0,
+        updated: T0,
+        closed: { t: T0, by: 'flynn' },
+        provenance: { by: 'flynn', prov: 'flynn' },
+        fields: [{ name: 'title', type: 'text', value: 'A synthetic finished task' }],
+        parent: null,
+        children: [],
+        links: [],
+        history: [],
+      },
+    },
+    itemFail: false,
     captured: new Map(),
+    handoffs: [],
+    handoffMode: 'ok',
+    captureLog: [],
+    captureRefuse: [],
+    captureConflict: [],
     pageSize: 0,
     indexGate: null,
     laterPageGate: null,
@@ -312,10 +490,25 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
       return json(route, 415, { error: 'json_only' });
     }
 
+    if (req.method() === 'GET' && path.startsWith('/items/')) {
+      if (await deny()) return;
+      if (state.itemFail) return json(route, 500, { error: 'internal' });
+      const id = decodeURIComponent(path.slice('/items/'.length));
+      if (!/^[A-Z]{1,3}-[0-9]{1,12}$/.test(id)) return json(route, 400, { error: 'bad_id' });
+      const found = state.detail[id];
+      return found ? json(route, 200, found) : json(route, 404, { error: 'not_found' });
+    }
+
     switch (`${req.method()} ${path}`) {
+      case 'GET /registry':
+        if (await deny()) return;
+        return json(route, state.registryStatus, state.registry);
       case 'GET /tiles':
         if (await deny()) return;
         return json(route, state.tilesStatus, state.tiles);
+      case 'GET /github':
+        if (await deny()) return;
+        return json(route, state.githubStatus, state.github);
       case 'GET /auth/security':
         if (await deny()) return;
         return json(route, 200, { passkeys: state.passkeys, sessions: state.sessions, tokens: state.tokens });
@@ -414,11 +607,25 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
       case 'POST /capture': {
         if (await deny()) return;
         const key = body.idempotency_key ?? '';
+        const subject = body.subject ?? '';
+        state.captureLog.push({ subject, key });
+        if (state.captureRefuse.includes(subject)) return json(route, 422, { error: 'bad_subject' });
+        if (state.captureConflict.includes(subject)) return json(route, 409, { error: 'idempotency_key_reused' });
         const had = state.captured.get(key);
         if (had) return json(route, 200, { ok: true, replayed: true, created: [] });
         const id = `FT-${900 + state.captured.size}`;
         state.captured.set(key, id);
         return json(route, 200, { ok: true, applied: 1, created: [id] });
+      }
+      case 'POST /handoff': {
+        if (await deny()) return;
+        const b = body as unknown as { about: string; note: string; idempotency_key: string };
+        if (state.handoffMode === 'refused') return json(route, 422, { error: 'invalid_argument' });
+        const had = state.handoffs.find((h) => h.key === b.idempotency_key);
+        // a dropped connection: the write happened, the answer never arrived
+        if (!had) state.handoffs.push({ key: b.idempotency_key, about: b.about, note: b.note });
+        if (state.handoffMode === 'drop') return route.abort('connectionreset');
+        return json(route, 200, had ? { ok: true, replayed: true, receipt: 'rc-1' } : { ok: true, applied: 1, created: ['FT-950'] });
       }
       case 'POST /auth/signout':
         if (await deny()) return;

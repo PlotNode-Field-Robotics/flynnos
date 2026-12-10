@@ -23,6 +23,7 @@
 //! listen = "127.0.0.1:8790"         # loopback only
 //! public_url = "https://mcp.example"
 //! grant_max_days = 365              # absolute grant lifetime; 0 = none
+//! profile = "full"                  # full | scoped (reads, comment, capture only)
 //!
 //! [[remote.client]]                 # one per client app
 //! client_id = "https://…"           # the exact CIMD URL
@@ -37,6 +38,7 @@
 //! listen = "127.0.0.1:8791"         # loopback only; the reverse proxy connects here
 //! web_dir = "/srv/flynnos-portal/current"  # optional: the web build in use (its build.json)
 //! hosts = ["portal.example"]        # Host names answered besides localhost (the proxy passes the public name)
+//! code_folder = "/work/repo"        # optional: the folder a ticket's Claude Code link opens in
 //!
 //! [sextant]                         # orientation: sessions, the freshness gate, the signed card
 //! gate = "warn"                     # off | warn | enforce (needs a restart)
@@ -59,6 +61,10 @@
 //! [records.rule_scopes]             # principal -> rule scopes (others get ["all"])
 //! desk-a = ["all", "pm"]
 //! code = ["all", "code"]
+//!
+//! [custody]                         # signed C2SP checkpoints of the chain (needs the card key)
+//! origin = "flynnos/disc"           # the log's name on every checkpoint and its key
+//! checkpoint_every = 1000           # records between checkpoints (and one a day regardless)
 //! ```
 
 use crate::logging::{Format, Level};
@@ -196,6 +202,24 @@ impl Records {
     }
 }
 
+/// `[custody]`: the signed checkpoints (FT-201). Every field has a default.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Custody {
+    /// The checkpoint origin, also the signed-note key name.
+    pub origin: String,
+    /// Records between two checkpoints (one a day is written regardless).
+    pub checkpoint_every: u32,
+}
+
+impl Default for Custody {
+    fn default() -> Custody {
+        Custody {
+            origin: crate::custody::DEFAULT_ORIGIN.to_string(),
+            checkpoint_every: crate::custody::DEFAULT_EVERY,
+        }
+    }
+}
+
 /// `[remote]`: the remote MCP endpoints (off unless the section is present
 /// and `enabled`). Checked as a whole when parsed: a bad client, a
 /// non-loopback listen address or a bad public URL refuses the config.
@@ -205,7 +229,21 @@ pub struct Remote {
     pub listen: SocketAddr,
     pub public_url: String,
     pub grant_max_days: u32,
+    /// What tools the remote door offers (`remote.profile`, FT-138).
+    pub profile: RemoteProfile,
     pub clients: Vec<ClientConfig>,
+}
+
+/// `remote.profile`: the tool set behind the remote door.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RemoteProfile {
+    /// Every tool the grant's scopes allow (the behaviour before the key
+    /// existed, and the default).
+    #[default]
+    Full,
+    /// Reads, `comment` and `apply` with capture ops only; the rest is on
+    /// the SSH door.
+    Scoped,
 }
 
 impl Remote {
@@ -226,6 +264,9 @@ pub struct Portal {
     /// The public host names the listener answers to besides the loopback
     /// names (lowercase, no port). Any other `Host` header is refused (421).
     pub hosts: Vec<String>,
+    /// The folder a ticket's "open in Claude Code" link starts the session in
+    /// (FT-196). Absent: the item answer carries no `code_link`.
+    pub code_folder: Option<String>,
 }
 
 pub use crate::gem::KEYS;
@@ -262,6 +303,7 @@ verify_on_start = true     # replay the whole hash chain at start
 # listen = \"127.0.0.1:8790\"          # loopback only; the tunnel connects here
 # public_url = \"https://mcp.example\"
 # grant_max_days = 365
+# profile = \"full\"                    # full | scoped: scoped offers reads, comment and capture only
 #
 # [up]                               # the Up checker (docs/design/plugins.md)
 # interval_s = 30                    # 30..60
@@ -299,6 +341,7 @@ verify_on_start = true     # replay the whole hash chain at start
 # listen = \"127.0.0.1:8791\"
 # web_dir = \"/srv/flynnos-portal/current\"   # optional: names the web build in use
 # hosts = [\"portal.example\"]               # Host names answered besides localhost
+# code_folder = \"/work/repo\"               # optional: where a ticket's Claude Code link opens
 #
 # Records: the mechanical checkpoint and who may update imported decisions
 # (defaults shown). A session that wrote and was quiet this long gets one.
@@ -308,6 +351,13 @@ verify_on_start = true     # replay the whole hash chain at start
 # import_agents = [\"copy\", \"importer\"]
 # [records.rule_scopes]               # principal -> scopes; others get [\"all\"]
 # desk-a = [\"all\", \"pm\"]
+#
+# Custody: signed C2SP checkpoints of the chain under <data dir>/checkpoints,
+# signed with the card key (defaults shown). One every checkpoint_every
+# records and one a day regardless; `flynnosd verify` checks them all.
+# [custody]
+# origin = \"flynnos/disc\"            # the log's name; changing it starts a new key name
+# checkpoint_every = 1000
 #
 # [[remote.client]]
 # client_id = \"https://...\"          # the app's exact client id URL
@@ -379,6 +429,8 @@ pub struct Config {
     pub sextant: Sextant,
     /// `[records]`: checkpoints, rule scopes, who may update imports.
     pub records: Records,
+    /// `[custody]`: the signed C2SP checkpoints.
+    pub custody: Custody,
 }
 
 /// `[ssh]`. Paths default under `<data dir>/secrets/`.
@@ -425,6 +477,7 @@ impl Default for Config {
             ha_read: flynnos_ha_read::HaRead::default(),
             sextant: Sextant::default(),
             records: Records::default(),
+            custody: Custody::default(),
         }
     }
 }
@@ -570,11 +623,21 @@ fn portal(mut t: toml::Table) -> Result<Portal, ConfigError> {
         return Err(invalid("portal.hosts", want));
     }
     let hosts = hosts.into_iter().map(|h| h.to_ascii_lowercase()).collect();
+    let code_folder = string(&mut t, "code_folder", "portal.code_folder")?;
+    if let Some(f) = &code_folder
+        && flynnos_items::code_link::code_link("FT-1", None, f).is_none()
+    {
+        return Err(invalid(
+            "portal.code_folder",
+            "an absolute folder path (no `..`, no hidden characters)",
+        ));
+    }
     no_leftovers(&t, "portal.")?;
     Ok(Portal {
         listen,
         web_dir,
         hosts,
+        code_folder,
     })
 }
 
@@ -602,6 +665,11 @@ fn remote(mut t: toml::Table) -> Result<Remote, ConfigError> {
             ));
         }
     };
+    let profile = match string(&mut t, "profile", "remote.profile")?.as_deref() {
+        None | Some("full") => RemoteProfile::Full,
+        Some("scoped") => RemoteProfile::Scoped,
+        Some(_) => return Err(invalid("remote.profile", "full or scoped")),
+    };
     let clients = match t.remove("client") {
         None => vec![],
         Some(toml::Value::Array(a)) => a
@@ -620,6 +688,7 @@ fn remote(mut t: toml::Table) -> Result<Remote, ConfigError> {
         listen,
         public_url,
         grant_max_days,
+        profile,
         clients,
     };
     r.engine()
@@ -880,6 +949,29 @@ fn records(mut t: toml::Table) -> Result<Records, ConfigError> {
     Ok(c)
 }
 
+fn custody(mut t: toml::Table) -> Result<Custody, ConfigError> {
+    let mut c = Custody::default();
+    if let Some(o) = string(&mut t, "origin", "custody.origin")? {
+        if !crate::custody::valid_origin(&o) {
+            return Err(invalid(
+                "custody.origin",
+                "a log name like example.org/log: up to 200 characters, no spaces, no +, not starting with flynnos-card",
+            ));
+        }
+        c.origin = o;
+    }
+    c.checkpoint_every = ranged(
+        &mut t,
+        "checkpoint_every",
+        "custody.checkpoint_every",
+        1,
+        10_000_000,
+        c.checkpoint_every,
+    )?;
+    no_leftovers(&t, "custody.")?;
+    Ok(c)
+}
+
 fn boolean(t: &mut toml::Table, key: &str, full: &str) -> Result<Option<bool>, ConfigError> {
     match t.remove(key) {
         None => Ok(None),
@@ -1023,6 +1115,7 @@ impl Config {
         }
         c.sextant = sextant(section(&mut root, "sextant")?)?;
         c.records = records(section(&mut root, "records")?)?;
+        c.custody = custody(section(&mut root, "custody")?)?;
 
         // [[device]] is the device hub's own section; it checks its own keys
         if root.remove("device").is_some() {
@@ -1127,6 +1220,51 @@ mod tests {
         assert!(unknown(
             "[remote]\npublic_url = \"https://m.example\"\nno_such_key = 1"
         ));
+    }
+
+    #[test]
+    fn custody_defaults_and_limits() {
+        let c = Config::parse("").unwrap().custody;
+        assert_eq!(c, Custody::default());
+        assert_eq!(c.origin, "flynnos/disc");
+        assert_eq!(c.checkpoint_every, 1000);
+        let c = Config::parse("[custody]\norigin = \"log.example/a\"\ncheckpoint_every = 5\n")
+            .unwrap()
+            .custody;
+        assert_eq!(
+            (c.origin.as_str(), c.checkpoint_every),
+            ("log.example/a", 5)
+        );
+        for bad in [
+            "[custody]\norigin = \"\"",
+            "[custody]\norigin = \"a b\"",
+            "[custody]\norigin = \"a+b\"",
+            "[custody]\norigin = \"flynnos-card/1\"",
+            "[custody]\ncheckpoint_every = 0",
+        ] {
+            assert!(
+                matches!(Config::parse(bad), Err(ConfigError::Invalid { .. })),
+                "{bad}"
+            );
+        }
+        assert!(matches!(
+            Config::parse("[custody]\nevery = 3"),
+            Err(ConfigError::Unknown(_))
+        ));
+    }
+
+    #[test]
+    fn portal_code_folder_is_optional_and_must_be_a_safe_absolute_path() {
+        let c = Config::parse("[portal]\nlisten = \"127.0.0.1:8791\"").unwrap();
+        assert_eq!(c.portal.unwrap().code_folder, None);
+        let c =
+            Config::parse("[portal]\nlisten = \"127.0.0.1:8791\"\ncode_folder = \"/work/repo\"")
+                .unwrap();
+        assert_eq!(c.portal.unwrap().code_folder.as_deref(), Some("/work/repo"));
+        for bad in ["\"rel/dir\"", "\"/a/../b\"", "\"\"", "3"] {
+            let text = format!("[portal]\nlisten = \"127.0.0.1:8791\"\ncode_folder = {bad}");
+            assert!(Config::parse(&text).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -1459,6 +1597,23 @@ enabled = false
             e.client("https://cli.example/oauth/client.json").is_none(),
             "disabled"
         );
+    }
+
+    #[test]
+    fn remote_profile_defaults_to_full_and_takes_scoped() {
+        let with = |extra: &str| {
+            Config::parse(&REMOTE.replace("[remote]\n", &format!("[remote]\n{extra}\n")))
+        };
+        let profile = |extra: &str| with(extra).unwrap().remote.unwrap().profile;
+        assert_eq!(profile(""), RemoteProfile::Full);
+        assert_eq!(profile("profile = \"full\""), RemoteProfile::Full);
+        assert_eq!(profile("profile = \"scoped\""), RemoteProfile::Scoped);
+        for bad in ["profile = \"narrow\"", "profile = true", "profile = \"\""] {
+            assert!(
+                matches!(with(bad), Err(ConfigError::Invalid { .. })),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
