@@ -1347,7 +1347,23 @@ where
         planned: &mut Planned,
         reasons: &ByOp,
     ) -> Result<(), Refused> {
-        let tag_problems = crate::rules::handoff_tag_problems(who, planned);
+        let tag_problems = self.reader.read(|v, _| {
+            let mut out = crate::rules::portal_only_tag_problems(
+                who,
+                planned,
+                v,
+                flynnos_items::READ_ME_TAG,
+                "it is Flynn's request to read a file",
+            );
+            out.extend(crate::rules::portal_only_tag_problems(
+                who,
+                planned,
+                v,
+                flynnos_items::HANDOFF_TAG,
+                "it marks Flynn's own hand-off notes",
+            ));
+            out
+        });
         if !tag_problems.is_empty() {
             return Err(Refused {
                 problems: tag_problems,

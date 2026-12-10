@@ -420,6 +420,7 @@ mod tests {
             field: "closed",
             link: None,
             role: Role::Agent,
+            writer_is_flynn: false,
             reason,
             created_kind: kind,
             value: None,

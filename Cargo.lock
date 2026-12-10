@@ -1005,6 +1005,7 @@ dependencies = [
  "flynnos-sextant",
  "flynnos-tron",
  "serde_json",
+ "skill-check",
  "toml",
 ]
 

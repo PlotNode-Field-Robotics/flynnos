@@ -993,6 +993,10 @@ where
     /// its own ledger write under a key derived from the apply's, so a retry
     /// of the apply with the same key finishes a release that did not land.
     pub(crate) fn apply(&self, args: &Value, who: &Ident) -> CallToolResult {
+        // "is this what you said?": a form to Flynn (FT-207), in its own call
+        if crate::forms::is_confirm_call(args) {
+            return self.confirm_words(args, who);
+        }
         if args.get("release_after") != Some(&json!(true)) {
             return self.apply_inner(args, who);
         }
@@ -1054,6 +1058,18 @@ where
     }
 
     pub(crate) fn apply_inner(&self, args: &Value, who: &Ident) -> CallToolResult {
+        self.apply_core(args, who, false)
+    }
+
+    /// [`Core::apply_inner`]; `form_answered` is true only for the one update
+    /// `confirm_words` makes after the client's yes: it is written as role
+    /// `agent_form`, the only role RC-015 lets set the form label.
+    pub(crate) fn apply_core(
+        &self,
+        args: &Value,
+        who: &Ident,
+        form_answered: bool,
+    ) -> CallToolResult {
         let op = "apply";
         let actor = match self.writer(op, who, true) {
             Ok(a) => a,
@@ -1117,7 +1133,11 @@ where
             });
         let result = match inline {
             Some(ops) => self.tron.apply_inline_claimed(
-                &self.principal(&actor),
+                &if form_answered {
+                    Principal::mcp_form(actor.agent.clone(), actor.session.clone())
+                } else {
+                    self.principal(&actor)
+                },
                 ops,
                 &key,
                 inline_claim.clone(),

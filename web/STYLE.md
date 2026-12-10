@@ -112,6 +112,25 @@ never the only way to do something.
   screen's toolbar, as actions with a shortcut and `touch: 'button'`. The trial's
   note editor is not ported yet; when it is, it follows this section.
 
+## Themes and text size (FT-55)
+
+- Colours are tokens only: `src/styles/themes.css` has one block per theme
+  (`:root[data-theme='...']`), all defining the same names. Components use
+  `var(--...)`; no hex or `rgb()` in a component. Add a colour by adding the
+  token to every block.
+- Sizes are rem (`tokens.css`), so the text-size setting (root font-size on
+  `<html>`, `data-size`) scales type, space and layout together. Use `rem` for
+  type and spacing; `px` only for hairlines, radii and the 44 px touch minimum.
+- The choice (theme, size, motion) is per device in `localStorage`
+  (`flynnos.appearance`), applied before first paint by `public/theme-init.js`:
+  a classic script file, never inline (the CSP has no `unsafe-inline`, no
+  hashes). A first visit is always Field Kit; `prefers-reduced-motion` is read
+  once, as the first-visit default for the motion setting, then saved.
+- `npm run contrast` (a CI step) computes WCAG contrast for every theme's text
+  and UI pairs (4.5:1 text, 3:1 large text and UI) and checks that
+  `themes.css`, `theme-init.js` and `lib/appearance.svelte.ts` list the same
+  themes. A new theme or colour that fails does not merge.
+
 ## Size and speed
 
 - Every view and every heavy library is a dynamic `import()` chunk. Only the
