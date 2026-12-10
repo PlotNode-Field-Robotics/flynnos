@@ -27,6 +27,7 @@ pub mod logging;
 pub mod owner;
 pub mod portal;
 pub mod portal_find;
+pub mod portal_github;
 pub mod portal_home;
 pub mod previews;
 pub mod secrets;

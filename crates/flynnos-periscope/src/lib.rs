@@ -48,6 +48,10 @@ pub const TITLE_CHARS: usize = 120;
 pub const MAX_JOB_RUNS: usize = 5;
 /// The most jobs kept per repository.
 pub const MAX_JOBS: usize = 30;
+/// The most open pull requests (newest first) and building jobs the Portal
+/// lists per repository.
+pub const PORTAL_PRS: usize = 50;
+pub const PORTAL_JOBS: usize = 10;
 
 /// Bidi overrides and zero-width characters (Unicode format characters
 /// that can disguise text).
@@ -972,6 +976,105 @@ impl Periscope {
             "open_prs": open,
             "open_prs_total": open_total,
             "age_s": oldest_poll.map(|t| (now_ms - t).max(0) / 1000),
+            "errors": errors,
+        })
+    }
+
+    /// The Portal's GitHub screen (read only): per repository, main's colour,
+    /// the open pull requests (newest first), the run queue and what is
+    /// building now. Repositories with a red main come first, then by name.
+    /// Only what PERISCOPE saved is shown: there is no per-pull-request check
+    /// state (it is not observed), and nothing is invented. Titles and names
+    /// are outside text, cleaned. `age_s` is the oldest repository poll (the
+    /// view is as old as its oldest part); `None` when nothing has been
+    /// polled.
+    pub fn portal_section(&self, now_ms: i64) -> Value {
+        let age = |t: i64| (now_ms - t).max(0) / 1000;
+        let mut repos = Vec::new();
+        let mut oldest_poll: Option<i64> = None;
+        let mut errors = Vec::new();
+        for cfg in &self.repos {
+            let st = self.state.get(&cfg.repo);
+            if let Some(t) = st.and_then(|s| s.polled_ms) {
+                oldest_poll = Some(oldest_poll.map_or(t, |o: i64| o.min(t)));
+            }
+            let prefix = format!("{}\u{1f}", cfg.repo);
+            let mut red = Vec::new();
+            let mut seen_main = 0usize;
+            for (k, c) in &self.main {
+                if let Some(wf) = k.strip_prefix(&prefix) {
+                    seen_main += 1;
+                    if c.red {
+                        red.push(clean(wf));
+                    }
+                }
+            }
+            let main_state = if !red.is_empty() {
+                "red"
+            } else if seen_main > 0 {
+                "green"
+            } else {
+                "unknown"
+            };
+            let (mut running, mut queued) = (0u32, 0u32);
+            let mut open = Vec::new();
+            let mut jobs = Vec::new();
+            let mut error = None;
+            if let Some(st) = st {
+                for run in &st.runs {
+                    match run.status.as_str() {
+                        "in_progress" => running += 1,
+                        "queued" | "waiting" | "pending" | "requested" => queued += 1,
+                        _ => {}
+                    }
+                }
+                let mut prs: Vec<&Pr> = st.open.iter().collect();
+                prs.sort_by_key(|p| std::cmp::Reverse(p.number));
+                for p in prs.into_iter().take(PORTAL_PRS) {
+                    open.push(json!({
+                        "pr": p.number, "title": clean(&p.title), "draft": p.draft,
+                        "updated_age_s": (p.updated_ms > 0).then(|| age(p.updated_ms)),
+                    }));
+                }
+                for j in st
+                    .jobs
+                    .iter()
+                    .filter(|j| j.status == "in_progress")
+                    .take(PORTAL_JOBS)
+                {
+                    jobs.push(json!({
+                        "workflow": clean(&j.workflow), "job": clean(&j.name),
+                        "branch": clean(&j.branch), "runner": clean(&j.runner),
+                        "started_age_s": j.started_ms.map(age),
+                    }));
+                }
+                if let Some(e) = &st.error {
+                    error = Some(clean(e));
+                    errors.push(json!({"repo": clean(cfg.name()), "error": clean(e)}));
+                }
+            }
+            repos.push(json!({
+                "repo": cfg.repo, "name": clean(cfg.name()), "team": clean(&cfg.team),
+                "main": clean(&cfg.main), "main_state": main_state, "main_red": red,
+                "polled_age_s": st.and_then(|s| s.polled_ms).map(age),
+                "error": error,
+                "runs": {"running": running, "queued": queued},
+                "jobs": jobs,
+                "open_prs": open,
+                "open_prs_total": st.map_or(0, |s| s.open.len()),
+            }));
+        }
+        repos.sort_by(|a, b| {
+            let red = |v: &Value| v["main_state"] == "red";
+            red(b)
+                .cmp(&red(a))
+                .then_with(|| a["name"].as_str().cmp(&b["name"].as_str()))
+        });
+        json!({
+            "source": "GitHub, observed by PERISCOPE (titles are outside text)",
+            "provenance": "outside",
+            "repos": repos,
+            "age_s": oldest_poll.map(age),
             "errors": errors,
         })
     }

@@ -15,7 +15,7 @@
   let { variant }: { variant: 'sidebar' | 'bar' } = $props();
 
   // the Security page lives under More, so More stays lit there
-  const current = $derived(route.view === 'security' ? 'more' : route.view);
+  const current = $derived(route.view === 'security' || route.view === 'github' ? 'more' : route.view);
 </script>
 
 <nav class={variant} aria-label={variant === 'sidebar' ? 'Main' : 'Main (bottom bar)'}>

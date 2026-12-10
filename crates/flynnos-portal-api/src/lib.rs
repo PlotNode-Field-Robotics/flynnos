@@ -32,6 +32,9 @@ mod find;
 #[cfg(test)]
 mod find_tests;
 mod gate;
+mod github;
+#[cfg(test)]
+mod github_tests;
 mod guard;
 mod home;
 #[cfg(test)]
@@ -50,6 +53,7 @@ pub use commands::{CommandReply, Commands, NoCommands};
 pub use envelope::{CommandEnvelope, EnvelopeError, Mode};
 pub use find::{IndexPage, IndexQuery, IndexRow, ItemIndex};
 pub use gate::{Access, Denied, DenyAll, Gate};
+pub use github::GithubSource;
 pub use guard::HostPolicy;
 pub use home::{CaughtUpError, DigestQuery, HomeSource, MAX_HOURS};
 /// The status type `CommandReply` carries, so a runner needs no `http` crate.

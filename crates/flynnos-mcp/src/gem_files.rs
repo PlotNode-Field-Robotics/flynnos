@@ -670,6 +670,7 @@ pub static PAGES: &[(&str, &str, &str)] = &[
     ("web-screen", "assets", include_str!("../../../docs/gem/web-screen/assets.md")),
     ("web-screen", "capture", include_str!("../../../docs/gem/web-screen/capture.md")),
     ("web-screen", "enrol", include_str!("../../../docs/gem/web-screen/enrol.md")),
+    ("web-screen", "github", include_str!("../../../docs/gem/web-screen/github.md")),
     ("web-screen", "home", include_str!("../../../docs/gem/web-screen/home.md")),
     ("web-screen", "more", include_str!("../../../docs/gem/web-screen/more.md")),
     ("web-screen", "search", include_str!("../../../docs/gem/web-screen/search.md")),

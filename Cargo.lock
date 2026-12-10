@@ -1293,6 +1293,7 @@ dependencies = [
  "flynnos-ha-read",
  "flynnos-items",
  "flynnos-mcp",
+ "flynnos-periscope",
  "flynnos-platform",
  "flynnos-portal-api",
  "flynnos-preview",
