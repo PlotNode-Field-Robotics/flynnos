@@ -323,6 +323,12 @@ pub fn start(
     .with_hosts(&cfg.hosts, cfg.listen.port());
     // the Home tiles (stage 3), read from the Home Assistant reader's snapshot
     state = state.with_tiles(Arc::new(crate::ha_read::TileView(Arc::clone(&rt.tiles))));
+    // the registry (stage 5): kinds, fields and views as data. A data fault
+    // is a log line and no route (501), never a daemon that will not start.
+    match crate::portal_registry::StoreRegistry::new(&**rt.tron.reader().schema()) {
+        Ok(r) => state = state.with_registry(Arc::new(r)),
+        Err(e) => logging::warn("portal registry is off", &[("reason", &e)]),
+    }
     // sign-in, when a host names it; otherwise DenyAll stays the gate
     if let Some(auth) = rt.portal_auth.as_ref() {
         state = state

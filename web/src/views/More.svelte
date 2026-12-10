@@ -6,6 +6,12 @@
   <h1>More</h1>
   <ul class="list">
     <li>
+      <button type="button" onclick={() => navigate('views')}>
+        <span>Views</span>
+        <span class="hint">Items of one kind as a list or a table</span>
+      </button>
+    </li>
+    <li>
       <button type="button" onclick={() => navigate('security')}>
         <span>Security</span>
         <span class="hint">Passkeys, signed-in devices, agent tokens, sign out</span>

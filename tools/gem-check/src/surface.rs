@@ -496,6 +496,11 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
         "/i/<id>",
         "Item page: one item at a permanent address, with who made it, its connections and its history",
     ),
+    (
+        "views",
+        "/views",
+        "Views: the items of one kind as a list or a table, drawn from the registry and the index kept on this device",
+    ),
 ];
 
 fn web_screens(v: &mut Vec<Item>) {
