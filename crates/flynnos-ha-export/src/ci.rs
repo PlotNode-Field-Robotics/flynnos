@@ -11,7 +11,7 @@
 //! topic_prefix = "flynnos/ci"      # state and availability topics live under it
 //! discovery_prefix = "homeassistant"
 //! interval_s = 60                  # 15..=3600: how often the state is read and published
-//! stale_after_s = 600              # 60..=86400: older PERISCOPE data is shown as unavailable
+//! stale_after_s = 600              # 60..=86400: a repository polled longer ago (or whose poll failed) is shown unavailable; at least 2 * interval_s
 //! state_file = "/var/lib/flynnos-periscope/state.json"  # default: [sextant].periscope_state
 //! ```
 //!
@@ -24,14 +24,24 @@
 //! | sensor | meaning |
 //! |---|---|
 //! | queue depth, queued runs, runs in progress | runs GitHub reports as `queued` and `in_progress` (other states, such as `waiting`, are not counted) |
-//! | running jobs | the in-progress jobs, each with its name, workflow and runner **label** (never the runner's own name); as far as PERISCOPE's job budget reached |
+//! | running jobs | the in-progress jobs, each with its name, workflow and runner **label** (never the runner's own name). Unknown (never 0) unless PERISCOPE read the jobs of every unfinished run in its last poll (`jobs_read` in its state) |
 //! | `<workflow> on main` | the colour of the newest push run with a verdict on the default branch: `passing` or `failing` |
 //! | last observed | when PERISCOPE last finished a full poll of the repository |
 //!
 //! Hosted runners expose no machine metrics, so none are published or
-//! invented. Every state is retained. One availability topic (with a last
-//! will) says `online` only while the saved PERISCOPE state is fresh; stale,
-//! unreadable or empty data says `offline` and publishes no state.
+//! invented. Every state is retained.
+//!
+//! Freshness is decided per repository. A repository whose own last poll is
+//! older than `stale_after_s`, or whose last poll failed, publishes no state
+//! and its entities are unavailable (its own availability topic goes
+//! `offline`); the other repositories are not affected. The global
+//! availability topic (with a last will) is `online` while the publisher runs
+//! and can read the saved PERISCOPE state, and `offline` otherwise. Every
+//! entity needs both.
+//!
+//! Privacy: repository names, workflow names, job names and runner labels
+//! are sent to the broker retained, so anyone allowed to read those topics
+//! can read them. Give the broker user and topics access accordingly.
 //!
 //! Read-only: the [`Sink`] has no subscribe and the runner never subscribes.
 
@@ -93,7 +103,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     (
         "ci_mqtt.stale_after_s",
-        "integer 60 to 86400, default 600; PERISCOPE data older than this is shown as unavailable and no state is published",
+        "integer 60 to 86400, default 600, at least twice interval_s; a repository whose last PERISCOPE poll is older than this, or failed, is shown as unavailable and no state is published for it",
     ),
     (
         "ci_mqtt.state_file",
@@ -234,6 +244,12 @@ pub fn parse(mut t: toml::Table) -> Result<CiMqtt, ConfigError> {
     if let Some(k) = t.keys().next() {
         return Err(ConfigError::Unknown(format!("ci_mqtt.{k}")));
     }
+    if c.stale_after_s < 2 * c.interval_s {
+        return Err(invalid(
+            "stale_after_s",
+            "at least twice interval_s (one late tick must not mark the data stale)",
+        ));
+    }
     if c.password_file.is_some() && c.username.is_none() {
         return Err(invalid(
             "password_file",
@@ -309,6 +325,13 @@ pub struct RepoCi {
     pub in_progress: u32,
     pub workflows: Vec<Workflow>,
     pub jobs: Vec<RunningJob>,
+    /// Whether PERISCOPE read the jobs of every unfinished run in its last
+    /// poll. When false (older state files too), `jobs` is not a measurement
+    /// and the running-jobs sensor is published as unknown, never as 0.
+    pub jobs_read: bool,
+    /// The last poll of this repository failed: its numbers are the last
+    /// good ones, not live.
+    pub error: bool,
     /// When PERISCOPE last finished a full poll of this repository.
     pub polled_s: i64,
 }
@@ -464,6 +487,8 @@ impl CiSnapshot {
                 in_progress,
                 workflows,
                 jobs,
+                jobs_read: s["jobs_read"].as_bool().unwrap_or(false),
+                error: s["error"].as_str().is_some_and(|e| !e.is_empty()),
                 polled_s: polled_ms.div_euclid(1000),
             });
         }
@@ -529,6 +554,10 @@ pub fn state_topic(cfg: &CiMqtt, repo: &RepoCi) -> String {
     format!("{}/{}/state", cfg.topic_prefix, repo.slug)
 }
 
+pub fn repo_availability_topic(cfg: &CiMqtt, repo: &RepoCi) -> String {
+    format!("{}/{}/availability", cfg.topic_prefix, repo.slug)
+}
+
 fn discovery_topic(cfg: &CiMqtt, repo: &RepoCi, object: &str) -> String {
     format!(
         "{}/sensor/{}/{object}/config",
@@ -558,12 +587,17 @@ pub fn state_json(r: &RepoCi) -> Value {
         "queue_depth": r.queued + r.in_progress,
         "queued": r.queued,
         "in_progress": r.in_progress,
-        "running_jobs": r.jobs.len(),
-        "jobs": r.jobs.iter().map(|j| json!({
-            "name": j.name,
-            "workflow": j.workflow,
-            "runner_label": j.runner_label,
-        })).collect::<Vec<_>>(),
+        // null (unknown in HA) unless PERISCOPE read every unfinished run's jobs
+        "running_jobs": if r.jobs_read { json!(r.jobs.len()) } else { Value::Null },
+        "jobs": if r.jobs_read {
+            json!(r.jobs.iter().map(|j| json!({
+                "name": j.name,
+                "workflow": j.workflow,
+                "runner_label": j.runner_label,
+            })).collect::<Vec<_>>())
+        } else {
+            Value::Null
+        },
         "last_polled": iso_utc(r.polled_s),
         "workflows": workflows,
     })
@@ -600,6 +634,9 @@ fn specs(r: &RepoCi) -> Vec<Spec> {
         counter("in_progress", "Runs in progress", "runs"),
     ];
     let mut jobs = counter("running_jobs", "Running jobs", "jobs");
+    jobs.template =
+        "{{ value_json.running_jobs if value_json.running_jobs is not none else 'unknown' }}"
+            .into();
     jobs.attributes = Some("{{ {'jobs': value_json.jobs} | tojson }}".into());
     v.push(jobs);
     v.push(Spec {
@@ -643,7 +680,16 @@ fn discovery_payload(cfg: &CiMqtt, r: &RepoCi, s: &Spec, version: &str) -> Value
         p.insert("json_attributes_topic".into(), json!(state));
         p.insert("json_attributes_template".into(), json!(a));
     }
-    p.insert("availability_topic".into(), json!(cfg.availability_topic()));
+    // available only while the publisher is up (global) and this repository's
+    // own data is fresh (per repository)
+    p.insert(
+        "availability".into(),
+        json!([
+            {"topic": cfg.availability_topic()},
+            {"topic": repo_availability_topic(cfg, r)},
+        ]),
+    );
+    p.insert("availability_mode".into(), json!("all"));
     p.insert("payload_available".into(), json!(ONLINE));
     p.insert("payload_not_available".into(), json!(OFFLINE));
     // If the publisher stalls HA marks the entity unavailable by itself.
@@ -704,10 +750,14 @@ pub struct CiPublisher<S: Sink> {
     sink: S,
     version: &'static str,
     host: Option<Arc<dyn Host>>,
-    /// Discovery topic to the payload last sent there.
+    /// Discovery topic to the payload the broker accepted last (a config is
+    /// listed only after its publish was accepted, so a refused one is sent
+    /// again on the next tick).
     announced: BTreeMap<String, String>,
-    /// State topics that have had a state (kept so they can be cleared).
+    /// State topics that have had a state accepted (kept so they can be cleared).
     state_topics: BTreeSet<String>,
+    /// Per-repository availability topic to what was accepted last.
+    repo_available: BTreeMap<String, bool>,
     available: Option<bool>,
     failing: bool,
     problem: Option<String>,
@@ -722,6 +772,7 @@ impl<S: Sink> CiPublisher<S> {
             host: None,
             announced: BTreeMap::new(),
             state_topics: BTreeSet::new(),
+            repo_available: BTreeMap::new(),
             available: None,
             failing: false,
             problem: None,
@@ -739,15 +790,21 @@ impl<S: Sink> CiPublisher<S> {
         }
     }
 
-    fn put(&mut self, topic: &str, payload: &str, retain: bool) {
+    /// Publish one message; true when the sink accepted it. The first
+    /// refusal after a good run is logged; the next success re-arms it.
+    fn put(&mut self, topic: &str, payload: &str, retain: bool) -> bool {
         if self.sink.publish(topic, payload, retain) {
             self.failing = false;
-        } else if !self.failing {
-            self.failing = true;
-            self.log(
-                Level::Warn,
-                "ci mqtt: a message was not sent (the queue is full or the connection is gone); later ones may be lost too",
-            );
+            true
+        } else {
+            if !self.failing {
+                self.failing = true;
+                self.log(
+                    Level::Warn,
+                    "ci mqtt: a message was not sent (the queue is full or the connection is gone); it is tried again on the next tick",
+                );
+            }
+            false
         }
     }
 
@@ -756,6 +813,7 @@ impl<S: Sink> CiPublisher<S> {
     pub fn on_connect(&mut self, snap: Result<CiSnapshot, String>, now_s: i64) {
         self.announced.clear();
         self.state_topics.clear();
+        self.repo_available.clear();
         self.available = None;
         self.round(snap, now_s);
     }
@@ -765,36 +823,49 @@ impl<S: Sink> CiPublisher<S> {
         self.round(snap, now_s);
     }
 
-    fn fresh(&self, s: &CiSnapshot, now_s: i64) -> bool {
-        s.newest_poll_s()
-            .is_some_and(|t| now_s.saturating_sub(t) <= self.cfg.stale_after_s as i64)
+    /// Freshness is decided per repository: its own last full poll within
+    /// `stale_after_s`, and that poll did not fail.
+    fn fresh(&self, r: &RepoCi, now_s: i64) -> bool {
+        !r.error && now_s.saturating_sub(r.polled_s) <= self.cfg.stale_after_s as i64
     }
 
     fn round(&mut self, snap: Result<CiSnapshot, String>, now_s: i64) {
-        match snap {
-            Ok(s) => {
-                // entities exist before their first state; gone ones are removed
-                self.sync(&s);
-                if self.fresh(&s, now_s) {
-                    self.note(None);
-                    for r in &s.repos {
-                        let topic = state_topic(&self.cfg, r);
-                        self.put(&topic, &state_json(r).to_string(), true);
-                        self.state_topics.insert(topic);
-                    }
-                    self.set_available(true);
-                } else {
-                    self.note(Some(
-                        "the PERISCOPE state is older than stale_after_s, or has no polled repository",
-                    ));
-                    self.set_available(false);
-                }
-            }
+        let s = match snap {
+            Ok(s) => s,
             Err(e) => {
                 self.note(Some(&e));
+                // nothing can be vouched for: every entity goes unavailable
                 self.set_available(false);
+                return;
+            }
+        };
+        // entities exist before their first state; gone ones are removed
+        self.sync(&s);
+        let mut stale = 0;
+        for r in &s.repos {
+            let state = state_topic(&self.cfg, r);
+            let avail = repo_availability_topic(&self.cfg, r);
+            if self.fresh(r, now_s) {
+                if self.put(&state, &state_json(r).to_string(), true) {
+                    self.state_topics.insert(state);
+                    self.set_repo_available(&avail, true);
+                }
+            } else {
+                // a stale or failing repository publishes no state and is
+                // marked unavailable; the others are not affected
+                stale += 1;
+                self.set_repo_available(&avail, false);
             }
         }
+        if stale == 0 {
+            self.note(None);
+        } else {
+            self.note(Some(&format!(
+                "{stale} of {} repositories have no fresh poll (older than stale_after_s, or the last poll failed); marked unavailable",
+                s.repos.len()
+            )));
+        }
+        self.set_available(true);
     }
 
     fn sync(&mut self, s: &CiSnapshot) {
@@ -807,29 +878,55 @@ impl<S: Sink> CiPublisher<S> {
             .collect();
         for t in gone {
             // an empty retained payload makes HA delete the entity
-            self.put(&t, "", true);
-            self.announced.remove(&t);
+            if self.put(&t, "", true) {
+                self.announced.remove(&t);
+            }
         }
         for (t, p) in want {
-            if self.announced.get(&t) != Some(&p) {
-                self.put(&t, &p, true);
+            if self.announced.get(&t) != Some(&p) && self.put(&t, &p, true) {
                 self.announced.insert(t, p);
             }
         }
+        // a repository left the list: its last values must not linger
         let now: BTreeSet<String> = s.repos.iter().map(|r| state_topic(&self.cfg, r)).collect();
         let old: Vec<String> = self.state_topics.difference(&now).cloned().collect();
         for t in old {
-            // a repository left the list: its last values must not linger
-            self.put(&t, "", true);
-            self.state_topics.remove(&t);
+            if self.put(&t, "", true) {
+                self.state_topics.remove(&t);
+            }
+        }
+        let now: BTreeSet<String> = s
+            .repos
+            .iter()
+            .map(|r| repo_availability_topic(&self.cfg, r))
+            .collect();
+        let old: Vec<String> = self
+            .repo_available
+            .keys()
+            .filter(|t| !now.contains(*t))
+            .cloned()
+            .collect();
+        for t in old {
+            if self.put(&t, "", true) {
+                self.repo_available.remove(&t);
+            }
         }
     }
 
     fn set_available(&mut self, on: bool) {
         if self.available != Some(on) {
             let topic = self.cfg.availability_topic();
-            self.put(&topic, if on { ONLINE } else { OFFLINE }, true);
-            self.available = Some(on);
+            if self.put(&topic, if on { ONLINE } else { OFFLINE }, true) {
+                self.available = Some(on);
+            }
+        }
+    }
+
+    fn set_repo_available(&mut self, topic: &str, on: bool) {
+        if self.repo_available.get(topic) != Some(&on)
+            && self.put(topic, if on { ONLINE } else { OFFLINE }, true)
+        {
+            self.repo_available.insert(topic.to_string(), on);
         }
     }
 

@@ -32,6 +32,7 @@ fn state() -> Value {
             "example-org/alpha": {
                 "polled": 1_700_000_100_000i64,
                 "error": null,
+                "jobs_read": true,
                 "open_prs": [],
                 "runs": [
                     {"id": 1, "workflow": "ci", "status": "queued"},
@@ -149,6 +150,9 @@ fn refuses_bad_values_and_literal_secrets() {
         "interval_s = 3601",
         "interval_s = \"60\"",
         "stale_after_s = 59",
+        // default interval is 60 s: 119 is below twice that
+        "stale_after_s = 119",
+        "interval_s = 400\nstale_after_s = 600",
         "state_file = \"state.json\"",
     ] {
         assert!(
@@ -191,6 +195,7 @@ fn snapshot_has_only_measured_repositories() {
     assert_eq!(r.slug, "example_org_alpha");
     // `waiting` is neither queued nor in progress
     assert_eq!((r.queued, r.in_progress), (1, 1));
+    assert!(r.jobs_read && !r.error);
     assert_eq!(r.polled_s, 1_700_000_100);
     assert_eq!(s.newest_poll_s(), Some(1_700_000_100));
     // workflows on main, sorted by name as stored; colours as measured
@@ -288,7 +293,14 @@ fn topics_and_discovery_payload_shape() {
     assert_eq!(p["has_entity_name"], true);
     assert_eq!(p["state_topic"], "flynnos/ci/example_org_alpha/state");
     assert_eq!(p["value_template"], "{{ value_json.queue_depth }}");
-    assert_eq!(p["availability_topic"], "flynnos/ci/availability");
+    assert_eq!(
+        p["availability"],
+        json!([
+            {"topic": "flynnos/ci/availability"},
+            {"topic": "flynnos/ci/example_org_alpha/availability"},
+        ])
+    );
+    assert_eq!(p["availability_mode"], "all");
     assert_eq!(p["payload_available"], "online");
     assert_eq!(p["payload_not_available"], "offline");
     assert_eq!(p["state_class"], "measurement");
@@ -395,10 +407,12 @@ fn connect_announces_retained_configs_then_states_then_online() {
         7
     );
     let state = pos("flynnos/ci/example_org_alpha/state");
+    let repo_online = pos(A_AVAIL);
     let online = pos("flynnos/ci/availability");
-    assert!(last_cfg < state && state < online);
+    assert!(last_cfg < state && state < repo_online && repo_online < online);
+    assert_eq!(log[repo_online].1, "online");
     assert_eq!(log[online].1, "online");
-    assert_eq!(log.len(), 7 + 1 + 1);
+    assert_eq!(log.len(), 7 + 1 + 1 + 1);
     serde_json::from_str::<Value>(&log[state].1).unwrap();
 }
 
@@ -422,8 +436,21 @@ fn stale_or_missing_data_says_offline_and_publishes_no_state() {
     let (mut p, rec) = publisher();
     p.on_connect(Ok(snap()), NOW);
     rec.take();
-    // poll is 100 s old at NOW - 60; 601 s old after the stale limit
+    // the repository's poll is 601 s old: past the stale limit
     p.tick(Ok(snap()), 1_700_000_100 + 601);
+    let log = rec.take();
+    assert_eq!(log, [(A_AVAIL.to_string(), "offline".to_string(), true)]);
+    // still stale: nothing more is sent
+    p.tick(Ok(snap()), 1_700_000_100 + 700);
+    assert!(rec.take().is_empty());
+    // fresh again: state, then the repository's online
+    p.tick(Ok(snap()), NOW);
+    let log = rec.take();
+    assert_eq!(log.len(), 2);
+    assert!(log[0].0.ends_with("/state"));
+    assert_eq!((log[1].0.as_str(), log[1].1.as_str()), (A_AVAIL, "online"));
+    // an unreadable file takes everything offline through the global topic
+    p.tick(Err("cannot read the file".into()), NOW);
     let log = rec.take();
     assert_eq!(
         log,
@@ -433,28 +460,21 @@ fn stale_or_missing_data_says_offline_and_publishes_no_state() {
             true
         )]
     );
-    // still stale: nothing more is sent
-    p.tick(Ok(snap()), 1_700_000_100 + 700);
-    assert!(rec.take().is_empty());
-    // fresh again: state, then online
+    // and back, once it reads again
     p.tick(Ok(snap()), NOW);
     let log = rec.take();
-    assert_eq!(log.len(), 2);
-    assert!(log[0].0.ends_with("/state"));
-    assert_eq!(log[1].1, "online");
-    // an unreadable file is offline too, and keeps no state
-    p.tick(Err("cannot read the file".into()), NOW);
-    let log = rec.take();
-    assert_eq!(log.len(), 1);
-    assert_eq!(log[0].1, "offline");
-    // a state with nothing polled is not fresh
+    assert!(
+        log.iter()
+            .any(|(t, p, _)| t == "flynnos/ci/availability" && p == "online")
+    );
+    // nothing polled at all: no entity, no state, only the publisher's own online
     let (mut p, rec) = publisher();
     p.on_connect(Ok(CiSnapshot::default()), NOW);
     assert_eq!(
         rec.take(),
         [(
             "flynnos/ci/availability".to_string(),
-            "offline".to_string(),
+            "online".to_string(),
             true
         )]
     );
@@ -479,19 +499,20 @@ fn gone_workflows_and_repositories_are_removed() {
         )),
         "{log:?}"
     );
-    // the repository leaves: configs and its state are cleared
+    // the repository leaves: configs, its state and its availability are cleared
     p.tick(Ok(CiSnapshot::default()), NOW);
     let log = rec.take();
     let cleared: Vec<_> = log.iter().filter(|(_, p, r)| p.is_empty() && *r).collect();
     assert_eq!(
         cleared.len(),
-        6 + 1,
-        "six configs and the state topic: {log:?}"
+        6 + 1 + 1,
+        "six configs, the state and the availability: {log:?}"
     );
     assert!(
         log.iter()
             .any(|(t, _, _)| t == "flynnos/ci/example_org_alpha/state")
     );
+    assert!(log.iter().any(|(t, _, _)| t == A_AVAIL));
 }
 
 #[test]
@@ -545,46 +566,53 @@ fn options_carry_the_last_will_and_no_tls() {
     assert!(matches!(o.transport(), rumqttc::Transport::Tcp));
 }
 
+#[cfg(unix)]
 #[test]
 fn nothing_secret_is_in_any_payload_log_or_debug_text() {
+    use std::os::unix::fs::PermissionsExt;
     let secret = "s3cret-Pa55-w0rd";
+    let d = scratch("secret");
+    let pw = d.join("pw");
+    std::fs::write(&pw, format!("{secret}\n")).unwrap();
+    std::fs::set_permissions(&pw, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let c = CiMqtt {
+        username: Some("ci-user".into()),
+        password_file: Some(pw.clone()),
+        ..cfg()
+    };
+    // the real password is loaded from the real file ...
+    let conn = c.connection().unwrap();
+    assert_eq!(conn.password.as_ref().unwrap().expose(), secret);
+    // ... and is in no debug text of the config or the connection
+    for shown in [format!("{conn:?}"), format!("{conn:#?}"), format!("{c:?}")] {
+        assert!(!shown.contains(secret), "{shown}");
+    }
+    // the publisher runs a whole life against that config: connect, a failed
+    // read whose error comes from reading the password file as if it were the
+    // state (the worst a bad `state_file` could do), stale data, goodbye
     let host = Arc::new(TestHost::default());
     let rec = Rec::default();
-    let mut p = CiPublisher::new(
-        CiMqtt {
-            username: Some("ci-user".into()),
-            password_file: Some("/etc/x/pw".into()),
-            ..cfg()
-        },
-        rec.clone(),
-        "0.1.0",
-    )
-    .with_host(host.clone());
+    let mut p = CiPublisher::new(c, rec.clone(), "0.1.0").with_host(host.clone());
     p.on_connect(Ok(snap()), NOW);
-    p.tick(Err("cannot read /var/x/state.json: NotFound".into()), NOW);
+    p.tick(FileSource(pw.clone()).read(), NOW);
     p.tick(Ok(snap()), NOW + 100_000);
     p.goodbye();
+    let err = FileSource(pw.clone()).read().unwrap_err();
+    assert!(!err.contains(secret), "{err}");
     let mut all = String::new();
     for (t, pl, _) in rec.take() {
         all.push_str(&t);
         all.push_str(&pl);
     }
-    for l in host.logs.lock().unwrap().iter() {
-        all.push_str(l);
-    }
-    assert!(!all.contains(secret) && !all.contains("ci-user") && !all.contains("/etc/x/pw"));
-    let conn = Connection {
-        host: "h".into(),
-        port: 1,
-        client_id: "c".into(),
-        username: Some("ci-user".into()),
-        password: Some(Password::new(secret)),
-    };
-    assert!(!format!("{conn:?}").contains(secret));
+    let logs = host.logs.lock().unwrap().clone();
     assert!(
-        !host.logs.lock().unwrap().is_empty(),
-        "the stale data was logged"
+        !logs.is_empty(),
+        "the failed read and the stale data were logged"
     );
+    all.push_str(&logs.join("\n"));
+    assert!(!all.contains(secret), "{all}");
+    assert!(!all.contains("ci-user"));
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -598,6 +626,146 @@ fn problems_are_logged_once_each() {
     assert_eq!(host.logs.lock().unwrap().len(), 1);
     p.tick(Ok(snap()), NOW);
     assert_eq!(host.logs.lock().unwrap().len(), 2, "and the recovery once");
+}
+
+/// A second repository in a snapshot, copied from the first.
+fn two_repos(second_polled_s: i64, second_error: bool) -> CiSnapshot {
+    let mut s = snap();
+    let mut b = s.repos[0].clone();
+    b.repo = "example-org/beta".into();
+    b.slug = "example_org_beta".into();
+    b.polled_s = second_polled_s;
+    b.error = second_error;
+    s.repos.push(b);
+    s
+}
+
+const A_AVAIL: &str = "flynnos/ci/example_org_alpha/availability";
+const B_AVAIL: &str = "flynnos/ci/example_org_beta/availability";
+
+#[test]
+fn freshness_is_decided_per_repository() {
+    let (mut p, rec) = publisher();
+    // beta's own poll is old; alpha's is fresh
+    p.on_connect(Ok(two_repos(1_700_000_100 - 5000, false)), NOW);
+    let log = rec.take();
+    let find = |t: &str| {
+        log.iter()
+            .find(|(x, _, _)| x == t)
+            .map(|(_, p, _)| p.as_str())
+    };
+    assert_eq!(find(A_AVAIL), Some("online"));
+    assert_eq!(find(B_AVAIL), Some("offline"));
+    assert!(find("flynnos/ci/example_org_alpha/state").is_some());
+    assert!(
+        find("flynnos/ci/example_org_beta/state").is_none(),
+        "a stale owner publishes no state"
+    );
+    // the global topic is about the publisher, and is online
+    assert_eq!(find("flynnos/ci/availability"), Some("online"));
+    // beta's entities need both topics
+    let m = discovery_messages(&cfg(), &two_repos(1, false), "0.1.0");
+    let t = "homeassistant/sensor/flynnos_ci_example_org_beta/queue_depth/config";
+    let v: Value = serde_json::from_str(&m[t]).unwrap();
+    assert_eq!(v["availability_mode"], "all");
+    assert_eq!(
+        v["availability"],
+        json!([{"topic": "flynnos/ci/availability"}, {"topic": B_AVAIL}])
+    );
+    // a failed poll is stale however recent its numbers are
+    let (mut p, rec) = publisher();
+    p.on_connect(Ok(two_repos(1_700_000_150, true)), NOW);
+    let log = rec.take();
+    assert!(log.iter().any(|(t, p, _)| t == B_AVAIL && p == "offline"));
+    assert!(
+        !log.iter()
+            .any(|(t, _, _)| t == "flynnos/ci/example_org_beta/state")
+    );
+    assert!(log.iter().any(|(t, p, _)| t == A_AVAIL && p == "online"));
+    // and it recovers on its own, state first and then online
+    p.tick(Ok(two_repos(1_700_000_150, false)), NOW);
+    let log = rec.take();
+    let st = log
+        .iter()
+        .position(|(t, _, _)| t == "flynnos/ci/example_org_beta/state")
+        .unwrap();
+    let on = log
+        .iter()
+        .position(|(t, p, _)| t == B_AVAIL && p == "online")
+        .unwrap();
+    assert!(st < on);
+}
+
+#[test]
+fn running_jobs_are_unknown_not_zero_when_jobs_were_not_read() {
+    // an older state file without `jobs_read`, and a repo with no jobs seen
+    let mut v = state();
+    v["state"]["example-org/alpha"]
+        .as_object_mut()
+        .unwrap()
+        .remove("jobs_read");
+    let s = CiSnapshot::from_state(&v).unwrap();
+    assert!(!s.repos[0].jobs_read);
+    let st = state_json(&s.repos[0]);
+    assert!(st["running_jobs"].is_null() && st["jobs"].is_null());
+    // the queue counts are unaffected
+    assert_eq!(st["queue_depth"], 2);
+    // read and genuinely empty is a real zero
+    v["state"]["example-org/alpha"]["jobs_read"] = json!(true);
+    v["state"]["example-org/alpha"]["jobs"] = json!([]);
+    let s = CiSnapshot::from_state(&v).unwrap();
+    assert_eq!(state_json(&s.repos[0])["running_jobs"], 0);
+    // the sensor turns null into HA's unknown
+    let m = discovery_messages(&cfg(), &s, "0.1.0");
+    let t = "homeassistant/sensor/flynnos_ci_example_org_alpha/running_jobs/config";
+    let p: Value = serde_json::from_str(&m[t]).unwrap();
+    assert!(
+        p["value_template"]
+            .as_str()
+            .unwrap()
+            .contains("is not none else 'unknown'")
+    );
+}
+
+/// A sink that refuses while `down` is set.
+#[derive(Default, Clone)]
+struct Flaky {
+    down: Arc<AtomicBool>,
+    sent: Rec,
+}
+impl Sink for Flaky {
+    fn publish(&mut self, t: &str, p: &str, r: bool) -> bool {
+        !self.down.load(Ordering::SeqCst) && self.sent.publish(t, p, r)
+    }
+}
+
+#[test]
+fn a_config_counts_as_announced_only_once_accepted_and_is_retried() {
+    let sink = Flaky::default();
+    let mut p = CiPublisher::new(cfg(), sink.clone(), "0.1.0");
+    sink.down.store(true, Ordering::SeqCst);
+    p.on_connect(Ok(snap()), NOW);
+    assert!(sink.sent.take().is_empty(), "nothing was accepted");
+    sink.down.store(false, Ordering::SeqCst);
+    p.tick(Ok(snap()), NOW);
+    let log = sink.sent.take();
+    assert_eq!(
+        log.iter()
+            .filter(|(t, _, _)| t.ends_with("/config"))
+            .count(),
+        7,
+        "every refused config is sent again: {log:?}"
+    );
+    // state and both availabilities were retried too
+    assert!(log.iter().any(|(t, p, _)| t == A_AVAIL && p == "online"));
+    assert!(
+        log.iter()
+            .any(|(t, p, _)| t == "flynnos/ci/availability" && p == "online")
+    );
+    // once accepted, they are not repeated
+    p.tick(Ok(snap()), NOW);
+    let log = sink.sent.take();
+    assert_eq!(log.len(), 1, "{log:?}");
 }
 
 // ---- the wire, against an in-process fake broker ----

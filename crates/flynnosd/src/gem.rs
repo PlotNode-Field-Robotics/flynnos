@@ -501,7 +501,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     (
         "ci_mqtt.stale_after_s",
-        "integer 60 to 86400, default 600; PERISCOPE data older than this is shown as unavailable and no state is published",
+        "integer 60 to 86400, default 600, at least twice interval_s; a repository whose last PERISCOPE poll is older than this, or failed, is shown as unavailable and no state is published for it",
     ),
     (
         "ci_mqtt.state_file",

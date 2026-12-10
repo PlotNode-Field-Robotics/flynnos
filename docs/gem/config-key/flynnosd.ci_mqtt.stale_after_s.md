@@ -2,12 +2,12 @@
 id: flynnosd.ci_mqtt.stale_after_s
 kind: config-key
 summary: flynnosd config key `ci_mqtt.stale_after_s`
-spec_hash: 93a259f3ccaaccdd
+spec_hash: c1b8cf187f5729c0
 ---
 
 # flynnosd.ci_mqtt.stale_after_s
 
-How old PERISCOPE's newest poll may be before the data is treated as stale. 60 to 86400, default 600. Past that, the availability topic says `offline` (Home Assistant shows the sensors as unavailable) and no state is published, so an old colour is never passed off as live.
+How old a repository's last PERISCOPE poll may be before its data counts as stale. 60 to 86400, default 600, and at least twice `interval_s`. Freshness is decided per repository: a stale repository, or one whose last poll failed, publishes no state and its sensors are unavailable (its own availability topic says `offline`), while the other repositories carry on. An old colour is never passed off as live.
 
 Example:
 

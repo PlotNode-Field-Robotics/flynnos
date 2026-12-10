@@ -272,6 +272,11 @@ pub struct RepoState {
     /// The jobs of the newest unfinished runs (as far as the job budget
     /// reached): live state only.
     pub jobs: Vec<Job>,
+    /// Whether `jobs` is the complete picture: the jobs of every unfinished
+    /// run were read in the last full poll (none skipped for the job budget
+    /// or the run cap, none failed, none cut). When false, an empty or short
+    /// `jobs` means "not read", never "nothing is running".
+    pub jobs_read: bool,
     /// When the last poll that read everything finished.
     pub polled_ms: Option<i64>,
     /// The last poll's problem, if it had one.
@@ -694,12 +699,15 @@ impl Periscope {
         cfg: &RepoCfg,
         runs: &[Run],
         budget: &mut usize,
-    ) -> Vec<Job> {
+    ) -> (Vec<Job>, bool) {
         let mut open: Vec<&Run> = runs.iter().filter(|r| r.status != "completed").collect();
         open.sort_by_key(|r| std::cmp::Reverse((r.created_ms, r.id)));
         let mut out = Vec::new();
+        // complete only if every unfinished run's jobs were read
+        let mut complete = open.len() <= MAX_JOB_RUNS;
         for run in open.into_iter().take(MAX_JOB_RUNS) {
             if *budget == 0 {
+                complete = false;
                 break;
             }
             *budget -= 1;
@@ -710,10 +718,15 @@ impl Periscope {
                 && let Ok(jobs) = parse_jobs(&body, run)
             {
                 out.extend(jobs);
+            } else {
+                complete = false;
             }
         }
+        if out.len() > MAX_JOBS {
+            complete = false;
+        }
         out.truncate(MAX_JOBS);
-        out
+        (out, complete)
     }
 
     /// GET one list; `Ok((body, fresh))`, fresh when it came with a 200.
@@ -787,7 +800,7 @@ impl Periscope {
             let st = self.state.entry(cfg.repo.clone()).or_default();
             match got {
                 Err(e) => st.error = Some(e),
-                Ok(((open, closed, main_runs, runs, releases), jobs)) => {
+                Ok(((open, closed, main_runs, runs, releases), (jobs, jobs_read))) => {
                     let horizon = st
                         .polled_ms
                         .map_or(now_ms - FIRST_LOOK_MS, |t| t - SLACK_MS);
@@ -798,6 +811,7 @@ impl Periscope {
                         runs,
                         releases,
                         jobs,
+                        jobs_read,
                         polled_ms: Some(now_ms),
                         error: None,
                     };
@@ -998,6 +1012,8 @@ impl Periscope {
                             "id": r.id, "workflow": r.workflow, "status": r.status,
                         })).collect::<Vec<_>>(),
                         // what each runner is building (unfinished jobs only)
+                        // additive: absent in older files, which read as "not read"
+                        "jobs_read": s.jobs_read,
                         "jobs": s.jobs.iter().filter(|j| j.status != "completed").map(|j| json!({
                             "run": j.run_id, "workflow": j.workflow, "branch": j.branch,
                             "job": j.name, "status": j.status, "runner": j.runner,
@@ -1127,6 +1143,7 @@ impl Periscope {
                     open,
                     runs,
                     jobs,
+                    jobs_read: s["jobs_read"].as_bool().unwrap_or(false),
                     polled_ms: s["polled"].as_i64(),
                     error: s["error"].as_str().map(clean),
                     ..RepoState::default()
