@@ -115,6 +115,9 @@ test('the queue survives a reload and is sent afterwards', async ({ page }) => {
   await offline(page);
   await capture(page, 'survives a reload');
   await expect(page.getByRole('heading', { name: 'Waiting to send (1)' })).toBeVisible();
+  // the heading shows from memory; reload only once the entry is on the device,
+  // or a fast reload can beat the database write (a race in the test, not a loss)
+  await expect.poll(async () => (await held(page)).map((h) => h.text)).toEqual(['survives a reload']);
   await page.reload();
   await expect(page.getByRole('heading', { name: 'Waiting to send (1)' })).toBeVisible();
   await expect(page.locator('[data-capture-waiting] li')).toHaveText(['survives a reload']);
