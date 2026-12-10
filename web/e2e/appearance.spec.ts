@@ -10,7 +10,6 @@ const THEME_BG: Record<string, string> = {
   'field-kit': 'rgb(14, 16, 20)',
   'amber-bbs': 'rgb(12, 8, 3)',
   'neon-tiling': 'rgb(9, 9, 18)',
-  daylight: 'rgb(246, 243, 236)',
 };
 
 const attr = (page: import('@playwright/test').Page, name: string) =>
@@ -35,7 +34,6 @@ test('a theme choice sticks across reload and shows on every screen', async ({ p
   for (const [id, name] of [
     ['amber-bbs', /Amber BBS/],
     ['neon-tiling', /Neon Tiling/],
-    ['daylight', /Daylight/],
   ] as const) {
     await page.getByRole('button', { name }).click();
     await expect(page.getByRole('button', { name })).toHaveAttribute('aria-pressed', 'true');
@@ -53,10 +51,10 @@ test('a theme choice sticks across reload and shows on every screen', async ({ p
     await page.goto('/more');
   }
   // the browser-bar colour follows
-  await expect(page.locator('meta[name="theme-color"]')).toHaveAttribute('content', '#f6f3ec');
+  await expect(page.locator('meta[name="theme-color"]')).toHaveAttribute('content', '#090912');
   // and it is only on this device: it is in localStorage, nothing else
   const stored = await page.evaluate(() => localStorage.getItem('flynnos.appearance'));
-  expect(JSON.parse(stored ?? '{}').theme).toBe('daylight');
+  expect(JSON.parse(stored ?? '{}').theme).toBe('neon-tiling');
 });
 
 test('the signed-out page wears the saved theme too', async ({ page }) => {
@@ -106,8 +104,8 @@ test('the appearance controls are visible, named and at least 44 px', async ({ p
   const section = page.getByRole('region', { name: 'Appearance' });
   await expect(section).toBeVisible();
   const buttons = await section.getByRole('button').all();
-  // 4 themes, 5 sizes, 2 motion settings
-  expect(buttons.length).toBe(11);
+  // 3 themes, 5 sizes, 2 motion settings
+  expect(buttons.length).toBe(10);
   for (const b of buttons) {
     await b.scrollIntoViewIfNeeded();
     await expect(b).toBeVisible();
@@ -139,17 +137,17 @@ test('the saved look is on the page before the app starts (no flash)', async ({ 
 test.describe('first visit follows the device, once', () => {
   test.use({ colorScheme: 'light', reducedMotion: 'reduce' });
 
-  test('light scheme and reduced motion are the starting point, then the saved choice wins', async ({ page }) => {
+  test('the theme is Field Kit whatever the scheme, motion starts from the device once, then the saved choice wins', async ({ page }) => {
     await openShell(page, '/more');
-    expect(await attr(page, 'data-theme')).toBe('daylight');
+    expect(await attr(page, 'data-theme')).toBe('field-kit');
     expect(await attr(page, 'data-motion')).toBe('reduced');
     // saved at once, so a later change of the device setting does not flip it
     const stored = JSON.parse((await page.evaluate(() => localStorage.getItem('flynnos.appearance'))) ?? '{}');
-    expect(stored.theme).toBe('daylight');
+    expect(stored.motion).toBe('reduced');
     await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'no-preference' });
     await page.reload();
     await expect(page.getByRole('main')).toBeVisible();
-    expect(await attr(page, 'data-theme')).toBe('daylight');
+    expect(await attr(page, 'data-theme')).toBe('field-kit');
     expect(await attr(page, 'data-motion')).toBe('reduced');
     // and the person can choose full motion on a device that asks for less
     await page.locator('[data-motion-choice="full"]').click();

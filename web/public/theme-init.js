@@ -8,9 +8,8 @@
    and styles/tokens.css). Choices live in this browser only (localStorage,
    one key); nothing goes to the server.
 
-   First visit: nothing is saved, so the device's own preferences give the
-   starting point once (light scheme -> Daylight, reduced motion -> reduced),
-   and that starting point is saved. After that the saved choice always wins
+   First visit: nothing is saved, so the theme is Field Kit and the motion
+   setting starts from the device's reduced-motion preference once; both are saved. After that the saved choice always wins
    and the device preference is not asked again.
 
    The lists below must match lib/appearance.svelte.ts; scripts/contrast-check.mjs
@@ -21,9 +20,7 @@
     'field-kit': '#0e1014',
     'amber-bbs': '#0c0803',
     'neon-tiling': '#090912',
-    daylight: '#f6f3ec',
   };
-  var LIGHT = { daylight: 1 };
   var SIZES = ['small', 'default', 'large', 'larger', 'largest'];
   var MOTIONS = ['full', 'reduced'];
 
@@ -46,9 +43,7 @@
   var fresh = !saved.theme && !saved.size && !saved.motion;
   var theme = Object.prototype.hasOwnProperty.call(THEMES, saved.theme)
     ? saved.theme
-    : asks('(prefers-color-scheme: light)')
-      ? 'daylight'
-      : 'field-kit';
+    : 'field-kit';
   var size = SIZES.indexOf(saved.size) >= 0 ? saved.size : 'default';
   var motion =
     MOTIONS.indexOf(saved.motion) >= 0
@@ -65,7 +60,7 @@
   var color = document.querySelector('meta[name="theme-color"]');
   if (color) color.setAttribute('content', THEMES[theme]);
   var scheme = document.querySelector('meta[name="color-scheme"]');
-  if (scheme) scheme.setAttribute('content', LIGHT[theme] ? 'light' : 'dark');
+  if (scheme) scheme.setAttribute('content', 'dark');
 
   if (fresh) {
     try {

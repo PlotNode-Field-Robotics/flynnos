@@ -124,8 +124,8 @@ never the only way to do something.
 - The choice (theme, size, motion) is per device in `localStorage`
   (`flynnos.appearance`), applied before first paint by `public/theme-init.js`:
   a classic script file, never inline (the CSP has no `unsafe-inline`, no
-  hashes). `prefers-color-scheme` and `prefers-reduced-motion` are read once, as
-  the first-visit default, then saved; after that the saved choice wins.
+  hashes). A first visit is always Field Kit; `prefers-reduced-motion` is read
+  once, as the first-visit default for the motion setting, then saved.
 - `npm run contrast` (a CI step) computes WCAG contrast for every theme's text
   and UI pairs (4.5:1 text, 3:1 large text and UI) and checks that
   `themes.css`, `theme-init.js` and `lib/appearance.svelte.ts` list the same

@@ -7,10 +7,9 @@
 // styles/themes.css (scripts/contrast-check.mjs fails CI on drift).
 
 export const THEMES = [
-  { id: 'field-kit', name: 'Field Kit', note: 'Deep ink, cool greys, cyan for live. The default.', color: '#0e1014', light: false },
-  { id: 'amber-bbs', name: 'Amber BBS', note: 'Warm amber on near black, one monospace face, square corners.', color: '#0c0803', light: false },
-  { id: 'neon-tiling', name: 'Neon Tiling', note: 'Blue-black panes, thin bright outlines, magenta for live.', color: '#090912', light: false },
-  { id: 'daylight', name: 'Daylight', note: 'Light and high contrast, for sun and the shop.', color: '#f6f3ec', light: true },
+  { id: 'field-kit', name: 'Field Kit', note: 'Deep ink, cool greys, cyan for live. The default.', color: '#0e1014' },
+  { id: 'amber-bbs', name: 'Amber BBS', note: 'Warm amber on near black, one monospace face, square corners.', color: '#0c0803' },
+  { id: 'neon-tiling', name: 'Neon Tiling', note: 'Blue-black panes, thin bright outlines, magenta for live.', color: '#090912' },
 ] as const;
 export type ThemeId = (typeof THEMES)[number]['id'];
 
@@ -59,7 +58,7 @@ function read(): Appearance {
     saved = {};
   }
   return {
-    theme: oneOf(THEMES, saved.theme) ?? (asks('(prefers-color-scheme: light)') ? 'daylight' : 'field-kit'),
+    theme: oneOf(THEMES, saved.theme) ?? 'field-kit',
     size: oneOf(SIZES, saved.size) ?? 'default',
     motion: oneOf(MOTIONS, saved.motion) ?? (asks('(prefers-reduced-motion: reduce)') ? 'reduced' : 'full'),
   };
@@ -75,8 +74,7 @@ function apply() {
   root.setAttribute('data-motion', appearance.motion);
   const theme = THEMES.find((t) => t.id === appearance.theme);
   document.querySelector('meta[name="theme-color"]')?.setAttribute('content', theme?.color ?? '#0e1014');
-  document.querySelector('meta[name="color-scheme"]')?.setAttribute('content', theme?.light ? 'light' : 'dark');
-}
+  }
 
 function save() {
   try {
