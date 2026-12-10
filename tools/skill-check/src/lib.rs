@@ -254,7 +254,16 @@ fn check_skill_md(s: &mut Sink<'_>, dir_name: &str, text: &str, files: &[(String
             ),
         );
     }
-    check_links(s, body, first_body_line, files);
+    check_links(s, SKILL_FILE, body, first_body_line, files);
+    // the folder's other Markdown files link inside it too
+    for (path, bytes) in files {
+        if path != SKILL_FILE
+            && path.ends_with(".md")
+            && let Ok(t) = std::str::from_utf8(bytes)
+        {
+            check_links(s, path, t, 1, files);
+        }
+    }
 }
 
 /// The `flynnos-catalogue` line (F-074).
@@ -270,7 +279,7 @@ fn check_catalogue(s: &mut Sink<'_>, text: &str, f: &flynnos_records::procedure:
                 s.add(
                     Some(SKILL_FILE),
                     None,
-                    format!("{CATALOGUE_KEY} is empty; use desk, worker, both, or runbook"),
+                    format!("{CATALOGUE_KEY} is empty; use desk, worker, or runbook"),
                 );
             }
             for w in &words {
@@ -413,7 +422,7 @@ fn link_targets(body: &str, first_line: usize) -> Vec<(usize, String)> {
             let target = target.split(['#', '?']).next().unwrap_or("");
             if !target.is_empty()
                 && !target.contains("://")
-                && !target.starts_with(['/', '#'])
+                && !target.starts_with('#')
                 && !target.starts_with("mailto:")
                 && !target.starts_with("tel:")
             {
@@ -425,10 +434,14 @@ fn link_targets(body: &str, first_line: usize) -> Vec<(usize, String)> {
     out
 }
 
-/// A relative link resolved against the folder top: the clean path, or why
-/// it leaves the folder.
-fn resolve(target: &str) -> Result<String, String> {
-    let mut parts: Vec<&str> = Vec::new();
+/// A relative link resolved against the folder of the file it is in (`base`,
+/// `/`-joined, empty at the top): the clean path from the skill top, or why
+/// it is not inside the folder.
+fn resolve(base: &str, target: &str) -> Result<String, String> {
+    if target.starts_with('/') {
+        return Err("is absolute; links stay inside the skill folder".into());
+    }
+    let mut parts: Vec<&str> = base.split('/').filter(|p| !p.is_empty()).collect();
     for seg in target.split('/') {
         match seg {
             "" | "." => {}
@@ -443,11 +456,19 @@ fn resolve(target: &str) -> Result<String, String> {
     Ok(parts.join("/"))
 }
 
-fn check_links(s: &mut Sink<'_>, body: &str, first_line: usize, files: &[(String, Vec<u8>)]) {
+/// Check the links of one Markdown file (`file`, from the skill top).
+fn check_links(
+    s: &mut Sink<'_>,
+    file: &str,
+    body: &str,
+    first_line: usize,
+    files: &[(String, Vec<u8>)],
+) {
     let have: BTreeSet<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
+    let base = file.rsplit_once('/').map_or("", |(d, _)| d);
     for (line, target) in link_targets(body, first_line) {
-        match resolve(&target) {
-            Err(e) => s.add(Some(SKILL_FILE), Some(line), format!("link {target:?} {e}")),
+        match resolve(base, &target) {
+            Err(e) => s.add(Some(file), Some(line), format!("link {target:?} {e}")),
             Ok(p) => {
                 let dir = format!("{p}/");
                 let ok = p.is_empty()
@@ -455,7 +476,7 @@ fn check_links(s: &mut Sink<'_>, body: &str, first_line: usize, files: &[(String
                     || have.iter().any(|h| h.starts_with(&dir));
                 if !ok {
                     s.add(
-                        Some(SKILL_FILE),
+                        Some(file),
                         Some(line),
                         format!("link {target:?} points to a file that is not in the folder"),
                     );
@@ -731,7 +752,17 @@ impl Walk<'_> {
             let Ok(meta) = std::fs::symlink_metadata(&p) else {
                 continue;
             };
-            if meta.is_dir() {
+            if meta.file_type().is_symlink() {
+                // never followed; a link to a folder could hide a skill
+                if std::fs::metadata(&p).is_ok_and(|m| m.is_dir()) && !skip_dir(&name) {
+                    self.report.findings.push(Finding {
+                        skill: self.label(dir),
+                        file: Some(name.clone()),
+                        line: None,
+                        msg: "a symlink to a folder; it is not followed, so a skill behind it would go unchecked".into(),
+                    });
+                }
+            } else if meta.is_dir() {
                 if !skip_dir(&name) {
                     self.visit(&p, depth + 1)?;
                 }
@@ -916,6 +947,16 @@ mod tests {
         let body = "[a](ref/a.md) [b](ref/missing.md#top) [c](../outside.md) [d](ref/) [e](#here) [f](mailto:x@example.test)\n";
         let mut f = skill("a", "", body);
         f.push(("ref/a.md".into(), b"ok\n".to_vec()));
+        // other Markdown files and absolute links are checked too
+        let mut g = f.clone();
+        g.push((
+            "ref/b.md".into(),
+            b"[up](../ref/a.md) [gone](nope.md) [abs](/etc/hosts)\n".to_vec(),
+        ));
+        let m = msgs("a", &g);
+        assert!(has(&m, "a/ref/b.md:1: link \"nope.md\" points to a file"));
+        assert!(has(&m, "link \"/etc/hosts\" is absolute"));
+        assert!(!has(&m, "../ref/a.md"));
         let m = msgs("a", &f);
         assert!(has(&m, "\"ref/missing.md\" points to a file that is not"));
         assert!(has(&m, "\"../outside.md\" leaves the skill folder"));
@@ -1019,6 +1060,31 @@ mod tests {
         let r = check_tree(&root, &[PathBuf::from("docs/runbooks/water-plants")]).unwrap();
         assert_eq!((r.skills, r.findings.len()), (1, 0));
         assert!(check_tree(&root, &[PathBuf::from("nope")]).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_skill_directory_is_flagged() {
+        let root = scratch("dirlink");
+        let real = root.join("elsewhere/feed-cats");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(
+            real.join("SKILL.md"),
+            "---\nname: feed-cats\ndescription: Synthetic.\n---\nBody\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::os::unix::fs::symlink(&real, root.join("docs/feed-cats")).unwrap();
+        let r = check_tree(&root, &[]).unwrap();
+        assert_eq!(r.skills, 0);
+        assert!(
+            r.findings
+                .iter()
+                .any(|f| f.msg.contains("symlink to a folder")),
+            "{:?}",
+            r.findings
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
