@@ -538,7 +538,12 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
     (
         "security",
         "/security",
-        "Passkeys, signed-in devices and agent tokens; revoke; sign out",
+        "Passkeys, signed-in devices, agent tokens and the Chrome extension's tokens; revoke; sign out",
+    ),
+    (
+        "ext-authorize",
+        "/ext/authorize",
+        "Connect the Chrome extension: one passkey tap approves its listed scopes for 15 minutes",
     ),
     (
         "github",

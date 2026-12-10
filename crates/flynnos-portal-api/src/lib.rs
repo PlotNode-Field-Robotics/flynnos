@@ -20,6 +20,10 @@
 //! a link, re-check and revoke. Writes through the command route are stamped
 //! from the session ([`Commands`]); no request field names a writer.
 //!
+//! **The browser extension (F-064.5).** `/api/ext/v1` takes only a
+//! short-lived scoped `fos_xt_` bearer token, minted after a passkey tap on
+//! the Portal's authorize page (`ext_routes`); it opens nothing else.
+//!
 //! **Owner step-up (FT-466).** `POST /api/v1/owner/begin` and
 //! `POST /api/v1/owner/finish` (`owner`): a fresh passkey check, bound to one
 //! planned action, runs that action as the owner on the web. Only confirming
@@ -33,6 +37,9 @@ mod auth_routes;
 mod auth_tests;
 mod commands;
 mod envelope;
+mod ext_routes;
+#[cfg(test)]
+mod ext_tests;
 mod find;
 #[cfg(test)]
 mod find_tests;
@@ -65,7 +72,7 @@ mod tiles;
 #[cfg(test)]
 mod tiles_tests;
 
-pub use auth::{Audit, AuthError, Clock, PortalAuth, system_clock};
+pub use auth::{Audit, AuthError, Clock, ExtDenied, ExtFail, PortalAuth, system_clock};
 pub use commands::{CommandReply, Commands, NoCommands, OwnerPlanned};
 pub use envelope::{CommandEnvelope, EnvelopeError, Mode};
 pub use find::{IndexPage, IndexQuery, IndexRow, ItemIndex};

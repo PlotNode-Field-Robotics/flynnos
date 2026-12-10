@@ -83,6 +83,20 @@
 		}
 	}
 
+	# the browser extension's door (F-064.5): JSON, never cached, bearer
+	# token only. The daemon checks the token, its scope and the extension's
+	# Origin itself.
+	@ext path /api/ext/v1/*
+	handle @ext {
+		import portal_csp
+		header >Cache-Control "no-store"
+		reverse_proxy {$PORTAL_UPSTREAM} {
+			transport http {
+				keepalive 5s
+			}
+		}
+	}
+
 	# the change stream: Server-Sent Events. flush_interval -1 turns response
 	# buffering off, so each notice and each heartbeat leaves at once.
 	@events path /events

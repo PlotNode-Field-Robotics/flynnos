@@ -67,7 +67,8 @@ pub fn open_auth(config: &crate::config::Config, data: &Path) -> Option<Arc<Port
         logging::info("portal auth", &[("event", event), ("detail", detail)]);
     });
     match PortalAuth::for_host(dir, host, audit) {
-        Ok(a) => Some(Arc::new(a)),
+        // the browser extension ids Flynn registered (F-064.5)
+        Ok(a) => Some(Arc::new(a.with_extensions(cfg.extension_ids.clone()))),
         Err(e) => {
             logging::error("portal sign-in off", &[("error", &e)]);
             None

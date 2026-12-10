@@ -6,7 +6,7 @@
 
 - HTTPS only, with HSTS. Certificates come from the DNS challenge, so nothing is forwarded from the router and nothing is exposed through a public tunnel.
 - Three site blocks, one origin each (cookies are not separated by port): the Portal (`PORTAL_HOST`), the files host (`FILES_HOST`, empty until Stage 8) and Vaultwarden (`VAULT_HOST`).
-- On the Portal host: `/api/v1` and `/events` go to the daemon's loopback listener (`PORTAL_UPSTREAM`, the `[portal] listen` address in `flynnosd.toml`); everything else is the static web app from `/srv/flynnos-portal/current`, precompressed (`.br`, `.gz`, written by `npm run build`), with unknown paths falling back to `index.html`.
+- On the Portal host: `/api/v1`, `/api/ext/v1/*` (the browser extension, F-064.5) and `/events` go to the daemon's loopback listener (`PORTAL_UPSTREAM`, the `[portal] listen` address in `flynnosd.toml`); everything else is the static web app from `/srv/flynnos-portal/current`, precompressed (`.br`, `.gz`, written by `npm run build`), with unknown paths falling back to `index.html`.
 - `/events` is proxied with `flush_interval -1`, so Server-Sent Events are not buffered. Both proxies set `keepalive 5s`, below the daemon's 10 s header-read timeout.
 - The build's hashed files are under `/_app/` and have their own handle: immutable caching, and a missing file is a 404, never `index.html`. Any other path with no file extension and no file is the app (a client-side route).
 - `/trial/` is a temporary handle for the Svelte trial (its own folder `/srv/flynnos-portal/trial`, its own page rules). It is removed before sign-in ships (FT-453); the app's service worker never touches it.

@@ -1,13 +1,16 @@
 <script lang="ts">
-  // Security: the passkeys, the signed-in sessions and the agent tokens, with
-  // what each last did. Removing a passkey or a token needs a fresh Face ID
-  // check (one check, used up by that one change). Signing out and ending a
-  // session need none. No secret is ever shown: the server sends labels and
+  // Security: the passkeys, the signed-in sessions, the agent tokens and the
+  // Chrome extension's tokens, with what each last did. Removing a passkey or
+  // an agent token needs a fresh Face ID check (one check, used up by that one
+  // change). Signing out, ending a session and ending an extension token need
+  // none (they only take access away). No secret is ever shown: the server sends labels and
   // short ids only.
   import { onMount } from 'svelte';
   import { registerActions } from '../lib/actions.svelte';
   import {
     addPasskey,
+    revokeAllExtTokens,
+    revokeExtToken,
     revokePasskey,
     revokeSession,
     revokeToken,
@@ -291,6 +294,43 @@
           <li class="hint">No agent tokens.</li>
         {/each}
       </ul>
+    </section>
+
+    <section aria-labelledby="h-extension">
+      <h2 id="h-extension">Chrome extension</h2>
+      <ul class="rows">
+        {#each page.extensions ?? [] as x (x.id)}
+          <li>
+            <div class="what">
+              <span class="name">Extension {x.client_id.slice(0, 8)}</span>
+              <span class="hint">{x.scopes.join(', ')} · connected {at(x.created)} · ends {at(x.expires)}</span>
+            </div>
+            <button
+              class="btn"
+              type="button"
+              aria-label={`End extension token connected ${at(x.created)}`}
+              disabled={busy}
+              onclick={() => void step('Extension token ended.', () => revokeExtToken(x.id))}
+            >
+              End
+            </button>
+          </li>
+        {:else}
+          <li class="hint">Not connected.</li>
+        {/each}
+      </ul>
+      {#if (page.extensions ?? []).length > 1}
+        <div class="toolbar">
+          <button
+            class="btn"
+            type="button"
+            disabled={busy}
+            onclick={() => void step('Every extension token ended.', async () => void (await revokeAllExtTokens()))}
+          >
+            End all
+          </button>
+        </div>
+      {/if}
     </section>
   {/if}
 </div>

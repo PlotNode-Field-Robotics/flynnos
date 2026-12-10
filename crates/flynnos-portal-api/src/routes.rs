@@ -306,6 +306,9 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/items/{id}/read-me", any(crate::read_me::read_me))
         .route("/api/v1", any(gated_unknown))
         .route("/api/v1/{*rest}", any(api_rest))
+        // the browser extension's door (F-064.5): bearer token only
+        .route("/api/ext/v1/token", any(crate::ext_routes::token))
+        .route("/api/ext/v1/{*rest}", any(crate::ext_routes::api))
         .route("/events", get(events))
         .fallback(not_found)
         .layer(axum::middleware::from_fn_with_state(

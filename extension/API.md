@@ -49,6 +49,21 @@ The passkey stays on the Portal. The extension never sees it.
 
 The extension keeps the token only in `chrome.storage.session`.
 
+**Portal side (built, FT-294).** `/ext/authorize` is a page of the Portal web
+app. It sends the fields above to `POST /api/v1/auth/ext/authorize/begin`
+(checked: an extension id listed in `[portal] extension_ids`, its own
+`https://<id>.chromiumapp.org/` redirect, known scopes, S256), asks for one
+passkey tap bound to exactly that request, and gets the redirect with the code
+from `POST /api/v1/auth/ext/authorize/finish`. The token is `fos_xt_` plus 256
+random bits, lives 15 minutes, is stored only as its SHA-256 in
+`auth/ext.json`, and is listed and ended under Security. Token errors use the
+OAuth codes (`invalid_grant`, `invalid_scope`, `unauthorized_client`,
+`invalid_request`, `unsupported_grant_type`). On `/api/ext/v1/*` a request
+with a Portal cookie, an `Origin` other than `chrome-extension://<registered
+id>`, or any credential but this token is refused. The data behind sections
+2 to 7 is not built yet: a valid call with the right scope gets `501
+{"error":"not_built"}`.
+
 ## 2. Pin this chat (`capture`)
 
 `POST /api/ext/v1/pins`
