@@ -27,6 +27,7 @@
   import Decisions from './views/Decisions.svelte';
   import Github from './views/Github.svelte';
   import Home from './views/Home.svelte';
+  import Loops from './views/Loops.svelte';
   import Item from './views/Item.svelte';
   import More from './views/More.svelte';
   import Review from './views/Review.svelte';
@@ -195,6 +196,8 @@
       <More />
     {:else if route.view === 'security'}
       <Security />
+    {:else if route.view === 'loops'}
+      <Loops />
     {:else if route.view === 'decisions'}
       <Decisions />
     {:else if route.view === 'github'}

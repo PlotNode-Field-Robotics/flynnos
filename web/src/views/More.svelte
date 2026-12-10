@@ -13,6 +13,12 @@
       </button>
     </li>
     <li>
+      <button type="button" onclick={() => navigate('loops')}>
+        <span>Checkpoints and open loops</span>
+        <span class="hint">Where each project stands and what is still owed</span>
+      </button>
+    </li>
+    <li>
       <button type="button" onclick={() => navigate('views')}>
         <span>Views</span>
         <span class="hint">Items of one kind as a list or a table</span>

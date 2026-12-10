@@ -478,6 +478,10 @@ pub fn start(
             }))
             // the compact item index for the browser (stage 4)
             .with_index(Arc::new(StoreIndex::new(rt.tron.reader())))
+            // checkpoints and open loops per project (stage 6)
+            .with_loops(Arc::new(crate::portal_loops::StoreLoops::new(
+                rt.tron.reader(),
+            )))
             // the decision register, read only (stage 6)
             .with_decisions(Arc::new(StoreDecisions::new(rt.tron.reader())))
             // the item page (stage 5): one item, read only

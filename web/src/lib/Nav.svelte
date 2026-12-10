@@ -16,10 +16,11 @@
 
   let { variant }: { variant: 'sidebar' | 'bar' } = $props();
 
-  // the Security, Decisions, Review, Views and GitHub pages live under More, so More stays lit there
+  // the Security, Decisions, Loops, Review, Views and GitHub pages live under More, so More stays lit there
   const current = $derived(
     route.view === 'security' ||
       route.view === 'decisions' ||
+      route.view === 'loops' ||
       route.view === 'review' ||
       route.view === 'views' ||
       route.view === 'github'
