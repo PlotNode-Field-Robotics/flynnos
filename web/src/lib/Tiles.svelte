@@ -133,7 +133,7 @@
           {:else}
             <li class="tile" data-state="none" data-widget={w.id}>
               <h2 class="label">{w.name}</h2>
-              <p class="value none">{tiles.data || tiles.failed ? 'Not set up' : 'Checking'}</p>
+              <p class="value none">{tiles.data ? 'Not set up' : tiles.loading ? 'Checking' : 'Not available'}</p>
             </li>
           {/if}
         {:else if w.source === 'ha-link'}
@@ -144,10 +144,11 @@
           </li>
         {:else if w.source === 'arcade'}
           {@const a = health?.arcade}
-          <li class="tile" data-state={a ? ARCADE_LOOK[a.state] : 'unknown'} data-widget={w.id}>
+          <li class="tile" data-state={a ? (healthFailed ? 'stale' : ARCADE_LOOK[a.state]) : 'unknown'} data-widget={w.id}>
             <h2 class="label">{w.name}</h2>
             <p class="value">{a ? ARCADE_WORD[a.state] : healthFailed ? 'Not available' : 'Checking'}</p>
-            {#if a?.why[0]}<p class="age">{a.why[0]}</p>{:else if a?.age_s != null}<p class="age">Read {ago(a.age_s)}</p>{/if}
+            {#if a && healthFailed}<p class="age">Old. Could not refresh just now.</p>
+            {:else if a?.why[0]}<p class="age">{a.why[0]}</p>{:else if a?.age_s != null}<p class="age">Read {ago(a.age_s)}</p>{/if}
           </li>
         {:else if w.source === 'portal'}
           <li class="tile" data-state={door.look} data-widget={w.id}>

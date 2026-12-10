@@ -1,4 +1,5 @@
 import { expect, openShell, test } from './fixtures';
+import { mockApi, newState } from './mockapi';
 
 // The Home widgets (FT-54): every tile is off until chosen on More, the choice
 // stays on this device, a tile without a source says so, and values come only
@@ -55,7 +56,8 @@ test('a tile with no source says Not set up and shows no number', async ({ page 
   for (const id of ['power', 'ha', 'pi5']) {
     const t = page.locator(`[data-widget="${id}"]`);
     await expect(t).toContainText('Not set up');
-    await expect(t).not.toContainText(/\d/);
+    // the label ("Pi 5") may hold a digit; the value never does
+    await expect(t.locator('.value')).not.toContainText(/\d/);
   }
   await page.goto('/more');
   await expect(page.getByRole('checkbox', { name: /^Power/ }).locator('xpath=ancestor::label')).toContainText('Not set up');
@@ -87,7 +89,34 @@ test('a Home Assistant tile and the HA tile use the server values only', async (
   // a tile the server has not set up never borrows a number
   const saw = page.locator('[data-widget="saw"]');
   await expect(saw).toContainText('Not set up');
-  await expect(saw).not.toContainText(/\d/);
+  await expect(saw.locator('.value')).not.toContainText(/\d/);
+});
+
+test('when the server cannot be asked, a tile never says Not set up', async ({ page }) => {
+  await turnOn(page, ['power', 'pi5']);
+  const state = newState({ signedIn: true });
+  state.tilesStatus = 503;
+  await mockApi(page, state);
+  await page.goto('/');
+  await expect(page.getByText('Tiles are not available right now.')).toBeVisible();
+  for (const id of ['power', 'pi5']) {
+    const t = page.locator(`[data-widget="${id}"]`);
+    await expect(t).toContainText('Not available');
+    await expect(t).not.toContainText('Not set up');
+  }
+});
+
+test('ARCADE tile goes grey and says it is old when health cannot be read again', async ({ page }) => {
+  await turnOn(page, ['arcade']);
+  const state = newState({ signedIn: true });
+  await mockApi(page, state);
+  await page.goto('/');
+  const arcade = page.locator('[data-widget="arcade"]');
+  await expect(arcade).toHaveAttribute('data-state', 'fresh');
+  state.home.fail = true;
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await expect(arcade).toHaveAttribute('data-state', 'stale');
+  await expect(arcade).toContainText('Old.');
 });
 
 test('every tile on: no sideways scroll, nothing leaves the Portal origin', async ({ page }) => {

@@ -90,6 +90,7 @@ The named set: **Power**, **ARCADE**, **HA**, **Pi 5**, **S.A.W.**, **Media serv
 Home Assistant tiles (entities that ARCADE reads and the Portal draws itself, F-073; only the entities you listed ever appear, as outside data):
 
 - Nothing is set up: one quiet line, "No Home Assistant tiles are set up.", and each chosen tile says Not set up.
+- The server cannot be asked at all: each Home Assistant tile says "Not available" (never "Not set up"). The ARCADE tile goes grey and say "Old." when health cannot be read again.
 - Fresh: a green edge and the real value with its unit.
 - Home Assistant is down or silent: the tile goes grey, keeps the last value, says "Old. Last heard 10 min ago", and a line above explains.
 - Home Assistant says unavailable or unknown, or nothing has arrived yet: the tile says Unavailable, Unknown or "No value yet". Never a made-up number.
