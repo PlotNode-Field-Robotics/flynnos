@@ -177,22 +177,39 @@ fn history_of(
     let _ = schema;
     let mut out = Vec::new();
     for h in it.history.iter().rev() {
+        // A reason is free text and may quote what it was about, so it is
+        // sent only when everything the change touched is plain.
+        let mut reasons_ok = true;
         let (what, fields): (&str, Vec<String>) = match &h.ev {
             Event::Created { .. } => ("created", Vec::new()),
             Event::Patched { set, unset, .. } => {
-                ("changed", plain_names(spec, set.keys().chain(unset.iter())))
+                let touched: Vec<&String> = set.keys().chain(unset.iter()).collect();
+                let plain = plain_names(spec, touched.iter().copied());
+                reasons_ok = plain.len() == touched.len();
+                ("changed", plain)
             }
             Event::Moved { .. } => ("moved", Vec::new()),
-            Event::Tagged { .. } => ("tagged", plain_names(spec, ["tags".to_string()].iter())),
+            Event::Tagged { .. } => {
+                let plain = plain_names(spec, ["tags".to_string()].iter());
+                reasons_ok = !plain.is_empty();
+                ("tagged", plain)
+            }
             Event::Closed { .. } => ("closed", Vec::new()),
             Event::Reopened { .. } => ("reopened", Vec::new()),
-            Event::KindChanged { .. } => ("kind_changed", Vec::new()),
+            Event::KindChanged { .. } => {
+                reasons_ok = false;
+                ("kind_changed", Vec::new())
+            }
             // claims, comments, link records and the rest are bookkeeping
             _ => continue,
         };
+        // A write from before FT-347 has no `reasons_at`: its reasons cannot be
+        // tied to this item (they may be about another item or a person), so
+        // none are sent.
         let why: Vec<String> = v
             .journal
             .get(&h.meta.rc)
+            .filter(|j| reasons_ok && j.blob.get("reasons_at").is_some_and(Value::is_object))
             .map(|j| reasons_of(&j.blob, it.id))
             .unwrap_or_default()
             .iter()
@@ -269,6 +286,11 @@ pub fn render(schema: &dyn Schema, v: &View, n: u64) -> Option<Value> {
         })
         .unwrap_or_default();
     let created_by = it.history.first().map(|h| &h.meta).unwrap_or(&it.created);
+    // no history: nobody can be named as the source, the lowest label (RL-78)
+    let creator_prov = it
+        .history
+        .first()
+        .map_or("outside", |h| prov_of(v, &h.meta));
     let children: Vec<Value> = v
         .children
         .get(&n)
@@ -290,7 +312,7 @@ pub fn render(schema: &dyn Schema, v: &View, n: u64) -> Option<Value> {
         })),
         "provenance": {
             "by": created_by.agent,
-            "prov": prov_of(v, created_by),
+            "prov": creator_prov,
         },
         "fields": fields,
         "parent": it.parent.and_then(|p| peer(schema, v, p)),
@@ -407,10 +429,16 @@ mod tests {
     }
 
     fn journal(no: u64, role: &str, reasons: Value) -> JournalRec {
+        // reasons are tied to the item they were given for (`reasons_at`)
+        let at = if reasons.as_object().is_some_and(|o| !o.is_empty()) {
+            json!({"FT-1": [0]})
+        } else {
+            json!({})
+        };
         JournalRec {
             no,
             meta: meta(no, 0, "x"),
-            blob: json!({"role": role, "reasons": reasons}),
+            blob: json!({"role": role, "reasons": reasons, "reasons_at": at}),
             touched: BTreeMap::new(),
             first_seq: 0,
             count: 1,
@@ -606,6 +634,135 @@ mod tests {
                 .iter()
                 .any(|l| l["dir"] == "in")
         );
+    }
+
+    fn push_change(v: &mut View, seq: u64, rc: u64, ev: Event) {
+        v.items
+            .get_mut(&NOTE)
+            .unwrap()
+            .history
+            .push(flynnos_items::model::HistEntry {
+                version: 3,
+                seq,
+                meta: meta(rc, 300, "desk-a"),
+                ev,
+            });
+    }
+
+    fn all_why(out: &Value) -> Vec<String> {
+        out["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|h| h["why"].as_array().unwrap().iter())
+            .map(|w| w.as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn reasons_of_an_old_multi_item_write_are_not_sent() {
+        let s = schema();
+        let mut v = view();
+        // a write from before `reasons_at`: one batch, reasons about a person
+        // record and about this item, with no way to tell which is which
+        v.journal.insert(
+            3,
+            JournalRec {
+                no: 3,
+                meta: meta(3, 0, "x"),
+                blob: json!({"role": "agent", "reasons": {
+                    "0": "synthetic-old-person-reason-8812",
+                    "1": "synthetic-old-own-reason-8813"}}),
+                touched: BTreeMap::new(),
+                first_seq: 0,
+                count: 1,
+            },
+        );
+        push_change(
+            &mut v,
+            12,
+            3,
+            Event::Patched {
+                set: json!({"body": "y"}).as_object().unwrap().clone(),
+                unset: vec![],
+                before: serde_json::Map::new(),
+            },
+        );
+        let out = render(&s, &v, NOTE).unwrap();
+        let text = out.to_string();
+        assert!(!text.contains("synthetic-old-person-reason-8812"), "{text}");
+        assert!(!text.contains("synthetic-old-own-reason-8813"), "{text}");
+        assert_eq!(out["history"][0]["seq"], 12);
+        assert_eq!(out["history"][0]["why"], json!([]));
+    }
+
+    #[test]
+    fn a_reason_for_a_change_to_a_sensitive_or_unknown_field_is_not_sent() {
+        let s = schema();
+        let mut v = view();
+        v.journal.insert(
+            4,
+            JournalRec {
+                no: 4,
+                meta: meta(4, 0, "x"),
+                blob: json!({"role": "agent",
+                    "reasons": {"0": "rotated to synthetic-reason-secret-4417"},
+                    "reasons_at": {"FT-1": [0]}}),
+                touched: BTreeMap::new(),
+                first_seq: 0,
+                count: 1,
+            },
+        );
+        for (seq, set) in [
+            (13, json!({"secret": "x"})),
+            (14, json!({"body": "x", "secret": "x"})),
+            (15, json!({"not_in_schema": "x"})),
+        ] {
+            push_change(
+                &mut v,
+                seq,
+                4,
+                Event::Patched {
+                    set: set.as_object().unwrap().clone(),
+                    unset: vec![],
+                    before: serde_json::Map::new(),
+                },
+            );
+        }
+        let out = render(&s, &v, NOTE).unwrap();
+        let text = out.to_string();
+        assert!(!text.contains("synthetic-reason-secret-4417"), "{text}");
+        assert!(
+            all_why(&out)
+                .iter()
+                .all(|w| w != "rotated to synthetic-reason-secret-4417")
+        );
+        // the same reason on a change of plain fields only is sent
+        push_change(
+            &mut v,
+            16,
+            4,
+            Event::Patched {
+                set: json!({"body": "z"}).as_object().unwrap().clone(),
+                unset: vec![],
+                before: serde_json::Map::new(),
+            },
+        );
+        let out = render(&s, &v, NOTE).unwrap();
+        assert_eq!(
+            out["history"][0]["why"],
+            json!(["rotated to synthetic-reason-secret-4417"])
+        );
+    }
+
+    #[test]
+    fn an_item_with_no_history_is_labelled_outside() {
+        let s = schema();
+        let mut v = view();
+        v.items.get_mut(&NOTE).unwrap().history.clear();
+        let out = render(&s, &v, NOTE).unwrap();
+        assert_eq!(out["provenance"]["prov"], "outside");
+        assert_eq!(out["history"], json!([]));
     }
 
     #[test]

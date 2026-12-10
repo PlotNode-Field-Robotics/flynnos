@@ -137,7 +137,7 @@
               <span class="what">{WHAT[h.what] ?? h.what}{h.fields.length ? `: ${h.fields.join(', ')}` : ''}</span>
               <span class="prov" data-prov={h.prov} title={PROV[h.prov].means}>{PROV[h.prov].word}{h.prov === 'flynn' ? '' : `, ${h.by}`}</span>
               <span class="hint">{when.format(new Date(h.t))}</span>
-              {#each h.why as w (w)}<span class="why">{w}</span>{/each}
+              {#each h.why as w, i (i)}<span class="why">{w}</span>{/each}
             </li>
           {/each}
         </ol>
