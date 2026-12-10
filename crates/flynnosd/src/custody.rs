@@ -27,8 +27,9 @@
 //!   sign a note that does. With no card key, no checkpoint is written.
 //!   `verify` trusts a line of `vkeys` only when its public key is the
 //!   configured card key (read from the secrets store, public half kept) or
-//!   one `flynnosd sextant keygen --rotate` recorded as replaced: never
-//!   `vkeys` alone, which sits beside the files it vouches for. The writer
+//!   one `flynnosd sextant keygen --rotate` retired into the secrets store
+//!   (`<card_key>-retired`): never `vkeys` or the data dir's
+//!   `card-keys.json`, which sit beside the files they vouch for. The writer
 //!   likewise reads back only the stored checkpoints its own key signed.
 //! - **Files, not ledger records.** One file per checkpoint under
 //!   `<data>/checkpoints/` (`<size>-<time>.ckpt`, the size zero-padded so
@@ -341,6 +342,13 @@ impl Writer {
                 s.len, l.size
             )));
         }
+        if s.len < self.tree.size() {
+            return Err(self.halt(format!(
+                "the chain has {} records but {} were already read: not signing (history cut short?)",
+                s.len,
+                self.tree.size()
+            )));
+        }
         if s.from != self.tree.size() {
             return Ok(None); // a stale copy: the next look starts at the right place
         }
@@ -403,7 +411,6 @@ impl Writer {
     pub fn write(&mut self, p: &Pending) -> Result<PathBuf, String> {
         let note = p.cp.sign(&self.key)?;
         let ext = Ext::parse(&p.cp.ext).ok_or("the extension lines do not read")?;
-        self.ensure_vkey()?;
         let path = self
             .dir
             .join(format!("{:016}-{}.{EXT}", p.cp.size, ext.time_ms.max(0)));
@@ -411,6 +418,7 @@ impl Writer {
             .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
         crate::sextant::write_atomic(&self.dir.join(LATEST), note.as_bytes(), 0o644)
             .map_err(|e| format!("cannot write {}: {e}", self.dir.join(LATEST).display()))?;
+        self.ensure_vkey()?;
         self.last = Some(Last {
             size: p.cp.size,
             time: ext.time_ms,
@@ -575,14 +583,19 @@ impl CheckpointWitness {
 
 /// The public keys a checkpoint may be signed with: the card key named
 /// `card_key` in the secrets store (only its public half is kept) and the
-/// replaced card keys `flynnosd sextant keygen --rotate` recorded. Not
-/// `vkeys`: that file sits beside the checkpoints it would vouch for.
+/// card keys `flynnosd sextant keygen --rotate` retired, also kept in the
+/// secrets store ([`crate::sextant::retired_keys`]). Never `vkeys` or the
+/// data dir's `card-keys.json`: those sit beside the files they would vouch
+/// for.
 pub fn pinned_keys(data: &Path, card_key: &str) -> Result<Vec<[u8; 32]>, String> {
-    use crate::sextant::{KeyLoad, load_key, prev_keys};
+    use crate::sextant::{KeyLoad, load_key, retired_keys};
     let values = crate::devices::secret_paths(data).values;
-    // `open` would create a missing store; verify never writes
-    if !values.is_dir() {
-        return Err("there is no secrets store, so no card key".into());
+    // `open` would create a missing store, and verify never writes; a link
+    // in its place is not the store
+    match fs::symlink_metadata(&values) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => return Err(format!("{} is not a plain directory", values.display())),
+        Err(_) => return Err("there is no secrets store, so no card key".into()),
     }
     let creds = flynnos_devices::secrets::SecretStore::open(values)
         .map_err(|e| format!("the secrets store cannot be opened: {e}"))?;
@@ -591,7 +604,7 @@ pub fn pinned_keys(data: &Path, card_key: &str) -> Result<Vec<[u8; 32]>, String>
         KeyLoad::Missing => Vec::new(),
         KeyLoad::Bad(why) => return Err(format!("the card key cannot be used: {why}")),
     };
-    for (_, p) in prev_keys(&crate::sextant::dir(data)) {
+    for (_, p) in retired_keys(data, card_key)? {
         if let Some(k) = tlog::b64_decode(&p).and_then(|b| <[u8; 32]>::try_from(b).ok()) {
             keys.push(k);
         }
@@ -784,6 +797,10 @@ mod tests {
     /// the card key can make), dropped into the checkpoint directory.
     fn plant_forged(dir: &Path, size: u64, time_ms: i64) {
         let other = CardKey::from_seed(&Seed::from_bytes([0x66; 32])).unwrap();
+        plant_forged_with(dir, &other, size, time_ms);
+    }
+
+    fn plant_forged_with(dir: &Path, other: &CardKey, size: u64, time_ms: i64) {
         let cp = Checkpoint {
             origin: "synthetic.example/disc".into(),
             size,
@@ -800,7 +817,7 @@ mod tests {
         fs::create_dir_all(&d).unwrap();
         fs::write(
             d.join(format!("{size:016}-{time_ms}.{EXT}")),
-            cp.sign(&other).unwrap(),
+            cp.sign(other).unwrap(),
         )
         .unwrap();
     }
@@ -881,6 +898,99 @@ mod tests {
             t.push(s.hash_of(q).unwrap());
         }
         assert_eq!(p.cp.root, t.root());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_chain_cut_below_what_was_read_halts() {
+        let dir = tmpdir("custody-shrink");
+        let s = grow(&dir, 1, "a"); // 2 records
+        let mut w = writer(&dir, 1000);
+        assert_eq!(step(&mut w, &s, 1), Some(Due::First));
+        let s = grow(&dir, 2, "a"); // 6 records read, no checkpoint due
+        assert_eq!(step(&mut w, &s, 2), None);
+        // the same history, cut back to 4: above the checkpoint, below what
+        // the writer has read
+        fs::remove_file(store_path(&dir)).unwrap();
+        let short = grow(&dir, 2, "a");
+        let e = w.observe(&short, 3, || SKILLS.into()).unwrap_err();
+        assert!(e.contains("history cut short"), "{e}");
+        // and it stays stopped, even once the chain is long again
+        let s = grow(&dir, 5, "a");
+        assert!(w.observe(&s, 4, || SKILLS.into()).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A secrets store holding the test card key (and `retired`, if any),
+    /// as `flynnosd sextant keygen` leaves it.
+    fn card_key_in_store(dir: &Path, retired: Option<&CardKey>) {
+        let s =
+            flynnos_devices::secrets::SecretStore::open(crate::devices::secret_paths(dir).values)
+                .unwrap();
+        s.add(
+            "sextant-card-key",
+            "key",
+            &Seed::from_bytes([0x42; 32]).expose_b64(),
+        )
+        .unwrap();
+        if let Some(r) = retired {
+            s.add(
+                "sextant-card-key-retired",
+                "key",
+                &format!("{} {}\n", r.kid(), r.public_key_b64()),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_key_added_to_the_data_dir_list_does_not_make_a_forgery_verify() {
+        let dir = tmpdir("custody-pin-file");
+        let s = grow(&dir, 2, "a");
+        card_key_in_store(&dir, None);
+        let mut w = writer(&dir, 1000);
+        assert_eq!(step(&mut w, &s, 1), Some(Due::First));
+        let real = crate::verify::witnesses(&dir, "sextant-card-key");
+        assert!(verify(&dir, &real).ok(), "{}", verify(&dir, &real).render());
+
+        // a forger's key: signs a checkpoint, goes into vkeys and into the
+        // data dir's card-keys.json as if keygen had retired it
+        let forger = CardKey::from_seed(&Seed::from_bytes([0x99; 32])).unwrap();
+        plant_forged_with(&dir, &forger, 4, 2);
+        let d = super::dir(&dir);
+        let mut vk = fs::read_to_string(d.join(VKEYS)).unwrap();
+        vk.push_str(&Vkey::ed25519("synthetic.example/disc", forger.public_key()).render());
+        vk.push('\n');
+        fs::write(d.join(VKEYS), vk).unwrap();
+        let sx = crate::sextant::dir(&dir);
+        fs::create_dir_all(&sx).unwrap();
+        fs::write(
+            sx.join(crate::sextant::PREV_FILE),
+            serde_json::json!({"prev": [{"kid": forger.kid(), "pubkey": forger.public_key_b64()}]})
+                .to_string(),
+        )
+        .unwrap();
+
+        let r = verify(&dir, &crate::verify::witnesses(&dir, "sextant-card-key"));
+        assert_eq!(r.exit_code(), 1);
+        let text = r.render();
+        assert!(text.contains("is not the configured card key"), "{text}");
+        assert!(text.contains("no signature by a known key"), "{text}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_key_retired_into_the_secrets_store_still_verifies() {
+        let dir = tmpdir("custody-pin-retired");
+        let s = grow(&dir, 2, "a");
+        // checkpoints signed by an older card key, since rotated
+        let old = Arc::new(CardKey::from_seed(&Seed::from_bytes([0x31; 32])).unwrap());
+        let mut w = Writer::open(&dir, "synthetic.example/disc", 1000, Arc::clone(&old)).unwrap();
+        let p = w.observe(&s, 1, || SKILLS.into()).unwrap().unwrap();
+        w.write(&p).unwrap();
+        card_key_in_store(&dir, Some(&old));
+        let r = verify(&dir, &crate::verify::witnesses(&dir, "sextant-card-key"));
+        assert!(r.ok(), "{}", r.render());
         fs::remove_dir_all(&dir).unwrap();
     }
 
