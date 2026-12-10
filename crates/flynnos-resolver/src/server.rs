@@ -102,12 +102,33 @@ pub fn serve_tcp(l: TcpListener, shared: Shared) {
     }
 }
 
+/// Fill `buf` or fail, never running past `deadline`: each read waits at most
+/// 3 seconds and never longer than what is left of the connection's life, so
+/// a client sending one byte at a time cannot hold a slot past it.
+fn read_by(c: &mut TcpStream, buf: &mut [u8], deadline: Instant) -> std::io::Result<()> {
+    let mut got = 0;
+    while got < buf.len() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        c.set_read_timeout(Some(left.min(Duration::from_secs(3))))?;
+        match c.read(&mut buf[got..]) {
+            Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+            Ok(n) => got += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 fn tcp_conn(mut c: TcpStream, shared: &Shared) -> std::io::Result<()> {
     c.set_nonblocking(false)?;
-    c.set_read_timeout(Some(Duration::from_secs(3)))?;
     c.set_write_timeout(Some(Duration::from_secs(3)))?;
     let ip = c.peer_addr()?.ip();
     let born = Instant::now();
+    let deadline = born + TCP_LIFETIME;
     for i in 0..TCP_QUERIES {
         if born.elapsed() > TCP_LIFETIME || shared.stop.load(Ordering::Relaxed) {
             break;
@@ -117,7 +138,7 @@ fn tcp_conn(mut c: TcpStream, shared: &Shared) -> std::io::Result<()> {
             break;
         }
         let mut len = [0u8; 2];
-        if c.read_exact(&mut len).is_err() {
+        if read_by(&mut c, &mut len, deadline).is_err() {
             break; // closed, timed out or cut off
         }
         let n = u16::from_be_bytes(len) as usize;
@@ -125,7 +146,7 @@ fn tcp_conn(mut c: TcpStream, shared: &Shared) -> std::io::Result<()> {
             break;
         }
         let mut buf = [0u8; MAX_PACKET];
-        c.read_exact(&mut buf[..n])?;
+        read_by(&mut c, &mut buf[..n], deadline)?;
         if let Reply::Send(r) = answer(&shared.zone, &buf[..n]) {
             let mut out = Vec::with_capacity(r.len() + 2);
             out.extend_from_slice(&(r.len() as u16).to_be_bytes());

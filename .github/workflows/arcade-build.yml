@@ -163,6 +163,14 @@ jobs:
             n=$(grep -cxF -- "$d" "$u" || true)
             if [ "$n" != 1 ]; then echo "$u must have exactly one '$d' line (has $n)" >&2; exit 1; fi
           done
+          # no second capability line (systemd adds them up) and no Exec line that
+          # drops privilege checks with a leading + or !
+          if [ "$(grep -cE '^(AmbientCapabilities|CapabilityBoundingSet)=' "$u")" != 2 ]; then
+            echo "$u must have exactly one AmbientCapabilities and one CapabilityBoundingSet line" >&2; exit 1
+          fi
+          if grep -qE '^Exec[A-Za-z]*=[+!]' "$u"; then
+            echo "$u: an Exec line must not start with + or !" >&2; exit 1
+          fi
           # CAP_NET_BIND_SERVICE is named only in this unit: no other unit file grants it
           if grep -l 'CAP_NET_BIND_SERVICE' scripts/*.service | grep -qv 'flynnos-resolver.service'; then
             echo "only flynnos-resolver.service may hold CAP_NET_BIND_SERVICE" >&2; exit 1

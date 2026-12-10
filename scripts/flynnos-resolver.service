@@ -17,7 +17,11 @@
 [Unit]
 Description=FlynnOS: offline resolver for the Portal's own names
 Documentation=https://github.com/PlotNode-Field-Robotics/flynnos
-After=network.target
+# a start error (bad settings, the address not up yet) exits 1; the address
+# can be late at boot, so this one is retried, and the journal says why
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
 ConditionPathExists=/etc/flynnos/resolver.toml
 
 [Service]
@@ -29,9 +33,6 @@ LogNamespace=flynnos
 ExecStart=/usr/local/bin/flynnos-resolver run --config /etc/flynnos/resolver.toml
 Restart=on-failure
 RestartSec=5s
-# a start error (bad settings, the address not up yet) exits 1; the address
-# can be late at boot, so this one is retried, and the journal says why
-StartLimitIntervalSec=0
 
 # --- the one capability -------------------------------------------------
 AmbientCapabilities=CAP_NET_BIND_SERVICE

@@ -137,6 +137,16 @@ mkdir "$work/x"
 tar -xzf "$work/$tarball" -C "$work/x" --no-same-owner
 src="$work/x/$topdir"
 [ -d "$src" ] && [ ! -L "$src" ] || die "unexpected tarball layout"
+# a build older than the offline resolver does not ship it: leave it out of
+# every list below (check, .prev copy, install, rollback) and carry on
+for b in flynnos-resolver; do
+  if [ ! -e "$src/$b" ]; then
+    err "note: $b is not in this build; the installed one (if any) is left as it is"
+    kept=""
+    for k in $BINS; do [ "$k" = "$b" ] || kept="$kept $k"; done
+    BINS=${kept# }
+  fi
+done
 for b in $BINS VERSION libpdfium.so PDFIUM.sha256; do
   [ -f "$src/$b" ] && [ ! -L "$src/$b" ] || die "$b is missing or not a regular file in the tarball"
 done
@@ -316,6 +326,9 @@ else
     if sudo systemctl restart "$SERVICE" && wait_for plain_ok; then rollback_ok=1; fi
     if systemctl cat flynnos-periscope.service > /dev/null 2>&1; then
       sudo systemctl try-restart flynnos-periscope.service || err "note: flynnos-periscope.service did not restart"
+    fi
+    if systemctl cat flynnos-resolver.service > /dev/null 2>&1; then
+      sudo systemctl try-restart flynnos-resolver.service || err "note: flynnos-resolver.service did not restart"
     fi
     # the preview service runs the restored worker from its next start
     if systemctl cat flynnos-preview.service > /dev/null 2>&1; then

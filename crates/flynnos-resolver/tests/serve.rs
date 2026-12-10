@@ -116,3 +116,41 @@ fn tcp_answers_several_queries_and_closes_on_a_bad_length() {
     shared.stop.store(true, Ordering::Relaxed);
     h.join().unwrap();
 }
+
+#[test]
+fn tcp_slow_drip_is_cut_at_the_lifetime() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let shared = Shared::new(zone(), RateLimiter::new(1000, 1000));
+    let s = shared.clone();
+    let h = thread::spawn(move || serve_tcp(l, s));
+
+    // one byte every 2 seconds never finishes the length prefix and a query,
+    // yet each read is well inside the per-read limit
+    let mut c = TcpStream::connect(addr).unwrap();
+    c.set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let t = std::time::Instant::now();
+    let mut closed = false;
+    // a 200-byte query is announced (length 0x00c8); its bytes then come one
+    // at a time
+    let mut next = [0u8, 200].into_iter().chain(std::iter::repeat(0u8));
+    while t.elapsed() < Duration::from_secs(16) {
+        let _ = c.write_all(&[next.next().unwrap()]);
+        let mut b = [0u8; 1];
+        if let Ok(0) = c.read(&mut b) {
+            closed = true;
+            break;
+        }
+        thread::sleep(Duration::from_secs(2));
+    }
+    assert!(closed, "the server never closed the slow connection");
+    assert!(
+        t.elapsed() < Duration::from_secs(14),
+        "closed late: {:?}",
+        t.elapsed()
+    );
+
+    shared.stop.store(true, Ordering::Relaxed);
+    h.join().unwrap();
+}
