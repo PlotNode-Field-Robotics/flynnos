@@ -9,7 +9,7 @@ use flynnos_ui_core::Model;
 pub struct Item {
     /// The page folder: `mcp-tool`, `plan-op`, `registry`, `item-kind`,
     /// `status`, `link-type`, `cli`, `ui-action`, `ui-screen`, `ui-lens`,
-    /// `config-key`.
+    /// `config-key`, `web-screen`.
     pub kind: &'static str,
     pub id: String,
     /// One line for the page's `summary`.
@@ -96,6 +96,7 @@ pub fn collect() -> Vec<Item> {
     cli(&mut v);
     ui(&mut v);
     config(&mut v);
+    web_screens(&mut v);
     v.sort_by_key(Item::key);
     let mut seen = std::collections::BTreeSet::new();
     for i in &v {
@@ -434,6 +435,63 @@ fn ui(v: &mut Vec<Item>) {
             id.clone(),
             format!("UI lens `{id}`"),
             format!("lens {id} registers {}", parts.join(",")),
+        ));
+    }
+}
+
+/// The Portal web app's screens (`web/src/lib/router.svelte.ts`, `PATHS`):
+/// id, address, one line. A test (`tests/web_screens.rs`) keeps this list true
+/// to the router, so a new screen cannot ship without a line here and a page.
+pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
+    (
+        "home",
+        "/",
+        "Home: the state of the door and of your sign-in",
+    ),
+    (
+        "search",
+        "/search",
+        "Search: a shell until the data routes exist",
+    ),
+    (
+        "capture",
+        "/capture",
+        "Capture: a shell until the data routes exist",
+    ),
+    (
+        "assets",
+        "/assets",
+        "Assets: a shell until the data routes exist",
+    ),
+    (
+        "more",
+        "/more",
+        "More: this build, install, and the way to Security",
+    ),
+    (
+        "signin",
+        "/signin",
+        "Sign in with a passkey (Face ID or Touch ID), no name typed",
+    ),
+    (
+        "enrol",
+        "/enrol",
+        "Make a passkey from a one-time link in the address",
+    ),
+    (
+        "security",
+        "/security",
+        "Passkeys, signed-in devices and agent tokens; revoke; sign out",
+    ),
+];
+
+fn web_screens(v: &mut Vec<Item>) {
+    for (id, path, what) in WEB_SCREENS {
+        v.push(Item::new(
+            "web-screen",
+            *id,
+            *what,
+            format!("web-screen {id} path={path} what={what}"),
         ));
     }
 }

@@ -1,0 +1,127 @@
+# Portal style guide for agents
+
+This is the guide for `web/` (the Portal app). It started as the guide of the
+iPhone trial (`trials/svelte-iphone/STYLE.md`, F-071 passed it) and now lives
+here, with the touch rule below added.
+
+Every agent brief that touches front-end code loads this file. It is short on
+purpose. The compiler and `svelte-check --fail-on-warnings` enforce most of it;
+the rest is review.
+
+## Project setup (do not change without a decision)
+
+- Svelte 5, plain Vite single-page app. No SvelteKit.
+- `compilerOptions.runes: true` for the whole project. Legacy syntax is a build
+  error, so do not "fix" it by turning runes off.
+- TypeScript is pinned (svelte-check crashed on one release). Do not bump it
+  inside a feature change.
+- The CSP has no `unsafe-inline`. See "CSP" below before adding any styling or
+  library.
+
+## Runes only
+
+- State: `let x = $state(0)`. Big read-only data: `$state.raw`.
+- Computed values: `$derived(expr)` or `$derived.by(() => ...)`. Never an
+  `$effect` that assigns to state to compute something.
+- `$effect` is only for talking to things outside Svelte: the DOM, timers,
+  subscriptions, scrolling, network. Always return the cleanup.
+- Props: `let { a, b = 1, children }: Props = $props();` with a `Props` type.
+  Two-way props use `$bindable()` and are rare.
+- No `export let`, no `$:`, no `$$props`, no `$$restProps`.
+
+## Events, slots, stores
+
+- Events are plain attributes: `onclick={...}`, `oninput={...}`. Never
+  `on:click`. Components take callback props (`onclose`), never
+  `createEventDispatcher`.
+- Content comes in as snippets: `{#snippet row(item)}...{/snippet}` and
+  `{@render children()}`. Never `<slot>`.
+- No stores. No `writable`, `readable`, `derived`, `$store` auto-subscription.
+  Shared state is a class or object with `$state` fields in a `.svelte.ts` file
+  (see `src/lib/router.svelte.ts`).
+- Lists are keyed: `{#each items as item (item.id)}`.
+
+## Structured data
+
+- `$state` values are proxies. Call `$state.snapshot(value)` before handing them
+  to `structuredClone`, IndexedDB, `postMessage` or `JSON` consumers that care.
+- Never mutate props. Copy, or ask the parent through a callback.
+
+## Accessibility
+
+- Use real elements: `button`, `a`, `input`, `ul`. A clickable `div` is a bug.
+- Anything draggable also works from the keyboard and says what happened in a
+  live region (see `src/views/Board.svelte`).
+- Every gesture has a button alternative (the sheet has a Close button).
+- Every keyboard shortcut has a visible touch control: see "Touch first".
+- Targets are at least 44 by 44 CSS px. Inputs are at least 16px font so iOS
+  does not zoom.
+- Dialogs are the native `<dialog>` (see `src/lib/Sheet.svelte` and
+  `src/lib/Palette.svelte`): focus stays inside, Escape closes, the page behind
+  is inert. Do not hand-roll a modal. A new component library needs a reason in
+  `DEPENDENCIES.md`.
+- Never silence a Svelte a11y warning without a comment saying why.
+
+## CSP (`script-src 'self'; style-src 'self'; ...`)
+
+- No `<style>` created at runtime, no static `style="..."` in markup, no
+  `eval`, no `new Function`, no inline scripts, no CDN.
+- Dynamic styles go through CSSOM: the `style:prop={value}` directive or
+  `el.style.x = ...`. Both are allowed. A string `style="..."` in a template is
+  parsed from HTML and blocked.
+- Libraries that inject `<style>` (CodeMirror) go in a shadow root so they use
+  constructed stylesheets. Check any new library: build, open it in Chromium,
+  look for `securitypolicyviolation`. The Playwright tour fails on one.
+
+## Touch first (FT-455, F-071)
+
+The Portal is used mostly on an iPhone. A keyboard shortcut is a desktop extra,
+never the only way to do something.
+
+- **The rule.** Every action reachable by a keyboard shortcut also has a visible
+  touch control on a phone. No hotkey-only actions. Do not use a hotkey as the
+  design; use buttons (or a long-press that also has a button).
+- **Declare it once.** An action is declared in one place, with its shortcut and
+  where its touch control is: `registerAction({ id, label, shortcut?, touch, run })`
+  from `src/lib/actions.svelte.ts`. `touch` is required, so a shortcut cannot be
+  added without saying where the control is:
+  - `touch: 'button'`: a visible button marked `data-action="<id>"`. Put it on
+    the screen with `<Toolbar ids={[...]} label="..." />` (the shared row of
+    action buttons), or on a nav link. Screen-level actions are registered when
+    the screen mounts (`onMount`, return the cleanup) so they exist only while
+    shown.
+  - `touch: 'palette'`: for rare, screen-wide actions. The visible **Commands**
+    button (top right of every signed-in screen) opens the palette, which lists
+    every action. Use it for a thing that does not need a button of its own.
+  - Global actions live in `src/lib/globalActions.ts`.
+- **The palette is a button, not a key.** `mod+k` opens it on a desktop; the
+  Commands button opens it by touch. Do not add a second way that is only a key.
+- **Targets.** Every control is at least 44 by 44 CSS px, has a visible text or
+  an `aria-label`, and is not covered by the bottom bar or a sheet. Shortcut
+  hints (`<kbd class="kbd">`) are hidden on devices with no hover, so a phone
+  never reads "press g then h".
+- **The check.** `e2e/touch.phone.spec.ts` runs at 390 px on Chromium and WebKit.
+  It reads the declared list from the page (`window.__flynnActions`) and, for
+  every action on every screen, fails when its control is not on screen, is too
+  small, has no name, is covered, or (for `palette`) is not listed. When you add
+  a screen, add its route to `ROUTES` in that file.
+- **What blocks.** The UI gate blocks only a crash, a refusal by ARCADE caused by
+  what the UI sent, or a CSP violation (RL-44). The touch check is a review rule
+  and a normal e2e test, so a missing control fails the PR's own tests.
+- **Editor screens (future).** Undo, redo and formatting are buttons in the
+  screen's toolbar, as actions with a shortcut and `touch: 'button'`. The trial's
+  note editor is not ported yet; when it is, it follows this section.
+
+## Size and speed
+
+- Every view and every heavy library is a dynamic `import()` chunk. Only the
+  shell and the first screen load first.
+- Long lists are virtualised (the trial's `VirtualList.svelte` is the model).
+- New dependency: add its reason to `DEPENDENCIES.md` in the same
+  change, pin the exact version, and keep `package-lock.json` committed.
+- Install with `npm ci --ignore-scripts`. No package may need an install script.
+
+## Before you push
+
+`npm run check`, `npm run lint`, `npm run build`. Tests run on GitHub, not
+locally.

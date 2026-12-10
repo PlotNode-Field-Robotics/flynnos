@@ -1,4 +1,5 @@
 import { test as base, expect, type Page } from '@playwright/test';
+import { mockApi, newState, type MockState } from './mockapi';
 
 // Every test runs with a CSP-violation recorder. A violation of the page rules
 // is a crash-class failure (F-065.6, RL-44): the test fails at the end of the
@@ -41,9 +42,13 @@ export const test = base.extend<{ csp: string[] }>({
 
 export { expect };
 
-/** Go to the app and open the empty shell past the sign-in screen. */
-export async function openShell(page: Page, path = '/') {
+/**
+ * Go to the app as a signed-in person: the auth API is mocked (mockapi.ts) and
+ * says "signed in". Returns the mock's state.
+ */
+export async function openShell(page: Page, path = '/', over: Partial<MockState> = {}) {
+  const state = await mockApi(page, newState({ signedIn: true, ...over }));
   await page.goto(path);
-  await page.getByRole('button', { name: 'Open the empty shell' }).click();
   await expect(page.getByRole('main')).toBeVisible();
+  return state;
 }
