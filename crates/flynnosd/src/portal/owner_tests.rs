@@ -1,0 +1,295 @@
+//! FT-466 end to end below the HTTP layer: a real Portal sign-in and step-up
+//! (the software authenticator stands in for Face ID), the real runner and
+//! TRON with the default plugins. Synthetic data only.
+
+use super::*;
+use disc_store_file::MemStore;
+use flynnos_auth::portal_session::{
+    AssertionAnswer, LinkKind, OwnerPath, Portal, PortalConfig, PortalPrincipal, PortalState,
+    RegistrationAnswer, RequestCreds,
+};
+use flynnos_items::store::{CounterRng, ManualClock};
+use flynnos_platform::HomeZone;
+use flynnos_tron::{Tron, TronConfig};
+use flynnos_webauthn::synth::{Authenticator, Fmt};
+use flynnos_webauthn::{RelyingParty, b64};
+
+const NOW: i64 = 1_800_000_000_000;
+const ADDR: &str = "192.0.2.10";
+
+fn rp() -> RelyingParty {
+    RelyingParty::new("portal.example.test", "https://portal.example.test").unwrap()
+}
+
+struct Rig {
+    cmds: TronCommands<MemStore>,
+    portal: Portal,
+    st: PortalState,
+    rng: flynnos_auth::CounterRng,
+    phone: Authenticator,
+    me: PortalPrincipal,
+}
+
+fn rig() -> Rig {
+    let tron = Tron::boot(
+        MemStore::new(),
+        flynnos_mcp::default_plugins(&HomeZone::default()).unwrap(),
+        TronConfig::default(),
+        Arc::new(ManualClock::new(NOW)),
+        Arc::new(CounterRng::default()),
+    )
+    .unwrap();
+    let core = Core::new(
+        Arc::new(tron),
+        flynnos_mcp::Config {
+            read_only: false,
+            human: false,
+            default_actor: None,
+            time_zone: HomeZone::default(),
+        },
+    );
+    let mut portal = Portal::new(
+        PortalConfig::new(rp()),
+        &flynnos_auth::CounterRng::default(),
+    );
+    let mut st = PortalState::default();
+    let rng = flynnos_auth::CounterRng::default();
+    let phone = Authenticator::ed25519(1, b"phone-credential-id-0001");
+    let link = portal
+        .mint_enrol_link(
+            &OwnerPath::from_local_owner_cli(),
+            &mut st,
+            &rng,
+            LinkKind::First,
+            false,
+            NOW,
+        )
+        .unwrap();
+    let i = portal.begin_enrol(&st, &link, &rng, NOW, ADDR).unwrap();
+    let r = phone.register(&rp(), &b64::decode(&i.challenge_b64).unwrap(), Fmt::None);
+    let signed = portal
+        .finish_enrol(
+            &mut st,
+            &link,
+            &RegistrationAnswer {
+                challenge_id: &i.id,
+                client_data_json: &r.client_data_json,
+                attestation_object: &r.attestation_object,
+            },
+            "test phone",
+            &rng,
+            NOW,
+            ADDR,
+        )
+        .unwrap();
+    let cookie = signed.set_cookie().split(';').next().unwrap().to_string();
+    let me = portal
+        .authenticate(
+            &st,
+            &RequestCreds {
+                cookie: Some(&cookie),
+                authorization: None,
+            },
+            NOW,
+        )
+        .unwrap()
+        .principal;
+    Rig {
+        cmds: TronCommands {
+            core: Arc::new(core),
+        },
+        portal,
+        st,
+        rng,
+        phone,
+        me,
+    }
+}
+
+impl Rig {
+    fn stamp(&self) -> Stamp {
+        Stamp::new(WhoPrincipal::Portal(self.me.clone()), None)
+    }
+
+    fn cred(&self) -> String {
+        Portal::session_credential(&self.st, &self.me).unwrap()
+    }
+
+    fn env(&self, ops: Value) -> CommandEnvelope {
+        let body = json!({"v": 1, "mode": "plan", "ops": ops, "idempotency_key": "k-own-plan-1"});
+        CommandEnvelope::parse(body.to_string().as_bytes()).unwrap()
+    }
+
+    /// The passkey check for `action`, as the browser and authenticator do.
+    fn step_up(&mut self, action: &str) -> StepUp {
+        let i = self
+            .portal
+            .begin_step_up(&self.st, &self.me, action, &self.rng, NOW, ADDR)
+            .unwrap();
+        let x = self
+            .phone
+            .assert(&rp(), &b64::decode(&i.challenge_b64).unwrap());
+        self.portal
+            .finish_step_up(
+                &mut self.st,
+                &self.me,
+                action,
+                &AssertionAnswer {
+                    challenge_id: &i.id,
+                    credential_id: &x.credential_id,
+                    authenticator_data: &x.authenticator_data,
+                    client_data_json: &x.client_data_json,
+                    signature: &x.signature,
+                },
+                NOW,
+                ADDR,
+            )
+            .unwrap()
+    }
+
+    fn apply(&self, proof: &StepUp, plan_id: &str, key: &str) -> CommandReply {
+        self.cmds
+            .owner_apply_as("flynn", self.me.session_id(), proof, plan_id, key, NOW)
+    }
+}
+
+/// An asset an agent imported and guessed at 0.5; its id.
+fn guessed(t: &Rig, ext: &str) -> String {
+    let tron = &t.cmds.core.tron;
+    let agent = Principal::mcp("desk-a", "desk-a-s1");
+    let ops = json!([{"op":"import_asset","source":"eero","external_id":ext,"fields":{"name":"Test phone"}}]);
+    let p = tron.plan(&agent, &ops, None).unwrap();
+    tron.apply(&agent, p.n, &format!("k-imp-{ext}")).unwrap();
+    let id = tron.reader().read(|v, _| {
+        v.items
+            .values()
+            .filter(|i| i.kind == "asset")
+            .map(|i| flynnos_items::ids::display(i.id))
+            .next_back()
+            .unwrap()
+    });
+    let ops = json!([{"op":"assess","id":id,"confidence":0.5,"reason":"a guess"}]);
+    let p = tron.plan(&agent, &ops, None).unwrap();
+    tron.apply(&agent, p.n, &format!("k-as-{ext}")).unwrap();
+    id
+}
+
+fn confirm_of(t: &Rig, id: &str) -> Value {
+    let n = flynnos_items::plan::parse_id(&**t.cmds.core.tron.reader().schema(), id).unwrap();
+    t.cmds
+        .core
+        .tron
+        .reader()
+        .read(|v, _| v.items[&n].fields["confirm"].clone())
+}
+
+#[test]
+fn a_fresh_passkey_confirms_a_guessed_asset_as_flynn_on_the_web() {
+    let mut t = rig();
+    let id = guessed(&t, "cl-1");
+    // as a person the confirm is refused (AS-002)
+    let human = t.cmds.run_as(
+        "flynn",
+        &format!("portal:{}", t.me.session_id()),
+        t.env(json!([{"op":"confirm","id":id}])),
+    );
+    assert_eq!(
+        human.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        human.body
+    );
+
+    let planned = t
+        .cmds
+        .owner_plan(
+            &t.stamp(),
+            &t.cred(),
+            t.env(json!([{"op":"confirm","id":id}])),
+        )
+        .unwrap_or_else(|r| panic!("{}", r.body));
+    let plan_id = planned.reply.body["plan_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        confirm_of(&t, &id),
+        json!("unconfirmed"),
+        "a plan writes nothing"
+    );
+    assert_eq!(
+        t.cmds
+            .owner_action(&t.stamp(), &t.cred(), &plan_id)
+            .as_deref(),
+        Some(planned.action.as_str())
+    );
+    let proof = t.step_up(&planned.action);
+    let r = t.apply(&proof, &plan_id, "k-own-apply-1");
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(confirm_of(&t, &id), json!("confirmed"));
+    let blob = t.cmds.core.tron.reader().read(|v, _| {
+        v.journal
+            .values()
+            .rfind(|j| j.blob.get("key").and_then(Value::as_str) == Some("k-own-apply-1"))
+            .unwrap()
+            .blob
+            .clone()
+    });
+    assert_eq!(blob["role"], "owner");
+    assert_eq!(blob["channel"], "web");
+    assert_eq!(blob["credential"], t.cred());
+}
+
+#[test]
+fn a_step_up_for_one_plan_does_not_apply_another_and_is_not_kept() {
+    let mut t = rig();
+    let a = guessed(&t, "cl-1");
+    let b = guessed(&t, "cl-2");
+    let pa = t
+        .cmds
+        .owner_plan(
+            &t.stamp(),
+            &t.cred(),
+            t.env(json!([{"op":"confirm","id":a}])),
+        )
+        .unwrap_or_else(|r| panic!("{}", r.body));
+    let pb = t
+        .cmds
+        .owner_plan(
+            &t.stamp(),
+            &t.cred(),
+            t.env(json!([{"op":"confirm","id":b}])),
+        )
+        .unwrap_or_else(|r| panic!("{}", r.body));
+    assert_ne!(pa.action, pb.action);
+    let proof = t.step_up(&pa.action);
+    let id_b = pb.reply.body["plan_id"].as_str().unwrap().to_string();
+    let r = t.apply(&proof, &id_b, "k-own-apply-b");
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    assert_eq!(confirm_of(&t, &b), json!("unconfirmed"));
+    // a late proof is refused too
+    let id_a = pa.reply.body["plan_id"].as_str().unwrap().to_string();
+    let late = t.cmds.owner_apply_as(
+        "flynn",
+        t.me.session_id(),
+        &proof,
+        &id_a,
+        "k-own-apply-a",
+        NOW + flynnos_auth::portal_session::STEP_UP_TTL_MS + 1,
+    );
+    assert_eq!(late.status, StatusCode::FORBIDDEN);
+    assert_eq!(confirm_of(&t, &a), json!("unconfirmed"));
+}
+
+#[test]
+fn a_step_up_plans_only_its_two_actions() {
+    let t = rig();
+    let r = t
+        .cmds
+        .owner_plan(
+            &t.stamp(),
+            &t.cred(),
+            t.env(json!([{"op":"capture","subject":"not a step-up action"}])),
+        )
+        .err()
+        .expect("refused");
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
+    assert!(r.body.to_string().contains("not_permitted"), "{}", r.body);
+}

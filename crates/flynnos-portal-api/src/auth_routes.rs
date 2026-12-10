@@ -53,12 +53,12 @@ const USER_HANDLE: &[u8] = b"flynn-owner";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct AssertionBody {
-    challenge_id: String,
-    credential_id: String,
-    authenticator_data: String,
-    client_data_json: String,
-    signature: String,
+pub(crate) struct AssertionBody {
+    pub(crate) challenge_id: String,
+    pub(crate) credential_id: String,
+    pub(crate) authenticator_data: String,
+    pub(crate) client_data_json: String,
+    pub(crate) signature: String,
 }
 
 #[derive(Deserialize)]
@@ -94,7 +94,7 @@ struct IdBody {
     id: String,
 }
 
-fn bad(code: &str) -> Response {
+pub(crate) fn bad(code: &str) -> Response {
     reply(StatusCode::BAD_REQUEST, json!({"error": code}))
 }
 
@@ -108,7 +108,7 @@ fn unavailable() -> Response {
 /// The real client address as the rate-limit key: the typed peer (a missing
 /// one is treated as a non-proxy address, so a header can never choose the
 /// key) and Caddy's whole `X-Forwarded-For`, several header lines joined.
-fn addr_key(headers: &HeaderMap, peer: Option<PeerAddr>) -> String {
+pub(crate) fn addr_key(headers: &HeaderMap, peer: Option<PeerAddr>) -> String {
     let peer = peer.map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |p| p.0);
     let lines: Vec<&str> = headers
         .get_all("x-forwarded-for")
@@ -119,7 +119,10 @@ fn addr_key(headers: &HeaderMap, peer: Option<PeerAddr>) -> String {
     client_key(peer, xff.as_deref())
 }
 
-async fn read_json<T: DeserializeOwned>(headers: &HeaderMap, body: Body) -> Result<T, Response> {
+pub(crate) async fn read_json<T: DeserializeOwned>(
+    headers: &HeaderMap,
+    body: Body,
+) -> Result<T, Response> {
     let json = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -144,7 +147,7 @@ async fn read_json<T: DeserializeOwned>(headers: &HeaderMap, body: Body) -> Resu
     serde_json::from_slice(&bytes).map_err(|_| bad("bad_request"))
 }
 
-fn bytes(s: &str) -> Result<Vec<u8>, Response> {
+pub(crate) fn bytes(s: &str) -> Result<Vec<u8>, Response> {
     b64::decode(s).ok_or_else(|| bad("bad_request"))
 }
 
@@ -163,7 +166,7 @@ fn cred_list(ids: &[String]) -> Vec<Value> {
 /// about whether a passkey exists. The browser offers the discoverable
 /// passkeys for this site and the server finds the credential by the id the
 /// answer carries. A re-check is for a signed-in session, so it lists.
-fn request_options(a: &PortalAuth, st: &Started, list: bool) -> Value {
+pub(crate) fn request_options(a: &PortalAuth, st: &Started, list: bool) -> Value {
     let allow = if list {
         cred_list(&st.credential_ids)
     } else {
@@ -213,7 +216,7 @@ fn creation_options(a: &PortalAuth, st: &Started) -> Value {
 
 // ------------------------------------------------------------ the errors
 
-fn fail(e: AuthError, registering: bool) -> Response {
+pub(crate) fn fail(e: AuthError, registering: bool) -> Response {
     let (status, code) = match e {
         AuthError::Unavailable => return unavailable(),
         AuthError::Portal(PortalError::RateLimited(wait)) => {

@@ -1305,6 +1305,7 @@ dependencies = [
  "flynnos-sextant",
  "flynnos-tickets",
  "flynnos-tron",
+ "flynnos-webauthn",
  "flynnosd",
  "iotower",
  "recognizer",

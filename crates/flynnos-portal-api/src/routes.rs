@@ -275,6 +275,9 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/home/health", any(crate::home::health))
         // the item page (stage 5): one item, same gate, read only
         .route("/api/v1/items/{id}", any(crate::item::item))
+        // the owner step-up (FT-466): a fresh passkey for one planned action
+        .route("/api/v1/owner/begin", any(crate::owner::begin))
+        .route("/api/v1/owner/finish", any(crate::owner::finish))
         .route("/api/v1", any(gated_unknown))
         .route("/api/v1/{*rest}", any(api_rest))
         .route("/events", get(events))

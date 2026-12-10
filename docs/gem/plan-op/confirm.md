@@ -17,6 +17,8 @@ Anyone but the owner may confirm only an asset whose own assessment is 0.9 or mo
 
 The assessment must have been written by the owner, an agent or a person; a connector can never assess or confirm (CLU `AS-007`).
 
+On the Portal a signed-in session is a person, not the owner, so it too waits below 0.9. A fresh passkey check (Face ID / Touch ID) for that one confirm counts as Flynn (FT-466): the Portal plans it on `/api/v1/owner/begin`, asks for the passkey with the challenge bound to that plan, and applies it on `/api/v1/owner/finish` as the owner on the web. The check lives five minutes, works once, and approves only the plan it was made for. The write records role `owner`, channel `web` and the passkey's credential id. That step-up can run only this `confirm` of an asset and `undo` of a change an agent made; every other op, including the records `confirm`, is refused (`not_permitted`).
+
 **Records (rules and instructions).** Only the owner confirms a proposed rule or instruction. It becomes `live` (or `confirmed` when it goes live at the switch), gets `confirmed_hash` (`c-` and 8 hex of its content) and the label `owner_confirmed`, and may quote the owner's yes in `note`.
 
 `{"op":"confirm","id":"RL-12","note":"chat: \"yes\""}`

@@ -30,7 +30,7 @@ use flynnos_auth::portal_session::DAY_MS;
 use flynnos_auth::portal_session::security::{self, SecurityPage};
 use flynnos_auth::portal_session::{
     AssertionAnswer, LinkKind, OwnerPath, Portal, PortalConfig, PortalError, PortalPrincipal,
-    PortalState, PortalStore, REAUTH_FRESH_MS, RegistrationAnswer, RequestCreds, SignedIn,
+    PortalState, PortalStore, REAUTH_FRESH_MS, RegistrationAnswer, RequestCreds, SignedIn, StepUp,
     portal_cookie,
 };
 use flynnos_auth::store::StoreError;
@@ -331,6 +331,63 @@ impl PortalAuth {
                 Err(e)
             }
         }
+    }
+
+    // ------------------------------------------------- step-up (FT-466)
+
+    /// The credential id of the passkey `who` signed in with: the one a
+    /// step-up offers and accepts.
+    pub fn step_up_credential(&self, who: &PortalPrincipal) -> Result<String, AuthError> {
+        let st = self.read()?;
+        Portal::session_credential(&st, who)
+            .ok_or(AuthError::Portal(PortalError::NeedsExistingPasskey))
+    }
+
+    /// Start a step-up for the action digest `action` (TRON's, for a plan
+    /// this session just made). Only the session's own passkey is offered.
+    pub fn step_up_begin(
+        &self,
+        who: &PortalPrincipal,
+        action: &str,
+        addr: &str,
+    ) -> Result<Started, AuthError> {
+        let st = self.read()?;
+        let issued =
+            lock(&self.portal).begin_step_up(&st, who, action, &*self.rng, self.now(), addr)?;
+        Ok(Started {
+            issued,
+            credential_ids: Portal::session_credential(&st, who).into_iter().collect(),
+        })
+    }
+
+    /// Check a step-up answer for `action`. The proof goes straight back to
+    /// the caller, which uses it at once for that one action; nothing is
+    /// kept here.
+    pub fn step_up_finish(
+        &self,
+        who: &PortalPrincipal,
+        action: &str,
+        a: &AssertionAnswer<'_>,
+        addr: &str,
+    ) -> Result<StepUp, AuthError> {
+        let now = self.now();
+        let r = {
+            let mut p = lock(&self.portal);
+            self.update(|st| p.finish_step_up(st, who, action, a, now, addr))
+        };
+        match &r {
+            Ok(_) => self.note("step_up", &format!("session={}", who.session_id())),
+            Err(AuthError::Portal(pe)) => {
+                self.note("step_up_failed", &format!("{} from={addr}", pe.code()));
+            }
+            Err(AuthError::Unavailable) => {}
+        }
+        r
+    }
+
+    /// The time the step-up checks use (the highest clock reading so far).
+    pub fn now_ms(&self) -> i64 {
+        self.now()
     }
 
     pub fn add_begin(&self, who: &PortalPrincipal, addr: &str) -> Result<Started, AuthError> {
