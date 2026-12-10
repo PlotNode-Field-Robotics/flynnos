@@ -325,8 +325,16 @@ pub fn start(
     state = state.with_tiles(Arc::new(crate::ha_read::TileView(Arc::clone(&rt.tiles))));
     // the registry (stage 5): kinds, fields and views as data. A data fault
     // is a log line and no route (501), never a daemon that will not start.
-    match crate::portal_registry::StoreRegistry::new(&**rt.tron.reader().schema()) {
-        Ok(r) => state = state.with_registry(Arc::new(r)),
+    match crate::portal_registry::StoreRegistry::lenient(&**rt.tron.reader().schema()) {
+        Ok((r, skipped)) => {
+            if !skipped.is_empty() {
+                logging::warn(
+                    "portal registry skipped kinds the schema does not have",
+                    &[("kinds", &skipped.join(","))],
+                );
+            }
+            state = state.with_registry(Arc::new(r));
+        }
         Err(e) => logging::warn("portal registry is off", &[("reason", &e)]),
     }
     // sign-in, when a host names it; otherwise DenyAll stays the gate

@@ -16,7 +16,9 @@
     cellText,
     choices,
     defaultView,
+    basicRegistry,
     fetchRegistry,
+    savedRegistry,
     itemHref,
     shape,
     type ColumnDef,
@@ -29,8 +31,13 @@
   const RESERVED = new Set(['kind', 'view', 'sort', 'dir', 'q']);
   const start = new URLSearchParams(location.search);
 
-  let reg = $state<Registry | null>(null);
-  let phase = $state<'loading' | 'ready' | 'unavailable' | 'offline'>('loading');
+  // The registry the server sent, or (when it did not answer) the last good
+  // one kept on this device, or plain views over the index's own columns.
+  // Rows come from the index, so the screen draws either way.
+  let fetched = $state<Registry | null>(null);
+  let failed = $state(false);
+  let phase = $state<'loading' | 'ready'>('loading');
+  const saved = savedRegistry();
   let kindName = $state(start.get('kind') ?? '');
   let viewId = $state(start.get('view') ?? '');
   let q = $state(start.get('q') ?? '');
@@ -46,14 +53,14 @@
     ctl = new AbortController();
     phase = 'loading';
     try {
-      reg = await fetchRegistry(ctl.signal);
-      phase = 'ready';
-    } catch (e) {
+      fetched = await fetchRegistry(ctl.signal);
+      failed = false;
+    } catch {
       if (ctl.signal.aborted) return;
-      // a network failure is "cannot reach"; a refusal, a 501 or a shape we
-      // cannot read means the server has no registry for us
-      phase = e instanceof TypeError ? 'offline' : 'unavailable';
+      // a network failure, a refusal, a 501 or a shape we cannot read
+      failed = true;
     }
+    phase = 'ready';
   }
 
   onMount(() => {
@@ -66,6 +73,13 @@
     void localIndex.version;
     return allItems();
   });
+
+  const reg = $derived.by((): Registry | null => {
+    if (fetched) return fetched;
+    if (!failed) return null;
+    return saved ?? basicRegistry([...new Set(items.map((i) => i.kind))]);
+  });
+  const source = $derived(fetched ? 'server' : failed ? (saved ? 'saved' : 'basic') : null);
 
   const counts = $derived.by(() => {
     const m: Record<string, number> = {};
@@ -86,17 +100,29 @@
     if (!kind) return null;
     return kind.views.find((v) => v.id === viewId) ?? defaultView(kind);
   });
-  const sort = $derived<SortSpec | null>(sortOver ?? view?.sort ?? null);
 
   const colOf = (name: string): ColumnDef | undefined => reg?.columns.find((c) => c.name === name);
   const filterCols = $derived((view?.filters ?? []).map(colOf).filter((c): c is ColumnDef => c !== undefined));
   const sortCols = $derived((view?.columns ?? []).map(colOf).filter((c): c is ColumnDef => c !== undefined && c.sort));
 
+  // Only a sort the view can offer applies (a stale address cannot sort by
+  // something the view does not list), and only a filter value that is one of
+  // the choices (a value nothing has matches nothing and hides the page).
+  const sort = $derived.by((): SortSpec | null => {
+    const ok = (s: SortSpec | null | undefined) =>
+      s && (sortCols.some((c) => c.name === s.column) || s.column === view?.sort?.column) ? s : null;
+    return ok(sortOver) ?? ok(view?.sort);
+  });
   const active = $derived.by(() => {
     const f: Record<string, string> = {};
-    for (const c of filterCols) f[c.name] = filters[c.name] ?? '';
+    for (const c of filterCols) {
+      const v = filters[c.name] ?? '';
+      f[c.name] = v !== '' && kind && choices(items, kind.name, c.name).includes(v) ? v : '';
+    }
     return f;
   });
+  /** Changes when the rows are a different set (not when the index refreshes): the list starts at the top. */
+  const resetKey = $derived(`${kind?.name}|${view?.id}|${q}|${JSON.stringify(active)}`);
   const total = $derived(kind ? (counts[kind.name] ?? 0) : 0);
   const rows = $derived(kind ? shape(items, { kind: kind.name, q, filters: active, sort }) : []);
   const narrowed = $derived(q.trim() !== '' || Object.values(active).some((v) => v !== ''));
@@ -109,12 +135,12 @@
     const p = new URLSearchParams();
     p.set('kind', kind.name);
     if (view.id !== defaultView(kind).id) p.set('view', view.id);
-    if (sortOver) {
+    if (sortOver && sort?.column === sortOver.column) {
       p.set('sort', sortOver.column);
       p.set('dir', sortOver.dir);
     }
     if (q.trim()) p.set('q', q.trim());
-    for (const c of filterCols) if (active[c.name]) p.set(c.name, active[c.name]!);
+    for (const c of filterCols) if (filters[c.name]) p.set(c.name, filters[c.name]!);
     history.replaceState(null, '', `${location.pathname}?${p.toString()}`);
   });
 
@@ -172,12 +198,15 @@
 
   {#if phase === 'loading'}
     <p class="note" role="status">Loading the views</p>
-  {:else if phase === 'offline'}
-    <Empty title="Cannot reach the server" why="The views are drawn from what the server says exists, and it did not answer. Check the connection and try again." />
+  {:else if !reg || !kind || !view}
+    <Empty title="Nothing to show yet" why="The server sent no views and this device holds no items to draw plain ones from. It fills when the server answers." />
     <div><button class="btn" type="button" onclick={() => void load()}>Try again</button></div>
-  {:else if phase === 'unavailable' || !reg || !kind || !view}
-    <Empty title="Views are not available" why="The server did not send a registry of kinds and views, so there is nothing to draw from yet." />
   {:else}
+    {#if source === 'saved'}
+      <p class="note" role="status" data-views-source="saved">The server did not answer, so these are the views last saved on this device.</p>
+    {:else if source === 'basic'}
+      <p class="note" role="status" data-views-source="basic">The server sent no views, so these are plain ones made from the items on this device.</p>
+    {/if}
     <div class="controls">
       <label class="field">
         <span>Kind</span>
@@ -204,7 +233,7 @@
       {#each filterCols as c (c.name)}
         <label class="field">
           <span>{c.label}</span>
-          <select value={filters[c.name] ?? ''} onchange={(e) => (filters[c.name] = e.currentTarget.value)}>
+          <select value={active[c.name] ?? ''} onchange={(e) => (filters[c.name] = e.currentTarget.value)}>
             <option value="">All</option>
             {#each choices(items, kind.name, c.name) as v (v)}
               <option value={v}>{v}</option>
@@ -247,9 +276,9 @@
     {:else}
       <div class="box">
         {#if view.layout === 'table'}
-          <VirtualRows layout="table" items={rows} rowHeight={48} {label} itemKey={(i) => i.id} columns={template} {minWidth} header={tableHead} row={tableRow} />
+          <VirtualRows layout="table" items={rows} {resetKey} rowHeight={48} {label} itemKey={(i) => i.id} columns={template} {minWidth} header={tableHead} row={tableRow} />
         {:else}
-          <VirtualRows layout="list" items={rows} rowHeight={64} {label} itemKey={(i) => i.id} row={listRow} />
+          <VirtualRows layout="list" items={rows} {resetKey} rowHeight={64} {label} itemKey={(i) => i.id} row={listRow} />
         {/if}
       </div>
     {/if}

@@ -15,7 +15,9 @@ Rows are rows of the item index kept on this device (see `web-screen/search`): i
 
 Controls (all 44 px or bigger): the kind, the layout buttons, a text box that narrows by words in the id, title, status or tags, a filter for each filterable column the view lists (status, tags; the choices are the values present), and a sort column with an A to Z / Z to A button. In the table the column headings sort too. Long lists are windowed: only the rows on screen are in the page, so thousands of rows stay light. The choices are kept in the address (`?kind=`, `view`, `sort`, `dir`, `q`, and one parameter per filter), so a link or a reload comes back to the same view.
 
-Empty states say why: the registry is not available (the server sent none), the server cannot be reached, no items of that kind are on this device yet, or nothing matches the words and filters (with a Clear button). Sample rows are never shown (RL-16).
+The last good registry is kept on this device (browser storage; it describes kinds and views only, no item data) and used when the server does not answer, with a note saying so. If there is no saved copy either, plain views (a list and a table over the index's own columns, one per kind found in the index) are used, with a note, so rows still show. A sort or filter value in the address that the view cannot offer is ignored. The list keeps its scroll place when the index refreshes in the background and returns to the top only when the kind, layout, filters or words change.
+
+Empty states say why: there is nothing to draw (no registry and no items on this device), no items of that kind are on this device yet, or nothing matches the words and filters (with a Clear button). Sample rows are never shown (RL-16).
 
 Not built yet: the board, calendar, gallery and timeline layouts, saved views, editing in place, and the registry's change notice over the event stream (the page asks again each time it opens).
 

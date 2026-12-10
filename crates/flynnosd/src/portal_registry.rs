@@ -63,6 +63,40 @@ impl StoreRegistry {
             serde_json::from_str(data).map_err(|e| format!("registry data is not JSON: {e}"))?;
         build(schema, &data).map(|doc| StoreRegistry { doc })
     }
+
+    /// For the running service: like [`StoreRegistry::new`], but a kind the
+    /// data names and the schema lacks (a plugin left off, a kind renamed) is
+    /// skipped and reported instead of refusing the whole registry. Every
+    /// other fault still refuses. CI uses the strict [`StoreRegistry::new`],
+    /// so such a name is still caught before it ships.
+    pub fn lenient(schema: &dyn Schema) -> Result<(Self, Vec<String>), String> {
+        Self::lenient_from(schema, DATA)
+    }
+
+    /// [`StoreRegistry::lenient`] over chosen data (tests).
+    pub fn lenient_from(schema: &dyn Schema, data: &str) -> Result<(Self, Vec<String>), String> {
+        let mut data: Value =
+            serde_json::from_str(data).map_err(|e| format!("registry data is not JSON: {e}"))?;
+        let known: BTreeSet<&str> = schema
+            .kinds()
+            .iter()
+            .filter(|k| !HIDDEN_KINDS.contains(&k.name.as_str()))
+            .map(|k| k.name.as_str())
+            .collect();
+        let mut skipped = Vec::new();
+        if let Some(kinds) = data.get_mut("kinds").and_then(Value::as_object_mut) {
+            let drop: Vec<String> = kinds
+                .keys()
+                .filter(|k| !known.contains(k.as_str()))
+                .cloned()
+                .collect();
+            for k in drop {
+                kinds.remove(&k);
+                skipped.push(k);
+            }
+        }
+        build(schema, &data).map(|doc| (StoreRegistry { doc }, skipped))
+    }
 }
 
 impl RegistrySource for StoreRegistry {
@@ -431,6 +465,29 @@ mod tests {
             .any(|k| k["views"].as_array().unwrap().len() == 2 && k["accent"] == "plain");
         assert!(any_generic);
         assert!(doc["version"].as_str().unwrap().len() > 8);
+    }
+
+    #[test]
+    fn a_kind_the_schema_lacks_is_skipped_by_the_service_and_refused_by_ci() {
+        let schema = real();
+        let bad = DATA.replacen("\"idea\": {", "\"no_such_kind\": {", 1);
+        // CI's strict build refuses it
+        assert!(StoreRegistry::from_data(&*schema, &bad).is_err());
+        // the service skips it, says so, and keeps every other kind
+        let (r, skipped) = StoreRegistry::lenient_from(&*schema, &bad).unwrap();
+        assert_eq!(skipped, vec!["no_such_kind".to_string()]);
+        let doc = r.view();
+        let names: Vec<&str> = doc["kinds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k["name"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"task") && !names.contains(&"no_such_kind"));
+        // other faults still refuse, and shipped data skips nothing
+        let worse = DATA.replacen("\"layout\": \"list\"", "\"layout\": \"board\"", 1);
+        assert!(StoreRegistry::lenient_from(&*schema, &worse).is_err());
+        assert!(StoreRegistry::lenient(&*schema).unwrap().1.is_empty());
     }
 
     #[test]

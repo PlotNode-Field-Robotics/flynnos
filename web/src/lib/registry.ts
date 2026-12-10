@@ -127,9 +127,74 @@ export function parseRegistry(raw: unknown): Registry | null {
   return { version: str(o.version), item_path: str(o.item_path) || '/i/{id}', columns, kinds };
 }
 
+const SAVED = 'flynn-registry';
+
+/**
+ * Keep the last good registry document on this device. It describes kinds and
+ * views only (no item data), so it needs no sign-out wipe; it is replaced by
+ * every good answer and keyed by the server's version.
+ */
+export function saveRegistry(raw: unknown, reg: Registry): void {
+  try {
+    localStorage.setItem(SAVED, JSON.stringify({ version: reg.version, raw }));
+  } catch {
+    // storage full or off: the screen still works, it just cannot use a copy offline
+  }
+}
+
+/** The saved copy, or null (none, or one this page cannot read). */
+export function savedRegistry(): Registry | null {
+  try {
+    const t = localStorage.getItem(SAVED);
+    if (!t) return null;
+    const o = JSON.parse(t) as { raw?: unknown };
+    return parseRegistry(o.raw);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Plain views for kinds the page has no registry for: a list and a table over
+ * the index's own columns. Used only when the server sent none and none is
+ * saved, so rows can still be drawn.
+ */
+export function basicRegistry(kinds: string[]): Registry {
+  const columns: ColumnDef[] = [
+    { name: 'id', label: 'ID', type: 'text', sort: true, filter: false },
+    { name: 'title', label: 'Title', type: 'text', sort: true, filter: false },
+    { name: 'kind', label: 'Kind', type: 'text', sort: true, filter: false },
+    { name: 'status', label: 'Status', type: 'select', sort: true, filter: true },
+    { name: 'tags', label: 'Tags', type: 'tags', sort: false, filter: true },
+    { name: 'updated', label: 'Updated', type: 'date', sort: true, filter: false },
+  ];
+  const sort: SortSpec = { column: 'updated', dir: 'desc' };
+  const views: ViewDef[] = [
+    { id: 'table', label: 'Table', layout: 'table', columns: ['id', 'title', 'status', 'tags', 'updated'], sort, filters: ['status', 'tags'] },
+    { id: 'list', label: 'List', layout: 'list', columns: ['title', 'status', 'updated'], sort, filters: ['status', 'tags'] },
+  ];
+  return {
+    version: 'basic',
+    item_path: '/i/{id}',
+    columns,
+    kinds: [...kinds].sort().map((name) => ({
+      name,
+      prefix: '',
+      label: name.charAt(0).toUpperCase() + name.slice(1).replace(/_/g, ' '),
+      singular: name.replace(/_/g, ' '),
+      accent: 'plain',
+      default_view: 'table',
+      views,
+      fields: [],
+    })),
+  };
+}
+
 export async function fetchRegistry(signal?: AbortSignal): Promise<Registry> {
-  const reg = parseRegistry(await getJson<unknown>('/registry', signal));
+  const raw = await getJson<unknown>('/registry', signal);
+  const reg = parseRegistry(raw);
   if (!reg) throw new Error('registry is not in a shape this page knows');
+  saveRegistry(raw, reg);
   return reg;
 }
 

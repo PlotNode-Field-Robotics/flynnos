@@ -21,10 +21,12 @@
     /** The narrowest the rows may get; the scroller scrolls sideways below it. */
     minWidth?: number;
     overscan?: number;
+    /** The list starts at the top when this changes (another kind, view, filter or search), not when the same rows refresh. */
+    resetKey?: string;
     header?: Snippet;
     row: Snippet<[T, number]>;
   }
-  let { items, rowHeight, label, layout, itemKey, columns = '1fr', minWidth = 0, overscan = 8, header, row }: Props = $props();
+  let { items, rowHeight, label, layout, itemKey, columns = '1fr', minWidth = 0, overscan = 8, resetKey = '', header, row }: Props = $props();
 
   let scroller = $state<HTMLDivElement>();
   let scrollTop = $state(0);
@@ -42,10 +44,13 @@
     return out;
   });
 
-  // a new list (another kind, a filter) starts at the top
+  // a different set of rows starts at the top; a refresh of the same set
+  // (the index changed in the background) keeps the place
+  let lastKey: string | null = null;
   $effect(() => {
-    void items;
-    if (scroller) scroller.scrollTop = 0;
+    const k = resetKey;
+    if (lastKey !== null && lastKey !== k && scroller) scroller.scrollTop = 0;
+    lastKey = k;
   });
 
   function onFocusIn(e: FocusEvent) {

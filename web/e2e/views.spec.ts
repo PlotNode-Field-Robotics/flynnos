@@ -130,10 +130,79 @@ test('every control is at least 44 px tall', async ({ page }) => {
   for (const [name, h] of heights) expect(h, name).toBeGreaterThanOrEqual(43.5);
 });
 
-test('with no registry from the server it says so and draws nothing', async ({ page }) => {
+test('with no registry from the server and none saved, plain views still draw the rows', async ({ page }) => {
   await openShell(page, '/views', { registryStatus: 501, registry: { error: 'not_implemented' } });
-  await expect(page.getByText('Views are not available')).toBeVisible();
+  await expect(page.locator('[data-views-source="basic"]')).toBeVisible();
+  await expect(page.getByRole('combobox', { name: 'Kind' }).locator('option')).toHaveText(['Article (1)', 'Task (2)']);
+  await page.getByRole('combobox', { name: 'Kind' }).selectOption('task');
+  await expect(page.getByRole('table', { name: 'Task, table' })).toBeVisible();
+  await expect.poll(() => ids(page)).toEqual(['FT-2', 'FT-1']);
+});
+
+test('with no registry and no items there is nothing to draw, and it says so', async ({ page }) => {
+  await openShell(page, '/views', { registryStatus: 501, registry: { error: 'not_implemented' }, items: [] });
+  await expect(page.getByText('Nothing to show yet')).toBeVisible();
   await expect(page.locator('[data-row]')).toHaveCount(0);
+});
+
+test('offline, the last good registry is used and the rows still show', async ({ page }) => {
+  const state = await openShell(page, '/views');
+  await expect.poll(() => ids(page)).toEqual(['FT-2', 'FT-1']);
+  await expect(page.locator('[data-views-source]')).toHaveCount(0);
+  // the server answers 503 to the registry: the saved copy is used (its labels, not plain ones)
+  state.registryStatus = 503;
+  await page.reload();
+  await expect(page.locator('[data-views-source="saved"]')).toBeVisible();
+  await expect(page.getByRole('table', { name: 'Tasks, table' })).toBeVisible();
+  await expect.poll(() => ids(page)).toEqual(['FT-2', 'FT-1']);
+  // and when the request cannot even be made
+  await page.route('**/api/v1/registry', (r) => r.abort());
+  await page.reload();
+  await expect(page.locator('[data-views-source="saved"]')).toBeVisible();
+  await expect(page.getByRole('combobox', { name: 'Kind' }).locator('option')).toHaveText(['Tasks (2)', 'Codex articles (1)']);
+  await expect.poll(() => ids(page)).toEqual(['FT-2', 'FT-1']);
+});
+
+test('a refresh of the index in the background keeps the scroll place', async ({ page }) => {
+  const items: MockItem[] = Array.from({ length: 600 }, (_, k) => ({
+    id: `FT-${k + 1}`,
+    kind: 'task',
+    title: `Synthetic task ${k + 1}`,
+    status: 'open',
+    tags: [],
+    updated: T0 + k * 1000,
+    v: 'v:1',
+    seq: k + 3,
+  }));
+  const state = await openShell(page, '/views', { items, head: 602 });
+  await expect(page.locator('[data-views-footer]')).toContainText('600 of 600 tasks');
+  const scroller = page.locator('[data-virtual="table"]');
+  await scroller.evaluate((el) => {
+    el.scrollTop = 48 * 300;
+  });
+  // newest first: row 300 is FT-300
+  const row = page.getByRole('link', { name: 'Synthetic task 300', exact: true });
+  await expect(row).toBeVisible();
+  const before = await scroller.evaluate((el) => el.scrollTop);
+  expect(before).toBeGreaterThan(0);
+  // a change arrives for a row in view; the index refreshes in the background
+  state.items[299] = { ...state.items[299]!, title: 'Synthetic task 300 renamed', seq: 603 };
+  state.head = 603;
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect(page.getByRole('link', { name: 'Synthetic task 300 renamed', exact: true })).toBeVisible();
+  expect(await scroller.evaluate((el) => el.scrollTop)).toBe(before);
+  // a different search is a different set of rows: back to the top
+  await page.getByRole('searchbox', { name: 'Search these' }).fill('task 59');
+  await expect.poll(() => scroller.evaluate((el) => el.scrollTop)).toBe(0);
+});
+
+test('an address with a sort or a filter the view cannot offer is clamped', async ({ page }) => {
+  await openShell(page, '/views?kind=task&sort=tags&dir=desc&status=no-such-status');
+  // tags cannot be sorted: the view's own sort (newest first) applies
+  await expect.poll(() => ids(page)).toEqual(['FT-2', 'FT-1']);
+  // a status nothing has is dropped, not a page with no rows
+  await expect(page.getByRole('combobox', { name: 'Status' })).toHaveValue('');
+  await expect(page.getByRole('combobox', { name: 'Sort by' })).toHaveValue('updated');
 });
 
 test('a kind the server adds shows up with no change to the page', async ({ page }) => {
