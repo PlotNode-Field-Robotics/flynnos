@@ -29,6 +29,17 @@ Each change, and the item as a whole (by whoever created it), carries one short 
 
 The mark is read from the role the kernel recorded when the write was made, never from anything the writer said about itself. A write with no recorded role reads as an agent's. Confirming an agent's guess, and the swipe stack, come later and need a write route; they are not on this page yet.
 
+## Codex articles (the reader)
+
+An address like `/i/CDX-5` is a Codex article, and the same page reads it as an article instead of a list of fields (stage 8). It is still read only.
+
+- **Reading column:** the body is Markdown text, drawn in a column about 640 px wide (the full width on a phone). Headings, paragraphs, bullet and numbered lists, quotes, code blocks, bold, italics and inline code are drawn. A link is kept only when it goes to an http or https address or to another item page; any other link (such as a `javascript:` one) keeps its words and loses the link. Markup typed into the body (a script tag, an image tag) shows as the characters it is and never runs.
+- **Header facts:** the article type, area, whether it is pinned or starred, its tags, why it is stored, and what the whole article applies to (model, hardware revision, firmware).
+- **Attachments:** a strip of the files. The same file name added again is a new version: the strip shows the newest, says how many versions there are, and lists the older ones under "Older versions". There is no download link yet, because the Portal has no file route; the strip shows name, size, who added it and when.
+- **Claims:** each claim carries one visible label, spelled out in words and not by colour alone: **Source says** (taken from a source, not checked here), **Flynn saw** (Flynn saw it himself), **Tested** (tried on the real equipment) or **Disputed** (sources or tests disagree). A claim stored with any other mark is shown as **Unmarked**, never promoted to one of the four. Each claim also shows what it applies to, its source and when, when they are set.
+- **Versions:** every change that touched plain fields, newest first, as `v3`, with the kind of change, which fields, who wrote it with the same source mark as the history, and when. The current one is marked.
+- **Not shown:** import bookkeeping (where an import found it, its hash) and the text pulled out of files for search.
+
 ## Photo to fact (FT-292)
 
 A captured nameplate, receipt or gauge becomes facts in three steps. No model runs on the box: Claude does the reading, through MCP.
@@ -51,6 +62,7 @@ Needs a signed-in session (an agent token is refused), like every route but heal
 - `POST /api/v1/items/{id}/read-me`: body `{"idempotency_key": "...", "blob"?: "blob:sha256:<64 hex>"}` and nothing else (a writer, an op or a tag in the body is refused, 400 `bad_read_me`). Same session gate and same-origin rule as Capture. The item must exist (404) and hold a photo or PDF, or the named one (else 422 `nothing_to_read`, nothing written). It runs one `tag` op with the tag `read-me`; sending it again is safe.
 - `GET /api/v1/items/{id}`: the id must look like `FT-21` (one to three capital letters, a dash, digits), else 400 `bad_id`; no query is taken (400 `bad_query`). Unknown, voided or hidden: 404 `not_found`.
 - Answer: `id`, `kind`, `v` (the version token), `title`, `created`, `updated` (milliseconds, UTC), `closed` (or null), `provenance` (`by`, `prov`), `fields` (`name`, `type`, `value`, and `prov`: `agent`, `flynn`, `outside` or null (no write found), the label of the write that last set it, from the role and channel TRON recorded), `attachments` (`link`, `hash`, `filename`, `caption`, `size`, `mime`), `parent`, `children` and `links` (id, kind, title of the other end; `dir` and `ty` for links), and `history` (up to 50 entries: `seq`, `t`, `by`, `prov`, `what`, `fields`, `why`).
+- For an article (`kind` is `article`) the answer also has an `article` section and `fields` is empty. The section holds `type`, `area`, `why`, `body` and `notes` (Markdown source as plain text, never HTML), `tags`, `need`, `applies`, `claims` (`text`, `mark` or null, `applies`, `source`, `at`), `pinned`, `favorite`, `label`, `files` (`name`, `blob`, `size`, `mime`, `at`, `by`, `caption`, `versions`, `older`), `current` and `versions` (`v`, `t`, `by`, `prov`, `what`, `fields`). It follows the same rules as `fields`: a sensitive field is never in it, a person record's id (such as `PE-7`) written anywhere in an article's answer (body, claims, file names, reasons, titles of connected items) is replaced by `[hidden]`, its files are not repeated in `links`, and a change that touched only sensitive or unknown fields is not listed as a version.
 - No comments are sent yet.
 
 Why: a permanent address is what stickers, the extension and Claude's links point at, and the page must never be a way around what Find and the sensitive-field rules keep out. A page shows only what the server sent, never sample data (RL-16).
