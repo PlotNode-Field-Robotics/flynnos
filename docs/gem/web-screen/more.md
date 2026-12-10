@@ -7,7 +7,9 @@ spec_hash: 2a018ab8a8b71b9a
 
 # more
 
-The rest, at `/more`: **Views** (see `web-screen/views`), **Security** (see `web-screen/security`), **GitHub** (see `web-screen/github`), **This build** (the app's version, the server's, and whether an update is ready) and **Install on a device** (how to add FlynnOS to an iPhone Home Screen: Safari, Share, Add to Home Screen; or the install icon in Chrome).
+The rest, at `/more`: **All screens** (see `web-screen/index`), **Views** (see `web-screen/views`), **Security** (see `web-screen/security`), **GitHub** (see `web-screen/github`), **This build** (the app's version, the server's, and whether an update is ready) and **Install on a device** (how to add FlynnOS to an iPhone Home Screen: Safari, Share, Add to Home Screen; or the install icon in Chrome).
+
+**Start page** is a section above Appearance: a menu of the Portal's screens (the router's own list); the choice is the screen this device opens on, kept on this device only (see `web-screen/index`).
 
 **Appearance** is a section on the same screen. Three choices, each a row of big buttons (at least 44 px) that you tap to change at once:
 

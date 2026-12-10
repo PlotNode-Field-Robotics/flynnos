@@ -10,7 +10,7 @@ export type NavView = (typeof NAV_VIEWS)[number];
 /** Screens reachable without a session: nothing else is. */
 export const OPEN_VIEWS = ['signin', 'enrol'] as const;
 
-export const VIEWS = [...NAV_VIEWS, ...OPEN_VIEWS, 'security', 'github', 'item', 'views'] as const;
+export const VIEWS = [...NAV_VIEWS, ...OPEN_VIEWS, 'security', 'github', 'item', 'views', 'index'] as const;
 export type ViewId = (typeof VIEWS)[number];
 
 const PATHS: Record<ViewId, string> = {
@@ -25,7 +25,45 @@ const PATHS: Record<ViewId, string> = {
   github: '/github',
   item: '/i/<id>',
   views: '/views',
+  index: '/index',
 };
+
+/**
+ * What the index page shows for each screen, or null when the screen is not a
+ * place to land (sign-in, an item needs an id, the index itself). A Record over
+ * ViewId, so a new screen cannot be added to VIEWS without deciding here.
+ */
+const SCREEN_INFO: Record<ViewId, { label: string; hint: string } | null> = {
+  home: { label: 'Home', hint: 'What changed and how things are' },
+  search: { label: 'Search', hint: 'Find items on this device' },
+  capture: { label: 'Capture', hint: 'Write something down, even offline' },
+  assets: { label: 'Assets', hint: 'Your records' },
+  more: { label: 'More', hint: 'Build, install and appearance' },
+  security: { label: 'Security', hint: 'Passkeys, devices, agent tokens' },
+  github: { label: 'GitHub', hint: 'Pull requests, runs and red branches' },
+  views: { label: 'Views', hint: 'Items of one kind as a list or a table' },
+  signin: null,
+  enrol: null,
+  item: null,
+  index: null,
+};
+
+export interface Screen {
+  id: ViewId;
+  label: string;
+  hint: string;
+  href: string;
+}
+
+/** Every screen worth landing on, in the router's own order. */
+export const SCREENS: Screen[] = VIEWS.flatMap((id) => {
+  const info = SCREEN_INFO[id];
+  return info ? [{ id, ...info, href: PATHS[id] }] : [];
+});
+
+export function isStartable(v: unknown): v is ViewId {
+  return SCREENS.some((s) => s.id === v);
+}
 
 export function isOpenView(v: ViewId | null): boolean {
   return v === 'signin' || v === 'enrol';

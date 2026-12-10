@@ -555,6 +555,11 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
         "/views",
         "Views: the items of one kind as a list or a table, drawn from the registry and the index kept on this device",
     ),
+    (
+        "index",
+        "/index",
+        "All screens: every screen as a plain card, built from the router's list, and the start page for this device",
+    ),
 ];
 
 fn web_screens(v: &mut Vec<Item>) {

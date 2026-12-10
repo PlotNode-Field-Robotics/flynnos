@@ -12,6 +12,7 @@
   import { registerGlobalActions } from './lib/globalActions';
   import { lightNow, paintChrome, refreshLight, startLight } from './lib/light.svelte';
   import { clearIndex, syncIndex } from './lib/localIndex.svelte';
+  import { applyStart } from './lib/startPage.svelte';
   import { closeSheet, goTo, here, hrefFor, isOpenView, linkClick, redirect, route } from './lib/router.svelte';
   import {
     applyUpdate,
@@ -25,6 +26,7 @@
   import Capture from './views/Capture.svelte';
   import Enrol from './views/Enrol.svelte';
   import Github from './views/Github.svelte';
+  import Index from './views/Index.svelte';
   import Home from './views/Home.svelte';
   import Item from './views/Item.svelte';
   import More from './views/More.svelte';
@@ -69,6 +71,11 @@
       status.returnTo = null;
       goTo(to);
     }
+  });
+
+  // Start page: once per load, after sign-in, open the screen chosen on this device.
+  $effect(() => {
+    if (signedIn) untrack(applyStart);
   });
 
   // Actions and shortcuts exist only while signed in.
@@ -199,6 +206,8 @@
       <Item />
     {:else if route.view === 'views'}
       <Views />
+    {:else if route.view === 'index'}
+      <Index />
     {:else}
       <div class="lost">
         <h1>Not found</h1>
