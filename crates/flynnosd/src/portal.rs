@@ -20,6 +20,7 @@
 
 use crate::daemon::Runtime;
 use crate::logging;
+use crate::portal_decisions::StoreDecisions;
 use crate::portal_find::{StoreIndex, refusal_reply};
 use crate::portal_home::StoreHome;
 use crate::portal_item::StoreItem;
@@ -477,6 +478,8 @@ pub fn start(
             }))
             // the compact item index for the browser (stage 4)
             .with_index(Arc::new(StoreIndex::new(rt.tron.reader())))
+            // the decision register, read only (stage 6)
+            .with_decisions(Arc::new(StoreDecisions::new(rt.tron.reader())))
             // the item page (stage 5): one item, read only
             .with_items(Arc::new(
                 StoreItem::new(rt.tron.reader()).with_code_folder(cfg.code_folder.clone()),

@@ -77,6 +77,8 @@ flynnos-auth = { path = "../flynnos-auth", features = ["test-util"] }
 flynnos-webauthn = { path = "../flynnos-webauthn", features = ["test-util"] }
 # The integration tests fill a ledger with item records before the daemon starts.
 flynnos-items = { path = "../flynnos-items", features = ["test-writer"] }
+# The decision register and item page tests build link records by hand (a workspace crate, no new dependency).
+flynnos-links = { path = "../flynnos-links" }
 # The Home meters test feeds the readings it wrote to the recurring-work
 # planner (a workspace crate, tests only).
 flynnos-recur = { path = "../flynnos-recur" }

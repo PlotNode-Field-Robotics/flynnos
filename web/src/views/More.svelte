@@ -25,6 +25,12 @@
       </button>
     </li>
     <li>
+      <button type="button" onclick={() => navigate('decisions')}>
+        <span>Decisions</span>
+        <span class="hint">What Flynn decided, in his words, and what replaced what</span>
+      </button>
+    </li>
+    <li>
       <button type="button" onclick={() => navigate('github')}>
         <span>GitHub</span>
         <span class="hint">Open pull requests, runs and red branches (read only)</span>

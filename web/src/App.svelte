@@ -24,6 +24,7 @@
   } from './lib/status.svelte';
   import Capture from './views/Capture.svelte';
   import Enrol from './views/Enrol.svelte';
+  import Decisions from './views/Decisions.svelte';
   import Github from './views/Github.svelte';
   import Home from './views/Home.svelte';
   import Item from './views/Item.svelte';
@@ -194,6 +195,8 @@
       <More />
     {:else if route.view === 'security'}
       <Security />
+    {:else if route.view === 'decisions'}
+      <Decisions />
     {:else if route.view === 'github'}
       <Github />
     {:else if route.view === 'item'}

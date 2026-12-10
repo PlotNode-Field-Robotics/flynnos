@@ -143,6 +143,8 @@ pub struct ApiState {
     pub(crate) registry: Option<Arc<dyn crate::registry::RegistrySource>>,
     /// Where Home's digest and health strip come from (`None`: 501 after the gate).
     pub(crate) home: Option<Arc<dyn crate::home::HomeSource>>,
+    /// The decision register behind `GET /api/v1/decisions` (`None`: 501 after the gate).
+    pub(crate) decisions: Option<Arc<dyn crate::decisions::DecisionSource>>,
     /// GitHub status from PERISCOPE behind `GET /api/v1/github` (`None`: 501).
     pub(crate) github: Option<Arc<dyn crate::github::GithubSource>>,
     /// One item for `GET /api/v1/items/{id}` (`None`: 501 after the gate).
@@ -176,6 +178,7 @@ impl ApiState {
             tiles: None,
             registry: None,
             home: None,
+            decisions: None,
             github: None,
             items: None,
             review: None,
@@ -234,6 +237,15 @@ impl ApiState {
     /// Where `GET /api/v1/home/*` reads Home's data from.
     pub fn with_home(mut self, home: Arc<dyn crate::home::HomeSource>) -> ApiState {
         self.home = Some(home);
+        self
+    }
+
+    /// Where `GET /api/v1/decisions` reads the decision register from.
+    pub fn with_decisions(
+        mut self,
+        decisions: Arc<dyn crate::decisions::DecisionSource>,
+    ) -> ApiState {
+        self.decisions = Some(decisions);
         self
     }
 
@@ -305,6 +317,9 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/home/digest", any(crate::home::digest))
         .route("/api/v1/home/caught-up", any(crate::home::caught_up))
         .route("/api/v1/home/health", any(crate::home::health))
+        // the decision register (stage 6): read only
+        .route("/api/v1/decisions", any(crate::decisions::list))
+        .route("/api/v1/decisions/{id}", any(crate::decisions::detail))
         // GitHub status (stage 6): same gate, read only
         .route("/api/v1/github", any(crate::github::github))
         // the item page (stage 5): one item, same gate, read only
