@@ -162,6 +162,10 @@ pub struct Core<S: disc::Store> {
     /// A narrow door's allowlist (FT-452): when set, only these tools and
     /// plan/apply ops pass dispatch on this connection.
     pub door_allow: Option<Arc<crate::hub::allow::DoorAllow>>,
+    /// Which procedure digests were loaded, by whom and by which session
+    /// (FT-177). In memory unless a file is given
+    /// ([`Core::with_procedure_loads`]).
+    pub procedure_loads: Arc<crate::loads::Loads>,
 }
 
 /// Counts one call in flight until dropped.
@@ -275,6 +279,7 @@ where
             key: None,
             brief_cfg: Default::default(),
             door_allow: None,
+            procedure_loads: Arc::new(crate::loads::Loads::memory()),
         }
     }
 
@@ -308,6 +313,7 @@ where
                 .door_allow
                 .as_ref()
                 .map(|a| Arc::new(crate::hub::allow::DoorAllow::new(a.spec().clone()))),
+            procedure_loads: Arc::clone(&self.procedure_loads),
         }
     }
 

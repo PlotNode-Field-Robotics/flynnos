@@ -268,7 +268,7 @@ where
                     .collect();
                 let mut row = json!({
                     "id": label, "at": c.path, "expected_version": vtok(c.expected),
-                    "changed_by": c.changed_by, "changed": c.changed, "wanted": c.wanted, "overlap": overlap
+                    "changed_by": c.changed_by, "overlap": overlap
                 });
                 if let Some(st) = state {
                     row["current_state"] = st;
@@ -751,7 +751,11 @@ where
             let mws = json!({"shape": "write-result/0.2", "outcome": "applied", "repeat": "same_key", "operation": op, "replayed": true, "items": items,
                 "object": claim.as_ref().map(|c| json!({"type": "claim", "id": c}))});
             let created_ids: Vec<&String> = created.keys().collect();
-            let data = json!({"created": created, "created_ids": created_ids, "claim": claim, "ledger": ledger, "note": "this call applied nothing; the answer describes the first call with this key. A claim token is repeated only while the lease is live and the server has not restarted."});
+            let mut data = json!({"claim": claim, "ledger": ledger, "note": "this call applied nothing; the answer describes the first call with this key. A claim token is repeated only while the lease is live and the server has not restarted."});
+            if !created_ids.is_empty() {
+                data["created"] = json!(created);
+                data["created_ids"] = json!(created_ids);
+            }
             let data = {
                 let mut d = data;
                 if !released.is_empty() {
@@ -865,22 +869,8 @@ where
             },
         };
         // a masked re-plan must not be applied as-is: it would write the placeholder
-        let masked = placeholder_at(&args["ops"], &|k| self.is_sensitive_name(k));
-        if !masked.is_empty() {
-            let errs: Vec<crate::validate::ArgError> = masked
-                .into_iter()
-                .map(|argument| crate::validate::ArgError {
-                    argument,
-                    code: "invalid_argument",
-                    message:
-                        "supply the real value; this is a placeholder or a read mask, not a value"
-                            .into(),
-                })
-                .collect();
-            return arg_refused(self.def(op), &errs);
-        }
-        // a proposed procedure's SKILL.md: only the server can read the blob
-        let bad = self.check_proposals(&args["ops"], who);
+        // and a proposed procedure's SKILL.md: only the server can read the blob
+        let bad = self.check_write_ops(&args["ops"], who);
         if !bad.is_empty() {
             return arg_refused(self.def(op), &bad);
         }
@@ -1059,17 +1049,9 @@ where
             );
         }
         if let Some(ops) = inline {
-            let masked = placeholder_at(ops, &|k| self.is_sensitive_name(k));
+            let masked = self.check_placeholders(ops);
             if !masked.is_empty() {
-                let errs: Vec<crate::validate::ArgError> = masked
-                    .into_iter()
-                    .map(|argument| crate::validate::ArgError {
-                        argument,
-                        code: "invalid_argument",
-                        message: "supply the real value; this is a placeholder or a read mask, not a value".into(),
-                    })
-                    .collect();
-                return arg_refused(self.def(op), &errs);
+                return arg_refused(self.def(op), &masked);
             }
             // device ops: only reads apply without a plan
             if flynnos_tron::Tron::<S>::is_device_batch(ops) {
@@ -1219,7 +1201,12 @@ where
                 }
                 // the touched items and their versions are `mws.items` only;
                 // empty lists are left out (write-result/0.2)
-                let mut data = json!({"created": created, "created_ids": ids_created, "ledger": Self::ledger(&c)});
+                let mut data = json!({"ledger": Self::ledger(&c)});
+                // empty on an update: omitted rather than sent as {} and []
+                if !ids_created.is_empty() {
+                    data["created"] = json!(created);
+                    data["created_ids"] = json!(ids_created);
+                }
                 if !done.warnings.is_empty() {
                     data["warnings"] = json!(done.warnings);
                 }
@@ -1447,6 +1434,40 @@ fn pointer(parts: &[String]) -> String {
         .iter()
         .map(|p| format!("/{}", p.replace('~', "~0").replace('/', "~1")))
         .collect()
+}
+
+impl<S: disc::Store> Core<S>
+where
+    S::Error: std::fmt::Debug,
+{
+    /// Refusals for any `set`/`fields` value (or for_each value) in `ops`
+    /// that is the `<sensitive>` placeholder or the read mask: a re-plan of
+    /// a masked read must not be applied as it is, it would write the
+    /// placeholder. One check for every front end (MCP and the Portal).
+    pub fn check_placeholders(&self, ops: &Value) -> Vec<crate::validate::ArgError> {
+        placeholder_at(ops, &|k| self.is_sensitive_name(k))
+            .into_iter()
+            .map(|argument| crate::validate::ArgError {
+                argument,
+                code: "invalid_argument",
+                message: "supply the real value; this is a placeholder or a read mask, not a value"
+                    .into(),
+            })
+            .collect()
+    }
+
+    /// Everything a front end checks on a batch of ops before TRON sees it
+    /// because only the server can: masked placeholders first, then the
+    /// `SKILL.md` and hidden-character check of every proposed procedure
+    /// file. The MCP `plan` and the Portal command route both call this, so
+    /// the two doors cannot drift apart.
+    pub fn check_write_ops(&self, ops: &Value, who: &Ident) -> Vec<crate::validate::ArgError> {
+        let masked = self.check_placeholders(ops);
+        if !masked.is_empty() {
+            return masked;
+        }
+        self.check_proposals(ops, who)
+    }
 }
 
 /// JSON pointers to every `set`/`fields` value (also in a for_each template)

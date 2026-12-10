@@ -15,6 +15,32 @@ export class ApiFailure extends Error {
   }
 }
 
+let onSignedOut: (() => void) | undefined;
+
+/**
+ * Called when the server says "sign in" on a route that needs a session
+ * (401 with the error `sign_in_required`). Every screen but sign-in and enrol
+ * needs a session, so the app has one place that sends the person to sign-in.
+ * A 401 `failed` (a passkey check that did not pass) is not this.
+ */
+export function setSignedOutHandler(f: (() => void) | undefined) {
+  onSignedOut = f;
+}
+
+async function failure(res: Response): Promise<ApiFailure> {
+  let code = 'error';
+  try {
+    const body: unknown = await res.json();
+    if (body && typeof body === 'object' && 'error' in body && typeof body.error === 'string') {
+      code = body.error;
+    }
+  } catch {
+    // not JSON: the status is all there is
+  }
+  if (res.status === 401 && code === 'sign_in_required') onSignedOut?.();
+  return new ApiFailure(res.status, code);
+}
+
 /** A GET under /api/v1. Same origin only: the CSP's connect-src is 'self'. */
 export async function getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
   const res = await fetch(`/api/v1${path}`, {
@@ -24,18 +50,28 @@ export async function getJson<T>(path: string, signal?: AbortSignal): Promise<T>
     headers: { Accept: 'application/json', [BUILD_HEADER]: BUILD_ID },
     signal,
   });
-  if (!res.ok) {
-    let code = 'error';
-    try {
-      const body: unknown = await res.json();
-      if (body && typeof body === 'object' && 'error' in body && typeof body.error === 'string') {
-        code = body.error;
-      }
-    } catch {
-      // not JSON: the status is all there is
-    }
-    throw new ApiFailure(res.status, code);
-  }
+  if (!res.ok) throw await failure(res);
+  return (await res.json()) as T;
+}
+
+/**
+ * A POST with a JSON body under /api/v1. The browser adds Origin and
+ * Sec-Fetch-Site itself, which is what the server checks on every write.
+ */
+export async function postJson<T>(path: string, body: unknown = {}, signal?: AbortSignal): Promise<T> {
+  const res = await fetch(`/api/v1${path}`, {
+    method: 'POST',
+    credentials: 'same-origin',
+    cache: 'no-store',
+    headers: {
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+      [BUILD_HEADER]: BUILD_ID,
+    },
+    body: JSON.stringify(body),
+    signal,
+  });
+  if (!res.ok) throw await failure(res);
   return (await res.json()) as T;
 }
 

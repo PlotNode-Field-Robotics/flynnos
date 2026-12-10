@@ -23,6 +23,8 @@ flynnos-bridge = { path = "../../crates/flynnos-bridge" }
 # the flynnos-periscope commands (core only, no `service` feature)
 flynnos-periscope = { path = "../../crates/flynnos-periscope" }
 flynnos-exam = { path = "../../crates/flynnos-exam" }
+# the flynnos-copy pin commands
+flynnos-copy = { path = "../../crates/flynnos-copy" }
 disc-sha256 = { path = "../../crates/disc-sha256" }
 
 [[bin]]

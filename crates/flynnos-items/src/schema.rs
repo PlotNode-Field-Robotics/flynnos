@@ -939,6 +939,25 @@ pub fn closest_enum(bad: &str, values: &[String]) -> String {
     }
 }
 
+/// FT-337: the fix text for a refused enum value. "blocked" and its kin are
+/// not a status here; say so and point at `waiting` plus `waiting_on`, or a
+/// blocks/blocked_by link, instead of the nearest-looking value.
+pub fn enum_fix(name: &str, bad: &str, values: &[String]) -> String {
+    let low = bad.trim().to_lowercase().replace(['-', ' '], "_");
+    let blocked = ["blocked", "blocker", "on_hold", "hold", "stuck"].contains(&low.as_str());
+    if name == "status" && blocked {
+        let legal = values.join(", ");
+        return if values.iter().any(|v| v == "waiting") {
+            format!(
+                "use \"waiting\" with waiting_on set, or add a blocks/blocked_by link; legal values: {legal}"
+            )
+        } else {
+            format!("add a blocks/blocked_by link; legal values: {legal}")
+        };
+    }
+    format!("use \"{}\"", closest_enum(bad, values))
+}
+
 fn check_type(name: &str, ty: &FieldType, v: &Value, path: &str) -> Vec<Problem> {
     let bad = |msg: String| Some(Problem::new(path, "invalid_argument", msg));
     let one = |p: Option<Problem>| p.into_iter().collect::<Vec<_>>();
@@ -966,10 +985,7 @@ fn check_type(name: &str, ty: &FieldType, v: &Value, path: &str) -> Vec<Problem>
                     "invalid_argument",
                     format!("{} must be one of {}", name, values.join(", ")),
                 )
-                .fix(format!(
-                    "use \"{}\"",
-                    closest_enum(v.as_str().unwrap_or(""), values)
-                )),
+                .fix(enum_fix(name, v.as_str().unwrap_or(""), values)),
             ),
         }),
         FieldType::TextList { max_items, max_len } => one(match v.as_array() {
@@ -1383,6 +1399,24 @@ mod tests {
 
     fn vals(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    /// FT-337: "blocked" is never suggested as a backlog-like value.
+    #[test]
+    fn enum_fix_suggestion_table() {
+        let task = vals(&["backlog", "todo", "doing", "waiting", "done"]);
+        let f = enum_fix("status", "blocked", &task);
+        assert!(f.contains("\"waiting\"") && f.contains("waiting_on"), "{f}");
+        assert!(
+            f.contains("blocked_by") && f.contains("backlog, todo"),
+            "{f}"
+        );
+        assert!(!f.contains("use \"backlog\""));
+        let nowait = vals(&["backlog", "todo", "done"]);
+        let f = enum_fix("status", "Blocked", &nowait);
+        assert!(f.starts_with("add a blocks/blocked_by link"), "{f}");
+        assert_eq!(enum_fix("status", "in progress", &task), "use \"doing\"");
+        assert_eq!(enum_fix("priority", "blocked", &task), "use \"waiting\"");
     }
 
     /// FT-353: a refused enum value suggests the closest legal one, by

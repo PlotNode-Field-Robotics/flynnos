@@ -48,3 +48,83 @@ export interface ChangedNotice {
 export interface ResyncNotice {
   seq: number;
 }
+
+// ---- /api/v1/auth (crates/flynnos-portal-api, auth_routes.rs) ----
+// Every byte string in these bodies is base64url, no padding. Times are
+// milliseconds since 1970 (UTC).
+
+/** A WebAuthn credential descriptor as the server sends it (JSON form). */
+export interface CredentialDescriptorJSON {
+  type: 'public-key';
+  id: string;
+}
+
+/** POST signin/begin and reauth/begin. */
+export interface RequestOptionsReply {
+  challenge_id: string;
+  publicKey: {
+    challenge: string;
+    rpId: string;
+    timeout: number;
+    userVerification: UserVerificationRequirement;
+    /** Empty or absent: a discoverable credential is used. */
+    allowCredentials?: CredentialDescriptorJSON[];
+  };
+}
+
+/** POST enrol/begin and passkeys/add/begin. */
+export interface CreationOptionsReply {
+  challenge_id: string;
+  publicKey: {
+    rp: { id: string; name: string };
+    user: { id: string; name: string; displayName: string };
+    challenge: string;
+    pubKeyCredParams: { type: 'public-key'; alg: number }[];
+    timeout: number;
+    attestation: AttestationConveyancePreference;
+    authenticatorSelection: {
+      residentKey: ResidentKeyRequirement;
+      requireResidentKey: boolean;
+      userVerification: UserVerificationRequirement;
+    };
+    excludeCredentials?: CredentialDescriptorJSON[];
+  };
+}
+
+export interface PasskeyRow {
+  id: string;
+  label: string;
+  alg: string;
+  created: number;
+  last_used: number | null;
+  backup_eligible: boolean;
+}
+
+export interface SessionRow {
+  id: string;
+  passkey_label: string;
+  created: number;
+  last_seen: number;
+  source: string;
+  /** This is the session asking. */
+  current: boolean;
+}
+
+/** An agent grant; the page calls it a token. */
+export interface TokenRow {
+  id: string;
+  agent: string;
+  client_id: string;
+  label: string;
+  scopes: string[];
+  created: number;
+  last_used: number;
+  approved_by: string;
+}
+
+/** GET /api/v1/auth/security (200 when signed in, 401 when not). */
+export interface SecurityPage {
+  passkeys: PasskeyRow[];
+  sessions: SessionRow[];
+  tokens: TokenRow[];
+}

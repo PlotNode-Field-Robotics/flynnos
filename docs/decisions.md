@@ -223,7 +223,7 @@ Flynn's words: everything-app `docs/source/2026-12-05-ui-3.md` (16:34, 17:08). R
 2. **Always loaded:** `brief`, `find`, `get`, `plan`, `apply`, marked `anthropic/alwaysLoad`. Claude's own tool search loads the rest. No home-made deferral marker and no tools/list paging tricks.
 3. **The budget is measured in tokens, checked in CI:**
    - Always-loaded tools: 5,000 tokens or less (CI fails above 10,000).
-   - Each tool: 600 tokens or less, with its search words in the first sentence.
+   - Each tool: 650 tokens or less (raised from 600, FT-384, 2026-12-09), with its search words in the first sentence.
    - Server instructions: under 4,096 characters.
    - The whole catalogue: a warning at 15,000 tokens, a failure at 25,000.
    - The counts come from a committed snapshot made with Anthropic's `count_tokens`, so CI runs offline and free. This replaces the arbitrary 16,000-byte test.

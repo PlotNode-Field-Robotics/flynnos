@@ -705,6 +705,255 @@ fn migrate_refuses_what_it_cannot_place() {
     assert!(e.to_string().contains("colors"), "{e}");
 }
 
+// ---- migrate: every table flynnosd reads ----
+
+/// A synthetic flynnosd.toml with one of every table flynnosd's own parser
+/// reads, shaped like a real box (two `[[target]]`, `[up]`, `[sextant]` with
+/// `[sextant.ssh_keys]`, a remote client, a portal), with made-up values.
+const ALL_TABLES: &str = r#"
+data_dir = "/var/lib/flynnos-test"
+time_zone = "America/Phoenix"
+
+[log]
+level = "info"
+format = "json"
+
+[health]
+enabled = true
+listen = "127.0.0.1:7870"
+
+[store]
+sync = "always"
+recovery = "truncate"
+verify_on_start = true
+
+[remote]
+listen = "127.0.0.1:8790"
+public_url = "https://mcp.example"
+grant_max_days = 30
+
+[[remote.client]]
+client_id = "https://client.example/id"
+name = "Test client"
+agent = "claude"
+redirect_uris = ["https://client.example/cb"]
+scopes = ["flynnos:read", "flynnos:write"]
+
+[portal]
+listen = "127.0.0.1:8791"
+web_dir = "/srv/portal-test/current"
+hosts = ["portal.example"]
+
+[ssh]
+source_address = "192.0.2.10"
+allow_addresses = ["192.0.2.0/24"]
+
+[ha_export]
+enabled = false
+host = "mqtt.example"
+port = 1883
+
+[sextant]
+gate = "warn"
+stale_after_min = 240
+goal = "synthetic goal"
+principals = ["desk-a", "code"]
+exempt_agents = ["hook"]
+card_key = "sextant-card-key"
+ssh_identity = "warn"
+periscope_state = "/var/lib/periscope-test/state.json"
+
+[sextant.ssh_keys]
+code = "SHA256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+desk-a = "SHA256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+[records]
+quiet_min = 30
+handoff_expire_h = 72
+import_agents = ["copy"]
+
+[records.rule_scopes]
+desk-a = ["all", "pm"]
+
+[up]
+interval_s = 40
+
+[[target]]
+id = "nuc"
+enabled = true
+
+[[target]]
+id = "nas"
+host = "nas.example"
+port = 445
+
+[[device]]
+id = "box"
+plugin = "linux-host"
+
+[device.ssh]
+host = "box.example"
+"#;
+
+/// Every top-level key or table in `ALL_TABLES`.
+const ALL_TOP: &[&str] = &[
+    "data_dir",
+    "time_zone",
+    "log",
+    "health",
+    "store",
+    "remote",
+    "portal",
+    "ssh",
+    "ha_export",
+    "sextant",
+    "records",
+    "up",
+    "target",
+    "device",
+];
+
+/// What the migrated file must show for each table (also the dry run).
+const SHOWN: &[&str] = &[
+    "[service.log]",
+    "[service.health]",
+    "[service.store]",
+    "[service.remote]",
+    "[[service.remote.client]]",
+    "[service.portal]",
+    "[service.ssh]",
+    "[service.ha_export]",
+    "[service.sextant]",
+    "[service.sextant.ssh_keys]",
+    "[service.records]",
+    "[service.up]",
+    "[[service.target]]",
+    "[[device]]",
+];
+
+#[test]
+fn migrate_carries_every_table_and_round_trips() {
+    // flynnosd itself accepts the file
+    flynnosd::config::Config::parse(ALL_TABLES).unwrap();
+    let text = migrate::migrate_for(
+        &Sources {
+            flynnosd: Some(ALL_TABLES.into()),
+            portal: None,
+        },
+        Some("arcade"),
+    )
+    .unwrap();
+    for part in SHOWN {
+        assert!(text.contains(part), "{part} missing from:\n{text}");
+    }
+    migrate::verify_round_trip(ALL_TABLES, &text, "arcade").unwrap();
+    let c = Config::parse(&text).unwrap();
+    c.check().unwrap();
+    let old: toml::Table = ALL_TABLES.parse().unwrap();
+    assert_eq!(c.resolve("arcade").unwrap().components[0].table, old);
+    // and the first apply over the old file changes nothing
+    let t = Tmp::new();
+    let e = Env {
+        master: t.path("flynnos.toml"),
+        state_dir: t.path("state"),
+        targets: Targets {
+            flynnosd: t.path("flynnosd.toml"),
+            portal: t.path("portal.toml"),
+        },
+        machine: "arcade".into(),
+        author: "t".into(),
+    };
+    std::fs::write(&e.master, &text).unwrap();
+    std::fs::write(&e.targets.flynnosd, ALL_TABLES).unwrap();
+    let plan = apply::preview(&e).unwrap();
+    assert!(plan.lines.is_empty(), "{}", plan.render());
+}
+
+#[test]
+fn migrate_covers_every_top_level_key_flynnosd_reads() {
+    // Fails when flynnosd's parser starts reading a top-level key or table
+    // that ALL_TABLES (and so this crate's tests) does not yet cover: add it
+    // to the fixture and check migrate carries it.
+    let src = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../flynnosd/src/config.rs"
+    ));
+    let start = src.find("pub fn parse(text: &str)").expect("parse fn");
+    let end = src[start..].find("pub fn load(").expect("load fn") + start;
+    let mut read: Vec<String> = Vec::new();
+    for line in src[start..end].lines() {
+        for pat in ["&mut root, \"", "root.remove(\"", "root.contains_key(\""] {
+            if let Some(i) = line.find(pat) {
+                let rest = &line[i + pat.len()..];
+                if let Some(n) = rest.split('"').next().filter(|n| !n.is_empty()) {
+                    read.push(n.to_string());
+                }
+            }
+        }
+    }
+    assert!(read.len() >= 10, "the scan found too little: {read:?}");
+    for k in &read {
+        assert!(
+            ALL_TOP.contains(&k.as_str()),
+            "flynnosd reads `{k}` but the migrate fixture does not cover it"
+        );
+    }
+    // the fixture really holds every one of ALL_TOP
+    let old: toml::Table = ALL_TABLES.parse().unwrap();
+    for k in ALL_TOP {
+        assert!(old.contains_key(*k), "ALL_TABLES lacks {k}");
+    }
+    // and a key flynnosd does not read is still refused, by flynnosd's parser
+    let e = migrate::migrate(&Sources {
+        flynnosd: Some(format!("{ALL_TABLES}\n[no_such_table]\nx = 1\n")),
+        portal: None,
+    })
+    .unwrap_err();
+    assert!(e.to_string().contains("no_such_table"), "{e}");
+}
+
+#[test]
+fn service_tables_never_print_a_secret_looking_value() {
+    let secret = "sk-test-0123456789abcdef0123456789abcdef";
+    let e = err(&format!(
+        "schema = 1\n[service.sextant]\ngoal = \"{secret}\"\n"
+    ));
+    assert!(e.contains("secret"), "{e}");
+    assert!(!e.contains(secret), "{e}");
+    let e = err(&format!(
+        "schema = 1\n[[service.target]]\nid = \"x\"\ntoken = \"{secret}\"\n"
+    ));
+    assert!(e.contains("secret") && !e.contains(secret), "{e}");
+}
+
+#[test]
+fn cli_migrate_dry_run_lists_every_table() {
+    let t = Tmp::new();
+    let live = t.path("live.toml");
+    std::fs::write(&live, ALL_TABLES).unwrap();
+    let o = flynnos(
+        &t,
+        &[
+            "config",
+            "migrate",
+            "--dry-run",
+            "--flynnosd",
+            live.to_str().unwrap(),
+        ],
+    );
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(
+        o.status.success(),
+        "{} {out}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    for part in SHOWN {
+        assert!(out.contains(part), "{part} missing from:\n{out}");
+    }
+    assert!(out.contains("round trip checked"), "{out}");
+    assert!(!t.path("flynnos.toml").exists());
+}
+
 // ---- the binary ----
 
 fn flynnos(t: &Tmp, args: &[&str]) -> std::process::Output {

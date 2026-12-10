@@ -1,11 +1,15 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { startShortcuts } from './lib/actions.svelte';
+  import { setSignedOutHandler } from './lib/api';
   import Details from './lib/Details.svelte';
-  import Loading from './lib/Loading.svelte';
   import Nav from './lib/Nav.svelte';
+  import Palette from './lib/Palette.svelte';
   import Sheet from './lib/Sheet.svelte';
+  import Toolbar from './lib/Toolbar.svelte';
   import { connectEvents } from './lib/events';
-  import { closeSheet, hrefFor, linkClick, route } from './lib/router.svelte';
+  import { registerGlobalActions } from './lib/globalActions';
+  import { closeSheet, goTo, here, hrefFor, isOpenView, linkClick, redirect, route } from './lib/router.svelte';
   import {
     applyUpdate,
     checkBuild,
@@ -15,24 +19,60 @@
     status,
     updateReady,
   } from './lib/status.svelte';
+  import Enrol from './views/Enrol.svelte';
   import Home from './views/Home.svelte';
   import More from './views/More.svelte';
+  import Security from './views/Security.svelte';
+  import SignIn from './views/SignIn.svelte';
   import Simple from './views/Simple.svelte';
 
-  // Until sign-in exists the person can open the empty shell by choice.
-  let shellOpen = $state(false);
-
   onMount(() => {
+    // one place for "the server says sign in": any screen that gets a 401
+    // (sign_in_required) from the API drops back to the sign-in page
+    // set the answer directly: asking the server again would get the same
+    // 401 and call this again, forever
+    setSignedOutHandler(() => {
+      status.auth = 'signed_out';
+      status.reach = 'up';
+    });
     void checkBuild();
     void checkSession();
     void startWorker();
     startWatching();
+    const stop = startShortcuts();
+    return () => {
+      setSignedOutHandler(undefined);
+      stop();
+    };
+  });
+
+  const open = $derived(isOpenView(route.view));
+  const signedIn = $derived(status.auth === 'signed_in');
+
+  // Signed-out routing. Every screen except sign-in and enrol needs a session.
+  // Signed out on any other path: remember the path, go to sign-in. Signed in
+  // on sign-in: go where the person was heading.
+  $effect(() => {
+    if (status.auth === 'signed_out' && !open) {
+      status.returnTo = here();
+      redirect('signin');
+    } else if (signedIn && route.view === 'signin') {
+      const to = status.returnTo;
+      status.returnTo = null;
+      goTo(to);
+    }
+  });
+
+  // Actions and shortcuts exist only while signed in.
+  $effect(() => {
+    if (!signedIn) return;
+    return registerGlobalActions();
   });
 
   // The change stream runs only for a signed-in person; each notice is a cue
   // to refetch what the page shows (no view fetches data yet).
   $effect(() => {
-    if (status.auth !== 'signed_in') return;
+    if (!signedIn) return;
     return connectEvents({
       changed: (n) => (status.lastSeq = n.seq),
       resync: (n) => (status.lastSeq = n.seq),
@@ -40,13 +80,17 @@
     });
   });
 
-  const gate = $derived(status.auth === 'signed_in' ? false : !shellOpen);
   const sheet = $derived(route.view === 'more' && (route.sheet === 'build' || route.sheet === 'install') ? route.sheet : null);
   const sheetTitle = $derived(sheet === 'build' ? 'This build' : 'Install on a device');
 </script>
 
-{#if gate}
-  <Loading onenter={() => (shellOpen = true)} />
+{#if open || !signedIn}
+  <!-- no session: sign-in, enrol, or the door while the answer is pending -->
+  {#if route.view === 'enrol'}
+    <Enrol />
+  {:else}
+    <SignIn />
+  {/if}
 {:else}
   <a class="skip" href="#main">Skip to content</a>
   <Nav variant="sidebar" />
@@ -57,30 +101,35 @@
     </div>
   {/if}
   <main id="main" class="main">
+    <div class="top">
+      <Toolbar label="Everywhere" ids={['palette.open']} />
+    </div>
     {#if route.view === 'home'}
       <Home />
     {:else if route.view === 'search'}
       <Simple
         heading="Search"
         title="Search is not available yet"
-        why="Search reads your records, so it needs sign-in. Neither is built yet."
+        why="Search reads your records, and the data routes for it are not built yet."
         field="Search"
       />
     {:else if route.view === 'capture'}
       <Simple
         heading="Capture"
         title="Capture is not available yet"
-        why="Capturing writes a record as you, so it needs sign-in. It is not built yet."
+        why="Capturing writes a record as you. It is not built yet."
         field="Capture a thought"
       />
     {:else if route.view === 'assets'}
       <Simple
         heading="Assets"
         title="No assets to show"
-        why="Assets are your records, and they appear after sign-in. Nothing is shown before that."
+        why="Assets are your records. They appear here when the data routes are built."
       />
     {:else if route.view === 'more'}
       <More />
+    {:else if route.view === 'security'}
+      <Security />
     {:else}
       <div class="lost">
         <h1>Not found</h1>
@@ -92,18 +141,25 @@
   <Sheet open={sheet !== null} title={sheetTitle} onclose={closeSheet}>
     {#if sheet}<Details which={sheet} />{/if}
   </Sheet>
+  <Palette />
 {/if}
 
 <style>
   .main {
     min-height: 100dvh;
-    padding: calc(var(--safe-t) + var(--sp-5)) var(--sp-4) calc(var(--bar-h) + var(--safe-b) + var(--sp-5));
+    padding: calc(var(--safe-t) + var(--sp-3)) var(--sp-4) calc(var(--bar-h) + var(--safe-b) + var(--sp-5));
+  }
+
+  .top {
+    display: flex;
+    justify-content: flex-end;
+    margin-bottom: var(--sp-3);
   }
 
   .update {
     position: fixed;
     z-index: 30;
-    top: calc(var(--safe-t) + var(--sp-3));
+    top: calc(var(--safe-t) + var(--sp-3) + 56px);
     left: 50%;
     transform: translateX(-50%);
     display: flex;

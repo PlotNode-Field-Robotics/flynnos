@@ -1126,6 +1126,7 @@ name = "flynnos-portal-api"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "flate2",
  "flynnos-auth",
  "flynnos-webauthn",
  "http",
@@ -1423,6 +1424,7 @@ dependencies = [
  "flynnos-bridge",
  "flynnos-codex",
  "flynnos-config",
+ "flynnos-copy",
  "flynnos-exam",
  "flynnos-items",
  "flynnos-mcp",

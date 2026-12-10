@@ -402,7 +402,20 @@ fn concurrent_agents_on_other_fields_both_apply_and_on_the_same_field_conflict()
     let c = &sc["error"]["conflicts"][0];
     assert_eq!(c["id"], "FT-1");
     assert_eq!(c["changed_by"]["agent"], "claude-a");
-    assert_eq!(c["changed"], json!(["/fields/status"]));
+    // the field names are in overlap only (FT-408)
+    assert!(
+        c.get("changed").is_none() && c.get("wanted").is_none(),
+        "{c}"
+    );
+    // the version the other agent's apply made, read back after it
+    let now_v = t.ok("get", json!({"ids": ["FT-1"]}), &a)["items"][0]["v"].clone();
+    assert_eq!(c["changed_by"]["versions"], now_v, "{c}");
+    // legal_next names the conflicting item although the call had no ids (FT-407)
+    assert_eq!(
+        sc["error"]["legal_next"][0]["args"]["ids"],
+        json!(["FT-1"]),
+        "{sc}"
+    );
     // the field both changed, its value now and who wrote it
     assert_eq!(c["overlap"][0]["field"], "status");
     // its value is in current_state once, not again in the overlap row

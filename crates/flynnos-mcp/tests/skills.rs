@@ -546,3 +546,370 @@ fn every_file_is_text_whatever_its_name() {
         assert!(!err, "{sc}");
     }
 }
+
+#[test]
+fn a_changed_procedure_is_a_retraction_for_who_loaded_it() {
+    let t = t("retract");
+    let v1 = propose(&t, SKILL, 1);
+    t.confirm(&v1);
+    let first = t.ok("brief", json!({}));
+    let s = first["session"].clone();
+    assert!(s.is_string(), "{first}");
+    // this session loads v1 while it is current
+    let g = t.ok("get", json!({"ids": ["@skill/work-ticket"], "session": s}));
+    let d1 = g["items"][0]["fields"]["digest"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // nothing changed: nothing to tell
+    let b = t.ok("brief", json!({"session": s}));
+    assert!(b["retractions"].as_array().unwrap().is_empty(), "{b}");
+    // a new version goes live
+    let v2 = propose(&t, &format!("{SKILL}3. Open the PR.\n"), 2);
+    t.confirm(&v2);
+    let b = t.ok("brief", json!({"session": s}));
+    let rows = b["retractions"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{b}");
+    assert_eq!(rows[0]["item"], v1.as_str(), "{b}");
+    let rid = rows[0]["id"].as_str().unwrap().to_owned();
+    assert!(rid.ends_with(&format!(":{v1}")), "{rid}");
+    assert!(rows[0].to_string().contains("version 2"), "{b}");
+    // the load is on the record, and counted on the list
+    let x = t.core.procedure_loads.of_digest(&d1).unwrap();
+    assert_eq!(x.loads, 1);
+    assert_eq!(x.name, "work-ticket");
+    let l = t.ok("get", json!({"ids": ["@skill"]}));
+    assert!(
+        l["items"][0]["fields"]["procedures"][0]["loads"].is_object(),
+        "{l}"
+    );
+    // acked, it is not told again
+    let b = t.ok("brief", json!({"session": s, "reconcile": {"ack": [rid]}}));
+    assert_eq!(b["reconcile"]["acked"], json!([rid]), "{b}");
+    let b = t.ok("brief", json!({"session": s}));
+    assert!(b["retractions"].as_array().unwrap().is_empty(), "{b}");
+    // another session that never loaded it is told nothing
+    let other = t.ok("brief", json!({}));
+    assert!(other["retractions"].as_array().unwrap().is_empty());
+    // a pin of the old version is not retracted when the current changes
+    let pin = format!("@skill/work-ticket@{d1}");
+    t.ok("get", json!({"ids": [pin], "session": other["session"]}));
+    let v3 = propose(&t, &format!("{SKILL}4. Close it.\n"), 3);
+    t.confirm(&v3);
+    let b = t.ok("brief", json!({"session": other["session"]}));
+    assert!(b["retractions"].as_array().unwrap().is_empty(), "{b}");
+    // the first session loaded v1 only and was told about v2; v3 is
+    // another change for it
+    let b = t.ok("brief", json!({"session": s}));
+    assert_eq!(b["retractions"].as_array().unwrap().len(), 1, "{b}");
+}
+
+/// Propose `skill` under `name` (one file) through the MCP tools and have
+/// the owner confirm it.
+fn confirmed(t: &T, name: &str, skill: &str, n: u32) {
+    let s = t.upload(skill, "SKILL.md", &format!("key-cat-s{n:05}"));
+    let a = t.apply(
+        json!([{"op":"propose","name":name,"files":[{"path":"SKILL.md","sha256":s}]}]),
+        &format!("key-cat-p{n:05}"),
+    );
+    t.confirm(a["data"]["created_ids"][0].as_str().unwrap());
+}
+
+fn as_agent(agent: &str) -> Ident {
+    Ident {
+        actor: Some(Actor {
+            agent: agent.into(),
+            session: format!("{agent}-conn"),
+        }),
+        door: Door::Local,
+        scopes: None,
+    }
+}
+
+/// SKILL with its catalogue line.
+fn skill_in(cat: &str) -> String {
+    SKILL.replacen(
+        "\n---\n#",
+        &format!("\nmetadata:\n  flynnos-catalogue: {cat}\n---\n#"),
+        1,
+    )
+}
+
+/// FT-171, F-074: `skills/list` shows every key the same menu (the procedures
+/// with a catalogue line, whatever its word), a procedure without one is a
+/// runbook (listed nowhere, loaded by URI by any key), and every file's sha256 and
+/// size is in the manifest and matches what `resources/read` returns.
+#[test]
+fn skills_are_one_menu_for_every_key_and_runbooks_load_by_uri() {
+    let t = t("catalogues");
+    let v1 = propose(&t, &skill_in("desk worker"), 1);
+    t.confirm(&v1);
+    confirmed(
+        &t,
+        "fix-ci",
+        "---\nname: fix-ci\ndescription: Fix a red CI run.\nmetadata:\n  flynnos-catalogue: worker\n---\n# Fix CI\n",
+        2,
+    );
+    // no catalogue line: a runbook
+    let oil = "---\nname: oil-change\ndescription: Change the generator oil.\n---\n# Oil\n";
+    confirmed(&t, "oil-change", oil, 3);
+    let names = |agent: &str| -> Vec<String> {
+        t.core
+            .skills_list(&as_agent(agent))
+            .into_iter()
+            .map(|e| e.name)
+            .collect()
+    };
+    // one menu for every key: any catalogue word lists the procedure
+    let menu = ["fix-ci", "work-ticket"];
+    for agent in [
+        "desk-a",
+        "desk-b",
+        "code",
+        "hook",
+        "runner",
+        "phone",
+        "remote-claude",
+        "someone-else",
+    ] {
+        assert_eq!(names(agent), menu, "{agent}");
+    }
+    assert_eq!(names("someone-else"), names("desk-a"));
+    // and every key loads by name and by URI, runbooks too
+    for agent in ["phone", "remote-claude", "someone-else"] {
+        let w = as_agent(agent);
+        assert!(t.core.skills_get("work-ticket", &w).is_ok(), "{agent}");
+        assert!(t.core.skills_get("oil-change", &w).is_ok(), "{agent}");
+        assert!(
+            t.core
+                .read_skill_file("skill://work-ticket/SKILL.md", &w)
+                .is_ok(),
+            "{agent}"
+        );
+    }
+    // a runbook loads by its URI for any key, and is a load
+    let desk = as_agent("desk-a");
+    let e = t.core.skills_get("oil-change", &desk).unwrap();
+    assert!(e.catalogues.is_empty());
+    let (_, bytes) = t
+        .core
+        .read_skill_file("skill://oil-change/SKILL.md", &desk)
+        .unwrap();
+    assert_eq!(bytes, oil.as_bytes());
+    let list = t.ok("get", json!({"ids": ["@skill"]}));
+    let row = list["items"][0]["fields"]["procedures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "oil-change")
+        .unwrap()
+        .clone();
+    assert!(row["loads"]["loads"].as_u64().unwrap() >= 1, "{row}");
+    // owner show says the effective catalogue
+    assert_eq!(
+        t.show(&v1).unwrap()["front_matter"]["catalogue"],
+        "desk worker"
+    );
+    // the manifest matches the bytes, file by file
+    let w = t.core.skills_get("work-ticket", &desk).unwrap();
+    assert_eq!(w.description, "Work one Sea ticket from claim to PR.");
+    assert_eq!(w.files.len(), 2);
+    for f in &w.files {
+        let uri = flynnos_mcp::skills::skill_uri("work-ticket", &f.path);
+        let (_, b) = t.core.read_skill_file(&uri, &desk).unwrap();
+        assert_eq!(b.len() as u64, f.size, "{uri}");
+        let hex: String = disc_sha256::sha256(&b)
+            .iter()
+            .map(|x| format!("{x:02x}"))
+            .collect();
+        assert_eq!(hex, f.sha256, "{uri}");
+    }
+    // nothing else answers
+    for uri in [
+        "skill://work-ticket/references/other.md",
+        "skill://nope/SKILL.md",
+        "skill://work-ticket/../SKILL.md",
+        "flynn://work-ticket/SKILL.md",
+    ] {
+        assert!(t.core.read_skill_file(uri, &desk).is_err(), "{uri}");
+    }
+    assert!(t.core.skills_get("nope", &desk).is_err());
+}
+
+/// A load through `skills/get` (no session handle) reaches the sessions of
+/// that connection: their next `brief` is told when the version changes.
+#[test]
+fn a_skills_get_load_is_retracted_on_the_connection_session() {
+    let t = t("conn-loads");
+    let v1 = propose(&t, &skill_in("desk"), 1);
+    t.confirm(&v1);
+    // a session minted on desk-a's connection
+    let s = t.ok("brief", json!({}))["session"].clone();
+    t.core
+        .skills_get("work-ticket", &as_agent("desk-a"))
+        .unwrap();
+    let v2 = propose(&t, &format!("{}3. Open the PR.\n", skill_in("desk")), 2);
+    t.confirm(&v2);
+    let b = t.ok("brief", json!({"session": s}));
+    let rows = b["retractions"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{b}");
+    assert_eq!(rows[0]["item"], v1.as_str(), "{b}");
+}
+
+/// One JSON-RPC request over the wire and its response.
+async fn wire_req<W, R>(
+    wr: &mut W,
+    lines: &mut tokio::io::Lines<R>,
+    id: u64,
+    method: &str,
+    params: Value,
+) -> Value
+where
+    W: tokio::io::AsyncWrite + Unpin,
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    use tokio::io::AsyncWriteExt;
+    let line = format!(
+        "{}\n",
+        json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+    );
+    wr.write_all(line.as_bytes()).await.unwrap();
+    wr.flush().await.unwrap();
+    loop {
+        let l = lines.next_line().await.unwrap().expect("closed");
+        let v: Value = serde_json::from_str(&l).unwrap();
+        if v["id"] == json!(id) {
+            return v;
+        }
+    }
+}
+
+/// FT-171 on the wire (MCP 2026-07-28 framing over the real rmcp handler):
+/// `skills/list`, a successful `skills/get`, and `resources/read` of the
+/// `skill://` files, whose bytes match the manifest's digest and size.
+#[test]
+fn skills_get_and_skill_reads_over_the_wire() {
+    let t = t("wire");
+    let v1 = propose(&t, &skill_in("desk"), 1);
+    t.confirm(&v1);
+    let core = t.core.for_client(Config {
+        read_only: false,
+        human: false,
+        default_actor: Some(Actor {
+            agent: "desk-a".into(),
+            session: "desk-a-conn".into(),
+        }),
+        time_zone: HomeZone::default(),
+    });
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async move {
+        use rmcp::ServiceExt;
+        use tokio::io::AsyncBufReadExt;
+        let (client, server) = tokio::io::duplex(1 << 20);
+        let srv = flynnos_mcp::FlynnServer {
+            core: Arc::new(core),
+        };
+        tokio::spawn(async move {
+            if let Ok(s) = srv.serve(server).await {
+                let _ = s.waiting().await;
+            }
+        });
+        let (rd, mut wr) = tokio::io::split(client);
+        let mut lines = tokio::io::BufReader::new(rd).lines();
+        let meta = json!({
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {"name": "t", "version": "1"},
+            "io.modelcontextprotocol/clientCapabilities": {},
+        });
+        let l = wire_req(
+            &mut wr,
+            &mut lines,
+            1,
+            "skills/list",
+            json!({"_meta": meta}),
+        )
+        .await;
+        let skills = l["result"]["skills"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{l}"));
+        assert_eq!(skills.len(), 1, "{l}");
+        assert_eq!(skills[0]["uri"], "skill://work-ticket/SKILL.md", "{l}");
+        let g = wire_req(
+            &mut wr,
+            &mut lines,
+            2,
+            "skills/get",
+            json!({"uri": "skill://work-ticket/SKILL.md", "_meta": meta}),
+        )
+        .await;
+        let sk = &g["result"]["skill"];
+        assert_eq!(sk["frontmatter"]["name"], "work-ticket", "{g}");
+        assert!(sk["_meta"]["io.flynnos/digest"].is_string(), "{g}");
+        let files = sk["resources"].as_array().unwrap_or_else(|| panic!("{g}"));
+        assert_eq!(files.len(), 2, "{g}");
+        for (i, f) in files.iter().enumerate() {
+            let uri = f["uri"].as_str().unwrap();
+            let r = wire_req(
+                &mut wr,
+                &mut lines,
+                10 + i as u64,
+                "resources/read",
+                json!({"uri": uri, "_meta": meta}),
+            )
+            .await;
+            let text = r["result"]["contents"][0]["text"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{r}"));
+            assert_eq!(text.len() as u64, f["size"].as_u64().unwrap(), "{uri}");
+            let hex: String = disc_sha256::sha256(text.as_bytes())
+                .iter()
+                .map(|x| format!("{x:02x}"))
+                .collect();
+            assert_eq!(f["digest"], format!("sha256:{hex}"), "{uri}");
+        }
+        let skill_md = wire_req(
+            &mut wr,
+            &mut lines,
+            20,
+            "resources/read",
+            json!({"uri": "skill://work-ticket/SKILL.md", "_meta": meta}),
+        )
+        .await;
+        assert_eq!(
+            skill_md["result"]["contents"][0]["text"],
+            skill_in("desk"),
+            "{skill_md}"
+        );
+    });
+}
+
+/// A `skills/get` load is recorded on the other sessions of the connection
+/// as inferred: it never counts as that session having loaded the current
+/// version itself, so it never hides its retraction for the old one.
+#[test]
+fn a_load_inferred_from_the_connection_does_not_hide_a_retraction() {
+    let t = t("inferred");
+    let v1 = propose(&t, &skill_in("desk"), 1);
+    t.confirm(&v1);
+    // two sessions on desk-a's connection; B loads v1 itself
+    let a = t.ok("brief", json!({}))["session"].clone();
+    let b = t.ok("brief", json!({}))["session"].clone();
+    assert_ne!(a, b);
+    t.ok("get", json!({"ids": ["@skill/work-ticket"], "session": b}));
+    let v2 = propose(&t, &format!("{}3. Open the PR.\n", skill_in("desk")), 2);
+    t.confirm(&v2);
+    // a skills/get of v2 on the connection (no handle)
+    t.core
+        .skills_get("work-ticket", &as_agent("desk-a"))
+        .unwrap();
+    let rows = t.ok("brief", json!({"session": b}))["retractions"].clone();
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["item"], v1.as_str());
+    // A never loaded v1: nothing for it
+    let ra = t.ok("brief", json!({"session": a}))["retractions"].clone();
+    assert!(ra.as_array().unwrap().is_empty(), "{ra}");
+}

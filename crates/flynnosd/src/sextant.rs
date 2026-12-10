@@ -178,6 +178,9 @@ pub fn card_due(last: Option<(i64, u64)>, now_ms: i64, head: u64) -> bool {
 /// The service's orientation parts: the store and the card.
 pub struct Service {
     pub sextant: Arc<Sextant>,
+    /// Which procedure digests were loaded and by which session (FT-177),
+    /// beside the sextant store.
+    pub loads: Arc<flynnos_mcp::loads::Loads>,
     dir: PathBuf,
     key: Option<Arc<CardKey>>,
     goal: String,
@@ -287,8 +290,23 @@ impl Service {
                 &[("error", &e.to_string())],
             );
         }
+        let loads_file = d.join(flynnos_mcp::loads::FILE);
+        let loads = match flynnos_mcp::loads::Loads::open(&loads_file, clock.now_ms()) {
+            Ok(l) => l,
+            Err(e) => {
+                logging::warn(
+                    "procedure loads not opened: kept in memory",
+                    &[
+                        ("file", &loads_file.display().to_string()),
+                        ("error", &e.to_string()),
+                    ],
+                );
+                flynnos_mcp::loads::Loads::memory()
+            }
+        };
         Ok(Service {
             sextant: Arc::new(sextant),
+            loads: Arc::new(loads),
             dir: d,
             key,
             brief,

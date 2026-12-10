@@ -2,14 +2,29 @@ import { expect, openShell, test } from './fixtures';
 
 const phone = (width: number) => width < 900;
 
-test('the sign-in button is on screen at once and says the truth when pressed', async ({ page }) => {
+test('signed out, the sign-in page is on screen at once with a big passkey button', async ({ page }) => {
   await page.goto('/');
   const button = page.getByRole('button', { name: 'Sign in with a passkey' });
   await expect(button).toBeVisible();
-  await button.click();
-  await expect(page.getByRole('alert')).toContainText('not built yet');
-  // signed out is what the door says today
+  const box = await button.boundingBox();
+  expect(box?.height ?? 0).toBeGreaterThanOrEqual(44);
+  // signed out is what the door says (the stand-in answers 401)
   await expect(page.getByRole('status')).toContainText('Signed out');
+  // every screen but sign-in and enrol needs a session
+  await expect(page).toHaveURL(/\/signin$/);
+  // the recovery wording is one tap away
+  await page.getByText('Lost your device').click();
+  await expect(page.getByText('signs out every other device')).toBeVisible();
+});
+
+test('signed out, any other address goes to sign-in and sign-in is not skipped', async ({ page }) => {
+  for (const path of ['/search', '/more', '/security', '/assets', '/no/such/page']) {
+    await page.goto(path);
+    await expect(page).toHaveURL(/\/signin$/);
+    await expect(page.getByRole('button', { name: 'Sign in with a passkey' })).toBeVisible();
+  }
+  // nothing personal was shown
+  await expect(page.getByRole('navigation')).toHaveCount(0);
 });
 
 test('the shell shows its navigation for the screen size', async ({ page }) => {
@@ -48,7 +63,7 @@ test('each view opens from the nav and says why it is empty', async ({ page }) =
 test('Home shows the real state of the door and no sample numbers', async ({ page }) => {
   await openShell(page);
   await expect(page.getByText('Answering')).toBeVisible();
-  await expect(page.getByText('Not signed in')).toBeVisible();
+  await expect(page.getByText('Signed in', { exact: true })).toBeVisible();
   // the build id on the page is the one written to dist/build.json
   const build = await (await page.request.get('/build.json')).json();
   await expect(page.getByRole('main')).toContainText(build.build_id);
@@ -96,16 +111,15 @@ test('the page stays quiet when the person asks for less motion', async ({ page 
   expect(ms).toBeLessThan(1);
 });
 
-test('the API stand-in refuses everything personal with 401 and the page never asks for more', async ({
-  page,
-}) => {
+test('signed out, the page asks only for the build and the session check', async ({ page }) => {
   const seen: string[] = [];
   page.on('response', (r) => {
     const u = new URL(r.url());
     if (u.pathname.startsWith('/api/') || u.pathname === '/events') seen.push(`${u.pathname} ${r.status()}`);
   });
-  await openShell(page);
-  // every request went to this origin and only to the three allowed routes
-  for (const line of seen) expect(line).toMatch(/^\/api\/v1\/(build 200|me 401)$/);
+  await page.goto('/');
+  await expect(page.getByRole('status')).toContainText('Signed out');
+  // every request went to this origin and only to the two allowed routes
+  for (const line of seen) expect(line).toMatch(/^\/api\/v1\/(build 200|auth\/security 401)$/);
   expect(seen.some((s) => s.startsWith('/events'))).toBe(false);
 });
