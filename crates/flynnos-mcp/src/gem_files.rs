@@ -174,6 +174,8 @@ pub static PAGES: &[(&str, &str, &str)] = &[
     ("config-key", "flynnosd.health.listen", include_str!("../../../docs/gem/config-key/flynnosd.health.listen.md")),
     ("config-key", "flynnosd.log.format", include_str!("../../../docs/gem/config-key/flynnosd.log.format.md")),
     ("config-key", "flynnosd.log.level", include_str!("../../../docs/gem/config-key/flynnosd.log.level.md")),
+    ("config-key", "flynnosd.notify.ha_event_entity", include_str!("../../../docs/gem/config-key/flynnosd.notify.ha_event_entity.md")),
+    ("config-key", "flynnosd.notify.ha_service", include_str!("../../../docs/gem/config-key/flynnosd.notify.ha_service.md")),
     ("config-key", "flynnosd.portal.code_folder", include_str!("../../../docs/gem/config-key/flynnosd.portal.code_folder.md")),
     ("config-key", "flynnosd.portal.hosts", include_str!("../../../docs/gem/config-key/flynnosd.portal.hosts.md")),
     ("config-key", "flynnosd.portal.listen", include_str!("../../../docs/gem/config-key/flynnosd.portal.listen.md")),

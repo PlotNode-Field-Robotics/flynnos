@@ -1124,6 +1124,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "flynnos-notify"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "flynnos-periscope"
 version = "0.1.0"
 dependencies = [
@@ -1300,6 +1308,7 @@ dependencies = [
  "flynnos-items",
  "flynnos-links",
  "flynnos-mcp",
+ "flynnos-notify",
  "flynnos-periscope",
  "flynnos-platform",
  "flynnos-portal-api",

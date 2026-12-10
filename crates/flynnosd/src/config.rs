@@ -379,6 +379,15 @@ verify_on_start = true     # replay the whole hash chain at start
 # topic_prefix = \"flynnos/arcade\"
 # discovery_prefix = \"homeassistant\"
 
+# Notifications (F-063.5). The iPhone is told through Home Assistant's
+# Companion app: FlynnOS fires its HA alert event and one HA automation calls
+# this notify service. The service name is whatever Home Assistant calls the
+# phone (notify.mobile_app_<device name>); leave it unset and the HA path is
+# off. Generic text only: a count, never a name.
+# [notify]
+# ha_service = \"notify.mobile_app_example_phone\"
+# ha_event_entity = \"event.arcade_flynnos_alert\"
+
 # The Portal's Home tiles read these Home Assistant entities, and only these
 # (off while enabled is false; nothing shows until entities are listed).
 # Read-only: one WebSocket, subscribe only. The token is never written here:
@@ -425,6 +434,8 @@ pub struct Config {
     /// `[ha_read]`: the Home Assistant read path for the Portal tiles. Off
     /// by default, and nothing shows until entities are allowlisted.
     pub ha_read: flynnos_ha_read::HaRead,
+    /// `[notify]`: where the iPhone's notifications go (the HA notify service).
+    pub notify: flynnos_notify::Config,
     /// `[sextant]`: orientation (docs/design: sessions, gate, signed card).
     pub sextant: Sextant,
     /// `[records]`: checkpoints, rule scopes, who may update imports.
@@ -475,6 +486,7 @@ impl Default for Config {
             ssh: SshSettings::default(),
             ha_export: flynnos_ha_export::HaExport::default(),
             ha_read: flynnos_ha_read::HaRead::default(),
+            notify: flynnos_notify::Config::default(),
             sextant: Sextant::default(),
             records: Records::default(),
             custody: Custody::default(),
@@ -1113,6 +1125,18 @@ impl Config {
                 },
             )?;
         }
+        if root.contains_key("notify") {
+            let mut t = section(&mut root, "notify")?;
+            let svc = string(&mut t, "ha_service", "notify.ha_service")?;
+            let ent = string(&mut t, "ha_event_entity", "notify.ha_event_entity")?;
+            no_leftovers(&t, "notify.")?;
+            c.notify = flynnos_notify::Config::from_values(svc, ent).map_err(|e| {
+                ConfigError::Invalid {
+                    key: e.key.into(),
+                    want: e.want.into(),
+                }
+            })?;
+        }
         c.sextant = sextant(section(&mut root, "sextant")?)?;
         c.records = records(section(&mut root, "records")?)?;
         c.custody = custody(section(&mut root, "custody")?)?;
@@ -1394,6 +1418,44 @@ mod tests {
     #[test]
     fn ha_read_keys_are_listed_for_gem() {
         for (k, help) in flynnos_ha_read::config::KEYS {
+            assert!(
+                KEYS.iter().any(|(kk, h)| kk == k && h == help),
+                "{k} is not in gem.rs KEYS with the same text"
+            );
+        }
+    }
+
+    #[test]
+    fn notify_is_unset_by_default_and_checked() {
+        let c = Config::parse("").unwrap();
+        assert_eq!(c.notify.ha_service, None);
+        let c = Config::parse(
+            "[notify]\nha_service = \"notify.mobile_app_example_phone\"\nha_event_entity = \"event.my_alert\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            c.notify.ha_service.as_deref(),
+            Some("notify.mobile_app_example_phone")
+        );
+        assert_eq!(c.notify.ha_event_entity, "event.my_alert");
+        assert_eq!(
+            Config::parse("[notify]\nnope = 1"),
+            Err(ConfigError::Unknown("notify.nope".into()))
+        );
+        assert!(matches!(
+            Config::parse("[notify]\nha_service = \"notify.other\""),
+            Err(ConfigError::Invalid { key, .. }) if key == "notify.ha_service"
+        ));
+        assert!(matches!(
+            Config::parse("[notify]\nha_service = 5"),
+            Err(ConfigError::Invalid { key, .. }) if key == "notify.ha_service"
+        ));
+        assert!(Config::parse("notify = 1").is_err());
+    }
+
+    #[test]
+    fn notify_keys_are_listed_for_gem() {
+        for (k, help) in flynnos_notify::config::KEYS {
             assert!(
                 KEYS.iter().any(|(kk, h)| kk == k && h == help),
                 "{k} is not in gem.rs KEYS with the same text"
