@@ -23,6 +23,7 @@
 //! listen = "127.0.0.1:8790"         # loopback only
 //! public_url = "https://mcp.example"
 //! grant_max_days = 365              # absolute grant lifetime; 0 = none
+//! profile = "full"                  # full | scoped (reads, comment, capture only)
 //!
 //! [[remote.client]]                 # one per client app
 //! client_id = "https://…"           # the exact CIMD URL
@@ -37,12 +38,14 @@
 //! listen = "127.0.0.1:8791"         # loopback only; the reverse proxy connects here
 //! web_dir = "/srv/flynnos-portal/current"  # optional: the web build in use (its build.json)
 //! hosts = ["portal.example"]        # Host names answered besides localhost (the proxy passes the public name)
+//! code_folder = "/work/repo"        # optional: the folder a ticket's Claude Code link opens in
 //!
 //! [sextant]                         # orientation: sessions, the freshness gate, the signed card
 //! gate = "warn"                     # off | warn | enforce (needs a restart)
 //! stale_after_min = 240
 //! stale_after_events = 200
 //! drift_quiet = 20
+//! peers_window_min = 30
 //! retention_days = 90
 //! budget_default = 8000
 //! goal = ""                         # owner text on the card, up to 200 characters
@@ -58,6 +61,10 @@
 //! [records.rule_scopes]             # principal -> rule scopes (others get ["all"])
 //! desk-a = ["all", "pm"]
 //! code = ["all", "code"]
+//!
+//! [custody]                         # signed C2SP checkpoints of the chain (needs the card key)
+//! origin = "flynnos/disc"           # the log's name on every checkpoint and its key
+//! checkpoint_every = 1000           # records between checkpoints (and one a day regardless)
 //! ```
 
 use crate::logging::{Format, Level};
@@ -90,6 +97,8 @@ pub struct Sextant {
     pub stale_after_events: u32,
     /// The drift count the footer stays quiet below.
     pub drift_quiet: u32,
+    /// Another session is listed in the brief's `others` only if heard from within this many minutes.
+    pub peers_window_min: u32,
     /// Day files older than this are pruned.
     pub retention_days: u32,
     /// The token budget `brief` uses when it is not given one.
@@ -107,6 +116,9 @@ pub struct Sextant {
     /// Stage 6: `[sextant.ssh_keys]`, agent name to the SHA256 fingerprint of
     /// its one SSH key (`ssh-keygen -lf key.pub`). Public, never a key.
     pub keys: Vec<(String, String)>,
+    /// FT-191: `[sextant.ssh_expires]`, agent name to the `YYYY-MM-DD` a
+    /// worker key stops being accepted (written into its `expiry-time`).
+    pub key_expires: Vec<(String, String)>,
     /// PERISCOPE's saved `state.json` (absolute); `brief` shows its
     /// `github` block. `None`: no block.
     pub periscope_state: Option<PathBuf>,
@@ -119,6 +131,7 @@ impl Default for Sextant {
             stale_after_min: 240,
             stale_after_events: 200,
             drift_quiet: 20,
+            peers_window_min: 30,
             retention_days: 90,
             budget_default: 8000,
             goal: String::new(),
@@ -130,6 +143,7 @@ impl Default for Sextant {
             card_key: DEFAULT_CARD_KEY.to_string(),
             key_identity: flynnos_mcp::keyid::KeyMode::Warn,
             keys: Vec::new(),
+            key_expires: Vec::new(),
             periscope_state: None,
         }
     }
@@ -188,6 +202,24 @@ impl Records {
     }
 }
 
+/// `[custody]`: the signed checkpoints (FT-201). Every field has a default.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Custody {
+    /// The checkpoint origin, also the signed-note key name.
+    pub origin: String,
+    /// Records between two checkpoints (one a day is written regardless).
+    pub checkpoint_every: u32,
+}
+
+impl Default for Custody {
+    fn default() -> Custody {
+        Custody {
+            origin: crate::custody::DEFAULT_ORIGIN.to_string(),
+            checkpoint_every: crate::custody::DEFAULT_EVERY,
+        }
+    }
+}
+
 /// `[remote]`: the remote MCP endpoints (off unless the section is present
 /// and `enabled`). Checked as a whole when parsed: a bad client, a
 /// non-loopback listen address or a bad public URL refuses the config.
@@ -197,7 +229,21 @@ pub struct Remote {
     pub listen: SocketAddr,
     pub public_url: String,
     pub grant_max_days: u32,
+    /// What tools the remote door offers (`remote.profile`, FT-138).
+    pub profile: RemoteProfile,
     pub clients: Vec<ClientConfig>,
+}
+
+/// `remote.profile`: the tool set behind the remote door.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RemoteProfile {
+    /// Every tool the grant's scopes allow (the behaviour before the key
+    /// existed, and the default).
+    #[default]
+    Full,
+    /// Reads, `comment` and `apply` with capture ops only; the rest is on
+    /// the SSH door.
+    Scoped,
 }
 
 impl Remote {
@@ -218,6 +264,9 @@ pub struct Portal {
     /// The public host names the listener answers to besides the loopback
     /// names (lowercase, no port). Any other `Host` header is refused (421).
     pub hosts: Vec<String>,
+    /// The folder a ticket's "open in Claude Code" link starts the session in
+    /// (FT-196). Absent: the item answer carries no `code_link`.
+    pub code_folder: Option<String>,
 }
 
 pub use crate::gem::KEYS;
@@ -254,6 +303,7 @@ verify_on_start = true     # replay the whole hash chain at start
 # listen = \"127.0.0.1:8790\"          # loopback only; the tunnel connects here
 # public_url = \"https://mcp.example\"
 # grant_max_days = 365
+# profile = \"full\"                    # full | scoped: scoped offers reads, comment and capture only
 #
 # [up]                               # the Up checker (docs/design/plugins.md)
 # interval_s = 30                    # 30..60
@@ -270,6 +320,7 @@ verify_on_start = true     # replay the whole hash chain at start
 # stale_after_min = 240
 # stale_after_events = 200
 # drift_quiet = 20
+# peers_window_min = 30
 # retention_days = 90
 # budget_default = 8000
 # goal = \"\"                         # owner text on the card, up to 200 characters
@@ -280,6 +331,8 @@ verify_on_start = true     # replay the whole hash chain at start
 # periscope_state = \"/var/lib/flynnos-periscope/state.json\"  # GitHub in brief; absent = off
 # [sextant.ssh_keys]                 # agent = fingerprint (ssh-keygen -lf key.pub)
 # code = \"SHA256:...\"
+# [sextant.ssh_expires]              # agent = YYYY-MM-DD a worker key stops working
+# runner = \"2027-01-31\"
 #
 # The Portal's API listener (off while this section is absent). Loopback only:
 # the reverse proxy (deploy/caddy) is the only door. Until sign-in lands every
@@ -288,6 +341,7 @@ verify_on_start = true     # replay the whole hash chain at start
 # listen = \"127.0.0.1:8791\"
 # web_dir = \"/srv/flynnos-portal/current\"   # optional: names the web build in use
 # hosts = [\"portal.example\"]               # Host names answered besides localhost
+# code_folder = \"/work/repo\"               # optional: where a ticket's Claude Code link opens
 #
 # Records: the mechanical checkpoint and who may update imported decisions
 # (defaults shown). A session that wrote and was quiet this long gets one.
@@ -297,6 +351,13 @@ verify_on_start = true     # replay the whole hash chain at start
 # import_agents = [\"copy\", \"importer\"]
 # [records.rule_scopes]               # principal -> scopes; others get [\"all\"]
 # desk-a = [\"all\", \"pm\"]
+#
+# Custody: signed C2SP checkpoints of the chain under <data dir>/checkpoints,
+# signed with the card key (defaults shown). One every checkpoint_every
+# records and one a day regardless; `flynnosd verify` checks them all.
+# [custody]
+# origin = \"flynnos/disc\"            # the log's name; changing it starts a new key name
+# checkpoint_every = 1000
 #
 # [[remote.client]]
 # client_id = \"https://...\"          # the app's exact client id URL
@@ -368,6 +429,8 @@ pub struct Config {
     pub sextant: Sextant,
     /// `[records]`: checkpoints, rule scopes, who may update imports.
     pub records: Records,
+    /// `[custody]`: the signed C2SP checkpoints.
+    pub custody: Custody,
 }
 
 /// `[ssh]`. Paths default under `<data dir>/secrets/`.
@@ -386,6 +449,10 @@ pub struct SshSettings {
     /// for devices named by host name. IP-literal hosts are added by
     /// themselves.
     pub allow_addresses: Vec<String>,
+    /// FT-191: where an SSH key may be used from: addresses, CIDR blocks or
+    /// host-name patterns. Every FlynnOS-managed `authorized_keys` line
+    /// should carry a `from=` inside this list (`flynnos bridge doctor`).
+    pub allowed_from: Vec<String>,
 }
 
 impl Default for Config {
@@ -410,6 +477,7 @@ impl Default for Config {
             ha_read: flynnos_ha_read::HaRead::default(),
             sextant: Sextant::default(),
             records: Records::default(),
+            custody: Custody::default(),
         }
     }
 }
@@ -555,11 +623,21 @@ fn portal(mut t: toml::Table) -> Result<Portal, ConfigError> {
         return Err(invalid("portal.hosts", want));
     }
     let hosts = hosts.into_iter().map(|h| h.to_ascii_lowercase()).collect();
+    let code_folder = string(&mut t, "code_folder", "portal.code_folder")?;
+    if let Some(f) = &code_folder
+        && flynnos_items::code_link::code_link("FT-1", None, f).is_none()
+    {
+        return Err(invalid(
+            "portal.code_folder",
+            "an absolute folder path (no `..`, no hidden characters)",
+        ));
+    }
     no_leftovers(&t, "portal.")?;
     Ok(Portal {
         listen,
         web_dir,
         hosts,
+        code_folder,
     })
 }
 
@@ -587,6 +665,11 @@ fn remote(mut t: toml::Table) -> Result<Remote, ConfigError> {
             ));
         }
     };
+    let profile = match string(&mut t, "profile", "remote.profile")?.as_deref() {
+        None | Some("full") => RemoteProfile::Full,
+        Some("scoped") => RemoteProfile::Scoped,
+        Some(_) => return Err(invalid("remote.profile", "full or scoped")),
+    };
     let clients = match t.remove("client") {
         None => vec![],
         Some(toml::Value::Array(a)) => a
@@ -605,6 +688,7 @@ fn remote(mut t: toml::Table) -> Result<Remote, ConfigError> {
         listen,
         public_url,
         grant_max_days,
+        profile,
         clients,
     };
     r.engine()
@@ -675,6 +759,31 @@ fn key_table(v: toml::Value) -> Result<Vec<(String, String)>, ConfigError> {
     Ok(out)
 }
 
+/// `[sextant.ssh_expires]`: `agent = "YYYY-MM-DD"`, only for an agent that
+/// has a key in `[sextant.ssh_keys]`.
+fn expires_table(
+    v: toml::Value,
+    keys: &[(String, String)],
+) -> Result<Vec<(String, String)>, ConfigError> {
+    let want = "a table of agent = \"YYYY-MM-DD\" for agents listed in sextant.ssh_keys";
+    let toml::Value::Table(t) = v else {
+        return Err(invalid("sextant.ssh_expires", want));
+    };
+    let mut out = Vec::new();
+    for (agent, d) in t {
+        let at = format!("sextant.ssh_expires.{agent}");
+        let date = d
+            .as_str()
+            .filter(|d| crate::sshpolicy::parse_date(d).is_some())
+            .ok_or_else(|| invalid(&at, want))?;
+        if !keys.iter().any(|(a, _)| *a == agent) {
+            return Err(invalid(&at, want));
+        }
+        out.push((agent, date.to_string()));
+    }
+    Ok(out)
+}
+
 fn sextant(mut t: toml::Table) -> Result<Sextant, ConfigError> {
     let mut c = Sextant::default();
     if let Some(s) = string(&mut t, "gate", "sextant.gate")? {
@@ -704,6 +813,14 @@ fn sextant(mut t: toml::Table) -> Result<Sextant, ConfigError> {
         1,
         1_000_000,
         c.drift_quiet,
+    )?;
+    c.peers_window_min = ranged(
+        &mut t,
+        "peers_window_min",
+        "sextant.peers_window_min",
+        1,
+        30,
+        c.peers_window_min,
     )?;
     c.retention_days = ranged(
         &mut t,
@@ -751,6 +868,9 @@ fn sextant(mut t: toml::Table) -> Result<Sextant, ConfigError> {
     }
     if let Some(v) = t.remove("ssh_keys") {
         c.keys = key_table(v)?;
+    }
+    if let Some(v) = t.remove("ssh_expires") {
+        c.key_expires = expires_table(v, &c.keys)?;
     }
     if let Some(p) = string(&mut t, "periscope_state", "sextant.periscope_state")? {
         let p = PathBuf::from(p);
@@ -826,6 +946,29 @@ fn records(mut t: toml::Table) -> Result<Records, ConfigError> {
         c.rule_scopes = out;
     }
     no_leftovers(&t, "records.")?;
+    Ok(c)
+}
+
+fn custody(mut t: toml::Table) -> Result<Custody, ConfigError> {
+    let mut c = Custody::default();
+    if let Some(o) = string(&mut t, "origin", "custody.origin")? {
+        if !crate::custody::valid_origin(&o) {
+            return Err(invalid(
+                "custody.origin",
+                "a log name like example.org/log: up to 200 characters, no spaces, no +, not starting with flynnos-card",
+            ));
+        }
+        c.origin = o;
+    }
+    c.checkpoint_every = ranged(
+        &mut t,
+        "checkpoint_every",
+        "custody.checkpoint_every",
+        1,
+        10_000_000,
+        c.checkpoint_every,
+    )?;
+    no_leftovers(&t, "custody.")?;
     Ok(c)
 }
 
@@ -942,6 +1085,15 @@ impl Config {
             }
             c.ssh.allow_addresses = list;
         }
+        if let Some(list) = strings(&mut ssh, "allowed_from", "ssh.allowed_from")? {
+            if list.len() > 32 || !list.iter().all(|a| crate::sshpolicy::valid_allowed_from(a)) {
+                return Err(invalid(
+                    "ssh.allowed_from",
+                    "up to 32 addresses, CIDR blocks or host-name patterns (no !)",
+                ));
+            }
+            c.ssh.allowed_from = list;
+        }
         no_leftovers(&ssh, "ssh.")?;
 
         if root.contains_key("ha_export") {
@@ -963,6 +1115,7 @@ impl Config {
         }
         c.sextant = sextant(section(&mut root, "sextant")?)?;
         c.records = records(section(&mut root, "records")?)?;
+        c.custody = custody(section(&mut root, "custody")?)?;
 
         // [[device]] is the device hub's own section; it checks its own keys
         if root.remove("device").is_some() {
@@ -1067,6 +1220,51 @@ mod tests {
         assert!(unknown(
             "[remote]\npublic_url = \"https://m.example\"\nno_such_key = 1"
         ));
+    }
+
+    #[test]
+    fn custody_defaults_and_limits() {
+        let c = Config::parse("").unwrap().custody;
+        assert_eq!(c, Custody::default());
+        assert_eq!(c.origin, "flynnos/disc");
+        assert_eq!(c.checkpoint_every, 1000);
+        let c = Config::parse("[custody]\norigin = \"log.example/a\"\ncheckpoint_every = 5\n")
+            .unwrap()
+            .custody;
+        assert_eq!(
+            (c.origin.as_str(), c.checkpoint_every),
+            ("log.example/a", 5)
+        );
+        for bad in [
+            "[custody]\norigin = \"\"",
+            "[custody]\norigin = \"a b\"",
+            "[custody]\norigin = \"a+b\"",
+            "[custody]\norigin = \"flynnos-card/1\"",
+            "[custody]\ncheckpoint_every = 0",
+        ] {
+            assert!(
+                matches!(Config::parse(bad), Err(ConfigError::Invalid { .. })),
+                "{bad}"
+            );
+        }
+        assert!(matches!(
+            Config::parse("[custody]\nevery = 3"),
+            Err(ConfigError::Unknown(_))
+        ));
+    }
+
+    #[test]
+    fn portal_code_folder_is_optional_and_must_be_a_safe_absolute_path() {
+        let c = Config::parse("[portal]\nlisten = \"127.0.0.1:8791\"").unwrap();
+        assert_eq!(c.portal.unwrap().code_folder, None);
+        let c =
+            Config::parse("[portal]\nlisten = \"127.0.0.1:8791\"\ncode_folder = \"/work/repo\"")
+                .unwrap();
+        assert_eq!(c.portal.unwrap().code_folder.as_deref(), Some("/work/repo"));
+        for bad in ["\"rel/dir\"", "\"/a/../b\"", "\"\"", "3"] {
+            let text = format!("[portal]\nlisten = \"127.0.0.1:8791\"\ncode_folder = {bad}");
+            assert!(Config::parse(&text).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -1402,6 +1600,23 @@ enabled = false
     }
 
     #[test]
+    fn remote_profile_defaults_to_full_and_takes_scoped() {
+        let with = |extra: &str| {
+            Config::parse(&REMOTE.replace("[remote]\n", &format!("[remote]\n{extra}\n")))
+        };
+        let profile = |extra: &str| with(extra).unwrap().remote.unwrap().profile;
+        assert_eq!(profile(""), RemoteProfile::Full);
+        assert_eq!(profile("profile = \"full\""), RemoteProfile::Full);
+        assert_eq!(profile("profile = \"scoped\""), RemoteProfile::Scoped);
+        for bad in ["profile = \"narrow\"", "profile = true", "profile = \"\""] {
+            assert!(
+                matches!(with(bad), Err(ConfigError::Invalid { .. })),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
     fn remote_section_is_checked() {
         let err = |extra: &str| {
             Config::parse(&REMOTE.replace("[remote]\n", &format!("[remote]\n{extra}\n")))
@@ -1485,5 +1700,34 @@ enabled = false
         assert!(bad(&format!(
             "[sextant.ssh_keys]\ncode = \"{fp_a}\"\nhook = \"{fp_a}\""
         )));
+    }
+
+    #[test]
+    fn ssh_limits_parse_and_refuse() {
+        let fp_a = "SHA256:ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0";
+        let c = Config::parse(&format!(
+            "[ssh]\nallowed_from = [\"192.0.2.0/24\", \"203.0.113.0/24\", \"*.lan.example\"]\n[sextant.ssh_keys]\nrunner = \"{fp_a}\"\n[sextant.ssh_expires]\nrunner = \"2027-01-31\"\n"
+        ))
+        .unwrap();
+        assert_eq!(c.ssh.allowed_from.len(), 3);
+        assert_eq!(
+            c.sextant.key_expires,
+            vec![("runner".to_string(), "2027-01-31".to_string())]
+        );
+        assert!(Config::default().ssh.allowed_from.is_empty());
+        let bad = |text: &str| matches!(Config::parse(text), Err(ConfigError::Invalid { .. }));
+        assert!(bad("[ssh]\nallowed_from = [\"192.0.2.0/33\"]"));
+        assert!(bad("[ssh]\nallowed_from = [\"!192.0.2.0/24\"]"));
+        assert!(bad("[ssh]\nallowed_from = \"192.0.2.1\""));
+        let keyed = format!("[sextant.ssh_keys]\nrunner = \"{fp_a}\"\n");
+        for e in [
+            "runner = \"2027-02-30\"",
+            "runner = \"20270131\"",
+            "runner = 5",
+            "other = \"2027-01-31\"",
+        ] {
+            assert!(bad(&format!("{keyed}[sextant.ssh_expires]\n{e}")), "{e}");
+        }
+        assert!(bad("[sextant]\nssh_expires = 1"));
     }
 }

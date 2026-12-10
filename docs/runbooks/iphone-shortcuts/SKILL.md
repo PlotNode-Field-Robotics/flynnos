@@ -1,3 +1,9 @@
+---
+name: iphone-shortcuts
+description: Set up the two iPhone Shortcuts (Orient Claude and Capture) that reach FlynnOS on ARCADE over SSH with one pinned key each. Use when adding, rotating or removing a phone Shortcut key.
+metadata:
+  flynnos-catalogue: runbook
+---
 # Runbook: iPhone Shortcuts over SSH ("Orient Claude" and "Capture")
 
 Use this to give the iPhone two one-tap Shortcuts that talk to FlynnOS on ARCADE over the home network (FT-208):

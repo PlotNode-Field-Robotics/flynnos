@@ -25,4 +25,4 @@ restrict,from="<phone-network>",command="/usr/local/bin/flynnos-mcp --data /var/
 
 Exit codes: 0 done; 2 refused before anything was connected (bad input, a verb this key does not run); 1 the service could not do it.
 
-Why: a phone should be able to orient Claude and drop a thought into FlynnOS with one tap, and a stolen phone key should be able to do no more than that. The full steps are in `docs/runbooks/iphone-shortcuts.md`.
+Why: a phone should be able to orient Claude and drop a thought into FlynnOS with one tap, and a stolen phone key should be able to do no more than that. The full steps are in `docs/runbooks/iphone-shortcuts/SKILL.md`.

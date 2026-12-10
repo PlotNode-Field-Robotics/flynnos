@@ -48,6 +48,13 @@ pub const RETRACTION_ROWS: usize = 20;
 pub const LIST_ROWS: usize = 20;
 /// A focus older than this is not shown in `others` (FT-436).
 const FOCUS_STALE_MS: i64 = 2 * 3600 * 1000;
+/// Peer rows (`others`) in one brief: the most recently heard, capped so the
+/// line stays small in every brief.
+pub const PEERS_ROWS: usize = 8;
+/// Default window, in minutes, in which another session counts as awake
+/// (`[sextant].peers_window_min`). A session is never awake past the sextant's
+/// own live limit (30 minutes), so the setting only narrows it.
+pub const PEERS_WINDOW_MIN: u32 = 30;
 /// The needs-Flynn list is never trimmed below this many rows.
 pub const NEEDS_FLOOR: usize = 5;
 /// Characters per token the budget estimator assumes (same as tool-tokens.json).
@@ -80,6 +87,9 @@ pub struct BriefCfg {
     pub principals: Vec<String>,
     /// Open events by others at which `drift` appears.
     pub drift_quiet: u64,
+    /// A session with no call in this many minutes is not listed in `others`
+    /// (`[sextant].peers_window_min`).
+    pub peers_window_min: u32,
     pub rules: Arc<dyn RuleSource + Send + Sync>,
     /// Which rule scopes each principal gets (`[records].rule_scopes`, C-26):
     /// `(agent, scopes)`. Anyone not listed gets `["all"]`. A rule whose
@@ -116,6 +126,7 @@ impl Default for BriefCfg {
             prev_keys: Vec::new(),
             principals: Vec::new(),
             drift_quiet: flynnos_sextant::footer::DRIFT_QUIET,
+            peers_window_min: PEERS_WINDOW_MIN,
             rules: Arc::new(NoRules),
             rule_scopes: default_rule_scopes(),
             handoff_expire_h: 72,
@@ -333,6 +344,7 @@ struct Gathered {
     others: Vec<Value>,
     needs: Vec<(String, Value)>,
     projects: Vec<Value>,
+    projects_total: usize,
     focus: Option<(Value, Vec<Value>, Option<String>)>,
     decisions: Vec<Value>,
     changes: Value,
@@ -790,6 +802,7 @@ where
             o.push("github", gh);
         }
         o.push("projects", json!(g.projects));
+        o.push("projects_total", json!(g.projects_total));
         if let Some((row, items, _)) = &g.focus {
             o.push("focus", row.clone());
             o.push("focus_items", json!(items));
@@ -1059,31 +1072,47 @@ where
                     "expires_in_s": (c.expires_ms - now).max(0) / 1000}));
             }
         }
-        let mut others: Vec<(u64, Value)> = Vec::new();
-        for s in live.iter().filter(|s| Some(s.id.as_str()) != sid) {
+        // peers: the other sessions heard from inside the window, most
+        // recently heard first (ties by session number), capped. A row leaves
+        // out an empty focus and no holds, to keep the line small.
+        let window_ms = i64::from(self.brief_cfg.peers_window_min) * 60_000;
+        let mut others: Vec<((i64, u64), Value)> = Vec::new();
+        for s in live
+            .iter()
+            .filter(|s| Some(s.id.as_str()) != sid && now - s.last_call_ms < window_ms)
+        {
             let holds: Vec<String> = v
                 .claims
                 .values()
                 .filter(|c| c.live(now) && c.holder.session == s.id)
                 .flat_map(|c| claim_items(c).into_iter().map(|(i, _)| id_str(self, v, i)))
                 .collect();
-            others.push((
-                flynnos_sextant::state::parse_handle(&s.id).unwrap_or(u64::MAX),
-                {
-                    // a focus is a session's word at its last focused brief:
-                    // past FOCUS_STALE_MS it is dropped rather than shown as current
-                    let age = s.focus_ms.map(|t| (now - t).max(0));
-                    let fresh = age.is_some_and(|a| a < FOCUS_STALE_MS);
-                    json!({"session": s.id, "agent": s.agent, "mine": Some(s.agent.as_str()) == agent,
-                        "door": s.door.as_str(), "idle_s": (now - s.last_call_ms).max(0) / 1000,
-                        "focus": if fresh { s.focus.clone() } else { None },
-                        "focus_age_s": if fresh { age.map(|a| a / 1000) } else { None },
-                        "holds": holds})
-                },
-            ));
+            // a focus is a session's word at its last focused brief:
+            // past FOCUS_STALE_MS it is dropped rather than shown as current
+            let age = s.focus_ms.map(|t| (now - t).max(0));
+            let fresh = age.is_some_and(|a| a < FOCUS_STALE_MS);
+            let idle_ms = (now - s.last_call_ms).max(0);
+            let mut row = json!({"session": s.id, "agent": s.agent,
+                "door": s.door.as_str(), "idle_s": idle_ms / 1000});
+            if Some(s.agent.as_str()) == agent {
+                row["mine"] = json!(true);
+            }
+            if let (true, Some(f)) = (fresh, &s.focus) {
+                row["focus"] = json!(f);
+                row["focus_age_s"] = json!(age.map_or(0, |a| a / 1000));
+            }
+            if !holds.is_empty() {
+                row["holds"] = json!(holds);
+            }
+            let n = flynnos_sextant::state::parse_handle(&s.id).unwrap_or(u64::MAX);
+            others.push(((idle_ms, n), row));
         }
-        others.sort_by_key(|(n, _)| *n);
-        let others: Vec<Value> = others.into_iter().map(|(_, j)| j).take(LIST_ROWS).collect();
+        others.sort_by_key(|(k, _)| *k);
+        let others: Vec<Value> = others
+            .into_iter()
+            .map(|(_, j)| j)
+            .take(PEERS_ROWS)
+            .collect();
 
         let blocked: Vec<Value> = v
             .items
@@ -1224,14 +1253,25 @@ where
         }
         needs.sort_by_key(|(k, _)| k != "needs_flynn_total");
 
-        // open projects
+        // open projects (FT-472): the projects plugin lists no kind in the
+        // ticket views, so filtering on `listed` hid every project; read them
+        // by kind. Open = not closed and not done or dropped; an explicitly
+        // unconfirmed project (an agent's suggestion) waits for the owner, and
+        // a project from before the field has none.
         let mut projects = Vec::new();
-        for it in v
-            .items
-            .values()
-            .filter(open)
-            .filter(|i| i.kind == "project")
-        {
+        let mut projects_total = 0usize;
+        for it in flynnos_projects::computed::projects(v).filter(|i| {
+            i.closed.is_none()
+                && !matches!(
+                    i.fields.get("status").and_then(Value::as_str),
+                    Some("done" | "dropped")
+                )
+                && i.fields.get("confirm").and_then(Value::as_str) != Some("unconfirmed")
+        }) {
+            projects_total += 1;
+            if projects.len() >= LIST_ROWS {
+                continue;
+            }
             let progress = if schema.computes(&it.kind, "progress") {
                 schema.computed(v, it, now).get("progress").cloned()
             } else {
@@ -1239,9 +1279,6 @@ where
             };
             projects.push(json!({"id": id_str(self, v, it.id), "name": title_of(it),
                 "status": status_of(it), "progress": progress.unwrap_or(Value::Null)}));
-            if projects.len() >= LIST_ROWS {
-                break;
-            }
         }
 
         // focus: an id, or a name matched case-insensitively
@@ -1259,7 +1296,7 @@ where
                     };
                     v.items
                         .values()
-                        .filter(|i| !i.voided && listed(i))
+                        .filter(|i| !i.voided && (listed(i) || i.kind == "project"))
                         .filter(named)
                         .min_by_key(|i| (i.kind != "project", i.id))
                 });
@@ -1393,6 +1430,7 @@ where
             others,
             needs,
             projects,
+            projects_total,
             focus,
             decisions,
             changes,

@@ -20,6 +20,11 @@ struct T {
 }
 
 fn t(with_sextant: bool, human: bool) -> T {
+    t_window(with_sextant, human, None)
+}
+
+/// `window`: the `[sextant].peers_window_min` to run with (default when `None`).
+fn t_window(with_sextant: bool, human: bool, window: Option<u32>) -> T {
     let clock = Arc::new(ManualClock::new(10_000_000));
     let tron = Tron::boot(
         MemStore::new(),
@@ -51,6 +56,11 @@ fn t(with_sextant: bool, human: bool) -> T {
     );
     if with_sextant {
         core = core.with_sextant(sx);
+    }
+    if let Some(w) = window {
+        let mut cfg = flynnos_mcp::brief::BriefCfg::default();
+        cfg.peers_window_min = w;
+        core = core.with_brief_cfg(cfg);
     }
     T { core, clock: keep }
 }
@@ -375,8 +385,9 @@ fn others_show_a_fresh_focus_with_its_age_and_drop_a_stale_one() {
     t.ok("brief", json!({"session": sa}), &a);
     let later = t.ok("brief", json!({"session": seen["session"]}), &b);
     let o = row(&later);
-    assert_eq!(o["focus"], Value::Null, "a stale focus is not shown: {o}");
-    assert_eq!(o["focus_age_s"], Value::Null);
+    // a stale focus is dropped from the row, not sent as null
+    assert!(o.get("focus").is_none(), "a stale focus is not shown: {o}");
+    assert!(o.get("focus_age_s").is_none(), "{o}");
 }
 
 #[test]
@@ -453,4 +464,91 @@ fn session_cursor_on_empty_ledger_does_not_skip_seq_zero() {
         .map(|e| e["seq"].as_u64().unwrap())
         .collect();
     assert!(seqs.contains(&0), "{next}");
+}
+
+fn peer_rows(v: &Value) -> Vec<Value> {
+    v["others"].as_array().unwrap().clone()
+}
+
+#[test]
+fn peers_are_most_recent_first_and_never_include_the_caller() {
+    let t = t(true, false);
+    let (a, b, c) = (who("desk-a"), who("desk-b"), who("code"));
+    let ra = t.ok("brief", json!({}), &a);
+    let sa = ra["session"].as_str().unwrap().to_owned();
+    t.clock.advance(60_000);
+    let sb = t.ok("brief", json!({}), &b)["session"].clone();
+    t.clock.advance(60_000);
+    let sc = t.ok("brief", json!({}), &c)["session"].clone();
+    t.clock.advance(30_000);
+    let r = t.ok("brief", json!({"session": sa}), &a);
+    let rows = peer_rows(&r);
+    let sessions: Vec<&Value> = rows.iter().map(|o| &o["session"]).collect();
+    assert_eq!(sessions, vec![&sc, &sb], "recent first, no self: {rows:?}");
+    assert_eq!(rows[0]["idle_s"], 30);
+    assert_eq!(rows[1]["idle_s"], 90);
+    assert_eq!(rows[0]["agent"], "code");
+    assert_eq!(rows[0]["door"], "local");
+    assert!(rows.iter().all(|o| o["session"] != json!(sa)));
+    // `mine` appears only on a session of the caller's own agent name
+    assert!(rows[0].get("mine").is_none());
+}
+
+#[test]
+fn a_peer_row_is_compact_and_lists_the_claims_it_holds() {
+    let t = t(true, false);
+    let (a, b) = (who("desk-a"), who("desk-b"));
+    t.create("one", "key-peer-0001", &a);
+    let sb = t.ok("brief", json!({}), &b)["session"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let quiet = peer_rows(&t.ok("brief", json!({}), &a));
+    let row = quiet.iter().find(|o| o["session"] == json!(sb)).unwrap();
+    // no focus and no holds: those keys are left out, not sent as null or []
+    assert!(row.get("focus").is_none() && row.get("holds").is_none());
+    t.ok(
+        "claim",
+        json!({"ids":["FT-1"],"idempotency_key":"k-peer-0002","session": sb}),
+        &b,
+    );
+    let rows = peer_rows(&t.ok("brief", json!({}), &a));
+    let row = rows.iter().find(|o| o["session"] == json!(sb)).unwrap();
+    assert_eq!(row["holds"], json!(["FT-1"]), "{row}");
+}
+
+#[test]
+fn a_session_quiet_for_the_window_is_not_a_peer() {
+    let t = t_window(true, false, Some(10));
+    let (a, b) = (who("desk-a"), who("desk-b"));
+    let sb = t.ok("brief", json!({}), &b)["session"].clone();
+    let sa = t.ok("brief", json!({}), &a)["session"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    t.clock.advance(9 * 60_000);
+    let r = t.ok("brief", json!({"session": sa}), &a);
+    assert!(peer_rows(&r).iter().any(|o| o["session"] == sb));
+    // past the 10-minute window it drops out though the sextant still counts it live
+    t.clock.advance(2 * 60_000);
+    let r = t.ok("brief", json!({"session": sa}), &a);
+    assert!(peer_rows(&r).is_empty(), "{:?}", peer_rows(&r));
+    // and it comes back the moment it is heard from
+    t.ok("brief", json!({"session": sb}), &b);
+    let r = t.ok("brief", json!({"session": sa}), &a);
+    assert_eq!(peer_rows(&r).len(), 1);
+}
+
+#[test]
+fn peers_are_capped_and_the_newest_are_kept() {
+    let t = t(true, false);
+    let a = who("desk-a");
+    let cap = flynnos_mcp::brief::PEERS_ROWS;
+    for i in 0..(cap + 3) {
+        t.clock.advance(1_000);
+        t.ok("brief", json!({}), &who(&format!("peer-{i}")));
+    }
+    let rows = peer_rows(&t.ok("brief", json!({}), &a));
+    assert_eq!(rows.len(), cap);
+    assert_eq!(rows[0]["agent"], format!("peer-{}", cap + 2));
 }

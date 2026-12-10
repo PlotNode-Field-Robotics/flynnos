@@ -19,6 +19,7 @@ use crate::daemon::Runtime;
 use crate::logging;
 use crate::portal_find::{StoreIndex, refusal_reply};
 use crate::portal_home::StoreHome;
+use crate::portal_item::StoreItem;
 use crate::store::AUTH_DIR;
 use disc_store_file::FileStore;
 use flynnos_auth::AuthDir;
@@ -189,14 +190,20 @@ where
                         body: json!({"error": "invalid_argument", "message": "a plan id looks like pl-3"}),
                     };
                 };
-                done(tron.apply(&me, n, &key))
+                done(tron.apply(&me, n, &key), &tron.reader())
             }
-            (Mode::Apply, None) => done(tron.apply_inline(&me, &ops, &key)),
+            (Mode::Apply, None) => done(tron.apply_inline(&me, &ops, &key), &tron.reader()),
         }
     }
 }
 
-fn done(r: Result<Done<ApplyOk>, ApplyErr>) -> CommandReply {
+fn done<S: disc::Store>(
+    r: Result<Done<ApplyOk>, ApplyErr>,
+    reader: &flynnos_items::ItemReader<S>,
+) -> CommandReply
+where
+    S::Error: std::fmt::Debug,
+{
     let refused = |status: StatusCode, code: &str, message: String, ps: Vec<Value>| CommandReply {
         status,
         body: json!({"error": code, "message": message, "problems": ps}),
@@ -213,12 +220,19 @@ fn done(r: Result<Done<ApplyOk>, ApplyErr>) -> CommandReply {
                 status: StatusCode::OK,
                 body: json!({
                     "ok": true, "applied": a.ops, "created": created, "warnings": a.warnings,
+                    "receipt": format!("rc-{}", a.committed.no),
+                    "proof": flynnos_items::receipt::WriteReceipt::new(
+                        a.committed.first_seq, a.committed.count, &a.committed.head).to_json(),
                 }),
             }
         }
         Ok(Done::Replay { rc, .. }) => CommandReply {
             status: StatusCode::OK,
-            body: json!({"ok": true, "replayed": true, "receipt": format!("rc-{rc}")}),
+            // `receipt` stays the journal number as a string (Portal undo
+            // reads it); `proof` is the chain block of FT-204, the same as
+            // the first answer's.
+            body: json!({"ok": true, "replayed": true, "receipt": format!("rc-{rc}"),
+                "proof": reader.receipt_for(rc).map_or(Value::Null, |r| r.to_json())}),
         },
         Ok(Done::Reused { .. }) => refused(
             StatusCode::CONFLICT,
@@ -322,6 +336,24 @@ pub fn start(
     .with_hosts(&cfg.hosts, cfg.listen.port());
     // the Home tiles (stage 3), read from the Home Assistant reader's snapshot
     state = state.with_tiles(Arc::new(crate::ha_read::TileView(Arc::clone(&rt.tiles))));
+    // the registry (stage 5): kinds, fields and views as data. A data fault
+    // is a log line and no route (501), never a daemon that will not start.
+    match crate::portal_registry::StoreRegistry::lenient(&**rt.tron.reader().schema()) {
+        Ok((r, skipped)) => {
+            if !skipped.is_empty() {
+                logging::warn(
+                    "portal registry skipped kinds the schema does not have",
+                    &[("kinds", &skipped.join(","))],
+                );
+            }
+            state = state.with_registry(Arc::new(r));
+        }
+        Err(e) => logging::warn("portal registry is off", &[("reason", &e)]),
+    }
+    // GitHub status (stage 6), read from PERISCOPE's saved state
+    state = state.with_github(Arc::new(crate::portal_github::GithubView::new(
+        rt.config.sextant.periscope_state.clone(),
+    )));
     // sign-in, when a host names it; otherwise DenyAll stays the gate
     if let Some(auth) = rt.portal_auth.as_ref() {
         state = state
@@ -331,6 +363,10 @@ pub fn start(
             }))
             // the compact item index for the browser (stage 4)
             .with_index(Arc::new(StoreIndex::new(rt.tron.reader())))
+            // the item page (stage 5): one item, read only
+            .with_items(Arc::new(
+                StoreItem::new(rt.tron.reader()).with_code_folder(cfg.code_folder.clone()),
+            ))
             // Home: the digest, the caught-up mark and the health strip (stage 3)
             .with_home(Arc::new(StoreHome::new(
                 Arc::clone(&rt.tron),
@@ -505,6 +541,25 @@ mod tests {
 
     fn problems(r: &CommandReply) -> Vec<Value> {
         r.body["problems"].as_array().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn a_portal_write_carries_a_receipt_and_a_replay_returns_the_same_one() {
+        let t = t("receipt");
+        let ops = json!([{"op": "capture", "subject": "a receipt check"}]);
+        let first = t.run("apply", ops.clone(), "key-rcpt-0001");
+        assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+        let rc = &first.body["proof"];
+        let (seq, hash) = t.head().unwrap();
+        assert_eq!(rc["seq_last"], json!(seq), "{}", first.body);
+        assert_eq!(rc["tree_size"], json!(seq + 1));
+        assert_eq!(rc["record_hash"], json!(hash));
+        assert!(rc["checkpoint"].is_null());
+        let again = t.run("apply", ops, "key-rcpt-0001");
+        assert_eq!(again.body["replayed"], true, "{}", again.body);
+        assert_eq!(again.body["proof"], *rc);
+        assert!(first.body["receipt"].as_str().unwrap().starts_with("rc-"));
+        assert_eq!(again.body["receipt"], first.body["receipt"]);
     }
 
     #[test]

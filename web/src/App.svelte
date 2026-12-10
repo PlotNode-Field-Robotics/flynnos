@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { startShortcuts } from './lib/actions.svelte';
   import { setSignedOutHandler } from './lib/api';
   import Details from './lib/Details.svelte';
@@ -8,7 +8,9 @@
   import Sheet from './lib/Sheet.svelte';
   import Toolbar from './lib/Toolbar.svelte';
   import { connectEvents } from './lib/events';
+  import { startQueue } from './lib/captureQueue.svelte';
   import { registerGlobalActions } from './lib/globalActions';
+  import { lightNow, paintChrome, refreshLight, startLight } from './lib/light.svelte';
   import { clearIndex, syncIndex } from './lib/localIndex.svelte';
   import { closeSheet, goTo, here, hrefFor, isOpenView, linkClick, redirect, route } from './lib/router.svelte';
   import {
@@ -20,13 +22,17 @@
     status,
     updateReady,
   } from './lib/status.svelte';
+  import Capture from './views/Capture.svelte';
   import Enrol from './views/Enrol.svelte';
+  import Github from './views/Github.svelte';
   import Home from './views/Home.svelte';
+  import Item from './views/Item.svelte';
   import More from './views/More.svelte';
   import Search from './views/Search.svelte';
   import Security from './views/Security.svelte';
   import SignIn from './views/SignIn.svelte';
   import Simple from './views/Simple.svelte';
+  import Views from './views/Views.svelte';
 
   onMount(() => {
     // one place for "the server says sign in": any screen that gets a 401
@@ -88,6 +94,26 @@
     }
   });
 
+  // Light as status (FT-263): while signed in, the tab icon, the tab title and
+  // the status-bar tint follow what Home's own routes say. The ask lives here so
+  // it works on every screen, not only on Home.
+  $effect(() => {
+    if (!signedIn) return;
+    return startLight();
+  });
+  $effect(() => {
+    if (!signedIn) return;
+    return paintChrome(lightNow());
+  });
+  $effect(() => {
+    const seq = status.lastSeq;
+    if (!signedIn || seq === null) return;
+    const t = setTimeout(() => {
+      if (document.visibilityState === 'visible') void refreshLight();
+    }, 800);
+    return () => clearTimeout(t);
+  });
+
   // Back online: catch up.
   onMount(() => {
     const on = () => {
@@ -95,6 +121,19 @@
     };
     addEventListener('online', on);
     return () => removeEventListener('online', on);
+  });
+
+  // The offline capture queue runs while signed in: it sends what waited (on
+  // sign-in, when the browser is back online, after a pause). It is not
+  // cleared by being signed out; only signing out on purpose clears it, after
+  // a warning (views/Security.svelte). It survives a server-side sign-out while
+  // the Find index is cleared because every Portal session is Flynn (the one
+  // FLYNN principal) and the queued text is his own; the queue is only shown
+  // or sent while signed in.
+  $effect(() => {
+    if (!signedIn) return;
+    // untracked: starting reads the queue, and a change to it must not restart the queue
+    return untrack(startQueue);
   });
 
   // The change stream runs only for a signed-in person; each notice is a cue
@@ -143,12 +182,7 @@
     {:else if route.view === 'search'}
       <Search />
     {:else if route.view === 'capture'}
-      <Simple
-        heading="Capture"
-        title="Capture is not available yet"
-        why="Capturing writes a record as you. It is not built yet."
-        field="Capture a thought"
-      />
+      <Capture />
     {:else if route.view === 'assets'}
       <Simple
         heading="Assets"
@@ -159,6 +193,12 @@
       <More />
     {:else if route.view === 'security'}
       <Security />
+    {:else if route.view === 'github'}
+      <Github />
+    {:else if route.view === 'item'}
+      <Item />
+    {:else if route.view === 'views'}
+      <Views />
     {:else}
       <div class="lost">
         <h1>Not found</h1>

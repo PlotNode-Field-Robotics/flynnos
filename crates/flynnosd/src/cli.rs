@@ -19,8 +19,8 @@ commands:
   paths               print the config file and the data, config and log dirs
   verify              custody check, read-only (safe beside the running service): re-hash the
                       whole DISC chain, check every blob the chain names against its sha256,
-                      compare the head with every witness; plain report, exit 0 ok, 1 any
-                      mismatch
+                      check every signed checkpoint and compare the head with every witness;
+                      plain report, exit 0 ok, 1 any mismatch
   check-config        check the config file `run` would use, without starting anything;
                       prints `ok: <file>` (exit 0) or the error `run` would print (exit 1)
   grants <what>       remote MCP access (run as the service's user):

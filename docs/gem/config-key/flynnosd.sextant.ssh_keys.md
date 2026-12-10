@@ -16,3 +16,5 @@ code = "SHA256:..."
 ```
 
 Why: a copied key line or a wrong app config used to sign in as whatever name its forced command said. Now the key itself is the identity (orientation Stage 6).
+
+A worker key can also end by itself: see `sextant.ssh_expires`. Where a key may be used from is `ssh.allowed_from`; `flynnos bridge keyline` prints a whole `authorized_keys` line with both.

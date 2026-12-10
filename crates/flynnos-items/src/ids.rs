@@ -180,3 +180,56 @@ mod tests {
             .fold(0u64, |a, b| a * 27 + u64::from(b - b'A' + 1))
     }
 }
+
+/// `text` with every person id (`PE-7`, any case, any digits) taken out and
+/// the spaces closed up. A person id is dropped wherever it sits, inside
+/// punctuation (`(PE-7)`, `PE-7/PE-8`) or glued to a word (`xPE-7`): the
+/// strictest privacy class never appears in a row an agent reads.
+pub fn scrub_person_ids(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hit = b[i..].len() > 3
+            && b[i].eq_ignore_ascii_case(&b'P')
+            && b[i + 1].eq_ignore_ascii_case(&b'E')
+            && b[i + 2] == b'-'
+            && b[i + 3].is_ascii_digit();
+        if hit {
+            i += 3;
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            out.push(' ');
+        } else {
+            // copy one whole character
+            let n = text[i..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&text[i..i + n]);
+            i += n;
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod scrub_tests {
+    use super::scrub_person_ids;
+
+    #[test]
+    fn person_ids_go_wherever_they_sit() {
+        assert_eq!(scrub_person_ids("ask PE-12 first"), "ask first");
+        assert_eq!(
+            scrub_person_ids("(PE-7) and PE-7/PE-8 and xPE-7y"),
+            "( ) and / and x y"
+        );
+        assert_eq!(scrub_person_ids("pe-9, then pe-10."), ", then .");
+        assert_eq!(
+            scrub_person_ids("PE- and PE-x and PET-1"),
+            "PE- and PE-x and PET-1"
+        );
+        assert_eq!(
+            scrub_person_ids("caf\u{e9} PE-3 \u{1f600}"),
+            "caf\u{e9} \u{1f600}"
+        );
+    }
+}

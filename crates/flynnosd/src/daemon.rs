@@ -150,6 +150,7 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
                 &[("error", &e.to_string())],
             ),
         }
+        start_custody(rt, svc, &mut handles);
         match crate::checkpoint::spawn(
             Arc::clone(&rt.tron),
             Arc::clone(&svc.sextant),
@@ -164,6 +165,28 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
         }
     }
     Ok(handles)
+}
+
+/// The signed custody checkpoints (FT-201), signed with the card key. Off,
+/// with a warning, when there is no card key; the service runs on.
+fn start_custody(rt: &Runtime, svc: &crate::sextant::Service, handles: &mut Vec<JoinHandle<()>>) {
+    let Some(key) = svc.key() else {
+        logging::warn(
+            "custody checkpoints off: no card key; run `flynnosd sextant keygen`",
+            &[],
+        );
+        return;
+    };
+    let c = &rt.config.custody;
+    let started = crate::custody::Writer::open(&rt.dirs.data, &c.origin, c.checkpoint_every, key)
+        .and_then(|w| {
+            crate::custody::spawn(rt.tron.reader(), w, rt.shutdown.clone())
+                .map_err(|e| e.to_string())
+        });
+    match started {
+        Ok(h) => handles.push(h),
+        Err(e) => logging::warn("custody checkpoints did not start", &[("error", &e)]),
+    }
 }
 
 /// MCP for local clients: the ledger's Unix socket (`flynnos_mcp::hub`),
@@ -327,6 +350,7 @@ fn serve_remote(
         },
     )
     .with_logs(Arc::clone(&rt.logs))
+    .with_remote_scoped(cfg.profile == crate::config::RemoteProfile::Scoped)
     .with_system(system, true);
     let core = match &rt.sextant {
         Some(x) => core
@@ -355,6 +379,7 @@ fn serve_remote(
         let path = rt.config_file.clone();
         let stop = rt.shutdown.clone();
         let mut seen = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let started_profile = cfg.profile;
         move || {
             while !stop.sleep(CONFIG_POLL) {
                 let now = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
@@ -368,7 +393,13 @@ fn serve_remote(
                         c.remote
                             .ok_or_else(|| "[remote] is gone; restart to turn it off".to_string())
                     })
-                    .and_then(|r| r.engine());
+                    .and_then(|r| {
+                        // the profile is fixed at start; say so when it moved
+                        if r.profile != started_profile {
+                            logging::warn("remote.profile changed; restart to apply", &[]);
+                        }
+                        r.engine()
+                    });
                 match fresh.and_then(|e| state.set_engine(e)) {
                     Ok(()) => logging::info("remote clients reloaded", &[]),
                     Err(e) => logging::error("remote clients not reloaded", &[("error", &e)]),
