@@ -59,9 +59,14 @@ fn flag(_: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
 }
 
 fn plugins() -> Plugins {
+    plugins_from(TestSchema::default())
+}
+
+/// The test plugins over `base` (the default, or one with quick capture on).
+fn plugins_from(base: TestSchema) -> Plugins {
     let mut b = Plugins::builder();
     b.add(Plugin {
-        schema: Arc::new(TestSchema::default()),
+        schema: Arc::new(base),
         ops: vec![],
         rules: RulePack::default(),
     })
@@ -100,9 +105,16 @@ fn boot<S: disc::Store>(s: S) -> Tron<S>
 where
     S::Error: std::fmt::Debug,
 {
+    boot_with(s, plugins())
+}
+
+fn boot_with<S: disc::Store>(s: S, plugins: Plugins) -> Tron<S>
+where
+    S::Error: std::fmt::Debug,
+{
     Tron::boot(
         s,
-        plugins(),
+        plugins,
         TronConfig {
             owner_verifier: Some(Arc::new(TestVerifier)),
             exporter: None,
@@ -662,7 +674,11 @@ fn a_stuck_random_source_refuses_a_plan_instead_of_hanging() {
 
 #[test]
 fn inline_apply_records_a_reason_on_capture_and_create() {
-    let t = boot(MemStore::new());
+    // capture needs a model with a capture kind: the test schema's, turned on
+    let t = boot_with(
+        MemStore::new(),
+        plugins_from(TestSchema::default().with_capture()),
+    );
     seed(&t);
     let a = Principal::mcp("a", "s");
     let ops = json!([{"op": "capture", "subject": "an idea", "reason": "asked in chat"}]);
