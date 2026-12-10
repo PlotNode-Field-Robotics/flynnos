@@ -327,6 +327,7 @@ fn serve_remote(
         },
     )
     .with_logs(Arc::clone(&rt.logs))
+    .with_remote_scoped(cfg.profile == crate::config::RemoteProfile::Scoped)
     .with_system(system, true);
     let core = match &rt.sextant {
         Some(x) => core
@@ -355,6 +356,7 @@ fn serve_remote(
         let path = rt.config_file.clone();
         let stop = rt.shutdown.clone();
         let mut seen = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let started_profile = cfg.profile;
         move || {
             while !stop.sleep(CONFIG_POLL) {
                 let now = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
@@ -368,7 +370,13 @@ fn serve_remote(
                         c.remote
                             .ok_or_else(|| "[remote] is gone; restart to turn it off".to_string())
                     })
-                    .and_then(|r| r.engine());
+                    .and_then(|r| {
+                        // the profile is fixed at start; say so when it moved
+                        if r.profile != started_profile {
+                            logging::warn("remote.profile changed; restart to apply", &[]);
+                        }
+                        r.engine()
+                    });
                 match fresh.and_then(|e| state.set_engine(e)) {
                     Ok(()) => logging::info("remote clients reloaded", &[]),
                     Err(e) => logging::error("remote clients not reloaded", &[("error", &e)]),

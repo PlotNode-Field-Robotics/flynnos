@@ -141,6 +141,10 @@ pub struct ApiState {
     pub(crate) tiles: Option<Arc<dyn crate::tiles::TileSource>>,
     /// Where Home's digest and health strip come from (`None`: 501 after the gate).
     pub(crate) home: Option<Arc<dyn crate::home::HomeSource>>,
+    /// GitHub status from PERISCOPE behind `GET /api/v1/github` (`None`: 501).
+    pub(crate) github: Option<Arc<dyn crate::github::GithubSource>>,
+    /// One item for `GET /api/v1/items/{id}` (`None`: 501 after the gate).
+    pub(crate) items: Option<Arc<dyn crate::item::ItemSource>>,
     hub: Arc<Hub>,
     build: BuildInfo,
     streams: Arc<Semaphore>,
@@ -167,6 +171,8 @@ impl ApiState {
             index: None,
             tiles: None,
             home: None,
+            github: None,
+            items: None,
             hub,
             build,
             streams: Arc::new(Semaphore::new(MAX_STREAMS)),
@@ -207,9 +213,21 @@ impl ApiState {
         self
     }
 
+    /// Where `GET /api/v1/github` reads PERISCOPE's GitHub status from.
+    pub fn with_github(mut self, github: Arc<dyn crate::github::GithubSource>) -> ApiState {
+        self.github = Some(github);
+        self
+    }
+
     /// Where `GET /api/v1/home/*` reads Home's data from.
     pub fn with_home(mut self, home: Arc<dyn crate::home::HomeSource>) -> ApiState {
         self.home = Some(home);
+        self
+    }
+
+    /// Where `GET /api/v1/items/{id}` reads one item from.
+    pub fn with_items(mut self, items: Arc<dyn crate::item::ItemSource>) -> ApiState {
+        self.items = Some(items);
         self
     }
 
@@ -264,6 +282,10 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/home/digest", any(crate::home::digest))
         .route("/api/v1/home/caught-up", any(crate::home::caught_up))
         .route("/api/v1/home/health", any(crate::home::health))
+        // GitHub status (stage 6): same gate, read only
+        .route("/api/v1/github", any(crate::github::github))
+        // the item page (stage 5): one item, same gate, read only
+        .route("/api/v1/items/{id}", any(crate::item::item))
         .route("/api/v1", any(gated_unknown))
         .route("/api/v1/{*rest}", any(api_rest))
         .route("/events", get(events))
