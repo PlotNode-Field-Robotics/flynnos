@@ -55,6 +55,7 @@
 //! exempt_agents = []
 //! card_key = "sextant-card-key"     # the secret's NAME; the value is never in this file
 //! periscope_state = "/var/lib/flynnos-periscope/state.json"  # absent = no `github` block in brief
+//! portal_origin = "https://portal.example"  # the Portal's origin for the MCP cockpit's links; absent = no links
 //!
 //! [records]                         # the record types (checkpoints, rules, imports)
 //! quiet_min = 30                    # a session that wrote and went quiet this long gets a checkpoint
@@ -124,6 +125,10 @@ pub struct Sextant {
     /// PERISCOPE's saved `state.json` (absolute); `brief` shows its
     /// `github` block. `None`: no block.
     pub periscope_state: Option<PathBuf>,
+    /// FT-477: the Portal's origin (`https://host`), which the MCP Apps
+    /// cockpit links to. Owner config, so one client's environment cannot
+    /// set the links every client of the shared hub sees. `None`: no links.
+    pub portal_origin: Option<String>,
 }
 
 impl Default for Sextant {
@@ -147,6 +152,7 @@ impl Default for Sextant {
             keys: Vec::new(),
             key_expires: Vec::new(),
             periscope_state: None,
+            portal_origin: None,
         }
     }
 }
@@ -336,6 +342,7 @@ verify_on_start = true     # replay the whole hash chain at start
 # card_key = \"sextant-card-key\"     # the secret's NAME, never the key
 # ssh_identity = \"warn\"           # off | warn | enforce: the SSH key check
 # periscope_state = \"/var/lib/flynnos-periscope/state.json\"  # GitHub in brief; absent = off
+# portal_origin = \"https://portal.example\"  # the MCP cockpit's Portal links; absent = none
 # [sextant.ssh_keys]                 # agent = fingerprint (ssh-keygen -lf key.pub)
 # code = \"SHA256:...\"
 # [sextant.ssh_expires]              # agent = YYYY-MM-DD a worker key stops working
@@ -949,6 +956,16 @@ fn sextant(mut t: toml::Table) -> Result<Sextant, ConfigError> {
         }
         c.periscope_state = Some(p);
     }
+    if let Some(o) = string(&mut t, "portal_origin", "sextant.portal_origin")? {
+        let o = o.trim().trim_end_matches('/').to_owned();
+        if !flynnos_mcp::apps::valid_origin(&o) {
+            return Err(invalid(
+                "sextant.portal_origin",
+                "an origin like https://portal.example (https, or http on loopback; no path)",
+            ));
+        }
+        c.portal_origin = Some(o);
+    }
     no_leftovers(&t, "sextant.")?;
     Ok(c)
 }
@@ -1561,6 +1578,40 @@ mod tests {
     #[test]
     fn empty_is_defaults() {
         assert_eq!(Config::parse("").unwrap(), Config::default());
+    }
+
+    #[test]
+    fn portal_origin_is_off_by_default_and_a_valid_origin() {
+        assert_eq!(Config::parse("").unwrap().sextant.portal_origin, None);
+        let c = Config::parse("[sextant]\nportal_origin = \"https://portal.example/\"\n").unwrap();
+        assert_eq!(
+            c.sextant.portal_origin.as_deref(),
+            Some("https://portal.example")
+        );
+        // a valid origin with a port survives the settings file
+        let c =
+            Config::parse("[sextant]\nportal_origin = \"https://portal.example:8443\"\n").unwrap();
+        assert_eq!(
+            c.sextant.portal_origin.as_deref(),
+            Some("https://portal.example:8443")
+        );
+        for bad in [
+            "\"http://portal.example\"",
+            "\"https://portal.example/x\"",
+            "\"https://\"",
+            "\"https://a:b\"",
+            "\"https://example.com:\"",
+            "\"https://a\\\"><script>\"",
+            "5",
+        ] {
+            assert!(
+                matches!(
+                    Config::parse(&format!("[sextant]\nportal_origin = {bad}\n")),
+                    Err(ConfigError::Invalid { key, .. }) if key == "sextant.portal_origin"
+                ),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

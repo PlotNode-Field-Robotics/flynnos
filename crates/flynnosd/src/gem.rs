@@ -350,6 +350,10 @@ pub const KEYS: &[(&str, &str)] = &[
         "absolute path, default none: PERISCOPE's state.json; when set, brief shows a github block from it",
     ),
     (
+        "sextant.portal_origin",
+        "origin like https://portal.example, default none: the Portal the MCP Apps cockpit links to (https, or http on loopback; no path); unset means no links",
+    ),
+    (
         "records.quiet_min",
         "1..10080 minutes, default 30: a session that wrote and was quiet this long gets one mechanical checkpoint",
     ),
