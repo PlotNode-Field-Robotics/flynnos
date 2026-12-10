@@ -1,13 +1,15 @@
 ---
 id: more
 kind: web-screen
-summary: More: this build, install, the way to Views, Security and GitHub, and Appearance (theme, text size, motion)
+summary: More: this build, install, the way to Views, Security and GitHub, Home tiles (which tiles Home shows), and Appearance (theme, text size, motion)
 spec_hash: 2a018ab8a8b71b9a
 ---
 
 # more
 
 The rest, at `/more`: **Views** (see `web-screen/views`), **Security** (see `web-screen/security`), **GitHub** (see `web-screen/github`), **This build** (the app's version, the server's, and whether an update is ready) and **Install on a device** (how to add FlynnOS to an iPhone Home Screen: Safari, Share, Add to Home Screen; or the install icon in Chrome).
+
+**Home tiles** is a section above Appearance: a list of switches (each at least 44 px, with its name as the label) for Power, ARCADE, HA, Pi 5, S.A.W., Media server and Portal health, plus any other Home Assistant tile the daemon has set up. All are off at first. A switch for a tile whose source is not set up still works but is marked "Not set up", and its tile on Home shows that instead of a value. The choice is kept on this device only (browser storage, key `flynnos.widgets`) and is never sent to the server; each device keeps its own. See `web-screen/home`.
 
 **Appearance** is a section on the same screen. Three choices, each a row of big buttons (at least 44 px) that you tap to change at once:
 

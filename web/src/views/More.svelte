@@ -1,6 +1,20 @@
 <script lang="ts">
   import { MOTIONS, SIZES, THEMES, appearance, setMotion, setSize, setTheme } from '../lib/appearance.svelte';
+  import { onMount } from 'svelte';
+  import { refreshTiles, tiles } from '../lib/homeTiles.svelte';
   import { navigate } from '../lib/router.svelte';
+  import { WIDGETS, extraWidgets, isOn, setWidget } from '../lib/widgets.svelte';
+
+  // which Home Assistant tiles the server has set up (to say "Not set up" for the rest)
+  onMount(() => void refreshTiles());
+
+  const list = $derived([...WIDGETS, ...extraWidgets(tiles.data?.tiles ?? [])]);
+  function setUp(w: (typeof WIDGETS)[number]): boolean | null {
+    if (w.source === 'arcade' || w.source === 'portal') return true;
+    if (!tiles.data) return null;
+    if (w.source === 'ha-link') return tiles.data.configured;
+    return tiles.data.tiles.some((t) => t.id === w.tile);
+  }
 </script>
 
 <div class="page">
@@ -37,6 +51,31 @@
       </button>
     </li>
   </ul>
+
+  <section class="appearance" aria-labelledby="widgets-h">
+    <h2 id="widgets-h">Home tiles</h2>
+    <p class="hint">
+      Small tiles at the top of Home, all off until you turn them on. Kept on this device only. A tile whose source is not set up
+      says so and shows no value.
+    </p>
+    <ul class="switches">
+      {#each list as w (w.id)}
+        {@const up = setUp(w)}
+        <li>
+          <label class="switch">
+            <input
+              type="checkbox"
+              data-widget-switch={w.id}
+              checked={isOn(w.id)}
+              onchange={(e) => setWidget(w.id, e.currentTarget.checked)}
+            />
+            <span class="name">{w.name}</span>
+            {#if up === false}<span class="hint">Not set up</span>{/if}
+          </label>
+        </li>
+      {/each}
+    </ul>
+  </section>
 
   <section class="appearance" aria-labelledby="appearance-h">
     <h2 id="appearance-h">Appearance</h2>
@@ -202,6 +241,31 @@
 
   .name {
     font-weight: 600;
+  }
+
+  .switches {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: var(--ink-2);
+  }
+
+  .switch {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    min-height: 44px;
+    padding: var(--sp-2) var(--sp-4);
+    cursor: pointer;
+  }
+
+  .switch input {
+    width: 24px;
+    height: 24px;
+    flex: none;
+    accent-color: var(--live);
   }
 
   .sample {

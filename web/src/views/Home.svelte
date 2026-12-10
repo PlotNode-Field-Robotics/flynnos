@@ -211,8 +211,8 @@
     <!-- The Line (FT-264): one sentence from templates and real values -->
     <Line />
 
-    <!-- Home Assistant tiles (FT-261): outside data, read only -->
-    <Tiles />
+    <!-- The widgets (FT-54): only the ones turned on, real values only -->
+    <Tiles {health} {healthFailed} />
 
     <section aria-labelledby="h-digest" class="block">
       <h2 id="h-digest">Since you last looked</h2>
