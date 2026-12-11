@@ -700,10 +700,17 @@
     position: relative;
   }
 
+  /* the drawer's plain dialog rules (left-edge slide-in) must not reach this box */
   .notices-box {
+    position: fixed;
+    inset: 0;
     width: min(34rem, calc(100vw - 2 * var(--sp-4)));
+    min-width: 0;
+    max-width: none;
+    height: fit-content;
     max-height: min(80dvh, 44rem);
     margin: auto;
+    animation: none;
     padding: 0;
     border: 1px solid var(--line-strong);
     border-radius: var(--radius);

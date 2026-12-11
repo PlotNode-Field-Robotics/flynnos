@@ -23,10 +23,10 @@ test('the + at the top right opens a centred dialog over a dimmed Portal, with t
   await expect(plus).toHaveText('');
   const p = await plus.boundingBox();
   expect(Math.round(p?.width ?? 0)).toBeGreaterThanOrEqual(44);
-  // beside Search, at the right
+  // beside Search, at its left
   const s = await page.locator('header.topbar').getByRole('button', { name: 'Search', exact: true }).boundingBox();
   expect(Math.abs((p?.y ?? 0) - (s?.y ?? 0))).toBeLessThan(2);
-  expect(p?.x ?? 0).toBeGreaterThan(s?.x ?? 0);
+  expect(p?.x ?? 0).toBeLessThan(s?.x ?? 0);
 
   const dlg = await openCapture(page);
   await expect(box(page)).toBeFocused();
