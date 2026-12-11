@@ -730,6 +730,8 @@ function clientData(s: string): { type: string; challenge: string; origin: strin
  * look at what was sent, or change who is signed in.
  */
 export async function mockApi(page: Page, state: MockState = newState()): Promise<MockState> {
+  /** Plans the ticket page made: their apply changes the item page's answer. */
+  const pagePlans = new Set<string>();
   page.on('request', (r) => {
     state.urls.push(r.url());
     const body = r.postData();
@@ -959,8 +961,10 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         return json(route, 200, { filters: state.smart.filters });
       case 'POST /command': {
         if (await deny()) return;
-        const env = body as unknown as { mode: string; ops?: Record<string, unknown>[]; plan_id?: string };
+        const env = body as unknown as { mode: string; ops?: Record<string, unknown>[]; plan_id?: string; reason?: string };
         state.commands.push(env as Record<string, unknown>);
+        // the ticket page (FT-542) pins to the item page's answer; every other screen to the index row
+        const fromPage = (env.reason ?? '').endsWith('on the ticket page');
         if (env.mode === 'plan') {
           if (state.planRefuse) return json(route, state.planRefuse.status, { error: state.planRefuse.error, problems: [] });
           const ops = env.ops ?? [];
@@ -971,10 +975,10 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
               continue;
             }
             const it = state.items.find((x) => x.id === op.id);
-            // the item page's own answer, when the mock has one: the item page pins to its version
-            const d = detailOf(state, op.id);
-            if (!it && !d) return json(route, 404, { error: 'not_found' });
-            if (op.expected_version !== (d ? d.v : it!.v)) return json(route, 409, { error: 'conflict', problems: [] });
+            const d = fromPage ? detailOf(state, op.id) : undefined;
+            const have = fromPage ? d?.v : it?.v;
+            if (have === undefined) return json(route, 404, { error: 'not_found' });
+            if (op.expected_version !== have) return json(route, 409, { error: 'conflict', problems: [] });
             if (op.op === 'close' || op.op === 'reopen') {
               preview.push({ i, op: op.op, id: op.id });
               continue;
@@ -992,6 +996,7 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
           }
           const id = `pl-${state.plans.size + 1}`;
           state.plans.set(id, ops);
+          if (fromPage) pagePlans.add(id);
           return json(route, 200, { ok: true, plan_id: id, expires_in_s: 900, digest: 'd', counts: { update: ops.length }, preview, warnings: [] });
         }
         // an apply with no plan: comments only (append-only, never versioned), as the server takes them
@@ -1021,7 +1026,7 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
             }
             continue;
           }
-          const d = detailOf(state, op.id);
+          const d = pagePlans.has(env.plan_id ?? '') ? detailOf(state, op.id) : undefined;
           if (d) applyToDetail(d, op);
           const it = state.items.find((x) => x.id === op.id);
           if (!it) continue;
