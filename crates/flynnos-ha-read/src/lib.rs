@@ -21,8 +21,11 @@
 pub mod client;
 pub mod config;
 pub mod meters;
+pub mod registry;
+pub mod registry_config;
 pub mod store;
 
 pub use client::{Host, Level, Timing, start, start_with};
 pub use config::{HaRead, MeterCfg};
+pub use registry_config::HaRegistry;
 pub use store::{Latest, Link, Tiles};

@@ -549,3 +549,24 @@ fn a_small_budget_trims_the_github_lists() {
     assert_eq!(sc["github"]["open_prs_total"], 40);
     let _ = std::fs::remove_dir_all(&data);
 }
+
+#[test]
+fn the_portal_origin_survives_the_settings_file_and_only_a_valid_one() {
+    let f = BriefFile {
+        portal_origin: Some("https://portal.example".into()),
+        ..file()
+    };
+    let back = BriefFile::from_json(&f.to_json());
+    assert_eq!(back, f);
+    assert_eq!(
+        build(&back, None).portal_origin.as_deref(),
+        Some("https://portal.example")
+    );
+    // absent in an older file, and not written when unset
+    assert_eq!(BriefFile::from_json("{}").portal_origin, None);
+    assert!(!file().to_json().contains("portal_origin"));
+    for bad in ["http://portal.example", "https://a/b", "https://", "5"] {
+        let j = format!("{{\"portal_origin\":\"{bad}\"}}");
+        assert_eq!(BriefFile::from_json(&j).portal_origin, None, "{bad}");
+    }
+}

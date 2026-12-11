@@ -227,6 +227,12 @@ fn place() -> KindSpec {
                 false,
                 "where it is on a map",
             ),
+            FieldSpec::new(
+                "ha_id",
+                text(80),
+                false,
+                "floor:<id> or area:<id> in Home Assistant, set by the places import",
+            ),
         ],
     }
 }

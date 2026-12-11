@@ -22,11 +22,15 @@ portal-live = { path = "../../crates/portal-live" }
 flynnos-bridge = { path = "../../crates/flynnos-bridge" }
 # the flynnos-periscope commands (core only, no `service` feature)
 flynnos-periscope = { path = "../../crates/flynnos-periscope" }
+# the flynnos-resolver commands and keys (core only, no `service` feature)
+flynnos-resolver = { path = "../../crates/flynnos-resolver" }
 flynnos-anchor = { path = "../../crates/flynnos-anchor" }
 flynnos-exam = { path = "../../crates/flynnos-exam" }
 # the flynnos-copy pin commands
 flynnos-copy = { path = "../../crates/flynnos-copy" }
 disc-sha256 = { path = "../../crates/disc-sha256" }
+# the portal-drift commands' GEM entries
+portal-drift = { path = "../portal-drift" }
 # the skill-check command's GEM entry
 skill-check = { path = "../skill-check" }
 

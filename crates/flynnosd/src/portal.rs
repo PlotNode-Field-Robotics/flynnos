@@ -24,9 +24,12 @@
 
 use crate::daemon::Runtime;
 use crate::logging;
+use crate::portal_blob::StoreBlob;
+use crate::portal_decisions::StoreDecisions;
 use crate::portal_find::{StoreIndex, refusal_reply};
 use crate::portal_home::StoreHome;
 use crate::portal_item::StoreItem;
+use crate::portal_work::StoreWork;
 use crate::store::AUTH_DIR;
 use disc_store_file::FileStore;
 use flynnos_auth::AuthDir;
@@ -71,7 +74,8 @@ pub fn open_auth(config: &crate::config::Config, data: &Path) -> Option<Arc<Port
         logging::info("portal auth", &[("event", event), ("detail", detail)]);
     });
     match PortalAuth::for_host(dir, host, audit) {
-        Ok(a) => Some(Arc::new(a)),
+        // the browser extension ids Flynn registered (F-064.5)
+        Ok(a) => Some(Arc::new(a.with_extensions(cfg.extension_ids.clone()))),
         Err(e) => {
             logging::error("portal sign-in off", &[("error", &e)]);
             None
@@ -468,6 +472,20 @@ pub fn start(
         }
         Err(e) => logging::warn("portal registry is off", &[("reason", &e)]),
     }
+    // the smart filters of the Views screen (stage 5): named `find` selectors
+    // kept as data, same rule as the registry
+    match crate::portal_smart::StoreSmart::lenient(rt.tron.reader(), rt.config.time_zone.clone()) {
+        Ok((s, skipped)) => {
+            if !skipped.is_empty() {
+                logging::warn(
+                    "portal smart filters skipped ones the schema cannot parse",
+                    &[("filters", &skipped.join(","))],
+                );
+            }
+            state = state.with_smart(Arc::new(s));
+        }
+        Err(e) => logging::warn("portal smart filters are off", &[("reason", &e)]),
+    }
     // GitHub status (stage 6), read from PERISCOPE's saved state
     state = state.with_github(Arc::new(crate::portal_github::GithubView::new(
         rt.config.sextant.periscope_state.clone(),
@@ -481,10 +499,23 @@ pub fn start(
             }))
             // the compact item index for the browser (stage 4)
             .with_index(Arc::new(StoreIndex::new(rt.tron.reader())))
+            // the work overview (stage 6): one index over the ledger
+            .with_work(Arc::new(StoreWork::new(rt.tron.reader())))
+            // checkpoints and open loops per project (stage 6)
+            .with_loops(Arc::new(crate::portal_loops::StoreLoops::new(
+                rt.tron.reader(),
+            )))
+            // the decision register, read only (stage 6)
+            .with_decisions(Arc::new(StoreDecisions::new(rt.tron.reader())))
             // the item page (stage 5): one item, read only
             .with_items(Arc::new(
                 StoreItem::new(rt.tron.reader()).with_code_folder(cfg.code_folder.clone()),
             ))
+            // attached files (stage 8): only what the item page may show
+            .with_blobs(Arc::new(StoreBlob::new(
+                rt.tron.reader(),
+                rt.dirs.data.join("blobs"),
+            )))
             // the Review stack: unconfirmed things for a yes or a no (stage 5)
             .with_review(Arc::new(crate::portal_review::StoreReview::new(
                 rt.tron.reader(),
@@ -559,6 +590,40 @@ pub fn start(
             }
             Err(e) => logging::warn("portal show off", &[("reason", &e)]),
         }
+    }
+    // "1 thing needs you" (Portal stage 11, FT-318): when the approval store
+    // changes (an agent proposed a power change, or one was decided or
+    // lapsed), the stream says `changed("approval", "", head)` and the open
+    // Portal fetches its waiting list. No outside push service: the link
+    // also goes back to the agent's chat with the proposal. The file's size
+    // and modified time are looked at, not its contents (no lock taken).
+    if rt.portal_auth.is_some() {
+        let hub = Arc::clone(&hub);
+        let shutdown = rt.shutdown.clone();
+        let file = rt
+            .dirs
+            .data
+            .join(AUTH_DIR)
+            .join(flynnos_auth::approval::store::FILE);
+        let stamp = move || {
+            std::fs::metadata(&file)
+                .ok()
+                .map(|m| (m.len(), m.modified().ok()))
+        };
+        let handle = std::thread::Builder::new()
+            .name("portal-approvals".into())
+            .spawn(move || {
+                let mut seen = stamp();
+                while !shutdown.sleep(WATCH_EVERY) {
+                    let now = stamp();
+                    if now != seen {
+                        seen = now;
+                        hub.publish("approval", "", hub.head());
+                    }
+                }
+            })
+            .map_err(|e| format!("cannot start the approvals watcher: {e}"))?;
+        handles.push(handle);
     }
     let shutdown = rt.shutdown.clone();
     let server = std::thread::Builder::new()

@@ -191,6 +191,14 @@ fn every_router_screen_is_allowed_or_refused_on_purpose() {
             assert!(check("/i/FT-1").is_ok(), "item pages are look-only");
             continue;
         }
+        if REFUSED_PREFIXES
+            .iter()
+            .any(|pre| path.to_ascii_lowercase().starts_with(pre))
+        {
+            // the physical-OK page: refused by prefix, never allowed
+            assert_eq!(check(path), Err(Refusal::Approval), "{path}");
+            continue;
+        }
         let ok = check(path).is_ok();
         let listed = refused.contains(&path.as_str());
         assert!(

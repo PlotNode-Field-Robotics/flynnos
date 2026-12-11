@@ -4,7 +4,8 @@
 //! single use (FT-314, FT-317, FT-319, the plan-binding part of FT-206;
 //! RL-60, RL-55, RL-59).
 //!
-//! Pure library: no HTTP, no routes, no page (those are the next lanes).
+//! Pure library: no HTTP, no routes, no page (the routes are in
+//! `flynnos-portal-api`, the page in `web/`).
 //! Time is `now` in milliseconds, randomness is an [`Rng`](crate::Rng), the
 //! passkey check is `flynnos-webauthn`, the store is one file in the auth
 //! dir under its lock.
@@ -17,6 +18,9 @@
 //!   with the passkey key kept in the evidence, so it survives the passkey
 //!   being revoked or replaced).
 //! - [`store`]: that file under the auth dir's lock.
+//! - [`device`]: the approval device (FT-316): the one signed-in session
+//!   (Flynn's iPhone) bound by the owner path, the only one that may open,
+//!   approve or deny (`auth/approval_device.json`).
 //!
 //! Honest limit: this is a seatbelt, not a lock. While an agent has root on
 //! ARCADE and admin on Home Assistant it could go around the executor; the
@@ -31,7 +35,10 @@
 //!    from the agent's words, and can never be `flynn`.
 //! 2. No case, no record: every safety-case field is required.
 //! 3. Opening, approving and denying take a [`PortalPrincipal`]; an agent
-//!    credential cannot become one.
+//!    credential cannot become one. [`open`], [`approve`] and
+//!    [`deny_signed`] also take a [`DeviceCheck`] and refuse anyone but the
+//!    approval device themselves, first; [`ApprovalStore::update_on_device`]
+//!    reads the binding in the same lock section as the decision.
 //! 4. The challenge is derived, not random: `SHA-256("flynnos-approval-v1"
 //!    || 0x00 || plan_hash || 0x00 || nonce)`, with a fresh nonce made when
 //!    the record is opened. A signature for one record or plan never
@@ -45,28 +52,42 @@
 //!    plan hash.
 //! 8. The stored file fails closed on another format, a truncated file or
 //!    an unknown field.
-//! 9. Nothing returned for a page is token-shaped ([`crate::leak_scan`]).
+//! 9. Nothing returned for a page is token-shaped ([`crate::leak_scan`]),
+//!    no text on it holds a control character, a format character (Cf), a
+//!    default-ignorable code point or a line separator (`service::hidden`,
+//!    from Unicode 16.0.0 data tables), and every argument key is plain
+//!    ASCII (`[a-z][a-z0-9_]{0,63}`), so no two keys look alike.
 //! 10. The record holds the canonical plan bytes, which must hash to the
-//!     plan hash ([`propose`] refuses otherwise, and caps their size). The
+//!     plan hash ([`propose`] refuses otherwise, and caps their size) and
+//!     must be exactly the JCS text of what they parse to
+//!     (`flynnos_items::canon::canonical`, the form TRON hashes; a repeated
+//!     key or other key order is [`ApprovalError::PlanNotCanonical`]). The
 //!     page's operations are parsed from those bytes, never taken from the
 //!     agent's summary or case; [`open`], [`consume`] and [`recheck`] refuse
-//!     a record whose stored bytes no longer hash to its plan hash.
+//!     a record whose stored bytes no longer hash to its plan hash. The
+//!     executor must still pass TRON's own digest of the plan it runs to
+//!     [`consume`], never a hash or bytes an agent sent.
+//! 11. Approve and deny each sign their own challenge ([`Decision`]): a
+//!     "no" signature can never be replayed as a "yes".
 //!
 //! [`PortalPrincipal`]: crate::portal_session::PortalPrincipal
 
+pub mod device;
 pub mod evidence;
 pub mod model;
 pub mod service;
 pub mod store;
 
+pub use device::{ApprovalDevice, DeviceBook, DeviceCheck, DeviceStore, SessionLimits};
 pub use evidence::{recheck, recheck_stored};
 pub use model::{
     Approval, ApprovalBook, ApprovalState, ChangeClass, Evidence, ProposedBy, SafetyCase,
 };
 pub use service::{
-    ApprovalAnswer, ApprovalChallenge, ApprovalError, ApprovalView, Approved, Consumed, PendingRow,
-    PlanOp, Proposed, approve, challenge, consume, deny, derive_challenge, list_pending,
-    needs_approval, note_passkey_use, open, propose,
+    ApprovalAnswer, ApprovalChallenge, ApprovalError, ApprovalView, Approved, Consumed, Decision,
+    PendingRow, PlanOp, Proposed, SignedDenial, approve, challenge, challenge_for, consume, deny,
+    deny_signed, derive_challenge, derive_decision_challenge, list_pending, needs_approval,
+    note_deny_use, note_passkey_use, open, propose,
 };
 pub use store::ApprovalStore;
 
@@ -93,8 +114,10 @@ pub const MAX_CITATION: usize = 200;
 pub const MAX_CITATIONS: usize = 10;
 /// The canonical plan text a proposal carries, at most this many bytes.
 pub const MAX_PLAN_BYTES: usize = 16 * 1024;
-/// The domain tag of the derived challenge.
+/// The domain tag of the derived challenge (approve).
 pub const CHALLENGE_TAG: &str = "flynnos-approval-v1";
+/// The domain tag of the deny challenge: a "no" signature never fits "yes".
+pub const DENY_CHALLENGE_TAG: &str = "flynnos-approval-deny-v1";
 
 /// The plan hash of a change: lowercase hex SHA-256 of its canonical bytes.
 ///

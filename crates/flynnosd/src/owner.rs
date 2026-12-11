@@ -221,6 +221,10 @@ fn respond(
     if let Some(want) = req.get("portal_link") {
         return portal_link(portal, want);
     }
+    // `owner approval-device`: which Portal session may approve (FT-316)
+    if let Some(want) = req.get("approval_device") {
+        return approval_device(portal, want);
+    }
     // `owner show`: a read, for root only like every request here
     if let Some(id) = req.get("show") {
         let id = id.as_str().unwrap_or("");
@@ -340,6 +344,98 @@ fn portal_link(portal: Option<&PortalAuth>, want: &Value) -> Result<Value, Value
     }
 }
 
+/// Show, bind or clear the approval device. Session ids and labels only:
+/// never a cookie.
+fn approval_device(portal: Option<&PortalAuth>, want: &Value) -> Result<Value, Value> {
+    let Some(portal) = portal else {
+        return Err(refuse(
+            "portal_off",
+            "Portal sign-in is off: set [portal] listen and hosts (the first name is the sign-in host) in the config, then restart the service",
+        ));
+    };
+    let unavailable = || {
+        refuse(
+            "unavailable",
+            "the sign-in store cannot be read or written (see the service log)",
+        )
+    };
+    // this is the owner path: the peer was checked to be root
+    let owner = OwnerPath::from_local_owner_cli();
+    if want["clear"] == json!(true) {
+        let had = portal
+            .approval_device_clear(&owner)
+            .map_err(|_| unavailable())?;
+        logging::info("owner approval device cleared", &[]);
+        return Ok(json!({"ok": true, "cleared": had}));
+    }
+    if let Some(id) = want["bind"].as_str() {
+        return match portal.approval_device_bind(&owner, id) {
+            Ok(()) => {
+                logging::info("owner approval device bound", &[("session", id)]);
+                Ok(json!({"ok": true, "bound": id}))
+            }
+            Err(flynnos_portal_api::ApprovalFail::Approval(_)) => Err(refuse(
+                "not_found",
+                "no signed-in session has that id: run `owner approval-device` to list them",
+            )),
+            Err(flynnos_portal_api::ApprovalFail::Unavailable) => Err(unavailable()),
+        };
+    }
+    let st = portal.approval_device_status().map_err(|_| unavailable())?;
+    Ok(json!({
+        "ok": true,
+        "device": st.bound.map(|(id, live)| json!({"session": id, "signed_in": live})),
+        "sessions": st.sessions.iter().map(|(id, label, source, seen)| json!({
+            "id": id, "passkey": label, "source": source, "last_seen_ms": seen,
+        })).collect::<Vec<_>>(),
+    }))
+}
+
+/// What `owner approval-device` prints.
+pub fn approval_device_text(r: &Value) -> String {
+    let t = |v: &Value| clean(v.as_str().unwrap_or(""));
+    if r.get("cleared").is_some() {
+        return if r["cleared"] == json!(true) {
+            "No session may approve power changes now (the binding is cleared).".into()
+        } else {
+            "No session was bound; nothing changed.".into()
+        };
+    }
+    if r["bound"].is_string() {
+        return format!(
+            "Session {} is now the approval device: only it may open, approve or deny a power-equipment change, each with a fresh Face ID check. It stays bound until that session ends; signing in again on the phone needs a new binding.",
+            t(&r["bound"])
+        );
+    }
+    let mut out = match &r["device"] {
+        Value::Object(d) if d.get("signed_in") == Some(&json!(true)) => format!(
+            "Approval device: session {}.\n",
+            t(d.get("session").unwrap_or(&Value::Null))
+        ),
+        Value::Object(d) => format!(
+            "Approval device: session {}, which is no longer signed in (nobody can approve until a session is bound).\n",
+            t(d.get("session").unwrap_or(&Value::Null))
+        ),
+        _ => "No approval device is bound: nobody can approve a power-equipment change.\n".into(),
+    };
+    let rows = r["sessions"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    if rows.is_empty() {
+        out.push_str("No Portal session is signed in. Sign in on the iPhone first.\n");
+    } else {
+        out.push_str("Signed-in sessions (the Security page shows the same id as \"This device\" on the phone):\n");
+        for s in rows.iter().take(50) {
+            out.push_str(&format!(
+                "  {}  {}  from {}\n",
+                t(&s["id"]),
+                t(&s["passkey"]),
+                t(&s["source"])
+            ));
+        }
+        out.push_str("Bind one with: sudo flynnosd owner approval-device <session id>\n");
+    }
+    out
+}
+
 // ---------------------------------------------------------------- client
 
 /// `flynnosd owner …`.
@@ -385,6 +481,19 @@ pub fn run(ctx: &Ctx, cmd: &OwnerCmd) -> Result<u8, String> {
                 ));
             }
             println!("{}", enrol_link_text(&reply));
+            return Ok(0);
+        }
+        OwnerCmd::ApprovalDevice { bind, clear } => {
+            let req = json!({"v": 1, "approval_device": {"bind": bind, "clear": clear}});
+            let reply = send_request(&socket_path(&ctx.dirs.data), &req)?;
+            if reply["ok"] != json!(true) {
+                return Err(format!(
+                    "{}: {}",
+                    clean(reply["code"].as_str().unwrap_or("refused")),
+                    clean(reply["message"].as_str().unwrap_or("refused"))
+                ));
+            }
+            print!("{}", approval_device_text(&reply));
             return Ok(0);
         }
         OwnerCmd::Confirm { id, digest } => {

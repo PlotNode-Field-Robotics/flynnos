@@ -27,6 +27,10 @@
 
 use crate::gate::{Access, Denied, Gate};
 use flynnos_auth::portal_session::DAY_MS;
+use flynnos_auth::portal_session::ext::{
+    self as ext, AuthorizeParams, AuthorizeRequest, ExtError, ExtPrincipal, ExtRefusal, ExtScope,
+    ExtStore, Minted, TokenRequest,
+};
 use flynnos_auth::portal_session::security::{self, SecurityPage};
 use flynnos_auth::portal_session::{
     AssertionAnswer, LinkKind, OwnerPath, Portal, PortalConfig, PortalError, PortalPrincipal,
@@ -87,11 +91,15 @@ pub struct Started {
 }
 
 pub struct PortalAuth {
-    dir: AuthDir,
-    store: PortalStore,
+    pub(crate) dir: AuthDir,
+    pub(crate) store: PortalStore,
+    /// The extension's codes and tokens (`auth/ext.json`, F-064.5).
+    ext: ExtStore,
+    /// The extension ids Flynn registered (`[portal] extension_ids`).
+    extensions: Vec<String>,
     portal: Mutex<Portal>,
     rp: RelyingParty,
-    rng: Arc<dyn Rng>,
+    pub(crate) rng: Arc<dyn Rng>,
     clock: Clock,
     high: AtomicI64,
     proofs: Mutex<HashMap<String, VerifiedAssertion>>,
@@ -114,6 +122,8 @@ impl PortalAuth {
         let portal = Portal::new(cfg, &*rng);
         PortalAuth {
             store: PortalStore::new(dir.clone()),
+            ext: ExtStore::new(dir.clone()),
+            extensions: Vec::new(),
             dir,
             portal: Mutex::new(portal),
             rp,
@@ -144,9 +154,22 @@ impl PortalAuth {
         ))
     }
 
+    /// The browser extension ids that may ask for a token (F-064.5). None
+    /// registered: every authorize request is refused.
+    pub fn with_extensions(mut self, ids: Vec<String>) -> PortalAuth {
+        self.extensions = ids;
+        self
+    }
+
     /// The absolute session age in force, in milliseconds.
     pub fn absolute_ms(&self) -> Option<i64> {
         lock(&self.portal).config().absolute_ms
+    }
+
+    /// The session limits in force (idle and absolute), for the approval
+    /// device check: a stored session past them is not signed in.
+    pub(crate) fn session_limits(&self) -> flynnos_auth::approval::SessionLimits {
+        flynnos_auth::approval::SessionLimits::of(lock(&self.portal).config())
     }
 
     pub fn rp(&self) -> &RelyingParty {
@@ -154,16 +177,16 @@ impl PortalAuth {
     }
 
     /// The time to hand the library: the highest reading so far.
-    fn now(&self) -> i64 {
+    pub(crate) fn now(&self) -> i64 {
         let t = (self.clock)();
         self.high.fetch_max(t, Ordering::SeqCst).max(t)
     }
 
-    fn note(&self, event: &str, detail: &str) {
+    pub(crate) fn note(&self, event: &str, detail: &str) {
         (self.audit)(event, detail);
     }
 
-    fn read(&self) -> Result<PortalState, AuthError> {
+    pub(crate) fn read(&self) -> Result<PortalState, AuthError> {
         self.store.read().map_err(|e| self.unavailable(&e))
     }
 
@@ -439,7 +462,16 @@ impl PortalAuth {
     pub fn page(&self, who: &PortalPrincipal) -> Result<SecurityPage, AuthError> {
         let ps = self.read()?;
         let grants = self.dir.read().map_err(|e| self.unavailable(&e))?;
-        Ok(security::security_page(&ps, &grants, who.session_id()))
+        let mut page = security::security_page(&ps, &grants, who.session_id());
+        // a damaged extension file must not hide the page that revokes things:
+        // log it and show no extension rows (token checks still fail closed)
+        match self.ext.read() {
+            Ok(es) => page.extensions = ext::rows(&es, self.now()),
+            Err(e) => {
+                let _ = self.unavailable(&e);
+            }
+        }
+        Ok(page)
     }
 
     pub fn sign_out(&self, cookie: &str, who: &PortalPrincipal) -> Result<(), AuthError> {
@@ -495,10 +527,167 @@ impl PortalAuth {
     }
 }
 
+// ------------------------------------------- the extension (F-064.5)
+
+/// Why a token request failed.
+#[derive(Debug)]
+pub enum ExtFail {
+    /// The request was refused (the OAuth code says why).
+    Ext(ExtError),
+    /// The store could not be read or written.
+    Unavailable,
+}
+
+/// Why an extension call was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtDenied {
+    Refused(ExtRefusal),
+    /// The store cannot be read: fail closed (503).
+    Unavailable,
+}
+
+impl PortalAuth {
+    /// The registered extension ids.
+    pub fn extensions(&self) -> &[String] {
+        &self.extensions
+    }
+
+    /// Is `origin` the origin of a registered extension?
+    pub fn extension_origin_ok(&self, origin: &str) -> bool {
+        origin
+            .strip_prefix("chrome-extension://")
+            .is_some_and(|id| self.extensions.iter().any(|e| e == id))
+    }
+
+    /// Check an authorize request's fields.
+    pub fn ext_request(&self, p: &AuthorizeParams<'_>) -> Result<AuthorizeRequest, ExtError> {
+        let r = AuthorizeRequest::check(p, &self.extensions);
+        if let Err(e) = &r {
+            self.note("ext_authorize_refused", e.code());
+        }
+        r
+    }
+
+    /// Start the passkey tap for `req` (open to anyone, like a sign-in).
+    pub fn ext_authorize_begin(
+        &self,
+        req: &AuthorizeRequest,
+        addr: &str,
+    ) -> Result<Started, AuthError> {
+        let issued = lock(&self.portal).begin_ext_authorize(req, &*self.rng, self.now(), addr)?;
+        Ok(Started {
+            issued,
+            credential_ids: Vec::new(),
+        })
+    }
+
+    /// Check the tap and mint the one-time code. Returns the address to send
+    /// the browser to (the extension's own, with the code and `state`).
+    pub fn ext_authorize_finish(
+        &self,
+        req: &AuthorizeRequest,
+        a: &AssertionAnswer<'_>,
+        addr: &str,
+    ) -> Result<String, AuthError> {
+        let now = self.now();
+        let passkey = {
+            let mut p = lock(&self.portal);
+            self.update(|st| p.finish_ext_authorize(st, req, a, now, addr))
+        };
+        let passkey = match passkey {
+            Ok(id) => id,
+            Err(e) => {
+                if let AuthError::Portal(pe) = &e {
+                    self.note(
+                        "ext_authorize_failed",
+                        &format!("{} from={addr}", pe.code()),
+                    );
+                }
+                return Err(e);
+            }
+        };
+        let code = self
+            .ext
+            .update(|st| ext::mint_code(st, req, &passkey, &*self.rng, now))
+            .map_err(|e| self.unavailable(&e))?;
+        self.note(
+            "ext_authorized",
+            &format!(
+                "client={} scopes={} passkey={passkey}",
+                req.client_id(),
+                ext::scope_string(req.scopes())
+            ),
+        );
+        Ok(req.redirect_with_code(&code))
+    }
+
+    /// Trade a code for a token. The value is in the result once; it is
+    /// never logged.
+    pub fn ext_token(&self, req: &TokenRequest<'_>) -> Result<Minted, ExtFail> {
+        let now = self.now();
+        let r = self
+            .ext
+            .update(|st| ext::exchange(st, req, &self.extensions, &*self.rng, now))
+            .map_err(|e| {
+                self.unavailable(&e);
+                ExtFail::Unavailable
+            })?;
+        match &r {
+            Ok(m) => self.note(
+                "ext_token",
+                &format!(
+                    "token={} client={} scopes={}",
+                    m.id,
+                    m.client_id,
+                    ext::scope_string(&m.scopes)
+                ),
+            ),
+            Err(e) => self.note("ext_token_refused", e.code()),
+        }
+        r.map_err(ExtFail::Ext)
+    }
+
+    /// Check an extension call's token for the scope its route needs. Reads
+    /// the store on every call, so a revoke takes effect at once.
+    pub fn ext_check(&self, token: &str, need: ExtScope) -> Result<ExtPrincipal, ExtDenied> {
+        let es = self.ext.read().map_err(|e| {
+            self.unavailable(&e);
+            ExtDenied::Unavailable
+        })?;
+        let ps = self.read().map_err(|_| ExtDenied::Unavailable)?;
+        ext::check(&es, &ps, &self.extensions, token, need, self.now()).map_err(ExtDenied::Refused)
+    }
+
+    /// Revoke one extension token from the security page. A session is
+    /// enough: revoking only takes access away.
+    pub fn ext_revoke(&self, id: &str) -> Result<(), AuthError> {
+        let gone = self
+            .ext
+            .update(|st| ext::revoke(st, id))
+            .map_err(|e| self.unavailable(&e))?;
+        if gone {
+            self.note("ext_token_revoked", &format!("token={id}"));
+            Ok(())
+        } else {
+            Err(AuthError::Portal(PortalError::NotFound))
+        }
+    }
+
+    /// Revoke every extension token (and any waiting code).
+    pub fn ext_revoke_all(&self) -> Result<usize, AuthError> {
+        let n = self
+            .ext
+            .update(ext::revoke_all)
+            .map_err(|e| self.unavailable(&e))?;
+        self.note("ext_tokens_revoked", &format!("tokens={n}"));
+        Ok(n)
+    }
+}
+
 /// The two request headers that carry credentials. Several `Cookie` lines
 /// (HTTP/2 clients split them) are joined as one. An `Authorization` header
 /// that is not text still counts as present, so it is refused.
-fn creds_of(headers: &HeaderMap) -> (Option<String>, Option<String>) {
+pub(crate) fn creds_of(headers: &HeaderMap) -> (Option<String>, Option<String>) {
     let cookies: Vec<&str> = headers
         .get_all(header::COOKIE)
         .iter()
