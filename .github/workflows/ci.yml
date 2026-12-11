@@ -14,7 +14,9 @@ on:
     branches: [main]
   pull_request:
   # The merge queue tests the PR on top of the latest main with the same lean
-  # set as a pull request (no arm, no macOS, no webkit), then merges it.
+  # set as a pull request (no arm, no macOS), plus WebKit (webkit-1440 and
+  # webkit-390), so a Safari break is stopped before it reaches main. Then it
+  # merges it.
   merge_group:
   workflow_dispatch:
 
@@ -462,8 +464,8 @@ jobs:
           echo "web changed: $web"
           echo "web=$web" >> "$GITHUB_OUTPUT"
 
-  # Pull requests run chromium-1440 and chromium-390 (no webkit); pushes to main run all four
-  # Playwright projects. issues: write is the most the flaky-test reporter in
+  # Pull requests run chromium-1440 and chromium-390 (no webkit); the merge queue
+  # and pushes to main run all four Playwright projects. issues: write is the most the flaky-test reporter in
   # web.yml may use (that job asks for it; the others stay read-only).
   web:
     needs: web-changes
@@ -473,7 +475,7 @@ jobs:
       issues: write
     uses: ./.github/workflows/web.yml
     with:
-      full: ${{ !contains(fromJSON('["pull_request","merge_group"]'), github.event_name) }}
+      full: ${{ github.event_name != 'pull_request' }}
 
   # The one check branch protection requires. It fails if any job above
   # failed, was cancelled or was skipped, except the jobs that are allowed to be

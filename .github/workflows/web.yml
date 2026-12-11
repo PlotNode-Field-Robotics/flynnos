@@ -5,7 +5,7 @@
 #   D-009 #8), and the privacy gate over dist/.
 # - `e2e-chromium`, `e2e-webkit`: Playwright, two jobs, one per engine, each
 #   at 1440 px and 390 px (four projects). Pull requests run chromium-1440
-#   and chromium-390 and skip webkit; pushes to main and nightly run all four (`full`). Browsers
+#   and chromium-390 and skip webkit; the merge queue, pushes to main and nightly run all four (`full`). Browsers
 #   are cached on the Playwright version. One retry in CI; a test that only
 #   passed on retry is listed by `flaky` in the nightly issue. Against the built shell served by a local static server that sends the
 #   same security headers as Caddy (read from deploy/caddy/Caddyfile.template).
@@ -22,7 +22,7 @@ on:
   workflow_call:
     inputs:
       # false: the pull-request subset (chromium-1440 and chromium-390, no webkit);
-      # true: all four projects (pushes to main, nightly)
+      # true: all four projects (merge queue, pushes to main, nightly)
       full:
         type: boolean
         default: false
@@ -195,7 +195,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  # Skipped on pull requests (`full` is false); pushes to main and nightly run it.
+  # Skipped on pull requests (`full` is false); the merge queue, pushes to main and nightly run it.
   e2e-webkit:
     needs: check
     if: ${{ inputs.full }}
