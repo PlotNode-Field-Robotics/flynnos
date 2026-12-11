@@ -3,10 +3,11 @@
 # - `check`: install from the lockfile with install scripts off, svelte-check
 #   (warnings fail), ESLint, build, bundle-size report (a report, not a gate:
 #   D-009 #8), and the privacy gate over dist/.
-# - `e2e-chromium`, `e2e-webkit`: Playwright, two jobs, one per engine, each
-#   at 1440 px and 390 px (four projects). Pull requests run chromium-1440
-#   and chromium-390 and skip webkit; the merge queue, pushes to main and nightly run all four (`full`). Browsers
-#   are cached on the Playwright version. One retry in CI; a test that only
+# - `e2e`: Playwright, one job per project (Chromium and WebKit, each at
+#   1440 px and 390 px). Pull requests run chromium-1440 and chromium-390 and
+#   skip webkit; the merge queue and runs by hand run all four (`full`). The
+#   jobs run in the Playwright container image pinned by digest (browsers and
+#   their system libraries inside). One retry in CI; a test that only
 #   passed on retry is listed by `flaky` in the nightly issue. Against the built shell served by a local static server that sends the
 #   same security headers as Caddy (read from deploy/caddy/Caddyfile.template).
 #   Any securitypolicyviolation fails the run (F-065.6, crash-class). Axe and
@@ -22,7 +23,7 @@ on:
   workflow_call:
     inputs:
       # false: the pull-request subset (chromium-1440 and chromium-390, no webkit);
-      # true: all four projects (merge queue, pushes to main, nightly)
+      # true: all four projects (merge queue, runs by hand)
       full:
         type: boolean
         default: false
@@ -95,13 +96,30 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  e2e-chromium:
+  # One job per Playwright project, so they run side by side. Pull requests run
+  # chromium-1440 and chromium-390; `full` (the merge queue, nightly and runs by
+  # hand) adds webkit-1440 and webkit-390.
+  #
+  # The jobs run in the Playwright image pinned by digest: the browsers and
+  # their system libraries are already in it, so there is no browser download,
+  # no browser cache and no apt step. Its tag must equal the @playwright/test
+  # version in web/package-lock.json; a step below checks that.
+  e2e:
+    name: e2e (${{ matrix.project }})
     needs: check
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    container:
+      # mcr.microsoft.com/playwright v1.65.2-noble (the multi-arch index)
+      image: mcr.microsoft.com/playwright:v1.65.2-noble@sha256:d25b33f3d4d72b7cdc149823ebe8ced8df5d9cd2ceb543cfc92e1bfac071d2e5
+      options: --ipc=host
     env:
-      # both widths always (phone-width coverage); webkit runs only when full
-      PROJECTS: chromium-1440 chromium-390
+      # the version in the image tag above; change both together
+      PLAYWRIGHT_IMAGE_VERSION: 1.65.2
+    strategy:
+      fail-fast: false
+      matrix:
+        project: ${{ fromJSON(inputs.full && '["chromium-1440","chromium-390","webkit-1440","webkit-390"]' || '["chromium-1440","chromium-390"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -116,71 +134,54 @@ jobs:
       - name: Install from the lockfile, scripts off
         run: npm ci --ignore-scripts
 
+      - name: The image matches the locked Playwright
+        run: |
+          v=$(node -p "require('@playwright/test/package.json').version")
+          if [ "$v" != "$PLAYWRIGHT_IMAGE_VERSION" ]; then
+            echo "::error::web/package-lock.json has @playwright/test $v but the e2e image is $PLAYWRIGHT_IMAGE_VERSION: bump the container image (tag and digest) and PLAYWRIGHT_IMAGE_VERSION in web.yml"
+            exit 1
+          fi
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: web-dist
           path: web/dist
 
-      # The browser download is cached on the Playwright version; only main
-      # saves it, pull requests restore it.
-      - name: Playwright version
-        id: pw
-        run: echo "version=$(node -p "require('@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
-
-      - name: Restore the Playwright chromium cache
-        id: pwcache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ steps.pw.outputs.version }}-chromium
-
-      - name: Playwright chromium (download, with system libraries)
-        if: steps.pwcache.outputs.cache-hit != 'true'
-        run: npx playwright install --with-deps chromium
-
-      - name: Playwright chromium (cached, system libraries only)
-        if: steps.pwcache.outputs.cache-hit == 'true'
-        run: npx playwright install-deps chromium
-
-      - name: Save the Playwright chromium cache
-        if: steps.pwcache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/ms-playwright
-          key: ${{ steps.pwcache.outputs.cache-primary-key }}
-
-      - name: Run the shell tests (${{ env.PROJECTS }})
+      - name: Run the shell tests (${{ matrix.project }})
         # a CSP violation, a failed check or a skipped test fails this step; a
         # test that fails and then passes on its one retry passes here and is
         # listed by the flaky step below
-        run: |
-          args=()
-          for p in $PROJECTS; do args+=(--project="$p"); done
-          npx playwright test "${args[@]}"
+        env:
+          PROJECT: ${{ matrix.project }}
+        run: npx playwright test --project="$PROJECT"
 
       - name: List tests that passed only on retry
         if: always()
-        run: node scripts/flaky-report.mjs e2e-results.json flaky-chromium.txt
+        env:
+          PROJECT: ${{ matrix.project }}
+        run: node scripts/flaky-report.mjs e2e-results.json "flaky-$PROJECT.txt"
 
       - name: Report
         if: always()
+        env:
+          PROJECT: ${{ matrix.project }}
         run: |
           {
-            echo "### Playwright (chromium: $PROJECTS)"
+            echo "### Playwright ($PROJECT)"
             echo
             echo "Axe findings are attached to each run in the report (report only)."
-            echo "Screenshots are in the \`web-e2e-report-chromium\` artifact under screens/."
-            if [ -s flaky-chromium.txt ]; then
+            echo "Screenshots are in the \`web-e2e-report-$PROJECT\` artifact under screens/."
+            if [ -s "flaky-$PROJECT.txt" ]; then
               echo
               echo "Flaky (passed only on retry):"
-              sed 's/^/- /' flaky-chromium.txt
+              sed 's/^/- /' "flaky-$PROJECT.txt"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: web-e2e-report-chromium
+          name: web-e2e-report-${{ matrix.project }}
           path: |
             web/e2e-report
             web/test-results
@@ -190,109 +191,8 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: flaky-chromium
-          path: web/flaky-chromium.txt
-          if-no-files-found: ignore
-          retention-days: 7
-
-  # Skipped on pull requests (`full` is false); the merge queue, pushes to main and nightly run it.
-  e2e-webkit:
-    needs: check
-    if: ${{ inputs.full }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    env:
-      PROJECTS: webkit-1440 webkit-390
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-
-      - name: Install from the lockfile, scripts off
-        run: npm ci --ignore-scripts
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: web-dist
-          path: web/dist
-
-      # The browser download is cached on the Playwright version; only main
-      # saves it, pull requests restore it.
-      - name: Playwright version
-        id: pw
-        run: echo "version=$(node -p "require('@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
-
-      - name: Restore the Playwright webkit cache
-        id: pwcache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ steps.pw.outputs.version }}-webkit
-
-      - name: Playwright webkit (download, with system libraries)
-        if: steps.pwcache.outputs.cache-hit != 'true'
-        run: npx playwright install --with-deps webkit
-
-      - name: Playwright webkit (cached, system libraries only)
-        if: steps.pwcache.outputs.cache-hit == 'true'
-        run: npx playwright install-deps webkit
-
-      - name: Save the Playwright webkit cache
-        if: steps.pwcache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/ms-playwright
-          key: ${{ steps.pwcache.outputs.cache-primary-key }}
-
-      - name: Run the shell tests (${{ env.PROJECTS }})
-        # a CSP violation, a failed check or a skipped test fails this step; a
-        # test that fails and then passes on its one retry passes here and is
-        # listed by the flaky step below
-        run: |
-          args=()
-          for p in $PROJECTS; do args+=(--project="$p"); done
-          npx playwright test "${args[@]}"
-
-      - name: List tests that passed only on retry
-        if: always()
-        run: node scripts/flaky-report.mjs e2e-results.json flaky-webkit.txt
-
-      - name: Report
-        if: always()
-        run: |
-          {
-            echo "### Playwright (webkit: $PROJECTS)"
-            echo
-            echo "Axe findings are attached to each run in the report (report only)."
-            echo "Screenshots are in the \`web-e2e-report-webkit\` artifact under screens/."
-            if [ -s flaky-webkit.txt ]; then
-              echo
-              echo "Flaky (passed only on retry):"
-              sed 's/^/- /' flaky-webkit.txt
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: web-e2e-report-webkit
-          path: |
-            web/e2e-report
-            web/test-results
-          if-no-files-found: ignore
-          retention-days: 7
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: flaky-webkit
-          path: web/flaky-webkit.txt
+          name: flaky-${{ matrix.project }}
+          path: web/flaky-${{ matrix.project }}.txt
           if-no-files-found: ignore
           retention-days: 7
 
@@ -301,7 +201,7 @@ jobs:
   # It never blocks (continue-on-error, not a required check). It is the only
   # job here with issues: write; it needs no checkout.
   flaky:
-    needs: [e2e-chromium, e2e-webkit]
+    needs: [e2e]
     if: ${{ always() && !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5

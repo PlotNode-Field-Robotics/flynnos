@@ -1,5 +1,5 @@
 # ARCADE installs new FlynnOS builds by itself: one unattended run of
-# scripts/arcade-update.sh (AUTO=1), started every 5 minutes by
+# scripts/arcade-update.sh (AUTO=1), started every minute by
 # flynnos-update.timer. Install steps: deploy/arcade-update/README.md.
 #
 # What a run does: reads SHA256SUMS from the arcade-latest release and stops

@@ -1,12 +1,18 @@
 # Normal CI: formatting, lints, tests, dependency policy.
 # Branch protection requires the single check named `ci` (the last job).
 #
-# Tests run on Linux x86_64, Linux aarch64 and macOS arm64 (pull requests run
-# only the x86_64 leg; the other two run on pushes to main and nightly): ARCADE (the home
-# box) is aarch64 Debian, the dev machines are arm64 Macs. To keep pull requests
-# quick (FT-479) the macOS leg runs on pushes to main and by hand, not on pull
-# requests (the nightly workflow runs it too), and a pull request that changes
-# only documentation skips the test legs (`rust-changes`). No test is removed.
+# Tests run on Linux x86_64, Linux aarch64 and macOS arm64 (pull requests and
+# the merge queue run only the x86_64 leg; the other two run on pushes to main):
+# ARCADE (the home box) is aarch64 Debian, the dev machines are arm64 Macs. To
+# keep pull requests quick (FT-479) the macOS leg runs on pushes to main and by
+# hand, not on pull requests, and a pull request that changes only
+# documentation skips the test legs (`rust-changes`). No test is removed.
+#
+# A push to main is a commit the merge queue already tested (x86_64 tests,
+# clippy, checks, Chromium and WebKit), so it runs only what the queue does not:
+# the aarch64 and macOS test legs, plus `warm-cache`, which builds on x86_64 so
+# the Rust cache (saved on main only) stays warm for pull requests. A run by
+# hand runs everything.
 name: ci
 
 on:
@@ -32,7 +38,9 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
+  # Not on a push to main: the merge queue ran it on that commit.
   clippy:
+    if: ${{ github.event_name != 'push' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -43,7 +51,7 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ci-clippy
+          shared-key: ci-x86
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
@@ -102,9 +110,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Pull requests run x86_64 only (the aarch64 leg is slower); pushes to
-        # main, manual runs and the nightly workflow run both.
-        os: ${{ fromJSON(contains(fromJSON('["pull_request","merge_group"]'), github.event_name) && '["ubuntu-24.04"]' || '["ubuntu-24.04","ubuntu-24.04-arm"]') }}
+        # Pull requests and the merge queue run x86_64 only (the aarch64 leg
+        # is slower); a push to main runs aarch64 only (the queue ran x86_64
+        # on that commit); manual runs run both.
+        os: ${{ fromJSON(contains(fromJSON('["pull_request","merge_group"]'), github.event_name) && '["ubuntu-24.04"]' || github.event_name == 'push' && '["ubuntu-24.04-arm"]' || '["ubuntu-24.04","ubuntu-24.04-arm"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -113,7 +122,7 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ci-test
+          shared-key: ${{ matrix.os == 'ubuntu-24.04' && 'ci-x86' || 'ci-test' }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # Real pdfium for the preview worker's PDF tests (Flynn, 2026-12-06):
       # a pinned bblanchon/pdfium-binaries release, checked by sha256. Linux
@@ -174,9 +183,9 @@ jobs:
 
 
   # The macOS arm64 test leg (same tests as above, no pdfium: the worker refuses
-  # to run on macOS). Not on pull requests (FT-479): it runs on pushes to main
-  # and on manual runs, and the nightly workflow runs it as well. `ci` counts
-  # it as skipped-and-fine only on a pull request or a docs-only change.
+  # to run on macOS). Not on pull requests or in the merge queue (FT-479): it
+  # runs on pushes to main and on manual runs. `ci` counts it as
+  # skipped-and-fine only there or on a docs-only change.
   test-macos:
     name: test (macos-15)
     needs: rust-changes
@@ -247,7 +256,9 @@ jobs:
   # one cache instead of six jobs. Every step keeps its own name and still fails
   # the job; the steps after the first run even when an earlier one failed, so
   # one run reports every failing check.
+  # Not on a push to main: the merge queue ran it on that commit.
   checks:
+    if: ${{ github.event_name != 'push' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -258,7 +269,7 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ci-checks
+          shared-key: ci-x86
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # Node for the extension and the conformance suite; both lockfiles feed
       # the npm cache.
@@ -435,6 +446,31 @@ jobs:
         if: ${{ always() && steps.mcp_up_2.outcome != 'skipped' }}
         run: pkill -f "flynnos-mcp .*--http 127.0.0.1:8931" -u "$(id -u)" || true
 
+  # Push to main only: pull requests restore the x86_64 Rust cache (clippy,
+  # checks and the x86_64 tests share the key ci-x86) but only main saves it,
+  # and a push to main no longer runs those jobs. This one builds what they
+  # build and saves the cache. It runs no tests (the merge queue ran them).
+  warm-cache:
+    if: ${{ github.event_name == 'push' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-x86
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Clippy (as the clippy job)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Build the tests (as the x86_64 test leg; none run)
+        run: cargo test --workspace --locked --no-run
+      - name: Build the MCP server (as the conformance step in checks)
+        run: cargo build --locked -p flynnos-mcp
+
   # Did this change touch the web app or the Caddy template? The web jobs run
   # only then (the Rust-only PRs do not wait for npm), but when they run they
   # are part of `ci`, so a CSP violation in the shell tests blocks (RL-44).
@@ -465,11 +501,13 @@ jobs:
           echo "web=$web" >> "$GITHUB_OUTPUT"
 
   # Pull requests run chromium-1440 and chromium-390 (no webkit); the merge queue
-  # and pushes to main run all four Playwright projects. issues: write is the most the flaky-test reporter in
-  # web.yml may use (that job asks for it; the others stay read-only).
+  # and manual runs run all four Playwright projects. Not on a push to main: the
+  # merge queue ran all four on that commit. issues: write is the most the
+  # flaky-test reporter in web.yml may use (that job asks for it; the others
+  # stay read-only).
   web:
     needs: web-changes
-    if: ${{ needs.web-changes.outputs.web == 'true' }}
+    if: ${{ needs.web-changes.outputs.web == 'true' && github.event_name != 'push' }}
     permissions:
       contents: read
       issues: write
@@ -479,16 +517,18 @@ jobs:
 
   # The one check branch protection requires. It fails if any job above
   # failed, was cancelled or was skipped, except the jobs that are allowed to be
-  # skipped: the web jobs when web-changes says nothing web changed, the Linux
-  # test legs when rust-changes says only documentation changed, and the macOS
-  # test leg on a pull request (it runs on main and nightly, FT-479) or when
-  # rust-changes says only documentation changed.
+  # skipped: the web jobs when web-changes says nothing web changed or on a push
+  # to main (the merge queue ran them), clippy and checks on a push to main
+  # (same reason), the Linux test legs when rust-changes says only
+  # documentation changed, the macOS test leg on a pull request or in the merge
+  # queue (it runs on main, FT-479) or when rust-changes says only documentation
+  # changed, and warm-cache on anything but a push to main.
   # A job cancelled with nothing failed (macOS runner queue timeout, FT-410, or
   # a job timeout-minutes) is reported as "rerun needed" (a notice and a step
   # summary line); the check stays red because that job's tests did not run.
   ci:
     if: always()
-    needs: [clippy, checks, test, test-macos, rust-changes, web-changes, web]
+    needs: [clippy, checks, test, test-macos, warm-cache, rust-changes, web-changes, web]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -502,9 +542,11 @@ jobs:
           # shellcheck disable=SC2016
           ok_skip='
             def ok_skip($k; $web; $rust; $ev):
-              ($k == "web" and $web == "false")
+              ($k == "web" and ($web == "false" or $ev == "push"))
+              or (($k == "clippy" or $k == "checks") and $ev == "push")
               or ($k == "test" and $rust == "false")
-              or ($k == "test-macos" and ($rust == "false" or $ev == "pull_request" or $ev == "merge_group"));
+              or ($k == "test-macos" and ($rust == "false" or $ev == "pull_request" or $ev == "merge_group"))
+              or ($k == "warm-cache" and $ev != "push");
           '
           if echo "$NEEDS" | jq -e --arg ev "$EVENT" "$ok_skip"'
               .["web-changes"].outputs.web as $web
