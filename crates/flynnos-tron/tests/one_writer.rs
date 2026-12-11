@@ -455,13 +455,30 @@ fn scan_manifest(rel: &str, text: &str) -> Vec<String> {
             out.push(format!("{rel}: declares a build script"));
         }
         if gem_pages {
-            for k in ["dependencies", "build-dependencies", "dev-dependencies"] {
-                if doc
-                    .get(k)
-                    .and_then(toml::Value::as_table)
-                    .is_some_and(|t| !t.is_empty())
-                {
-                    out.push(format!("{rel}: the build-script crate has {k}"));
+            // top level and under every `[target.<cfg>]`, both spellings
+            const DEPS: &[&str] = &[
+                "dependencies",
+                "build-dependencies",
+                "build_dependencies",
+                "dev-dependencies",
+                "dev_dependencies",
+            ];
+            let mut tables = vec![("".to_owned(), &doc)];
+            if let Some(t) = doc.get("target").and_then(toml::Value::as_table) {
+                for (cfg, v) in t {
+                    if let Some(v) = v.as_table() {
+                        tables.push((format!("target.{cfg}."), v));
+                    }
+                }
+            }
+            for (at, t) in tables {
+                for k in DEPS {
+                    if t.get(*k)
+                        .and_then(toml::Value::as_table)
+                        .is_some_and(|d| !d.is_empty())
+                    {
+                        out.push(format!("{rel}: the build-script crate has {at}{k}"));
+                    }
                 }
             }
         }
@@ -687,6 +704,16 @@ fn the_gem_pages_allowance_is_that_one_crate() {
     assert_eq!(scan_manifest(GEM_PAGES_MANIFEST, other).len(), 1);
     let deps = format!("{m}[dependencies]\nserde = \"1\"\n");
     assert_eq!(scan_manifest(GEM_PAGES_MANIFEST, &deps).len(), 1);
+    // a dependency under a target table or the old underscore spelling too
+    for extra in [
+        "[target.'cfg(unix)'.dependencies]\nserde = \"1\"\n",
+        "[target.'cfg(all())'.build-dependencies]\ncc = \"1\"\n",
+        "[build_dependencies]\ncc = \"1\"\n",
+        "[dev_dependencies]\nserde = \"1\"\n",
+    ] {
+        let t = format!("{m}{extra}");
+        assert_eq!(scan_manifest(GEM_PAGES_MANIFEST, &t).len(), 1, "{extra}");
+    }
 }
 
 #[test]
