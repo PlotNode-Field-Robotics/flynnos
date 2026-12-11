@@ -1,5 +1,5 @@
-import { expect, openShell, test } from './fixtures';
-import { findProblems, touchProblems, type Declared, type Probe } from './touch';
+import { expect, openMenu, openShell, test } from './fixtures';
+import { declaredActions, findProblems, menuKey, probeSelector, touchProblems, type Declared, type Probe } from './touch';
 
 // FT-455: every action reachable by a keyboard shortcut also has a visible
 // touch control on a phone. Actions declare their shortcut and their control
@@ -16,6 +16,7 @@ test('the rule itself: a shortcut-only action fails the check', () => {
     label: 'Undo',
     shortcut: 'mod+z',
     touch: 'button',
+    via: null,
     enabled: true,
     ...over,
   });
@@ -41,6 +42,19 @@ test('the rule itself: a shortcut-only action fails the check', () => {
   ]);
   // an action that is switched off needs no control
   expect(findProblems([act({ touch: null, enabled: false })], () => nothing, palette)).toEqual([]);
+  // menu: its own entry, or the entry of the screen that holds it (via)
+  expect(findProblems([act({ touch: 'menu' })], () => ok, palette)).toEqual([]);
+  expect(findProblems([act({ touch: 'menu' })], () => nothing, palette)).toEqual([expect.stringContaining('menu entry')]);
+  const asked: string[] = [];
+  findProblems([act({ touch: 'menu', via: 'more' })], (id) => (asked.push(id), ok), palette);
+  expect(asked).toEqual([menuKey('more')]);
+  // extra (the palette while its button is hidden): fine only if nothing lives only in the palette
+  const extra = act({ id: 'palette.open', touch: 'extra', shortcut: 'mod+k' });
+  expect(findProblems([extra, act({ touch: 'menu' })], () => ok, { buttonVisible: false, lists: () => true })).toEqual([]);
+  expect(findProblems([extra, act({ touch: 'palette' })], () => ok, { buttonVisible: false, lists: () => true })).toEqual([
+    expect.stringContaining('can only be reached through it'),
+    expect.stringContaining('Commands button is not visible'),
+  ]);
 });
 
 test('on a phone every declared action has a visible, big, named, uncovered control', async ({ page }) => {
@@ -54,15 +68,28 @@ test('on a phone every declared action has a visible, big, named, uncovered cont
   }
 });
 
-test('the Commands button opens the palette by touch and runs a command', async ({ page }) => {
+// FT-541 audit: the Commands button is hidden (the palette stays, as Cmd K);
+// what it listed is reached by touch from the top bar and the menu instead
+test('the Commands button is hidden; Search in the top bar opens Search by touch', async ({ page }) => {
   await openShell(page, '/');
-  await page.getByRole('button', { name: 'Commands' }).tap();
-  const palette = page.getByRole('dialog', { name: 'Commands' });
-  await expect(palette).toBeVisible();
-  await palette.getByRole('searchbox', { name: 'Find or capture' }).fill('search');
-  await palette.getByRole('button', { name: /Go to Search/ }).tap();
+  await expect(page.getByRole('button', { name: 'Commands' })).toHaveCount(0);
+  await page.locator('header.topbar').getByRole('button', { name: 'Search', exact: true }).tap();
   await expect(page).toHaveURL(/\/search$/);
-  await expect(palette).toBeHidden();
+});
+
+test('a menu action one tap further has its button on that screen', async ({ page }) => {
+  await openShell(page, '/');
+  const via = (await declaredActions(page)).filter((a) => a.enabled && a.touch === 'menu' && a.via);
+  expect(via.length).toBeGreaterThan(0);
+  for (const a of via) {
+    const nav = await openMenu(page);
+    await nav.locator(`[data-menu="${a.via}"]`).tap();
+    await expect(page.getByRole('main')).toBeVisible();
+    const p = await probeSelector(page, `[data-action="${a.id}"]`);
+    expect(p.found, `${a.id} on the ${a.via} screen`).toBe(true);
+    expect(Math.min(p.width, p.height), `${a.id} target size`).toBeGreaterThanOrEqual(44);
+    expect(p.name, `${a.id} name`).not.toBe('');
+  }
 });
 
 test('Security is reachable by touch from More (its shortcut is only an extra)', async ({ page }) => {

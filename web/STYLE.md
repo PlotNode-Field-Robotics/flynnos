@@ -90,12 +90,19 @@ never the only way to do something.
     action buttons), or on a nav link. Screen-level actions are registered when
     the screen mounts (`onMount`, return the cleanup) so they exist only while
     shown.
-  - `touch: 'palette'`: for rare, screen-wide actions. The visible **Commands**
-    button (top right of every signed-in screen) opens the palette, which lists
-    every action. Use it for a thing that does not need a button of its own.
+  - `touch: 'menu'`: an entry of the side menu (the drawer on a phone) marked
+    `data-action="<id>"`; with `via: '<menu key>'`, a button marked
+    `data-action="<id>"` on the screen that entry opens (More > Security).
+  - `touch: 'palette'`: for rare, screen-wide actions, listed by the palette's
+    **Commands** button. That button is hidden for now (FT-541 audit), so the
+    touch check fails anything declared this way until it is back.
+  - `touch: 'extra'`: a desktop extra that only gathers actions which each have
+    their own touch control: the palette itself while its button is hidden.
   - Global actions live in `src/lib/globalActions.ts`.
-- **The palette is a button, not a key.** `mod+k` opens it on a desktop; the
-  Commands button opens it by touch. Do not add a second way that is only a key.
+- **The palette.** `mod+k` opens it on a desktop. Its Commands button is
+  hidden for now (FT-541 audit; `SHOW_COMMANDS` in `src/lib/TopBar.svelte`),
+  so nothing may live only in the palette: everything it lists has its own
+  control (a button, the top bar's Search, or a menu entry).
 - **Targets.** Every control is at least 44 by 44 CSS px, has a visible text or
   an `aria-label`, and is not covered by the bottom bar or a sheet. Shortcut
   hints (`<kbd class="kbd">`) are hidden on devices with no hover, so a phone

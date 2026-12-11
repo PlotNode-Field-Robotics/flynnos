@@ -7,7 +7,7 @@ spec_hash: 7429a35b7a9099fc
 
 # search
 
-Search, at `/search`. It is the same box as the command palette (the Commands button in the top bar, or the shortcut), without the command list. On a phone this is the search tab.
+Search, at `/search`: the magnifying glass at the top right of every signed-in screen (it is no longer in the side menu). It is the same box as the command palette (the Cmd K or Ctrl K shortcut; the palette's Commands button is hidden for now), without the command list.
 
 Type and the box answers at once from a copy of the item index kept on this device (id, kind, title, status, tags, last change, version: nothing else). The best match is an answer card with those fields; the other matches are rows, and picking a row makes it the card. A footer says how many items the copy holds and when it was last synced. Every word typed has to match the id, title, tags, kind or status. Prefixes: `t:` tickets only, `n:` notes only; in the palette `>` lists commands only.
 

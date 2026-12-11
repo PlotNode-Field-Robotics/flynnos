@@ -13,7 +13,9 @@ export interface Declared {
   id: string;
   label: string;
   shortcut: string | null;
-  touch: 'button' | 'palette' | null;
+  touch: 'button' | 'menu' | 'palette' | 'extra' | null;
+  /** With `menu`: the menu entry whose screen holds the button. */
+  via: string | null;
   enabled: boolean;
 }
 
@@ -28,7 +30,16 @@ export interface Probe {
 
 export const MIN_TARGET = 44;
 
-/** The pure rule: what is wrong with these actions, given what the page shows. */
+/** The key `probe` is asked for: an action's own control, or (`menu:<key>`) a menu entry. */
+export const menuKey = (key: string) => `menu:${key}`;
+
+/**
+ * The pure rule: what is wrong with these actions, given what the page shows.
+ * `probe(id)` finds `[data-action="<id>"]`; `probe(menuKey(k))` finds the menu
+ * entry `[data-menu="<k>"]` (the menu is open while probing, the drawer on a
+ * phone). A `menu` action with `via` is checked here for its entry; the
+ * button on that entry's screen is checked by touch.phone.spec.ts.
+ */
 export function findProblems(
   declared: Declared[],
   probe: (id: string) => Probe,
@@ -46,8 +57,15 @@ export function findProblems(
       else if (!palette.lists(a.id)) out.push(`${a.id}: lives in the palette, but the palette does not list it`);
       continue;
     }
-    const p = probe(a.id);
-    if (!p.found) out.push(`${a.id}: declared as a visible button, but no visible [data-action="${a.id}"] is on screen`);
+    if (a.touch === 'extra') {
+      const only = declared.filter((d) => d.enabled && d.touch === 'palette').map((d) => d.id);
+      if (only.length > 0) out.push(`${a.id}: a desktop extra, but ${only.join(', ')} can only be reached through it`);
+      continue;
+    }
+    const where = a.touch === 'menu' && a.via ? menuKey(a.via) : a.id;
+    const p = probe(where);
+    const what = a.touch === 'menu' ? (a.via ? `its menu entry [data-menu="${a.via}"]` : `a menu entry [data-action="${a.id}"]`) : `[data-action="${a.id}"]`;
+    if (!p.found) out.push(`${a.id}: declared as a visible ${a.touch === 'menu' ? 'menu entry' : 'button'}, but no visible ${what} is on screen`);
     else if (p.width < MIN_TARGET - 0.5 || p.height < MIN_TARGET - 0.5) {
       out.push(`${a.id}: control is ${Math.round(p.width)}x${Math.round(p.height)}, smaller than ${MIN_TARGET}x${MIN_TARGET}`);
     } else if (!p.name) out.push(`${a.id}: control has no accessible name`);
@@ -65,12 +83,19 @@ export async function declaredActions(page: Page): Promise<Declared[]> {
       ...a,
       // a rogue registration with no touch field is reported, not hidden
       touch: a.touch ?? null,
+      via: a.via ?? null,
     }));
   });
 }
 
 async function probeOne(page: Page, id: string): Promise<Probe> {
-  const loc = page.locator(`[data-action="${id}"]:visible`).first();
+  const sel = id.startsWith('menu:') ? `[data-menu="${id.slice(5)}"]` : `[data-action="${id}"]`;
+  return probeSelector(page, sel);
+}
+
+/** Probe the first visible element that matches a selector. */
+export async function probeSelector(page: Page, sel: string): Promise<Probe> {
+  const loc = page.locator(`${sel}:visible`).first();
   if ((await loc.count()) === 0) return { found: false, width: 0, height: 0, name: '', reachable: false };
   await loc.scrollIntoViewIfNeeded();
   const box = await loc.boundingBox();
@@ -97,6 +122,26 @@ export async function touchProblems(page: Page): Promise<string[]> {
   const declared = await declaredActions(page);
   const probes = new Map<string, Probe>();
   for (const a of declared) if (a.touch === 'button' && a.enabled) probes.set(a.id, await probeOne(page, a.id));
+
+  // the menu entries: with the menu open (the drawer, below 870 px)
+  const inMenu = declared.filter((a) => a.touch === 'menu' && a.enabled);
+  if (inMenu.length > 0) {
+    const drawer = (page.viewportSize()?.width ?? 0) < 870;
+    if (drawer) {
+      await page.getByRole('button', { name: 'Open menu' }).click();
+      const dlg = page.getByRole('dialog', { name: 'Menu' });
+      await dlg.waitFor();
+      await dlg.evaluate((el) => Promise.all(el.getAnimations().map((x) => x.finished)));
+    }
+    for (const a of inMenu) {
+      const key = a.via ? menuKey(a.via) : a.id;
+      probes.set(key, await probeOne(page, key));
+    }
+    if (drawer) {
+      await page.keyboard.press('Escape');
+      await page.getByRole('dialog', { name: 'Menu' }).waitFor({ state: 'hidden' });
+    }
+  }
 
   // the palette: its button, then every id it lists
   const button = page.locator('[data-action="palette.open"]:visible').first();

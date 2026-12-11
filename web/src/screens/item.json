@@ -3,6 +3,7 @@
   "path": "/i/<id>",
   "order": 160,
   "component": "Item",
+  "up": "views",
   "show": "own-rule",
   "title": "Item"
 }

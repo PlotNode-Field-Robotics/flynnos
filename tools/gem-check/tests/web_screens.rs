@@ -71,11 +71,13 @@ fn every_screen_file_is_whole_and_every_screen_id_in_the_code_exists() {
             "{stem}.json names a view that does not exist: {view}"
         );
         assert!(text.contains("\"order\": "), "{stem}.json has no order");
-        if let Some(u) = field(text, "under") {
-            assert!(
-                files.iter().any(|(s, _)| *s == u),
-                "{stem}.json: under {u:?} is not a screen"
-            );
+        for k in ["under", "up"] {
+            if let Some(u) = field(text, k) {
+                assert!(
+                    files.iter().any(|(s, _)| *s == u),
+                    "{stem}.json: {k} {u:?} is not a screen"
+                );
+            }
         }
         paths.push(get("path"));
         ids.push(id);

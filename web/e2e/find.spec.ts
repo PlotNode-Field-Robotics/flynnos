@@ -5,8 +5,9 @@ import type { Page } from '@playwright/test';
 // device (IndexedDB), shows answer cards, and offers to capture what was
 // typed. The server is the mock in mockapi.ts; every row is synthetic.
 
+// the Commands button is hidden (FT-541 audit); the palette opens with its shortcut
 async function openFind(page: Page) {
-  await page.getByRole('button', { name: 'Commands' }).first().click();
+  await page.keyboard.press('ControlOrMeta+k');
   const dlg = page.getByRole('dialog', { name: 'Commands' });
   await expect(dlg).toBeVisible();
   return { dlg, box: dlg.getByRole('searchbox', { name: 'Find or capture' }) };

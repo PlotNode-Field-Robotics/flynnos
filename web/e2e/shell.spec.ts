@@ -43,8 +43,8 @@ test('the shell shows its navigation for the screen size', async ({ page }) => {
 
 test('each view opens from the nav and says why it is empty', async ({ page }) => {
   await openShell(page);
+  // (Search is no longer in the menu: the top bar's magnifying glass, sidebar.spec.ts)
   for (const [label, path, text] of [
-    ['Search', '/search', 'items in the index on this device'],
     ['Capture', '/capture', 'Capture it'],
     ['Assets', '/assets', 'No assets to show'],
     ['More', '/more', 'This build'],

@@ -26,7 +26,7 @@
   function readFragment() {
     const raw = location.hash.slice(1);
     // remove the fragment from this history entry before anything else runs
-    if (location.hash) history.replaceState(null, '', location.pathname + location.search);
+    if (location.hash) history.replaceState(history.state, '', location.pathname + location.search);
     // a # change alone (a link pasted into this tab) is a new link: start fresh
     problem = '';
     if (!raw) {

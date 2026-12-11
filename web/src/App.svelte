@@ -3,14 +3,13 @@
   import { startShortcuts } from './lib/actions.svelte';
   import { setSignedOutHandler } from './lib/api';
   import Details from './lib/Details.svelte';
-  import FollowBar from './lib/FollowBar.svelte';
   import Palette from './lib/Palette.svelte';
   import Sheet from './lib/Sheet.svelte';
   import Sidebar from './lib/Sidebar.svelte';
   import TopBar from './lib/TopBar.svelte';
   import { isRail, shell, watchWidth } from './lib/shell.svelte';
   import { connectEvents } from './lib/events';
-  import { follow, onShow } from './lib/follow.svelte';
+  import { follow, onShow, startFollow } from './lib/follow.svelte';
   import { approvalHref } from './lib/approvals';
   import { needs, refreshNeeds } from './lib/needs.svelte';
   import { startQueue } from './lib/captureQueue.svelte';
@@ -151,6 +150,13 @@
     return untrack(startQueue);
   });
 
+  // "Show me" (FT-283): which tab of this device follows, and the pause, while
+  // signed in. Its marker is the pointer in the top bar (FollowMark.svelte).
+  $effect(() => {
+    if (!signedIn) return;
+    return untrack(startFollow);
+  });
+
   // The change stream runs only for a signed-in person; each notice is a cue
   // to refetch what the page shows (no view fetches data yet).
   $effect(() => {
@@ -216,9 +222,6 @@
   <div class="frame" class:rail={isRail()} class:full={shell.layout === 'hidden'}>
     <TopBar />
     <main id="main" class="content">
-      <div class="top">
-        <FollowBar />
-      </div>
       {#if needs.count > 0 && needs.first && route.view !== 'approve'}
         <!-- a full page load on purpose: the approval page gets its own page rules -->
         <a class="needs" href={approvalHref(needs.first)}>
@@ -262,13 +265,6 @@
       linear-gradient(90deg, var(--grid-line) 1px, transparent 1px);
     background-size: 40px 40px;
     padding: var(--sp-3) var(--sp-4) calc(var(--safe-b) + var(--sp-5));
-  }
-
-  .top {
-    display: flex;
-    align-items: center;
-    gap: var(--sp-2);
-    margin-bottom: var(--sp-3);
   }
 
   .update {
