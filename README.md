@@ -99,7 +99,9 @@ pinned libpdfium, sha256- and ELF-checked) on a free arm64 runner and publishes 
 checks the build attestation (signed by `arcade-build.yml` on `main`) and refuses to
 install without it, so ARCADE needs `gh` (`sudo apt install gh` on Raspberry Pi OS
 trixie). `gh attestation verify` needs a GitHub token even for this public repo: run
-`gh auth login` once, or export `GH_TOKEN` (no scopes needed). Open `flynnos-mcp`
+`gh auth login` once, or export `GH_TOKEN` (no scopes needed). To have ARCADE install each new
+build by itself (a 5-minute timer, attestation still required, health checked through Caddy,
+rollback and a failed-build list), see [`deploy/arcade-update/`](deploy/arcade-update). Open `flynnos-mcp`
 sessions keep the old binary until they restart. libpdfium goes to
 `/usr/local/lib/flynnos/libpdfium.so` (0644, root). The first time, `sudo flynnosd install`
 adds the preview units (it refuses a libpdfium that is not the pinned build or not 0644
