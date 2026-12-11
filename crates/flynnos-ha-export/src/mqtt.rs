@@ -5,12 +5,17 @@
 //!   never does slow work, so a slow `systemctl` cannot drop the link;
 //! - the **publisher** thread collects and publishes on its schedule.
 //!
-//! It publishes only. It sends no SUBSCRIBE, so no command topic can reach it.
+//! It publishes only, with one exception: with `[ha_export] install_unit` set
+//! it subscribes to the single Install topic (never a wildcard) and hands what
+//! arrives to [`crate::update::Gate`], which acts on one exact payload and
+//! drops everything else. With it unset (the default) it sends no SUBSCRIBE,
+//! so no command topic can reach it.
 
 use crate::collect::Collector;
 use crate::config::{Connection, HaExport};
 use crate::entities::{SERVICES_EVERY_S, STATUS_EVERY_S, availability};
 use crate::publish::{Exporter, OFFLINE, Sink};
+use crate::update::{self, Gate, Installer, Outcome};
 use rumqttc::{Client, Event, LastWill, MqttOptions, Outgoing, Packet, QoS};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -72,6 +77,8 @@ pub(crate) fn why(e: &rumqttc::ConnectionError) -> String {
 }
 
 /// The first reconnect wait and the longest, in tenths of a second.
+/// The most often a refused Install press is written to the log.
+const REFUSAL_LOG_EVERY: Duration = Duration::from_secs(60);
 const RETRY_FIRST_100MS: u32 = 50;
 const RETRY_MAX_100MS: u32 = 600;
 
@@ -85,10 +92,24 @@ pub(crate) fn now_epoch() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
+/// What the link thread does with the one topic it may subscribe to: the
+/// client to subscribe with (on every connect, because the session is clean)
+/// and what to do with each message that arrives.
+pub(crate) struct Inbox {
+    pub client: Client,
+    pub topics: Vec<String>,
+    pub on_publish: Box<dyn Fn(&rumqttc::Publish) + Send>,
+}
+
 /// The link thread: drives the connection (keep-alives, reconnects), raises
 /// `connected` and `announce` on every ConnAck, backs off between failed
 /// tries, and stops when `finished` is set or the client says disconnect.
-/// `label` starts its log lines. Shared by the two publishers.
+/// `label` starts its log lines. Shared by the two publishers. `inbox` is
+/// `None` for a publisher that subscribes to nothing (the CI one, and this
+/// one with the Install button off).
+// one shared thread body for both publishers; a struct for eight plain
+// handles would only move the list
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_link(
     thread_name: &str,
     label: &'static str,
@@ -97,6 +118,7 @@ pub(crate) fn spawn_link(
     announce: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
     host: Arc<dyn Host>,
+    inbox: Option<Inbox>,
 ) -> Result<JoinHandle<()>, String> {
     std::thread::Builder::new()
         .name(thread_name.into())
@@ -111,11 +133,21 @@ pub(crate) fn spawn_link(
                     Ok(Ok(Event::Incoming(Packet::ConnAck(_)))) => {
                         connected.store(true, Ordering::SeqCst);
                         announce.store(true, Ordering::SeqCst);
+                        if let Some(i) = &inbox {
+                            for t in &i.topics {
+                                let _ = i.client.try_subscribe(t.as_str(), QoS::AtLeastOnce);
+                            }
+                        }
                         if down {
                             host.log(Level::Info, &format!("{label}: connected"));
                         }
                         down = false;
                         wait_100ms = RETRY_FIRST_100MS;
+                    }
+                    Ok(Ok(Event::Incoming(Packet::Publish(p)))) => {
+                        if let Some(i) = &inbox {
+                            (i.on_publish)(&p);
+                        }
                     }
                     Ok(Ok(Event::Outgoing(Outgoing::Disconnect))) => break,
                     Ok(Ok(_)) => {}
@@ -148,11 +180,15 @@ pub(crate) fn spawn_link(
 /// Start the publisher. Returns the threads to join once shutdown is
 /// requested (they stop by themselves then). Nothing connects unless
 /// `cfg.enabled`; the caller checks that first.
+///
+/// `installer` is what the Install button starts; it is needed exactly when
+/// `cfg.install_unit` is set.
 pub fn start(
     cfg: HaExport,
     collector: Collector,
     version: &'static str,
     host: Arc<dyn Host>,
+    installer: Option<Arc<dyn Installer>>,
 ) -> Result<Vec<JoinHandle<()>>, String> {
     let conn = cfg.connection()?;
     let (client, link) = Client::new(options(&cfg, &conn), 512);
@@ -160,6 +196,77 @@ pub fn start(
     let connected = Arc::new(AtomicBool::new(false));
     let announce = Arc::new(AtomicBool::new(false));
     let finished = Arc::new(AtomicBool::new(false));
+    let available = Arc::new(AtomicBool::new(false));
+    let topics = update::subscriptions(&cfg);
+    let inbox = if topics.is_empty() {
+        None
+    } else {
+        let installer = installer.ok_or("install_unit is set but there is no installer")?;
+        let gate = Arc::new(Gate::new(&cfg, installer, available.clone()));
+        let command_topic = update::command_topic(&cfg);
+        let (queue, work) = std::sync::mpsc::sync_channel::<(String, Vec<u8>, bool, bool)>(1);
+        let log_host = host.clone();
+        std::thread::Builder::new()
+            .name("ha-export-install".into())
+            .spawn(move || {
+                // the "refused" lines (no newer build, too soon) are logged
+                // once per window, so they cannot flood the log either
+                let mut last_refusal: Option<Instant> = None;
+                while let Ok((topic, payload, retain, dup)) = work.recv() {
+                    let (level, msg) = match gate.handle(&topic, &payload, retain, dup, now_epoch())
+                    {
+                        Outcome::Ignored => continue,
+                        Outcome::Started => (
+                            Level::Info,
+                            "home assistant export: Install pressed; the update was started"
+                                .to_string(),
+                        ),
+                        o @ (Outcome::NoUpdate | Outcome::Cooling) => {
+                            let now = Instant::now();
+                            if last_refusal
+                                .is_some_and(|t| now.duration_since(t) < REFUSAL_LOG_EVERY)
+                            {
+                                continue;
+                            }
+                            last_refusal = Some(now);
+                            let why = if o == Outcome::NoUpdate {
+                                "no newer build is known; nothing started"
+                            } else {
+                                "pressed again too soon; ignored"
+                            };
+                            (
+                                Level::Warn,
+                                format!("home assistant export: Install pressed but {why}"),
+                            )
+                        }
+                        Outcome::Failed(e) => (
+                            Level::Error,
+                            format!("home assistant export: could not start the update: {e}"),
+                        ),
+                    };
+                    log_host.log(level, &msg);
+                }
+            })
+            .map_err(|e| format!("could not start the install worker: {e}"))?;
+        Some(Inbox {
+            client: client.clone(),
+            topics,
+            on_publish: Box::new(move |p| {
+                // anything but the one exact command is dropped here, on the
+                // link thread, without a trace; only a real press leaves it
+                // (starting the unit can take a moment, so not on this thread)
+                if update::parse_command(&command_topic, &p.topic, &p.payload, p.retain, p.dup)
+                    .is_none()
+                {
+                    return;
+                }
+                // one worker and a one-place queue: a flood of presses from a
+                // broker client cannot start threads or fill the log, it just
+                // finds the queue full and is dropped
+                let _ = queue.try_send((p.topic.clone(), p.payload.to_vec(), p.retain, p.dup));
+            }),
+        })
+    };
 
     let link_thread = spawn_link(
         "ha-export-link",
@@ -169,14 +276,16 @@ pub fn start(
         announce.clone(),
         finished.clone(),
         host.clone(),
+        inbox,
     )?;
 
     let publisher = std::thread::Builder::new()
         .name("ha-export".into())
         .spawn(move || {
             let disconnect = client.clone();
-            let mut ex =
-                Exporter::new(cfg, MqttSink(client), collector, version).with_host(host.clone());
+            let mut ex = Exporter::new(cfg, MqttSink(client), collector, version)
+                .with_host(host.clone())
+                .with_update_flag(available);
             let (mut next_status, mut next_services) = (Instant::now(), Instant::now());
             loop {
                 if connected.load(Ordering::SeqCst) {

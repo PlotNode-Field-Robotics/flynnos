@@ -517,6 +517,18 @@ pub const KEYS: &[(&str, &str)] = &[
         "string, default homeassistant; Home Assistant's MQTT discovery prefix",
     ),
     (
+        "ha_export.portal_url",
+        "https URL, default none; the Portal's address, shown as the Visit link on the FlynnOS device page in Home Assistant (no query, no fragment, no login in it; none means no link)",
+    ),
+    (
+        "ha_export.install_unit",
+        "systemd service name like flynnos-update.service, default none; turns on the Install button in Home Assistant, which starts this one unit (the one inbound MQTT command); none means FlynnOS subscribes to nothing",
+    ),
+    (
+        "ha_export.latest_file",
+        "absolute path, default none; a file holding `<short sha> <build epoch>` of the newest signed build, so Home Assistant can show installed against latest (needs install_unit)",
+    ),
+    (
         "ci_mqtt.enabled",
         "true or false, default false; publish live CI (from PERISCOPE) to Home Assistant over MQTT",
     ),

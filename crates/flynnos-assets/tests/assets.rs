@@ -625,6 +625,44 @@ fn tickets_link_to_assets_and_the_asset_log_lists_them() {
 // ------------------------------------------------------- review fixes
 
 #[test]
+fn only_the_owner_switches_show_in_ha_on() {
+    let t = boot();
+    let a = t.create(&t.owner(), "asset", json!({"name":"Test generator"}));
+    // an agent cannot switch it on, on an update or at create
+    let r = t.refused(
+        &agent(),
+        json!([{"op":"update","id":a,"expected_version":t.v(&a),"set":{"show_in_ha":true}}]),
+    );
+    assert_eq!(codes(&r), vec!["not_permitted"]);
+    assert!(mentions(&r, "AS-010"), "{:?}", r.problems);
+    let r = t.refused(
+        &agent(),
+        json!([{"op":"create","kind":"asset","fields":{"name":"x","show_in_ha":true}}]),
+    );
+    assert!(mentions(&r, "AS-010"), "{:?}", r.problems);
+    assert_ne!(t.item(&a).fields.get("show_in_ha"), Some(&json!(true)));
+    // ... nor can a connector
+    let r = t
+        .try_run(
+            &connector(),
+            json!([{"op":"update","id":a,"expected_version":t.v(&a),"set":{"show_in_ha":true}}]),
+        )
+        .expect_err("a connector is refused");
+    assert!(mentions(&r, "AS-010"), "{:?}", r.problems);
+    // the owner can, and an agent may still switch it off
+    t.run(
+        &t.owner(),
+        json!([{"op":"update","id":a,"expected_version":t.v(&a),"set":{"show_in_ha":true}}]),
+    );
+    assert_eq!(t.item(&a).fields["show_in_ha"], json!(true));
+    t.run(
+        &agent(),
+        json!([{"op":"update","id":a,"expected_version":t.v(&a),"set":{"show_in_ha":false},"reason":"no longer wanted in HA"}]),
+    );
+    assert_eq!(t.item(&a).fields["show_in_ha"], json!(false));
+}
+
+#[test]
 fn ignoring_by_any_op_needs_a_reason_from_a_non_owner() {
     let t = boot();
     let c = t.run(

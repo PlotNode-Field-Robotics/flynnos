@@ -405,6 +405,28 @@ verify_on_start = true     # replay the whole hash chain at start
 # password_file = \"/etc/flynnos/mqtt-password\"   # chown flynnos, chmod 600
 # topic_prefix = \"flynnos/arcade\"
 # discovery_prefix = \"homeassistant\"
+# portal_url = \"https://portal.example.test/\"   # optional: the device page links here
+# install_unit = \"flynnos-update.service\"   # optional: turns on HA's Install button (the one inbound command)
+# latest_file = \"/var/lib/flynnos/arcade-latest\"   # optional: \"<sha> <epoch>\" of the newest signed build
+
+# Publish live CI to Home Assistant over MQTT: per watched repository the queue
+# depth, the running jobs (name and runner label), and each workflow's colour
+# on main, from PERISCOPE's saved state (off while enabled is false). Only
+# measured values, retained, with an availability topic that goes offline when
+# the data is stale. Read-only. The password is never written here:
+# password_file names a file that holds it, owned by the service user
+# (flynnos) and mode 0600.
+# [ci_mqtt]
+# enabled = false
+# host = \"mqtt.example\"             # the broker (plain MQTT, LAN only)
+# port = 1883
+# username = \"flynnos-ci\"
+# password_file = \"/etc/flynnos/mqtt-ci-password\"   # chown flynnos, chmod 600
+# topic_prefix = \"flynnos/ci\"
+# discovery_prefix = \"homeassistant\"
+# interval_s = 60                   # 15..=3600
+# stale_after_s = 600               # 60..=86400
+# state_file = \"/var/lib/flynnos-periscope/state.json\"  # default: [sextant].periscope_state
 
 # Publish live CI to Home Assistant over MQTT: per watched repository the queue
 # depth, the running jobs (name and runner label), and each workflow's colour
@@ -1606,6 +1628,39 @@ mod tests {
         assert!(matches!(
             Config::parse("[ha_export]\npassword = \"x\""),
             Err(ConfigError::Unknown(_))
+        ));
+    }
+
+    #[test]
+    fn ha_export_portal_url_is_optional_and_https_only() {
+        assert_eq!(Config::parse("").unwrap().ha_export.portal_url, None);
+        let c =
+            Config::parse("[ha_export]\nportal_url = \"https://portal.example.test/\"\n").unwrap();
+        assert_eq!(
+            c.ha_export.portal_url.as_deref(),
+            Some("https://portal.example.test/")
+        );
+        assert!(matches!(
+            Config::parse("[ha_export]\nportal_url = \"http://portal.example.test/\"\n"),
+            Err(ConfigError::Invalid { key, .. }) if key == "ha_export.portal_url"
+        ));
+    }
+
+    #[test]
+    fn ha_export_install_button_is_off_by_default_and_needs_a_valid_unit() {
+        let c = Config::parse("").unwrap();
+        assert_eq!(c.ha_export.install_unit, None);
+        let c = Config::parse(
+            "[ha_export]\ninstall_unit = \"flynnos-update.service\"\nlatest_file = \"/var/lib/x/latest\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            c.ha_export.install_unit.as_deref(),
+            Some("flynnos-update.service")
+        );
+        assert!(matches!(
+            Config::parse("[ha_export]\ninstall_unit = \"a b\"\n"),
+            Err(ConfigError::Invalid { key, .. }) if key == "ha_export.install_unit"
         ));
     }
 

@@ -4,12 +4,23 @@
 
 use crate::config::HaExport;
 use crate::model::*;
-use crate::time::iso_utc;
+use crate::time::{iso_date, iso_utc};
 use serde_json::{Map, Value, json};
 
 /// The one HA device every entity belongs to.
 pub const DEVICE_ID: &str = "arcade_flynnos";
 pub const DEVICE_NAME: &str = "ARCADE FlynnOS";
+
+/// The five summary sensors (FT-303) on the one device, by entity id. Ids
+/// are fixed for good (a changed id orphans the entity in Home Assistant);
+/// only names may change. "Needs you" is the older `sea_waiting_on_flynn`.
+pub const SUMMARY: [&str; 5] = [
+    "sea_waiting_on_flynn",
+    "due_today",
+    "overdue",
+    "next_due",
+    "backup_age",
+];
 
 /// How often each group is published (seconds).
 pub const STATUS_EVERY_S: u64 = 60;
@@ -151,9 +162,22 @@ pub fn static_entities() -> Vec<EntitySpec> {
             .icon("mdi:ticket-outline")
             .unit("tickets")
             .measurement(),
-        EntitySpec::new(S, St, "sea_waiting_on_flynn", "Tickets waiting on Flynn")
+        EntitySpec::new(S, St, "sea_waiting_on_flynn", "Needs you")
             .icon("mdi:account-clock-outline")
             .unit("tickets")
+            .measurement(),
+        EntitySpec::new(S, St, "due_today", "Due today")
+            .icon("mdi:calendar-today")
+            .unit("tickets")
+            .measurement(),
+        EntitySpec::new(S, St, "overdue", "Overdue")
+            .icon("mdi:calendar-alert")
+            .unit("tickets")
+            .measurement(),
+        EntitySpec::new(S, St, "next_due", "Next due").class("date"),
+        EntitySpec::new(S, St, "backup_age", "Backup age")
+            .class("duration")
+            .unit("h")
             .measurement(),
         EntitySpec::new(S, St, "sea_active", "Active tickets")
             .icon("mdi:progress-wrench")
@@ -187,6 +211,11 @@ pub fn static_entities() -> Vec<EntitySpec> {
         );
     }
     v.extend([
+        EntitySpec::new(S, St, "health_problems", "Health problems")
+            .icon("mdi:heart-broken-outline")
+            .unit("targets")
+            .measurement(),
+        EntitySpec::new(B, St, "health_problem", "Something is down").class("problem"),
         EntitySpec::new(S, St, "apt_upgrades", "Apt upgrades available")
             .icon("mdi:package-up")
             .unit("packages")
@@ -287,16 +316,18 @@ pub fn discovery_payload(cfg: &HaExport, e: &EntitySpec, version: &str) -> Value
     if e.diagnostic {
         p.insert("entity_category".into(), json!("diagnostic"));
     }
-    p.insert(
-        "device".into(),
-        json!({
-            "identifiers": [DEVICE_ID],
-            "name": DEVICE_NAME,
-            "manufacturer": "FlynnOS",
-            "model": "flynnosd on Raspberry Pi CM4",
-            "sw_version": version,
-        }),
-    );
+    let mut device = json!({
+        "identifiers": [DEVICE_ID],
+        "name": DEVICE_NAME,
+        "manufacturer": "FlynnOS",
+        "model": "flynnosd on Raspberry Pi CM4",
+        "sw_version": version,
+    });
+    // The device page's link to the Portal, only when one is configured.
+    if let Some(url) = &cfg.portal_url {
+        device["configuration_url"] = json!(url);
+    }
+    p.insert("device".into(), device);
     p.insert(
         "origin".into(),
         json!({"name": "flynnos-ha-export", "sw_version": version}),
@@ -334,6 +365,13 @@ pub fn services_json(s: &ServicesSnapshot) -> Value {
     Value::Object(m)
 }
 
+/// Hours since the newest Sea backup, to one decimal; `None` (unknown) when
+/// there has never been one. A clock set back is 0, not a negative age.
+fn backup_age_h(b: &BackupReport, now: i64) -> Option<f64> {
+    let secs = now.saturating_sub(b.last_success?).max(0);
+    Some((secs as f64 / 360.0).round() / 10.0)
+}
+
 /// The JSON for `<prefix>/state`.
 pub fn status_json(s: &StatusSnapshot, now: i64) -> Value {
     let mut m = Map::new();
@@ -351,11 +389,23 @@ pub fn status_json(s: &StatusSnapshot, now: i64) -> Value {
         "sea_unanswered_questions".into(),
         opt(sea.map(|c| c.unanswered_questions)),
     );
+    m.insert("due_today".into(), opt(sea.map(|c| c.due_today)));
+    m.insert("overdue".into(), opt(sea.map(|c| c.overdue)));
+    m.insert(
+        "next_due".into(),
+        opt(sea.and_then(|c| c.next_due).map(iso_date)),
+    );
+    m.insert("backup_age".into(), opt(backup_age_h(&s.sea_backup, now)));
     for ((id, _), r) in BACKUPS.iter().zip([&s.sea_backup, &s.vaultwarden_backup]) {
         m.insert(format!("{id}_last"), opt(r.last_success.map(iso_utc)));
         m.insert(format!("{id}_result"), json!(r.result.text()));
         m.insert(format!("{id}_stale"), onoff(r.stale(now)));
     }
+    // FlynnOS health into HA for alarms (FT-306): how many Up targets are
+    // down, key-failed or stale; unknown (never 0) when none is listed
+    let problems = up_problems(&s.up);
+    m.insert("health_problems".into(), opt(problems));
+    m.insert("health_problem".into(), onoff(problems.map(|n| n > 0)));
     m.insert("apt_upgrades".into(), opt(s.apt_upgrades));
     m.insert("reboot_required".into(), onoff(s.reboot_required));
     m.insert("last_update".into(), opt(s.last_update.map(iso_utc)));
@@ -393,6 +443,9 @@ mod tests {
                 waiting_on_flynn: 3,
                 active: 2,
                 unanswered_questions: 1,
+                due_today: 2,
+                overdue: 4,
+                next_due: Some(19_782),
             }),
             sea_backup: ok,
             vaultwarden_backup: BackupReport {
@@ -448,8 +501,9 @@ mod tests {
                 e.object
             );
         }
-        // 1 version + 1 uptime + 5x2 services + 4 sea + 2x3 backups + 3 system
-        assert_eq!(static_entities().len(), 25);
+        // 1 version + 1 uptime + 5x2 services + 4 sea + 4 summary + 2x3 backups
+        // + 2 health + 3 system
+        assert_eq!(static_entities().len(), 31);
     }
 
     #[test]
@@ -464,7 +518,7 @@ mod tests {
             discovery_topic(&c, &e),
             "homeassistant/sensor/arcade_flynnos/sea_waiting_on_flynn/config"
         );
-        assert_eq!(p["name"], "Tickets waiting on Flynn");
+        assert_eq!(p["name"], "Needs you");
         assert_eq!(p["unique_id"], "arcade_flynnos_sea_waiting_on_flynn");
         assert_eq!(p["has_entity_name"], true);
         assert_eq!(p["state_topic"], "flynnos/arcade/state");
@@ -598,6 +652,134 @@ mod tests {
     }
 
     #[test]
+    fn summary_sensors_are_on_the_one_device_with_fixed_ids() {
+        let c = cfg();
+        let all = static_entities();
+        // the ids and unique ids are frozen: HA would orphan a renamed one
+        let want = [
+            ("sea_waiting_on_flynn", "Needs you"),
+            ("due_today", "Due today"),
+            ("overdue", "Overdue"),
+            ("next_due", "Next due"),
+            ("backup_age", "Backup age"),
+        ];
+        assert_eq!(
+            SUMMARY.map(String::from),
+            want.map(|(id, _)| id.to_string())
+        );
+        for (id, name) in want {
+            let e = all.iter().find(|e| e.object == id).unwrap();
+            assert_eq!(e.component, Component::Sensor);
+            assert_eq!(e.group, Group::Status);
+            assert!(!e.diagnostic, "{id} is a headline sensor");
+            let p = discovery_payload(&c, e, "0.1.0");
+            assert_eq!(p["name"], name);
+            assert_eq!(p["unique_id"], format!("arcade_flynnos_{id}"));
+            assert_eq!(
+                discovery_topic(&c, e),
+                format!("homeassistant/sensor/arcade_flynnos/{id}/config")
+            );
+            assert_eq!(p["device"]["identifiers"], json!(["arcade_flynnos"]));
+            assert_eq!(p["device"]["name"], "ARCADE FlynnOS");
+        }
+        // no second device anywhere in the table
+        for e in all {
+            let p = discovery_payload(&c, &e, "0.1.0");
+            assert_eq!(p["device"]["identifiers"], json!(["arcade_flynnos"]));
+        }
+        let find = |id: &str| {
+            discovery_payload(
+                &c,
+                static_entities().iter().find(|e| e.object == id).unwrap(),
+                "x",
+            )
+        };
+        assert_eq!(find("next_due")["device_class"], "date");
+        assert!(find("next_due").get("unit_of_measurement").is_none());
+        assert_eq!(find("backup_age")["device_class"], "duration");
+        assert_eq!(find("backup_age")["unit_of_measurement"], "h");
+        assert_eq!(find("due_today")["unit_of_measurement"], "tickets");
+        assert_eq!(find("overdue")["unit_of_measurement"], "tickets");
+    }
+
+    #[test]
+    fn device_page_links_to_the_portal_only_when_configured() {
+        let e = &static_entities()[0];
+        let none = discovery_payload(&cfg(), e, "x");
+        assert!(none["device"].get("configuration_url").is_none());
+        let with = HaExport {
+            portal_url: Some("https://portal.example.test/".into()),
+            ..cfg()
+        };
+        for e in static_entities() {
+            let p = discovery_payload(&with, &e, "x");
+            assert_eq!(
+                p["device"]["configuration_url"],
+                "https://portal.example.test/"
+            );
+            // identity is unchanged by the link
+            assert_eq!(p["device"]["identifiers"], json!(["arcade_flynnos"]));
+        }
+    }
+
+    #[test]
+    fn summary_state_with_data() {
+        let now = 1_700_001_000; // the backup is 1000 s old
+        let j = status_json(&snapshot(), now);
+        assert_eq!(j["sea_waiting_on_flynn"], 3);
+        assert_eq!(j["due_today"], 2);
+        assert_eq!(j["overdue"], 4);
+        assert_eq!(j["next_due"], "2024-02-29");
+        assert_eq!(j["backup_age"], 0.3);
+        // a day and a half
+        let j = status_json(&snapshot(), 1_700_000_000 + 36 * 3600);
+        assert_eq!(j["backup_age"], 36.0);
+        // zero is a real count, not an unknown
+        let mut zero = snapshot();
+        zero.sea = Some(SeaCounts::default());
+        let j = status_json(&zero, now);
+        assert_eq!(j["due_today"], 0);
+        assert_eq!(j["overdue"], 0);
+        assert_eq!(
+            j["next_due"],
+            Value::Null,
+            "no due date: unknown, not made up"
+        );
+        // a clock set back is not a negative age
+        assert_eq!(status_json(&snapshot(), 1_600_000_000)["backup_age"], 0.0);
+    }
+
+    #[test]
+    fn summary_state_without_data_is_unknown_not_zero() {
+        let mut none = snapshot();
+        none.sea = None;
+        none.sea_backup.last_success = None;
+        let j = status_json(&none, 1_700_001_000);
+        for k in SUMMARY {
+            assert_eq!(j[k], Value::Null, "{k}");
+        }
+        // the Sea numbers can be missing while the backup is known, and the
+        // other way round
+        let mut only_sea = snapshot();
+        only_sea.sea_backup.last_success = None;
+        let j = status_json(&only_sea, 1_700_001_000);
+        assert_eq!(j["backup_age"], Value::Null);
+        assert_eq!(j["overdue"], 4);
+    }
+
+    #[test]
+    fn only_counts_and_one_date_cross() {
+        let j = status_json(&snapshot(), 1_700_001_000);
+        for k in ["due_today", "overdue", "next_due", "backup_age"] {
+            let v = &j[k];
+            assert!(
+                v.is_number() || (k == "next_due" && v.as_str().is_some_and(|d| d.len() == 10)),
+                "{k}: {v}"
+            );
+        }
+    }
+
+    #[test]
     fn services_state_mapping() {
         let mut s = services();
         s.units[2].1 = Some(ServiceState {
@@ -716,5 +898,32 @@ mod tests {
         assert_eq!(j["up_eg4_inverter"], "off");
         assert_eq!(j["up_eg4_inverter_seen"], Value::Null);
         assert!(UP_STATES.contains(&"off"));
+    }
+
+    #[test]
+    fn health_goes_to_ha_for_alarms_and_unknown_is_never_zero() {
+        // the snapshot has one stale target
+        let j = status_json(&snapshot(), 0);
+        assert_eq!(j["health_problems"], 1);
+        assert_eq!(j["health_problem"], "ON");
+        let mut fine = snapshot();
+        fine.up[0].state = State::Up;
+        let j = status_json(&fine, 0);
+        assert_eq!(j["health_problems"], 0);
+        assert_eq!(j["health_problem"], "OFF");
+        let mut off = snapshot();
+        off.up[0].state = State::Off;
+        assert_eq!(status_json(&off, 0)["health_problem"], "OFF");
+        let mut none = snapshot();
+        none.up.clear();
+        let j = status_json(&none, 0);
+        assert_eq!(j["health_problems"], Value::Null);
+        assert_eq!(j["health_problem"], Value::Null);
+        let c = cfg();
+        let e = static_entities()
+            .into_iter()
+            .find(|e| e.object == "health_problem")
+            .unwrap();
+        assert_eq!(discovery_payload(&c, &e, "x")["device_class"], "problem");
     }
 }

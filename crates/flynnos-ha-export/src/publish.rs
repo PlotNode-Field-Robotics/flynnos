@@ -2,13 +2,17 @@
 //! [`Exporter`] writes to a [`Sink`]. Tests use a recording sink; the real
 //! one is in [`crate::mqtt`].
 
+use crate::assets;
 use crate::collect::Collector;
 use crate::config::HaExport;
 use crate::entities::*;
-use crate::model::clean_up;
+use crate::events;
+use crate::model::{clean_up, up_problems};
 use crate::mqtt::{Host, Level};
+use crate::update;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Where messages go. `false` means "could not queue it".
 pub trait Sink: Send {
@@ -28,6 +32,17 @@ pub struct Exporter<S: Sink> {
     failing: bool,
     /// Up-list problems already logged (each is logged once).
     logged_up: BTreeSet<String>,
+    /// The counts the alert event entity compares against (FT-307).
+    watch: events::Watch,
+    /// Per-asset discovery configs announced (FT-304): topic to payload, so a
+    /// changed one is sent again and one that is gone is removed.
+    announced_assets: BTreeMap<String, String>,
+    /// The retained state topics written for those assets: one that is gone
+    /// is cleared too, so the last readings do not stay on the broker.
+    asset_states: BTreeSet<String>,
+    /// Set on every status tick: a newer signed build is known (FT-310). The
+    /// Install gate reads it.
+    update_available: Option<Arc<AtomicBool>>,
 }
 
 pub const ONLINE: &str = "online";
@@ -44,7 +59,17 @@ impl<S: Sink> Exporter<S> {
             announced_up: BTreeMap::new(),
             failing: false,
             logged_up: BTreeSet::new(),
+            watch: events::Watch::default(),
+            announced_assets: BTreeMap::new(),
+            asset_states: BTreeSet::new(),
+            update_available: None,
         }
+    }
+
+    /// Where the "a newer build is known" flag goes (the Install gate's).
+    pub fn with_update_flag(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.update_available = Some(flag);
+        self
     }
 
     /// Where log lines go (none by default, as in tests).
@@ -85,14 +110,65 @@ impl<S: Sink> Exporter<S> {
     /// entity, then `online`, then a first state of both groups.
     pub fn on_connect(&mut self, now: i64) {
         self.announced_up.clear();
+        self.announced_assets.clear();
         let specs = static_entities();
         self.announce(&specs);
+        self.announce_extras();
         let up = self.collector.up_list();
         self.sync_up_entities(&up);
+        self.sync_assets();
         let topic = availability(&self.cfg);
         self.put(&topic, ONLINE, true);
         self.tick_services();
         self.tick_status(now);
+    }
+
+    /// The entities that are not rows of the table: the alert event entity
+    /// always, and the update entity only with the Install button on (off:
+    /// an empty retained config removes one an earlier run announced).
+    fn announce_extras(&mut self) {
+        let (t, p) = (
+            events::discovery_topic(&self.cfg),
+            events::discovery_payload(&self.cfg, self.version).to_string(),
+        );
+        self.put(&t, &p, true);
+        let t = update::discovery_topic(&self.cfg);
+        let p = if self.cfg.install_unit.is_some() {
+            update::discovery_payload(&self.cfg, self.version).to_string()
+        } else {
+            String::new()
+        };
+        self.put(&t, &p, true);
+    }
+
+    /// Make the announced asset configs match the assets switched on in HA
+    /// (FT-304): announce new or changed ones, remove the ones that left.
+    /// Returns the cleaned assets, for their state.
+    fn sync_assets(&mut self) -> Vec<assets::Clean> {
+        let cleaned = assets::clean(&self.collector.assets());
+        let mut want = BTreeMap::new();
+        for c in &cleaned {
+            for (t, p) in assets::discovery(&self.cfg, c, self.version) {
+                want.insert(t, p.to_string());
+            }
+        }
+        let gone: Vec<String> = self
+            .announced_assets
+            .keys()
+            .filter(|t| !want.contains_key(*t))
+            .cloned()
+            .collect();
+        for t in gone {
+            self.put(&t, "", true);
+            self.announced_assets.remove(&t);
+        }
+        for (t, p) in want {
+            if self.announced_assets.get(&t) != Some(&p) {
+                self.put(&t, &p, true);
+                self.announced_assets.insert(t, p);
+            }
+        }
+        cleaned
     }
 
     /// Make the announced Up entities match the list: announce new ones, and
@@ -147,6 +223,34 @@ impl<S: Sink> Exporter<S> {
         self.sync_up_entities(&snap.up);
         let topic = state_topic(&self.cfg, Group::Status);
         self.put(&topic, &status_json(&snap, now).to_string(), true);
+        // the asset devices (FT-304)
+        let mut live = BTreeSet::new();
+        for c in self.sync_assets() {
+            let topic = assets::state_topic(&self.cfg, &c);
+            self.put(&topic, &assets::state_json(&c).to_string(), true);
+            live.insert(topic);
+        }
+        let gone: Vec<String> = self.asset_states.difference(&live).cloned().collect();
+        for topic in gone {
+            self.put(&topic, "", true);
+        }
+        self.asset_states = live;
+        // the alert event (FT-307): not retained, so a restart never replays
+        // one; only a rise in a count fires
+        let needs = snap.sea.map(|c| c.waiting_on_flynn);
+        for e in self.watch.observe(needs, up_problems(&snap.up)) {
+            let topic = events::topic(&self.cfg);
+            self.put(&topic, &e.payload(), false);
+        }
+        // installed against latest (FT-310)
+        if self.cfg.install_unit.is_some() {
+            let info = self.collector.update_info();
+            let topic = update::state_topic(&self.cfg);
+            self.put(&topic, &info.json().to_string(), true);
+            if let Some(f) = &self.update_available {
+                f.store(info.available(), Ordering::SeqCst);
+            }
+        }
     }
 
     /// The feature is switched off while running: remove every entity from
@@ -162,6 +266,24 @@ impl<S: Sink> Exporter<S> {
             self.put(&topic, "", true);
         }
         self.announced_up.clear();
+        let topics: Vec<String> = self.announced_assets.keys().cloned().collect();
+        for topic in topics {
+            self.put(&topic, "", true);
+        }
+        self.announced_assets.clear();
+        let topics: Vec<String> = std::mem::take(&mut self.asset_states).into_iter().collect();
+        for topic in topics {
+            self.put(&topic, "", true);
+        }
+        for topic in [
+            events::discovery_topic(&self.cfg),
+            update::discovery_topic(&self.cfg),
+        ] {
+            self.put(&topic, "", true);
+        }
+        if let Some(f) = &self.update_available {
+            f.store(false, Ordering::SeqCst);
+        }
         self.goodbye();
     }
 
@@ -238,12 +360,21 @@ mod tests {
         let (mut ex, rec) = exporter(Arc::default());
         ex.on_connect(1_700_000_000);
         let log = rec.0.lock().unwrap().clone();
+        // the table's entities, plus the alert event entity; the update
+        // entity's config is an empty removal while the Install button is off
         let configs: Vec<_> = log
             .iter()
-            .filter(|(t, _, _)| t.ends_with("/config"))
+            .filter(|(t, p, _)| t.ends_with("/config") && !p.is_empty())
             .collect();
-        assert_eq!(configs.len(), static_entities().len());
+        assert_eq!(configs.len(), static_entities().len() + 1);
         assert!(configs.iter().all(|(_, p, r)| *r && p.starts_with('{')));
+        assert!(
+            log.iter().any(|(t, p, r)| t
+                == "homeassistant/update/arcade_flynnos/flynnos_update/config"
+                && p.is_empty()
+                && *r),
+            "no Install button: the update entity is removed, not offered"
+        );
         // order: all configs, then availability, then the two states
         let pos = |t: &str| log.iter().position(|(x, _, _)| x == t).unwrap();
         let last_cfg = log
@@ -256,7 +387,7 @@ mod tests {
         assert_eq!(log[pos("flynnos/arcade/availability")].1, "online");
         // every payload is valid JSON apart from the availability word
         for (t, p, _) in &log {
-            if !t.ends_with("availability") {
+            if !t.ends_with("availability") && !p.is_empty() {
                 serde_json::from_str::<serde_json::Value>(p).unwrap();
             }
         }
@@ -351,12 +482,14 @@ mod tests {
         }
     }
 
+    /// The retained removals, except the update entity's (that one is sent on
+    /// every connect while the Install button is off; see its own test).
     fn empties(rec: &Rec) -> Vec<String> {
         rec.0
             .lock()
             .unwrap()
             .iter()
-            .filter(|(_, p, r)| p.is_empty() && *r)
+            .filter(|(t, p, r)| p.is_empty() && *r && !t.contains("/update/"))
             .map(|(t, _, _)| t.clone())
             .collect()
     }
@@ -401,7 +534,9 @@ mod tests {
         ex.on_connect(0);
         ex.retire();
         let gone = empties(&rec);
-        assert_eq!(gone.len(), static_entities().len() + 2);
+        // the table, the two Up entities and the alert event entity
+        assert_eq!(gone.len(), static_entities().len() + 3);
+        assert!(gone.iter().any(|t| t.contains("/event/")));
         assert!(gone.iter().all(|t| t.ends_with("/config")));
         assert!(gone.iter().any(|t| t.contains("/up_eg4/")));
         let last = rec.0.lock().unwrap().last().unwrap().clone();
@@ -485,5 +620,281 @@ mod tests {
         ok.lock().unwrap().0 = false;
         ex.tick_services();
         assert_eq!(logs.0.lock().unwrap().len(), 2, "a new outage logs again");
+    }
+
+    /// Inputs a test can change between ticks.
+    #[derive(Default)]
+    struct Live {
+        sea: Option<SeaCounts>,
+        up: Vec<UpEntry>,
+        assets: Vec<crate::assets::AssetFacts>,
+    }
+    struct LiveInputs(Arc<Mutex<Live>>);
+    impl Inputs for LiveInputs {
+        fn sea_counts(&self) -> Option<SeaCounts> {
+            self.0.lock().unwrap().sea
+        }
+        fn apt_pending(&self) -> Option<u32> {
+            None
+        }
+        fn sea_backup_file_epoch(&self) -> Option<i64> {
+            None
+        }
+        fn uptime_s(&self) -> u64 {
+            1
+        }
+        fn up_list(&self) -> Vec<UpEntry> {
+            self.0.lock().unwrap().up.clone()
+        }
+        fn assets(&self) -> Vec<crate::assets::AssetFacts> {
+            self.0.lock().unwrap().assets.clone()
+        }
+    }
+
+    fn live(
+        cfg: HaExport,
+        stamp: &str,
+        latest: Option<&str>,
+    ) -> (Exporter<Rec>, Rec, Arc<Mutex<Live>>) {
+        let state = Arc::new(Mutex::new(Live::default()));
+        let rec = Rec::default();
+        let c = Collector::with(
+            Box::new(NoRunner),
+            Paths {
+                reboot_required: "/nonexistent/r".into(),
+                update_stamp: stamp.into(),
+            },
+            Box::new(LiveInputs(state.clone())),
+            "0.1.0",
+        )
+        .with_latest_file(latest.map(Into::into));
+        (Exporter::new(cfg, rec.clone(), c, "0.1.0"), rec, state)
+    }
+
+    fn base() -> HaExport {
+        HaExport {
+            enabled: true,
+            host: "mqtt.example".into(),
+            ..HaExport::default()
+        }
+    }
+
+    fn sea(waiting: u32) -> Option<SeaCounts> {
+        Some(SeaCounts {
+            waiting_on_flynn: waiting,
+            ..SeaCounts::default()
+        })
+    }
+
+    fn on(rec: &Rec, topic: &str) -> Vec<(String, bool)> {
+        rec.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(t, _, _)| t == topic)
+            .map(|(_, p, r)| (p.clone(), *r))
+            .collect()
+    }
+
+    #[test]
+    fn an_alert_event_fires_only_on_a_rise_and_is_never_retained() {
+        let (mut ex, rec, st) = live(base(), "/nonexistent/s", None);
+        st.lock().unwrap().sea = sea(1);
+        st.lock().unwrap().up = vec![entry("nas", State::Up)];
+        ex.on_connect(0);
+        let cfgs = on(&rec, "homeassistant/event/arcade_flynnos/alert/config");
+        assert_eq!(cfgs.len(), 1);
+        assert!(cfgs[0].1, "the config is retained");
+        assert!(
+            on(&rec, "flynnos/arcade/event").is_empty(),
+            "start-up is quiet"
+        );
+        st.lock().unwrap().sea = sea(2);
+        ex.tick_status(60);
+        ex.tick_status(120);
+        let ev = on(&rec, "flynnos/arcade/event");
+        assert_eq!(ev.len(), 1, "one rise, one event");
+        assert!(!ev[0].1, "an event is not retained");
+        let v: serde_json::Value = serde_json::from_str(&ev[0].0).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"event_type": "needs_you", "count": 2})
+        );
+        // a reconnect does not replay it
+        ex.on_connect(180);
+        assert_eq!(on(&rec, "flynnos/arcade/event").len(), 1);
+        // something goes down
+        st.lock().unwrap().up = vec![entry("nas", State::Down)];
+        ex.tick_status(240);
+        let ev = on(&rec, "flynnos/arcade/event");
+        assert_eq!(ev.len(), 2);
+        assert!(ev[1].0.contains("something_down"));
+        assert!(!ev[1].0.contains("nas"), "no target name in an event");
+    }
+
+    #[test]
+    fn asset_devices_follow_the_switch_and_change_with_the_asset() {
+        use crate::assets::{AssetFacts, MeterFact, MeterValue};
+        let (mut ex, rec, st) = live(base(), "/nonexistent/s", None);
+        ex.on_connect(0);
+        assert!(
+            !rec.0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(t, _, _)| t.contains("_as_")),
+            "no asset is on: no asset device"
+        );
+        let gen_asset = |hours: f64| AssetFacts {
+            id: "AS-7".into(),
+            name: "Test generator".into(),
+            make: None,
+            model: None,
+            lifecycle: Some("in_service".into()),
+            area: Some("Shed".into()),
+            meters: vec![MeterFact {
+                name: "run-hours".into(),
+                unit: Some("h".into()),
+                value: MeterValue::Number(hours),
+                at: Some(1_700_000_000),
+            }],
+        };
+        st.lock().unwrap().assets = vec![gen_asset(10.0)];
+        ex.tick_status(60);
+        let life = "homeassistant/sensor/arcade_flynnos_as_7/lifecycle/config";
+        let hours = "homeassistant/sensor/arcade_flynnos_as_7/m_run_hours/config";
+        assert_eq!(on(&rec, life).len(), 1);
+        assert_eq!(on(&rec, hours).len(), 1);
+        assert!(on(&rec, life)[0].1, "retained");
+        let state = on(&rec, "flynnos/arcade/asset/as_7/state");
+        assert_eq!(state.len(), 1);
+        assert!(state[0].1);
+        assert!(state[0].0.contains("\"m_run_hours\":10.0"));
+        // a new reading changes the state, not the config
+        st.lock().unwrap().assets = vec![gen_asset(11.0)];
+        ex.tick_status(120);
+        assert_eq!(on(&rec, hours).len(), 1, "config not resent");
+        assert_eq!(on(&rec, "flynnos/arcade/asset/as_7/state").len(), 2);
+        // a new area changes the config
+        let mut moved = gen_asset(11.0);
+        moved.area = Some("Garage".into());
+        st.lock().unwrap().assets = vec![moved];
+        ex.tick_status(180);
+        assert_eq!(on(&rec, hours).len(), 2, "area is in the device card");
+        // the switch goes off: every config of it is removed once
+        st.lock().unwrap().assets = Vec::new();
+        ex.tick_status(240);
+        ex.tick_status(300);
+        for t in [life, hours] {
+            let all = on(&rec, t);
+            assert_eq!(all.last().unwrap(), &(String::new(), true), "{t}");
+        }
+        assert_eq!(
+            empties(&rec).iter().filter(|t| t.contains("_as_7")).count(),
+            2
+        );
+        // and its last readings do not stay retained on the broker either
+        let state = on(&rec, "flynnos/arcade/asset/as_7/state");
+        assert_eq!(state.last().unwrap(), &(String::new(), true));
+        assert_eq!(
+            state.iter().filter(|(p, _)| p.is_empty()).count(),
+            1,
+            "cleared once"
+        );
+        // a reconnect announces what is on again, and retire removes it
+        st.lock().unwrap().assets = vec![gen_asset(12.0)];
+        ex.on_connect(360);
+        ex.retire();
+        let n = empties(&rec).iter().filter(|t| t.contains("_as_7")).count();
+        assert_eq!(n, 4);
+    }
+
+    #[test]
+    fn retire_clears_the_retained_asset_state_too() {
+        use crate::assets::{AssetFacts, MeterFact, MeterValue};
+        let (mut ex, rec, st) = live(base(), "/nonexistent/s", None);
+        ex.on_connect(0);
+        st.lock().unwrap().assets = vec![AssetFacts {
+            id: "AS-7".into(),
+            name: "Test generator".into(),
+            make: None,
+            model: None,
+            lifecycle: Some("in_service".into()),
+            area: None,
+            meters: vec![MeterFact {
+                name: "run-hours".into(),
+                unit: Some("h".into()),
+                value: MeterValue::Number(1.0),
+                at: None,
+            }],
+        }];
+        ex.tick_status(60);
+        ex.retire();
+        let state = on(&rec, "flynnos/arcade/asset/as_7/state");
+        assert_eq!(state.last().unwrap(), &(String::new(), true));
+    }
+
+    #[test]
+    fn the_install_button_exists_only_when_a_unit_is_set() {
+        let (mut ex, rec, _) = live(base(), "/nonexistent/s", None);
+        ex.on_connect(0);
+        ex.tick_status(60);
+        assert!(
+            on(&rec, "flynnos/arcade/update").is_empty(),
+            "no update state"
+        );
+        assert_eq!(
+            on(
+                &rec,
+                "homeassistant/update/arcade_flynnos/flynnos_update/config"
+            ),
+            [(String::new(), true)]
+        );
+    }
+
+    #[test]
+    fn the_update_entity_shows_installed_against_latest_and_sets_the_flag() {
+        let dir = std::env::temp_dir().join(format!("ha-export-upd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (installed, latest) = (dir.join("installed"), dir.join("latest"));
+        std::fs::write(&installed, "aaaaaaa1111 1700000000\n").unwrap();
+        let cfg = HaExport {
+            install_unit: Some("flynnos-update.service".into()),
+            ..base()
+        };
+        let flag = Arc::new(AtomicBool::new(true));
+        let (ex, rec, _) = live(
+            cfg,
+            installed.to_str().unwrap(),
+            Some(latest.to_str().unwrap()),
+        );
+        let mut ex = ex.with_update_flag(flag.clone());
+        ex.on_connect(0);
+        let cfgs = on(
+            &rec,
+            "homeassistant/update/arcade_flynnos/flynnos_update/config",
+        );
+        assert_eq!(cfgs.len(), 1);
+        assert!(cfgs[0].0.contains("payload_install"), "{}", cfgs[0].0);
+        let st = on(&rec, "flynnos/arcade/update");
+        assert_eq!(st.len(), 1);
+        assert!(st[0].1, "retained");
+        let v: serde_json::Value = serde_json::from_str(&st[0].0).unwrap();
+        assert_eq!(v["installed_version"], "aaaaaaa");
+        assert!(v.get("latest_version").is_none(), "no latest file: unknown");
+        assert!(
+            !flag.load(Ordering::SeqCst),
+            "unknown latest: nothing to install"
+        );
+        std::fs::write(&latest, "bbbbbbb2222 1700001000\n").unwrap();
+        ex.tick_status(60);
+        assert!(flag.load(Ordering::SeqCst), "a newer build is known");
+        let st = on(&rec, "flynnos/arcade/update");
+        let v: serde_json::Value = serde_json::from_str(&st.last().unwrap().0).unwrap();
+        assert_eq!(v["latest_version"], "bbbbbbb");
+        ex.retire();
+        assert!(!flag.load(Ordering::SeqCst), "retired: no install");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
