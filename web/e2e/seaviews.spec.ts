@@ -72,7 +72,7 @@ test('a move the server refuses says so and the card stays where it was', async 
 const pick = (page: import('@playwright/test').Page, id: string) => page.getByRole('checkbox', { name: `Pick ${id}` });
 
 test('picked rows are edited together: preview first, then apply as one change, then undo', async ({ page }) => {
-  const state = await openShell(page, '/views?kind=task', { items: items(), head: 10 });
+  const state = await openShell(page, '/views?kind=task&view=table', { items: items(), head: 10 });
   await expect.poll(() => ids(page)).toEqual(['FT-4', 'FT-3', 'FT-2', 'FT-1']);
   // nothing picked: no bar
   await expect(page.locator('[data-bulk]')).toHaveCount(0);
@@ -117,7 +117,7 @@ test('picked rows are edited together: preview first, then apply as one change, 
 });
 
 test('cancelling the preview writes nothing', async ({ page }) => {
-  const state = await openShell(page, '/views?kind=task', { items: items(), head: 10 });
+  const state = await openShell(page, '/views?kind=task&view=table', { items: items(), head: 10 });
   await pick(page, 'FT-1').check();
   const bar = page.getByRole('group', { name: 'Edit the picked rows' });
   await bar.getByRole('combobox', { name: 'Field' }).selectOption('status');
@@ -132,7 +132,7 @@ test('cancelling the preview writes nothing', async ({ page }) => {
 });
 
 test('rows that already have the value are left out of the preview', async ({ page }) => {
-  const state = await openShell(page, '/views?kind=task', { items: items(), head: 10 });
+  const state = await openShell(page, '/views?kind=task&view=table', { items: items(), head: 10 });
   await pick(page, 'FT-1').check();
   await pick(page, 'FT-2').check();
   const bar = page.getByRole('group', { name: 'Edit the picked rows' });
@@ -146,7 +146,7 @@ test('rows that already have the value are left out of the preview', async ({ pa
 });
 
 test('a stale pick is refused by the server and nothing is written', async ({ page }) => {
-  const state = await openShell(page, '/views?kind=task', { items: items(), head: 10 });
+  const state = await openShell(page, '/views?kind=task&view=table', { items: items(), head: 10 });
   state.planRefuse = { status: 409, error: 'conflict' };
   await pick(page, 'FT-1').check();
   const bar = page.getByRole('group', { name: 'Edit the picked rows' });
@@ -159,7 +159,7 @@ test('a stale pick is refused by the server and nothing is written', async ({ pa
 });
 
 test('the preview is pinned to the version the page read: a row changed since is refused', async ({ page }) => {
-  const state = await openShell(page, '/views?kind=task', { items: items(), head: 10 });
+  const state = await openShell(page, '/views?kind=task&view=table', { items: items(), head: 10 });
   await pick(page, 'FT-1').check();
   const bar = page.getByRole('group', { name: 'Edit the picked rows' });
   await bar.getByRole('combobox', { name: 'Field' }).selectOption('status');
@@ -175,7 +175,7 @@ test('the preview is pinned to the version the page read: a row changed since is
 });
 
 test('a row with no version is not edited and is listed as such', async ({ page }) => {
-  const state = await openShell(page, '/views?kind=task', {
+  const state = await openShell(page, '/views?kind=task&view=table', {
     items: [{ ...task(1, 'open'), v: '' }, task(3, 'open')],
     head: 10,
   });
@@ -193,7 +193,7 @@ test('a row with no version is not edited and is listed as such', async ({ page 
 });
 
 test('pick all picks the shown rows, and clear picks empties the bar', async ({ page }) => {
-  await openShell(page, '/views?kind=task&status=open', { items: items(), head: 10 });
+  await openShell(page, '/views?kind=task&view=table&status=open', { items: items(), head: 10 });
   await expect.poll(() => ids(page)).toEqual(['FT-3', 'FT-1']);
   await page.getByRole('checkbox', { name: 'Pick all shown rows' }).check();
   await expect(page.locator('[data-bulk-count]')).toHaveText('2 picked');
@@ -283,7 +283,7 @@ test('rows of different kinds cannot be edited together', async ({ page }) => {
 // ---- saved views ----
 
 test('a view is saved under a name, kept on this device, and puts the choices back', async ({ page }) => {
-  await openShell(page, '/views?kind=task', { items: items(), head: 10 });
+  await openShell(page, '/views?kind=task&view=table', { items: items(), head: 10 });
   await expect.poll(() => ids(page)).toEqual(['FT-4', 'FT-3', 'FT-2', 'FT-1']);
   await page.getByRole('combobox', { name: 'Status' }).selectOption('open');
   await page.getByRole('group', { name: 'Layout' }).getByRole('button', { name: 'List' }).click();
@@ -324,7 +324,7 @@ test('a smart filter can be saved too', async ({ page }) => {
 // ---- touch ----
 
 test('the new controls are at least 44 px', async ({ page }) => {
-  await openShell(page, '/views?kind=task', { items: items(), head: 10, smart: smartState() });
+  await openShell(page, '/views?kind=task&view=table', { items: items(), head: 10, smart: smartState() });
   await expect.poll(() => ids(page)).toEqual(['FT-4', 'FT-3', 'FT-2', 'FT-1']);
   await pick(page, 'FT-1').check();
   const sizes = async (selector: string) =>

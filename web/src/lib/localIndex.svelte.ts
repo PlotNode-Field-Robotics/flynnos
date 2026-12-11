@@ -29,6 +29,10 @@ export interface IndexItem {
   tags: string[];
   updated: number | null;
   v: string | null;
+  /** Category, priority and the parent's id (tickets), when the item has them. */
+  category: string | null;
+  priority: string | null;
+  parent: string | null;
   /** Lower-cased copies for matching, built on load; never stored. */
   lc: { id: string; title: string; tags: string[]; kind: string; status: string };
 }
@@ -42,6 +46,9 @@ interface WireRow {
   tags?: string[];
   updated?: number;
   v?: string;
+  category?: string;
+  priority?: string;
+  parent?: string;
 }
 
 interface WirePage {
@@ -113,6 +120,9 @@ function build(r: WireRow): IndexItem | null {
     tags,
     updated: typeof r.updated === 'number' ? r.updated : null,
     v: r.v ?? null,
+    category: typeof r.category === 'string' ? r.category : null,
+    priority: typeof r.priority === 'string' ? r.priority : null,
+    parent: typeof r.parent === 'string' ? r.parent : null,
     lc: {
       id: r.id.toLowerCase(),
       title: title.toLowerCase(),
@@ -129,6 +139,9 @@ function stored(i: IndexItem): WireRow {
   if (i.status !== null) o.status = i.status;
   if (i.updated !== null) o.updated = i.updated;
   if (i.v !== null) o.v = i.v;
+  if (i.category !== null) o.category = i.category;
+  if (i.priority !== null) o.priority = i.priority;
+  if (i.parent !== null) o.parent = i.parent;
   return o;
 }
 

@@ -198,7 +198,7 @@ test('a refresh of the index in the background keeps the scroll place', async ({
 });
 
 test('an address with a sort or a filter the view cannot offer is clamped', async ({ page }) => {
-  await openShell(page, '/views?kind=task&sort=tags&dir=desc&status=no-such-status');
+  await openShell(page, '/views?kind=task&view=table&sort=tags&dir=desc&status=no-such-status');
   // tags cannot be sorted: the view's own sort (newest first) applies
   await expect.poll(() => ids(page)).toEqual(['FT-2', 'FT-1']);
   // a status nothing has is dropped, not a page with no rows
