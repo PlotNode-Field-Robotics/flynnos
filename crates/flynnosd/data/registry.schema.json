@@ -70,7 +70,10 @@
           "layout": {
             "enum": [
               "list",
-              "table"
+              "table",
+              "calendar",
+              "gallery",
+              "timeline"
             ]
           },
           "sort": {
@@ -170,7 +173,10 @@
                 "layout": {
                   "enum": [
                     "list",
-                    "table"
+                    "table",
+                    "calendar",
+                    "gallery",
+                    "timeline"
                   ]
                 },
                 "sort": {
@@ -217,7 +223,10 @@
       "items": {
         "enum": [
           "list",
-          "table"
+          "table",
+          "calendar",
+          "gallery",
+          "timeline"
         ]
       },
       "minItems": 1,

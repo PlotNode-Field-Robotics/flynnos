@@ -330,8 +330,8 @@ export function newRegistry() {
     sort: { column: 'updated', dir: 'desc' },
     filters: ['status', 'tags'],
   };
-  // a layout this page cannot draw: it must be skipped, not break the page
-  const gallery = { ...list, id: 'gallery', label: 'Gallery', layout: 'gallery' };
+  // a layout this page cannot draw (no map layout is built): it must be skipped, not break the page
+  const map = { ...list, id: 'map', label: 'Map', layout: 'map' };
   return {
     version: 'synthetic/1',
     item_path: '/i/{id}',
@@ -345,7 +345,7 @@ export function newRegistry() {
         singular: 'task',
         accent: 'live',
         default_view: 'table',
-        views: [table, list, gallery],
+        views: [table, list, map],
         fields: [
           { name: 'subject', type: 'text', required: true },
           { name: 'status', type: 'select', required: false, options: ['open', 'doing', 'done'] },
