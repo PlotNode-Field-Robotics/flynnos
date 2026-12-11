@@ -118,7 +118,7 @@ fn string(t: &mut toml::Table, key: &str) -> Result<Option<String>, ConfigError>
 
 /// A topic prefix is one or more `/`-separated plain levels: no wildcards,
 /// no `$` first (those are broker-reserved), no empty level, no spaces.
-fn valid_topic(s: &str) -> bool {
+pub(crate) fn valid_topic(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
         && !s.starts_with('$')
@@ -130,7 +130,7 @@ fn valid_topic(s: &str) -> bool {
         })
 }
 
-fn valid_host(s: &str) -> bool {
+pub(crate) fn valid_host(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 253
         && s.chars()

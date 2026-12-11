@@ -6,6 +6,7 @@
 
 use super::model::{EnrolLink, LinkKind, Passkey, PortalState, Session};
 use super::principal::{PortalPrincipal, RequestCreds, RouteRefusal, portal_cookie};
+use super::step_up::{self, StepUp};
 use super::{
     DAY_MS, DEFAULT_IDLE_DAYS, ENROL_LINK, ENROL_LINK_TTL_MS, MAX_LINK_TRIES, MAX_LINKS,
     MAX_PASSKEYS, MAX_SESSIONS, PORTAL_SESSION, REAUTH_FRESH_MS, TOUCH_EVERY_MS,
@@ -765,5 +766,147 @@ impl Portal {
         Self::check_proof(st, who, &proof, now)?;
         self.register(st, answer, who.session_id(), label, false, rng, now)
             .map_err(|e| self.note_failure(e))
+    }
+}
+
+// ------------------------------------------------- step-up (FT-466)
+
+impl Portal {
+    /// The credential id (base64url) of the passkey `who` signed in with: the
+    /// only passkey a step-up offers and accepts.
+    pub fn session_credential(st: &PortalState, who: &PortalPrincipal) -> Option<String> {
+        st.sessions
+            .iter()
+            .find(|s| s.id == who.session_id())
+            .and_then(|s| st.passkey(&s.passkey_id))
+            .map(|p| p.credential_id.clone())
+    }
+
+    /// The short id (`Passkey.id`) of the passkey `who` signed in with: what
+    /// a step-up's write records in the journal, never the credential id.
+    pub fn session_passkey_id(st: &PortalState, who: &PortalPrincipal) -> Option<String> {
+        st.sessions
+            .iter()
+            .find(|s| s.id == who.session_id())
+            .and_then(|s| st.passkey(&s.passkey_id))
+            .map(|p| p.id.clone())
+    }
+
+    /// Start a step-up for one action (see [`super::step_up`]). `action` is
+    /// the digest TRON gave for the planned action. The challenge is bound
+    /// to this session and that digest, and its bytes commit to the digest.
+    pub fn begin_step_up(
+        &mut self,
+        st: &PortalState,
+        who: &PortalPrincipal,
+        action: &str,
+        rng: &dyn Rng,
+        now: i64,
+        addr: &str,
+    ) -> Result<Issued, PortalError> {
+        self.spend_addr(addr)?;
+        if !step_up::action_ok(action) {
+            return Err(PortalError::NotFound);
+        }
+        if Self::session_credential(st, who).is_none() {
+            return Err(PortalError::NeedsExistingPasskey);
+        }
+        let bytes = step_up::issue_bytes(&random48(rng), action);
+        Ok(self.book.issue(
+            &bytes,
+            Purpose::StepUp,
+            &step_up::binding(who.session_id(), action),
+            now,
+        ))
+    }
+
+    /// Check a step-up answer for `action`. Refused when the challenge is
+    /// unknown or used (a replay), expired (stale), issued for another
+    /// action or session, or answered by a passkey other than the one this
+    /// session signed in with. The challenge is used up either way.
+    pub fn finish_step_up(
+        &mut self,
+        st: &mut PortalState,
+        who: &PortalPrincipal,
+        action: &str,
+        a: &AssertionAnswer<'_>,
+        now: i64,
+        addr: &str,
+    ) -> Result<StepUp, PortalError> {
+        self.spend_addr(addr)?;
+        let Some(own) = Self::session_credential(st, who) else {
+            let _ = self.book.take(
+                a.challenge_id,
+                Purpose::StepUp,
+                &step_up::binding(who.session_id(), action),
+                now,
+            );
+            return Err(PortalError::NeedsExistingPasskey);
+        };
+        let bind = step_up::binding(who.session_id(), action);
+        let (i, v) = match self.assert_with(st, a, Purpose::StepUp, &bind, now) {
+            Ok(x) => x,
+            Err(e) => return Err(self.note_failure(e)),
+        };
+        let cid = st.passkeys[i].credential_id.clone();
+        if !ct_eq(cid.as_bytes(), own.as_bytes()) {
+            return Err(self.note_failure(PortalError::UnknownCredential));
+        }
+        let passkey_id = st.passkeys[i].id.clone();
+        Ok(StepUp::new(
+            who.session_id(),
+            cid,
+            passkey_id,
+            action,
+            v.at_ms(),
+        ))
+    }
+}
+
+// ------------------------------------- extension authorize (F-064.5)
+
+/// The sign-in challenge binding for an extension authorize request: the
+/// request's digest, so the tap approves that request and no other (and a
+/// plain sign-in challenge, bound to "", cannot pass for one).
+fn ext_binding(digest: &str) -> String {
+    format!("ext-authorize:{digest}")
+}
+
+impl Portal {
+    /// Start the passkey step for an extension authorize request. Open to
+    /// anyone (the page is reached signed out), so it is a stateless
+    /// sign-in challenge: a stranger's begin stores nothing. Rate limited per
+    /// address like a sign-in.
+    pub fn begin_ext_authorize(
+        &mut self,
+        req: &super::ext::AuthorizeRequest,
+        rng: &dyn Rng,
+        now: i64,
+        addr: &str,
+    ) -> Result<Issued, PortalError> {
+        self.spend_addr(addr)?;
+        let mut nonce = [0u8; 16];
+        rng.fill(&mut nonce);
+        Ok(self
+            .signin
+            .issue(&nonce, Purpose::SignIn, &ext_binding(&req.digest()), now))
+    }
+
+    /// Check the passkey answer for `req`. On success returns the short id
+    /// of the passkey that approved it (the token records it, and dies with
+    /// it). A failure counts like a failed sign-in.
+    pub fn finish_ext_authorize(
+        &mut self,
+        st: &mut PortalState,
+        req: &super::ext::AuthorizeRequest,
+        a: &AssertionAnswer<'_>,
+        now: i64,
+        addr: &str,
+    ) -> Result<String, PortalError> {
+        self.spend_addr(addr)?;
+        match self.assert_with(st, a, Purpose::SignIn, &ext_binding(&req.digest()), now) {
+            Ok((i, _)) => Ok(st.passkeys[i].id.clone()),
+            Err(e) => Err(self.note_failure(e)),
+        }
     }
 }

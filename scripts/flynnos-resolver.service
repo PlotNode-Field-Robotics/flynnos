@@ -1,0 +1,70 @@
+# The Portal's offline resolver (FT-242, Portal stage 1, P8). It answers only
+# the Portal's own host names (A, AAAA when set) with ARCADE's LAN address, so
+# the Portal opens at home when the internet is down. Everything else is
+# REFUSED and nothing is forwarded. The router lists ARCADE's LAN address as
+# its custom DNS with a public resolver second. Settings:
+# /etc/flynnos/resolver.toml (`flynnos-resolver check-config --config ...`
+# before installing). GEM: flynnos-resolver run, resolver.* config keys.
+#
+# Port 53 is below 1024, so the one thing this unit asks of the system is
+# CAP_NET_BIND_SERVICE: it is granted to THIS service only (AmbientCapabilities
+# below, with the bounding set cut to the same one capability), never to
+# flynnosd or anything else. It runs as its own user with no files to write.
+# The config's `listen` must be ARCADE's LAN address, not 0.0.0.0: that way it
+# does not collide with systemd-resolved's stub, which sits on 127.0.0.53:53.
+# Off by default: without /etc/flynnos/resolver.toml the unit does not start,
+# and it is installed and enabled by hand (see deploy/resolver/README.md).
+[Unit]
+Description=FlynnOS: offline resolver for the Portal's own names
+Documentation=https://github.com/PlotNode-Field-Robotics/flynnos
+# a start error (bad settings, the address not up yet) exits 1; the address
+# can be late at boot, so this one is retried, and the journal says why
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+ConditionPathExists=/etc/flynnos/resolver.toml
+
+[Service]
+Type=simple
+User=flynnos-resolver
+Group=flynnos-resolver
+Environment=TZ=UTC
+LogNamespace=flynnos
+ExecStart=/usr/local/bin/flynnos-resolver run --config /etc/flynnos/resolver.toml
+Restart=on-failure
+RestartSec=5s
+
+# --- the one capability -------------------------------------------------
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+
+# --- sandbox -----------------------------------------------------------
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+InaccessiblePaths=/var/lib/flynnos
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RemoveIPC=yes
+UMask=0077
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+TasksMax=64
+MemoryMax=64M
+
+[Install]
+WantedBy=multi-user.target

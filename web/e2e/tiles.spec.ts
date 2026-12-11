@@ -8,18 +8,24 @@ const base = {
   now_ms: 1_760_000_000_000,
 };
 
+/** Home widgets are off until chosen; this turns some on for the test, as More does. */
+const turnOn = (page: import('@playwright/test').Page, ids: string[]) =>
+  page.addInitScript((on) => localStorage.setItem('flynnos.widgets', JSON.stringify({ v: 1, on })), ids);
+
 const entities = (status: 'ok' | 'stale') => [
   { id: 'sensor.battery', label: 'Battery', status, state: '84', unit: '%', changed_ms: 1 },
   { id: 'sensor.solar', label: 'Solar', status: 'unavailable', state: null, unit: null, changed_ms: null },
 ];
 
 test('nothing is shown until tiles are set up, and it says so', async ({ page }) => {
+  await turnOn(page, ['power']);
   await openShell(page);
   await expect(page.getByText('No Home Assistant tiles are set up.')).toBeVisible();
   await expect(page.locator('[data-ha-tile]')).toHaveCount(0);
 });
 
 test('a fresh tile shows the real value and says the data is outside', async ({ page }) => {
+  await turnOn(page, ['power']);
   await openShell(page, '/', {
     tiles: {
       ...base,
@@ -40,6 +46,7 @@ test('a fresh tile shows the real value and says the data is outside', async ({ 
 });
 
 test('a stale tile is grey, says how old, and keeps its last value', async ({ page }) => {
+  await turnOn(page, ['power']);
   await openShell(page, '/', {
     tiles: {
       ...base,
@@ -57,6 +64,7 @@ test('a stale tile is grey, says how old, and keeps its last value', async ({ pa
 });
 
 test('a tile with no value says unknown, never a number', async ({ page }) => {
+  await turnOn(page, ['ha:gen']);
   await openShell(page, '/', {
     tiles: {
       ...base,
@@ -83,6 +91,7 @@ test('a tile with no value says unknown, never a number', async ({ page }) => {
 });
 
 test('when the server cannot be asked there is a way to try again', async ({ page }) => {
+  await turnOn(page, ['power']);
   await openShell(page, '/', { tilesStatus: 503, tiles: { error: 'down' } });
   const again = page.getByRole('button', { name: 'Try again' });
   await expect(again).toBeVisible();

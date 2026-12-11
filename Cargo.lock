@@ -939,6 +939,7 @@ version = "0.1.0"
 dependencies = [
  "argon2",
  "disc-sha256",
+ "flynnos-items",
  "flynnos-webauthn",
  "serde",
  "serde_json",
@@ -958,6 +959,14 @@ dependencies = [
 name = "flynnos-bridge"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "flynnos-channel"
+version = "0.1.0"
+dependencies = [
+ "flynnos-copy",
  "serde_json",
 ]
 
@@ -1096,6 +1105,7 @@ dependencies = [
  "flynnos-links",
  "flynnos-periscope",
  "flynnos-platform",
+ "flynnos-portal-api",
  "flynnos-preview",
  "flynnos-projects",
  "flynnos-records",
@@ -1124,11 +1134,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "flynnos-notify"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "flynnos-periscope"
 version = "0.1.0"
 dependencies = [
  "flynnos-copy",
  "libc",
+ "ring",
  "rustls",
  "serde_json",
  "toml",
@@ -1220,6 +1239,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "flynnos-resolver"
+version = "0.1.0"
+dependencies = [
+ "toml",
+]
+
+[[package]]
 name = "flynnos-sextant"
 version = "0.1.0"
 dependencies = [
@@ -1292,6 +1318,7 @@ dependencies = [
  "disc",
  "disc-sha256",
  "disc-store-file",
+ "flynnos-assets",
  "flynnos-auth",
  "flynnos-blobs",
  "flynnos-devices",
@@ -1300,14 +1327,17 @@ dependencies = [
  "flynnos-items",
  "flynnos-links",
  "flynnos-mcp",
+ "flynnos-notify",
  "flynnos-periscope",
  "flynnos-platform",
  "flynnos-portal-api",
  "flynnos-preview",
  "flynnos-records",
+ "flynnos-recur",
  "flynnos-sextant",
  "flynnos-tickets",
  "flynnos-tron",
+ "flynnos-webauthn",
  "flynnosd",
  "iotower",
  "recognizer",
@@ -1455,6 +1485,7 @@ dependencies = [
  "flynnos-anchor",
  "flynnos-assets",
  "flynnos-bridge",
+ "flynnos-channel",
  "flynnos-codex",
  "flynnos-config",
  "flynnos-copy",
@@ -1464,9 +1495,11 @@ dependencies = [
  "flynnos-periscope",
  "flynnos-projects",
  "flynnos-records",
+ "flynnos-resolver",
  "flynnos-tickets",
  "flynnos-ui-core",
  "flynnosd",
+ "portal-drift",
  "portal-live",
  "skill-check",
 ]
@@ -2763,6 +2796,14 @@ dependencies = [
  "swash",
  "wgpu",
  "winit",
+]
+
+[[package]]
+name = "portal-drift"
+version = "0.1.0"
+dependencies = [
+ "flynnosd",
+ "serde_json",
 ]
 
 [[package]]

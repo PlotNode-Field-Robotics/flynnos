@@ -2,7 +2,7 @@
 id: flynnos-periscope run
 kind: cli
 summary: flynnos-periscope run --config FILE
-spec_hash: f114dfe3ae8349ec
+spec_hash: 2454e504979acea5
 ---
 
 # flynnos-periscope run
@@ -33,6 +33,11 @@ token_file = "/etc/flynnos/secrets/github-example-user"
 [ledger]                                               # optional: write links and comments
 door = ["/usr/bin/ssh", "-F", "/var/lib/flynnos-periscope/door/config", "flynnos-periscope-door"]
 events_ticket = "FT-1"                                 # optional: one comment per meaningful event
+
+[webhook]                                              # optional: GitHub webhooks hurry the poll
+listen = "127.0.0.1:8790"                              # loopback only; Caddy proxies /hooks/github here
+secret_file = "/etc/flynnos/secrets/github-webhook"    # absolute; mode 0600 or 0400, owned by the service user
+min_gap_s = 30                                         # optional; 10 to interval_s
 ```
 
 A fine-grained GitHub token reads one owner's repositories only, so each `[[tokens]]` entry names its owner (a user or an organisation; upper and lower case are the same) and each repository is read with its owner's token. An owner may be listed once. A top-level `token_file = "..."` is the default token: it reads every repository whose owner has no `[[tokens]]` entry, so an older config with just `token_file` and no `[[tokens]]` still works unchanged. The config is refused when a repository has no token (the error names the repository), when a `[[tokens]]` owner has no repository, or when a top-level `token_file` would read no repository.
@@ -52,6 +57,8 @@ It never closes, edits or moves a ticket: it only sends `brief` (once, for a ses
 **Keep `[ledger]` off until ARCADE runs a `flynnos-mcp` that knows `--allow-tools` (FT-452, PR #363).** The forced command below carries the door allowlist `--allow-tools brief,get,comment,plan,apply --allow-ops link`, so the key can only orient, read, comment and link: no other tool, no other op, and no plan but its own. An older `flynnos-mcp` stops at the unknown flag, so the door stays shut rather than opening wide.
 
 The door is a program run with its arguments (no shell), normally `ssh` to this machine's own sshd, so no new listener opens. On ARCADE: make the door folder first (`sudo install -d -m 0700 -o flynnos-periscope -g flynnos-periscope /var/lib/flynnos-periscope/door`), then a key for the service (`sudo -u flynnos-periscope ssh-keygen -q -t ed25519 -N '' -C 'flynnos-periscope door' -f /var/lib/flynnos-periscope/door/key`), add its public half to the `flynnos` account's `authorized_keys` locked to one command, `restrict,from="127.0.0.1",command="/usr/local/bin/flynnos-mcp --data /var/lib/flynnos/disc.seg --agent periscope --read-only false --allow-tools brief,get,comment,plan,apply --allow-ops link" <key.pub>`, and write `/var/lib/flynnos-periscope/door/config` with a `Host flynnos-periscope-door` block (`HostName 127.0.0.1`, `User flynnos`, `IdentityFile` the key, `IdentitiesOnly yes`, `UserKnownHostsFile` a file in the same folder holding this machine's host key, `StrictHostKeyChecking yes`, `BatchMode yes`). `periscope` must not be listed as an import agent. To take the access away, remove that `authorized_keys` line.
+
+With `[webhook]` (FT-181), GitHub also tells PERISCOPE the moment something happens. GitHub posts each delivery to `/hooks/github` on the Portal host; Caddy proxies that one path to `listen` on loopback. A delivery is taken only when its `X-Hub-Signature-256` is the HMAC-SHA256 of the body under the secret in `secret_file` (checked in constant time), its event is one PERISCOPE uses (`pull_request`, `workflow_run`, `workflow_job`, `check_suite`, `push`, `release`; `ping` is answered too) and its body is at most 1 MiB of JSON naming the repository. Everything else (another method or path, no or a bad signature, another secret, a larger body, another event, a malformed request) gets the same bare `404`. A taken delivery is answered `204`, and its delivery id is remembered (the newest 4096), so a replay is answered `204` again and does nothing. A delivery is never a fact: it only brings the next poll of that repository's token forward, no closer than `min_gap_s` after its last poll and not while that token backs off, and the poll reads GitHub as usual. So a forged, replayed or lost delivery cannot add anything the poll would not, and the poll every `interval_s` stays the safety net. The rate cap counts with `min_gap_s`. One log line per delivery (the event, the repository, or why it was refused), never the secret, a signature or a body. A secret file that is not private, a non-loopback `listen` or a port already taken stops the service at start.
 
 Each line of `events.jsonl` carries the event's dedupe `key`. Delivery is at least once: if the service stops between appending a line and saving `state.json`, the same event can be appended again after the restart, so a reader that acts on events should skip a `key` it has already seen.
 

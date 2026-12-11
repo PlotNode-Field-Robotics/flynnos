@@ -8,6 +8,8 @@
 #   VAULT_HOST=vault.example.invalid       Vaultwarden, a different origin
 #   VAULT_UPSTREAM=127.0.0.1:PORT          where Vaultwarden listens
 #   PORTAL_UPSTREAM=127.0.0.1:PORT         the flynnosd `[portal] listen` address
+#   PERISCOPE_HOOK_UPSTREAM=127.0.0.1:PORT the flynnos-periscope `[webhook] listen` address
+#                                          (optional: 127.0.0.1:8790 when unset)
 #   CF_API_TOKEN=...                       DNS token for the one zone (never here)
 #
 # Three host names, because cookies are not separated by port: the Portal, the
@@ -56,6 +58,14 @@
 	header >Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 }
 
+# The approval page's own rules (Portal stage 11, FT-315): the app's rules
+# with no worker at all, and never framed, cached or sent a Referer. The web
+# CI serves /approve/* with exactly this value (web/scripts/serve-dist.mjs
+# reads the line under `(approve_csp)`).
+(approve_csp) {
+	header >Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; manifest-src 'self'; worker-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+}
+
 {$PORTAL_HOST} {
 	import tls_dns
 	import common_headers
@@ -83,6 +93,20 @@
 		}
 	}
 
+	# the browser extension's door (F-064.5): JSON, never cached, bearer
+	# token only. The daemon checks the token, its scope and the extension's
+	# Origin itself.
+	@ext path /api/ext/v1/*
+	handle @ext {
+		import portal_csp
+		header >Cache-Control "no-store"
+		reverse_proxy {$PORTAL_UPSTREAM} {
+			transport http {
+				keepalive 5s
+			}
+		}
+	}
+
 	# the change stream: Server-Sent Events. flush_interval -1 turns response
 	# buffering off, so each notice and each heartbeat leaves at once.
 	@events path /events
@@ -99,23 +123,19 @@
 		}
 	}
 
-	# TEMPORARY (FT-453): the Svelte trial lives at /trial/ on this host until
-	# sign-in ships, then this block is removed. Its own folder, its own page
-	# rules (blob: for workers and images the trial needs), and nothing of the
-	# app's service worker touches it. It must never be served from the app's
-	# `current` folder.
-	redir /trial /trial/ 308
-	handle_path /trial/* {
-		root * /srv/flynnos-portal/trial
-		header >Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data: blob:; worker-src 'self' blob:; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
-		header >Cache-Control "no-cache"
-		@spa {
-			not file
-			not path_regexp \.[A-Za-z0-9]+$
-		}
-		rewrite @spa /index.html
-		file_server {
-			precompressed br gzip
+	# GitHub webhooks for PERISCOPE (FT-181): this one exact path, every
+	# method, goes to flynnos-periscope on loopback. There the HMAC signature
+	# (X-Hub-Signature-256, the shared secret) is the sign-in: only GitHub's
+	# signed posts are taken, and everything else, a wrong method included,
+	# gets a bare 404 from it. A delivery only brings the next poll forward;
+	# it is never a fact by itself. No other path reaches it.
+	@github_hook path /hooks/github
+	handle @github_hook {
+		header >Cache-Control "no-store"
+		reverse_proxy {$PERISCOPE_HOOK_UPSTREAM:127.0.0.1:8790} {
+			transport http {
+				keepalive 5s
+			}
 		}
 	}
 
@@ -134,6 +154,35 @@
 		import portal_csp
 		root * /srv/flynnos-portal/current
 		header >Cache-Control "public, max-age=31536000, immutable"
+		file_server {
+			precompressed br gzip
+		}
+	}
+
+	# the web app manifest: file_server knows no type for .webmanifest, so it
+	# would send none; the header is set here (FT-478), after the file is
+	# served, so Add to Home Screen reads it as a manifest
+	@manifest path /manifest.webmanifest
+	handle @manifest {
+		import portal_csp
+		root * /srv/flynnos-portal/current
+		header >Content-Type "application/manifest+json"
+		header >Cache-Control "no-cache"
+		file_server {
+			precompressed br gzip
+		}
+	}
+
+	# the approval page (stage 11): the app's shell under the page's own,
+	# stricter rules, never cached; the service worker never answers for it
+	# (web/sw), so these headers are always the ones the page runs under
+	@approve path /approve /approve/*
+	handle @approve {
+		import approve_csp
+		root * /srv/flynnos-portal/current
+		header >Cache-Control "no-store"
+		header >X-Frame-Options "DENY"
+		rewrite * /index.html
 		file_server {
 			precompressed br gzip
 		}
