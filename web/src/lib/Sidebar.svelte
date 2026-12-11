@@ -710,7 +710,6 @@
     height: fit-content;
     max-height: min(80dvh, 44rem);
     margin: auto;
-    animation: none;
     padding: 0;
     border: 1px solid var(--line-strong);
     border-radius: var(--radius);
@@ -723,6 +722,8 @@
   .notices-box[open] {
     display: flex;
     flex-direction: column;
+    /* beats the drawer's slide-in on dialog[open] */
+    animation: none;
   }
 
   .notices-box::backdrop {
