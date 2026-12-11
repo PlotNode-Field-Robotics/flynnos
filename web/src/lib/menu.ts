@@ -3,13 +3,13 @@
 // to the menu without a shared list being edited. Main holds the first five
 // places; More holds the rest, under them.
 
-import { DEFS, type MenuDef, type ScreenDef } from './router.svelte';
+import { DEFS, route, type MenuDef, type ScreenDef } from './router.svelte';
 
 export interface MenuEntry {
   key: string;
   label: string;
   icon: string;
-  group: 'main' | 'more';
+  group: 'main' | 'more' | 'foot';
   order: number;
   /** The screen it opens. */
   screen: string;
@@ -35,8 +35,9 @@ function entriesOf(d: ScreenDef): MenuEntry[] {
 }
 
 /** Every menu entry, each group in its default order. */
+const RANK = { main: 0, more: 1, foot: 2 } as const;
 export const MENU: MenuEntry[] = DEFS.flatMap(entriesOf).sort(
-  (a, b) => (a.group === b.group ? 0 : a.group === 'main' ? -1 : 1) || a.order - b.order || a.key.localeCompare(b.key),
+  (a, b) => RANK[a.group] - RANK[b.group] || a.order - b.order || a.key.localeCompare(b.key),
 );
 
 /**
@@ -56,4 +57,9 @@ export function currentKey(view: string | null, search: string, picked: string |
   if (matching.length > 0) return (matching.find((e) => e.key === picked) ?? matching[0]!).key;
   if (picked && here.some((e) => e.key === picked)) return picked;
   return (here.find((e) => e.query.length === 0) ?? here[0]!).key;
+}
+
+/** The entry lit right now: from the address and the entry picked for this history step, so Back and Forward follow. */
+export function litKey(): string | null {
+  return currentKey(route.view, route.view === null ? '' : route.search, route.menu);
 }

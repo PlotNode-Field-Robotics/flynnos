@@ -8,7 +8,7 @@
   import Sheet from './lib/Sheet.svelte';
   import Sidebar from './lib/Sidebar.svelte';
   import TopBar from './lib/TopBar.svelte';
-  import { shell, watchWidth } from './lib/shell.svelte';
+  import { isRail, shell, watchWidth } from './lib/shell.svelte';
   import { connectEvents } from './lib/events';
   import { follow, onShow } from './lib/follow.svelte';
   import { approvalHref } from './lib/approvals';
@@ -18,6 +18,7 @@
   import { lightNow, paintChrome, refreshLight, startLight } from './lib/light.svelte';
   import { clearIndex, syncIndex } from './lib/localIndex.svelte';
   import { applyStart } from './lib/startPage.svelte';
+  import { litKey } from './lib/menu';
   import { closeSheet, goTo, here, hrefFor, isApprovePath, isOpenView, linkClick, redirect, route, screenOf } from './lib/router.svelte';
   import {
     applyUpdate,
@@ -212,7 +213,7 @@
       <button class="btn btn-primary" type="button" onclick={() => void applyUpdate()}>Reload</button>
     </div>
   {/if}
-  <div class="frame" class:rail={shell.mode === 'rail'}>
+  <div class="frame" class:rail={isRail()} class:full={shell.layout === 'hidden'}>
     <TopBar />
     <main id="main" class="content">
       <div class="top">
@@ -229,8 +230,8 @@
       {/if}
       {#if Page}
         <!-- a show, or Back or Forward across one, redraws the screens that read their address once;
-             so does a menu entry that opens the same screen with another starting query -->
-        {#key `${screen?.remount_on_show ? follow.moves : 0}:${shell.visit}`}<Page />{/key}
+             so does another menu entry on the same screen (Tickets, then Codex), by a click or Back and Forward -->
+        {#key `${screen?.remount_on_show ? follow.moves : 0}:${shell.visit}:${litKey()}`}<Page />{/key}
       {:else}
         <div class="lost">
           <h1>Not found</h1>
@@ -314,6 +315,11 @@
 
     .frame.rail {
       margin-left: var(--side-rail);
+    }
+
+    /* Profile: hidden, the menu is a drawer on every screen size */
+    .frame.full {
+      margin-left: 0;
     }
 
     .content {

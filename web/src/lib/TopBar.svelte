@@ -4,7 +4,7 @@
   // drawer), the screen's title, then the actions that work everywhere.
   import Icon from './Icon.svelte';
   import { light, lightNow } from './light.svelte';
-  import { MENU, currentKey } from './menu';
+  import { MENU, litKey } from './menu';
   import { route, screenOf } from './router.svelte';
   import { shell } from './shell.svelte';
   import Toolbar from './Toolbar.svelte';
@@ -16,7 +16,7 @@
   // the lit menu entry names the screen (Tickets, not Views); an item page
   // names its item; a screen with no entry and no label says what it is from its file
   const entry = $derived.by(() => {
-    const key = currentKey(route.view, route.view === null ? '' : location.search, shell.picked);
+    const key = litKey();
     return MENU.find((e) => e.key === key && e.screen === route.view);
   });
   const title = $derived(
@@ -26,7 +26,7 @@
   );
 </script>
 
-<header class="topbar" data-light={lit.state}>
+<header class="topbar" class:always={shell.layout === 'hidden'} data-light={lit.state}>
   {#key light.pulse}
     <span class="edge" data-light-edge class:flash={light.pulse > 0} aria-hidden="true"></span>
   {/key}
@@ -146,12 +146,12 @@
 
   /* the docked side menu has its own button on a big screen */
   @media (min-width: 870px) {
-    .menu,
-    .edge {
+    .topbar:not(.always) .menu,
+    .topbar:not(.always) .edge {
       display: none;
     }
 
-    .topbar {
+    .topbar:not(.always) {
       padding-left: var(--sp-5);
     }
   }

@@ -253,7 +253,8 @@
 
   $effect(() => {
     if (phase !== 'ready' || query === '') return;
-    history.replaceState(null, '', `${location.pathname}?${query}`);
+    // keep the history step's state: it names the menu entry that opened it
+    history.replaceState(history.state, '', `${location.pathname}?${query}`);
   });
 
   /** Put a saved view's choices back. */

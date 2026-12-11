@@ -1,0 +1,15 @@
+{
+  "id": "settings",
+  "path": "/settings",
+  "order": 85,
+  "label": "Settings",
+  "hint": "Profile, security, this build and the side menu",
+  "component": "Settings",
+  "show": "refused",
+  "menu": {
+    "key": "settings",
+    "icon": "settings",
+    "group": "foot",
+    "order": 10
+  }
+}

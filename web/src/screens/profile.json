@@ -1,0 +1,9 @@
+{
+  "id": "profile",
+  "path": "/profile",
+  "order": 86,
+  "label": "Profile",
+  "hint": "Theme, how the side menu sits, and the way to Security",
+  "component": "Profile",
+  "show": "refused"
+}
