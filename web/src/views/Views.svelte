@@ -272,6 +272,8 @@
     withPicked([...new Set([...(statusField?.options ?? []), ...present(taskItems, 'status')])], tFilter.status === ALL ? '' : tFilter.status),
   );
   const categoryChoices = $derived(withPicked(present(taskItems, 'category'), tFilter.category));
+  /** The categories a new ticket may take: every one in use on this device, across kinds. */
+  const allCategories = $derived(tickets ? present(items, 'category') : []);
   const tNarrowed = $derived(q.trim() !== '' || tFilter.status !== '' || tFilter.priority !== '' || tFilter.category !== '' || hideFlynnos);
 
   function setFilter(name: string, value: string) {
@@ -653,7 +655,9 @@
   {/if}
 </div>
 
-<NewTicket open={creating} categories={categoryChoices} onclose={() => (creating = false)} oncreated={created} />
+{#if creating}
+  <NewTicket open={creating} categories={allCategories} onclose={() => (creating = false)} oncreated={created} />
+{/if}
 
 {#snippet ticketsScreen()}
   <div class="controls" data-tickets-controls>

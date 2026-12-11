@@ -121,7 +121,7 @@ test('New ticket makes a ticket through the command route and opens its page', a
   await expect(dlg.getByLabel('Kind')).toHaveValue('task');
   await dlg.getByRole('textbox', { name: 'Subject' }).fill('Buy synthetic seed packets');
   await dlg.getByLabel('Priority').selectOption('normal');
-  await dlg.getByLabel('Category').fill('home');
+  await dlg.getByLabel('Category').selectOption('home');
   await create.click();
   await expect(page).toHaveURL(/\/i\/FT-21$/);
   const plan = state.commands.find((c) => c.mode === 'plan');

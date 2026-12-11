@@ -27,6 +27,9 @@ pub(crate) const TITLE_FIELDS: [&str; 3] = ["title", "subject", "name"];
 const MAX_TITLE_CHARS: usize = 200;
 const MAX_TAGS: usize = 16;
 const MAX_TAG_CHARS: usize = 40;
+/// The longest category and priority an index row carries.
+const MAX_CATEGORY_CHARS: usize = 81;
+const MAX_PRIORITY_CHARS: usize = 16;
 /// Kinds that never go into the browser index. People records are the
 /// strictest privacy class (RL-53), and the index is cached in the browser, so
 /// the default is out until Flynn decides otherwise (FT-456). Not a setting:
@@ -147,8 +150,8 @@ pub fn row_of(spec: Option<&KindSpec>, n: u64, it: &ItemState) -> IndexRow {
         parent: it.parent.map(flynnos_items::ids::display),
     };
     let Some(spec) = spec else { return row };
-    row.category = plain_str(spec, it, "category").map(|s| clip(s, MAX_TAG_CHARS));
-    row.priority = plain_str(spec, it, "priority").map(|s| clip(s, MAX_TAG_CHARS));
+    row.category = plain_str(spec, it, "category").map(|s| clip(s, MAX_CATEGORY_CHARS));
+    row.priority = plain_str(spec, it, "priority").map(|s| clip(s, MAX_PRIORITY_CHARS));
     row.title = TITLE_FIELDS
         .iter()
         .find_map(|f| plain_str(spec, it, f))

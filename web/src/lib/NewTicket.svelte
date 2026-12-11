@@ -1,6 +1,7 @@
 <script lang="ts">
   // Quick create on the Tickets list (FT-542): a subject (required), a kind
-  // (task unless changed), and optionally a category and a priority. Sent as
+  // (task unless changed), and optionally a category (one already in use on
+  // this device) and a priority. Sent as
   // one create through the command route (plan, then apply that plan); on
   // success the new ticket's page opens.
   import Sheet from './Sheet.svelte';
@@ -83,12 +84,12 @@
     </div>
     <label class="field">
       <span>Category</span>
-      <input type="text" bind:value={category} list="new-ticket-categories" autocomplete="off" placeholder="Not set" />
-      <datalist id="new-ticket-categories">
+      <select bind:value={category}>
+        <option value="">Not set</option>
         {#each categories as c (c)}
-          <option value={c}></option>
+          <option value={c}>{c}</option>
         {/each}
-      </datalist>
+      </select>
     </label>
     {#if error}<p class="bad" role="alert" data-new-ticket-error>{error}</p>{/if}
     <div class="acts">
