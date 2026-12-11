@@ -9,15 +9,29 @@
 //! complete when every notice after its id is still in the ring; otherwise (it
 //! has been away too long, or its id is from another ledger) it gets
 //! `resync` and refetches everything it shows.
+//!
+//! **Shows** (FT-283, "Show me") ride the same stream as their own `show`
+//! event, never as a `changed` notice: a show carries no event id (so the
+//! ledger seq a client resumes from is untouched), is never written to the
+//! ledger, and only a [`ShowRequest`] (a path that passed `show::check`) can
+//! be published. A separate one-slot ring keeps the last show; a stream that
+//! starts within [`SHOW_REPLAY`] of it gets it once (the browser acts on one
+//! show seq once).
 
+use crate::show::ShowRequest;
 use std::collections::VecDeque;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
 /// How many recent notices a reconnecting client can be replayed.
 pub const RING_CAP: usize = 256;
 /// How far a live subscriber may lag before it is told to `resync`.
 const LIVE_CAP: usize = 64;
+/// A stream that starts this long after the last show still gets it.
+pub const SHOW_REPLAY: Duration = Duration::from_secs(60);
+/// Shows a live subscriber may lag behind (a missed show is just missed).
+const SHOW_LIVE_CAP: usize = 4;
 
 /// One change notice.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,9 +71,29 @@ struct Ring {
     ord: u64,
 }
 
+/// One show as the stream sends it: `{path, label, seq}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shown {
+    /// A path that passed `show::check`.
+    pub path: String,
+    /// Plain text, cleaned and cut (`show::clean_label`); may be empty.
+    pub label: String,
+    /// Grows with every show, also across restarts (it starts from the
+    /// time); the browser acts on one seq once.
+    pub seq: u64,
+}
+
+/// The last show and when it was published.
+struct ShowSlot {
+    last: Option<(Instant, Shown)>,
+    seq: u64,
+}
+
 pub struct Hub {
     ring: Mutex<Ring>,
     tx: broadcast::Sender<Entry>,
+    show: Mutex<ShowSlot>,
+    show_tx: broadcast::Sender<Shown>,
 }
 
 impl Hub {
@@ -74,6 +108,8 @@ impl Hub {
                 ord: 0,
             }),
             tx: broadcast::channel(LIVE_CAP).0,
+            show: Mutex::new(ShowSlot { last: None, seq: 0 }),
+            show_tx: broadcast::channel(SHOW_LIVE_CAP).0,
         }
     }
 
@@ -139,6 +175,53 @@ impl Hub {
         };
         (backlog, rx, r.ord)
     }
+
+    fn show_slot(&self) -> std::sync::MutexGuard<'_, ShowSlot> {
+        self.show.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Send a show to every open stream and keep it as the last one. `now_ms`
+    /// is the wall clock: the seq is the larger of it and the last seq plus
+    /// one, so it keeps growing across a restart. Never a ledger change and
+    /// never a `changed` notice. Callable from any thread.
+    pub fn show(&self, req: &ShowRequest, now_ms: u64) -> Shown {
+        let mut s = self.show_slot();
+        s.seq = now_ms.max(s.seq + 1);
+        let shown = Shown {
+            path: req.path().to_string(),
+            label: req.label().to_string(),
+            seq: s.seq,
+        };
+        s.last = Some((Instant::now(), shown.clone()));
+        // sent under the lock: a new stream gets this show either as its
+        // replay or live, never both (no receiver is fine: nobody watching)
+        let _ = self.show_tx.send(shown.clone());
+        shown
+    }
+
+    /// The last show, if it is under [`SHOW_REPLAY`] old.
+    pub fn last_show(&self) -> Option<Shown> {
+        self.last_show_at(Instant::now())
+    }
+
+    fn last_show_at(&self, now: Instant) -> Option<Shown> {
+        let s = self.show_slot();
+        let (at, shown) = s.last.as_ref()?;
+        (now.saturating_duration_since(*at) < SHOW_REPLAY).then(|| shown.clone())
+    }
+
+    /// Start following shows: the last one if it is fresh, and the live
+    /// receiver.
+    pub(crate) fn subscribe_show(&self) -> (Option<Shown>, broadcast::Receiver<Shown>) {
+        let s = self.show_slot();
+        let rx = self.show_tx.subscribe();
+        let last = s
+            .last
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < SHOW_REPLAY)
+            .map(|(_, shown)| shown.clone());
+        (last, rx)
+    }
 }
 
 #[cfg(test)]
@@ -199,5 +282,58 @@ mod tests {
         let e = rx.recv().await.unwrap();
         assert!(e.ord > ord);
         assert_eq!(e.notice.seq, 1);
+    }
+
+    fn req(path: &str, label: &str) -> ShowRequest {
+        ShowRequest::new(path, label).unwrap()
+    }
+
+    #[test]
+    fn a_show_is_kept_apart_from_the_change_ring() {
+        let h = Hub::new(10);
+        h.publish("ledger", "", 11);
+        let s = h.show(&req("/i/FT-1", "Pump A"), 5_000);
+        assert_eq!(s.path, "/i/FT-1");
+        assert_eq!(s.label, "Pump A");
+        // never a change notice, never moves the head
+        assert_eq!(h.head(), 11);
+        let (b, _rx, _) = h.subscribe(Some(10));
+        assert_eq!(b.notices.len(), 1);
+        assert_eq!(b.notices[0].kind, "ledger");
+    }
+
+    #[test]
+    fn show_seqs_grow_from_the_clock_and_never_repeat() {
+        let h = Hub::new(0);
+        assert_eq!(h.show(&req("/", ""), 5_000).seq, 5_000);
+        // the same millisecond, or a clock that went back: still one more
+        assert_eq!(h.show(&req("/", ""), 5_000).seq, 5_001);
+        assert_eq!(h.show(&req("/", ""), 10).seq, 5_002);
+        assert_eq!(h.show(&req("/", ""), 9_000).seq, 9_000);
+    }
+
+    #[test]
+    fn only_the_last_show_is_replayed_and_only_while_fresh() {
+        let h = Hub::new(0);
+        assert_eq!(h.last_show(), None);
+        h.show(&req("/search", "first"), 1);
+        let last = h.show(&req("/views?kind=task", "second"), 2);
+        assert_eq!(h.last_show(), Some(last.clone()));
+        let (replay, _rx) = h.subscribe_show();
+        assert_eq!(replay, Some(last.clone()));
+        let later = Instant::now() + SHOW_REPLAY - Duration::from_secs(1);
+        assert_eq!(h.last_show_at(later), Some(last));
+        let stale = Instant::now() + SHOW_REPLAY + Duration::from_secs(1);
+        assert_eq!(h.last_show_at(stale), None);
+    }
+
+    #[tokio::test]
+    async fn a_live_show_reaches_a_subscriber_once() {
+        let h = Hub::new(0);
+        let (replay, mut rx) = h.subscribe_show();
+        assert_eq!(replay, None);
+        let s = h.show(&req("/github", "the runs"), 7);
+        assert_eq!(rx.recv().await.unwrap(), s);
+        assert!(rx.try_recv().is_err());
     }
 }

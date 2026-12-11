@@ -96,6 +96,11 @@ export function allItems(): IndexItem[] {
   return [...rows.values()];
 }
 
+/** One wire row as an item of the copy (null for a gone row, a hidden kind or a row with no id or kind). */
+export function indexItemOf(r: unknown): IndexItem | null {
+  return r && typeof r === 'object' ? build(r as WireRow) : null;
+}
+
 function build(r: WireRow): IndexItem | null {
   if (r.gone || !r.id || !r.kind || NEVER.has(r.kind)) return null;
   const title = r.title ?? '';

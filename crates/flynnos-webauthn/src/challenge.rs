@@ -59,6 +59,9 @@ pub enum Purpose {
     /// A fresh check from an existing passkey before a sensitive step
     /// (adding another passkey).
     Reauth,
+    /// A fresh check that approves one named action as the owner (FT-466):
+    /// its binding names the session and the action's digest.
+    StepUp,
 }
 
 #[derive(Debug)]
@@ -225,6 +228,7 @@ fn fields(tag: &[u8], nonce: &[u8; 16], expiry: i64, purpose: Purpose, binding: 
         Purpose::Register => 1,
         Purpose::SignIn => 2,
         Purpose::Reauth => 3,
+        Purpose::StepUp => 4,
     });
     m.extend_from_slice(binding.as_bytes());
     m

@@ -1,14 +1,19 @@
-# Normal CI: formatting, lints, tests on three platforms, dependency policy.
+# Normal CI: formatting, lints, tests, dependency policy.
 # Branch protection requires the single check named `ci` (the last job).
 #
-# Tests run on Linux x86_64, Linux aarch64 and macOS arm64: ARCADE (the home
-# box) is aarch64 Debian, the dev machines are arm64 Macs.
+# Tests run on Linux x86_64, Linux aarch64 and macOS arm64 (pull requests run
+# only the x86_64 leg; the other two run on pushes to main and nightly): ARCADE (the home
+# box) is aarch64 Debian, the dev machines are arm64 Macs. To keep pull requests
+# quick (FT-479) the macOS leg runs on pushes to main and by hand, not on pull
+# requests (the nightly workflow runs it too), and a pull request that changes
+# only documentation skips the test legs (`rust-changes`). No test is removed.
 name: ci
 
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -22,17 +27,6 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
-  fmt:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install the pinned toolchain
-        run: rustup show active-toolchain || rustup toolchain install
-      - run: cargo fmt --all --check
-
   clippy:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -43,10 +37,57 @@ jobs:
       - name: Install the pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-clippy
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  # Did this change touch anything the Rust tests can see? A pull request that
+  # changes only documentation text skips the Rust test legs (`ci` counts that
+  # as a pass). Not skipped: docs/gem (compiled into flynnos-mcp and checked by
+  # the GEM check), the design seed read by a test, anything under crates/,
+  # plugins/ or tools/, and every non-text file. Pushes and manual runs always
+  # test.
+  rust-changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.diff.outputs.rust }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Which paths changed
+        id: diff
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
+        run: |
+          rust=true
+          if [ -n "$BASE" ]; then
+            git fetch --no-tags --depth=1 origin "$BASE"
+            # any changed path that is not plain documentation text means tests run
+            changed=$(git diff --no-renames --name-only "$BASE" HEAD)
+            rust=false
+            [ -n "$changed" ] || rust=true
+            while IFS= read -r f; do
+              case "$f" in
+                docs/gem/* | docs/design/roadmap-flynnos-seed.json) rust=true ;;
+                docs/* | skills/*)
+                  case "$f" in *.md | *.txt | *.png | *.svg | *.jpg) ;; *) rust=true ;; esac ;;
+                */*) rust=true ;;
+                *.md) ;;
+                *) rust=true ;;
+              esac
+            done <<< "$changed"
+          fi
+          echo "rust changed: $rust"
+          echo "rust=$rust" >> "$GITHUB_OUTPUT"
 
   test:
     name: test (${{ matrix.os }})
+    needs: rust-changes
+    if: ${{ needs.rust-changes.outputs.rust == 'true' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
@@ -56,7 +97,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+        # Pull requests run x86_64 only (the aarch64 leg is slower); pushes to
+        # main, manual runs and the nightly workflow run both.
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-24.04"]' || '["ubuntu-24.04","ubuntu-24.04-arm"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -64,6 +107,9 @@ jobs:
       - name: Install the pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-test
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Real pdfium for the preview worker's PDF tests (Flynn, 2026-12-06):
       # a pinned bblanchon/pdfium-binaries release, checked by sha256. Linux
       # only: the worker refuses to run on macOS until it has a sandbox there.
@@ -82,11 +128,20 @@ jobs:
           tar -xzf "$d/pdfium.tgz" -C "$d"
           echo "FLYNNOS_PDFIUM_LIB=$d/lib/libpdfium.so" >> "$GITHUB_ENV"
           echo "FLYNNOS_REQUIRE_PDFIUM=1" >> "$GITHUB_ENV"
+      # Tests run under cargo-nextest (one process per test, all binaries in
+      # parallel); nextest does not run doctests, so `cargo test --doc` does.
+      # Together they run the same tests `cargo test --workspace` ran.
+      - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
+        with:
+          tool: cargo-nextest@0.9.152
       # The sextant golden harness writes each actual text here when a
       # golden differs (FT-389); the upload below keeps it for a re-bless.
       - name: Set the golden actual dir
         run: echo "GOLDEN_ACTUAL_DIR=$RUNNER_TEMP/golden-actual" >> "$GITHUB_ENV"
-      - run: cargo test --workspace --locked --no-fail-fast
+      - name: Tests (nextest)
+        run: cargo nextest run --workspace --locked --no-fail-fast --profile ci
+      - name: Doctests
+        run: cargo test --doc --workspace --locked --no-fail-fast
       - name: Upload the golden actuals (on failure)
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -112,13 +167,19 @@ jobs:
           { echo '### GEM check'; echo '```'; cat gem-check.out; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
 
-  # Runbooks are skills (R9, FT-176): every skill folder (a folder with a
-  # SKILL.md, a runbook included) under docs/, plugins/ and skills/ is checked
-  # against the Agent Skills format, the flynnos-catalogue line and a secrets
-  # tripwire. Nothing here makes a procedure live.
-  skill-check:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
+
+  # The macOS arm64 test leg (same tests as above, no pdfium: the worker refuses
+  # to run on macOS). Not on pull requests (FT-479): it runs on pushes to main
+  # and on manual runs, and the nightly workflow runs it as well. `ci` counts
+  # it as skipped-and-fine only on a pull request or a docs-only change.
+  test-macos:
+    name: test (macos-15)
+    needs: rust-changes
+    if: ${{ github.event_name != 'pull_request' && needs.rust-changes.outputs.rust == 'true' }}
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      FLYNNOS_REQUIRE_EXEC: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -126,63 +187,178 @@ jobs:
       - name: Install the pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo run --locked -q -p skill-check
+        with:
+          shared-key: ci-test-macos
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Tests run under cargo-nextest (one process per test, all binaries in
+      # parallel); nextest does not run doctests, so `cargo test --doc` does.
+      # Together they run the same tests `cargo test --workspace` ran.
+      - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: Set the golden actual dir
+        run: echo "GOLDEN_ACTUAL_DIR=$RUNNER_TEMP/golden-actual" >> "$GITHUB_ENV"
+      - name: Tests (nextest)
+        run: cargo nextest run --workspace --locked --no-fail-fast --profile ci
+      - name: Doctests
+        run: cargo test --doc --workspace --locked --no-fail-fast
+      - name: Upload the golden actuals (on failure)
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: golden-actual-macos-15
+          path: ${{ runner.temp }}/golden-actual
+          if-no-files-found: ignore
+          retention-days: 7
 
-  deny:
+  # A red macOS test on main is a finding (the pull request never ran it): open
+  # or update one issue labelled `nightly`. The only job here with issues: write.
+  macos-issue:
+    needs: test-macos
+    if: ${{ always() && github.event_name == 'push' && needs.test-macos.result == 'failure' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: File or update the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          repo="$GITHUB_REPOSITORY"
+          run_url="$GITHUB_SERVER_URL/$repo/actions/runs/$GITHUB_RUN_ID"
+          title="ci: macOS tests failing on main"
+          gh label create nightly --repo "$repo" --color D93F0B --description "Findings from non-blocking nightly jobs" 2>/dev/null || true
+          body=$(printf 'The macOS arm64 test leg failed on a push to main (pull requests do not run it).\n\n- run: %s\n- ref: %s\n- commit: %s\n' "$run_url" "$GITHUB_REF_NAME" "$GITHUB_SHA")
+          num=$(gh issue list --repo "$repo" --label nightly --state open --limit 100 --json number,title --jq "[.[] | select(.title == \"$title\")][0].number // empty")
+          if [ -n "$num" ]; then
+            gh issue comment "$num" --repo "$repo" --body "$body"
+          else
+            gh issue create --repo "$repo" --title "$title" --label nightly --body "$body"
+          fi
+
+  # The small checks in one job (FT-479): one runner, one toolchain install and
+  # one cache instead of six jobs. Every step keeps its own name and still fails
+  # the job; the steps after the first run even when an earlier one failed, so
+  # one run reports every failing check.
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-checks
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Node for the extension and the conformance suite; both lockfiles feed
+      # the npm cache.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            extension/package-lock.json
+            ci/mcp-conformance/package-lock.json
+
+      - name: fmt
+        run: cargo fmt --all --check
+
+      - name: deny
+        if: ${{ !cancelled() }}
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check
 
-  # The workspace test run does not turn on optional features. The recurrence
-  # engine's stored format (serde) is frozen by tests that only build with it,
-  # and PERISCOPE's HTTPS transport, config and loop build only with `service`.
-  recur-serde:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install the pinned toolchain
-        run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo clippy -p flynnos-recur --all-targets --features serde --locked -- -D warnings
-      - run: cargo test -p flynnos-recur --features serde --locked
-      - run: cargo clippy -p flynnos-periscope --all-targets --features service --locked -- -D warnings
-      - run: cargo test -p flynnos-periscope --features service --locked
+      # Runbooks are skills (R9, FT-176): every skill folder (a folder with a
+      # SKILL.md, a runbook included) under docs/, plugins/ and skills/ is checked
+      # against the Agent Skills format, the flynnos-catalogue line and a secrets
+      # tripwire. Nothing here makes a procedure live.
+      - name: skill-check
+        if: ${{ !cancelled() }}
+        run: cargo run --locked -q -p skill-check
 
-  # The official MCP conformance suite (pinned in ci/mcp-conformance) against
-  # the built server over Streamable HTTP, once per spec revision. Known
-  # failures live in ci/mcp-conformance/baseline-<revision>.yml; a new failure
-  # or a stale entry fails the job.
-  mcp-conformance:
-    name: mcp-conformance (${{ matrix.rev }})
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        rev: ["2025-11-25", "2026-07-28"]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install the pinned toolchain
-        run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo build --locked -p flynnos-mcp
-      - name: Install the conformance suite (no install scripts)
+      # The workspace test run does not turn on optional features. The recurrence
+      # engine's stored format (serde) is frozen by tests that only build with it,
+      # and PERISCOPE's HTTPS transport, config and loop build only with `service`.
+      - name: recur-serde, clippy (flynnos-recur)
+        if: ${{ !cancelled() }}
+        run: cargo clippy -p flynnos-recur --all-targets --features serde --locked -- -D warnings
+      - name: recur-serde, test (flynnos-recur)
+        if: ${{ !cancelled() }}
+        run: cargo test -p flynnos-recur --features serde --locked
+      - name: recur-serde, clippy (flynnos-periscope)
+        if: ${{ !cancelled() }}
+        run: cargo clippy -p flynnos-periscope --all-targets --features service --locked -- -D warnings
+      - name: recur-serde, test (flynnos-periscope)
+        if: ${{ !cancelled() }}
+        run: cargo test -p flynnos-periscope --features service --locked
+      - name: resolver service, clippy (flynnos-resolver)
+        if: ${{ !cancelled() }}
+        run: cargo clippy -p flynnos-resolver --all-targets --features service --locked -- -D warnings
+      - name: resolver service, test (flynnos-resolver)
+        if: ${{ !cancelled() }}
+        run: cargo test -p flynnos-resolver --features service --locked
+
+      # The Chrome extension (extension/): lockfile install, typecheck, lint, unit
+      # tests, a build, the manifest guard and the privacy check over the build.
+      # Always runs so the guard blocks merges, not just warns.
+      - name: extension, install
+        id: ext_install
+        if: ${{ !cancelled() }}
+        working-directory: extension
+        run: npm ci --ignore-scripts
+      - name: extension, typecheck
+        if: ${{ !cancelled() && steps.ext_install.outcome == 'success' }}
+        working-directory: extension
+        run: npm run typecheck
+      - name: extension, lint
+        if: ${{ !cancelled() && steps.ext_install.outcome == 'success' }}
+        working-directory: extension
+        run: npm run lint
+      - name: extension, test
+        if: ${{ !cancelled() && steps.ext_install.outcome == 'success' }}
+        working-directory: extension
+        run: npm test
+      - name: extension, build
+        id: ext_build
+        if: ${{ !cancelled() && steps.ext_install.outcome == 'success' }}
+        working-directory: extension
+        run: npm run build
+      - name: extension, guard
+        if: ${{ !cancelled() && steps.ext_build.outcome == 'success' }}
+        working-directory: extension
+        run: npm run guard
+      - name: extension, privacy
+        if: ${{ !cancelled() && steps.ext_build.outcome == 'success' }}
+        working-directory: extension
+        run: npm run privacy
+
+      # The official MCP conformance suite (pinned in ci/mcp-conformance) against
+      # the built server over Streamable HTTP, once per spec revision. Known
+      # failures live in ci/mcp-conformance/baseline-<revision>.yml; a new failure
+      # or a stale entry fails the job.
+      - name: mcp-conformance, build the server
+        id: mcp_build
+        if: ${{ !cancelled() }}
+        run: cargo build --locked -p flynnos-mcp
+      - name: mcp-conformance, install the suite (no install scripts)
+        id: mcp_install
+        if: ${{ !cancelled() && steps.mcp_build.outcome == 'success' }}
         working-directory: ci/mcp-conformance
         run: npm ci --ignore-scripts --no-audit --no-fund
-      - name: Start the server
+
+      - name: mcp-conformance (2025-11-25), start the server
+        id: mcp_up_1
+        if: ${{ !cancelled() && steps.mcp_install.outcome == 'success' }}
+        env:
+          REV: "2025-11-25"
         run: |
-          ./target/debug/flynnos-mcp --http 127.0.0.1:8931 --agent conformance > server.log 2>&1 &
+          ./target/debug/flynnos-mcp --http 127.0.0.1:8931 --agent conformance > "server-$REV.log" 2>&1 &
           up=0
           for _ in $(seq 1 100); do
             # any HTTP answer means it is listening; curl exits 7 while it is not
@@ -191,55 +367,68 @@ jobs:
           done
           if [ "$up" != 1 ]; then
             echo "the server never answered on 127.0.0.1:8931" >&2
-            cat server.log >&2
+            cat "server-$REV.log" >&2
             exit 1
           fi
-      - name: Run the suite
+      - name: mcp-conformance (2025-11-25), run the suite
+        id: mcp_run_1
+        if: ${{ !cancelled() && steps.mcp_up_1.outcome == 'success' }}
         working-directory: ci/mcp-conformance
         run: >
           npx conformance server
           --url http://127.0.0.1:8931/mcp
-          --requirements ${{ matrix.rev }}
-          --expected-failures baseline-${{ matrix.rev }}.yml
-      - name: Server log
-        if: failure()
-        run: cat server.log
+          --requirements 2025-11-25
+          --expected-failures baseline-2025-11-25.yml
+      - name: mcp-conformance (2025-11-25), server log
+        if: ${{ always() && (steps.mcp_up_1.outcome == 'failure' || steps.mcp_run_1.outcome == 'failure') }}
+        run: cat server-2025-11-25.log
+      - name: mcp-conformance (2025-11-25), stop the server
+        if: ${{ always() && steps.mcp_up_1.outcome != 'skipped' }}
+        run: pkill -f "flynnos-mcp .*--http 127.0.0.1:8931" -u "$(id -u)" || true
+
+      - name: mcp-conformance (2026-07-28), start the server
+        id: mcp_up_2
+        if: ${{ !cancelled() && steps.mcp_install.outcome == 'success' }}
+        env:
+          REV: "2026-07-28"
+        run: |
+          ./target/debug/flynnos-mcp --http 127.0.0.1:8931 --agent conformance > "server-$REV.log" 2>&1 &
+          up=0
+          for _ in $(seq 1 100); do
+            # any HTTP answer means it is listening; curl exits 7 while it is not
+            if curl -s -o /dev/null http://127.0.0.1:8931/mcp; then up=1; break; fi
+            sleep 0.2
+          done
+          if [ "$up" != 1 ]; then
+            echo "the server never answered on 127.0.0.1:8931" >&2
+            cat "server-$REV.log" >&2
+            exit 1
+          fi
+      - name: mcp-conformance (2026-07-28), run the suite
+        id: mcp_run_2
+        if: ${{ !cancelled() && steps.mcp_up_2.outcome == 'success' }}
+        working-directory: ci/mcp-conformance
+        run: >
+          npx conformance server
+          --url http://127.0.0.1:8931/mcp
+          --requirements 2026-07-28
+          --expected-failures baseline-2026-07-28.yml
+      - name: mcp-conformance (2026-07-28), server log
+        if: ${{ always() && (steps.mcp_up_2.outcome == 'failure' || steps.mcp_run_2.outcome == 'failure') }}
+        run: cat server-2026-07-28.log
       # R7 (2026-12-08): the paid mcp-friction run died at its seed because a
       # newer rule (TK-003) refused it. Run the same seed here on every PR so a
       # rule change that breaks it fails CI, not a paid run. Once is enough.
-      - name: The friction seed still applies
-        if: matrix.rev == '2026-07-28'
+      - name: mcp-conformance, the friction seed still applies
+        if: ${{ !cancelled() && steps.mcp_build.outcome == 'success' }}
         run: |
           d="$RUNNER_TEMP/seed"
           mkdir -p "$d"
           python3 -I .github/scripts/mcp_seed.py "$PWD/target/debug/flynnos-mcp" "$d/ledger.seg"
           pkill -f "flynnos-mcp .*--hub" -u "$(id -u)" || true
-
-  # The Chrome extension (extension/): lockfile install, typecheck, lint, unit
-  # tests, a build, the manifest guard and the privacy check over the build.
-  # Always runs (about a minute) so the guard blocks merges, not just warns.
-  extension:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: extension
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: extension/package-lock.json
-      - run: npm ci --ignore-scripts
-      - run: npm run typecheck
-      - run: npm run lint
-      - run: npm test
-      - run: npm run build
-      - run: npm run guard
-      - run: npm run privacy
+      - name: mcp-conformance (2026-07-28), stop the server
+        if: ${{ always() && steps.mcp_up_2.outcome != 'skipped' }}
+        run: pkill -f "flynnos-mcp .*--http 127.0.0.1:8931" -u "$(id -u)" || true
 
   # Did this change touch the web app or the Caddy template? The web jobs run
   # only then (the Rust-only PRs do not wait for npm), but when they run they
@@ -262,7 +451,7 @@ jobs:
           web=true
           if [ -n "$BASE" ] && [ "${BASE//0/}" != "" ]; then
             git fetch --no-tags --depth=1 origin "$BASE"
-            changed=$(git diff --name-only "$BASE" HEAD)
+            changed=$(git diff --no-renames --name-only "$BASE" HEAD)
             if ! grep -qE '^(web/|deploy/caddy/|\.github/workflows/(web|ci)\.yml$)' <<< "$changed"; then
               web=false
             fi
@@ -270,41 +459,63 @@ jobs:
           echo "web changed: $web"
           echo "web=$web" >> "$GITHUB_OUTPUT"
 
+  # Pull requests run chromium-1440 and chromium-390 (no webkit); pushes to main run all four
+  # Playwright projects. issues: write is the most the flaky-test reporter in
+  # web.yml may use (that job asks for it; the others stay read-only).
   web:
     needs: web-changes
     if: ${{ needs.web-changes.outputs.web == 'true' }}
+    permissions:
+      contents: read
+      issues: write
     uses: ./.github/workflows/web.yml
+    with:
+      full: ${{ github.event_name != 'pull_request' }}
 
   # The one check branch protection requires. It fails if any job above
-  # failed, was cancelled or was skipped, except the web jobs, which are
-  # skipped (and that is fine) only when web-changes says nothing web changed.
+  # failed, was cancelled or was skipped, except the jobs that are allowed to be
+  # skipped: the web jobs when web-changes says nothing web changed, the Linux
+  # test legs when rust-changes says only documentation changed, and the macOS
+  # test leg on a pull request (it runs on main and nightly, FT-479) or when
+  # rust-changes says only documentation changed.
   # A job cancelled with nothing failed (macOS runner queue timeout, FT-410, or
   # a job timeout-minutes) is reported as "rerun needed" (a notice and a step
   # summary line); the check stays red because that job's tests did not run.
   ci:
     if: always()
-    needs: [fmt, clippy, test, skill-check, deny, recur-serde, mcp-conformance, extension, web-changes, web]
+    needs: [clippy, checks, test, test-macos, rust-changes, web-changes, web]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Every job succeeded
         env:
           NEEDS: ${{ toJSON(needs) }}
+          EVENT: ${{ github.event_name }}
         run: |
           echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          if echo "$NEEDS" | jq -e '
+          # a skipped job is fine only where its gate says so (jq text, single quotes on purpose)
+          # shellcheck disable=SC2016
+          ok_skip='
+            def ok_skip($k; $web; $rust; $ev):
+              ($k == "web" and $web == "false")
+              or ($k == "test" and $rust == "false")
+              or ($k == "test-macos" and ($rust == "false" or $ev == "pull_request"));
+          '
+          if echo "$NEEDS" | jq -e --arg ev "$EVENT" "$ok_skip"'
               .["web-changes"].outputs.web as $web
+              | .["rust-changes"].outputs.rust as $rust
               | all(to_entries[];
                   .value.result == "success"
-                  or (.key == "web" and .value.result == "skipped" and $web == "false"))
+                  or (.value.result == "skipped" and ok_skip(.key; $web; $rust; $ev)))
             ' > /dev/null; then
             exit 0
           fi
-          if echo "$NEEDS" | jq -e '
+          if echo "$NEEDS" | jq -e --arg ev "$EVENT" "$ok_skip"'
               .["web-changes"].outputs.web as $web
+              | .["rust-changes"].outputs.rust as $rust
               | any(to_entries[];
                   .value.result == "failure"
-                  or (.value.result == "skipped" and (.key != "web" or $web != "false")))
+                  or (.value.result == "skipped" and (ok_skip(.key; $web; $rust; $ev) | not)))
             ' > /dev/null; then
             echo "::error::a job failed or was skipped"
             exit 1

@@ -8,7 +8,7 @@ Add-on store, three-dot menu, Repositories.
 ## How the images get to the Yellow
 
 The Yellow does not compile anything. The workflow
-[`addon-images.yml`](../.github/workflows/addon-images.yml) builds every app on
+[`addon-images.yml`](../.github/workflows/addon-images.yml) builds the apps on
 GitHub's free runners (native arm64 for `aarch64`, native x86_64 for `amd64`, no
 QEMU) and pushes
 
@@ -22,7 +22,10 @@ plus a `sha-<commit>` tag for each. Each app's `config.yaml` has
 `{arch}` and pulls the tag equal to `version`. With `image:` set the Supervisor
 never builds on the device.
 
-- **Pull requests** build every app for both architectures and push nothing. The
+- **Pull requests** build only the apps whose inputs changed (the app's folder
+  here, its crate under `crates/`, any crate that one names with `path =`; a change
+  to the root `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.dockerignore` or
+  the workflow builds every app), for both architectures, and push nothing. The
   amd64 image is kept as the workflow artifact `addon-image-<app>-amd64` (a
   `docker save` tarball, 7 days) for other workflows (`docker load -i image.tar`).
 - **Push to main** builds and pushes. The `publish` job is the only one with
@@ -53,8 +56,8 @@ the job fails rather than risk re-pushing a released version. HA only looks at
      (`docker build -f addons/<app>/Dockerfile .`), so copy from `addons/<app>/` and
      build from the checkout. Do not fetch source at build time. Pin base images
      by tag and digest in a plain `FROM` line (Dependabot updates them).
-2. Add `<app>` to the `app:` list of both matrices in `addon-images.yml`
-   (`build` and `publish`). That is the only workflow change.
+2. Add `<app>` to the `apps` list in the `changes` job and to the `app:` list of
+   the `publish` matrix in `addon-images.yml`. That is the only workflow change.
 3. Open a PR: the build proves the image builds on arm64 and amd64.
 4. After the first publish on main, make the new packages public (below).
 

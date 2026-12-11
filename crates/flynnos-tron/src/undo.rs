@@ -71,7 +71,7 @@ pub(crate) struct Expansion {
 }
 
 /// A receipt id `rc-N`.
-fn parse_receipt(v: Option<&Value>) -> Option<u64> {
+pub(crate) fn parse_receipt(v: Option<&Value>) -> Option<u64> {
     v?.as_str()?
         .strip_prefix("rc-")?
         .parse::<u64>()
@@ -191,6 +191,91 @@ fn closed_text(c: &ClosedState) -> String {
     }
 }
 
+/// The checks that decide whether `who` may undo receipt `rc` now: it exists,
+/// `who` is its writer or the owner, it is inside the window, and it is a
+/// kind of write undo covers. Shared by the planner and by readers that only
+/// need to say "yes" or "no, and why" (the Portal's change list), so the
+/// answer is never a second copy of the rules. `at` is the problem path.
+fn may_undo<'a>(
+    view: &'a View,
+    now: i64,
+    who: &Principal,
+    rc: u64,
+    at: &str,
+) -> Result<&'a flynnos_items::model::JournalRec, Refused> {
+    let Some(j) = view.journal.get(&rc) else {
+        return Err(refused(Problem::new(
+            at,
+            "not_found",
+            format!("rc-{rc} is not a write in this store"),
+        )));
+    };
+    // Only the owner, or the write's own writer: the same agent name *and*
+    // the same role TRON stamped on the write. Agent names are
+    // self-asserted, so a name alone never reaches a write TRON stamped as
+    // the owner's.
+    let wrote_as = j.blob.get("role").and_then(Value::as_str);
+    // (the fused writers, comment and claim, stamp no role; nothing they
+    // write is undoable, and the checks below say so)
+    let own = who.agent() == j.meta.agent && wrote_as.is_none_or(|r| r == who.role().as_str());
+    if who.role() != Role::Owner && !own {
+        return Err(refused(
+            Problem::new(
+                at,
+                "not_permitted",
+                format!(
+                    "rc-{rc} was written by {} ({}); only its writer or the owner may undo it",
+                    j.meta.agent,
+                    wrote_as.unwrap_or("unknown role")
+                ),
+            )
+            .fix("ask its writer or the owner to undo it, or plan the change by hand"),
+        ));
+    }
+    let age = now - j.meta.t;
+    if age > UNDO_WINDOW_MS {
+        return Err(refused(
+            Problem::new(
+                at,
+                "illegal_state",
+                format!(
+                    "rc-{rc} is {} minutes old; undo works for {} minutes after a write",
+                    age / 60_000,
+                    UNDO_WINDOW_MS / 60_000
+                ),
+            )
+            .fix("plan the change back by hand"),
+        ));
+    }
+    let wrote = j.blob.get("op").and_then(Value::as_str).unwrap_or("");
+    if NOT_UNDOABLE_WRITES.contains(&wrote) || j.blob.get("settings").is_some() {
+        let what = if j.blob.get("settings").is_some() {
+            "a settings write"
+        } else {
+            wrote
+        };
+        return Err(refused(Problem::new(
+            at,
+            "not_supported",
+            format!(
+                "rc-{rc} is {what}; undo covers update, close, reopen, tag, untag, link and unlink"
+            ),
+        )));
+    }
+
+    Ok(j)
+}
+
+/// Why `who` cannot undo receipt `rc` at `now`, or `None` when the checks
+/// pass (the planner still judges the inverse ops: a field that moved is a
+/// `conflict`). The answer is `(code, plain message)`.
+pub fn undo_refusal(view: &View, now: i64, who: &Principal, rc: u64) -> Option<(String, String)> {
+    may_undo(view, now, who, rc, "/receipt")
+        .err()
+        .and_then(|r| r.problems.into_iter().next())
+        .map(|p| (p.code.to_string(), p.message))
+}
+
 /// Build the inverse ops of `op` (`{"op":"undo","receipt":"rc-N"}`, its
 /// `reason` already taken off) at `path`, over `view` at `now`, for `who`.
 pub(crate) fn expand(
@@ -229,65 +314,8 @@ pub(crate) fn expand(
             .fix("the receipt id is in the write's result (ledger.receipt) and in history"),
         ));
     };
-    let Some(j) = view.journal.get(&rc) else {
-        return Err(refused(Problem::new(
-            &at,
-            "not_found",
-            format!("rc-{rc} is not a write in this store"),
-        )));
-    };
-    // Only the owner, or the write's own writer: the same agent name *and*
-    // the same role TRON stamped on the write. Agent names are
-    // self-asserted, so a name alone never reaches a write TRON stamped as
-    // the owner's.
-    let wrote_as = j.blob.get("role").and_then(Value::as_str);
-    // (the fused writers, comment and claim, stamp no role; nothing they
-    // write is undoable, and the checks below say so)
-    let own = who.agent() == j.meta.agent && wrote_as.is_none_or(|r| r == who.role().as_str());
-    if who.role() != Role::Owner && !own {
-        return Err(refused(
-            Problem::new(
-                &at,
-                "not_permitted",
-                format!(
-                    "rc-{rc} was written by {} ({}); only its writer or the owner may undo it",
-                    j.meta.agent,
-                    wrote_as.unwrap_or("unknown role")
-                ),
-            )
-            .fix("ask its writer or the owner to undo it, or plan the change by hand"),
-        ));
-    }
+    let j = may_undo(view, now, who, rc, &at)?;
     let age = now - j.meta.t;
-    if age > UNDO_WINDOW_MS {
-        return Err(refused(
-            Problem::new(
-                &at,
-                "illegal_state",
-                format!(
-                    "rc-{rc} is {} minutes old; undo works for {} minutes after a write",
-                    age / 60_000,
-                    UNDO_WINDOW_MS / 60_000
-                ),
-            )
-            .fix("plan the change back by hand"),
-        ));
-    }
-    let wrote = j.blob.get("op").and_then(Value::as_str).unwrap_or("");
-    if NOT_UNDOABLE_WRITES.contains(&wrote) || j.blob.get("settings").is_some() {
-        let what = if j.blob.get("settings").is_some() {
-            "a settings write"
-        } else {
-            wrote
-        };
-        return Err(refused(Problem::new(
-            &at,
-            "not_supported",
-            format!(
-                "rc-{rc} is {what}; undo covers update, close, reopen, tag, untag, link and unlink"
-            ),
-        )));
-    }
 
     let first = j.first_seq;
     let end = j.first_seq + u64::from(j.count);

@@ -1,0 +1,129 @@
+/* Themes: the colour tokens, one block per theme. The block for the chosen
+   theme is picked by data-theme on <html> (set before first paint by
+   public/theme-init.js, changed by lib/appearance.svelte.ts). Field Kit is the
+   default and is also what :root alone gives, so a page with no attribute
+   looks right. Every block defines the same names (the font and the corner radii too); scripts/contrast-check.mjs
+   reads this file and fails CI when a text or UI pair falls below WCAG
+   (4.5:1 text, 3:1 large text and UI). Add a theme by adding a block, then
+   its id in lib/appearance.svelte.ts and public/theme-init.js.
+
+   The meaning colours keep their meaning in every theme: live (selected, the
+   thing moving now), needs (needs you), up, down. */
+
+/* Field Kit: deep ink, cool greys, cyan for live. The default. */
+:root,
+:root[data-theme='field-kit'] {
+  color-scheme: dark;
+
+  --font:
+    Inter, 'SF Pro Text', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto,
+    system-ui, sans-serif;
+  --radius: 14px;
+  --radius-s: 9px;
+
+  --ink: #0e1014;
+  --ink-2: #151922;
+  --ink-3: #1c222d;
+  --line: rgb(255 255 255 / 0.09);
+  --line-strong: rgb(255 255 255 / 0.18);
+
+  --text: #e8ecf2;
+  --text-dim: #9aa4b5;
+  --text-faint: #8590a3;
+
+  --live: #2de2e6;
+  --needs: #ffb547;
+  --up: #3ddc97;
+  --down: #ff6676;
+  --live-soft: rgb(45 226 230 / 0.14);
+  --needs-soft: rgb(255 181 71 / 0.14);
+  --up-soft: rgb(61 220 151 / 0.14);
+  --down-soft: rgb(255 92 108 / 0.14);
+
+  --on-live: #0e1014; /* text on a live-coloured button */
+  --live-hover: #6ff0f3;
+  --ink-glow: #10161f;
+  --scrim: rgb(5 6 8 / 0.6);
+  --grid-line: rgb(255 255 255 / 0.035);
+  --glass-bg: rgb(21 25 34 / 0.72);
+  --glass-solid: #151922;
+  --theme-color: #0e1014; /* the browser bar colour */
+}
+
+/* Amber BBS: a dim room and a glowing terminal. Warm amber text on near
+   black, one monospace face everywhere, square corners. */
+:root[data-theme='amber-bbs'] {
+  color-scheme: dark;
+
+  --font: ui-monospace, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace;
+  --radius: 2px;
+  --radius-s: 2px;
+
+  --ink: #0c0803;
+  --ink-2: #140e05;
+  --ink-3: #1d1508;
+  --line: rgb(255 176 0 / 0.22);
+  --line-strong: rgb(255 176 0 / 0.5);
+
+  --text: #ffb832;
+  --text-dim: #d99a2a;
+  --text-faint: #b98322;
+
+  --live: #ffe27a;
+  --needs: #ff8a3d;
+  --up: #8fe36b;
+  --down: #ff6a55;
+  --live-soft: rgb(255 226 122 / 0.14);
+  --needs-soft: rgb(255 138 61 / 0.16);
+  --up-soft: rgb(143 227 107 / 0.14);
+  --down-soft: rgb(255 106 85 / 0.16);
+
+  --on-live: #0c0803;
+  --live-hover: #fff0b3;
+  --ink-glow: #1a1005;
+  --scrim: rgb(4 2 0 / 0.7);
+  --grid-line: rgb(255 176 0 / 0.07);
+  --glass-bg: rgb(20 14 5 / 0.9);
+  --glass-solid: #140e05;
+  --theme-color: #0c0803;
+}
+
+/* Neon Tiling: a tiling window manager at night. Blue-black panes with thin
+   bright outlines, magenta for live, small corners. */
+:root[data-theme='neon-tiling'] {
+  color-scheme: dark;
+
+  --font:
+    Inter, 'SF Pro Text', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto,
+    system-ui, sans-serif;
+  --radius: 3px;
+  --radius-s: 3px;
+
+  --ink: #090912;
+  --ink-2: #0f0f1e;
+  --ink-3: #181830;
+  --line: rgb(130 130 255 / 0.28);
+  --line-strong: rgb(255 79 216 / 0.6);
+
+  --text: #ececff;
+  --text-dim: #b4b4e0;
+  --text-faint: #9494c8;
+
+  --live: #ff58dc;
+  --needs: #ffe14d;
+  --up: #3dff9a;
+  --down: #ff5f7e;
+  --live-soft: rgb(255 88 220 / 0.16);
+  --needs-soft: rgb(255 225 77 / 0.14);
+  --up-soft: rgb(61 255 154 / 0.14);
+  --down-soft: rgb(255 95 126 / 0.16);
+
+  --on-live: #090912;
+  --live-hover: #ff8de9;
+  --ink-glow: #14102a;
+  --scrim: rgb(3 3 10 / 0.7);
+  --grid-line: rgb(130 130 255 / 0.08);
+  --glass-bg: rgb(15 15 30 / 0.85);
+  --glass-solid: #0f0f1e;
+  --theme-color: #090912;
+}

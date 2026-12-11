@@ -123,7 +123,10 @@ fn list_files(root: &Path) -> Result<Vec<String>, ArchiveError> {
                 format!("{prefix}/{name}")
             };
             let ft = entry.file_type()?;
-            if rel == crate::store::MCP_RUN_DIR || rel == crate::store::LEDGER_LOCK {
+            if rel == crate::store::MCP_RUN_DIR
+                || rel == crate::store::LEDGER_LOCK
+                || rel == crate::portal_show::SHOW_DIR
+            {
                 // the MCP socket and its log, and the ledger's lock: runtime
                 // state, not data
                 continue;
@@ -303,6 +306,7 @@ fn read_all(
             IMPORT_MARKER,
             IMPORT_STAGING,
             crate::store::MCP_RUN_DIR,
+            crate::portal_show::SHOW_DIR,
             crate::store::AUTH_DIR,
             crate::store::SECRETS_DIR,
         ]

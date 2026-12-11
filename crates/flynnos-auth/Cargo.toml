@@ -25,6 +25,11 @@ flynnos-webauthn = { path = "../flynnos-webauthn" }
 # The Portal session store's JSON form (derive). Same serde the rest of the
 # workspace already builds.
 serde = { version = "1", features = ["derive"] }
+# The approval record checks that a plan's bytes are exactly their canonical
+# (JCS) text with the same function TRON hashes plans with, so there is one
+# canonical form, not two. A workspace crate (std + serde_json); it does not
+# depend on this crate, so no cycle and no new outside dependency.
+flynnos-items = { path = "../flynnos-items" }
 
 [dev-dependencies]
 # Synthetic authenticators for the sign-in and enrol tests.

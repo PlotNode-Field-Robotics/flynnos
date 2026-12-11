@@ -10,6 +10,8 @@ export class ApiFailure extends Error {
   constructor(
     readonly status: number,
     readonly code: string,
+    /** The server's own plain sentence, when it sent one. */
+    readonly detail: string = '',
   ) {
     super(`${status} ${code}`);
   }
@@ -29,16 +31,20 @@ export function setSignedOutHandler(f: (() => void) | undefined) {
 
 async function failure(res: Response): Promise<ApiFailure> {
   let code = 'error';
+  let detail = '';
   try {
     const body: unknown = await res.json();
     if (body && typeof body === 'object' && 'error' in body && typeof body.error === 'string') {
       code = body.error;
     }
+    if (body && typeof body === 'object' && 'message' in body && typeof body.message === 'string') {
+      detail = body.message.slice(0, 400);
+    }
   } catch {
     // not JSON: the status is all there is
   }
   if (res.status === 401 && code === 'sign_in_required') onSignedOut?.();
-  return new ApiFailure(res.status, code);
+  return new ApiFailure(res.status, code, detail);
 }
 
 /** A GET under /api/v1. Same origin only: the CSP's connect-src is 'self'. */

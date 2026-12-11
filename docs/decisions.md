@@ -601,6 +601,7 @@ Round 2 is held until the reviewers' replies on Skills over MCP are in.
 1. **Svelte 5, plain Vite single-page app (no SvelteKit)**, in runes mode, with `svelte-check`, eslint-plugin-svelte and a pinned style guide/skill for agents. Measured on the same screen (docs/research/portal/9-frontend-measured.md): about 18 KB first load vs 67 KB for React; clean under strict CSP; fewest lines of code.
 2. **Gate:** the first Portal stage's iPhone trial (bottom sheet, drag and drop, accessibility pieces, strict CSP). If it fails, switch to React 19 + Vite before other work.
 3. **Why light matters (Flynn):** the Portal must also run well on low-powered devices: Raspberry Pis, and his Chromebook Slate (8 GB RAM total; modded to run Fedora Workstation / GNOME, dual-booted with ChromeOS via MrChromebox's scripts). "A light fast website that looks amazing."
+4. **R4 reason (proposed wording, an agent suggestion until Flynn confirms; FT-250):** "Rust stays the authority for data, rules, search and file parsing. The browser uses Svelte because it is the lightest way to a polished interface that runs well on low-powered devices (F-066)." The same text is in `web/README.md` under "Why Svelte (R4, F-066)".
 
 ## F-067 (2026-12-08 21:56): Portal build doc, final points
 1. **HA's Install button** reaches ARCADE as one narrow MQTT command: one topic, one fixed payload. The updater re-verifies the signed build anyway. This is the only inbound MQTT command and refines F-065.7's "MQTT out".

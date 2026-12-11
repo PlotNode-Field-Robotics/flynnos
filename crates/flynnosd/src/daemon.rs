@@ -79,6 +79,12 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
         Ok(h) => handles.extend(h),
         Err(e) => logging::error("home assistant read off", &[("error", &e)]),
     }
+    // Home Assistant registries: asset suggestions and the one-time places
+    // import. Off unless `[ha_registry] enabled = true`.
+    match crate::ha_registry::start(rt) {
+        Ok(h) => handles.extend(h),
+        Err(e) => logging::error("home assistant registry off", &[("error", &e)]),
+    }
     match serve_mcp_socket(rt, Arc::clone(&system)) {
         Ok(h) => handles.push(h),
         // the service runs on without it; stdio clients then say why
@@ -229,6 +235,7 @@ fn serve_mcp_socket(
         },
     )
     .with_logs(Arc::clone(&rt.logs))
+    .with_show_dir(&rt.dirs.data)
     .with_system(system, true);
     let core = match &rt.sextant {
         Some(x) => core
@@ -356,6 +363,7 @@ fn serve_remote(
     )
     .with_logs(Arc::clone(&rt.logs))
     .with_remote_scoped(cfg.profile == crate::config::RemoteProfile::Scoped)
+    .with_show_dir(&rt.dirs.data)
     .with_system(system, true);
     let core = match &rt.sextant {
         Some(x) => core
@@ -660,6 +668,15 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
             .map_or(crate::sextant::CardState::Off, |s| s.card_state()),
     );
     status.set_store(opened.summary.records, opened.summary.head_seq);
+    if let Some(p) = ctx.config.portal.as_ref()
+        && let Some(dir) = p.cert_dir.clone()
+    {
+        status.watch_cert(health::CertWatch {
+            dir,
+            hosts: p.hosts.clone(),
+            warn_days: p.cert_warn_days,
+        });
+    }
     let portal_auth = crate::portal::open_auth(&ctx.config, data);
     let rt = Runtime {
         tron: Arc::new(tron),
@@ -681,7 +698,10 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
     signals::notify_ready();
     logging::info("ready", &[]);
 
-    while !shutdown.sleep(Duration::from_secs(3600)) {}
+    log_cert(&rt.status);
+    while !shutdown.sleep(Duration::from_secs(3600)) {
+        log_cert(&rt.status);
+    }
 
     signals::notify_stopping();
     logging::info("stopping", &[]);
@@ -726,5 +746,19 @@ impl Exporter for DirExporter {
         crate::archive::export_to(&self.0, out)
             .map(|s| crate::archive::summary_json(&s))
             .map_err(|e| e.to_string())
+    }
+}
+
+/// Put the Portal certificate's state in the service log when it is not fine
+/// (at start and then hourly), so a failing renewal is seen before it bites.
+fn log_cert(status: &Status) {
+    if let Some(c) = status.cert_health()
+        && c.state.is_bad()
+    {
+        let days = c.days_left.map_or("unknown".to_string(), |d| d.to_string());
+        logging::warn(
+            "the Portal certificate needs attention",
+            &[("state", c.state.as_str()), ("days_left", &days)],
+        );
     }
 }

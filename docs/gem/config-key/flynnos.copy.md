@@ -2,7 +2,7 @@
 id: flynnos.copy
 kind: config-key
 summary: flynnos config key `copy`
-spec_hash: f479db79a4939161
+spec_hash: ce11c29f905feb8d
 ---
 
 # flynnos.copy
@@ -19,6 +19,7 @@ The nightly copy's settings, one table: `[copy]`, with `[machine.NAME.copy]` lai
 - `switch_marker`: set once at the switch, `m:<number>`.
 - `deploy_key_path`, `known_hosts_path`: the paths of the deploy key and the pinned known_hosts. Only paths: the key itself is never written here.
 - `sea_ticket`: the standing ticket that gets a comment when a run fails.
+- `plugin_connector_url`: the `https` URL of the remote MCP endpoint that the plugin `flynnos-copy plugin-render` writes into its connector entry (`.mcp.json`). Empty by default and never in code: with it unset, `plugin-render` refuses. A plain host, optional port and path; no user info, query or fragment.
 
 ```toml
 [copy]

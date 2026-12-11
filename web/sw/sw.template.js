@@ -11,9 +11,10 @@
 //     good answer it reads /build.json and, if that build id is not this
 //     worker's, asks the browser to fetch the newer worker.
 //   - hashed files and icons: from the cache.
-//   - never touches /api/, /events or /trial/ (the browser handles those, so
-//     no data is ever cached and the trial app is not intercepted), and
-//     nothing that is not a same-origin GET.
+//   - never touches /api/, /events, /trial/ or /approve/ (the browser handles
+//     those, so no data is ever cached, the trial app is not intercepted, and
+//     the approval page always runs under the page rules the server sends
+//     for it, never a cached copy), and nothing that is not a same-origin GET.
 /* global __PRECACHE__ */
 const BUILD = '__BUILD_ID__';
 const FILES = __PRECACHE__;
@@ -25,7 +26,9 @@ const skipped = (p) =>
   p.startsWith('/api/') ||
   p === '/events' ||
   p === '/trial' ||
-  p.startsWith('/trial/');
+  p.startsWith('/trial/') ||
+  p === '/approve' ||
+  p.startsWith('/approve/');
 
 self.addEventListener('install', (event) => {
   event.waitUntil(

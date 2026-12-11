@@ -132,6 +132,7 @@ pub fn catalog() -> Vec<ToolDef> {
                 "view":{"type":"string","enum":["summary","work","full","history"]},
                 "fields":{"type":"array","items":{"type":"string"},"maxItems":20,"description":"Limit the fields object to these names."},
                 "seen":{"type":"boolean"},
+                "show":{"type":"boolean","description":"One item id: also put it on Flynn's open Portal screen."},
                 "max_bytes": max_bytes(),
                 "cost_hint":{"type":"boolean"}
             }), vec!["ids"]),
@@ -164,7 +165,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "apply",
             title: "Apply a plan (all or nothing)",
-            description: "Commits a plan_id from plan, every op in it (up to 200, many items) all or nothing, in one ledger batch under one idempotency_key. If anything the plan read changed since, nothing is written and you get a conflict with the current state as JSON, who changed it, and a ready re-plan when it is safe. Retries are safe with the same idempotency_key. Example: {\"plan_id\":\"pl-4101\",\"idempotency_key\":\"k-3f9c2a77\"}. Capture without a plan: ops (merge-safe: capture, tag/untag by id, only comments, or only mark_seen; read-only device ops; up to 200) instead of plan_id: {\"ops\":[{\"op\":\"capture\",\"subject\":\"Shed light\"}],\"idempotency_key\":\"k-cap-7a1e\"}. Also one guarded inline update: op update with id, expected_version, set, in one call.".into(),
+            description: "Commits a plan_id from plan, every op in it (up to 200) all or nothing, in one ledger batch under one idempotency_key. If anything the plan read changed since, nothing is written and you get a conflict with the current state, who changed it, and a re-plan when safe. Same key retries safely. Example without a plan: ops (merge-safe: capture, tag/untag by id, only comments, or only mark_seen; read-only device ops; up to 200) instead of plan_id: {\"ops\":[{\"op\":\"capture\",\"subject\":\"Shed light\"}],\"idempotency_key\":\"k-cap-7a1e\"}. One guarded inline update: op update with id, expected_version, set. Relayed words: ops [{\"op\":\"confirm_words\",\"id\":\"F-58\"}] alone in its call asks your client a yes/no form; yes labels them relayed_form_yes (not owner proof).".into(),
             schema: obj(json!({"plan_id":{"type":"string"},"ops":{"type":"array","items":{"type":"object"},"minItems":1,"maxItems":200},"claim":{"type":"object"},"release_after":{"type":"boolean"},"idempotency_key": key_prop()}), vec!["idempotency_key"]),
             read_only: false, destructive: true, idempotent: true, write: true, always_load: true,
         },
