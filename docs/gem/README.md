@@ -41,7 +41,7 @@ ELI5, examples, the why.
 
 ## Combined pages for people (F-042)
 
-The per-thing pages are for CI checks and agent lookups. For people, `cargo xtask gem-combine` builds one page per screen from the ui-action pages, with one fixed template, into `docs/gem/screens/<screen>.md` (`tickets`, `logs`, `gem`, and `ui` for the keys that work everywhere). They are committed (readable on GitHub), embedded in the ARCADE build like every page (`cargo xtask gem-files`), and `get @gem` serves them as kind `screens`.
+The per-thing pages are for CI checks and agent lookups. For people, `cargo xtask gem-combine` builds one page per screen from the ui-action pages, with one fixed template, into `docs/gem/screens/<screen>.md` (`tickets`, `logs`, `gem`, and `ui` for the keys that work everywhere). They are committed (readable on GitHub), embedded in the ARCADE build like every page (the `flynnos-gem-pages` crate lists `docs/gem` at build time, nothing to regenerate), and `get @gem` serves them as kind `screens`.
 
 - **Do not edit them.** Edit the ui-action pages and run `cargo xtask gem-combine`; `cargo xtask gem-combine --check` and `gem-check pr` (so CI) fail when one is stale.
 - **Every `ui-action` page needs a `group:` line** in its front matter: one of `move`, `open`, `create`, `change`, `filter`, `questions`, `finish`, `global` (shown as Move, Open & read, Create, Change, Filter & views, Questions, Finish, Global, in that order on every screen). `gem-check` fails a page without one. The list is `flynnos_ui_core::gem::groups`, shared with the viewer, where a letter on a key page jumps to the group.
@@ -84,7 +84,7 @@ Honest limits:
 4. `cargo run -p gem-check -- --stamp <kind/id>` rewrites the `spec_hash` to match the code. It refuses a stub and a page whose text equals `origin/main`'s (use `--text-unchanged "why"` if the change truly needs no doc change). Do this after editing the text, never instead of it.
    A spec change that touches every page of one kind (say a new optional property on all tools) needs one command, not one per page: `cargo run -p gem-check -- --stamp-kind mcp-tool [--text-unchanged "why"]` restamps every stale page of that kind with the same refusals; pages already current are left alone.
 5. A removed thing: delete its page (the nightly audit lists orphans).
-6. Changed a ui-action page or its group? `cargo xtask gem-combine`, then `cargo xtask gem-files` if pages were added or removed.
+6. Changed a ui-action page or its group? `cargo xtask gem-combine`. (Added or removed pages need no list: the `flynnos-gem-pages` build script reads the folder.)
 
 ## Changing the checker needs Flynn's review
 

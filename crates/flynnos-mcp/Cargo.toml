@@ -27,6 +27,8 @@ dev-tools = []
 
 [dependencies]
 flynnos-items = { path = "../flynnos-items" }
+# The GEM pages of docs/gem, listed by that crate's build script (FT-484).
+flynnos-gem-pages = { path = "../flynnos-gem-pages" }
 # The kernel: the only writer. Every write tool is a call to it.
 flynnos-tron = { path = "../flynnos-tron" }
 # The tickets plugin, registered by default.

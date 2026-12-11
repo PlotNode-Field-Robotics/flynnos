@@ -23,7 +23,6 @@ pub mod devices;
 pub mod forms;
 pub mod gate;
 pub mod gem;
-mod gem_files;
 pub mod gem_pages;
 pub mod hub;
 pub mod keyid;

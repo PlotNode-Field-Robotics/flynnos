@@ -1,6 +1,6 @@
 //! The Portal's Help screen, daemon side: the GEM pages.
 //!
-//! The pages are the ones compiled into `flynnos-mcp` (`gem_files.rs`, the
+//! The pages are the ones compiled into `flynnos-mcp` (the `flynnos-gem-pages` crate, the
 //! files of `docs/gem`), the same data `get @gem` serves, so nothing is read
 //! from disk when a request arrives and a client never names a path: it names
 //! a kind and a page, and those are looked up in the compiled list.
