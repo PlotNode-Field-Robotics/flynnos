@@ -4,5 +4,6 @@
   "order": 200,
   "component": "Index",
   "under": "more",
-  "show": "refused"
+  "show": "refused",
+  "title": "All screens"
 }

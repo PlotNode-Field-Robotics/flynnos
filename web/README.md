@@ -9,7 +9,7 @@ Rust stays the authority for data, rules, search and file parsing. The browser u
 ## Layout
 
 - `src/styles/tokens.css`: the whole look as design tokens (ink `#0E1014`, cyan live, amber needs you, green up, red down; system font stack, 13.5 to 17 px). Components use these names only.
-- `src/lib/`: the shell (floating glass sidebar on a desktop, bottom bar on a phone, detail as a sheet), the router (view and sheet live in the URL), the build-id "update ready" check, the `/events` client and the hand-written API types (`types.ts`, matching `crates/flynnos-portal-api`).
+- `src/lib/`: the shell (FT-541, laid out like Home Assistant: a side menu docked at the left from 870 px, open wide or a 56 px icon rail, and a drawer below that; a 56 px top bar on every screen; detail as a sheet; the menu entries come from the `menu` field of each screen file, `lib/menu.ts`), the router (view and sheet live in the URL), the build-id "update ready" check, the `/events` client and the hand-written API types (`types.ts`, matching `crates/flynnos-portal-api`).
 - `src/views/`: SignIn (`/signin`, passkey, discoverable), Enrol (`/enrol`, reads the link from the `#` part, clears it, sends it only in the enrol call bodies), Security (`/security`: passkeys, sessions, agent tokens, revoke with a fresh Face ID check, sign out, sign out everywhere), and the shells Home, Search, Capture, Assets, More. No fake data or motion: empty states say why they are empty (RL-16).
 - `src/views/Approve.svelte` (`/approve/<id>`, Portal stage 11): the physical OK page. It shows an agent-proposed power change as the plan's own operations (from the server's stored record), the agent's summary and safety case beside them, and approves or denies with a fresh Face ID check over that decision's challenge (`src/lib/approvals.ts`). Only the session bound with `sudo flynnosd owner approval-device` (the iPhone) can open it. It runs under its own page rules (`(approve_csp)` in the Caddyfile: no worker) and the service worker never answers for it. `src/lib/needs.svelte.ts` drives the "1 thing needs you" link on every screen.
 - `src/lib/actions.svelte.ts`, `Toolbar.svelte`, `Palette.svelte`, `globalActions.ts`: the touch-first pattern. An action declares its shortcut and its visible touch control in one place; `e2e/touch.phone.spec.ts` enumerates them at a phone viewport. Read [`STYLE.md`](STYLE.md) ("Touch first") before adding a screen.
@@ -20,7 +20,7 @@ Rust stays the authority for data, rules, search and file parsing. The browser u
 
 ## Rules the page lives under
 
-The CSP in `deploy/caddy/Caddyfile.template` allows scripts, styles, images, workers and requests from this origin only. So: no inline `<script>`, no `style="..."` attributes (use classes; setting `element.style` from code is fine), no remote fonts, icons or scripts, no `{@html}`. `backdrop-filter` is used on three fixed surfaces only (sidebar, bottom bar, sheet), with a solid fallback. `prefers-reduced-motion` stops all decorative animation.
+The CSP in `deploy/caddy/Caddyfile.template` allows scripts, styles, images, workers and requests from this origin only. So: no inline `<script>`, no `style="..."` attributes (use classes; setting `element.style` from code is fine), no remote fonts, icons or scripts, no `{@html}`. `backdrop-filter` is used on three fixed surfaces only (side menu, top bar, sheet), with a solid fallback. `prefers-reduced-motion` stops all decorative animation.
 
 ## Commands
 

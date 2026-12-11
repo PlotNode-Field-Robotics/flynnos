@@ -6,5 +6,11 @@
   "hint": "Who changed what, and undo a change",
   "component": "Changes",
   "under": "more",
-  "show": "refused"
+  "show": "refused",
+  "menu": {
+    "key": "changes",
+    "icon": "changes",
+    "group": "more",
+    "order": 60
+  }
 }

@@ -620,6 +620,11 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
         "Approve a power change: the exact change from the plan, the agent's words beside it, approve or deny with Face ID on the iPhone set up for approvals",
     ),
     (
+        "notes",
+        "/notes",
+        "Notes: a placeholder in the side menu that says notes come in stage 4, with nothing made up on it",
+    ),
+    (
         "index",
         "/index",
         "All screens: every screen as a plain card, built from the router's list, and the start page for this device",

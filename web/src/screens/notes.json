@@ -1,0 +1,15 @@
+{
+  "id": "notes",
+  "path": "/notes",
+  "order": 35,
+  "label": "Notes",
+  "hint": "Coming in stage 4",
+  "component": "Notes",
+  "show": "refused",
+  "menu": {
+    "key": "notes",
+    "icon": "notes",
+    "group": "main",
+    "order": 50
+  }
+}

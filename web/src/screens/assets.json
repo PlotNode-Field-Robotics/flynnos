@@ -5,5 +5,11 @@
   "label": "Assets",
   "hint": "Your records",
   "component": "Assets",
-  "show": "allowed"
+  "show": "allowed",
+  "menu": {
+    "key": "assets",
+    "icon": "assets",
+    "group": "more",
+    "order": 30
+  }
 }

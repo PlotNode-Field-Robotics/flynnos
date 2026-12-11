@@ -5,5 +5,11 @@
   "label": "More",
   "hint": "Build, install and appearance",
   "component": "More",
-  "show": "refused"
+  "show": "refused",
+  "menu": {
+    "key": "more",
+    "icon": "more",
+    "group": "more",
+    "order": 90
+  }
 }

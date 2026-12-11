@@ -5,5 +5,11 @@
   "label": "Home",
   "hint": "What changed and how things are",
   "component": "Home",
-  "show": "allowed"
+  "show": "allowed",
+  "menu": {
+    "key": "home",
+    "icon": "home",
+    "group": "main",
+    "order": 10
+  }
 }

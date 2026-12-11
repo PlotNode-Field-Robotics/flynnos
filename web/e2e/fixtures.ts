@@ -59,3 +59,22 @@ export async function openShell(page: Page, path = '/', over: Partial<MockState>
   await expect(page.getByRole('main')).toBeVisible();
   return state;
 }
+
+/** Below this width the side menu is a drawer behind the top bar's menu button (lib/shell.svelte.ts). */
+export const DRAWER_BELOW = 870;
+
+/**
+ * The side menu, ready to use: on a big screen the docked one; on a phone the
+ * drawer, opened with the top bar's menu button.
+ */
+export async function openMenu(page: Page) {
+  if ((page.viewportSize()?.width ?? 0) < DRAWER_BELOW) {
+    await page.getByRole('button', { name: 'Open menu' }).click();
+    const nav = page.getByRole('dialog', { name: 'Menu' }).getByRole('navigation', { name: 'Main', exact: true });
+    await expect(nav).toBeVisible();
+    return nav;
+  }
+  const nav = page.getByRole('navigation', { name: 'Main', exact: true });
+  await expect(nav).toBeVisible();
+  return nav;
+}

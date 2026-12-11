@@ -3,5 +3,6 @@
   "path": "/approve/<id>",
   "order": 190,
   "component": "Approve",
-  "show": "own-rule"
+  "show": "own-rule",
+  "title": "Approve"
 }

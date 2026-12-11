@@ -17,7 +17,7 @@
 //! * `/i/<ID>` with a strict id (`[A-Z]{1,3}-[0-9]{1,12}`).
 //!
 //! Refused always: the router's paths in [`REFUSED`] (sign-in, enrol,
-//! security, capture, the More menu, the extension authorize page, the index, review and the not-yet-decided work, loops and decisions screens), anything under [`REFUSED_PREFIXES`]
+//! security, capture, the More menu, the extension authorize page, the index, review, the Notes placeholder and the not-yet-decided work, loops and decisions screens), anything under [`REFUSED_PREFIXES`]
 //! (`/approve`, `/approval`: the physical-OK page of stage 11 will live there
 //! and the refusal holds before the page exists), a `sheet=` key, a fragment,
 //! another origin or a scheme, `..` or any dot segment, `//`, a backslash, a
@@ -86,6 +86,10 @@ pub const REFUSED: &[(&str, &str)] = &[
     (
         "/decisions",
         "not allowed yet: a look-only follow of it has not been decided",
+    ),
+    (
+        "/notes",
+        "a placeholder until stage 4: nothing on it to show",
     ),
 ];
 
