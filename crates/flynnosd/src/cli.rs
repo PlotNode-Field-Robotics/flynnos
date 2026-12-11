@@ -60,6 +60,10 @@ commands:
                                   print a one-time Portal enrol link (15 minutes): the first
                                   passkey; --recovery signs out every session and removes the
                                   other passkeys (add --keep-other-passkeys to only add a device)
+    approval-device [<session> | clear]
+                                  the Portal session that may approve power changes (the
+                                  iPhone's): without an argument, list the signed-in sessions
+                                  and the one bound; with a session id, bind it; `clear` unbinds
   version | help
 
 flags:
@@ -147,6 +151,11 @@ pub enum OwnerCmd {
     PortalEnrolLink {
         recovery: bool,
         keep_other_passkeys: bool,
+    },
+    /// `owner approval-device [<session> | clear]`: show, bind or unbind.
+    ApprovalDevice {
+        bind: Option<String>,
+        clear: bool,
     },
     Apply {
         file: PathBuf,
@@ -441,7 +450,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         }
         "owner" => {
             let sub = rest.first().ok_or(
-                "`owner` needs one of: add-category, apply, show, confirm, portal-enrol-link",
+                "`owner` needs one of: add-category, apply, show, confirm, portal-enrol-link, approval-device",
             )?;
             let args = &rest[1..];
             if sub == "portal-enrol-link" {
@@ -461,6 +470,32 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 }
                 ("portal-enrol-link", _) => {
                     return Err("`owner portal-enrol-link` takes no arguments".into());
+                }
+                ("approval-device", []) => Command::Owner(OwnerCmd::ApprovalDevice {
+                    bind: None,
+                    clear: false,
+                }),
+                ("approval-device", [a]) if a == "clear" => {
+                    Command::Owner(OwnerCmd::ApprovalDevice {
+                        bind: None,
+                        clear: true,
+                    })
+                }
+                ("approval-device", [id])
+                    if id.len() <= 64
+                        && !id.is_empty()
+                        && id.bytes().all(|b| b.is_ascii_alphanumeric()) =>
+                {
+                    Command::Owner(OwnerCmd::ApprovalDevice {
+                        bind: Some(id.clone()),
+                        clear: false,
+                    })
+                }
+                ("approval-device", _) => {
+                    return Err(
+                        "`owner approval-device` takes nothing, a session id (from the list it prints), or `clear`"
+                            .into(),
+                    );
                 }
                 ("add-category", [code, label]) => Command::Owner(OwnerCmd::AddCategory {
                     code: code.clone(),
@@ -682,6 +717,33 @@ mod tests {
                 .contains("--recovery")
         );
         assert!(p(&["owner", "portal-enrol-link", "extra"]).is_err());
+        // the approval device: list, bind, unbind
+        assert_eq!(
+            p(&["owner", "approval-device"]).unwrap().command,
+            Command::Owner(OwnerCmd::ApprovalDevice {
+                bind: None,
+                clear: false
+            })
+        );
+        assert_eq!(
+            p(&["owner", "approval-device", "0a0b0c0d0e0f"])
+                .unwrap()
+                .command,
+            Command::Owner(OwnerCmd::ApprovalDevice {
+                bind: Some("0a0b0c0d0e0f".into()),
+                clear: false
+            })
+        );
+        assert_eq!(
+            p(&["owner", "approval-device", "clear"]).unwrap().command,
+            Command::Owner(OwnerCmd::ApprovalDevice {
+                bind: None,
+                clear: true
+            })
+        );
+        assert!(p(&["owner", "approval-device", "a", "b"]).is_err());
+        assert!(p(&["owner", "approval-device", "../x"]).is_err());
+        assert!(p(&["owner", "approval-device", "--recovery"]).is_err());
         // the flags belong to that command alone
         assert!(
             p(&["owner", "apply", "o.json", "--recovery"])

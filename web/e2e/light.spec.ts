@@ -300,7 +300,8 @@ test('a phrase whose part is missing from the page goes to the top of Home', asy
 test('each phrase is a link with a 44px target that goes to its part of the page', async ({ page }) => {
   await open(page, 'needs');
   const links = page.getByTestId('the-line').getByRole('link');
-  expect(await links.count()).toBeGreaterThan(2);
+  // the phrases arrive with the digest and the health strip: wait for them, same bar
+  await expect.poll(() => links.count()).toBeGreaterThan(2);
   for (const l of await links.all()) {
     const box = await l.boundingBox();
     expect(box?.height ?? 0).toBeGreaterThanOrEqual(44);

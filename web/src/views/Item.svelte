@@ -13,6 +13,7 @@
   import {
     fieldText,
     getItem,
+    blobHref,
     blobId,
     guessKind,
     isGuess,
@@ -20,6 +21,7 @@
     markForClaude,
     PROV,
     readable,
+    sizeText,
     WHAT,
     type ItemAttachment,
     type ItemResponse,
@@ -93,12 +95,6 @@
       marking = null;
     }
   }
-
-  function size(n: number): string {
-    if (n < 1024) return `${n} B`;
-    if (n < 1024 * 1024) return `${Math.round(n / 1024)} KB`;
-    return `${(n / (1024 * 1024)).toFixed(1)} MB`;
-  }
 </script>
 
 <div class="page">
@@ -159,11 +155,17 @@
     {#if files.length}
       <section aria-labelledby="h-files">
         <h2 id="h-files">Files</h2>
-        <ul class="rows">
+        <ul class="rows" data-testid="attachments">
           {#each files as a (a.link)}
             <li data-attachment={a.link}>
-              <span class="file">{a.filename}</span>
-              <span class="hint">{a.mime}, {size(a.size)}</span>
+              <!-- the server decides how a file is sent: types it can show are opened in a
+                   new tab (sandboxed), everything else is saved -->
+              {#if a.inline}
+                <a class="file" href={blobHref(a.hash)} target="_blank" rel="noopener noreferrer" data-testid="attachment-open">{a.filename}</a>
+              {:else}
+                <a class="file" href={blobHref(a.hash)} download={a.filename} data-testid="attachment-download">{a.filename}</a>
+              {/if}
+              <span class="hint">{a.inline ? 'Open' : 'Download'}, {a.mime}, {sizeText(a.size)}</span>
               {#if a.caption}<span class="hint">{a.caption}</span>{/if}
               {#if readable(a)}
                 {#if marked}

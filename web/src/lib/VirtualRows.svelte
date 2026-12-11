@@ -23,10 +23,12 @@
     overscan?: number;
     /** The list starts at the top when this changes (another kind, view, filter or search), not when the same rows refresh. */
     resetKey?: string;
+    /** Rows that take the arrow keys (default: all). A row that is only a heading says no, and the arrows step over it. */
+    stop?: (item: T) => boolean;
     header?: Snippet;
     row: Snippet<[T, number]>;
   }
-  let { items, rowHeight, label, layout, itemKey, columns = '1fr', minWidth = 0, overscan = 8, resetKey = '', header, row }: Props = $props();
+  let { items, rowHeight, label, layout, itemKey, columns = '1fr', minWidth = 0, overscan = 8, resetKey = '', stop, header, row }: Props = $props();
 
   let scroller = $state<HTMLDivElement>();
   let scrollTop = $state(0);
@@ -75,6 +77,12 @@
     else return;
     e.preventDefault();
     target = Math.max(0, Math.min(items.length - 1, target));
+    if (stop) {
+      const step = e.key === 'ArrowUp' || e.key === 'End' ? -1 : 1;
+      while (target >= 0 && target < items.length && !stop(items[target] as T)) target += step;
+      // nothing to stop on in that direction: stay
+      if (target < 0 || target >= items.length) return;
+    }
     const top = target * rowHeight;
     const headH = scroller.querySelector<HTMLElement>('[data-head]')?.offsetHeight ?? 0;
     if (top < scroller.scrollTop) scroller.scrollTop = top;

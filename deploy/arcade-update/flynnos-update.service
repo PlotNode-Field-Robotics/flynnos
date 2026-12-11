@@ -1,0 +1,81 @@
+# ARCADE installs new FlynnOS builds by itself: one unattended run of
+# scripts/arcade-update.sh (AUTO=1), started every 5 minutes by
+# flynnos-update.timer. Install steps: deploy/arcade-update/README.md.
+#
+# What a run does: reads SHA256SUMS from the arcade-latest release and stops
+# quietly when that build is installed or listed as failed; otherwise checks
+# that the running install is healthy (locally and through Caddy), downloads,
+# verifies the checksum AND the build attestation (always required here),
+# installs, restarts flynnosd and checks it again locally and through Caddy,
+# rolling back on any failure. One line per install, skip, refusal or
+# rollback goes to the journal:
+#   journalctl --namespace=flynnos -u flynnos-update
+#
+# Why root and not `User=flynn` with sudo: the script installs into
+# /usr/local/bin, flips the web links and restarts flynnosd, so any sudo rule
+# that lets it do that is root anyway, and a NOPASSWD rule for flynn would
+# also hand those commands to every process flynn runs. A root unit has no
+# sudo at all (the script calls the commands directly as root, and refuses to
+# run as root outside AUTO=1), and systemd limits it instead: the whole system
+# read-only except the four folders an update writes, no new privileges, only
+# the capabilities a file install and the running-process check need.
+#
+# The GitHub token: a fine-grained token with NO permissions (it only lets
+# `gh attestation verify` read this public repo's attestations), root-only at
+# /etc/flynnos/secrets/gh-token. systemd hands it to this run alone as a
+# credential; the script gives it to gh only and drops it before running any
+# new binary. The attestation is never optional here: do not add
+# REQUIRE_ATTESTATION=0 (the script refuses it with AUTO=1 anyway).
+#
+# The unit has no [Install] section on purpose: the timer starts it.
+[Unit]
+Description=FlynnOS: install a new ARCADE build (unattended, with rollback)
+Documentation=https://github.com/PlotNode-Field-Robotics/flynnos/tree/main/deploy/arcade-update
+After=network-online.target flynnosd.service caddy.service
+Wants=network-online.target
+ConditionPathExists=/usr/local/sbin/flynnos-arcade-update
+
+[Service]
+Type=oneshot
+User=root
+Environment=AUTO=1
+Environment=HOME=/var/cache/flynnos-update
+# PORTAL_URL=https://<portal host>: the Portal through Caddy, checked before
+# and after every install. Kept on the box, not in this file.
+EnvironmentFile=/etc/flynnos/arcade-update.env
+LoadCredential=gh-token:/etc/flynnos/secrets/gh-token
+ExecStart=/usr/local/sbin/flynnos-arcade-update
+# gh's own config and its attestation trust root cache
+CacheDirectory=flynnos-update
+CacheDirectoryMode=0700
+LogNamespace=flynnos
+# done well before sea-backup (03:17) even when the 03:00 run is slow
+TimeoutStartSec=10min
+UMask=0022
+
+# --- sandbox -----------------------------------------------------------
+# read-only everywhere except what an update writes: the binaries, the
+# pinned libpdfium, the state (build, failed list, lock, log) and the web builds
+ProtectSystem=strict
+ReadWritePaths=/usr/local/bin /usr/local/lib/flynnos /usr/local/share/flynnos /srv/flynnos-portal
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+# file installs into root's folders, and reading /proc/<pid>/exe of flynnosd
+# (another user) to prove it runs the new file
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_SYS_PTRACE
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# systemctl talks to systemd over a unix socket; curl and gh need the network
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

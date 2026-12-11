@@ -1,7 +1,7 @@
 {
   "format": 1,
   "item_path": "/i/{id}",
-  "layouts": ["list", "table"],
+  "layouts": ["list", "table", "calendar", "gallery", "timeline"],
   "columns": [
     {"name": "id", "label": "ID", "type": "text", "sort": true, "filter": false},
     {"name": "title", "label": "Title", "type": "text", "sort": true, "filter": false},
@@ -23,6 +23,14 @@
       "id": "list",
       "label": "List",
       "layout": "list",
+      "columns": ["title", "status", "updated"],
+      "sort": {"column": "updated", "dir": "desc"},
+      "filters": ["status", "tags"]
+    },
+    {
+      "id": "timeline",
+      "label": "Timeline",
+      "layout": "timeline",
       "columns": ["title", "status", "updated"],
       "sort": {"column": "updated", "dir": "desc"},
       "filters": ["status", "tags"]

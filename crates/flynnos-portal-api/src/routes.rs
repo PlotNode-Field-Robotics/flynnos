@@ -9,7 +9,7 @@ use crate::commands::{Commands, NoCommands};
 use crate::envelope::CommandEnvelope;
 use crate::gate::{Access, Gate, with_cookie};
 use crate::guard::HostPolicy;
-use crate::hub::{Entry, Hub, Notice};
+use crate::hub::{Entry, Hub, Notice, Shown};
 use crate::{API_VERSION, EnvelopeError};
 use axum::Router;
 use axum::extract::{Request, State};
@@ -141,12 +141,28 @@ pub struct ApiState {
     pub(crate) tiles: Option<Arc<dyn crate::tiles::TileSource>>,
     /// The registry behind `GET /api/v1/registry` (`None`: 501 after the gate).
     pub(crate) registry: Option<Arc<dyn crate::registry::RegistrySource>>,
+    /// The smart filters behind `GET /api/v1/smart` (`None`: 501 after the gate).
+    pub(crate) smart: Option<Arc<dyn crate::smart::SmartSource>>,
     /// Where Home's digest and health strip come from (`None`: 501 after the gate).
     pub(crate) home: Option<Arc<dyn crate::home::HomeSource>>,
+    /// The recent change sets behind `/api/v1/changes` (`None`: 501 after the gate).
+    pub(crate) changes: Option<Arc<dyn crate::changes::ChangeSource>>,
+    /// The work overview behind `GET /api/v1/work` (`None`: 501 after the gate).
+    pub(crate) work: Option<Arc<dyn crate::work::WorkSource>>,
+    /// Checkpoints and open loops behind `GET /api/v1/loops` (`None`: 501 after the gate).
+    pub(crate) loops: Option<Arc<dyn crate::loops::LoopsSource>>,
+    /// The decision register behind `GET /api/v1/decisions` (`None`: 501 after the gate).
+    pub(crate) decisions: Option<Arc<dyn crate::decisions::DecisionSource>>,
     /// GitHub status from PERISCOPE behind `GET /api/v1/github` (`None`: 501).
     pub(crate) github: Option<Arc<dyn crate::github::GithubSource>>,
     /// One item for `GET /api/v1/items/{id}` (`None`: 501 after the gate).
     pub(crate) items: Option<Arc<dyn crate::item::ItemSource>>,
+    /// Attached files for `GET /api/v1/blob/{hash}` (`None`: 501 after the gate).
+    pub(crate) blobs: Option<Arc<dyn crate::blob::BlobSource>>,
+    /// Slots for downloads in flight (a download holds one until it ends).
+    pub(crate) blob_slots: Arc<Semaphore>,
+    /// The Review stack behind `GET /api/v1/review` (`None`: 501 after the gate).
+    pub(crate) review: Option<Arc<dyn crate::review::ReviewSource>>,
     hub: Arc<Hub>,
     build: BuildInfo,
     streams: Arc<Semaphore>,
@@ -173,9 +189,17 @@ impl ApiState {
             index: None,
             tiles: None,
             registry: None,
+            smart: None,
             home: None,
+            changes: None,
+            work: None,
+            loops: None,
+            decisions: None,
             github: None,
             items: None,
+            blobs: None,
+            blob_slots: Arc::new(Semaphore::new(crate::blob::MAX_BLOB_STREAMS)),
+            review: None,
             hub,
             build,
             streams: Arc::new(Semaphore::new(MAX_STREAMS)),
@@ -222,6 +246,12 @@ impl ApiState {
         self
     }
 
+    /// Where `GET /api/v1/smart` reads the smart filters from.
+    pub fn with_smart(mut self, smart: Arc<dyn crate::smart::SmartSource>) -> ApiState {
+        self.smart = Some(smart);
+        self
+    }
+
     /// Where `GET /api/v1/github` reads PERISCOPE's GitHub status from.
     pub fn with_github(mut self, github: Arc<dyn crate::github::GithubSource>) -> ApiState {
         self.github = Some(github);
@@ -234,9 +264,55 @@ impl ApiState {
         self
     }
 
+    /// Where `/api/v1/changes` reads the recent change sets from.
+    pub fn with_changes(mut self, changes: Arc<dyn crate::changes::ChangeSource>) -> ApiState {
+        self.changes = Some(changes);
+        self
+    }
+
+    /// Where `GET /api/v1/work` reads the work overview from.
+    pub fn with_work(mut self, work: Arc<dyn crate::work::WorkSource>) -> ApiState {
+        self.work = Some(work);
+        self
+    }
+
+    /// Where `GET /api/v1/loops` reads checkpoints and open loops from.
+    pub fn with_loops(mut self, loops: Arc<dyn crate::loops::LoopsSource>) -> ApiState {
+        self.loops = Some(loops);
+        self
+    }
+
+    /// Where `GET /api/v1/decisions` reads the decision register from.
+    pub fn with_decisions(
+        mut self,
+        decisions: Arc<dyn crate::decisions::DecisionSource>,
+    ) -> ApiState {
+        self.decisions = Some(decisions);
+        self
+    }
+
     /// Where `GET /api/v1/items/{id}` reads one item from.
     pub fn with_items(mut self, items: Arc<dyn crate::item::ItemSource>) -> ApiState {
         self.items = Some(items);
+        self
+    }
+
+    /// Where `GET /api/v1/blob/{hash}` reads an attached file from.
+    pub fn with_blobs(mut self, blobs: Arc<dyn crate::blob::BlobSource>) -> ApiState {
+        self.blobs = Some(blobs);
+        self
+    }
+
+    /// How many downloads may stream at once (default 8); the next gets 503.
+    pub fn with_blob_slots(mut self, n: usize) -> ApiState {
+        self.blob_slots = Arc::new(Semaphore::new(n));
+        self
+    }
+
+    /// Where `GET /api/v1/review` reads the Review stack from. The decisions
+    /// themselves run through the command runner ([`Self::with_commands`]).
+    pub fn with_review(mut self, review: Arc<dyn crate::review::ReviewSource>) -> ApiState {
+        self.review = Some(review);
         self
     }
 
@@ -291,14 +367,36 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/tiles", any(crate::tiles::tiles))
         // the registry (stage 5): kinds, fields and views as data
         .route("/api/v1/registry", any(crate::registry::registry))
+        // the smart filters of the Views screen (stage 5)
+        .route("/api/v1/smart", any(crate::smart::smart))
+        .route("/api/v1/smart/{id}", any(crate::smart::smart))
         // Home (stage 3): digest, caught-up mark, health strip
         .route("/api/v1/home/digest", any(crate::home::digest))
         .route("/api/v1/home/caught-up", any(crate::home::caught_up))
         .route("/api/v1/home/health", any(crate::home::health))
+        // recent changes and undo by change set (stage 5)
+        .route("/api/v1/changes", any(crate::changes::list))
+        .route("/api/v1/changes/undo", any(crate::changes::undo))
+        // the work overview (stage 6): same gate, read only
+        .route("/api/v1/work", any(crate::work::work))
+        // checkpoints and open loops per project (stage 6): read only
+        .route("/api/v1/loops", any(crate::loops::loops))
+        // the decision register (stage 6): read only
+        .route("/api/v1/decisions", any(crate::decisions::list))
+        .route("/api/v1/decisions/{id}", any(crate::decisions::detail))
         // GitHub status (stage 6): same gate, read only
         .route("/api/v1/github", any(crate::github::github))
         // the item page (stage 5): one item, same gate, read only
         .route("/api/v1/items/{id}", any(crate::item::item))
+        // an attached file (stage 8): same gate, only what the item page may show
+        .route("/api/v1/blob/{hash}", any(crate::blob::blob))
+        // the Review stack (stage 5): read it, decide on a card
+        .route("/api/v1/review", any(crate::review::stack))
+        .route("/api/v1/review/act", any(crate::review::act))
+        // the physical OK page (stage 11): only the approval device opens,
+        // approves or denies, each with a fresh passkey answer
+        .route("/api/v1/approvals", any(crate::approvals::list))
+        .route("/api/v1/approvals/{id}/{what}", any(crate::approvals::act))
         // the owner step-up (FT-466): a fresh passkey for one planned action
         .route("/api/v1/owner/begin", any(crate::owner::begin))
         .route("/api/v1/owner/finish", any(crate::owner::finish))
@@ -306,6 +404,9 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/items/{id}/read-me", any(crate::read_me::read_me))
         .route("/api/v1", any(gated_unknown))
         .route("/api/v1/{*rest}", any(api_rest))
+        // the browser extension's door (F-064.5): bearer token only
+        .route("/api/ext/v1/token", any(crate::ext_routes::token))
+        .route("/api/ext/v1/{*rest}", any(crate::ext_routes::api))
         .route("/events", get(events))
         .fallback(not_found)
         .layer(axum::middleware::from_fn_with_state(
@@ -454,7 +555,15 @@ fn resync(head: u64) -> Event {
         .data(json!({"seq": head}).to_string())
 }
 
-/// `GET /events`: the change stream.
+/// A show (FT-283) has no event id: the id a client resumes from stays the
+/// ledger seq of the last change it saw.
+fn show_event(s: &Shown) -> Event {
+    Event::default()
+        .event("show")
+        .data(json!({"path": s.path, "label": s.label, "seq": s.seq}).to_string())
+}
+
+/// `GET /events`: the change stream, and shows (FT-283).
 async fn events(State(s): State<ApiState>, headers: HeaderMap) -> Response {
     let access = match admit(&s, &headers).await {
         Ok(a) => a,
@@ -485,6 +594,7 @@ async fn events(State(s): State<ApiState>, headers: HeaderMap) -> Response {
             .unwrap_or(u64::MAX)
     });
     let (backlog, rx, skip) = s.hub.subscribe(last);
+    let shows = s.hub.subscribe_show();
     let (tx, out) = mpsc::channel::<Result<Event, Infallible>>(16);
     let hub = Arc::clone(&s.hub);
     let (stop, life) = (s.stop.clone(), s.stream_life);
@@ -496,7 +606,7 @@ async fn events(State(s): State<ApiState>, headers: HeaderMap) -> Response {
     tokio::spawn(async move {
         let _permit = permit;
         let _slot = slot;
-        pump(hub, backlog, rx, skip, tx, stop, life, recheck).await;
+        pump(hub, backlog, rx, skip, shows, tx, stop, life, recheck).await;
     });
     let sse = Sse::new(ReceiverStream::new(out))
         .keep_alive(KeepAlive::new().interval(s.heartbeat).text("heartbeat"));
@@ -528,6 +638,7 @@ async fn pump(
     backlog: crate::hub::Backlog,
     mut rx: broadcast::Receiver<Entry>,
     skip: u64,
+    (replay, mut show_rx): (Option<Shown>, broadcast::Receiver<Shown>),
     tx: mpsc::Sender<Result<Event, Infallible>>,
     stop: CancellationToken,
     life: Duration,
@@ -543,6 +654,14 @@ async fn pump(
                 return;
             }
         }
+    }
+    // the last show, when it is fresh: a tab that opens (or reconnects) just
+    // after Claude showed something still gets it; the browser acts on one
+    // seq once
+    if let Some(s) = replay
+        && !send(&tx, show_event(&s)).await
+    {
+        return;
     }
     let end = tokio::time::sleep(life);
     tokio::pin!(end);
@@ -561,6 +680,12 @@ async fn pump(
                 Ok(e) => send(&tx, changed(&e.notice)).await,
                 // fell behind the live buffer: the client refetches everything
                 Err(broadcast::error::RecvError::Lagged(_)) => send(&tx, resync(hub.head())).await,
+                Err(broadcast::error::RecvError::Closed) => return,
+            },
+            r = show_rx.recv() => match r {
+                Ok(s) => send(&tx, show_event(&s)).await,
+                // a missed show is just missed: nothing to refetch
+                Err(broadcast::error::RecvError::Lagged(_)) => true,
                 Err(broadcast::error::RecvError::Closed) => return,
             },
         };
@@ -763,6 +888,47 @@ mod tests {
         hub.publish("FT", "FT-2", 13);
         let got = read_until(&mut body, "id: 13").await;
         assert!(got.contains("FT-2"), "{got}");
+    }
+
+    #[tokio::test]
+    async fn a_show_is_its_own_event_with_no_id_and_a_new_stream_gets_it_once() {
+        use crate::show::ShowRequest;
+        let rig = Rig::new();
+        let hub = Arc::new(Hub::new(10));
+        let app = router(rig.state_with_hub(Arc::clone(&hub)));
+        let c = rig.first_session(&app, &phone()).await;
+        let r = app.clone().oneshot(get_events(&c)).await.unwrap();
+        let mut body = r.into_body();
+        hub.publish("FT", "FT-1", 11);
+        let got = read_until(&mut body, "id: 11").await;
+        assert!(!got.contains("event: show"), "{got}");
+        let req = ShowRequest::new("/i/FT-1", "Pump \"A\"\n<b>").unwrap();
+        hub.show(&req, 5_000);
+        let got = read_until(&mut body, "\"seq\":5000").await;
+        assert!(got.contains("event: show"), "{got}");
+        assert!(
+            got.contains(r#"{"label":"Pump \"A\" <b>","path":"/i/FT-1","seq":5000}"#),
+            "{got}"
+        );
+        // no id: the id a client resumes from stays the ledger seq
+        assert!(!got.contains("id:"), "{got}");
+        assert!(!got.contains("event: changed"), "{got}");
+        assert_eq!(hub.head(), 11);
+        // a stream that starts now (up to date with the ledger) still gets
+        // the fresh last show, after its backlog
+        let req = srq("GET", "/events")
+            .header("cookie", &c)
+            .header("last-event-id", "11")
+            .body(Body::empty())
+            .unwrap();
+        let mut body = app.clone().oneshot(req).await.unwrap().into_body();
+        let got = read_until(&mut body, "\"seq\":5000").await;
+        assert!(got.contains("event: show"), "{got}");
+        assert!(!got.contains("event: changed"), "{got}");
+        // and only once: the next thing on it is the next change
+        hub.publish("FT", "FT-2", 12);
+        let got = read_until(&mut body, "id: 12").await;
+        assert!(!got.contains("event: show"), "{got}");
     }
 
     #[tokio::test]
