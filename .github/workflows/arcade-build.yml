@@ -270,11 +270,15 @@ jobs:
           test "$id" = "${GITHUB_SHA::12}"
           test -f dist/index.html
 
-      - name: Shell tests on the build that ships (a CSP violation stops the release)
+      # The full browser suite (Chromium and WebKit, desktop and phone) already
+      # passed in the merge queue on this exact commit; nothing reaches main
+      # without it. Here only a smoke run proves the build that ships loads
+      # with the real security headers (a CSP violation fails any test).
+      - name: Shell smoke on the build that ships (a CSP violation stops the release)
         working-directory: web
         run: |
-          npx playwright install --with-deps chromium webkit
-          npx playwright test
+          npx playwright install --with-deps chromium
+          npx playwright test e2e/shell.spec.ts --project=chromium-1440
 
       - name: Package
         env:
