@@ -75,11 +75,18 @@ async function probeOne(page: Page, id: string): Promise<Probe> {
   await loc.scrollIntoViewIfNeeded();
   const box = await loc.boundingBox();
   const info = await loc.evaluate((el) => {
-    const r = el.getBoundingClientRect();
-    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    const at = () => {
+      const r = el.getBoundingClientRect();
+      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      return !!hit && (hit === el || el.contains(hit));
+    };
+    // A control already inside the viewport is not scrolled, even when it sits
+    // under the fixed bottom bar. A person scrolls it into the middle; so do
+    // we, once. A control that stays covered there (page end, no room) fails.
+    if (!at()) el.scrollIntoView({ block: 'center' });
     return {
       name: (el.getAttribute('aria-label') ?? el.textContent ?? '').trim(),
-      reachable: !!hit && (hit === el || el.contains(hit)),
+      reachable: at(),
     };
   });
   return { found: true, width: box?.width ?? 0, height: box?.height ?? 0, ...info };

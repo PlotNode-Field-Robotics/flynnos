@@ -14,7 +14,7 @@
 import type { ShowNotice } from './types';
 
 export const FOLLOW_SCREENS = ['/', '/search', '/assets', '/github', '/views'] as const;
-export const FOLLOW_REFUSED = ['/signin', '/enrol', '/security', '/capture', '/more'] as const;
+export const FOLLOW_REFUSED = ['/signin', '/enrol', '/security', '/capture', '/more', '/ext/authorize', '/index', '/review', '/work', '/loops', '/decisions'] as const;
 export const FOLLOW_REFUSED_PREFIXES = ['/approve', '/approval'] as const;
 export const VIEWS_KEYS = ['kind', 'view', 'sort', 'dir', 'q', 'month'] as const;
 

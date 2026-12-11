@@ -40,8 +40,10 @@ use std::collections::BTreeSet;
 /// The presentation data shipped in the binary.
 pub const DATA: &str = include_str!("../data/registry.json");
 
-/// The layouts the page can draw. The data may list fewer, never more.
-pub const LAYOUTS: [&str; 2] = ["list", "table"];
+/// The layouts the page can draw. The data may list fewer, never more. (The
+/// board is the page's own layout for a kind with a status list, not a view
+/// the registry names, so it is not here.)
+pub const LAYOUTS: [&str; 5] = ["list", "table", "calendar", "gallery", "timeline"];
 /// The accent names the page maps onto its design tokens.
 pub const ACCENTS: [&str; 5] = ["live", "needs", "up", "down", "plain"];
 
@@ -462,7 +464,7 @@ mod tests {
         // a kind the data does not name still gets the generic views
         let any_generic = kinds
             .iter()
-            .any(|k| k["views"].as_array().unwrap().len() == 2 && k["accent"] == "plain");
+            .any(|k| k["views"].as_array().unwrap().len() == 3 && k["accent"] == "plain");
         assert!(any_generic);
         assert!(doc["version"].as_str().unwrap().len() > 8);
     }
@@ -561,6 +563,82 @@ mod tests {
         );
         // a person kind cannot be given a look either
         refuse("\"idea\": {", "\"person\": {", "person");
+    }
+
+    /// The shipped data with `layout` given to a view of the task kind.
+    fn with_task_view(layout: &str) -> String {
+        let mut data: Value = serde_json::from_str(DATA).unwrap();
+        let view = |id: &str| {
+            json!({
+                "id": id, "label": id, "layout": layout,
+                "columns": ["title", "status", "updated"],
+                "sort": {"column": "updated", "dir": "desc"},
+                "filters": ["status"]
+            })
+        };
+        data["kinds"]["task"]["views"] = json!([view("one")]);
+        data["kinds"]["task"]["default_view"] = json!("one");
+        data.to_string()
+    }
+
+    #[test]
+    fn the_calendar_gallery_and_timeline_layouts_are_accepted() {
+        let schema = real();
+        for layout in ["calendar", "gallery", "timeline", "list", "table"] {
+            let r = StoreRegistry::from_data(&*schema, &with_task_view(layout))
+                .unwrap_or_else(|e| panic!("{layout} refused: {e}"));
+            let doc = r.view();
+            let task = doc["kinds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|k| k["name"] == "task")
+                .unwrap();
+            assert_eq!(task["views"][0]["layout"], layout);
+        }
+        // the shipped data says it draws all of them, and gives every kind a timeline
+        let doc = StoreRegistry::new(&*schema).unwrap().view();
+        let listed: Vec<&str> = doc["layouts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l.as_str().unwrap())
+            .collect();
+        assert_eq!(listed, LAYOUTS);
+        for k in doc["kinds"].as_array().unwrap() {
+            assert!(
+                k["views"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v["id"] == "timeline" && v["layout"] == "timeline"),
+                "no timeline for {}",
+                k["name"]
+            );
+        }
+    }
+
+    #[test]
+    fn a_layout_the_page_cannot_draw_is_still_refused() {
+        let schema = real();
+        // in a view (the board is the page's own, a map is not built at all)
+        for layout in ["map", "board", "Calendar", ""] {
+            let e = StoreRegistry::from_data(&*schema, &with_task_view(layout))
+                .err()
+                .unwrap_or_else(|| panic!("layout {layout:?} was accepted"));
+            assert!(
+                e.contains("not one the page draws") || e.contains("layout"),
+                "{layout:?}: {e}"
+            );
+        }
+        // and in the list of layouts the data says it draws
+        let bad = DATA.replacen("\"timeline\"]", "\"timeline\", \"map\"]", 1);
+        assert_ne!(bad, DATA);
+        let e = StoreRegistry::from_data(&*schema, &bad).err().unwrap();
+        assert!(
+            e.contains("\"map\"") && e.contains("not one the page draws"),
+            "{e}"
+        );
     }
 
     /// A tiny schema with a sensitive field, a person kind and a plain kind.

@@ -45,6 +45,14 @@ export function registerGlobalActions(): () => void {
       run: () => navigate('security'),
     },
     {
+      id: 'nav.index',
+      label: 'Go to All screens',
+      shortcut: 'g i',
+      // More > All screens, and the palette
+      touch: 'palette',
+      run: () => navigate('index'),
+    },
+    {
       id: 'nav.review',
       label: 'Go to Review',
       shortcut: 'g r',

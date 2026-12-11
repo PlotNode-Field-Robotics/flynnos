@@ -38,7 +38,7 @@ Fields and examples are in [reference.md](reference.md).
 
 When a reply names a record, give its permanent address: `<portal origin>/i/<ID>`, for example `<portal origin>/i/FT-12`.
 
-- The **portal origin** is the one the owner configured; the brief or the cockpit supplies it. Copy it from there.
+- The **portal origin** is the one the owner configured; `get` returns the full address as each item's `url`; copy it from there.
 - If you do not have the origin, give the **id only** (`FT-12`). Never invent or guess a host.
 - Never put a token, session id, cookie or one-time link in a URL.
 - Approval pages are linked only by the approval flow itself; never write one by hand.

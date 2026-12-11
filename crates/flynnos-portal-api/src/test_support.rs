@@ -24,6 +24,8 @@ pub(crate) const ORIGIN: &str = "https://portal.example.test";
 pub(crate) const T0: i64 = 1_800_000_000_000;
 pub(crate) const LISTEN_PORT: u16 = 8791;
 pub(crate) const COOKIE: &str = "__Host-session";
+/// A made-up extension id the rig registers (32 letters a to p).
+pub(crate) const EXT_ID: &str = "abcdefghijklmnopabcdefghijklmnop";
 
 pub(crate) struct Rig {
     pub auth: Arc<PortalAuth>,
@@ -131,7 +133,7 @@ pub(crate) fn laptop() -> Authenticator {
     Authenticator::es256(b"laptop-credential-id-0002")
 }
 
-fn assertion_json(challenge_id: &str, x: &Assertion) -> Value {
+pub(crate) fn assertion_json(challenge_id: &str, x: &Assertion) -> Value {
     json!({
         "challenge_id": challenge_id,
         "credential_id": b64::encode(&x.credential_id),
@@ -141,7 +143,7 @@ fn assertion_json(challenge_id: &str, x: &Assertion) -> Value {
     })
 }
 
-fn challenge_of(options: &Value) -> Vec<u8> {
+pub(crate) fn challenge_of(options: &Value) -> Vec<u8> {
     b64::decode(options["publicKey"]["challenge"].as_str().unwrap()).unwrap()
 }
 
@@ -162,13 +164,16 @@ impl Rig {
         let clock = Arc::new(AtomicI64::new(T0));
         let audit = Arc::new(Mutex::new(Vec::new()));
         let (c2, a2) = (Arc::clone(&clock), Arc::clone(&audit));
-        let auth = Arc::new(PortalAuth::new(
-            auth_dir.clone(),
-            cfg,
-            Arc::new(CounterRng::default()),
-            Arc::new(move || c2.load(Ordering::SeqCst)),
-            Arc::new(move |e: &str, d: &str| a2.lock().unwrap().push(format!("{e} {d}"))),
-        ));
+        let auth = Arc::new(
+            PortalAuth::new(
+                auth_dir.clone(),
+                cfg,
+                Arc::new(CounterRng::default()),
+                Arc::new(move || c2.load(Ordering::SeqCst)),
+                Arc::new(move |e: &str, d: &str| a2.lock().unwrap().push(format!("{e} {d}"))),
+            )
+            .with_extensions(vec![EXT_ID.to_string()]),
+        );
         Rig {
             auth,
             clock,

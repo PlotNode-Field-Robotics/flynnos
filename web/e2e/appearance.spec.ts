@@ -6,7 +6,7 @@ import { mockApi, newState } from './mockapi';
 // violation (fixtures.ts) fails any of these tests, which is how the "no
 // inline script" rule is checked.
 
-const SCREENS = ['/', '/search', '/capture', '/assets', '/more', '/security'];
+const SCREENS = ['/', '/search', '/capture', '/assets', '/more', '/security', '/index'];
 const THEME_BG: Record<string, string> = {
   'field-kit': 'rgb(14, 16, 20)',
   'amber-bbs': 'rgb(12, 8, 3)',
