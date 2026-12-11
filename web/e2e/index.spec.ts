@@ -16,6 +16,7 @@ const NAMES = [
   'Decisions',
   'Checkpoints and open loops',
   'GitHub',
+  'Help',
   'Review',
   'Views',
 ];

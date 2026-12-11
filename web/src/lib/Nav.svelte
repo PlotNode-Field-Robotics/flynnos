@@ -26,7 +26,8 @@
       route.view === 'changes' ||
       route.view === 'index' ||
       route.view === 'views' ||
-      route.view === 'github'
+      route.view === 'github' ||
+      route.view === 'help'
       ? 'more'
       : route.view,
   );

@@ -491,6 +491,8 @@ pub fn start(
     state = state.with_github(Arc::new(crate::portal_github::GithubView::new(
         rt.config.sextant.periscope_state.clone(),
     )));
+    // the help pages: compiled in, read only
+    state = state.with_gem(Arc::new(crate::portal_gem::GemView));
     // sign-in, when a host names it; otherwise DenyAll stays the gate
     if let Some(auth) = rt.portal_auth.as_ref() {
         state = state

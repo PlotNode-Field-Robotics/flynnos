@@ -56,6 +56,8 @@ export interface MockState {
   /** The body and status GET /github answers with. */
   github: unknown;
   githubStatus: number;
+  /** The help pages GET /gem lists and GET /gem/<kind>/<name> reads (synthetic). */
+  gem: { kind: string; slug: string; id: string; summary: string; stub: boolean; body: string }[];
   /** What /api/v1/home answers (synthetic data). */
   home: HomeMock;
   /** What GET /work answers: the body, or `fail` for a 500 (synthetic data). */
@@ -503,6 +505,11 @@ export function newState(over: Partial<MockState> = {}): MockState {
     // nothing set up: the server's answer when no PERISCOPE state is named
     github: { configured: false, reported: false, stale: false, now_ms: T0, repos: [], errors: [] },
     githubStatus: 200,
+    gem: [
+      { kind: 'cli', slug: 'demo-run', id: 'demo run', summary: 'Runs the synthetic demo', stub: false, body: '# demo run\n\nRuns the **synthetic** demo with `--fast`.\n\n<script>window.__pwned = 1</script>\n\n- one\n- two\n' },
+      { kind: 'mcp-tool', slug: 'sample', id: 'sample', summary: 'A sample tool page', stub: false, body: '# sample\n\nA sample tool.\n' },
+      { kind: 'web-screen', slug: 'demo-screen', id: 'demo-screen', summary: 'A synthetic screen', stub: false, body: '# demo-screen\n\nA screen.\n' },
+    ],
     home: newHome(),
     work: { fail: false, body: newWork() },
     loops: newLoops(),
@@ -843,6 +850,13 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
       return found ? json(route, 200, found) : json(route, 404, { error: 'not_found' });
     }
 
+    if (req.method() === 'GET' && path.startsWith('/gem/')) {
+      if (await deny()) return;
+      const [kind, slug] = path.slice('/gem/'.length).split('/');
+      const found = state.gem.find((g) => g.kind === kind && g.slug === slug);
+      return found ? json(route, 200, { ...found, truncated: false }) : json(route, 404, { error: 'not_found' });
+    }
+
     // the physical OK page (Portal stage 11)
     const act = /^\/approvals\/([^/]+)\/(open|approve|deny)$/.exec(path);
     if (path === '/approvals' && req.method() === 'GET') {
@@ -970,6 +984,12 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
       case 'GET /tiles':
         if (await deny()) return;
         return json(route, state.tilesStatus, state.tiles);
+      case 'GET /gem':
+        if (await deny()) return;
+        return json(route, 200, {
+          count: state.gem.length,
+          pages: state.gem.map((g) => ({ kind: g.kind, slug: g.slug, id: g.id, summary: g.summary, stub: g.stub })),
+        });
       case 'GET /work':
         if (await deny()) return;
         if (state.work.fail) return json(route, 500, { error: 'internal' });

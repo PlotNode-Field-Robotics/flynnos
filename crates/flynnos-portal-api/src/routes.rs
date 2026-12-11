@@ -155,6 +155,8 @@ pub struct ApiState {
     pub(crate) decisions: Option<Arc<dyn crate::decisions::DecisionSource>>,
     /// GitHub status from PERISCOPE behind `GET /api/v1/github` (`None`: 501).
     pub(crate) github: Option<Arc<dyn crate::github::GithubSource>>,
+    /// The help pages behind `GET /api/v1/gem` (`None`: 501 after the gate).
+    pub(crate) gem: Option<Arc<dyn crate::gem::GemSource>>,
     /// One item for `GET /api/v1/items/{id}` (`None`: 501 after the gate).
     pub(crate) items: Option<Arc<dyn crate::item::ItemSource>>,
     /// Attached files for `GET /api/v1/blob/{hash}` (`None`: 501 after the gate).
@@ -196,6 +198,7 @@ impl ApiState {
             loops: None,
             decisions: None,
             github: None,
+            gem: None,
             items: None,
             blobs: None,
             blob_slots: Arc::new(Semaphore::new(crate::blob::MAX_BLOB_STREAMS)),
@@ -255,6 +258,12 @@ impl ApiState {
     /// Where `GET /api/v1/github` reads PERISCOPE's GitHub status from.
     pub fn with_github(mut self, github: Arc<dyn crate::github::GithubSource>) -> ApiState {
         self.github = Some(github);
+        self
+    }
+
+    /// Where `GET /api/v1/gem*` reads the help pages from.
+    pub fn with_gem(mut self, gem: Arc<dyn crate::gem::GemSource>) -> ApiState {
+        self.gem = Some(gem);
         self
     }
 
@@ -386,6 +395,9 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/decisions/{id}", any(crate::decisions::detail))
         // GitHub status (stage 6): same gate, read only
         .route("/api/v1/github", any(crate::github::github))
+        // the help pages: same gate, read only, compiled in
+        .route("/api/v1/gem", any(crate::gem::list))
+        .route("/api/v1/gem/{kind}/{name}", any(crate::gem::page))
         // the item page (stage 5): one item, same gate, read only
         .route("/api/v1/items/{id}", any(crate::item::item))
         // an attached file (stage 8): same gate, only what the item page may show

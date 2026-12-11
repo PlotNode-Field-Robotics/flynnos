@@ -547,7 +547,7 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
     (
         "more",
         "/more",
-        "More: Work, this build, install, the way to All screens, Review, Recent changes, Views, Security, Decisions, Loops and GitHub, Home tiles (which tiles Home shows), the start page, and Appearance (theme, text size, motion)",
+        "More: Work, this build, install, the way to All screens, Review, Recent changes, Views, Security, Decisions, Loops, GitHub and Help, Home tiles (which tiles Home shows), the start page, and Appearance (theme, text size, motion)",
     ),
     (
         "review",
@@ -598,6 +598,11 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
         "github",
         "/github",
         "GitHub status from PERISCOPE: open pull requests, runs and red main branches, read only",
+    ),
+    (
+        "help",
+        "/help",
+        "Help: the GEM help pages in a list grouped by kind with a filter, and one page read as Markdown, read only",
     ),
     (
         "item",

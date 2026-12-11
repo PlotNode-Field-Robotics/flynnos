@@ -36,6 +36,7 @@ pub mod portal_blob;
 pub mod portal_changes;
 pub mod portal_decisions;
 pub mod portal_find;
+pub mod portal_gem;
 pub mod portal_github;
 pub mod portal_home;
 pub mod portal_item;

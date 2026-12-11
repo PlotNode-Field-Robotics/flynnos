@@ -36,6 +36,7 @@
   import ExtAuthorize from './views/ExtAuthorize.svelte';
   import Decisions from './views/Decisions.svelte';
   import Github from './views/Github.svelte';
+  import Help from './views/Help.svelte';
   import Index from './views/Index.svelte';
   import Home from './views/Home.svelte';
   import Loops from './views/Loops.svelte';
@@ -265,6 +266,8 @@
       <Decisions />
     {:else if route.view === 'github'}
       <Github />
+    {:else if route.view === 'help'}
+      <Help />
     {:else if route.view === 'item'}
       <Item />
     {:else if route.view === 'review'}
