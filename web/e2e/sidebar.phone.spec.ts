@@ -37,7 +37,8 @@ test('the drawer is as wide as its longest entry, within the screen', async ({ p
   await openShell(page);
   const nav = await openMenu(page);
   const f = await nav.evaluate((el) => {
-    const links = [...el.querySelectorAll<HTMLElement>('a[data-menu]')];
+    // Notifications with its bubble counts as an entry too
+    const links = [...el.querySelectorAll<HTMLElement>('a[data-menu], button.bell')];
     const dlg = el.closest('dialog')!;
     const s = getComputedStyle(el);
     const natural = (e: HTMLElement) => {

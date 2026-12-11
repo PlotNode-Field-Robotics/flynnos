@@ -100,8 +100,14 @@ test('Settings and Profile are reached from the bottom of the menu', async ({ pa
   await expect(page).toHaveURL(/\/security$/);
 });
 
+// (the bell's rows are covered in full by notifications.spec.ts; the stock
+// mock has a question waiting and a device down, so "nothing" needs a quiet one)
 test('the bell says nothing is waiting when nothing is', async ({ page }) => {
-  await openShell(page);
+  const state = newState({ signedIn: true });
+  (state.home.health as Record<string, unknown>).devices = { worst: null, checked: 0, off: 0, targets: [] };
+  state.home.digest = { ...state.home.digest, needs_flynn: { total: 0, rows: [] } };
+  await mockApi(page, state);
+  await page.goto('/');
   const nav = await openMenu(page);
   await nav.getByRole('button', { name: 'Notifications' }).click();
   await expect(page.getByRole('region', { name: 'Notifications' })).toContainText('Nothing waiting');
@@ -109,11 +115,14 @@ test('the bell says nothing is waiting when nothing is', async ({ page }) => {
 });
 
 test('the bell counts a waiting approval and links to it', async ({ page }) => {
-  await mockApi(page, newState({ signedIn: true, approvals: { ...newState().approvals, record: approvalRecord() } }));
+  const state = newState({ signedIn: true, approvals: { ...newState().approvals, record: approvalRecord() } });
+  (state.home.health as Record<string, unknown>).devices = { worst: null, checked: 0, off: 0, targets: [] };
+  state.home.digest = { ...state.home.digest, needs_flynn: { total: 0, rows: [] } };
+  await mockApi(page, state);
   await page.goto('/');
   const nav = await openMenu(page);
   await expect(nav.getByTestId('bell-count')).toContainText('1');
   await nav.getByRole('button', { name: /Notifications/ }).click();
-  const link = page.getByRole('region', { name: 'Notifications' }).getByRole('link', { name: '1 thing needs you' });
+  const link = page.getByRole('region', { name: 'Notifications' }).getByRole('link', { name: /Set Inverter A charge current/ });
   await expect(link).toHaveAttribute('href', `/approve/${APPROVAL_ID}`);
 });

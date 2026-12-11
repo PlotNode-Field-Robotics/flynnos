@@ -3,13 +3,13 @@
 // visible touch control is (STYLE.md, "Touch first").
 
 import { palette, registerActions, type ActionSpec } from './actions.svelte';
+import { openCapture } from './capture.svelte';
 import { navigate } from './router.svelte';
 
 // the places with a shortcut that are entries in the side menu (a drawer
 // behind the menu button on a phone); each entry carries data-action
 const GO: [string, string, string][] = [
   ['home', 'Go to Home', 'g h'],
-  ['capture', 'Go to Capture', 'g c'],
   ['assets', 'Go to Assets', 'g a'],
   ['more', 'Go to More', 'g m'],
 ];
@@ -38,6 +38,14 @@ export function registerGlobalActions(): () => void {
         run: () => navigate(view),
       }),
     ),
+    {
+      id: 'capture.open',
+      label: 'Capture',
+      shortcut: 'g c',
+      // the + at the top right of every signed-in screen: the Capture dialog
+      touch: 'button',
+      run: openCapture,
+    },
     {
       id: 'nav.search',
       label: 'Go to Search',

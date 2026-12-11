@@ -2,7 +2,9 @@
   // The top bar of every signed-in screen (FT-541), 56 px like Home
   // Assistant's: the menu button (below 870 px, where the side menu is a
   // drawer), Back and Forward, the screen's title, then at the right the
-  // "Show me" pointer (only while Claude's show is in play) and Search.
+  // "Show me" pointer (only while Claude's show is in play), Search and
+  // Capture (the + opens the Capture dialog, CaptureDialog.svelte).
+  import { openCapture } from './capture.svelte';
   import FollowMark from './FollowMark.svelte';
   import Icon from './Icon.svelte';
   import { light, lightNow } from './light.svelte';
@@ -66,6 +68,9 @@
   <FollowMark />
   <button class="icon-btn" type="button" aria-label="Search" data-action="nav.search" onclick={() => navigate('search')}>
     <Icon name="search" />
+  </button>
+  <button class="icon-btn" type="button" aria-label="Capture" data-action="capture.open" onclick={openCapture}>
+    <Icon name="capture" />
   </button>
   {#if SHOW_COMMANDS}<Toolbar label="Everywhere" ids={['palette.open']} />{/if}
 </header>

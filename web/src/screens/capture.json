@@ -5,11 +5,5 @@
   "label": "Capture",
   "hint": "Write something down, even offline",
   "component": "Capture",
-  "show": "refused",
-  "menu": {
-    "key": "capture",
-    "icon": "capture",
-    "group": "more",
-    "order": 20
-  }
+  "show": "refused"
 }

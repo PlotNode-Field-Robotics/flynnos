@@ -15,13 +15,11 @@
   // (shell.svelte.ts says why).
   import { tick } from 'svelte';
   import { findAction } from './actions.svelte';
-  import { approvalHref } from './approvals';
   import Icon from './Icon.svelte';
   import { light, lightNow } from './light.svelte';
-  import { lightWords } from './lightState';
   import { MENU, litKey, type MenuEntry } from './menu';
-  import { needs } from './needs.svelte';
-  import { hrefFor, linkClick, navigateHref, route } from './router.svelte';
+  import { noticeCount, notices, type Notice } from './notifications.svelte';
+  import { hrefFor, linkClick, navigate, navigateHref, openItem, route } from './router.svelte';
   import { isRail, moveEntry, ordered, resetMenu, setHidden, shell, toggleMode } from './shell.svelte';
 
   const foot = MENU.filter((e) => e.group === 'foot');
@@ -33,11 +31,13 @@
   const main = $derived(ordered('main').filter((e) => editing || !shell.hidden.includes(e.key)));
   const more = $derived(ordered('more').filter((e) => editing || !shell.hidden.includes(e.key)));
 
-  // Light as status (FT-263): the edge, the words and the badge all follow the
-  // same real answer. The edge flashes once when that answer changes, and never
-  // otherwise; with reduced motion it never flashes at all.
+  // Light as status (FT-263): the edge follows the real answer. It flashes once
+  // when that answer changes, and never otherwise; with reduced motion it never
+  // flashes at all. What needs a look is listed under Notifications (the bell,
+  // notifications.svelte.ts), one row each, with the count in a bubble.
   const lit = $derived(lightNow());
-  const words = $derived(lightWords(lit));
+  const rows = $derived(notices());
+  const count = $derived(noticeCount());
 
   /** What edit mode last did, for screen readers. */
   let said = $state('');
@@ -50,6 +50,19 @@
     // the same entry again: draw the screen afresh (another entry on the same screen redraws by itself, App.svelte)
     if (route.view === entry.screen && current === entry.key) shell.visit++;
     navigateHref(entry.href, entry.key);
+    shell.drawer = false;
+  }
+
+  /** A notification row: its item or screen in place (closing the panel and the drawer); an approval loads its own page. */
+  function openNotice(e: MouseEvent, n: Notice) {
+    if (n.open === 'page') return;
+    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    if ('item' in n.open) openItem(e, n.open.item);
+    else {
+      e.preventDefault();
+      navigate(n.open.view);
+    }
+    bellOpen = false;
     shell.drawer = false;
   }
 
@@ -191,9 +204,6 @@
     >
       <Icon name={entry.icon} />
       <span class:sr={short}>{entry.label}</span>
-      {#if entry.key === 'home' && lit.state === 'needs'}
-        <span class="badge" data-testid="light-badge">{lit.count}<span class="sr"> need a look</span></span>
-      {/if}
     </a>
   </li>
 {/snippet}
@@ -229,13 +239,20 @@
 
 {#snippet bellPanel(id: string)}
   <div class="bell-panel" {id} role="region" aria-label="Notifications">
-    {#if needs.count > 0 && needs.first}
-      <!-- a full page load on purpose: the approval page gets its own page rules -->
-      <a class="needs-link" href={approvalHref(needs.first)}>
-        {needs.count === 1 ? '1 thing needs you' : `${needs.count} things need you`}
-      </a>
+    {#if rows.length > 0}
+      <ul class="notices">
+        {#each rows as n (n.key)}
+          <li>
+            <!-- an approval row is a full page load on purpose: the approval page gets its own page rules -->
+            <a class="notice" href={n.href} data-notice={n.key} onclick={(e) => openNotice(e, n)}>
+              <span class="n-title">{n.title}</span>
+              {#if n.detail}<span class="n-detail">{n.detail}</span>{/if}
+            </a>
+          </li>
+        {/each}
+      </ul>
     {:else}
-      <p>Nothing waiting. More kinds of notice arrive here in a later stage.</p>
+      <p>Nothing waiting.</p>
     {/if}
   </div>
 {/snippet}
@@ -299,19 +316,6 @@
       <button class="btn btn-primary" type="button" onclick={(e) => stopEdit(e)}>Done</button>
     </div>
   {:else}
-    <a
-      class="status"
-      href={MENU.find((e) => e.key === 'home')?.href ?? '/'}
-      data-testid="light-status"
-      title={short ? words : undefined}
-      onclick={(e) => {
-        const home = MENU.find((x) => x.key === 'home');
-        if (home) go(e, home);
-      }}
-    >
-      <span class="mark" aria-hidden="true"></span>
-      <span class:sr={short}>{words}</span>
-    </a>
     <ul>
       {#each main as entry (entry.key)}{@render link(entry, short)}{/each}
     </ul>
@@ -339,8 +343,8 @@
       >
         <Icon name="bell" />
         <span class:sr={short}>Notifications</span>
-        {#if needs.count > 0}
-          <span class="badge" data-testid="bell-count">{needs.count}<span class="sr"> waiting</span></span>
+        {#if count > 0}
+          <span class="badge" data-testid="bell-count">{count}<span class="sr"> waiting</span></span>
         {/if}
       </button>
       {#if bellOpen && drawer}{@render bellPanel('bell-panel-drawer')}{/if}
@@ -624,45 +628,9 @@
     }
   }
 
-  .status {
-    gap: var(--sp-2);
-    font-size: var(--fs-s);
-    color: var(--text);
-    /* the light's words never set the menu's width: the entries do */
-    contain: inline-size;
-    white-space: normal;
-  }
-
-  .rail .status {
-    justify-content: center;
-  }
-
-  .mark {
-    flex: none;
-    width: 10px;
-    height: 10px;
-    border-radius: 50%;
-    border: 2px solid var(--text-faint);
-  }
-
-  nav[data-light='ok'] .mark {
-    background: var(--up);
-    border-color: var(--up);
-  }
-
-  nav[data-light='needs'] .mark {
-    background: var(--needs);
-    border-color: var(--needs);
-  }
-
-  nav[data-light='stale'] .mark {
-    border-style: dashed;
-    border-color: var(--text-dim);
-  }
-
+  /* the count: a coloured bubble right beside "Notifications" */
   .badge {
     min-width: 20px;
-    margin-left: auto;
     padding: 0 6px;
     border-radius: 10px;
     background: var(--needs);
@@ -752,7 +720,9 @@
     z-index: 25;
     left: calc(var(--side-open) + var(--sp-2));
     bottom: var(--sp-6);
-    width: 16rem;
+    width: 20rem;
+    max-height: 70dvh;
+    overflow-y: auto;
   }
 
   .bell-float.rail {
@@ -770,11 +740,36 @@
     }
   }
 
-  .needs-link {
-    min-height: 44px;
-    padding: 0;
-    color: var(--needs);
+  .notices {
+    gap: 0;
+  }
+
+  .notices li + li {
+    border-top: 1px solid var(--line);
+  }
+
+  .notice {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    padding: var(--sp-2) 0;
+    white-space: normal;
+    color: var(--text);
+  }
+
+  .notice:hover .n-title {
+    color: var(--live);
+  }
+
+  .n-title {
     font-weight: 600;
+    overflow-wrap: anywhere;
+  }
+
+  .n-detail {
+    color: var(--text-dim);
+    font-size: var(--fs-xs);
+    overflow-wrap: anywhere;
   }
 
   .avatar {

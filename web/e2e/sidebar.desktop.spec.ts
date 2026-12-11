@@ -1,5 +1,6 @@
 import type { Locator, Page } from '@playwright/test';
 import { expect, openShell, test } from './fixtures';
+import { mockApi, newState } from './mockapi';
 
 // FT-541: on a big screen the side menu is docked at the left, open (as wide
 // as its longest entry, FT-541 audit) or a 56 px icon rail; the menu button
@@ -8,7 +9,7 @@ import { expect, openShell, test } from './fixtures';
 /** The open menu's width, and the natural width of its widest entry (label, icon and padding, as if nothing stretched it). */
 async function fit(nav: Locator) {
   return nav.evaluate((el) => {
-    const entries = [...el.querySelectorAll<HTMLElement>('a[data-menu]')];
+    const entries = [...el.querySelectorAll<HTMLElement>('a[data-menu], button.bell')];
     const natural = (e: HTMLElement) => {
       const was = e.style.width;
       e.style.width = 'max-content';
@@ -25,13 +26,23 @@ async function fit(nav: Locator) {
   });
 }
 
+/** Signed in with nothing waiting: no Notifications bubble, so the labels alone set the width. */
+async function openQuiet(page: Page) {
+  const state = newState({ signedIn: true });
+  (state.home.health as Record<string, unknown>).devices = { worst: null, checked: 0, off: 0, targets: [] };
+  state.home.digest = { ...state.home.digest, needs_flynn: { total: 0, rows: [] } };
+  await mockApi(page, state);
+  await page.goto('/');
+  await expect(page.getByRole('main')).toBeVisible();
+}
+
 /** The page's left edge beside the docked menu. */
 async function mainX(page: Page) {
   return Math.round((await page.getByRole('main').boundingBox())?.x ?? -1);
 }
 
 test('open, the menu is as wide as its longest entry plus a little, and the page sits beside it', async ({ page }) => {
-  await openShell(page);
+  await openQuiet(page);
   const nav = page.getByRole('navigation', { name: 'Main', exact: true });
   const f = await fit(nav);
   // nothing is cut off, and there is no spare room beyond the widest entry
@@ -54,7 +65,7 @@ test('the width is measured, not fixed: hiding the longest entry narrows the men
       localStorage.setItem('flynnos.menu', JSON.stringify({ v: 1, order: [], hidden: ['changes'] }));
     }
   });
-  await openShell(page);
+  await openQuiet(page);
   const nav = page.getByRole('navigation', { name: 'Main', exact: true });
   await expect(nav.getByRole('link', { name: 'Recent changes', exact: true })).toHaveCount(0);
   const narrow = await fit(nav);
@@ -110,4 +121,13 @@ test('Profile: hidden puts the menu behind the menu button; auto follows the wid
   await expect.poll(async () => Math.round((await docked.boundingBox())?.width ?? 0)).toBe(56);
   await page.locator('[data-sidebar-layout="docked"]').click();
   await expect.poll(async () => Math.round((await docked.boundingBox())?.width ?? 0)).toBe(open);
+});
+
+test('with something waiting, the bubble beside Notifications fits too', async ({ page }) => {
+  await openShell(page);
+  const nav = page.getByRole('navigation', { name: 'Main', exact: true });
+  await expect(nav.getByTestId('bell-count')).toBeVisible();
+  const f = await fit(nav);
+  expect(f.clipped).toEqual([]);
+  expect(f.width).toBeLessThanOrEqual(f.widest + f.pad + 2);
 });
