@@ -3,7 +3,7 @@
 // to the menu without a shared list being edited. Main holds the first five
 // places; More holds the rest, under them.
 
-import { DEFS, type MenuDef, type ScreenDef } from './router.svelte';
+import { DEFS, route, type MenuDef, type ScreenDef } from './router.svelte';
 
 export interface MenuEntry {
   key: string;
@@ -57,4 +57,9 @@ export function currentKey(view: string | null, search: string, picked: string |
   if (matching.length > 0) return (matching.find((e) => e.key === picked) ?? matching[0]!).key;
   if (picked && here.some((e) => e.key === picked)) return picked;
   return (here.find((e) => e.query.length === 0) ?? here[0]!).key;
+}
+
+/** The entry lit right now: from the address and the entry picked for this history step, so Back and Forward follow. */
+export function litKey(): string | null {
+  return currentKey(route.view, route.view === null ? '' : route.search, route.menu);
 }

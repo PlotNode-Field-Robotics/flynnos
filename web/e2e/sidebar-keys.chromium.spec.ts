@@ -21,3 +21,14 @@ test('the menu is reachable by keyboard and the focus is visible', async ({ page
   await expect(page).toHaveURL(/\/views\?kind=task/);
   await expect((await openMenu(page)).getByRole('link', { name: 'Tickets', exact: true })).toHaveAttribute('aria-current', 'page');
 });
+
+test('edit mode from the keyboard: Done hands the focus back to the lock', async ({ page }) => {
+  await openShell(page);
+  const nav = await openMenu(page);
+  await nav.getByRole('button', { name: 'Edit menu' }).focus();
+  await page.keyboard.press('Enter');
+  const done = nav.getByRole('button', { name: 'Done', exact: true });
+  await done.focus();
+  await page.keyboard.press('Enter');
+  await expect(nav.getByRole('button', { name: 'Edit menu' })).toBeFocused();
+});

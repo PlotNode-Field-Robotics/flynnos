@@ -1,8 +1,7 @@
 // The shell's own state (FT-541): how the side menu sits (Profile: docked,
 // auto or hidden), whether it is open wide or a narrow icon rail on a big
-// screen, whether the drawer is open, which menu entry was picked last (so
-// Tickets stays lit, not Views, when both open the same screen), and the
-// menu's own order and hidden entries (edit mode).
+// screen, whether the drawer is open, and the menu's own order and hidden
+// entries (edit mode). Which entry is lit lives in the router (history.state).
 //
 // All of it is kept on this device (localStorage), like Appearance: the
 // server has no route for per-person settings yet. When it gets one, the menu
@@ -63,7 +62,6 @@ export const shell = $state<{
   mode: SidebarMode;
   layout: SidebarLayout;
   drawer: boolean;
-  picked: string | null;
   visit: number;
   /** The window is at least AUTO_WIDE wide (auto layout only). */
   wide: boolean;
@@ -77,7 +75,6 @@ export const shell = $state<{
   mode: saved.mode,
   layout: saved.layout,
   drawer: false,
-  picked: null,
   visit: 0,
   wide: true,
   editing: false,

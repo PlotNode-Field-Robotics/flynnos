@@ -123,7 +123,36 @@ function viewOf(pathname: string): ViewId | null {
   return DEFS.find((d) => d.path === pathname)?.id ?? null;
 }
 
+/** What this history step keeps in history.state: the menu entry that opened it, and its query as it arrived. */
+interface StepState {
+  menu?: string;
+  at?: string;
+}
+
+function stepOf(state: unknown): StepState {
+  if (!state || typeof state !== 'object') return {};
+  const { menu, at } = state as Record<string, unknown>;
+  return {
+    menu: typeof menu === 'string' && /^[a-z0-9-]{1,32}$/.test(menu) ? menu : undefined,
+    at: typeof at === 'string' && at.length <= 2048 ? at : undefined,
+  };
+}
+
+/**
+ * Note the query this step arrived with, once: a screen may rewrite its
+ * address in place later (Views adds its kind), and the lit menu entry
+ * follows the arrival, also on Back and Forward.
+ */
+function keepArrival() {
+  const step = stepOf(history.state);
+  if (step.at !== undefined) return;
+  const prior = history.state && typeof history.state === 'object' ? history.state : {};
+  history.replaceState({ ...prior, at: location.search }, '', location.href);
+}
+
 function read() {
+  keepArrival();
+  const step = stepOf(history.state);
   const q = new URLSearchParams(location.search);
   const sheet = q.get('sheet');
   const qid = q.get('id');
@@ -142,6 +171,10 @@ function read() {
             ? qid
             : null,
     sheet: sheet && /^[a-z-]{1,24}$/.test(sheet) ? sheet : null,
+    /** The query this history step arrived with (Back and Forward included); a screen may rewrite the address since. */
+    search: step.at ?? location.search,
+    /** The menu entry picked for this step, or null (Tickets and Codex both open Views). */
+    menu: step.menu ?? null,
   };
 }
 
@@ -152,6 +185,8 @@ function sync() {
   route.view = r.view;
   route.id = r.id;
   route.sheet = r.sheet;
+  route.search = r.search;
+  route.menu = r.menu;
 }
 
 export function hrefFor(view: ViewId, sheet: string | null = null, id: string | null = null): string {
@@ -179,9 +214,9 @@ export function navigate(view: ViewId, sheet: string | null = null, id: string |
   sync();
 }
 
-/** Go to an address of ours that carries a query (a menu entry like `/views?kind=task`). */
-export function navigateHref(href: string) {
-  history.pushState(null, '', href);
+/** Go to an address of ours that carries a query (a menu entry like `/views?kind=task`), remembering the entry picked. */
+export function navigateHref(href: string, menu: string | null = null) {
+  history.pushState(menu ? { menu } : null, '', href);
   sync();
 }
 
@@ -208,7 +243,7 @@ export function goTo(path: string | null) {
 /** Close the sheet: step back if we opened it, else just drop the query. */
 export function closeSheet() {
   if (!route.sheet) return;
-  history.replaceState(null, '', location.pathname);
+  history.replaceState(history.state, '', location.pathname);
   sync();
 }
 

@@ -66,3 +66,33 @@ test('the light grid behind Home is kept exactly as it was', async ({ page }) =>
   expect(css.image.match(/linear-gradient/g)?.length).toBe(2);
   expect(css.image).toContain('90deg');
 });
+
+test('Back and Forward between Tickets and Codex move the lit entry and the title', async ({ page }) => {
+  // from plain Views, so Back past Tickets must light Views again
+  await openShell(page, '/views');
+  const lit = async (name: string) => {
+    await expect((await openMenu(page)).getByRole('link', { name, exact: true })).toHaveAttribute('aria-current', 'page');
+    if (phone(page.viewportSize()?.width ?? 0)) await page.keyboard.press('Escape');
+    await expect(page.getByTestId('top-title')).toHaveText(name);
+  };
+  await lit('Views');
+  await (await openMenu(page)).getByRole('link', { name: 'Tickets', exact: true }).click();
+  await expect(page).toHaveURL(/\/views\?kind=task/);
+  await lit('Tickets');
+  await (await openMenu(page)).getByRole('link', { name: 'Codex', exact: true }).click();
+  await expect(page).toHaveURL(/\/views\?kind=article/);
+  await lit('Codex');
+
+  await page.goBack();
+  await expect(page).toHaveURL(/\/views\?kind=task/);
+  await lit('Tickets');
+  // (Views writes its kind into the address in place; the entry follows how the step began)
+  await page.goBack();
+  await lit('Views');
+  await page.goForward();
+  await expect(page).toHaveURL(/\/views\?kind=task/);
+  await lit('Tickets');
+  await page.goForward();
+  await expect(page).toHaveURL(/\/views\?kind=article/);
+  await lit('Codex');
+});

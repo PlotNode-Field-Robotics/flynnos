@@ -13,19 +13,20 @@
   // (pointer drag, or the arrow keys on the handle), an eye to hide it, Reset
   // and Done. The order and the hidden entries are kept on this device
   // (shell.svelte.ts says why).
+  import { tick } from 'svelte';
   import { approvalHref } from './approvals';
   import Icon from './Icon.svelte';
   import { light, lightNow } from './light.svelte';
   import { lightWords } from './lightState';
-  import { MENU, currentKey, type MenuEntry } from './menu';
+  import { MENU, litKey, type MenuEntry } from './menu';
   import { needs } from './needs.svelte';
   import { hrefFor, linkClick, navigateHref, route } from './router.svelte';
   import { isRail, moveEntry, ordered, resetMenu, setHidden, shell, toggleMode } from './shell.svelte';
 
   const foot = MENU.filter((e) => e.group === 'foot');
 
-  // the address's query is read again whenever the screen changes
-  const current = $derived(currentKey(route.view, route.view === null ? '' : location.search, shell.picked));
+  // follows the address and the entry picked for this history step (Back and Forward too)
+  const current = $derived(litKey());
   const rail = $derived(isRail());
   const editing = $derived(shell.editing);
   const main = $derived(ordered('main').filter((e) => editing || !shell.hidden.includes(e.key)));
@@ -45,10 +46,9 @@
   function go(e: MouseEvent, entry: MenuEntry) {
     if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     e.preventDefault();
-    shell.picked = entry.key;
-    // the same screen with another starting query (Tickets, then Codex): draw it again so it reads the address
-    if (route.view === entry.screen) shell.visit++;
-    navigateHref(entry.href);
+    // the same entry again: draw the screen afresh (another entry on the same screen redraws by itself, App.svelte)
+    if (route.view === entry.screen && current === entry.key) shell.visit++;
+    navigateHref(entry.href, entry.key);
     shell.drawer = false;
   }
 
@@ -76,9 +76,14 @@
     said = 'Editing the menu. Drag a handle or use the arrow keys on it; the eye hides an entry.';
   }
 
-  function stopEdit() {
+  function stopEdit(e?: Event) {
+    // Done sits in the edit rows, which go away: keep the focus in the menu, on the lock (or the menu button on a rail)
+    const head = (e?.currentTarget as HTMLElement | undefined)?.closest('nav')?.querySelector<HTMLElement>('.head');
     shell.editing = false;
     said = 'Menu saved on this device.';
+    if (head && document.activeElement === e?.currentTarget) {
+      void tick().then(() => (head.querySelector<HTMLElement>('.lock') ?? head.querySelector<HTMLElement>('button'))?.focus());
+    }
   }
 
   function reset() {
@@ -167,14 +172,14 @@
   </li>
 {/snippet}
 
-{#snippet editRow(entry: MenuEntry)}
+{#snippet editRow(entry: MenuEntry, help: string)}
   {@const off = shell.hidden.includes(entry.key)}
   <li class="edit-row" class:off class:dragging={dragging === entry.key} data-menu-row={entry.key}>
     <button
       class="icon-btn grip"
       type="button"
       aria-label={`Move ${entry.label}`}
-      aria-describedby="menu-move-help"
+      aria-describedby={help}
       onkeydown={(e) => keyMove(e, entry)}
       onpointerdown={(e) => dragStart(e, entry)}
     >
@@ -246,26 +251,26 @@
         type="button"
         aria-label={editing ? 'Done editing the menu' : 'Edit menu'}
         aria-pressed={editing}
-        onclick={() => (editing ? stopEdit() : startEdit())}
+        onclick={(e) => (editing ? stopEdit(e) : startEdit())}
       >
         <Icon name={editing ? 'unlock' : 'lock'} />
       </button>
     {/if}
   </div>
   {#if editing}
-    <p class="edit-help" id="menu-move-help">Drag a handle, or press it and use the up and down arrow keys. The eye hides an entry.</p>
+    <p class="edit-help" id={drawer ? 'menu-move-help-drawer' : 'menu-move-help'}>Drag a handle, or press it and use the up and down arrow keys. The eye hides an entry.</p>
     <ul aria-label="Main places, editing">
-      {#each main as entry (entry.key)}{@render editRow(entry)}{/each}
+      {#each main as entry (entry.key)}{@render editRow(entry, drawer ? 'menu-move-help-drawer' : 'menu-move-help')}{/each}
     </ul>
     {#if more.length > 0}
       <p class="group">More</p>
       <ul aria-label="More, editing">
-        {#each more as entry (entry.key)}{@render editRow(entry)}{/each}
+        {#each more as entry (entry.key)}{@render editRow(entry, drawer ? 'menu-move-help-drawer' : 'menu-move-help')}{/each}
       </ul>
     {/if}
     <div class="edit-acts">
       <button class="btn btn-quiet" type="button" onclick={reset}>Reset</button>
-      <button class="btn btn-primary" type="button" onclick={stopEdit}>Done</button>
+      <button class="btn btn-primary" type="button" onclick={(e) => stopEdit(e)}>Done</button>
     </div>
   {:else}
     <a

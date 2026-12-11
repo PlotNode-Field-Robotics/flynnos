@@ -18,6 +18,7 @@
   import { lightNow, paintChrome, refreshLight, startLight } from './lib/light.svelte';
   import { clearIndex, syncIndex } from './lib/localIndex.svelte';
   import { applyStart } from './lib/startPage.svelte';
+  import { litKey } from './lib/menu';
   import { closeSheet, goTo, here, hrefFor, isApprovePath, isOpenView, linkClick, redirect, route, screenOf } from './lib/router.svelte';
   import {
     applyUpdate,
@@ -229,8 +230,8 @@
       {/if}
       {#if Page}
         <!-- a show, or Back or Forward across one, redraws the screens that read their address once;
-             so does a menu entry that opens the same screen with another starting query -->
-        {#key `${screen?.remount_on_show ? follow.moves : 0}:${shell.visit}`}<Page />{/key}
+             so does another menu entry on the same screen (Tickets, then Codex), by a click or Back and Forward -->
+        {#key `${screen?.remount_on_show ? follow.moves : 0}:${shell.visit}:${litKey()}`}<Page />{/key}
       {:else}
         <div class="lost">
           <h1>Not found</h1>
