@@ -10,11 +10,17 @@ export default defineConfig({
   testDir: 'e2e',
   fullyParallel: true,
   forbidOnly: true,
-  retries: 0,
-  reporter: [['list'], ['html', { outputFolder: 'e2e-report', open: 'never' }]],
+  // one retry in CI: a test that fails and then passes is reported as flaky
+  // (the JSON report; the flaky job in web.yml files it), never hidden
+  retries: process.env.CI ? 1 : 0,
+  reporter: [
+    ['list'],
+    ['html', { outputFolder: 'e2e-report', open: 'never' }],
+    ['json', { outputFile: 'e2e-results.json' }],
+  ],
   // 'block': page.route() cannot see requests of a page a service worker
   // controls (WebKit), so the app's own worker is off except in offline.spec.ts
-  use: { baseURL: 'http://127.0.0.1:4173', trace: 'retain-on-failure', serviceWorkers: 'block' },
+  use: { baseURL: 'http://127.0.0.1:4173', trace: 'on-first-retry', serviceWorkers: 'block' },
   webServer: {
     command: 'node scripts/serve-dist.mjs --port 4173',
     url: 'http://127.0.0.1:4173/api/v1/health',
