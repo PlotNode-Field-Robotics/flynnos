@@ -11,8 +11,9 @@ const phone = (page: Page) => (page.viewportSize()?.width ?? 0) < DRAWER_BELOW;
 const back = (page: Page) => page.locator('header.topbar').getByRole('button', { name: 'Back', exact: true });
 const forward = (page: Page) => page.locator('header.topbar').getByRole('button', { name: 'Forward', exact: true });
 
-async function lit(page: Page, name: string) {
-  await expect((await openMenu(page)).getByRole('link', { name, exact: true })).toHaveAttribute('aria-current', 'page');
+/** The lit menu entry, by its key (Home's name can carry a count). */
+async function lit(page: Page, key: string) {
+  await expect((await openMenu(page)).locator('a[aria-current="page"]')).toHaveAttribute('data-menu', key);
   if (phone(page)) await page.keyboard.press('Escape');
 }
 
@@ -40,18 +41,18 @@ test('Back and Forward show only when there is somewhere to go, and keep the lit
   await back(page).click();
   await expect(page).toHaveURL(/\/views\?kind=task/);
   await expect(page.getByTestId('top-title')).toHaveText('Tickets');
-  await lit(page, 'Tickets');
+  await lit(page, 'tickets');
   await expect(forward(page)).toBeVisible();
 
   await back(page).click();
   await expect(page).toHaveURL(/\/$/);
   await expect(back(page)).toHaveCount(0);
   await expect(forward(page)).toBeVisible();
-  await lit(page, 'Home');
+  await lit(page, 'home');
 
   await forward(page).click();
   await expect(page).toHaveURL(/\/views\?kind=task/);
-  await lit(page, 'Tickets');
+  await lit(page, 'tickets');
   await forward(page).click();
   await expect(page).toHaveURL(/\/views\?kind=article/);
   await expect(page.getByTestId('top-title')).toHaveText('Codex');
