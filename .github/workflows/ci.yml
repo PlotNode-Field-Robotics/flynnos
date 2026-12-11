@@ -1,7 +1,8 @@
 # Normal CI: formatting, lints, tests, dependency policy.
 # Branch protection requires the single check named `ci` (the last job).
 #
-# Tests run on Linux x86_64, Linux aarch64 and macOS arm64: ARCADE (the home
+# Tests run on Linux x86_64, Linux aarch64 and macOS arm64 (pull requests run
+# only the x86_64 leg; the other two run on pushes to main and nightly): ARCADE (the home
 # box) is aarch64 Debian, the dev machines are arm64 Macs. To keep pull requests
 # quick (FT-479) the macOS leg runs on pushes to main and by hand, not on pull
 # requests (the nightly workflow runs it too), and a pull request that changes
@@ -96,7 +97,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        # Pull requests run x86_64 only (the aarch64 leg is slower); pushes to
+        # main, manual runs and the nightly workflow run both.
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-24.04"]' || '["ubuntu-24.04","ubuntu-24.04-arm"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -456,7 +459,7 @@ jobs:
           echo "web changed: $web"
           echo "web=$web" >> "$GITHUB_OUTPUT"
 
-  # Pull requests run chromium-1440 and webkit-390; pushes to main run all four
+  # Pull requests run chromium-1440 and chromium-390 (no webkit); pushes to main run all four
   # Playwright projects. issues: write is the most the flaky-test reporter in
   # web.yml may use (that job asks for it; the others stay read-only).
   web:
