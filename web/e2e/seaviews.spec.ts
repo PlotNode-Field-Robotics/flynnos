@@ -186,6 +186,8 @@ test('a row with no version is not edited and is listed as such', async ({ page 
   await bar.getByRole('combobox', { name: 'Field' }).selectOption('status');
   await bar.getByRole('combobox', { name: 'Set to' }).selectOption('done');
   await bar.getByRole('button', { name: 'Preview changes' }).click();
+  // the click only starts the request: wait for the server to have been asked
+  await expect.poll(() => state.commands.length).toBeGreaterThan(0);
   const ops = state.commands[0]!.ops as { id: string; expected_version?: string }[];
   expect(ops.map((o) => [o.id, o.expected_version])).toEqual([['FT-3', 'v:1']]);
 });

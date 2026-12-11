@@ -21,6 +21,9 @@
   let loaded = $state(false);
   let failed = $state(false);
   let busy = $state(false);
+  // a swipe that decided something: the card must not glide back from where it was let go
+  // while the next one takes its place (it would sit off to the side for a moment)
+  let settling = $state(false);
   let note = $state('');
   let message = $state('');
   let problem = $state('');
@@ -97,6 +100,7 @@
       if (e instanceof ApiFailure && e.status !== 422) await load();
     } finally {
       busy = false;
+      settling = false;
     }
   }
 
@@ -156,7 +160,10 @@
     drag = null;
     dx = 0;
     dy = 0;
-    if (go) void act(go);
+    if (go) {
+      settling = true;
+      void act(go);
+    }
   }
 
   // arrow keys, when nothing is being typed: right confirm, left reject, up ask
@@ -231,7 +238,7 @@
         class:lean-confirm={lean === 'confirm'}
         class:lean-reject={lean === 'reject'}
         class:lean-ask={lean === 'ask'}
-        class:dragging={drag !== null}
+        class:dragging={drag !== null || settling}
         data-card={card.id}
         style:transform={drag ? `translate(${dx}px, ${dy}px) rotate(${dx / 24}deg)` : undefined}
         aria-labelledby="card-title"
