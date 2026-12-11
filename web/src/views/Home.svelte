@@ -203,7 +203,6 @@
     d.why ?? (d.seen_s_ago !== undefined ? `Last seen ${ago(d.seen_s_ago)}` : d.checked_s_ago !== undefined ? `Checked ${ago(d.checked_s_ago)}` : '');
 </script>
 
-<div class="home-grid">
   <div class="page">
     <h1>Home</h1>
     <p class="greeting" data-testid="greeting">{hello}</p>
@@ -348,18 +347,8 @@
       {/if}
     </section>
   </div>
-</div>
 
 <style>
-  .home-grid {
-    min-height: 100%;
-    /* the faint grid is Home only */
-    background-image:
-      linear-gradient(var(--grid-line) 1px, transparent 1px),
-      linear-gradient(90deg, var(--grid-line) 1px, transparent 1px);
-    background-size: 40px 40px;
-  }
-
   .page {
     display: flex;
     flex-direction: column;

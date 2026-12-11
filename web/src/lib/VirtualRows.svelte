@@ -182,6 +182,7 @@
     align-items: center;
     padding: 0 var(--sp-3);
     border-bottom: 1px solid var(--line);
+    background: var(--ink-2); /* solid, so the page grid does not run through the text */
     will-change: transform;
   }
 
