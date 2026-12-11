@@ -531,7 +531,7 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
     (
         "more",
         "/more",
-        "More: Work, this build, install, the way to Review, Views, Security, Decisions, Loops and GitHub, and Appearance (theme, text size, motion)",
+        "More: Work, this build, install, the way to Review, Views, Security, Decisions, Loops and GitHub, Home tiles (which tiles Home shows), and Appearance (theme, text size, motion)",
     ),
     (
         "review",
