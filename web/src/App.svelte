@@ -14,6 +14,7 @@
   import { registerGlobalActions } from './lib/globalActions';
   import { lightNow, paintChrome, refreshLight, startLight } from './lib/light.svelte';
   import { clearIndex, syncIndex } from './lib/localIndex.svelte';
+  import { applyStart } from './lib/startPage.svelte';
   import { closeSheet, goTo, here, hrefFor, isApprovePath, isOpenView, linkClick, redirect, route } from './lib/router.svelte';
   import {
     applyUpdate,
@@ -25,10 +26,14 @@
     updateReady,
   } from './lib/status.svelte';
   import Approve from './views/Approve.svelte';
+  import LoadScreen from './lib/LoadScreen.svelte';
+  import { boot, startBoot } from './lib/boot.svelte';
   import Capture from './views/Capture.svelte';
   import Enrol from './views/Enrol.svelte';
+  import ExtAuthorize from './views/ExtAuthorize.svelte';
   import Decisions from './views/Decisions.svelte';
   import Github from './views/Github.svelte';
+  import Index from './views/Index.svelte';
   import Home from './views/Home.svelte';
   import Loops from './views/Loops.svelte';
   import Item from './views/Item.svelte';
@@ -50,6 +55,7 @@
       status.auth = 'signed_out';
       status.reach = 'up';
     });
+    const stopBoot = startBoot();
     void checkBuild();
     void checkSession();
     // the approval page runs under its own rules, with no worker at all
@@ -59,6 +65,7 @@
     const stop = startShortcuts();
     return () => {
       setSignedOutHandler(undefined);
+      stopBoot();
       stop();
     };
   });
@@ -78,6 +85,11 @@
       status.returnTo = null;
       goTo(to);
     }
+  });
+
+  // Start page: once per load, after sign-in, open the screen chosen on this device.
+  $effect(() => {
+    if (signedIn) untrack(applyStart);
   });
 
   // Actions and shortcuts exist only while signed in.
@@ -160,7 +172,11 @@
         void syncIndex();
         void refreshNeeds();
       },
-      closed: () => void checkSession(),
+      opened: () => (boot.stream = 'open'),
+      closed: () => {
+        boot.stream = 'closed';
+        void checkSession();
+      },
     });
   });
 
@@ -180,10 +196,16 @@
   const sheetTitle = $derived(sheet === 'build' ? 'This build' : 'Install on a device');
 </script>
 
+{#if boot.visible}
+  <LoadScreen />
+{/if}
+
 {#if open || !signedIn}
-  <!-- no session: sign-in, enrol, or the door while the answer is pending -->
+  <!-- no session: sign-in, enrol, the extension's authorize tap, or the door while the answer is pending -->
   {#if route.view === 'enrol'}
     <Enrol />
+  {:else if route.view === 'ext-authorize'}
+    <ExtAuthorize />
   {:else}
     <SignIn />
   {/if}
@@ -241,6 +263,8 @@
       <Review />
     {:else if route.view === 'views'}
       <Views />
+    {:else if route.view === 'index'}
+      <Index />
     {:else}
       <div class="lost">
         <h1>Not found</h1>

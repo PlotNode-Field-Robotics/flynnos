@@ -26,6 +26,10 @@
 //! approved or denied only from the bound approval device (Flynn's iPhone
 //! session) with a fresh Face ID answer over that decision's challenge.
 //!
+//! **The browser extension (F-064.5).** `/api/ext/v1` takes only a
+//! short-lived scoped `fos_xt_` bearer token, minted after a passkey tap on
+//! the Portal's authorize page (`ext_routes`); it opens nothing else.
+//!
 //! **Owner step-up (FT-466).** `POST /api/v1/owner/begin` and
 //! `POST /api/v1/owner/finish` (`owner`): a fresh passkey check, bound to one
 //! planned action, runs that action as the owner on the web. Only confirming
@@ -48,6 +52,9 @@ mod decisions;
 #[cfg(test)]
 mod decisions_tests;
 mod envelope;
+mod ext_routes;
+#[cfg(test)]
+mod ext_tests;
 mod find;
 #[cfg(test)]
 mod find_tests;
@@ -80,6 +87,9 @@ mod review;
 mod review_tests;
 mod routes;
 mod serve;
+mod smart;
+#[cfg(test)]
+mod smart_tests;
 #[cfg(test)]
 mod test_support;
 mod tiles;
@@ -90,7 +100,7 @@ mod work;
 mod work_tests;
 
 pub use approvals::{ApprovalFail, ApprovalList, DeviceStatus, OpenedApproval};
-pub use auth::{Audit, AuthError, Clock, PortalAuth, system_clock};
+pub use auth::{Audit, AuthError, Clock, ExtDenied, ExtFail, PortalAuth, system_clock};
 pub use blob::{
     BlobAnswer, BlobFile, BlobSource, MAX_BLOB_BYTES, MAX_BLOB_STREAMS, markup_name, served_type,
 };
@@ -114,6 +124,7 @@ pub use review::{
 };
 pub use routes::{ApiState, BuildInfo, PeerAddr, router};
 pub use serve::{Limits, serve};
+pub use smart::SmartSource;
 pub use tiles::TileSource;
 pub use work::WorkSource;
 

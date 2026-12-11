@@ -531,7 +531,7 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
     (
         "more",
         "/more",
-        "More: Work, this build, install, the way to Review, Views, Security, Decisions, Loops and GitHub, and Appearance (theme, text size, motion)",
+        "More: Work, this build, install, the way to All screens, Review, Views, Security, Decisions, Loops and GitHub, Home tiles (which tiles Home shows), the start page, and Appearance (theme, text size, motion)",
     ),
     (
         "review",
@@ -551,7 +551,12 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
     (
         "security",
         "/security",
-        "Passkeys, signed-in devices and agent tokens; revoke; sign out",
+        "Passkeys, signed-in devices, agent tokens and the Chrome extension's tokens; revoke; sign out",
+    ),
+    (
+        "ext-authorize",
+        "/ext/authorize",
+        "Connect the Chrome extension: one passkey tap approves its listed scopes for 30 minutes",
     ),
     (
         "work",
@@ -587,6 +592,11 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
         "approve",
         "/approve/<id>",
         "Approve a power change: the exact change from the plan, the agent's words beside it, approve or deny with Face ID on the iPhone set up for approvals",
+    ),
+    (
+        "index",
+        "/index",
+        "All screens: every screen as a plain card, built from the router's list, and the start page for this device",
     ),
 ];
 

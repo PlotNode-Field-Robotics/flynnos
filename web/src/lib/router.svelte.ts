@@ -8,7 +8,7 @@ export const NAV_VIEWS = ['home', 'search', 'capture', 'assets', 'more'] as cons
 export type NavView = (typeof NAV_VIEWS)[number];
 
 /** Screens reachable without a session: nothing else is. */
-export const OPEN_VIEWS = ['signin', 'enrol'] as const;
+export const OPEN_VIEWS = ['signin', 'enrol', 'ext-authorize'] as const;
 
 export const VIEWS = [
   ...NAV_VIEWS,
@@ -22,6 +22,7 @@ export const VIEWS = [
   'review',
   'views',
   'approve',
+  'index',
 ] as const;
 export type ViewId = (typeof VIEWS)[number];
 
@@ -33,6 +34,7 @@ const PATHS: Record<ViewId, string> = {
   more: '/more',
   signin: '/signin',
   enrol: '/enrol',
+  'ext-authorize': '/ext/authorize',
   security: '/security',
   work: '/work',
   loops: '/loops',
@@ -42,10 +44,54 @@ const PATHS: Record<ViewId, string> = {
   review: '/review',
   views: '/views',
   approve: '/approve/<id>',
+  index: '/index',
 };
 
+/**
+ * What the index page shows for each screen, or null when the screen is not a
+ * place to land (sign-in, an item needs an id, the index itself). A Record over
+ * ViewId, so a new screen cannot be added to VIEWS without deciding here.
+ */
+const SCREEN_INFO: Record<ViewId, { label: string; hint: string } | null> = {
+  home: { label: 'Home', hint: 'What changed and how things are' },
+  search: { label: 'Search', hint: 'Find items on this device' },
+  capture: { label: 'Capture', hint: 'Write something down, even offline' },
+  assets: { label: 'Assets', hint: 'Your records' },
+  more: { label: 'More', hint: 'Build, install and appearance' },
+  security: { label: 'Security', hint: 'Passkeys, devices, agent tokens' },
+  github: { label: 'GitHub', hint: 'Pull requests, runs and red branches' },
+  views: { label: 'Views', hint: 'Items of one kind as a list or a table' },
+  work: { label: 'Work', hint: 'Who is working on what, what waits on you' },
+  loops: { label: 'Checkpoints and open loops', hint: 'Where each project stands and what is still owed' },
+  decisions: { label: 'Decisions', hint: 'The decision register, read only' },
+  review: { label: 'Review', hint: 'Unconfirmed guesses and proposals' },
+  'ext-authorize': null,
+  approve: null,
+  signin: null,
+  enrol: null,
+  item: null,
+  index: null,
+};
+
+export interface Screen {
+  id: ViewId;
+  label: string;
+  hint: string;
+  href: string;
+}
+
+/** Every screen worth landing on, in the router's own order. */
+export const SCREENS: Screen[] = VIEWS.flatMap((id) => {
+  const info = SCREEN_INFO[id];
+  return info ? [{ id, ...info, href: PATHS[id] }] : [];
+});
+
+export function isStartable(v: unknown): v is ViewId {
+  return SCREENS.some((s) => s.id === v);
+}
+
 export function isOpenView(v: ViewId | null): boolean {
-  return v === 'signin' || v === 'enrol';
+  return v === 'signin' || v === 'enrol' || v === 'ext-authorize';
 }
 
 /** The one shape of a stable item address: /i/FT-21 (the id as the server shows it). */

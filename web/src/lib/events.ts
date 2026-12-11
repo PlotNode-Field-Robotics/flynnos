@@ -11,6 +11,8 @@ export interface EventHandlers {
   resync(n: ResyncNotice): void;
   /** The stream ended for good (for example 401): stop and say so. */
   closed(): void;
+  /** The stream is open (the server answered). */
+  opened?(): void;
 }
 
 function parse<T>(data: string): T | null {
@@ -38,6 +40,7 @@ export function connectEvents(h: EventHandlers): () => void {
       const n = parse<ResyncNotice>((e as MessageEvent<string>).data);
       if (n) h.resync(n);
     });
+    s.addEventListener('open', () => h.opened?.());
     s.addEventListener('error', () => {
       // CONNECTING: the browser is retrying by itself. CLOSED: it gave up.
       if (s.readyState === EventSource.CLOSED && !stopped) h.closed();

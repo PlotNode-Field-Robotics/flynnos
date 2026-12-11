@@ -23,7 +23,7 @@ impl Tree {
         );
         t.put(
             WEB_REGISTRY_TS,
-            "export const DRAWN_LAYOUTS = ['list', 'table'] as const;\n\
+            "export const DRAWN_LAYOUTS = ['list', 'table', 'calendar', 'gallery', 'timeline'] as const;\n\
              export function cellText(item: I, column: string): string {\n\
              \x20 switch (column) {\n    case 'id':\n      return item.id;\n    case 'title':\n      return '';\n    default:\n      return '';\n  }\n}\n\
              export const after = 1;\n",
@@ -147,7 +147,10 @@ fn the_page_and_daemon_must_agree_on_layouts() {
     let ts = fs::read_to_string(t.root().join(WEB_REGISTRY_TS)).unwrap();
     t.put(
         WEB_REGISTRY_TS,
-        &ts.replace("['list', 'table']", "['list']"),
+        &ts.replace(
+            "['list', 'table', 'calendar', 'gallery', 'timeline']",
+            "['list', 'calendar', 'gallery', 'timeline']",
+        ),
     );
     let f = t.fails();
     assert!(
@@ -348,7 +351,7 @@ fn cell_text_case_formats_count_for_the_column_check() {
     let t = Tree::new();
     t.put(
         WEB_REGISTRY_TS,
-        "export const DRAWN_LAYOUTS = ['list', 'table'] as const;\n\
+        "export const DRAWN_LAYOUTS = ['list', 'table', 'calendar', 'gallery', 'timeline'] as const;\n\
          export function cellText(i: I, c: string): string {\n  switch (c) {\n\
          \x20   case 'id': {\n      return '';\n    }\n    case \"title\": return '';\n  }\n}\n",
     );
@@ -376,7 +379,7 @@ fn drawn_layouts_must_be_declared_not_merely_mentioned() {
     );
     t.put(
         WEB_REGISTRY_TS,
-        &format!("export const DRAWN_LAYOUTS: readonly string[] = ['list', 'table'];\n{cell}"),
+        &format!("export const DRAWN_LAYOUTS: readonly string[] = ['list', 'table', 'calendar', 'gallery', 'timeline'];\n{cell}"),
     );
     assert_eq!(t.fails(), "");
     t.put(
@@ -395,7 +398,7 @@ fn a_missing_cell_text_function_is_found() {
     let t = Tree::new();
     t.put(
         WEB_REGISTRY_TS,
-        "export const DRAWN_LAYOUTS = ['list', 'table'] as const;\n",
+        "export const DRAWN_LAYOUTS = ['list', 'table', 'calendar', 'gallery', 'timeline'] as const;\n",
     );
     assert!(
         t.fails().contains("has no cellText function"),

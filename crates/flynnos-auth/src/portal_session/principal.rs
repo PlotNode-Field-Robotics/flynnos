@@ -211,6 +211,8 @@ fn is_agent_secret(s: &str) -> bool {
         secret::REFRESH,
         secret::CODE,
         secret::COOKIE,
+        secret::EXT_TOKEN,
+        secret::EXT_CODE,
     ]
     .iter()
     .any(|p| s.starts_with(p))
@@ -251,6 +253,29 @@ pub fn agent_bearer<'a>(creds: &RequestCreds<'a>) -> Result<&'a str, RouteRefusa
         return Err(RouteRefusal::PortalCredentialOnAgentRoute);
     }
     if !secret::shaped(token, secret::ACCESS) {
+        return Err(RouteRefusal::BadCredential);
+    }
+    Ok(token)
+}
+
+/// An extension route (F-064.5): the `fos_xt_` bearer token, or a refusal.
+/// A Portal cookie (any form) is refused, even beside a good token, and so
+/// is a session secret or an agent token sent as the bearer: each door takes
+/// its own credential only.
+pub fn ext_bearer<'a>(creds: &RequestCreds<'a>) -> Result<&'a str, RouteRefusal> {
+    if creds.cookie.is_some_and(mentions_portal_cookie) {
+        return Err(RouteRefusal::PortalCredentialOnAgentRoute);
+    }
+    let h = creds.authorization.ok_or(RouteRefusal::NoCredential)?;
+    let token = h
+        .strip_prefix("Bearer ")
+        .or_else(|| h.strip_prefix("bearer "))
+        .ok_or(RouteRefusal::BadCredential)?
+        .trim();
+    if secret::shaped(token, PORTAL_SESSION) {
+        return Err(RouteRefusal::PortalCredentialOnAgentRoute);
+    }
+    if !secret::shaped(token, secret::EXT_TOKEN) {
         return Err(RouteRefusal::BadCredential);
     }
     Ok(token)
@@ -420,5 +445,96 @@ mod tests {
         assert!(AgentPrincipal::new(&"a".repeat(49)).is_none());
         assert!(AgentPrincipal::new("").is_none());
         assert!(AgentPrincipal::new("code").is_some());
+    }
+
+    fn ext_value() -> String {
+        format!("{}{}", secret::EXT_TOKEN, "C".repeat(43))
+    }
+
+    #[test]
+    fn an_extension_token_opens_only_the_extension_door() {
+        let bearer = format!("Bearer {}", ext_value());
+        let as_bearer = RequestCreds {
+            cookie: None,
+            authorization: Some(&bearer),
+        };
+        assert_eq!(ext_bearer(&as_bearer).unwrap(), ext_value());
+        // not an agent token
+        assert_eq!(
+            agent_bearer(&as_bearer),
+            Err(RouteRefusal::BadCredential),
+            "an extension token is not an agent token"
+        );
+        // not a session: as a bearer on a Portal route, or in the cookie
+        assert_eq!(
+            portal_cookie(&as_bearer),
+            Err(RouteRefusal::AgentCredentialOnPortalRoute)
+        );
+        let smuggled = format!("__Host-session={}", ext_value());
+        let in_cookie = RequestCreds {
+            cookie: Some(&smuggled),
+            authorization: None,
+        };
+        assert_eq!(
+            portal_cookie(&in_cookie),
+            Err(RouteRefusal::AgentCredentialOnPortalRoute)
+        );
+        let code = format!("__Host-session={}{}", secret::EXT_CODE, "D".repeat(43));
+        assert_eq!(
+            portal_cookie(&RequestCreds {
+                cookie: Some(&code),
+                authorization: None,
+            }),
+            Err(RouteRefusal::AgentCredentialOnPortalRoute)
+        );
+    }
+
+    #[test]
+    fn the_extension_door_takes_nothing_else() {
+        let agent = format!("Bearer {}", token_value());
+        assert_eq!(
+            ext_bearer(&RequestCreds {
+                cookie: None,
+                authorization: Some(&agent),
+            }),
+            Err(RouteRefusal::BadCredential),
+            "an agent token is not an extension token"
+        );
+        let session = format!("Bearer {}", session_value());
+        assert_eq!(
+            ext_bearer(&RequestCreds {
+                cookie: None,
+                authorization: Some(&session),
+            }),
+            Err(RouteRefusal::PortalCredentialOnAgentRoute)
+        );
+        let good = format!("Bearer {}", ext_value());
+        let c = format!("__Host-session={}", session_value());
+        assert_eq!(
+            ext_bearer(&RequestCreds {
+                cookie: Some(&c),
+                authorization: Some(&good),
+            }),
+            Err(RouteRefusal::PortalCredentialOnAgentRoute),
+            "a Portal cookie beside a good token is still refused"
+        );
+        assert_eq!(
+            ext_bearer(&RequestCreds::default()),
+            Err(RouteRefusal::NoCredential)
+        );
+        assert_eq!(
+            ext_bearer(&RequestCreds {
+                cookie: None,
+                authorization: Some("Bearer fos_xt_short"),
+            }),
+            Err(RouteRefusal::BadCredential)
+        );
+        assert!(
+            ext_bearer(&RequestCreds {
+                cookie: Some("theme=dark"),
+                authorization: Some(&good),
+            })
+            .is_ok()
+        );
     }
 }

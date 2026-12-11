@@ -70,7 +70,8 @@ pub fn open_auth(config: &crate::config::Config, data: &Path) -> Option<Arc<Port
         logging::info("portal auth", &[("event", event), ("detail", detail)]);
     });
     match PortalAuth::for_host(dir, host, audit) {
-        Ok(a) => Some(Arc::new(a)),
+        // the browser extension ids Flynn registered (F-064.5)
+        Ok(a) => Some(Arc::new(a.with_extensions(cfg.extension_ids.clone()))),
         Err(e) => {
             logging::error("portal sign-in off", &[("error", &e)]);
             None
@@ -466,6 +467,20 @@ pub fn start(
             state = state.with_registry(Arc::new(r));
         }
         Err(e) => logging::warn("portal registry is off", &[("reason", &e)]),
+    }
+    // the smart filters of the Views screen (stage 5): named `find` selectors
+    // kept as data, same rule as the registry
+    match crate::portal_smart::StoreSmart::lenient(rt.tron.reader(), rt.config.time_zone.clone()) {
+        Ok((s, skipped)) => {
+            if !skipped.is_empty() {
+                logging::warn(
+                    "portal smart filters skipped ones the schema cannot parse",
+                    &[("filters", &skipped.join(","))],
+                );
+            }
+            state = state.with_smart(Arc::new(s));
+        }
+        Err(e) => logging::warn("portal smart filters are off", &[("reason", &e)]),
     }
     // GitHub status (stage 6), read from PERISCOPE's saved state
     state = state.with_github(Arc::new(crate::portal_github::GithubView::new(

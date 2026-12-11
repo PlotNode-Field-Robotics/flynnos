@@ -368,12 +368,16 @@ mod tests {
 
     #[test]
     fn the_store_round_trips_and_a_damaged_file_fails_closed() {
-        let p = std::env::temp_dir().join(format!(
+        // AuthDir::open refuses a parent it does not own (the shared temp dir
+        // may belong to root), so the store lives in a private parent of its own
+        let root = std::env::temp_dir().join(format!(
             "approval-device-{}-{}",
             std::process::id(),
             line!()
         ));
-        let _ = std::fs::remove_dir_all(&p);
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let p = root.join("auth");
         let store = DeviceStore::new(AuthDir::open(&p).unwrap());
         assert_eq!(store.read().unwrap(), DeviceBook::default());
         let st = state();
@@ -396,6 +400,6 @@ mod tests {
         std::fs::write(p.join(FILE), "{\"format\": 1, \"generation\": 1").unwrap();
         assert!(store.read().is_err(), "truncated");
         assert!(store.update(|_| ()).is_err());
-        let _ = std::fs::remove_dir_all(&p);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

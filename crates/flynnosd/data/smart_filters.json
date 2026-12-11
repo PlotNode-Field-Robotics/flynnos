@@ -1,0 +1,26 @@
+{
+  "format": 1,
+  "filters": [
+    {
+      "id": "blocked-on-me",
+      "label": "Blocked on me",
+      "where": {"state": "open", "filter": {"blocked": true, "waiting_on": "owner"}}
+    },
+    {
+      "id": "due-this-week",
+      "label": "Due this week",
+      "where": {"state": "open", "filter": {"due": {"gte": "{today}", "lte": "{today+6}"}}}
+    },
+    {
+      "id": "recent-decisions",
+      "label": "Recent decisions",
+      "where": {"state": "any", "kinds": ["decision"]},
+      "updated_days": 14
+    },
+    {
+      "id": "shop-and-fleet",
+      "label": "Shop & fleet",
+      "where": {"state": "open", "filter": {"category": {"in": ["saw", "saw.engine", "vehicles"]}}}
+    }
+  ]
+}

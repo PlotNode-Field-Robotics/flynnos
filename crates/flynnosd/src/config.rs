@@ -39,6 +39,7 @@
 //! web_dir = "/srv/flynnos-portal/current"  # optional: the web build in use (its build.json)
 //! hosts = ["portal.example"]        # Host names answered besides localhost (the proxy passes the public name)
 //! code_folder = "/work/repo"        # optional: the folder a ticket's Claude Code link opens in
+//! extension_ids = []                # Chrome extension ids that may ask for a scoped token (F-064.5)
 //! cert_dir = "/var/lib/caddy/.local/share/caddy/certificates"  # optional: Caddy's certificate store, for the days-left health check
 //! cert_warn_days = 14               # warn when fewer days are left (default 14)
 //!
@@ -275,6 +276,10 @@ pub struct Portal {
     /// The folder a ticket's "open in Claude Code" link starts the session in
     /// (FT-196). Absent: the item answer carries no `code_link`.
     pub code_folder: Option<String>,
+    /// The browser extension ids that may connect (F-064.5): each may open
+    /// the authorize page and get a short-lived scoped token after a
+    /// passkey tap. Empty: no extension can connect.
+    pub extension_ids: Vec<String>,
     /// Caddy's `certificates` storage folder. Set: `/health` reports the
     /// Portal certificate's days left (reads only the public `.crt` files).
     pub cert_dir: Option<PathBuf>,
@@ -356,6 +361,7 @@ verify_on_start = true     # replay the whole hash chain at start
 # web_dir = \"/srv/flynnos-portal/current\"   # optional: names the web build in use
 # hosts = [\"portal.example\"]               # Host names answered besides localhost
 # code_folder = \"/work/repo\"               # optional: where a ticket's Claude Code link opens
+# extension_ids = []                        # Chrome extension ids that may connect (F-064.5)
 # cert_dir = \"/var/lib/caddy/.local/share/caddy/certificates\"  # optional: days-left check
 # cert_warn_days = 14                       # warn under this many days left
 #
@@ -414,6 +420,15 @@ verify_on_start = true     # replay the whole hash chain at start
 # stale_after_s = 600               # 60..=86400
 # state_file = \"/var/lib/flynnos-periscope/state.json\"  # default: [sextant].periscope_state
 
+# Notifications (F-063.5). The iPhone is told through Home Assistant's
+# Companion app: FlynnOS fires its HA alert event and one HA automation calls
+# this notify service. The service name is whatever Home Assistant calls the
+# phone (notify.mobile_app_<device name>); leave it unset and the HA path is
+# off. Generic text only: a count, never a name.
+# [notify]
+# ha_service = \"notify.mobile_app_example_phone\"
+# ha_event_entity = \"event.arcade_flynnos_alert\"
+
 # The Portal's Home tiles read these Home Assistant entities, and only these
 # (off while enabled is false; nothing shows until entities are listed).
 # Read-only: one WebSocket, subscribe only. The token is never written here:
@@ -443,6 +458,19 @@ verify_on_start = true     # replay the whole hash chain at start
 # step = 1                  # smallest rise worth recording
 # every_min = 60            # 15 or more
 # scale = 1                 # Home Assistant's value times this is the meter's unit
+
+# Home Assistant's device, area and floor registries, read once in a while:
+# each device with no asset yet is suggested as an unconfirmed asset (Flynn
+# confirms by swipe), and floors and areas are imported as places once. Read
+# only. The registry lists need an administrator's token in Home Assistant, so
+# token_file is its own file (owner flynnos, mode 0600), not the tiles' one.
+# [ha_registry]
+# enabled = false
+# host = \"ha.example\"
+# port = 80
+# token_file = \"/etc/flynnos/ha-registry-token\"
+# places = true
+# every_min = 360
 ";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -476,6 +504,11 @@ pub struct Config {
     /// `[ha_read]`: the Home Assistant read path for the Portal tiles. Off
     /// by default, and nothing shows until entities are allowlisted.
     pub ha_read: flynnos_ha_read::HaRead,
+    /// `[notify]`: where the iPhone's notifications go (the HA notify service).
+    pub notify: flynnos_notify::Config,
+    /// `[ha_registry]`: Home Assistant's device, area and floor registries
+    /// read for asset suggestions and the places import. Off by default.
+    pub ha_registry: flynnos_ha_read::HaRegistry,
     /// `[sextant]`: orientation (docs/design: sessions, gate, signed card).
     pub sextant: Sextant,
     /// `[records]`: checkpoints, rule scopes, who may update imports.
@@ -527,6 +560,8 @@ impl Default for Config {
             ha_export: flynnos_ha_export::HaExport::default(),
             ci_mqtt: flynnos_ha_export::CiMqtt::default(),
             ha_read: flynnos_ha_read::HaRead::default(),
+            notify: flynnos_notify::Config::default(),
+            ha_registry: flynnos_ha_read::HaRegistry::default(),
             sextant: Sextant::default(),
             records: Records::default(),
             custody: Custody::default(),
@@ -684,6 +719,18 @@ fn portal(mut t: toml::Table) -> Result<Portal, ConfigError> {
             "an absolute folder path (no `..`, no hidden characters)",
         ));
     }
+    let extension_ids =
+        strings(&mut t, "extension_ids", "portal.extension_ids")?.unwrap_or_default();
+    if extension_ids.len() > flynnos_auth::portal_session::ext::MAX_EXTENSIONS
+        || !extension_ids
+            .iter()
+            .all(|id| flynnos_auth::portal_session::ext::extension_id_ok(id))
+    {
+        return Err(invalid(
+            "portal.extension_ids",
+            "a list of up to 4 Chrome extension ids (32 letters a to p each)",
+        ));
+    }
     let cert_dir = match string(&mut t, "cert_dir", "portal.cert_dir")? {
         None => None,
         Some(d) => {
@@ -710,6 +757,7 @@ fn portal(mut t: toml::Table) -> Result<Portal, ConfigError> {
         web_dir,
         hosts,
         code_folder,
+        extension_ids,
         cert_dir,
         cert_warn_days,
     })
@@ -1214,6 +1262,27 @@ impl Config {
                 },
             )?;
         }
+        if root.contains_key("notify") {
+            let mut t = section(&mut root, "notify")?;
+            let svc = string(&mut t, "ha_service", "notify.ha_service")?;
+            let ent = string(&mut t, "ha_event_entity", "notify.ha_event_entity")?;
+            no_leftovers(&t, "notify.")?;
+            c.notify = flynnos_notify::Config::from_values(svc, ent).map_err(|e| {
+                ConfigError::Invalid {
+                    key: e.key.into(),
+                    want: e.want.into(),
+                }
+            })?;
+        }
+        if root.contains_key("ha_registry") {
+            use flynnos_ha_read::config::ConfigError as E;
+            c.ha_registry =
+                flynnos_ha_read::registry_config::parse(section(&mut root, "ha_registry")?)
+                    .map_err(|e| match e {
+                        E::Unknown(k) => ConfigError::Unknown(k),
+                        E::Invalid { key, want } => ConfigError::Invalid { key, want },
+                    })?;
+        }
         c.sextant = sextant(section(&mut root, "sextant")?)?;
         c.records = records(section(&mut root, "records")?)?;
         c.custody = custody(section(&mut root, "custody")?)?;
@@ -1377,6 +1446,31 @@ mod tests {
         for bad in ["\"rel/dir\"", "\"/a/../b\"", "\"\"", "3"] {
             let text = format!("[portal]\nlisten = \"127.0.0.1:8791\"\ncode_folder = {bad}");
             assert!(Config::parse(&text).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn portal_extension_ids_are_optional_and_checked() {
+        let c = Config::parse("[portal]\nlisten = \"127.0.0.1:8791\"").unwrap();
+        assert!(c.portal.unwrap().extension_ids.is_empty());
+        let id = "abcdefghijklmnopabcdefghijklmnop";
+        let c = Config::parse(&format!(
+            "[portal]\nlisten = \"127.0.0.1:8791\"\nextension_ids = [\"{id}\"]"
+        ))
+        .unwrap();
+        assert_eq!(c.portal.unwrap().extension_ids, vec![id.to_string()]);
+        for bad in [
+            "[\"abc\"]".to_string(),
+            "[\"ABCDEFGHIJKLMNOPABCDEFGHIJKLMNOP\"]".to_string(),
+            "[\"abcdefghijklmnopabcdefghijklmnoz\"]".to_string(),
+            format!("\"{id}\""),
+            format!("[{}]", vec![format!("\"{id}\""); 5].join(", ")),
+        ] {
+            let text = format!("[portal]\nlisten = \"127.0.0.1:8791\"\nextension_ids = {bad}");
+            assert!(
+                matches!(Config::parse(&text), Err(ConfigError::Invalid { .. })),
+                "{bad}"
+            );
         }
     }
 
@@ -1568,6 +1662,64 @@ mod tests {
     #[test]
     fn ha_read_keys_are_listed_for_gem() {
         for (k, help) in flynnos_ha_read::config::KEYS {
+            assert!(
+                KEYS.iter().any(|(kk, h)| kk == k && h == help),
+                "{k} is not in gem.rs KEYS with the same text"
+            );
+        }
+    }
+
+    #[test]
+    fn notify_is_unset_by_default_and_checked() {
+        let c = Config::parse("").unwrap();
+        assert_eq!(c.notify.ha_service, None);
+        let c = Config::parse(
+            "[notify]\nha_service = \"notify.mobile_app_example_phone\"\nha_event_entity = \"event.my_alert\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            c.notify.ha_service.as_deref(),
+            Some("notify.mobile_app_example_phone")
+        );
+        assert_eq!(c.notify.ha_event_entity, "event.my_alert");
+        assert_eq!(
+            Config::parse("[notify]\nnope = 1"),
+            Err(ConfigError::Unknown("notify.nope".into()))
+        );
+        assert!(matches!(
+            Config::parse("[notify]\nha_service = \"notify.other\""),
+            Err(ConfigError::Invalid { key, .. }) if key == "notify.ha_service"
+        ));
+        assert!(matches!(
+            Config::parse("[notify]\nha_service = 5"),
+            Err(ConfigError::Invalid { key, .. }) if key == "notify.ha_service"
+        ));
+        assert!(Config::parse("notify = 1").is_err());
+    }
+
+    #[test]
+    fn notify_keys_are_listed_for_gem() {
+        for (k, help) in flynnos_notify::config::KEYS {
+            assert!(
+                KEYS.iter().any(|(kk, h)| kk == k && h == help),
+                "{k} is not in gem.rs KEYS with the same text"
+            );
+        }
+    }
+
+    #[test]
+    fn ha_registry_is_off_by_default_and_keys_are_listed_for_gem() {
+        assert!(!Config::parse("").unwrap().ha_registry.enabled);
+        let c = Config::parse(
+            "[ha_registry]\nenabled = true\nhost = \"ha.example\"\nport = 80\ntoken_file = \"/etc/t\"\n",
+        )
+        .unwrap();
+        assert!(c.ha_registry.enabled && c.ha_registry.places);
+        assert_eq!(
+            Config::parse("[ha_registry]\nnope = 1"),
+            Err(ConfigError::Unknown("ha_registry.nope".into()))
+        );
+        for (k, help) in flynnos_ha_read::registry_config::KEYS {
             assert!(
                 KEYS.iter().any(|(kk, h)| kk == k && h == help),
                 "{k} is not in gem.rs KEYS with the same text"

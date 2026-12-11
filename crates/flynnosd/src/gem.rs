@@ -267,6 +267,10 @@ pub const KEYS: &[(&str, &str)] = &[
         "list of up to 8 host names, default none (loopback names only); any other Host header is refused with 421; the first name is the sign-in host (the passkey relying party, https://NAME), and with none no one can sign in",
     ),
     (
+        "portal.extension_ids",
+        "list of up to 4 Chrome extension ids (32 letters a to p), default none: the extensions that may open the authorize page and get a 15-minute scoped token after a passkey tap; none = no extension can connect",
+    ),
+    (
         "ssh.source_address",
         "address(es) of this box as devices see it, comma separated; goes into every cert",
     ),
@@ -577,6 +581,14 @@ pub const KEYS: &[(&str, &str)] = &[
         "list of Home Assistant entity ids (like sensor.battery_percent), each a string or { id, label }; the allowlist, at most 8 per tile and 64 in all; none listed = the tile shows nothing",
     ),
     (
+        "notify.ha_service",
+        "string like notify.mobile_app_example_phone, default none; the Home Assistant notify service of the iPhone's Companion app (none = the iPhone gets nothing from the HA path)",
+    ),
+    (
+        "notify.ha_event_entity",
+        "string, default event.arcade_flynnos_alert; the entity id of the FlynnOS alert event in Home Assistant that the iPhone automation listens to",
+    ),
+    (
         "ha_read.meter[].entity",
         "Home Assistant entity id (like sensor.pump_runtime), required: the counter to read; added to the allowlist; one entity feeds one meter",
     ),
@@ -603,5 +615,29 @@ pub const KEYS: &[(&str, &str)] = &[
     (
         "ha_read.meter[].scale",
         "decimal number above 0, default 1: Home Assistant's value times scale is the value in the meter's unit (seconds to hours: 0.000277778)",
+    ),
+    (
+        "ha_registry.enabled",
+        "true or false, default false; read Home Assistant's device, area and floor registries (read-only) to suggest assets and import places",
+    ),
+    (
+        "ha_registry.host",
+        "string, required when enabled; Home Assistant's host name or address (plain ws, LAN only)",
+    ),
+    (
+        "ha_registry.port",
+        "integer 1 to 65535, required when enabled, no default; the port Home Assistant serves on",
+    ),
+    (
+        "ha_registry.token_file",
+        "absolute path, required when enabled; a file holding only a long-lived token of an administrator user in Home Assistant (the registry lists need it), not readable by group or others",
+    ),
+    (
+        "ha_registry.places",
+        "true or false, default true; import Home Assistant's floors and areas as places, once (after that FlynnOS is the source)",
+    ),
+    (
+        "ha_registry.every_min",
+        "integer 5 to 10080, default 360; minutes between looks for new Home Assistant devices to suggest",
     ),
 ];

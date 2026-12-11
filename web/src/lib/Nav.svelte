@@ -23,6 +23,7 @@
       route.view === 'decisions' ||
       route.view === 'loops' ||
       route.view === 'review' ||
+      route.view === 'index' ||
       route.view === 'views' ||
       route.view === 'github'
       ? 'more'
