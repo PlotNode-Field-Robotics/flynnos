@@ -11,8 +11,7 @@
   import { isRail, shell, watchWidth } from './lib/shell.svelte';
   import { connectEvents } from './lib/events';
   import { follow, onShow, startFollow } from './lib/follow.svelte';
-  import { approvalHref } from './lib/approvals';
-  import { needs, refreshNeeds } from './lib/needs.svelte';
+  import { refreshNeeds } from './lib/needs.svelte';
   import { startQueue } from './lib/captureQueue.svelte';
   import { registerGlobalActions } from './lib/globalActions';
   import { lightNow, paintChrome, refreshLight, startLight } from './lib/light.svelte';
@@ -183,8 +182,9 @@
     });
   });
 
-  // "1 thing needs you" (FT-318): the waiting approvals, asked when signed in
-  // and whenever the app comes back to the front (the stream may have slept)
+  // The waiting approvals (FT-318), asked when signed in and whenever the app
+  // comes back to the front (the stream may have slept). They show as
+  // Notifications rows and count in the bell's bubble (FT-541 audit: no banner).
   $effect(() => {
     if (!signedIn) return;
     void refreshNeeds();
@@ -223,15 +223,6 @@
   <div class="frame" class:rail={isRail()} class:full={shell.layout === 'hidden'}>
     <TopBar />
     <main id="main" class="content">
-      {#if needs.count > 0 && needs.first && route.view !== 'approve'}
-        <!-- a full page load on purpose: the approval page gets its own page rules -->
-        <a class="needs" href={approvalHref(needs.first)}>
-          <span class="needs-title">{needs.count === 1 ? '1 thing needs you' : `${needs.count} things need you`}</span>
-          <span class="needs-why">
-            A power change waits for your Face ID{needs.thisDevice ? '' : ' on the iPhone set up for approvals'}.
-          </span>
-        </a>
-      {/if}
       {#if Page}
         <!-- a show, or Back or Forward across one, redraws the screens that read their address once;
              so does another menu entry on the same screen (Tickets, then Codex), by a click or Back and Forward -->
@@ -284,29 +275,8 @@
     background: var(--ink-3);
   }
 
-  .needs {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    min-height: 44px;
-    margin-bottom: var(--sp-3);
-    padding: var(--sp-3) var(--sp-4);
-    border: 1px solid var(--needs);
-    border-radius: var(--radius);
-    background: var(--ink-2);
-    color: var(--text);
-    text-decoration: none;
-  }
 
-  .needs-title {
-    color: var(--needs);
-    font-weight: 600;
-  }
 
-  .needs-why {
-    color: var(--text-dim);
-    font-size: var(--fs-s);
-  }
 
   .lost {
     display: flex;

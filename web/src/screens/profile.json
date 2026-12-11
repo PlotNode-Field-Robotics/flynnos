@@ -3,7 +3,7 @@
   "path": "/profile",
   "order": 86,
   "label": "Profile",
-  "hint": "Theme, how the side menu sits, and the way to Security",
+  "hint": "Appearance (theme, text size, motion) and how the side menu sits",
   "component": "Profile",
   "up": "settings",
   "show": "refused"

@@ -32,7 +32,7 @@ export const CAPTURE_TARGETS: CaptureTarget[] = [
   },
   {
     id: 'ticket',
-    label: 'Ticket',
+    label: 'Ticket (idea)',
     icon: 'tickets',
     hint: 'An idea ticket in the inbox; Claude files it later',
     // the existing capture path (POST /api/v1/capture makes an idea), through

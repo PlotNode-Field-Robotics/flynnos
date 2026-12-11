@@ -1,84 +1,76 @@
 <script lang="ts">
-  import { MOTIONS, SIZES, THEMES, appearance, setMotion, setSize, setTheme } from '../lib/appearance.svelte';
-  import { SCREENS, navigate, type ViewId } from '../lib/router.svelte';
-  import { setStart, start } from '../lib/startPage.svelte';
-  import { onMount } from 'svelte';
-  import { refreshTiles, tiles } from '../lib/homeTiles.svelte';
-  import { WIDGETS, extraWidgets, isOn, setWidget } from '../lib/widgets.svelte';
+  // All screens (FT-541 audit, was More): every place in FlynnOS on one list,
+  // built from the screen files (web/src/screens, the router's SCREENS), so a
+  // new screen shows up here by its file. Then This build and Install. No
+  // settings live here: they are on Settings, and appearance on Profile. The
+  // old /index page sends here.
+  import { findAction } from '../lib/actions.svelte';
+  import { MENU } from '../lib/menu';
+  import { SCREENS, navigateHref, navigate } from '../lib/router.svelte';
 
-  // which Home Assistant tiles the server has set up (to say "Not set up" for the rest)
-  onMount(() => void refreshTiles());
+  interface Row {
+    key: string;
+    label: string;
+    hint: string;
+    href: string;
+    /** The screen it opens. */
+    screen: string;
+    /** The menu entry it stands for, when it opens a screen preset by a starting query (Tickets, Codex). */
+    menu: string | null;
+  }
 
-  const list = $derived([...WIDGETS, ...extraWidgets(tiles.data?.tiles ?? [])]);
-  function setUp(w: (typeof WIDGETS)[number]): boolean | null {
-    if (w.source === 'arcade' || w.source === 'portal') return true;
-    if (!tiles.data) return null;
-    if (w.source === 'ha-link') return tiles.data.configured;
-    return tiles.data.tiles.some((t) => t.id === w.tile);
+  // One row per screen, in the screen files' order. A screen reached only
+  // preset by a starting query (Views: Tickets and Codex) is listed by those
+  // entries, never as the generic screen (FT-541 audit). This page is not a row.
+  const rows: Row[] = SCREENS.flatMap((s): Row[] => {
+    if (s.id === 'more') return [];
+    const own = MENU.filter((e) => e.screen === s.id);
+    if (own.length > 0 && own.every((e) => e.query.length > 0)) {
+      return own.map((e) => ({
+        key: e.key,
+        label: e.label,
+        hint: `${e.label} as a list, a table or a board`,
+        href: e.href,
+        screen: s.id,
+        menu: e.key,
+      }));
+    }
+    return [{ key: s.id, label: s.label, hint: s.hint, href: s.href, screen: s.id, menu: null }];
+  });
+
+  function open(r: Row) {
+    if (r.menu) navigateHref(r.href, r.menu);
+    else navigate(r.screen);
+  }
+
+  /** A row is the touch control of a shortcut that names this page as its way in (`via: 'more'`). */
+  function actionOf(id: string): string | undefined {
+    const a = findAction(`nav.${id}`);
+    return a?.via === 'more' ? a.id : undefined;
   }
 </script>
 
 <div class="page">
-  <h1>More</h1>
-  <ul class="list">
-    <li>
-      <button type="button" data-action="nav.index" onclick={() => navigate('index')}>
-        <span>All screens</span>
-        <span class="hint">Every place in FlynnOS on one page</span>
-      </button>
-    </li>
-    <li>
-      <button type="button" onclick={() => navigate('work')}>
-        <span>Work</span>
-        <span class="hint">Who is working on what, what waits on Flynn, blocked, next, due</span>
-      </button>
-    </li>
-    <li>
-      <button type="button" data-action="nav.review" onclick={() => navigate('review')}>
-        <span>Review</span>
-        <span class="hint">Unconfirmed guesses and proposals: swipe to confirm, reject or ask</span>
-      </button>
-    </li>
-    <li>
-      <button type="button" onclick={() => navigate('loops')}>
-        <span>Checkpoints and open loops</span>
-        <span class="hint">Where each project stands and what is still owed</span>
-      </button>
-    </li>
-    <li>
-      <button type="button" onclick={() => navigate('views')}>
-        <span>Views</span>
-        <span class="hint">Items of one kind as a list or a table</span>
-      </button>
-    </li>
-    <li>
-      <button type="button" data-action="nav.security" onclick={() => navigate('security')}>
-        <span>Security</span>
-        <span class="hint">Passkeys, signed-in devices, agent tokens, sign out</span>
-      </button>
-    </li>
-    <li>
-      <button type="button" onclick={() => navigate('changes')}>
-        <span>Recent changes</span>
-        <span class="hint">Who changed what, and undo a change</span>
-      </button>
-      <button type="button" onclick={() => navigate('decisions')}>
-        <span>Decisions</span>
-        <span class="hint">What Flynn decided, in his words, and what replaced what</span>
-      </button>
-    </li>
-    <li>
-      <button type="button" onclick={() => navigate('github')}>
-        <span>GitHub</span>
-        <span class="hint">Open pull requests, runs and red branches (read only)</span>
-      </button>
-    </li>
-    <li>
-      <button type="button" onclick={() => navigate('help')}>
-        <span>Help</span>
-        <span class="hint">What each screen, tool and setting does</span>
-      </button>
-    </li>
+  <h1>All screens</h1>
+  <ul class="list" aria-label="Screens">
+    {#each rows as r (r.key)}
+      <!-- named by the label alone: the hint is a description -->
+      <li>
+        <button
+          type="button"
+          data-screen={r.key}
+          data-action={r.menu ? undefined : actionOf(r.screen)}
+          aria-labelledby={`all-${r.key}`}
+          aria-describedby={`all-${r.key}-hint`}
+          onclick={() => open(r)}
+        >
+          <span id={`all-${r.key}`}>{r.label}</span>
+          <span class="hint" id={`all-${r.key}-hint`}>{r.hint}</span>
+        </button>
+      </li>
+    {/each}
+  </ul>
+  <ul class="list" aria-label="This device">
     <li>
       <button type="button" onclick={() => navigate('more', 'build')}>
         <span>This build</span>
@@ -92,108 +84,6 @@
       </button>
     </li>
   </ul>
-
-  <section class="appearance" aria-labelledby="start-sec-h">
-    <h2 id="start-sec-h">Start page</h2>
-    <p class="hint">Kept on this device only. Each device keeps its own.</p>
-    <label class="group" for="start-select">
-      <span class="sr-only">Start page</span>
-      <select
-        id="start-select"
-        class="pick"
-        data-start-select
-        value={start.view}
-        onchange={(e) => setStart(e.currentTarget.value as ViewId)}
-      >
-        {#each SCREENS as s (s.id)}
-          <option value={s.id}>{s.label}</option>
-        {/each}
-      </select>
-    </label>
-  </section>
-
-  <section class="appearance" aria-labelledby="widgets-h">
-    <h2 id="widgets-h">Home tiles</h2>
-    <p class="hint">
-      Small tiles at the top of Home, all off until you turn them on. Kept on this device only. A tile whose source is not set up
-      says so and shows no value.
-    </p>
-    <ul class="switches">
-      {#each list as w (w.id)}
-        {@const up = setUp(w)}
-        <li>
-          <label class="switch">
-            <input
-              type="checkbox"
-              data-widget-switch={w.id}
-              checked={isOn(w.id)}
-              onchange={(e) => setWidget(w.id, e.currentTarget.checked)}
-            />
-            <span class="name">{w.name}</span>
-            {#if up === false}<span class="hint">Not set up</span>{/if}
-          </label>
-        </li>
-      {/each}
-    </ul>
-  </section>
-
-  <section class="appearance" aria-labelledby="appearance-h">
-    <h2 id="appearance-h">Appearance</h2>
-    <p class="hint">Kept on this device only. Each device keeps its own.</p>
-
-    <div class="group" role="group" aria-labelledby="theme-h">
-      <h3 id="theme-h">Theme</h3>
-      <div class="choices themes">
-        {#each THEMES as t (t.id)}
-          <button
-            type="button"
-            class="choice"
-            data-theme-choice={t.id}
-            aria-pressed={appearance.theme === t.id}
-            onclick={() => setTheme(t.id)}
-          >
-            <span class="name">{t.name}</span>
-            <span class="hint">{t.note}</span>
-          </button>
-        {/each}
-      </div>
-    </div>
-
-    <div class="group" role="group" aria-labelledby="size-h">
-      <h3 id="size-h">Text size</h3>
-      <div class="choices sizes">
-        {#each SIZES as z (z.id)}
-          <button
-            type="button"
-            class="choice size"
-            data-size-choice={z.id}
-            aria-pressed={appearance.size === z.id}
-            onclick={() => setSize(z.id)}
-          >
-            {z.name}
-          </button>
-        {/each}
-      </div>
-      <p class="sample">Sample: the quick brown fox jumps over the lazy dog.</p>
-    </div>
-
-    <div class="group" role="group" aria-labelledby="motion-h">
-      <h3 id="motion-h">Motion</h3>
-      <div class="choices sizes">
-        {#each MOTIONS as m (m.id)}
-          <button
-            type="button"
-            class="choice size"
-            data-motion-choice={m.id}
-            aria-pressed={appearance.motion === m.id}
-            onclick={() => setMotion(m.id)}
-          >
-            {m.name}
-          </button>
-        {/each}
-      </div>
-    </div>
-  </section>
 </div>
 
 <style>
@@ -228,6 +118,7 @@
     padding: var(--sp-3) var(--sp-4);
     background: transparent;
     border: 0;
+    color: var(--text);
     text-align: left;
   }
 
@@ -238,104 +129,5 @@
   .hint {
     color: var(--text-dim);
     font-size: var(--fs-s);
-  }
-
-  .appearance {
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-3);
-    max-width: 60ch;
-  }
-
-  .group {
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-2);
-  }
-
-  h3 {
-    margin: 0;
-    font-size: var(--fs-m);
-    font-weight: 600;
-  }
-
-  .choices {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--sp-2);
-  }
-
-  .choice {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 2px;
-    min-height: 44px;
-    min-width: 44px;
-    padding: var(--sp-2) var(--sp-4);
-    border: 1px solid var(--line-strong);
-    border-radius: var(--radius-s);
-    background: var(--ink-2);
-    text-align: left;
-  }
-
-  .themes .choice {
-    flex: 1 1 14rem;
-  }
-
-  .choice:hover {
-    border-color: var(--live);
-  }
-
-  .choice[aria-pressed='true'] {
-    border-color: var(--live);
-    background: var(--live-soft);
-    box-shadow: inset 0 0 0 1px var(--live);
-  }
-
-  .size {
-    align-items: center;
-    justify-content: center;
-    font-weight: 600;
-  }
-
-  .name {
-    font-weight: 600;
-  }
-
-  .pick {
-    min-height: 44px;
-    max-width: 20rem;
-    padding: var(--sp-2) var(--sp-3);
-  }
-
-  .switches {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-    border: 1px solid var(--line);
-    border-radius: var(--radius);
-    background: var(--ink-2);
-  }
-
-  .switch {
-    display: flex;
-    align-items: center;
-    gap: var(--sp-3);
-    min-height: 44px;
-    padding: var(--sp-2) var(--sp-4);
-    cursor: pointer;
-  }
-
-  .switch input {
-    width: 24px;
-    height: 24px;
-    flex: none;
-    accent-color: var(--live);
-  }
-
-  .sample {
-    margin: 0;
-    color: var(--text-dim);
   }
 </style>

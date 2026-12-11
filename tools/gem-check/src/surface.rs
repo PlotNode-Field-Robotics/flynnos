@@ -547,7 +547,7 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
     (
         "more",
         "/more",
-        "More: Work, this build, install, the way to All screens, Review, Recent changes, Views, Security, Decisions, Loops, GitHub and Help, Home tiles (which tiles Home shows), the start page, and Appearance (theme, text size, motion)",
+        "All screens: one list of every screen, built from the screen files (Tickets and Codex for Views), then this build and install; no settings",
     ),
     (
         "review",
@@ -627,17 +627,17 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
     (
         "settings",
         "/settings",
-        "Settings: one list to Profile, editing the side menu, the Show me switch, Security, More (build, install, appearance) and All screens",
+        "Settings: every setting but Profile's: the list to Profile, menu editing, the Show me switch, Security and All screens, then the start page and Home tiles",
     ),
     (
         "profile",
         "/profile",
-        "Profile: Flynn's theme, how the side menu sits (docked, auto or hidden), and the way to Security, kept on this device",
+        "Profile: Flynn's appearance (theme, text size, motion), how the side menu sits (docked, auto or hidden), and the way to Security, kept on this device",
     ),
     (
         "index",
         "/index",
-        "All screens: every screen as a plain card, built from the router's list, and the start page for this device",
+        "The old All screens address: it sends to the one All screens page at /more, adding no history step",
     ),
 ];
 

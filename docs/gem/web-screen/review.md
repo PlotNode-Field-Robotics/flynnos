@@ -7,7 +7,7 @@ spec_hash: 237140c54fd66b7f
 
 # review
 
-One stack of things nobody has verified yet, at `/review` (More, then Review; or Go to Review in the palette). One card at a time. **Swipe right to confirm, left to reject, up to ask.** Every swipe has a visible button of the same name (44 px, touch first), and the arrow keys do the same on a keyboard (right, left, up; `y`, `n` and `a` also work). A short drag springs back and decides nothing.
+One stack of things nobody has verified yet, at `/review` (All screens, then Review; or Go to Review in the palette). One card at a time. **Swipe right to confirm, left to reject, up to ask.** Every swipe has a visible button of the same name (44 px, touch first), and the arrow keys do the same on a keyboard (right, left, up; `y`, `n` and `a` also work). A short drag springs back and decides nothing.
 
 Only unverified facts and proposals come here, never routine agent writes (F-057.1). Today that means the unconfirmed assets: an asset an agent imported or guessed at, with who proposed it and, if someone assessed it, how sure they were and why. The stack is built from a list of providers on the server, so the two later kinds are more entries in that list and need no new screen: Home Assistant link suggestions (stage 10) and adopt-a-sticker proposals (stage 12). People records never appear.
 

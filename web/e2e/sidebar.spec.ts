@@ -17,9 +17,12 @@ test('the menu lists the five main places in order, then the More group', async 
   await expect(main).toHaveCount(MAIN.length);
   for (const [i, name] of MAIN.entries()) await expect(main.nth(i)).toContainText(name);
   const more = nav.getByRole('list', { name: 'More' });
-  for (const name of ['Assets', 'Views', 'GitHub', 'Recent changes', 'More']) {
+  for (const name of ['Assets', 'GitHub', 'Recent changes', 'All screens']) {
     await expect(more.getByRole('link', { name, exact: true })).toBeVisible();
   }
+  // no generic Views entry (Tickets and Codex open it preset) and no "More" page entry (FT-541 audit)
+  await expect(nav.getByRole('link', { name: 'Views', exact: true })).toHaveCount(0);
+  await expect(nav.getByRole('link', { name: 'More', exact: true })).toHaveCount(0);
   // Search and Capture moved to the top bar (FT-541 audit)
   await expect(nav.getByRole('link', { name: 'Search', exact: true })).toHaveCount(0);
   await expect(nav.getByRole('link', { name: 'Capture', exact: true })).toHaveCount(0);
@@ -117,14 +120,14 @@ for (const [name, path] of [
 }
 
 test('Back and Forward between Tickets and Codex move the lit entry and the title', async ({ page }) => {
-  // from plain Views, so Back past Tickets must light Views again
-  await openShell(page, '/views');
+  // from Assets, so Back past Tickets must light Assets again (there is no generic Views entry)
+  await openShell(page, '/assets');
   const lit = async (name: string) => {
     await expect((await openMenu(page)).getByRole('link', { name, exact: true })).toHaveAttribute('aria-current', 'page');
     if (phone(page.viewportSize()?.width ?? 0)) await page.keyboard.press('Escape');
     await expect(page.getByTestId('top-title')).toHaveText(name);
   };
-  await lit('Views');
+  await lit('Assets');
   await (await openMenu(page)).getByRole('link', { name: 'Tickets', exact: true }).click();
   await expect(page).toHaveURL(/\/views\?kind=task/);
   await lit('Tickets');
@@ -135,9 +138,9 @@ test('Back and Forward between Tickets and Codex move the lit entry and the titl
   await page.goBack();
   await expect(page).toHaveURL(/\/views\?kind=task/);
   await lit('Tickets');
-  // (Views writes its kind into the address in place; the entry follows how the step began)
   await page.goBack();
-  await lit('Views');
+  await expect(page).toHaveURL(/\/assets$/);
+  await lit('Assets');
   await page.goForward();
   await expect(page).toHaveURL(/\/views\?kind=task/);
   await lit('Tickets');

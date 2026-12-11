@@ -24,12 +24,6 @@
       "group": "main",
       "order": 30,
       "query": "kind=article"
-    },
-    {
-      "key": "views",
-      "icon": "views",
-      "group": "more",
-      "order": 40
     }
   ]
 }

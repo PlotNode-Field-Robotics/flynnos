@@ -2,8 +2,8 @@
   "id": "more",
   "path": "/more",
   "order": 50,
-  "label": "More",
-  "hint": "Build, install and appearance",
+  "label": "All screens",
+  "hint": "Every place in FlynnOS, this build, and install",
   "component": "More",
   "show": "refused",
   "menu": {

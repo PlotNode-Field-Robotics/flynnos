@@ -7,7 +7,7 @@ spec_hash: 8a34c09ab6b0316f
 
 # views
 
-Views, at `/views` (reached from **More**). Pick a kind (the choice lists the kinds that have items on this device, with a count) and see its items as a **list**, a **table**, a **board**, a **calendar**, a **gallery** or a **timeline**. Each row opens the item's page at `/i/<ID>`.
+Views, at `/views` (reached by **Tickets** and **Codex** in the side menu and on All screens, each preset to its kind; there is no generic Views entry). Pick a kind (the choice lists the kinds that have items on this device, with a count) and see its items as a **list**, a **table**, a **board**, a **calendar**, a **gallery** or a **timeline**. Each row opens the item's page at `/i/<ID>`.
 
 What the screen offers is not written in the page. It reads `GET /api/v1/registry` (signed in only, read only, never cached): the kinds that exist, each kind's label, the views it has (layout, which columns, the starting sort, which filters) and where an item's page lives. A new kind appears with a generic list, table and timeline; a new view or a new label is an edit to the registry data on the server (`crates/flynnosd/data/registry.json`) with no change to the web app. The server checks that data when it builds the registry (every named kind and column must exist, a sort or filter must be on a column that allows it, a layout must be one the page draws: list, table, calendar, gallery or timeline; the board is the page's own), and a test builds it from the real kinds, so a bad edit fails CI. The registry never lists a field a kind marks sensitive, and never describes people records.
 

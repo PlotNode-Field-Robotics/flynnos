@@ -4,7 +4,7 @@ import { newLoops } from './mockapi';
 // Checkpoints and open loops (/loops) against a mocked /api/v1/loops. All
 // data is synthetic.
 
-test('More has one entry to the screen, and it opens', async ({ page }) => {
+test('All screens has one entry to the screen, and it opens', async ({ page }) => {
   await openShell(page, '/more');
   await page.getByRole('button', { name: /Checkpoints and open loops/ }).click();
   await expect(page).toHaveURL(/\/loops$/);

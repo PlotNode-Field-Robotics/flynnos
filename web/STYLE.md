@@ -92,7 +92,7 @@ never the only way to do something.
     shown.
   - `touch: 'menu'`: an entry of the side menu (the drawer on a phone) marked
     `data-action="<id>"`; with `via: '<menu key>'`, a button marked
-    `data-action="<id>"` on the screen that entry opens (More > Security).
+    `data-action="<id>"` on the screen that entry opens (All screens > Security).
   - `touch: 'palette'`: for rare, screen-wide actions, listed by the palette's
     **Commands** button. That button is hidden for now (FT-541 audit), so the
     touch check fails anything declared this way until it is back.
@@ -119,6 +119,18 @@ never the only way to do something.
   screen's toolbar, as actions with a shortcut and `touch: 'button'`. The trial's
   note editor is not ported yet; when it is, it follows this section.
 
+## Where things live (FT-541 audit)
+
+- **Settings.** Every setting is on Settings (`/settings`), except Profile's
+  own: appearance (theme, text size, motion) and how the side menu sits. No
+  other screen holds a setting; a new one goes on Settings.
+- **All screens.** `/more` is the one list of every screen, built from the
+  screen files, then This build and Install. It holds no settings. A screen
+  reached only preset by a starting query (Views) is listed, and in the menu,
+  by its presets (Tickets, Codex), never as the generic screen.
+- **Notifications.** Anything waiting on Flynn (approvals included) is a row
+  in the bell's list and counts in its bubble; no banner or dot elsewhere.
+
 ## Themes and text size (FT-55)
 
 - Colours are tokens only: `src/styles/themes.css` has one block per theme
@@ -128,7 +140,7 @@ never the only way to do something.
 - Sizes are rem (`tokens.css`), so the text-size setting (root font-size on
   `<html>`, `data-size`) scales type, space and layout together. Use `rem` for
   type and spacing; `px` only for hairlines, radii and the 44 px touch minimum.
-- The choice (theme, size, motion) is per device in `localStorage`
+- The choice (theme, size, motion, made on Profile) is per device in `localStorage`
   (`flynnos.appearance`), applied before first paint by `public/theme-init.js`:
   a classic script file, never inline (the CSP has no `unsafe-inline`, no
   hashes). A first visit is always Field Kit; `prefers-reduced-motion` is read

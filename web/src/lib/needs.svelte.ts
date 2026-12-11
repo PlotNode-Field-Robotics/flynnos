@@ -1,4 +1,4 @@
-// "1 thing needs you" (Portal stage 11, FT-318): how many agent-proposed
+// The waiting approvals (Portal stage 11, FT-318; shown as Notifications rows): how many agent-proposed
 // power changes wait for Flynn's Face ID. Fetched when signed in and on every
 // change notice (the server sends `changed("approval")` when the approval
 // store moves). Real values only: no count is shown until the server says one.

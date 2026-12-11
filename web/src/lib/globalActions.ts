@@ -11,7 +11,8 @@ import { navigate } from './router.svelte';
 const GO: [string, string, string][] = [
   ['home', 'Go to Home', 'g h'],
   ['assets', 'Go to Assets', 'g a'],
-  ['more', 'Go to More', 'g m'],
+  // All screens (the page at /more; `g i` as the old index page had)
+  ['more', 'Go to All screens', 'g i'],
 ];
 
 export function registerGlobalActions(): () => void {
@@ -58,25 +59,16 @@ export function registerGlobalActions(): () => void {
       id: 'nav.security',
       label: 'Go to Security',
       shortcut: 'g y',
-      // More > Security, and the palette
+      // All screens > Security, and the palette
       touch: 'menu',
       via: 'more',
       run: () => navigate('security'),
     },
     {
-      id: 'nav.index',
-      label: 'Go to All screens',
-      shortcut: 'g i',
-      // More > All screens, and the palette
-      touch: 'menu',
-      via: 'more',
-      run: () => navigate('index'),
-    },
-    {
       id: 'nav.review',
       label: 'Go to Review',
       shortcut: 'g r',
-      // More > Review, and the palette
+      // All screens > Review, and the palette
       touch: 'menu',
       via: 'more',
       run: () => navigate('review'),

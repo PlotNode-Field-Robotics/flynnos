@@ -1,7 +1,7 @@
 import { expect, openShell, test } from './fixtures';
 import { mockApi, newState } from './mockapi';
 
-// The Home widgets (FT-54): every tile is off until chosen on More, the choice
+// The Home widgets (FT-54): every tile is off until chosen on Settings, the choice
 // stays on this device, a tile without a source says so, and values come only
 // from the server's answers. Runs at 390 and 1440 px. All data is synthetic.
 
@@ -16,11 +16,12 @@ test('nothing is on by default: Home shows no tile and says how to choose', asyn
   await expect(page.locator('[data-widget]')).toHaveCount(0);
   await expect(page.getByText('No tiles are on.')).toBeVisible();
   await page.getByRole('button', { name: 'Choose tiles' }).click();
+  await expect(page).toHaveURL(/\/settings$/);
   await expect(page.getByRole('heading', { name: 'Home tiles' })).toBeVisible();
 });
 
-test('More lists the named tiles, all off, each switch big enough to touch', async ({ page }) => {
-  await openShell(page, '/more');
+test('Settings lists the named tiles, all off, each switch big enough to touch', async ({ page }) => {
+  await openShell(page, '/settings');
   for (const name of NAMES) {
     const sw = page.getByRole('checkbox', { name: new RegExp(`^${name.replace('.', '\\.')}`) });
     await expect(sw).not.toBeChecked();
@@ -30,7 +31,7 @@ test('More lists the named tiles, all off, each switch big enough to touch', asy
 });
 
 test('turning a tile on shows it on Home, survives a reload, and off removes it', async ({ page }) => {
-  await openShell(page, '/more');
+  await openShell(page, '/settings');
   await page.getByRole('checkbox', { name: /^ARCADE/ }).check();
   await page.getByRole('checkbox', { name: /^Portal health/ }).check();
   expect(await page.evaluate(() => localStorage.getItem('flynnos.widgets'))).toContain('arcade');
@@ -43,7 +44,7 @@ test('turning a tile on shows it on Home, survives a reload, and off removes it'
   await expect(page.locator('[data-widget="power"]')).toHaveCount(0);
   await page.reload();
   await expect(page.locator('[data-widget="arcade"]')).toBeVisible();
-  await page.goto('/more');
+  await page.goto('/settings');
   await page.getByRole('checkbox', { name: /^ARCADE/ }).uncheck();
   await page.goto('/');
   await expect(page.locator('[data-widget="arcade"]')).toHaveCount(0);
@@ -59,7 +60,7 @@ test('a tile with no source says Not set up and shows no number', async ({ page 
     // the label ("Pi 5") may hold a digit; the value never does
     await expect(t.locator('.value')).not.toContainText(/\d/);
   }
-  await page.goto('/more');
+  await page.goto('/settings');
   await expect(page.getByRole('checkbox', { name: /^Power/ }).locator('xpath=ancestor::label')).toContainText('Not set up');
 });
 

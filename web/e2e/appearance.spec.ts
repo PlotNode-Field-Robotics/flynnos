@@ -1,12 +1,13 @@
 import { DRAWER_BELOW, expect, openMenu, openShell, test } from './fixtures';
 import { mockApi, newState } from './mockapi';
 
-// Appearance (FT-55): theme, text size and motion are chosen on More, kept in
+// Appearance (FT-55): theme, text size and motion are chosen on Profile
+// (only there since the FT-541 audit), kept in
 // this browser only, and applied before first paint on every screen. A CSP
 // violation (fixtures.ts) fails any of these tests, which is how the "no
 // inline script" rule is checked.
 
-const SCREENS = ['/', '/search', '/capture', '/assets', '/more', '/security', '/index'];
+const SCREENS = ['/', '/search', '/capture', '/assets', '/more', '/security', '/profile'];
 const THEME_BG: Record<string, string> = {
   'field-kit': 'rgb(14, 16, 20)',
   'amber-bbs': 'rgb(12, 8, 3)',
@@ -21,7 +22,7 @@ const rootPx = (page: import('@playwright/test').Page) =>
   page.evaluate(() => parseFloat(getComputedStyle(document.documentElement).fontSize));
 
 test('the default is Field Kit at the default size', async ({ page }) => {
-  await openShell(page, '/more');
+  await openShell(page, '/profile');
   expect(await attr(page, 'data-theme')).toBe('field-kit');
   expect(await attr(page, 'data-size')).toBe('default');
   expect(await bodyBg(page)).toBe(THEME_BG['field-kit']);
@@ -44,7 +45,7 @@ test('a theme choice sticks across reload and shows on every screen', async ({ p
     targets: [{ id: 'dev-b', name: 'Synthetic panel', state: 'up', word: 'Up', important: false, seen_s_ago: 5 }],
   };
   await mockApi(page, state);
-  await page.goto('/more');
+  await page.goto('/profile');
   await expect(page.getByRole('main')).toBeVisible();
   for (const [id, name] of [
     ['amber-bbs', /Amber BBS/],
@@ -63,7 +64,7 @@ test('a theme choice sticks across reload and shows on every screen', async ({ p
       expect(await attr(page, 'data-theme'), path).toBe(id);
       expect(await bodyBg(page), path).toBe(THEME_BG[id]);
     }
-    await page.goto('/more');
+    await page.goto('/profile');
   }
   // the browser-bar colour follows
   await expect(page.locator('meta[name="theme-color"]')).toHaveAttribute('content', '#090912');
@@ -84,7 +85,7 @@ test('the signed-out page wears the saved theme too', async ({ page }) => {
 });
 
 test('text size steps scale the whole page, persist, and keep the layout whole at the largest', async ({ page }) => {
-  await openShell(page, '/more');
+  await openShell(page, '/profile');
   const want: Record<string, number> = { small: 14.4, default: 16, large: 18.4, larger: 20.8, largest: 24 };
   for (const [id, px] of Object.entries(want)) {
     await page.locator(`[data-size-choice="${id}"]`).click();
@@ -115,12 +116,20 @@ test('text size steps scale the whole page, persist, and keep the layout whole a
 });
 
 test('the appearance controls are visible, named and at least 44 px', async ({ page }) => {
-  await openShell(page, '/more');
-  const section = page.getByRole('region', { name: 'Appearance' });
-  await expect(section).toBeVisible();
-  const buttons = await section.getByRole('button').all();
-  // 3 themes, 5 sizes, 2 motion settings
-  expect(buttons.length).toBe(10);
+  await openShell(page, '/profile');
+  // 3 themes, 5 sizes, 2 motion settings, each its own section on Profile
+  const buttons = [];
+  for (const [name, n] of [
+    ['Theme', 3],
+    ['Text size', 5],
+    ['Motion', 2],
+  ] as const) {
+    const section = page.getByRole('region', { name });
+    await expect(section).toBeVisible();
+    const own = await section.getByRole('button').all();
+    expect(own.length, name).toBe(n);
+    buttons.push(...own);
+  }
   for (const b of buttons) {
     await b.scrollIntoViewIfNeeded();
     await expect(b).toBeVisible();
@@ -172,7 +181,7 @@ test.describe('a bad stored value falls back to the default, whatever the device
     await page.addInitScript(() => {
       localStorage.setItem('flynnos.appearance', JSON.stringify({ v: 1, theme: 'no-such-theme', size: 'huge', motion: 'sideways' }));
     });
-    await openShell(page, '/more');
+    await openShell(page, '/profile');
     expect(await attr(page, 'data-theme')).toBe('field-kit');
     expect(await attr(page, 'data-size')).toBe('default');
     expect(await bodyBg(page)).toBe(THEME_BG['field-kit']);
@@ -181,7 +190,7 @@ test.describe('a bad stored value falls back to the default, whatever the device
 
   test('unreadable storage text is Field Kit too', async ({ page }) => {
     await page.addInitScript(() => localStorage.setItem('flynnos.appearance', '{not json'));
-    await openShell(page, '/more');
+    await openShell(page, '/profile');
     expect(await attr(page, 'data-theme')).toBe('field-kit');
   });
 });
@@ -190,7 +199,7 @@ test.describe('first visit follows the device, once', () => {
   test.use({ colorScheme: 'light', reducedMotion: 'reduce' });
 
   test('the theme is Field Kit whatever the scheme, motion starts from the device once, then the saved choice wins', async ({ page }) => {
-    await openShell(page, '/more');
+    await openShell(page, '/profile');
     expect(await attr(page, 'data-theme')).toBe('field-kit');
     expect(await attr(page, 'data-motion')).toBe('reduced');
     // saved at once, so a later change of the device setting does not flip it

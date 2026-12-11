@@ -78,7 +78,7 @@
   {#if defs.length === 0}
     <p class="quiet">
       No tiles are on.
-      <button type="button" class="again" onclick={() => navigate('more')}>Choose tiles</button>
+      <button type="button" class="again" onclick={() => navigate('settings')}>Choose tiles</button>
     </p>
   {:else}
     {#if usesHa}

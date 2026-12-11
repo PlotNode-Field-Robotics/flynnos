@@ -254,16 +254,16 @@ test('every control is at least 44 px, and the screen only reads', async ({ page
   expect(seen.every((r) => r.method === 'GET')).toBe(true);
 });
 
-test('More has one Decisions entry and it opens the register', async ({ page }) => {
+test('All screens has one Decisions entry and it opens the register', async ({ page }) => {
   await open(page, '/more');
   const entry = page.getByRole('main').getByRole('button', { name: /Decisions/ });
   await expect(entry).toHaveCount(1);
   await entry.click();
   await expect(page).toHaveURL(/\/decisions$/);
   await expect(page.getByRole('main').getByRole('heading', { name: 'Decisions' })).toBeVisible();
-  // More stays lit while the register is open
+  // All screens stays lit while the register is open
   const nav = await openMenu(page);
-  await expect(nav.getByRole('link', { name: 'More' })).toHaveAttribute('aria-current', 'page');
+  await expect(nav.getByRole('link', { name: 'All screens' })).toHaveAttribute('aria-current', 'page');
   // no other nav entry for it
   await expect(nav.getByRole('link', { name: 'Decisions' })).toHaveCount(0);
 });
