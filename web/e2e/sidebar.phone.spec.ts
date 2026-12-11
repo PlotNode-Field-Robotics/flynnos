@@ -40,9 +40,16 @@ test('the drawer is as wide as its longest entry, within the screen', async ({ p
     const links = [...el.querySelectorAll<HTMLElement>('a[data-menu]')];
     const dlg = el.closest('dialog')!;
     const s = getComputedStyle(el);
+    const natural = (e: HTMLElement) => {
+      const was = e.style.width;
+      e.style.width = 'max-content';
+      const w = e.getBoundingClientRect().width;
+      e.style.width = was;
+      return w;
+    };
     return {
       width: dlg.getBoundingClientRect().width,
-      widest: Math.max(...links.map((a) => a.scrollWidth)),
+      widest: Math.max(...links.map(natural)),
       pad: parseFloat(s.paddingLeft) + parseFloat(s.paddingRight),
       clipped: links.filter((a) => a.scrollWidth > a.clientWidth + 0.5).length,
     };
