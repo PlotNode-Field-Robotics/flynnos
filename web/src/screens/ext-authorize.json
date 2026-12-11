@@ -4,6 +4,5 @@
   "order": 80,
   "component": "ExtAuthorize",
   "open": true,
-  "show": "refused",
-  "why": "the extension's authorize page: a tap hands out a scoped token"
+  "show": "refused"
 }

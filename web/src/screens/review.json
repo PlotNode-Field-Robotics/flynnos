@@ -6,6 +6,5 @@
   "hint": "Unconfirmed guesses and proposals",
   "component": "Review",
   "under": "more",
-  "show": "refused",
-  "why": "confirming, rejecting and undoing act on a tap"
+  "show": "refused"
 }

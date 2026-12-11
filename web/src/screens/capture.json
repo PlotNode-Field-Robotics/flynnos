@@ -5,6 +5,5 @@
   "label": "Capture",
   "hint": "Write something down, even offline",
   "component": "Capture",
-  "show": "refused",
-  "why": "a write box: a tap files what is in it"
+  "show": "refused"
 }

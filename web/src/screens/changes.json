@@ -6,6 +6,5 @@
   "hint": "Who changed what, and undo a change",
   "component": "Changes",
   "under": "more",
-  "show": "refused",
-  "why": "undo acts on a tap"
+  "show": "refused"
 }

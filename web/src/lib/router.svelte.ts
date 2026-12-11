@@ -11,10 +11,11 @@ export type NavView = (typeof NAV_VIEWS)[number];
  * Every screen is one file in web/src/screens/<id>.json: its address, its
  * line on the index page, the view that draws it, where the navigation lights
  * it (`under`), whether it needs no session (`open`), and its "Show me" policy
- * (`show`: allowed, refused with a `why`, or own-rule for the pages whose path
- * carries an id). Adding a screen adds a file there and a view in views/;
- * nothing shared is edited. `order` sorts the index page. The Rust side reads
- * the same files at build time (crates/flynnos-portal-api/build.rs).
+ * (`show`: allowed, refused, or own-rule for the pages whose path carries an
+ * id). Adding a screen adds a file there and a view in views/; no shared web
+ * list is edited. `order` sorts the index page. The server's list
+ * (crates/flynnos-portal-api/src/show.rs) is checked against these files by a
+ * test; it can not be built from them (the one-writer scan forbids build.rs).
  */
 export interface ScreenDef {
   id: string;
@@ -32,7 +33,6 @@ export interface ScreenDef {
   /** Draw the view again when a "Show me" moves this tab. */
   remount_on_show?: boolean;
   show: 'allowed' | 'refused' | 'own-rule';
-  why?: string;
 }
 
 const DEFS: ScreenDef[] = Object.values(

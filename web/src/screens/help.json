@@ -6,6 +6,5 @@
   "hint": "The pages that describe FlynnOS, read here",
   "component": "Help",
   "under": "more",
-  "show": "refused",
-  "why": "not allowed yet: a look-only follow of it has not been decided"
+  "show": "refused"
 }

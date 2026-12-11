@@ -6,6 +6,5 @@
   "hint": "Passkeys, devices, agent tokens",
   "component": "Security",
   "under": "more",
-  "show": "refused",
-  "why": "passkeys, sessions, agent tokens and sign-out act on a tap"
+  "show": "refused"
 }

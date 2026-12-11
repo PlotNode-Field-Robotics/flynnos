@@ -6,6 +6,5 @@
   "hint": "Who is working on what, what waits on you",
   "component": "Work",
   "under": "more",
-  "show": "refused",
-  "why": "not allowed yet: a look-only follow of it has not been decided"
+  "show": "refused"
 }
