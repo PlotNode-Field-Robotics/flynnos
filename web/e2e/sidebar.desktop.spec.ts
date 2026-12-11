@@ -1,20 +1,39 @@
 import type { Locator, Page } from '@playwright/test';
 import { expect, openShell, test } from './fixtures';
+import { mockApi, newState } from './mockapi';
 
 // FT-541: on a big screen the side menu is docked at the left, open (as wide
 // as its longest entry, FT-541 audit) or a 56 px icon rail; the menu button
 // switches, and the choice is kept on this device.
 
-/** The open menu's width, and the natural width of its widest entry (label, icon and padding, unclipped). */
+/** The open menu's width, and the natural width of its widest entry (label, icon and padding, as if nothing stretched it). */
 async function fit(nav: Locator) {
   return nav.evaluate((el) => {
-    const links = [...el.querySelectorAll<HTMLElement>('a[data-menu]')];
-    const widest = Math.max(...links.map((a) => a.scrollWidth));
-    const clipped = links.filter((a) => a.scrollWidth > a.clientWidth + 0.5).map((a) => a.textContent?.trim());
+    const entries = [...el.querySelectorAll<HTMLElement>('a[data-menu], button.bell')];
+    const natural = (e: HTMLElement) => {
+      const was = e.style.width;
+      e.style.width = 'max-content';
+      const w = e.getBoundingClientRect().width;
+      e.style.width = was;
+      return w;
+    };
+    const widths = entries.map((e) => ({ name: e.textContent?.trim() ?? '', w: natural(e) }));
+    const widest = Math.max(...widths.map((x) => x.w));
+    const clipped = entries.filter((e) => e.scrollWidth > e.clientWidth + 0.5).map((e) => e.textContent?.trim());
     const s = getComputedStyle(el);
     const pad = parseFloat(s.paddingLeft) + parseFloat(s.paddingRight) + parseFloat(s.borderLeftWidth) + parseFloat(s.borderRightWidth);
-    return { width: el.getBoundingClientRect().width, widest, pad, clipped };
+    return { width: el.getBoundingClientRect().width, widest, widestName: widths.find((x) => x.w === widest)?.name ?? '', pad, clipped };
   });
+}
+
+/** Signed in with nothing waiting: no Notifications bubble, so the labels alone set the width. */
+async function openQuiet(page: Page) {
+  const state = newState({ signedIn: true });
+  (state.home.health as Record<string, unknown>).devices = { worst: null, checked: 0, off: 0, targets: [] };
+  state.home.digest = { ...state.home.digest, needs_flynn: { total: 0, rows: [] } };
+  await mockApi(page, state);
+  await page.goto('/');
+  await expect(page.getByRole('main')).toBeVisible();
 }
 
 /** The page's left edge beside the docked menu. */
@@ -23,24 +42,30 @@ async function mainX(page: Page) {
 }
 
 test('open, the menu is as wide as its longest entry plus a little, and the page sits beside it', async ({ page }) => {
-  await openShell(page);
+  await openQuiet(page);
   const nav = page.getByRole('navigation', { name: 'Main', exact: true });
   const f = await fit(nav);
   // nothing is cut off, and there is no spare room beyond the widest entry
   expect(f.clipped).toEqual([]);
+  expect(f.width).toBeGreaterThanOrEqual(f.widest + f.pad - 1);
   expect(f.width).toBeLessThanOrEqual(f.widest + f.pad + 2);
   // within the floor (10rem) and the ceiling (20rem)
   expect(f.width).toBeGreaterThanOrEqual(160);
   expect(f.width).toBeLessThanOrEqual(320);
   // today the longest is "Recent changes": it sets the width
-  const recent = nav.getByRole('link', { name: 'Recent changes', exact: true });
-  expect(await recent.evaluate((a) => a.scrollWidth)).toBe(f.widest);
+  expect(f.widestName).toBe('Recent changes');
   await expect.poll(() => mainX(page)).toBe(Math.ceil(f.width));
 });
 
 test('the width is measured, not fixed: hiding the longest entry narrows the menu', async ({ page }) => {
-  await page.addInitScript(() => localStorage.setItem('flynnos.menu', JSON.stringify({ v: 1, order: [], hidden: ['changes'] })));
-  await openShell(page);
+  await page.addInitScript(() => {
+    // only on the first load: the reload below must see the entry again
+    if (!sessionStorage.getItem('menu-set')) {
+      sessionStorage.setItem('menu-set', '1');
+      localStorage.setItem('flynnos.menu', JSON.stringify({ v: 1, order: [], hidden: ['changes'] }));
+    }
+  });
+  await openQuiet(page);
   const nav = page.getByRole('navigation', { name: 'Main', exact: true });
   await expect(nav.getByRole('link', { name: 'Recent changes', exact: true })).toHaveCount(0);
   const narrow = await fit(nav);
@@ -96,4 +121,13 @@ test('Profile: hidden puts the menu behind the menu button; auto follows the wid
   await expect.poll(async () => Math.round((await docked.boundingBox())?.width ?? 0)).toBe(56);
   await page.locator('[data-sidebar-layout="docked"]').click();
   await expect.poll(async () => Math.round((await docked.boundingBox())?.width ?? 0)).toBe(open);
+});
+
+test('with something waiting, the bubble beside Notifications fits too', async ({ page }) => {
+  await openShell(page);
+  const nav = page.getByRole('navigation', { name: 'Main', exact: true });
+  await expect(nav.getByTestId('bell-count')).toBeVisible();
+  const f = await fit(nav);
+  expect(f.clipped).toEqual([]);
+  expect(f.width).toBeLessThanOrEqual(f.widest + f.pad + 2);
 });

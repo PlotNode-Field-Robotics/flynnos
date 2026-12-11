@@ -3,6 +3,7 @@
   import { startShortcuts } from './lib/actions.svelte';
   import { setSignedOutHandler } from './lib/api';
   import Details from './lib/Details.svelte';
+  import CaptureDialog from './lib/CaptureDialog.svelte';
   import Palette from './lib/Palette.svelte';
   import Sheet from './lib/Sheet.svelte';
   import Sidebar from './lib/Sidebar.svelte';
@@ -247,6 +248,7 @@
     {#if sheet}<Details which={sheet} />{/if}
   </Sheet>
   <Palette />
+  <CaptureDialog />
 {/if}
 
 <style>

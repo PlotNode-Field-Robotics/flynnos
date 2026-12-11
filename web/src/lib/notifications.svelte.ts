@@ -1,0 +1,87 @@
+// Notifications (FT-541 audit): the bell at the bottom of the side menu lists
+// every waiting thing as its own row, Home Assistant-style. These are the same
+// real answers that used to make the "N need a look" line and the badge beside
+// Home: power changes waiting for Flynn's Face ID (/approvals), items waiting
+// on Flynn (/home/digest needs_flynn), ARCADE saying it needs a look and
+// devices that are down (/home/health). Nothing here is made up (RL-16): with
+// no answer yet there are no rows and no count.
+
+import { approvalHref } from './approvals';
+import { light } from './light.svelte';
+import { needs } from './needs.svelte';
+import { hrefFor, itemHref } from './router.svelte';
+
+const DEVICE_DOWN = new Set(['down', 'key_failed']);
+
+export interface Notice {
+  /** Unique among the rows. */
+  key: string;
+  title: string;
+  detail: string;
+  href: string;
+  /** How the row opens: an item in place, a screen in place, or a full page load (the approval page has its own page rules). */
+  open: { item: string } | { view: string } | 'page';
+}
+
+/** Every waiting thing, one row each: approvals first, then items waiting on Flynn, then machines. */
+export function notices(): Notice[] {
+  const rows: Notice[] = [];
+  for (const a of needs.pending) {
+    rows.push({
+      key: `approval:${a.id}`,
+      title: a.summary || 'A power change',
+      detail: `Waits for your Face ID${needs.thisDevice ? '' : ' on the iPhone set up for approvals'}`,
+      href: approvalHref(a.id),
+      open: 'page',
+    });
+  }
+  const waiting = light.digest?.needs_flynn;
+  for (const r of waiting?.rows ?? []) {
+    rows.push({
+      key: `item:${r.id}`,
+      title: r.title ? `${r.id} ${r.title}` : r.id,
+      detail: `Waiting on you (${r.kind})`,
+      href: itemHref(r.id),
+      open: { item: r.id },
+    });
+  }
+  const more = (waiting?.total ?? 0) - (waiting?.rows.length ?? 0);
+  if (more > 0) {
+    rows.push({
+      key: 'item:more',
+      title: `${more} more waiting on you`,
+      detail: 'All of them on Work',
+      href: hrefFor('work'),
+      open: { view: 'work' },
+    });
+  }
+  const health = light.health;
+  if (health?.arcade.state === 'needs') {
+    rows.push({
+      key: 'arcade',
+      title: 'ARCADE needs a look',
+      detail: health.arcade.why.join('; '),
+      href: hrefFor('home'),
+      open: { view: 'home' },
+    });
+  }
+  for (const d of health?.devices.targets ?? []) {
+    if (!DEVICE_DOWN.has(d.state)) continue;
+    rows.push({
+      key: `device:${d.id}`,
+      title: `${d.name}: ${d.word}`,
+      detail: d.why ?? 'A device needs a look',
+      href: hrefFor('home'),
+      open: { view: 'home' },
+    });
+  }
+  return rows;
+}
+
+/** How many things wait: every row, counting the ones the digest names but does not list. */
+export function noticeCount(): number {
+  const waiting = light.digest?.needs_flynn;
+  const listed = notices().filter((n) => n.key !== 'item:more').length;
+  const unlisted = Math.max(0, (waiting?.total ?? 0) - (waiting?.rows.length ?? 0));
+  return listed + unlisted;
+}

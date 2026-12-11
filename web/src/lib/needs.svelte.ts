@@ -4,11 +4,13 @@
 // store moves). Real values only: no count is shown until the server says one.
 
 import { listApprovals } from './approvals';
+import type { PendingApproval } from './types';
 
-export const needs = $state<{ count: number; first: string | null; thisDevice: boolean }>({
+export const needs = $state<{ count: number; first: string | null; thisDevice: boolean; pending: PendingApproval[] }>({
   count: 0,
   first: null,
   thisDevice: false,
+  pending: [],
 });
 
 let inFlight = false;
@@ -20,6 +22,7 @@ export async function refreshNeeds() {
     const l = await listApprovals();
     needs.count = l.pending.length;
     needs.first = l.pending[0]?.id ?? null;
+    needs.pending = l.pending;
     needs.thisDevice = l.device.this_device;
   } catch {
     // unreachable or signed out: keep the last answer (the session check

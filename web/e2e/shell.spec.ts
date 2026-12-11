@@ -43,9 +43,8 @@ test('the shell shows its navigation for the screen size', async ({ page }) => {
 
 test('each view opens from the nav and says why it is empty', async ({ page }) => {
   await openShell(page);
-  // (Search is no longer in the menu: the top bar's magnifying glass, sidebar.spec.ts)
+  // (Search and Capture are no longer in the menu: the top bar's icons, sidebar.spec.ts and capture-dialog.spec.ts)
   for (const [label, path, text] of [
-    ['Capture', '/capture', 'Capture it'],
     ['Assets', '/assets', 'No assets to show'],
     ['More', '/more', 'This build'],
     ['Home', '/', 'Since you last looked'],

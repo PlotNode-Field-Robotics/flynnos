@@ -12,16 +12,17 @@ test('the menu lists the five main places in order, then the More group', async 
   await openShell(page);
   const nav = await openMenu(page);
   const lists = nav.getByRole('list');
-  // the first list is the main five (Home carries the light's count beside its name)
+  // the first list is the main five
   const main = lists.first().getByRole('link');
   await expect(main).toHaveCount(MAIN.length);
   for (const [i, name] of MAIN.entries()) await expect(main.nth(i)).toContainText(name);
   const more = nav.getByRole('list', { name: 'More' });
-  for (const name of ['Capture', 'Assets', 'Views', 'GitHub', 'Recent changes', 'More']) {
+  for (const name of ['Assets', 'Views', 'GitHub', 'Recent changes', 'More']) {
     await expect(more.getByRole('link', { name, exact: true })).toBeVisible();
   }
-  // Search moved to the top bar (FT-541 audit)
+  // Search and Capture moved to the top bar (FT-541 audit)
   await expect(nav.getByRole('link', { name: 'Search', exact: true })).toHaveCount(0);
+  await expect(nav.getByRole('link', { name: 'Capture', exact: true })).toHaveCount(0);
   // every entry is a 44 px target
   for (const link of await nav.getByRole('link').all()) {
     expect((await link.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(44);
