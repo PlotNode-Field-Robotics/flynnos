@@ -49,8 +49,8 @@ permissions:
   contents: read
 
 # No workflow-wide concurrency: that would cancel a run's publish job half
-# way. A newer push cancels a superseded build or trixie-check (job-level group
-# below), so a superseded run never reaches publish; publish has its own group
+# way. A newer push cancels a superseded build or trixie-check (job-level groups,
+# one each, below), so a superseded run never reaches publish; publish has its own group
 # that never cancels a running publish.
 
 env:
@@ -354,10 +354,11 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
-    # the build's group: a newer push cancels this too, so a superseded run
-    # never reaches publish
+    # its own group: a newer push's trixie-check cancels this one, so a
+    # superseded run never reaches publish. Sharing the build's group would let
+    # this job, queued as an older build finishes, cancel the newer push's build.
     concurrency:
-      group: arcade-build-${{ github.ref }}
+      group: arcade-trixie-${{ github.ref }}
       cancel-in-progress: true
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
