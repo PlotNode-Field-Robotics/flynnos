@@ -26,8 +26,8 @@ what it is, the crates and the stage table.
 3. **Free GitHub Actions only.** No paid runners, no paid services.
 4. **Rust first.** The ledger crates (`disc*`, `trail`) are pure Rust and use only `std`. The core crates (`flynnos-items` and the new ones that build on it: links, tickets, assets, projects) are pure Rust and use `std` plus `serde` and `serde_json`, nothing else; any other dependency needs a reason and passes `cargo deny`. The service crates (`flynnos-platform`, `flynnosd`) prefer pure Rust and use a few vetted dependencies (no openssl; a dependency with some C or assembly inside, such as `ring` under rustls, is allowed with a written reason, F-051.4); every new dependency needs a reason and passes `cargo deny`. Shell is fine only
    where it just drives other tools (Docker, QEMU, CI glue).
-5. **Keep the GitHub Project current** (org project "FlynnOS"): it shows what is
-   being worked on now, and every PR is linked to it.
+5. **Tickets live in FlynnOS (Sea).** The GitHub Project board is retired: do
+   not link PRs to it.
 6. **Use free Actions, containers and the Smoke Runner bots** for non-blocking
    testing: github.com/rafe-walker/gguf-runner-smoke runs small free models that
    test things, build simple helper tools, parse logs and throw junk data at our
@@ -43,7 +43,7 @@ cargo test --workspace --locked
 ```
 
 Tests run on GitHub (Linux x86_64 and aarch64 on every pull request; macOS arm64 on
-pushes to main and nightly, not on pull requests; a docs-only pull request skips
+pushes to main, not on pull requests; a docs-only pull request skips
 the test legs). Locally,
 `cargo build`, `cargo fmt --check` and `cargo clippy` are enough. Commit
 `Cargo.lock` changes; CI uses `--locked`.
@@ -90,12 +90,17 @@ by the `flynnos-gem-pages` crate, so there is no list to regenerate.
 
 ## PR flow
 
-branch -> PR -> CI green -> one independent review -> merge.
+branch -> PR -> CI green -> review where it pays (RL-94) -> merge queue.
 
 - Work on a branch; never push to `main`.
-- Open a PR linked to the Project. The one required check is `ci` (an aggregate
+- Open a PR. The one required check is `ci` (an aggregate
   of `checks` (fmt, cargo-deny, skill-check and the other small checks), clippy and the tests).
-- One independent review (a different agent or person than the author), then merge.
+- Review where it pays (RL-94): small UI, docs and test-only PRs merge on green
+  CI plus the author's own read of the diff and a live check. PRs touching CI
+  or workflows, security, release/deploy, the Rust service or data get one
+  independent review (a different agent, Sonnet, the diff only). A reviewer
+  never waits on CI: it reviews and turns on auto-merge; the merge queue does
+  the rest.
 - Background jobs (`virtual-arcade`, `nightly`) are never required checks. When
   one finds something it opens or updates an issue labelled `nightly`; triage
   those issues like any other work.
