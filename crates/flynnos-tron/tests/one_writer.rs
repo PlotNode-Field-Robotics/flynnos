@@ -74,6 +74,21 @@ fn may_write(rel: &str) -> bool {
         || rel == "crates/flynnosd/src/archive.rs"
 }
 
+/// The one crate outside the kernel allowed a build script (FT-484, FT-546):
+/// `flynnos-gem-pages` lists `docs/gem` into `OUT_DIR` and `include!`s it. The
+/// allowance is these two files and that crate's manifest, by exact path: a
+/// `build.rs` anywhere else (including in `flynnos-mcp`) is still refused. It
+/// lifts only the build-script, `include` and `OUT_DIR` checks; every name
+/// check still applies to these files, and the manifest must have no
+/// dependencies.
+const GEM_PAGES_BUILD: &str = "crates/flynnos-gem-pages/build.rs";
+const GEM_PAGES_LIB: &str = "crates/flynnos-gem-pages/src/lib.rs";
+const GEM_PAGES_MANIFEST: &str = "crates/flynnos-gem-pages/Cargo.toml";
+
+fn gem_pages_exempt(rel: &str) -> bool {
+    rel == GEM_PAGES_BUILD || rel == GEM_PAGES_LIB
+}
+
 /// A test directory of a crate (`crates/x/tests/...`), not a path that merely
 /// contains the word.
 fn is_test_dir(rel: &str) -> bool {
@@ -332,16 +347,17 @@ fn scan(rel: &str, src: &str) -> Vec<String> {
     if may_write(rel) {
         return Vec::new();
     }
-    let mut out = scan_path(rel);
+    let exempt = gem_pages_exempt(rel);
+    let mut out = if exempt { Vec::new() } else { scan_path(rel) };
     if is_test_dir(rel) {
         return out;
     }
-    if word_at(&code_and_strings(src), "OUT_DIR") {
+    if !exempt && word_at(&code_and_strings(src), "OUT_DIR") {
         out.push(format!("{rel}: uses OUT_DIR"));
     }
     let bare = code_only(src);
     // the bare word: `include!`, and `include` handed to a macro as an ident
-    if word_at(&bare, "include") {
+    if !exempt && word_at(&bare, "include") {
         out.push(format!("{rel}: names include"));
     }
     if path_attr(&bare) {
@@ -429,8 +445,25 @@ fn scan_manifest(rel: &str, text: &str) -> Vec<String> {
         if str_of(pkg, "name").is_some_and(|n| is_tron_name(&n)) {
             out.push(format!("{rel}: a package named flynnos_tron"));
         }
-        if pkg.get("build").is_some_and(|b| b.as_bool() != Some(false)) {
+        let gem_pages = rel == GEM_PAGES_MANIFEST;
+        let build_ok = match pkg.get("build") {
+            None => true,
+            Some(b) if b.as_bool() == Some(false) => true,
+            Some(b) => gem_pages && b.as_str() == Some("build.rs"),
+        };
+        if !build_ok {
             out.push(format!("{rel}: declares a build script"));
+        }
+        if gem_pages {
+            for k in ["dependencies", "build-dependencies", "dev-dependencies"] {
+                if doc
+                    .get(k)
+                    .and_then(toml::Value::as_table)
+                    .is_some_and(|t| !t.is_empty())
+                {
+                    out.push(format!("{rel}: the build-script crate has {k}"));
+                }
+            }
         }
     }
     let mut targets: Vec<(&str, &toml::Table)> = Vec::new();
@@ -614,6 +647,46 @@ fn a_build_script_outside_the_kernel_is_caught() {
     // and a procedural macro
     let m = "[lib]\nproc-macro = true\n";
     assert_eq!(scan_manifest("crates/x/Cargo.toml", m).len(), 1);
+}
+
+#[test]
+fn the_gem_pages_allowance_is_that_one_crate() {
+    let build = "fn main() { let d = std::env::var(\"OUT_DIR\"); }";
+    let lib = "include!(concat!(env!(\"OUT_DIR\"), \"/gem_files.rs\"));";
+    // allowed: the two files of that crate, by exact path
+    assert!(scan("crates/flynnos-gem-pages/build.rs", build).is_empty());
+    assert!(scan("crates/flynnos-gem-pages/src/lib.rs", lib).is_empty());
+    // not allowed: the same text anywhere else, flynnos-mcp included
+    for rel in [
+        "crates/flynnos-mcp/build.rs",
+        "crates/flynnos-mcp/src/lib.rs",
+        "crates/flynnosd/build.rs",
+        "crates/flynnos-gem-pages-x/build.rs",
+        "crates/flynnos-gem-pages/src/other.rs",
+        "crates/flynnos-gem-pages/src/bin/x.rs",
+        "tools/xtask/build.rs",
+        "tools/flynnos-gem-pages/build.rs",
+    ] {
+        assert!(!scan(rel, build).is_empty(), "{rel} build");
+        assert!(!scan(rel, lib).is_empty(), "{rel} lib");
+    }
+    // inside the crate the name checks still apply
+    assert!(
+        !scan(
+            "crates/flynnos-gem-pages/build.rs",
+            "fn f() { Tron::boot(); }"
+        )
+        .is_empty()
+    );
+    // manifests: only that crate may declare `build = "build.rs"`, with no deps
+    let m = "[package]\nname = \"x\"\nbuild = \"build.rs\"\n";
+    assert!(scan_manifest(GEM_PAGES_MANIFEST, m).is_empty());
+    assert_eq!(scan_manifest("crates/flynnos-mcp/Cargo.toml", m).len(), 1);
+    assert_eq!(scan_manifest("crates/other/Cargo.toml", m).len(), 1);
+    let other = "[package]\nname = \"x\"\nbuild = \"gen.rs\"\n";
+    assert_eq!(scan_manifest(GEM_PAGES_MANIFEST, other).len(), 1);
+    let deps = format!("{m}[dependencies]\nserde = \"1\"\n");
+    assert_eq!(scan_manifest(GEM_PAGES_MANIFEST, &deps).len(), 1);
 }
 
 #[test]

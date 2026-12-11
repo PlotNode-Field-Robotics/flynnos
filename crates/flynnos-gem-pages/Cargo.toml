@@ -1,0 +1,13 @@
+[package]
+name = "flynnos-gem-pages"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "The GEM pages of docs/gem, embedded in the binary. The list is written by build.rs from the directory, so no generated list is committed (FT-484)."
+license.workspace = true
+build = "build.rs"
+
+# Std only, no dependencies: this is the one crate allowed a build script
+# (see crates/flynnos-tron/tests/one_writer.rs, which pins that to this crate).
+[dependencies]

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "Repo chores, run as `cargo xtask <task>`. `gem-files` regenerates crates/flynnos-mcp/src/gem_files.rs, the list of GEM pages the flynnos-mcp binary embeds."
+description = "Repo chores, run as `cargo xtask <task>`. `gem-combine` builds the combined GEM pages."
 license.workspace = true
 
 [dependencies]

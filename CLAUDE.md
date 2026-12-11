@@ -85,7 +85,8 @@ with its key, so you rarely run this.)
 When a spec change touches every page of one kind and the text needs no
 change, one command restamps them all:
 `cargo run -p gem-check -- --stamp-kind mcp-tool --text-unchanged "why"`
-(omit the reason when you did edit the text). Then `cargo xtask gem-files`.
+(omit the reason when you did edit the text). The embedded page list is built from `docs/gem`
+by the `flynnos-gem-pages` crate, so there is no list to regenerate.
 
 ## PR flow
 

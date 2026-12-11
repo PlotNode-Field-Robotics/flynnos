@@ -1036,6 +1036,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "flynnos-gem-pages"
+version = "0.1.0"
+
+[[package]]
 name = "flynnos-ha-export"
 version = "0.1.0"
 dependencies = [
@@ -1101,6 +1105,7 @@ dependencies = [
  "flynnos-blobs",
  "flynnos-codex",
  "flynnos-devices",
+ "flynnos-gem-pages",
  "flynnos-items",
  "flynnos-links",
  "flynnos-periscope",
