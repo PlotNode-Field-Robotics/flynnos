@@ -59,7 +59,7 @@ const animations = (page: Page) => edge(page).evaluate((el) => el.getAnimations(
 
 const CASES = [
   { look: 'ok', title: 'FlynnOS', icon: '/favicon.svg', tint: '#0e1014', line: 'All quiet.' },
-  { look: 'needs', title: '(2) FlynnOS', icon: '/favicon-needs.svg', tint: '#2b2112', line: 'Something needs a look.' },
+  { look: 'needs', title: '(2) FlynnOS', icon: '/favicon-needs.svg', tint: '#2b2112', line: '4 changes since you looked.' },
   { look: 'stale', title: 'FlynnOS (old readings)', icon: '/favicon-stale.svg', tint: '#181b22', line: 'Readings are old.' },
   { look: 'unknown', title: 'FlynnOS', icon: '/favicon-unknown.svg', tint: '#0e1014', line: 'No readings yet.' },
 ] as const;
@@ -83,7 +83,8 @@ test('the count is the real count: questions waiting plus machines that need a l
   await page.goto('/');
   await expect(page).toHaveTitle('(2) FlynnOS');
   await expect(page.getByTestId('the-line')).toContainText('1 device is down.');
-  await expect(page.getByTestId('the-line')).toContainText('One waiting on you.');
+  // what waits on Flynn is under Notifications, not in the Line (FT-541 audit 2)
+  await expect(page.getByTestId('the-line')).not.toContainText('waiting on you');
 });
 
 test('before any answer the light says so instead of claiming quiet', async ({ page }) => {
@@ -186,8 +187,8 @@ test('with reduced motion nothing animates, even when a value changes', async ({
 
 test('the edge is never the only signal: the state is also in words', async ({ page }) => {
   await open(page, 'needs');
-  // the Line says it in words, the tab title carries the count
-  await expect(page.getByTestId('the-line')).toContainText('Something needs a look.');
+  // the tab title carries the count (and the Notifications bubble the rows); the Line never claims quiet
+  await expect(page.getByTestId('the-line')).not.toContainText('All quiet.');
   await expect(page).toHaveTitle(/\(2\)/);
   // the edge itself is decoration and is hidden from assistive tech
   await expect(edge(page)).toHaveAttribute('aria-hidden', 'true');
@@ -198,7 +199,7 @@ test('the edge is never the only signal: the state is also in words', async ({ p
 test('the Line is built from templates and real values only', async ({ page }) => {
   await open(page, 'ok');
   const line = page.getByTestId('the-line');
-  await expect(line).toHaveText(/^All quiet\.\s*Nothing waits on you\.\s*4 changes since you looked\.$/);
+  await expect(line).toHaveText(/^All quiet\.\s*4 changes since you looked\.$/);
 });
 
 test('the Line says nothing new when nothing changed, and leaves out the changes without a mark', async ({ page }) => {
@@ -214,7 +215,7 @@ test('the Line says nothing new when nothing changed, and leaves out the changes
   none.home.digest = { ...none.home.digest, mode: 'none', since: null, since_ms: null, changed_total: 0, groups: [] };
   await mockApi(page, none);
   await page.goto('/');
-  await expect(page.getByTestId('the-line')).toContainText('Nothing waits on you.');
+  await expect(page.getByTestId('the-line')).toContainText('All quiet.');
   await expect(page.getByTestId('the-line')).not.toContainText('since you looked');
 });
 
@@ -291,24 +292,22 @@ test('the battery phrase needs exactly one clear battery percentage', async ({ p
 
 test('a phrase whose part is missing from the page goes to the top of Home', async ({ page }) => {
   await open(page, 'ok');
-  await page.evaluate(() => document.getElementById('h-needs')?.remove());
+  await page.evaluate(() => document.getElementById('h-digest')?.remove());
   await page.evaluate(() => window.scrollTo({ top: 400 }));
-  await page.getByTestId('the-line').getByRole('link', { name: 'Nothing waits on you.' }).click();
+  await page.getByTestId('the-line').getByRole('link', { name: /since you looked/ }).click();
   await expect(page).toHaveURL(/\/$/);
   expect(await page.evaluate(() => window.scrollY)).toBe(0);
 });
 
 test('each phrase is a link with a 44px target that goes to its part of the page', async ({ page }) => {
-  await open(page, 'needs');
+  await open(page, 'ok');
   const links = page.getByTestId('the-line').getByRole('link');
   // the phrases arrive with the digest and the health strip: wait for them, same bar
-  await expect.poll(() => links.count()).toBeGreaterThan(2);
+  await expect.poll(() => links.count()).toBeGreaterThan(1);
   for (const l of await links.all()) {
     const box = await l.boundingBox();
     expect(box?.height ?? 0).toBeGreaterThanOrEqual(44);
   }
-  await page.getByTestId('the-line').getByRole('link', { name: /waiting on you/ }).click();
-  await expect(page.getByRole('heading', { name: 'Needs you' })).toBeFocused();
   await page.getByTestId('the-line').getByRole('link', { name: /since you looked/ }).click();
   await expect(page.getByRole('heading', { name: 'Since you last looked' })).toBeFocused();
 });

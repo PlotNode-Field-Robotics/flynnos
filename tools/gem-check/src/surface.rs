@@ -635,6 +635,11 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
         "Profile: Flynn's appearance (theme, text size, motion), how the side menu sits (docked, auto or hidden), and the way to Security, kept on this device",
     ),
     (
+        "notifications",
+        "/notifications",
+        "Notifications: one row per waiting thing; the bell's page on a phone, a centred box on a big screen",
+    ),
+    (
         "index",
         "/index",
         "The old All screens address: it sends to the one All screens page at /more, adding no history step",

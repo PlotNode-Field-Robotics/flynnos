@@ -321,16 +321,37 @@ export function canGoForward(): boolean {
   return route.n < steps.top;
 }
 
-/** The top bar's Back: the step before, or (a sub-page opened straight from a link) up a level. */
+/**
+ * Where a sub-page's Back goes up to, as an address and the menu entry to
+ * light: an item goes to its list (a Codex article to Codex, anything else to
+ * Tickets), any other sub-page to the screen named in its `up`.
+ */
+export function upTarget(): { href: string; menu: string | null } | null {
+  const up = upOf(route.view);
+  if (!up) return null;
+  if (route.view === 'item') {
+    const key = route.id?.startsWith('CDX-') ? 'codex' : 'tickets';
+    const defs = screenOf(up)?.menu;
+    const m = (Array.isArray(defs) ? defs : defs ? [defs] : []).find((d) => d.key === key);
+    if (m) return { href: hrefFor(up) + (m.query ? `?${m.query}` : ''), menu: key };
+  }
+  return { href: hrefFor(up), menu: null };
+}
+
+/**
+ * The top bar's Back (FT-541 audit 2): only on a sub-page (an item, Profile,
+ * Notifications). It returns to the step before when there is one (the list
+ * the item was opened from), else goes up a level.
+ */
 export function goBack() {
   if (canGoBack()) {
     history.back();
     return;
   }
-  const up = upOf(route.view);
+  const up = upTarget();
   if (up) {
     // up a level replaces this entry, the way Home Assistant's arrow does: Back again does not return here
-    replace(null, hrefFor(up));
+    replace(up.menu ? { menu: up.menu } : null, up.href);
     sync();
   }
 }
