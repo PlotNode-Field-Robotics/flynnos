@@ -51,7 +51,10 @@
 //!   not), and a person-record id token in the text reads `[hidden]`. For an
 //!   article `fields` is empty: the section replaces it.
 //!
-//! No comments are sent yet (a later step with the editor).
+//! * **Comments** (FT-542): the item's comments, oldest first (the newest
+//!   [`MAX_COMMENTS`]), each with its number, when, who, the provenance label
+//!   of the write and the text, clipped. A comment is free text, so any id
+//!   token of a hidden kind in it reads `[hidden]` (RL-53).
 
 use crate::portal_find::{HIDDEN_KINDS, TITLE_FIELDS, clip, plain_str};
 use flynnos_items::ids::display;
@@ -80,6 +83,7 @@ const MAX_CLAIMS: usize = 100;
 const MAX_FILES: usize = 100;
 const MAX_OLDER: usize = 20;
 const MAX_SHORT: usize = 400;
+const MAX_COMMENTS: usize = 200;
 /// The kind the reader view is for.
 const ARTICLE: &str = "article";
 const MARKS: [&str; 4] = ["source-says", "flynn-saw", "tested", "disputed"];
@@ -361,6 +365,28 @@ fn attachments_of(v: &View, n: u64) -> Vec<Value> {
         .collect()
 }
 
+/// The comments on item `n`, oldest first: the newest [`MAX_COMMENTS`], text
+/// clipped and scrubbed of hidden-kind ids.
+fn comments_of(schema: &dyn Schema, v: &View, n: u64) -> Vec<Value> {
+    let Some(all) = v.comments.get(&n) else {
+        return Vec::new();
+    };
+    let prefixes = hidden_prefixes(schema);
+    let skip = all.len().saturating_sub(MAX_COMMENTS);
+    all.iter()
+        .skip(skip)
+        .map(|c| {
+            json!({
+                "no": c.no,
+                "t": c.meta.t,
+                "by": c.meta.agent,
+                "prov": prov_of(v, &c.meta),
+                "body": scrub(&clip(&c.body, MAX_TEXT), &prefixes),
+            })
+        })
+        .collect()
+}
+
 /// `{id, kind, title}` of another item, or `None` when the page must not name
 /// it (missing, voided, or a hidden kind).
 fn peer(schema: &dyn Schema, v: &View, id: u64) -> Option<Value> {
@@ -556,6 +582,7 @@ pub fn render(schema: &dyn Schema, v: &View, n: u64) -> Option<Value> {
         "links": links,
         "attachments": attachments_of(v, n),
         "history": history_of(schema, v, it, spec),
+        "comments": comments_of(schema, v, n),
     });
     if let Some(a) = article {
         if let Some(o) = out.as_object_mut() {
@@ -2060,9 +2087,76 @@ mod tests {
             panic!("{} missing", ids[2])
         };
         assert_eq!(m["provenance"]["prov"], "agent");
+        assert_eq!(m["comments"], json!([]));
         // unknown number, unknown prefix, garbage: all the same answer
         for id in ["FT-99", "ZZ-1", "nonsense"] {
             assert_eq!(src.item(id), ItemAnswer::NotFound, "{id}");
         }
+    }
+
+    #[test]
+    fn comments_are_sent_oldest_first_with_who_wrote_them() {
+        let t = tron();
+        let agent = Principal::mcp("desk-a", "desk-a-s1");
+        let person = Principal::web_human("flynn", "portal:test");
+        t.apply_inline(
+            &person,
+            &json!([{"op": "capture", "title": "synthetic ticket"}]),
+            "key-cmt-0001",
+        )
+        .unwrap();
+        let id: String = t
+            .reader()
+            .read(|v, _| v.items.keys().map(|n| display(*n)).next().unwrap());
+        t.apply_inline(
+            &agent,
+            &json!([{"op": "comment", "id": id, "body": "agent note"}]),
+            "key-cmt-0002",
+        )
+        .unwrap();
+        t.apply_inline(
+            &person,
+            &json!([{"op": "comment", "id": id, "body": "flynn reply"}]),
+            "key-cmt-0003",
+        )
+        .unwrap();
+        let ItemAnswer::Found(a) = StoreItem::new(t.reader()).item(&id) else {
+            panic!("{id} missing")
+        };
+        let c = a["comments"].as_array().unwrap();
+        assert_eq!(c.len(), 2, "{c:?}");
+        assert_eq!(c[0]["by"], "desk-a");
+        assert_eq!(c[0]["prov"], "agent");
+        assert_eq!(c[1]["body"], "flynn reply");
+        assert_eq!(c[1]["prov"], "flynn");
+        assert!(c[0]["no"].as_u64().unwrap() < c[1]["no"].as_u64().unwrap());
+        // a comments write is bookkeeping: it is not in the history
+        assert!(
+            a["history"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|h| h["what"] != "comment")
+        );
+    }
+
+    #[test]
+    fn a_comment_never_names_a_hidden_record() {
+        let s = schema();
+        let mut v = view();
+        v.comments.insert(
+            NOTE,
+            vec![flynnos_items::model::Comment {
+                no: 1,
+                seq: 20,
+                item: NOTE,
+                body: "ask PE-7 about it".into(),
+                meta: meta(2, 300, "flynn"),
+            }],
+        );
+        let out = render(&s, &v, NOTE).unwrap();
+        assert_eq!(out["comments"][0]["body"], "ask [hidden] about it");
+        assert_eq!(out["comments"][0]["prov"], "flynn");
+        assert_eq!(out["comments"][0]["t"], 300);
     }
 }
