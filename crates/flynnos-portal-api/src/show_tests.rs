@@ -168,14 +168,26 @@ fn screen_files() -> Vec<(String, String, String)> {
     let mut rows: Vec<(String, String, String)> = std::fs::read_dir(&dir)
         .expect("the screen files are in the repo")
         .filter_map(|e| {
-            let p = e.ok()?.path();
+            let p = e.expect("a readable screen dir").path();
             if p.extension()? != "json" {
                 return None;
             }
-            let v: serde_json::Value =
-                serde_json::from_str(&std::fs::read_to_string(&p).ok()?).ok()?;
-            let s = |k: &str| v[k].as_str().map(str::to_string);
-            Some((s("id")?, s("path")?, s("show")?))
+            // a screen file that does not parse, or lacks a field, fails here:
+            // skipping it would let a screen escape the checks below
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap())
+                .unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+            let s = |k: &str| {
+                v[k].as_str()
+                    .unwrap_or_else(|| panic!("{} has no string {k:?}", p.display()))
+                    .to_string()
+            };
+            let show = s("show");
+            assert!(
+                ["allowed", "refused", "own-rule"].contains(&show.as_str()),
+                "{}: show is {show:?}, not allowed, refused or own-rule",
+                p.display()
+            );
+            Some((s("id"), s("path"), show))
         })
         .collect();
     rows.sort();
@@ -193,7 +205,7 @@ fn router_paths() -> Vec<(String, String)> {
 #[test]
 fn the_screen_files_and_the_allowlist_agree() {
     // `allowed` in a screen file is exactly the allowlist, and `refused` is
-    // exactly REFUSED (which build.rs made from them); own-rule paths carry an id
+    // exactly REFUSED (kept by hand in show.rs); own-rule paths carry an id
     let files = screen_files();
     let of = |kind: &str| -> Vec<&str> {
         let mut v: Vec<&str> = files

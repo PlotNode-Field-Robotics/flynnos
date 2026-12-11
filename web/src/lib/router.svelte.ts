@@ -138,7 +138,10 @@ function sync() {
 }
 
 export function hrefFor(view: ViewId, sheet: string | null = null, id: string | null = null): string {
-  return (screenOf(view)?.path ?? '/') + (sheet ? `?sheet=${sheet}` : id ? `?id=${id}` : '');
+  const d = screenOf(view);
+  // ViewId is a plain string: a mistyped id fails loudly, never a silent link to Home
+  if (!d) throw new Error(`no screen file for ${JSON.stringify(view)} in web/src/screens`);
+  return d.path + (sheet ? `?sheet=${sheet}` : id ? `?id=${id}` : '');
 }
 
 /** The permanent address of an item. */

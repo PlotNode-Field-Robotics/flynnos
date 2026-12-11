@@ -7,7 +7,7 @@ spec_hash: 9b4a429d565bd53d
 
 # index
 
-All screens, at `/index` (More, then All screens; or the palette, "Go to All screens", `g i`). One page that lists every screen of the Portal as a plain card: Home, Search, Capture, Assets, More, Security, GitHub and Views today. The list is the router's own list of screens (`SCREENS` in `web/src/lib/router.svelte.ts`), so a new screen appears here by being added to the router, and the page keeps no second copy. Screens that are not a place to land (sign-in, enrol, a single item, this page) are left out.
+All screens, at `/index` (More, then All screens; or the palette, "Go to All screens", `g i`). One page that lists every screen of the Portal as a plain card: Home, Search, Capture, Assets, More, Security, GitHub and Views today. The list is the router's own list of screens (`SCREENS` in `web/src/lib/router.svelte.ts`, read from the screen files in `web/src/screens`, one per screen, in their `order`), so a new screen appears here by its file, and the page keeps no second copy. Screens whose file has no `label` are not a place to land (sign-in, enrol, a single item, this page) and are left out.
 
 Each card is a big link (at least 44 px) with the screen's name and one line on what it is. Under each card is a **Make start** button that makes that screen this device's start page; on the chosen screen it reads **Start page** and is pressed.
 
