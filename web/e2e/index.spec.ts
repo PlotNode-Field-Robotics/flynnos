@@ -4,7 +4,20 @@ import { expect, openShell, test } from './fixtures';
 // router's own list, and each device can choose its own start page (kept in
 // this browser only, like Appearance).
 
-const NAMES = ['Home', 'Search', 'Capture', 'Assets', 'More', 'Security', 'GitHub', 'Views'];
+const NAMES = [
+  'Home',
+  'Search',
+  'Capture',
+  'Assets',
+  'More',
+  'Security',
+  'Work',
+  'Decisions',
+  'Checkpoints and open loops',
+  'GitHub',
+  'Review',
+  'Views',
+];
 const KEY = 'flynnos.start';
 
 test('every screen is a card, and a card opens its screen', async ({ page }) => {
