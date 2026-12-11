@@ -20,7 +20,10 @@ fn router_paths() -> Vec<(String, String)> {
         .lines()
         .filter_map(|l| {
             let (id, path) = l.trim().trim_end_matches(',').split_once(": '")?;
-            Some((id.to_string(), path.trim_end_matches('\'').to_string()))
+            Some((
+                id.trim_matches('\'').to_string(),
+                path.trim_end_matches('\'').to_string(),
+            ))
         })
         .collect()
 }

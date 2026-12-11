@@ -7,6 +7,12 @@ use crate::CounterRng;
 use flynnos_webauthn::synth::{Authenticator, Fmt};
 use flynnos_webauthn::{RelyingParty, VerifiedAssertion, b64};
 
+/// The step-up flows (FT-466), with the helpers below.
+mod step_up;
+
+/// The extension authorize tap (F-064.5).
+mod ext;
+
 const NOW: i64 = 1_000_000;
 const ADDR: &str = "192.0.2.10";
 

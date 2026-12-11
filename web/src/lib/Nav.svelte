@@ -16,9 +16,18 @@
 
   let { variant }: { variant: 'sidebar' | 'bar' } = $props();
 
-  // the Security, Views and GitHub pages live under More, so More stays lit there
+  // the Security, Work, Decisions, Loops, Review, Views and GitHub pages live under More, so More stays lit there
   const current = $derived(
-    route.view === 'security' || route.view === 'views' || route.view === 'github' ? 'more' : route.view,
+    route.view === 'security' ||
+      route.view === 'work' ||
+      route.view === 'decisions' ||
+      route.view === 'loops' ||
+      route.view === 'review' ||
+      route.view === 'index' ||
+      route.view === 'views' ||
+      route.view === 'github'
+      ? 'more'
+      : route.view,
   );
 
   // Light as status (FT-263): the edge, the words and the badge all follow the
@@ -261,6 +270,8 @@
 
   .sidebar a {
     gap: var(--sp-3);
+    /* a touch target is 44px on the desktop sidebar too (touchscreen laptops) */
+    min-height: 44px;
     padding: 10px var(--sp-3);
     border-radius: var(--radius-s);
   }

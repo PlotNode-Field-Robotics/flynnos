@@ -23,11 +23,11 @@ trap cleanup EXIT
 
 # a small root, laid out like /srv/flynnos-portal
 root="$work/srv"
-mkdir -p "$root/current/_app" "$root/trial"
+mkdir -p "$root/current/_app"
 echo '<!doctype html><title>app-index</title>' > "$root/current/index.html"
 echo 'console.log(1)' > "$root/current/_app/real.js"
 echo '{"build_id":"0123456789ab"}' > "$root/current/build.json"
-echo '<!doctype html><title>trial-index</title>' > "$root/trial/index.html"
+echo '{"name":"app"}' > "$root/current/manifest.webmanifest"
 
 # the template, on loopback with no certificates and no admin socket
 sed -e '/^[[:space:]]*import tls_dns$/d' \
@@ -37,6 +37,7 @@ sed -e '/^[[:space:]]*import tls_dns$/d' \
 
 export PORTAL_HOST=http://127.0.0.1:18088 FILES_HOST=http://127.0.0.1:18089
 export VAULT_HOST=http://127.0.0.1:18090 PORTAL_UPSTREAM=127.0.0.1:9 VAULT_UPSTREAM=127.0.0.1:9
+export PERISCOPE_HOOK_UPSTREAM=127.0.0.1:9
 export CF_API_TOKEN=unused
 "$caddy" validate --config "$work/Caddyfile" --adapter caddyfile > "$work/validate.log" 2>&1 \
   || { cat "$work/validate.log"; exit 1; }
@@ -90,16 +91,19 @@ expect_header / 'cache-control: no-cache' yes
 # a real hashed file is immutable
 expect_status /_app/real.js 200
 expect_header /_app/real.js 'cache-control:.*immutable' yes
-# the temporary trial: its own folder, its own page rules, files not apps
-expect_status /trial/ 200
-expect_body /trial/ trial-index yes
-expect_header /trial/ "content-security-policy:.*blob:" yes
-expect_header /trial 'location: /trial/' yes
-expect_status /trial/missing.js 404
+# the web app manifest has its own type (FT-478), and is not the app's page
+expect_status /manifest.webmanifest 200
+expect_header /manifest.webmanifest 'content-type: application/manifest+json' yes
+expect_body /manifest.webmanifest '"name"' yes
+expect_body /manifest.webmanifest app-index no
+# the Svelte trial is gone from this host (FT-453): /trial/ is just a client
+# route of the app, never a separate folder with its own page rules
+expect_body /trial/ app-index yes
+expect_header /trial/ "content-security-policy:.*blob:" no
 expect_header / "content-security-policy:.*blob:" no
 
 # the security headers, once each, on pages and on errors
-for p in / /_app/real.js /missing.js /_app/missing /trial/missing.js; do
+for p in / /_app/real.js /missing.js /_app/missing /manifest.webmanifest; do
   h=$(head_of "$p")
   for name in content-security-policy x-content-type-options strict-transport-security; do
     n=$(count "$h" "$name")
@@ -117,6 +121,25 @@ for p in /api/v1/health /events; do
     if [ "$n" = 1 ]; then pass "$p has one $name"; else fail "$p has $n $name headers"; fi
   done
   expect_header "$p" 'cache-control: no-store' yes
+done
+
+# the PERISCOPE webhook: the one exact path, every method, goes to its
+# upstream (a closed port here, so Caddy's own 502), never to the app; a
+# longer or different path is not proxied
+for m in POST GET PUT DELETE; do
+  s=$(curl -s -o /dev/null -w '%{http_code}' -X "$m" "$base/hooks/github")
+  if [ "$s" = 502 ]; then pass "$m /hooks/github is proxied"; else fail "$m /hooks/github is $s, wanted 502"; fi
+done
+expect_body /hooks/github app-index no
+expect_header /hooks/github 'cache-control: no-store' yes
+h=$(head_of /hooks/github)
+for name in content-security-policy x-content-type-options strict-transport-security; do
+  n=$(count "$h" "$name")
+  if [ "$n" = 1 ]; then pass "/hooks/github has one $name"; else fail "/hooks/github has $n $name headers"; fi
+done
+for p in /hooks/github/ /hooks/github/x /hooks/githubx /hooks; do
+  s=$(status "$p")
+  if [ "$s" != 502 ]; then pass "$p is not proxied ($s)"; else fail "$p is proxied"; fi
 done
 
 if [ "$fails" -ne 0 ]; then
