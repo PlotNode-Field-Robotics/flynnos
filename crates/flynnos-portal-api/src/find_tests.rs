@@ -26,6 +26,9 @@ fn row(n: u64, title: &str) -> IndexRow {
         tags: vec!["a".into(), "b".into()],
         updated: Some(1_800_000_000_000 + n as i64),
         v: Some("v:1".into()),
+        category: None,
+        priority: None,
+        parent: None,
     }
 }
 
@@ -40,6 +43,9 @@ fn gone(n: u64) -> IndexRow {
         tags: vec![],
         updated: None,
         v: None,
+        category: None,
+        priority: None,
+        parent: None,
     }
 }
 

@@ -35,7 +35,7 @@ test('the menu lists the five main places in order, then the More group', async 
 test('Tickets, Codex and GEM open the existing screens; Notes says it is coming', async ({ page }) => {
   await openShell(page);
   for (const [name, url, heading] of [
-    ['Tickets', /\/views\?kind=task/, 'Views'],
+    ['Tickets', /\/views\?kind=task/, 'Tickets'],
     ['Codex', /\/views\?kind=article/, 'Views'],
     ['GEM', /\/help$/, 'Help'],
     ['Notes', /\/notes$/, 'Notes'],

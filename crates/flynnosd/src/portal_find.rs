@@ -27,6 +27,9 @@ pub(crate) const TITLE_FIELDS: [&str; 3] = ["title", "subject", "name"];
 const MAX_TITLE_CHARS: usize = 200;
 const MAX_TAGS: usize = 16;
 const MAX_TAG_CHARS: usize = 40;
+/// The longest category and priority an index row carries.
+const MAX_CATEGORY_CHARS: usize = 81;
+const MAX_PRIORITY_CHARS: usize = 16;
 /// Kinds that never go into the browser index. People records are the
 /// strictest privacy class (RL-53), and the index is cached in the browser, so
 /// the default is out until Flynn decides otherwise (FT-456). Not a setting:
@@ -69,13 +72,16 @@ where
 /// sensitive (or anything else the rows depend on) changes it.
 pub fn model_fingerprint(schema: &dyn flynnos_items::Schema) -> String {
     let mut t = format!(
-        "index/1|{}|hidden:{}",
+        "index/2|{}|hidden:{}",
         schema.name(),
         HIDDEN_KINDS.join(",")
     );
     for k in schema.kinds() {
         t.push_str(&format!("|{}", k.name));
-        for f in TITLE_FIELDS.iter().chain(&["status", "tags"]) {
+        for f in TITLE_FIELDS
+            .iter()
+            .chain(&["status", "tags", "category", "priority"])
+        {
             let c = match k.field(f) {
                 None => '-',
                 Some(f) if is_sensitive(&f.ty) => 's',
@@ -116,6 +122,9 @@ fn gone_row(n: u64) -> IndexRow {
         tags: Vec::new(),
         updated: None,
         v: None,
+        category: None,
+        priority: None,
+        parent: None,
     }
 }
 
@@ -136,8 +145,13 @@ pub fn row_of(spec: Option<&KindSpec>, n: u64, it: &ItemState) -> IndexRow {
         tags: Vec::new(),
         updated: Some(it.updated.t),
         v: Some(flynnos_items::engine::version_token(it.version)),
+        category: None,
+        priority: None,
+        parent: it.parent.map(flynnos_items::ids::display),
     };
     let Some(spec) = spec else { return row };
+    row.category = plain_str(spec, it, "category").map(|s| clip(s, MAX_CATEGORY_CHARS));
+    row.priority = plain_str(spec, it, "priority").map(|s| clip(s, MAX_PRIORITY_CHARS));
     row.title = TITLE_FIELDS
         .iter()
         .find_map(|f| plain_str(spec, it, f))
@@ -152,6 +166,25 @@ pub fn row_of(spec: Option<&KindSpec>, n: u64, it: &ItemState) -> IndexRow {
             .take(MAX_TAGS)
             .map(|t| clip(t, MAX_TAG_CHARS))
             .collect();
+    }
+    row
+}
+
+/// [`row_of`] inside a read model: a parent of a hidden kind is not named
+/// either (its id alone would say such a record exists).
+pub fn row_in(
+    v: &flynnos_items::model::View,
+    spec: Option<&KindSpec>,
+    n: u64,
+    it: &ItemState,
+) -> IndexRow {
+    let mut row = row_of(spec, n, it);
+    if it
+        .parent
+        .and_then(|p| v.items.get(&p))
+        .is_none_or(|p| HIDDEN_KINDS.contains(&p.kind.as_str()))
+    {
+        row.parent = None;
     }
     row
 }
@@ -199,7 +232,7 @@ where
                     more = true;
                     break;
                 }
-                rows.push(row_of(schema.kind(&it.kind), *n, it));
+                rows.push(row_in(v, schema.kind(&it.kind), *n, it));
             }
             IndexPage {
                 head,
@@ -328,7 +361,11 @@ mod tests {
         let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
         for k in &keys {
             assert!(
-                ["id", "kind", "title", "status", "tags", "updated", "v"].contains(k),
+                [
+                    "id", "kind", "title", "status", "tags", "updated", "v", "category",
+                    "priority", "parent"
+                ]
+                .contains(k),
                 "{k}"
             );
         }
@@ -337,6 +374,52 @@ mod tests {
         assert_eq!(v["title"], "generator oil");
         assert_eq!(v["v"], "v:3");
         assert_eq!(v["updated"], 20);
+    }
+
+    #[test]
+    fn a_row_carries_category_priority_and_the_parent_for_grouping() {
+        let mut s = spec();
+        s.fields.push(FieldSpec::new(
+            "category",
+            FieldType::Text { max: 40 },
+            false,
+            "category",
+        ));
+        s.fields.push(FieldSpec::new(
+            "priority",
+            FieldType::Text { max: 40 },
+            false,
+            "priority",
+        ));
+        let epic = flynnos_items::ids::make_id("FT", 540).unwrap();
+        let mut it = item(
+            "note",
+            json!({"title": "synthetic ticket", "category": "flynnos", "priority": "high"}),
+            false,
+        );
+        it.parent = Some(epic);
+        let mut v = flynnos_items::model::View::default();
+        v.items
+            .insert(epic, item("note", json!({"title": "an epic"}), false));
+        let row = row_in(&v, Some(&s), 5, &it);
+        let j = serde_json::to_value(&row).unwrap();
+        assert_eq!(j["category"], "flynnos");
+        assert_eq!(j["priority"], "high");
+        assert_eq!(j["parent"], "FT-540");
+        // a sensitive category is left out, like any other field
+        let mut s2 = s.clone();
+        let last = s2.fields.len() - 2;
+        s2.fields[last].ty = FieldType::Sensitive(Box::new(FieldType::Text { max: 40 }));
+        assert_eq!(row_in(&v, Some(&s2), 5, &it).category, None);
+        // a parent of a hidden kind (or one not in the model) is not named
+        v.items.get_mut(&epic).unwrap().kind = HIDDEN_KINDS[0].into();
+        assert_eq!(row_in(&v, Some(&s), 5, &it).parent, None);
+        v.items.clear();
+        assert_eq!(row_in(&v, Some(&s), 5, &it).parent, None);
+        // no parent, no key at all
+        it.parent = None;
+        let j = serde_json::to_value(row_of(Some(&s), 5, &it)).unwrap();
+        assert!(j.get("parent").is_none());
     }
 
     #[test]

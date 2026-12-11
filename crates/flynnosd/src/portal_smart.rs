@@ -9,7 +9,7 @@
 //!
 //! * A date in the selector may be `{today}` or `{today+N}`, filled in with
 //!   the home-zone calendar date when the filter runs.
-//! * Rows are the index's own rows ([`row_of`]): the allowlist, so a smart
+//! * Rows are the index's own rows ([`row_in`]): the allowlist, so a smart
 //!   filter shows no more than the Find index holds. People records
 //!   ([`HIDDEN_KINDS`]) and voided items are never in an answer, whatever the
 //!   selector says.
@@ -21,7 +21,7 @@
 //! plugin set, so a bad edit fails CI; the service skips (and logs) a filter
 //! the running schema cannot parse instead of refusing to start.
 
-use crate::portal_find::{HIDDEN_KINDS, row_of};
+use crate::portal_find::{HIDDEN_KINDS, row_in};
 use flynnos_items::Schema;
 use flynnos_items::model::View;
 use flynnos_items::query::{State, Where};
@@ -179,7 +179,7 @@ fn run_def(
     let rows = hits
         .into_iter()
         .take(MAX_ROWS)
-        .map(|it| row_of(schema.kind(&it.kind), it.id, it))
+        .map(|it| row_in(v, schema.kind(&it.kind), it.id, it))
         .collect();
     Ok((rows, total))
 }

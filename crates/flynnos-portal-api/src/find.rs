@@ -39,7 +39,9 @@
 //! when the `since` sent is ahead of the server (a restored copy): the answer
 //! is then a full listing and the client drops its copy first.
 //!
-//! A row is `{"id","kind","title","status","tags","updated","v"}`, or
+//! A row is `{"id","kind","title","status","tags","updated","v","category",
+//! "priority","parent"}` (the last three when the item has them; `parent` is
+//! the parent's display id, so the Tickets list can group by project), or
 //! `{"id","gone":true}` for an item voided since `since`. Only those fields
 //! are ever sent, whatever the item holds. A field a kind marks sensitive is
 //! never used for the title or the tags, and no other field is looked at.
@@ -132,6 +134,15 @@ pub struct IndexRow {
     /// The version token (`v:3`), the one `expected_version` takes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub v: Option<String>,
+    /// The item's category (`flynnos`, `home`...), when it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    /// The item's priority (`low` ... `urgent`), when it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
+    /// The parent's display id (`FT-540`), when it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
 }
 
 /// What the route asks the source for.

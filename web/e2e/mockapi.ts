@@ -208,6 +208,10 @@ export interface MockItem {
   v: string;
   seq: number;
   gone?: boolean;
+  /** Tickets: category, priority and the parent's id (all synthetic). */
+  category?: string;
+  priority?: string;
+  parent?: string;
 }
 
 export interface HomeMock {
@@ -937,6 +941,12 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
               preview.push({ i, op: 'undo', receipt: op.receipt });
               continue;
             }
+            if (op.op === 'create') {
+              const fields = (op.fields ?? {}) as Record<string, unknown>;
+              if (typeof fields.subject !== 'string' || !fields.subject) return json(route, 422, { error: 'invalid_argument', problems: [] });
+              preview.push({ i, op: 'create', kind: op.kind });
+              continue;
+            }
             const it = state.items.find((x) => x.id === op.id);
             if (!it) return json(route, 404, { error: 'not_found' });
             if (op.expected_version !== it.v) return json(route, 409, { error: 'conflict', problems: [] });
@@ -956,7 +966,28 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         if (!ops) return json(route, 404, { error: 'plan_not_found' });
         const rc = `rc-${state.receipts.size + 1}`;
         const was: { id: string; field: string; was: unknown }[] = [];
+        const created: string[] = [];
         for (const op of ops) {
+          if (op.op === 'create') {
+            const fields = (op.fields ?? {}) as Record<string, string>;
+            const top = Math.max(0, ...state.items.filter((x) => x.id.startsWith('FT-')).map((x) => Number(x.id.slice(3)) || 0));
+            const id = `FT-${top + 1}`;
+            state.head += 1;
+            state.items.push({
+              id,
+              kind: String(op.kind ?? 'task'),
+              title: fields.subject ?? '',
+              status: 'open',
+              tags: [],
+              updated: Date.now(),
+              v: 'v:1',
+              seq: state.head,
+              category: fields.category,
+              priority: fields.priority,
+            });
+            created.push(id);
+            continue;
+          }
           if (op.op === 'undo') {
             for (const w of state.receipts.get(op.receipt as string) ?? []) {
               const it = state.items.find((x) => x.id === w.id);
@@ -979,7 +1010,7 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
           it.v = `v:${Number(it.v.slice(2)) + 1}`;
         }
         state.receipts.set(rc, was);
-        return json(route, 200, { ok: true, applied: ops.length, created: [], warnings: [], receipt: rc });
+        return json(route, 200, { ok: true, applied: ops.length, created, warnings: [], receipt: rc });
       }
       case 'GET /tiles':
         if (await deny()) return;
@@ -1085,7 +1116,20 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         const size = state.pageSize > 0 ? state.pageSize : all.length;
         const part = all.slice(0, size);
         const rows = part.map(({ i }) =>
-          i.gone ? { id: i.id, gone: true } : { id: i.id, kind: i.kind, title: i.title, status: i.status, tags: i.tags, updated: i.updated, v: i.v },
+          i.gone
+            ? { id: i.id, gone: true }
+            : {
+                id: i.id,
+                kind: i.kind,
+                title: i.title,
+                status: i.status,
+                tags: i.tags,
+                updated: i.updated,
+                v: i.v,
+                category: i.category,
+                priority: i.priority,
+                parent: i.parent,
+              },
         );
         const next = all.length > size ? String(part[part.length - 1]!.n) : null;
         try {

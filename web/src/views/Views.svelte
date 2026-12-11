@@ -14,6 +14,14 @@
   // (columns by status, from the registry), smart filters (named `find`
   // questions the server runs), saved views (on this device), and bulk edit
   // (pick rows, preview the server's plan, apply as one change with undo).
+  //
+  // Tickets (Portal stage 2B, FT-542): `?kind=task` with no layout or smart
+  // filter chosen is the plain Tickets list: a search box, status (open by
+  // default), priority and category filters, a "Hide FlynnOS" tick box (kept
+  // on this device), tickets grouped under their parent project, and a New
+  // ticket form. The layouts, smart filters and saved views above sit behind
+  // its More button; picking a layout there opens the full Views screen for
+  // tickets, with a button back. Other kinds (Codex) are unchanged.
   import { onMount } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import Board from '../lib/Board.svelte';
@@ -21,6 +29,7 @@
   import Calendar from '../lib/Calendar.svelte';
   import Empty from '../lib/Empty.svelte';
   import Gallery from '../lib/Gallery.svelte';
+  import NewTicket from '../lib/NewTicket.svelte';
   import SavedViews from '../lib/SavedViews.svelte';
   import { apply, editable, explain, plan, setOp } from '../lib/bulk';
   import { fetchSmart, fetchSmartList, type SmartDef, type SmartRun } from '../lib/smart';
@@ -29,6 +38,8 @@
   import { dateColumn, dayValue, monthOf, validMonth } from '../lib/viewsLayouts';
   import { day } from '../lib/find';
   import { allItems, localIndex, openIndex, syncIndex, type IndexItem } from '../lib/localIndex.svelte';
+  import { navigateHref } from '../lib/router.svelte';
+  import { ALL, PRIORITIES, groupByParent, lines, loadHide, passes, present, saveHide, type Line, type TicketFilter } from '../lib/tickets';
   import {
     cellText,
     choices,
@@ -48,6 +59,8 @@
   const RESERVED = new Set(['kind', 'view', 'sort', 'dir', 'q', 'smart', 'month']);
   /** The view id the page's own board layout uses (it is not in the registry's data). */
   const BOARD = 'board';
+  /** The kind whose plain list is the Tickets screen. */
+  const TICKETS = 'task';
   /** What a smart filter's rows are shown in: the index's own columns, across kinds. */
   const SMART_VIEW: ViewDef = {
     id: 'smart',
@@ -85,6 +98,14 @@
   /** Ids whose board move is in flight. */
   const moving = new SvelteSet<string>();
   let moveError = $state('');
+
+  // ---- the Tickets list ----
+  let hideFlynnos = $state(loadHide());
+  let more = $state(false);
+  let creating = $state(false);
+  let createdNote = $state('');
+  /** Project groups folded shut, by parent id ('' is "No project"). */
+  const collapsed = new SvelteSet<string>();
 
   let ctl: AbortController | null = null;
   let smartCtl: AbortController | null = null;
@@ -224,6 +245,73 @@
         ? shape(items, { kind: kind.name, q, filters: active, sort })
         : [],
   );
+  /** The Tickets list was asked for (known before the registry answers, so the heading does not flicker). */
+  const ticketsAsked = $derived(kindName === TICKETS && viewId === '' && smartId === '');
+  const tickets = $derived(ticketsAsked && kind?.name === TICKETS);
+  const byId = $derived.by(() => {
+    // a plain Map on purpose: rebuilt whole when the items change, never written after
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity
+    const m = new Map<string, IndexItem>();
+    for (const i of items) m.set(i.id, i);
+    return m;
+  });
+  const taskItems = $derived(tickets ? items.filter((i) => i.kind === TICKETS) : []);
+  const tFilter = $derived<TicketFilter>({
+    status: filters.status ?? '',
+    priority: filters.priority ?? '',
+    category: filters.category ?? '',
+    hideFlynnos,
+  });
+  const tRows = $derived(
+    tickets ? shape(items, { kind: TICKETS, q, filters: {}, sort: { column: 'updated', dir: 'desc' } }).filter((i) => passes(i, tFilter)) : [],
+  );
+  const tLines = $derived(lines(groupByParent(tRows, byId), collapsed));
+  const tResetKey = $derived(`tickets|${q}|${JSON.stringify(tFilter)}`);
+  const withPicked = (list: string[], v: string) => (v && !list.includes(v) ? [...list, v] : list);
+  const statusChoices = $derived(
+    withPicked([...new Set([...(statusField?.options ?? []), ...present(taskItems, 'status')])], tFilter.status === ALL ? '' : tFilter.status),
+  );
+  const categoryChoices = $derived(withPicked(present(taskItems, 'category'), tFilter.category));
+  /** The categories a new ticket may take: every one in use on this device, across kinds. */
+  const allCategories = $derived(tickets ? present(items, 'category') : []);
+  const tNarrowed = $derived(q.trim() !== '' || tFilter.status !== '' || tFilter.priority !== '' || tFilter.category !== '' || hideFlynnos);
+
+  function setFilter(name: string, value: string) {
+    filters[name] = value;
+  }
+
+  function setHide(on: boolean) {
+    hideFlynnos = on;
+    saveHide(on);
+  }
+
+  function toggleGroup(key: string) {
+    if (collapsed.has(key)) collapsed.delete(key);
+    else collapsed.add(key);
+  }
+
+  /** Back to the plain Tickets list from a layout or a smart filter picked under More. */
+  function backToTickets() {
+    picked.clear();
+    smartId = '';
+    kindName = TICKETS;
+    viewId = '';
+    sortOver = null;
+    more = false;
+  }
+
+  function created(id: string) {
+    creating = false;
+    void syncIndex();
+    if (id && reg) {
+      navigateHref(itemHref(reg, id));
+    } else {
+      createdNote = 'Created. It shows in the list once this device has synced.';
+    }
+  }
+
+  const ticketMeta = (i: IndexItem) => [i.id, i.status, i.priority, i.category].filter(Boolean).join(' · ');
+
   const smartLabel = $derived(smartList.find((d) => d.id === smartId)?.label ?? smartRun?.label ?? smartId);
   const narrowed = $derived(q.trim() !== '' || Object.values(active).some((v) => v !== ''));
 
@@ -234,12 +322,19 @@
     // a plain object on purpose: it is built and written to the address, never read by the page
     // eslint-disable-next-line svelte/prefer-svelte-reactivity
     const p = new URLSearchParams();
+    if (tickets) {
+      p.set('kind', kind.name);
+      if (q.trim()) p.set('q', q.trim());
+      for (const k of ['status', 'priority', 'category']) if (filters[k]) p.set(k, filters[k]!);
+      return p.toString();
+    }
     if (smartOn) {
       p.set('smart', smartId);
     } else {
       p.set('kind', kind.name);
       if (board) p.set('view', BOARD);
-      else if (view.id !== defaultView(kind).id) p.set('view', view.id);
+      // a tickets layout always names itself: with none the address is the plain Tickets list
+      else if (view.id !== defaultView(kind).id || kind.name === TICKETS) p.set('view', view.id);
       if (view.layout === 'calendar' && !board && month) p.set('month', month);
     }
     if (sortOver && sort?.column === sortOver.column) {
@@ -333,7 +428,10 @@
   function pickKind(name: string) {
     picked.clear();
     kindName = name;
-    viewId = '';
+    // the kind picker is on the full Views screen: picking tickets there keeps
+    // a layout (the plain Tickets list is the menu's, at `?kind=task`)
+    const k = reg?.kinds.find((x) => x.name === name);
+    viewId = name === TICKETS && k ? defaultView(k).id : '';
     sortOver = null;
     filters = {};
     q = '';
@@ -357,6 +455,12 @@
   function clear() {
     q = '';
     filters = {};
+  }
+
+  /** Clear the words and filters of the Tickets list, the Hide FlynnOS tick too. */
+  function clearTickets() {
+    clear();
+    setHide(false);
   }
 
   // Table columns: a width in pixels per column; the title takes the rest.
@@ -388,7 +492,12 @@
 </script>
 
 <div class="page">
-  <h1>Views</h1>
+  <div class="titlebar">
+    <h1>{ticketsAsked ? 'Tickets' : 'Views'}</h1>
+    {#if tickets}
+      <button class="btn btn-primary" type="button" data-new-ticket-open onclick={() => ((createdNote = ''), (creating = true))}>New ticket</button>
+    {/if}
+  </div>
 
   {#if phase === 'loading'}
     <p class="note" role="status">Loading the views</p>
@@ -400,6 +509,12 @@
       <p class="note" role="status" data-views-source="saved">The server did not answer, so these are the views last saved on this device.</p>
     {:else if source === 'basic'}
       <p class="note" role="status" data-views-source="basic">The server sent no views, so these are plain ones made from the items on this device.</p>
+    {/if}
+    {#if tickets}
+      {@render ticketsScreen()}
+    {:else}
+    {#if kindName === TICKETS}
+      <div><button class="btn" type="button" data-back-to-tickets onclick={backToTickets}>Back to the ticket list</button></div>
     {/if}
     {#if smartList.length > 0}
       <div class="seg" role="group" aria-label="Smart filters" data-smart>
@@ -536,8 +651,125 @@
         {rows.length} of {total} {kind.label.toLowerCase()}. {synced}.
       {/if}
     </p>
+    {/if}
   {/if}
 </div>
+
+{#if creating}
+  <NewTicket open={creating} categories={allCategories} onclose={() => (creating = false)} oncreated={created} />
+{/if}
+
+{#snippet ticketsScreen()}
+  <div class="controls" data-tickets-controls>
+    <label class="field grow">
+      <span>Search tickets</span>
+      <input type="search" bind:value={q} placeholder="Words in the id, title, status or tags" autocomplete="off" />
+    </label>
+    <label class="field">
+      <span>Status</span>
+      <select value={tFilter.status} onchange={(e) => setFilter('status', e.currentTarget.value)}>
+        <option value="">Open</option>
+        <option value={ALL}>All</option>
+        {#each statusChoices as v (v)}
+          <option value={v}>{v}</option>
+        {/each}
+      </select>
+    </label>
+    <label class="field">
+      <span>Priority</span>
+      <select value={tFilter.priority} onchange={(e) => setFilter('priority', e.currentTarget.value)}>
+        <option value="">Any</option>
+        {#each PRIORITIES as v (v)}
+          <option value={v}>{v}</option>
+        {/each}
+      </select>
+    </label>
+    <label class="field">
+      <span>Category</span>
+      <select value={tFilter.category} onchange={(e) => setFilter('category', e.currentTarget.value)}>
+        <option value="">Any</option>
+        {#each categoryChoices as v (v)}
+          <option value={v}>{v}</option>
+        {/each}
+      </select>
+    </label>
+    <label class="tick">
+      <input type="checkbox" checked={hideFlynnos} onchange={(e) => setHide(e.currentTarget.checked)} />
+      <span>Hide FlynnOS</span>
+    </label>
+    <button class="btn" type="button" aria-expanded={more} aria-controls="tickets-more" onclick={() => (more = !more)}>More</button>
+  </div>
+
+  {#if more}
+    <div class="more" id="tickets-more" data-tickets-more>
+      {#if kind && (kind.views.length > 0 || boardable)}
+        <div class="seg" role="group" aria-label="Other layouts">
+          {#each kind.views as v (v.id)}
+            <button class="btn seg-btn" type="button" onclick={() => pickView(v.id)}>{v.label}</button>
+          {/each}
+          {#if boardable}
+            <button class="btn seg-btn" type="button" onclick={() => pickView(BOARD)}>Board</button>
+          {/if}
+        </div>
+      {/if}
+      {#if smartList.length > 0}
+        <div class="seg" role="group" aria-label="Smart filters" data-smart>
+          {#each smartList as d (d.id)}
+            <button class="btn seg-btn" type="button" data-smart-id={d.id} onclick={() => pickSmart(d.id)}>{d.label}</button>
+          {/each}
+        </div>
+      {/if}
+      <SavedViews {query} onopen={restore} />
+    </div>
+  {/if}
+
+  {#if createdNote}<p class="note" role="status" data-created-note>{createdNote}</p>{/if}
+
+  {#if (counts[TICKETS] ?? 0) === 0}
+    <Empty
+      title="No tickets here"
+      why={localIndex.state === 'ok' ? 'The copy on this device holds no tickets.' : 'The copy on this device holds none yet. It fills from the server when you are online.'}
+    />
+  {:else if tRows.length === 0}
+    <Empty title="Nothing matches" why={`No ticket fits the words and filters above${hideFlynnos ? ' (FlynnOS tickets are hidden)' : ''}.`} />
+    {#if tNarrowed}<div><button class="btn" type="button" onclick={clearTickets}>Clear the filters</button></div>{/if}
+  {:else}
+    <div class="box">
+      <VirtualRows
+        layout="list"
+        items={tLines}
+        resetKey={tResetKey}
+        rowHeight={64}
+        label="Tickets by project"
+        itemKey={(l) => (l.head ? `group:${l.group.key}` : l.item.id)}
+        row={ticketLine}
+      />
+    </div>
+  {/if}
+  <p class="note" role="status" data-views-footer>{tRows.length} of {counts[TICKETS] ?? 0} tickets shown. {synced}.</p>
+{/snippet}
+
+{#snippet ticketLine(l: Line)}
+  {#if l.head}
+    <button
+      class="ghead"
+      type="button"
+      aria-expanded={l.open}
+      aria-label={`${l.group.label}, ${l.group.rows.length} ${l.group.rows.length === 1 ? 'ticket' : 'tickets'}`}
+      data-group={l.group.key || 'none'}
+      onclick={() => toggleGroup(l.group.key)}
+    >
+      <span class="chev" aria-hidden="true">{l.open ? '▾' : '▸'}</span>
+      <span class="gname">{l.group.label}</span>
+      <span class="gcount" aria-hidden="true">{l.group.rows.length}</span>
+    </button>
+  {:else if reg}
+    <a class="lrow" href={itemHref(reg, l.item.id)} data-ticket={l.item.id}>
+      <span class="ltitle">{l.item.title || '(untitled)'}</span>
+      <span class="lmeta">{ticketMeta(l.item)}</span>
+    </a>
+  {/if}
+{/snippet}
 
 {#snippet pick(i: IndexItem)}
   <label class="pick">
@@ -596,6 +828,86 @@
     flex-direction: column;
     gap: var(--sp-4);
     min-width: 0;
+  }
+
+  .titlebar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-3);
+    flex-wrap: wrap;
+  }
+
+  .titlebar h1 {
+    margin: 0;
+  }
+
+  .titlebar .btn {
+    min-height: 44px;
+  }
+
+  .tick {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    min-height: 44px;
+    font-size: var(--fs-s);
+    color: var(--text);
+    cursor: pointer;
+  }
+
+  .tick input {
+    width: 24px;
+    height: 24px;
+  }
+
+  .controls > .btn,
+  .more .btn {
+    min-height: 44px;
+  }
+
+  .more {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-3);
+    padding: var(--sp-3);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+  }
+
+  .ghead {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    width: 100%;
+    height: 100%;
+    min-height: 44px;
+    padding: 0;
+    background: transparent;
+    border: 0;
+    color: var(--text);
+    font-weight: 600;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .chev {
+    width: 1.25rem;
+    color: var(--text-dim);
+  }
+
+  .gname {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .gcount {
+    color: var(--text-dim);
+    font-size: var(--fs-s);
+    font-weight: 400;
   }
 
   .controls {
