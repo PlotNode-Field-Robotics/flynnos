@@ -35,3 +35,10 @@ pub use plan::{Planned, Presented, Refused};
 pub use registry::Registry;
 pub use schema::{Schema, TestSchema};
 pub use store::{ItemReader, ItemStore, ItemWriter, ManualClock, Stamp, SystemClock};
+
+/// The tag that marks an item's photos and PDFs for Claude to read ("Read this
+/// for me" on the Portal item page). Only a Portal person (or the owner) may
+/// add it: it is Flynn's request, so an agent must not be able to plant one.
+/// Agents may take it off when they are done. The one definition: the Portal
+/// route, TRON's check and the GEM pages all use this name.
+pub const READ_ME_TAG: &str = "read-me";

@@ -211,8 +211,8 @@
     <!-- The Line (FT-264): one sentence from templates and real values -->
     <Line />
 
-    <!-- Home Assistant tiles (FT-261): outside data, read only -->
-    <Tiles />
+    <!-- The widgets (FT-54): only the ones turned on, real values only -->
+    <Tiles {health} {healthFailed} />
 
     <section aria-labelledby="h-digest" class="block">
       <h2 id="h-digest">Since you last looked</h2>
@@ -355,8 +355,8 @@
     min-height: 100%;
     /* the faint grid is Home only */
     background-image:
-      linear-gradient(rgb(255 255 255 / 0.035) 1px, transparent 1px),
-      linear-gradient(90deg, rgb(255 255 255 / 0.035) 1px, transparent 1px);
+      linear-gradient(var(--grid-line) 1px, transparent 1px),
+      linear-gradient(90deg, var(--grid-line) 1px, transparent 1px);
     background-size: 40px 40px;
   }
 

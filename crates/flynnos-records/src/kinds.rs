@@ -42,6 +42,14 @@ pub const DECISION_STATUSES: &[&str] =
 /// Who said the words: typed under owner proof, written by an agent and
 /// confirmed under owner proof, or an agent's record not yet confirmed.
 pub const LABELS: &[&str] = &["owner", "owner_confirmed", "relayed"];
+/// The label of words whose agent's client returned yes to the form "is
+/// this what you said?" (FT-207). Not signed and not owner proof: it sits
+/// below `owner_confirmed` (a passkey signature), is not an owner label, and
+/// nothing that needs the owner (RL-55, RL-56, RL-60) accepts it. RC-015
+/// refuses any write of it except the MCP server's own form write.
+pub const FORM_LABEL: &str = "relayed_form_yes";
+/// A decision's word labels: [`LABELS`] plus [`FORM_LABEL`].
+pub const DECISION_LABELS: &[&str] = &["owner", "owner_confirmed", "relayed", FORM_LABEL];
 /// The groups of the canonical rules.
 pub const RULE_GROUPS: &[&str] = &["W", "D", "C", "S", "H", "A", "T"];
 /// How hard a rule binds.
@@ -177,7 +185,7 @@ fn decision() -> KindSpec {
         ),
         f(
             "words_label",
-            one_of(LABELS),
+            one_of(DECISION_LABELS),
             false,
             "who said the words; needed when words is set",
         ),

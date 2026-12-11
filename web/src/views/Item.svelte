@@ -10,7 +10,22 @@
   import Article from '../lib/Article.svelte';
   import Empty from '../lib/Empty.svelte';
   import HandOff from '../lib/HandOff.svelte';
-  import { fieldText, getItem, PROV, WHAT, type ItemResponse } from '../lib/item';
+  import {
+    fieldText,
+    getItem,
+    blobHref,
+    blobId,
+    guessKind,
+    isGuess,
+    isMarked,
+    markForClaude,
+    PROV,
+    readable,
+    sizeText,
+    WHAT,
+    type ItemAttachment,
+    type ItemResponse,
+  } from '../lib/item';
   import { hrefFor, itemHref, linkClick, openItem, route } from '../lib/router.svelte';
   import { status } from '../lib/status.svelte';
 
@@ -49,6 +64,37 @@
   const heading = $derived(item ? (item.title ?? item.id) : (route.id ?? 'Item'));
   // the title is the heading; the other fields are the body
   const body = $derived(item ? item.fields.filter((f) => f.name !== 'title' && fieldText(f) !== '') : []);
+  const guesses = $derived(body.filter(isGuess).length);
+  // an answer without the list (an older server, a Codex article mock) has no files
+  const files = $derived(item?.attachments ?? []);
+
+  // "Read this for me": one tag, written through the Portal session. The
+  // server says whether it worked; nothing is shown as marked until it has.
+  let marking = $state<string | null>(null);
+  let markNote = $state<{ blob: string; text: string; ok: boolean } | null>(null);
+  const marked = $derived(item ? isMarked(item) : false);
+
+  async function readThis(a: ItemAttachment) {
+    if (!item || marking) return;
+    marking = a.hash;
+    markNote = null;
+    try {
+      await markForClaude(item.id, blobId(a), `portal-readme-${crypto.randomUUID()}`);
+      markNote = { blob: a.hash, ok: true, text: 'Marked. Claude will read it the next time it looks.' };
+      // the change notice refreshes the page; this makes it show at once
+      const fresh = await getItem(item.id);
+      if (route.id === fresh.id) load = { phase: 'ok', item: fresh };
+    } catch (e: unknown) {
+      const nothing = e instanceof ApiFailure && e.status === 422;
+      markNote = {
+        blob: a.hash,
+        ok: false,
+        text: nothing ? 'Only a photo or a PDF can be read.' : 'Could not mark it. Nothing was written. Try again.',
+      };
+    } finally {
+      marking = null;
+    }
+  }
 </script>
 
 <div class="page">
@@ -91,10 +137,49 @@
           {#each body as f (f.name)}
             <div>
               <dt>{f.name}</dt>
-              <dd data-field={f.name}>{fieldText(f)}</dd>
+              <dd data-field={f.name} data-prov={f.prov ?? undefined}>
+                {#if guessKind(f) === 'guess'}<span class="guess" data-testid="ai-guess" title="An AI guess: an agent wrote this. Not confirmed yet.">{fieldText(f)}</span>{:else if guessKind(f) === 'unknown'}<span class="guess" data-testid="unknown-source" title="Who wrote this is not known. Not confirmed.">{fieldText(f)}</span>{:else}{fieldText(f)}{/if}
+              </dd>
             </div>
           {/each}
         </dl>
+        {#if guesses > 0}
+          <p class="hint" data-testid="guess-note">
+            A dotted underline is an AI guess or a value whose writer is not known, not confirmed. Accept or reject guesses in
+            <a href="/review">Review</a>.
+          </p>
+        {/if}
+      </section>
+    {/if}
+
+    {#if files.length}
+      <section aria-labelledby="h-files">
+        <h2 id="h-files">Files</h2>
+        <ul class="rows" data-testid="attachments">
+          {#each files as a (a.link)}
+            <li data-attachment={a.link}>
+              <!-- the server decides how a file is sent: types it can show are opened in a
+                   new tab (sandboxed), everything else is saved -->
+              {#if a.inline}
+                <a class="file" href={blobHref(a.hash)} target="_blank" rel="noopener noreferrer" data-testid="attachment-open">{a.filename}</a>
+              {:else}
+                <a class="file" href={blobHref(a.hash)} download={a.filename} data-testid="attachment-download">{a.filename}</a>
+              {/if}
+              <span class="hint">{a.inline ? 'Open' : 'Download'}, {a.mime}, {sizeText(a.size)}</span>
+              {#if a.caption}<span class="hint">{a.caption}</span>{/if}
+              {#if readable(a)}
+                {#if marked}
+                  <span class="marked" data-testid="marked">Marked for Claude</span>
+                {:else}
+                  <button type="button" disabled={marking !== null} onclick={() => readThis(a)}>Read this for me</button>
+                {/if}
+              {/if}
+              {#if markNote && markNote.blob === a.hash}
+                <span class="hint" role="status" data-testid="mark-note" data-ok={markNote.ok}>{markNote.text}</span>
+              {/if}
+            </li>
+          {/each}
+        </ul>
       </section>
     {/if}
 
@@ -201,6 +286,22 @@
     color: var(--text-dim);
     font-size: var(--fs-s);
     border-bottom: 1px dotted var(--line-strong);
+  }
+
+  /* an AI guess: a dotted underline on the value itself, nothing louder */
+  .guess {
+    text-decoration: underline dotted;
+    text-underline-offset: 3px;
+    text-decoration-thickness: 1px;
+  }
+
+  .file {
+    overflow-wrap: anywhere;
+  }
+
+  .marked {
+    color: var(--text-dim);
+    font-size: var(--fs-s);
   }
 
   .hint,

@@ -1,59 +1,33 @@
-/* The 2027 look as design tokens. Components use these names only; no color,
-   size or font is written anywhere else. No web fonts: the system stack, so
-   nothing loads from another host and nothing waits on a font (F-066). */
+/* Shape tokens: type, space, layout, motion (the font and the corner radii
+   are per theme, so they live in themes.css). Components use these
+   names only; no colour, size or font is written anywhere else. Colours live
+   in themes.css (one block per theme). Sizes are in rem so the text-size
+   setting (appearance.ts, data-size on <html>) scales the whole layout. No web
+   fonts: the system stack, so nothing loads from another host and nothing
+   waits on a font (F-066). */
 :root {
-  color-scheme: dark;
-
-  /* ink and surfaces */
-  --ink: #0e1014;
-  --ink-2: #151922;
-  --ink-3: #1c222d;
-  --line: rgb(255 255 255 / 0.09);
-  --line-strong: rgb(255 255 255 / 0.18);
-
-  /* text */
-  --text: #e8ecf2;
-  --text-dim: #9aa4b5;
-  --text-faint: #6b7587;
-
-  /* meaning: live, needs you, up, down. Each is used for that meaning only. */
-  --live: #2de2e6; /* cyan: live, selected, the thing moving right now */
-  --needs: #ffb547; /* amber: needs you */
-  --up: #3ddc97; /* green: up */
-  --down: #ff5c6c; /* red: down */
-  --live-soft: rgb(45 226 230 / 0.14);
-  --needs-soft: rgb(255 181 71 / 0.14);
-  --up-soft: rgb(61 220 151 / 0.14);
-  --down-soft: rgb(255 92 108 / 0.14);
-
-  /* type: 13.5 to 17 px */
-  --font:
-    Inter, 'SF Pro Text', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto,
-    system-ui, sans-serif;
+  /* type: 13.5 to 17 px at the default size */
   --font-mono: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
-  --fs-s: 13.5px;
-  --fs-m: 15px;
-  --fs-l: 17px;
+  --fs-s: 0.84375rem;
+  --fs-m: 0.9375rem;
+  --fs-l: 1.0625rem;
+  --fs-xs: 0.75rem;
   --lh: 1.45;
 
   /* space, radius */
-  --sp-1: 4px;
-  --sp-2: 8px;
-  --sp-3: 12px;
-  --sp-4: 16px;
-  --sp-5: 24px;
-  --sp-6: 32px;
-  --radius: 14px;
-  --radius-s: 9px;
+  --sp-1: 0.25rem;
+  --sp-2: 0.5rem;
+  --sp-3: 0.75rem;
+  --sp-4: 1rem;
+  --sp-5: 1.5rem;
+  --sp-6: 2rem;
 
   /* glass: used on a few fixed surfaces only (sidebar, bottom bar, sheet) */
-  --glass-bg: rgb(21 25 34 / 0.72);
-  --glass-solid: #151922;
   --glass-blur: blur(18px) saturate(1.2);
 
   /* layout */
-  --sidebar-w: 232px;
-  --bar-h: 64px;
+  --sidebar-w: 14.5rem;
+  --bar-h: 4rem;
   --safe-b: env(safe-area-inset-bottom, 0px);
   --safe-t: env(safe-area-inset-top, 0px);
 
@@ -61,4 +35,19 @@
   --t-fast: 120ms;
   --t-med: 220ms;
   --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+}
+
+/* Text size (Settings, Appearance): the root size is the one knob. Four steps
+   above and below the browser default of 16 px. */
+html[data-size='small'] {
+  font-size: 90%;
+}
+html[data-size='large'] {
+  font-size: 115%;
+}
+html[data-size='larger'] {
+  font-size: 130%;
+}
+html[data-size='largest'] {
+  font-size: 150%;
 }

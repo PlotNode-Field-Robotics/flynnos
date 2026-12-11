@@ -65,6 +65,9 @@ jobs:
       - name: Privacy gate over dist/
         run: npm run --silent privacy
 
+      - name: Contrast check (every theme's text and UI colour pairs, WCAG)
+        run: npm run contrast
+
       - name: The build id is the commit
         run: |
           id=$(node -p "require('./dist/build.json').build_id")

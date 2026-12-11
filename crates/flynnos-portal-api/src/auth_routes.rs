@@ -3,7 +3,7 @@
 //!
 //! Open to the world (a stranger must be able to try, and every try is rate
 //! limited and checked): `signin/begin`, `signin/finish`, `enrol/begin`,
-//! `enrol/finish`. Everything else needs a signed-in session.
+//! `enrol/finish`, `ext/authorize/begin`, `ext/authorize/finish`. Everything else needs a signed-in session.
 //!
 //! | route | needs | what |
 //! |---|---|---|
@@ -15,6 +15,8 @@
 //! | `POST sessions/revoke` | session | end one session by its listed id |
 //! | `POST signout`, `signout-everywhere` | session | |
 //! | `GET passkeys`, `sessions`, `tokens`, `security` | session | the lists, no secrets |
+//! | `POST ext/authorize/begin`, `ext/authorize/finish` | nothing (a registered extension id) | the extension's passkey tap (F-064.5, `ext_routes`) |
+//! | `GET ext-tokens`; `POST ext-tokens/revoke`, `ext-tokens/revoke-all` | session | the extension's tokens; revoking needs no fresh check (it only takes access away) |
 //!
 //! The browser gets WebAuthn options in the JSON form `parseCreationOptionsFromJSON`
 //! and `parseRequestOptionsFromJSON` read: base64url for every byte string,
@@ -53,12 +55,12 @@ const USER_HANDLE: &[u8] = b"flynn-owner";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct AssertionBody {
-    challenge_id: String,
-    credential_id: String,
-    authenticator_data: String,
-    client_data_json: String,
-    signature: String,
+pub(crate) struct AssertionBody {
+    pub(crate) challenge_id: String,
+    pub(crate) credential_id: String,
+    pub(crate) authenticator_data: String,
+    pub(crate) client_data_json: String,
+    pub(crate) signature: String,
 }
 
 #[derive(Deserialize)]
@@ -94,7 +96,7 @@ struct IdBody {
     id: String,
 }
 
-fn bad(code: &str) -> Response {
+pub(crate) fn bad(code: &str) -> Response {
     reply(StatusCode::BAD_REQUEST, json!({"error": code}))
 }
 
@@ -108,7 +110,7 @@ fn unavailable() -> Response {
 /// The real client address as the rate-limit key: the typed peer (a missing
 /// one is treated as a non-proxy address, so a header can never choose the
 /// key) and Caddy's whole `X-Forwarded-For`, several header lines joined.
-fn addr_key(headers: &HeaderMap, peer: Option<PeerAddr>) -> String {
+pub(crate) fn addr_key(headers: &HeaderMap, peer: Option<PeerAddr>) -> String {
     let peer = peer.map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |p| p.0);
     let lines: Vec<&str> = headers
         .get_all("x-forwarded-for")
@@ -119,7 +121,10 @@ fn addr_key(headers: &HeaderMap, peer: Option<PeerAddr>) -> String {
     client_key(peer, xff.as_deref())
 }
 
-async fn read_json<T: DeserializeOwned>(headers: &HeaderMap, body: Body) -> Result<T, Response> {
+pub(crate) async fn read_json<T: DeserializeOwned>(
+    headers: &HeaderMap,
+    body: Body,
+) -> Result<T, Response> {
     let json = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -144,7 +149,7 @@ async fn read_json<T: DeserializeOwned>(headers: &HeaderMap, body: Body) -> Resu
     serde_json::from_slice(&bytes).map_err(|_| bad("bad_request"))
 }
 
-fn bytes(s: &str) -> Result<Vec<u8>, Response> {
+pub(crate) fn bytes(s: &str) -> Result<Vec<u8>, Response> {
     b64::decode(s).ok_or_else(|| bad("bad_request"))
 }
 
@@ -163,7 +168,7 @@ fn cred_list(ids: &[String]) -> Vec<Value> {
 /// about whether a passkey exists. The browser offers the discoverable
 /// passkeys for this site and the server finds the credential by the id the
 /// answer carries. A re-check is for a signed-in session, so it lists.
-fn request_options(a: &PortalAuth, st: &Started, list: bool) -> Value {
+pub(crate) fn request_options(a: &PortalAuth, st: &Started, list: bool) -> Value {
     let allow = if list {
         cred_list(&st.credential_ids)
     } else {
@@ -213,7 +218,7 @@ fn creation_options(a: &PortalAuth, st: &Started) -> Value {
 
 // ------------------------------------------------------------ the errors
 
-fn fail(e: AuthError, registering: bool) -> Response {
+pub(crate) fn fail(e: AuthError, registering: bool) -> Response {
     let (status, code) = match e {
         AuthError::Unavailable => return unavailable(),
         AuthError::Portal(PortalError::RateLimited(wait)) => {
@@ -296,6 +301,9 @@ enum Authed {
     Sessions,
     Tokens,
     Security,
+    ExtTokens,
+    ExtRevoke,
+    ExtRevokeAll,
 }
 
 fn authed_route(m: &Method, rest: &str) -> Option<Authed> {
@@ -315,6 +323,9 @@ fn authed_route(m: &Method, rest: &str) -> Option<Authed> {
         "sessions" if get => Authed::Sessions,
         "tokens" if get => Authed::Tokens,
         "security" if get => Authed::Security,
+        "ext-tokens" if get => Authed::ExtTokens,
+        "ext-tokens/revoke" if post => Authed::ExtRevoke,
+        "ext-tokens/revoke-all" if post => Authed::ExtRevokeAll,
         _ => return None,
     })
 }
@@ -332,7 +343,12 @@ pub(crate) async fn dispatch(s: ApiState, req: Request) -> Response {
         (&parts.method, rest.as_str()),
         (
             &Method::POST,
-            "signin/begin" | "signin/finish" | "enrol/begin" | "enrol/finish"
+            "signin/begin"
+                | "signin/finish"
+                | "enrol/begin"
+                | "enrol/finish"
+                | "ext/authorize/begin"
+                | "ext/authorize/finish"
         )
     );
     if public {
@@ -347,6 +363,12 @@ pub(crate) async fn dispatch(s: ApiState, req: Request) -> Response {
             "signin/begin" => signin_begin(&auth, &addr),
             "signin/finish" => signin_finish(&auth, &parts.headers, body, &addr).await,
             "enrol/begin" => enrol_begin(&auth, &parts.headers, body, &addr).await,
+            "ext/authorize/begin" => {
+                crate::ext_routes::authorize_begin(&auth, &parts.headers, body, &addr).await
+            }
+            "ext/authorize/finish" => {
+                crate::ext_routes::authorize_finish(&auth, &parts.headers, body, &addr).await
+            }
             _ => enrol_finish(&auth, &parts.headers, body, &addr).await,
         };
     }
@@ -520,6 +542,20 @@ async fn authed(
                 Err(e) => fail(e, false),
             }
         }
+        Authed::ExtRevoke => {
+            let b: IdBody = match read_json(h, body).await {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            if b.id.is_empty() || b.id.len() > 64 {
+                return bad("bad_request");
+            }
+            crate::ext_routes::revoked(auth.ext_revoke(&b.id))
+        }
+        Authed::ExtRevokeAll => match auth.ext_revoke_all() {
+            Ok(n) => reply(StatusCode::OK, json!({"ok": true, "revoked": n})),
+            Err(e) => fail(e, false),
+        },
         Authed::SignOut => {
             return match auth.sign_out(&access.cookie, who) {
                 Ok(()) => cleared(json!({"ok": true})),
@@ -532,13 +568,18 @@ async fn authed(
                 Err(e) => fail(e, false),
             };
         }
-        Authed::Passkeys | Authed::Sessions | Authed::Tokens | Authed::Security => {
+        Authed::Passkeys
+        | Authed::Sessions
+        | Authed::Tokens
+        | Authed::Security
+        | Authed::ExtTokens => {
             match auth.page(who) {
                 Ok(p) => {
                     let v = match route {
                         Authed::Passkeys => json!({"passkeys": p.passkeys}),
                         Authed::Sessions => json!({"sessions": p.sessions}),
                         Authed::Tokens => json!({"tokens": p.tokens}),
+                        Authed::ExtTokens => json!({"extensions": p.extensions}),
                         _ => json!(p),
                     };
                     // a tripwire: nothing token-shaped leaves in a list
