@@ -83,6 +83,9 @@ async function openReview(page: Page, cards: Card[]): Promise<Mock> {
   });
   await page.goto('/review');
   await expect(page.getByRole('heading', { name: 'Review', level: 1 })).toBeVisible();
+  // the heading is there before the stack: wait until the stack is read, or a
+  // key or swipe can land while there is no card yet and decide nothing
+  await expect(page.locator('[data-card]').or(page.getByRole('heading', { name: 'Nothing to review' }))).toBeVisible();
   return m;
 }
 
@@ -174,8 +177,11 @@ test('a swipe right confirms, left rejects, up asks', async ({ page }) => {
   };
   await swipe(220, 10);
   await expect(page.getByRole('status')).toContainText('Confirmed AS-1');
+  // the next card is in place (and the decision has landed) before the next swipe
+  await expect(title(page)).toHaveText('Synthetic device 2');
   await swipe(-220, 10);
   await expect(page.getByRole('status')).toContainText('Rejected AS-2');
+  await expect(title(page)).toHaveText('Synthetic device 3');
   await swipe(5, -220);
   await expect(page.getByRole('status')).toContainText('Asked about AS-3');
   expect(m.acts.map((a) => `${a.action} ${a.id}`)).toEqual(['confirm AS-1', 'reject AS-2', 'ask AS-3']);
@@ -197,6 +203,7 @@ test('the arrow keys do the same as the swipes, and not while typing', async ({ 
   const m = await openReview(page, [card(1), card(2), card(3)]);
   await page.keyboard.press('ArrowRight');
   await expect(page.getByRole('status')).toContainText('Confirmed AS-1');
+  await expect(title(page)).toHaveText('Synthetic device 2');
   // typing in the note field is not a decision
   await page.getByLabel(/Note, optional/).focus();
   await page.keyboard.press('ArrowLeft');
@@ -204,6 +211,7 @@ test('the arrow keys do the same as the swipes, and not while typing', async ({ 
   await page.getByLabel(/Note, optional/).blur();
   await page.keyboard.press('ArrowLeft');
   await expect(page.getByRole('status')).toContainText('Rejected AS-2');
+  await expect(title(page)).toHaveText('Synthetic device 3');
   await page.keyboard.press('ArrowUp');
   await expect(page.getByRole('status')).toContainText('Asked about AS-3');
 });

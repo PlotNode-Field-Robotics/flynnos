@@ -46,6 +46,15 @@ async function held(page: Page): Promise<Held[]> {
   });
 }
 
+/**
+ * Wait until this device's queue holds exactly these texts. The waiting list
+ * shows an entry from memory a moment before its database write lands, so a
+ * test that reads the database once, reloads or leaves the page waits on this.
+ */
+async function stored(page: Page, texts: string[]) {
+  await expect.poll(async () => (await held(page)).map((h) => h.text)).toEqual(texts);
+}
+
 async function capture(page: Page, text: string) {
   await page.getByRole('textbox', { name: 'Capture a thought' }).fill(text);
   await page.getByRole('button', { name: 'Capture it' }).click();
@@ -60,7 +69,7 @@ test('online, one press files it with no kind and nothing waits', async ({ page 
   expect(state.captureLog).toHaveLength(1);
   const body = JSON.parse(state.bodies.find((b) => b.includes('buy a synthetic fuse')) ?? '{}') as Record<string, unknown>;
   expect(Object.keys(body).sort()).toEqual(['idempotency_key', 'subject']);
-  expect(await held(page)).toEqual([]);
+  await stored(page, []);
 });
 
 test('offline captures wait, then are sent once, in order, with the keys they were made with', async ({ page }) => {
@@ -74,6 +83,7 @@ test('offline captures wait, then are sent once, in order, with the keys they we
   expect(state.captureLog).toHaveLength(0);
 
   // on this device, in its own database, each with its own key
+  await stored(page, ['first synthetic note', 'second synthetic note']);
   const before = await held(page);
   expect(before.map((h) => h.text)).toEqual(['first synthetic note', 'second synthetic note']);
   expect(new Set(before.map((h) => h.key)).size).toBe(2);
@@ -85,7 +95,7 @@ test('offline captures wait, then are sent once, in order, with the keys they we
     { subject: 'second synthetic note', key: before[1]!.key },
   ]);
   expect(state.captured.size).toBe(2);
-  expect(await held(page)).toEqual([]);
+  await stored(page, []);
 });
 
 test('the index database is never touched by the queue', async ({ page }) => {
@@ -117,7 +127,7 @@ test('the queue survives a reload and is sent afterwards', async ({ page }) => {
   await expect(page.getByRole('heading', { name: 'Waiting to send (1)' })).toBeVisible();
   // the heading shows from memory; reload only once the entry is on the device,
   // or a fast reload can beat the database write (a race in the test, not a loss)
-  await expect.poll(async () => (await held(page)).map((h) => h.text)).toEqual(['survives a reload']);
+  await stored(page, ['survives a reload']);
   await page.reload();
   await expect(page.getByRole('heading', { name: 'Waiting to send (1)' })).toBeVisible();
   await expect(page.locator('[data-capture-waiting] li')).toHaveText(['survives a reload']);
@@ -171,11 +181,11 @@ test('a replay (200) counts as sent, but a 409 is a refusal kept to edit or disc
     { subject: 'replayed note', key: 'portal-cap-seeded-1' },
     { subject: 'conflicted note', key: 'portal-cap-seeded-2' },
   ]);
-  expect((await held(page)).map((h) => [h.text, h.state])).toEqual([['conflicted note', 'refused']]);
+  await expect.poll(async () => (await held(page)).map((h) => [h.text, h.state])).toEqual([['conflicted note', 'refused']]);
   // edit: it comes back to the box; sent again it gets a new key
   await page.getByRole('button', { name: 'Edit: conflicted note' }).click();
   await expect(page.getByRole('textbox', { name: 'Capture a thought' })).toHaveValue('conflicted note');
-  expect(await held(page)).toEqual([]);
+  await stored(page, []);
 });
 
 test('a refusal is shown and kept to edit or discard, and does not block the next one', async ({ page }) => {
@@ -210,7 +220,7 @@ test('a refusal is shown and kept to edit or discard, and does not block the nex
   await expect(page.getByRole('heading', { name: 'Refused (1)' })).toBeVisible();
   await page.getByRole('button', { name: 'Discard: refuse me too' }).click();
   await expect(page.getByRole('heading', { name: /Refused/ })).toHaveCount(0);
-  expect(await held(page)).toEqual([]);
+  await stored(page, []);
 });
 
 test('signing out warns that unsent captures will be lost, and Cancel keeps them', async ({ page }) => {
@@ -220,7 +230,7 @@ test('signing out warns that unsent captures will be lost, and Cancel keeps them
   await capture(page, 'unsent two');
   await expect(page.getByRole('heading', { name: 'Waiting to send (2)' })).toBeVisible();
   // both are written to this device before the page is left (the list shows them a moment before)
-  await expect.poll(() => held(page)).toHaveLength(2);
+  await stored(page, ['unsent one', 'unsent two']);
 
   await page.goto('/security');
   // the page has settled (its lists are in) and the queue was read back
@@ -259,7 +269,9 @@ test('being signed out by the server keeps the queue, and it goes after the next
   await page.unroute('**/api/v1/capture');
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
   await expect(page.getByRole('button', { name: 'Sign in with a passkey' })).toBeVisible();
-  expect((await held(page)).map((h) => h.text)).toEqual(['kept through sign-in']);
+  // the 'online' send can answer 401 before the entry's write lands: wait for
+  // it on the device before reading it or reloading
+  await stored(page, ['kept through sign-in']);
   expect(state.captured.size).toBe(0);
   // signed in again (the mock's sign-in needs a passkey, so flip it and reload)
   state.signedIn = true;

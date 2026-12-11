@@ -386,23 +386,62 @@ jobs:
           REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
           SHORT: ${{ needs.build.outputs.shortsha }}
+        # Safe to re-run ("Re-run failed jobs" uses this run's tarball, no
+        # rebuild): every call below gives the same end state when repeated, and
+        # a re-run of an older run never puts an older build back.
         run: |
+          set -euo pipefail
           tag=arcade-latest
           notes="Rolling ARCADE build of commit $SHA. Replaced on every push to main. Install with scripts/arcade-update.sh."
+          say() { echo "publish: $*"; }
+
+          # The build the release holds now (from its tarball name), if any.
+          held=$( (gh release view "$tag" --repo "$REPO" --json assets --jq '.assets[].name' 2>/dev/null || true) \
+            | sed -n 's/^flynnos-aarch64-linux-\([0-9a-f]*\)\.tar\.gz$/\1/p' | sed -n 1p)
+          if [ -n "$held" ] && [ "$held" != "$SHORT" ]; then
+            # "ahead": the held build comes after this commit on main, so this
+            # is an old run being re-run. Leave the newer build in place.
+            if [ "$(gh api "repos/$REPO/compare/$SHA...$held" --jq .status)" = ahead ]; then
+              echo "::notice::arcade-latest already holds $held, newer than $SHORT: nothing to publish"
+              exit 0
+            fi
+          fi
+
           # Order matters: the new files go up first, so the release never sits
-          # empty; stale files go next; the tag and title move last.
+          # empty; stale files go next; the title, then the tag, last.
           if ! gh release view "$tag" --repo "$REPO" > /dev/null 2>&1; then
-            # First run: the tag must exist before the release is created.
-            gh api -X POST "repos/$REPO/git/refs" -f ref="refs/tags/$tag" -f sha="$SHA" > /dev/null
+            # First run: the tag must exist before the release is created (it
+            # may already, if an earlier attempt stopped in between).
+            if ! gh api "repos/$REPO/git/ref/tags/$tag" > /dev/null 2>&1; then
+              say "creating the tag"
+              gh api -X POST "repos/$REPO/git/refs" -f ref="refs/tags/$tag" -f sha="$SHA" > /dev/null
+            fi
+            say "creating the release"
             gh release create "$tag" --repo "$REPO" --verify-tag --prerelease \
               --title "ARCADE latest ($SHORT)" --notes "$notes"
           fi
+          say "uploading"
           gh release upload "$tag" dist/*.tar.gz dist/SHA256SUMS --repo "$REPO" --clobber
           keep=$(cd dist && ls)
-          gh release view "$tag" --repo "$REPO" --json assets --jq '.assets[].name' \
-            | while read -r a; do
-                printf '%s\n' "$keep" | grep -qxF -- "$a" || gh release delete-asset "$tag" "$a" --repo "$REPO" --yes
-              done
-          gh api -X PATCH "repos/$REPO/git/refs/tags/$tag" -f sha="$SHA" -F force=true > /dev/null
+          for a in $(gh release view "$tag" --repo "$REPO" --json assets --jq '.assets[].name'); do
+            if ! grep -qxF -- "$a" <<< "$keep"; then
+              say "removing the stale $a"
+              gh release delete-asset "$tag" "$a" --repo "$REPO" --yes
+            fi
+          done
+          say "naming the release"
           gh release edit "$tag" --repo "$REPO" --prerelease --latest=false \
             --title "ARCADE latest ($SHORT)" --notes "$notes"
+
+          # Moving the tag is a label only: scripts/arcade-update.sh reads the
+          # assets and their attestation, never the tag. GitHub refuses (403
+          # "Resource not accessible by integration") a GITHUB_TOKEN ref update
+          # that it counts as changing workflow files, and no `permissions:`
+          # key grants that (GITHUB_TOKEN has no `workflows` permission). The
+          # three refusals on 2026-12-11 each came while main already held a
+          # newer commit that changed .github/workflows. So a refused move is a
+          # warning, not a failed release: the next push to main moves it again.
+          say "moving the tag"
+          if ! gh api -X PATCH "repos/$REPO/git/refs/tags/$tag" -f sha="$SHA" -F force=true > /dev/null; then
+            echo "::warning::the $tag tag was not moved to $SHORT (the release files are published); the next push to main moves it"
+          fi
