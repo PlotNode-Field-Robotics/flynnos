@@ -249,9 +249,18 @@
 <style>
   .frame {
     min-height: 100dvh;
+    display: flex;
+    flex-direction: column;
   }
 
   .content {
+    flex: 1;
+    /* the faint grid sits behind every screen's content area (the same look as before:
+       two 1 px lines, 40 px squares); solid panels and rows draw over it */
+    background-image:
+      linear-gradient(var(--grid-line) 1px, transparent 1px),
+      linear-gradient(90deg, var(--grid-line) 1px, transparent 1px);
+    background-size: 40px 40px;
     padding: var(--sp-3) var(--sp-4) calc(var(--safe-b) + var(--sp-5));
   }
 

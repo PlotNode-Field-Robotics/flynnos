@@ -3,7 +3,7 @@ import { DRAWER_BELOW, expect, openMenu, openShell, test } from './fixtures';
 // The Home Assistant-style shell (FT-541): a side menu docked at the left on a
 // big screen (open wide or an icon rail), a drawer below 870 px that closes
 // when you pick a place, and a 56 px top bar on every screen. The light grid
-// behind Home stays exactly as it was.
+// sits behind every screen.
 
 const phone = (width: number) => width < DRAWER_BELOW;
 const MAIN = ['Home', 'Tickets', 'Codex', 'GEM', 'Notes'];
@@ -54,18 +54,38 @@ test('the top bar is 56 px, names the screen, and holds Commands', async ({ page
   await expect(bar.getByRole('button', { name: 'Commands' })).toBeVisible();
 });
 
-test('the light grid behind Home is kept exactly as it was', async ({ page }) => {
-  await openShell(page);
-  const grid = page.locator('.home-grid');
-  await expect(grid).toBeVisible();
-  const css = await grid.evaluate((el) => {
-    const s = getComputedStyle(el);
-    return { image: s.backgroundImage, size: s.backgroundSize };
-  });
-  expect(css.size).toBe('40px 40px');
-  expect(css.image.match(/linear-gradient/g)?.length).toBe(2);
-  expect(css.image).toContain('90deg');
-});
+// the grid is drawn once, by the shell, behind the content area of every screen,
+// in each theme (the project runs these at 1440 and 390 px)
+for (const [name, path] of [
+  ['Home', '/'],
+  ['Tickets', '/views?kind=task'],
+  ['Settings', '/settings'],
+] as const) {
+  for (const theme of ['field-kit', 'amber-bbs', 'neon-tiling']) {
+    test(`the light grid sits behind ${name} (${theme})`, async ({ page }) => {
+      await page.addInitScript((t) => localStorage.setItem('flynnos.appearance', JSON.stringify({ theme: t })), theme);
+      await openShell(page, path);
+      const main = page.locator('main#main');
+      await expect(main).toBeVisible();
+      const css = await main.evaluate((el) => {
+        const probe = document.createElement('i');
+        probe.style.color = 'var(--grid-line)';
+        el.appendChild(probe);
+        const line = getComputedStyle(probe).color;
+        probe.remove();
+        const s = getComputedStyle(el);
+        return { image: s.backgroundImage, size: s.backgroundSize, line };
+      });
+      expect(css.size).toBe('40px 40px');
+      expect(css.image.match(/linear-gradient/g)?.length).toBe(2);
+      expect(css.image).toContain('90deg');
+      // the lines are the theme's own --grid-line, not a copy
+      expect(css.image).toContain(css.line);
+      // drawn once: Home's old wrapper is gone
+      await expect(page.locator('.home-grid')).toHaveCount(0);
+    });
+  }
+}
 
 test('Back and Forward between Tickets and Codex move the lit entry and the title', async ({ page }) => {
   // from plain Views, so Back past Tickets must light Views again
