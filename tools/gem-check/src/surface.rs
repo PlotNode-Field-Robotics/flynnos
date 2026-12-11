@@ -531,7 +531,7 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
     (
         "more",
         "/more",
-        "More: Work, this build, install, the way to Review, Views, Security, Decisions, Loops and GitHub, Home tiles (which tiles Home shows), and Appearance (theme, text size, motion)",
+        "More: Work, this build, install, the way to All screens, Review, Views, Security, Decisions, Loops and GitHub, Home tiles (which tiles Home shows), the start page, and Appearance (theme, text size, motion)",
     ),
     (
         "review",
@@ -587,6 +587,11 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
         "views",
         "/views",
         "Views: the items of one kind as a list or a table, drawn from the registry and the index kept on this device",
+    ),
+    (
+        "index",
+        "/index",
+        "All screens: every screen as a plain card, built from the router's list, and the start page for this device",
     ),
 ];
 

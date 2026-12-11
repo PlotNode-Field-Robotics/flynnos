@@ -1,8 +1,9 @@
 <script lang="ts">
   import { MOTIONS, SIZES, THEMES, appearance, setMotion, setSize, setTheme } from '../lib/appearance.svelte';
+  import { SCREENS, navigate, type ViewId } from '../lib/router.svelte';
+  import { setStart, start } from '../lib/startPage.svelte';
   import { onMount } from 'svelte';
   import { refreshTiles, tiles } from '../lib/homeTiles.svelte';
-  import { navigate } from '../lib/router.svelte';
   import { WIDGETS, extraWidgets, isOn, setWidget } from '../lib/widgets.svelte';
 
   // which Home Assistant tiles the server has set up (to say "Not set up" for the rest)
@@ -20,6 +21,12 @@
 <div class="page">
   <h1>More</h1>
   <ul class="list">
+    <li>
+      <button type="button" onclick={() => navigate('index')}>
+        <span>All screens</span>
+        <span class="hint">Every place in FlynnOS on one page</span>
+      </button>
+    </li>
     <li>
       <button type="button" onclick={() => navigate('work')}>
         <span>Work</span>
@@ -75,6 +82,25 @@
       </button>
     </li>
   </ul>
+
+  <section class="appearance" aria-labelledby="start-sec-h">
+    <h2 id="start-sec-h">Start page</h2>
+    <p class="hint">Kept on this device only. Each device keeps its own.</p>
+    <label class="group" for="start-select">
+      <span class="sr-only">Start page</span>
+      <select
+        id="start-select"
+        class="pick"
+        data-start-select
+        value={start.view}
+        onchange={(e) => setStart(e.currentTarget.value as ViewId)}
+      >
+        {#each SCREENS as s (s.id)}
+          <option value={s.id}>{s.label}</option>
+        {/each}
+      </select>
+    </label>
+  </section>
 
   <section class="appearance" aria-labelledby="widgets-h">
     <h2 id="widgets-h">Home tiles</h2>
@@ -265,6 +291,12 @@
 
   .name {
     font-weight: 600;
+  }
+
+  .pick {
+    min-height: 44px;
+    max-width: 20rem;
+    padding: var(--sp-2) var(--sp-3);
   }
 
   .switches {
