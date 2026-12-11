@@ -275,9 +275,6 @@
     background: var(--ink-3);
   }
 
-
-
-
   .lost {
     display: flex;
     flex-direction: column;

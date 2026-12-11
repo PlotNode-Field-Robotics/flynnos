@@ -8,7 +8,8 @@
   import { onMount } from 'svelte';
   import { follow, pause, resume } from '../lib/follow.svelte';
   import { refreshTiles, tiles } from '../lib/homeTiles.svelte';
-  import { SCREENS, navigate, type ViewId } from '../lib/router.svelte';
+  import { STARTABLE, navigate, type ViewId } from '../lib/router.svelte';
+  import { shell } from '../lib/shell.svelte';
   import { setStart, start } from '../lib/startPage.svelte';
   import { WIDGETS, extraWidgets, isOn, setWidget } from '../lib/widgets.svelte';
 
@@ -22,7 +23,6 @@
     if (w.source === 'ha-link') return tiles.data.configured;
     return tiles.data.tiles.some((t) => t.id === w.tile);
   }
-  import { shell } from '../lib/shell.svelte';
 
   function editMenu() {
     shell.editing = true;
@@ -83,7 +83,7 @@
         value={start.view}
         onchange={(e) => setStart(e.currentTarget.value as ViewId)}
       >
-        {#each SCREENS as s (s.id)}
+        {#each STARTABLE as s (s.id)}
           <option value={s.id}>{s.label}</option>
         {/each}
       </select>
