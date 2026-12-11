@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, untrack } from 'svelte';
+  import { onMount, untrack, type Component } from 'svelte';
   import { startShortcuts } from './lib/actions.svelte';
   import { setSignedOutHandler } from './lib/api';
   import Details from './lib/Details.svelte';
@@ -17,7 +17,7 @@
   import { lightNow, paintChrome, refreshLight, startLight } from './lib/light.svelte';
   import { clearIndex, syncIndex } from './lib/localIndex.svelte';
   import { applyStart } from './lib/startPage.svelte';
-  import { closeSheet, goTo, here, hrefFor, isApprovePath, isOpenView, linkClick, redirect, route } from './lib/router.svelte';
+  import { closeSheet, goTo, here, hrefFor, isApprovePath, isOpenView, linkClick, redirect, route, screenOf } from './lib/router.svelte';
   import {
     applyUpdate,
     checkBuild,
@@ -27,28 +27,12 @@
     status,
     updateReady,
   } from './lib/status.svelte';
-  import Changes from './views/Changes.svelte';
-  import Approve from './views/Approve.svelte';
   import LoadScreen from './lib/LoadScreen.svelte';
   import { boot, startBoot } from './lib/boot.svelte';
-  import Capture from './views/Capture.svelte';
-  import Enrol from './views/Enrol.svelte';
-  import ExtAuthorize from './views/ExtAuthorize.svelte';
-  import Decisions from './views/Decisions.svelte';
-  import Github from './views/Github.svelte';
-  import Help from './views/Help.svelte';
-  import Index from './views/Index.svelte';
-  import Home from './views/Home.svelte';
-  import Loops from './views/Loops.svelte';
-  import Item from './views/Item.svelte';
-  import More from './views/More.svelte';
-  import Review from './views/Review.svelte';
-  import Search from './views/Search.svelte';
-  import Security from './views/Security.svelte';
   import SignIn from './views/SignIn.svelte';
-  import Simple from './views/Simple.svelte';
-  import Work from './views/Work.svelte';
-  import Views from './views/Views.svelte';
+
+  // Every view in views/, by file name; web/src/screens/<id>.json names the one that draws a screen.
+  const pages = import.meta.glob<Component>('./views/*.svelte', { eager: true, import: 'default' });
 
   onMount(() => {
     // one place for "the server says sign in": any screen that gets a 401
@@ -76,6 +60,8 @@
 
   const open = $derived(isOpenView(route.view));
   const signedIn = $derived(status.auth === 'signed_in');
+  const screen = $derived(screenOf(route.view));
+  const Page = $derived(screen ? pages[`./views/${screen.component}.svelte`] : undefined);
 
   // Signed-out routing. Every screen except sign-in and enrol needs a session.
   // Signed out on any other path: remember the path, go to sign-in. Signed in
@@ -208,10 +194,8 @@
 
 {#if open || !signedIn}
   <!-- no session: sign-in, enrol, the extension's authorize tap, or the door while the answer is pending -->
-  {#if route.view === 'enrol'}
-    <Enrol />
-  {:else if route.view === 'ext-authorize'}
-    <ExtAuthorize />
+  {#if open && Page}
+    <Page />
   {:else}
     <SignIn />
   {/if}
@@ -238,45 +222,9 @@
         </span>
       </a>
     {/if}
-    {#if route.view === 'approve'}
-      <Approve />
-    {:else if route.view === 'home'}
-      <Home />
-    {:else if route.view === 'search'}
-      <Search />
-    {:else if route.view === 'capture'}
-      <Capture />
-    {:else if route.view === 'assets'}
-      <Simple
-        heading="Assets"
-        title="No assets to show"
-        why="Assets are your records. They appear here when the data routes are built."
-      />
-    {:else if route.view === 'more'}
-      <More />
-    {:else if route.view === 'security'}
-      <Security />
-    {:else if route.view === 'changes'}
-      <Changes />
-    {:else if route.view === 'work'}
-      <Work />
-    {:else if route.view === 'loops'}
-      <Loops />
-    {:else if route.view === 'decisions'}
-      <Decisions />
-    {:else if route.view === 'github'}
-      <Github />
-    {:else if route.view === 'help'}
-      <Help />
-    {:else if route.view === 'item'}
-      <Item />
-    {:else if route.view === 'review'}
-      <Review />
-    {:else if route.view === 'views'}
-      <!-- Views reads its address once: a show, or Back or Forward across one, redraws it -->
-      {#key follow.moves}<Views />{/key}
-    {:else if route.view === 'index'}
-      <Index />
+    {#if Page}
+      <!-- a show, or Back or Forward across one, redraws the screens that read their address once -->
+      {#key screen?.remount_on_show ? follow.moves : 0}<Page />{/key}
     {:else}
       <div class="lost">
         <h1>Not found</h1>

@@ -1,0 +1,9 @@
+{
+  "id": "enrol",
+  "path": "/enrol",
+  "order": 70,
+  "component": "Enrol",
+  "open": true,
+  "show": "refused",
+  "why": "enrol: adds a passkey"
+}

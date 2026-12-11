@@ -1,0 +1,10 @@
+{
+  "id": "more",
+  "path": "/more",
+  "order": 50,
+  "label": "More",
+  "hint": "Build, install and appearance",
+  "component": "More",
+  "show": "refused",
+  "why": "a menu with nothing to look at, one tap from Security"
+}

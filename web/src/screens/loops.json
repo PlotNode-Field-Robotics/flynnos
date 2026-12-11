@@ -1,0 +1,11 @@
+{
+  "id": "loops",
+  "path": "/loops",
+  "order": 130,
+  "label": "Checkpoints and open loops",
+  "hint": "Where each project stands and what is still owed",
+  "component": "Loops",
+  "under": "more",
+  "show": "refused",
+  "why": "not allowed yet: a look-only follow of it has not been decided"
+}

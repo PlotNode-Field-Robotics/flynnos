@@ -1,0 +1,9 @@
+{
+  "id": "home",
+  "path": "/",
+  "order": 10,
+  "label": "Home",
+  "hint": "What changed and how things are",
+  "component": "Home",
+  "show": "allowed"
+}

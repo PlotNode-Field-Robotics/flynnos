@@ -1,0 +1,9 @@
+{
+  "id": "assets",
+  "path": "/assets",
+  "order": 40,
+  "label": "Assets",
+  "hint": "Your records",
+  "component": "Assets",
+  "show": "allowed"
+}

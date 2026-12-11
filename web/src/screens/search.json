@@ -1,0 +1,9 @@
+{
+  "id": "search",
+  "path": "/search",
+  "order": 20,
+  "label": "Search",
+  "hint": "Find items on this device",
+  "component": "Search",
+  "show": "allowed"
+}

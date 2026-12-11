@@ -1,29 +1,25 @@
 //! The list of Portal web screens (`surface::WEB_SCREENS`) is the router's list:
-//! a screen added to `web/src/lib/router.svelte.ts` needs a line in the list
+//! a screen added to `web/src/screens/` needs a line in the list
 //! (and so a GEM page), and a line cannot outlive its screen.
 
 use gem_check::surface::{self, WEB_SCREENS};
 
-/// `id: '/path'` pairs from the router's `PATHS` table.
+/// `(id, path)` of every screen file in `web/src/screens`.
 fn router_paths() -> Vec<(String, String)> {
-    let src = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../web/src/lib/router.svelte.ts"
-    ))
-    .expect("the router source is in the repo");
-    let table = src
-        .split("const PATHS")
-        .nth(1)
-        .and_then(|t| t.split("};").next())
-        .expect("router.svelte.ts has a PATHS table");
-    table
-        .lines()
-        .filter_map(|l| {
-            let (id, path) = l.trim().trim_end_matches(',').split_once(": '")?;
-            Some((
-                id.trim_matches('\'').to_string(),
-                path.trim_end_matches('\'').to_string(),
-            ))
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/src/screens");
+    std::fs::read_dir(dir)
+        .expect("the screen files are in the repo")
+        .filter_map(|e| {
+            let p = e.ok()?.path();
+            if p.extension()? != "json" {
+                return None;
+            }
+            let text = std::fs::read_to_string(&p).ok()?;
+            let field = |k: &str| -> Option<String> {
+                let rest = text.split(&format!("\"{k}\": \"")).nth(1)?;
+                Some(rest.split('"').next()?.to_string())
+            };
+            Some((field("id")?, field("path")?))
         })
         .collect()
 }
@@ -40,7 +36,7 @@ fn every_router_path_has_a_listed_screen_and_the_reverse() {
     assert!(router.len() >= 8, "parsed the router table: {router:?}");
     assert_eq!(
         router, listed,
-        "surface::WEB_SCREENS must match PATHS in web/src/lib/router.svelte.ts"
+        "surface::WEB_SCREENS must match the screen files in web/src/screens"
     );
 }
 

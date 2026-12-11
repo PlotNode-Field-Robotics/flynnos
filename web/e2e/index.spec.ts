@@ -1,25 +1,17 @@
+import { readFileSync, readdirSync } from 'node:fs';
 import { expect, openShell, test } from './fixtures';
 
 // FT-53: the index screen lists every screen as a card, built from the
 // router's own list, and each device can choose its own start page (kept in
 // this browser only, like Appearance).
 
-const NAMES = [
-  'Home',
-  'Search',
-  'Capture',
-  'Assets',
-  'More',
-  'Security',
-  'Recent changes',
-  'Work',
-  'Decisions',
-  'Checkpoints and open loops',
-  'GitHub',
-  'Help',
-  'Review',
-  'Views',
-];
+// the labels come from the screen files themselves (web/src/screens), so a new screen needs no edit here
+const NAMES = readdirSync(new URL('../src/screens/', import.meta.url))
+  .filter((f) => f.endsWith('.json'))
+  .map((f) => JSON.parse(readFileSync(new URL(`../src/screens/${f}`, import.meta.url), 'utf8')) as { order: number; label?: string })
+  .filter((d) => d.label !== undefined)
+  .sort((a, b) => a.order - b.order)
+  .map((d) => d.label as string);
 const KEY = 'flynnos.start';
 
 test('every screen is a card, and a card opens its screen', async ({ page }) => {

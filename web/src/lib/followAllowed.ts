@@ -3,18 +3,19 @@
 // every case without a page.
 //
 // LOCK-STEP: this is the twin of crates/flynnos-portal-api/src/show.rs
-// (`check`, `SCREENS`, `REFUSED`, `REFUSED_PREFIXES`, `VIEWS_KEYS`,
-// `clean_label`). A Rust test reads the lists below and fails when they
-// differ, and both sides run the same case table
+// (`check`, `SCREENS`, `REFUSED_PREFIXES`, `VIEWS_KEYS`, `clean_label`).
+// A Rust test reads the lists below and fails when they differ, and both sides run the same case table
 // (crates/flynnos-portal-api/src/show_cases.json). Change both together.
 //
-// An allowlist: only these exact shapes pass; anything else is refused. Never
+// An allowlist: only these exact shapes pass; anything else is refused. The
+// screens that are refused on purpose, and why, live in one file each in
+// web/src/screens (the server's list is built from them); an allowlist needs
+// no copy of them here. Never
 // an approval, enrol, sign-in or security page, and never a sheet.
 
 import type { ShowNotice } from './types';
 
 export const FOLLOW_SCREENS = ['/', '/search', '/assets', '/github', '/views'] as const;
-export const FOLLOW_REFUSED = ['/signin', '/enrol', '/security', '/capture', '/more', '/ext/authorize', '/index', '/review', '/changes', '/help', '/work', '/loops', '/decisions'] as const;
 export const FOLLOW_REFUSED_PREFIXES = ['/approve', '/approval'] as const;
 export const VIEWS_KEYS = ['kind', 'view', 'sort', 'dir', 'q', 'month'] as const;
 
@@ -65,7 +66,6 @@ export function followAllowed(path: unknown): path is string {
   const lower = p.toLowerCase();
   if (FOLLOW_REFUSED_PREFIXES.some((pre) => lower.startsWith(pre))) return false;
   if (query !== null && query.split('&').some((kv) => (kv.split('=')[0] ?? '').toLowerCase() === 'sheet')) return false;
-  if (FOLLOW_REFUSED.some((r) => lower === r || lower.startsWith(`${r}/`))) return false;
   if (p.startsWith('/i/')) return ITEM_ID.test(p.slice(3)) && query === null;
   if (!(FOLLOW_SCREENS as readonly string[]).includes(p)) return false;
   if (query === null) return true;

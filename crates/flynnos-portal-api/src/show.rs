@@ -16,7 +16,7 @@
 //!   character-checked;
 //! * `/i/<ID>` with a strict id (`[A-Z]{1,3}-[0-9]{1,12}`).
 //!
-//! Refused always: the router's paths in [`REFUSED`] (sign-in, enrol,
+//! Refused always: the router's paths in [`REFUSED`] (one screen file each; sign-in, enrol,
 //! security, capture, the More menu, the extension authorize page, the index, review and the not-yet-decided work, loops and decisions screens), anything under [`REFUSED_PREFIXES`]
 //! (`/approve`, `/approval`: the physical-OK page of stage 11 will live there
 //! and the refusal holds before the page exists), a `sheet=` key, a fragment,
@@ -26,9 +26,8 @@
 //!
 //! **Lock-step:** the browser checks the same list again before it moves a tab
 //! (`web/src/lib/followAllowed.ts`, `followAllowed`). A test reads that file
-//! and the router's `PATHS` table: a screen added to the router that is
-//! neither allowed here nor listed in [`REFUSED`] fails CI, and so does a
-//! difference between the two lists. The shared case table
+//! and the screen files: a screen that is neither allowed here nor refused in
+//! its own file fails CI, and so does a difference between the two lists. The shared case table
 //! (`show_cases.json`, beside this file) runs against both.
 
 /// The longest path a show may carry, in bytes.
@@ -41,50 +40,14 @@ pub const MAX_VALUE_BYTES: usize = 64;
 pub const MAX_PARAMS: usize = 8;
 
 /// The screens a show may open, as exact paths. Keep in lock-step with
-/// `FOLLOW_SCREENS` in `web/src/lib/followAllowed.ts` (a test compares them).
+/// `FOLLOW_SCREENS` in `web/src/lib/followAllowed.ts` and with the screen files
+/// that say `"show": "allowed"` (a test compares them).
 pub const SCREENS: &[&str] = &["/", "/search", "/assets", "/github", "/views"];
 
-/// The router's paths a show never opens, and why. Keep in lock-step with
-/// `FOLLOW_REFUSED` in `web/src/lib/followAllowed.ts` (a test compares them).
-pub const REFUSED: &[(&str, &str)] = &[
-    ("/signin", "sign-in: a passkey prompt acts on a tap"),
-    ("/enrol", "enrol: adds a passkey"),
-    (
-        "/security",
-        "passkeys, sessions, agent tokens and sign-out act on a tap",
-    ),
-    ("/capture", "a write box: a tap files what is in it"),
-    (
-        "/more",
-        "a menu with nothing to look at, one tap from Security",
-    ),
-    (
-        "/ext/authorize",
-        "the extension's authorize page: a tap hands out a scoped token",
-    ),
-    (
-        "/index",
-        "the all-screens page: a tap sets this device's start page",
-    ),
-    ("/review", "confirming, rejecting and undoing act on a tap"),
-    ("/changes", "undo acts on a tap"),
-    (
-        "/help",
-        "not allowed yet: a look-only follow of it has not been decided",
-    ),
-    (
-        "/work",
-        "not allowed yet: a look-only follow of it has not been decided",
-    ),
-    (
-        "/loops",
-        "not allowed yet: a look-only follow of it has not been decided",
-    ),
-    (
-        "/decisions",
-        "not allowed yet: a look-only follow of it has not been decided",
-    ),
-];
+/// The router's paths a show never opens, and why. Built from the screen
+/// files (`web/src/screens/<id>.json`, `"show": "refused"` and its `why`) by
+/// `build.rs`, so a new screen adds a file and edits no list here.
+pub const REFUSED: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/show_refused.rs"));
 
 /// Path prefixes that are refused whatever follows (compared without case).
 /// Keep in lock-step with `FOLLOW_REFUSED_PREFIXES` in

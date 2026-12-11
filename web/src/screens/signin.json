@@ -1,0 +1,9 @@
+{
+  "id": "signin",
+  "path": "/signin",
+  "order": 60,
+  "component": "SignIn",
+  "open": true,
+  "show": "refused",
+  "why": "sign-in: a passkey prompt acts on a tap"
+}
