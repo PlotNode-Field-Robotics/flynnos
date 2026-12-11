@@ -312,7 +312,14 @@ if command -v gh > /dev/null && gh attestation verify --help > /dev/null 2>&1; t
       until gh attestation verify "$work/$f" --repo "$REPO" \
         --signer-workflow "$SIGNER_WORKFLOW" --source-ref refs/heads/main > /dev/null; do
         n=$((n + 1))
-        [ "$n" -lt 3 ] || bad_build "$build_sha" "attestation check failed for $f"
+        if [ "$n" -ge 3 ]; then
+          # Only a check that GitHub really answered may list the build: an
+          # expired or revoked token, or GitHub being down, fails every
+          # attestation check too, and must not list a good build.
+          gh api rate_limit > /dev/null 2>&1 \
+            || die "attestation could not be checked for $f: the gh-token is not accepted or GitHub is unreachable (build $build_sha not listed; it is tried again next run)"
+          bad_build "$build_sha" "attestation check failed for $f"
+        fi
         sleep 20
       done
     else
@@ -326,8 +333,9 @@ elif [ "$REQUIRE_ATTESTATION" = 1 ]; then
 else
   err "warning: gh not found, so only the checksum was checked (it comes from the same release)."
 fi
-# nothing after this needs the token (the new binaries never see it)
-unset GH_TOKEN
+# nothing after this needs the token (the new binaries never see it, nor
+# where systemd keeps the credential)
+unset GH_TOKEN CREDENTIALS_DIRECTORY
 
 # Check the archive before unpacking it.
 listing=$(tar -tzf "$work/$tarball") || bad_build "$build_sha" "cannot read the tarball"

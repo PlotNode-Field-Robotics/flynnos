@@ -32,7 +32,7 @@ Why it runs as root: the update writes `/usr/local/bin` and restarts `flynnosd`,
    sudo chmod 0600 /etc/flynnos/secrets/gh-token
    ```
 
-   When the token expires, the runs fail with `failed:` lines in the journal; make a new one the same way.
+   When the token expires, a run that finds a new build fails with a `failed:` line in the journal (the build is not listed, so it installs once the token works again); make a new one the same way.
 
 ### The rest (Claude or Flynn, on ARCADE, from a checkout of `main`)
 
