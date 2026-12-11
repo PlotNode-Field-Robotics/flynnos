@@ -93,6 +93,18 @@ export interface MockState {
   indexGate: Promise<void> | null;
   /** Like indexGate, but only for pages after the first (a request with `after`). */
   laterPageGate: Promise<void> | null;
+  /** The smart filters the server lists, and the rows each one answers with (synthetic). */
+  smart: { filters: { id: string; label: string }[]; runs: Record<string, MockItem[]>; truncated: Record<string, boolean> };
+  /** Answer every /smart call with this status (0 = normal). */
+  smartFail: number;
+  /** Every body POSTed to /command, in order, parsed. */
+  commands: Record<string, unknown>[];
+  /** Plans the mock made, by id: the ops it will apply. */
+  plans: Map<string, Record<string, unknown>[]>;
+  /** Receipts the mock gave, by id: what each update replaced (for undo). */
+  receipts: Map<string, { id: string; field: string; was: unknown }[]>;
+  /** Refuse the next plan with this status and error code (null = accept). */
+  planRefuse: { status: number; error: string } | null;
 }
 
 export interface MockItem {
@@ -318,8 +330,8 @@ export function newRegistry() {
     sort: { column: 'updated', dir: 'desc' },
     filters: ['status', 'tags'],
   };
-  // a layout this page cannot draw yet: it must be skipped, not break the page
-  const board = { ...list, id: 'board', label: 'Board', layout: 'board' };
+  // a layout this page cannot draw: it must be skipped, not break the page
+  const gallery = { ...list, id: 'gallery', label: 'Gallery', layout: 'gallery' };
   return {
     version: 'synthetic/1',
     item_path: '/i/{id}',
@@ -333,7 +345,7 @@ export function newRegistry() {
         singular: 'task',
         accent: 'live',
         default_view: 'table',
-        views: [table, list, board],
+        views: [table, list, gallery],
         fields: [
           { name: 'subject', type: 'text', required: true },
           { name: 'status', type: 'select', required: false, options: ['open', 'doing', 'done'] },
@@ -556,6 +568,12 @@ export function newState(over: Partial<MockState> = {}): MockState {
     pageSize: 0,
     indexGate: null,
     laterPageGate: null,
+    smart: { filters: [], runs: {}, truncated: {} },
+    smartFail: 0,
+    commands: [],
+    plans: new Map(),
+    receipts: new Map(),
+    planRefuse: null,
     ...over,
   };
 }
@@ -669,6 +687,22 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
       return json(route, 415, { error: 'json_only' });
     }
 
+    if (req.method() === 'GET' && path.startsWith('/smart/')) {
+      if (await deny()) return;
+      if (state.smartFail) return json(route, state.smartFail, { error: 'unavailable' });
+      const id = decodeURIComponent(path.slice('/smart/'.length));
+      const def = state.smart.filters.find((f) => f.id === id);
+      if (!def) return json(route, 404, { error: 'not_found' });
+      const rows = state.smart.runs[id] ?? [];
+      return json(route, 200, {
+        id,
+        label: def.label,
+        total: rows.length,
+        truncated: state.smart.truncated[id] ?? false,
+        rows: rows.map((i) => ({ id: i.id, kind: i.kind, title: i.title, status: i.status, tags: i.tags, updated: i.updated, v: i.v })),
+      });
+    }
+
     if (req.method() === 'GET' && path.startsWith('/blob/')) {
       if (await deny()) return;
       const hash = decodeURIComponent(path.slice('/blob/'.length));
@@ -719,6 +753,67 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
       case 'GET /registry':
         if (await deny()) return;
         return json(route, state.registryStatus, state.registry);
+      case 'GET /smart':
+        if (await deny()) return;
+        if (state.smartFail) return json(route, state.smartFail, { error: 'unavailable' });
+        return json(route, 200, { filters: state.smart.filters });
+      case 'POST /command': {
+        if (await deny()) return;
+        const env = body as unknown as { mode: string; ops?: Record<string, unknown>[]; plan_id?: string };
+        state.commands.push(env as Record<string, unknown>);
+        if (env.mode === 'plan') {
+          if (state.planRefuse) return json(route, state.planRefuse.status, { error: state.planRefuse.error, problems: [] });
+          const ops = env.ops ?? [];
+          const preview: unknown[] = [];
+          for (const [i, op] of ops.entries()) {
+            if (op.op === 'undo') {
+              preview.push({ i, op: 'undo', receipt: op.receipt });
+              continue;
+            }
+            const it = state.items.find((x) => x.id === op.id);
+            if (!it) return json(route, 404, { error: 'not_found' });
+            if (op.expected_version !== it.v) return json(route, 409, { error: 'conflict', problems: [] });
+            const set = op.set as Record<string, string>;
+            preview.push({
+              i,
+              op: 'update',
+              id: it.id,
+              changes: Object.entries(set).map(([field, to]) => ({ field, from: (it as unknown as Record<string, unknown>)[field] ?? null, to })),
+            });
+          }
+          const id = `pl-${state.plans.size + 1}`;
+          state.plans.set(id, ops);
+          return json(route, 200, { ok: true, plan_id: id, expires_in_s: 900, digest: 'd', counts: { update: ops.length }, preview, warnings: [] });
+        }
+        const ops = state.plans.get(env.plan_id ?? '');
+        if (!ops) return json(route, 404, { error: 'plan_not_found' });
+        const rc = `rc-${state.receipts.size + 1}`;
+        const was: { id: string; field: string; was: unknown }[] = [];
+        for (const op of ops) {
+          if (op.op === 'undo') {
+            for (const w of state.receipts.get(op.receipt as string) ?? []) {
+              const it = state.items.find((x) => x.id === w.id);
+              if (it) (it as unknown as Record<string, unknown>)[w.field] = w.was;
+              if (it) {
+                state.head += 1;
+                it.seq = state.head;
+              }
+            }
+            continue;
+          }
+          const it = state.items.find((x) => x.id === op.id);
+          if (!it) continue;
+          for (const [field, to] of Object.entries(op.set as Record<string, string>)) {
+            was.push({ id: it.id, field, was: (it as unknown as Record<string, unknown>)[field] });
+            (it as unknown as Record<string, unknown>)[field] = to;
+          }
+          state.head += 1;
+          it.seq = state.head;
+          it.v = `v:${Number(it.v.slice(2)) + 1}`;
+        }
+        state.receipts.set(rc, was);
+        return json(route, 200, { ok: true, applied: ops.length, created: [], warnings: [], receipt: rc });
+      }
       case 'GET /tiles':
         if (await deny()) return;
         return json(route, state.tilesStatus, state.tiles);

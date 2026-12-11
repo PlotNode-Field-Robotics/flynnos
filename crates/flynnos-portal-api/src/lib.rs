@@ -78,6 +78,9 @@ mod review;
 mod review_tests;
 mod routes;
 mod serve;
+mod smart;
+#[cfg(test)]
+mod smart_tests;
 #[cfg(test)]
 mod test_support;
 mod tiles;
@@ -111,6 +114,7 @@ pub use review::{
 };
 pub use routes::{ApiState, BuildInfo, PeerAddr, router};
 pub use serve::{Limits, serve};
+pub use smart::SmartSource;
 pub use tiles::TileSource;
 pub use work::WorkSource;
 

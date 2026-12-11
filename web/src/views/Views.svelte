@@ -5,10 +5,21 @@
   // columns, sort, filters) and where an item's page is; nothing here names a
   // kind. Rows are rows of the local index, so a row holds only the id, kind,
   // title, status, tags and last change, and the screen still works offline.
-  // The choices live in the URL (kind, view, sort, filters, text) so a link
-  // or a reload comes back to the same place.
+  // The choices live in the URL (kind, view, sort, filters, text, smart
+  // filter) so a link or a reload comes back to the same place.
+  //
+  // Beyond the list and the table (Portal stage 5, Sea views): a board
+  // (columns by status, from the registry), smart filters (named `find`
+  // questions the server runs), saved views (on this device), and bulk edit
+  // (pick rows, preview the server's plan, apply as one change with undo).
   import { onMount } from 'svelte';
+  import { SvelteSet } from 'svelte/reactivity';
+  import Board from '../lib/Board.svelte';
+  import BulkBar from '../lib/BulkBar.svelte';
   import Empty from '../lib/Empty.svelte';
+  import SavedViews from '../lib/SavedViews.svelte';
+  import { apply, editable, explain, plan, setOp } from '../lib/bulk';
+  import { fetchSmart, fetchSmartList, type SmartDef, type SmartRun } from '../lib/smart';
   import VirtualRows from '../lib/VirtualRows.svelte';
   import { day } from '../lib/find';
   import { allItems, localIndex, openIndex, syncIndex, type IndexItem } from '../lib/localIndex.svelte';
@@ -28,7 +39,18 @@
     type ViewDef,
   } from '../lib/registry';
 
-  const RESERVED = new Set(['kind', 'view', 'sort', 'dir', 'q']);
+  const RESERVED = new Set(['kind', 'view', 'sort', 'dir', 'q', 'smart']);
+  /** The view id the page's own board layout uses (it is not in the registry's data). */
+  const BOARD = 'board';
+  /** What a smart filter's rows are shown in: the index's own columns, across kinds. */
+  const SMART_VIEW: ViewDef = {
+    id: 'smart',
+    label: 'Smart filter',
+    layout: 'table',
+    columns: ['id', 'title', 'kind', 'status', 'updated'],
+    sort: { column: 'updated', dir: 'desc' },
+    filters: [],
+  };
   const start = new URLSearchParams(location.search);
 
   // The registry the server sent, or (when it did not answer) the last good
@@ -46,7 +68,44 @@
     start.get('sort') ? { column: start.get('sort') ?? '', dir: start.get('dir') === 'desc' ? 'desc' : 'asc' } : null,
   );
 
+  let smartId = $state(start.get('smart') ?? '');
+  let smartList = $state<SmartDef[]>([]);
+  let smartRun = $state<SmartRun | null>(null);
+  let smartPhase = $state<'idle' | 'loading' | 'failed'>('idle');
+  /** Rows picked for a bulk edit, by id. */
+  const picked = new SvelteSet<string>();
+  /** Ids whose board move is in flight. */
+  const moving = new SvelteSet<string>();
+  let moveError = $state('');
+
   let ctl: AbortController | null = null;
+  let smartCtl: AbortController | null = null;
+
+  async function loadSmart() {
+    smartCtl?.abort();
+    if (smartId === '') {
+      smartRun = null;
+      smartPhase = 'idle';
+      return;
+    }
+    const mine = new AbortController();
+    smartCtl = mine;
+    smartPhase = 'loading';
+    try {
+      smartRun = await fetchSmart(smartId, mine.signal);
+      smartPhase = 'idle';
+    } catch {
+      if (mine.signal.aborted) return;
+      smartRun = null;
+      smartPhase = 'failed';
+    }
+  }
+
+  // the filter runs again whenever another one is chosen (and on a reload with one in the address)
+  $effect(() => {
+    void smartId;
+    void loadSmart();
+  });
 
   async function load() {
     ctl?.abort();
@@ -66,7 +125,14 @@
   onMount(() => {
     void load();
     void openIndex().then(() => syncIndex());
-    return () => ctl?.abort();
+    // the names of the smart filters; if the server lists none, none are offered
+    void fetchSmartList()
+      .then((l) => (smartList = l))
+      .catch(() => (smartList = []));
+    return () => {
+      ctl?.abort();
+      smartCtl?.abort();
+    };
   });
 
   const items = $derived.by((): IndexItem[] => {
@@ -96,8 +162,15 @@
   });
   const kindList = $derived((reg?.kinds ?? []).filter((k) => (counts[k.name] ?? 0) > 0 || k.name === kind?.name));
 
+  const smartOn = $derived(smartId !== '');
+  /** The kind's status list, when it has one: that is what a board has columns for. */
+  const statusField = $derived(kind?.fields.find((f) => f.name === 'status' && f.type === 'select' && (f.options?.length ?? 0) > 0) ?? null);
+  const boardable = $derived(!smartOn && statusField !== null);
+  const board = $derived(boardable && viewId === BOARD);
+
   const view = $derived.by((): ViewDef | null => {
     if (!kind) return null;
+    if (smartOn) return SMART_VIEW;
     return kind.views.find((v) => v.id === viewId) ?? defaultView(kind);
   });
 
@@ -122,29 +195,120 @@
     return f;
   });
   /** Changes when the rows are a different set (not when the index refreshes): the list starts at the top. */
-  const resetKey = $derived(`${kind?.name}|${view?.id}|${q}|${JSON.stringify(active)}`);
-  const total = $derived(kind ? (counts[kind.name] ?? 0) : 0);
-  const rows = $derived(kind ? shape(items, { kind: kind.name, q, filters: active, sort }) : []);
+  const resetKey = $derived(`${smartId}|${kind?.name}|${view?.id}|${q}|${JSON.stringify(active)}`);
+  const total = $derived(smartOn ? (smartRun?.rows.length ?? 0) : kind ? (counts[kind.name] ?? 0) : 0);
+  const rows = $derived(
+    smartOn
+      ? shape(smartRun?.rows ?? [], { kind: '', q, filters: {}, sort })
+      : kind
+        ? shape(items, { kind: kind.name, q, filters: active, sort })
+        : [],
+  );
+  const smartLabel = $derived(smartList.find((d) => d.id === smartId)?.label ?? smartRun?.label ?? smartId);
   const narrowed = $derived(q.trim() !== '' || Object.values(active).some((v) => v !== ''));
 
   // The URL carries the choices (replace, not push: a filter is not a step).
-  $effect(() => {
-    if (phase !== 'ready' || !kind || !view) return;
+  // The same text is what a saved view keeps.
+  const query = $derived.by(() => {
+    if (!kind || !view) return '';
     // a plain object on purpose: it is built and written to the address, never read by the page
     // eslint-disable-next-line svelte/prefer-svelte-reactivity
     const p = new URLSearchParams();
-    p.set('kind', kind.name);
-    if (view.id !== defaultView(kind).id) p.set('view', view.id);
+    if (smartOn) {
+      p.set('smart', smartId);
+    } else {
+      p.set('kind', kind.name);
+      if (board) p.set('view', BOARD);
+      else if (view.id !== defaultView(kind).id) p.set('view', view.id);
+    }
     if (sortOver && sort?.column === sortOver.column) {
       p.set('sort', sortOver.column);
       p.set('dir', sortOver.dir);
     }
     if (q.trim()) p.set('q', q.trim());
-    for (const c of filterCols) if (filters[c.name]) p.set(c.name, filters[c.name]!);
-    history.replaceState(null, '', `${location.pathname}?${p.toString()}`);
+    if (!smartOn) for (const c of filterCols) if (filters[c.name]) p.set(c.name, filters[c.name]!);
+    return p.toString();
   });
 
+  $effect(() => {
+    if (phase !== 'ready' || query === '') return;
+    history.replaceState(null, '', `${location.pathname}?${query}`);
+  });
+
+  /** Put a saved view's choices back. */
+  function restore(qs: string) {
+    const p = new URLSearchParams(qs);
+    kindName = p.get('kind') ?? '';
+    viewId = p.get('view') ?? '';
+    q = p.get('q') ?? '';
+    filters = Object.fromEntries([...p.entries()].filter(([k]) => !RESERVED.has(k)));
+    sortOver = p.get('sort') ? { column: p.get('sort') ?? '', dir: p.get('dir') === 'desc' ? 'desc' : 'asc' } : null;
+    smartId = p.get('smart') ?? '';
+    picked.clear();
+  }
+
+  function pickSmart(id: string) {
+    smartId = smartId === id ? '' : id;
+    sortOver = null;
+    q = '';
+    picked.clear();
+  }
+
+  // ---- bulk edit and the board move ----
+
+  // In the order the rows were picked (a set remembers it), so the change is
+  // planned in that order whatever way the list is sorted.
+  const pickedRows = $derived.by(() => {
+    const byId = new Map(rows.map((r) => [r.id, r]));
+    return [...picked].flatMap((id) => {
+      const r = byId.get(id);
+      return r ? [r] : [];
+    });
+  });
+  /** The one kind the picked rows share, or null (several kinds have different fields, so no bulk edit). */
+  const pickedKind = $derived.by((): KindDef | null => {
+    const first = pickedRows[0];
+    if (!first || pickedRows.some((r) => r.kind !== first.kind)) return null;
+    return reg?.kinds.find((k) => k.name === first.kind) ?? null;
+  });
+
+  function toggle(id: string, on: boolean) {
+    if (on) picked.add(id);
+    else picked.delete(id);
+  }
+
+  function toggleAll(on: boolean) {
+    picked.clear();
+    if (on) for (const r of rows) picked.add(r.id);
+  }
+
+  /** After anything was written: fresh rows, and a fresh run of the smart filter. */
+  async function refresh() {
+    await syncIndex();
+    if (smartOn) await loadSmart();
+  }
+
+  async function move(item: IndexItem, status: string) {
+    if (!editable(item)) {
+      moveError = `${item.id} can't be edited: it has no version. Nothing was written.`;
+      return;
+    }
+    moving.add(item.id);
+    moveError = '';
+    const why = `move ${item.id} to ${status} on the board`;
+    try {
+      const p = await plan([setOp(item, 'status', status)], why);
+      await apply(p.planId, why);
+      await refresh();
+    } catch (e) {
+      moveError = explain(e);
+    } finally {
+      moving.delete(item.id);
+    }
+  }
+
   function pickKind(name: string) {
+    picked.clear();
     kindName = name;
     viewId = '';
     sortOver = null;
@@ -153,6 +317,7 @@
   }
 
   function pickView(id: string) {
+    picked.clear();
     viewId = id;
     sortOver = null;
   }
@@ -174,8 +339,12 @@
   // Table columns: a width in pixels per column; the title takes the rest.
   const WIDTH: Record<string, number> = { id: 96, title: 280, kind: 120, status: 120, tags: 200, updated: 112 };
   const widthOf = (name: string) => WIDTH[name] ?? 140;
-  const template = $derived((view?.columns ?? []).map((c) => (c === 'title' ? `minmax(${widthOf(c)}px,1fr)` : `${widthOf(c)}px`)).join(' '));
-  const minWidth = $derived((view?.columns ?? []).reduce((n, c) => n + widthOf(c) + 12, 24));
+  const PICK = 48;
+  const template = $derived(
+    `${PICK}px ${(view?.columns ?? []).map((c) => (c === 'title' ? `minmax(${widthOf(c)}px,1fr)` : `${widthOf(c)}px`)).join(' ')}`,
+  );
+  const minWidth = $derived((view?.columns ?? []).reduce((n, c) => n + widthOf(c) + 12, 24 + PICK + 12));
+  const allPicked = $derived(rows.length > 0 && rows.every((r) => picked.has(r.id)));
 
   const listMeta = (i: IndexItem, v: ViewDef) =>
     v.columns
@@ -190,7 +359,9 @@
     return `Synced ${day(localIndex.syncedAt)}`;
   });
 
-  const label = $derived(kind ? `${kind.label}, ${view?.label.toLowerCase() ?? ''}` : 'Items');
+  const label = $derived(
+    smartOn ? `${smartLabel}, table` : kind ? `${kind.label}, ${board ? 'board' : (view?.label.toLowerCase() ?? '')}` : 'Items',
+  );
 </script>
 
 <div class="page">
@@ -207,22 +378,35 @@
     {:else if source === 'basic'}
       <p class="note" role="status" data-views-source="basic">The server sent no views, so these are plain ones made from the items on this device.</p>
     {/if}
+    {#if smartList.length > 0}
+      <div class="seg" role="group" aria-label="Smart filters" data-smart>
+        {#each smartList as d (d.id)}
+          <button class="btn seg-btn" type="button" aria-pressed={d.id === smartId} data-smart-id={d.id} onclick={() => pickSmart(d.id)}>{d.label}</button>
+        {/each}
+      </div>
+    {/if}
+    <SavedViews {query} onopen={restore} />
     <div class="controls">
-      <label class="field">
-        <span>Kind</span>
-        <select value={kind.name} onchange={(e) => pickKind(e.currentTarget.value)}>
-          {#each kindList as k (k.name)}
-            <option value={k.name}>{k.label} ({counts[k.name] ?? 0})</option>
-          {/each}
-        </select>
-      </label>
+      {#if !smartOn}
+        <label class="field">
+          <span>Kind</span>
+          <select value={kind.name} onchange={(e) => pickKind(e.currentTarget.value)}>
+            {#each kindList as k (k.name)}
+              <option value={k.name}>{k.label} ({counts[k.name] ?? 0})</option>
+            {/each}
+          </select>
+        </label>
 
-      {#if kind.views.length > 1}
-        <div class="seg" role="group" aria-label="Layout">
-          {#each kind.views as v (v.id)}
-            <button class="btn seg-btn" type="button" aria-pressed={v.id === view.id} onclick={() => pickView(v.id)}>{v.label}</button>
-          {/each}
-        </div>
+        {#if kind.views.length > 1 || boardable}
+          <div class="seg" role="group" aria-label="Layout">
+            {#each kind.views as v (v.id)}
+              <button class="btn seg-btn" type="button" aria-pressed={v.id === view.id && !board} onclick={() => pickView(v.id)}>{v.label}</button>
+            {/each}
+            {#if boardable}
+              <button class="btn seg-btn" type="button" aria-pressed={board} onclick={() => pickView(BOARD)}>Board</button>
+            {/if}
+          </div>
+        {/if}
       {/if}
 
       <label class="field grow">
@@ -230,19 +414,21 @@
         <input type="search" bind:value={q} placeholder="Words in the id, title, status or tags" autocomplete="off" />
       </label>
 
-      {#each filterCols as c (c.name)}
-        <label class="field">
-          <span>{c.label}</span>
-          <select value={active[c.name] ?? ''} onchange={(e) => (filters[c.name] = e.currentTarget.value)}>
-            <option value="">All</option>
-            {#each choices(items, kind.name, c.name) as v (v)}
-              <option value={v}>{v}</option>
-            {/each}
-          </select>
-        </label>
-      {/each}
+      {#if !smartOn}
+        {#each filterCols as c (c.name)}
+          <label class="field">
+            <span>{c.label}</span>
+            <select value={active[c.name] ?? ''} onchange={(e) => (filters[c.name] = e.currentTarget.value)}>
+              <option value="">All</option>
+              {#each choices(items, kind.name, c.name) as v (v)}
+                <option value={v}>{v}</option>
+              {/each}
+            </select>
+          </label>
+        {/each}
+      {/if}
 
-      {#if sortCols.length > 0}
+      {#if sortCols.length > 0 && !board}
         <div class="field sortbox">
           <span>Sort</span>
           <div class="sortrow">
@@ -263,32 +449,73 @@
       {/if}
     </div>
 
-    {#if total === 0}
+    {#if smartOn}
+      <p class="note" role="status" data-smart-note>
+        {#if smartPhase === 'loading'}
+          Running {smartLabel}.
+        {:else if smartPhase === 'failed'}
+          Could not run {smartLabel}.
+        {:else if smartRun}
+          {smartLabel}: {smartRun.total} {smartRun.total === 1 ? 'match' : 'matches'}{smartRun.truncated ? `, the first ${smartRun.rows.length} shown` : ''}.
+        {/if}
+      </p>
+    {/if}
+
+    {#if !board}
+      <BulkBar items={pickedRows} kind={pickedKind} onchanged={refresh} onclear={() => picked.clear()} />
+    {/if}
+    {#if moveError}<p class="note bad" role="alert" data-move-error>{moveError}</p>{/if}
+
+    {#if smartOn && smartPhase === 'failed'}
+      <Empty title="Could not run this filter" why="The server did not answer, or does not have this filter. Nothing is shown rather than a guess." />
+      <div><button class="btn" type="button" onclick={() => void loadSmart()}>Try again</button></div>
+    {:else if smartOn && smartPhase === 'loading' && !smartRun}
+      <p class="note" role="status">Running the filter</p>
+    {:else if total === 0}
       <Empty
-        title={`No ${kind.label.toLowerCase()} here`}
-        why={localIndex.state === 'ok'
-          ? `The copy on this device holds no ${kind.label.toLowerCase()}.`
-          : 'The copy on this device holds none yet. It fills from the server when you are online.'}
+        title={smartOn ? 'Nothing matches' : `No ${kind.label.toLowerCase()} here`}
+        why={smartOn
+          ? `No item fits ${smartLabel} right now.`
+          : localIndex.state === 'ok'
+            ? `The copy on this device holds no ${kind.label.toLowerCase()}.`
+            : 'The copy on this device holds none yet. It fills from the server when you are online.'}
       />
     {:else if rows.length === 0}
       <Empty title="Nothing matches" why="No item of this kind fits the words and filters above." />
       {#if narrowed}<div><button class="btn" type="button" onclick={clear}>Clear the filters</button></div>{/if}
+    {:else if board && statusField}
+      <Board columns={statusField.options ?? []} {rows} href={(id) => itemHref(reg, id)} onmove={move} {moving} {label} />
     {:else}
       <div class="box">
         {#if view.layout === 'table'}
           <VirtualRows layout="table" items={rows} {resetKey} rowHeight={48} {label} itemKey={(i) => i.id} columns={template} {minWidth} header={tableHead} row={tableRow} />
         {:else}
-          <VirtualRows layout="list" items={rows} {resetKey} rowHeight={64} {label} itemKey={(i) => i.id} row={listRow} />
+          <VirtualRows layout="list" items={rows} {resetKey} rowHeight={64} {label} itemKey={(i) => i.id} columns={`${PICK}px minmax(0,1fr)`} row={listRow} />
         {/if}
       </div>
     {/if}
     <p class="note" role="status" data-views-footer>
-      {rows.length} of {total} {kind.label.toLowerCase()}. {synced}.
+      {#if smartOn}
+        {rows.length} of {total} shown. {synced}.
+      {:else}
+        {rows.length} of {total} {kind.label.toLowerCase()}. {synced}.
+      {/if}
     </p>
   {/if}
 </div>
 
+{#snippet pick(i: IndexItem)}
+  <label class="pick">
+    <input type="checkbox" aria-label={`Pick ${i.id}`} checked={picked.has(i.id)} onchange={(e) => toggle(i.id, e.currentTarget.checked)} />
+  </label>
+{/snippet}
+
 {#snippet tableHead()}
+  <span role="columnheader">
+    <label class="pick">
+      <input type="checkbox" aria-label="Pick all shown rows" checked={allPicked} onchange={(e) => toggleAll(e.currentTarget.checked)} />
+    </label>
+  </span>
   {#each view?.columns ?? [] as name (name)}
     {@const c = colOf(name)}
     <span role="columnheader" aria-sort={sort?.column === name ? (sort.dir === 'asc' ? 'ascending' : 'descending') : undefined}>
@@ -304,6 +531,7 @@
 {/snippet}
 
 {#snippet tableRow(i: IndexItem)}
+  <span role="cell" class="cell">{@render pick(i)}</span>
   {#each view?.columns ?? [] as name (name)}
     <span role="cell" class="cell" data-col={name}>
       {#if (name === 'id' || name === 'title') && reg}
@@ -319,6 +547,7 @@
 
 {#snippet listRow(i: IndexItem)}
   {#if reg && view}
+    {@render pick(i)}
     <a class="lrow" href={itemHref(reg, i.id)}>
       <span class="ltitle">{i.title || '(untitled)'}</span>
       <span class="lmeta">{i.id}{listMeta(i, view) ? ` · ${listMeta(i, view)}` : ''}</span>
@@ -452,6 +681,23 @@
     border: 1px solid var(--line-strong);
     font-size: var(--fs-s);
     white-space: nowrap;
+  }
+
+  .pick {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .pick input {
+    width: 24px;
+    height: 24px;
+  }
+
+  .bad {
+    color: var(--down);
   }
 
   .lrow {

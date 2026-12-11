@@ -36,6 +36,9 @@ jobs:
       - name: Install the pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-clippy
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   # Did this change touch anything the Rust tests can see? A pull request that
@@ -101,6 +104,9 @@ jobs:
       - name: Install the pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-test
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Real pdfium for the preview worker's PDF tests (Flynn, 2026-12-06):
       # a pinned bblanchon/pdfium-binaries release, checked by sha256. Linux
       # only: the worker refuses to run on macOS until it has a sandbox there.
@@ -119,11 +125,20 @@ jobs:
           tar -xzf "$d/pdfium.tgz" -C "$d"
           echo "FLYNNOS_PDFIUM_LIB=$d/lib/libpdfium.so" >> "$GITHUB_ENV"
           echo "FLYNNOS_REQUIRE_PDFIUM=1" >> "$GITHUB_ENV"
+      # Tests run under cargo-nextest (one process per test, all binaries in
+      # parallel); nextest does not run doctests, so `cargo test --doc` does.
+      # Together they run the same tests `cargo test --workspace` ran.
+      - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
+        with:
+          tool: cargo-nextest@0.9.152
       # The sextant golden harness writes each actual text here when a
       # golden differs (FT-389); the upload below keeps it for a re-bless.
       - name: Set the golden actual dir
         run: echo "GOLDEN_ACTUAL_DIR=$RUNNER_TEMP/golden-actual" >> "$GITHUB_ENV"
-      - run: cargo test --workspace --locked --no-fail-fast
+      - name: Tests (nextest)
+        run: cargo nextest run --workspace --locked --no-fail-fast --profile ci
+      - name: Doctests
+        run: cargo test --doc --workspace --locked --no-fail-fast
       - name: Upload the golden actuals (on failure)
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -169,9 +184,21 @@ jobs:
       - name: Install the pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-test-macos
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Tests run under cargo-nextest (one process per test, all binaries in
+      # parallel); nextest does not run doctests, so `cargo test --doc` does.
+      # Together they run the same tests `cargo test --workspace` ran.
+      - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
+        with:
+          tool: cargo-nextest@0.9.152
       - name: Set the golden actual dir
         run: echo "GOLDEN_ACTUAL_DIR=$RUNNER_TEMP/golden-actual" >> "$GITHUB_ENV"
-      - run: cargo test --workspace --locked --no-fail-fast
+      - name: Tests (nextest)
+        run: cargo nextest run --workspace --locked --no-fail-fast --profile ci
+      - name: Doctests
+        run: cargo test --doc --workspace --locked --no-fail-fast
       - name: Upload the golden actuals (on failure)
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -222,6 +249,9 @@ jobs:
       - name: Install the pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-checks
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Node for the extension and the conformance suite; both lockfiles feed
       # the npm cache.
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -420,10 +450,18 @@ jobs:
           echo "web changed: $web"
           echo "web=$web" >> "$GITHUB_OUTPUT"
 
+  # Pull requests run chromium-1440 and webkit-390; pushes to main run all four
+  # Playwright projects. issues: write is the most the flaky-test reporter in
+  # web.yml may use (that job asks for it; the others stay read-only).
   web:
     needs: web-changes
     if: ${{ needs.web-changes.outputs.web == 'true' }}
+    permissions:
+      contents: read
+      issues: write
     uses: ./.github/workflows/web.yml
+    with:
+      full: ${{ github.event_name != 'pull_request' }}
 
   # The one check branch protection requires. It fails if any job above
   # failed, was cancelled or was skipped, except the jobs that are allowed to be
