@@ -5,7 +5,7 @@ import { findProblems, touchProblems, type Declared, type Probe } from './touch'
 // touch control on a phone. Actions declare their shortcut and their control
 // in one place (src/lib/actions.svelte.ts); these tests enumerate that list.
 
-const ROUTES = ['/', '/search', '/capture', '/assets', '/more', '/security', '/views', '/index'];
+const ROUTES = ['/', '/search', '/capture', '/assets', '/more', '/security', '/review', '/views', '/index'];
 
 test('the rule itself: a shortcut-only action fails the check', () => {
   const nothing: Probe = { found: false, width: 0, height: 0, name: '', reachable: false };

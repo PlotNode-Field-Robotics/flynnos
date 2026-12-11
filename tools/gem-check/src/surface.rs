@@ -386,6 +386,14 @@ fn cli(v: &mut Vec<Item>) {
             format!("flynnos-copy command: {synopsis} | {help}"),
         ));
     }
+    for (name, synopsis, help) in portal_drift::COMMANDS {
+        v.push(Item::new(
+            "cli",
+            (*name).to_string(),
+            (*synopsis).to_string(),
+            format!("portal-drift command: {synopsis} | {help}"),
+        ));
+    }
     for (name, synopsis, help) in skill_check::COMMANDS {
         v.push(Item::new(
             "cli",
@@ -523,7 +531,12 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
     (
         "more",
         "/more",
-        "More: this build, install, the way to All screens, Views, Security and GitHub, the start page, and Appearance (theme, text size, motion)",
+        "More: Work, this build, install, the way to All screens, Review, Views, Security, Decisions, Loops and GitHub, Home tiles (which tiles Home shows), the start page, and Appearance (theme, text size, motion)",
+    ),
+    (
+        "review",
+        "/review",
+        "Review: one stack of unconfirmed guesses and proposals, swipe or tap to confirm, reject or ask",
     ),
     (
         "signin",
@@ -538,7 +551,27 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
     (
         "security",
         "/security",
-        "Passkeys, signed-in devices and agent tokens; revoke; sign out",
+        "Passkeys, signed-in devices, agent tokens and the Chrome extension's tokens; revoke; sign out",
+    ),
+    (
+        "ext-authorize",
+        "/ext/authorize",
+        "Connect the Chrome extension: one passkey tap approves its listed scopes for 30 minutes",
+    ),
+    (
+        "work",
+        "/work",
+        "Work: who is working on what, what waits on Flynn, blocked, next, due and overdue, per project (read only)",
+    ),
+    (
+        "loops",
+        "/loops",
+        "Checkpoints and open loops per project: the latest checkpoint and the open loops with their ages, read only",
+    ),
+    (
+        "decisions",
+        "/decisions",
+        "Decisions: the register, read only, with Flynn's words kept apart from Claude's reading",
     ),
     (
         "github",

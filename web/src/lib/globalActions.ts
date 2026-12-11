@@ -52,6 +52,14 @@ export function registerGlobalActions(): () => void {
       touch: 'palette',
       run: () => navigate('index'),
     },
+    {
+      id: 'nav.review',
+      label: 'Go to Review',
+      shortcut: 'g r',
+      // More > Review, and the palette
+      touch: 'palette',
+      run: () => navigate('review'),
+    },
   ];
   return registerActions(specs);
 }

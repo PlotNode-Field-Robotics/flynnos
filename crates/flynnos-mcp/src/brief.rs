@@ -106,6 +106,9 @@ pub struct BriefCfg {
     /// PERISCOPE's saved `state.json` (`[sextant].periscope_state`). When
     /// set and readable, `brief` shows its `github` block. `None`: off.
     pub periscope_state: Option<std::path::PathBuf>,
+    /// The Portal origin the MCP Apps cockpit links to
+    /// (`[sextant].portal_origin`, FT-477). `None`: no links.
+    pub portal_origin: Option<String>,
     /// Session handle to the model hash last sent to it (memory only: after a
     /// restart the model is simply sent again).
     model_sent: Arc<Mutex<HashMap<String, String>>>,
@@ -133,6 +136,7 @@ impl Default for BriefCfg {
             card_key: None,
             keys: crate::keyid::KeyTable::default(),
             periscope_state: None,
+            portal_origin: None,
             model_sent: Arc::default(),
             rules_sent: Arc::default(),
         }
@@ -1022,10 +1026,7 @@ where
         shown: &BTreeMap<u64, flynnos_sextant::Shown>,
     ) -> Gathered {
         let schema = self.store.schema().clone();
-        let listed = |it: &ItemState| {
-            !it.voided && schema.listed(&it.kind) && schema.hidden_unless(it).is_none()
-        };
-        let open = |it: &&ItemState| it.closed.is_none() && listed(it);
+        let listed = |it: &ItemState| crate::overview::listed(&*schema, it);
         let mut by_kind: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
         for it in v.items.values().filter(|i| listed(i)) {
             let e = by_kind.entry(it.kind.as_str()).or_default();
@@ -1041,34 +1042,21 @@ where
             .collect();
 
         // claims: everyone's (in_progress), mine (you), others' holds
-        let claim_items = |c: &flynnos_items::model::ClaimRec| -> Vec<(u64, Value)> {
-            c.items
-                .keys()
-                .filter(|i| v.live_claim(**i, now).is_some_and(|x| x.no == c.no))
-                .filter_map(|i| v.items.get(i))
-                .map(|it| {
-                    (
-                        it.id,
-                        json!({"id": id_str(self, v, it.id), "title": title_of(it)}),
-                    )
-                })
-                .collect()
+        let item_row = |id: u64| {
+            let it = &v.items[&id];
+            json!({"id": id_str(self, v, it.id), "title": title_of(it)})
         };
         let mut in_progress = Vec::new();
         let mut you = Vec::new();
-        for c in v.claims.values().filter(|c| c.live(now)) {
-            let items = claim_items(c);
-            if items.is_empty() {
-                continue;
-            }
+        for (c, items) in crate::overview::live_claims(v, now) {
             in_progress.push(
                 json!({"claim": format!("cl-{}", c.no), "holder": c.holder.agent,
                 "session": c.holder.session, "expires_in_s": (c.expires_ms - now).max(0) / 1000,
-                "items": items.iter().map(|(_, j)| j.clone()).collect::<Vec<_>>()}),
+                "items": items.iter().map(|i| item_row(*i)).collect::<Vec<_>>()}),
             );
             if agent == Some(c.holder.agent.as_str()) {
                 you.push(json!({"type": "claim", "id": format!("cl-{}", c.no),
-                    "items": items.iter().map(|(i, _)| id_str(self, v, *i)).collect::<Vec<_>>(),
+                    "items": items.iter().map(|i| id_str(self, v, *i)).collect::<Vec<_>>(),
                     "expires_in_s": (c.expires_ms - now).max(0) / 1000}));
             }
         }
@@ -1085,7 +1073,11 @@ where
                 .claims
                 .values()
                 .filter(|c| c.live(now) && c.holder.session == s.id)
-                .flat_map(|c| claim_items(c).into_iter().map(|(i, _)| id_str(self, v, i)))
+                .flat_map(|c| {
+                    crate::overview::claim_items(v, c, now)
+                        .into_iter()
+                        .map(|i| id_str(self, v, i))
+                })
                 .collect();
             // a focus is a session's word at its last focused brief:
             // past FOCUS_STALE_MS it is dropped rather than shown as current
@@ -1114,16 +1106,11 @@ where
             .take(PEERS_ROWS)
             .collect();
 
-        let blocked: Vec<Value> = v
-            .items
-            .values()
-            .filter(open)
-            .filter_map(|it| {
-                let b = v.open_blockers(it.id);
-                (!b.is_empty()).then(|| {
-                    json!({"id": id_str(self, v, it.id), "title": title_of(it),
-                        "blocked_by": b.iter().map(|x| id_str(self, v, *x)).collect::<Vec<_>>()})
-                })
+        let blocked: Vec<Value> = crate::overview::blocked(&*schema, v)
+            .into_iter()
+            .map(|(id, b)| {
+                json!({"id": id_str(self, v, id), "title": title_of(&v.items[&id]),
+                    "blocked_by": b.iter().map(|x| id_str(self, v, *x)).collect::<Vec<_>>()})
             })
             .collect();
         let dangling: Vec<Value> = v
@@ -1137,40 +1124,13 @@ where
             .collect();
 
         // suggested next: open, unblocked, unclaimed, no open children
-        let by_urgency = schema.computed_fields().iter().any(|f| f == "urgency");
-        let mut cands: Vec<(f64, &ItemState)> = v
-            .items
-            .values()
-            .filter(open)
-            .filter(|it| v.open_blockers(it.id).is_empty() && v.live_claim(it.id, now).is_none())
-            .filter(|it| {
-                !v.children
-                    .get(&it.id)
-                    .is_some_and(|c| c.iter().any(|k| v.is_open(*k)))
-            })
-            .filter_map(|it| {
-                if !by_urgency {
-                    Some((0.0, it))
-                } else if schema.computes(&it.kind, "urgency") {
-                    schema
-                        .computed(v, it, now)
-                        .get("urgency")
-                        .and_then(Value::as_f64)
-                        .map(|u| (u, it))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        if by_urgency {
-            cands.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.id.cmp(&b.1.id)));
-        }
-        let next: Vec<Value> = cands
+        let next: Vec<Value> = crate::overview::next_ready(&*schema, v, now)
             .into_iter()
             .take(limit)
-            .map(|(u, it)| {
+            .map(|(id, u)| {
+                let it = &v.items[&id];
                 let mut j = json!({"id": id_str(self, v, it.id), "v": vtok(it.version), "title": title_of(it)});
-                if by_urgency {
+                if let Some(u) = u {
                     j["urgency"] = json!(u);
                 }
                 j

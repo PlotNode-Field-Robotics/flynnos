@@ -1,5 +1,5 @@
-//! The security page's data and its actions (S-should-1): passkeys, sessions
-//! and agent tokens with their last use, revoke one, sign out everywhere.
+//! The security page's data and its actions (S-should-1): passkeys, sessions,
+//! agent tokens and extension tokens, revoke one, sign out everywhere.
 //!
 //! The row types hold no secrets at all: ids are short random labels, never a
 //! cookie, token or hash. A test serialises a full page and runs the M6
@@ -53,6 +53,9 @@ pub struct SecurityPage {
     pub passkeys: Vec<PasskeyRow>,
     pub sessions: Vec<SessionRow>,
     pub tokens: Vec<TokenRow>,
+    /// The browser extension's live tokens (F-064.5). Filled by the caller,
+    /// which reads `auth/ext.json` ([`super::ext::rows`]); empty here.
+    pub extensions: Vec<super::ext::ExtTokenRow>,
 }
 
 /// Build the page. `current_session` is the asking session's id.
@@ -102,6 +105,7 @@ pub fn security_page(portal: &PortalState, grants: &State, current_session: &str
                 approved_by: g.approved_by.clone(),
             })
             .collect(),
+        extensions: Vec::new(),
     }
 }
 

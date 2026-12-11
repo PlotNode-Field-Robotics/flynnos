@@ -1,0 +1,14 @@
+alias: FlynnOS alert to the phone
+description: Made by FlynnOS (flynnos-notify). A count and a kind only.
+mode: queued
+triggers:
+  - trigger: state
+    entity_id: event.arcade_flynnos_alert
+conditions:
+  - condition: template
+    value_template: "{{ trigger.to_state is not none and trigger.to_state.attributes.event_type in ['needs_you', 'something_down'] }}"
+actions:
+  - action: notify.mobile_app_example_phone
+    data:
+      title: FlynnOS
+      message: "{% set n = trigger.to_state.attributes.count | int(0) %}{% if trigger.to_state.attributes.event_type == 'needs_you' %}{{ n }} {{ 'thing needs' if n == 1 else 'things need' }} you{% else %}{{ n }} {{ 'thing is' if n == 1 else 'things are' }} down{% endif %}"

@@ -85,6 +85,20 @@
 		}
 	}
 
+	# the browser extension's door (F-064.5): JSON, never cached, bearer
+	# token only. The daemon checks the token, its scope and the extension's
+	# Origin itself.
+	@ext path /api/ext/v1/*
+	handle @ext {
+		import portal_csp
+		header >Cache-Control "no-store"
+		reverse_proxy {$PORTAL_UPSTREAM} {
+			transport http {
+				keepalive 5s
+			}
+		}
+	}
+
 	# the change stream: Server-Sent Events. flush_interval -1 turns response
 	# buffering off, so each notice and each heartbeat leaves at once.
 	@events path /events
@@ -117,26 +131,6 @@
 		}
 	}
 
-	# TEMPORARY (FT-453): the Svelte trial lives at /trial/ on this host until
-	# sign-in ships, then this block is removed. Its own folder, its own page
-	# rules (blob: for workers and images the trial needs), and nothing of the
-	# app's service worker touches it. It must never be served from the app's
-	# `current` folder.
-	redir /trial /trial/ 308
-	handle_path /trial/* {
-		root * /srv/flynnos-portal/trial
-		header >Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data: blob:; worker-src 'self' blob:; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
-		header >Cache-Control "no-cache"
-		@spa {
-			not file
-			not path_regexp \.[A-Za-z0-9]+$
-		}
-		rewrite @spa /index.html
-		file_server {
-			precompressed br gzip
-		}
-	}
-
 	# Error pages (a 404, a bad gateway) are made by Caddy, not by a handler
 	# above, so they carry the security headers here too.
 	handle_errors {
@@ -152,6 +146,20 @@
 		import portal_csp
 		root * /srv/flynnos-portal/current
 		header >Cache-Control "public, max-age=31536000, immutable"
+		file_server {
+			precompressed br gzip
+		}
+	}
+
+	# the web app manifest: file_server knows no type for .webmanifest, so it
+	# would send none; the header is set here (FT-478), after the file is
+	# served, so Add to Home Screen reads it as a manifest
+	@manifest path /manifest.webmanifest
+	handle @manifest {
+		import portal_csp
+		root * /srv/flynnos-portal/current
+		header >Content-Type "application/manifest+json"
+		header >Cache-Control "no-cache"
 		file_server {
 			precompressed br gzip
 		}

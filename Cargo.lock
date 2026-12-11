@@ -1124,6 +1124,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "flynnos-notify"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "flynnos-periscope"
 version = "0.1.0"
 dependencies = [
@@ -1302,6 +1310,7 @@ dependencies = [
  "flynnos-items",
  "flynnos-links",
  "flynnos-mcp",
+ "flynnos-notify",
  "flynnos-periscope",
  "flynnos-platform",
  "flynnos-portal-api",
@@ -1471,6 +1480,7 @@ dependencies = [
  "flynnos-tickets",
  "flynnos-ui-core",
  "flynnosd",
+ "portal-drift",
  "portal-live",
  "skill-check",
 ]
@@ -2767,6 +2777,14 @@ dependencies = [
  "swash",
  "wgpu",
  "winit",
+]
+
+[[package]]
+name = "portal-drift"
+version = "0.1.0"
+dependencies = [
+ "flynnosd",
+ "serde_json",
 ]
 
 [[package]]
