@@ -24,10 +24,11 @@ test('the kinds with items are offered, and a kind opens in its default layout',
   await expect(page.locator('[data-views-footer]')).toContainText('2 of 2 tasks');
 });
 
-test('a layout the page cannot draw is not offered; the others switch', async ({ page }) => {
+test('a layout the page cannot draw is not offered; the others switch (and a kind with a status list gets the board)', async ({ page }) => {
   await openShell(page, '/views');
   const group = page.getByRole('group', { name: 'Layout' });
-  await expect(group.getByRole('button')).toHaveText(['Table', 'List']);
+  // the registry also lists a gallery layout: skipped. The board is the page's own, offered for a kind with a status list.
+  await expect(group.getByRole('button')).toHaveText(['Table', 'List', 'Board']);
   await expect(group.getByRole('button', { name: 'Table' })).toHaveAttribute('aria-pressed', 'true');
   await group.getByRole('button', { name: 'List' }).click();
   const list = page.getByRole('list', { name: 'Tasks, list' });
@@ -124,7 +125,7 @@ test('every control is at least 44 px tall', async ({ page }) => {
   await openShell(page, '/views');
   await expect(page.getByRole('table', { name: 'Tasks, table' })).toBeVisible();
   const heights = await page
-    .locator('main select, main input[type="search"], main .seg-btn, main .hbtn, main [data-row] a')
+    .locator('main select, main input[type="search"], main .seg-btn, main .hbtn, main [data-row] a, main .pick')
     .evaluateAll((els) => els.map((e) => [e.getAttribute('aria-label') ?? e.textContent ?? '', e.getBoundingClientRect().height] as const));
   expect(heights.length).toBeGreaterThan(8);
   for (const [name, h] of heights) expect(h, name).toBeGreaterThanOrEqual(43.5);

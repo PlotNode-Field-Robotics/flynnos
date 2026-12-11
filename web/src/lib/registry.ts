@@ -259,6 +259,7 @@ function compare(a: IndexItem, b: IndexItem, column: string): number {
 }
 
 export interface Shape {
+  /** The kind wanted; empty means every kind (a smart filter's rows). */
   kind: string;
   q: string;
   /** column name to the one value wanted ('' means all) */
@@ -271,7 +272,7 @@ export function shape(items: IndexItem[], s: Shape): IndexItem[] {
   const words = s.q.toLowerCase().split(/\s+/).filter(Boolean);
   const wanted = Object.entries(s.filters).filter(([, v]) => v !== '');
   const out = items.filter((i) => {
-    if (i.kind !== s.kind) return false;
+    if (s.kind !== '' && i.kind !== s.kind) return false;
     for (const w of words) {
       if (!(i.lc.id.includes(w) || i.lc.title.includes(w) || i.lc.status.includes(w) || i.lc.tags.some((t) => t.includes(w)))) {
         return false;

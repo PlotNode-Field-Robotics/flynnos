@@ -468,6 +468,20 @@ pub fn start(
         }
         Err(e) => logging::warn("portal registry is off", &[("reason", &e)]),
     }
+    // the smart filters of the Views screen (stage 5): named `find` selectors
+    // kept as data, same rule as the registry
+    match crate::portal_smart::StoreSmart::lenient(rt.tron.reader(), rt.config.time_zone.clone()) {
+        Ok((s, skipped)) => {
+            if !skipped.is_empty() {
+                logging::warn(
+                    "portal smart filters skipped ones the schema cannot parse",
+                    &[("filters", &skipped.join(","))],
+                );
+            }
+            state = state.with_smart(Arc::new(s));
+        }
+        Err(e) => logging::warn("portal smart filters are off", &[("reason", &e)]),
+    }
     // GitHub status (stage 6), read from PERISCOPE's saved state
     state = state.with_github(Arc::new(crate::portal_github::GithubView::new(
         rt.config.sextant.periscope_state.clone(),
