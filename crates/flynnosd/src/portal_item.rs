@@ -32,10 +32,15 @@
 //! * **Per-field provenance** (photo to fact, FT-292): each field carries
 //!   `prov`, the label of the write that last set it, so the page can mark an
 //!   AI guess (`agent`) until Flynn writes the field. `tags` has none.
-//! * **Attachments**: the live `attachment` links out of the item whose blob is
-//!   recorded, as `{link, hash, filename, caption, size, mime}` (the same shape
-//!   as the download step's), never the bytes. Attachment links are not also
-//!   listed under links.
+//! * **Attachments**: the live `attachment` links out of the item whose blob
+//!   is recorded, as `{link, hash, filename, caption, size, mime, inline}`;
+//!   `inline` says whether the download route would show the file in the
+//!   browser (an image, a PDF, plain text) or only save it. The file itself is
+//!   served by `GET /api/v1/blob/<hash>` ([`visible_blob`] is its rule: a blob
+//!   is served only while at least one item the page may show has it).
+//!   Attachments are links, never field values, so no sensitive field can
+//!   carry one.
+//!
 //! * **Codex articles** (`article`, `CDX-n`, FT-291): the answer also carries
 //!   an `article` section for the reader view: the body and notes as plain
 //!   Markdown *text* (the page draws it itself; the server never sends
@@ -55,7 +60,7 @@ use flynnos_items::plan::parse_id;
 use flynnos_items::schema::{FieldType, KindSpec, Schema};
 use flynnos_items::store::{ItemReader, reasons_of};
 use flynnos_links::Ref;
-use flynnos_portal_api::{ItemAnswer, ItemSource};
+use flynnos_portal_api::{ItemAnswer, ItemSource, markup_name, served_type};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -227,6 +232,13 @@ fn prov_of(v: &View, m: &Meta) -> &'static str {
     }
 }
 
+/// May the Portal show this item at all? Not voided, not a hidden kind
+/// (people records). The one rule the item page, its peers and the file
+/// download all use.
+fn shown(it: &ItemState) -> bool {
+    !it.voided && !HIDDEN_KINDS.contains(&it.kind.as_str())
+}
+
 /// Who last wrote each field, as the provenance label of that write (`agent`
 /// means an AI guess until Flynn writes the field himself). Read from the
 /// history: a field set at creation or by a patch takes that write's label, an
@@ -272,14 +284,67 @@ fn meta_text(meta: Option<&Value>, key: &str, max: usize) -> Option<String> {
     meta?.get(key)?.as_str().map(|t| clip(t, max))
 }
 
-/// The attachments of a shown item, as the page lists them.
+/// A stored blob the download route may serve, with what it needs to say.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VisibleBlob {
+    /// The stored media type (sniffed from the bytes at upload).
+    pub mime: String,
+    /// The recorded size; the file on disk must match it.
+    pub size: u64,
+    /// The name of the first live attachment on a shown item.
+    pub filename: String,
+    /// May the browser show it? False when any name it is attached under on a
+    /// shown item is markup. The item page's `inline` flag and the route's
+    /// headers both come from this, so they cannot disagree.
+    pub show: bool,
+}
+
+/// The rule for `GET /api/v1/blob/<hash>`: the blob is recorded, at least one
+/// live `attachment` link to it comes from an item the page may show
+/// ([`shown`]: not voided, not a hidden kind), and **no** live attachment link
+/// to it comes from a hidden kind (a people record, voided or not, RL-53).
+/// That last part fails closed: someone attaching a person's file hash to a
+/// visible item must not make the file reachable. Anything else is `None`,
+/// the same as a hash nobody ever stored.
+pub fn visible_blob(v: &View, hash: &str) -> Option<VisibleBlob> {
+    let blob = v.blobs.get(hash)?;
+    let mut first: Option<String> = None;
+    let mut show = true;
+    for r in v.blob_attachments(hash) {
+        if !r.live() || r.ty != ATTACHMENT {
+            continue;
+        }
+        let Some(it) = id_of_ref(&r.from).and_then(|id| v.items.get(&id)) else {
+            continue;
+        };
+        if HIDDEN_KINDS.contains(&it.kind.as_str()) {
+            return None;
+        }
+        if !shown(it) {
+            continue;
+        }
+        let name = meta_text(r.meta.as_ref(), "filename", MAX_FILENAME)
+            .unwrap_or_else(|| "file".to_string());
+        show &= !markup_name(&name);
+        first.get_or_insert(name);
+    }
+    Some(VisibleBlob {
+        mime: blob.mime.clone(),
+        size: blob.size,
+        filename: first?,
+        show,
+    })
+}
+
+/// The attachments of a shown item, as the page lists them: only those
+/// [`visible_blob`] would serve.
 fn attachments_of(v: &View, n: u64) -> Vec<Value> {
     v.attachments_of(n)
         .into_iter()
         .filter(|r| r.live())
         .filter_map(|r| {
             let hash = blob_hash(&r.to)?;
-            let blob = v.blobs.get(&hash)?;
+            let vis = visible_blob(v, &hash)?;
             let filename = meta_text(r.meta.as_ref(), "filename", MAX_FILENAME)
                 .unwrap_or_else(|| "file".to_string());
             Some(json!({
@@ -287,8 +352,9 @@ fn attachments_of(v: &View, n: u64) -> Vec<Value> {
                 "hash": hash,
                 "filename": filename,
                 "caption": meta_text(r.meta.as_ref(), "caption", MAX_CAPTION),
-                "size": blob.size,
-                "mime": blob.mime,
+                "size": vis.size,
+                "mime": vis.mime,
+                "inline": served_type(&vis.mime).1 && vis.show,
             }))
         })
         .take(MAX_ATTACHMENTS)
@@ -299,7 +365,7 @@ fn attachments_of(v: &View, n: u64) -> Vec<Value> {
 /// it (missing, voided, or a hidden kind).
 fn peer(schema: &dyn Schema, v: &View, id: u64) -> Option<Value> {
     let it = v.items.get(&id)?;
-    if it.voided || HIDDEN_KINDS.contains(&it.kind.as_str()) {
+    if !shown(it) {
         return None;
     }
     Some(json!({
@@ -416,7 +482,7 @@ fn links_of(schema: &dyn Schema, v: &View, n: u64) -> Vec<Value> {
 /// The page's JSON for item `n`, or `None` when the page must say not found.
 pub fn render(schema: &dyn Schema, v: &View, n: u64) -> Option<Value> {
     let it = v.items.get(&n)?;
-    if it.voided || HIDDEN_KINDS.contains(&it.kind.as_str()) {
+    if !shown(it) {
         return None;
     }
     let spec = schema.kind(&it.kind);
@@ -1337,6 +1403,7 @@ mod tests {
                 "caption": "generator nameplate",
                 "size": 2048,
                 "mime": "image/jpeg",
+                "inline": true,
             }])
         );
         // the file is listed as an attachment, not as an outside link
@@ -1406,6 +1473,171 @@ mod tests {
         let gone = flynnos_items::ids::make_id("FT", 3).unwrap();
         assert!(render(&s, &v, gone).is_none());
         assert!(render(&s, &v, flynnos_items::ids::make_id("FT", 99).unwrap()).is_none());
+    }
+
+    const H_OK: &str = "aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11";
+    const H_PERSON: &str = "bb22bb22bb22bb22bb22bb22bb22bb22bb22bb22bb22bb22bb22bb22bb22bb22";
+    const H_VOID: &str = "cc33cc33cc33cc33cc33cc33cc33cc33cc33cc33cc33cc33cc33cc33cc33cc33";
+    const H_LOOSE: &str = "dd44dd44dd44dd44dd44dd44dd44dd44dd44dd44dd44dd44dd44dd44dd44dd44";
+    const H_BOTH: &str = "ee55ee55ee55ee55ee55ee55ee55ee55ee55ee55ee55ee55ee55ee55ee55ee55";
+
+    /// `view()` plus five recorded blobs: one on the note, one only on the
+    /// person record, one only on the voided item, one on nothing, and one
+    /// on both the person and the note.
+    fn view_with_blobs() -> View {
+        let mut v = view();
+        let blob = |no: u64, hash: &str, mime: &str| flynnos_items::model::BlobState {
+            no,
+            hash: hash.into(),
+            size: 12,
+            mime: mime.into(),
+            seq: no,
+            meta: meta(no, 50, "desk-a"),
+        };
+        for (i, (h, mime)) in [
+            (H_OK, "image/png"),
+            (H_PERSON, "application/pdf"),
+            (H_VOID, "text/plain"),
+            (H_LOOSE, "text/plain"),
+            (H_BOTH, "application/pdf"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            v.blobs.insert(h.into(), blob(i as u64 + 1, h, mime));
+        }
+        let attach = |no: u64, from: Ref, hash: &str, name: &str| LinkRecord {
+            no,
+            from,
+            ty: "attachment".into(),
+            to: Ref::parse(&format!("blob:sha256:{hash}")).unwrap(),
+            note: None,
+            anchor: None,
+            meta: Some(json!({"filename": name, "caption": "synthetic caption"})),
+            by: "desk-a".into(),
+            session: "s".into(),
+            at: 0,
+            seq: 100 + no,
+            removed: None,
+            unverified: false,
+        };
+        let item_ref = |p: &str, n: u64| Ref::Item {
+            prefix: p.into(),
+            num: n,
+        };
+        v.links
+            .add(attach(10, item_ref("FT", 1), H_OK, "wiring diagram.png"));
+        v.links.add(attach(
+            11,
+            item_ref("PE", 7),
+            H_PERSON,
+            "private-person-file.pdf",
+        ));
+        v.links
+            .add(attach(12, item_ref("FT", 3), H_VOID, "voided-note.txt"));
+        v.links
+            .add(attach(13, item_ref("PE", 7), H_BOTH, "person-copy.pdf"));
+        v.links
+            .add(attach(14, item_ref("FT", 1), H_BOTH, "shared.pdf"));
+        v
+    }
+
+    #[test]
+    fn a_blob_is_served_only_while_a_shown_item_has_it() {
+        let v = view_with_blobs();
+        // on a shown item: served, with the attachment's own name
+        let ok = visible_blob(&v, H_OK).unwrap();
+        assert_eq!(ok.mime, "image/png");
+        assert_eq!(ok.filename, "wiring diagram.png");
+        // only on a person record, only on a voided item, on nothing, never stored:
+        // all the same None
+        for h in [H_PERSON, H_VOID, H_LOOSE, &"00".repeat(32)] {
+            assert_eq!(visible_blob(&v, h), None, "{h}");
+        }
+        // on a person record AND on a shown item: not served (fails closed, RL-53),
+        // so attaching a person's file to a visible ticket leaks nothing
+        assert_eq!(visible_blob(&v, H_BOTH), None);
+    }
+
+    #[test]
+    fn a_voided_person_record_still_blocks_the_blob() {
+        let mut v = view_with_blobs();
+        let person = flynnos_items::ids::make_id("PE", 7).unwrap();
+        v.items.get_mut(&person).unwrap().voided = true;
+        assert_eq!(visible_blob(&v, H_BOTH), None);
+        assert_eq!(visible_blob(&v, H_PERSON), None);
+    }
+
+    #[test]
+    fn markup_names_turn_the_browser_view_off_for_the_page_and_the_route_alike() {
+        let mut v = view_with_blobs();
+        // the same text blob also attached under an .svg name on the note
+        v.links.add(LinkRecord {
+            no: 20,
+            from: Ref::Item {
+                prefix: "FT".into(),
+                num: 1,
+            },
+            ty: "attachment".into(),
+            to: Ref::parse(&format!("blob:sha256:{H_LOOSE}")).unwrap(),
+            note: None,
+            anchor: None,
+            meta: Some(json!({"filename": "logo.svg"})),
+            by: "desk-a".into(),
+            session: "s".into(),
+            at: 0,
+            seq: 120,
+            removed: None,
+            unverified: false,
+        });
+        let vis = visible_blob(&v, H_LOOSE).unwrap();
+        assert!(!vis.show);
+        let out = render(&schema(), &v, NOTE).unwrap();
+        let row = out["attachments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["hash"] == H_LOOSE)
+            .unwrap();
+        assert_eq!(row["inline"], false);
+        // a png under a plain name is still shown
+        assert!(visible_blob(&v, H_OK).unwrap().show);
+    }
+
+    #[test]
+    fn the_page_lists_attachments_of_a_shown_item_and_never_names_hidden_ones() {
+        let s = schema();
+        let v = view_with_blobs();
+        let out = render(&s, &v, NOTE).unwrap();
+        let rows = out["attachments"].as_array().unwrap();
+        let names: Vec<&str> = rows
+            .iter()
+            .map(|r| r["filename"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["wiring diagram.png"]);
+        assert_eq!(rows[0]["hash"], H_OK);
+        assert_eq!(rows[0]["link"], "LK-10");
+        assert_eq!(rows[0]["mime"], "image/png");
+        assert_eq!(rows[0]["inline"], true);
+        assert_eq!(rows[0]["caption"], "synthetic caption");
+        assert_eq!(rows[0]["size"], 12);
+        // the files are attachments, not outside links
+        for l in out["links"].as_array().unwrap() {
+            assert!(!l["ref"].as_str().unwrap_or("").starts_with("blob:"), "{l}");
+        }
+        let text = out.to_string();
+        for leak in [
+            "private-person-file",
+            "voided-note",
+            "person-copy",
+            H_PERSON,
+            H_VOID,
+        ] {
+            assert!(!text.contains(leak), "{leak} in {text}");
+        }
+        // an item with no attachments sends an empty list
+        let child = flynnos_items::ids::make_id("FT", 2).unwrap();
+        assert_eq!(render(&s, &v, child).unwrap()["attachments"], json!([]));
     }
 
     fn article_schema() -> Sch {

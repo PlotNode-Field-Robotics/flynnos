@@ -3,8 +3,8 @@
 use crate::changes::fixed::FixedChanges;
 use crate::test_support::{HOST, ORIGIN, Rig, get, phone, post, rq, send};
 use crate::{
-    ChangeRefusal, CommandEnvelope, CommandReply, Commands, DEFAULT_REASON, MAX_REASON_CHARS, Mode,
-    PeerAddr, StatusCode, router,
+    ChangeRefusal, CommandEnvelope, CommandReply, Commands, DEFAULT_REASON,
+    MAX_CHANGE_REASON_CHARS, Mode, PeerAddr, StatusCode, router,
 };
 use axum::Router;
 use axum::body::Body;
@@ -185,10 +185,16 @@ async fn a_persons_own_reason_is_kept_and_a_long_one_is_refused() {
         r.run.seen.lock().unwrap()[0].2.reason.as_deref(),
         Some("wrong ticket")
     );
-    b["reason"] = json!("x".repeat(MAX_REASON_CHARS + 1));
+    // exactly the limit is accepted, one more is refused before anything runs
+    b["reason"] = json!("x".repeat(MAX_CHANGE_REASON_CHARS));
+    b["idempotency_key"] = json!("undo-0000-0005");
+    let resp = send(&r.app, post("/api/v1/changes/undo", &b, Some(&r.cookie))).await;
+    assert_eq!(resp.status, StatusCode::OK, "{}", resp.body);
+    assert_eq!(r.run.seen.lock().unwrap().len(), 4, "a plan and an apply");
+    b["reason"] = json!("x".repeat(MAX_CHANGE_REASON_CHARS + 1));
     let resp = send(&r.app, post("/api/v1/changes/undo", &b, Some(&r.cookie))).await;
     assert_eq!(resp.status, StatusCode::BAD_REQUEST);
-    assert_eq!(r.run.seen.lock().unwrap().len(), 2);
+    assert_eq!(r.run.seen.lock().unwrap().len(), 4);
 }
 
 #[tokio::test]

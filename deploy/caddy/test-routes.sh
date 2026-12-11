@@ -23,11 +23,11 @@ trap cleanup EXIT
 
 # a small root, laid out like /srv/flynnos-portal
 root="$work/srv"
-mkdir -p "$root/current/_app" "$root/trial"
+mkdir -p "$root/current/_app"
 echo '<!doctype html><title>app-index</title>' > "$root/current/index.html"
 echo 'console.log(1)' > "$root/current/_app/real.js"
 echo '{"build_id":"0123456789ab"}' > "$root/current/build.json"
-echo '<!doctype html><title>trial-index</title>' > "$root/trial/index.html"
+echo '{"name":"app"}' > "$root/current/manifest.webmanifest"
 
 # the template, on loopback with no certificates and no admin socket
 sed -e '/^[[:space:]]*import tls_dns$/d' \
@@ -91,16 +91,29 @@ expect_header / 'cache-control: no-cache' yes
 # a real hashed file is immutable
 expect_status /_app/real.js 200
 expect_header /_app/real.js 'cache-control:.*immutable' yes
-# the temporary trial: its own folder, its own page rules, files not apps
-expect_status /trial/ 200
-expect_body /trial/ trial-index yes
-expect_header /trial/ "content-security-policy:.*blob:" yes
-expect_header /trial 'location: /trial/' yes
-expect_status /trial/missing.js 404
+# the web app manifest has its own type (FT-478), and is not the app's page
+expect_status /manifest.webmanifest 200
+expect_header /manifest.webmanifest 'content-type: application/manifest+json' yes
+expect_body /manifest.webmanifest '"name"' yes
+expect_body /manifest.webmanifest app-index no
+# the Svelte trial is gone from this host (FT-453): /trial/ is just a client
+# route of the app, never a separate folder with its own page rules
+expect_body /trial/ app-index yes
+expect_header /trial/ "content-security-policy:.*blob:" no
 expect_header / "content-security-policy:.*blob:" no
 
+# the approval page (Portal stage 11): the app, under its own stricter rules,
+# never framed or cached
+expect_status /approve/0a0b0c0d.0e0f1011.12131415.16171819 200
+expect_body /approve/0a0b0c0d.0e0f1011.12131415.16171819 app-index yes
+expect_header /approve/0a0b0c0d.0e0f1011.12131415.16171819 "content-security-policy:.*worker-src 'none'" yes
+expect_header /approve/0a0b0c0d.0e0f1011.12131415.16171819 "content-security-policy:.*frame-ancestors 'none'" yes
+expect_header /approve/0a0b0c0d.0e0f1011.12131415.16171819 'x-frame-options: DENY' yes
+expect_header /approve/0a0b0c0d.0e0f1011.12131415.16171819 'cache-control: no-store' yes
+expect_header / "content-security-policy:.*worker-src 'none'" no
+
 # the security headers, once each, on pages and on errors
-for p in / /_app/real.js /missing.js /_app/missing /trial/missing.js; do
+for p in / /_app/real.js /missing.js /_app/missing /manifest.webmanifest /approve/x; do
   h=$(head_of "$p")
   for name in content-security-policy x-content-type-options strict-transport-security; do
     n=$(count "$h" "$name")

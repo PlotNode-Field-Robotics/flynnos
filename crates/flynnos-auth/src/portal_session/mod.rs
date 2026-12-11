@@ -11,6 +11,7 @@
 //! - [`principal`]: who is asking, and the two route guards.
 //! - [`security`]: the security page's rows and the revoke actions.
 //! - [`step_up`]: a fresh passkey check that approves one action as Flynn.
+//! - [`ext`]: the browser extension's short-lived scoped token (F-064.5).
 //!
 //! Invariants a reviewer should check (each has a test):
 //!
@@ -47,11 +48,16 @@
 //!     single-use, user-verified assertion by the session's own passkey,
 //!     bound to one action's digest; it approves that action and nothing
 //!     else (FT-466).
+//! 13. An extension token (`fos_xt_`, [`ext`]) is minted only after a
+//!     passkey tap bound to that exact request, lives 30 minutes, is stored
+//!     only as its SHA-256, carries only its scopes, and works only on the
+//!     extension routes ([`ext_bearer`]): never as a session or an agent.
 //!
 //! The HTTP stage must request attestation `"none"` and user verification
 //! `"required"` from the browser (see `flynnos-webauthn`), and pass Caddy's
 //! whole `X-Forwarded-For` value to [`client_key`] with the TCP peer.
 
+pub mod ext;
 pub mod model;
 pub mod principal;
 pub mod security;
@@ -62,7 +68,7 @@ pub mod store;
 pub use model::{EnrolLink, LinkKind, Passkey, PortalState, Session};
 pub use principal::{
     AgentPrincipal, PortalPrincipal, Principal, RequestCreds, Role, RouteRefusal, Stamp,
-    agent_bearer, portal_cookie,
+    agent_bearer, ext_bearer, portal_cookie,
 };
 pub use service::{
     AssertionAnswer, Authenticated, OwnerPath, Portal, PortalConfig, PortalError,

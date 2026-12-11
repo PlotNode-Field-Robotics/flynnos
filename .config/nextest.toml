@@ -1,0 +1,8 @@
+# cargo-nextest settings. The `ci` profile is what .github/workflows run:
+# every test runs even after a failure, and a test that runs longer than a
+# minute is named in the log so a hang is easy to find. No retries: a test that
+# fails once is a failure (flaky e2e tests are handled in web.yml, not here).
+[profile.ci]
+fail-fast = false
+retries = 0
+slow-timeout = { period = "60s" }

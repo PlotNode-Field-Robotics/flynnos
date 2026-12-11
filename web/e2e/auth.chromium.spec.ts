@@ -141,3 +141,21 @@ test('a device name of only spaces is refused in the Security add form too', asy
   await expect(page.getByRole('alert')).toContainText('name');
   expect(state.calls).not.toContain('POST /auth/reauth/begin');
 });
+
+test('after sign-in, the bare address opens this device\'s start page', async ({ page }) => {
+  await addVirtualAuthenticator(page);
+  await mockApi(page);
+  await page.goto(`/enrol#${LINK}`);
+  await page.getByLabel('Name this device').fill('Synthetic test device');
+  await page.getByRole('button', { name: 'Make the passkey' }).click();
+  await expect(page.getByRole('heading', { name: 'Home' })).toBeVisible();
+  await page.goto('/security');
+  await page.getByRole('button', { name: 'Sign out', exact: true }).click();
+  await expect(page).toHaveURL(/\/signin$/);
+  await page.addInitScript(() => localStorage.setItem('flynnos.start', JSON.stringify({ v: 1, view: 'capture' })));
+  // signed out on the bare address: sign-in, then back to it, then the start page
+  await page.goto('/');
+  await expect(page).toHaveURL(/\/signin$/);
+  await page.getByRole('button', { name: 'Sign in with a passkey' }).click();
+  await expect(page).toHaveURL(/\/capture$/);
+});

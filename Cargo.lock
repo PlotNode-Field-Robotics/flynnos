@@ -939,6 +939,7 @@ version = "0.1.0"
 dependencies = [
  "argon2",
  "disc-sha256",
+ "flynnos-items",
  "flynnos-webauthn",
  "serde",
  "serde_json",
@@ -1096,6 +1097,7 @@ dependencies = [
  "flynnos-links",
  "flynnos-periscope",
  "flynnos-platform",
+ "flynnos-portal-api",
  "flynnos-preview",
  "flynnos-projects",
  "flynnos-records",
@@ -1120,6 +1122,14 @@ dependencies = [
 name = "flynnos-mirror"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "flynnos-notify"
+version = "0.1.0"
+dependencies = [
+ "serde",
  "serde_json",
 ]
 
@@ -1221,6 +1231,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "flynnos-resolver"
+version = "0.1.0"
+dependencies = [
+ "toml",
+]
+
+[[package]]
 name = "flynnos-sextant"
 version = "0.1.0"
 dependencies = [
@@ -1302,6 +1319,7 @@ dependencies = [
  "flynnos-items",
  "flynnos-links",
  "flynnos-mcp",
+ "flynnos-notify",
  "flynnos-periscope",
  "flynnos-platform",
  "flynnos-portal-api",
@@ -1468,6 +1486,7 @@ dependencies = [
  "flynnos-periscope",
  "flynnos-projects",
  "flynnos-records",
+ "flynnos-resolver",
  "flynnos-tickets",
  "flynnos-ui-core",
  "flynnosd",

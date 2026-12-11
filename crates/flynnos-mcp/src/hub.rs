@@ -718,10 +718,9 @@ fn start_hub(opts: &ClientOptions) -> io::Result<Option<Started>> {
     // FLYNNOS_* settings (read-only, agent, session, zone) may leak into the
     // one service every client shares.
     for (k, _) in std::env::vars_os() {
-        // The one exception is the Portal origin: it is owner config for the
-        // cockpit card the hub serves, not a client's identity, and the hub
-        // reads it only through `apps::valid_origin`.
-        if k.to_string_lossy().starts_with("FLYNNOS_") && k != crate::apps::PORTAL_ORIGIN_ENV {
+        // That includes the Portal origin (FT-477): the cockpit's links come
+        // from `[sextant].portal_origin` in brief.json, never this env.
+        if k.to_string_lossy().starts_with("FLYNNOS_") {
             cmd.env_remove(k);
         }
     }

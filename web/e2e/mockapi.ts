@@ -8,6 +8,13 @@ import type { Page, Route } from '@playwright/test';
 export const LINK = 'fos_el_synthetic_link_0001';
 export const RP_ID = 'localhost';
 
+/** Synthetic attached files for the item page (hash to the bytes and headers the mock sends). */
+export const PNG_HASH = '1'.repeat(64);
+export const ZIP_HASH = '2'.repeat(64);
+const BLOBS: Record<string, { type: string; disposition: string; body: string }> = {
+  [PNG_HASH]: { type: 'image/png', disposition: 'inline; filename="wiring diagram.png"', body: 'synthetic png bytes' },
+  [ZIP_HASH]: { type: 'application/octet-stream', disposition: 'attachment; filename="parts list.zip"', body: 'synthetic zip bytes' },
+};
 export const HASH_PHOTO = 'a'.repeat(64);
 export const HASH_PDF = 'b'.repeat(64);
 export const HASH_ZIP = 'c'.repeat(64);
@@ -51,6 +58,11 @@ export interface MockState {
   githubStatus: number;
   /** What /api/v1/home answers (synthetic data). */
   home: HomeMock;
+  /** What GET /work answers: the body, or `fail` for a 500 (synthetic data). */
+  work: { fail: boolean; body: Record<string, unknown> };
+  /** The body and status GET /loops answers with (synthetic checkpoints and loops). */
+  loops: unknown;
+  loopsStatus: number;
   /** The item index the mock serves (synthetic rows; `seq` is the ledger position of the last change). */
   epoch: string;
   head: number;
@@ -81,6 +93,107 @@ export interface MockState {
   indexGate: Promise<void> | null;
   /** Like indexGate, but only for pages after the first (a request with `after`). */
   laterPageGate: Promise<void> | null;
+  /**
+   * SSE frames the next /events answer carries (then it ends and the browser
+   * reconnects). Taken off the list as they are sent. Empty: the plain
+   * synthetic stream.
+   */
+  events: string[];
+  /** A `retry:` line (ms) on every /events answer, so a test need not wait out the browser default. */
+  eventsRetryMs: number | null;
+  /** The smart filters the server lists, and the rows each one answers with (synthetic). */
+  smart: { filters: { id: string; label: string }[]; runs: Record<string, MockItem[]>; truncated: Record<string, boolean> };
+  /** Answer every /smart call with this status (0 = normal). */
+  smartFail: number;
+  /** Every body POSTed to /command, in order, parsed. */
+  commands: Record<string, unknown>[];
+  /** Plans the mock made, by id: the ops it will apply. */
+  plans: Map<string, Record<string, unknown>[]>;
+  /** Receipts the mock gave, by id: what each update replaced (for undo). */
+  receipts: Map<string, { id: string; field: string; was: unknown }[]>;
+  /** Refuse the next plan with this status and error code (null = accept). */
+  planRefuse: { status: number; error: string } | null;
+  /** The physical OK page (Portal stage 11): one synthetic waiting approval. */
+  approvals: ApprovalMock;
+}
+
+export interface ApprovalMock {
+  /** The record GET /approvals lists and open answers with (null: nothing waits). */
+  record: ApprovalRecordMock | null;
+  /** This session is the approval device (false: the Mac). */
+  thisDevice: boolean;
+  /** The credential ids open names in allowCredentials (the session's own passkey). */
+  allow: string[];
+  /** The two challenges the last open handed out. */
+  challenge: { approve: string; deny: string } | null;
+  /** Every decision that reached the mock, with whether its client data was right. */
+  decided: { which: string; ok: boolean; why: string }[];
+}
+
+export interface ApprovalRecordMock {
+  id: string;
+  summary: string;
+  agent: string;
+  model: string;
+  class: string;
+  plan_short: string;
+  ops: { device: string; action: string; setting: string | null; from: unknown; to: unknown; args: Record<string, unknown>; why: string }[];
+  case: {
+    equipment: string;
+    setting: string;
+    old_value: string;
+    new_value: string;
+    why: string;
+    hazards: string;
+    rollback: string;
+    citations: string[];
+  };
+  state: string;
+  created_ms: number;
+  opened_ms: number | null;
+  expires_ms: number;
+}
+
+export const APPROVAL_ID = '0a0b0c0d.0e0f1011.12131415.16171819';
+
+/**
+ * A synthetic waiting approval whose plan sets the limit to 20 while the
+ * agent's summary and case say 30: the page must show 20 as what will run.
+ */
+export function approvalRecord(): ApprovalRecordMock {
+  return {
+    id: APPROVAL_ID,
+    summary: 'Set Inverter A charge current from 40 A to 30 A',
+    agent: 'code',
+    model: 'test-model-1',
+    class: 'power_equipment',
+    plan_short: '1234abcd5678',
+    ops: [
+      {
+        device: 'inverter-a',
+        action: 'set',
+        setting: 'charge_current_limit',
+        from: 40,
+        to: 20,
+        args: { from: 40, setting: 'charge_current_limit', to: 20 },
+        why: 'battery runs warm',
+      },
+    ],
+    case: {
+      equipment: 'Inverter A',
+      setting: 'battery charge current limit',
+      old_value: '40 A',
+      new_value: '30 A',
+      why: 'The synthetic battery bank runs warm in the afternoon.',
+      hazards: 'Slower charging on cloudy days.',
+      rollback: 'Set it back to 40 A.',
+      citations: ['Synthetic manual p. 12'],
+    },
+    state: 'pending',
+    created_ms: 1_760_000_000_000,
+    opened_ms: null,
+    expires_ms: 1_760_003_600_000,
+  };
 }
 
 export interface MockItem {
@@ -98,6 +211,8 @@ export interface MockItem {
 export interface HomeMock {
   /** Answer every Home call with a 500. */
   fail: boolean;
+  /** Home calls wait for this before they answer (to look at the load screen). */
+  gate?: Promise<void>;
   /** The digest a call with no look-back gets. */
   digest: Record<string, unknown>;
   /** The digest a call with ?hours= gets. */
@@ -181,6 +296,103 @@ function newHome(): HomeMock {
 
 const T0 = 1_760_000_000_000;
 
+function newWork(): Record<string, unknown> {
+  const at = Date.now() - 20_000;
+  const row = (id: string, title: string, extra: Record<string, unknown> = {}) => ({
+    id,
+    kind: 'task',
+    title,
+    status: 'todo',
+    updated_ms: at - 3 * 3_600_000,
+    project: null,
+    ...extra,
+  });
+  const proj = { id: 'PJ-1', name: 'Synthetic rover' };
+  return {
+    at_ms: at,
+    head: 50,
+    working: [
+      {
+        claim: 'cl-7',
+        agent: 'synthetic-agent',
+        session: 'syn-s1',
+        expires_ms: at + 20 * 60_000,
+        expires_in_s: 1200,
+        items: [row('FT-31', 'Synthetic wiring job', { status: 'doing', project: proj })],
+      },
+    ],
+    waiting_on_flynn: { total: 1, rows: [row('FT-40', 'Synthetic question for Flynn', { kind: 'question' })] },
+    blocked: {
+      total: 1,
+      rows: [
+        row('FT-32', 'Synthetic blocked thing', {
+          blocked_by: [row('FT-31', 'Synthetic wiring job')],
+          other_blockers: 1,
+        }),
+      ],
+    },
+    next: { total: 3, rows: [row('FT-33', 'Synthetic next thing', { project: proj, urgency: 4.5 })] },
+    overdue: { total: 1, rows: [row('FT-34', 'Synthetic late thing', { due: '2026-01-02' })] },
+    due_soon: { total: 0, rows: [] },
+    projects: [
+      {
+        id: 'PJ-1',
+        name: 'Synthetic rover',
+        status: 'active',
+        progress: 0.25,
+        counts: { working: 1, waiting_on_flynn: 0, blocked: 0, next: 1, overdue: 0, due_soon: 0 },
+      },
+    ],
+  };
+}
+
+/** What GET /loops answers: two projects, one of them with no checkpoint, and a no-project bucket. */
+export function newLoops(): Record<string, unknown> {
+  const DAY = 86_400_000;
+  return {
+    now_ms: T0,
+    head: 40,
+    loops_total: 3,
+    projects_total: 2,
+    projects: [
+      {
+        id: 'PJ-1',
+        name: 'Synthetic shed',
+        status: 'active',
+        checkpoint: {
+          id: 'CP-2',
+          summary: 'Walls are up, roof next',
+          done: ['Walls framed'],
+          decided: ['F-9'],
+          next: ['Order roofing'],
+          blocked: ['Waiting on timber'],
+          by: 'desk-a',
+          by_kind: 'written',
+          at_ms: T0 - 3 * 3_600_000,
+          count: 2,
+        },
+        loops: {
+          total: 2,
+          more: false,
+          rows: [
+            { id: 'OL-3', text: 'Check the permit', owes: 'owner', item: 'SP-1', opened_ms: T0 - 4 * DAY, age_ms: 4 * DAY },
+            { id: 'OL-7', text: 'Call the supplier', owes: 'agent:desk-b', item: null, opened_ms: T0 - 90_000, age_ms: 90_000 },
+          ],
+        },
+      },
+      { id: 'PJ-2', name: 'Synthetic fence', status: null, checkpoint: null, loops: { total: 0, more: false, rows: [] } },
+    ],
+    no_project: {
+      checkpoint: null,
+      loops: {
+        total: 1,
+        more: false,
+        rows: [{ id: 'OL-4', text: '<b>not bold</b> water the plants', owes: null, item: null, opened_ms: T0 - 2 * DAY, age_ms: 2 * DAY }],
+      },
+    },
+  };
+}
+
 /** The registry the server sends (same shape as crates/flynnosd/src/portal_registry.rs), synthetic kinds. */
 export function newRegistry() {
   const columns = [
@@ -207,8 +419,8 @@ export function newRegistry() {
     sort: { column: 'updated', dir: 'desc' },
     filters: ['status', 'tags'],
   };
-  // a layout this page cannot draw yet: it must be skipped, not break the page
-  const board = { ...list, id: 'board', label: 'Board', layout: 'board' };
+  // a layout this page cannot draw (no map layout is built): it must be skipped, not break the page
+  const map = { ...list, id: 'map', label: 'Map', layout: 'map' };
   return {
     version: 'synthetic/1',
     item_path: '/i/{id}',
@@ -222,7 +434,7 @@ export function newRegistry() {
         singular: 'task',
         accent: 'live',
         default_view: 'table',
-        views: [table, list, board],
+        views: [table, list, map],
         fields: [
           { name: 'subject', type: 'text', required: true },
           { name: 'status', type: 'select', required: false, options: ['open', 'doing', 'done'] },
@@ -292,6 +504,9 @@ export function newState(over: Partial<MockState> = {}): MockState {
     github: { configured: false, reported: false, stale: false, now_ms: T0, repos: [], errors: [] },
     githubStatus: 200,
     home: newHome(),
+    work: { fail: false, body: newWork() },
+    loops: newLoops(),
+    loopsStatus: 200,
     epoch: 'e1',
     head: 10,
     items: [
@@ -323,6 +538,11 @@ export function newState(over: Partial<MockState> = {}): MockState {
         links: [
           { ty: 'blocks', dir: 'out', id: 'FT-2', kind: 'task', title: 'Replace the synthetic porch light' },
           { ty: 'references', dir: 'out', ref: 'url:https://example.test/manual', external: true },
+        ],
+        // one file the browser shows (an image) and one it only saves (an archive)
+        attachments: [
+          { link: 'LK-10', hash: PNG_HASH, filename: 'wiring diagram.png', caption: 'Synthetic caption', size: 19, mime: 'image/png', inline: true },
+          { link: 'LK-11', hash: ZIP_HASH, filename: 'parts list.zip', caption: null, size: 2048, mime: 'application/zip', inline: false },
         ],
         history: [
           { seq: 9, t: T0 + 3_600_000, by: 'flynn', prov: 'flynn', what: 'changed', fields: ['status'], why: [] },
@@ -388,9 +608,9 @@ export function newState(over: Partial<MockState> = {}): MockState {
         children: [],
         links: [],
         attachments: [
-          { link: 'LK-1', hash: HASH_PHOTO, filename: 'plate.jpg', caption: 'left side', mime: 'image/jpeg', size: 204_800 },
-          { link: 'LK-2', hash: HASH_PDF, filename: 'manual.pdf', caption: null, mime: 'application/pdf', size: 3_145_728 },
-          { link: 'LK-3', hash: HASH_ZIP, filename: 'backup.zip', caption: null, mime: 'application/zip', size: 512 },
+          { link: 'LK-1', hash: HASH_PHOTO, filename: 'plate.jpg', caption: 'left side', mime: 'image/jpeg', size: 204_800, inline: true },
+          { link: 'LK-2', hash: HASH_PDF, filename: 'manual.pdf', caption: null, mime: 'application/pdf', size: 3_145_728, inline: true },
+          { link: 'LK-3', hash: HASH_ZIP, filename: 'backup.zip', caption: null, mime: 'application/zip', size: 512, inline: false },
         ],
         history: [],
       },
@@ -437,6 +657,15 @@ export function newState(over: Partial<MockState> = {}): MockState {
     pageSize: 0,
     indexGate: null,
     laterPageGate: null,
+    events: [],
+    eventsRetryMs: null,
+    approvals: { record: null, thisDevice: true, allow: [], challenge: null, decided: [] },
+    smart: { filters: [], runs: {}, truncated: {} },
+    smartFail: 0,
+    commands: [],
+    plans: new Map(),
+    receipts: new Map(),
+    planRefuse: null,
     ...over,
   };
 }
@@ -531,7 +760,9 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
   // server would answer 401 and the page would re-check the session)
   await page.route('**/events', async (route) => {
     if (!state.signedIn) return json(route, 401, { error: 'sign_in_required' });
-    return route.fulfill({ status: 200, contentType: 'text/event-stream', body: ': synthetic\n\n' });
+    const retry = state.eventsRetryMs === null ? '' : `retry: ${state.eventsRetryMs}\n\n`;
+    const frames = state.events.splice(0).join('');
+    return route.fulfill({ status: 200, contentType: 'text/event-stream', body: `${retry}${frames}: synthetic\n\n` });
   });
 
   await page.route('**/api/v1/**', async (route) => {
@@ -548,6 +779,41 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
     };
     if (req.method() === 'POST' && req.headers()['content-type'] !== 'application/json') {
       return json(route, 415, { error: 'json_only' });
+    }
+
+    if (req.method() === 'GET' && path.startsWith('/smart/')) {
+      if (await deny()) return;
+      if (state.smartFail) return json(route, state.smartFail, { error: 'unavailable' });
+      const id = decodeURIComponent(path.slice('/smart/'.length));
+      const def = state.smart.filters.find((f) => f.id === id);
+      if (!def) return json(route, 404, { error: 'not_found' });
+      const rows = state.smart.runs[id] ?? [];
+      return json(route, 200, {
+        id,
+        label: def.label,
+        total: rows.length,
+        truncated: state.smart.truncated[id] ?? false,
+        rows: rows.map((i) => ({ id: i.id, kind: i.kind, title: i.title, status: i.status, tags: i.tags, updated: i.updated, v: i.v })),
+      });
+    }
+
+    if (req.method() === 'GET' && path.startsWith('/blob/')) {
+      if (await deny()) return;
+      const hash = decodeURIComponent(path.slice('/blob/'.length));
+      if (!/^[0-9a-f]{64}$/.test(hash)) return json(route, 400, { error: 'bad_hash' });
+      const f = BLOBS[hash];
+      if (!f) return json(route, 404, { error: 'not_found' });
+      return route.fulfill({
+        status: 200,
+        headers: {
+          'content-type': f.type,
+          'content-disposition': f.disposition,
+          'x-content-type-options': 'nosniff',
+          'content-security-policy': "default-src 'none'; sandbox",
+          'cache-control': 'private, no-store',
+        },
+        body: f.body,
+      });
     }
 
     const readMe = /^\/items\/([A-Z]{1,3}-[0-9]{1,12})\/read-me$/.exec(path);
@@ -577,13 +843,140 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
       return found ? json(route, 200, found) : json(route, 404, { error: 'not_found' });
     }
 
+    // the physical OK page (Portal stage 11)
+    const act = /^\/approvals\/([^/]+)\/(open|approve|deny)$/.exec(path);
+    if (path === '/approvals' && req.method() === 'GET') {
+      if (await deny()) return;
+      const r = state.approvals.record;
+      return json(route, 200, {
+        pending: r ? [{ id: r.id, summary: r.summary, agent: r.agent, model: r.model, state: r.state, created_ms: r.created_ms, expires_ms: r.expires_ms }] : [],
+        device: { bound: true, this_device: state.approvals.thisDevice },
+      });
+    }
+    if (act && req.method() === 'POST') {
+      if (await deny()) return;
+      const a = state.approvals;
+      const [, id, what] = act;
+      if (!a.thisDevice) return json(route, 403, { error: 'not_approval_device' });
+      if (!a.record || a.record.id !== id) return json(route, 404, { error: 'not_found' });
+      if (what === 'open') {
+        if (a.record.state !== 'pending' && a.record.state !== 'opened') {
+          return json(route, 409, { error: 'wrong_state', state: a.record.state });
+        }
+        a.record.state = 'opened';
+        a.challenge = {
+          approve: b64(`synthetic-approve-${id}-0123456789abcdef`),
+          deny: b64(`synthetic-deny-${id}-0123456789abcdef`),
+        };
+        const opts = (challenge: string) => ({
+          challenge_id: id,
+          publicKey: {
+            challenge,
+            rpId: RP_ID,
+            timeout: 120_000,
+            userVerification: 'required',
+            allowCredentials: a.allow.map((c) => ({ type: 'public-key', id: c })),
+          },
+        });
+        return json(route, 200, { ok: true, approval: a.record, approve: opts(a.challenge.approve), deny: opts(a.challenge.deny) });
+      }
+      // approve or deny: the answer must be over that decision's own challenge
+      const x = (body as unknown as { assertion?: Record<string, string> }).assertion ?? {};
+      let why = '';
+      if (a.record.state !== 'opened') why = 'wrong_state';
+      else if (x.challenge_id !== id) why = 'bad_request';
+      else {
+        const cd = clientData(x.client_data_json ?? '');
+        const want = what === 'approve' ? a.challenge?.approve : a.challenge?.deny;
+        if (cd.type !== 'webauthn.get') why = 'wrong_type';
+        else if (cd.challenge !== want) why = 'wrong_challenge';
+        else if (!cd.origin.startsWith('http://localhost')) why = 'wrong_origin';
+        else if (!x.signature || !x.authenticator_data || !x.credential_id) why = 'no_signature';
+      }
+      a.decided.push({ which: what ?? '', ok: why === '', why });
+      if (why === 'wrong_state') return json(route, 409, { error: 'wrong_state', state: a.record.state });
+      if (why) return json(route, 401, { error: 'failed' });
+      a.record.state = what === 'approve' ? 'approved' : 'denied';
+      const done = a.record.state;
+      a.record = null;
+      return json(route, 200, { ok: true, state: done, usable_until_ms: what === 'approve' ? 1_760_000_300_000 : null });
+    }
+
     switch (`${req.method()} ${path}`) {
       case 'GET /registry':
         if (await deny()) return;
         return json(route, state.registryStatus, state.registry);
+      case 'GET /smart':
+        if (await deny()) return;
+        if (state.smartFail) return json(route, state.smartFail, { error: 'unavailable' });
+        return json(route, 200, { filters: state.smart.filters });
+      case 'POST /command': {
+        if (await deny()) return;
+        const env = body as unknown as { mode: string; ops?: Record<string, unknown>[]; plan_id?: string };
+        state.commands.push(env as Record<string, unknown>);
+        if (env.mode === 'plan') {
+          if (state.planRefuse) return json(route, state.planRefuse.status, { error: state.planRefuse.error, problems: [] });
+          const ops = env.ops ?? [];
+          const preview: unknown[] = [];
+          for (const [i, op] of ops.entries()) {
+            if (op.op === 'undo') {
+              preview.push({ i, op: 'undo', receipt: op.receipt });
+              continue;
+            }
+            const it = state.items.find((x) => x.id === op.id);
+            if (!it) return json(route, 404, { error: 'not_found' });
+            if (op.expected_version !== it.v) return json(route, 409, { error: 'conflict', problems: [] });
+            const set = op.set as Record<string, string>;
+            preview.push({
+              i,
+              op: 'update',
+              id: it.id,
+              changes: Object.entries(set).map(([field, to]) => ({ field, from: (it as unknown as Record<string, unknown>)[field] ?? null, to })),
+            });
+          }
+          const id = `pl-${state.plans.size + 1}`;
+          state.plans.set(id, ops);
+          return json(route, 200, { ok: true, plan_id: id, expires_in_s: 900, digest: 'd', counts: { update: ops.length }, preview, warnings: [] });
+        }
+        const ops = state.plans.get(env.plan_id ?? '');
+        if (!ops) return json(route, 404, { error: 'plan_not_found' });
+        const rc = `rc-${state.receipts.size + 1}`;
+        const was: { id: string; field: string; was: unknown }[] = [];
+        for (const op of ops) {
+          if (op.op === 'undo') {
+            for (const w of state.receipts.get(op.receipt as string) ?? []) {
+              const it = state.items.find((x) => x.id === w.id);
+              if (it) (it as unknown as Record<string, unknown>)[w.field] = w.was;
+              if (it) {
+                state.head += 1;
+                it.seq = state.head;
+              }
+            }
+            continue;
+          }
+          const it = state.items.find((x) => x.id === op.id);
+          if (!it) continue;
+          for (const [field, to] of Object.entries(op.set as Record<string, string>)) {
+            was.push({ id: it.id, field, was: (it as unknown as Record<string, unknown>)[field] });
+            (it as unknown as Record<string, unknown>)[field] = to;
+          }
+          state.head += 1;
+          it.seq = state.head;
+          it.v = `v:${Number(it.v.slice(2)) + 1}`;
+        }
+        state.receipts.set(rc, was);
+        return json(route, 200, { ok: true, applied: ops.length, created: [], warnings: [], receipt: rc });
+      }
       case 'GET /tiles':
         if (await deny()) return;
         return json(route, state.tilesStatus, state.tiles);
+      case 'GET /work':
+        if (await deny()) return;
+        if (state.work.fail) return json(route, 500, { error: 'internal' });
+        return json(route, 200, state.work.body);
+      case 'GET /loops':
+        if (await deny()) return;
+        return json(route, state.loopsStatus, state.loops);
       case 'GET /github':
         if (await deny()) return;
         return json(route, state.githubStatus, state.github);
@@ -717,6 +1110,7 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
       case 'GET /home/health':
       case 'POST /home/caught-up': {
         if (await deny()) return;
+        if (state.home.gate) await state.home.gate;
         if (state.home.fail) return json(route, 500, { error: 'internal' });
         if (path === '/home/health') return json(route, 200, state.home.health);
         if (path === '/home/digest') {

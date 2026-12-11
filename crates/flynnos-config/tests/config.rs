@@ -769,6 +769,14 @@ id = "power"
 label = "Power"
 entities = ["sensor.battery_percent", "sensor.solar_power"]
 
+[ha_registry]
+enabled = false
+host = "ha.example"
+port = 80
+token_file = "/etc/flynnos-test/ha-registry-token"
+places = true
+every_min = 360
+
 [sextant]
 gate = "warn"
 stale_after_min = 240
@@ -794,6 +802,10 @@ desk-a = ["all", "pm"]
 [custody]
 origin = "log.example/disc"
 checkpoint_every = 500
+
+[notify]
+ha_service = "notify.mobile_app_example_phone"
+ha_event_entity = "event.example_flynnos_alert"
 
 [up]
 interval_s = 40
@@ -828,9 +840,11 @@ const ALL_TOP: &[&str] = &[
     "ha_export",
     "ci_mqtt",
     "ha_read",
+    "ha_registry",
     "sextant",
     "records",
     "custody",
+    "notify",
     "up",
     "target",
     "device",
@@ -849,10 +863,12 @@ const SHOWN: &[&str] = &[
     "[service.ci_mqtt]",
     "[service.ha_read]",
     "[[service.ha_read.tile]]",
+    "[service.ha_registry]",
     "[service.sextant]",
     "[service.sextant.ssh_keys]",
     "[service.records]",
     "[service.custody]",
+    "[service.notify]",
     "[service.up]",
     "[[service.target]]",
     "[[device]]",

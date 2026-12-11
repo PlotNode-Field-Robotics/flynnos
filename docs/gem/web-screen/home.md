@@ -76,18 +76,28 @@ All need a signed-in session (an agent token is refused), like every route but h
 
 The mark is a TRON setting (`portal_seen`), written as one recorded change with who, when and why, moved only forward, and rebuilt from the ledger when the daemon opens, so backups and a restore keep it. It holds a ledger position and a time, never item data.
 
-Not here yet: power tiles (FT-54).
+## Home tiles (widgets)
 
-## Home Assistant tiles
+At the top of Home sits a row of small tiles. **All are off until Flynn turns them on** (More, Home tiles), per device. With none on, Home shows one quiet line, "No tiles are on.", and a **Choose tiles** button (44 px) that opens More.
 
-At the top of Home sits a row of small tiles, one per `[[ha_read.tile]]` in the daemon's config. Each lists a few named facts (battery percent, solar watts, generator state and the like) that ARCADE reads from Home Assistant and the Portal draws itself. Only the entities you listed ever appear, and only as outside data (a note under the row says so).
+The named set: **Power**, **ARCADE**, **HA**, **Pi 5**, **S.A.W.**, **Media server** and **Portal health**. Each is one or two quick facts and a word, drawn by the Portal from what ARCADE already knows:
 
-- Nothing is set up: one quiet line, "No Home Assistant tiles are set up."
+- **ARCADE**: the machine's own word from the health strip (Up, Needs a look, Stale, No readings yet) and its first reason or how old the reading is.
+- **Portal health**: whether the door answers, and the daemon's own version.
+- **HA**: the link between ARCADE and Home Assistant: Up, Connecting, Not answering (with when it was last heard), or Not set up.
+- **Power**, **Pi 5**, **S.A.W.**, **Media server**: the facts of the `[[ha_read.tile]]` whose id is `power`, `pi5`, `saw` or `media`. Any other configured Home Assistant tile is also offered in the list under its own label. A tile the daemon has not set up says "Not set up" and shows no value; it never borrows a number.
+
+Home Assistant tiles (entities that ARCADE reads and the Portal draws itself, F-073; only the entities you listed ever appear, as outside data):
+
+- Nothing is set up: one quiet line, "No Home Assistant tiles are set up.", and each chosen tile says Not set up.
+- The server cannot be asked at all: each Home Assistant tile says "Not available" (never "Not set up"). The ARCADE tile goes grey and say "Old." when health cannot be read again.
 - Fresh: a green edge and the real value with its unit.
 - Home Assistant is down or silent: the tile goes grey, keeps the last value, says "Old. Last heard 10 min ago", and a line above explains.
 - Home Assistant says unavailable or unknown, or nothing has arrived yet: the tile says Unavailable, Unknown or "No value yet". Never a made-up number.
 - The Portal cannot reach ARCADE: every tile is grey and the line says how long ago the last values were true, with a **Try again** button (44 px, touch first).
 
-The row asks ARCADE (`GET /api/v1/tiles`, signed in only) every 10 seconds while Home is on screen. It never writes anything and has no controls other than Try again.
+The page asks ARCADE (`GET /api/v1/tiles`, signed in only) every 10 seconds while Home is on screen, and the health strip as above; the browser never talks to Home Assistant and holds no Home Assistant credential. The row never writes anything.
 
-Why: a dashboard that shows made-up data is worse than an empty one (RL-16). The tiles are the glance version of the Home Assistant data, in the Portal's own look and under its sign-in (F-073).
+Phone (390 px) and desktop (1440 px): the tiles wrap into a grid, with no sideways scroll.
+
+Why: a dashboard that shows made-up data is worse than an empty one (RL-16). The tiles are the glance version of the data, in the Portal's own look and under its sign-in (F-073); they stay off until Flynn wants them (FT-54).

@@ -14,6 +14,7 @@ const VIEWS = [
   ['more', '/more'],
   ['security', '/security'],
   ['changes', '/changes'],
+  ['index', '/index'],
 ] as const;
 
 /**

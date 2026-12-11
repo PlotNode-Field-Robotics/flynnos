@@ -663,7 +663,10 @@ mod tests {
         assert_eq!(err.code, "too_late");
         // and TRON itself refuses it the same way
         let ops = json!([{"op": "undo", "receipt": format!("rc-{rc}")}]);
-        assert!(t.run(&flynn(), &ops, "undo-flynn-0002").is_err());
+        let e = t.run(&flynn(), &ops, "undo-flynn-0002").unwrap_err();
+        assert!(e.starts_with("plan refused"), "{e}");
+        assert!(e.contains("illegal_state"), "{e}");
+        assert!(e.contains("undo works for 15 minutes"), "{e}");
     }
 
     #[test]
@@ -690,7 +693,11 @@ mod tests {
             .check_as(&flynn(), &format!("rc-{rc}"), &now_v)
             .unwrap();
         let ops = json!([{"op": "undo", "receipt": format!("rc-{rc}")}]);
-        assert!(t.run(&flynn(), &ops, "undo-flynn-0003").is_err());
+        let e = t.run(&flynn(), &ops, "undo-flynn-0003").unwrap_err();
+        assert!(e.starts_with("plan refused"), "{e}");
+        assert!(e.contains("code: \"conflict\""), "{e}");
+        assert!(e.contains("status"), "{e}");
+        assert!(e.contains("nothing was undone"), "{e}");
     }
 
     #[test]

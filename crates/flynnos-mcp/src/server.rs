@@ -411,7 +411,7 @@ where
                     return Err(ErrorData::invalid_request(e, None));
                 }
                 return if uri == crate::apps::COCKPIT_URI {
-                    let portal = crate::apps::portal_origin();
+                    let portal = core.brief_cfg.portal_origin.clone();
                     Ok(ReadResourceResult::new(vec![crate::apps::read(portal.as_deref())]).into())
                 } else {
                     Err(ErrorData::resource_not_found(

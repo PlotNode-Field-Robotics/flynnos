@@ -643,6 +643,22 @@ where
             .get("cost_hint")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        // "Show me" (FT-283): one item id, never a registry or a list
+        let show = args.get("show").and_then(Value::as_bool).unwrap_or(false);
+        if show {
+            let ids = args["ids"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            if ids.len() != 1 || ids[0].as_str().is_some_and(|i| i.starts_with('@')) {
+                return error(
+                    "invalid_argument",
+                    "show puts one item on Flynn's screen: give exactly one item id",
+                    json!({}),
+                    &[aerr(
+                        "/show",
+                        "use show with a single item id, not a list or an @registry",
+                    )],
+                );
+            }
+        }
         // Item ids, or registry ids (`@system`), in the order asked.
         enum Target {
             Item(u64),
@@ -763,7 +779,12 @@ where
                             let mut j = self.item_json(v, it, view, &sel, now);
                             // who wrote the item's text (FT-168): computed, never stored
                             j["prov"] = json!(self.item_prov(v, it));
-                            (id_str(self, v, *id), j)
+                            let label = id_str(self, v, *id);
+                            // permanent Portal address (FT-284), only when configured
+                            if let Some(u) = self.portal_url(&label) {
+                                j["url"] = json!(u);
+                            }
+                            (label, j)
                         }
                     },
                 };
@@ -805,6 +826,31 @@ where
                 json!({"not_found": out["not_found"]}),
                 &[],
             );
+        }
+        let mut out = out;
+        if show && let Some(it) = out["items"].as_array().and_then(|l| l.first()) {
+            let id = it["id"].as_str().unwrap_or_default().to_owned();
+            let label = ["subject", "title", "name"]
+                .iter()
+                .find_map(|k| it["fields"][k].as_str())
+                .unwrap_or_default()
+                .to_owned();
+            let (agent, session) = who
+                .actor
+                .as_ref()
+                .map(|a| (a.agent.as_str(), a.session.as_str()))
+                .unwrap_or(("", ""));
+            out["show"] = match self
+                .show
+                .as_ref()
+                .map(|d| d.request(&id, &label, agent, session))
+            {
+                Some(crate::show::Outcome::Sent { path }) => json!({"sent": true, "path": path}),
+                Some(crate::show::Outcome::Skipped { why }) => json!({"sent": false, "note": why}),
+                None => {
+                    json!({"sent": false, "note": "this server has no Portal beside it; nothing was sent"})
+                }
+            };
         }
         let mut r = read_ok(out);
         crate::blobs::add_resource_links(&mut r);
