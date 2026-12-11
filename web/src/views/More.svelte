@@ -58,6 +58,10 @@
       </button>
     </li>
     <li>
+      <button type="button" onclick={() => navigate('changes')}>
+        <span>Recent changes</span>
+        <span class="hint">Who changed what, and undo a change</span>
+      </button>
       <button type="button" onclick={() => navigate('decisions')}>
         <span>Decisions</span>
         <span class="hint">What Flynn decided, in his words, and what replaced what</span>

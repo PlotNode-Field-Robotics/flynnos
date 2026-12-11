@@ -51,6 +51,9 @@ mod auth_tests;
 mod blob;
 #[cfg(test)]
 mod blob_tests;
+mod changes;
+#[cfg(test)]
+mod changes_tests;
 mod commands;
 mod decisions;
 #[cfg(test)]
@@ -111,6 +114,8 @@ pub use auth::{Audit, AuthError, Clock, ExtDenied, ExtFail, PortalAuth, system_c
 pub use blob::{
     BlobAnswer, BlobFile, BlobSource, MAX_BLOB_BYTES, MAX_BLOB_STREAMS, markup_name, served_type,
 };
+pub use changes::MAX_REASON_CHARS as MAX_CHANGE_REASON_CHARS;
+pub use changes::{ChangeRefusal, ChangeSource, DEFAULT_REASON};
 pub use commands::{CommandReply, Commands, NoCommands, OwnerPlanned};
 pub use decisions::{DecisionQuery, DecisionSource};
 pub use envelope::{CommandEnvelope, EnvelopeError, Mode};

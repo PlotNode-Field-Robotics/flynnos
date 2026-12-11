@@ -67,6 +67,7 @@ pub const REFUSED: &[(&str, &str)] = &[
         "the all-screens page: a tap sets this device's start page",
     ),
     ("/review", "confirming, rejecting and undoing act on a tap"),
+    ("/changes", "undo acts on a tap"),
     (
         "/work",
         "not allowed yet: a look-only follow of it has not been decided",

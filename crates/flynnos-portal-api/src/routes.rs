@@ -145,6 +145,8 @@ pub struct ApiState {
     pub(crate) smart: Option<Arc<dyn crate::smart::SmartSource>>,
     /// Where Home's digest and health strip come from (`None`: 501 after the gate).
     pub(crate) home: Option<Arc<dyn crate::home::HomeSource>>,
+    /// The recent change sets behind `/api/v1/changes` (`None`: 501 after the gate).
+    pub(crate) changes: Option<Arc<dyn crate::changes::ChangeSource>>,
     /// The work overview behind `GET /api/v1/work` (`None`: 501 after the gate).
     pub(crate) work: Option<Arc<dyn crate::work::WorkSource>>,
     /// Checkpoints and open loops behind `GET /api/v1/loops` (`None`: 501 after the gate).
@@ -189,6 +191,7 @@ impl ApiState {
             registry: None,
             smart: None,
             home: None,
+            changes: None,
             work: None,
             loops: None,
             decisions: None,
@@ -258,6 +261,12 @@ impl ApiState {
     /// Where `GET /api/v1/home/*` reads Home's data from.
     pub fn with_home(mut self, home: Arc<dyn crate::home::HomeSource>) -> ApiState {
         self.home = Some(home);
+        self
+    }
+
+    /// Where `/api/v1/changes` reads the recent change sets from.
+    pub fn with_changes(mut self, changes: Arc<dyn crate::changes::ChangeSource>) -> ApiState {
+        self.changes = Some(changes);
         self
     }
 
@@ -365,6 +374,9 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/home/digest", any(crate::home::digest))
         .route("/api/v1/home/caught-up", any(crate::home::caught_up))
         .route("/api/v1/home/health", any(crate::home::health))
+        // recent changes and undo by change set (stage 5)
+        .route("/api/v1/changes", any(crate::changes::list))
+        .route("/api/v1/changes/undo", any(crate::changes::undo))
         // the work overview (stage 6): same gate, read only
         .route("/api/v1/work", any(crate::work::work))
         // checkpoints and open loops per project (stage 6): read only

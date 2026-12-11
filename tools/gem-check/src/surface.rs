@@ -539,7 +539,7 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
     (
         "more",
         "/more",
-        "More: Work, this build, install, the way to All screens, Review, Views, Security, Decisions, Loops and GitHub, Home tiles (which tiles Home shows), the start page, and Appearance (theme, text size, motion)",
+        "More: Work, this build, install, the way to All screens, Review, Recent changes, Views, Security, Decisions, Loops and GitHub, Home tiles (which tiles Home shows), the start page, and Appearance (theme, text size, motion)",
     ),
     (
         "review",
@@ -580,6 +580,11 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
         "decisions",
         "/decisions",
         "Decisions: the register, read only, with Flynn's words kept apart from Claude's reading",
+    ),
+    (
+        "changes",
+        "/changes",
+        "Recent changes: who, when and why, with undo by change set inside the window",
     ),
     (
         "github",

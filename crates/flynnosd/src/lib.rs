@@ -33,6 +33,7 @@ pub mod logging;
 pub mod owner;
 pub mod portal;
 pub mod portal_blob;
+pub mod portal_changes;
 pub mod portal_decisions;
 pub mod portal_find;
 pub mod portal_github;

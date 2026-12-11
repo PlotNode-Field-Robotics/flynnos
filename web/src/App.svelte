@@ -27,6 +27,7 @@
     status,
     updateReady,
   } from './lib/status.svelte';
+  import Changes from './views/Changes.svelte';
   import Approve from './views/Approve.svelte';
   import LoadScreen from './lib/LoadScreen.svelte';
   import { boot, startBoot } from './lib/boot.svelte';
@@ -254,6 +255,8 @@
       <More />
     {:else if route.view === 'security'}
       <Security />
+    {:else if route.view === 'changes'}
+      <Changes />
     {:else if route.view === 'work'}
       <Work />
     {:else if route.view === 'loops'}

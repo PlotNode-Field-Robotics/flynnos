@@ -11,6 +11,7 @@ const NAMES = [
   'Assets',
   'More',
   'Security',
+  'Recent changes',
   'Work',
   'Decisions',
   'Checkpoints and open loops',

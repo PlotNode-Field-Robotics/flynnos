@@ -25,6 +25,7 @@
 use crate::daemon::Runtime;
 use crate::logging;
 use crate::portal_blob::StoreBlob;
+use crate::portal_changes::StoreChanges;
 use crate::portal_decisions::StoreDecisions;
 use crate::portal_find::{StoreIndex, refusal_reply};
 use crate::portal_home::StoreHome;
@@ -499,6 +500,8 @@ pub fn start(
             }))
             // the compact item index for the browser (stage 4)
             .with_index(Arc::new(StoreIndex::new(rt.tron.reader())))
+            // recent changes and undo by change set (stage 5)
+            .with_changes(Arc::new(StoreChanges::new(Arc::clone(&rt.tron))))
             // the work overview (stage 6): one index over the ledger
             .with_work(Arc::new(StoreWork::new(rt.tron.reader())))
             // checkpoints and open loops per project (stage 6)

@@ -179,6 +179,27 @@ fn showable<'a>(spec: &'a KindSpec, name: &str) -> Option<&'a flynnos_items::sch
     spec.field(name).filter(|f| !holds_sensitive(&f.ty))
 }
 
+/// May the reasons given for this change of an item be shown? The one rule
+/// for every Portal screen that shows a reason (the item page's history and
+/// Recent changes): a reason is free text and may quote a value, so only when
+/// everything the change touched is a plain, known field. A kind change, a
+/// link record or anything else unknown says no.
+pub(crate) fn reasons_may_show(spec: Option<&KindSpec>, ev: &Event) -> bool {
+    let Some(spec) = spec else { return false };
+    match ev {
+        Event::Created { .. }
+        | Event::Moved { .. }
+        | Event::Closed { .. }
+        | Event::Reopened { .. } => true,
+        Event::Patched { set, unset, .. } => set
+            .keys()
+            .chain(unset.iter())
+            .all(|k| showable(spec, k).is_some()),
+        Event::Tagged { .. } => showable(spec, "tags").is_some(),
+        _ => false,
+    }
+}
+
 fn clip_value(v: &Value) -> Value {
     match v {
         Value::String(s) => Value::String(clip(s, MAX_TEXT)),
@@ -376,27 +397,22 @@ fn history_of(
     for h in it.history.iter().rev() {
         // A reason is free text and may quote what it was about, so it is
         // sent only when everything the change touched is plain.
-        let mut reasons_ok = true;
+        let reasons_ok = reasons_may_show(spec, &h.ev);
         let (what, fields): (&str, Vec<String>) = match &h.ev {
             Event::Created { .. } => ("created", Vec::new()),
             Event::Patched { set, unset, .. } => {
                 let touched: Vec<&String> = set.keys().chain(unset.iter()).collect();
                 let plain = plain_names(spec, touched.iter().copied());
-                reasons_ok = plain.len() == touched.len();
                 ("changed", plain)
             }
             Event::Moved { .. } => ("moved", Vec::new()),
             Event::Tagged { .. } => {
                 let plain = plain_names(spec, ["tags".to_string()].iter());
-                reasons_ok = !plain.is_empty();
                 ("tagged", plain)
             }
             Event::Closed { .. } => ("closed", Vec::new()),
             Event::Reopened { .. } => ("reopened", Vec::new()),
-            Event::KindChanged { .. } => {
-                reasons_ok = false;
-                ("kind_changed", Vec::new())
-            }
+            Event::KindChanged { .. } => ("kind_changed", Vec::new()),
             // claims, comments, link records and the rest are bookkeeping
             _ => continue,
         };
