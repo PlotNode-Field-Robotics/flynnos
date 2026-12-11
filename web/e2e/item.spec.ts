@@ -329,6 +329,8 @@ test('a version conflict reloads the ticket, says so in one line and keeps what 
   await expect(note).toHaveAttribute('data-state', 'conflict');
   await expect(note).toContainText('Someone else changed this ticket');
   await expect(note).toContainText('nothing of yours was saved');
+  // the other writer's value is named, so saving again is not a blind overwrite
+  await expect(note).toContainText('Now: Replace the synthetic porch light (newer)');
   // the page shows the newer version; what was typed is still in the box
   await expect(main.getByText('v:5', { exact: true })).toBeVisible();
   await expect(main.getByRole('textbox', { name: 'Title' })).toHaveValue('Replace the porch light today');

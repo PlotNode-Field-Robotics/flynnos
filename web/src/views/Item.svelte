@@ -35,6 +35,7 @@
     type ItemAttachment,
     type ItemResponse,
   } from '../lib/item';
+  import { newKey } from '../lib/bulk';
   import { fetchRegistry, savedRegistry, type FieldDef } from '../lib/registry';
   import { hrefFor, itemHref, linkClick, openItem, route } from '../lib/router.svelte';
   import { status } from '../lib/status.svelte';
@@ -147,6 +148,8 @@
   let note = $state<Note | null>(null);
   const saving = $derived(note?.state === 'saving');
   let commentDraft = $state('');
+  /** One key per comment text until it is added, so a retry after a lost reply cannot add it twice. */
+  let commentKey: { text: string; key: string } | null = null;
 
   const label = (name: string): string => {
     const s = name.replace(/_/g, ' ');
@@ -221,19 +224,22 @@
     note = { where: e.name, state: 'saving', text: 'Saving' };
     try {
       await saveOp(op, `edited ${e.name} on the ticket page`);
-      await reload(item.id);
+      const fresh = await reload(item.id);
       editing = null;
-      note = { where: e.name, state: 'saved', text: 'Saved.' };
+      note = { where: e.name, state: 'saved', text: fresh ? 'Saved.' : 'Saved. Reload to see it.' };
     } catch (err) {
       if (isConflict(err)) {
         // keep what was typed: the editor stays open, now pinned to the fresh version
         const fresh = await reload(item.id);
+        // say what the other writer left, so a second save is not a blind overwrite
+        let now = '';
         if (fresh && editing) {
           const f = fresh.fields.find((x) => x.name === e.name);
-          const now = e.name === headField ? (fresh.title ?? draftOf(f)) : draftOf(f);
+          now = e.name === headField ? (fresh.title ?? draftOf(f)) : draftOf(f);
           editing = { ...editing, v: fresh.v, before: now };
         }
-        note = { where: e.name, state: 'conflict', text: `${CONFLICT} Your text is still in the box: save again to write it.` };
+        const shownNow = !fresh ? 'Reload to see it.' : now === '' ? 'Now: (not set).' : `Now: ${now.length > 200 ? `${now.slice(0, 200)}…` : now}`;
+        note = { where: e.name, state: 'conflict', text: `${CONFLICT} ${shownNow} Your text is still in the box: save again to write it.` };
       } else {
         note = { where: e.name, state: 'failed', text: failText(err) };
       }
@@ -247,8 +253,9 @@
     note = { where: 'close', state: 'saving', text: closing ? 'Closing' : 'Reopening' };
     try {
       await saveOp(op, closing ? 'closed on the ticket page' : 'reopened on the ticket page');
-      await reload(item.id);
-      note = { where: 'close', state: 'saved', text: closing ? 'Closed.' : 'Reopened.' };
+      const fresh = await reload(item.id);
+      const done = closing ? 'Closed.' : 'Reopened.';
+      note = { where: 'close', state: 'saved', text: fresh ? done : `${done} Reload to see it.` };
     } catch (err) {
       if (isConflict(err)) {
         await reload(item.id);
@@ -265,10 +272,12 @@
     if (!item || !text || saving) return;
     note = { where: 'comment', state: 'saving', text: 'Adding' };
     try {
-      await addComment(item.id, text);
+      if (commentKey?.text !== text) commentKey = { text, key: newKey() };
+      await addComment(item.id, text, commentKey.key);
+      commentKey = null;
       commentDraft = '';
-      await reload(item.id);
-      note = { where: 'comment', state: 'saved', text: 'Comment added.' };
+      const fresh = await reload(item.id);
+      note = { where: 'comment', state: 'saved', text: fresh ? 'Comment added.' : 'Comment added. Reload to see it.' };
     } catch (err) {
       // the text stays in the box
       note = { where: 'comment', state: 'failed', text: failText(err) };

@@ -5,7 +5,7 @@
 // its own append-only write (never versioned), so it is applied at once.
 
 import { ApiFailure, postJson } from './api';
-import { apply, newKey, plan } from './bulk';
+import { apply, plan } from './bulk';
 import type { ItemField, ItemResponse } from './item';
 import type { FieldDef } from './registry';
 import type { CommandEnvelope } from './types';
@@ -87,9 +87,13 @@ export async function saveOp(op: Record<string, unknown>, reason: string): Promi
   return apply(p.planId, reason);
 }
 
-/** Add a comment: one append-only write, applied at once. */
-export async function addComment(id: string, body: string): Promise<void> {
-  const env: CommandEnvelope = { v: 1, mode: 'apply', ops: [{ op: 'comment', id, body }], idempotency_key: newKey() };
+/**
+ * Add a comment: one append-only write, applied at once. The caller keeps
+ * `key` for the same text until it succeeds: a retry after a lost reply is
+ * then a replay, never a second comment.
+ */
+export async function addComment(id: string, body: string, key: string): Promise<void> {
+  const env: CommandEnvelope = { v: 1, mode: 'apply', ops: [{ op: 'comment', id, body }], idempotency_key: key };
   await postJson<unknown>('/command', env);
 }
 
