@@ -7,7 +7,7 @@ spec_hash: 4ae8eb9efc16c19e
 
 # work
 
-Where are we, without opening Claude: `/work` (More, then Work). It is one index over the ledger, not a copy of it, and it only reads.
+Where are we, without opening Claude: `/work` (All screens, then Work). It is one index over the ledger, not a copy of it, and it only reads.
 
 - **Working now:** each live hold with who has it (the agent and its session), the items it holds and how long the hold lasts. A hold's secret is never sent.
 - **Waiting on Flynn:** the things only you can answer or decide.

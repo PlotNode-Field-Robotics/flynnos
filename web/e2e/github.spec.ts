@@ -56,7 +56,7 @@ test('not set up: it says so and shows nothing else', async ({ page }) => {
   await expect(page.locator('[data-repo]')).toHaveCount(0);
 });
 
-test('it is reached from More with one entry', async ({ page }) => {
+test('it is reached from All screens with one entry', async ({ page }) => {
   await openShell(page, '/more', { github: fresh });
   await expect(page.getByRole('button', { name: /^GitHub/ })).toHaveCount(1);
   await page.getByRole('button', { name: /^GitHub/ }).click();

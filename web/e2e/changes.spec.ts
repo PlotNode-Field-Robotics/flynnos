@@ -207,7 +207,7 @@ test('a refusal from the server after the window is shown as it is, with no succ
   await expect(page.getByTestId('note')).toHaveText('');
 });
 
-test('with nothing changed it says so, and More links to the page', async ({ page }) => {
+test('with nothing changed it says so, and All screens links to the page', async ({ page }) => {
   await open(page, []);
   await expect(page.getByText('No recent changes')).toBeVisible();
   await page.goto('/more');

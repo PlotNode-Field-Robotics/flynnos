@@ -43,7 +43,7 @@ test('a page address that names nothing says so', async ({ page }) => {
   await expect(page.getByRole('heading', { name: 'No such page' })).toBeVisible();
 });
 
-test('Help is reachable from More', async ({ page }) => {
+test('Help is reachable from All screens', async ({ page }) => {
   await openShell(page, '/more');
   await page.getByRole('button', { name: /^Help/ }).click();
   await expect(page).toHaveURL(/\/help$/);

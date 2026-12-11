@@ -78,7 +78,7 @@ The mark is a TRON setting (`portal_seen`), written as one recorded change with 
 
 ## Home tiles (widgets)
 
-At the top of Home sits a row of small tiles. **All are off until Flynn turns them on** (More, Home tiles), per device. With none on, Home shows one quiet line, "No tiles are on.", and a **Choose tiles** button (44 px) that opens More.
+At the top of Home sits a row of small tiles. **All are off until Flynn turns them on** (Settings, Home tiles), per device. With none on, Home shows one quiet line, "No tiles are on.", and a **Choose tiles** button (44 px) that opens Settings.
 
 The named set: **Power**, **ARCADE**, **HA**, **Pi 5**, **S.A.W.**, **Media server** and **Portal health**. Each is one or two quick facts and a word, drawn by the Portal from what ARCADE already knows:
 

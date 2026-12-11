@@ -108,14 +108,14 @@ test('text is shown as text, never as markup', async ({ page }) => {
   await expect(main.locator('b')).toHaveCount(0);
 });
 
-test('Work is one entry on More, and More stays lit on it', async ({ page }) => {
+test('Work is one entry on All screens, and All screens stays lit on it', async ({ page }) => {
   const state = newState({ signedIn: true });
   await mockApi(page, state);
   await page.goto('/more');
   await page.getByRole('button', { name: /^Work/ }).click();
   await expect(page).toHaveURL(/\/work$/);
   await expect(page.getByRole('heading', { name: 'Work', exact: true })).toBeVisible();
-  await expect(page.locator('nav.sidebar a.active')).toHaveText('More');
+  await expect(page.locator('nav.sidebar a.active')).toHaveText('All screens');
 });
 
 test('the rows are touch targets of at least 44px', async ({ page }) => {

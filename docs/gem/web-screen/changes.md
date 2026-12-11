@@ -7,7 +7,7 @@ spec_hash: 39b5721f4befb31c
 
 # changes
 
-The recent change sets, at `/changes` (More, then Recent changes). A change set is one batch of writes that went in together (one TRON receipt, `rc-12`): an agent's tidy-up of ten tickets is one row, not ten. Each row shows who made it, when, why (the reason recorded with it, or "No reason was recorded"), how many items it touched with a few titles, and what kinds of change it made (update, close, tag).
+The recent change sets, at `/changes` (All screens, then Recent changes). A change set is one batch of writes that went in together (one TRON receipt, `rc-12`): an agent's tidy-up of ten tickets is one row, not ten. Each row shows who made it, when, why (the reason recorded with it, or "No reason was recorded"), how many items it touched with a few titles, and what kinds of change it made (update, close, tag).
 
 Where undo is allowed the row has an **Undo** button and says how long it has left. Where it is not, the row says why in plain words instead of a dead button:
 

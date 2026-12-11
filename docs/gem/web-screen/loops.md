@@ -7,7 +7,7 @@ spec_hash: 553a5ec8a2c4d934
 
 # loops
 
-Where each project stands and what is still owed, at `/loops` (More, then Checkpoints and open loops). Read only: nothing here writes, and a loop is closed or handed back in chat.
+Where each project stands and what is still owed, at `/loops` (All screens, then Checkpoints and open loops). Read only: nothing here writes, and a loop is closed or handed back in chat.
 
 - **Per project:** the latest checkpoint (what was done, decided, what is next, what is blocked, who wrote it and how long ago, and how many it has written in all) and the project's open loops, oldest first. Each loop shows how long it has been open, who owes it, and links to its record. A loop about a step or stage shows under that project, with an "About" link to the item.
 - **No project:** the last group holds loops and a checkpoint that name no project.

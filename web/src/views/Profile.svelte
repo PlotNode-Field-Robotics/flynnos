@@ -1,8 +1,10 @@
 <script lang="ts">
-  // Profile (FT-541): Flynn's own settings on this device: the theme, how
-  // the side menu sits (docked, auto or hidden, like Home Assistant's), and
-  // the way to Security. Every Portal session is Flynn, so the name is his.
-  import { THEMES, appearance, setTheme } from '../lib/appearance.svelte';
+  // Profile (FT-541): Flynn's own look on this device: Appearance (theme,
+  // text size, motion; only here, FT-541 audit), how the side menu sits
+  // (docked, auto or hidden, like Home Assistant's), and the way to Security.
+  // Every other setting is on Settings. Every Portal session is Flynn, so the
+  // name is his.
+  import { MOTIONS, SIZES, THEMES, appearance, setMotion, setSize, setTheme } from '../lib/appearance.svelte';
   import { hrefFor, linkClick } from '../lib/router.svelte';
   import { LAYOUTS, setLayout, shell } from '../lib/shell.svelte';
 </script>
@@ -13,7 +15,7 @@
 
   <section class="sec" aria-labelledby="profile-theme-h">
     <h2 id="profile-theme-h">Theme</h2>
-    <p class="hint">Kept on this device only. Text size and motion are on More, under Appearance.</p>
+    <p class="hint">Kept on this device only. Each device keeps its own.</p>
     <div class="choices themes" role="group" aria-labelledby="profile-theme-h">
       {#each THEMES as t (t.id)}
         <button
@@ -25,6 +27,35 @@
         >
           <span class="name">{t.name}</span>
           <span class="hint">{t.note}</span>
+        </button>
+      {/each}
+    </div>
+  </section>
+
+  <section class="sec" aria-labelledby="profile-size-h">
+    <h2 id="profile-size-h">Text size</h2>
+    <div class="choices" role="group" aria-labelledby="profile-size-h">
+      {#each SIZES as z (z.id)}
+        <button type="button" class="choice size" data-size-choice={z.id} aria-pressed={appearance.size === z.id} onclick={() => setSize(z.id)}>
+          {z.name}
+        </button>
+      {/each}
+    </div>
+    <p class="sample">Sample: the quick brown fox jumps over the lazy dog.</p>
+  </section>
+
+  <section class="sec" aria-labelledby="profile-motion-h">
+    <h2 id="profile-motion-h">Motion</h2>
+    <div class="choices" role="group" aria-labelledby="profile-motion-h">
+      {#each MOTIONS as m (m.id)}
+        <button
+          type="button"
+          class="choice size"
+          data-motion-choice={m.id}
+          aria-pressed={appearance.motion === m.id}
+          onclick={() => setMotion(m.id)}
+        >
+          {m.name}
         </button>
       {/each}
     </div>
@@ -127,6 +158,18 @@
 
   .name {
     font-weight: 600;
+  }
+
+  .size {
+    flex: 0 1 auto;
+    align-items: center;
+    justify-content: center;
+    font-weight: 600;
+  }
+
+  .sample {
+    margin: 0;
+    color: var(--text-dim);
   }
 
   .btn {

@@ -7,7 +7,7 @@ spec_hash: 57822dc2da0650d4
 
 # approve
 
-The physical OK page, at `/approve/<id>`. When an agent wants to change a setting on power equipment (an inverter or a charger), nothing is sent to the device. The change waits here until you approve it on your iPhone with Face ID. The agent gives you the link in the chat, and every open Portal shows **1 thing needs you** at the top while something waits.
+The physical OK page, at `/approve/<id>`. When an agent wants to change a setting on power equipment (an inverter or a charger), nothing is sent to the device. The change waits here until you approve it on your iPhone with Face ID. The agent gives you the link in the chat, and every open Portal lists it under **Notifications** (the bell at the bottom of the side menu, with a count bubble) while it waits; the row opens this page.
 
 - **What will run** is the plan itself: each device, the action, the setting and its old and new value, every argument, and the plan's own reason. The server reads it from the stored plan that your Face ID is bound to, never from the address or the agent's text.
 - **The agent's words** sit beside it: its one-line summary and its safety case (equipment, setting, from, to, why, what could go wrong, how to put it back, sources). If the words and the plan disagree, the plan is what would run: deny it.
@@ -17,6 +17,6 @@ The physical OK page, at `/approve/<id>`. When an agent wants to change a settin
 
 The page runs under its own strict page rules (no service worker, never inside a frame, never cached).
 
-Example: an agent proposes lowering Inverter A's charge current. Your phone shows "1 thing needs you"; you open it, read `charge_current_limit 40 → 30` under What will run, check the agent's case says the same, and tap Approve with Face ID.
+Example: an agent proposes lowering Inverter A's charge current. Your phone's Notifications list shows it; you open the row, read `charge_current_limit 40 → 30` under What will run, check the agent's case says the same, and tap Approve with Face ID.
 
 Why: changes to power equipment can hurt equipment or people, so an agent never makes one on its own. Your Face ID on the phone, bound to the exact change you read, is the only thing that lets it run (RL-60). This is a seatbelt, not a lock: an agent with root on the server could still go around it.

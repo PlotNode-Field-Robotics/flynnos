@@ -7,7 +7,7 @@ spec_hash: f9f3dc768171d40f
 
 # decisions
 
-The decision register, at `/decisions` (More, then Decisions). It is read only: decisions are made in chat, and this screen shows what was written down.
+The decision register, at `/decisions` (All screens, then Decisions). It is read only: decisions are made in chat, and this screen shows what was written down.
 
 - **The list:** every decision with its number, status and date, newest first. A box searches the titles and the text (every word you type must appear), and a status menu narrows it: decided, being discussed, suggested, rejected, withdrawn, recorded earlier, or superseded.
 - **Superseded decisions stay.** One that a later decision replaced is greyed and marked, with a link to what replaced it. Nothing is hidden or deleted.

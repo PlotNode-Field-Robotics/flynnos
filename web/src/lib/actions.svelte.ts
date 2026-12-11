@@ -13,7 +13,7 @@ import { untrack } from 'svelte';
  *   `data-action="<id>"`. Rendered by `<Toolbar ids={[...]}>`, or by a nav link.
  * - `menu`: an entry of the side menu (the drawer on a phone) marked
  *   `data-action="<id>"`; with `via`, a button marked `data-action="<id>"` on
- *   the screen that menu entry opens (one tap further, like More > Security).
+ *   the screen that menu entry opens (one tap further, like All screens > Security).
  * - `palette`: the visible Commands button opens the palette, which lists it.
  *   For rare, screen-wide actions only. The Commands button is hidden for now
  *   (FT-541 audit), so nothing may use this until it is back.

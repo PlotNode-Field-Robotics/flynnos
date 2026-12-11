@@ -7,7 +7,7 @@ spec_hash: 610c0a653d065625
 
 # security
 
-Passkeys, who is signed in, agent tokens and the Chrome extension's tokens, at `/security` (More, then Security). Each list shows names and dates, never a secret.
+Passkeys, who is signed in, agent tokens and the Chrome extension's tokens, at `/security` (All screens, then Security). Each list shows names and dates, never a secret.
 
 - **Passkeys:** each device's passkey with when it was added and last used. **Remove** asks for a fresh Face ID check first. The last passkey cannot be removed (you would be locked out). **Add a passkey** also asks for a fresh check, then makes the new one.
 - **Signed in now:** this device and any others, with when they last did something. **End** signs another device out (no extra check).

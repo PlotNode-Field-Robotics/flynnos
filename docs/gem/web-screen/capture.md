@@ -7,7 +7,7 @@ spec_hash: 13881b28a3e509ad
 
 # capture
 
-Capture a thought: the **+** at the top right of every signed-in screen opens the Capture dialog in the middle of the screen, over a dimmed Portal. One text box, then a choice of where it goes: **Ticket** (an idea in the inbox, through the same capture path and queue as below) and **Note** (shown disabled: "Notes come in stage 4"). The choices come from one small registry (`web/src/lib/capture.svelte.ts`), so a new target is one entry there. **Save** or Enter files it; Shift+Enter is a new line.
+Capture a thought: the **+** at the top right of every signed-in screen opens the Capture dialog in the middle of the screen, over a dimmed Portal. One text box, then a choice of where it goes: **Ticket (idea)** (an idea in the inbox, through the same capture path and queue as below) and **Note** (shown disabled: "Notes come in stage 4"). The choices come from one small registry (`web/src/lib/capture.svelte.ts`), so a new target is one entry there. **Save** or Enter files it; Shift+Enter is a new line.
 
 The Capture page, at `/capture`, still works and holds what waits or was refused (the dialog links to it). One text box and one button, **Capture it** (Enter works too on a keyboard). It never asks what kind of thing it is: the capture goes to the inbox and is filed later. A subject is one line, up to 500 characters.
 

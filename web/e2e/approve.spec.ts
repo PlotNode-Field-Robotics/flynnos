@@ -1,4 +1,4 @@
-import { expect, test } from './fixtures';
+import { expect, openMenu, test } from './fixtures';
 import { APPROVAL_ID, approvalRecord, mockApi, newState } from './mockapi';
 
 // The physical OK page (Portal stage 11) without the passkey step (that is
@@ -10,12 +10,17 @@ import { APPROVAL_ID, approvalRecord, mockApi, newState } from './mockapi';
 
 const PAGE = `/approve/${APPROVAL_ID}`;
 
-test('a waiting approval shows as "1 thing needs you" and links to its page', async ({ page }) => {
+// FT-541 audit (C7): the "1 thing needs you" banner is gone. A waiting
+// approval is a Notifications row that opens this page and counts in the bell's
+// bubble (the row itself is checked in notifications.spec.ts).
+test('a waiting approval is no banner: it counts in the bell', async ({ page }) => {
   await mockApi(page, newState({ signedIn: true, approvals: { ...newState().approvals, record: approvalRecord() } }));
   await page.goto('/');
-  const banner = page.getByRole('link', { name: /1 thing needs you/ });
-  await expect(banner).toBeVisible();
-  await expect(banner).toHaveAttribute('href', PAGE);
+  await expect(page.getByRole('heading', { name: 'Home' })).toBeVisible();
+  await expect(page.getByRole('link', { name: /needs? you/ })).toHaveCount(0);
+  const nav = await openMenu(page);
+  // the stock mock's question and device down, plus this approval
+  await expect(nav.getByTestId('bell-count')).toContainText('3');
 });
 
 test('nothing waiting, no banner (no fake data)', async ({ page }) => {

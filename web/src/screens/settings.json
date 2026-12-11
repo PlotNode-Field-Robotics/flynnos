@@ -3,7 +3,7 @@
   "path": "/settings",
   "order": 85,
   "label": "Settings",
-  "hint": "Profile, security, this build and the side menu",
+  "hint": "Start page, Home tiles, Show me, the side menu, Profile and Security",
   "component": "Settings",
   "show": "refused",
   "menu": {
