@@ -70,8 +70,11 @@ export const DRAWER_BELOW = 870;
 export async function openMenu(page: Page) {
   if ((page.viewportSize()?.width ?? 0) < DRAWER_BELOW) {
     await page.getByRole('button', { name: 'Open menu' }).click();
-    const nav = page.getByRole('dialog', { name: 'Menu' }).getByRole('navigation', { name: 'Main', exact: true });
+    const dialog = page.getByRole('dialog', { name: 'Menu' });
+    const nav = dialog.getByRole('navigation', { name: 'Main', exact: true });
     await expect(nav).toBeVisible();
+    // the drawer slides in: measure it where it stops
+    await dialog.evaluate((el) => Promise.all(el.getAnimations().map((a) => a.finished)));
     return nav;
   }
   const nav = page.getByRole('navigation', { name: 'Main', exact: true });

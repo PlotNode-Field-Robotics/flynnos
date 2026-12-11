@@ -71,7 +71,7 @@
 {#snippet body(drawer: boolean)}
   {@const short = !drawer && rail}
   {#key light.pulse}
-    <span class="edge" class:flash={light.pulse > 0} aria-hidden="true"></span>
+    <span class="edge" data-light-edge class:flash={light.pulse > 0} aria-hidden="true"></span>
   {/key}
   <div class="head">
     {#if drawer}
@@ -108,9 +108,10 @@
     {#each main as entry (entry.key)}{@render link(entry, short)}{/each}
   </ul>
   {#if more.length > 0}
-    <h2 class="group" class:short id={drawer ? 'menu-more-drawer' : 'menu-more'}>
+    <!-- a label, not a heading: the screens own the page's headings -->
+    <p class="group" class:short id={drawer ? 'menu-more-drawer' : 'menu-more'}>
       <span class:sr={short}>More</span>
-    </h2>
+    </p>
     <ul aria-labelledby={drawer ? 'menu-more-drawer' : 'menu-more'}>
       {#each more as entry (entry.key)}{@render link(entry, short)}{/each}
     </ul>

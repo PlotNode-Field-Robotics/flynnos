@@ -46,7 +46,7 @@ test('Tickets, Codex and GEM open the existing screens; Notes says it is coming'
 
 test('the top bar is 56 px, names the screen, and holds Commands', async ({ page }) => {
   await openShell(page, '/search');
-  const bar = page.getByRole('main').locator('header.topbar');
+  const bar = page.locator('header.topbar');
   const box = await bar.boundingBox();
   expect(Math.round(box?.height ?? 0)).toBeGreaterThanOrEqual(56);
   expect(Math.round(box?.height ?? 0)).toBeLessThanOrEqual(58);

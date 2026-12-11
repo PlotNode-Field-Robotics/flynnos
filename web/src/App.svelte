@@ -212,9 +212,9 @@
       <button class="btn btn-primary" type="button" onclick={() => void applyUpdate()}>Reload</button>
     </div>
   {/if}
-  <main id="main" class="main" class:rail={shell.mode === 'rail'}>
+  <div class="frame" class:rail={shell.mode === 'rail'}>
     <TopBar />
-    <div class="content">
+    <main id="main" class="content">
       <div class="top">
         <FollowBar />
       </div>
@@ -237,8 +237,8 @@
           <p>There is no page here. <a href={hrefFor('home')} onclick={(e) => linkClick(e, 'home')}>Go Home</a></p>
         </div>
       {/if}
-    </div>
-  </main>
+    </main>
+  </div>
   <Sheet open={sheet !== null} title={sheetTitle} onclose={closeSheet}>
     {#if sheet}<Details which={sheet} />{/if}
   </Sheet>
@@ -246,7 +246,7 @@
 {/if}
 
 <style>
-  .main {
+  .frame {
     min-height: 100dvh;
   }
 
@@ -308,11 +308,11 @@
 
   /* a big screen: the page sits beside the docked side menu, open or a rail */
   @media (min-width: 870px) {
-    .main {
+    .frame {
       margin-left: var(--side-open);
     }
 
-    .main.rail {
+    .frame.rail {
       margin-left: var(--side-rail);
     }
 
