@@ -82,8 +82,20 @@ export const SCREENS: Screen[] = DEFS.flatMap((d) =>
   d.label !== undefined ? [{ id: d.id, label: d.label, hint: d.hint ?? '', href: d.path }] : [],
 );
 
+/**
+ * A screen reached only preset by a starting query (Views, through Tickets
+ * and Codex): never a place of its own (FT-541 audit), so never a start page.
+ */
+function presetOnly(d: ScreenDef): boolean {
+  const menu = d.menu === undefined ? [] : Array.isArray(d.menu) ? d.menu : [d.menu];
+  return menu.length > 0 && menu.every((m) => !!m.query);
+}
+
+/** The screens a device may open on (Settings, Start page); a saved value outside them counts as Home. */
+export const STARTABLE: Screen[] = SCREENS.filter((s) => !presetOnly(DEFS.find((d) => d.id === s.id)!));
+
 export function isStartable(v: unknown): v is ViewId {
-  return SCREENS.some((s) => s.id === v);
+  return STARTABLE.some((s) => s.id === v);
 }
 
 export function isOpenView(v: ViewId | null): boolean {

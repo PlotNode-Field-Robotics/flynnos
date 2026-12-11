@@ -99,6 +99,9 @@ test('the start page is chosen on this device, opens once per load, and Home sti
   const pick = page.getByRole('combobox', { name: 'Start page' });
   await expect(pick).toHaveValue('home');
   expect((await pick.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(44);
+  // no generic Views: Flynn wants it gone everywhere (FT-541 audit)
+  await expect(pick.locator('option[value="views"]')).toHaveCount(0);
+  await expect(pick.locator('option', { hasText: /^Views$/ })).toHaveCount(0);
   await pick.selectOption('security');
   await expect(pick).toHaveValue('security');
   expect(JSON.parse((await page.evaluate((k) => localStorage.getItem(k), KEY)) ?? '{}').view).toBe('security');
@@ -130,6 +133,7 @@ test('the redirect adds no history entry, and only the bare address is redirecte
 
 for (const [name, value] of [
   ['the old index page', JSON.stringify({ v: 1, view: 'index' })],
+  ['the generic Views screen (only Tickets and Codex open it)', JSON.stringify({ v: 1, view: 'views' })],
   ['a single item', JSON.stringify({ v: 1, view: 'item' })],
   ['an unknown name', JSON.stringify({ v: 1, view: 'nowhere' })],
   ['text that is not JSON', 'not json at all'],
