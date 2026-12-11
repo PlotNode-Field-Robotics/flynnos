@@ -13,6 +13,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  # The merge queue tests the PR on top of the latest main with the same lean
+  # set as a pull request (no arm, no macOS, no webkit), then merges it.
+  merge_group:
   workflow_dispatch:
 
 permissions:
@@ -61,7 +64,7 @@ jobs:
       - name: Which paths changed
         id: diff
         env:
-          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || '' }}
         run: |
           rust=true
           if [ -n "$BASE" ]; then
@@ -99,7 +102,7 @@ jobs:
       matrix:
         # Pull requests run x86_64 only (the aarch64 leg is slower); pushes to
         # main, manual runs and the nightly workflow run both.
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-24.04"]' || '["ubuntu-24.04","ubuntu-24.04-arm"]') }}
+        os: ${{ fromJSON(contains(fromJSON('["pull_request","merge_group"]'), github.event_name) && '["ubuntu-24.04"]' || '["ubuntu-24.04","ubuntu-24.04-arm"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -156,7 +159,7 @@ jobs:
       # runs in this job so it reuses the build above (no second build), and
       # reads only the Linux x86_64 leg. The full audit is nightly.
       - name: GEM check (things added or changed in this PR)
-        if: github.event_name == 'pull_request' && matrix.os == 'ubuntu-24.04'
+        if: ${{ contains(fromJSON('["pull_request","merge_group"]'), github.event_name) && matrix.os == 'ubuntu-24.04' }}
         run: |
           start=$(date +%s)
           git fetch --no-tags --depth=1 origin main:refs/remotes/origin/main
@@ -175,7 +178,7 @@ jobs:
   test-macos:
     name: test (macos-15)
     needs: rust-changes
-    if: ${{ github.event_name != 'pull_request' && needs.rust-changes.outputs.rust == 'true' }}
+    if: ${{ !contains(fromJSON('["pull_request","merge_group"]'), github.event_name) && needs.rust-changes.outputs.rust == 'true' }}
     runs-on: macos-15
     timeout-minutes: 30
     env:
@@ -446,7 +449,7 @@ jobs:
       - name: Which paths changed
         id: diff
         env:
-          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.before }}
         run: |
           web=true
           if [ -n "$BASE" ] && [ "${BASE//0/}" != "" ]; then
@@ -470,7 +473,7 @@ jobs:
       issues: write
     uses: ./.github/workflows/web.yml
     with:
-      full: ${{ github.event_name != 'pull_request' }}
+      full: ${{ !contains(fromJSON('["pull_request","merge_group"]'), github.event_name) }}
 
   # The one check branch protection requires. It fails if any job above
   # failed, was cancelled or was skipped, except the jobs that are allowed to be
@@ -499,7 +502,7 @@ jobs:
             def ok_skip($k; $web; $rust; $ev):
               ($k == "web" and $web == "false")
               or ($k == "test" and $rust == "false")
-              or ($k == "test-macos" and ($rust == "false" or $ev == "pull_request"));
+              or ($k == "test-macos" and ($rust == "false" or $ev == "pull_request" or $ev == "merge_group"));
           '
           if echo "$NEEDS" | jq -e --arg ev "$EVENT" "$ok_skip"'
               .["web-changes"].outputs.web as $web
