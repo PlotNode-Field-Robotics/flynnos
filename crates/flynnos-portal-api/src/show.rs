@@ -26,9 +26,9 @@
 //!
 //! **Lock-step:** the browser checks the same list again before it moves a tab
 //! (`web/src/lib/followAllowed.ts`, `followAllowed`). A test reads that file
-//! and the router's `PATHS` table: a screen added to the router that is
-//! neither allowed here nor listed in [`REFUSED`] fails CI, and so does a
-//! difference between the two lists. The shared case table
+//! and the screen files (`web/src/screens/*.json`, each says `show`): a
+//! screen that is neither allowed here nor listed in [`REFUSED`] fails CI, and
+//! so does a difference between the lists. The shared case table
 //! (`show_cases.json`, beside this file) runs against both.
 
 /// The longest path a show may carry, in bytes.
@@ -41,11 +41,14 @@ pub const MAX_VALUE_BYTES: usize = 64;
 pub const MAX_PARAMS: usize = 8;
 
 /// The screens a show may open, as exact paths. Keep in lock-step with
-/// `FOLLOW_SCREENS` in `web/src/lib/followAllowed.ts` (a test compares them).
+/// `FOLLOW_SCREENS` in `web/src/lib/followAllowed.ts` and with the screen files
+/// that say `"show": "allowed"` (a test compares them).
 pub const SCREENS: &[&str] = &["/", "/search", "/assets", "/github", "/views"];
 
-/// The router's paths a show never opens, and why. Keep in lock-step with
-/// `FOLLOW_REFUSED` in `web/src/lib/followAllowed.ts` (a test compares them).
+/// The router's paths a show never opens, and why. Keep in lock-step with the
+/// screen files that say `"show": "refused"` (a test compares them; the
+/// browser's allowlist needs no copy). Only a new screen that is refused adds
+/// a line here: build.rs and `include!` are forbidden by the one-writer scan.
 pub const REFUSED: &[(&str, &str)] = &[
     ("/signin", "sign-in: a passkey prompt acts on a tap"),
     ("/enrol", "enrol: adds a passkey"),

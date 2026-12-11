@@ -1,0 +1,11 @@
+{
+  "id": "views",
+  "path": "/views",
+  "order": 180,
+  "label": "Views",
+  "hint": "Items of one kind as a list or a table",
+  "component": "Views",
+  "under": "more",
+  "remount_on_show": true,
+  "show": "allowed"
+}

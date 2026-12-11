@@ -1,0 +1,8 @@
+{
+  "id": "ext-authorize",
+  "path": "/ext/authorize",
+  "order": 80,
+  "component": "ExtAuthorize",
+  "open": true,
+  "show": "refused"
+}

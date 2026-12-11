@@ -1,0 +1,7 @@
+{
+  "id": "item",
+  "path": "/i/<id>",
+  "order": 160,
+  "component": "Item",
+  "show": "own-rule"
+}

@@ -1,0 +1,10 @@
+{
+  "id": "review",
+  "path": "/review",
+  "order": 170,
+  "label": "Review",
+  "hint": "Unconfirmed guesses and proposals",
+  "component": "Review",
+  "under": "more",
+  "show": "refused"
+}

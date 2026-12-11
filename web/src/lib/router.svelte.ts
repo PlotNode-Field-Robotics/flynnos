@@ -7,77 +7,45 @@
 export const NAV_VIEWS = ['home', 'search', 'capture', 'assets', 'more'] as const;
 export type NavView = (typeof NAV_VIEWS)[number];
 
-/** Screens reachable without a session: nothing else is. */
-export const OPEN_VIEWS = ['signin', 'enrol', 'ext-authorize'] as const;
-
-export const VIEWS = [
-  ...NAV_VIEWS,
-  ...OPEN_VIEWS,
-  'security',
-  'changes',
-  'work',
-  'decisions',
-  'loops',
-  'github',
-  'help',
-  'item',
-  'review',
-  'views',
-  'approve',
-  'index',
-] as const;
-export type ViewId = (typeof VIEWS)[number];
-
-const PATHS: Record<ViewId, string> = {
-  home: '/',
-  search: '/search',
-  capture: '/capture',
-  assets: '/assets',
-  more: '/more',
-  signin: '/signin',
-  enrol: '/enrol',
-  'ext-authorize': '/ext/authorize',
-  security: '/security',
-  changes: '/changes',
-  work: '/work',
-  loops: '/loops',
-  decisions: '/decisions',
-  github: '/github',
-  help: '/help',
-  item: '/i/<id>',
-  review: '/review',
-  views: '/views',
-  approve: '/approve/<id>',
-  index: '/index',
-};
-
 /**
- * What the index page shows for each screen, or null when the screen is not a
- * place to land (sign-in, an item needs an id, the index itself). A Record over
- * ViewId, so a new screen cannot be added to VIEWS without deciding here.
+ * Every screen is one file in web/src/screens/<id>.json: its address, its
+ * line on the index page, the view that draws it, where the navigation lights
+ * it (`under`), whether it needs no session (`open`), and its "Show me" policy
+ * (`show`: allowed, refused, or own-rule for the pages whose path carries an
+ * id). Adding a screen adds a file there and a view in views/; no shared web
+ * list is edited. `order` sorts the index page. The server's list
+ * (crates/flynnos-portal-api/src/show.rs) is checked against these files by a
+ * test; it can not be built from them (the one-writer scan forbids build.rs).
  */
-const SCREEN_INFO: Record<ViewId, { label: string; hint: string } | null> = {
-  home: { label: 'Home', hint: 'What changed and how things are' },
-  search: { label: 'Search', hint: 'Find items on this device' },
-  capture: { label: 'Capture', hint: 'Write something down, even offline' },
-  assets: { label: 'Assets', hint: 'Your records' },
-  more: { label: 'More', hint: 'Build, install and appearance' },
-  security: { label: 'Security', hint: 'Passkeys, devices, agent tokens' },
-  github: { label: 'GitHub', hint: 'Pull requests, runs and red branches' },
-  views: { label: 'Views', hint: 'Items of one kind as a list or a table' },
-  work: { label: 'Work', hint: 'Who is working on what, what waits on you' },
-  loops: { label: 'Checkpoints and open loops', hint: 'Where each project stands and what is still owed' },
-  decisions: { label: 'Decisions', hint: 'The decision register, read only' },
-  help: { label: 'Help', hint: 'The pages that describe FlynnOS, read here' },
-  changes: { label: 'Recent changes', hint: 'Who changed what, and undo a change' },
-  review: { label: 'Review', hint: 'Unconfirmed guesses and proposals' },
-  'ext-authorize': null,
-  approve: null,
-  signin: null,
-  enrol: null,
-  item: null,
-  index: null,
-};
+export interface ScreenDef {
+  id: string;
+  path: string;
+  order: number;
+  /** Not shown on the index page when absent (sign-in, an item, the index itself). */
+  label?: string;
+  hint?: string;
+  /** The file in views/ (without .svelte) that draws it. */
+  component: string;
+  /** The navigation place that stays lit while this screen is open. */
+  under?: string;
+  /** Reachable without a session. */
+  open?: boolean;
+  /** Draw the view again when a "Show me" moves this tab. */
+  remount_on_show?: boolean;
+  show: 'allowed' | 'refused' | 'own-rule';
+}
+
+const DEFS: ScreenDef[] = Object.values(
+  import.meta.glob<ScreenDef>('../screens/*.json', { eager: true, import: 'default' }),
+).sort((a, b) => a.order - b.order);
+
+/** The id of a screen (a file name in web/src/screens). */
+export type ViewId = string;
+
+/** The definition of a screen, or undefined. */
+export function screenOf(id: string | null): ScreenDef | undefined {
+  return DEFS.find((d) => d.id === id);
+}
 
 export interface Screen {
   id: ViewId;
@@ -86,18 +54,17 @@ export interface Screen {
   href: string;
 }
 
-/** Every screen worth landing on, in the router's own order. */
-export const SCREENS: Screen[] = VIEWS.flatMap((id) => {
-  const info = SCREEN_INFO[id];
-  return info ? [{ id, ...info, href: PATHS[id] }] : [];
-});
+/** Every screen worth landing on, in the files' `order`. */
+export const SCREENS: Screen[] = DEFS.flatMap((d) =>
+  d.label !== undefined ? [{ id: d.id, label: d.label, hint: d.hint ?? '', href: d.path }] : [],
+);
 
 export function isStartable(v: unknown): v is ViewId {
   return SCREENS.some((s) => s.id === v);
 }
 
 export function isOpenView(v: ViewId | null): boolean {
-  return v === 'signin' || v === 'enrol' || v === 'ext-authorize';
+  return screenOf(v)?.open === true;
 }
 
 /** The one shape of a stable item address: /i/FT-21 (the id as the server shows it). */
@@ -136,8 +103,7 @@ export function approvalIdOf(pathname: string): string | null {
 function viewOf(pathname: string): ViewId | null {
   if (pathname.startsWith('/i/')) return 'item';
   if (pathname.startsWith('/approve/')) return 'approve';
-  for (const v of VIEWS) if (PATHS[v] === pathname) return v;
-  return null;
+  return DEFS.find((d) => d.path === pathname)?.id ?? null;
 }
 
 function read() {
@@ -172,7 +138,10 @@ function sync() {
 }
 
 export function hrefFor(view: ViewId, sheet: string | null = null, id: string | null = null): string {
-  return PATHS[view] + (sheet ? `?sheet=${sheet}` : id ? `?id=${id}` : '');
+  const d = screenOf(view);
+  // ViewId is a plain string: a mistyped id fails loudly, never a silent link to Home
+  if (!d) throw new Error(`no screen file for ${JSON.stringify(view)} in web/src/screens`);
+  return d.path + (sheet ? `?sheet=${sheet}` : id ? `?id=${id}` : '');
 }
 
 /** The permanent address of an item. */

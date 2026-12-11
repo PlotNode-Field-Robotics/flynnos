@@ -162,24 +162,67 @@ fn views_query_limits_hold_at_the_edge() {
     assert_eq!(check(&format!("{edge}c")), Err(Refusal::TooLong));
 }
 
-/// `id: '/path'` pairs from the router's `PATHS` table (as
-/// tools/gem-check/tests/web_screens.rs reads it).
-fn router_paths() -> Vec<(String, String)> {
-    let src = read("../../web/src/lib/router.svelte.ts");
-    let table = src
-        .split("const PATHS")
-        .nth(1)
-        .and_then(|t| t.split("};").next())
-        .expect("router.svelte.ts has a PATHS table");
-    let rows: Vec<(String, String)> = table
-        .lines()
-        .filter_map(|l| {
-            let (id, path) = l.trim().trim_end_matches(',').split_once(": '")?;
-            Some((id.to_string(), path.trim_end_matches('\'').to_string()))
+/// `id`, path and `show` of every screen file (`web/src/screens/*.json`).
+fn screen_files() -> Vec<(String, String, String)> {
+    let dir = format!("{}/../../web/src/screens", env!("CARGO_MANIFEST_DIR"));
+    let mut rows: Vec<(String, String, String)> = std::fs::read_dir(&dir)
+        .expect("the screen files are in the repo")
+        .filter_map(|e| {
+            let p = e.expect("a readable screen dir").path();
+            if p.extension()? != "json" {
+                return None;
+            }
+            // a screen file that does not parse, or lacks a field, fails here:
+            // skipping it would let a screen escape the checks below
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap())
+                .unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+            let s = |k: &str| {
+                v[k].as_str()
+                    .unwrap_or_else(|| panic!("{} has no string {k:?}", p.display()))
+                    .to_string()
+            };
+            let show = s("show");
+            assert!(
+                ["allowed", "refused", "own-rule"].contains(&show.as_str()),
+                "{}: show is {show:?}, not allowed, refused or own-rule",
+                p.display()
+            );
+            Some((s("id"), s("path"), show))
         })
         .collect();
+    rows.sort();
     assert!(rows.len() >= 10, "{rows:?}");
     rows
+}
+
+fn router_paths() -> Vec<(String, String)> {
+    screen_files()
+        .into_iter()
+        .map(|(id, path, _)| (id, path))
+        .collect()
+}
+
+#[test]
+fn the_screen_files_and_the_allowlist_agree() {
+    // `allowed` in a screen file is exactly the allowlist, and `refused` is
+    // exactly REFUSED (kept by hand in show.rs); own-rule paths carry an id
+    let files = screen_files();
+    let of = |kind: &str| -> Vec<&str> {
+        let mut v: Vec<&str> = files
+            .iter()
+            .filter(|(_, _, s)| s == kind)
+            .map(|(_, p, _)| p.as_str())
+            .collect();
+        v.sort_unstable();
+        v
+    };
+    let mut allowed: Vec<&str> = SCREENS.to_vec();
+    allowed.sort_unstable();
+    assert_eq!(of("allowed"), allowed);
+    let mut refused: Vec<&str> = REFUSED.iter().map(|(p, _)| *p).collect();
+    refused.sort_unstable();
+    assert_eq!(of("refused"), refused);
+    assert_eq!(of("own-rule"), ["/approve/<id>", "/i/<id>"]);
 }
 
 #[test]
@@ -261,9 +304,7 @@ fn ts_number(src: &str, name: &str) -> usize {
 fn the_browser_twin_has_the_same_lists() {
     let src = read("../../web/src/lib/followAllowed.ts");
     let owned = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-    let refused: Vec<&str> = REFUSED.iter().map(|(p, _)| *p).collect();
     assert_eq!(ts_list(&src, "FOLLOW_SCREENS"), owned(SCREENS));
-    assert_eq!(ts_list(&src, "FOLLOW_REFUSED"), owned(&refused));
     assert_eq!(
         ts_list(&src, "FOLLOW_REFUSED_PREFIXES"),
         owned(REFUSED_PREFIXES)

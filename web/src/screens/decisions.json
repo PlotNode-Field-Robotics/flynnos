@@ -1,0 +1,10 @@
+{
+  "id": "decisions",
+  "path": "/decisions",
+  "order": 120,
+  "label": "Decisions",
+  "hint": "The decision register, read only",
+  "component": "Decisions",
+  "under": "more",
+  "show": "refused"
+}

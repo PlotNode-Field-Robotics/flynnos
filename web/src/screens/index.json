@@ -1,0 +1,8 @@
+{
+  "id": "index",
+  "path": "/index",
+  "order": 200,
+  "component": "Index",
+  "under": "more",
+  "show": "refused"
+}
