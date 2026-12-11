@@ -38,6 +38,7 @@ pub mod seen;
 pub mod server;
 pub mod sessions;
 pub mod shortcut;
+pub mod show;
 pub mod skills;
 pub mod tools;
 pub mod validate;

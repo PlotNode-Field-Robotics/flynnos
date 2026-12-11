@@ -19,4 +19,6 @@ A show request is one line of JSON appended to `<data>/show/requests.jsonl` (the
 
 Only look-only pages can be shown: Home, Search, Assets, GitHub, Views (with its own filters), and an item page like `/i/FT-21`. Never sign-in, enrol, Security, Capture, More, an approval page, a sheet, or anything outside the Portal; the browser checks the path again before it moves. In the browser the tab that follows is the one you used last; the marker has a one-tap Pause (kept on that device); Back returns to where you were; and when you are typing or something is open, the tab stays put and the marker offers Open instead.
 
+Claude asks for a show through the MCP `get` tool: `get {"ids":["FT-21"],"show":true}` (see [`get`](gem://mcp-tool/get)). While this key is `false` the daemon leaves a marker file `<data>/show/off` and that option is a no-op with a note.
+
 Why: Claude can say "look at this" and you are already looking at it, without copying links, while you stay in charge of the tab: it never lands on a page that can change anything, and you can pause it.

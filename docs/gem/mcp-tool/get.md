@@ -2,7 +2,7 @@
 id: get
 kind: mcp-tool
 summary: Get items by id (several at once)
-spec_hash: f11041e471e776ab
+spec_hash: 19f3af6bd024a7a9
 ---
 
 # get
@@ -28,5 +28,7 @@ Links (FT-361): an item's `links` are the links it starts and `linked_from` the 
 Portal links (FT-284): when the owner has configured the Portal origin (`[sextant].portal_origin`), each item `get` returns carries `url`, its permanent address `<origin>/i/<ID>`. It is built from the id alone, never carries a token or session, and is absent when no valid origin is set. Give it in a reply when you name the record.
 
 Every result of every tool ends with a separate last text block, the drift footer, for example `DISC:1254 · session:1250 · retractions:0 · safe:yes` (head marker, your session's cursor or `none`, open retractions, health). It grows only when relevant (`drift:`, `ack:`, `gate:`, `call brief`) and is at most 160 characters; humans and read-only callers, who never get sessions, are not told `call brief`; `structured_content` is unchanged.
+
+"Show me" (FT-283): `get {"ids":["FT-21"],"show":true}` also puts that item's Portal page on Flynn's open Portal screen, so you can say "look at this" and he is already looking at it. It takes exactly one item id (a list or an `@registry` is refused as `invalid_argument`) and no path: the page is always `/i/<id>`, checked against the Portal's own look-only allowlist (never an approval, security, sign-in or capture page, a sheet, or any other path) before one line is appended to `<data>/show/requests.jsonl`. The service and the browser check again. The answer is the read as usual plus `show`: `{"sent":true,"path":"/i/FT-21"}`, or `{"sent":false,"note":"..."}` when nothing was sent, which is not an error: with `[portal] show = false` ([`flynnosd.portal.show`](gem://config-key/flynnosd.portal.show)), with no Portal reading requests on this box, when the drop file is not private to the service's user, or when this process has shown too often (at least 5 seconds apart, 20 an hour; the service adds its own limits). A show moves no data and is not written to the ledger. A narrow door (`--allow-tools`) that does not list `get` cannot use it; one that does can.
 
 Detail kept off the tool description to fit the token budget: `@system` shows this machine's CPU, memory, disk, power and links (view `full` adds sparklines); an item in view `work` shows its links, blockers, children, claim and last comment; `{"ids":["FT-1","FT-2","FT-3"],"view":"work"}` reads several at once.

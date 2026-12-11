@@ -1097,6 +1097,7 @@ dependencies = [
  "flynnos-links",
  "flynnos-periscope",
  "flynnos-platform",
+ "flynnos-portal-api",
  "flynnos-preview",
  "flynnos-projects",
  "flynnos-records",

@@ -170,6 +170,9 @@ pub struct Core<S: disc::Store> {
     /// (FT-177). In memory unless a file is given
     /// ([`Core::with_procedure_loads`]).
     pub procedure_loads: Arc<crate::loads::Loads>,
+    /// "Show me" (FT-283): where `get`'s `show` option leaves its request.
+    /// `None`: this server has no Portal beside it and `show` is a no-op.
+    pub show: Option<Arc<crate::show::ShowDrop>>,
 }
 
 /// Counts one call in flight until dropped.
@@ -285,6 +288,7 @@ where
             portal: None,
             door_allow: None,
             procedure_loads: Arc::new(crate::loads::Loads::memory()),
+            show: None,
         }
     }
 
@@ -317,7 +321,15 @@ where
             // narrowed core stays as narrow (its own plan list)
             door_allow: self.door_allow.as_ref().map(|a| Arc::new(a.renewed())),
             procedure_loads: Arc::clone(&self.procedure_loads),
+            show: self.show.clone(),
         }
+    }
+
+    /// Let `get` with `show: true` leave "Show me" requests in the service's
+    /// data folder `data` (`<data>/show/requests.jsonl`).
+    pub fn with_show_dir(mut self, data: &std::path::Path) -> Self {
+        self.show = Some(Arc::new(crate::show::ShowDrop::new(data)));
+        self
     }
 
     /// Fix the Portal origin used for record links. One that is not valid

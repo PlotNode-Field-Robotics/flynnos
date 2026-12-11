@@ -235,6 +235,7 @@ fn serve_mcp_socket(
         },
     )
     .with_logs(Arc::clone(&rt.logs))
+    .with_show_dir(&rt.dirs.data)
     .with_system(system, true);
     let core = match &rt.sextant {
         Some(x) => core
@@ -362,6 +363,7 @@ fn serve_remote(
     )
     .with_logs(Arc::clone(&rt.logs))
     .with_remote_scoped(cfg.profile == crate::config::RemoteProfile::Scoped)
+    .with_show_dir(&rt.dirs.data)
     .with_system(system, true);
     let core = match &rt.sextant {
         Some(x) => core
