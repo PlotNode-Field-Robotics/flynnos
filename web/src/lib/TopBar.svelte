@@ -1,13 +1,25 @@
 <script lang="ts">
   // The top bar of every signed-in screen (FT-541), 56 px like Home
   // Assistant's: the menu button (below 870 px, where the side menu is a
-  // drawer), the screen's title, then the actions that work everywhere.
+  // drawer), Back and Forward, the screen's title, then at the right the
+  // "Show me" pointer (only while Claude's show is in play) and Search.
+  import FollowMark from './FollowMark.svelte';
   import Icon from './Icon.svelte';
   import { light, lightNow } from './light.svelte';
   import { MENU, litKey } from './menu';
-  import { route, screenOf } from './router.svelte';
+  import { canGoBack, canGoForward, goBack, goForward, navigate, route, screenOf, upOf } from './router.svelte';
   import { shell } from './shell.svelte';
   import Toolbar from './Toolbar.svelte';
+
+  // The Commands button is hidden, not deleted (FT-541 audit): the palette and
+  // its Cmd K shortcut stay. Set this to true to bring the button back (and
+  // palette.open's `touch` back to 'button' in globalActions.ts).
+  const SHOW_COMMANDS = false;
+
+  // Back: a step of ours to go back to, or a sub-page that goes up a level
+  // (Home Assistant's arrow). Forward: only when a step lies ahead.
+  const back = $derived(canGoBack() || upOf(route.view) !== null);
+  const forward = $derived(canGoForward());
 
   const screen = $derived(screenOf(route.view));
   // Light as status (FT-263) where the side menu is out of sight (a phone): the
@@ -40,8 +52,22 @@
   >
     <Icon name="menu" />
   </button>
+  {#if back}
+    <button class="icon-btn" type="button" aria-label="Back" data-testid="top-back" onclick={goBack}>
+      <Icon name="back" />
+    </button>
+  {/if}
+  {#if forward}
+    <button class="icon-btn" type="button" aria-label="Forward" data-testid="top-forward" onclick={goForward}>
+      <Icon name="forward" />
+    </button>
+  {/if}
   <p class="title" data-testid="top-title">{title}</p>
-  <Toolbar label="Everywhere" ids={['palette.open']} />
+  <FollowMark />
+  <button class="icon-btn" type="button" aria-label="Search" data-action="nav.search" onclick={() => navigate('search')}>
+    <Icon name="search" />
+  </button>
+  {#if SHOW_COMMANDS}<Toolbar label="Everywhere" ids={['palette.open']} />{/if}
 </header>
 
 <style>
@@ -116,7 +142,8 @@
     }
   }
 
-  .menu {
+  .menu,
+  .icon-btn {
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -129,7 +156,8 @@
     color: var(--text-dim);
   }
 
-  .menu:hover {
+  .menu:hover,
+  .icon-btn:hover {
     color: var(--text);
     background: var(--ink-3);
   }

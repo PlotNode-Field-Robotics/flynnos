@@ -26,8 +26,12 @@
   --glass-blur: blur(18px) saturate(1.2);
 
   /* layout */
-  /* the side menu: 256 px open, a 56 px icon rail; the top bar is 56 px (FT-541) */
+  /* the side menu (FT-541): open, as wide as its longest entry between
+     --side-min and --side-max (Sidebar.svelte measures it into --side-open;
+     16rem until then); a 56 px icon rail; the top bar is 56 px */
   --side-open: 16rem;
+  --side-min: 10rem;
+  --side-max: 20rem;
   --side-rail: 3.5rem;
   --top-h: 3.5rem;
   --safe-b: env(safe-area-inset-bottom, 0px);

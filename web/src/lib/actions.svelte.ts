@@ -11,10 +11,16 @@ import { untrack } from 'svelte';
  * Where the touch control is:
  * - `button`: a visible button (or link) on the screen, marked
  *   `data-action="<id>"`. Rendered by `<Toolbar ids={[...]}>`, or by a nav link.
+ * - `menu`: an entry of the side menu (the drawer on a phone) marked
+ *   `data-action="<id>"`; with `via`, a button marked `data-action="<id>"` on
+ *   the screen that menu entry opens (one tap further, like More > Security).
  * - `palette`: the visible Commands button opens the palette, which lists it.
- *   For rare, screen-wide actions only. The palette button itself is a `button`.
+ *   For rare, screen-wide actions only. The Commands button is hidden for now
+ *   (FT-541 audit), so nothing may use this until it is back.
+ * - `extra`: a desktop extra that only gathers actions which each have their
+ *   own touch control (the palette itself while its button is hidden).
  */
-export type Touch = 'button' | 'palette';
+export type Touch = 'button' | 'menu' | 'palette' | 'extra';
 
 export interface ActionSpec {
   /** Stable id: `area.verb`, lower case. The test and the palette use it. */
@@ -28,6 +34,8 @@ export interface ActionSpec {
    */
   shortcut?: string;
   touch: Touch;
+  /** With `touch: 'menu'`: the key of the menu entry whose screen holds the button. */
+  via?: string;
   run: () => void | Promise<void>;
   /** False hides the action everywhere (a button, the palette) and ignores its key. */
   enabled?: () => boolean;
@@ -99,6 +107,7 @@ export function describeActions() {
     label: a.label,
     shortcut: a.shortcut ?? null,
     touch: a.touch,
+    via: a.via ?? null,
     enabled: isEnabled(a),
   }));
 }

@@ -627,7 +627,7 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
     (
         "settings",
         "/settings",
-        "Settings: one list to Profile, editing the side menu, Security, More (build, install, appearance) and All screens",
+        "Settings: one list to Profile, editing the side menu, the Show me switch, Security, More (build, install, appearance) and All screens",
     ),
     (
         "profile",

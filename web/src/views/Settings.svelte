@@ -1,6 +1,9 @@
 <script lang="ts">
   // Settings (FT-541): its own page, like Home Assistant's. Each line opens
-  // the place that holds those settings; nothing here acts by itself.
+  // the place that holds those settings, except "Show me", which is a switch:
+  // the top bar shows Claude's pointer only while a show is in play, so this
+  // is where following is turned back on (kept on this device).
+  import { follow, pause, resume } from '../lib/follow.svelte';
   import { navigate } from '../lib/router.svelte';
   import { shell } from '../lib/shell.svelte';
 
@@ -24,6 +27,17 @@
       <button type="button" onclick={editMenu}>
         <span>Edit the side menu</span>
         <span class="hint">Reorder or hide places; kept on this device</span>
+      </button>
+    </li>
+    <li>
+      <button
+        type="button"
+        aria-pressed={follow.following}
+        data-testid="follow-switch"
+        onclick={() => (follow.paused ? resume() : pause())}
+      >
+        <span>Follow Claude ("Show me"): {follow.paused ? 'Off' : 'On'}</span>
+        <span class="hint">Claude may put a page on this tab; the pointer at the top right says when, and stops it</span>
       </button>
     </li>
     <li>

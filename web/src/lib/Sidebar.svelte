@@ -14,6 +14,7 @@
   // and Done. The order and the hidden entries are kept on this device
   // (shell.svelte.ts says why).
   import { tick } from 'svelte';
+  import { findAction } from './actions.svelte';
   import { approvalHref } from './approvals';
   import Icon from './Icon.svelte';
   import { light, lightNow } from './light.svelte';
@@ -58,6 +59,30 @@
   }
 
   let dlg: HTMLDialogElement | undefined = $state();
+  let docked: HTMLElement | undefined = $state();
+
+  // The open menu is as wide as its longest entry (CSS max-content, between a
+  // floor and a ceiling): the page beside it follows that measured width
+  // (--side-open on the root, read by App.svelte and the bell's panel).
+  // Hiding or renaming an entry changes it by itself; the rail stays 56 px.
+  $effect(() => {
+    const nav = docked;
+    if (!nav) return;
+    const root = document.documentElement;
+    const ro = new ResizeObserver(() => {
+      if (nav.classList.contains('rail')) return;
+      const w = nav.getBoundingClientRect().width;
+      if (w > 0) root.style.setProperty('--side-open', `${Math.ceil(w)}px`);
+    });
+    ro.observe(nav);
+    return () => ro.disconnect();
+  });
+
+  /** The action a menu entry stands for (its shortcut's touch control), if any. */
+  function actionOf(entry: MenuEntry): string | undefined {
+    const id = `nav.${entry.key}`;
+    return findAction(id) ? id : undefined;
+  }
 
   $effect(() => {
     if (!dlg) return;
@@ -158,6 +183,7 @@
     <a
       href={entry.href}
       data-menu={entry.key}
+      data-action={actionOf(entry)}
       class:active={current === entry.key}
       aria-current={current === entry.key ? 'page' : undefined}
       title={short ? entry.label : undefined}
@@ -338,6 +364,7 @@
 {/snippet}
 
 <nav
+  bind:this={docked}
   class="sidebar docked"
   class:rail
   class:gone={shell.layout === 'hidden'}
@@ -379,19 +406,25 @@
     }
   }
 
-  /* docked at the left on a big screen: open wide or a narrow rail */
+  /* docked at the left on a big screen: open as wide as its longest entry
+     (between a floor and a ceiling), or a narrow rail */
   .docked {
     position: fixed;
     z-index: 20;
     top: 0;
     bottom: 0;
     left: 0;
-    width: var(--side-open);
+    width: max-content;
+    min-width: var(--side-min);
+    max-width: var(--side-max);
+    overflow-x: hidden;
     border-right: 1px solid var(--line);
   }
 
   .docked.rail {
     width: var(--side-rail);
+    min-width: 0;
+    max-width: none;
     padding-left: var(--sp-1);
     padding-right: var(--sp-1);
   }
@@ -408,8 +441,9 @@
     inset: 0 auto 0 0;
     margin: 0;
     padding: 0;
-    width: min(var(--side-open), 85vw);
-    max-width: none;
+    width: max-content;
+    min-width: var(--side-min);
+    max-width: min(var(--side-max), 85vw);
     height: 100%;
     max-height: none;
     border: 0;
@@ -446,8 +480,10 @@
   .head {
     display: flex;
     align-items: center;
-    gap: var(--sp-2);
+    gap: var(--sp-1);
     min-height: var(--top-h);
+    /* the entries set the menu's width, not the title row */
+    contain: inline-size;
   }
 
   .icon-btn {
@@ -473,8 +509,11 @@
   }
 
   .brand {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
     font-weight: 650;
-    font-size: var(--fs-l);
+    font-size: var(--fs-m);
     white-space: nowrap;
   }
 
@@ -589,6 +628,9 @@
     gap: var(--sp-2);
     font-size: var(--fs-s);
     color: var(--text);
+    /* the light's words never set the menu's width: the entries do */
+    contain: inline-size;
+    white-space: normal;
   }
 
   .rail .status {
@@ -754,6 +796,8 @@
   }
 
   .edit-help {
+    /* a sentence: it wraps to the menu's width, never sets it */
+    contain: inline-size;
     padding: 0 var(--sp-2);
     font-size: var(--fs-s);
     color: var(--text-dim);

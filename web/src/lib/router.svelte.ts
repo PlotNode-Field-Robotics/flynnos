@@ -24,6 +24,12 @@ export interface ScreenDef {
   component: string;
   /** The navigation place that stays lit while this screen is open (when it has no menu entry of its own). */
   under?: string;
+  /**
+   * The screen the top bar's Back goes up to when there is no step to go back
+   * to (a link opened straight into a sub-page). Defaults to `under` for a
+   * screen with no menu entry of its own; a screen with neither is a top place.
+   */
+  up?: string;
   /** The words in the top bar when the screen has no `label` (an item, All screens). */
   title?: string;
   /** Its entries in the side menu (lib/menu.ts): none, one, or a few (one screen, different starting queries). */
@@ -123,19 +129,71 @@ function viewOf(pathname: string): ViewId | null {
   return DEFS.find((d) => d.path === pathname)?.id ?? null;
 }
 
-/** What this history step keeps in history.state: the menu entry that opened it, and its query as it arrived. */
+/**
+ * What this history step keeps in history.state: the menu entry that opened
+ * it, its query as it arrived, and its place in this tab's in-app steps (`n`:
+ * 0 is the first page the tab loaded; the top bar's Back and Forward read it).
+ */
 interface StepState {
   menu?: string;
   at?: string;
+  n?: number;
 }
 
 function stepOf(state: unknown): StepState {
   if (!state || typeof state !== 'object') return {};
-  const { menu, at } = state as Record<string, unknown>;
+  const { menu, at, n } = state as Record<string, unknown>;
   return {
     menu: typeof menu === 'string' && /^[a-z0-9-]{1,32}$/.test(menu) ? menu : undefined,
     at: typeof at === 'string' && at.length <= 2048 ? at : undefined,
+    n: typeof n === 'number' && Number.isInteger(n) && n >= 0 && n < 1e6 ? n : undefined,
   };
+}
+
+// ---- in-app steps (the top bar's Back and Forward) ----
+//
+// Each step this app adds carries its number `n` in history.state; the newest
+// number this tab reached is kept for the tab (sessionStorage), so Forward
+// knows whether a step lies ahead, also after a reload. A step from outside
+// the app (a typed address, a link from elsewhere) starts again at 0.
+
+const TOP_KEY = 'flynnos.steps.top';
+
+function readTop(): number {
+  try {
+    const v = Number(sessionStorage.getItem(TOP_KEY));
+    return Number.isInteger(v) && v >= 0 ? v : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function saveTop(v: number) {
+  steps.top = v;
+  try {
+    sessionStorage.setItem(TOP_KEY, String(v));
+  } catch {
+    // storage is off: Forward is known for this page only
+  }
+}
+
+export const steps = $state({ top: readTop() });
+
+/** The step number of the entry on screen now (0 when this entry has none yet). */
+function stepNow(): number {
+  return stepOf(history.state).n ?? 0;
+}
+
+/** Add a step to history, numbered one past the current one; anything ahead of it is gone. */
+function push(state: { menu?: string } | null, url: string) {
+  const n = stepNow() + 1;
+  history.pushState({ ...(state ?? {}), n }, '', url);
+  saveTop(n);
+}
+
+/** Replace this step's address (and state), keeping its number. */
+function replace(state: { menu?: string } | null, url: string) {
+  history.replaceState({ ...(state ?? {}), n: stepNow() }, '', url);
 }
 
 /**
@@ -145,9 +203,13 @@ function stepOf(state: unknown): StepState {
  */
 function keepArrival() {
   const step = stepOf(history.state);
-  if (step.at !== undefined) return;
+  if (step.n !== undefined && step.n > steps.top) saveTop(step.n);
+  if (step.at !== undefined && step.n !== undefined) return;
   const prior = history.state && typeof history.state === 'object' ? history.state : {};
-  history.replaceState({ ...prior, at: location.search }, '', location.href);
+  // a step with no number came from outside the app: it starts the count again
+  const n = step.n ?? 0;
+  if (step.n === undefined) saveTop(n);
+  history.replaceState({ ...prior, at: step.at ?? location.search, n }, '', location.href);
 }
 
 function read() {
@@ -175,6 +237,8 @@ function read() {
     search: step.at ?? location.search,
     /** The menu entry picked for this step, or null (Tickets and Codex both open Views). */
     menu: step.menu ?? null,
+    /** This step's place among the tab's in-app steps (0: nothing of ours to go back to). */
+    n: step.n ?? 0,
   };
 }
 
@@ -187,6 +251,7 @@ function sync() {
   route.sheet = r.sheet;
   route.search = r.search;
   route.menu = r.menu;
+  route.n = r.n;
 }
 
 export function hrefFor(view: ViewId, sheet: string | null = null, id: string | null = null): string {
@@ -205,24 +270,66 @@ export function itemHref(id: string): string {
 export function openItem(e: MouseEvent, id: string) {
   if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
   e.preventDefault();
-  history.pushState(null, '', itemHref(id));
+  push(null, itemHref(id));
   sync();
 }
 
 export function navigate(view: ViewId, sheet: string | null = null, id: string | null = null) {
-  history.pushState(null, '', hrefFor(view, sheet, id));
+  push(null, hrefFor(view, sheet, id));
   sync();
 }
 
 /** Go to an address of ours that carries a query (a menu entry like `/views?kind=task`), remembering the entry picked. */
 export function navigateHref(href: string, menu: string | null = null) {
-  history.pushState(menu ? { menu } : null, '', href);
+  push(menu ? { menu } : null, href);
   sync();
+}
+
+/** Add a step for the address on screen now (a move that replaces the next entry keeps this place behind it). */
+export function pushHere() {
+  push(history.state && typeof history.state === 'object' ? (history.state as { menu?: string }) : null, location.href);
+}
+
+/** The screen the top bar's Back goes up to on a sub-page, or null on a top place. */
+export function upOf(view: ViewId | null): ViewId | null {
+  const d = screenOf(view);
+  if (!d) return null;
+  if (d.up) return d.up;
+  const own = d.menu !== undefined && (!Array.isArray(d.menu) || d.menu.length > 0);
+  return !own && d.under ? d.under : null;
+}
+
+/** Is there an in-app step behind this one? */
+export function canGoBack(): boolean {
+  return route.n > 0;
+}
+
+/** Is there an in-app step ahead of this one? */
+export function canGoForward(): boolean {
+  return route.n < steps.top;
+}
+
+/** The top bar's Back: the step before, or (a sub-page opened straight from a link) up a level. */
+export function goBack() {
+  if (canGoBack()) {
+    history.back();
+    return;
+  }
+  const up = upOf(route.view);
+  if (up) {
+    // up a level replaces this entry, the way Home Assistant's arrow does: Back again does not return here
+    replace(null, hrefFor(up));
+    sync();
+  }
+}
+
+export function goForward() {
+  if (canGoForward()) history.forward();
 }
 
 /** Go there without adding a history entry (a redirect, not a step). */
 export function redirect(view: ViewId) {
-  history.replaceState(null, '', hrefFor(view));
+  replace(null, hrefFor(view));
   sync();
 }
 
@@ -235,7 +342,7 @@ export function here(): string {
 export function goTo(path: string | null) {
   const view = path ? viewOf(path.split('?')[0] ?? '') : null;
   if (view && !isOpenView(view)) {
-    history.replaceState(null, '', path);
+    replace(null, path!);
     sync();
   } else redirect('home');
 }

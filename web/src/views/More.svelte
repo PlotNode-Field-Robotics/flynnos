@@ -22,7 +22,7 @@
   <h1>More</h1>
   <ul class="list">
     <li>
-      <button type="button" onclick={() => navigate('index')}>
+      <button type="button" data-action="nav.index" onclick={() => navigate('index')}>
         <span>All screens</span>
         <span class="hint">Every place in FlynnOS on one page</span>
       </button>
@@ -34,7 +34,7 @@
       </button>
     </li>
     <li>
-      <button type="button" onclick={() => navigate('review')}>
+      <button type="button" data-action="nav.review" onclick={() => navigate('review')}>
         <span>Review</span>
         <span class="hint">Unconfirmed guesses and proposals: swipe to confirm, reject or ask</span>
       </button>
@@ -52,7 +52,7 @@
       </button>
     </li>
     <li>
-      <button type="button" onclick={() => navigate('security')}>
+      <button type="button" data-action="nav.security" onclick={() => navigate('security')}>
         <span>Security</span>
         <span class="hint">Passkeys, signed-in devices, agent tokens, sign out</span>
       </button>

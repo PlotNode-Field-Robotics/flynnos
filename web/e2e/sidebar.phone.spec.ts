@@ -13,8 +13,8 @@ test('opens from the menu button, closes on a pick, on Escape and on the backdro
   await expect(drawer).toBeVisible();
   await expect(page.getByRole('button', { name: 'Open menu' })).toHaveAttribute('aria-expanded', 'true');
   // a pick navigates and closes it
-  await nav.getByRole('link', { name: 'Search', exact: true }).click();
-  await expect(page).toHaveURL(/\/search$/);
+  await nav.getByRole('link', { name: 'Assets', exact: true }).click();
+  await expect(page).toHaveURL(/\/assets$/);
   await expect(drawer).toBeHidden();
   // Escape closes it
   await openMenu(page);
@@ -31,4 +31,31 @@ test('opens from the menu button, closes on a pick, on Escape and on the backdro
   await openMenu(page);
   await drawer.getByRole('button', { name: 'Close menu' }).click();
   await expect(drawer).toBeHidden();
+});
+
+test('the drawer is as wide as its longest entry, within the screen', async ({ page }) => {
+  await openShell(page);
+  const nav = await openMenu(page);
+  const f = await nav.evaluate((el) => {
+    const links = [...el.querySelectorAll<HTMLElement>('a[data-menu]')];
+    const dlg = el.closest('dialog')!;
+    const s = getComputedStyle(el);
+    const natural = (e: HTMLElement) => {
+      const was = e.style.width;
+      e.style.width = 'max-content';
+      const w = e.getBoundingClientRect().width;
+      e.style.width = was;
+      return w;
+    };
+    return {
+      width: dlg.getBoundingClientRect().width,
+      widest: Math.max(...links.map(natural)),
+      pad: parseFloat(s.paddingLeft) + parseFloat(s.paddingRight),
+      clipped: links.filter((a) => a.scrollWidth > a.clientWidth + 0.5).length,
+    };
+  });
+  expect(f.clipped).toBe(0);
+  // its own border is the 1 px extra
+  expect(f.width).toBeLessThanOrEqual(f.widest + f.pad + 2);
+  expect(f.width).toBeLessThanOrEqual((page.viewportSize()?.width ?? 0) * 0.85 + 1);
 });

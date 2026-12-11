@@ -1,6 +1,7 @@
 <script lang="ts">
-  // The command palette and Find in one box: the visible Commands button opens
-  // it (touch), or the shortcut (desktop). Typing searches the index kept on
+  // The command palette and Find in one box: the shortcut opens it (Cmd K or
+  // Ctrl K, a desktop extra). Its Commands button is hidden for now (FT-541
+  // audit; TopBar.svelte keeps it behind a switch). Typing searches the index kept on
   // this device and lists matching commands; see FindPanel. A native <dialog>:
   // focus stays inside, Escape closes it.
   import { palette } from './actions.svelte';

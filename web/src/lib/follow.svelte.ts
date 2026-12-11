@@ -4,7 +4,7 @@
 //
 // A tab moves only when all of these hold:
 // - signed in, and following is not paused on this device (Pause is one tap
-//   in the marker, FollowBar.svelte, and is kept in localStorage);
+//   in the top bar pointer, FollowMark.svelte, or Settings; kept in localStorage);
 // - it is the most recently active tab of this device (BroadcastChannel tells
 //   the tabs which one was touched last; without BroadcastChannel, a visible
 //   tab);
@@ -18,7 +18,7 @@
 // replay a reconnecting stream gets does not move it again.
 
 import { followAllowed, nameOf } from './followAllowed';
-import { goTo, here, route, type ViewId } from './router.svelte';
+import { goTo, here, pushHere, route, type ViewId } from './router.svelte';
 import { status } from './status.svelte';
 import type { ShowNotice } from './types';
 
@@ -156,7 +156,7 @@ function midEdit(): boolean {
 function move(to: Shown) {
   // a step, not a redirect: Back returns to where Flynn was (goTo replaces
   // the entry, so the place is pushed first)
-  history.pushState(null, '', location.href);
+  pushHere();
   goTo(to.path);
   follow.moves += 1;
   follow.pending = null;

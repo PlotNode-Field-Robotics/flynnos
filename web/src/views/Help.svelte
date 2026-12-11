@@ -6,6 +6,7 @@
   import { onMount } from 'svelte';
   import Markdown from '../lib/Markdown.svelte';
   import { ApiFailure } from '../lib/api';
+  import { navigateHref } from '../lib/router.svelte';
   import {
     fetchGemList,
     fetchGemPage,
@@ -65,14 +66,14 @@
   function show(kind: string, slug: string, e: MouseEvent) {
     if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     e.preventDefault();
-    history.pushState(null, '', `/help?p=${kind}/${slug}`);
+    navigateHref(`/help?p=${kind}/${slug}`);
     sync();
   }
 
   function back(e: MouseEvent) {
     if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     e.preventDefault();
-    history.pushState(null, '', '/help');
+    navigateHref('/help');
     sync();
   }
 

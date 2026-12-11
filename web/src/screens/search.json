@@ -5,11 +5,5 @@
   "label": "Search",
   "hint": "Find items on this device",
   "component": "Search",
-  "show": "allowed",
-  "menu": {
-    "key": "search",
-    "icon": "search",
-    "group": "more",
-    "order": 10
-  }
+  "show": "allowed"
 }
