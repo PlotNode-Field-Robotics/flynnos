@@ -1,6 +1,6 @@
-import { expect, openShell, test } from './fixtures';
+import { DRAWER_BELOW, expect, openMenu, openShell, test } from './fixtures';
 
-const phone = (width: number) => width < 900;
+const phone = (width: number) => width < DRAWER_BELOW;
 
 test('signed out, the sign-in page is on screen at once with a big passkey button', async ({ page }) => {
   await page.goto('/');
@@ -30,22 +30,19 @@ test('signed out, any other address goes to sign-in and sign-in is not skipped',
 test('the shell shows its navigation for the screen size', async ({ page }) => {
   await openShell(page);
   const width = page.viewportSize()?.width ?? 0;
+  const menuButton = page.getByRole('button', { name: 'Open menu' });
   if (phone(width)) {
-    await expect(page.getByRole('navigation', { name: 'Main (bottom bar)' })).toBeVisible();
+    // a phone: the side menu is a drawer behind the top bar's menu button
     await expect(page.getByRole('navigation', { name: 'Main', exact: true })).toBeHidden();
+    await expect(menuButton).toBeVisible();
   } else {
     await expect(page.getByRole('navigation', { name: 'Main', exact: true })).toBeVisible();
-    await expect(page.getByRole('navigation', { name: 'Main (bottom bar)' })).toBeHidden();
+    await expect(menuButton).toBeHidden();
   }
 });
 
 test('each view opens from the nav and says why it is empty', async ({ page }) => {
   await openShell(page);
-  const width = page.viewportSize()?.width ?? 0;
-  const nav = page.getByRole('navigation', {
-    name: phone(width) ? 'Main (bottom bar)' : 'Main',
-    exact: true,
-  });
   for (const [label, path, text] of [
     ['Search', '/search', 'items in the index on this device'],
     ['Capture', '/capture', 'Capture it'],
@@ -53,10 +50,12 @@ test('each view opens from the nav and says why it is empty', async ({ page }) =
     ['More', '/more', 'This build'],
     ['Home', '/', 'Since you last looked'],
   ] as const) {
+    const nav = await openMenu(page);
     await nav.getByRole('link', { name: label }).click();
     await expect(page).toHaveURL(path);
     await expect(page.getByRole('main')).toContainText(text);
-    await expect(nav.getByRole('link', { name: label })).toHaveAttribute('aria-current', 'page');
+    await expect((await openMenu(page)).getByRole('link', { name: label })).toHaveAttribute('aria-current', 'page');
+    if (phone(page.viewportSize()?.width ?? 0)) await page.keyboard.press('Escape');
   }
 });
 

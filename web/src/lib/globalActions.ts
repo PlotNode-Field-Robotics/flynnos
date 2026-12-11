@@ -3,9 +3,9 @@
 // visible touch control is (STYLE.md, "Touch first").
 
 import { palette, registerActions, type ActionSpec } from './actions.svelte';
-import { navigate, type NavView } from './router.svelte';
+import { navigate } from './router.svelte';
 
-const GO: [NavView, string, string][] = [
+const GO: [string, string, string][] = [
   ['home', 'Go to Home', 'g h'],
   ['search', 'Go to Search', 'g s'],
   ['capture', 'Go to Capture', 'g c'],
@@ -25,14 +25,14 @@ export function registerGlobalActions(): () => void {
         palette.open = true;
       },
     },
-    // the five places: the bottom bar (phone) and the sidebar (desktop) carry
-    // a control for each, marked data-action="nav.<place>"
+    // the places with a shortcut: each is an entry in the side menu (a
+    // drawer behind the menu button on a phone), and in the palette
     ...GO.map(
       ([view, label, shortcut]): ActionSpec => ({
         id: `nav.${view}`,
         label,
         shortcut,
-        touch: 'button',
+        touch: 'palette',
         run: () => navigate(view),
       }),
     ),

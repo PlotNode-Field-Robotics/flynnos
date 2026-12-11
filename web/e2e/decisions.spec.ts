@@ -1,4 +1,4 @@
-import { expect, test } from './fixtures';
+import { expect, openMenu, test } from './fixtures';
 import { mockApi, newState, type MockState } from './mockapi';
 import type { Page, Route } from '@playwright/test';
 
@@ -262,8 +262,7 @@ test('More has one Decisions entry and it opens the register', async ({ page }) 
   await expect(page).toHaveURL(/\/decisions$/);
   await expect(page.getByRole('main').getByRole('heading', { name: 'Decisions' })).toBeVisible();
   // More stays lit while the register is open
-  const phone = (page.viewportSize()?.width ?? 0) < 900;
-  const nav = page.getByRole('navigation', { name: phone ? 'Main (bottom bar)' : 'Main', exact: true });
+  const nav = await openMenu(page);
   await expect(nav.getByRole('link', { name: 'More' })).toHaveAttribute('aria-current', 'page');
   // no other nav entry for it
   await expect(nav.getByRole('link', { name: 'Decisions' })).toHaveCount(0);

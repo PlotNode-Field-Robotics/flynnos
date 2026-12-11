@@ -219,6 +219,8 @@ test('signing out warns that unsent captures will be lost, and Cancel keeps them
   await capture(page, 'unsent one');
   await capture(page, 'unsent two');
   await expect(page.getByRole('heading', { name: 'Waiting to send (2)' })).toBeVisible();
+  // both are written to this device before the page is left (the list shows them a moment before)
+  await expect.poll(() => held(page)).toHaveLength(2);
 
   await page.goto('/security');
   // the page has settled (its lists are in) and the queue was read back

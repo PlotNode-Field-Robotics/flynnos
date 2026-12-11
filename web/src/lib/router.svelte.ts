@@ -3,10 +3,6 @@
 // The URL fragment is never read here: the enrol page reads it once and
 // clears it (views/Enrol.svelte).
 
-/** The five places in the navigation. */
-export const NAV_VIEWS = ['home', 'search', 'capture', 'assets', 'more'] as const;
-export type NavView = (typeof NAV_VIEWS)[number];
-
 /**
  * Every screen is one file in web/src/screens/<id>.json: its address, its
  * line on the index page, the view that draws it, where the navigation lights
@@ -26,8 +22,12 @@ export interface ScreenDef {
   hint?: string;
   /** The file in views/ (without .svelte) that draws it. */
   component: string;
-  /** The navigation place that stays lit while this screen is open. */
+  /** The navigation place that stays lit while this screen is open (when it has no menu entry of its own). */
   under?: string;
+  /** The words in the top bar when the screen has no `label` (an item, All screens). */
+  title?: string;
+  /** Its entries in the side menu (lib/menu.ts): none, one, or a few (one screen, different starting queries). */
+  menu?: MenuDef | MenuDef[];
   /** Reachable without a session. */
   open?: boolean;
   /** Draw the view again when a "Show me" moves this tab. */
@@ -35,7 +35,24 @@ export interface ScreenDef {
   show: 'allowed' | 'refused' | 'own-rule';
 }
 
-const DEFS: ScreenDef[] = Object.values(
+/** One entry in the side menu, kept in the screen's own file. */
+export interface MenuDef {
+  /** Unique across the menu; the entry's `data-menu` and the key a saved order uses. */
+  key: string;
+  /** Defaults to the screen's label. */
+  label?: string;
+  /** A name in lib/Icon.svelte. */
+  icon: string;
+  /** main: the first five; more: the More group under them. */
+  group: 'main' | 'more';
+  /** The default order inside the group. */
+  order: number;
+  /** A starting query, like `kind=task` (no leading `?`). */
+  query?: string;
+}
+
+/** Every screen file. */
+export const DEFS: ScreenDef[] = Object.values(
   import.meta.glob<ScreenDef>('../screens/*.json', { eager: true, import: 'default' }),
 ).sort((a, b) => a.order - b.order);
 
@@ -159,6 +176,12 @@ export function openItem(e: MouseEvent, id: string) {
 
 export function navigate(view: ViewId, sheet: string | null = null, id: string | null = null) {
   history.pushState(null, '', hrefFor(view, sheet, id));
+  sync();
+}
+
+/** Go to an address of ours that carries a query (a menu entry like `/views?kind=task`). */
+export function navigateHref(href: string) {
+  history.pushState(null, '', href);
   sync();
 }
 

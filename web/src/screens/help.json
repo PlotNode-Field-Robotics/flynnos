@@ -6,5 +6,12 @@
   "hint": "The pages that describe FlynnOS, read here",
   "component": "Help",
   "under": "more",
-  "show": "refused"
+  "show": "refused",
+  "menu": {
+    "key": "gem",
+    "label": "GEM",
+    "icon": "gem",
+    "group": "main",
+    "order": 40
+  }
 }

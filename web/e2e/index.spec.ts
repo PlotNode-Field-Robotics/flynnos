@@ -1,5 +1,5 @@
 import { readFileSync, readdirSync } from 'node:fs';
-import { expect, openShell, test } from './fixtures';
+import { expect, openMenu, openShell, test } from './fixtures';
 
 // FT-53: the index screen lists every screen as a card, built from the
 // router's own list, and each device can choose its own start page (kept in
@@ -30,7 +30,7 @@ test('it is reachable from More', async ({ page }) => {
   await openShell(page, '/more');
   await page.getByRole('button', { name: /All screens/ }).click();
   await expect(page).toHaveURL(/\/index$/);
-  await expect(page.getByRole('navigation', { name: /Main/ }).first()).toBeVisible();
+  await openMenu(page);
 });
 
 test('the cards and start buttons are big, named and wear the saved theme', async ({ page }) => {
@@ -65,7 +65,7 @@ test('the start page is chosen on this device, opens once per load, and Home sti
   await page.goto('/');
   await expect(page).toHaveURL(/\/security$/);
   // tapping Home afterwards is not sent back
-  await page.getByRole('link', { name: 'Home' }).first().click();
+  await (await openMenu(page)).getByRole('link', { name: 'Home' }).click();
   await expect(page).toHaveURL(/\/$/);
   await expect(page.getByRole('main')).toBeVisible();
   await expect(page).toHaveURL(/\/$/);

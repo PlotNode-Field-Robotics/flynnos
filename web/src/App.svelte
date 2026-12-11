@@ -4,10 +4,11 @@
   import { setSignedOutHandler } from './lib/api';
   import Details from './lib/Details.svelte';
   import FollowBar from './lib/FollowBar.svelte';
-  import Nav from './lib/Nav.svelte';
   import Palette from './lib/Palette.svelte';
   import Sheet from './lib/Sheet.svelte';
-  import Toolbar from './lib/Toolbar.svelte';
+  import Sidebar from './lib/Sidebar.svelte';
+  import TopBar from './lib/TopBar.svelte';
+  import { shell, watchWidth } from './lib/shell.svelte';
   import { connectEvents } from './lib/events';
   import { follow, onShow } from './lib/follow.svelte';
   import { approvalHref } from './lib/approvals';
@@ -51,10 +52,12 @@
     if (!isApprovePath(location.pathname)) void startWorker();
     startWatching();
     const stop = startShortcuts();
+    const stopWidth = watchWidth();
     return () => {
       setSignedOutHandler(undefined);
       stopBoot();
       stop();
+      stopWidth();
     };
   });
 
@@ -201,38 +204,41 @@
   {/if}
 {:else}
   <a class="skip" href="#main">Skip to content</a>
-  <Nav variant="sidebar" />
+  <!-- the shell (FT-541): the side menu, then the screen under its top bar -->
+  <Sidebar />
   {#if updateReady()}
     <div class="update" role="status">
       <span>Update ready</span>
       <button class="btn btn-primary" type="button" onclick={() => void applyUpdate()}>Reload</button>
     </div>
   {/if}
-  <main id="main" class="main">
-    <div class="top">
-      <FollowBar />
-      <Toolbar label="Everywhere" ids={['palette.open']} />
-    </div>
-    {#if needs.count > 0 && needs.first && route.view !== 'approve'}
-      <!-- a full page load on purpose: the approval page gets its own page rules -->
-      <a class="needs" href={approvalHref(needs.first)}>
-        <span class="needs-title">{needs.count === 1 ? '1 thing needs you' : `${needs.count} things need you`}</span>
-        <span class="needs-why">
-          A power change waits for your Face ID{needs.thisDevice ? '' : ' on the iPhone set up for approvals'}.
-        </span>
-      </a>
-    {/if}
-    {#if Page}
-      <!-- a show, or Back or Forward across one, redraws the screens that read their address once -->
-      {#key screen?.remount_on_show ? follow.moves : 0}<Page />{/key}
-    {:else}
-      <div class="lost">
-        <h1>Not found</h1>
-        <p>There is no page here. <a href={hrefFor('home')} onclick={(e) => linkClick(e, 'home')}>Go Home</a></p>
+  <div class="frame" class:rail={shell.mode === 'rail'}>
+    <TopBar />
+    <main id="main" class="content">
+      <div class="top">
+        <FollowBar />
       </div>
-    {/if}
-  </main>
-  <Nav variant="bar" />
+      {#if needs.count > 0 && needs.first && route.view !== 'approve'}
+        <!-- a full page load on purpose: the approval page gets its own page rules -->
+        <a class="needs" href={approvalHref(needs.first)}>
+          <span class="needs-title">{needs.count === 1 ? '1 thing needs you' : `${needs.count} things need you`}</span>
+          <span class="needs-why">
+            A power change waits for your Face ID{needs.thisDevice ? '' : ' on the iPhone set up for approvals'}.
+          </span>
+        </a>
+      {/if}
+      {#if Page}
+        <!-- a show, or Back or Forward across one, redraws the screens that read their address once;
+             so does a menu entry that opens the same screen with another starting query -->
+        {#key `${screen?.remount_on_show ? follow.moves : 0}:${shell.visit}`}<Page />{/key}
+      {:else}
+        <div class="lost">
+          <h1>Not found</h1>
+          <p>There is no page here. <a href={hrefFor('home')} onclick={(e) => linkClick(e, 'home')}>Go Home</a></p>
+        </div>
+      {/if}
+    </main>
+  </div>
   <Sheet open={sheet !== null} title={sheetTitle} onclose={closeSheet}>
     {#if sheet}<Details which={sheet} />{/if}
   </Sheet>
@@ -240,15 +246,17 @@
 {/if}
 
 <style>
-  .main {
+  .frame {
     min-height: 100dvh;
-    padding: calc(var(--safe-t) + var(--sp-3)) var(--sp-4) calc(var(--bar-h) + var(--safe-b) + var(--sp-5));
+  }
+
+  .content {
+    padding: var(--sp-3) var(--sp-4) calc(var(--safe-b) + var(--sp-5));
   }
 
   .top {
     display: flex;
     align-items: center;
-    justify-content: space-between;
     gap: var(--sp-2);
     margin-bottom: var(--sp-3);
   }
@@ -256,7 +264,7 @@
   .update {
     position: fixed;
     z-index: 30;
-    top: calc(var(--safe-t) + var(--sp-3) + 3.5rem);
+    top: calc(var(--safe-t) + var(--top-h) + var(--sp-2));
     left: 50%;
     transform: translateX(-50%);
     display: flex;
@@ -298,9 +306,18 @@
     gap: var(--sp-2);
   }
 
-  @media (min-width: 900px) {
-    .main {
-      padding: var(--sp-6) var(--sp-6) var(--sp-6) calc(var(--sidebar-w) + var(--sp-4) * 2 + var(--sp-6));
+  /* a big screen: the page sits beside the docked side menu, open or a rail */
+  @media (min-width: 870px) {
+    .frame {
+      margin-left: var(--side-open);
+    }
+
+    .frame.rail {
+      margin-left: var(--side-rail);
+    }
+
+    .content {
+      padding: var(--sp-5) var(--sp-6) var(--sp-6);
     }
   }
 </style>

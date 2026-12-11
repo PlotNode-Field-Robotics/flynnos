@@ -53,7 +53,8 @@ async function lookAgain(page: Page, state: MockState) {
 
 const icon = (page: Page) => page.locator('link[rel="icon"]');
 const tint = (page: Page) => page.locator('meta[name="theme-color"]');
-const edge = (page: Page) => page.locator('nav:visible .edge');
+// the edge in sight: the docked side menu's on a big screen, the top bar's on a phone
+const edge = (page: Page) => page.locator('[data-light-edge]:visible');
 const animations = (page: Page) => edge(page).evaluate((el) => el.getAnimations().length);
 
 const CASES = [

@@ -1,4 +1,4 @@
-import { expect, openShell, test } from './fixtures';
+import { DRAWER_BELOW, expect, openMenu, openShell, test } from './fixtures';
 import { mockApi, newState } from './mockapi';
 
 // Appearance (FT-55): theme, text size and motion are chosen on More, kept in
@@ -102,11 +102,11 @@ test('text size steps scale the whole page, persist, and keep the layout whole a
     const wide = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
     expect(wide, `${path} scrolls sideways at the largest size`).toBeLessThanOrEqual(1);
   }
-  // the bottom bar (phone) still holds all five places inside the screen
+  // the drawer (phone) holds every place inside the screen
   const width = page.viewportSize()?.width ?? 0;
-  if (width < 900) {
-    const bar = page.getByRole('navigation', { name: 'Main (bottom bar)' });
-    for (const link of await bar.getByRole('link').all()) {
+  if (width < DRAWER_BELOW) {
+    const nav = await openMenu(page);
+    for (const link of await nav.getByRole('link').all()) {
       const box = await link.boundingBox();
       expect(box).not.toBeNull();
       expect((box?.x ?? -1) >= 0 && (box?.x ?? 0) + (box?.width ?? 0) <= width + 1).toBe(true);

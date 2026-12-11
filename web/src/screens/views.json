@@ -7,5 +7,29 @@
   "component": "Views",
   "under": "more",
   "remount_on_show": true,
-  "show": "allowed"
+  "show": "allowed",
+  "menu": [
+    {
+      "key": "tickets",
+      "label": "Tickets",
+      "icon": "tickets",
+      "group": "main",
+      "order": 20,
+      "query": "kind=task"
+    },
+    {
+      "key": "codex",
+      "label": "Codex",
+      "icon": "codex",
+      "group": "main",
+      "order": 30,
+      "query": "kind=article"
+    },
+    {
+      "key": "views",
+      "icon": "views",
+      "group": "more",
+      "order": 40
+    }
+  ]
 }

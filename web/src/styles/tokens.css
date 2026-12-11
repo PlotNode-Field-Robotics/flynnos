@@ -22,12 +22,14 @@
   --sp-5: 1.5rem;
   --sp-6: 2rem;
 
-  /* glass: used on a few fixed surfaces only (sidebar, bottom bar, sheet) */
+  /* glass: used on a few fixed surfaces only (side menu, top bar, sheet) */
   --glass-blur: blur(18px) saturate(1.2);
 
   /* layout */
-  --sidebar-w: 14.5rem;
-  --bar-h: 4rem;
+  /* the side menu: 256 px open, a 56 px icon rail; the top bar is 56 px (FT-541) */
+  --side-open: 16rem;
+  --side-rail: 3.5rem;
+  --top-h: 3.5rem;
   --safe-b: env(safe-area-inset-bottom, 0px);
   --safe-t: env(safe-area-inset-top, 0px);
 
