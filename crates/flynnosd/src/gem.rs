@@ -126,6 +126,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "add a top-level ticket category as the owner (local root only)",
     ),
     (
+        "owner approval-device",
+        "owner approval-device [SESSION | clear]",
+        "list the signed-in Portal sessions and bind one (Flynn's iPhone) as the only one that may approve or deny a power-equipment change, or clear it (local root only)",
+    ),
+    (
         "owner apply",
         "owner apply FILE",
         "plan and apply a JSON list of ops as the owner (local root only)",

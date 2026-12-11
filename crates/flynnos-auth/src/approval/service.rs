@@ -13,18 +13,23 @@
 //! - [`open`], [`challenge`], [`approve`], [`deny`] and [`list_pending`]
 //!   take a [`PortalPrincipal`], which only `Portal::authenticate` makes from
 //!   a live `__Host-session` cookie. An agent token cannot become one.
+//! - [`open`], [`approve`] and [`deny_signed`] also take a [`DeviceCheck`]
+//!   and refuse anyone but the approval device themselves (FT-316), before
+//!   anything else: no caller (the HTTP layer, a future executor) can skip
+//!   the "iPhone only" check, and a refused call changes nothing.
 //! - [`consume`] is the executor's call and takes the plan it is about to
 //!   run, nothing else.
 //!
 //! [`AgentPrincipal`]: crate::portal_session::AgentPrincipal
 
+use super::device::DeviceCheck;
 use super::model::{
     Approval, ApprovalBook, ApprovalState, ChangeClass, Evidence, ProposedBy, SafetyCase,
 };
 use super::{
-    APPROVED_TTL_MS, CHALLENGE_TAG, KEEP_CLOSED_MS, MAX_APPROVE_TRIES, MAX_CITATION, MAX_CITATIONS,
-    MAX_LIVE, MAX_LONG_FIELD, MAX_PLAN_BYTES, MAX_SHORT_FIELD, MAX_SUMMARY, OPENED_TTL_MS,
-    PENDING_TTL_MS,
+    APPROVED_TTL_MS, CHALLENGE_TAG, DENY_CHALLENGE_TAG, KEEP_CLOSED_MS, MAX_APPROVE_TRIES,
+    MAX_CITATION, MAX_CITATIONS, MAX_LIVE, MAX_LONG_FIELD, MAX_PLAN_BYTES, MAX_SHORT_FIELD,
+    MAX_SUMMARY, OPENED_TTL_MS, PENDING_TTL_MS,
 };
 use crate::Rng;
 use crate::leak_scan::token_shaped;
@@ -79,11 +84,21 @@ pub enum ApprovalError {
     PlanTooLarge,
     /// The plan bytes are not a device plan this page can show in full
     /// (not UTF-8 JSON, not `{"device_ops": [...]}` of device ops, an
-    /// unknown key, or text that is control characters or token-shaped).
+    /// unknown key, an argument key that is not `[a-z][a-z0-9_]{0,63}`, or
+    /// text that holds a hidden character or is token-shaped).
     BadPlan,
     /// The plan bytes do not hash to the plan hash (at propose time, or the
     /// stored bytes were changed since).
     PlanBytesMismatch,
+    /// The plan bytes parse, but are not their own canonical (JCS) text: a
+    /// repeated key, other key order, spaces. TRON hashes only canonical
+    /// text, so such bytes could never be the plan that runs, and a repeated
+    /// key could show Flynn one value while another is meant.
+    PlanNotCanonical,
+    /// The request does not come from the approval device: the one
+    /// signed-in session Flynn bound for approvals (FT-316). A session on
+    /// another device, or no bound device at all, is refused.
+    NotApprovalDevice,
 }
 
 impl ApprovalError {
@@ -109,6 +124,8 @@ impl ApprovalError {
             ApprovalError::PlanTooLarge => "plan_too_large",
             ApprovalError::BadPlan => "bad_plan",
             ApprovalError::PlanBytesMismatch => "plan_bytes_mismatch",
+            ApprovalError::PlanNotCanonical => "plan_not_canonical",
+            ApprovalError::NotApprovalDevice => "not_approval_device",
         }
     }
 }
@@ -146,14 +163,123 @@ fn plan_hash_ok(h: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// One line: trimmed, 1 to `max` characters, no control characters, not
-/// token-shaped (a pasted secret never reaches a page).
+/// General Category Cf (format), Unicode 16.0.0, from the UCD
+/// (`extracted/DerivedGeneralCategory.txt`, `; Cf`; adjacent ranges merged). Format
+/// characters are invisible by design: bidi overrides and isolates,
+/// zero-width spaces and joiners, invisible operators, the TAG block
+/// (E0001, E0020..E007F), the Arabic and Syriac number and abbreviation
+/// marks, interlinear annotation, shorthand and musical format controls.
+/// Sorted, non-overlapping, inclusive.
+const FORMAT_CF: &[(u32, u32)] = &[
+    (0x00AD, 0x00AD),
+    (0x0600, 0x0605),
+    (0x061C, 0x061C),
+    (0x06DD, 0x06DD),
+    (0x070F, 0x070F),
+    (0x0890, 0x0891),
+    (0x08E2, 0x08E2),
+    (0x180E, 0x180E),
+    (0x200B, 0x200F),
+    (0x202A, 0x202E),
+    (0x2060, 0x2064),
+    (0x2066, 0x206F),
+    (0xFEFF, 0xFEFF),
+    (0xFFF9, 0xFFFB),
+    (0x110BD, 0x110BD),
+    (0x110CD, 0x110CD),
+    (0x13430, 0x1343F),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0001, 0xE0001),
+    (0xE0020, 0xE007F),
+];
+
+/// `Default_Ignorable_Code_Point`, Unicode 16.0.0, from the UCD
+/// (`DerivedCoreProperties.txt`; adjacent ranges merged). These render as nothing when
+/// a font has no glyph for them: besides most of Cf, the combining grapheme
+/// joiner (034F), the Hangul fillers (115F, 1160, 3164, FFA0), the Khmer
+/// inherent vowels (17B4, 17B5), the Mongolian free variation selectors
+/// (180B..180F), the variation selectors (FE00..FE0F, E0100..E01EF), the
+/// reserved FFF0..FFF8, and the whole E0000..E0FFF tag and supplement
+/// block, assigned or not. Sorted, non-overlapping, inclusive.
+const DEFAULT_IGNORABLE: &[(u32, u32)] = &[
+    (0x00AD, 0x00AD),
+    (0x034F, 0x034F),
+    (0x061C, 0x061C),
+    (0x115F, 0x1160),
+    (0x17B4, 0x17B5),
+    (0x180B, 0x180F),
+    (0x200B, 0x200F),
+    (0x202A, 0x202E),
+    (0x2060, 0x206F),
+    (0x3164, 0x3164),
+    (0xFE00, 0xFE0F),
+    (0xFEFF, 0xFEFF),
+    (0xFFA0, 0xFFA0),
+    (0xFFF0, 0xFFF8),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0000, 0xE0FFF),
+];
+
+/// The line and paragraph separators (General Category Zl and Zp, Unicode
+/// 16.0.0): not ignorable, but they break a line the page shows as one.
+const SEPARATORS: &[(u32, u32)] = &[(0x2028, 0x2029)];
+
+/// Every table [`hidden`] refuses, by name (the tests walk each one).
+pub(crate) const HIDDEN_TABLES: &[(&str, &[(u32, u32)])] = &[
+    ("Cf", FORMAT_CF),
+    ("Default_Ignorable_Code_Point", DEFAULT_IGNORABLE),
+    ("Zl/Zp", SEPARATORS),
+];
+
+fn in_table(table: &[(u32, u32)], c: u32) -> bool {
+    table
+        .binary_search_by(|&(lo, hi)| {
+            if hi < c {
+                std::cmp::Ordering::Less
+            } else if lo > c {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
+}
+
+/// A character that changes or hides what the page shows without being
+/// seen itself: a control character (Cc), any format character (Cf), any
+/// default-ignorable code point (variation selectors, Hangul fillers, the
+/// tag block and the rest of [`DEFAULT_IGNORABLE`]), or a line or paragraph
+/// separator. `"\u{202E}03"` would show as "30"; TAG characters spell out
+/// text nobody sees; a zero-width space inside a secret would slip past
+/// the token check. The sets come from the data tables above (Unicode
+/// 16.0.0), not from a hand-picked list.
+pub(crate) fn hidden(c: char) -> bool {
+    c.is_control()
+        || HIDDEN_TABLES
+            .iter()
+            .any(|(_, table)| in_table(table, u32::from(c)))
+}
+
+/// An object key the page may show: `[a-z][a-z0-9_]{0,63}`. Plain ASCII
+/// only, so two keys can never look alike (`to` and `to `, or `to` with a
+/// Cyrillic `о`) and show Flynn two rows that read the same.
+fn key_ok(k: &str) -> bool {
+    let b = k.as_bytes();
+    (1..=64).contains(&b.len())
+        && b[0].is_ascii_lowercase()
+        && b.iter()
+            .all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+}
+
+/// One line: trimmed, 1 to `max` characters, no control or hidden
+/// characters ([`hidden`]), not token-shaped (a pasted secret never reaches
+/// a page).
 fn line(s: &str, max: usize) -> Option<String> {
     let t = s.trim();
-    let ok = !t.is_empty()
-        && t.chars().count() <= max
-        && !t.chars().any(char::is_control)
-        && !token_shaped(t);
+    let ok =
+        !t.is_empty() && t.chars().count() <= max && !t.chars().any(hidden) && !token_shaped(t);
     ok.then(|| t.to_string())
 }
 
@@ -162,7 +288,7 @@ fn block(s: &str, max: usize) -> Option<String> {
     let t = s.trim();
     let ok = !t.is_empty()
         && t.chars().count() <= max
-        && !t.chars().any(|c| c.is_control() && c != '\n')
+        && !t.chars().any(|c| hidden(c) && c != '\n')
         && !token_shaped(t);
     ok.then(|| t.to_string())
 }
@@ -278,26 +404,28 @@ pub struct PlanOp {
     pub why: String,
 }
 
-/// A string safe to put on the page: non-empty, no control characters, not
-/// token-shaped.
+/// A string safe to put on the page: non-empty, no control or hidden
+/// characters ([`hidden`]), not token-shaped.
 fn page_text(s: &str) -> bool {
-    !s.trim().is_empty() && !s.chars().any(char::is_control) && !token_shaped(s)
+    !s.trim().is_empty() && !s.chars().any(hidden) && !token_shaped(s)
 }
 
-/// Every object key in `v` is safe page text, and every string value has no
-/// control characters and is not token-shaped (an empty value is allowed).
+/// Every object key in `v` is a plain key ([`key_ok`]), and every string
+/// value has no control or hidden characters and is not token-shaped (an
+/// empty value is allowed).
 fn page_safe(v: &Value) -> bool {
     match v {
         Value::String(s) => s.is_empty() || page_text(s),
         Value::Array(a) => a.iter().all(page_safe),
-        Value::Object(m) => m.iter().all(|(k, x)| page_text(k) && page_safe(x)),
+        Value::Object(m) => m.iter().all(|(k, x)| key_ok(k) && page_safe(x)),
         Value::Null | Value::Bool(_) | Value::Number(_) => true,
     }
 }
 
 /// One device op object of TRON's plan: `op` (always `"device"`),
-/// `device`, `action`, `why`, and an optional `args` object. Anything else
-/// is refused rather than left off the page.
+/// `device`, `action`, `why`, and an optional `args` object whose keys (at
+/// any depth) are plain keys ([`key_ok`]). Anything else is refused rather
+/// than left off the page.
 fn parse_op(o: &Value) -> Result<PlanOp, ApprovalError> {
     let m: &Map<String, Value> = o.as_object().ok_or(ApprovalError::BadPlan)?;
     if m.keys()
@@ -321,6 +449,13 @@ fn parse_op(o: &Value) -> Result<PlanOp, ApprovalError> {
         Some(a @ Value::Object(_)) if page_safe(a) => a.clone(),
         Some(_) => return Err(ApprovalError::BadPlan),
     };
+    // two names for one thing would show only one of them in the headline:
+    // a plan that carries both is refused, not half shown
+    if (args.get("to").is_some() && args.get("value").is_some())
+        || (args.get("setting").is_some() && args.get("key").is_some())
+    {
+        return Err(ApprovalError::BadPlan);
+    }
     let pick = |keys: &[&str]| keys.iter().find_map(|k| args.get(*k)).cloned();
     let setting = match pick(&["setting", "key"]) {
         None => None,
@@ -339,7 +474,10 @@ fn parse_op(o: &Value) -> Result<PlanOp, ApprovalError> {
 }
 
 /// Parse canonical plan bytes into the ops the page shows. Does not check
-/// the hash; see [`plan_ops`].
+/// the hash; see [`plan_ops`]. The bytes must be exactly the canonical (JCS)
+/// text of what they parse to, as TRON writes it
+/// (`flynnos_items::canon::canonical`): a repeated key, another key order or
+/// any spacing is [`ApprovalError::PlanNotCanonical`].
 fn parse_plan(plan: &[u8]) -> Result<Vec<PlanOp>, ApprovalError> {
     if plan.len() > MAX_PLAN_BYTES {
         return Err(ApprovalError::PlanTooLarge);
@@ -355,7 +493,13 @@ fn parse_plan(plan: &[u8]) -> Result<Vec<PlanOp>, ApprovalError> {
         .and_then(Value::as_array)
         .filter(|a| !a.is_empty())
         .ok_or(ApprovalError::BadPlan)?;
-    ops.iter().map(parse_op).collect()
+    let ops = ops.iter().map(parse_op).collect::<Result<Vec<_>, _>>()?;
+    // the parser keeps the last of a repeated key: only the canonical text
+    // of what was parsed proves the page shows every byte that was hashed
+    if flynnos_items::canon::canonical(&v) != text {
+        return Err(ApprovalError::PlanNotCanonical);
+    }
+    Ok(ops)
 }
 
 /// The record's stored plan bytes still hash to its plan hash.
@@ -559,13 +703,17 @@ pub fn propose(
 /// record without extending it. An expired, approved, denied or used record
 /// never opens. A record whose stored plan bytes no longer hash to its plan
 /// hash (or no longer parse) never opens either, and is left as it was.
+/// Only the approval device opens ([`ApprovalError::NotApprovalDevice`]
+/// otherwise, with nothing changed).
 pub fn open(
     book: &mut ApprovalBook,
     id: &str,
-    _who: &PortalPrincipal,
+    who: &PortalPrincipal,
+    dev: DeviceCheck<'_>,
     rng: &dyn Rng,
     now: i64,
 ) -> Result<ApprovalView, ApprovalError> {
+    dev.require(who, now)?;
     tidy(book, now);
     let i = find(book, id)?;
     // the exact change first: never open a record whose page could not
@@ -586,13 +734,48 @@ pub fn open(
     view(r)
 }
 
+/// What Flynn's signature says about a record. Each answer has its own
+/// challenge, so a signature made for "deny" can never be sent as "approve"
+/// (or the other way round).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Decision {
+    Approve,
+    Deny,
+}
+
+impl Decision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Decision::Approve => "approve",
+            Decision::Deny => "deny",
+        }
+    }
+
+    /// The challenge's domain tag.
+    fn tag(self) -> &'static str {
+        match self {
+            Decision::Approve => CHALLENGE_TAG,
+            Decision::Deny => DENY_CHALLENGE_TAG,
+        }
+    }
+}
+
 /// `SHA-256("flynnos-approval-v1" || 0x00 || plan_hash || 0x00 || nonce)`,
 /// over the stored ASCII forms (64 lowercase hex characters each). Not
 /// random: the signature over it is bound to this exact plan and this one
-/// opening of this one record.
+/// opening of this one record. This is the approve challenge, the one the
+/// evidence is re-checked against.
 pub fn derive_challenge(plan_hash: &str, nonce: &str) -> [u8; 32] {
+    derive_decision_challenge(Decision::Approve, plan_hash, nonce)
+}
+
+/// The challenge for `decision`: [`derive_challenge`]'s form with that
+/// decision's tag (`flynnos-approval-v1` to approve,
+/// `flynnos-approval-deny-v1` to deny).
+pub fn derive_decision_challenge(decision: Decision, plan_hash: &str, nonce: &str) -> [u8; 32] {
     let mut h = disc_sha256::Sha256::new();
-    h.update(CHALLENGE_TAG.as_bytes());
+    h.update(decision.tag().as_bytes());
     h.update(&[0]);
     h.update(plan_hash.as_bytes());
     h.update(&[0]);
@@ -600,9 +783,9 @@ pub fn derive_challenge(plan_hash: &str, nonce: &str) -> [u8; 32] {
     h.finalize()
 }
 
-/// The challenge binding string: record id and plan hash.
-fn binding(r: &Approval) -> String {
-    format!("{}/{}", r.id, r.plan_hash)
+/// The challenge binding string: record id, plan hash and decision.
+fn binding(r: &Approval, decision: Decision) -> String {
+    format!("{}/{}/{}", r.id, r.plan_hash, decision.as_str())
 }
 
 /// `flynnos-webauthn` has no approval purpose and `challenge.rs` is left
@@ -657,17 +840,28 @@ fn opened(r: &Approval, now: i64) -> Result<&str, ApprovalError> {
     r.nonce.as_deref().ok_or(ApprovalError::WrongState(r.state))
 }
 
-/// The WebAuthn options for an opened record.
+/// The WebAuthn options to approve an opened record.
 pub fn challenge(
     book: &ApprovalBook,
     id: &str,
+    who: &PortalPrincipal,
+    now: i64,
+) -> Result<ApprovalChallenge, ApprovalError> {
+    challenge_for(book, id, who, Decision::Approve, now)
+}
+
+/// The WebAuthn options for `decision` on an opened record.
+pub fn challenge_for(
+    book: &ApprovalBook,
+    id: &str,
     _who: &PortalPrincipal,
+    decision: Decision,
     now: i64,
 ) -> Result<ApprovalChallenge, ApprovalError> {
     let r = &book.records[find(book, id)?];
     let nonce = opened(r, now)?;
     Ok(ApprovalChallenge {
-        challenge_b64: b64::encode(&derive_challenge(&r.plan_hash, nonce)),
+        challenge_b64: b64::encode(&derive_decision_challenge(decision, &r.plan_hash, nonce)),
         user_verification: "required",
         timeout_ms: r.expires_ms - now,
     })
@@ -693,20 +887,25 @@ pub struct Approved {
     pub expires_ms: i64,
 }
 
-/// Verify one fresh assertion against an enrolled passkey; the stored
-/// counter is the passkey's.
+/// Verify one fresh assertion against the enrolled passkey `only` (the
+/// one the approval device signed in with); the stored counter is the
+/// passkey's. Any other passkey, even one enrolled on the same account, is
+/// [`ApprovalError::UnknownCredential`].
+#[allow(clippy::too_many_arguments)] // one flat call per check input
 fn check_answer(
     r: &Approval,
+    decision: Decision,
     nonce: &str,
     a: &ApprovalAnswer<'_>,
     rp: &RelyingParty,
     passkeys: &[Passkey],
+    only: &str,
     now: i64,
 ) -> Result<(usize, u32), ApprovalError> {
     let cid = b64::encode(a.credential_id);
     let i = passkeys
         .iter()
-        .position(|p| ct_eq(p.credential_id.as_bytes(), cid.as_bytes()))
+        .position(|p| p.id == only && ct_eq(p.credential_id.as_bytes(), cid.as_bytes()))
         .ok_or(ApprovalError::UnknownCredential)?;
     let p = &passkeys[i];
     let key = b64::decode(&p.key)
@@ -714,10 +913,10 @@ fn check_answer(
         .and_then(|k| PublicKey::from_stored(&p.alg, &k))?;
     let mut source = Derived {
         id: r.id.clone(),
-        binding: binding(r),
-        challenge: derive_challenge(&r.plan_hash, nonce),
+        binding: binding(r, decision),
+        challenge: derive_decision_challenge(decision, &r.plan_hash, nonce),
     };
-    let bind = binding(r);
+    let bind = binding(r, decision);
     let input = AssertionInput {
         challenge_id: &r.id,
         purpose: APPROVAL_PURPOSE,
@@ -737,27 +936,40 @@ fn check_answer(
     Ok((i, v.new_counter()))
 }
 
-/// Flynn signs. Runs a fresh WebAuthn assertion (user verification
-/// required) over the derived challenge, with an enrolled passkey's stored
-/// key and counter, against `rp`'s RP ID and exact origin. On success the
-/// record is `approved` with the raw answer kept as evidence. A failed
-/// answer changes nothing but the failure count; at [`MAX_APPROVE_TRIES`]
-/// the record is denied.
-#[allow(clippy::too_many_arguments)] // one flat call per request field
+/// Flynn signs. Only the approval device ([`DeviceCheck`]; anyone else gets
+/// [`ApprovalError::NotApprovalDevice`] and nothing changes, not even the
+/// failure count). Runs a fresh WebAuthn assertion (user verification
+/// required) over the derived challenge, with the stored key and counter of
+/// the passkey that device signed in with, against `rp`'s RP ID and exact
+/// origin. On success the record is `approved` with the raw answer kept as
+/// evidence. A failed answer changes nothing but the failure count; at
+/// [`MAX_APPROVE_TRIES`] the record is denied.
 pub fn approve(
     book: &mut ApprovalBook,
     id: &str,
-    _who: &PortalPrincipal,
+    who: &PortalPrincipal,
+    dev: DeviceCheck<'_>,
     answer: &ApprovalAnswer<'_>,
     rp: &RelyingParty,
-    passkeys: &[Passkey],
     now: i64,
 ) -> Result<Approved, ApprovalError> {
+    dev.require(who, now)?;
+    let passkeys = &dev.portal.passkeys;
     tidy(book, now);
     let i = find(book, id)?;
     let r = &book.records[i];
     let nonce = opened(r, now)?.to_string();
-    match check_answer(r, &nonce, answer, rp, passkeys, now) {
+    let only = who.passkey_id();
+    match check_answer(
+        r,
+        Decision::Approve,
+        &nonce,
+        answer,
+        rp,
+        passkeys,
+        only,
+        now,
+    ) {
         Ok((pi, new_counter)) => {
             let p = &passkeys[pi];
             let r = &mut book.records[i];
@@ -785,16 +997,91 @@ pub fn approve(
                 expires_ms: r.expires_ms,
             })
         }
-        Err(e) => {
+        Err(e) => Err(count_failure(book, i, e, now)),
+    }
+}
+
+/// A failed signature on record `i`: count it, and deny the record at the
+/// cap. Returns the error to give back.
+fn count_failure(book: &mut ApprovalBook, i: usize, e: ApprovalError, now: i64) -> ApprovalError {
+    let r = &mut book.records[i];
+    r.failures += 1;
+    if r.failures >= MAX_APPROVE_TRIES {
+        r.state = ApprovalState::Denied;
+        r.closed_ms = Some(now);
+        return ApprovalError::TooManyTries;
+    }
+    e
+}
+
+/// A good signed "no" (see [`deny_signed`]). Save `new_counter` on the
+/// passkey with [`note_deny_use`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedDenial {
+    pub id: String,
+    pub passkey_id: String,
+    pub credential_id: String,
+    pub new_counter: u32,
+}
+
+/// Flynn says no from the page, with the same device check and fresh
+/// passkey check as an approval but over the deny challenge
+/// ([`Decision::Deny`]). Only an opened record inside its window; a failed
+/// answer counts like a failed approval. Nothing is kept as evidence: a
+/// denied record never runs.
+pub fn deny_signed(
+    book: &mut ApprovalBook,
+    id: &str,
+    who: &PortalPrincipal,
+    dev: DeviceCheck<'_>,
+    answer: &ApprovalAnswer<'_>,
+    rp: &RelyingParty,
+    now: i64,
+) -> Result<SignedDenial, ApprovalError> {
+    dev.require(who, now)?;
+    let passkeys = &dev.portal.passkeys;
+    tidy(book, now);
+    let i = find(book, id)?;
+    let r = &book.records[i];
+    let nonce = opened(r, now)?.to_string();
+    let only = who.passkey_id();
+    match check_answer(r, Decision::Deny, &nonce, answer, rp, passkeys, only, now) {
+        Ok((pi, new_counter)) => {
+            let p = &passkeys[pi];
             let r = &mut book.records[i];
-            r.failures += 1;
-            if r.failures >= MAX_APPROVE_TRIES {
-                r.state = ApprovalState::Denied;
-                r.closed_ms = Some(now);
-                return Err(ApprovalError::TooManyTries);
-            }
-            Err(e)
+            r.state = ApprovalState::Denied;
+            r.closed_ms = Some(now);
+            Ok(SignedDenial {
+                id: r.id.clone(),
+                passkey_id: p.id.clone(),
+                credential_id: p.credential_id.clone(),
+                new_counter,
+            })
         }
+        Err(e) => Err(count_failure(book, i, e, now)),
+    }
+}
+
+/// Save a passkey's new counter and last use in the portal store. The
+/// counter never goes down, even if a sign-in moved it on meanwhile.
+fn note_use(
+    st: &mut PortalState,
+    passkey_id: &str,
+    credential_id: &str,
+    new_counter: u32,
+    now: i64,
+) -> bool {
+    match st
+        .passkeys
+        .iter_mut()
+        .find(|p| p.id == passkey_id && p.credential_id == credential_id)
+    {
+        Some(p) => {
+            p.counter = p.counter.max(new_counter);
+            p.last_used = Some(p.last_used.unwrap_or(now).max(now));
+            true
+        }
+        None => false,
     }
 }
 
@@ -802,18 +1089,12 @@ pub fn approve(
 /// store (call inside `PortalStore::update` after the approval is saved).
 /// The counter never goes down, even if a sign-in moved it on meanwhile.
 pub fn note_passkey_use(st: &mut PortalState, ok: &Approved, now: i64) -> bool {
-    match st
-        .passkeys
-        .iter_mut()
-        .find(|p| p.id == ok.passkey_id && p.credential_id == ok.credential_id)
-    {
-        Some(p) => {
-            p.counter = p.counter.max(ok.new_counter);
-            p.last_used = Some(p.last_used.unwrap_or(now).max(now));
-            true
-        }
-        None => false,
-    }
+    note_use(st, &ok.passkey_id, &ok.credential_id, ok.new_counter, now)
+}
+
+/// [`note_passkey_use`] for a signed denial.
+pub fn note_deny_use(st: &mut PortalState, ok: &SignedDenial, now: i64) -> bool {
+    note_use(st, &ok.passkey_id, &ok.credential_id, ok.new_counter, now)
 }
 
 /// What [`consume`] hands the executor to journal with the change.
@@ -869,8 +1150,9 @@ pub fn consume(
     Ok(out)
 }
 
-/// Flynn says no. Works on any live record (an approved one too, until it
-/// is used).
+/// Flynn says no, without a signature. Works on any live record (an approved
+/// one too, until it is used). The Portal page does not use this: it denies
+/// with a fresh passkey check ([`deny_signed`]). This is for the owner path.
 pub fn deny(
     book: &mut ApprovalBook,
     id: &str,

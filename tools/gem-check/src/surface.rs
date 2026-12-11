@@ -589,6 +589,11 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
         "Views: the items of one kind as a list or a table, drawn from the registry and the index kept on this device",
     ),
     (
+        "approve",
+        "/approve/<id>",
+        "Approve a power change: the exact change from the plan, the agent's words beside it, approve or deny with Face ID on the iPhone set up for approvals",
+    ),
+    (
         "index",
         "/index",
         "All screens: every screen as a plain card, built from the router's list, and the start page for this device",

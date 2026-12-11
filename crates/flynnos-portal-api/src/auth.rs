@@ -91,15 +91,15 @@ pub struct Started {
 }
 
 pub struct PortalAuth {
-    dir: AuthDir,
-    store: PortalStore,
+    pub(crate) dir: AuthDir,
+    pub(crate) store: PortalStore,
     /// The extension's codes and tokens (`auth/ext.json`, F-064.5).
     ext: ExtStore,
     /// The extension ids Flynn registered (`[portal] extension_ids`).
     extensions: Vec<String>,
     portal: Mutex<Portal>,
     rp: RelyingParty,
-    rng: Arc<dyn Rng>,
+    pub(crate) rng: Arc<dyn Rng>,
     clock: Clock,
     high: AtomicI64,
     proofs: Mutex<HashMap<String, VerifiedAssertion>>,
@@ -166,12 +166,18 @@ impl PortalAuth {
         lock(&self.portal).config().absolute_ms
     }
 
+    /// The session limits in force (idle and absolute), for the approval
+    /// device check: a stored session past them is not signed in.
+    pub(crate) fn session_limits(&self) -> flynnos_auth::approval::SessionLimits {
+        flynnos_auth::approval::SessionLimits::of(lock(&self.portal).config())
+    }
+
     pub fn rp(&self) -> &RelyingParty {
         &self.rp
     }
 
     /// The time to hand the library: the highest reading so far.
-    fn now(&self) -> i64 {
+    pub(crate) fn now(&self) -> i64 {
         let t = (self.clock)();
         self.high.fetch_max(t, Ordering::SeqCst).max(t)
     }
@@ -180,7 +186,7 @@ impl PortalAuth {
         (self.audit)(event, detail);
     }
 
-    fn read(&self) -> Result<PortalState, AuthError> {
+    pub(crate) fn read(&self) -> Result<PortalState, AuthError> {
         self.store.read().map_err(|e| self.unavailable(&e))
     }
 

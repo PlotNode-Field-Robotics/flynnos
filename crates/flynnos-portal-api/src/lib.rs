@@ -20,6 +20,12 @@
 //! a link, re-check and revoke. Writes through the command route are stamped
 //! from the session ([`Commands`]); no request field names a writer.
 //!
+//! **The physical OK page (Portal stage 11).** `GET /api/v1/approvals` and
+//! `POST /api/v1/approvals/{id}/{open,approve,deny}` (`approvals`): an
+//! agent-proposed power-equipment change, shown from its stored plan bytes,
+//! approved or denied only from the bound approval device (Flynn's iPhone
+//! session) with a fresh Face ID answer over that decision's challenge.
+//!
 //! **The browser extension (F-064.5).** `/api/ext/v1` takes only a
 //! short-lived scoped `fos_xt_` bearer token, minted after a passkey tap on
 //! the Portal's authorize page (`ext_routes`); it opens nothing else.
@@ -31,6 +37,9 @@
 
 #![forbid(unsafe_code)]
 
+mod approvals;
+#[cfg(test)]
+mod approvals_tests;
 mod auth;
 mod auth_routes;
 #[cfg(test)]
@@ -90,6 +99,7 @@ mod work;
 #[cfg(test)]
 mod work_tests;
 
+pub use approvals::{ApprovalFail, ApprovalList, DeviceStatus, OpenedApproval};
 pub use auth::{Audit, AuthError, Clock, ExtDenied, ExtFail, PortalAuth, system_clock};
 pub use blob::{
     BlobAnswer, BlobFile, BlobSource, MAX_BLOB_BYTES, MAX_BLOB_STREAMS, markup_name, served_type,

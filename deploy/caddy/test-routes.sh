@@ -102,8 +102,18 @@ expect_body /trial/ app-index yes
 expect_header /trial/ "content-security-policy:.*blob:" no
 expect_header / "content-security-policy:.*blob:" no
 
+# the approval page (Portal stage 11): the app, under its own stricter rules,
+# never framed or cached
+expect_status /approve/0a0b0c0d.0e0f1011.12131415.16171819 200
+expect_body /approve/0a0b0c0d.0e0f1011.12131415.16171819 app-index yes
+expect_header /approve/0a0b0c0d.0e0f1011.12131415.16171819 "content-security-policy:.*worker-src 'none'" yes
+expect_header /approve/0a0b0c0d.0e0f1011.12131415.16171819 "content-security-policy:.*frame-ancestors 'none'" yes
+expect_header /approve/0a0b0c0d.0e0f1011.12131415.16171819 'x-frame-options: DENY' yes
+expect_header /approve/0a0b0c0d.0e0f1011.12131415.16171819 'cache-control: no-store' yes
+expect_header / "content-security-policy:.*worker-src 'none'" no
+
 # the security headers, once each, on pages and on errors
-for p in / /_app/real.js /missing.js /_app/missing /manifest.webmanifest; do
+for p in / /_app/real.js /missing.js /_app/missing /manifest.webmanifest /approve/x; do
   h=$(head_of "$p")
   for name in content-security-policy x-content-type-options strict-transport-security; do
     n=$(count "$h" "$name")

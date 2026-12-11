@@ -381,6 +381,10 @@ pub fn router(state: ApiState) -> Router {
         // the Review stack (stage 5): read it, decide on a card
         .route("/api/v1/review", any(crate::review::stack))
         .route("/api/v1/review/act", any(crate::review::act))
+        // the physical OK page (stage 11): only the approval device opens,
+        // approves or denies, each with a fresh passkey answer
+        .route("/api/v1/approvals", any(crate::approvals::list))
+        .route("/api/v1/approvals/{id}/{what}", any(crate::approvals::act))
         // the owner step-up (FT-466): a fresh passkey for one planned action
         .route("/api/v1/owner/begin", any(crate::owner::begin))
         .route("/api/v1/owner/finish", any(crate::owner::finish))

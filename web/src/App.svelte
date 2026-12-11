@@ -8,12 +8,14 @@
   import Sheet from './lib/Sheet.svelte';
   import Toolbar from './lib/Toolbar.svelte';
   import { connectEvents } from './lib/events';
+  import { approvalHref } from './lib/approvals';
+  import { needs, refreshNeeds } from './lib/needs.svelte';
   import { startQueue } from './lib/captureQueue.svelte';
   import { registerGlobalActions } from './lib/globalActions';
   import { lightNow, paintChrome, refreshLight, startLight } from './lib/light.svelte';
   import { clearIndex, syncIndex } from './lib/localIndex.svelte';
   import { applyStart } from './lib/startPage.svelte';
-  import { closeSheet, goTo, here, hrefFor, isOpenView, linkClick, redirect, route } from './lib/router.svelte';
+  import { closeSheet, goTo, here, hrefFor, isApprovePath, isOpenView, linkClick, redirect, route } from './lib/router.svelte';
   import {
     applyUpdate,
     checkBuild,
@@ -23,6 +25,7 @@
     status,
     updateReady,
   } from './lib/status.svelte';
+  import Approve from './views/Approve.svelte';
   import LoadScreen from './lib/LoadScreen.svelte';
   import { boot, startBoot } from './lib/boot.svelte';
   import Capture from './views/Capture.svelte';
@@ -55,7 +58,9 @@
     const stopBoot = startBoot();
     void checkBuild();
     void checkSession();
-    void startWorker();
+    // the approval page runs under its own rules, with no worker at all
+    // (worker-src 'none'): it never registers one
+    if (!isApprovePath(location.pathname)) void startWorker();
     startWatching();
     const stop = startShortcuts();
     return () => {
@@ -160,10 +165,12 @@
       changed: (n) => {
         status.lastSeq = n.seq;
         void syncIndex();
+        void refreshNeeds();
       },
       resync: (n) => {
         status.lastSeq = n.seq;
         void syncIndex();
+        void refreshNeeds();
       },
       opened: () => (boot.stream = 'open'),
       closed: () => {
@@ -171,6 +178,18 @@
         void checkSession();
       },
     });
+  });
+
+  // "1 thing needs you" (FT-318): the waiting approvals, asked when signed in
+  // and whenever the app comes back to the front (the stream may have slept)
+  $effect(() => {
+    if (!signedIn) return;
+    void refreshNeeds();
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') void refreshNeeds();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
   });
 
   const sheet = $derived(route.view === 'more' && (route.sheet === 'build' || route.sheet === 'install') ? route.sheet : null);
@@ -203,7 +222,18 @@
     <div class="top">
       <Toolbar label="Everywhere" ids={['palette.open']} />
     </div>
-    {#if route.view === 'home'}
+    {#if needs.count > 0 && needs.first && route.view !== 'approve'}
+      <!-- a full page load on purpose: the approval page gets its own page rules -->
+      <a class="needs" href={approvalHref(needs.first)}>
+        <span class="needs-title">{needs.count === 1 ? '1 thing needs you' : `${needs.count} things need you`}</span>
+        <span class="needs-why">
+          A power change waits for your Face ID{needs.thisDevice ? '' : ' on the iPhone set up for approvals'}.
+        </span>
+      </a>
+    {/if}
+    {#if route.view === 'approve'}
+      <Approve />
+    {:else if route.view === 'home'}
       <Home />
     {:else if route.view === 'search'}
       <Search />
@@ -274,6 +304,30 @@
     border-radius: var(--radius);
     border: 1px solid var(--live);
     background: var(--ink-3);
+  }
+
+  .needs {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-height: 44px;
+    margin-bottom: var(--sp-3);
+    padding: var(--sp-3) var(--sp-4);
+    border: 1px solid var(--needs);
+    border-radius: var(--radius);
+    background: var(--ink-2);
+    color: var(--text);
+    text-decoration: none;
+  }
+
+  .needs-title {
+    color: var(--needs);
+    font-weight: 600;
+  }
+
+  .needs-why {
+    color: var(--text-dim);
+    font-size: var(--fs-s);
   }
 
   .lost {

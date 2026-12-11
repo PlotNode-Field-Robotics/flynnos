@@ -21,6 +21,7 @@ export const VIEWS = [
   'item',
   'review',
   'views',
+  'approve',
   'index',
 ] as const;
 export type ViewId = (typeof VIEWS)[number];
@@ -42,6 +43,7 @@ const PATHS: Record<ViewId, string> = {
   item: '/i/<id>',
   review: '/review',
   views: '/views',
+  approve: '/approve/<id>',
   index: '/index',
 };
 
@@ -64,6 +66,7 @@ const SCREEN_INFO: Record<ViewId, { label: string; hint: string } | null> = {
   decisions: { label: 'Decisions', hint: 'The decision register, read only' },
   review: { label: 'Review', hint: 'Unconfirmed guesses and proposals' },
   'ext-authorize': null,
+  approve: null,
   signin: null,
   enrol: null,
   item: null,
@@ -99,8 +102,34 @@ export function itemIdOf(pathname: string): string | null {
   return ITEM_PATH.exec(pathname)?.[1] ?? null;
 }
 
+/**
+ * The path this document was loaded at. The approval page must be a document
+ * of its own (the server gives /approve/* stricter page rules and no worker),
+ * so a page that reaches it in place (back, forward, after sign-in) reloads.
+ */
+export const LOADED_PATH = location.pathname;
+
+/**
+ * The paths that get the approval page's own rules: the same test as the
+ * service worker's (web/sw/sw.template.js) and Caddy's `@approve` matcher
+ * (`/approve` and everything under `/approve/`). No worker is registered
+ * on them: the server sends `worker-src 'none'` there.
+ */
+export function isApprovePath(pathname: string): boolean {
+  return pathname === '/approve' || pathname.startsWith('/approve/');
+}
+
+/** The approval page (Portal stage 11): /approve/<record id>. */
+const APPROVE_PATH = /^\/approve\/([0-9a-f]{8}(?:\.[0-9a-f]{8}){3})$/;
+
+/** The record id in an approval path, or null. */
+export function approvalIdOf(pathname: string): string | null {
+  return APPROVE_PATH.exec(pathname)?.[1] ?? null;
+}
+
 function viewOf(pathname: string): ViewId | null {
   if (pathname.startsWith('/i/')) return 'item';
+  if (pathname.startsWith('/approve/')) return 'approve';
   for (const v of VIEWS) if (PATHS[v] === pathname) return v;
   return null;
 }
@@ -113,13 +142,16 @@ function read() {
   return {
     view,
     // an item page: the id in the path (null: not a valid id, the page says not found).
+    // the approval page: the record id in the path (null: not valid, not found).
     // the decision register: F-58, D-90 in the query
     id:
       view === 'item'
         ? itemIdOf(location.pathname)
-        : qid && /^[FD]-\d{1,6}$/.test(qid)
-          ? qid
-          : null,
+        : view === 'approve'
+          ? approvalIdOf(location.pathname)
+          : qid && /^[FD]-\d{1,6}$/.test(qid)
+            ? qid
+            : null,
     sheet: sheet && /^[a-z-]{1,24}$/.test(sheet) ? sheet : null,
   };
 }

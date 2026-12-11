@@ -11,6 +11,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod approvals;
 pub mod archive;
 pub mod cert;
 pub mod checkpoint;

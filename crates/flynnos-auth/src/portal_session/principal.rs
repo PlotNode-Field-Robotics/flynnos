@@ -42,6 +42,12 @@ impl PortalPrincipal {
         }
     }
 
+    /// Test hook for this crate's unit tests (never in a build).
+    #[cfg(test)]
+    pub(crate) fn for_test(session_id: &str, passkey_id: &str) -> PortalPrincipal {
+        PortalPrincipal::new(session_id.into(), passkey_id.into())
+    }
+
     pub fn session_id(&self) -> &str {
         &self.session_id
     }

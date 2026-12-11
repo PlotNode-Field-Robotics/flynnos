@@ -58,6 +58,14 @@
 	header >Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 }
 
+# The approval page's own rules (Portal stage 11, FT-315): the app's rules
+# with no worker at all, and never framed, cached or sent a Referer. The web
+# CI serves /approve/* with exactly this value (web/scripts/serve-dist.mjs
+# reads the line under `(approve_csp)`).
+(approve_csp) {
+	header >Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; manifest-src 'self'; worker-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+}
+
 {$PORTAL_HOST} {
 	import tls_dns
 	import common_headers
@@ -160,6 +168,21 @@
 		root * /srv/flynnos-portal/current
 		header >Content-Type "application/manifest+json"
 		header >Cache-Control "no-cache"
+		file_server {
+			precompressed br gzip
+		}
+	}
+
+	# the approval page (stage 11): the app's shell under the page's own,
+	# stricter rules, never cached; the service worker never answers for it
+	# (web/sw), so these headers are always the ones the page runs under
+	@approve path /approve /approve/*
+	handle @approve {
+		import approve_csp
+		root * /srv/flynnos-portal/current
+		header >Cache-Control "no-store"
+		header >X-Frame-Options "DENY"
+		rewrite * /index.html
 		file_server {
 			precompressed br gzip
 		}

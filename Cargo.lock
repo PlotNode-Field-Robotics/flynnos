@@ -939,6 +939,7 @@ version = "0.1.0"
 dependencies = [
  "argon2",
  "disc-sha256",
+ "flynnos-items",
  "flynnos-webauthn",
  "serde",
  "serde_json",

@@ -242,7 +242,8 @@
           <li>
             <div class="what">
               <span class="name">{s.current ? 'This device' : 'Another device'} · {s.passkey_label || 'passkey'}</span>
-              <span class="hint">Since {at(s.created)} · last seen {at(s.last_seen)} · {s.source}</span>
+              <!-- the id is what `sudo flynnosd owner approval-device <id>` binds -->
+              <span class="hint">Since {at(s.created)} · last seen {at(s.last_seen)} · {s.source} · id {s.id}</span>
             </div>
             {#if !s.current}
               <button

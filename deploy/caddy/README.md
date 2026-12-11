@@ -13,6 +13,7 @@
 - `/manifest.webmanifest` has its own handle that sends `Content-Type: application/manifest+json` (Caddy knows no type for the extension, so it would send none; FT-478) and `no-cache`.
 - The Svelte trial no longer has a route on this host (FT-453): it shared the Portal's origin, and sign-in has shipped. `/trial/` is now just an unknown client-side route. The trial stays in the repository (`trials/svelte-iphone`) and can be served again only from its own host name. A leftover `/srv/flynnos-portal/trial` folder on ARCADE is unused and can be deleted.
 - Headers use Caddy's deferred `>` form, so a proxied answer never carries one twice.
+- The approval page (`/approve/*`, Portal stage 11) gets its own, stricter rules (`(approve_csp)`: the same as below with `worker-src 'none'`), plus `X-Frame-Options: DENY` and `Cache-Control: no-store`. The service worker never answers for it.
 - The strict page rules are sent on every Portal response: `default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`. The web CI serves the built app with exactly this line (it reads it from the template) and fails on any `securitypolicyviolation`.
 
 ## Set up on ARCADE
