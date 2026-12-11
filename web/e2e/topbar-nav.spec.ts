@@ -86,7 +86,8 @@ test('Forward survives a reload; the browser\'s own Back and Forward agree with 
 test('on a sub-page opened from a link, Back goes up a level, like Home Assistant\'s arrow', async ({ page }) => {
   for (const [path, up, title] of [
     ['/security', /\/more$/, 'More'],
-    ['/i/FT-1', /\/views$/, 'Views'],
+    // (Views writes its default kind into the address in place once drawn)
+    ['/i/FT-1', /\/views(\?kind=task)?$/, 'Views'],
     ['/profile', /\/settings$/, 'Settings'],
   ] as const) {
     await openShell(page, path);
