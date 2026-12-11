@@ -18,8 +18,9 @@
   import Icon from './Icon.svelte';
   import { light, lightNow } from './light.svelte';
   import { MENU, litKey, type MenuEntry } from './menu';
-  import { noticeCount, notices, type Notice } from './notifications.svelte';
-  import { hrefFor, linkClick, navigate, navigateHref, openItem, route } from './router.svelte';
+  import NoticeList from './NoticeList.svelte';
+  import { noticeCount, noticesOpen } from './notifications.svelte';
+  import { hrefFor, linkClick, navigate, navigateHref, route } from './router.svelte';
   import { isRail, moveEntry, ordered, resetMenu, setHidden, shell, toggleMode } from './shell.svelte';
 
   const foot = MENU.filter((e) => e.group === 'foot');
@@ -36,13 +37,10 @@
   // flashes at all. What needs a look is listed under Notifications (the bell,
   // notifications.svelte.ts), one row each, with the count in a bubble.
   const lit = $derived(lightNow());
-  const rows = $derived(notices());
   const count = $derived(noticeCount());
 
   /** What edit mode last did, for screen readers. */
   let said = $state('');
-  /** The bell's panel. */
-  let bellOpen = $state(false);
 
   function go(e: MouseEvent, entry: MenuEntry) {
     if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
@@ -53,25 +51,35 @@
     shell.drawer = false;
   }
 
-  /** A notification row: its item or screen in place (closing the panel and the drawer); an approval loads its own page. */
-  function openNotice(e: MouseEvent, n: Notice) {
-    if (n.open === 'page') return;
-    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-    if ('item' in n.open) openItem(e, n.open.item);
-    else {
-      e.preventDefault();
-      navigate(n.open.view);
-    }
-    bellOpen = false;
-    shell.drawer = false;
-  }
-
   function goProfile(e: MouseEvent) {
     linkClick(e, 'profile');
     if (e.defaultPrevented) shell.drawer = false;
   }
 
   let dlg: HTMLDialogElement | undefined = $state();
+  let box: HTMLDialogElement | undefined = $state();
+
+  // The bell (FT-541 audit 2): a phone, or the drawer, goes to the
+  // Notifications page like any other place; a big screen opens the rows in a
+  // box in the middle of the screen, the way Home Assistant opens its dialogs.
+  function bell(drawer: boolean) {
+    if (drawer || !matchMedia('(min-width: 870px)').matches) {
+      shell.drawer = false;
+      if (route.view !== 'notifications') navigate('notifications');
+      return;
+    }
+    noticesOpen.box = true;
+  }
+
+  $effect(() => {
+    if (!box) return;
+    if (noticesOpen.box && !box.open) box.showModal();
+    else if (!noticesOpen.box && box.open) box.close();
+  });
+
+  function boxBackdrop(e: MouseEvent) {
+    if (e.target === box) noticesOpen.box = false;
+  }
   let docked: HTMLElement | undefined = $state();
 
   // The open menu is as wide as its longest entry (CSS max-content, between a
@@ -237,26 +245,6 @@
   </li>
 {/snippet}
 
-{#snippet bellPanel(id: string)}
-  <div class="bell-panel" {id} role="region" aria-label="Notifications">
-    {#if rows.length > 0}
-      <ul class="notices">
-        {#each rows as n (n.key)}
-          <li>
-            <!-- an approval row is a full page load on purpose: the approval page gets its own page rules -->
-            <a class="notice" href={n.href} data-notice={n.key} onclick={(e) => openNotice(e, n)}>
-              <span class="n-title">{n.title}</span>
-              {#if n.detail}<span class="n-detail">{n.detail}</span>{/if}
-            </a>
-          </li>
-        {/each}
-      </ul>
-    {:else}
-      <p>Nothing waiting.</p>
-    {/if}
-  </div>
-{/snippet}
-
 {#snippet body(drawer: boolean)}
   {@const short = !drawer && rail}
   {#key light.pulse}
@@ -336,10 +324,11 @@
       <button
         class="bell"
         type="button"
-        aria-expanded={bellOpen}
-        aria-controls={drawer ? 'bell-panel-drawer' : 'bell-panel'}
+        aria-current={route.view === 'notifications' ? 'page' : undefined}
+        aria-haspopup={drawer ? undefined : 'dialog'}
         title={short ? 'Notifications' : undefined}
-        onclick={() => (bellOpen = !bellOpen)}
+        data-testid="bell"
+        onclick={() => bell(drawer)}
       >
         <Icon name="bell" />
         <span class:sr={short}>Notifications</span>
@@ -347,7 +336,6 @@
           <span class="badge" data-testid="bell-count">{count}<span class="sr"> waiting</span></span>
         {/if}
       </button>
-      {#if bellOpen && drawer}{@render bellPanel('bell-panel-drawer')}{/if}
     </li>
     <li>
       <a
@@ -378,10 +366,18 @@
   {@render body(false)}
 </nav>
 
-<!-- the docked menu's bell opens its panel beside the menu (the menu itself scrolls, and would clip it) -->
-{#if bellOpen && !shell.drawer && shell.layout !== 'hidden'}
-  <div class="bell-float" class:rail>{@render bellPanel('bell-panel')}</div>
-{/if}
+<!-- the bell on a big screen: the rows in a box in the middle of the screen (Escape and the backdrop close it) -->
+<dialog bind:this={box} class="notices-box" aria-labelledby="notices-h" onclose={() => (noticesOpen.box = false)} onclick={boxBackdrop}>
+  {#if noticesOpen.box}
+    <div class="box-head">
+      <h2 id="notices-h">Notifications</h2>
+      <button class="icon-btn" type="button" aria-label="Close" onclick={() => (noticesOpen.box = false)}>
+        <Icon name="close" />
+      </button>
+    </div>
+    <div class="box-body"><NoticeList /></div>
+  {/if}
+</dialog>
 
 <!-- the dialog handles Escape itself; the click is only the backdrop -->
 <dialog bind:this={dlg} class="drawer" aria-label="Menu" onclose={() => (shell.drawer = false)} onclick={backdrop}>
@@ -704,72 +700,52 @@
     position: relative;
   }
 
-  .bell-panel {
-    margin: var(--sp-1) 0 var(--sp-2);
-    padding: var(--sp-3);
-    border: 1px solid var(--line-strong);
-    border-radius: var(--radius-s);
-    background: var(--ink-2);
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-    white-space: normal;
-  }
-
-  .bell-float {
+  /* the drawer's plain dialog rules (left-edge slide-in) must not reach this box */
+  .notices-box {
     position: fixed;
-    z-index: 25;
-    left: calc(var(--side-open) + var(--sp-2));
-    bottom: var(--sp-6);
-    width: 20rem;
-    max-height: 70dvh;
-    overflow-y: auto;
-  }
-
-  .bell-float.rail {
-    left: calc(var(--side-rail) + var(--sp-2));
-  }
-
-  .bell-float .bell-panel {
-    margin: 0;
-    box-shadow: 0 8px 24px var(--scrim);
-  }
-
-  @media (max-width: 869.98px) {
-    .bell-float {
-      display: none;
-    }
-  }
-
-  .notices {
-    gap: 0;
-  }
-
-  .notices li + li {
-    border-top: 1px solid var(--line);
-  }
-
-  .notice {
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 2px;
-    padding: var(--sp-2) 0;
-    white-space: normal;
+    inset: 0;
+    width: min(34rem, calc(100vw - 2 * var(--sp-4)));
+    min-width: 0;
+    max-width: none;
+    height: fit-content;
+    max-height: min(80dvh, 44rem);
+    margin: auto;
+    padding: 0;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius);
+    background: var(--ink-2);
     color: var(--text);
+    box-shadow: 0 12px 40px var(--scrim);
+    overflow: hidden;
   }
 
-  .notice:hover .n-title {
-    color: var(--live);
+  .notices-box[open] {
+    display: flex;
+    flex-direction: column;
+    /* beats the drawer's slide-in on dialog[open] */
+    animation: none;
   }
 
-  .n-title {
-    font-weight: 600;
-    overflow-wrap: anywhere;
+  .notices-box::backdrop {
+    background: var(--scrim);
   }
 
-  .n-detail {
-    color: var(--text-dim);
-    font-size: var(--fs-xs);
-    overflow-wrap: anywhere;
+  .box-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: var(--sp-2) var(--sp-2) var(--sp-2) var(--sp-4);
+    border-bottom: 1px solid var(--line);
+  }
+
+  .box-head h2 {
+    margin: 0;
+    font-size: var(--fs-l);
+  }
+
+  .box-body {
+    overflow-y: auto;
+    padding: var(--sp-2) var(--sp-3) var(--sp-3);
   }
 
   .avatar {

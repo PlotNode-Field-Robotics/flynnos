@@ -13,6 +13,9 @@ import { hrefFor, itemHref } from './router.svelte';
 
 const DEVICE_DOWN = new Set(['down', 'key_failed']);
 
+/** The centred Notifications box on a big screen (a phone opens the Notifications page instead). */
+export const noticesOpen = $state({ box: false });
+
 export interface Notice {
   /** Unique among the rows. */
   key: string;

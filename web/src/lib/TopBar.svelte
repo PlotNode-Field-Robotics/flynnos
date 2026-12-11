@@ -1,15 +1,15 @@
 <script lang="ts">
   // The top bar of every signed-in screen (FT-541), 56 px like Home
   // Assistant's: the menu button (below 870 px, where the side menu is a
-  // drawer), Back and Forward, the screen's title, then at the right the
-  // "Show me" pointer (only while Claude's show is in play), Search and
-  // Capture (the + opens the Capture dialog, CaptureDialog.svelte).
+  // drawer), Back (on a sub-page only), the screen's title, then at the right the
+  // "Show me" pointer (only while Claude's show is in play), Capture and
+  // Search (the + opens the Capture dialog, CaptureDialog.svelte).
   import { openCapture } from './capture.svelte';
   import FollowMark from './FollowMark.svelte';
   import Icon from './Icon.svelte';
   import { light, lightNow } from './light.svelte';
   import { MENU, litKey } from './menu';
-  import { canGoBack, canGoForward, goBack, goForward, navigate, route, screenOf, upOf } from './router.svelte';
+  import { goBack, navigate, route, screenOf, upOf } from './router.svelte';
   import { shell } from './shell.svelte';
   import Toolbar from './Toolbar.svelte';
 
@@ -18,10 +18,10 @@
   // palette.open's `touch` back to 'button' in globalActions.ts).
   const SHOW_COMMANDS = false;
 
-  // Back: a step of ours to go back to, or a sub-page that goes up a level
-  // (Home Assistant's arrow). Forward: only when a step lies ahead.
-  const back = $derived(canGoBack() || upOf(route.view) !== null);
-  const forward = $derived(canGoForward());
+  // Back only where it is needed (FT-541 audit 2): on a sub-page (an item,
+  // Profile, Notifications), never on a top place like Tickets or Codex. No
+  // Forward button: the browser's own does that.
+  const back = $derived(upOf(route.view) !== null);
 
   const screen = $derived(screenOf(route.view));
   // Light as status (FT-263) where the side menu is out of sight (a phone): the
@@ -59,18 +59,13 @@
       <Icon name="back" />
     </button>
   {/if}
-  {#if forward}
-    <button class="icon-btn" type="button" aria-label="Forward" data-testid="top-forward" onclick={goForward}>
-      <Icon name="forward" />
-    </button>
-  {/if}
   <p class="title" data-testid="top-title">{title}</p>
   <FollowMark />
-  <button class="icon-btn" type="button" aria-label="Search" data-action="nav.search" onclick={() => navigate('search')}>
-    <Icon name="search" />
-  </button>
   <button class="icon-btn" type="button" aria-label="Capture" data-action="capture.open" onclick={openCapture}>
     <Icon name="capture" />
+  </button>
+  <button class="icon-btn" type="button" aria-label="Search" data-action="nav.search" onclick={() => navigate('search')}>
+    <Icon name="search" />
   </button>
   {#if SHOW_COMMANDS}<Toolbar label="Everywhere" ids={['palette.open']} />{/if}
 </header>

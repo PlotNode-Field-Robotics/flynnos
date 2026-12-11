@@ -2,6 +2,9 @@ import type { Page } from '@playwright/test';
 import { DRAWER_BELOW, expect, openMenu, test } from './fixtures';
 import { APPROVAL_ID, approvalRecord, mockApi, newState, type MockState } from './mockapi';
 
+// FT-541 audit 2: the bell goes to the Notifications page on a phone (like any
+// other place, with Back) and opens a centred box on a big screen.
+//
 // FT-541 audit: Notifications replace "need a look". The coloured dot and the
 // "N need a look" line are gone from the side menu, and so is the count beside
 // Home. The bell at the bottom left opens a list with one row per waiting
@@ -26,12 +29,42 @@ async function start(page: Page, state: MockState, path = '/') {
   await expect(page.getByRole('main')).toBeVisible();
 }
 
+/** The bell's count, read from the menu (the drawer on a phone, closed again); null: no bubble. */
+async function expectCount(page: Page, n: string | null) {
+  const bubble = (await openMenu(page)).getByTestId('bell-count');
+  if (n === null) await expect(bubble).toHaveCount(0);
+  else await expect(bubble).toContainText(n);
+  if (phone(page)) await page.keyboard.press('Escape');
+}
+
 async function openBell(page: Page) {
   const nav = await openMenu(page);
   await nav.getByRole('button', { name: /Notifications/ }).click();
   await expect(panel(page)).toBeVisible();
-  return { nav, panel: panel(page) };
+  return { panel: panel(page) };
 }
+
+test('a phone goes to the Notifications page, with Back; a big screen opens a centred box', async ({ page }) => {
+  await start(page, newState({ signedIn: true }), '/notes');
+  await openBell(page);
+  if (phone(page)) {
+    await expect(page).toHaveURL(/\/notifications$/);
+    await expect(page.getByRole('dialog', { name: 'Menu' })).toBeHidden();
+    await expect(page.getByTestId('top-title')).toHaveText('Notifications');
+    await page.locator('header.topbar').getByRole('button', { name: 'Back', exact: true }).click();
+    await expect(page).toHaveURL(/\/notes$/);
+  } else {
+    const box = page.getByRole('dialog', { name: 'Notifications' });
+    await expect(box).toBeVisible();
+    await expect(page).toHaveURL(/\/notes$/);
+    const b = await box.boundingBox();
+    const w = page.viewportSize()!.width;
+    // in the middle of the screen, not beside the menu
+    expect(Math.abs((b?.x ?? 0) + (b?.width ?? 0) / 2 - w / 2)).toBeLessThan(4);
+    await page.keyboard.press('Escape');
+    await expect(box).toBeHidden();
+  }
+});
 
 test('no dot, no "need a look" line and no count beside Home; the bubble sits beside Notifications', async ({ page }) => {
   await start(page, newState({ signedIn: true }));
@@ -77,9 +110,7 @@ test('the bell lists each waiting thing as its own row, and a row opens its item
 test('a waiting approval is a row that opens its own page; the count adds it', async ({ page }) => {
   const state = newState({ signedIn: true, approvals: { ...newState().approvals, record: approvalRecord() } });
   await start(page, state);
-  const nav = await openMenu(page);
-  await expect(nav.getByTestId('bell-count')).toContainText('3');
-  if (phone(page)) await page.keyboard.press('Escape');
+  await expectCount(page, '3');
   const { panel: list } = await openBell(page);
   const row = list.locator(`[data-notice="approval:${APPROVAL_ID}"]`);
   await expect(row).toContainText('Set Inverter A charge current from 40 A to 30 A');
@@ -95,8 +126,8 @@ test('more waiting than the digest lists: the count is the real total, one row s
   const d = state.home.digest as Obj;
   d.needs_flynn = { total: 5, rows: [d.needs_flynn.rows[0]] };
   await start(page, state);
-  const { nav, panel: list } = await openBell(page);
-  await expect(nav.getByTestId('bell-count')).toContainText('6');
+  await expectCount(page, '6');
+  const { panel: list } = await openBell(page);
   const more = list.locator('[data-notice="item:more"]');
   await expect(more).toContainText('4 more waiting on you');
   await more.click();
@@ -107,8 +138,8 @@ test('nothing waiting: no bubble, and the list says so', async ({ page }) => {
   const state = newState({ signedIn: true });
   quiet(state);
   await start(page, state);
-  const { nav, panel: list } = await openBell(page);
-  await expect(nav.getByTestId('bell-count')).toHaveCount(0);
+  await expectCount(page, null);
+  const { panel: list } = await openBell(page);
   await expect(list).toContainText('Nothing waiting');
   await expect(list.locator('[data-notice]')).toHaveCount(0);
 });
@@ -117,7 +148,7 @@ test('with no answers yet there is no count and no row, never a made-up one', as
   const state = newState({ signedIn: true });
   state.home.fail = true;
   await start(page, state);
-  const { nav, panel: list } = await openBell(page);
-  await expect(nav.getByTestId('bell-count')).toHaveCount(0);
+  await expectCount(page, null);
+  const { panel: list } = await openBell(page);
   await expect(list.locator('[data-notice]')).toHaveCount(0);
 });

@@ -267,22 +267,6 @@
     </section>
 
     {#if digest}
-      <section aria-labelledby="h-needs" class="block">
-        <h2 id="h-needs">Needs you</h2>
-        {#if digest.needs_flynn.total === 0}
-          <p class="quiet">Nothing is waiting on you.</p>
-        {:else}
-          <ul class="rows">
-            {#each digest.needs_flynn.rows as r (r.id)}
-              <li><span class="mono">{r.id}</span> {r.title ?? r.kind}</li>
-            {/each}
-          </ul>
-          {#if digest.needs_flynn.total > digest.needs_flynn.rows.length}
-            <p class="hint">And {digest.needs_flynn.total - digest.needs_flynn.rows.length} more.</p>
-          {/if}
-        {/if}
-      </section>
-
       <section aria-labelledby="h-loops" class="block">
         <h2 id="h-loops">Open loops</h2>
         {#if digest.open_loops.total === 0}

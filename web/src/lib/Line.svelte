@@ -20,7 +20,7 @@
 
     // how things are overall
     if (l.state === 'ok') add('state', 'All quiet.', 'h-health');
-    else if (l.state === 'needs') add('state', 'Something needs a look.', l.waiting > 0 ? 'h-needs' : 'h-health');
+    // "needs": no words here; what needs a look is listed under Notifications (FT-541 audit 2)
     else if (l.state === 'stale') add('state', 'Readings are old.', 'h-health');
     else add('state', 'No readings yet.', 'h-health');
 
@@ -54,14 +54,11 @@
       }
     }
 
-    // what waits on Flynn, and what changed. "Nothing" is a claim only a fresh
-    // answer can make: from an old or failed one the Line says nothing of the
-    // kind, and a count that is kept is marked old.
+    // what changed (what waits on Flynn is under Notifications, not here).
+    // "Nothing" is a claim only a fresh answer can make: from an old or failed
+    // one the Line says nothing of the kind, and a count that is kept is marked old.
     if (light.digest) {
       const tag = l.old ? ' (old reading)' : '';
-      const n = l.waiting;
-      if (n > 0) add('waiting', `${n === 1 ? 'One waiting' : `${n} waiting`} on you${tag}.`, 'h-needs');
-      else if (!l.old) add('waiting', 'Nothing waits on you.', 'h-needs');
       const d = light.digest;
       if (d.mode === 'mark') {
         if (d.changed_total > 0) {

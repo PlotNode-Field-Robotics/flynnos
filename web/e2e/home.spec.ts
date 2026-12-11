@@ -30,7 +30,7 @@ test('the greeting follows this device clock when the page runs', async ({ page 
   }
 });
 
-test('the digest is grouped by workstream, with outcomes, and lists what needs Flynn', async ({ page }) => {
+test('the digest is grouped by workstream, with outcomes, and leaves what needs Flynn to Notifications', async ({ page }) => {
   await openHome(page);
   const main = page.getByRole('main');
   await expect(page.getByRole('heading', { name: 'synthetic.alpha' })).toBeVisible();
@@ -40,8 +40,9 @@ test('the digest is grouped by workstream, with outcomes, and lists what needs F
   await expect(main.locator('[data-outcome="stuck"]')).toContainText('Stuck 1');
   await expect(main.locator('[data-outcome="opened"]')).toContainText('FT-14');
   await expect(page.getByTestId('window')).toContainText('Since you marked caught up');
-  await expect(page.getByRole('heading', { name: 'Needs you' })).toBeVisible();
-  await expect(main).toContainText('Synthetic question for the owner');
+  // what waits on Flynn is under Notifications, not on Home (FT-541 audit 2)
+  await expect(page.getByRole('heading', { name: 'Needs you' })).toHaveCount(0);
+  await expect(main).not.toContainText('Synthetic question for the owner');
   await expect(main).toContainText('Synthetic open loop');
 });
 

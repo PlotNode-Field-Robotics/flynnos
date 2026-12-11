@@ -14,5 +14,5 @@ test('the bubble shows on the rail too', async ({ page }) => {
   await expect(bubble).toBeVisible();
   await expect(bubble).toContainText('2');
   await nav.getByRole('button', { name: /Notifications/ }).click();
-  await expect(page.getByRole('region', { name: 'Notifications' }).locator('[data-notice]')).toHaveCount(2);
+  await expect(page.getByRole('dialog', { name: 'Notifications' }).locator('[data-notice]')).toHaveCount(2);
 });
