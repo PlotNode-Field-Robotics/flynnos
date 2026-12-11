@@ -625,6 +625,16 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
         "Notes: a placeholder in the side menu that says notes come in stage 4, with nothing made up on it",
     ),
     (
+        "settings",
+        "/settings",
+        "Settings: one list to Profile, editing the side menu, Security, More (build, install, appearance) and All screens",
+    ),
+    (
+        "profile",
+        "/profile",
+        "Profile: Flynn's theme, how the side menu sits (docked, auto or hidden), and the way to Security, kept on this device",
+    ),
+    (
         "index",
         "/index",
         "All screens: every screen as a plain card, built from the router's list, and the start page for this device",

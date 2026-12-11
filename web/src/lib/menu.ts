@@ -9,7 +9,7 @@ export interface MenuEntry {
   key: string;
   label: string;
   icon: string;
-  group: 'main' | 'more';
+  group: 'main' | 'more' | 'foot';
   order: number;
   /** The screen it opens. */
   screen: string;
@@ -35,8 +35,9 @@ function entriesOf(d: ScreenDef): MenuEntry[] {
 }
 
 /** Every menu entry, each group in its default order. */
+const RANK = { main: 0, more: 1, foot: 2 } as const;
 export const MENU: MenuEntry[] = DEFS.flatMap(entriesOf).sort(
-  (a, b) => (a.group === b.group ? 0 : a.group === 'main' ? -1 : 1) || a.order - b.order || a.key.localeCompare(b.key),
+  (a, b) => RANK[a.group] - RANK[b.group] || a.order - b.order || a.key.localeCompare(b.key),
 );
 
 /**

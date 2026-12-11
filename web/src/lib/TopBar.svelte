@@ -26,7 +26,7 @@
   );
 </script>
 
-<header class="topbar" data-light={lit.state}>
+<header class="topbar" class:always={shell.layout === 'hidden'} data-light={lit.state}>
   {#key light.pulse}
     <span class="edge" data-light-edge class:flash={light.pulse > 0} aria-hidden="true"></span>
   {/key}
@@ -146,12 +146,12 @@
 
   /* the docked side menu has its own button on a big screen */
   @media (min-width: 870px) {
-    .menu,
-    .edge {
+    .topbar:not(.always) .menu,
+    .topbar:not(.always) .edge {
       display: none;
     }
 
-    .topbar {
+    .topbar:not(.always) {
       padding-left: var(--sp-5);
     }
   }

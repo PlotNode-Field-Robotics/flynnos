@@ -43,8 +43,8 @@ export interface MenuDef {
   label?: string;
   /** A name in lib/Icon.svelte. */
   icon: string;
-  /** main: the first five; more: the More group under them. */
-  group: 'main' | 'more';
+  /** main: the first five; more: the More group under them; foot: the bottom of the menu (Settings), not reordered. */
+  group: 'main' | 'more' | 'foot';
   /** The default order inside the group. */
   order: number;
   /** A starting query, like `kind=task` (no leading `?`). */

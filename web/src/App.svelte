@@ -8,7 +8,7 @@
   import Sheet from './lib/Sheet.svelte';
   import Sidebar from './lib/Sidebar.svelte';
   import TopBar from './lib/TopBar.svelte';
-  import { shell, watchWidth } from './lib/shell.svelte';
+  import { isRail, shell, watchWidth } from './lib/shell.svelte';
   import { connectEvents } from './lib/events';
   import { follow, onShow } from './lib/follow.svelte';
   import { approvalHref } from './lib/approvals';
@@ -212,7 +212,7 @@
       <button class="btn btn-primary" type="button" onclick={() => void applyUpdate()}>Reload</button>
     </div>
   {/if}
-  <div class="frame" class:rail={shell.mode === 'rail'}>
+  <div class="frame" class:rail={isRail()} class:full={shell.layout === 'hidden'}>
     <TopBar />
     <main id="main" class="content">
       <div class="top">
@@ -314,6 +314,11 @@
 
     .frame.rail {
       margin-left: var(--side-rail);
+    }
+
+    /* Profile: hidden, the menu is a drawer on every screen size */
+    .frame.full {
+      margin-left: 0;
     }
 
     .content {
