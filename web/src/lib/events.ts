@@ -4,11 +4,18 @@
 // says `resync`. iOS can freeze a backgrounded stream without telling us, so
 // when the app comes back to the front a stream that is not open is replaced.
 
-import type { ChangedNotice, ResyncNotice } from './types';
+import { parseShow } from './followAllowed';
+import type { ChangedNotice, ResyncNotice, ShowNotice } from './types';
 
 export interface EventHandlers {
   changed(n: ChangedNotice): void;
   resync(n: ResyncNotice): void;
+  /**
+   * Claude put a page on this device (FT-283). Only a checked, allowed path
+   * reaches it; garbage and refused paths are dropped here. The event has no
+   * id, so it never moves the Last-Event-ID the change stream resumes from.
+   */
+  show?(n: ShowNotice): void;
   /** The stream ended for good (for example 401): stop and say so. */
   closed(): void;
   /** The stream is open (the server answered). */
@@ -39,6 +46,10 @@ export function connectEvents(h: EventHandlers): () => void {
     s.addEventListener('resync', (e) => {
       const n = parse<ResyncNotice>((e as MessageEvent<string>).data);
       if (n) h.resync(n);
+    });
+    s.addEventListener('show', (e) => {
+      const n = parseShow(parse<unknown>((e as MessageEvent<string>).data));
+      if (n) h.show?.(n);
     });
     s.addEventListener('open', () => h.opened?.());
     s.addEventListener('error', () => {

@@ -9,7 +9,7 @@ use crate::commands::{Commands, NoCommands};
 use crate::envelope::CommandEnvelope;
 use crate::gate::{Access, Gate, with_cookie};
 use crate::guard::HostPolicy;
-use crate::hub::{Entry, Hub, Notice};
+use crate::hub::{Entry, Hub, Notice, Shown};
 use crate::{API_VERSION, EnvelopeError};
 use axum::Router;
 use axum::extract::{Request, State};
@@ -543,7 +543,15 @@ fn resync(head: u64) -> Event {
         .data(json!({"seq": head}).to_string())
 }
 
-/// `GET /events`: the change stream.
+/// A show (FT-283) has no event id: the id a client resumes from stays the
+/// ledger seq of the last change it saw.
+fn show_event(s: &Shown) -> Event {
+    Event::default()
+        .event("show")
+        .data(json!({"path": s.path, "label": s.label, "seq": s.seq}).to_string())
+}
+
+/// `GET /events`: the change stream, and shows (FT-283).
 async fn events(State(s): State<ApiState>, headers: HeaderMap) -> Response {
     let access = match admit(&s, &headers).await {
         Ok(a) => a,
@@ -574,6 +582,7 @@ async fn events(State(s): State<ApiState>, headers: HeaderMap) -> Response {
             .unwrap_or(u64::MAX)
     });
     let (backlog, rx, skip) = s.hub.subscribe(last);
+    let shows = s.hub.subscribe_show();
     let (tx, out) = mpsc::channel::<Result<Event, Infallible>>(16);
     let hub = Arc::clone(&s.hub);
     let (stop, life) = (s.stop.clone(), s.stream_life);
@@ -585,7 +594,7 @@ async fn events(State(s): State<ApiState>, headers: HeaderMap) -> Response {
     tokio::spawn(async move {
         let _permit = permit;
         let _slot = slot;
-        pump(hub, backlog, rx, skip, tx, stop, life, recheck).await;
+        pump(hub, backlog, rx, skip, shows, tx, stop, life, recheck).await;
     });
     let sse = Sse::new(ReceiverStream::new(out))
         .keep_alive(KeepAlive::new().interval(s.heartbeat).text("heartbeat"));
@@ -617,6 +626,7 @@ async fn pump(
     backlog: crate::hub::Backlog,
     mut rx: broadcast::Receiver<Entry>,
     skip: u64,
+    (replay, mut show_rx): (Option<Shown>, broadcast::Receiver<Shown>),
     tx: mpsc::Sender<Result<Event, Infallible>>,
     stop: CancellationToken,
     life: Duration,
@@ -632,6 +642,14 @@ async fn pump(
                 return;
             }
         }
+    }
+    // the last show, when it is fresh: a tab that opens (or reconnects) just
+    // after Claude showed something still gets it; the browser acts on one
+    // seq once
+    if let Some(s) = replay
+        && !send(&tx, show_event(&s)).await
+    {
+        return;
     }
     let end = tokio::time::sleep(life);
     tokio::pin!(end);
@@ -650,6 +668,12 @@ async fn pump(
                 Ok(e) => send(&tx, changed(&e.notice)).await,
                 // fell behind the live buffer: the client refetches everything
                 Err(broadcast::error::RecvError::Lagged(_)) => send(&tx, resync(hub.head())).await,
+                Err(broadcast::error::RecvError::Closed) => return,
+            },
+            r = show_rx.recv() => match r {
+                Ok(s) => send(&tx, show_event(&s)).await,
+                // a missed show is just missed: nothing to refetch
+                Err(broadcast::error::RecvError::Lagged(_)) => true,
                 Err(broadcast::error::RecvError::Closed) => return,
             },
         };
@@ -852,6 +876,47 @@ mod tests {
         hub.publish("FT", "FT-2", 13);
         let got = read_until(&mut body, "id: 13").await;
         assert!(got.contains("FT-2"), "{got}");
+    }
+
+    #[tokio::test]
+    async fn a_show_is_its_own_event_with_no_id_and_a_new_stream_gets_it_once() {
+        use crate::show::ShowRequest;
+        let rig = Rig::new();
+        let hub = Arc::new(Hub::new(10));
+        let app = router(rig.state_with_hub(Arc::clone(&hub)));
+        let c = rig.first_session(&app, &phone()).await;
+        let r = app.clone().oneshot(get_events(&c)).await.unwrap();
+        let mut body = r.into_body();
+        hub.publish("FT", "FT-1", 11);
+        let got = read_until(&mut body, "id: 11").await;
+        assert!(!got.contains("event: show"), "{got}");
+        let req = ShowRequest::new("/i/FT-1", "Pump \"A\"\n<b>").unwrap();
+        hub.show(&req, 5_000);
+        let got = read_until(&mut body, "\"seq\":5000").await;
+        assert!(got.contains("event: show"), "{got}");
+        assert!(
+            got.contains(r#"{"label":"Pump \"A\" <b>","path":"/i/FT-1","seq":5000}"#),
+            "{got}"
+        );
+        // no id: the id a client resumes from stays the ledger seq
+        assert!(!got.contains("id:"), "{got}");
+        assert!(!got.contains("event: changed"), "{got}");
+        assert_eq!(hub.head(), 11);
+        // a stream that starts now (up to date with the ledger) still gets
+        // the fresh last show, after its backlog
+        let req = srq("GET", "/events")
+            .header("cookie", &c)
+            .header("last-event-id", "11")
+            .body(Body::empty())
+            .unwrap();
+        let mut body = app.clone().oneshot(req).await.unwrap().into_body();
+        let got = read_until(&mut body, "\"seq\":5000").await;
+        assert!(got.contains("event: show"), "{got}");
+        assert!(!got.contains("event: changed"), "{got}");
+        // and only once: the next thing on it is the next change
+        hub.publish("FT", "FT-2", 12);
+        let got = read_until(&mut body, "id: 12").await;
+        assert!(!got.contains("event: show"), "{got}");
     }
 
     #[tokio::test]

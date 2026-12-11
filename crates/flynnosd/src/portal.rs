@@ -17,6 +17,10 @@
 //! `/api/v1/owner/begin` and applied on `/api/v1/owner/finish` with a fresh
 //! passkey check for that exact plan runs as `Principal::web_owner`, which
 //! TRON limits to confirming an asset and undoing an agent's change.
+//!
+//! "Show me" (stage 7, FT-283): with `[portal] show` on (the default) a
+//! thread follows `<data>/show/requests.jsonl` ([`crate::portal_show`]) and
+//! puts each allowed show on the stream as a `show` event.
 
 use crate::daemon::Runtime;
 use crate::logging;
@@ -563,6 +567,26 @@ pub fn start(
             })
             .map_err(|e| format!("cannot start the portal watcher: {e}"))?;
         handles.push(handle);
+    }
+    // "Show me" (FT-283): show requests from the drop file go out as `show`
+    // events. A fault here is a log line and no shows, never a daemon that
+    // will not start.
+    if !cfg.show {
+        logging::info("portal show off", &[("reason", "portal.show = false")]);
+    } else {
+        match crate::portal_show::ShowWatcher::open(&rt.dirs.data, Arc::clone(&hub)) {
+            Ok(w) => {
+                let shutdown = rt.shutdown.clone();
+                match std::thread::Builder::new()
+                    .name("portal-show".into())
+                    .spawn(move || crate::portal_show::run(w, shutdown))
+                {
+                    Ok(handle) => handles.push(handle),
+                    Err(e) => logging::warn("portal show off", &[("reason", &e.to_string())]),
+                }
+            }
+            Err(e) => logging::warn("portal show off", &[("reason", &e)]),
+        }
     }
     // "1 thing needs you" (Portal stage 11, FT-318): when the approval store
     // changes (an agent proposed a power change, or one was decided or

@@ -3,11 +3,13 @@
   import { startShortcuts } from './lib/actions.svelte';
   import { setSignedOutHandler } from './lib/api';
   import Details from './lib/Details.svelte';
+  import FollowBar from './lib/FollowBar.svelte';
   import Nav from './lib/Nav.svelte';
   import Palette from './lib/Palette.svelte';
   import Sheet from './lib/Sheet.svelte';
   import Toolbar from './lib/Toolbar.svelte';
   import { connectEvents } from './lib/events';
+  import { follow, onShow } from './lib/follow.svelte';
   import { approvalHref } from './lib/approvals';
   import { needs, refreshNeeds } from './lib/needs.svelte';
   import { startQueue } from './lib/captureQueue.svelte';
@@ -177,6 +179,8 @@
         boot.stream = 'closed';
         void checkSession();
       },
+      // "Show me" (FT-283): follow.svelte.ts decides whether this tab moves
+      show: onShow,
     });
   });
 
@@ -220,6 +224,7 @@
   {/if}
   <main id="main" class="main">
     <div class="top">
+      <FollowBar />
       <Toolbar label="Everywhere" ids={['palette.open']} />
     </div>
     {#if needs.count > 0 && needs.first && route.view !== 'approve'}
@@ -262,7 +267,8 @@
     {:else if route.view === 'review'}
       <Review />
     {:else if route.view === 'views'}
-      <Views />
+      <!-- Views reads its address once: a show, or Back or Forward across one, redraws it -->
+      {#key follow.moves}<Views />{/key}
     {:else if route.view === 'index'}
       <Index />
     {:else}
@@ -287,7 +293,9 @@
 
   .top {
     display: flex;
-    justify-content: flex-end;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-2);
     margin-bottom: var(--sp-3);
   }
 

@@ -8,6 +8,10 @@
 //!   `changed(kind, id, seq)`; the event id is the ledger seq. A client that
 //!   reconnects with `Last-Event-ID` gets the notices it missed, or
 //!   `resync` when it is too far behind.
+//! * [`show`]: "Show me" (FT-283). Which pages Claude may put on Flynn's
+//!   open tab (an allowlist, [`show::check`]); a [`ShowRequest`] goes out on
+//!   the same stream as a `show` event through [`Hub::show`], never as a
+//!   change and never into the ledger.
 //! * [`serve`]: the accept loop, with its own header, request, connection and
 //!   stream limits. The caller binds the listener and must bind loopback.
 //!
@@ -87,6 +91,9 @@ mod review;
 mod review_tests;
 mod routes;
 mod serve;
+pub mod show;
+#[cfg(test)]
+mod show_tests;
 mod smart;
 #[cfg(test)]
 mod smart_tests;
@@ -114,7 +121,7 @@ pub use guard::HostPolicy;
 pub use home::{CaughtUpError, DigestQuery, HomeSource, MAX_HOURS};
 /// The status type `CommandReply` carries, so a runner needs no `http` crate.
 pub use http::StatusCode;
-pub use hub::{Backlog, Hub, Notice};
+pub use hub::{Backlog, Hub, Notice, SHOW_REPLAY, Shown};
 pub use item::{ItemAnswer, ItemSource};
 pub use loops::LoopsSource;
 pub use registry::RegistrySource;
@@ -124,6 +131,7 @@ pub use review::{
 };
 pub use routes::{ApiState, BuildInfo, PeerAddr, router};
 pub use serve::{Limits, serve};
+pub use show::ShowRequest;
 pub use smart::SmartSource;
 pub use tiles::TileSource;
 pub use work::WorkSource;

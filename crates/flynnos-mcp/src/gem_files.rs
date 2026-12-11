@@ -210,6 +210,7 @@ pub static PAGES: &[(&str, &str, &str)] = &[
     ("config-key", "flynnosd.portal.extension_ids", include_str!("../../../docs/gem/config-key/flynnosd.portal.extension_ids.md")),
     ("config-key", "flynnosd.portal.hosts", include_str!("../../../docs/gem/config-key/flynnosd.portal.hosts.md")),
     ("config-key", "flynnosd.portal.listen", include_str!("../../../docs/gem/config-key/flynnosd.portal.listen.md")),
+    ("config-key", "flynnosd.portal.show", include_str!("../../../docs/gem/config-key/flynnosd.portal.show.md")),
     ("config-key", "flynnosd.portal.web_dir", include_str!("../../../docs/gem/config-key/flynnosd.portal.web_dir.md")),
     ("config-key", "flynnosd.records.handoff_expire_h", include_str!("../../../docs/gem/config-key/flynnosd.records.handoff_expire_h.md")),
     ("config-key", "flynnosd.records.import_agents", include_str!("../../../docs/gem/config-key/flynnosd.records.import_agents.md")),
