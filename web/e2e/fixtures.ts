@@ -4,7 +4,14 @@ import { mockApi, newState, type MockState } from './mockapi';
 // Every test runs with a CSP-violation recorder. A violation of the page rules
 // is a crash-class failure (F-065.6, RL-44): the test fails at the end of the
 // run even if its own checks passed. Axe and screenshots are report-only.
-export const test = base.extend<{ csp: string[] }>({
+export const test = base.extend<{ csp: string[]; bootSeen: boolean }>({
+  // The boot screen (FT-52) covers the page for at least 1.8 s on a tab's first
+  // load. Every test but the boot screen's own starts as if it had been seen.
+  bootSeen: [true, { option: true }],
+  page: async ({ page, bootSeen }, use) => {
+    if (bootSeen) await page.addInitScript(() => sessionStorage.setItem('flynnos-boot-seen', '1'));
+    await use(page);
+  },
   csp: [
     async ({ page }, use) => {
       const seen: string[] = [];

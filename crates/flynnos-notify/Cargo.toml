@@ -1,0 +1,12 @@
+[package]
+name = "flynnos-notify"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "FlynnOS notifications, both ways with smart routing (F-063.5): the two message kinds, the registry of signed-in devices by kind, a pure routing plan (Home Assistant app for the iPhone, Web Push for browsers), the generic message text, and the Home Assistant automation that turns the FlynnOS alert event into a notify call. No I/O."
+license.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

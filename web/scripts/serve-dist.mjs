@@ -28,6 +28,14 @@ if (!found?.[1]?.includes("default-src 'none'")) {
 }
 export const CSP = found[1];
 
+// The approval page's own, stricter rules (Portal stage 11): the line under
+// `(approve_csp)` in the same template.
+const approve = template.match(/^\(approve_csp\) \{\s*\n\s*header >?Content-Security-Policy "([^"]+)"$/m);
+if (!approve?.[1]?.includes("worker-src 'none'")) {
+  throw new Error('no (approve_csp) line found in deploy/caddy/Caddyfile.template');
+}
+export const APPROVE_CSP = approve[1];
+
 const HEADERS = {
   'Content-Security-Policy': CSP,
   'X-Content-Type-Options': 'nosniff',
@@ -78,7 +86,35 @@ const server = createServer((req, res) => {
       client_stale: web && typeof mine === 'string' ? web !== mine : null,
     });
   }
+  // One synthetic file for the item-page download test. A browser download
+  // cannot come from a mocked (page.route) answer, so e2e/mockapi.ts lets that
+  // one request through to here. The real route is tested in Rust.
+  if (p === `/api/v1/blob/${'2'.repeat(64)}`) {
+    res.writeHead(200, {
+      ...HEADERS,
+      'Content-Type': 'application/octet-stream',
+      'Content-Disposition': 'attachment; filename="parts list.zip"',
+      'Content-Security-Policy': "default-src 'none'; sandbox",
+      'Cache-Control': 'private, no-store',
+    });
+    return res.end('synthetic zip bytes');
+  }
   if (p.startsWith('/api/v1') || p === '/events') return json(res, 401, { error: 'sign_in_required' });
+
+  // the approval page (Portal stage 11): every path under /approve is the
+  // app's shell under the page's own rules, never framed or cached (as Caddy
+  // does); a record id has dots, so it must not reach the file-extension rule
+  if (p === '/approve' || p.startsWith('/approve/')) {
+    res.writeHead(200, {
+      ...HEADERS,
+      'Content-Security-Policy': APPROVE_CSP,
+      'X-Frame-Options': 'DENY',
+      'Content-Type': TYPES['.html'],
+      'Cache-Control': 'no-store',
+    });
+    createReadStream(join(dist, 'index.html')).pipe(res);
+    return;
+  }
 
   // static files, as Caddy serves them (deploy/caddy/Caddyfile.template):
   // /_app/* is the build's hashed files, a missing one is a 404 and never the

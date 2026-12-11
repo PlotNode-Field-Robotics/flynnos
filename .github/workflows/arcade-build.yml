@@ -41,6 +41,8 @@ on:
       - "scripts/tests/flynnos-copy*"
       - "scripts/flynnos-periscope*"
       - "scripts/flynnos-resolver*"
+      - "scripts/tests/arcade-update*"
+      - "deploy/arcade-update/**"
   workflow_dispatch:
 
 permissions:
@@ -176,6 +178,44 @@ jobs:
             echo "only flynnos-resolver.service may hold CAP_NET_BIND_SERVICE" >&2; exit 1
           fi
           bash scripts/tests/flynnos-copy-egress-test.sh
+
+      - name: The self-update units keep their guards
+        run: |
+          # deploy/arcade-update: a unit that loses (or doubles) one of these lines must fail CI, not ship.
+          u=deploy/arcade-update/flynnos-update.service
+          for d in Type=oneshot User=root Environment=AUTO=1 \
+                   LoadCredential=gh-token:/etc/flynnos/secrets/gh-token \
+                   EnvironmentFile=/etc/flynnos/arcade-update.env \
+                   ExecStart=/usr/local/sbin/flynnos-arcade-update \
+                   ProtectSystem=strict ProtectHome=yes PrivateTmp=yes PrivateDevices=yes NoNewPrivileges=yes \
+                   'ReadWritePaths=/usr/local/bin /usr/local/lib/flynnos /usr/local/share/flynnos /srv/flynnos-portal' \
+                   'CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_SYS_PTRACE' \
+                   RestrictSUIDSGID=yes SystemCallFilter=@system-service \
+                   'RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6' TimeoutStartSec=10min; do
+            n=$(grep -cxF -- "$d" "$u" || true)
+            if [ "$n" != 1 ]; then echo "$u must have exactly one '$d' line (has $n)" >&2; exit 1; fi
+          done
+          # the attestation is never optional, and only the timer starts the service
+          if grep -v '^#' "$u" | grep -E 'REQUIRE_ATTESTATION|FORCE=' > /dev/null; then
+            echo "$u must not set REQUIRE_ATTESTATION or FORCE" >&2; exit 1
+          fi
+          if grep -q '^WantedBy=' "$u"; then echo "$u must not enable itself" >&2; exit 1; fi
+          t=deploy/arcade-update/flynnos-update.timer
+          for d in 'OnCalendar=*-*-* 00..02:00/5:00' 'OnCalendar=*-*-* 03:00:00' \
+                   'OnCalendar=*-*-* 04..23:00/5:00' RandomizedDelaySec=60 Persistent=false; do
+            n=$(grep -cxF -- "$d" "$t" || true)
+            if [ "$n" != 1 ]; then echo "$t must have exactly one '$d' line (has $n)" >&2; exit 1; fi
+          done
+          [ "$(grep -c '^OnCalendar=' "$t")" = 3 ] || { echo "$t must have exactly three OnCalendar lines" >&2; exit 1; }
+          # every schedule parses, and none starts from 03:01 to 03:59
+          # (sea-backup stops flynnosd at 03:17; the custody check runs from 03:30)
+          grep '^OnCalendar=' "$t" | cut -d= -f2- | while IFS= read -r c; do
+            out=$(TZ=UTC systemd-analyze calendar --iterations=300 "$c")
+            if printf '%s\n' "$out" | grep -E '(Next elapse|Iter\.)' | grep -E ' 03:(0[1-9]|[1-5][0-9]):' > /dev/null; then
+              echo "$t: '$c' runs inside the 03:00-04:00 quiet window" >&2; exit 1
+            fi
+          done
+          bash scripts/tests/arcade-update-test.sh
 
       - name: Fetch and check the pinned libpdfium
         run: |

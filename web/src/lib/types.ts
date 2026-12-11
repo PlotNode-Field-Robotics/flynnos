@@ -122,11 +122,39 @@ export interface TokenRow {
   approved_by: string;
 }
 
+/** A token of the Chrome extension (F-064.5): short-lived, scoped. */
+export interface ExtTokenRow {
+  id: string;
+  /** The extension's id (32 letters a to p). */
+  client_id: string;
+  scopes: string[];
+  created: number;
+  expires: number;
+}
+
 /** GET /api/v1/auth/security (200 when signed in, 401 when not). */
 export interface SecurityPage {
   passkeys: PasskeyRow[];
   sessions: SessionRow[];
   tokens: TokenRow[];
+  /** Absent from an older server. */
+  extensions?: ExtTokenRow[];
+}
+
+/** POST ext/authorize/begin: the passkey options and what is being granted. */
+export interface ExtAuthorizeReply extends RequestOptionsReply {
+  client_id: string;
+  scopes: string[];
+}
+
+/** The fields the extension puts in the authorize page's address. */
+export interface ExtAuthorizeParams {
+  client_id: string;
+  redirect_uri: string;
+  scope: string;
+  state: string;
+  code_challenge: string;
+  code_challenge_method: string;
 }
 
 /** One allowlisted Home Assistant entity inside a tile. */
@@ -262,6 +290,72 @@ export interface HealthStrip {
   devices: { worst: string | null; checked: number; off: number; targets: DeviceHealth[] };
 }
 
+// ---- /api/v1/work (crates/flynnos-portal-api, work.rs; data from flynnosd's portal_work.rs) ----
+
+export interface WorkProjectRef {
+  id: string;
+  name: string;
+}
+
+/** One item in a group. Only its id, kind, plain title and status are ever sent. */
+export interface WorkRow {
+  id: string;
+  kind: string;
+  title: string;
+  status: string | null;
+  /** When it last changed, ms since 1970. */
+  updated_ms: number;
+  project: WorkProjectRef | null;
+  /** Overdue and due soon: the date it is due. */
+  due?: string;
+  /** Next up: the ranking number the brief uses. */
+  urgency?: number;
+  /** Blocked: the open items it waits on. */
+  blocked_by?: WorkRow[];
+  /** Blocked: blockers that are not shown (people and private records). */
+  other_blockers?: number;
+}
+
+export interface WorkGroup {
+  /** Every item in the group; `rows` is the first few. */
+  total: number;
+  rows: WorkRow[];
+}
+
+/** A live claim: who holds which items, and until when. Never its token. */
+export interface WorkClaim {
+  claim: string;
+  agent: string;
+  session: string;
+  expires_ms: number;
+  expires_in_s: number;
+  items: WorkRow[];
+}
+
+export interface WorkProject {
+  id: string;
+  name: string;
+  status: string | null;
+  /** 0 to 1, or null when it cannot be worked out. */
+  progress: number | null;
+  /** How many items of each group belong to it. */
+  counts: Record<string, number>;
+}
+
+/** GET /api/v1/work */
+export interface WorkResponse {
+  /** When the server read the ledger, ms since 1970. */
+  at_ms: number;
+  head: number;
+  working: WorkClaim[];
+  waiting_on_flynn: WorkGroup;
+  blocked: WorkGroup;
+  next: WorkGroup;
+  overdue: WorkGroup;
+  due_soon: WorkGroup;
+  projects: WorkProject[];
+}
+
 /** One open pull request in GET /api/v1/github. The title is outside text. */
 export interface GithubPr {
   pr: number;
@@ -312,4 +406,79 @@ export interface GithubStatus {
   provenance?: string;
   repos: GithubRepo[];
   errors: { repo: string; error: string }[];
+}
+
+/** One device operation of a plan, parsed by the server from the stored plan bytes. */
+export interface PlanOpView {
+  device: string;
+  action: string;
+  /** Lifted from args (`setting`, else `key`), when the op carries one. */
+  setting: string | null;
+  from: unknown;
+  to: unknown;
+  /** The op's whole argument object: nothing the executor sends is hidden. */
+  args: Record<string, unknown>;
+  /** The op's own reason, as recorded in the plan. */
+  why: string;
+}
+
+/** The agent's written safety case (its words, shown beside the plan). */
+export interface SafetyCaseView {
+  equipment: string;
+  setting: string;
+  old_value: string;
+  new_value: string;
+  why: string;
+  hazards: string;
+  rollback: string;
+  citations: string[];
+}
+
+/** An opened approval (crates/flynnos-auth approval::ApprovalView). */
+export interface ApprovalView {
+  id: string;
+  summary: string;
+  agent: string;
+  model: string;
+  class: string;
+  /** The first 12 characters of the plan hash, to match by eye. */
+  plan_short: string;
+  ops: PlanOpView[];
+  case: SafetyCaseView;
+  state: string;
+  created_ms: number;
+  opened_ms: number | null;
+  expires_ms: number;
+}
+
+/** One row of GET /approvals: one line, no case text. */
+export interface PendingApproval {
+  id: string;
+  summary: string;
+  agent: string;
+  model: string;
+  state: string;
+  created_ms: number;
+  expires_ms: number;
+}
+
+/** GET /approvals. */
+export interface ApprovalsList {
+  pending: PendingApproval[];
+  device: { bound: boolean; this_device: boolean };
+}
+
+/** POST /approvals/{id}/open. */
+export interface OpenedApprovalReply {
+  ok: true;
+  approval: ApprovalView;
+  approve: RequestOptionsReply;
+  deny: RequestOptionsReply;
+}
+
+/** POST /approvals/{id}/approve and /deny. */
+export interface DecisionReply {
+  ok: true;
+  state: 'approved' | 'denied';
+  usable_until_ms: number | null;
 }

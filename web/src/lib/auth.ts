@@ -6,6 +6,8 @@
 import { ApiFailure, getJson, postJson } from './api';
 import type {
   CreationOptionsReply,
+  ExtAuthorizeParams,
+  ExtAuthorizeReply,
   RequestOptionsReply,
   SecurityPage,
 } from './types';
@@ -67,6 +69,40 @@ export async function revokeToken(id: string): Promise<void> {
   await postJson(`${A}/tokens/revoke`, { id });
 }
 
+/**
+ * The Chrome extension's sign-in (F-064.5), step one: the server checks the
+ * request (a registered extension, its own redirect, known scopes) and
+ * answers with the passkey options and what would be granted.
+ */
+export function extAuthorizeBegin(p: ExtAuthorizeParams): Promise<ExtAuthorizeReply> {
+  return postJson<ExtAuthorizeReply>(`${A}/ext/authorize/begin`, p);
+}
+
+/**
+ * Step two: one passkey tap for exactly that request. Returns the address to
+ * send the browser to (the extension's own, with a one-time code).
+ */
+export async function extAuthorizeFinish(p: ExtAuthorizeParams, opts: ExtAuthorizeReply): Promise<string> {
+  needPasskeys();
+  const out = await getAssertion(opts);
+  const r = await postJson<{ redirect: string }>(`${A}/ext/authorize/finish`, {
+    ...p,
+    challenge_id: opts.challenge_id,
+    ...out,
+  });
+  return r.redirect;
+}
+
+/** End one extension token. No fresh check: it only takes access away. */
+export async function revokeExtToken(id: string): Promise<void> {
+  await postJson(`${A}/ext-tokens/revoke`, { id });
+}
+
+export async function revokeAllExtTokens(): Promise<number> {
+  const r = await postJson<{ revoked?: number }>(`${A}/ext-tokens/revoke-all`);
+  return r.revoked ?? 0;
+}
+
 export async function revokeSession(id: string): Promise<void> {
   await postJson(`${A}/sessions/revoke`, { id });
 }
@@ -121,6 +157,11 @@ export function sayError(e: unknown): string {
         return e.status === 401
           ? 'That passkey was not accepted. Try again.'
           : 'The new passkey was not accepted. Try again.';
+      case 'unauthorized_client':
+        return 'This extension is not registered with FlynnOS. Nothing was shared.';
+      case 'invalid_scope':
+      case 'invalid_request':
+        return 'The extension asked for something FlynnOS does not allow. Nothing was shared.';
       case 'sign_in_not_configured':
       case 'auth_unavailable':
         return 'Sign-in is not set up on the server yet.';

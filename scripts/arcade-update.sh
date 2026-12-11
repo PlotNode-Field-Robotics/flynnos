@@ -42,13 +42,46 @@
 # flynnos-mcp is started by clients (one process per session), so a running
 # session keeps using the old binary until it is restarted.
 #
+# Every run, by hand or by the timer, takes one lock (flock on
+# STATE_DIR/arcade-update.lock), so two runs never overlap.
+#
+# A build that was refused (bad checksum or attestation, a bad tarball, a
+# binary that does not run here, a downgrade) or that was rolled back is
+# written to STATE_DIR/arcade-failed and is never tried again by itself; a
+# newer build is. FORCE=1, or deleting its line, tries it again by hand.
+#
+# Unattended mode (AUTO=1, deploy/arcade-update/flynnos-update.service, run as
+# root by a timer every 5 minutes):
+#   - reads SHA256SUMS first and exits quietly when that build is the one
+#     installed or one on the failed list; nothing else is downloaded;
+#   - the attestation is always required (REQUIRE_ATTESTATION=0 and FORCE=1
+#     are refused); the GitHub token comes from the systemd credential
+#     $CREDENTIALS_DIRECTORY/gh-token and is only given to `gh`;
+#   - checks before it starts that the running install is healthy, including
+#     through Caddy at PORTAL_URL; if it is not, it changes nothing (a problem
+#     that was already there is never blamed on the new build);
+#   - after the restart it checks the daemon (systemd, `flynnosd status`,
+#     which reads the local /health, and the running file) and then the
+#     Portal through Caddy: PORTAL_URL/api/v1/health, PORTAL_URL/api/v1/build
+#     (the daemon's version and the web build it serves) and
+#     PORTAL_URL/build.json (the web build Caddy serves); any failure rolls
+#     back;
+#   - stays off from 03:10 to 04:00 (sea-backup at 03:17 stops flynnosd; the
+#     custody check runs from 03:30) and while sea-backup.service is running;
+#   - writes one line to the journal for an install, a skip, a refusal or a
+#     rollback (an up-to-date run writes nothing); the full output of the
+#     last run is in STATE_DIR/arcade-update.log.
+#
 # Environment (all optional):
 #   REPO=PlotNode-Field-Robotics/flynnos   TAG=arcade-latest
 #   BIN_DIR=/usr/local/bin   SERVICE=flynnosd   LIB_DIR=/usr/local/lib/flynnos
 #   STATE_DIR=/usr/local/share/flynnos      (remembers the installed build time)
-#   REQUIRE_ATTESTATION=1   FORCE=0 (allow a downgrade or a reinstall)
+#   REQUIRE_ATTESTATION=1   FORCE=0 (allow a downgrade, a reinstall or a failed build)
 #   STATUS_TRIES=10   (one try per 2 seconds; the daemon needs a moment to come up)
 #   WEB=1 (0 skips the web app)   WEB_ROOT=/srv/flynnos-portal   WEB_KEEP=4
+#   AUTO=0 (1: the unattended mode above)
+#   PORTAL_URL=https://<portal host>   (required with AUTO=1; by hand, optional:
+#                                       when set, the Caddy checks run too)
 set -euo pipefail
 
 REPO=${REPO:-PlotNode-Field-Robotics/flynnos}
@@ -63,6 +96,11 @@ STATUS_TRIES=${STATUS_TRIES:-10}
 WEB=${WEB:-1}
 WEB_ROOT=${WEB_ROOT:-/srv/flynnos-portal}
 WEB_KEEP=${WEB_KEEP:-4}
+AUTO=${AUTO:-0}
+PORTAL_URL=${PORTAL_URL:-}
+FAILED="$STATE_DIR/arcade-failed"
+LOCK="$STATE_DIR/arcade-update.lock"
+LOG="$STATE_DIR/arcade-update.log"
 BINS="flynnosd flynnos-mcp flynnos-preview flynnos-previewd flynnos-copy flynnos-periscope flynnos-resolver flynnos"
 # The one libpdfium build ARCADE runs: bblanchon/pdfium-binaries chromium/8193
 # (linux-arm64) lib/libpdfium.so. Same pin as arcade-build.yml and
@@ -71,17 +109,73 @@ PDFIUM_SO_SHA256=4ced453aed02683e722630a75d1d71d8cf41da509b6bfbf4c328526132016e7
 BASE="https://github.com/$REPO/releases/download/$TAG"
 SIGNER_WORKFLOW="$REPO/.github/workflows/arcade-build.yml"
 
+case "$AUTO" in 0 | 1) ;; *) printf 'error: AUTO must be 0 or 1\n' >&2; exit 1 ;; esac
+# AUTO=1: fd 3 is the journal (one line per run). Once the lock is held,
+# stdout and stderr go to a temporary file, kept as $LOG only by a run that
+# wrote a journal line (so the quiet runs every 5 minutes do not wipe it).
+to_log=0
+noted=0
+run_log=""
+[ "$AUTO" != 1 ] || exec 3>&1
 say() { printf '%s\n' "$*"; }
 err() { printf '%s\n' "$*" >&2; }
-die() { err "error: $*"; exit 1; }
+journal() {
+  [ "$AUTO" = 1 ] || return 0
+  noted=1
+  printf 'flynnos-update: %s\n' "$*" >&3
+}
+die() {
+  err "error: $*"
+  # before the log is open, err already went to the journal
+  [ "$to_log" != 1 ] || journal "failed: $*"
+  exit 1
+}
 
-[ "$(id -u)" -ne 0 ] || die "run as your normal user (flynn), not root; sudo is used where needed"
-for c in curl sha256sum tar sudo systemctl; do command -v "$c" > /dev/null || die "$c is required"; done
+if [ "$(id -u)" -eq 0 ]; then
+  [ "$AUTO" = 1 ] || die "run as your normal user (flynn), not root; sudo is used where needed (only the unattended mode, AUTO=1, runs as root)"
+  # root (the systemd unit): the same commands, without sudo
+  sudo() { "$@"; }
+else
+  command -v sudo > /dev/null || die "sudo is required"
+fi
+for c in curl sha256sum tar systemctl flock; do command -v "$c" > /dev/null || die "$c is required"; done
 [ "$(uname -m)" = aarch64 ] || die "this build is for aarch64, this machine is $(uname -m)"
 
+if [ "$AUTO" = 1 ]; then
+  [ "$REQUIRE_ATTESTATION" = 1 ] || die "AUTO=1 always checks the attestation (REQUIRE_ATTESTATION=0 is refused)"
+  [ "$FORCE" != 1 ] || die "AUTO=1 never forces (FORCE=1 is for a run by hand)"
+  host=${PORTAL_URL#https://}
+  case "$PORTAL_URL" in https://?*) ;; *) die "AUTO=1 needs PORTAL_URL=https://<portal host> (the Portal through Caddy)" ;; esac
+  case "$host" in *[!A-Za-z0-9.:-]* | .* | :*) die "PORTAL_URL must be https:// and a host name (optionally :port), nothing else" ;; esac
+  # the quiet window: sea-backup stops flynnosd at 03:17, the custody check
+  # (flynnosd verify) runs from 03:30; the timer skips it too
+  now=$((10#$(date +%H%M)))
+  if [ "$now" -ge 310 ] && [ "$now" -lt 400 ]; then journal "skip: quiet window 03:10-04:00 (sea-backup, verify)"; exit 0; fi
+  if systemctl is-active --quiet sea-backup.service; then journal "skip: sea-backup is running"; exit 0; fi
+fi
+
+# One run at a time (a hand run and the timer included). The lock file is
+# root's; any user may hold a lock on it through a read-only descriptor.
+if [ ! -e "$LOCK" ]; then
+  sudo mkdir -p "$STATE_DIR"
+  sudo touch "$LOCK"
+  sudo chmod 0644 "$LOCK"
+fi
+exec 9< "$LOCK"
+if ! flock -n 9; then
+  [ "$AUTO" != 1 ] || { journal "skip: another update is running"; exit 0; }
+  die "another update is running (lock $LOCK)"
+fi
 work=$(mktemp -d)
 cleanup() {
+  rc=$?
   rm -rf "$work"
+  if [ -n "$run_log" ]; then
+    # a stop with no line of its own (a download that failed, say)
+    [ "$rc" = 0 ] || [ "$noted" = 1 ] || journal "failed (exit $rc); the run's output is in $LOG"
+    [ "$noted" != 1 ] || cp "$run_log" "$LOG" 2> /dev/null || true
+    rm -f "$run_log"
+  fi
   for b in $BINS; do sudo rm -f "$BIN_DIR/.$b.new" 2> /dev/null || true; done
   sudo rm -f "$LIB_DIR/.libpdfium.so.new" 2> /dev/null || true
   # a half-installed web build or link from an interrupted run
@@ -91,52 +185,175 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
+if [ "$AUTO" = 1 ]; then
+  run_log=$(mktemp)
+  exec > "$run_log" 2>&1
+  to_log=1
+  say "unattended run at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  # the token reaches gh only: read it here, unset it after the attestation
+  [ -n "${CREDENTIALS_DIRECTORY:-}" ] && [ -r "$CREDENTIALS_DIRECTORY/gh-token" ] \
+    || die "no gh-token credential (the unit needs LoadCredential=gh-token:/etc/flynnos/secrets/gh-token)"
+  GH_TOKEN=$(tr -d '[:space:]' < "$CREDENTIALS_DIRECTORY/gh-token")
+  [ -n "$GH_TOKEN" ] || die "the gh-token credential is empty"
+  export GH_TOKEN
+  command -v gh > /dev/null || die "gh is required for AUTO=1 (the attestation check)"
+fi
+
+# Builds that failed or were rolled back: "<short sha> <UTC time> <why>" per line.
+is_failed() { [ -r "$FAILED" ] && awk -v s="$1" '$1 == s {f = 1} END {exit !f}' "$FAILED"; }
+bad_build() { # $1 = short sha, rest = why. Never try this build again by itself.
+  b=$1
+  shift
+  printf '%s %s %s\n' "$b" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" | sudo tee -a "$FAILED" > /dev/null || true
+  err "error: $*"
+  err "build $b is now listed in $FAILED and is not tried again by itself (FORCE=1, or delete its line, to retry)"
+  journal "refused $b: $* (not retried)"
+  exit 1
+}
+
 cleanup_leftovers() { for b in $BINS; do sudo rm -f "$BIN_DIR/.$b.new"; done; }
 cleanup_leftovers # from an earlier interrupted run
 
 fetch() { curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL -o "$1" "$2"; }
+
+wait_for() { # $@ = a command that succeeds when the service is right
+  i=0
+  while [ "$i" -lt "$STATUS_TRIES" ]; do
+    "$@" && return 0
+    i=$((i + 1)); sleep 2
+  done
+  return 1
+}
+plain_ok() { sudo systemctl is-active --quiet "$SERVICE" && "$BIN_DIR/flynnosd" status > /dev/null 2>&1; }
+running_is() { # $1 = the file the service's process must be running
+  pid=$(systemctl show -p MainPID --value "$SERVICE")
+  [ -n "$pid" ] && [ "$pid" != 0 ] || return 1
+  [ "$(sudo sha256sum "/proc/$pid/exe" | cut -d' ' -f1)" = "$(sha256sum "$1" | cut -d' ' -f1)" ]
+}
+# The Portal as a browser reaches it: through Caddy, at PORTAL_URL (TLS and
+# all). Skipped when PORTAL_URL is unset (a run by hand without it).
+portal_get() { curl --proto '=https' --tlsv1.2 -fsS --max-time 5 --max-filesize 65536 "$PORTAL_URL$1"; }
+portal_ok() { # $1 = the web build id Caddy and the daemon must serve ("" skips), $2 = the daemon version ("" skips)
+  [ -n "$PORTAL_URL" ] || return 0
+  body=$(portal_get /api/v1/health) || return 1
+  case "$body" in *'"ok":true'*) ;; *) return 1 ;; esac
+  body=$(portal_get /api/v1/build) || return 1
+  if [ -n "$2" ]; then case "$body" in *"\"server\":\"flynnosd $2\""*) ;; *) return 1 ;; esac; fi
+  if [ "$WEB" = 1 ] && [ -n "$1" ]; then
+    case "$body" in *"\"web\":\"$1\""*) ;; *) return 1 ;; esac
+    body=$(portal_get /build.json) || return 1
+    case "$body" in *'"build_id"'*"\"$1\""*) ;; *) return 1 ;; esac
+  fi
+}
+current_web_id() { # the build id `current` names now, or nothing
+  [ "$WEB" = 1 ] && [ -L "$WEB_ROOT/current" ] || return 0
+  id=$(basename "$(readlink -e "$WEB_ROOT/current" 2> /dev/null || true)")
+  case "$id" in *[!0-9a-f]*) return 0 ;; esac
+  [ "${#id}" -ne 12 ] || printf '%s' "$id"
+}
+
+old_epoch=0
+old_sha=none
+if [ -r "$STATE_DIR/arcade-build" ]; then read -r old_sha old_epoch < "$STATE_DIR/arcade-build" || true; fi
+case "$old_epoch" in '' | *[!0-9]*) old_epoch=0 ;; esac
 
 say "Downloading $TAG from $REPO"
 fetch "$work/SHA256SUMS" "$BASE/SHA256SUMS"
 tarball=$(awk 'NF==2 && $2 ~ /^flynnos-aarch64-linux-[0-9a-f]+\.tar\.gz$/ {print $2}' "$work/SHA256SUMS")
 [ "$(printf '%s\n' "$tarball" | grep -c .)" -eq 1 ] || die "SHA256SUMS must name exactly one tarball"
 [ "$(grep -c . "$work/SHA256SUMS")" -eq 1 ] || die "SHA256SUMS must hold exactly one line"
-fetch "$work/$tarball" "$BASE/$tarball"
 topdir=${tarball%.tar.gz}
+# the short sha in the name is the build (VERSION in the tarball must agree)
+build_sha=${topdir#flynnos-aarch64-linux-}
+
+# The cheap check: the few bytes of SHA256SUMS say whether there is anything to do.
+if [ "$FORCE" != 1 ]; then
+  if [ "$build_sha" = "$old_sha" ]; then
+    [ "$AUTO" = 1 ] || say "Already up to date ($build_sha). FORCE=1 reinstalls."
+    exit 0
+  fi
+  if is_failed "$build_sha"; then
+    [ "$AUTO" != 1 ] || exit 0
+    die "build $build_sha failed or was rolled back before (see $FAILED); FORCE=1 tries it again"
+  fi
+fi
+
+# Unattended: only update an install that is healthy now, through Caddy too.
+# Otherwise a problem that was already there would roll back (and list) a good build.
+if [ "$AUTO" = 1 ]; then
+  if ! { plain_ok && running_is "$BIN_DIR/flynnosd" && wait_for portal_ok "$(current_web_id)" ""; }; then
+    err "the running install is not healthy (systemd, flynnosd status, the running file, or the Portal through Caddy at $PORTAL_URL); nothing changed"
+    journal "skip $build_sha: the running install is not healthy (local or through Caddy at PORTAL_URL); nothing changed"
+    exit 0
+  fi
+fi
+
+fetch "$work/$tarball" "$BASE/$tarball"
 
 say "Verifying checksum"
-(cd "$work" && sha256sum -c SHA256SUMS)
+if ! (cd "$work" && sha256sum -c SHA256SUMS); then
+  # a rerun of the build replaces both files one after the other; fetch both
+  # again once before calling the build bad
+  sleep 30
+  fetch "$work/SHA256SUMS" "$BASE/SHA256SUMS"
+  [ "$(awk 'NF==2 {print $2}' "$work/SHA256SUMS")" = "$tarball" ] || die "the release changed during the download; try again"
+  fetch "$work/$tarball" "$BASE/$tarball"
+  (cd "$work" && sha256sum -c SHA256SUMS) || bad_build "$build_sha" "checksum mismatch"
+fi
 
 if command -v gh > /dev/null && gh attestation verify --help > /dev/null 2>&1; then
   say "Verifying attestation"
   for f in "$tarball" SHA256SUMS; do
-    gh attestation verify "$work/$f" --repo "$REPO" \
-      --signer-workflow "$SIGNER_WORKFLOW" --source-ref refs/heads/main > /dev/null \
-      || die "attestation check failed for $f (gh needs a login or GH_TOKEN)"
+    # Unattended (the token is known to be there): three tries, so a GitHub
+    # hiccup does not list a good build, then the build is listed. By hand a
+    # failure only stops the run: a missing login must not list a good build.
+    if [ "$AUTO" = 1 ]; then
+      n=0
+      until gh attestation verify "$work/$f" --repo "$REPO" \
+        --signer-workflow "$SIGNER_WORKFLOW" --source-ref refs/heads/main > /dev/null; do
+        n=$((n + 1))
+        if [ "$n" -ge 3 ]; then
+          # Only a check that GitHub really answered may list the build: an
+          # expired or revoked token, or GitHub being down, fails every
+          # attestation check too, and must not list a good build.
+          gh api rate_limit > /dev/null 2>&1 \
+            || die "attestation could not be checked for $f: the gh-token is not accepted or GitHub is unreachable (build $build_sha not listed; it is tried again next run)"
+          bad_build "$build_sha" "attestation check failed for $f"
+        fi
+        sleep 20
+      done
+    else
+      gh attestation verify "$work/$f" --repo "$REPO" \
+        --signer-workflow "$SIGNER_WORKFLOW" --source-ref refs/heads/main > /dev/null \
+        || die "attestation check failed for $f (gh needs a login or GH_TOKEN)"
+    fi
   done
 elif [ "$REQUIRE_ATTESTATION" = 1 ]; then
   die "gh is not installed, so the attestation cannot be checked (install gh, or set REQUIRE_ATTESTATION=0 to accept the checksum alone)"
 else
   err "warning: gh not found, so only the checksum was checked (it comes from the same release)."
 fi
+# nothing after this needs the token (the new binaries never see it, nor
+# where systemd keeps the credential)
+unset GH_TOKEN CREDENTIALS_DIRECTORY
 
 # Check the archive before unpacking it.
-listing=$(tar -tzf "$work/$tarball") || die "cannot read the tarball"
+listing=$(tar -tzf "$work/$tarball") || bad_build "$build_sha" "cannot read the tarball"
 while IFS= read -r p; do
   case "$p" in
-    /* | .. | ../* | */.. | */../*) die "unsafe path in the tarball: $p" ;;
+    /* | .. | ../* | */.. | */../*) bad_build "$build_sha" "unsafe path in the tarball: $p" ;;
   esac
   case "$p" in
     "$topdir" | "$topdir"/*) ;;
-    *) die "unexpected path in the tarball (not under $topdir/): $p" ;;
+    *) bad_build "$build_sha" "unexpected path in the tarball (not under $topdir/): $p" ;;
   esac
 done <<< "$listing"
 kinds=$(tar -tvzf "$work/$tarball" | cut -c1 | sort -u | tr -d '\n')
-case "$kinds" in *[!-d]*) die "the tarball holds something other than files and directories" ;; esac
+case "$kinds" in *[!-d]*) bad_build "$build_sha" "the tarball holds something other than files and directories" ;; esac
 mkdir "$work/x"
 tar -xzf "$work/$tarball" -C "$work/x" --no-same-owner
 src="$work/x/$topdir"
-[ -d "$src" ] && [ ! -L "$src" ] || die "unexpected tarball layout"
+[ -d "$src" ] && [ ! -L "$src" ] || bad_build "$build_sha" "unexpected tarball layout"
 # a build older than the offline resolver does not ship it: leave it out of
 # every list below (check, .prev copy, install, rollback) and carry on
 for b in flynnos-resolver; do
@@ -148,20 +365,20 @@ for b in flynnos-resolver; do
   fi
 done
 for b in $BINS VERSION libpdfium.so PDFIUM.sha256; do
-  [ -f "$src/$b" ] && [ ! -L "$src/$b" ] || die "$b is missing or not a regular file in the tarball"
+  [ -f "$src/$b" ] && [ ! -L "$src/$b" ] || bad_build "$build_sha" "$b is missing or not a regular file in the tarball"
 done
 for b in $BINS; do chmod 0755 "$src/$b"; done
 # the Portal web app: a plain tree of regular files with a build id
 web_id=""
 if [ "$WEB" = 1 ]; then
-  [ -d "$src/web" ] && [ ! -L "$src/web" ] || die "web/ is missing from the tarball (WEB=0 skips the web app)"
+  [ -d "$src/web" ] && [ ! -L "$src/web" ] || bad_build "$build_sha" "web/ is missing from the tarball (WEB=0 skips the web app)"
   for f in index.html build.json; do
-    [ -f "$src/web/$f" ] && [ ! -L "$src/web/$f" ] || die "web/$f is missing or not a regular file in the tarball"
+    [ -f "$src/web/$f" ] && [ ! -L "$src/web/$f" ] || bad_build "$build_sha" "web/$f is missing or not a regular file in the tarball"
   done
   # a build id is exactly the 12-hex commit prefix CI names the build with;
   # nothing else (`current`, `previous`, `trial`, `placeholder`...) can be one
   web_id=$(sed -n 's/.*"build_id"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{12\}\)".*/\1/p' "$src/web/build.json")
-  [ -n "$web_id" ] || die "web/build.json has no usable build_id (12 hex digits)"
+  [ -n "$web_id" ] || bad_build "$build_sha" "web/build.json has no usable build_id (12 hex digits)"
   [ "$WEB_KEEP" -ge 2 ] 2> /dev/null || die "WEB_KEEP must be a number, 2 or more"
   [ -d "$WEB_ROOT" ] && [ ! -L "$WEB_ROOT" ] || die "$WEB_ROOT does not exist or is a link (create it, or WEB=0)"
   # Caddy serves from here as root's files: only root may be able to put
@@ -176,29 +393,26 @@ fi
 
 # libpdfium: the pinned build only, whatever the tarball's own file says
 [ "$(sha256sum "$src/libpdfium.so" | cut -d' ' -f1)" = "$PDFIUM_SO_SHA256" ] \
-  || die "libpdfium.so in the tarball is not the pinned build"
-(cd "$src" && sha256sum -c PDFIUM.sha256 > /dev/null) || die "PDFIUM.sha256 does not match libpdfium.so"
+  || bad_build "$build_sha" "libpdfium.so in the tarball is not the pinned build"
+(cd "$src" && sha256sum -c PDFIUM.sha256 > /dev/null) || bad_build "$build_sha" "PDFIUM.sha256 does not match libpdfium.so"
 
 # Run the new binary before touching BIN_DIR.
 # the nightly copy must parse its settings format on this machine (no key, no network)
 printf '[copy]\nmode = "verify"\n' > "$work/copy-check.toml"
 "$src/flynnos-copy" check-config --parse-only --config "$work/copy-check.toml" > /dev/null \
-  || die "the new flynnos-copy does not run on this machine"
+  || bad_build "$build_sha" "the new flynnos-copy does not run on this machine"
 # the config CLI (flynnos apply) must run here too
-"$src/flynnos" version > /dev/null || die "the new flynnos does not run on this machine"
-new_out=$("$src/flynnosd" version) || die "the new flynnosd does not run on this machine"
+"$src/flynnos" version > /dev/null || bad_build "$build_sha" "the new flynnos does not run on this machine"
+new_out=$("$src/flynnosd" version) || bad_build "$build_sha" "the new flynnosd does not run on this machine"
 new_ver=${new_out#flynnosd }
-[ -n "$new_ver" ] && [ "$new_ver" != "$new_out" ] || die "unexpected output from the new flynnosd: $new_out"
+[ -n "$new_ver" ] && [ "$new_ver" != "$new_out" ] || bad_build "$build_sha" "unexpected output from the new flynnosd: $new_out"
 read -r new_sha new_epoch < "$src/VERSION" || true
-case "$new_epoch" in '' | *[!0-9]*) die "bad VERSION file in the tarball" ;; esac
+case "$new_epoch" in '' | *[!0-9]*) bad_build "$build_sha" "bad VERSION file in the tarball" ;; esac
+[ "$new_sha" = "$build_sha" ] || bad_build "$build_sha" "VERSION names build $new_sha, the file name says $build_sha"
 
-old_epoch=0
-old_sha=none
-if [ -r "$STATE_DIR/arcade-build" ]; then read -r old_sha old_epoch < "$STATE_DIR/arcade-build" || true; fi
-case "$old_epoch" in '' | *[!0-9]*) old_epoch=0 ;; esac
 if [ "$FORCE" != 1 ]; then
   [ "$new_sha" != "$old_sha" ] || { say "Already up to date ($new_sha, flynnosd $new_ver). FORCE=1 reinstalls."; exit 0; }
-  [ "$new_epoch" -ge "$old_epoch" ] || die "refusing a downgrade (installed build $old_sha is newer than $new_sha); FORCE=1 overrides"
+  [ "$new_epoch" -ge "$old_epoch" ] || bad_build "$build_sha" "refusing a downgrade (installed build $old_sha is newer than $new_sha); FORCE=1 overrides"
 fi
 
 check_up() { # one pass: is the service healthy and running the new files?
@@ -208,19 +422,8 @@ check_up() { # one pass: is the service healthy and running the new files?
     *"health:   disabled"*) ;; # no version in this output; the process check below still runs
     *) case "$out" in *"\"version\":\"$new_ver\""*) ;; *) return 1 ;; esac ;;
   esac
-  pid=$(systemctl show -p MainPID --value "$SERVICE")
-  [ -n "$pid" ] && [ "$pid" != 0 ] || return 1
-  [ "$(sudo sha256sum "/proc/$pid/exe" | cut -d' ' -f1)" = "$(sha256sum "$src/flynnosd" | cut -d' ' -f1)" ]
+  running_is "$src/flynnosd"
 }
-wait_for() { # $1 = a command that succeeds when the service is right
-  i=0
-  while [ "$i" -lt "$STATUS_TRIES" ]; do
-    "$@" && return 0
-    i=$((i + 1)); sleep 2
-  done
-  return 1
-}
-plain_ok() { sudo systemctl is-active --quiet "$SERVICE" && "$BIN_DIR/flynnosd" status > /dev/null 2>&1; }
 
 # The web build: copy it to its own folder first (nothing uses it yet). A build
 # id is a commit, so a folder that is already there holds the same files.
@@ -305,10 +508,16 @@ fi
 
 say "Restarting $SERVICE"
 web_ok() { [ "$WEB" != 1 ] || [ -f "$WEB_ROOT/current/index.html" ]; }
-if sudo systemctl restart "$SERVICE" && wait_for check_up && web_ok; then
+# then the Portal as a browser sees it, through Caddy (when PORTAL_URL is set):
+# both the daemon and Caddy must serve this build's web app
+if sudo systemctl restart "$SERVICE" && wait_for check_up && web_ok \
+  && { wait_for portal_ok "$web_id" "$new_ver" || { err "the Portal through Caddy ($PORTAL_URL) does not serve this build"; false; }; }; then
   say "OK: $SERVICE is up and running the new binary"
 else
   err "the update did not come up cleanly"
+  # never install this build again by itself (else the timer would install
+  # and roll it back every 5 minutes)
+  printf '%s %s %s\n' "$build_sha" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "rolled back" | sudo tee -a "$FAILED" > /dev/null || true
   rollback_ok=0
   # the web app goes back with the daemon, so the two never drift apart
   if [ "$WEB" = 1 ] && [ -n "$old_web" ] && [ -d "$old_web" ]; then
@@ -334,10 +543,16 @@ else
     if systemctl cat flynnos-preview.service > /dev/null 2>&1; then
       sudo systemctl try-restart flynnos-preview.service || err "note: flynnos-preview.service did not restart"
     fi
-    if [ "$rollback_ok" = 1 ]; then err "Rolled back; the previous version is running"
-    else err "Rollback also failed; check: sudo journalctl --namespace=flynnos -u $SERVICE"; fi
+    if [ "$rollback_ok" = 1 ]; then
+      err "Rolled back; the previous version is running"
+      journal "rolled back $build_sha: it did not come up (local or through Caddy); the previous build is running; not retried"
+    else
+      err "Rollback also failed; check: sudo journalctl --namespace=flynnos -u $SERVICE"
+      journal "rollback FAILED for $build_sha: check sudo journalctl --namespace=flynnos -u $SERVICE"
+    fi
   else
     err "No previous binaries to roll back to; check: sudo journalctl --namespace=flynnos -u $SERVICE"
+    journal "update to $build_sha failed and there was nothing to roll back to: check sudo journalctl --namespace=flynnos -u $SERVICE"
   fi
   exit 1
 fi
@@ -366,4 +581,5 @@ sudo mkdir -p "$STATE_DIR"
 printf '%s %s\n' "$new_sha" "$new_epoch" | sudo tee "$STATE_DIR/arcade-build" > /dev/null
 [ "$WEB" != 1 ] || say "Portal web build now served: $web_id (previous kept for rollback)"
 say "Running now: $("$BIN_DIR/flynnosd" version) (build $new_sha). flynnos-mcp sessions already open keep the old binary until restarted."
+journal "installed $new_sha (flynnosd $new_ver${web_id:+, web $web_id}); checked locally${PORTAL_URL:+ and through Caddy}"
 say "Previews: after a first install of the preview units (sudo $BIN_DIR/flynnosd install), check them with scripts/arcade-preview-smoke.sh --unit"

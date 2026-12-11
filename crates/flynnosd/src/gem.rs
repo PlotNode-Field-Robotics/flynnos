@@ -126,6 +126,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "add a top-level ticket category as the owner (local root only)",
     ),
     (
+        "owner approval-device",
+        "owner approval-device [SESSION | clear]",
+        "list the signed-in Portal sessions and bind one (Flynn's iPhone) as the only one that may approve or deny a power-equipment change, or clear it (local root only)",
+    ),
+    (
         "owner apply",
         "owner apply FILE",
         "plan and apply a JSON list of ops as the owner (local root only)",
@@ -250,8 +255,20 @@ pub const KEYS: &[(&str, &str)] = &[
         "absolute folder path, default none: where a ticket's Claude Code link opens its session; none = the item answer has no code_link",
     ),
     (
+        "portal.cert_dir",
+        "absolute folder path, default none: Caddy's certificate storage (its `certificates` folder); set, /health reports the Portal certificate's days left under portal_cert, read from the public .crt files only",
+    ),
+    (
+        "portal.cert_warn_days",
+        "whole number 1 to 60, default 14: /health, flynnosd status and the service log warn when the Portal certificate has fewer days left",
+    ),
+    (
         "portal.hosts",
         "list of up to 8 host names, default none (loopback names only); any other Host header is refused with 421; the first name is the sign-in host (the passkey relying party, https://NAME), and with none no one can sign in",
+    ),
+    (
+        "portal.extension_ids",
+        "list of up to 4 Chrome extension ids (32 letters a to p), default none: the extensions that may open the authorize page and get a 15-minute scoped token after a passkey tap; none = no extension can connect",
     ),
     (
         "ssh.source_address",
@@ -340,6 +357,10 @@ pub const KEYS: &[(&str, &str)] = &[
     (
         "sextant.periscope_state",
         "absolute path, default none: PERISCOPE's state.json; when set, brief shows a github block from it",
+    ),
+    (
+        "sextant.portal_origin",
+        "origin like https://portal.example, default none: the Portal the MCP Apps cockpit links to (https, or http on loopback; no path); unset means no links",
     ),
     (
         "records.quiet_min",
@@ -492,6 +513,46 @@ pub const KEYS: &[(&str, &str)] = &[
         "string, default homeassistant; Home Assistant's MQTT discovery prefix",
     ),
     (
+        "ci_mqtt.enabled",
+        "true or false, default false; publish live CI (from PERISCOPE) to Home Assistant over MQTT",
+    ),
+    (
+        "ci_mqtt.host",
+        "string, required when enabled; the MQTT broker's host name or address (plain MQTT, no TLS)",
+    ),
+    (
+        "ci_mqtt.port",
+        "integer 1 to 65535, default 1883; the broker's port",
+    ),
+    (
+        "ci_mqtt.username",
+        "string, default none; the broker login (the password comes from password_file)",
+    ),
+    (
+        "ci_mqtt.password_file",
+        "absolute path, default none; a file holding only the broker password, not readable by group or others (needs username)",
+    ),
+    (
+        "ci_mqtt.topic_prefix",
+        "string, default flynnos/ci; the state and availability topics sit under it (no wildcards, no leading or trailing /)",
+    ),
+    (
+        "ci_mqtt.discovery_prefix",
+        "string, default homeassistant; Home Assistant's MQTT discovery prefix",
+    ),
+    (
+        "ci_mqtt.interval_s",
+        "integer 15 to 3600, default 60; seconds between reads and publishes of PERISCOPE's saved state",
+    ),
+    (
+        "ci_mqtt.stale_after_s",
+        "integer 60 to 86400, default 600, at least twice interval_s; a repository whose last PERISCOPE poll is older than this, or failed, is shown as unavailable and no state is published for it",
+    ),
+    (
+        "ci_mqtt.state_file",
+        "absolute path, default [sextant].periscope_state; PERISCOPE's saved state.json",
+    ),
+    (
         "ha_read.enabled",
         "true or false, default false; read allowlisted Home Assistant entities for the Portal tiles (read-only)",
     ),
@@ -520,6 +581,14 @@ pub const KEYS: &[(&str, &str)] = &[
         "list of Home Assistant entity ids (like sensor.battery_percent), each a string or { id, label }; the allowlist, at most 8 per tile and 64 in all; none listed = the tile shows nothing",
     ),
     (
+        "notify.ha_service",
+        "string like notify.mobile_app_example_phone, default none; the Home Assistant notify service of the iPhone's Companion app (none = the iPhone gets nothing from the HA path)",
+    ),
+    (
+        "notify.ha_event_entity",
+        "string, default event.arcade_flynnos_alert; the entity id of the FlynnOS alert event in Home Assistant that the iPhone automation listens to",
+    ),
+    (
         "ha_read.meter[].entity",
         "Home Assistant entity id (like sensor.pump_runtime), required: the counter to read; added to the allowlist; one entity feeds one meter",
     ),
@@ -546,5 +615,29 @@ pub const KEYS: &[(&str, &str)] = &[
     (
         "ha_read.meter[].scale",
         "decimal number above 0, default 1: Home Assistant's value times scale is the value in the meter's unit (seconds to hours: 0.000277778)",
+    ),
+    (
+        "ha_registry.enabled",
+        "true or false, default false; read Home Assistant's device, area and floor registries (read-only) to suggest assets and import places",
+    ),
+    (
+        "ha_registry.host",
+        "string, required when enabled; Home Assistant's host name or address (plain ws, LAN only)",
+    ),
+    (
+        "ha_registry.port",
+        "integer 1 to 65535, required when enabled, no default; the port Home Assistant serves on",
+    ),
+    (
+        "ha_registry.token_file",
+        "absolute path, required when enabled; a file holding only a long-lived token of an administrator user in Home Assistant (the registry lists need it), not readable by group or others",
+    ),
+    (
+        "ha_registry.places",
+        "true or false, default true; import Home Assistant's floors and areas as places, once (after that FlynnOS is the source)",
+    ),
+    (
+        "ha_registry.every_min",
+        "integer 5 to 10080, default 360; minutes between looks for new Home Assistant devices to suggest",
     ),
 ];

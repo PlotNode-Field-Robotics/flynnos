@@ -296,6 +296,44 @@ impl AuthDir {
         r
     }
 
+    /// [`AuthDir::update_file`], with the files named in `also` read (not
+    /// written) inside the same exclusive lock section, so `f` decides on
+    /// one consistent view of all of them: none can change between its
+    /// read and the write. `f` gets their texts in the order named (`None`
+    /// for a missing file).
+    pub fn update_file_reading<R>(
+        &self,
+        name: &str,
+        also: &[&str],
+        f: impl FnOnce(Option<&str>, &[Option<String>]) -> Result<(R, Option<Vec<u8>>), String>,
+    ) -> Result<R, StoreError> {
+        plain_name(name)?;
+        for n in also {
+            plain_name(n)?;
+        }
+        let l = self.lock()?;
+        l.lock()?;
+        let r = (|| {
+            let read = |n: &str| match fs::read_to_string(self.dir.join(n)) {
+                Ok(s) => Ok(Some(s)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(StoreError::from(e)),
+            };
+            let cur = read(name)?;
+            let others = also
+                .iter()
+                .map(|n| read(n))
+                .collect::<Result<Vec<_>, _>>()?;
+            let (r, new) = f(cur.as_deref(), &others).map_err(StoreError::Corrupt)?;
+            if let Some(bytes) = new {
+                write_atomic(&self.dir, name, &bytes)?;
+            }
+            Ok(r)
+        })();
+        drop(l);
+        r
+    }
+
     /// The stored PIN hash, if a PIN is set.
     pub fn pin(&self) -> Result<Option<String>, StoreError> {
         let l = self.lock()?;

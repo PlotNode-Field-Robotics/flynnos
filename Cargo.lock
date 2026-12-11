@@ -939,6 +939,7 @@ version = "0.1.0"
 dependencies = [
  "argon2",
  "disc-sha256",
+ "flynnos-items",
  "flynnos-webauthn",
  "serde",
  "serde_json",
@@ -1120,6 +1121,14 @@ dependencies = [
 name = "flynnos-mirror"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "flynnos-notify"
+version = "0.1.0"
+dependencies = [
+ "serde",
  "serde_json",
 ]
 
@@ -1309,6 +1318,7 @@ dependencies = [
  "flynnos-items",
  "flynnos-links",
  "flynnos-mcp",
+ "flynnos-notify",
  "flynnos-periscope",
  "flynnos-platform",
  "flynnos-portal-api",
@@ -1479,6 +1489,7 @@ dependencies = [
  "flynnos-tickets",
  "flynnos-ui-core",
  "flynnosd",
+ "portal-drift",
  "portal-live",
  "skill-check",
 ]
@@ -2775,6 +2786,14 @@ dependencies = [
  "swash",
  "wgpu",
  "winit",
+]
+
+[[package]]
+name = "portal-drift"
+version = "0.1.0"
+dependencies = [
+ "flynnosd",
+ "serde_json",
 ]
 
 [[package]]
