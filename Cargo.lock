@@ -1230,6 +1230,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "flynnos-resolver"
+version = "0.1.0"
+dependencies = [
+ "toml",
+]
+
+[[package]]
 name = "flynnos-sextant"
 version = "0.1.0"
 dependencies = [
@@ -1478,6 +1485,7 @@ dependencies = [
  "flynnos-periscope",
  "flynnos-projects",
  "flynnos-records",
+ "flynnos-resolver",
  "flynnos-tickets",
  "flynnos-ui-core",
  "flynnosd",

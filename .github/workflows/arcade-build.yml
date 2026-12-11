@@ -40,6 +40,7 @@ on:
       - "scripts/flynnos-copy*"
       - "scripts/tests/flynnos-copy*"
       - "scripts/flynnos-periscope*"
+      - "scripts/flynnos-resolver*"
       - "scripts/tests/arcade-update*"
       - "deploy/arcade-update/**"
   workflow_dispatch:
@@ -95,16 +96,16 @@ jobs:
               echo "$sum  /tmp/rustup-init" | sha256sum -c -
               chmod +x /tmp/rustup-init
               /tmp/rustup-init -y --profile minimal --default-toolchain none >/dev/null
-              cargo build --release --locked -p flynnosd -p flynnos-mcp -p flynnos-preview -p flynnos-copy -p flynnos-periscope -p flynnos-config \
-                --features flynnos-periscope/service \
-                --bin flynnosd --bin flynnos-mcp --bin flynnos-preview --bin flynnos-previewd --bin flynnos-copy --bin flynnos-periscope --bin flynnos \
+              cargo build --release --locked -p flynnosd -p flynnos-mcp -p flynnos-preview -p flynnos-copy -p flynnos-periscope -p flynnos-resolver -p flynnos-config \
+                --features flynnos-periscope/service,flynnos-resolver/service \
+                --bin flynnosd --bin flynnos-mcp --bin flynnos-preview --bin flynnos-previewd --bin flynnos-copy --bin flynnos-periscope --bin flynnos-resolver --bin flynnos \
                 --target aarch64-unknown-linux-gnu
             '
 
       - name: Check the binaries
         run: |
           out=target/aarch64-unknown-linux-gnu/release
-          for b in flynnosd flynnos-mcp flynnos-preview flynnos-previewd flynnos-copy flynnos-periscope flynnos; do
+          for b in flynnosd flynnos-mcp flynnos-preview flynnos-previewd flynnos-copy flynnos-periscope flynnos-resolver flynnos; do
             file "$out/$b"
             # The glibc floor must stay at Debian 12's 2.36 (trixie has 2.41).
             newest=$(objdump -T "$out/$b" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
@@ -152,6 +153,30 @@ jobs:
             n=$(grep -cxF -- "$d" "$u" || true)
             if [ "$n" != 1 ]; then echo "$u must have exactly one '$d' line (has $n)" >&2; exit 1; fi
           done
+          # the offline resolver: its own user, the one capability and nothing else
+          u=scripts/flynnos-resolver.service
+          for d in User=flynnos-resolver Group=flynnos-resolver ProtectSystem=strict ProtectHome=yes \
+                   PrivateDevices=yes PrivateTmp=yes NoNewPrivileges=yes \
+                   AmbientCapabilities=CAP_NET_BIND_SERVICE CapabilityBoundingSet=CAP_NET_BIND_SERVICE \
+                   RestrictSUIDSGID=yes MemoryDenyWriteExecute=yes \
+                   SystemCallFilter=@system-service \
+                   'RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6' \
+                   InaccessiblePaths=/var/lib/flynnos; do
+            n=$(grep -cxF -- "$d" "$u" || true)
+            if [ "$n" != 1 ]; then echo "$u must have exactly one '$d' line (has $n)" >&2; exit 1; fi
+          done
+          # no second capability line (systemd adds them up) and no Exec line that
+          # drops privilege checks with a leading + or !
+          if [ "$(grep -cE '^(AmbientCapabilities|CapabilityBoundingSet)=' "$u")" != 2 ]; then
+            echo "$u must have exactly one AmbientCapabilities and one CapabilityBoundingSet line" >&2; exit 1
+          fi
+          if grep -qE '^Exec[A-Za-z]*=[+!]' "$u"; then
+            echo "$u: an Exec line must not start with + or !" >&2; exit 1
+          fi
+          # CAP_NET_BIND_SERVICE is named only in this unit: no other unit file grants it
+          if grep -l 'CAP_NET_BIND_SERVICE' scripts/*.service | grep -qv 'flynnos-resolver.service'; then
+            echo "only flynnos-resolver.service may hold CAP_NET_BIND_SERVICE" >&2; exit 1
+          fi
           bash scripts/tests/flynnos-copy-egress-test.sh
 
       - name: The self-update units keep their guards
@@ -258,7 +283,7 @@ jobs:
           out=target/aarch64-unknown-linux-gnu/release
           name="flynnos-aarch64-linux-$SHORT"
           mkdir -p dist "stage/$name/pdfium-licenses"
-          cp "$out/flynnosd" "$out/flynnos-mcp" "$out/flynnos-preview" "$out/flynnos-previewd" "$out/flynnos-copy" "$out/flynnos-periscope" "$out/flynnos" "stage/$name/"
+          cp "$out/flynnosd" "$out/flynnos-mcp" "$out/flynnos-preview" "$out/flynnos-previewd" "$out/flynnos-copy" "$out/flynnos-periscope" "$out/flynnos-resolver" "$out/flynnos" "stage/$name/"
           # libpdfium (BSD-3/Apache-2.0) with its licence texts, 0644
           install -m 0644 pdfium/lib/libpdfium.so "stage/$name/libpdfium.so"
           cp pdfium/LICENSE "stage/$name/pdfium-licenses/LICENSE"

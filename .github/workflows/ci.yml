@@ -294,6 +294,12 @@ jobs:
       - name: recur-serde, test (flynnos-periscope)
         if: ${{ !cancelled() }}
         run: cargo test -p flynnos-periscope --features service --locked
+      - name: resolver service, clippy (flynnos-resolver)
+        if: ${{ !cancelled() }}
+        run: cargo clippy -p flynnos-resolver --all-targets --features service --locked -- -D warnings
+      - name: resolver service, test (flynnos-resolver)
+        if: ${{ !cancelled() }}
+        run: cargo test -p flynnos-resolver --features service --locked
 
       # The Chrome extension (extension/): lockfile install, typecheck, lint, unit
       # tests, a build, the manifest guard and the privacy check over the build.

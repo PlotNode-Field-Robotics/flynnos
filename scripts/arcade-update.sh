@@ -101,7 +101,7 @@ PORTAL_URL=${PORTAL_URL:-}
 FAILED="$STATE_DIR/arcade-failed"
 LOCK="$STATE_DIR/arcade-update.lock"
 LOG="$STATE_DIR/arcade-update.log"
-BINS="flynnosd flynnos-mcp flynnos-preview flynnos-previewd flynnos-copy flynnos-periscope flynnos"
+BINS="flynnosd flynnos-mcp flynnos-preview flynnos-previewd flynnos-copy flynnos-periscope flynnos-resolver flynnos"
 # The one libpdfium build ARCADE runs: bblanchon/pdfium-binaries chromium/8193
 # (linux-arm64) lib/libpdfium.so. Same pin as arcade-build.yml and
 # flynnos-platform (PDFIUM_SHA256, which `flynnosd install` checks).
@@ -354,6 +354,16 @@ mkdir "$work/x"
 tar -xzf "$work/$tarball" -C "$work/x" --no-same-owner
 src="$work/x/$topdir"
 [ -d "$src" ] && [ ! -L "$src" ] || bad_build "$build_sha" "unexpected tarball layout"
+# a build older than the offline resolver does not ship it: leave it out of
+# every list below (check, .prev copy, install, rollback) and carry on
+for b in flynnos-resolver; do
+  if [ ! -e "$src/$b" ]; then
+    err "note: $b is not in this build; the installed one (if any) is left as it is"
+    kept=""
+    for k in $BINS; do [ "$k" = "$b" ] || kept="$kept $k"; done
+    BINS=${kept# }
+  fi
+done
 for b in $BINS VERSION libpdfium.so PDFIUM.sha256; do
   [ -f "$src/$b" ] && [ ! -L "$src/$b" ] || bad_build "$build_sha" "$b is missing or not a regular file in the tarball"
 done
@@ -484,6 +494,10 @@ fi
 if systemctl cat flynnos-periscope.service > /dev/null 2>&1; then
   sudo systemctl try-restart flynnos-periscope.service || err "note: flynnos-periscope.service did not restart"
 fi
+# the offline resolver (its own unit, installed by hand, off until configured)
+if systemctl cat flynnos-resolver.service > /dev/null 2>&1; then
+  sudo systemctl try-restart flynnos-resolver.service || err "note: flynnos-resolver.service did not restart"
+fi
 # the preview service (socket-activated) picks up the new worker and library
 # on its next start; restart it now if it is running
 if systemctl cat flynnos-preview.service > /dev/null 2>&1; then
@@ -521,6 +535,9 @@ else
     if sudo systemctl restart "$SERVICE" && wait_for plain_ok; then rollback_ok=1; fi
     if systemctl cat flynnos-periscope.service > /dev/null 2>&1; then
       sudo systemctl try-restart flynnos-periscope.service || err "note: flynnos-periscope.service did not restart"
+    fi
+    if systemctl cat flynnos-resolver.service > /dev/null 2>&1; then
+      sudo systemctl try-restart flynnos-resolver.service || err "note: flynnos-resolver.service did not restart"
     fi
     # the preview service runs the restored worker from its next start
     if systemctl cat flynnos-preview.service > /dev/null 2>&1; then
