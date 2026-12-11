@@ -51,7 +51,7 @@
 # newer build is. FORCE=1, or deleting its line, tries it again by hand.
 #
 # Unattended mode (AUTO=1, deploy/arcade-update/flynnos-update.service, run as
-# root by a timer every 5 minutes):
+# root by a timer every minute):
 #   - reads SHA256SUMS first and exits quietly when that build is the one
 #     installed or one on the failed list; nothing else is downloaded;
 #   - the attestation is always required (REQUIRE_ATTESTATION=0 and FORCE=1
@@ -112,7 +112,7 @@ SIGNER_WORKFLOW="$REPO/.github/workflows/arcade-build.yml"
 case "$AUTO" in 0 | 1) ;; *) printf 'error: AUTO must be 0 or 1\n' >&2; exit 1 ;; esac
 # AUTO=1: fd 3 is the journal (one line per run). Once the lock is held,
 # stdout and stderr go to a temporary file, kept as $LOG only by a run that
-# wrote a journal line (so the quiet runs every 5 minutes do not wipe it).
+# wrote a journal line (so the quiet runs every minute do not wipe it).
 to_log=0
 noted=0
 run_log=""
@@ -516,7 +516,7 @@ if sudo systemctl restart "$SERVICE" && wait_for check_up && web_ok \
 else
   err "the update did not come up cleanly"
   # never install this build again by itself (else the timer would install
-  # and roll it back every 5 minutes)
+  # and roll it back every minute)
   printf '%s %s %s\n' "$build_sha" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "rolled back" | sudo tee -a "$FAILED" > /dev/null || true
   rollback_ok=0
   # the web app goes back with the daemon, so the two never drift apart

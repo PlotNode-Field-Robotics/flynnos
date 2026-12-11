@@ -43,5 +43,5 @@ Every package and why is in [`DEPENDENCIES.md`](DEPENDENCIES.md). A new package 
 ## Deferred
 
 - OpenAPI from Rust (utoipa) and generated TypeScript types: the API has a handful of routes, so the types are written by hand until it grows.
-- The trial's note editor (`trials/svelte-iphone`) is not ported; when it is, its undo, redo and format controls follow the touch rule.
+- The trial's note editor (`trials/svelte-iphone`, removed from the repository; its last version is at commit 918d01b1e3d5) is not ported; when it is, its undo, redo and format controls follow the touch rule.
 - The session check uses `GET /api/v1/auth/security` (200 or 401) because the server has no `/me` route.

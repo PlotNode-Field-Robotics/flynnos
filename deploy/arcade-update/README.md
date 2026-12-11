@@ -1,6 +1,6 @@
 # ARCADE updates itself
 
-`flynnos-update.timer` runs `flynnos-update.service` every 5 minutes. The service runs `scripts/arcade-update.sh` in its unattended mode (`AUTO=1`): when `main` has a new signed build in the `arcade-latest` release, ARCADE installs it, checks it, and rolls back by itself if it does not work.
+`flynnos-update.timer` runs `flynnos-update.service` every minute (up to 15 seconds late, so the download is not on the minute). The service runs `scripts/arcade-update.sh` in its unattended mode (`AUTO=1`): when `main` has a new signed build in the `arcade-latest` release, ARCADE installs it, checks it, and rolls back by itself if it does not work.
 
 ## What one run does
 

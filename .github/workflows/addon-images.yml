@@ -13,6 +13,9 @@
 # - Push to main: builds and pushes ghcr.io/plotnode-field-robotics/<arch>-addon-<app>
 #   tagged with `version` from addons/<app>/config.yaml and with sha-<commit>.
 #   An existing version tag is never overwritten (bump `version` to release).
+#   The build layer cache (GitHub's cache, per app and arch) is written here
+#   and read by both jobs, so an image whose build context (the repository
+#   minus .dockerignore) and Dockerfile did not change is not compiled again.
 #
 # Add an app: add its folder name to the `apps` list in the `changes` job and to
 # `app` in the publish matrix below (one line each); see addons/README.md. The Dockerfile is addons/<app>/Dockerfile, built with the
@@ -150,6 +153,9 @@ jobs:
           tags: ${{ env.NAMESPACE }}/${{ matrix.arch }}-addon-${{ matrix.app }}:${{ steps.app.outputs.version }}
           outputs: type=docker,dest=${{ runner.temp }}/image.tar
           provenance: false
+          # reads the layer cache the push to main saves (see publish); a pull
+          # request never writes it
+          cache-from: type=gha,scope=${{ matrix.app }}-${{ matrix.arch }}
       - name: Keep the amd64 image for other workflows
         if: matrix.arch == 'amd64'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -239,6 +245,13 @@ jobs:
           push: true
           provenance: false # a plain image manifest; the attestation below is the provenance
           tags: ${{ steps.tags.outputs.tags }}
+          # Layer cache per app and arch: an image whose build context and
+          # Dockerfile did not change since the last push to main is not
+          # compiled again. mode=min keeps only the final image's layers
+          # (small; the Rust build stage is not stored), which is enough to
+          # skip an unchanged build.
+          cache-from: type=gha,scope=${{ matrix.app }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=min,scope=${{ matrix.app }}-${{ matrix.arch }}
           # The link to the public repo (also set as a LABEL in the Dockerfiles).
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}

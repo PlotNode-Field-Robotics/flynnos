@@ -1,8 +1,8 @@
 # Portal style guide for agents
 
 This is the guide for `web/` (the Portal app). It started as the guide of the
-iPhone trial (`trials/svelte-iphone/STYLE.md`, F-071 passed it) and now lives
-here, with the touch rule below added.
+iPhone trial (`trials/svelte-iphone/STYLE.md`, F-071 passed it; the trial was
+removed after commit 918d01b1e3d5) and now lives here, with the touch rule below added.
 
 Every agent brief that touches front-end code loads this file. It is short on
 purpose. The compiler and `svelte-check --fail-on-warnings` enforce most of it;

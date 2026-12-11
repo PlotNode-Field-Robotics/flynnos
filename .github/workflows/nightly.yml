@@ -13,12 +13,11 @@
 #   gem      gem-check audit: every registered thing has a GEM page, no stale or
 #            orphan page, and the stub count. Findings open or update the issue
 #            "nightly: GEM audit".
-#   test-macos  the workspace tests on macOS arm64 (FT-479): pull requests no
-#            longer run that leg, so it runs here and on every push to main (ci.yml).
-#            A red run opens or updates the issue "nightly: job failing" via `report`.
-#   test-linux-arm  the workspace tests on Linux aarch64: pull requests run only
-#            the x86_64 leg, so the arm leg runs here and on every push to main.
 #   report   the only job with issues: write. Files the issues above.
+#
+# The macOS, Linux aarch64 and Playwright runs are not here: every push to main
+# runs the aarch64 and macOS legs (ci.yml) and the merge queue runs all four
+# Playwright projects, on the same commits this would test again.
 name: nightly
 
 on:
@@ -48,7 +47,7 @@ env:
 
 jobs:
   mutants:
-    name: mutants (shard ${{ matrix.k }}/4)
+    name: mutants (shard ${{ matrix.k }}/8)
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     permissions:
@@ -56,7 +55,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        k: [0, 1, 2, 3]
+        # 8 shards: with 4, shards hit the 100 minute cap
+        k: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -80,9 +80,14 @@ jobs:
           # Build it once here and hand its path to the tests.
           cargo build --locked -p flynnos-mcp
           export FLYNNOS_MCP_BIN="$PWD/target/debug/flynnos-mcp"
-          timeout 6000 cargo mutants --workspace --shard "$SHARD/4" --jobs 2 \
+          # portal-live's codex_real test finds flynnos-mcp next to its own test
+          # binary (not through FLYNNOS_MCP_BIN), which a scratch tree does not
+          # have, so it panics there: it is skipped (after the second --, an
+          # argument to the test binaries). The normal test runs still run it.
+          timeout 6000 cargo mutants --workspace --shard "$SHARD/8" --jobs 2 \
             --minimum-test-timeout 30 --exclude '**/examples/**' --exclude 'crates/flynnos-junk/**' \
-            --cargo-arg=--locked --colors never --no-shuffle
+            --cargo-arg=--locked --colors never --no-shuffle \
+            -- -- --skip a_human_session_saves_edits_stars_and_rolls_back
           rc=$?
           set -e
           # 0 all caught, 2 survivors, 3 timeouts: findings, not failures.
@@ -101,7 +106,7 @@ jobs:
           SHARD: ${{ matrix.k }}
         run: |
           {
-            echo "### mutants shard $SHARD/4"
+            echo "### mutants shard $SHARD/8"
             for f in caught missed timeout unviable; do
               printf -- '- %s: %s\n' "$f" "$(wc -l < "mutants.out/$f.txt" 2>/dev/null || echo 0)"
             done
@@ -217,87 +222,8 @@ jobs:
           path: ${{ runner.temp }}/gem
           retention-days: 14
 
-  # The workspace tests on macOS arm64. Pull requests skip this leg (ci.yml runs
-  # it on main); this keeps it running on a schedule too. `report` files the
-  # issue when it is red.
-  test-macos:
-    runs-on: macos-15
-    timeout-minutes: 45
-    permissions:
-      contents: read
-    env:
-      FLYNNOS_REQUIRE_EXEC: "1"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install the pinned toolchain
-        run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: ci-test-macos
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
-        with:
-          tool: cargo-nextest@0.9.152
-      - name: Tests (nextest)
-        run: cargo nextest run --workspace --locked --no-fail-fast --profile ci
-      - name: Doctests
-        run: cargo test --doc --workspace --locked --no-fail-fast
-
-  # The workspace tests on Linux aarch64. Pull requests run only the x86_64
-  # leg (ci.yml); the aarch64 leg runs on every push to main and here. `report`
-  # files the issue when it is red.
-  test-linux-arm:
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 45
-    permissions:
-      contents: read
-    env:
-      FLYNNOS_REQUIRE_EXEC: "1"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install the pinned toolchain
-        run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: ci-test
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      # Same pinned pdfium as ci.yml (aarch64 build), checked by sha256.
-      - name: Fetch pinned pdfium (Linux aarch64)
-        run: |
-          a=linux-arm64
-          sum=b1277515589da87eff56325f56cbd2cf1c7e5a0cf9ab5ef82af46f3690d36792
-          d="$RUNNER_TEMP/pdfium"
-          mkdir -p "$d"
-          curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 -o "$d/pdfium.tgz" "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8193/pdfium-$a.tgz"
-          echo "$sum  $d/pdfium.tgz" | sha256sum -c -
-          tar -xzf "$d/pdfium.tgz" -C "$d"
-          echo "FLYNNOS_PDFIUM_LIB=$d/lib/libpdfium.so" >> "$GITHUB_ENV"
-          echo "FLYNNOS_REQUIRE_PDFIUM=1" >> "$GITHUB_ENV"
-      - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
-        with:
-          tool: cargo-nextest@0.9.152
-      - name: Tests (nextest)
-        run: cargo nextest run --workspace --locked --no-fail-fast --profile ci
-      - name: Doctests
-        run: cargo test --doc --workspace --locked --no-fail-fast
-
-  # The Portal's Playwright suite on all four projects (Chromium and WebKit at
-  # 1440 and 390 px), as on pushes to main. A red run is reported by `report`;
-  # tests that pass only on retry are listed in the issue "ci: flaky e2e tests".
-  web:
-    permissions:
-      contents: read
-      issues: write
-    uses: ./.github/workflows/web.yml
-    with:
-      full: true
-
   report:
-    needs: [mutants, kani, gem, test-macos, test-linux-arm, web]
+    needs: [mutants, kani, gem]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 10

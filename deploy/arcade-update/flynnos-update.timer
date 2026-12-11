@@ -1,25 +1,27 @@
-# Starts flynnos-update.service every 5 minutes, except between 03:00 and
+# Starts flynnos-update.service every minute, except between 03:00 and
 # 04:00: sea-backup stops flynnosd at 03:17 and the custody check
 # (flynnos-verify) starts at 03:30 with up to 20 minutes of random delay. The
 # last run before the gap starts by 03:01 and the service times out after 10
 # minutes, so it is done before 03:17. The script also skips 03:10-04:00 and
-# any time sea-backup.service is running (a run started by hand).
+# any time sea-backup.service is running (a run started by hand). A run that
+# is still going when the next minute comes is not started twice: systemd
+# starts a service that is already running only once.
 #
 # SHIPS DISABLED: installing this file does not start it. Turn it on with
 #   sudo systemctl enable --now flynnos-update.timer
 # and off with
 #   sudo systemctl disable --now flynnos-update.timer
 [Unit]
-Description=FlynnOS: check for a new ARCADE build every 5 minutes
+Description=FlynnOS: check for a new ARCADE build every minute
 
 [Timer]
-OnCalendar=*-*-* 00..02:00/5:00
+OnCalendar=*-*-* 00..02:*:00
 OnCalendar=*-*-* 03:00:00
-OnCalendar=*-*-* 04..23:00/5:00
-# up to a minute later, so the release download is not on the minute
-RandomizedDelaySec=60
+OnCalendar=*-*-* 04..23:*:00
+# up to 15 seconds later, so the release download is not on the minute
+RandomizedDelaySec=15
 AccuracySec=10s
-# a missed run is not worth catching up: the next one is 5 minutes away
+# a missed run is not worth catching up: the next one is a minute away
 Persistent=false
 
 [Install]
