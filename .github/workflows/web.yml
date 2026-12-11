@@ -5,7 +5,7 @@
 #   D-009 #8), and the privacy gate over dist/.
 # - `e2e-chromium`, `e2e-webkit`: Playwright, two jobs, one per engine, each
 #   at 1440 px and 390 px (four projects). Pull requests run chromium-1440
-#   and webkit-390; pushes to main and nightly run all four (`full`). Browsers
+#   and chromium-390 and skip webkit; pushes to main and nightly run all four (`full`). Browsers
 #   are cached on the Playwright version. One retry in CI; a test that only
 #   passed on retry is listed by `flaky` in the nightly issue. Against the built shell served by a local static server that sends the
 #   same security headers as Caddy (read from deploy/caddy/Caddyfile.template).
@@ -21,7 +21,7 @@ name: web
 on:
   workflow_call:
     inputs:
-      # false: the pull-request subset (chromium-1440 and webkit-390);
+      # false: the pull-request subset (chromium-1440 and chromium-390, no webkit);
       # true: all four projects (pushes to main, nightly)
       full:
         type: boolean
@@ -29,7 +29,7 @@ on:
   workflow_dispatch:
     inputs:
       full:
-        description: "Run all four Playwright projects (off: only chromium-1440 and webkit-390)"
+        description: "Run all four Playwright projects (off: only chromium-1440 and chromium-390, no webkit)"
         type: boolean
         default: true
 
@@ -100,8 +100,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
-      # pull requests: one project per engine; main and nightly: all of them
-      PROJECTS: ${{ inputs.full && 'chromium-1440 chromium-390' || 'chromium-1440' }}
+      # both widths always (phone-width coverage); webkit runs only when full
+      PROJECTS: chromium-1440 chromium-390
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -195,13 +195,14 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  # Skipped on pull requests (`full` is false); pushes to main and nightly run it.
   e2e-webkit:
     needs: check
+    if: ${{ inputs.full }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
-      # pull requests: one project per engine; main and nightly: all of them
-      PROJECTS: ${{ inputs.full && 'webkit-1440 webkit-390' || 'webkit-390' }}
+      PROJECTS: webkit-1440 webkit-390
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

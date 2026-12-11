@@ -2,7 +2,8 @@
 # them to GitHub's container registry, so the Home Assistant Yellow pulls a
 # prebuilt image instead of compiling on its CM4.
 #
-# - Pull request: builds only the apps whose inputs changed (the `changes` job:
+# - Pull request: runs only when addons/** or this workflow changes (crate and
+#   Cargo.* changes build on the push to main); builds only the apps whose inputs changed (the `changes` job:
 #   the app's addons/<app> folder, its crate and any path dependencies of that
 #   crate; a change to the root Cargo.toml, Cargo.lock, rust-toolchain.toml,
 #   .dockerignore or this workflow builds every app), for aarch64 (native arm64
@@ -19,14 +20,12 @@
 name: addon-images
 
 on:
+  # Pull requests: only a change under addons/ (or this file) builds images;
+  # a change to a crate, Cargo.*, the toolchain or .dockerignore is built on
+  # the push to main below, so nothing is dropped.
   pull_request:
     paths:
       - "addons/**"
-      - "crates/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "rust-toolchain.toml"
-      - ".dockerignore"
       - ".github/workflows/addon-images.yml"
   push:
     branches: [main]
