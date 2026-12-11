@@ -6,6 +6,7 @@ pub static PAGES: &[(&str, &str, &str)] = &[
     ("cli", "flynnos-anchor_statusline", include_str!("../../../docs/gem/cli/flynnos-anchor_statusline.md")),
     ("cli", "flynnos-anchor_version", include_str!("../../../docs/gem/cli/flynnos-anchor_version.md")),
     ("cli", "flynnos-bridge", include_str!("../../../docs/gem/cli/flynnos-bridge.md")),
+    ("cli", "flynnos-channel", include_str!("../../../docs/gem/cli/flynnos-channel.md")),
     ("cli", "flynnos-copy_pin", include_str!("../../../docs/gem/cli/flynnos-copy_pin.md")),
     ("cli", "flynnos-copy_pin-verify", include_str!("../../../docs/gem/cli/flynnos-copy_pin-verify.md")),
     ("cli", "flynnos-copy_plugin-render", include_str!("../../../docs/gem/cli/flynnos-copy_plugin-render.md")),
