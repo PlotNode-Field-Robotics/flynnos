@@ -89,7 +89,11 @@ test('on another device the page says to use the iPhone and offers no buttons', 
     }),
   );
   await page.goto('/');
-  await expect(page.getByRole('link', { name: /on the iPhone set up for approvals/ })).toBeVisible();
+  // its Notifications row (FT-541 audit: no banner) says which device approves
+  const nav = await openMenu(page);
+  await nav.getByRole('button', { name: /Notifications/ }).click();
+  const row = page.getByRole('region', { name: 'Notifications' }).locator(`[data-notice="approval:${APPROVAL_ID}"]`);
+  await expect(row).toContainText('on the iPhone set up for approvals');
   await page.goto(PAGE);
   await expect(page.getByRole('heading', { name: 'Open this on your iPhone' })).toBeVisible();
   await expect(page.getByRole('alert')).toContainText('Only the iPhone set up for approvals');
