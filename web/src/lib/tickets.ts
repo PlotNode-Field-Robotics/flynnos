@@ -488,6 +488,12 @@ export const contentOf = (t: NewTicket): string => JSON.stringify(createOps(t));
 /** The server has neither the plan nor a write under its key. It may still have stopped in the middle of that write. */
 export class PlanGone extends Unconfirmed {}
 
+/** What leaving the New ticket form asks. `maybe` is the subject of a ticket that may have been made already ('' for none). */
+export const leaveQuestion = (maybe: string): string =>
+  maybe
+    ? `“${maybe}” may already have been made. Check the list of tickets before you make it again. Leave this form? What you typed is lost.`
+    : 'Discard this new ticket? What you typed is lost.';
+
 /** Check a new ticket and its links as one plan. Writes nothing. */
 export async function planTicket(t: NewTicket): Promise<Attempt> {
   const reason = CREATE_REASON;

@@ -5,6 +5,7 @@
   // ticket's page opens. A fresh form each time it opens.
   import Sheet from './Sheet.svelte';
   import TicketForm from './TicketForm.svelte';
+  import { leaveQuestion } from './tickets';
   import type { IndexItem } from './localIndex.svelte';
 
   let {
@@ -22,8 +23,15 @@
     onclose: () => void;
     oncreated: (id: string) => void;
   } = $props();
+
+  let maybeMade = $state('');
+
+  /** Closing the sheet asks only when a ticket may have been made and nobody knows yet (FT-693). */
+  function close() {
+    if (!maybeMade || confirm(leaveQuestion(maybeMade))) onclose();
+  }
 </script>
 
-<Sheet {open} title="New ticket" {onclose}>
-  {#if open}<TicketForm {items} {labels} oncancel={onclose} {oncreated} />{/if}
+<Sheet {open} title="New ticket" onclose={close}>
+  {#if open}<TicketForm {items} {labels} bind:maybeMade oncancel={onclose} {oncreated} />{/if}
 </Sheet>

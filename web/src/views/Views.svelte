@@ -99,6 +99,7 @@
     STATUS_GROUP_WORDS,
     areaGroups,
     areaLabels,
+    blockedText,
     areaOf,
     clockText,
     dueOf,
@@ -108,6 +109,7 @@
     groupByParent,
     isBlocked,
     isLane,
+    leaveQuestion,
     isStatusGroup,
     isTicket,
     laneOf,
@@ -231,6 +233,8 @@
   let composeFrom: string | null = null;
   /** Something is typed in the pane's form. */
   let formDirty = $state(false);
+  /** The form's ticket may have been made, with no clear answer yet: its subject. */
+  let maybeMade = $state('');
 
   // ---- the resizable split (FT-669) ----
   /** The list's width as kept (it is held to the limits of the window when drawn). */
@@ -585,8 +589,6 @@
     return () => removeEventListener('keydown', onKey);
   });
 
-  const DISCARD = 'Discard this new ticket? What you typed is lost.';
-
   /** New: the form in the right pane on a wide window, the sheet on a phone. */
   function startNew() {
     createdNote = '';
@@ -630,7 +632,7 @@
   function guardRow(e: MouseEvent) {
     if (!composing || !formDirty) return;
     if (!(e.target instanceof Element) || !e.target.closest('a[data-ticket], a[data-epic]')) return;
-    if (confirm(DISCARD)) {
+    if (confirm(leaveQuestion(maybeMade))) {
       formDirty = false;
       return;
     }
@@ -640,7 +642,7 @@
 
   /** The Categories link: ask before a ticket being typed is lost. */
   function guardLeave(e: MouseEvent) {
-    if (composing && formDirty && !confirm(DISCARD)) {
+    if (composing && formDirty && !confirm(leaveQuestion(maybeMade))) {
       e.preventDefault();
       return;
     }
@@ -1277,7 +1279,7 @@
                   <!-- two controls side by side: the number opens the epic; the button's hit area is the rest of the heading (FT-689) -->
                   {@const epic = byId.get(g.key)}
                   <div class="ghead split2" class:sel={openId === g.key} data-group={g.key}>
-                    <button class="fold" type="button" aria-expanded={open} aria-label={count} onclick={() => toggleGroup(g.key)}
+                    <button class="fold" type="button" aria-expanded={open} aria-label={count} title={epic && isBlocked(epic) ? blockedText(epic.blockedBy, epic.otherBlockers) : undefined} onclick={() => toggleGroup(g.key)}
                       >{@render chevron(open)}<span class="gname">{g.title}</span></button
                     >
                     <a
@@ -1355,7 +1357,7 @@
       </div>
       <section class="detail" aria-label={composing && !openId ? 'New ticket' : 'Open ticket'} data-ticket-pane>
         {#if composing && !openId}
-          <TicketForm pane items={tickets ? items : []} labels={allAreaWords} bind:dirty={formDirty} oncancel={cancelNew} oncreated={created} />
+          <TicketForm pane items={tickets ? items : []} labels={allAreaWords} bind:dirty={formDirty} bind:maybeMade oncancel={cancelNew} oncreated={created} />
         {:else if openId}
           <Item />
         {:else}
