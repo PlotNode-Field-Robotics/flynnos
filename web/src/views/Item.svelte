@@ -13,6 +13,14 @@
   // when the ticket changed meanwhile the page reloads it, keeps what was
   // typed and says so in one line. Nothing is shown as saved until the server
   // has said it is.
+  //
+  // The layout is the ticket detail of FT-657: a one-line header strip, the
+  // title (click to edit), one muted line of dates and parent, a question's
+  // answer card, a two-column grid of the fields that are set (one column in
+  // a narrow box), the description, then tabs (Activity, Links, Files,
+  // History) and a comment box pinned to the bottom. It fills whatever box
+  // holds it (the full page or the right pane of the desktop split) and
+  // scrolls inside it; the width rules are container queries, not the window.
   import type { Attachment } from 'svelte/attachments';
   import { ApiFailure } from '../lib/api';
   import Article from '../lib/Article.svelte';
@@ -33,6 +41,9 @@
     sizeText,
     WHAT,
     type ItemAttachment,
+    type ItemComment,
+    type ItemField,
+    type ItemHistoryEntry,
     type ItemResponse,
   } from '../lib/item';
   import { newKey } from '../lib/bulk';
@@ -55,6 +66,8 @@
   } from '../lib/ticketEdit';
 
   const when = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+  const short = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  const clock = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
 
   type Load = { phase: 'loading' } | { phase: 'ok'; item: ItemResponse } | { phase: 'missing' } | { phase: 'failed' };
   let load = $state<Load>({ phase: 'loading' });
@@ -70,7 +83,14 @@
       return;
     }
     const mine = ++seq;
-    if (shown !== id) load = { phase: 'loading' };
+    if (shown !== id) {
+      load = { phase: 'loading' };
+      tab = 'activity';
+      menuOpen = false;
+      handOpen = false;
+      addOpen = false;
+      copied = false;
+    }
     getItem(id)
       .then((item) => {
         if (mine !== seq) return;
@@ -104,6 +124,18 @@
   const names = $derived(item && editable ? editableNames(item, defs) : []);
   // the title is the heading; the other fields are the body
   const body = $derived(item ? item.fields.filter((f) => f.name !== headField && f.name !== 'title' && fieldText(f) !== '') : []);
+  const desc = $derived(body.find((f) => f.name === 'body'));
+  // a question still waiting for Flynn: its choices and the AI's pick go in the answer card
+  const asking = $derived(!!item && item.kind === 'question' && !item.closed && !body.some((f) => f.name === 'answer'));
+  const choiceList = $derived.by((): string[] => {
+    const v = body.find((f) => f.name === 'choices')?.value;
+    if (Array.isArray(v)) return v.map((x: unknown) => (typeof x === 'string' ? x : JSON.stringify(x)));
+    return typeof v === 'string' && v ? [v] : [];
+  });
+  const recommend = $derived(body.find((f) => f.name === 'recommendation'));
+  const inCard = (name: string) => asking && (name === 'choices' || name === 'recommendation');
+  // the grid: every set field but the heading, the description and what the card shows
+  const props = $derived(body.filter((f) => f.name !== 'body' && !inCard(f.name)));
   // editable fields nobody has set: offered as "add", never drawn as empty values
   const unset = $derived(names.filter((n) => !body.some((f) => f.name === n)));
   const comments = $derived(item?.comments ?? []);
@@ -153,6 +185,7 @@
   let commentKey: { text: string; key: string } | null = null;
 
   const label = (name: string): string => {
+    if (name === 'body') return 'Description';
     const s = name.replace(/_/g, ' ');
     return s.charAt(0).toUpperCase() + s.slice(1);
   };
@@ -271,6 +304,93 @@
     }
   }
 
+  // ---- the layout (FT-657) ----
+
+  type Tab = 'activity' | 'links' | 'files' | 'history';
+  let tab = $state<Tab>('activity');
+  let menuOpen = $state(false);
+  let handOpen = $state(false);
+  let addOpen = $state(false);
+  let copied = $state(false);
+
+  /** Who made it, in the strip: "Flynn", "Agent · claude", "Outside · conn". */
+  const whoText = (p: { prov: keyof typeof PROV; by: string }) => (p.prov === 'flynn' ? PROV.flynn.word : `${PROV[p.prov].word} · ${p.by}`);
+
+  /** The status word's group (crates/flynnos-tickets/src/kinds.rs), for its colour only. */
+  const TONE: Record<string, string> = {
+    new: 'backlog', backlog: 'backlog', wanted: 'backlog',
+    open: 'todo', todo: 'todo', scheduled: 'todo', confirmed: 'todo',
+    doing: 'active', active: 'active', exploring: 'active', researching: 'active', fixing: 'active', review: 'active',
+    waiting: 'waiting', waiting_parts: 'waiting', parked: 'waiting', asked: 'waiting', ordered: 'waiting',
+    done: 'done', promoted: 'done', received: 'done', fixed: 'done', answered: 'done',
+    canceled: 'canceled', dropped: 'canceled', skipped: 'canceled', wont_fix: 'canceled',
+  };
+
+  /** A long value (Markdown, a checklist, a long line) takes the grid's full width. */
+  const wide = (f: ItemField) => ['markdown', 'checklist', 'object'].includes(f.type) || fieldText(f).length > 48 || fieldText(f).includes('\n');
+
+  /** The plain state word of the strip: what the server holds is what is shown. */
+  const saveState = $derived.by((): { word: string; state: string } => {
+    if (note?.state === 'saving') return { word: 'Saving', state: 'saving' };
+    if (note?.state === 'failed' || note?.state === 'conflict') return { word: 'Not saved', state: 'failed' };
+    if (editing) return { word: 'Editing', state: 'editing' };
+    return { word: 'Saved', state: 'saved' };
+  });
+
+  // the Activity tab: comments oldest first, with the status changes between them as small lines
+  type Act = { t: number; comment: ItemComment; change?: undefined } | { t: number; change: ItemHistoryEntry; comment?: undefined };
+  const activity = $derived.by((): Act[] => {
+    if (!item) return [];
+    const out: Act[] = comments.map((c) => ({ t: c.t, comment: c }));
+    for (const h of item.history) {
+      if (h.fields.includes('status') || h.what === 'closed' || h.what === 'reopened') out.push({ t: h.t, change: h });
+    }
+    return out.sort((a, b) => a.t - b.t);
+  });
+  const linkCount = $derived(item ? (item.parent ? 1 : 0) + item.children.length + item.links.length : 0);
+  const canHand = $derived(!!item && item.id.startsWith('FT-') && item.kind !== 'idea' && !item.closed);
+
+  function pickTab(t: Tab) {
+    tab = t;
+  }
+
+  /** Arrow keys move along the tabs, as a tab list does. */
+  const TABS: Tab[] = ['activity', 'links', 'files', 'history'];
+  function tabKeys(e: KeyboardEvent) {
+    const i = TABS.indexOf(tab);
+    let next = -1;
+    if (e.key === 'ArrowRight') next = (i + 1) % TABS.length;
+    else if (e.key === 'ArrowLeft') next = (i + TABS.length - 1) % TABS.length;
+    else if (e.key === 'Home') next = 0;
+    else if (e.key === 'End') next = TABS.length - 1;
+    if (next < 0) return;
+    e.preventDefault();
+    tab = TABS[next]!;
+    document.getElementById(`tab-${tab}`)?.focus();
+  }
+
+  async function copyLink() {
+    if (!item) return;
+    try {
+      await navigator.clipboard.writeText(new URL(itemHref(item.id), location.origin).href);
+      copied = true;
+    } catch {
+      copied = false;
+    }
+    menuOpen = false;
+  }
+
+  function outside(e: MouseEvent) {
+    if (menuOpen && !(e.target instanceof Element && e.target.closest('.more'))) menuOpen = false;
+    if (addOpen && !(e.target instanceof Element && e.target.closest('.addcell'))) addOpen = false;
+  }
+
+  function escape(e: KeyboardEvent) {
+    if (e.key !== 'Escape') return;
+    menuOpen = false;
+    addOpen = false;
+  }
+
   async function sendComment(ev: SubmitEvent) {
     ev.preventDefault();
     const text = commentDraft.trim();
@@ -289,6 +409,8 @@
     }
   }
 </script>
+
+<svelte:window onclick={outside} onkeydown={escape} />
 
 {#snippet noteLine(where: string)}
   {#if note && note.where === where}
@@ -336,279 +458,852 @@
   </form>
 {/snippet}
 
-<div class="page">
-  {#if load.phase === 'loading'}
-    <h1 class="mono">{route.id ?? 'Item'}</h1>
-    <p class="hint" role="status">Loading</p>
-  {:else if load.phase === 'missing'}
-    <h1>Not found</h1>
-    <p data-testid="item-missing">
-      {#if route.id}There is no item <span class="mono">{route.id}</span>.{:else}This address is not an item.{/if}
-    </p>
-    <p><a href={hrefFor('search')} onclick={(e) => linkClick(e, 'search')}>Search</a></p>
-  {:else if load.phase === 'failed'}
-    <h1 class="mono">{route.id}</h1>
-    <Empty title="Cannot read this item right now" why="The server did not answer. Reload to try again." />
-  {:else if item}
-    <header>
-      <div class="line">
+<!-- one value, as text: a guess (an agent wrote it) or an unknown writer gets the dotted underline -->
+{#snippet plain(f: ItemField, text: string)}
+  {#if guessKind(f) === 'guess'}<span class="guess" data-testid="ai-guess" title="An AI guess: an agent wrote this. Not confirmed yet.">{text}</span>{:else if guessKind(f) === 'unknown'}<span class="guess" data-testid="unknown-source" title="Who wrote this is not known. Not confirmed.">{text}</span>{:else}{text}{/if}
+{/snippet}
+
+{#snippet markdown(f: ItemField)}
+  {#if guessKind(f) === 'guess'}
+    <div class="guess" data-testid="ai-guess" title="An AI guess: an agent wrote this. Not confirmed yet."><Markdown source={fieldText(f)} /></div>
+  {:else if guessKind(f) === 'unknown'}
+    <div class="guess" data-testid="unknown-source" title="Who wrote this is not known. Not confirmed."><Markdown source={fieldText(f)} /></div>
+  {:else}
+    <Markdown source={fieldText(f)} />
+  {/if}
+{/snippet}
+
+<!-- a field's value as the grid draws it: status a pill, priority a dot, tags chips -->
+{#snippet value(f: ItemField)}
+  {#if f.name === 'status'}
+    <span class="st" data-tone={TONE[fieldText(f)] ?? 'todo'} data-field={f.name} data-prov={f.prov ?? undefined}>{@render plain(f, fieldText(f))}</span>
+  {:else if f.name === 'priority'}
+    <span class="pr" data-tone={fieldText(f)} data-field={f.name} data-prov={f.prov ?? undefined}>{@render plain(f, fieldText(f))}</span>
+  {:else if f.name === 'tags' && Array.isArray(f.value)}
+    <span class="tags" data-field={f.name} data-prov={f.prov ?? undefined}>
+      {#each f.value as t, i (i)}<span class="tag">{typeof t === 'string' ? t : JSON.stringify(t)}</span>{/each}
+    </span>
+  {:else if f.name === 'waiting_on' && f.value === 'owner'}
+    <span data-field={f.name} data-prov={f.prov ?? undefined}>{@render plain(f, 'you')}</span>
+  {:else}
+    <span class:due={f.name === 'due'} data-field={f.name} data-prov={f.prov ?? undefined}>{@render plain(f, fieldText(f))}</span>
+  {/if}
+{/snippet}
+
+{#snippet linksList()}
+  <ul class="rows">
+    {#if item?.parent}
+      {@const p = item.parent}
+      <li data-rel="parent">
+        <span class="rel">Part of</span>
+        <a class="mono" href={itemHref(p.id)} onclick={(e) => openItem(e, p.id)}>{p.id}</a>
+        {p.title ?? p.kind}
+      </li>
+    {/if}
+    {#each item?.children ?? [] as c (c.id)}
+      <li data-rel="child">
+        <span class="rel">Contains</span>
+        <a class="mono" href={itemHref(c.id)} onclick={(e) => openItem(e, c.id)}>{c.id}</a>
+        {c.title ?? c.kind}
+      </li>
+    {/each}
+    {#each item?.links ?? [] as l, i (i)}
+      <li data-rel="link">
+        <span class="rel">{l.dir === 'out' ? l.ty : `${l.ty} (from)`}</span>
+        {#if l.id}
+          {@const lid = l.id}
+          <a class="mono" href={itemHref(lid)} onclick={(e) => openItem(e, lid)}>{lid}</a>
+          {l.title ?? l.kind}
+        {:else}
+          <span class="mono">{l.ref}</span> <span class="hint">outside</span>
+        {/if}
+      </li>
+    {/each}
+  </ul>
+{/snippet}
+
+{#snippet historyList()}
+  {#if !item || item.history.length === 0}
+    <p class="quiet">No changes are recorded.</p>
+  {:else}
+    <ol class="history">
+      {#each item.history as h (h.seq)}
+        <li data-prov={h.prov} data-testid="history-row">
+          <span class="what">{WHAT[h.what] ?? h.what}{h.fields.length ? `: ${h.fields.join(', ')}` : ''}</span>
+          <span class="prov" data-prov={h.prov} title={PROV[h.prov].means}>{PROV[h.prov].word}{h.prov === 'flynn' ? '' : `, ${h.by}`}</span>
+          <span class="hint">{when.format(new Date(h.t))}</span>
+          {#each h.why as w, i (i)}<span class="why">{w}</span>{/each}
+        </li>
+      {/each}
+    </ol>
+  {/if}
+{/snippet}
+
+{#snippet filesList()}
+  <ul class="rows" data-testid="attachments">
+    {#each files as a (a.link)}
+      <li data-attachment={a.link}>
+        <!-- the server decides how a file is sent: types it can show are opened in a
+             new tab (sandboxed), everything else is saved -->
+        {#if a.inline}
+          <a class="file" href={blobHref(a.hash)} target="_blank" rel="noopener noreferrer" data-testid="attachment-open">{a.filename}</a>
+        {:else}
+          <a class="file" href={blobHref(a.hash)} download={a.filename} data-testid="attachment-download">{a.filename}</a>
+        {/if}
+        <span class="hint">{a.inline ? 'Open' : 'Download'}, {a.mime}, {sizeText(a.size)}</span>
+        {#if a.caption}<span class="hint">{a.caption}</span>{/if}
+        {#if readable(a)}
+          {#if marked}
+            <span class="marked" data-testid="marked">Marked for Claude</span>
+          {:else}
+            <button class="btn" type="button" disabled={marking !== null} onclick={() => readThis(a)}>Read this for me</button>
+          {/if}
+        {/if}
+        {#if markNote && markNote.blob === a.hash}
+          <span class="hint" role="status" data-testid="mark-note" data-ok={markNote.ok}>{markNote.text}</span>
+        {/if}
+      </li>
+    {/each}
+  </ul>
+{/snippet}
+
+<div class="item" data-testid="item-detail">
+  <div class="scroll">
+    {#if load.phase === 'loading'}
+      <h1 class="mono">{route.id ?? 'Item'}</h1>
+      <p class="hint" role="status">Loading</p>
+    {:else if load.phase === 'missing'}
+      <h1>Not found</h1>
+      <p data-testid="item-missing">
+        {#if route.id}There is no item <span class="mono">{route.id}</span>.{:else}This address is not an item.{/if}
+      </p>
+      <p><a href={hrefFor('search')} onclick={(e) => linkClick(e, 'search')}>Search</a></p>
+    {:else if load.phase === 'failed'}
+      <h1 class="mono">{route.id}</h1>
+      <Empty title="Cannot read this item right now" why="The server did not answer. Reload to try again." />
+    {:else if item && item.article}
+      <!-- a Codex article reads as an article: a reading column, files, claims, versions -->
+      <div class="page">
+        <header class="old">
+          <div class="line">
+            <span class="id mono" data-testid="item-id">{item.id}</span>
+            <span class="chip">{item.kind}</span>
+            {#if item.closed}<span class="chip" data-testid="closed-chip">closed</span>{/if}
+            <span class="prov" data-prov={item.provenance.prov} title={PROV[item.provenance.prov].means} data-testid="item-prov">
+              Made by {PROV[item.provenance.prov].word}{item.provenance.prov === 'flynn' ? '' : `, ${item.provenance.by}`}
+            </span>
+          </div>
+          <h1>{heading}</h1>
+          <p class="hint">
+            Created {when.format(new Date(item.created))}. Updated {when.format(new Date(item.updated))}. Version
+            <span class="mono">{item.v}</span>.
+          </p>
+        </header>
+        <Article article={item.article} />
+        {#if linkCount}
+          <section aria-labelledby="h-links">
+            <h2 id="h-links">Connected</h2>
+            {@render linksList()}
+          </section>
+        {/if}
+        <section aria-labelledby="h-history">
+          <h2 id="h-history">History</h2>
+          {@render historyList()}
+        </section>
+      </div>
+    {:else if item}
+      <!-- the header strip: one line, wrapping only in a narrow box -->
+      <div class="strip">
         <span class="id mono" data-testid="item-id">{item.id}</span>
-        <span class="chip">{item.kind}</span>
-        {#if item.closed}<span class="chip" data-testid="closed-chip">closed</span>{/if}
-        <span class="prov" data-prov={item.provenance.prov} title={PROV[item.provenance.prov].means} data-testid="item-prov">
-          Made by {PROV[item.provenance.prov].word}{item.provenance.prov === 'flynn' ? '' : `, ${item.provenance.by}`}
+        <span class="kind">{item.kind}</span>
+        {#if item.closed}<span class="kind" data-testid="closed-chip">closed</span>{/if}
+        <span class="prov" data-prov={item.provenance.prov} title={PROV[item.provenance.prov].means} data-testid="item-prov">{whoText(item.provenance)}</span>
+        {#if item.claim}
+          <span class="claim" data-testid="claim-chip" title="Claimed: other sessions leave it alone until then">{item.claim.by} · until {clock.format(new Date(item.claim.until))}</span>
+        {/if}
+        <span class="end">
+          {#if editable}
+            <span class="state" data-testid="save-state" data-state={saveState.state} role="status">● {saveState.word}</span>
+          {/if}
+          <span class="ver mono">{item.v}</span>
+          <span class="more">
+            <button
+              class="btn small"
+              type="button"
+              aria-label="More actions"
+              aria-haspopup="true"
+              aria-expanded={menuOpen}
+              onclick={() => (menuOpen = !menuOpen)}>⋯</button
+            >
+            {#if menuOpen}
+              <span class="menu" role="group" aria-label="More actions">
+                <button class="btn btn-quiet" type="button" onclick={() => void copyLink()}>Copy link</button>
+                {#if canHand}
+                  <button
+                    class="btn btn-quiet"
+                    type="button"
+                    data-testid="handoff-menu"
+                    onclick={() => {
+                      handOpen = true;
+                      menuOpen = false;
+                    }}>Hand to Claude</button
+                  >
+                {/if}
+              </span>
+            {/if}
+          </span>
+          {#if editable}
+            <button class="btn small" type="button" data-testid="close-toggle" disabled={saving} onclick={() => void toggleClosed()}>
+              {item.closed ? 'Reopen' : 'Close'}
+            </button>
+          {/if}
         </span>
       </div>
+      {@render noteLine('close')}
+      {#if copied}<p class="note" role="status">Link copied.</p>{/if}
+
+      <!-- the title: click it to edit, wraps in full (never cut on the detail) -->
       {#if editable && editing && editing.name === headField}
-        {@render fieldEditor(editing)}
-      {:else}
-        <div class="title">
-          <h1>{heading}</h1>
-          {#if editable}
-            <button class="btn btn-quiet edit" type="button" aria-label="Edit title" disabled={saving} onclick={() => startEdit(headField)}>Edit</button>
-          {/if}
+        <div class="dtitle">{@render fieldEditor(editing)}</div>
+      {:else if editable}
+        <div class="dtitle">
+          <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
+          <h1 class="click" title="Click to edit" onclick={() => startEdit(headField)}>{heading}</h1>
+          <!-- the keyboard's way in: hidden until it has focus -->
+          <button class="btn btn-quiet focus-only" type="button" aria-label="Edit title" disabled={saving} onclick={() => startEdit(headField)}>Edit</button>
         </div>
+      {:else}
+        <div class="dtitle"><h1>{heading}</h1></div>
       {/if}
       {@render noteLine(headField)}
-      {#if editable}
-        <div class="actions">
-          <button class="btn" type="button" data-testid="close-toggle" disabled={saving} onclick={() => void toggleClosed()}>
-            {item.closed ? 'Reopen' : 'Close ticket'}
-          </button>
-        </div>
-        {@render noteLine('close')}
-      {/if}
-      <p class="hint">
-        Created {when.format(new Date(item.created))}. Updated {when.format(new Date(item.updated))}. Version
-        <span class="mono">{item.v}</span>.
-      </p>
-    </header>
 
-    {#if item.article}
-      <!-- a Codex article reads as an article: a reading column, files, claims, versions -->
-      <Article article={item.article} />
-    {:else if body.length || unset.length}
-      <section aria-labelledby="h-fields">
-        <h2 id="h-fields">Details</h2>
-        <dl>
-          {#each body as f (f.name)}
-            <div>
-              <dt>
-                <span>{label(f.name)}</span>
-                {#if names.includes(f.name) && editing?.name !== f.name}
-                  <button class="btn btn-quiet edit" type="button" aria-label="Edit {label(f.name)}" disabled={saving} onclick={() => startEdit(f.name)}>Edit</button>
-                {/if}
-              </dt>
+      <p class="times" data-testid="item-times">
+        Created {short.format(new Date(item.created))} · Updated {short.format(new Date(item.updated))}{#if item.parent}{@const p = item.parent}&nbsp;· part of <a
+            href={itemHref(p.id)}
+            onclick={(e) => openItem(e, p.id)}
+            data-testid="item-parent">{p.id} {p.title ?? p.kind}</a
+          >{/if}
+      </p>
+
+      {#if handOpen && canHand}
+        <div class="hand"><HandOff id={item.id} opened /></div>
+      {/if}
+
+      {#if asking && (choiceList.length || recommend)}
+        <section class="qcard" aria-labelledby="h-q" data-testid="question-card">
+          <h2 id="h-q">Question · your answer needed</h2>
+          {#if choiceList.length}
+            <ol class="choices">
+              {#each choiceList as c, i (i)}
+                <li class="choice" data-testid="choice">
+                  <span>{String.fromCharCode(65 + (i % 26))}. {c}</span>
+                  <button class="pick" type="button" disabled title="Coming with owner passkey actions">Pick →</button>
+                </li>
+              {/each}
+            </ol>
+          {/if}
+          {#if recommend}
+            <p class="rec" data-testid="recommendation"><b>AI recommends</b> · {@render plain(recommend, fieldText(recommend))}</p>
+          {/if}
+          <!-- answering a question is owner-only (RL-56) and the passkey step-up does not take it yet -->
+          <button class="passkey" type="button" disabled title="Coming with owner passkey actions" data-testid="answer-passkey">Answer with Face ID / Touch ID</button>
+        </section>
+      {/if}
+
+      {#if props.length || unset.length || (editing && editing.name !== headField && editing.name !== 'body')}
+        <section aria-label="Fields" class="props" data-testid="fields">
+          {#each props as f (f.name)}
+            <div class="prop" class:wide={wide(f) || editing?.name === f.name}>
+              <span class="k">{label(f.name)}</span>
               {#if editing && editing.name === f.name}
-                <dd class="editing">{@render fieldEditor(editing)}</dd>
+                <div class="v editing">{@render fieldEditor(editing)}</div>
+              {:else if names.includes(f.name) && !wide(f)}
+                <button class="v pv" type="button" aria-label="Edit {label(f.name)}" disabled={saving} onclick={() => startEdit(f.name)}>
+                  {@render value(f)}
+                  {#if f.name === 'status' || f.name === 'priority'}<span class="caret" aria-hidden="true">▾</span>{/if}
+                  {#if f.name === 'tags'}<span class="tag add-tag" aria-hidden="true">＋</span>{/if}
+                </button>
+              {:else if wide(f) && (f.type === 'markdown' || f.type === 'checklist')}
+                <div class="v block" class:md={f.type === 'markdown'} data-field={f.name} data-prov={f.prov ?? undefined}>
+                  {#if f.type === 'markdown'}{@render markdown(f)}{:else}{@render plain(f, fieldText(f))}{/if}
+                </div>
+                {#if names.includes(f.name)}
+                  <button class="btn btn-quiet small" type="button" aria-label="Edit {label(f.name)}" disabled={saving} onclick={() => startEdit(f.name)}>Edit</button>
+                {/if}
               {:else}
-                <dd data-field={f.name} data-prov={f.prov ?? undefined} class:md={f.name === 'body' || f.type === 'markdown'}>
-                  {#if f.name === 'body' || f.type === 'markdown'}
-                    {#if guessKind(f) === 'guess'}
-                      <div class="guess" data-testid="ai-guess" title="An AI guess: an agent wrote this. Not confirmed yet."><Markdown source={fieldText(f)} /></div>
-                    {:else if guessKind(f) === 'unknown'}
-                      <div class="guess" data-testid="unknown-source" title="Who wrote this is not known. Not confirmed."><Markdown source={fieldText(f)} /></div>
-                    {:else}
-                      <Markdown source={fieldText(f)} />
-                    {/if}
-                  {:else if guessKind(f) === 'guess'}<span class="guess" data-testid="ai-guess" title="An AI guess: an agent wrote this. Not confirmed yet.">{fieldText(f)}</span>{:else if guessKind(f) === 'unknown'}<span class="guess" data-testid="unknown-source" title="Who wrote this is not known. Not confirmed.">{fieldText(f)}</span>{:else}{fieldText(f)}{/if}
-                </dd>
+                <div class="v block">{@render value(f)}</div>
+                {#if names.includes(f.name)}
+                  <button class="btn btn-quiet small" type="button" aria-label="Edit {label(f.name)}" disabled={saving} onclick={() => startEdit(f.name)}>Edit</button>
+                {/if}
               {/if}
               {@render noteLine(f.name)}
             </div>
           {/each}
-          {#if editing && editing.name !== headField && unset.includes(editing.name)}
-            <div>
-              <dt><span>{label(editing.name)}</span></dt>
-              <dd class="editing">{@render fieldEditor(editing)}</dd>
+          {#if editing && editing.name !== headField && editing.name !== 'body' && unset.includes(editing.name)}
+            <div class="prop wide">
+              <span class="k">{label(editing.name)}</span>
+              <div class="v editing">{@render fieldEditor(editing)}</div>
               {@render noteLine(editing.name)}
             </div>
           {/if}
-        </dl>
-        {#if unset.some((n) => n !== editing?.name)}
-          <div class="add" data-testid="add-fields">
-            <span class="hint">Add</span>
-            {#each unset.filter((n) => n !== editing?.name) as n (n)}
-              <button class="btn btn-quiet" type="button" aria-label="Add {label(n)}" disabled={saving} onclick={() => startEdit(n)}>{label(n)}</button>
-            {/each}
-          </div>
-        {/if}
-        {#if guesses > 0}
-          <p class="hint" data-testid="guess-note">
-            A dotted underline is an AI guess or a value whose writer is not known, not confirmed. Accept or reject guesses in
-            <a href="/review">Review</a>.
-          </p>
-        {/if}
-      </section>
-    {/if}
-
-    {#if files.length}
-      <section aria-labelledby="h-files">
-        <h2 id="h-files">Files</h2>
-        <ul class="rows" data-testid="attachments">
-          {#each files as a (a.link)}
-            <li data-attachment={a.link}>
-              <!-- the server decides how a file is sent: types it can show are opened in a
-                   new tab (sandboxed), everything else is saved -->
-              {#if a.inline}
-                <a class="file" href={blobHref(a.hash)} target="_blank" rel="noopener noreferrer" data-testid="attachment-open">{a.filename}</a>
-              {:else}
-                <a class="file" href={blobHref(a.hash)} download={a.filename} data-testid="attachment-download">{a.filename}</a>
+          {#if unset.some((n) => n !== editing?.name)}
+            <div class="addcell" data-testid="add-fields">
+              <button class="addf" type="button" aria-expanded={addOpen} disabled={saving} onclick={() => (addOpen = !addOpen)}>＋ Add field</button>
+              {#if addOpen}
+                <span class="addlist" role="group" aria-label="Fields to add">
+                  {#each unset.filter((n) => n !== editing?.name) as n (n)}
+                    <button
+                      class="btn btn-quiet small"
+                      type="button"
+                      aria-label="Add {label(n)}"
+                      disabled={saving}
+                      onclick={() => {
+                        addOpen = false;
+                        startEdit(n);
+                      }}>{label(n)}</button
+                    >
+                  {/each}
+                </span>
               {/if}
-              <span class="hint">{a.inline ? 'Open' : 'Download'}, {a.mime}, {sizeText(a.size)}</span>
-              {#if a.caption}<span class="hint">{a.caption}</span>{/if}
-              {#if readable(a)}
-                {#if marked}
-                  <span class="marked" data-testid="marked">Marked for Claude</span>
-                {:else}
-                  <button type="button" disabled={marking !== null} onclick={() => readThis(a)}>Read this for me</button>
-                {/if}
-              {/if}
-              {#if markNote && markNote.blob === a.hash}
-                <span class="hint" role="status" data-testid="mark-note" data-ok={markNote.ok}>{markNote.text}</span>
-              {/if}
-            </li>
-          {/each}
-        </ul>
-      </section>
-    {/if}
-
-    {#if item.parent || item.children.length || item.links.length}
-      <section aria-labelledby="h-links">
-        <h2 id="h-links">Connected</h2>
-        <ul class="rows">
-          {#if item.parent}
-            {@const p = item.parent}
-            <li data-rel="parent">
-              <span class="rel">Part of</span>
-              <a class="mono" href={itemHref(p.id)} onclick={(e) => openItem(e, p.id)}>{p.id}</a>
-              {p.title ?? p.kind}
-            </li>
-          {/if}
-          {#each item.children as c (c.id)}
-            <li data-rel="child">
-              <span class="rel">Contains</span>
-              <a class="mono" href={itemHref(c.id)} onclick={(e) => openItem(e, c.id)}>{c.id}</a>
-              {c.title ?? c.kind}
-            </li>
-          {/each}
-          {#each item.links as l, i (i)}
-            <li data-rel="link">
-              <span class="rel">{l.dir === 'out' ? l.ty : `${l.ty} (from)`}</span>
-              {#if l.id}
-                {@const lid = l.id}
-                <a class="mono" href={itemHref(lid)} onclick={(e) => openItem(e, lid)}>{lid}</a>
-                {l.title ?? l.kind}
-              {:else}
-                <span class="mono">{l.ref}</span> <span class="hint">outside</span>
-              {/if}
-            </li>
-          {/each}
-        </ul>
-      </section>
-    {/if}
-
-    {#if editable || comments.length}
-      <section aria-labelledby="h-comments">
-        <h2 id="h-comments">Comments</h2>
-        {#if comments.length === 0}
-          <p class="quiet">No comments yet.</p>
-        {:else}
-          <ol class="comments">
-            {#each comments as c (c.no)}
-              <li data-testid="comment" data-prov={c.prov}>
-                <div class="who">
-                  <span class="prov" data-prov={c.prov} title={PROV[c.prov].means}>{PROV[c.prov].word}{c.prov === 'flynn' ? '' : `, ${c.by}`}</span>
-                  <span class="hint">{when.format(new Date(c.t))}</span>
-                </div>
-                <p class="text">{c.body}</p>
-              </li>
-            {/each}
-          </ol>
-        {/if}
-        {#if editable}
-          <form class="editor" onsubmit={sendComment}>
-            <label for="new-comment">Add a comment</label>
-            <textarea id="new-comment" bind:value={commentDraft} rows="3" autocapitalize="sentences"></textarea>
-            <div class="actions">
-              <button class="btn btn-primary" type="submit" disabled={!commentDraft.trim() || saving}>
-                {note?.where === 'comment' && saving ? 'Adding' : 'Add comment'}
-              </button>
             </div>
-            {@render noteLine('comment')}
-          </form>
-        {/if}
-      </section>
-    {/if}
-
-    <!-- an idea cannot have children, a closed item takes no new ones, and only
-         tickets (FT-) are handed off: the server refuses the rest -->
-    {#if item.id.startsWith('FT-') && item.kind !== 'idea' && !item.closed}
-      <HandOff id={item.id} />
-    {/if}
-
-    <section aria-labelledby="h-history">
-      <h2 id="h-history">History</h2>
-      {#if item.history.length === 0}
-        <p class="quiet">No changes are recorded.</p>
-      {:else}
-        <ol class="history">
-          {#each item.history as h (h.seq)}
-            <li data-prov={h.prov} data-testid="history-row">
-              <span class="what">{WHAT[h.what] ?? h.what}{h.fields.length ? `: ${h.fields.join(', ')}` : ''}</span>
-              <span class="prov" data-prov={h.prov} title={PROV[h.prov].means}>{PROV[h.prov].word}{h.prov === 'flynn' ? '' : `, ${h.by}`}</span>
-              <span class="hint">{when.format(new Date(h.t))}</span>
-              {#each h.why as w, i (i)}<span class="why">{w}</span>{/each}
-            </li>
-          {/each}
-        </ol>
+          {/if}
+        </section>
       {/if}
-    </section>
+      {#if guesses > 0}
+        <p class="hint" data-testid="guess-note">
+          A dotted underline is an AI guess or a value whose writer is not known, not confirmed. Accept or reject guesses in
+          <a href="/review">Review</a>.
+        </p>
+      {/if}
+
+      {#if desc || editing?.name === 'body'}
+        <section class="desc" aria-labelledby="h-desc">
+          <div class="sect">
+            <h2 id="h-desc">Description</h2>
+            {#if editable && names.includes('body') && editing?.name !== 'body'}
+              <button class="link" type="button" aria-label="Edit description" disabled={saving} onclick={() => startEdit('body')}>Edit</button>
+            {/if}
+          </div>
+          {#if editing && editing.name === 'body'}
+            {@render fieldEditor(editing)}
+          {:else if desc}
+            <div class="mdbox" data-field="body" data-prov={desc.prov ?? undefined}>{@render markdown(desc)}</div>
+          {/if}
+          {@render noteLine('body')}
+        </section>
+      {/if}
+
+      <div class="tabs" role="tablist" aria-label="Ticket sections" tabindex="-1" onkeydown={tabKeys}>
+        <button id="tab-activity" role="tab" type="button" aria-selected={tab === 'activity'} aria-controls="panel" tabindex={tab === 'activity' ? 0 : -1} onclick={() => pickTab('activity')}
+          >Activity <span class="n">{activity.length}</span></button
+        >
+        <button id="tab-links" role="tab" type="button" aria-selected={tab === 'links'} aria-controls="panel" tabindex={tab === 'links' ? 0 : -1} onclick={() => pickTab('links')}
+          >Links <span class="n">{linkCount}</span></button
+        >
+        <button id="tab-files" role="tab" type="button" aria-selected={tab === 'files'} aria-controls="panel" tabindex={tab === 'files' ? 0 : -1} onclick={() => pickTab('files')}
+          >Files <span class="n">{files.length}</span></button
+        >
+        <button id="tab-history" role="tab" type="button" aria-selected={tab === 'history'} aria-controls="panel" tabindex={tab === 'history' ? 0 : -1} onclick={() => pickTab('history')}
+          >History</button
+        >
+      </div>
+      <div id="panel" class="panel" role="tabpanel" aria-labelledby="tab-{tab}" data-tab={tab}>
+        {#if tab === 'activity'}
+          {#if activity.length === 0}
+            <p class="quiet">No comments yet.</p>
+          {:else}
+            <ol class="act">
+              {#each activity as a, i (i)}
+                {#if a.comment}
+                  {@const c = a.comment}
+                  <li class="cm" class:owner={c.prov === 'flynn'} data-testid="comment" data-prov={c.prov}>
+                    <div class="h">
+                      <b class="prov" data-prov={c.prov} title={PROV[c.prov].means}>{whoText(c)}</b> · {short.format(new Date(c.t))}
+                    </div>
+                    <p class="text">{c.body}</p>
+                  </li>
+                {:else if a.change}
+                  {@const h = a.change}
+                  <li class="change mono" data-testid="status-change" data-prov={h.prov}>
+                    {h.what === 'changed' ? 'status changed' : (WHAT[h.what] ?? h.what).toLowerCase()} · {h.prov === 'flynn' ? 'Flynn' : h.by} · {short.format(new Date(h.t))}
+                  </li>
+                {/if}
+              {/each}
+            </ol>
+          {/if}
+        {:else if tab === 'links'}
+          {#if linkCount}{@render linksList()}{:else}<p class="quiet">No links.</p>{/if}
+        {:else if tab === 'files'}
+          {#if files.length}{@render filesList()}{:else}<p class="quiet">No files.</p>{/if}
+        {:else}
+          {@render historyList()}
+        {/if}
+      </div>
+    {/if}
+  </div>
+
+  {#if item && !item.article && editable}
+    <!-- the comment box, pinned to the bottom of the box this page sits in -->
+    <form class="composer" onsubmit={sendComment}>
+      {@render noteLine('comment')}
+      <div class="crow">
+        <label class="sr-only" for="new-comment">Add a comment</label>
+        <textarea id="new-comment" bind:value={commentDraft} rows="1" autocapitalize="sentences" placeholder="Add a comment…"></textarea>
+        <button class="btn btn-primary" type="submit" disabled={!commentDraft.trim() || saving}>
+          {note?.where === 'comment' && saving ? 'Adding' : 'Comment'}
+        </button>
+      </div>
+    </form>
   {/if}
 </div>
 
+
 <style>
-  .page {
+  /* the whole detail fills the box it is put in (the full page, or the right
+     pane of the desktop split) and scrolls inside it; the comment box stays
+     at the bottom. Width rules follow the box (container queries), never the
+     window, so the same page works in a 600 px pane and on a phone. */
+  .item {
+    container-type: inline-size;
     display: flex;
     flex-direction: column;
-    gap: var(--sp-4);
-    max-width: 90ch;
+    flex: 1;
+    height: 100%;
+    min-height: 0;
+    min-width: 0;
   }
 
-  header {
+  /* as the full page (directly in the shell's main area), the detail is at
+     least the height left under the top bar, so the comment box sits at the
+     bottom of the screen; in a pane it simply fills the pane */
+  :global(main.content) > .item {
+    max-width: 56rem;
+    min-height: calc(100dvh - var(--safe-t) - var(--top-h) - var(--sp-3) - var(--sp-5) - var(--safe-b));
+  }
+
+  @media (min-width: 870px) {
+    :global(main.content) > .item {
+      min-height: calc(100dvh - var(--safe-t) - var(--top-h) - var(--sp-5) - var(--sp-6));
+    }
+  }
+
+  .scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
     display: flex;
     flex-direction: column;
-    gap: var(--sp-2);
+    gap: var(--sp-3);
+    padding-bottom: var(--sp-4);
   }
 
   h1 {
     overflow-wrap: anywhere;
   }
 
-  .line {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--sp-2);
+  .mono {
+    font-family: var(--font-mono);
   }
 
   .id {
     color: var(--live);
   }
 
-  .chip {
-    padding: 2px var(--sp-2);
-    border-radius: var(--radius-s);
-    border: 1px solid var(--line-strong);
+  .hint,
+  .quiet {
     color: var(--text-dim);
     font-size: var(--fs-s);
+  }
+
+  .hint.over {
+    color: var(--down);
+  }
+
+  /* ---- header strip ---- */
+  .strip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--sp-2) var(--sp-3);
+    font-size: var(--fs-s);
+    color: var(--text-dim);
+  }
+
+  .strip .id {
+    font-weight: 600;
+    font-size: var(--fs-m);
+  }
+
+  .kind,
+  .claim {
+    font-family: var(--font-mono);
+    font-size: var(--fs-xs);
+    border: 1px solid var(--line-strong);
+    border-radius: 5px;
+    padding: 1px 7px;
+    color: var(--text);
+  }
+
+  .claim {
+    color: var(--live);
+    border-color: var(--live);
+  }
+
+  .end {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2) var(--sp-3);
+  }
+
+  .state {
+    font-size: var(--fs-s);
+    color: var(--up);
+  }
+
+  .state[data-state='saving'],
+  .state[data-state='editing'] {
+    color: var(--text-dim);
+  }
+
+  .state[data-state='failed'] {
+    color: var(--down);
+  }
+
+  .ver {
+    font-size: var(--fs-xs);
+    color: var(--text-faint);
+  }
+
+  .btn.small {
+    min-height: 34px;
+    padding: 0 var(--sp-3);
+    font-weight: 500;
+    font-size: var(--fs-s);
+  }
+
+  .more {
+    position: relative;
+  }
+
+  .menu {
+    position: absolute;
+    z-index: 20;
+    right: 0;
+    top: calc(100% + 4px);
+    display: flex;
+    flex-direction: column;
+    min-width: 12rem;
+    padding: var(--sp-1);
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-s);
+    background: var(--glass-solid);
+  }
+
+  .menu .btn {
+    justify-content: flex-start;
+    color: var(--text);
+    font-weight: 500;
   }
 
   /* the quiet mark: dim text, a hairline; nothing louder than that */
   .prov {
     color: var(--text-dim);
     font-size: var(--fs-s);
-    border-bottom: 1px dotted var(--line-strong);
+  }
+
+  /* ---- title and dates ---- */
+  .dtitle {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--sp-2);
+    margin-top: var(--sp-1);
+  }
+
+  .dtitle h1 {
+    flex: 1;
+    min-width: 0;
+    margin: 0 0 0 -4px;
+    padding: 2px 4px;
+    font-size: 1.375rem;
+    line-height: 1.3;
+    border-radius: 6px;
+  }
+
+  .dtitle h1.click {
+    cursor: text;
+  }
+
+  .dtitle h1.click:hover {
+    background: rgb(255 255 255 / 0.04);
+  }
+
+  .focus-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .focus-only:focus-visible {
+    position: static;
+    width: auto;
+    height: auto;
+    clip-path: none;
+  }
+
+  .times {
+    margin: 0;
+    font-family: var(--font-mono);
+    font-size: var(--fs-xs);
+    color: var(--text-faint);
+    overflow-wrap: anywhere;
+  }
+
+  .times a {
+    color: var(--live);
+    text-decoration: none;
+  }
+
+  .times a:hover {
+    text-decoration: underline;
+  }
+
+  /* ---- a question waiting for Flynn ---- */
+  .qcard {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    border: 1px solid color-mix(in srgb, var(--needs) 40%, transparent);
+    background: var(--needs-soft);
+    border-radius: 10px;
+    padding: var(--sp-3) 14px;
+  }
+
+  .qcard h2 {
+    margin: 0 0 2px;
+    font-family: var(--font-mono);
+    font-size: var(--fs-xs);
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--needs);
+  }
+
+  .choices {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .choice {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    border: 1px solid var(--line);
+    background: color-mix(in srgb, var(--ink) 60%, transparent);
+    border-radius: 8px;
+    padding: var(--sp-2) 10px;
+    overflow-wrap: anywhere;
+  }
+
+  .pick {
+    margin-left: auto;
+    flex: none;
+    min-height: 32px;
+    border: 0;
+    background: none;
+    color: var(--live);
+    font-size: var(--fs-s);
+  }
+
+  .pick:disabled,
+  .passkey:disabled {
+    cursor: not-allowed;
+    opacity: 0.8;
+  }
+
+  .rec {
+    margin: 2px 0 4px;
+    font-size: var(--fs-s);
+    color: var(--text-dim);
+  }
+
+  .rec b {
+    color: var(--live);
+    font-family: var(--font-mono);
+    font-size: var(--fs-xs);
+    text-transform: uppercase;
+  }
+
+  .passkey {
+    min-height: 44px;
+    border: 0;
+    border-radius: 8px;
+    background: var(--needs);
+    color: var(--on-live);
+    font-weight: 600;
+  }
+
+  /* ---- the fields that are set ---- */
+  .props {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: var(--sp-2);
+  }
+
+  .prop {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--sp-1) 10px;
+    min-height: 44px;
+    min-width: 0;
+    padding: var(--sp-2) var(--sp-3);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-s);
+    background: var(--ink-2);
+  }
+
+  .prop.wide {
+    grid-column: 1 / -1;
+  }
+
+  .k {
+    flex: none;
+    width: 5.5rem;
+    font-size: var(--fs-s);
+    color: var(--text-dim);
+  }
+
+  .v {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    overflow-wrap: anywhere;
+  }
+
+  .v.block {
+    display: block;
+    white-space: pre-wrap;
+  }
+
+  .v.block.md,
+  .v.editing {
+    white-space: normal;
+  }
+
+  .v.editing {
+    flex-basis: 100%;
+  }
+
+  .pv {
+    min-height: 32px;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .pv:hover .caret,
+  .pv:hover .add-tag {
+    color: var(--live);
+  }
+
+  .caret {
+    color: var(--text-dim);
+    font-size: var(--fs-s);
+  }
+
+  .st {
+    font-family: var(--font-mono);
+    font-size: var(--fs-xs);
+    font-weight: 500;
+    border: 1px solid var(--line-strong);
+    border-radius: 5px;
+    padding: 1px 6px;
+  }
+
+  .st[data-tone='backlog'],
+  .st[data-tone='canceled'] {
+    color: var(--text-faint);
+  }
+
+  .st[data-tone='active'] {
+    color: var(--live);
+    border-color: color-mix(in srgb, var(--live) 45%, transparent);
+  }
+
+  .st[data-tone='waiting'] {
+    color: var(--needs);
+    border-color: color-mix(in srgb, var(--needs) 45%, transparent);
+  }
+
+  .st[data-tone='done'] {
+    color: var(--up);
+    border-color: color-mix(in srgb, var(--up) 40%, transparent);
+  }
+
+  .pr {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    color: var(--text-dim);
+  }
+
+  .pr::before {
+    content: '';
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: currentColor;
+  }
+
+  .pr[data-tone='urgent'] {
+    color: var(--down);
+  }
+
+  .pr[data-tone='high'] {
+    color: var(--needs);
+  }
+
+  .pr[data-tone='low'],
+  .pr[data-tone='none'] {
+    color: var(--text-faint);
+  }
+
+  .due {
+    color: var(--needs);
+  }
+
+  .tags {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .tag {
+    font-family: var(--font-mono);
+    font-size: var(--fs-xs);
+    background: var(--ink-3);
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    padding: 1px 7px;
+  }
+
+  .add-tag {
+    color: var(--text-dim);
   }
 
   /* an AI guess: a dotted underline on the value itself, nothing louder */
@@ -618,98 +1313,198 @@
     text-decoration-thickness: 1px;
   }
 
-  .file {
+  .addcell {
+    position: relative;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--sp-1);
+    min-height: 44px;
+    grid-column: -2 / -1;
+  }
+
+  .addf {
+    min-height: 32px;
+    padding: 3px 9px;
+    border: 1px dashed var(--line-strong);
+    border-radius: 7px;
+    background: none;
+    color: var(--text-dim);
+    font-size: var(--fs-s);
+  }
+
+  .addf:hover {
+    color: var(--live);
+    border-color: var(--live);
+  }
+
+  .addlist {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: var(--sp-1);
+    flex-basis: 100%;
+  }
+
+  /* ---- description ---- */
+  .desc {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .sect {
+    display: flex;
+    align-items: center;
+  }
+
+  .sect h2 {
+    margin: 0;
+    font-size: var(--fs-m);
+    font-weight: 600;
+  }
+
+  .link {
+    margin-left: auto;
+    min-height: 32px;
+    border: 0;
+    background: none;
+    color: var(--live);
+    font-size: var(--fs-s);
+  }
+
+  .mdbox {
+    padding: 2px 0 2px var(--sp-3);
+    border-left: 2px solid var(--line-strong);
     overflow-wrap: anywhere;
   }
 
-  .marked {
+  /* ---- tabs ---- */
+  .tabs {
+    display: flex;
+    gap: 18px;
+    border-bottom: 1px solid var(--line);
+    overflow-x: auto;
+  }
+
+  .tabs button {
+    min-height: 40px;
+    padding: 0;
+    border: 0;
+    border-bottom: 2px solid transparent;
+    background: none;
     color: var(--text-dim);
+    font: inherit;
     font-size: var(--fs-s);
+    white-space: nowrap;
   }
 
-  .hint.over {
-    color: var(--down);
+  .tabs button[aria-selected='true'] {
+    color: var(--live);
+    border-bottom-color: var(--live);
   }
 
-  .hint,
-  .quiet {
-    color: var(--text-dim);
-    font-size: var(--fs-s);
+  .n {
+    font-family: var(--font-mono);
+    font-size: var(--fs-xs);
+    color: var(--text-faint);
   }
 
-  section {
+  .panel {
     display: flex;
     flex-direction: column;
     gap: var(--sp-2);
   }
 
-  dl {
+  .act {
+    list-style: none;
     margin: 0;
+    padding: 0;
     display: flex;
     flex-direction: column;
     gap: var(--sp-2);
   }
 
-  dl div {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    padding: var(--sp-2) var(--sp-3);
+  .cm {
+    padding: 9px var(--sp-3);
+    border: 1px solid var(--line);
     border-radius: var(--radius-s);
     background: var(--ink-2);
-    border: 1px solid var(--line);
   }
 
-  dt {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--sp-2);
+  .cm.owner {
+    border-color: color-mix(in srgb, var(--up) 35%, transparent);
+    background: color-mix(in srgb, var(--up) 6%, var(--ink-2));
+  }
+
+  .cm .h {
+    font-size: var(--fs-xs);
     color: var(--text-dim);
-    font-size: var(--fs-s);
+    margin-bottom: 3px;
   }
 
-  dd {
+  .cm .h b {
+    color: var(--text);
+    font-weight: 600;
+  }
+
+  .cm.owner .h b {
+    color: var(--up);
+  }
+
+  .text {
     margin: 0;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
   }
 
-  dd.editing,
-  dd.md {
-    white-space: normal;
+  .change {
+    padding-left: var(--sp-3);
+    font-size: var(--fs-xs);
+    color: var(--text-faint);
   }
 
-  .title {
+  /* ---- the comment box ---- */
+  .composer {
+    position: sticky;
+    bottom: 0;
+    z-index: 5;
+    flex: none;
     display: flex;
-    align-items: flex-start;
+    flex-direction: column;
+    gap: var(--sp-1);
+    padding: 10px 0 calc(10px + var(--safe-b));
+    border-top: 1px solid var(--line);
+    background: color-mix(in srgb, var(--ink) 94%, transparent);
+  }
+
+  .crow {
+    display: flex;
+    align-items: flex-end;
     gap: var(--sp-2);
   }
 
-  .title h1 {
+  .crow textarea {
     flex: 1;
     min-width: 0;
-  }
-
-  /* a quiet Edit: a full 44 px target where the pointer is a finger */
-  .edit {
-    flex: none;
-    min-height: 32px;
-    min-width: 44px;
-    padding: 0 var(--sp-2);
-    font-size: var(--fs-s);
-  }
-
-  .title .edit {
     min-height: 44px;
+    max-height: 10rem;
+    field-sizing: content;
+    box-sizing: border-box;
+    padding: 10px var(--sp-3);
+    /* 16 px at least: a phone does not zoom into a field it can read */
+    font-size: max(16px, 1em);
+    font-family: inherit;
+    line-height: 1.4;
+    color: inherit;
+    background: var(--ink-2);
+    border: 1px solid var(--line-strong);
+    border-radius: 8px;
+    resize: none;
   }
 
-  @media (pointer: coarse) {
-    .edit {
-      min-height: 44px;
-    }
-  }
-
+  /* ---- editors and save lines ---- */
   .editor {
     display: flex;
     flex-direction: column;
@@ -738,8 +1533,7 @@
     line-height: 1.5;
   }
 
-  .actions,
-  .add {
+  .actions {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
@@ -750,44 +1544,22 @@
     margin: 0;
     color: var(--text-dim);
     font-size: var(--fs-s);
+    flex-basis: 100%;
   }
 
   .note.bad {
     color: var(--down);
   }
 
+  /* ---- lists in the tabs (and the article page) ---- */
   .rows,
-  .history,
-  .comments {
+  .history {
     list-style: none;
     margin: 0;
     padding: 0;
     display: flex;
     flex-direction: column;
     gap: var(--sp-2);
-  }
-
-  .comments li {
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-1);
-    padding: var(--sp-2) var(--sp-3);
-    border-radius: var(--radius-s);
-    background: var(--ink-2);
-    border: 1px solid var(--line);
-  }
-
-  .who {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--sp-1) var(--sp-3);
-    align-items: baseline;
-  }
-
-  .text {
-    margin: 0;
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
   }
 
   .rows li {
@@ -803,6 +1575,15 @@
     min-width: 7ch;
   }
 
+  .file {
+    overflow-wrap: anywhere;
+  }
+
+  .marked {
+    color: var(--text-dim);
+    font-size: var(--fs-s);
+  }
+
   .history li {
     display: flex;
     flex-wrap: wrap;
@@ -812,10 +1593,76 @@
     border-bottom: 1px solid var(--line);
   }
 
+  .history .prov {
+    border-bottom: 1px dotted var(--line-strong);
+  }
+
   .why {
     flex-basis: 100%;
     color: var(--text-dim);
     font-size: var(--fs-s);
     overflow-wrap: anywhere;
+  }
+
+  /* ---- a Codex article keeps its own page ---- */
+  .page {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-4);
+  }
+
+  .page section,
+  header.old {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-2);
+  }
+
+  .line {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--sp-2);
+  }
+
+  .chip {
+    padding: 2px var(--sp-2);
+    border-radius: var(--radius-s);
+    border: 1px solid var(--line-strong);
+    color: var(--text-dim);
+    font-size: var(--fs-s);
+  }
+
+  header.old .prov {
+    border-bottom: 1px dotted var(--line-strong);
+  }
+
+  /* a narrow box (a phone, a slim pane): one column of fields */
+  @container (max-width: 560px) {
+    .props {
+      grid-template-columns: 1fr;
+    }
+
+    .addcell {
+      grid-column: 1 / -1;
+    }
+
+    .dtitle h1 {
+      font-size: 1.1875rem;
+    }
+
+    .prop {
+      min-height: 48px;
+    }
+  }
+
+  @media (pointer: coarse) {
+    .btn.small,
+    .pv,
+    .pick,
+    .link,
+    .addf {
+      min-height: 44px;
+    }
   }
 </style>

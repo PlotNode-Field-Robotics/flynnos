@@ -4,13 +4,15 @@
   // It posts to the capture-scoped route, so it has the rights of Capture and
   // no more. The server files it as an idea under this item; the next brief
   // lists it as waiting.
+  import { untrack } from 'svelte';
   import { ApiFailure, postJson } from './api';
 
   // bytes, as the server counts them (a wide script uses more per character)
   const MAX_NOTE = 3000;
-  let { id }: { id: string } = $props();
+  // `opened`: start with the note box open (the ticket page's ⋯ menu asked for it)
+  let { id, opened = false }: { id: string; opened?: boolean } = $props();
 
-  let open = $state(false);
+  let open = $state(untrack(() => opened));
   let text = $state('');
   let phase = $state<'idle' | 'sending' | 'done' | 'failed'>('idle');
   let why = $state('');
