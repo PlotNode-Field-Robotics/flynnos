@@ -6,7 +6,7 @@
 
 import { ApiFailure, postJson } from './api';
 import { apply, plan } from './bulk';
-import type { ItemField, ItemResponse } from './item';
+import type { ItemChange, ItemField, ItemHistoryEntry, ItemResponse } from './item';
 import type { FieldDef } from './registry';
 import type { CommandEnvelope } from './types';
 
@@ -133,4 +133,54 @@ export function codeWord(code: string): string {
   if (w) return w;
   const s = code.replace(/_/g, ' ');
   return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
+/** A field name as a label: `body` reads "Description", `waiting_on` "Waiting on". */
+export function fieldLabel(name: string): string {
+  if (name === 'body') return 'Description';
+  const s = name.replace(/_/g, ' ');
+  return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
+/** One value of a history change as a word: none is a dash, codes read as words. */
+function changeValue(field: string, v: ItemChange['from'], label?: string | null): string {
+  if (v === null || v === undefined || v === '') return '—';
+  if (label) return label;
+  if (typeof v === 'boolean') return v ? 'Yes' : 'No';
+  const s = String(v);
+  if (field === 'status' || field === 'priority' || field === 'kind') return codeWord(s);
+  if (field === 'waiting_on' && s === 'owner') return 'you';
+  return s;
+}
+
+/**
+ * One field's change as a line (FT-673): "Status: Backlog → To do",
+ * "Tags: + ui-test, scratch − home", "Description edited".
+ */
+export function changeText(c: ItemChange): string {
+  const name = fieldLabel(c.field);
+  if (c.edited) return `${name} edited`;
+  if (c.added || c.removed) {
+    const parts: string[] = [];
+    if (c.added?.length) parts.push(`+ ${c.added.join(', ')}`);
+    if (c.removed?.length) parts.push(`− ${c.removed.join(', ')}`);
+    return `${name}: ${parts.join(' ')}`;
+  }
+  return `${name}: ${changeValue(c.field, c.from, c.from_label)} → ${changeValue(c.field, c.to, c.to_label)}`;
+}
+
+/** The fields whose changes show in the Activity tab as small lines (FT-673). */
+export const ACTIVITY_FIELDS = ['status', 'priority', 'tags', 'kind', 'body'];
+
+/** The changes of a history entry the Activity tab shows (none from an older server). */
+export function activityChanges(h: ItemHistoryEntry): ItemChange[] {
+  return (h.changes ?? []).filter((c) => ACTIVITY_FIELDS.includes(c.field));
+}
+
+/** Does this history entry show in the Activity tab? */
+export function inActivity(h: ItemHistoryEntry): boolean {
+  if (h.what === 'closed' || h.what === 'reopened') return true;
+  // an older server sends only the names
+  if (!h.changes) return h.fields.includes('status');
+  return activityChanges(h).length > 0;
 }

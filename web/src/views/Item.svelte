@@ -26,7 +26,10 @@
   import Article from '../lib/Article.svelte';
   import Empty from '../lib/Empty.svelte';
   import HandOff from '../lib/HandOff.svelte';
+  import KindIcon from '../lib/KindIcon.svelte';
   import Markdown from '../lib/Markdown.svelte';
+  import TagChips from '../lib/TagChips.svelte';
+  import { statusGroup } from '../lib/tickets';
   import {
     categoryName,
     fieldText,
@@ -54,9 +57,13 @@
   import { status } from '../lib/status.svelte';
   import { MAX_SUBJECT } from '../lib/captureKeys.svelte';
   import {
+    activityChanges,
     addComment,
     canEdit,
+    changeText,
     codeWord,
+    fieldLabel,
+    inActivity,
     draftOf,
     editableNames,
     editorFor,
@@ -195,11 +202,7 @@
   /** One key per comment text until it is added, so a retry after a lost reply cannot add it twice. */
   let commentKey: { text: string; key: string } | null = null;
 
-  const label = (name: string): string => {
-    if (name === 'body') return 'Description';
-    const s = name.replace(/_/g, ' ');
-    return s.charAt(0).toUpperCase() + s.slice(1);
-  };
+  const label = fieldLabel;
   const defOf = (name: string): FieldDef | undefined => defs.find((d) => d.name === name);
   /** The fields stored as a code and read as a word (the code is still what is saved). */
   const CODED = ['status', 'priority', 'kind'];
@@ -352,6 +355,37 @@
     }
   }
 
+  /** The tag words of the tags field. */
+  const tagList = (f: ItemField): string[] => (Array.isArray(f.value) ? f.value.filter((t): t is string => typeof t === 'string') : []);
+
+  /** Save the tag chips' new list (FT-673): one update, pinned to the version the page read. */
+  async function saveTags(next: string[]) {
+    if (!item || saving) return;
+    const id = item.id;
+    const before = draftOf(item.fields.find((x) => x.name === 'tags'));
+    const op = updateOp(id, item.v, 'tags', 'tags', next.join(', '), before);
+    if (!op) return;
+    editing = null;
+    copied = false;
+    note = { where: 'tags', state: 'saving', text: 'Saving' };
+    try {
+      await saveOp(op, 'edited tags on the ticket page');
+      void syncIndex();
+      if (!still(id)) return;
+      const fresh = await reload(id);
+      if (!still(id)) return;
+      note = { where: 'tags', state: 'saved', text: fresh ? 'Saved.' : 'Saved. Reload to see it.' };
+    } catch (err) {
+      if (!still(id)) return;
+      if (isConflict(err)) {
+        await reload(id);
+        note = { where: 'tags', state: 'conflict', text: `${CONFLICT} Look at the tags again, then change them again if you still want to.` };
+      } else {
+        note = { where: 'tags', state: 'failed', text: failText(err) };
+      }
+    }
+  }
+
   // a success line goes away on its own after a few seconds (FT-662); a
   // refusal or a conflict stays until the next action, because it asks for one
   const NOTE_MS = 4000;
@@ -410,13 +444,14 @@
     return { word: 'Saved', state: 'saved' };
   });
 
-  // the Activity tab: comments oldest first, with the status changes between them as small lines
+  // the Activity tab: comments oldest first, with the status, priority, tags,
+  // kind and description changes between them as small lines (FT-673)
   type Act = { t: number; comment: ItemComment; change?: undefined } | { t: number; change: ItemHistoryEntry; comment?: undefined };
   const activity = $derived.by((): Act[] => {
     if (!item) return [];
     const out: Act[] = comments.map((c) => ({ t: c.t, comment: c }));
     for (const h of item.history) {
-      if (h.fields.includes('status') || h.what === 'closed' || h.what === 'reopened') out.push({ t: h.t, change: h });
+      if (inActivity(h)) out.push({ t: h.t, change: h });
     }
     return out.sort((a, b) => a.t - b.t);
   });
@@ -570,8 +605,9 @@
     </li>
   {:else if a.change}
     {@const h = a.change}
+    {@const cs = activityChanges(h)}
     <li class="change mono" data-testid="status-change" data-prov={h.prov}>
-      {h.what === 'changed' ? 'status changed' : (WHAT[h.what] ?? h.what).toLowerCase()} · {h.prov === 'flynn' ? 'Flynn' : h.by} · {short.format(new Date(h.t))}
+      {cs.length ? cs.map(changeText).join('; ') : h.what === 'changed' ? 'status changed' : (WHAT[h.what] ?? h.what).toLowerCase()} · {h.prov === 'flynn' ? 'Flynn' : h.by} · {short.format(new Date(h.t))}
     </li>
   {/if}
 {/snippet}
@@ -641,17 +677,19 @@
 
 <!-- one value, as text: a guess (an agent wrote it) or an unknown writer gets the dotted underline -->
 {#snippet plain(f: ItemField, text: string)}
-  {#if guessKind(f) === 'guess'}<span class="guess" data-testid="ai-guess" title="An AI guess: an agent wrote this. Not confirmed yet.">{text}</span>{:else if guessKind(f) === 'unknown'}<span class="guess" data-testid="unknown-source" title="Who wrote this is not known. Not confirmed.">{text}</span>{:else}{text}{/if}
+  <!-- a long value is not underlined line by line: its label carries a badge instead (guessBadge) -->
+  {#if wide(f)}{text}{:else if guessKind(f) === 'guess'}<span class="guess" data-testid="ai-guess" title="An AI guess: an agent wrote this. Not confirmed yet.">{text}</span>{:else if guessKind(f) === 'unknown'}<span class="guess" data-testid="unknown-source" title="Who wrote this is not known. Not confirmed.">{text}</span>{:else}{text}{/if}
+{/snippet}
+
+<!-- the mark of a long value (the description, Markdown, a checklist, long text): one small badge by
+     its heading or label, never a dotted underline under every line -->
+{#snippet guessBadge(f: ItemField)}
+  {#if guessKind(f) === 'guess'}<span class="badge" data-testid="ai-badge" title="An AI guess: an agent wrote this. Not confirmed yet.">AI · unconfirmed</span
+    >{:else if guessKind(f) === 'unknown'}<span class="badge" data-testid="unknown-badge" title="Who wrote this is not known. Not confirmed.">unconfirmed</span>{/if}
 {/snippet}
 
 {#snippet markdown(f: ItemField)}
-  {#if guessKind(f) === 'guess'}
-    <div class="guess" data-testid="ai-guess" title="An AI guess: an agent wrote this. Not confirmed yet."><Markdown source={fieldText(f)} /></div>
-  {:else if guessKind(f) === 'unknown'}
-    <div class="guess" data-testid="unknown-source" title="Who wrote this is not known. Not confirmed."><Markdown source={fieldText(f)} /></div>
-  {:else}
-    <Markdown source={fieldText(f)} />
-  {/if}
+  <Markdown source={fieldText(f)} />
 {/snippet}
 
 <!-- a field's value as the grid draws it: status a pill, priority a dot, tags chips -->
@@ -673,34 +711,48 @@
   {/if}
 {/snippet}
 
+<!-- a connected ticket's kind icon (hover names the kind) and its status as a word pill (FT-673) -->
+{#snippet peerStatus(kind: string | undefined, st: string | null | undefined, closed: boolean | undefined)}
+  {#if st || closed}
+    {@const tone = (st ? (statusGroup(kind ?? '', st) ?? TONE[st]) : null) ?? (closed ? 'done' : 'todo')}
+    <span class="st" data-testid="link-status" data-tone={tone} data-code={st ?? 'closed'}>{st ? codeWord(st) : 'Closed'}</span>
+  {/if}
+{/snippet}
+
+<!-- one connected ticket as a row of the links grid: relation · kind icon · id · title (one line, the
+     whole title on hover) · status pill. Every cell is always there, so the columns line up. -->
+{#snippet peerRow(rel: string, relText: string, id: string, kind: string | undefined, title: string | null | undefined, st: string | null | undefined, closed: boolean | undefined)}
+  {@const name = title ?? kind ?? ''}
+  <li data-rel={rel}>
+    <span class="rel">{relText}</span>
+    <span class="lk" data-testid={kind ? 'link-kind' : undefined} data-kind={kind}>{#if kind}<KindIcon {kind} size={14} />{/if}</span>
+    <a class="mono lid" href={itemHref(id)} onclick={(e) => openItem(e, id)}>{id}</a>
+    <span class="lt" title={name}>{name}</span>
+    <span class="ls">{@render peerStatus(kind, st, closed)}</span>
+  </li>
+{/snippet}
+
 {#snippet linksList()}
-  <ul class="rows">
+  <ul class="rows links">
     {#if item?.parent}
       {@const p = item.parent}
-      <li data-rel="parent">
-        <span class="rel">Part of</span>
-        <a class="mono" href={itemHref(p.id)} onclick={(e) => openItem(e, p.id)}>{p.id}</a>
-        {p.title ?? p.kind}
-      </li>
+      {@render peerRow('parent', 'Part of', p.id, p.kind, p.title, p.status, p.closed)}
     {/if}
     {#each item?.children ?? [] as c (c.id)}
-      <li data-rel="child">
-        <span class="rel">Contains</span>
-        <a class="mono" href={itemHref(c.id)} onclick={(e) => openItem(e, c.id)}>{c.id}</a>
-        {c.title ?? c.kind}
-      </li>
+      {@render peerRow('child', 'Contains', c.id, c.kind, c.title, c.status, c.closed)}
     {/each}
     {#each item?.links ?? [] as l, i (i)}
-      <li data-rel="link">
-        <span class="rel">{l.dir === 'out' ? l.ty : `${l.ty} (from)`}</span>
-        {#if l.id}
-          {@const lid = l.id}
-          <a class="mono" href={itemHref(lid)} onclick={(e) => openItem(e, lid)}>{lid}</a>
-          {l.title ?? l.kind}
-        {:else}
-          <span class="mono">{l.ref}</span> <span class="hint">outside</span>
-        {/if}
-      </li>
+      {@const relText = l.dir === 'out' ? l.ty : `${l.ty} (from)`}
+      {#if l.id}
+        {@render peerRow('link', relText, l.id, l.kind, l.title, l.status, l.closed)}
+      {:else}
+        <li data-rel="link">
+          <span class="rel">{relText}</span>
+          <span class="lk"></span>
+          <span class="mono lt ext" title={l.ref}>{l.ref}</span>
+          <span class="ls hint">outside</span>
+        </li>
+      {/if}
     {/each}
   </ul>
 {/snippet}
@@ -715,7 +767,12 @@
         {#if r.h}
           {@const h = r.h}
           <li data-prov={h.prov} data-testid="history-row" data-what={h.what}>
-            <span class="what">{WHAT[h.what] ?? h.what}{h.fields.length ? `: ${h.fields.join(', ')}` : ''}</span>
+            {#if h.changes?.length}
+              <!-- old → new for each field (FT-673); the description only says it was edited -->
+              <span class="what">{#each h.changes as c, k (k)}<span class="chg" data-testid="history-change" data-field={c.field}>{changeText(c)}</span>{/each}</span>
+            {:else}
+              <span class="what">{WHAT[h.what] ?? h.what}{h.fields.length ? `: ${h.fields.join(', ')}` : ''}</span>
+            {/if}
             <span class="prov" data-prov={h.prov} title={PROV[h.prov].means}>{PROV[h.prov].word}{h.prov === 'flynn' ? '' : `, ${h.by}`}</span>
             <span class="hint">{when.format(new Date(h.t))}</span>
             {#each h.why as w, i (i)}<span class="why">{w}</span>{/each}
@@ -924,14 +981,20 @@
           {/if}
           {#each props as f (f.name)}
             <div class="prop" class:wide={wide(f) || editing?.name === f.name}>
-              <span class="k">{label(f.name)}</span>
+              <span class="k">{label(f.name)}{#if wide(f)}{@render guessBadge(f)}{/if}</span>
               {#if editing && editing.name === f.name}
                 <div class="v editing">{@render fieldEditor(editing)}</div>
+              {:else if f.name === 'tags' && names.includes('tags') && Array.isArray(f.value)}
+                <!-- tags as chips (FT-673): ✕ removes one, the box adds on Enter or a comma -->
+                <div class="v block">
+                  {#key item.id}
+                    <TagChips tags={tagList(f)} prov={f.prov} disabled={saving} onchange={(next) => void saveTags(next)} />
+                  {/key}
+                </div>
               {:else if names.includes(f.name) && !wide(f)}
                 <button class="v pv" type="button" aria-label="Edit {label(f.name)}" disabled={saving} onclick={() => startEdit(f.name)}>
                   {@render value(f)}
                   {#if f.name === 'status' || f.name === 'priority'}<span class="caret" aria-hidden="true">▾</span>{/if}
-                  {#if f.name === 'tags'}<span class="tag add-tag" aria-hidden="true">＋</span>{/if}
                 </button>
               {:else if wide(f) && (f.type === 'markdown' || f.type === 'checklist')}
                 <div class="v block" class:md={f.type === 'markdown'} data-field={f.name} data-prov={f.prov ?? undefined}>
@@ -991,6 +1054,7 @@
         <section class="desc" aria-labelledby="h-desc" data-testid="description">
           <div class="sect">
             <h2 id="h-desc">Description</h2>
+            {#if desc}{@render guessBadge(desc)}{/if}
             {#if editable && desc && editing?.name !== 'body'}
               <button class="link" type="button" aria-label="Edit description" disabled={saving} onclick={() => startEdit('body')}>Edit</button>
             {/if}
@@ -1452,8 +1516,7 @@
     cursor: pointer;
   }
 
-  .pv:hover .caret,
-  .pv:hover .add-tag {
+  .pv:hover .caret {
     color: var(--live);
   }
 
@@ -1536,10 +1599,6 @@
     border: 1px solid var(--line);
     border-radius: 5px;
     padding: 1px 7px;
-  }
-
-  .add-tag {
-    color: var(--text-dim);
   }
 
   /* an AI guess: a dotted underline on the value itself, nothing louder */
@@ -1640,6 +1699,23 @@
   .sect {
     display: flex;
     align-items: center;
+    gap: var(--sp-2);
+  }
+
+  /* an unconfirmed long value: one quiet badge by its heading or label (FT-673) */
+  .badge {
+    display: inline-block;
+    font-family: var(--font-mono);
+    font-size: var(--fs-xs);
+    font-weight: 500;
+    color: var(--needs);
+    border: 1px dotted color-mix(in srgb, var(--needs) 60%, transparent);
+    border-radius: 5px;
+    padding: 0 5px;
+    white-space: nowrap;
+  }
+  .k .badge {
+    margin-top: 2px;
   }
 
   .sect h2 {
@@ -1885,6 +1961,45 @@
   .rel {
     color: var(--text-dim);
     min-width: 7ch;
+  }
+
+  /* a linked ticket's kind icon and status pill (FT-673) */
+  /* the links grid: relation · kind icon · id · title · status, the columns
+     lined up across rows (subgrid); a long title stays on one line and ends
+     in an ellipsis, the whole title in its hover */
+  .links {
+    display: grid;
+    grid-template-columns: max-content 16px max-content minmax(0, 1fr) max-content;
+    column-gap: var(--sp-2);
+    row-gap: 0;
+  }
+  .links li {
+    display: grid;
+    grid-column: 1 / -1;
+    grid-template-columns: subgrid;
+    align-items: center;
+  }
+  .lk {
+    display: inline-flex;
+    color: var(--text-dim);
+  }
+  .lt {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ls {
+    justify-self: end;
+  }
+  .rows .st {
+    white-space: nowrap;
+  }
+
+  /* one field's change in a history row, each on its own line (FT-673) */
+  .chg {
+    display: block;
+    overflow-wrap: anywhere;
   }
 
   .file {

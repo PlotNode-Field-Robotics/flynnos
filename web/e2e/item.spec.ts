@@ -359,14 +359,15 @@ test('a version conflict reloads the ticket, says so in one line and keeps what 
 test('a refused save says so plainly and writes nothing', async ({ page }) => {
   const state = await openShell(page, '/i/FT-1', { planRefuse: { status: 422, error: 'invalid_argument' } });
   const main = itemArea(page);
-  await main.getByRole('button', { name: 'Edit Tags' }).click();
-  await main.getByRole('textbox', { name: 'Tags' }).fill('generator, oil');
-  await main.getByRole('button', { name: 'Save', exact: true }).click();
+  await main.getByLabel('Add a tag', { exact: true }).fill('oil');
+  await main.getByLabel('Add a tag', { exact: true }).press('Enter');
   await expect(page.getByTestId('save-note')).toHaveAttribute('data-state', 'failed');
   await expect(page.getByTestId('save-note')).toContainText('Nothing was saved.');
   expect(state.commands.filter((c) => c.mode === 'apply')).toHaveLength(0);
   // tags are sent as a list
-  expect(planned(state.commands)[0]!.set).toEqual({ tags: ['generator', 'oil'] });
+  expect(planned(state.commands)[0]!.set).toEqual({ tags: ['generator', 'maintenance', 'oil'] });
+  // the chips still show what the server holds
+  await expect(main.locator('[data-field="tags"] .tag')).toHaveText(['generator', 'maintenance']);
 });
 
 test('a comment is added through the command route and shown under the ticket', async ({ page }) => {
@@ -629,13 +630,16 @@ test('moving to another ticket starts clean: no note, editor, draft or closed st
 test('an open editor does not follow Flynn to the next ticket', async ({ page }) => {
   await openShell(page, '/i/FT-1');
   const area = itemArea(page);
-  await area.getByRole('button', { name: 'Edit Tags' }).click();
-  await expect(area.getByRole('textbox', { name: 'Tags' })).toBeVisible();
+  // a half-typed tag (not added: no Enter or comma) stays with its ticket too
+  await area.getByLabel('Add a tag', { exact: true }).fill('half-typed');
+  await area.getByRole('heading', { level: 1 }).click();
+  await expect(area.getByRole('textbox', { name: 'Title' })).toBeVisible();
   await page.getByTestId('item-parent').click();
   await expect(page).toHaveURL(/\/i\/FT-9$/);
   await page.goBack();
   await expect(page.getByTestId('item-id')).toHaveText('FT-1');
-  await expect(area.getByRole('textbox', { name: 'Tags' })).toHaveCount(0);
+  await expect(area.getByRole('textbox', { name: 'Title' })).toHaveCount(0);
+  await expect(area.getByLabel('Add a tag', { exact: true })).toHaveValue('');
 });
 
 test('a change on the ticket shows on its list row too', async ({ page }) => {
@@ -667,9 +671,7 @@ test('a success line goes away on its own; a refusal stays', async ({ page }) =>
 test('a refused save keeps its line until the next action', async ({ page }) => {
   await openShell(page, '/i/FT-1', { planRefuse: { status: 422, error: 'invalid_argument' } });
   const area = itemArea(page);
-  await area.getByRole('button', { name: 'Edit Tags' }).click();
-  await area.getByRole('textbox', { name: 'Tags' }).fill('generator, oil');
-  await area.getByRole('button', { name: 'Save', exact: true }).click();
+  await area.getByRole('button', { name: 'Remove tag maintenance' }).click();
   await expect(page.getByTestId('save-note')).toHaveAttribute('data-state', 'failed');
   await page.waitForTimeout(5000);
   await expect(page.getByTestId('save-note')).toHaveAttribute('data-state', 'failed');
@@ -808,4 +810,103 @@ test('History is the whole trail: changes and comments, newest first, with who a
   await area.getByRole('button', { name: 'Comment', exact: true }).click();
   await expect(rows).toHaveCount(5);
   await expect(rows.nth(0)).toContainText('Synthetic follow-up');
+});
+
+// FT-673: the history says what each change did, old → new; tags are chips;
+// a connected ticket shows its kind icon and its status.
+test('History and Activity show old and new values', async ({ page }) => {
+  await openShell(page, '/i/FT-27');
+  const area = itemArea(page);
+  // Activity: the comment and the status, priority, tags, description and kind changes (not the category)
+  await expect(area.getByRole('tab', { name: 'Activity 5' })).toHaveAttribute('aria-selected', 'true');
+  const lines = area.getByTestId('status-change');
+  await expect(lines).toHaveCount(4);
+  await expect(lines.nth(0)).toContainText('Status: Backlog → To do; Priority: — → High · claude');
+  await expect(lines.nth(1)).toContainText('Tags: + ui-test, scratch · Flynn');
+  await expect(lines.nth(2)).toContainText('Description edited · Flynn');
+  await expect(lines.nth(3)).toContainText('Kind: Bug → Task · Flynn');
+  // History: every change with its values, newest first
+  await area.getByRole('tab', { name: 'History 7' }).click();
+  const rows = area.getByTestId('history-row');
+  await expect(rows).toHaveCount(7);
+  await expect(rows.nth(0)).toContainText('Kind: Bug → Task');
+  await expect(rows.nth(1)).toContainText('Description edited');
+  await expect(rows.nth(2)).toContainText('Tags: + ui-test, scratch');
+  await expect(rows.nth(3)).toContainText('Category: — → Synthetic Power');
+  await expect(rows.nth(4).getByTestId('history-change')).toHaveText(['Status: Backlog → To do', 'Priority: — → High']);
+  await expect(rows.nth(5)).toHaveAttribute('data-what', 'comment');
+  await expect(rows.nth(6)).toContainText('Created');
+  // the description's text is never in the history
+  await expect(area.getByRole('tabpanel')).not.toContainText('Wire the');
+});
+
+test('tags are chips: ✕ removes one, Enter or a comma adds one, existing tags are suggested', async ({ page }) => {
+  const state = await openShell(page, '/i/FT-27');
+  const area = itemArea(page);
+  const chips = area.locator('[data-field="tags"] .tag');
+  await expect(chips).toHaveText(['ui-test', 'scratch']);
+  // tags used on other items are offered, the ticket's own are not
+  await expect(area.locator('datalist option[value="house"]')).toHaveCount(1);
+  await expect(area.locator('datalist option[value="ui-test"]')).toHaveCount(0);
+  await area.getByRole('button', { name: 'Remove tag scratch' }).click();
+  await expect(chips).toHaveText(['ui-test']);
+  expect(planned(state.commands).at(-1)!.set).toEqual({ tags: ['ui-test'] });
+  expect(planned(state.commands).at(-1)!.expected_version).toBe('v:6');
+  // Enter adds; the word is made a tag (lower case). Found by its label: with
+  // suggestions (a datalist) the box's role is combobox, without them textbox
+  const box = area.getByLabel('Add a tag', { exact: true });
+  await box.fill('Wiring');
+  await box.press('Enter');
+  await expect(chips).toHaveText(['ui-test', 'wiring']);
+  expect(planned(state.commands).at(-1)!.set).toEqual({ tags: ['ui-test', 'wiring'] });
+  // a comma adds what is before it
+  await box.pressSequentially('shed,');
+  await expect(chips).toHaveText(['ui-test', 'wiring', 'shed']);
+  await expect(box).toHaveValue('');
+  // the keyboard reaches each ✕
+  await area.getByRole('button', { name: 'Remove tag wiring' }).focus();
+  await page.keyboard.press('Enter');
+  await expect(chips).toHaveText(['ui-test', 'shed']);
+});
+
+test('the Links tab shows each ticket with its kind icon and status pill', async ({ page }) => {
+  await openShell(page, '/i/FT-27');
+  const area = itemArea(page);
+  await area.getByRole('tab', { name: 'Links 5' }).click();
+  const panel = area.getByRole('tabpanel');
+  // four tickets carry a kind icon, named on hover; the outside link has none
+  await expect(panel.getByTestId('link-kind')).toHaveCount(4);
+  await expect(panel.locator('[data-rel="parent"]').getByRole('img', { name: 'Epic' })).toBeVisible();
+  const links = panel.locator('[data-rel="link"]');
+  await expect(links.nth(1).getByRole('img', { name: 'Bug' })).toBeVisible();
+  await expect(links.nth(1).locator('svg title')).toHaveText('Bug');
+  await expect(links.nth(2).getByTestId('link-kind')).toHaveCount(0);
+  // the status as a word, coloured by its group
+  const parent = panel.locator('[data-rel="parent"]').getByTestId('link-status');
+  await expect(parent).toHaveText('Active');
+  await expect(parent).toHaveAttribute('data-tone', 'active');
+  const child = panel.locator('[data-rel="child"]').getByTestId('link-status');
+  await expect(child).toHaveText('Done');
+  await expect(child).toHaveAttribute('data-tone', 'done');
+  await expect(links.nth(0).getByTestId('link-status')).toHaveText('Doing');
+  await expect(links.nth(0).getByTestId('link-status')).toHaveAttribute('data-tone', 'active');
+  await expect(links.nth(1).getByTestId('link-status')).toHaveText('Confirmed');
+  await expect(links.nth(1).getByTestId('link-status')).toHaveAttribute('data-tone', 'todo');
+  // each row is one line: relation, icon, id, title and status side by side; a long title ends in an ellipsis, whole in its hover
+  const title = links.nth(0).locator('.lt');
+  await expect(title).toHaveAttribute('title', 'Replace the synthetic porch light');
+  expect(await title.evaluate((el) => getComputedStyle(el).whiteSpace)).toBe('nowrap');
+  expect(await title.evaluate((el) => getComputedStyle(el).textOverflow)).toBe('ellipsis');
+  const idBox = (await links.nth(0).getByRole('link', { name: 'FT-2' }).boundingBox())!;
+  const titleBox = (await title.boundingBox())!;
+  expect(Math.abs(idBox.y + idBox.height / 2 - (titleBox.y + titleBox.height / 2))).toBeLessThan(4);
+});
+
+test("an agent's long description gets one badge by its heading, not a dotted underline on every line", async ({ page }) => {
+  await openShell(page, '/i/FT-25');
+  const desc = page.getByTestId('description');
+  await expect(desc.getByTestId('ai-badge')).toHaveText('AI · unconfirmed');
+  await expect(desc.locator('[data-testid="ai-guess"], .guess')).toHaveCount(0);
+  // a short value an agent wrote keeps its underline
+  await expect(page.getByTestId('fields').locator('[data-field="status"] [data-testid="ai-guess"]')).toHaveText('Asked');
 });
