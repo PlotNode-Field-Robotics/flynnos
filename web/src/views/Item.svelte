@@ -101,27 +101,6 @@
       });
   });
 
-  // per-ticket state (FT-662): what is typed, opened or said about one ticket
-  // belongs to that ticket. The desktop split keeps this page mounted while
-  // the address moves from ticket to ticket, so a new id starts clean (no
-  // "Closed." or open editor carried over from the last one).
-  let stateFor: string | null = null;
-  $effect.pre(() => {
-    const id = route.id;
-    if (id === stateFor) return;
-    stateFor = id;
-    editing = null;
-    note = null;
-    commentDraft = '';
-    commentKey = null;
-    markNote = null;
-    tab = 'activity';
-    menuOpen = false;
-    handOpen = false;
-    addOpen = false;
-    copied = false;
-    runOpen = {};
-  });
   /** Is the page still on this ticket? A save that ends after Flynn moved on says nothing here. */
   const still = (id: string) => route.id === id;
 
@@ -553,6 +532,29 @@
       note = { where: 'comment', state: 'failed', text: failText(err) };
     }
   }
+
+  // per-ticket state (FT-662): what is typed, opened or said about one ticket
+  // belongs to that ticket. The desktop split keeps this page mounted while
+  // the address moves from ticket to ticket, so a new id starts clean (no
+  // "Closed." or open editor carried over from the last one). A pre effect
+  // runs at once when it is made, so it sits after every state it resets.
+  let stateFor: string | null = null;
+  $effect.pre(() => {
+    const id = route.id;
+    if (id === stateFor) return;
+    stateFor = id;
+    editing = null;
+    note = null;
+    commentDraft = '';
+    commentKey = null;
+    markNote = null;
+    tab = 'activity';
+    menuOpen = false;
+    handOpen = false;
+    addOpen = false;
+    copied = false;
+    runOpen = {};
+  });
 </script>
 
 <svelte:window onclick={outside} onkeydown={escape} />
