@@ -33,6 +33,9 @@ export function choicesFor(item: ItemResponse, far: string): LinkChoice[] {
 /** One choice as a value of the pick list: a type goes both ways, so its name alone is not enough. */
 export const choiceKey = (c: LinkChoice): string => `${c.ty}:${c.dir}`;
 
+/** "Blocked by", as the New ticket form writes it (FT-691): the far ticket blocks this one. */
+export const BLOCKED_BY: LinkChoice = { ty: 'blocks', dir: 'in', says: 'blocked by', ends: ['FT'] };
+
 /** The op that adds a link. "Blocked by" is the same `blocks` link, written from the other end. */
 export function linkOp(me: string, c: LinkChoice, far: string): Record<string, unknown> {
   return c.dir === 'in' ? { op: 'link', from: far, type: c.ty, to: me } : { op: 'link', from: me, type: c.ty, to: far };

@@ -7,7 +7,9 @@
   // default), Priority, Category (grouped by area, as the list's Area filter),
   // Tags, Parent epic (an open epic, found by words), Due date, Waiting on
   // (needed while the status is a waiting one) and Description (markdown).
-  // Create sends one create through the command route (plan, then apply that
+  // Blocked by (FT-691) picks the open tickets that must be finished first; the
+  // ticket and its links are one plan and one apply, so all of it is made or none.
+  // Create sends that through the command route (plan, then apply that
   // plan; lib/tickets.ts createTicket). Cancel (and Escape in the pane) asks
   // first when something was typed, and so does leaving the page.
   //
@@ -21,14 +23,16 @@
   import { onMount, tick } from 'svelte';
   import KindIcon, { TICKET_KINDS, kindWord } from './KindIcon.svelte';
   import AddCategory from './AddCategory.svelte';
+  import { ApiFailure } from './api';
   import { explain } from './bulk';
   import { categories, liveCodes, loadCategories } from './categories.svelte';
   import { MAX_SUBJECT } from './captureKeys.svelte';
   import { matchEpics, openEpics } from './epics';
+  import ItemSearch from './ItemSearch.svelte';
   import { syncIndex, type IndexItem } from './localIndex.svelte';
   import { hrefFor, linkClick } from './router.svelte';
   import { sizeText } from './item';
-  import { MAX_TAGS, PRIORITIES, areaGroups, createTicket, present, statusGroup, statusWord, statusesOf, tagSlugs } from './tickets';
+  import { MAX_TAGS, PRIORITIES, areaGroups, createTicket, isOpen, isTicket, present, statusGroup, statusWord, statusesOf, tagSlugs } from './tickets';
   import { addAll, dropZone, holdFor, MAX_FILE_MB, pick, type Picked } from './upload';
 
   let {
@@ -63,6 +67,8 @@
   let tagText = $state('');
   let parent = $state('');
   let epicWords = $state('');
+  /** The tickets picked as blocking this one, as they were when picked. */
+  let blockers = $state.raw<IndexItem[]>([]);
   let due = $state('');
   let waitingOn = $state('');
   let body = $state('');
@@ -81,13 +87,18 @@
   const subjectOk = $derived(subject.trim() !== '' && subject.trim().length <= MAX_SUBJECT);
   const waitingOk = $derived(!waiting || waitingOn.trim() !== '');
   const tagsOk = $derived(tags.length <= MAX_TAGS);
-  const ready = $derived(subjectOk && waitingOk && tagsOk && !busy && !made);
+  /** The open tickets on this device: what can block a new one. */
+  const openTickets = $derived(items.filter((i) => isTicket(i) && isOpen(i)));
+  /** Picked tickets that were closed (or removed) since: they block nothing, and the server refuses them. */
+  const shut = $derived(blockers.filter((b) => !openTickets.some((i) => i.id === b.id)).map((b) => b.id));
+  const ready = $derived(subjectOk && waitingOk && tagsOk && shut.length === 0 && !busy && !made);
   /** What still stops Create, in words. */
   const missing = $derived(
     [
       subjectOk ? '' : 'a subject',
       waitingOk ? '' : 'what it is waiting on',
       tagsOk ? '' : `at most ${MAX_TAGS} tags`,
+      shut.length === 0 ? '' : `${shut.join(', ')} taken off Blocked by`,
     ].filter((s) => s !== ''),
   );
 
@@ -100,6 +111,7 @@
       category !== '' ||
       tagText.trim() !== '' ||
       parent !== '' ||
+      blockers.length > 0 ||
       due !== '' ||
       waitingOn.trim() !== '' ||
       body.trim() !== '' ||
@@ -189,6 +201,19 @@
     subjectBox?.focus();
   });
 
+  /** Why Create failed, in plain words. Everything typed stays. */
+  async function whyNot(e: unknown): Promise<string> {
+    if (blockers.length === 0 || !(e instanceof ApiFailure) || (e.status !== 409 && e.status !== 422)) return explain(e);
+    // a picked ticket may have been closed meanwhile: get the rows again to see
+    await syncIndex();
+    await tick();
+    if (shut.length > 0) {
+      const [was, it] = shut.length === 1 ? ['was', 'it'] : ['were', 'them'];
+      return `${shut.join(' and ')} ${was} closed meanwhile, so nothing is left to wait for there. Nothing was written. Take ${it} off Blocked by, then press Create again.`;
+    }
+    return e.code === 'conflict' ? 'Something changed while this was being saved. Nothing was written. Press Create again.' : explain(e);
+  }
+
   async function save() {
     if (!ready) return;
     busy = true;
@@ -202,6 +227,7 @@
         priority,
         tags,
         parent,
+        blocked_by: blockers.map((b) => b.id),
         due,
         waiting_on: waiting || waitingOn.trim() !== '' ? waitingOn : '',
         body,
@@ -224,7 +250,7 @@
       dirty = false;
       oncreated(id);
     } catch (e) {
-      error = explain(e);
+      error = await whyNot(e);
     } finally {
       busy = false;
     }
@@ -353,6 +379,32 @@
         {/each}
       </select>
       {#if epics.length === 0}<span class="hint">No open epics on this device.</span>{/if}
+    </div>
+
+    <div class="field" role="group" aria-labelledby={`${uid}-blocked`} data-new-ticket-blocked>
+      <span class="lbl" id={`${uid}-blocked`}>Blocked by</span>
+      {#if blockers.length > 0}
+        <ul class="files">
+          {#each blockers as b (b.id)}
+            <li data-blocker={b.id}>
+              <KindIcon kind={b.kind} size={14} />
+              <span class="mono">{b.id}</span>
+              <span class="fname bname">{b.title || '(untitled)'}</span>
+              <button class="btn btn-quiet" type="button" aria-label="Remove {b.id}" disabled={busy || made} onclick={() => (blockers = blockers.filter((x) => x.id !== b.id))}>Remove</button>
+              {#if shut.includes(b.id)}<span class="bad" role="alert">{b.id} is closed, so it blocks nothing. Remove it.</span>{/if}
+            </li>
+          {/each}
+        </ul>
+      {/if}
+      <ItemSearch
+        items={openTickets.filter((i) => !blockers.some((b) => b.id === i.id))}
+        label="Find a ticket that blocks this one"
+        hideLabel
+        disabled={busy || made}
+        none="No open ticket on this device matches."
+        onpick={(i) => (blockers = [...blockers, i])}
+      />
+      <span class="hint">Tickets that must be finished first. This one shows Blocked until they are closed.</span>
     </div>
 
     <label class="field">
@@ -513,6 +565,15 @@
     display: flex;
     flex-direction: column;
     gap: var(--sp-1);
+  }
+
+  .mono {
+    font-family: var(--font-mono);
+    font-size: var(--fs-s);
+  }
+
+  .bname {
+    flex: 1;
   }
 
   .fname {

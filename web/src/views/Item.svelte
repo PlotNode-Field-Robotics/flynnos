@@ -25,6 +25,7 @@
   import type { Attachment } from 'svelte/attachments';
   import { ApiFailure, confirmed, Unconfirmed } from '../lib/api';
   import Article from '../lib/Article.svelte';
+  import BlockedMark from '../lib/BlockedMark.svelte';
   import Empty from '../lib/Empty.svelte';
   import HandOff from '../lib/HandOff.svelte';
   import Markdown from '../lib/Markdown.svelte';
@@ -152,6 +153,9 @@
   // (the description is not one of them: it always has its own box)
   const unset = $derived(names.filter((n) => n !== 'body' && !body.some((f) => f.name === n)));
   const comments = $derived(item?.comments ?? []);
+  // an older server names none
+  const blockedBy = $derived(item?.blocked_by ?? []);
+  const otherBlockers = $derived(item?.other_blockers ?? 0);
   // the kinds a ticket can become (FT-664): the registry's kinds with the same
   // id prefix (a kind change stays within one prefix, the server's rule)
   const kindChoices = $derived.by((): string[] => {
@@ -1095,6 +1099,20 @@
       {/if}
       {@render noteLine(headField)}
 
+      {#if blockedBy.length || otherBlockers}
+        <!-- what blocks it, worked out by the server from its open "blocks" links (FT-691) -->
+        <div class="blocked" data-testid="blocked-by">
+          <BlockedMark by={blockedBy.map((b) => b.id)} other={otherBlockers} />
+          <span aria-hidden="true">by</span>
+          <ul>
+            {#each blockedBy as b (b.id)}
+              <li><a href={itemHref(b.id)} onclick={(e) => openItem(e, b.id)}><span class="mono">{b.id}</span> {b.title ?? b.kind}</a></li>
+            {/each}
+            {#if otherBlockers}<li class="hint">{blockedBy.length ? 'and ' : ''}{otherBlockers}{blockedBy.length ? ' more' : ''} not shown here</li>{/if}
+          </ul>
+        </div>
+      {/if}
+
       <p class="times" data-testid="item-times">
         Created {short.format(new Date(item.created))} · Updated {short.format(new Date(item.updated))}{#if item.parent}{@const p = item.parent}&nbsp;· part of <a
             href={itemHref(p.id)}
@@ -1525,6 +1543,38 @@
     width: auto;
     height: auto;
     clip-path: none;
+  }
+
+  .blocked {
+    display: flex;
+    align-items: baseline;
+    gap: var(--sp-2);
+    font-size: var(--fs-s);
+  }
+
+  .blocked ul {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px var(--sp-4);
+    min-width: 0;
+  }
+
+  .blocked li {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .blocked a {
+    display: block;
+    color: var(--live);
+    text-decoration: none;
+  }
+
+  .blocked a:hover {
+    text-decoration: underline;
   }
 
   .times {
@@ -2252,6 +2302,13 @@
   }
 
   @media (pointer: coarse), (max-width: 600px) {
+    /* each blocker is a finger target */
+    .blocked a {
+      min-height: 44px;
+      padding: 10px 0;
+      box-sizing: border-box;
+    }
+
     .item :global(.btn),
     .pv,
     .pick,
