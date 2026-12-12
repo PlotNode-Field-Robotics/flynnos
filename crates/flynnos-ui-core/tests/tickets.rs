@@ -206,6 +206,19 @@ fn sort_state_group_and_kind_cycle() {
     assert!(list(&m).filter.contains("sort: -due"));
     keys(&mut m, "b");
     assert_eq!(list(&m).chips.last().unwrap().label, "group ▾ kind");
+    // each kind's rows sit together under one heading
+    let v = list(&m);
+    let heads: Vec<&str> = v.rows.iter().filter_map(|r| r.heading.as_deref()).collect();
+    assert!(!heads.is_empty(), "group headings");
+    let mut sorted = heads.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(
+        heads.len(),
+        sorted.len(),
+        "one heading per group: {heads:?}"
+    );
+    assert!(v.rows[0].heading.is_some());
     keys(&mut m, "F");
     assert!(list(&m).filter.contains("kind=idea"));
 }
@@ -1532,6 +1545,12 @@ fn a_bad_view_name_keeps_the_dialog_and_a_built_in_cannot_be_deleted() {
     keys(&mut m, "enter");
     let v = modal(&m).expect("still open");
     assert!(v.note.unwrap().text.contains("not a view name"));
+    // Enter always answers: the status line says it too
+    assert!(
+        list(&m)
+            .status
+            .is_some_and(|s| s.text.contains("not a view name"))
+    );
     assert!(fake.borrow().applied.is_empty());
     keys(&mut m, "esc V d");
     assert_eq!(modal(&m).unwrap().lines.len(), 4);

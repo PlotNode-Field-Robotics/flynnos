@@ -27,6 +27,8 @@ pub struct RowVm {
     pub unseen: u32,
     /// Dimmed (canceled).
     pub dim: bool,
+    /// The group heading to draw above this row (the first of its group).
+    pub heading: Option<String>,
 }
 
 /// One block of the detail pane (links, attachments, comments...).

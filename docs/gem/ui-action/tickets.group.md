@@ -8,7 +8,7 @@ spec_hash: 8ac7860affb01bee
 
 # tickets.group
 
-Groups the list by the next column (kind, status, category, priority, lane, then none).
+Groups the list by the next column (kind, status, category, priority, lane, then none). The rows of one group sit together under a heading line.
 
 Example: Press `b` to group by kind.
 

@@ -28,6 +28,7 @@ pub mod gem_backend;
 pub mod local_files;
 pub mod logs;
 pub mod roadmap_backend;
+pub mod saved_views;
 pub mod state;
 pub mod system;
 pub mod terminal;

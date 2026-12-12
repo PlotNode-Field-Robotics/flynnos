@@ -444,20 +444,47 @@ fn render_list(vm: &TicketsVm, a: Rect, theme: &Theme, buf: &mut Buffer) {
             Role::Pane,
         );
     }
+    // the display list: a heading line before the first row of each group
+    let mut flat: Vec<(Option<&str>, usize)> = Vec::new();
+    for (i, row) in vm.rows.iter().enumerate() {
+        if let Some(h) = &row.heading {
+            flat.push((Some(h.as_str()), i));
+        }
+        flat.push((None, i));
+    }
     let sel = vm.selected.unwrap_or(0);
+    let sel_at = flat
+        .iter()
+        .position(|(h, i)| h.is_none() && *i == sel)
+        .unwrap_or(0);
     let offset = if usize::from(rows_h) == 0 {
         0
     } else {
-        sel.saturating_sub(usize::from(rows_h) - 1)
+        sel_at.saturating_sub(usize::from(rows_h) - 1)
     };
-    for (i, row) in vm
-        .rows
+    for (n, (head, i)) in flat
         .iter()
         .enumerate()
         .skip(offset)
         .take(usize::from(rows_h))
     {
-        let y = rows_top + (i - offset) as u16;
+        let y = rows_top + (n - offset) as u16;
+        if let Some(h) = head {
+            put(
+                buf,
+                a.x + 1,
+                y,
+                a.right(),
+                &[Span::bold(
+                    format!("▾ {}", h.to_uppercase()),
+                    Role::AccentDim,
+                )],
+                theme,
+                Role::Pane,
+            );
+            continue;
+        }
+        let row = &vm.rows[*i];
         let text_role = if row.dim { Role::TextMuted } else { Role::Text };
         let mut spans = vec![
             Span::new(if row.current { "▌" } else { " " }, Role::Accent),
