@@ -22,8 +22,22 @@ export const PRIORITIES = ['urgent', 'high', 'normal', 'low', 'none'];
 /** The kinds a new ticket may be, `task` first (the default). */
 export const NEW_KINDS = ['task', 'idea', 'chore', 'errand', 'bug', 'question', 'purchase', 'maintenance', 'build'];
 
-/** The category of the FlynnOS build's own tickets: what "Hide FlynnOS" hides. */
+/** The category of the FlynnOS build's own tickets: what "Hide FlynnOS" hides, with its sub-categories (`flynnos.kernel`). */
 export const FLYNNOS_CATEGORY = 'flynnos';
+
+/** Whether a category is FlynnOS's own: `flynnos` or any `flynnos.*` under it. */
+export function isFlynnos(category: string | null): boolean {
+  return category === FLYNNOS_CATEGORY || (category ?? '').startsWith(`${FLYNNOS_CATEGORY}.`);
+}
+
+/**
+ * Whether an index item is a ticket the list shows: an `FT-n` id of any
+ * ticket kind (task, idea, bug, build...). Epics are left out: they are the
+ * group headings.
+ */
+export function isTicket(i: IndexItem): boolean {
+  return /^FT-\d+$/.test(i.id) && i.kind !== 'epic';
+}
 
 /** Where the "Hide FlynnOS" choice is kept on this device. */
 export const HIDE_KEY = 'flynnos-tickets-hide-flynnos';
@@ -35,6 +49,8 @@ export interface TicketFilter {
   status: string;
   priority: string;
   category: string;
+  /** One ticket kind, or '' for every kind. */
+  kind: string;
   hideFlynnos: boolean;
 }
 
@@ -48,12 +64,13 @@ export function passes(i: IndexItem, f: TicketFilter): boolean {
   if (f.status !== '' && f.status !== ALL && i.status !== f.status) return false;
   if (f.priority !== '' && (i.priority ?? 'none') !== f.priority) return false;
   if (f.category !== '' && i.category !== f.category) return false;
-  if (f.hideFlynnos && i.category === FLYNNOS_CATEGORY) return false;
+  if (f.kind !== '' && i.kind !== f.kind) return false;
+  if (f.hideFlynnos && isFlynnos(i.category)) return false;
   return true;
 }
 
 /** The distinct values of one field among these items, sorted. */
-export function present(items: IndexItem[], field: 'category' | 'priority' | 'status'): string[] {
+export function present(items: IndexItem[], field: 'category' | 'priority' | 'status' | 'kind'): string[] {
   const seen = new Set<string>();
   for (const i of items) {
     const v = i[field];

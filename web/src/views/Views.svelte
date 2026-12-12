@@ -39,7 +39,7 @@
   import { day } from '../lib/find';
   import { allItems, localIndex, openIndex, syncIndex, type IndexItem } from '../lib/localIndex.svelte';
   import { navigateHref } from '../lib/router.svelte';
-  import { ALL, PRIORITIES, groupByParent, lines, loadHide, passes, present, saveHide, type Line, type TicketFilter } from '../lib/tickets';
+  import { ALL, PRIORITIES, groupByParent, isTicket, lines, loadHide, passes, present, saveHide, type Line, type TicketFilter } from '../lib/tickets';
   import {
     cellText,
     choices,
@@ -255,15 +255,17 @@
     for (const i of items) m.set(i.id, i);
     return m;
   });
-  const taskItems = $derived(tickets ? items.filter((i) => i.kind === TICKETS) : []);
+  // every ticket kind is listed (the address keeps `kind=task`, the menu's own)
+  const taskItems = $derived(tickets ? items.filter(isTicket) : []);
   const tFilter = $derived<TicketFilter>({
     status: filters.status ?? '',
     priority: filters.priority ?? '',
     category: filters.category ?? '',
+    kind: filters.type ?? '',
     hideFlynnos,
   });
   const tRows = $derived(
-    tickets ? shape(items, { kind: TICKETS, q, filters: {}, sort: { column: 'updated', dir: 'desc' } }).filter((i) => passes(i, tFilter)) : [],
+    tickets ? shape(taskItems, { kind: '', q, filters: {}, sort: { column: 'updated', dir: 'desc' } }).filter((i) => passes(i, tFilter)) : [],
   );
   const tLines = $derived(lines(groupByParent(tRows, byId), collapsed));
   const tResetKey = $derived(`tickets|${q}|${JSON.stringify(tFilter)}`);
@@ -272,9 +274,10 @@
     withPicked([...new Set([...(statusField?.options ?? []), ...present(taskItems, 'status')])], tFilter.status === ALL ? '' : tFilter.status),
   );
   const categoryChoices = $derived(withPicked(present(taskItems, 'category'), tFilter.category));
+  const kindChoices = $derived(withPicked(present(taskItems, 'kind'), tFilter.kind));
   /** The categories a new ticket may take: every one in use on this device, across kinds. */
   const allCategories = $derived(tickets ? present(items, 'category') : []);
-  const tNarrowed = $derived(q.trim() !== '' || tFilter.status !== '' || tFilter.priority !== '' || tFilter.category !== '' || hideFlynnos);
+  const tNarrowed = $derived(q.trim() !== '' || tFilter.status !== '' || tFilter.priority !== '' || tFilter.category !== '' || tFilter.kind !== '' || hideFlynnos);
 
   function setFilter(name: string, value: string) {
     filters[name] = value;
@@ -325,7 +328,7 @@
     if (tickets) {
       p.set('kind', kind.name);
       if (q.trim()) p.set('q', q.trim());
-      for (const k of ['status', 'priority', 'category']) if (filters[k]) p.set(k, filters[k]!);
+      for (const k of ['type', 'status', 'priority', 'category']) if (filters[k]) p.set(k, filters[k]!);
       return p.toString();
     }
     if (smartOn) {
@@ -685,6 +688,15 @@
       </select>
     </label>
     <label class="field">
+      <span>Kind</span>
+      <select value={tFilter.kind} onchange={(e) => setFilter('type', e.currentTarget.value)}>
+        <option value="">Any</option>
+        {#each kindChoices as v (v)}
+          <option value={v}>{v}</option>
+        {/each}
+      </select>
+    </label>
+    <label class="field">
       <span>Category</span>
       <select value={tFilter.category} onchange={(e) => setFilter('category', e.currentTarget.value)}>
         <option value="">Any</option>
@@ -725,7 +737,7 @@
 
   {#if createdNote}<p class="note" role="status" data-created-note>{createdNote}</p>{/if}
 
-  {#if (counts[TICKETS] ?? 0) === 0}
+  {#if taskItems.length === 0}
     <Empty
       title="No tickets here"
       why={localIndex.state === 'ok' ? 'The copy on this device holds no tickets.' : 'The copy on this device holds none yet. It fills from the server when you are online.'}
@@ -746,7 +758,7 @@
       />
     </div>
   {/if}
-  <p class="note" role="status" data-views-footer>{tRows.length} of {counts[TICKETS] ?? 0} tickets shown. {synced}.</p>
+  <p class="note" role="status" data-views-footer>{tRows.length} of {taskItems.length} tickets shown. {synced}.</p>
 {/snippet}
 
 {#snippet ticketLine(l: Line)}

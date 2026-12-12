@@ -63,7 +63,18 @@ interface Marker {
   epoch: string;
   head: number;
   at: number;
+  /** The row format this web build stores ([`FORMAT`]); a copy of another format is listed again. */
+  format?: number;
 }
+
+/**
+ * The format of a stored row. Bump it whenever the page keeps a field it did
+ * not keep before: a copy an older build stored lacks it, and the server's
+ * epoch alone cannot tell (the daemon may have changed first), so a copy of
+ * any other format is dropped and the index listed again once.
+ * 2: category, priority and parent (FT-542).
+ */
+export const FORMAT = 2;
 
 /** Kinds that never enter the browser copy. */
 const NEVER = new Set(['person']);
@@ -162,7 +173,16 @@ function db(): Promise<IDBDatabase | null> {
         open.result.createObjectStore(ROWS, { keyPath: 'id' });
         open.result.createObjectStore(META);
       };
-      open.onsuccess = () => resolve(open.result);
+      open.onsuccess = () => {
+        // another tab (a newer build) wants to upgrade or delete the
+        // database: let go at once so it is not blocked; this page then
+        // keeps its copy in memory only
+        open.result.onversionchange = () => {
+          open.result.close();
+          dbp = Promise.resolve(null);
+        };
+        resolve(open.result);
+      };
       open.onerror = () => resolve(null);
       open.onblocked = () => resolve(null);
     } catch {
@@ -234,7 +254,8 @@ async function load(): Promise<void> {
     const all = tx.objectStore(ROWS).getAll();
     const m = tx.objectStore(META).get('marker');
     if (!(await done(tx)) || g !== gen) return;
-    marker = isMarker(m.result) ? m.result : null;
+    // a marker from another row format is not ours: the copy is listed again
+    marker = isMarker(m.result) && m.result.format === FORMAT ? m.result : null;
     rows = new Map();
     for (const w of all.result as WireRow[]) {
       const i = build(w);
@@ -378,7 +399,7 @@ async function walk(): Promise<void> {
       }
       after = page.next;
       const last = after === null;
-      const next: Marker | undefined = last ? { epoch, head: firstHead, at: Date.now() } : undefined;
+      const next: Marker | undefined = last ? { epoch, head: firstHead, at: Date.now(), format: FORMAT } : undefined;
       await persist({ put, del, marker: next }, g);
       if (g !== gen) return;
       if (next) marker = next;
