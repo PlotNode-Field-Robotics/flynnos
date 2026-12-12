@@ -23,7 +23,7 @@
   // switch (kept on this device), a pinned "Needs you" group, then tickets in
   // cards under their parent epic ("No epic" last), and a New ticket form.
   // An epic is its group's heading, also with no tickets to show (FT-689): the
-  // chevron folds the group, the title opens the epic.
+  // number (FT-n) opens the epic, anywhere else on the heading folds the group.
   // Its More menu holds the layouts, the ticket smart filters and saved views.
   // Other kinds (Codex) are unchanged.
   //
@@ -1270,20 +1270,24 @@
                     <span class="n">{g.rows.length}</span>
                   </button>
                 {:else}
-                  <!-- two controls side by side: the chevron folds the group, the title opens the epic (FT-689) -->
+                  <!-- two controls side by side: the number opens the epic; the button's hit area is the rest of the heading (FT-689) -->
                   {@const epic = byId.get(g.key)}
                   <div class="ghead split2" class:sel={openId === g.key} data-group={g.key}>
-                    <button class="fold" type="button" aria-expanded={open} aria-label={count} onclick={() => toggleGroup(g.key)}>{@render chevron(open)}</button>
+                    <button class="fold" type="button" aria-expanded={open} aria-label={count} onclick={() => toggleGroup(g.key)}
+                      >{@render chevron(open)}<span class="gname">{g.title}</span></button
+                    >
                     <a
                       class="gopen"
                       href={ticketHref(g.key)}
                       data-epic={g.key}
+                      title="Open this epic"
+                      aria-label={`${g.key}, open this epic: ${g.title}`}
                       aria-current={openId === g.key ? 'true' : undefined}
                       onclick={(e) => openItem(e, g.key)}
                     >
-                      <span class="gname">{g.title}</span>
-                      <span class="gid">{g.key}{#if epic?.parent}&nbsp;in {epic.parent}{/if}</span>
+                      <span class="gnum">{g.key}</span>
                     </a>
+                    {#if epic?.parent}<span class="gid">in {epic.parent}</span>{/if}
                     {#if epic && needsYou(epic) === true}<span class="gneed">needs you</span>{/if}
                     <span class="n" aria-hidden="true">{g.rows.length}</span>
                   </div>
@@ -2006,6 +2010,7 @@
   /* an epic's heading holds two controls, each as tall as the heading (FT-689) */
   .ghead.split2 {
     position: relative;
+    isolation: isolate;
     align-items: stretch;
     gap: 0;
     padding: 0 var(--sp-3) 0 0;
@@ -2013,33 +2018,55 @@
   }
 
   .fold {
-    flex: none;
-    display: flex;
-    align-items: center;
-    padding: 9px var(--sp-2) 9px var(--sp-3);
-    border: 0;
-    background: transparent;
-    color: inherit;
-    cursor: pointer;
-  }
-
-  .gopen {
-    flex: 1;
+    flex: 0 1 auto;
     display: flex;
     align-items: center;
     gap: var(--sp-2);
     min-width: 0;
-    padding: 9px var(--sp-2) 9px 0;
+    padding: 9px 0 9px var(--sp-3);
+    border: 0;
+    background: transparent;
     color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  /* a click anywhere on the heading folds it: the button's hit area fills the heading, under the number's link */
+  .fold::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    /* over the count too (its opacity lifts it) */
+    z-index: 1;
+  }
+
+  .fold:hover::after {
+    background: color-mix(in srgb, var(--text) 4%, transparent);
+  }
+
+  .gopen {
+    position: relative;
+    z-index: 2;
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0 var(--sp-2);
+    color: var(--live);
     text-decoration: none;
   }
 
-  .gopen:hover .gname {
-    text-decoration: underline;
+  .gnum {
+    font: 500 var(--fs-xs) var(--font-mono);
+    border: 1px solid color-mix(in srgb, var(--live) 45%, transparent);
+    border-radius: 5px;
+    padding: 0 6px;
   }
 
-  .fold:hover {
-    background: color-mix(in srgb, var(--text) 6%, transparent);
+  .gopen:hover .gnum {
+    text-decoration: underline;
+    background: var(--live-soft);
   }
 
   /* the card clips what is outside it, so the focus ring sits inside */
@@ -2049,13 +2076,14 @@
   }
 
   .split2 .n,
+  .split2 .gid,
   .gneed {
     align-self: center;
   }
 
   .gneed {
     flex: none;
-    margin-right: var(--sp-2);
+    margin: 0 var(--sp-2);
     font: 500 var(--fs-xs) var(--font-mono);
     color: var(--needs);
     border: 1px solid color-mix(in srgb, var(--needs) 45%, transparent);
@@ -2332,10 +2360,9 @@
       min-height: 44px;
     }
 
-    .fold {
+    .fold,
+    .gopen {
       min-width: 44px;
-      justify-content: center;
-      padding: 0;
     }
 
     .search input[type='search'] {

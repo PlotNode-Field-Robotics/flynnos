@@ -1089,30 +1089,106 @@ test('an epic obeys the words, the filters, the lane pills and Hide FlynnOS', as
   await expect(page.locator('[data-tickets-count]')).toHaveText('1');
 });
 
-test('the heading opens its epic by its title, with the keyboard too, apart from the fold button', async ({ page }) => {
+test('the number on the heading opens its epic, with the keyboard too; the open heading is marked', async ({ page }) => {
   await openEpics(page);
-  const link = page.getByRole('link', { name: /^Synthetic attic epic/ });
+  const link = page.getByRole('link', { name: 'FT-60, open this epic: Synthetic attic epic' });
+  await expect(link).toHaveText('FT-60');
   await expect(link).toHaveAttribute('href', '/i/FT-60');
-  // no control sits inside another
+  await expect(link).toHaveAttribute('title', 'Open this epic');
+  // no control sits inside another, and a nested epic's parent is plain text outside the link
   await expect(page.locator('[data-group] :is(a, button) :is(a, button)')).toHaveCount(0);
-  if (!wide(page)) {
-    for (const sel of ['[data-group="FT-60"] .fold', '[data-epic="FT-60"]']) {
-      const b = await page.locator(sel).boundingBox();
-      expect(b?.width, sel).toBeGreaterThanOrEqual(43.5);
-      expect(b?.height, sel).toBeGreaterThanOrEqual(43.5);
+  await expect(page.locator('[data-epic="FT-64"]')).toHaveText('FT-64');
+  for (const how of ['click', 'Enter'] as const) {
+    if (how === 'click') await link.click();
+    else {
+      await link.focus();
+      await page.keyboard.press('Enter');
     }
+    await expect(page).toHaveURL(/\/i\/FT-60$/);
+    if (wide(page)) {
+      await expect(page.locator('[data-ticket-pane]')).toContainText('FT-60');
+      await expect(link).toHaveAttribute('aria-current', 'true');
+      // opening it did not fold it
+      await expect(page.locator('[data-group-empty="FT-60"]')).toBeVisible();
+    }
+    await page.goBack();
+    await expect.poll(() => groups(page)).toHaveLength(6);
   }
-  await link.focus();
+});
+
+test('anywhere else on the heading folds the group and opens nothing', async ({ page }) => {
+  await openEpics(page, '/views?kind=task', [
+    row(65, 'epic', 'Synthetic fence epic', { status: 'active', category: 'home', lane: 'needs_flynn', needs_you: true, parent: 'FT-61' }),
+  ]);
+  const head = page.locator('[data-group="FT-65"]');
+  const fold = page.getByRole('button', { name: 'Synthetic fence epic (FT-65), 0 tickets' });
+  await expect(fold).toHaveAttribute('aria-expanded', 'true');
+  // the empty space before the count
+  const plain = page.locator('[data-group="FT-60"]');
+  const plainFold = page.getByRole('button', { name: 'Synthetic attic epic (FT-60), 0 tickets' });
+  const n = await plain.locator('.n').boundingBox();
+  await page.mouse.click(n!.x - 12, n!.y + n!.height / 2);
+  await expect(plainFold).toHaveAttribute('aria-expanded', 'false');
+  // mid-screen, clear of the floating New button
+  await head.evaluate((e) => e.scrollIntoView({ block: 'center' }));
+  let open = true;
+  const folded = async (what: string) => {
+    open = !open;
+    await expect(fold, what).toHaveAttribute('aria-expanded', String(open));
+    await expect(page, what).toHaveURL(/\/views\?kind=task$/);
+  };
+  // the middle of each part, by position: what a finger or a mouse hits there
+  for (const part of ['.chev', '.gname', '.gid', '.gneed', '.n']) {
+    const b = await head.locator(part).boundingBox();
+    expect(b, part).not.toBeNull();
+    await page.mouse.click(b!.x + b!.width / 2, b!.y + b!.height / 2);
+    await folded(part);
+  }
+  // the keyboard: Enter and Space on the button
+  await fold.focus();
   await page.keyboard.press('Enter');
-  await expect(page).toHaveURL(/\/i\/FT-60$/);
-  if (wide(page)) {
-    await expect(page.locator('[data-ticket-pane]')).toContainText('FT-60');
-    await expect(link).toHaveAttribute('aria-current', 'true');
-    // opening it did not fold it
-    await expect(page.locator('[data-group-empty="FT-60"]')).toBeVisible();
+  await folded('Enter');
+  await page.keyboard.press('Space');
+  await folded('Space');
+  // Tab goes on to the number
+  await page.keyboard.press('Tab');
+  await expect(page.locator('[data-epic="FT-65"]')).toBeFocused();
+});
+
+test('on a phone the number is a 44 px target beside the fold button, in a heading no taller than that', async ({ page }) => {
+  await openEpics(page);
+  const link = await page.locator('[data-epic="FT-60"]').boundingBox();
+  const fold = await page.locator('[data-group="FT-60"] .fold').boundingBox();
+  const head = await page.locator('[data-group="FT-60"]').boundingBox();
+  expect(link && fold && head).toBeTruthy();
+  // side by side: the number starts where the button ends
+  expect(link!.x).toBeGreaterThanOrEqual(fold!.x + fold!.width - 0.5);
+  if (wide(page)) return;
+  for (const b of [link!, fold!]) {
+    expect(b.width).toBeGreaterThanOrEqual(43.5);
+    expect(b.height).toBeGreaterThanOrEqual(43.5);
   }
-  await page.goBack();
-  await expect.poll(() => groups(page)).toHaveLength(6);
+  expect(head!.height).toBeLessThanOrEqual(46);
+});
+
+test('the number asks before a ticket being typed is lost', async ({ page }) => {
+  await openEpics(page);
+  if (await phoneKeepsSheet(page)) return;
+  await page.getByRole('button', { name: 'New ticket' }).click();
+  const subject = page.locator('[data-ticket-pane]').getByRole('textbox', { name: /^Subject/ });
+  await subject.fill('Synthetic half-typed ticket');
+  // folding a group loses nothing, so it does not ask
+  await page.getByRole('button', { name: 'Synthetic attic epic (FT-60), 0 tickets' }).click();
+  await expect(subject).toHaveValue('Synthetic half-typed ticket');
+  let asked = 0;
+  page.once('dialog', (d) => {
+    asked += 1;
+    void d.dismiss();
+  });
+  await page.locator('[data-epic="FT-60"]').click();
+  expect(asked).toBe(1);
+  await expect(page).toHaveURL(/new=1/);
+  await expect(subject).toHaveValue('Synthetic half-typed ticket');
 });
 
 for (const layout of ['table', 'timeline', 'board'] as const) {
