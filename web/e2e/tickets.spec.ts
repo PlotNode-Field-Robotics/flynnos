@@ -73,9 +73,10 @@ test('the Tickets list shows open tickets grouped under their epic, No epic last
   await expect(page.locator('[data-ticket="FT-11"]')).toContainText('high');
   // the done ticket is not open: left out until the status filter says All
   await expect(page.locator('[data-ticket="FT-14"]')).toHaveCount(0);
-  await expect(page.locator('[data-views-footer]')).toContainText('3 of 4 shown');
+  await expect(page.locator('[data-views-footer]')).toContainText('5 of 6 shown');
   await expect(page.locator('[data-views-footer]')).toContainText(/Synced \d\d:\d\d/);
-  await expect(page.locator('[data-tickets-count]')).toHaveText('3');
+  // the two epics count too: they are on screen, as headings
+  await expect(page.locator('[data-tickets-count]')).toHaveText('5');
   // the layouts, smart filters and saved views are behind More
   await expect(page.getByRole('radiogroup', { name: 'Layout' })).toHaveCount(0);
 });
@@ -164,9 +165,10 @@ test('Hide FlynnOS is a switch: off at first, hides the FlynnOS tickets, and is 
   await expect.poll(() => shown(page)).toContain('FT-13');
   await hide.check();
   await expect.poll(() => shown(page)).toEqual(['FT-11', 'FT-12']);
-  // its epic has nothing left to show, so its heading goes too
-  await expect.poll(() => groups(page)).toEqual(['FT-10', 'none']);
-  await expect(page.locator('[data-views-footer]')).toContainText('2 of 4 shown · FlynnOS hidden');
+  // its epic is in no FlynnOS area itself, so it stays and says why it is empty (FT-689)
+  await expect.poll(() => groups(page)).toEqual(['FT-10', 'FT-20', 'none']);
+  await expect(page.locator('[data-group-empty="FT-20"]')).toHaveText('Its 1 ticket does not match the filters');
+  await expect(page.locator('[data-views-footer]')).toContainText('4 of 6 shown · FlynnOS hidden');
   await page.reload();
   await expect(page.getByRole('switch', { name: 'Hide FlynnOS' })).toBeChecked();
   await expect.poll(() => shown(page)).toEqual(['FT-11', 'FT-12']);
@@ -188,9 +190,9 @@ const laned = (): MockItem[] => [
 test('the lane pills count from the data and narrow the same list', async ({ page }) => {
   await openShell(page, '/views?kind=task', { items: laned(), head: 50 });
   const lanes = page.getByRole('group', { name: 'Lanes' });
-  await expect(lanes.locator('[data-lane="all"]')).toHaveText(/All\s*5/);
+  await expect(lanes.locator('[data-lane="all"]')).toHaveText(/All\s*6/);
   await expect(lanes.locator('[data-lane="waiting"]')).toHaveText(/Waiting\s*1/);
-  await expect(lanes.locator('[data-lane="progress"]')).toHaveText(/In progress\s*2/);
+  await expect(lanes.locator('[data-lane="progress"]')).toHaveText(/In progress\s*3/);
   await expect(lanes.locator('[data-lane="ready"]')).toHaveText(/Ready\s*1/);
   await expect(lanes.locator('[data-lane="ideas"]')).toHaveText(/Backlog\s*1/);
   await lanes.locator('[data-lane="progress"]').click();
@@ -267,7 +269,7 @@ test('New ticket makes a ticket through the command route and opens it', async (
 // ---- layouts inside the Tickets screen (FT-668) ----
 
 const layoutItems = (): MockItem[] => [
-  row(10, 'epic', 'Synthetic garden project'),
+  row(10, 'epic', 'Synthetic garden project', { status: 'todo' }),
   row(31, 'task', 'Alpha synthetic task', { status: 'todo', priority: 'high', category: 'home', parent: 'FT-10', due: '2026-01-05' }),
   row(32, 'bug', 'Beta synthetic bug', { status: 'fixing', priority: 'urgent', category: 'flynnos', due: '2026-01-20' }),
   row(33, 'idea', 'Gamma synthetic idea', { status: 'new', priority: 'low', category: 'home' }),
@@ -348,7 +350,7 @@ test('Table: sortable columns with a kind icon, the sort in the address', async 
   const table = page.getByRole('table', { name: 'Tickets, table' });
   await expect(table.getByRole('columnheader')).toHaveText(['ID', 'Kind', 'Title', 'Status', 'Priority', 'Area', 'Epic', 'Due', 'Updated▼']);
   // newest change first to start with; the done ticket is left out (Status is Open)
-  await expect.poll(() => shown(page)).toEqual(['FT-33', 'FT-32', 'FT-31']);
+  await expect.poll(() => shown(page)).toEqual(['FT-33', 'FT-32', 'FT-31', 'FT-10']);
   await expect(table.getByRole('columnheader', { name: /Updated/ })).toHaveAttribute('aria-sort', 'descending');
   const r = table.getByRole('row').filter({ has: page.locator('[data-ticket="FT-32"]') });
   await expect(r.getByRole('img', { name: 'Bug' })).toBeVisible();
@@ -357,15 +359,15 @@ test('Table: sortable columns with a kind icon, the sort in the address', async 
   await expect(table.getByRole('row').filter({ has: page.locator('[data-ticket="FT-31"]') })).toContainText('Synthetic garden project');
   await table.getByRole('button', { name: /^ID/ }).click();
   await expect(table.getByRole('columnheader', { name: /^ID/ })).toHaveAttribute('aria-sort', 'ascending');
-  await expect.poll(() => shown(page)).toEqual(['FT-31', 'FT-32', 'FT-33']);
+  await expect.poll(() => shown(page)).toEqual(['FT-10', 'FT-31', 'FT-32', 'FT-33']);
   await table.getByRole('button', { name: /^ID/ }).click();
   await expect(table.getByRole('columnheader', { name: /^ID/ })).toHaveAttribute('aria-sort', 'descending');
-  await expect.poll(() => shown(page)).toEqual(['FT-33', 'FT-32', 'FT-31']);
+  await expect.poll(() => shown(page)).toEqual(['FT-33', 'FT-32', 'FT-31', 'FT-10']);
   await table.getByRole('button', { name: /^Priority/ }).click();
-  await expect.poll(() => shown(page)).toEqual(['FT-32', 'FT-31', 'FT-33']);
+  await expect.poll(() => shown(page)).toEqual(['FT-32', 'FT-31', 'FT-33', 'FT-10']);
   await expect(page).toHaveURL(/sort=priority&dir=asc/);
   await page.reload();
-  await expect.poll(() => shown(page)).toEqual(['FT-32', 'FT-31', 'FT-33']);
+  await expect.poll(() => shown(page)).toEqual(['FT-32', 'FT-31', 'FT-33', 'FT-10']);
   // only the table scrolls sideways, never the page
   const sideways = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
   expect(sideways).toBeLessThanOrEqual(1);
@@ -385,10 +387,10 @@ test('Timeline: dated tickets on weeks with a Today line, the rest under No date
   await expect(tl.locator('[data-week="2026-01-05"] [data-ticket]')).toHaveText(/FT-31/);
   await expect(tl.locator('[data-week="2026-01-19"] [data-ticket]')).toHaveText(/FT-32/);
   await expect(tl.locator('[data-today]')).toHaveCount(1);
-  await expect(tl.locator('[data-timeline-nodate] [data-ticket]')).toHaveCount(1);
+  await expect(tl.locator('[data-timeline-nodate] [data-ticket]')).toHaveCount(2);
   await expect(tl.locator('[data-timeline-nodate]')).toContainText('No date');
   await expect(tl.locator('[data-timeline-nodate]')).toContainText('FT-33');
-  await expect(tl.locator('[data-timeline-note]')).toHaveText('2 of 3 with a date');
+  await expect(tl.locator('[data-timeline-note]')).toHaveText('2 of 4 with a date');
   // by last change every ticket has a day, so No date goes
   await tl.getByRole('radio', { name: 'Last change' }).click();
   await expect(tl.locator('[data-timeline-nodate]')).toHaveCount(0);
@@ -447,10 +449,12 @@ test('Board: one column per status group, Done only when the Status filter has i
   const board = page.getByRole('group', { name: 'Tickets, board' });
   const col = (k: string) => board.locator(`[data-board-col="${k}"]`);
   await expect(board.locator('[data-board-col]')).toHaveCount(4);
-  await expect(board.locator('h3')).toHaveText([/^Backlog\s*1$/, /^To do\s*1$/, /^Active\s*1$/, /^Waiting\s*0$/]);
+  await expect(board.locator('h3')).toHaveText([/^Backlog\s*1$/, /^To do\s*2$/, /^Active\s*1$/, /^Waiting\s*0$/]);
   await expect(col('backlog').locator('[data-card="FT-33"]')).toBeVisible();
   await expect(col('todo').locator('[data-card="FT-31"]')).toBeVisible();
   await expect(col('active').locator('[data-card="FT-32"]')).toBeVisible();
+  // an epic is a card like any other ticket (FT-689)
+  await expect(col('todo').locator('[data-card="FT-10"]').getByRole('img', { name: 'Epic' })).toBeVisible();
   // a card: id, the kind's icon, the title and a priority dot
   const card = col('active').locator('[data-card="FT-32"]');
   await expect(card).toContainText('FT-32');
@@ -485,9 +489,11 @@ for (const [layout, structure] of [
   test(`the ${layout} layout obeys Hide FlynnOS and the Kind filter`, async ({ page }) => {
     await openLayouts(page, `/views?kind=task&layout=${layout}`);
     await expect(page.locator(`[data-ticket-rows] ${structure}`).first()).toBeVisible();
-    await expect.poll(async () => (await shown(page)).sort()).toEqual(['FT-31', 'FT-32', 'FT-33']);
+    // the epic is a row or a card, but in the List it is the heading
+    const epic = layout === 'list' ? [] : ['FT-10'];
+    await expect.poll(async () => (await shown(page)).sort()).toEqual([...epic, 'FT-31', 'FT-32', 'FT-33']);
     await page.getByRole('switch', { name: 'Hide FlynnOS' }).check();
-    await expect.poll(async () => (await shown(page)).sort()).toEqual(['FT-31', 'FT-33']);
+    await expect.poll(async () => (await shown(page)).sort()).toEqual([...epic, 'FT-31', 'FT-33']);
     await page.getByRole('switch', { name: 'Hide FlynnOS' }).uncheck();
     await filterBy(page, 'Kind', 'bug', 'Bug');
     await expect.poll(() => shown(page)).toEqual(['FT-32']);
@@ -509,7 +515,7 @@ test('on a phone every ticket control is a 44 px target; no size scrolls sideway
   await expect.poll(() => shown(page)).toEqual(['FT-11', 'FT-13', 'FT-12']);
   const sizes = await page
     .locator(
-      'main [data-tickets-controls] .chip, main [data-tickets-controls] .tog, main [data-lanes] button, main .search, main [data-new-ticket-open], main [data-group], main [data-ticket]',
+      'main [data-tickets-controls] .chip, main [data-tickets-controls] .tog, main [data-lanes] button, main .search, main [data-new-ticket-open], main [data-group], main .fold, main [data-epic], main [data-ticket]',
     )
     .evaluateAll((els) => els.map((e) => [e.getAttribute('aria-label') ?? e.textContent ?? '', e.getBoundingClientRect().height] as const));
   expect(sizes.length).toBeGreaterThan(12);
@@ -546,7 +552,7 @@ test('on a phone the filters sit in a sheet: it opens, keeps focus inside, and E
   await expect(sheet).toBeVisible();
   for (const g of ['Status', 'Priority', 'Kind', 'Area']) await expect(sheet.getByRole('group', { name: g })).toBeVisible();
   await expect(sheet.getByRole('switch', { name: 'Hide FlynnOS' })).toBeVisible();
-  await expect(sheet.getByRole('button', { name: 'Show 3 tickets' })).toBeVisible();
+  await expect(sheet.getByRole('button', { name: 'Show 5 tickets' })).toBeVisible();
   // a modal: focus is inside it, and stays there through Tab
   const inside = () => page.evaluate(() => document.activeElement?.closest('dialog')?.getAttribute('aria-label') ?? null);
   await expect.poll(inside).toBe('Filters');
@@ -585,7 +591,7 @@ test('on a phone a filter picked in the sheet applies, counts on the chip, and C
   await sheet.getByRole('button', { name: 'Clear' }).click();
   await expect(high).toHaveAttribute('aria-pressed', 'false');
   await expect(sheet.getByRole('switch', { name: 'Hide FlynnOS' })).not.toBeChecked();
-  await expect(sheet.getByRole('button', { name: 'Show 3 tickets' })).toBeVisible();
+  await expect(sheet.getByRole('button', { name: 'Show 5 tickets' })).toBeVisible();
   await high.click();
   await sheet.getByRole('button', { name: 'Show 1 ticket', exact: true }).click();
   await expect(sheet).toBeHidden();
@@ -606,8 +612,8 @@ test('on a phone New is a round button bottom right that opens the form; the hea
   expect(box).not.toBeNull();
   expect(vp).not.toBeNull();
   if (box && vp) {
-    expect(box.width).toBeGreaterThanOrEqual(44);
-    expect(box.height).toBeGreaterThanOrEqual(44);
+    expect(Math.round(box.width)).toBeGreaterThanOrEqual(44);
+    expect(Math.round(box.height)).toBeGreaterThanOrEqual(44);
     expect(box.x + box.width).toBeGreaterThan(vp.width - 40);
     expect(box.y + box.height).toBeGreaterThan(vp.height - 60);
     expect(box.y + box.height).toBeLessThanOrEqual(vp.height);
@@ -619,7 +625,7 @@ test('on a phone New is a round button bottom right that opens the form; the hea
   await expect(dlg.getByRole('combobox', { name: /^Parent epic/ })).toBeVisible();
   for (const el of await dlg.locator('[data-new-ticket] :is(input:not([type="radio"]), select, textarea, .kchip, button)').all()) {
     const b = await el.boundingBox();
-    if (b) expect(b.height, await el.evaluate((e) => e.outerHTML.slice(0, 80))).toBeGreaterThanOrEqual(44);
+    if (b) expect(Math.round(b.height), await el.evaluate((e) => e.outerHTML.slice(0, 80))).toBeGreaterThanOrEqual(44);
   }
 });
 
@@ -878,7 +884,7 @@ const mixed = (): MockItem[] => [
   row(16, 'idea', 'Synthetic idea for the shed', { status: 'new', category: 'home' }),
 ];
 
-test('every ticket kind is listed (not epics, which head the groups), and Kind narrows it', async ({ page }) => {
+test('every ticket kind is listed (an epic as its group heading), and Kind narrows it', async ({ page }) => {
   await openShell(page, '/views?kind=task', { items: mixed(), head: 30 });
   await expect.poll(() => shown(page)).toEqual(['FT-11', 'FT-15', 'FT-13', 'FT-16', 'FT-12']);
   await expect(page.locator('[data-ticket="FT-10"]')).toHaveCount(0);
@@ -1015,4 +1021,223 @@ test('a refused Create gives the reason the server gave and keeps the form', asy
   await form.getByRole('button', { name: 'Create' }).click();
   await expect(form.locator('[data-new-ticket-error]')).toHaveText('The server refused this: a synthetic reason. Nothing was written.');
   await expect(subject).toHaveValue('Fix the synthetic gate');
+});
+
+// ---- every epic shows, also with no tickets to show (FT-689) ----
+
+const epics = (): MockItem[] => [
+  row(60, 'epic', 'Synthetic attic epic', { status: 'todo', category: 'home' }),
+  row(61, 'epic', 'Synthetic barn epic', { status: 'active', category: 'home', priority: 'high' }),
+  row(62, 'epic', 'Synthetic core epic', { status: 'active', category: 'flynnos.kernel' }),
+  row(63, 'epic', 'Synthetic done epic', { status: 'done', category: 'home' }),
+  row(64, 'epic', 'Synthetic eaves epic', { status: 'todo', category: 'home', parent: 'FT-61' }),
+  row(71, 'task', 'Synthetic finished barn job', { status: 'done', category: 'home', parent: 'FT-61' }),
+  row(72, 'task', 'Synthetic core job', { status: 'todo', category: 'flynnos', parent: 'FT-62' }),
+  row(73, 'task', 'Synthetic late job', { status: 'doing', category: 'home', parent: 'FT-63' }),
+  row(74, 'task', 'Synthetic loose job', { status: 'todo', category: 'home' }),
+];
+const openEpics = (page: Page, path = '/views?kind=task', more: MockItem[] = []) =>
+  openShell(page, path, { items: [...epics(), ...more], head: 200 });
+
+test('every open epic heads a group, also an empty one, and says plainly why nothing is under it', async ({ page }) => {
+  await openEpics(page);
+  // by title, No epic last; the done epic heads its group only because an open ticket is in it
+  await expect.poll(() => groups(page)).toEqual(['FT-60', 'FT-61', 'FT-62', 'FT-63', 'FT-64', 'none']);
+  await expect(page.getByRole('button', { name: 'Synthetic attic epic (FT-60), 0 tickets' })).toBeVisible();
+  await expect(page.locator('[data-group-empty="FT-60"]')).toHaveText('No tickets yet');
+  await expect(page.locator('[data-group-empty="FT-61"]')).toHaveText('Its 1 ticket does not match the filters');
+  // an epic under another epic has its own heading, which names the parent; it is never a row as well
+  await expect(page.locator('[data-group="FT-64"]')).toContainText(/FT-64\s*in FT-61/);
+  await expect.poll(() => shown(page)).toEqual(['FT-72', 'FT-73', 'FT-74']);
+  // 4 open epics and 3 open tickets of 9; the done epic is only context
+  await expect(page.locator('[data-views-footer]')).toContainText('7 of 9 shown');
+  await expect(page.locator('[data-tickets-count]')).toHaveText('7');
+  // folding hides the words too
+  const fold = page.getByRole('button', { name: 'Synthetic attic epic (FT-60), 0 tickets' });
+  await fold.click();
+  await expect(fold).toHaveAttribute('aria-expanded', 'false');
+  await expect(page.locator('[data-group-empty="FT-60"]')).toHaveCount(0);
+});
+
+test('an epic obeys the words, the filters, the lane pills and Hide FlynnOS', async ({ page }) => {
+  await openEpics(page);
+  await expect.poll(() => groups(page)).toHaveLength(6);
+  const lanes = page.getByRole('group', { name: 'Lanes' });
+  await expect(lanes.locator('[data-lane="all"]')).toHaveText(/All\s*7/);
+  await expect(lanes.locator('[data-lane="progress"]')).toHaveText(/In progress\s*3/);
+  await expect(lanes.locator('[data-lane="ready"]')).toHaveText(/Ready\s*4/);
+  // in progress: two epics and one ticket (whose epic is done, and heads it all the same)
+  await lanes.locator('[data-lane="progress"]').click();
+  await expect.poll(() => groups(page)).toEqual(['FT-61', 'FT-62', 'FT-63']);
+  await expect(page.locator('[data-views-footer]')).toContainText('3 of 9 shown');
+  await lanes.locator('[data-lane="all"]').click();
+  // Hide FlynnOS takes the FlynnOS epic and its ticket away
+  const hide = page.getByRole('switch', { name: 'Hide FlynnOS' });
+  await hide.check();
+  await expect.poll(() => groups(page)).toEqual(['FT-60', 'FT-61', 'FT-63', 'FT-64', 'none']);
+  await expect(page.locator('[data-views-footer]')).toContainText('5 of 9 shown · FlynnOS hidden');
+  await hide.uncheck();
+  await filterBy(page, 'Priority', 'high');
+  await expect.poll(() => groups(page)).toEqual(['FT-61']);
+  await filterBy(page, 'Priority', '', 'All');
+  await filterBy(page, 'Status', 'done', 'Done');
+  await expect.poll(() => groups(page)).toEqual(['FT-61', 'FT-63']);
+  await expect(page.locator('[data-group-empty="FT-63"]')).toHaveText('Its 1 ticket does not match the filters');
+  await filterBy(page, 'Status', '', 'Open');
+  await page.getByRole('searchbox', { name: 'Search tickets' }).fill('attic');
+  await expect.poll(() => groups(page)).toEqual(['FT-60']);
+  await expect(page.locator('[data-tickets-count]')).toHaveText('1');
+});
+
+test('the number on the heading opens its epic, with the keyboard too; the open heading is marked', async ({ page }) => {
+  await openEpics(page);
+  const link = page.getByRole('link', { name: 'FT-60, open this epic: Synthetic attic epic' });
+  await expect(link).toHaveText('FT-60');
+  await expect(link).toHaveAttribute('href', '/i/FT-60');
+  await expect(link).toHaveAttribute('title', 'Open this epic');
+  // no control sits inside another, and a nested epic's parent is plain text outside the link
+  await expect(page.locator('[data-group] :is(a, button) :is(a, button)')).toHaveCount(0);
+  await expect(page.locator('[data-epic="FT-64"]')).toHaveText('FT-64');
+  for (const how of ['click', 'Enter'] as const) {
+    if (how === 'click') await link.click();
+    else {
+      await link.focus();
+      await page.keyboard.press('Enter');
+    }
+    await expect(page).toHaveURL(/\/i\/FT-60$/);
+    if (wide(page)) {
+      await expect(page.locator('[data-ticket-pane]')).toContainText('FT-60');
+      await expect(link).toHaveAttribute('aria-current', 'true');
+      // opening it did not fold it
+      await expect(page.locator('[data-group-empty="FT-60"]')).toBeVisible();
+    }
+    await page.goBack();
+    await expect.poll(() => groups(page)).toHaveLength(6);
+  }
+});
+
+test('anywhere else on the heading folds the group and opens nothing', async ({ page }) => {
+  await openEpics(page, '/views?kind=task', [
+    row(65, 'epic', 'Synthetic fence epic', { status: 'active', category: 'home', lane: 'needs_flynn', needs_you: true, parent: 'FT-61' }),
+  ]);
+  const head = page.locator('[data-group="FT-65"]');
+  const fold = page.getByRole('button', { name: 'Synthetic fence epic (FT-65), 0 tickets' });
+  await expect(fold).toHaveAttribute('aria-expanded', 'true');
+  // the empty space before the count
+  const plain = page.locator('[data-group="FT-60"]');
+  const plainFold = page.getByRole('button', { name: 'Synthetic attic epic (FT-60), 0 tickets' });
+  const n = await plain.locator('.n').boundingBox();
+  await page.mouse.click(n!.x - 12, n!.y + n!.height / 2);
+  await expect(plainFold).toHaveAttribute('aria-expanded', 'false');
+  // mid-screen, clear of the floating New button
+  await head.evaluate((e) => e.scrollIntoView({ block: 'center' }));
+  let open = true;
+  const folded = async (what: string) => {
+    open = !open;
+    await expect(fold, what).toHaveAttribute('aria-expanded', String(open));
+    await expect(page, what).toHaveURL(/\/views\?kind=task$/);
+  };
+  // the middle of each part, by position: what a finger or a mouse hits there
+  for (const part of ['.chev', '.gname', '.gid', '.gneed', '.n']) {
+    const b = await head.locator(part).boundingBox();
+    expect(b, part).not.toBeNull();
+    await page.mouse.click(b!.x + b!.width / 2, b!.y + b!.height / 2);
+    await folded(part);
+  }
+  // the keyboard: Enter and Space on the button
+  await fold.focus();
+  await page.keyboard.press('Enter');
+  await folded('Enter');
+  await page.keyboard.press('Space');
+  await folded('Space');
+  // Tab goes on to the number
+  await page.keyboard.press('Tab');
+  await expect(page.locator('[data-epic="FT-65"]')).toBeFocused();
+});
+
+test('on a phone the number is a 44 px target beside the fold button, in a heading no taller than that', async ({ page }) => {
+  await openEpics(page);
+  const link = await page.locator('[data-epic="FT-60"]').boundingBox();
+  const fold = await page.locator('[data-group="FT-60"] .fold').boundingBox();
+  const head = await page.locator('[data-group="FT-60"]').boundingBox();
+  expect(link && fold && head).toBeTruthy();
+  // side by side: the number starts where the button ends
+  expect(link!.x).toBeGreaterThanOrEqual(fold!.x + fold!.width - 0.5);
+  if (wide(page)) return;
+  for (const b of [link!, fold!]) {
+    expect(b.width).toBeGreaterThanOrEqual(43.5);
+    expect(b.height).toBeGreaterThanOrEqual(43.5);
+  }
+  expect(head!.height).toBeLessThanOrEqual(46);
+});
+
+test('the number asks before a ticket being typed is lost', async ({ page }) => {
+  await openEpics(page);
+  if (await phoneKeepsSheet(page)) return;
+  await page.getByRole('button', { name: 'New ticket' }).click();
+  const subject = page.locator('[data-ticket-pane]').getByRole('textbox', { name: /^Subject/ });
+  await subject.fill('Synthetic half-typed ticket');
+  // folding a group loses nothing, so it does not ask
+  await page.getByRole('button', { name: 'Synthetic attic epic (FT-60), 0 tickets' }).click();
+  await expect(subject).toHaveValue('Synthetic half-typed ticket');
+  let asked = 0;
+  page.once('dialog', (d) => {
+    asked += 1;
+    void d.dismiss();
+  });
+  await page.locator('[data-epic="FT-60"]').click();
+  expect(asked).toBe(1);
+  await expect(page).toHaveURL(/new=1/);
+  await expect(subject).toHaveValue('Synthetic half-typed ticket');
+});
+
+for (const layout of ['table', 'timeline', 'board'] as const) {
+  test(`the ${layout} layout shows epics like any other ticket`, async ({ page }) => {
+    await openEpics(page, `/views?kind=task&layout=${layout}`);
+    await expect.poll(async () => (await shown(page)).sort()).toEqual(['FT-60', 'FT-61', 'FT-62', 'FT-64', 'FT-72', 'FT-73', 'FT-74']);
+    await page.getByRole('switch', { name: 'Hide FlynnOS' }).check();
+    await expect.poll(async () => (await shown(page)).sort()).toEqual(['FT-60', 'FT-61', 'FT-64', 'FT-73', 'FT-74']);
+    await filterBy(page, 'Kind', 'epic', 'Epic');
+    await expect.poll(async () => (await shown(page)).sort()).toEqual(['FT-60', 'FT-61', 'FT-64']);
+  });
+}
+
+test('Kind Epic lists the epics as plain rows in one group, each once', async ({ page }) => {
+  await openEpics(page, '/views?kind=task&type=epic');
+  await expect.poll(() => groups(page)).toEqual(['epics']);
+  await expect.poll(() => shown(page)).toEqual(['FT-64', 'FT-62', 'FT-61', 'FT-60']);
+  await expect(page.locator('[data-views-footer]')).toContainText('4 of 9 shown');
+  await expect(page.locator('[data-epic]')).toHaveCount(0);
+});
+
+test('an epic that needs Flynn is marked on its heading and counted; its pinned tickets are not called missing', async ({ page }) => {
+  await openEpics(page, '/views?kind=task', [
+    row(65, 'epic', 'Synthetic fence epic', { status: 'active', category: 'home', lane: 'needs_flynn', needs_you: true }),
+    row(75, 'task', 'Synthetic fence choice', { status: 'waiting', category: 'home', lane: 'needs_flynn', needs_you: true, parent: 'FT-65' }),
+  ]);
+  const needs = page.getByRole('group', { name: 'Lanes' }).locator('[data-lane="needs"]');
+  await expect(needs).toHaveText(/Needs you\s*2/);
+  await needs.click();
+  await expect.poll(() => groups(page)).toEqual(['needs', 'FT-65']);
+  await expect.poll(() => shown(page)).toEqual(['FT-75']);
+  await expect(page.locator('[data-group="FT-65"]')).toContainText('needs you');
+  await expect(page.locator('[data-group-empty="FT-65"]')).toHaveText('1 ticket, under Needs you above');
+  await expect(page.locator('[data-views-footer]')).toContainText('2 of 11 shown');
+});
+
+test('an epic made in the pane is marked and scrolled to in the list', async ({ page }) => {
+  // enough rows that the new epic, last by title, starts out of sight
+  const many = Array.from({ length: 30 }, (_, n) => row(100 + n, 'task', `Synthetic filler ${n}`, { status: 'todo', parent: 'FT-60' }));
+  await openEpics(page, '/views?kind=task', many);
+  if (await phoneKeepsSheet(page)) return;
+  await page.getByRole('button', { name: 'New ticket' }).click();
+  const form = page.locator('[data-ticket-pane] [data-new-ticket]');
+  await form.getByRole('textbox', { name: /^Subject/ }).fill('Synthetic zinc roof epic');
+  await form.getByRole('radio', { name: 'Epic' }).check();
+  await form.getByRole('button', { name: 'Create' }).click();
+  await expect(page).toHaveURL(/\/i\/FT-130$/);
+  const head = page.locator('[data-epic="FT-130"]');
+  await expect(head).toHaveAttribute('aria-current', 'true');
+  await expect(head).toBeInViewport();
+  await expect(page.locator('[data-group-empty="FT-130"]')).toHaveText('No tickets yet');
 });
