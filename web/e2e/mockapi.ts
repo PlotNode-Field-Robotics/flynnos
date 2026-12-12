@@ -670,6 +670,39 @@ export function newState(over: Partial<MockState> = {}): MockState {
           { seq: 11, t: T0, by: 'claude', prov: 'agent', what: 'created', fields: [], why: [] },
         ],
       },
+      // an agent run (FT-658): Flynn, then four entries in a row by claude
+      // (three comments and a status change), then Flynn again, then one
+      // comment by desk-a that shows on its own
+      'FT-26': {
+        id: 'FT-26',
+        kind: 'task',
+        v: 'v:2',
+        title: 'Synthetic pump: check the float switch',
+        created: T0,
+        updated: T0 + 3_000_000,
+        closed: null,
+        provenance: { by: 'flynn', prov: 'flynn' },
+        fields: [
+          { name: 'subject', type: 'text', value: 'Synthetic pump: check the float switch', prov: 'flynn' },
+          { name: 'status', type: 'enum', value: 'doing', prov: 'agent' },
+        ],
+        parent: null,
+        children: [],
+        links: [],
+        attachments: [],
+        comments: [
+          { no: 1, t: T0 + 60_000, by: 'flynn', prov: 'flynn', body: 'The synthetic pump hums but does not start.' },
+          { no: 2, t: T0 + 120_000, by: 'claude', prov: 'agent', body: 'Reading the synthetic wiring sheet.' },
+          { no: 3, t: T0 + 300_000, by: 'claude', prov: 'agent', body: 'The synthetic float switch reads open.' },
+          { no: 4, t: T0 + 1_200_000, by: 'claude', prov: 'agent', body: 'Ordered a synthetic spare switch.' },
+          { no: 5, t: T0 + 1_800_000, by: 'flynn', prov: 'flynn', body: 'Fitted the synthetic spare.' },
+          { no: 6, t: T0 + 3_000_000, by: 'desk-a', prov: 'agent', body: 'Synthetic pump runs again.' },
+        ],
+        history: [
+          { seq: 21, t: T0 + 600_000, by: 'claude', prov: 'agent', what: 'changed', fields: ['status'], why: [] },
+          { seq: 20, t: T0, by: 'flynn', prov: 'flynn', what: 'created', fields: [], why: [] },
+        ],
+      },
       'FT-5': {
         id: 'FT-5',
         kind: 'idea',

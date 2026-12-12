@@ -493,6 +493,43 @@ test("activity lists comments oldest first, Flynn's tinted, with status changes 
   await expect(page.getByRole('tabpanel').locator('[data-rel="parent"]')).toContainText('Synthetic upkeep');
 });
 
+test('a run of agent entries folds into one line that opens on click or Enter; Flynn never folds', async ({ page }) => {
+  await openShell(page, '/i/FT-26');
+  const area = itemArea(page);
+  await expect(area.getByRole('tab', { name: 'Activity 7' })).toHaveAttribute('aria-selected', 'true');
+  const run = area.getByTestId('agent-run');
+  await expect(run).toHaveCount(1);
+  const line = run.getByRole('button');
+  await expect(line).toContainText('claude · 4 updates');
+  await expect(line).toHaveAttribute('aria-expanded', 'false');
+  // folded: Flynn's two comments and the single desk-a comment show; claude's run does not
+  const comments = area.getByTestId('comment');
+  await expect(comments).toHaveCount(3);
+  await expect(comments.nth(0)).toHaveClass(/owner/);
+  await expect(comments.nth(1)).toHaveClass(/owner/);
+  await expect(comments.nth(2)).toContainText('Synthetic pump runs again.');
+  await expect(area.getByTestId('status-change')).toHaveCount(0);
+  // a click opens it, in order, inside the run
+  await line.click();
+  await expect(line).toHaveAttribute('aria-expanded', 'true');
+  await expect(run.getByTestId('comment')).toHaveCount(3);
+  await expect(run.getByTestId('status-change')).toHaveCount(1);
+  await expect(run.getByTestId('comment').nth(2)).toContainText('Ordered a synthetic spare switch.');
+  // Enter closes it again
+  await line.focus();
+  await page.keyboard.press('Enter');
+  await expect(line).toHaveAttribute('aria-expanded', 'false');
+  await expect(area.getByTestId('comment')).toHaveCount(3);
+});
+
+test('the newest agent run stays open when it is the last thing on the page', async ({ page }) => {
+  await openShell(page, '/i/FT-25');
+  const line = itemArea(page).getByTestId('agent-run').getByRole('button');
+  await expect(line).toContainText('claude · 2 updates');
+  await expect(line).toHaveAttribute('aria-expanded', 'true');
+  await expect(itemArea(page).getByTestId('comment').nth(1)).toContainText('Read the synthetic packs again.');
+});
+
 test('the title wraps in full, and the comment box sits at the bottom of the screen', async ({ page }) => {
   await openShell(page, '/i/FT-25');
   const h1 = page.getByRole('heading', { level: 1, name: 'Synthetic battery setup: pair locally or keep cloud polling' });
