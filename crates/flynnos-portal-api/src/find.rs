@@ -40,18 +40,19 @@
 //! is then a full listing and the client drops its copy first.
 //!
 //! A row is `{"id","kind","title","status","tags","updated","v","category",
-//! "priority","parent","category_label","area_label","lane","needs_you"}`
-//! (the last seven when the item has them; `parent` is the parent's display
+//! "priority","parent","category_label","area_label","lane","needs_you","due",
+//! "start","planned"}` (the last ten when the item has them; `parent` is the parent's display
 //! id, so the Tickets list can group by project; `category_label` and
 //! `area_label` are the display labels of the category records for the
 //! category and, for a second-level one, its area; `lane` is the ticket lane
 //! the server works out; `needs_you` is `true` only when an open ticket waits on
-//! the owner, and the free text of `waiting_on` is never sent), or
+//! the owner, and the free text of `waiting_on` is never sent; `due`, `start`
+//! and `planned` are the ticket's dates as stored, e.g. `2026-12-08`), or
 //! `{"id","gone":true}` for an item voided since `since`. Only those fields
 //! are ever sent, whatever the item holds. A field a kind marks sensitive is
 //! never used for any of them (a sensitive `status` or `waiting_on` means no
 //! `lane` and no `needs_you`; a sensitive category `code` or `label` means no
-//! label).
+//! label; a sensitive date is not sent).
 //!
 //! A delta also brings a ticket whose own record did not change but whose
 //! derived fields did: one whose `blocks` link was added or removed, or whose
@@ -171,6 +172,14 @@ pub struct IndexRow {
     /// free text of `waiting_on` is never sent.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub needs_you: bool,
+    /// The ticket's due, start and planned dates as stored (`2026-12-08`),
+    /// when set and not sensitive in its kind (FT-674).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub due: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub planned: Option<String>,
 }
 
 /// What the route asks the source for.

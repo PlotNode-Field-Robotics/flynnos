@@ -158,8 +158,7 @@ export function statusFor(kind: string, group: StatusGroup): string | null {
 
 /** The day a ticket is placed on: its due day, else a planned or start day when the row carries one. */
 export function ticketDate(i: IndexItem): string | null {
-  const o = i as unknown as Record<string, unknown>;
-  for (const v of [dueOf(i), o.planned, o.start]) {
+  for (const v of [dueOf(i), i.planned, i.start]) {
     if (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}/.test(v)) return v.slice(0, 10);
   }
   return null;

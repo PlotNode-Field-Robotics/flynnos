@@ -8,7 +8,7 @@
   import type { IndexItem } from './localIndex.svelte';
   import { itemHref, openItem } from './router.svelte';
   import { TABLE_COLUMNS, type TableColumn, type TableSort } from './ticketLayouts';
-  import { areaOf, dueOf, dueText, statusGroup, statusWord } from './tickets';
+  import { areaOf, dueOf, dueSoon, dueText, statusGroup, statusWord } from './tickets';
 
   interface Props {
     rows: readonly IndexItem[];
@@ -20,8 +20,10 @@
     openId: string | null;
     /** Fill the height it is given (the split's list pane); otherwise it is held to most of the window. */
     fill?: boolean;
+    /** Today (`2026-12-11`): a due date within three days, or past, is amber. */
+    today?: string;
   }
-  let { rows, sort, onsort, epicTitle, openId, fill = false }: Props = $props();
+  let { rows, sort, onsort, epicTitle, openId, fill = false, today = '' }: Props = $props();
 
   const SHORT = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric' });
   const updatedText = (ms: number | null) => (ms === null ? '' : SHORT.format(ms));
@@ -59,7 +61,9 @@
           <td class="c-priority">{#if i.priority && i.priority !== 'none'}<span class="pr p-{i.priority}">{i.priority}</span>{/if}</td>
           <td class="c-area">{areaOf(i)}</td>
           <td class="c-epic">{i.parent ? epicTitle(i.parent) : ''}</td>
-          <td class="c-due">{due ? dueText(due) : ''}</td>
+          <td class="c-due" class:soon={due !== null && group !== 'done' && group !== 'canceled' && dueSoon(due, today)} data-due={due ?? undefined}
+            >{due ? dueText(due) : ''}</td
+          >
           <td class="c-updated">{updatedText(i.updated)}</td>
         </tr>
       {/each}
@@ -167,6 +171,10 @@
   .c-due,
   .c-updated {
     font-family: var(--font-mono);
+  }
+
+  .c-due.soon {
+    color: var(--needs);
   }
 
   .st {

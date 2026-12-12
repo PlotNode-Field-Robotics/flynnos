@@ -320,6 +320,18 @@ export function areaGroups(codes: string[], items: IndexItem[], labels: Map<stri
 
 const SHORT_DAY = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
 
+/**
+ * Is a due date (`2026-12-13`) close: overdue, or within three days of
+ * `today` (`2026-12-11`)? The list and table show such a date in amber.
+ */
+export function dueSoon(due: string, today: string): boolean {
+  const d = /^(\d{4})-(\d{2})-(\d{2})/.exec(due);
+  const t = /^(\d{4})-(\d{2})-(\d{2})/.exec(today);
+  if (!d || !t) return false;
+  const at = (m: RegExpExecArray) => Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  return at(d) - at(t) <= 3 * 86_400_000;
+}
+
 /** A due date (`2026-12-13`) as "Dec 13"; anything else as it came. */
 export function dueText(due: string): string {
   const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(due);

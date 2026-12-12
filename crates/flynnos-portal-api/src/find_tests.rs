@@ -33,6 +33,9 @@ fn row(n: u64, title: &str) -> IndexRow {
         area_label: None,
         lane: None,
         needs_you: false,
+        due: None,
+        start: None,
+        planned: None,
     }
 }
 
@@ -54,6 +57,9 @@ fn gone(n: u64) -> IndexRow {
         area_label: None,
         lane: None,
         needs_you: false,
+        due: None,
+        start: None,
+        planned: None,
     }
 }
 

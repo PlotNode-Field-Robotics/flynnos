@@ -5,7 +5,8 @@
 //!   from the id, the kind, one title field, `status`, `tags`, the last
 //!   change time and the version, the category, priority and parent, the
 //!   category's display labels (from the category records), the ticket lane
-//!   and a `needs_you` flag (FT-654), and from nothing else. A field the kind
+//!   and a `needs_you` flag (FT-654), the `due`, `start` and `planned` dates
+//!   (FT-674), and from nothing else. A field the kind
 //!   marks sensitive is never the title, the status or a tag, and a kind the
 //!   schema does not know gets no field at all.
 //! * [`refusal_reply`]: how a refused plan reaches the page. A stale
@@ -35,6 +36,9 @@ const MAX_TAG_CHARS: usize = 40;
 /// The longest category and priority an index row carries.
 const MAX_CATEGORY_CHARS: usize = 81;
 const MAX_PRIORITY_CHARS: usize = 16;
+/// The longest date (`due`, `start`, `planned`) an index row carries: a day
+/// (`2026-12-08`) or a day and time as stored.
+const MAX_DATE_CHARS: usize = 40;
 /// The longest category label an index row carries.
 const MAX_LABEL_CHARS: usize = 80;
 /// Kinds that never go into the browser index. People records are the
@@ -79,7 +83,7 @@ where
 /// sensitive (or anything else the rows depend on) changes it.
 pub fn model_fingerprint(schema: &dyn flynnos_items::Schema) -> String {
     let mut t = format!(
-        "index/3|{}|hidden:{}",
+        "index/4|{}|hidden:{}",
         schema.name(),
         HIDDEN_KINDS.join(",")
     );
@@ -93,6 +97,9 @@ pub fn model_fingerprint(schema: &dyn flynnos_items::Schema) -> String {
             "waiting_on",
             "code",
             "label",
+            "due",
+            "start",
+            "planned",
         ]) {
             let c = match k.field(f) {
                 None => '-',
@@ -141,6 +148,9 @@ fn gone_row(n: u64) -> IndexRow {
         area_label: None,
         lane: None,
         needs_you: false,
+        due: None,
+        start: None,
+        planned: None,
     }
 }
 
@@ -168,6 +178,9 @@ pub fn row_of(spec: Option<&KindSpec>, n: u64, it: &ItemState) -> IndexRow {
         area_label: None,
         lane: None,
         needs_you: false,
+        due: None,
+        start: None,
+        planned: None,
     };
     let Some(spec) = spec else { return row };
     row.category = plain_str(spec, it, "category").map(|s| clip(s, MAX_CATEGORY_CHARS));
@@ -177,6 +190,10 @@ pub fn row_of(spec: Option<&KindSpec>, n: u64, it: &ItemState) -> IndexRow {
         .find_map(|f| plain_str(spec, it, f))
         .map(|t| clip(t, MAX_TITLE_CHARS));
     row.status = plain_str(spec, it, "status").map(|s| clip(s, MAX_TAG_CHARS));
+    let date = |f: &str| plain_str(spec, it, f).map(|s| clip(s, MAX_DATE_CHARS));
+    row.due = date("due");
+    row.start = date("start");
+    row.planned = date("planned");
     if !spec.field("tags").is_some_and(|f| is_sensitive(&f.ty))
         && let Some(Value::Array(tags)) = it.fields.get("tags")
     {
@@ -499,7 +516,10 @@ mod tests {
                     "category_label",
                     "area_label",
                     "lane",
-                    "needs_you"
+                    "needs_you",
+                    "due",
+                    "start",
+                    "planned"
                 ]
                 .contains(k),
                 "{k}"
@@ -784,6 +804,78 @@ mod tests {
     }
 
     #[test]
+    fn a_ticket_row_carries_its_dates_when_set() {
+        let schema = tickets();
+        let task = schema.kind("task").unwrap();
+        let mut v = View::default();
+        let labels = Labels::default();
+        let a = put(
+            &mut v,
+            "FT",
+            1,
+            "task",
+            json!({"subject": "a", "status": "todo", "due": "2026-12-08",
+                   "start": "2026-12-01", "planned": "2026-12-05"}),
+        );
+        let b = put(
+            &mut v,
+            "FT",
+            2,
+            "task",
+            json!({"subject": "b", "status": "todo"}),
+        );
+        let ra = row_in(&v, Some(task), &labels, a, &v.items[&a]);
+        assert_eq!(ra.due.as_deref(), Some("2026-12-08"));
+        assert_eq!(ra.start.as_deref(), Some("2026-12-01"));
+        assert_eq!(ra.planned.as_deref(), Some("2026-12-05"));
+        let ja = serde_json::to_value(&ra).unwrap();
+        assert_eq!(ja["due"], "2026-12-08");
+        assert_eq!(ja["start"], "2026-12-01");
+        assert_eq!(ja["planned"], "2026-12-05");
+        // no dates: none sent, not even as null
+        let rb = row_in(&v, Some(task), &labels, b, &v.items[&b]);
+        assert_eq!((rb.due, rb.start, rb.planned), (None, None, None));
+        let jb = serde_json::to_value(row_in(&v, Some(task), &labels, b, &v.items[&b])).unwrap();
+        for k in ["due", "start", "planned"] {
+            assert!(jb.get(k).is_none(), "{k}");
+        }
+        // a kind the schema does not know: no dates
+        let rc = row_in(&v, None, &labels, a, &v.items[&a]);
+        assert_eq!(rc.due, None);
+    }
+
+    #[test]
+    fn a_sensitive_date_is_never_sent() {
+        let mut v = View::default();
+        let a = put(
+            &mut v,
+            "FT",
+            1,
+            "task",
+            json!({"subject": "a", "status": "todo", "due": "2026-12-08",
+                   "start": "2026-12-01", "planned": "2026-12-05"}),
+        );
+        let mut specs = flynnos_tickets::kinds::kind_specs();
+        let task = specs.iter_mut().find(|k| k.name == "task").unwrap();
+        for f in task
+            .fields
+            .iter_mut()
+            .filter(|f| f.name == "due" || f.name == "planned")
+        {
+            f.ty = FieldType::Sensitive(Box::new(f.ty.clone()));
+        }
+        let s = Fp(specs);
+        let r = row_in(&v, s.kind("task"), &Labels::default(), a, &v.items[&a]);
+        assert_eq!(r.due, None);
+        assert_eq!(r.planned, None);
+        assert_eq!(r.start.as_deref(), Some("2026-12-01"));
+        let j = serde_json::to_string(&r).unwrap();
+        assert!(!j.contains("2026-12-08") && !j.contains("2026-12-05"));
+        // and the change moves the model fingerprint
+        assert_ne!(model_fingerprint(&tickets()), model_fingerprint(&s));
+    }
+
+    #[test]
     fn a_changed_category_record_brings_its_tickets_in_a_delta() {
         let mut v = View::default();
         cats(&mut v);
@@ -896,6 +988,35 @@ mod tests {
         assert_eq!(lane_in(&idx.page(&q(Some(h1)))).as_deref(), Some("todo"));
         // nothing after the head: no row
         assert!(idx.page(&q(Some(idx.head()))).rows.is_empty());
+    }
+
+    #[test]
+    fn a_delta_brings_a_ticket_whose_due_date_changed() {
+        let t = tickets_tron();
+        let idx = StoreIndex::with_boot(t.reader(), [1, 2, 3, 4]);
+        run(
+            &t,
+            "key-date-0001",
+            json!([{"op":"create","kind":"task",
+                    "fields":{"subject":"dated","status":"todo","due":"2026-12-08"}}]),
+        );
+        let q = |since| IndexQuery {
+            since,
+            after: None,
+            limit: 50,
+        };
+        let row = idx.page(&q(None)).rows.remove(0);
+        assert_eq!(row.due.as_deref(), Some("2026-12-08"));
+        let h0 = idx.head();
+        run(
+            &t,
+            "key-date-0002",
+            json!([{"op":"update","id":row.id,"expected_version":row.v,
+                    "set":{"due":"2026-12-20"}}]),
+        );
+        let d = idx.page(&q(Some(h0)));
+        assert_eq!(d.rows.len(), 1);
+        assert_eq!(d.rows[0].due.as_deref(), Some("2026-12-20"));
     }
 
     fn tron() -> Tron<MemStore> {
