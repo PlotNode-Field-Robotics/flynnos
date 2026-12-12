@@ -1840,3 +1840,104 @@ fn ft285_an_mcp_human_edit_drops_the_row() {
     );
     assert!(!listed(&t));
 }
+
+// ------------------------------------------- the subject cap (80 characters)
+
+#[test]
+fn subject_cap_applies_when_set_not_to_old_long_subjects() {
+    use disc_store_file::{FileStore, Recovery, SyncPolicy};
+    let dir = std::env::temp_dir().join(format!("tickets-subject-cap-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("ledger.disc");
+    let _ = std::fs::remove_file(&path);
+    let boot_on = |schema: flynnos_tickets::TicketSchema| {
+        let mut b = flynnos_tron::Plugins::builder();
+        b.add(flynnos_tickets::plugin_with(schema)).unwrap();
+        b.add(flynnos_assets::plugin(flynnos_assets::computed::utc()))
+            .unwrap();
+        let store = FileStore::open(&path, SyncPolicy::Always, Recovery::Refuse).unwrap();
+        Tron::boot(
+            store,
+            b.build(),
+            TronConfig {
+                owner_verifier: None,
+                exporter: None,
+                devices: None,
+            },
+            Arc::new(ManualClock::new(noon())),
+            Arc::new(CounterRng::default()),
+        )
+        .unwrap()
+    };
+    let a = agent();
+    let long = "s".repeat(150);
+    // a ticket written before the cap (the old limit was 200)
+    let old = flynnos_tickets::TicketSchema::default().with_legacy_subject_max(200);
+    let id = {
+        let tron = boot_on(old);
+        let p = tron
+            .plan(
+                &a,
+                &json!([{"op":"create","kind":"task","fields":{"subject":long}}]),
+                None,
+            )
+            .unwrap();
+        let Ok(Done::Applied(done)) = tron.apply(&a, p.n, "k-old-long-1") else {
+            panic!("the old model takes 150 characters")
+        };
+        flynnos_items::ids::display(done.committed.created[0].0)
+    };
+    // the current model: an update that does not set the subject is fine
+    let tron = boot_on(flynnos_tickets::TicketSchema::default());
+    let schema = tron.reader().schema().clone();
+    let n = flynnos_items::plan::parse_id(&*schema, &id).unwrap();
+    let version = || {
+        tron.reader()
+            .read(|v, _| v.items.get(&n).map(|i| i.version))
+            .unwrap()
+    };
+    let ops = json!([{"op":"update","id":id,"expected_version":format!("v:{}", version()),"set":{"status":"doing"}}]);
+    let done = tron.apply_inline(&a, &ops, "k-old-long-2").unwrap();
+    assert!(matches!(done, Done::Applied(_)));
+    let (subject, status) = tron.reader().read(|v, _| {
+        let i = v.items.get(&n).unwrap();
+        (i.fields["subject"].clone(), i.fields["status"].clone())
+    });
+    assert_eq!(subject, json!(long));
+    assert_eq!(status, json!("doing"));
+    // setting a subject over 80 is refused, naming the limit
+    let bad = json!([{"op":"update","id":id,"expected_version":format!("v:{}", version()),"set":{"subject":"t".repeat(81)}}]);
+    let err = tron.apply_inline(&a, &bad, "k-old-long-3").err().unwrap();
+    assert!(
+        format!("{err:?}").contains("at most 80 characters"),
+        "{err:?}"
+    );
+    // so is a create, and a capture says where the rest goes
+    let r = tron
+        .plan(
+            &a,
+            &json!([{"op":"create","kind":"task","fields":{"subject":"u".repeat(81)}}]),
+            None,
+        )
+        .err()
+        .unwrap();
+    assert!(format!("{:?}", r.problems).contains("at most 80 characters"));
+    let r = tron
+        .plan(
+            &a,
+            &json!([{"op":"capture","subject":"u".repeat(81)}]),
+            None,
+        )
+        .err()
+        .unwrap();
+    assert!(
+        format!("{:?}", r.problems)
+            .contains("subject is at most 80 characters; put the rest in body"),
+        "{:?}",
+        r.problems
+    );
+    // 80 exactly is fine
+    let ok = json!([{"op":"capture","subject":"u".repeat(80)}]);
+    tron.plan(&a, &ok, None).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

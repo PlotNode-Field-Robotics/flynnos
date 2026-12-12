@@ -123,6 +123,7 @@
         bind:this={input}
         bind:value={text}
         rows="3"
+        maxlength={MAX_SUBJECT}
         placeholder="Capture a thought"
         autocomplete="off"
         autocapitalize="sentences"
@@ -136,6 +137,7 @@
         }}
       ></textarea>
     </label>
+    {#if text.length >= MAX_SUBJECT - 20}<p class="count" data-testid="subject-count" aria-live="polite">{text.length}/{MAX_SUBJECT}</p>{/if}
     {#if tooLong}<p class="bad">Too long: {MAX_SUBJECT} characters at most.</p>{/if}
 
     <div class="choices" role="radiogroup" aria-label="Save as" tabindex="-1" onkeydown={keyPick}>
@@ -325,5 +327,11 @@
   .bad {
     margin: 0;
     color: var(--down);
+  }
+  .count {
+    margin: 0;
+    text-align: right;
+    color: var(--text-dim);
+    font-size: var(--fs-s);
   }
 </style>

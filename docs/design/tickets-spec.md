@@ -118,7 +118,7 @@ A link is stored **once**, as its own record: `LK-n {from, type, to, note? ≤50
 | Field | Type | Set by | Notes |
 |---|---|---|---|
 | `id` | `FT-n` | server | never reused |
-| `subject` | Text ≤200, required | caller | no separate name (F-004 #6) |
+| `subject` | Text ≤80, required | caller | no separate name (F-004 #6) |
 | `kind` | enum, required | caller | §4.2 |
 | `status` | enum per kind | caller | default: kind's first status |
 | `category` | Ref to `@categories`, default `unsorted` | caller | §4.4 |

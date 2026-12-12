@@ -6,6 +6,7 @@
   // success the new ticket's page opens.
   import Sheet from './Sheet.svelte';
   import { explain } from './bulk';
+  import { MAX_SUBJECT } from './captureKeys.svelte';
   import { NEW_KINDS, PRIORITIES, createTicket } from './tickets';
 
   let {
@@ -61,7 +62,8 @@
   >
     <label class="field">
       <span>Subject</span>
-      <input type="text" bind:value={subject} required maxlength="500" autocomplete="off" autocapitalize="sentences" />
+      <input type="text" bind:value={subject} required maxlength={MAX_SUBJECT} autocomplete="off" autocapitalize="sentences" />
+      {#if subject.length >= MAX_SUBJECT - 20}<span class="count" data-testid="subject-count" aria-live="polite">{subject.length}/{MAX_SUBJECT}</span>{/if}
     </label>
     <div class="row">
       <label class="field">
@@ -148,5 +150,10 @@
   .bad {
     margin: 0;
     color: var(--down);
+  }
+  .count {
+    text-align: right;
+    color: var(--text-dim);
+    font-size: var(--fs-s);
   }
 </style>

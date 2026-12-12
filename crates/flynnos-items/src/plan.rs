@@ -1192,6 +1192,28 @@ impl<'a> Parser<'a> {
                 for f in &req {
                     match o.get(f) {
                         Some(v) => {
+                            // a text too long for its field is a clear
+                            // refusal, never a cut-down capture
+                            let max = self.schema.kind(&kind).and_then(|k| match k.field(f) {
+                                Some(crate::schema::FieldSpec {
+                                    ty: FieldType::Text { max },
+                                    ..
+                                }) => Some(*max),
+                                _ => None,
+                            });
+                            if let (Some(max), Some(s)) = (max, v.as_str())
+                                && s.chars().count() > max
+                            {
+                                let rest = if extras.contains(&"body") {
+                                    "; put the rest in body"
+                                } else {
+                                    ""
+                                };
+                                self.bad(
+                                    &format!("{path}/{f}"),
+                                    format!("{f} is at most {max} characters{rest}"),
+                                );
+                            }
                             fields.insert(f.clone(), v.clone());
                         }
                         None => self.bad(&format!("{path}/{f}"), format!("{f} is required")),

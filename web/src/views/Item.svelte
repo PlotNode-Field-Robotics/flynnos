@@ -39,6 +39,7 @@
   import { fetchRegistry, savedRegistry, type FieldDef } from '../lib/registry';
   import { hrefFor, itemHref, linkClick, openItem, route } from '../lib/router.svelte';
   import { status } from '../lib/status.svelte';
+  import { MAX_SUBJECT } from '../lib/captureKeys.svelte';
   import {
     addComment,
     canEdit,
@@ -320,7 +321,8 @@
     {:else if editorOf(e) === 'date'}
       <input id="edit-{e.name}" type="date" bind:value={e.draft} disabled={saving} onkeydown={keys} {@attach focusIn} />
     {:else}
-      <input id="edit-{e.name}" type="text" bind:value={e.draft} disabled={saving} autocomplete="off" onkeydown={keys} {@attach focusIn} />
+      <input id="edit-{e.name}" type="text" bind:value={e.draft} disabled={saving} autocomplete="off" maxlength={e.name === 'subject' ? MAX_SUBJECT : undefined} onkeydown={keys} {@attach focusIn} />
+      {#if e.name === 'subject' && e.draft.length >= MAX_SUBJECT - 20}<span class="hint" data-testid="subject-count" aria-live="polite">{e.draft.length}/{MAX_SUBJECT}</span>{/if}
       {#if editorOf(e) === 'tags'}<span class="hint">Separate tags with commas.</span>{/if}
     {/if}
     <div class="actions">
