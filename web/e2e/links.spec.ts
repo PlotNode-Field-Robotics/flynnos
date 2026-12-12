@@ -44,7 +44,7 @@ test('a link is found by words, given a relation and saved; "blocked by" is writ
   await expect(find).toBeFocused();
   // tickets and articles only, and never the ticket itself
   await find.fill('synthetic');
-  await expect(form.getByRole('button', { name: /FT-28/ })).toBeVisible();
+  await expect(form.getByRole('button', { name: /FT-28/ })).toContainText('Relates to');
   await expect(form.getByRole('button', { name: /CDX-1/ })).toBeVisible();
   await expect(form.getByRole('button', { name: /AS-1|FT-27/ })).toHaveCount(0);
   await find.fill('ft-1');
@@ -98,16 +98,92 @@ test("a loop and a link that is already there say so in the server's words, and 
   await expect(panel.locator('[data-rel="link"]')).toHaveCount(3);
 });
 
-test('a closed ticket starts no link, and the page says why', async ({ page }) => {
-  const { panel, area } = await openLinks(page);
+test('a closed ticket offers no new link or parent, says why, and its links can still be removed', async ({ page }) => {
+  const { state, panel, area } = await openLinks(page);
   await area.getByTestId('close-toggle').click();
   await expect(page.getByTestId('save-note')).toHaveText('Closed.');
+  await expect(panel.getByTestId('links-closed')).toHaveText('This ticket is closed. Reopen it to add a link or change its parent epic.');
+  await expect(panel.getByTestId('add-link')).toHaveCount(0);
+  await expect(panel.getByTestId('set-parent')).toHaveCount(0);
+  page.once('dialog', (d) => void d.accept());
+  await panel.getByRole('button', { name: 'Remove link: Blocks FT-2', exact: true }).click();
+  await expect(page.getByTestId('save-note')).toHaveText('Link removed.');
+  expect(ops(state).at(-1)).toEqual({ op: 'unlink', link: 'LK-3' });
+  await area.getByTestId('close-toggle').click();
+  await expect(panel.getByTestId('add-link')).toBeVisible();
+});
+
+test('a closed ticket at the other end is refused in the server\'s words', async ({ page }) => {
+  const { state, panel } = await openLinks(page);
+  (state.detail['FT-1'] as { closed: unknown }).closed = { t: T, by: 'flynn' };
+  await panel.getByTestId('add-link').click();
+  const form = panel.getByTestId('link-form');
+  await form.getByRole('searchbox').fill('ft-1');
+  await form.getByRole('button', { name: /FT-1 / }).click();
+  await form.getByRole('combobox').selectOption({ label: 'Blocked by' });
+  await form.getByRole('button', { name: 'Save link' }).click();
+  await expect(page.getByTestId('save-note')).toHaveText('The server refused it: FT-1 is closed and cannot be changed. Nothing was saved.');
+});
+
+const UNKNOWN = 'No clear answer came back, so it is not known whether this was saved.';
+
+test('a lost answer to an added link is never called "not saved"; the list shows what the server has', async ({ page }) => {
+  const { state, panel } = await openLinks(page);
+  state.loseAnswer.add('link');
   await panel.getByTestId('add-link').click();
   const form = panel.getByTestId('link-form');
   await form.getByRole('searchbox').fill('ft-1');
   await form.getByRole('button', { name: /FT-1 / }).click();
   await form.getByRole('button', { name: 'Save link' }).click();
-  await expect(page.getByTestId('save-note')).toContainText('FT-27 is closed and cannot be changed');
+  const note = page.getByTestId('save-note');
+  await expect(note).toHaveText(`${UNKNOWN} The list below shows what the server has now: look at it before you try again.`);
+  await expect(note).not.toContainText('Nothing was saved');
+  await expect(panel.locator('[data-rel="link"]')).toHaveCount(4);
+  // a second try finds it there and writes nothing
+  await form.getByRole('button', { name: 'Save link' }).click();
+  await expect(note).toHaveText('FT-27 already has this relates link. Nothing was changed.');
+});
+
+test('a lost answer to a removed link says so, and does not claim a list it could not read', async ({ page }) => {
+  const { state, panel } = await openLinks(page);
+  state.loseAnswer.add('unlink');
+  page.on('dialog', (d) => void d.accept());
+  const note = page.getByTestId('save-note');
+  await panel.getByRole('button', { name: 'Remove link: Blocks FT-2', exact: true }).click();
+  await expect(note).toHaveText(`${UNKNOWN} The list below shows what the server has now: look at it before you try again.`);
+  await expect(panel.locator('[data-rel="link"]')).toHaveCount(2);
+  // a gateway error after the apply, and the ticket cannot be read again
+  await page.route('**/api/v1/command', async (route) => {
+    if ((route.request().postDataJSON() as { mode: string }).mode !== 'apply') return route.fallback();
+    state.itemFail = true;
+    return route.fulfill({ status: 502, contentType: 'text/html', body: 'bad gateway' });
+  });
+  await panel.getByRole('button', { name: 'Remove link: Relates to FT-28', exact: true }).click();
+  await expect(note).toHaveText(`${UNKNOWN} Reload the page and look at the list before you try again.`);
+});
+
+test('a half-typed description survives a link and a new parent, and an edit made while the picker is open is no conflict', async ({ page }) => {
+  const { state, area, panel } = await openLinks(page);
+  const note = page.getByTestId('save-note');
+  // the picker is open; the priority is changed meanwhile, which gives the ticket a new version
+  await panel.getByTestId('set-parent').click();
+  await area.getByTestId('fields').locator('[data-field="priority"]').first().click();
+  await area.getByRole('combobox', { name: 'Priority' }).selectOption('low');
+  await expect(note).toHaveText('Saved.');
+  const desc = area.getByTestId('description');
+  await desc.getByRole('button', { name: /^Edit/ }).click();
+  await desc.getByRole('textbox').fill('Half typed');
+  const form = panel.getByTestId('parent-form');
+  await form.getByRole('combobox', { name: 'Parent epic' }).selectOption('FT-69');
+  await form.getByRole('button', { name: 'Save parent' }).click();
+  await expect(note).toHaveText('Parent epic saved.');
+  page.once('dialog', (d) => void d.accept());
+  await panel.getByRole('button', { name: 'Remove link: Blocks FT-2', exact: true }).click();
+  await expect(note).toHaveText('Link removed.');
+  await expect(desc.getByRole('textbox')).toHaveValue('Half typed');
+  await desc.getByRole('button', { name: 'Save' }).click();
+  await expect(note).toHaveText('Saved.');
+  expect(ops(state).map((o) => o.op)).toEqual(['update', 'move', 'unlink', 'update']);
 });
 
 test('removing a link asks first; the parent, the children and server-made links have no remove button', async ({ page }) => {
@@ -162,13 +238,14 @@ test('every control is at least 44 px, nothing scrolls sideways, and the forms p
   const { panel } = await openLinks(page);
   await panel.getByTestId('add-link').click();
   await panel.getByRole('searchbox').fill('synthetic');
-  await expect(panel.getByRole('button', { name: /FT-28/ })).toBeVisible();
+  const hit = panel.getByRole('list', { name: 'Matches' }).getByRole('button', { name: /FT-28/ });
+  await expect(hit).toBeVisible();
   for (const b of await panel.locator('button, input, select').all()) {
     const box = (await b.boundingBox())!;
     expect(Math.min(box.height, box.width)).toBeGreaterThanOrEqual(44);
   }
   expect(await panel.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
   expect((await new AxeBuilder({ page }).include('#panel').analyze()).violations).toEqual([]);
-  await panel.getByRole('button', { name: /FT-28/ }).click();
+  await hit.click();
   expect((await new AxeBuilder({ page }).include('#panel').analyze()).violations).toEqual([]);
 });

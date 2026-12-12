@@ -23,7 +23,7 @@
   // scrolls inside it; the width rules are container queries, not the window.
   import { untrack } from 'svelte';
   import type { Attachment } from 'svelte/attachments';
-  import { ApiFailure } from '../lib/api';
+  import { ApiFailure, confirmed, Unconfirmed } from '../lib/api';
   import Article from '../lib/Article.svelte';
   import Empty from '../lib/Empty.svelte';
   import HandOff from '../lib/HandOff.svelte';
@@ -454,14 +454,24 @@
   }
 
   /**
+   * Setting the parent gives the ticket a new version. An editor left open
+   * moves on to it, when its own field is still what it was opened on, so our
+   * own change is not taken for someone else's.
+   */
+  function keepPin(was: ItemResponse, fresh: ItemResponse) {
+    if (editing && editing.v === was.v && currentOf(fresh, editing.name) === editing.before) editing = { ...editing, v: fresh.v };
+  }
+
+  /**
    * One write from the Links tab (FT-690): a link added or removed, or the
    * parent. Planned first, so the server's own checks answer before anything
    * is written. True when it was taken; the ticket is read again either way.
+   * A field or description being edited stays open with what was typed.
    */
   async function saveLinks(op: Record<string, unknown>, doing: string, done: string): Promise<boolean> {
     if (!item || saving) return false;
     const id = item.id;
-    editing = null;
+    const was = item;
     copied = false;
     note = { where: 'links', state: 'saving', text: doing };
     try {
@@ -470,19 +480,28 @@
       if (p.noChange) {
         // the server takes it but it would do nothing (the link is already there): its words say which
         await reload(id);
-        if (still(id)) note = { where: 'links', state: 'failed', text: `${p.warnings[0] ?? 'It is already so'}. Nothing was changed.` };
+        if (still(id)) note = { where: 'links', state: 'failed', text: `${p.noChange}. Nothing was changed.` };
         return false;
       }
-      await apply(p.planId, reason);
+      await confirmed(apply(p.planId, reason));
       void syncIndex();
       if (!still(id)) return true;
       const fresh = await reload(id);
+      if (fresh) keepPin(was, fresh);
       if (still(id)) note = { where: 'links', state: 'saved', text: fresh ? done : `${done} Reload to see it.` };
       return true;
     } catch (err) {
       if (!still(id)) return false;
-      await reload(id);
+      const fresh = await reload(id);
       if (!still(id)) return false;
+      if (err instanceof Unconfirmed) {
+        // the change was sent and its answer was lost: it may be written
+        void syncIndex();
+        if (fresh) keepPin(was, fresh);
+        const look = fresh ? 'The list below shows what the server has now: look at it before you try again.' : 'Reload the page and look at the list before you try again.';
+        note = { where: 'links', state: 'failed', text: `No clear answer came back, so it is not known whether this was saved. ${look}` };
+        return false;
+      }
       note = isConflict(err)
         ? { where: 'links', state: 'conflict', text: `${CONFLICT} Look again, then try again if you still want to.` }
         : { where: 'links', state: 'failed', text: failText(err) };

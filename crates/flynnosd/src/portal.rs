@@ -950,6 +950,16 @@ mod tests {
         assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
         let why = r.body["problems"][0]["message"].as_str().unwrap();
         assert!(why.contains("is closed"), "{why}");
+        // nor does it move; but a link it has can still be taken off
+        let r = send("plan", json!({"ops": [mv(json!(epic))]}));
+        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
+        let why = r.body["problems"][0]["message"].as_str().unwrap();
+        assert!(why.contains("is closed"), "{why}");
+        let links = page(&a)["links"].as_array().unwrap().clone();
+        for l in links {
+            save(json!({"op": "unlink", "link": l["link"]}));
+        }
+        assert_eq!(page(&a)["links"], json!([]));
     }
 
     #[test]

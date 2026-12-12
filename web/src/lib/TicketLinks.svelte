@@ -33,7 +33,10 @@
   const HITS = 8;
 
   let open = $state<'link' | 'parent' | null>(null);
-  const canLink = $derived(editable && (item.link_choices?.length ?? 0) > 0);
+  // a closed ticket starts no link and does not move (the server refuses both);
+  // a link it has can still be taken off
+  const canChange = $derived(editable && !item.closed);
+  const canLink = $derived(canChange && (item.link_choices?.length ?? 0) > 0);
   const empty = $derived(!item.parent && item.children.length === 0 && item.links.length === 0);
 
   // the search and the epics come from the copy on this device
@@ -56,6 +59,12 @@
   let far = $state<IndexItem | null>(null);
   let relation = $state('');
   const hits = $derived(open === 'link' ? searchItems(linkable(items, item), { scope: 'all', text: words.trim() }, HITS) : []);
+  /** How an item is linked already, in words ('' when it is not). */
+  const already = (id: string): string =>
+    item.links
+      .filter((l) => l.id === id)
+      .map(linkWords)
+      .join(', ');
   const choices = $derived(far ? choicesFor(item, far.id) : []);
   const choice = $derived(choices.find((c) => choiceKey(c) === relation));
 
@@ -93,8 +102,8 @@
 
   let parent = $state('');
   let epicWords = $state('');
-  /** The version the picker was opened on: a parent someone else set since is a conflict, not overwritten. */
-  let pinned = '';
+  /** The parent the picker was opened on, and the ticket's version then. */
+  let opened = { parent: '', v: '' };
   const epics = $derived(openEpics(items).filter((e) => e.id !== item.id));
   const epicChoices = $derived(matchEpics(epics, epicWords, parent));
   /** The parent it has now, when the list does not hold it (closed, not an epic, or not on this device). */
@@ -103,17 +112,19 @@
   function openParent() {
     parent = item.parent?.id ?? '';
     epicWords = '';
-    pinned = item.v;
+    opened = { parent, v: item.v };
     open = 'parent';
   }
 
   async function saveParent(e: SubmitEvent) {
     e.preventDefault();
     if (busy || !save || parent === (item.parent?.id ?? '')) return;
-    const op = { op: 'move', id: item.id, expected_version: pinned, parent: parent || null };
+    // any other edit since is no matter; a parent someone else set since is a conflict, not overwritten
+    const v = opened.parent === (item.parent?.id ?? '') ? item.v : opened.v;
+    const op = { op: 'move', id: item.id, expected_version: v, parent: parent || null };
     if (await save(op, 'Saving', parent ? 'Parent epic saved.' : 'Parent epic cleared.')) open = null;
     // refused: the page has read the ticket again, so a second try is on what it shows now
-    else pinned = item.v;
+    else opened = { parent: item.parent?.id ?? '', v: item.v };
   }
 </script>
 
@@ -147,7 +158,9 @@
   </span>
 {/snippet}
 
-{#if editable}
+{#if editable && item.closed}
+  <p class="hint" data-testid="links-closed">This ticket is closed. Reopen it to add a link or change its parent epic.</p>
+{:else if editable}
   <div class="acts">
     {#if canLink}
       <button class="btn" type="button" data-testid="add-link" aria-expanded={open === 'link'} disabled={busy} onclick={() => (open === 'link' ? (open = null) : openLink())}>Add link</button>
@@ -158,7 +171,7 @@
   </div>
 {/if}
 
-{#if open === 'link'}
+{#if canLink && open === 'link'}
   <form class="box" aria-label="Add link" data-testid="link-form" onsubmit={addLink}>
     {#if !far}
       <label class="field">
@@ -173,6 +186,7 @@
                 <KindIcon kind={h.kind} size={14} />
                 <span class="mono">{h.id}</span>
                 <span class="lt" title={h.title}>{h.title || '(untitled)'}</span>
+                {#if already(h.id)}<span class="hint">{already(h.id)}</span>{/if}
                 {@render peerStatus(h.kind, h.status, undefined)}
               </button>
             </li>
@@ -203,7 +217,7 @@
       <button class="btn btn-quiet" type="button" disabled={busy} onclick={() => (open = null)}>Cancel</button>
     </div>
   </form>
-{:else if open === 'parent'}
+{:else if canChange && open === 'parent'}
   <form class="box" aria-label="Parent epic" data-testid="parent-form" onsubmit={saveParent}>
     <label class="field">
       <span class="lbl">Find an epic</span>
