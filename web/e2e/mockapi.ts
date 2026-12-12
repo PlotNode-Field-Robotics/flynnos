@@ -124,6 +124,8 @@ export interface MockState {
   /** Owner plans waiting for a passkey answer, by plan id, and the ops applied that way. */
   ownerPlans: Map<string, Record<string, unknown>>;
   ownerApplied: Record<string, unknown>[];
+  /** Writes whose answer is lost once, though the write is done: an op name. Taken out as it is used. */
+  loseAnswer: Set<string>;
   /** The physical OK page (Portal stage 11): one synthetic waiting approval. */
   approvals: ApprovalMock;
 }
@@ -905,6 +907,7 @@ export function newState(over: Partial<MockState> = {}): MockState {
     categories: null,
     ownerPlans: new Map(),
     ownerApplied: [],
+    loseAnswer: new Set(),
     ...over,
   };
 }
@@ -1427,6 +1430,7 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
           it.v = `v:${Number(it.v.slice(2)) + 1}`;
         }
         state.receipts.set(rc, was);
+        if (ops.some((op) => state.loseAnswer.delete(String(op.op)))) return route.abort();
         return json(route, 200, { ok: true, applied: ops.length, created, warnings: [], receipt: rc });
       }
       case 'GET /tiles':
@@ -1449,10 +1453,11 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
       case 'GET /categories': {
         if (await deny()) return;
         if (!state.categories) return json(route, 404, { error: 'not_found' });
-        const shut = new Set(state.categories.filter((c) => c.archived).map((c) => c.code));
+        // hidden: archived, or under an area that is, or that has no record
+        const live = new Set(state.categories.filter((c) => !c.archived).map((c) => c.code));
         return json(route, 200, {
           unsorted_open: 4,
-          categories: state.categories.map(({ archived, ...c }) => ({ ...c, hidden: archived === true || shut.has(c.code.split('.')[0]!) })),
+          categories: state.categories.map(({ archived, ...c }) => ({ ...c, hidden: archived === true || !live.has(c.code.split('.')[0]!) })),
         });
       }
       // the owner step-up: one op, a plan and a passkey request bound to it
@@ -1465,9 +1470,13 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         }
         const why = categoryOp(state, op, true);
         if (why) return json(route, 422, { error: 'illegal_state', problems: [{ message: why }] });
+        // what the plan changes: the area, and for a hide its live sub-categories
+        const preview = (state.categories ?? [])
+          .filter((c) => c.code === op.code || (op.op === 'archive_category' && !c.archived && c.code.startsWith(`${String(op.code)}.`)))
+          .map((c) => ({ i: 0, op: 'update', id: c.id }));
         const id = `pl-own-${state.ownerPlans.size + 1}`;
         state.ownerPlans.set(id, op);
-        return json(route, 200, { ok: true, plan_id: id, action: 'a'.repeat(64), step_up: requestOptions() });
+        return json(route, 200, { ok: true, plan_id: id, action: 'a'.repeat(64), preview, step_up: requestOptions() });
       }
       case 'POST /owner/finish': {
         if (await deny()) return;
@@ -1478,6 +1487,7 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         state.ownerPlans.delete(b.plan_id);
         categoryOp(state, op, false);
         state.ownerApplied.push(op);
+        if (state.loseAnswer.delete(String(op.op))) return route.abort();
         return json(route, 200, { ok: true, applied: 1, receipt: 'rc-own-1' });
       }
       case 'GET /loops':

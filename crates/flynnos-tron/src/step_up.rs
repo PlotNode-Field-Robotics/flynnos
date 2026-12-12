@@ -164,39 +164,7 @@ pub(crate) fn check(
             ));
             continue;
         };
-        let target = &target[0];
-        match name {
-            "confirm" => {
-                let kind = flynnos_items::plan::parse_id(schema, target)
-                    .ok()
-                    .and_then(|id| view.items.get(&id))
-                    .filter(|it| !it.voided)
-                    .map(|it| it.kind.as_str());
-                if kind != Some(CONFIRM_KIND) {
-                    problems.push(not_permitted(
-                        format!("{path}/id"),
-                        format!("a passkey step-up confirms only an asset; {target} is not one"),
-                    ));
-                }
-            }
-            "undo" => {
-                let role = crate::undo::parse_receipt(Some(&Value::String(target.clone())))
-                    .and_then(|rc| view.journal.get(&rc))
-                    .and_then(|j| j.blob.get("role"))
-                    .and_then(Value::as_str);
-                if role != Some(UNDO_ROLE) {
-                    problems.push(not_permitted(
-                        format!("{path}/receipt"),
-                        format!(
-                            "a passkey step-up undoes only an agent's change; {target} was written by {}",
-                            role.unwrap_or("no agent")
-                        ),
-                    ));
-                }
-            }
-            // the category ops: the shape said it all (an area's code)
-            _ => {}
-        }
+        problems.extend(refuse_target(schema, view, name, &target[0], path));
     }
     if problems.is_empty() {
         Ok(())
@@ -206,6 +174,54 @@ pub(crate) fn check(
             lead: Some("not_permitted"),
             ..Default::default()
         })
+    }
+}
+
+/// Why a step-up may not run op `name` on `target` in this state, if it may
+/// not. Every op of [`STEP_UP_OPS`] has its own arm; one without is refused.
+fn refuse_target(
+    schema: &dyn Schema,
+    view: &View,
+    name: &str,
+    target: &str,
+    path: String,
+) -> Option<Problem> {
+    match name {
+        "confirm" => {
+            let kind = flynnos_items::plan::parse_id(schema, target)
+                .ok()
+                .and_then(|id| view.items.get(&id))
+                .filter(|it| !it.voided)
+                .map(|it| it.kind.as_str());
+            (kind != Some(CONFIRM_KIND)).then(|| {
+                not_permitted(
+                    format!("{path}/id"),
+                    format!("a passkey step-up confirms only an asset; {target} is not one"),
+                )
+            })
+        }
+        "undo" => {
+            let role = crate::undo::parse_receipt(Some(&Value::String(target.to_owned())))
+                .and_then(|rc| view.journal.get(&rc))
+                .and_then(|j| j.blob.get("role"))
+                .and_then(Value::as_str);
+            (role != Some(UNDO_ROLE)).then(|| {
+                not_permitted(
+                    format!("{path}/receipt"),
+                    format!(
+                        "a passkey step-up undoes only an agent's change; {target} was written by {}",
+                        role.unwrap_or("no agent")
+                    ),
+                )
+            })
+        }
+        // the shape said it all (an area's code)
+        "add_category" | "archive_category" | "unarchive_category" => None,
+        // an op added to `op_target` without a check of its own here
+        _ => Some(not_permitted(
+            path,
+            format!("a passkey step-up has no check for {name}, so it may not run it"),
+        )),
     }
 }
 
@@ -267,6 +283,20 @@ mod tests {
             json!({"op": "merge_tags", "from": ["a"], "into": "b"}),
         ] {
             assert_eq!(op_target(&bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_op_without_a_check_of_its_own_is_refused() {
+        let schema = flynnos_items::TestSchema::default();
+        let view = View::default();
+        let refuse = |op: &str| refuse_target(&schema, &view, op, "home", "/ops/0".into());
+        for op in ["add_category", "archive_category", "unarchive_category"] {
+            assert!(refuse(op).is_none(), "{op}");
+        }
+        for op in ["merge_tags", "update", "some_later_op"] {
+            let p = refuse(op).expect("refused");
+            assert_eq!(p.code, "not_permitted", "{op}");
         }
     }
 

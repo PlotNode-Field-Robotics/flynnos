@@ -7,6 +7,7 @@
 import type { Attachment } from 'svelte/attachments';
 import { ApiFailure, BUILD_HEADER, BUILD_ID, failure } from './api';
 import { newKey } from './bulk';
+import { getItem } from './item';
 import { saveOp } from './ticketEdit';
 
 /** The largest file the server takes (MAX_UPLOAD_BYTES in upload.rs). */
@@ -94,13 +95,21 @@ function uploadText(e: unknown): string {
   }
 }
 
+/** Is this very file (the same bytes under the same name) on ticket `id` now? */
+async function isOn(id: string, s: Stored): Promise<boolean> {
+  const it = await getItem(id);
+  return (it.attachments ?? []).some((a) => `blob:sha256:${a.hash}` === s.blob && a.filename === s.filename);
+}
+
 /** Upload one file and attach it to ticket `id`. False: `p.error` says why. */
 async function add(id: string, p: Picked, where: string): Promise<boolean> {
   p.state = 'sending';
   p.error = '';
   try {
+    // stored by an earlier try: its attach may be in though the answer was lost
+    const again = p.stored !== null;
     p.stored ??= await send(p);
-    await saveOp({ op: 'attach', id, blob: p.stored.blob, filename: p.stored.filename }, `added a file ${where}`);
+    if (!again || !(await isOn(id, p.stored))) await saveOp({ op: 'attach', id, blob: p.stored.blob, filename: p.stored.filename }, `added a file ${where}`);
     p.state = 'done';
     return true;
   } catch (e) {

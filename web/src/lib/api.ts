@@ -19,6 +19,26 @@ export class ApiFailure extends Error {
   }
 }
 
+/** A change was sent and no clear answer came back: it may or may not be done. */
+export class Unconfirmed extends Error {}
+
+/** Codes the server also uses when it cannot say whether the write is stored (crates/flynnos-items/src/store.rs). */
+const NOT_KNOWN = new Set(['unavailable', 'internal_error']);
+
+/**
+ * Wait for the answer to a change already sent. A plain refusal (4xx) passes
+ * through: nothing was written. Anything else (no answer, a server error, an
+ * answer that cannot be read) becomes `Unconfirmed`.
+ */
+export async function confirmed<T>(sent: Promise<T>): Promise<T> {
+  try {
+    return await sent;
+  } catch (e) {
+    if (e instanceof ApiFailure && e.status >= 400 && e.status < 500 && !NOT_KNOWN.has(e.code)) throw e;
+    throw new Unconfirmed();
+  }
+}
+
 let onSignedOut: (() => void) | undefined;
 
 /**

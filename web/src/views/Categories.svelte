@@ -6,29 +6,33 @@
   // (lib/categoryEdit.ts). Everything drawn is what the server sent.
   import { onMount } from 'svelte';
   import AddCategory from '../lib/AddCategory.svelte';
+  import { Unconfirmed } from '../lib/api';
+  import { PlanDiffers } from '../lib/auth';
   import Empty from '../lib/Empty.svelte';
   import { areaCode, categories, isArea, loadCategories, type Category } from '../lib/categories.svelte';
   import { hideCategory, renameCategory, sayCategory, showCategory } from '../lib/categoryEdit';
   import { syncIndex } from '../lib/localIndex.svelte';
   import { status } from '../lib/status.svelte';
 
-  /** The one thing open on the page: adding (under an area, or '' for a new one), renaming or hiding. */
-  type Open = { what: 'add' | 'rename' | 'hide'; code: string };
+  /** The one thing open on the page: adding (under an area, or '' for a new one), renaming or hiding. Hiding an area keeps the sub-categories the prompt names. */
+  type Open = { what: 'add' | 'rename'; code: string } | { what: 'hide'; code: string; subs: Category[] };
   let open = $state<Open | null>(null);
   let name = $state('');
   let busy = $state('');
   let note = $state('');
   let problem = $state('');
+  /** The category the problem is drawn under, '' for the top of the page. */
   let problemAt = $state('');
 
   const list = $derived(categories.list ?? []);
   const byLabel = (a: Category, b: Category) => a.label.localeCompare(b.label);
-  const subsOf = (area: string, hidden: boolean) =>
-    list.filter((c) => !isArea(c) && areaCode(c.code) === area && c.hidden === hidden).sort(byLabel);
+  const subsOf = (area: string, hidden: boolean, from = list) =>
+    from.filter((c) => !isArea(c) && areaCode(c.code) === area && c.hidden === hidden).sort(byLabel);
   const areas = $derived(list.filter((c) => isArea(c) && !c.hidden).sort(byLabel));
-  /** Hidden ones: each hidden area, then the hidden sub-categories of areas still shown. */
+  /** Hidden ones: each hidden area, then every other hidden sub-category (its area is shown, or has no record any more). */
   const hiddenAreas = $derived(list.filter((c) => isArea(c) && c.hidden).sort(byLabel));
-  const hiddenSubs = $derived(list.filter((c) => !isArea(c) && c.hidden && areas.some((a) => a.code === areaCode(c.code))).sort(byLabel));
+  const hiddenSubs = $derived(list.filter((c) => !isArea(c) && c.hidden && !hiddenAreas.some((a) => a.code === areaCode(c.code))).sort(byLabel));
+  const areaGone = (code: string) => !list.some((c) => c.code === areaCode(code));
   const hiddenCount = $derived(list.filter((c) => c.hidden).length);
   const areaLabel = (code: string) => list.find((c) => c.code === areaCode(code))?.label ?? areaCode(code);
 
@@ -47,7 +51,7 @@
 
   const is = (what: Open['what'], code: string) => open?.what === what && open.code === code;
 
-  function start(what: Open['what'], code: string) {
+  function start(what: 'add' | 'rename', code: string) {
     open = { what, code };
     name = list.find((c) => c.code === code)?.label ?? '';
     note = '';
@@ -66,20 +70,47 @@
     void syncIndex();
   }
 
+  /** Draw the hide prompt for an area from a list just read. */
+  function ask(code: string, rows: Category[]) {
+    open = rows.some((c) => c.code === code && !c.hidden) ? { what: 'hide', code, subs: subsOf(code, false, rows) } : null;
+  }
+
+  /** Hide on an area: the list is read again first, so the prompt names all that goes with it. */
+  async function startHide(a: Category) {
+    if (busy) return;
+    busy = a.code;
+    note = '';
+    problem = '';
+    const rows = await loadCategories();
+    busy = '';
+    if (rows) return ask(a.code, rows);
+    problemAt = a.code;
+    problem = 'Cannot read the latest list, so nothing was hidden. Try again.';
+  }
+
   async function step(code: string, done: string, work: () => Promise<void>) {
     if (busy) return;
     busy = code;
     note = '';
     problem = '';
     problemAt = code;
+    let differs = false;
     try {
       await work();
       changed(done);
     } catch (e) {
       problem = sayCategory(e);
+      differs = e instanceof PlanDiffers;
+      // it may be done, and its row may have moved: said at the top, with nothing left open to press again
+      if (e instanceof Unconfirmed) {
+        open = null;
+        problemAt = '';
+      }
     } finally {
-      await loadCategories();
+      const rows = await loadCategories();
       busy = '';
+      // other sub-categories than the prompt named: ask again with the new ones
+      if (differs) ask(code, rows ?? []);
     }
   }
 
@@ -91,6 +122,8 @@
   }
 
   const hide = (c: Category) => void step(c.code, `“${c.label}” is hidden. It is under Hidden, below.`, () => hideCategory(c.code));
+  const hideArea = (a: Category, subs: Category[]) =>
+    void step(a.code, `“${a.label}” is hidden. It is under Hidden, below.`, () => hideCategory(a.code, [a.id, ...subs.map((c) => c.id)]));
   const show = (c: Category) => void step(c.code, `“${c.label}” is back.`, () => showCategory(c.code));
 
   const focusIn = (el: HTMLInputElement) => {
@@ -126,13 +159,13 @@
       <svelte:element this={isArea(c) ? 'h2' : 'span'} class="name" id={isArea(c) ? `cat-${c.code}` : undefined}>{c.label}</svelte:element>
       <span class="count" data-count>{tickets(count)}</span>
       <span class="acts">
-        <button class="btn btn-quiet" type="button" aria-label={`Rename ${c.label}`} disabled={busy !== ''} onclick={() => start('rename', c.code)}>Rename</button>
+        <button class="btn btn-quiet" type="button" aria-label={`Rename ${c.label}`} disabled={busy !== '' || !c.id} onclick={() => start('rename', c.code)}>Rename</button>
         <button
           class="btn btn-quiet"
           type="button"
           aria-label={`Hide ${c.label}`}
           disabled={busy !== ''}
-          onclick={() => (isArea(c) ? start('hide', c.code) : hide(c))}>Hide</button
+          onclick={() => (isArea(c) ? void startHide(c) : hide(c))}>Hide</button
         >
       </span>
     {/if}
@@ -142,7 +175,7 @@
 
 {#snippet back(c: Category)}
   <button class="btn" type="button" aria-label={`Show ${c.label} again`} disabled={busy !== ''} onclick={() => show(c)}
-    >{busy === c.code ? 'Showing' : isArea(c) ? 'Show again with Face ID' : 'Show again'}</button
+    >{busy === c.code ? 'Showing' : isArea(c) ? 'Show again with passkey' : 'Show again'}</button
   >
 {/snippet}
 
@@ -158,6 +191,8 @@
   </header>
 
   {#if note}<p class="note" role="status" data-categories-note>{note}</p>{/if}
+
+  {#if problem && problemAt === ''}<p class="bad" role="alert" data-categories-problem>{problem}</p>{/if}
 
   {#if categories.failed}
     <div class="stale" role="alert">
@@ -181,15 +216,16 @@
       {@const subs = subsOf(a.code, false)}
       <section class="area" aria-labelledby={is('rename', a.code) ? undefined : `cat-${a.code}`} aria-label={is('rename', a.code) ? a.label : undefined} data-area={a.code}>
         {@render row(a, openIn(a))}
-        {#if is('hide', a.code)}
+        {#if open?.what === 'hide' && open.code === a.code}
+          {@const going = open.subs}
           <div class="ask" role="group" aria-label={`Hide ${a.label}`}>
             <p>
-              Hide “{a.label}”{#if subs.length > 0}&nbsp;and its {subs.length === 1 ? 'sub-category' : `${subs.length} sub-categories`}{/if}? Tickets stay in it, but no new ones can be
+              Hide “{a.label}”{#if going.length > 0}&nbsp;and its {going.length === 1 ? 'sub-category' : `${going.length} sub-categories`} ({going.map((c) => c.label).join(', ')}){/if}? Tickets stay in it, but no new ones can be
               filed there.
             </p>
             <div class="acts">
               <button class="btn" type="button" onclick={stop} disabled={busy !== ''}>Cancel</button>
-              <button class="btn btn-danger" type="button" onclick={() => hide(a)} disabled={busy !== ''}>{busy === a.code ? 'Hiding' : 'Hide with Face ID'}</button>
+              <button class="btn btn-danger" type="button" onclick={() => hideArea(a, going)} disabled={busy !== ''}>{busy === a.code ? 'Hiding' : 'Hide with passkey'}</button>
             </div>
           </div>
         {/if}
@@ -234,8 +270,9 @@
               <div class="row" data-category={c.code}>
                 <span class="name"><span class="dim">{areaLabel(c.code)} ›</span>&nbsp;{c.label}</span>
                 <span class="count">{tickets(c.open)}</span>
-                <span class="acts">{@render back(c)}</span>
+                <span class="acts">{#if !areaGone(c.code)}{@render back(c)}{/if}</span>
               </div>
+              {#if areaGone(c.code)}<p class="hint under">Its area has no record, so it cannot be shown again here.</p>{/if}
               {#if problem && problemAt === c.code}<p class="bad" role="alert">{problem}</p>{/if}
             </li>
           {/each}

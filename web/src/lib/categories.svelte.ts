@@ -35,18 +35,31 @@ const rowOf = (r: unknown): Category | null => {
   return { id: o.id, v: o.v, code: o.code, label: o.label, hidden: o.hidden === true, open: typeof o.open === 'number' ? o.open : 0 };
 };
 
-/** Ask the server again. A failure keeps the last list and says so in `failed`. */
-export async function loadCategories(): Promise<void> {
+/** Ask the server again. Resolves with what it answered, or null when it could not be read: that keeps the last list and says so in `failed`. */
+export async function loadCategories(): Promise<Category[] | null> {
   const mine = ++seq;
   try {
     const r = await getJson<{ unsorted_open?: unknown; categories?: unknown }>('/categories');
-    if (mine !== seq) return;
     if (!Array.isArray(r.categories)) throw new Error('not a list');
-    categories.list = r.categories.map(rowOf).filter((c) => c !== null);
+    const rows = r.categories.map(rowOf).filter((c) => c !== null);
+    if (mine !== seq) return rows;
+    categories.list = rows;
     categories.unsortedOpen = typeof r.unsorted_open === 'number' ? r.unsorted_open : 0;
     categories.failed = false;
+    return rows;
   } catch {
     if (mine === seq) categories.failed = true;
+    return null;
+  }
+}
+
+/**
+ * A category the server just added, put in the list by hand when the list
+ * could not be read again, so it can be picked. It has no id until then.
+ */
+export function noteAdded(code: string, label: string) {
+  if (categories.list && !categories.list.some((c) => c.code === code)) {
+    categories.list.push({ id: '', v: '', code, label, hidden: false, open: 0 });
   }
 }
 

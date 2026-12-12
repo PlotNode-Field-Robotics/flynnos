@@ -165,6 +165,47 @@ test('the New ticket form offers every live category and adds one without losing
   ]);
 });
 
+test('a category added in the form is picked even when the list cannot be read again', async ({ page }) => {
+  await openShell(page, '/views?kind=task', { items: items(), head: 30, categories: CATEGORIES() });
+  await page.getByRole('button', { name: 'New ticket' }).click();
+  const form = page.locator('[data-new-ticket]');
+  await form.locator('[data-new-category]').click();
+  const box = form.locator('[data-add-category]');
+  await box.getByLabel('Where').selectOption('home');
+  await box.getByLabel('Sub-category name').fill('Fences');
+  await page.route('**/api/v1/categories', (r) => r.fulfill({ status: 503, json: { error: 'unavailable' } }));
+  await box.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(box).toHaveCount(0);
+  const pick = form.getByRole('combobox', { name: /^Category/ });
+  await expect(pick).toHaveValue('home.fences');
+  await expect(pick.locator('option:checked')).toHaveText('Fences');
+});
+
+test('an area is not asked about when the latest list cannot be read', async ({ page }) => {
+  await openPage(page);
+  await expect(cat(page, 'home')).toBeVisible();
+  await page.route('**/api/v1/categories', (r) => r.fulfill({ status: 503, json: { error: 'unavailable' } }));
+  await page.getByRole('button', { name: 'Hide Home' }).click();
+  await expect(page.getByText('Cannot read the latest list, so nothing was hidden')).toBeVisible();
+  await expect(page.getByRole('group', { name: 'Hide Home' })).toHaveCount(0);
+});
+
+test('a lost answer to a sub-category change is not called nothing written', async ({ page }) => {
+  const state = await openPage(page);
+  state.loseAnswer.add('archive_category');
+  await page.getByRole('button', { name: 'Hide Roof' }).click();
+  await expect(page.locator('[data-categories-problem]')).toContainText('it is not known if this was done');
+  await expect(page.locator('[data-area="home"] [data-category="home.roof"]')).toHaveCount(0);
+});
+
+test('a hidden sub-category whose area has no record is listed, with no Show again', async ({ page }) => {
+  await openShell(page, '/categories', { categories: [...CATEGORIES(), { id: 'CAT-9', v: 'v:1', code: 'barn.loft', label: 'Loft', open: 1 }] });
+  await page.getByText('Hidden (4)').click();
+  await expect(cat(page, 'barn.loft')).toContainText('Loft');
+  await expect(page.getByText('Its area has no record')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Show Loft again' })).toHaveCount(0);
+});
+
 test('with no list from the server the form and the filter work from the tickets on this device', async ({ page }) => {
   await openShell(page, '/views?kind=task', { items: items(), head: 30 });
   await page.getByRole('button', { name: 'New ticket' }).click();

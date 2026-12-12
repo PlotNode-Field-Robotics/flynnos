@@ -791,6 +791,20 @@ test('a kind change the server refuses shows its own words and writes nothing', 
   expect(state.commands.filter((c) => c.mode === 'apply')).toHaveLength(0);
 });
 
+test('a kind change refused for a hidden category says to pick another category first', async ({ page }) => {
+  const state = await openShell(page, '/i/FT-27', { registry: registryWithBug() });
+  // the ticket's category is hidden: its label is sent, but it is not one to pick
+  (state.detail['FT-27'] as { category_labels: Record<string, string> }).category_labels = { synthetic: 'Synthetic' };
+  await page.reload();
+  state.planRefuse = { status: 422, error: 'illegal_state', problems: ["FT-27: A ticket's category is unsorted or a category in @categories that is not archived."] };
+  const cell = page.getByTestId('kind-cell');
+  await cell.getByRole('button', { name: 'Edit Kind' }).click();
+  await cell.getByRole('combobox', { name: 'Kind' }).selectOption('bug');
+  await expect(cell.getByTestId('save-note')).toHaveText(
+    'This ticket is in “Synthetic Power”, a hidden category, so its kind cannot change. Pick another category first, then change the kind. Nothing was saved.',
+  );
+});
+
 test('History is the whole trail: changes and comments, newest first, with who and when', async ({ page }) => {
   await openShell(page, '/i/FT-25');
   const area = itemArea(page);

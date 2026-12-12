@@ -365,6 +365,14 @@
 
   const CONFLICT = 'Someone else changed this ticket since you opened it. It is reloaded with their change; nothing of yours was saved.';
 
+  /** A kind change refused because the ticket sits in a hidden category (TK-005): what to do, or '' when that is not why. */
+  function kindBlocked(err: unknown): string {
+    const code = item ? draftOf(item.fields.find((f) => f.name === 'category')) : '';
+    const hidden = code !== '' && code !== 'unsorted' && categoryCodes.length > 0 && !categoryCodes.includes(code);
+    if (!hidden || !(err instanceof ApiFailure) || !err.problems.some((p) => /\bcategory\b/.test(p))) return '';
+    return `This ticket is in “${item?.category_label ?? code}”, a hidden category, so its kind cannot change. Pick another category first, then change the kind. Nothing was saved.`;
+  }
+
   async function saveEdit() {
     if (!item || !editing || saving) return;
     const e = editing;
@@ -413,7 +421,7 @@
         const shownNow = !fresh ? 'Reload to see it.' : now === '' ? 'Now: (not set).' : `Now: ${now.length > 200 ? `${now.slice(0, 200)}…` : now}`;
         note = { where: e.name, state: 'conflict', text: `${CONFLICT} ${shownNow} Your text is still in the box: save again to write it.` };
       } else {
-        note = { where: e.name, state: 'failed', text: failText(err) };
+        note = { where: e.name, state: 'failed', text: (e.name === 'kind' && kindBlocked(err)) || failText(err) };
       }
     }
   }
