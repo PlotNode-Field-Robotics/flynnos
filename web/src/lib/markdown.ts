@@ -33,8 +33,8 @@ const INLINE =
 
 /** The longest piece handed to the inline pattern at once. */
 const CHUNK = 2000;
-/** The most blocks one body is turned into. */
-const MAX_BLOCKS = 3000;
+/** The most blocks one body is turned into; the rest is left out. */
+export const MAX_BLOCKS = 3000;
 
 /** Inline spans of one line or paragraph (long text is read in pieces). */
 export function inline(src: string): Span[] {

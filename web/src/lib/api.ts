@@ -31,7 +31,8 @@ export function setSignedOutHandler(f: (() => void) | undefined) {
   onSignedOut = f;
 }
 
-async function failure(res: Response): Promise<ApiFailure> {
+/** What a refused answer says: its error code and plain words. */
+export async function failure(res: Response): Promise<ApiFailure> {
   let code = 'error';
   let detail = '';
   const problems: string[] = [];

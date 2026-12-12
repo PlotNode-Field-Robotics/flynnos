@@ -10,11 +10,18 @@
   // Create sends one create through the command route (plan, then apply that
   // plan; lib/tickets.ts createTicket). Cancel (and Escape in the pane) asks
   // first when something was typed, and so does leaving the page.
+  //
+  // Files (FT-676) are picked or dropped here and sent on Create, after the
+  // ticket is made. One that fails never undoes the ticket or makes it again:
+  // the ticket's own page opens on its Files tab with that file, why it was
+  // not added, and a way to try again (lib/upload.ts).
   import KindIcon, { TICKET_KINDS, kindWord } from './KindIcon.svelte';
   import { explain } from './bulk';
   import { MAX_SUBJECT } from './captureKeys.svelte';
   import type { IndexItem } from './localIndex.svelte';
+  import { sizeText } from './item';
   import { MAX_TAGS, PRIORITIES, areaGroups, createTicket, isOpen, present, statusGroup, statusWord, statusesOf, tagSlugs } from './tickets';
+  import { addAll, dropZone, holdFor, MAX_FILE_MB, pick, type Picked } from './upload';
 
   let {
     items,
@@ -51,7 +58,12 @@
   let due = $state('');
   let waitingOn = $state('');
   let body = $state('');
+  let picked = $state<Picked[]>([]);
+  let fileBox = $state<HTMLInputElement>();
+  let dropping = $state(false);
   let busy = $state(false);
+  /** The ticket is made (Create must never run again), but its id is not known. */
+  let made = $state(false);
   let error = $state('');
   let subjectBox = $state<HTMLInputElement>();
 
@@ -61,7 +73,7 @@
   const subjectOk = $derived(subject.trim() !== '' && subject.trim().length <= MAX_SUBJECT);
   const waitingOk = $derived(!waiting || waitingOn.trim() !== '');
   const tagsOk = $derived(tags.length <= MAX_TAGS);
-  const ready = $derived(subjectOk && waitingOk && tagsOk && !busy);
+  const ready = $derived(subjectOk && waitingOk && tagsOk && !busy && !made);
   /** What still stops Create, in words. */
   const missing = $derived(
     [
@@ -82,7 +94,8 @@
       parent !== '' ||
       due !== '' ||
       waitingOn.trim() !== '' ||
-      body.trim() !== '';
+      body.trim() !== '' ||
+      picked.length > 0;
   });
 
   /** The categories in use on this device, grouped by top-level area like the list's Area filter. */
@@ -110,10 +123,14 @@
     if (!statusesOf(k).includes(status)) status = statusesOf(k)[0] ?? '';
   }
 
+  function addFiles(files: File[]) {
+    if (!busy && !made) picked.push(...files.map(pick));
+  }
+
   /** Cancel: asks first when something was typed. */
   function cancel() {
     if (busy) return;
-    if (dirty && !confirm('Discard this new ticket? What you typed is lost.')) return;
+    if (dirty && !made && !confirm('Discard this new ticket? What you typed is lost.')) return;
     oncancel();
   }
 
@@ -159,6 +176,16 @@
         waiting_on: waiting || waitingOn.trim() !== '' ? waitingOn : '',
         body,
       });
+      if (!id && picked.length > 0) {
+        made = true;
+        error = 'The ticket was made, but the server did not say its number, so the files were not added. Open it from the list and add them on its Files tab.';
+        return;
+      }
+      await addAll(id, picked, 'from the New ticket form');
+      holdFor(
+        id,
+        picked.filter((p) => p.state !== 'done'),
+      );
       dirty = false;
       oncreated(id);
     } catch (e) {
@@ -173,7 +200,9 @@
   class="tform"
   class:pane
   data-new-ticket
+  class:dropping
   aria-labelledby={pane ? `${uid}-h` : undefined}
+  {@attach dropZone(addFiles, (on) => (dropping = on))}
   onsubmit={(e) => {
     e.preventDefault();
     void save();
@@ -306,6 +335,41 @@
       <span class="lbl">Description</span>
       <textarea bind:value={body} rows={pane ? 8 : 5} placeholder="Why it exists, what done looks like. Markdown works."></textarea>
     </label>
+
+    <div class="field" role="group" aria-labelledby={`${uid}-files`}>
+      <span class="lbl" id={`${uid}-files`}>Files</span>
+      <div class="addrow">
+        <button class="btn" type="button" data-new-ticket-add-file disabled={busy || made} onclick={() => fileBox?.click()}>Add file</button>
+        <span class="hint">Or drop files here. At most {MAX_FILE_MB} MB each. They are added when you press Create.</span>
+        <input
+          bind:this={fileBox}
+          type="file"
+          multiple
+          hidden
+          onchange={(e) => {
+            addFiles([...(e.currentTarget.files ?? [])]);
+            // the same file can be picked again
+            e.currentTarget.value = '';
+          }}
+        />
+      </div>
+      {#if picked.length > 0}
+        <ul class="files" data-new-ticket-files>
+          {#each picked as p (p.key)}
+            <li>
+              <span class="fname">{p.file.name}</span>
+              <span class="hint">{sizeText(p.file.size)}</span>
+              {#if busy}
+                <span class="hint" role="status">{p.state === 'sending' ? `Sending ${p.percent}%` : p.state === 'done' ? 'Added' : p.state === 'failed' ? 'Not added' : 'Waiting'}</span>
+              {:else}
+                <button class="btn btn-quiet" type="button" aria-label="Remove {p.file.name}" onclick={() => (picked = picked.filter((q) => q.key !== p.key))}>Remove</button>
+              {/if}
+              {#if p.error}<span class="bad" role="alert">Cannot be added. {p.error}</span>{/if}
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    </div>
   </div>
 
   {#if error}<p class="bad" role="alert" data-new-ticket-error>{error}</p>{/if}
@@ -377,6 +441,42 @@
     margin: 0;
     padding: 0;
     border: 0;
+  }
+
+  .tform.dropping {
+    outline: 2px dashed var(--live);
+    outline-offset: 2px;
+  }
+
+  .addrow,
+  .files li {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--sp-2);
+  }
+
+  .addrow .hint {
+    flex: 1 1 12rem;
+  }
+
+  .files {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-1);
+  }
+
+  .fname {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .files .bad {
+    flex-basis: 100%;
+    font-size: var(--fs-s);
   }
 
   .lbl {

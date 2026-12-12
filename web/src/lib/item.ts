@@ -1,7 +1,7 @@
 // The item page's call (/api/v1/items/{id}), its types (written by hand to
 // match crates/flynnosd/src/portal_item.rs) and the plain words it shows.
 
-import { getJson, postJson } from './api';
+import { BUILD_HEADER, BUILD_ID, failure, getJson, postJson } from './api';
 
 /** Who made a change, and from what kind of source (F-065.2). */
 export type Prov = 'flynn' | 'agent' | 'outside';
@@ -198,6 +198,28 @@ export function getItem(id: string, signal?: AbortSignal): Promise<ItemResponse>
 /** The address of an attached file. The hash comes from the server and is plain hex. */
 export function blobHref(hash: string): string {
   return `/api/v1/blob/${encodeURIComponent(hash)}`;
+}
+
+/** The longest text file read in place; a longer one is opened on its own. */
+const MAX_READ = 2 * 1024 * 1024;
+
+/**
+ * A file that can be read in place: plain text the server itself says may be
+ * shown. Markup (HTML, SVG and the like) never is: the server marks it by its
+ * name and sends it only as a download.
+ */
+export function readsHere(a: ItemAttachment): boolean {
+  return a.inline === true && a.mime === 'text/plain' && a.size <= MAX_READ;
+}
+
+/** A file drawn as Markdown, by its name. */
+export const isMarkdown = (filename: string): boolean => /\.(md|markdown)$/i.test(filename);
+
+/** The text of an attached file. */
+export async function blobText(hash: string): Promise<string> {
+  const res = await fetch(blobHref(hash), { credentials: 'same-origin', cache: 'no-store', headers: { [BUILD_HEADER]: BUILD_ID } });
+  if (!res.ok) throw await failure(res);
+  return res.text();
 }
 
 /** A byte count in plain words: "12 bytes", "3.4 KB", "2.0 MB". */
