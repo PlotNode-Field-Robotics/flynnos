@@ -43,6 +43,12 @@ export interface IndexItem {
   lane: string | null;
   /** The ticket waits on Flynn (`waiting_on = owner`). */
   needsYou: boolean;
+  /**
+   * The ticket's due day (`2026-12-13`), when the row carries one (FT-668:
+   * the Tickets timeline places by it). The server's index rows do not send it
+   * yet; when they do, bump FORMAT so older copies are listed again.
+   */
+  due: string | null;
   /** Lower-cased copies for matching, built on load; never stored. */
   lc: { id: string; title: string; tags: string[]; kind: string; status: string };
 }
@@ -63,6 +69,7 @@ interface WireRow {
   area_label?: string;
   lane?: string;
   needs_you?: boolean;
+  due?: string;
 }
 
 interface WirePage {
@@ -153,6 +160,7 @@ function build(r: WireRow): IndexItem | null {
     areaLabel: typeof r.area_label === 'string' ? r.area_label : null,
     lane: typeof r.lane === 'string' ? r.lane : null,
     needsYou: r.needs_you === true,
+    due: typeof r.due === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(r.due) ? r.due : null,
     lc: {
       id: r.id.toLowerCase(),
       title: title.toLowerCase(),
@@ -176,6 +184,7 @@ function stored(i: IndexItem): WireRow {
   if (i.areaLabel !== null) o.area_label = i.areaLabel;
   if (i.lane !== null) o.lane = i.lane;
   if (i.needsYou) o.needs_you = true;
+  if (i.due !== null) o.due = i.due;
   return o;
 }
 

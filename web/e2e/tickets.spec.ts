@@ -77,7 +77,7 @@ test('the Tickets list shows open tickets grouped under their epic, No epic last
   await expect(page.locator('[data-views-footer]')).toContainText(/Synced \d\d:\d\d/);
   await expect(page.locator('[data-tickets-count]')).toHaveText('3');
   // the layouts, smart filters and saved views are behind More
-  await expect(page.getByRole('group', { name: 'Other layouts' })).toHaveCount(0);
+  await expect(page.getByRole('radiogroup', { name: 'Layout' })).toHaveCount(0);
 });
 
 test('a group folds shut and opens again', async ({ page }) => {
@@ -248,22 +248,192 @@ test('New ticket makes a ticket through the command route and opens it', async (
   expect(state.commands.some((c) => c.mode === 'apply' && typeof c.plan_id === 'string')).toBe(true);
 });
 
-test('More opens the other layouts, and a button comes back to the list', async ({ page }) => {
-  await open(page);
+// ---- layouts inside the Tickets screen (FT-668) ----
+
+const layoutItems = (): MockItem[] => [
+  row(10, 'epic', 'Synthetic garden project'),
+  row(31, 'task', 'Alpha synthetic task', { status: 'todo', priority: 'high', category: 'home', parent: 'FT-10', due: '2026-01-05' }),
+  row(32, 'bug', 'Beta synthetic bug', { status: 'fixing', priority: 'urgent', category: 'flynnos', due: '2026-01-20' }),
+  row(33, 'idea', 'Gamma synthetic idea', { status: 'new', priority: 'low', category: 'home' }),
+  row(34, 'task', 'Delta synthetic task', { status: 'done', category: 'home' }),
+];
+
+const SMART_ALL = [
+  { id: 'blocked-on-me', label: 'Blocked on me' },
+  { id: 'due-this-week', label: 'Due this week' },
+  { id: 'recent-decisions', label: 'Recent decisions' },
+  { id: 'shop-and-fleet', label: 'Shop & fleet' },
+];
+
+const openLayouts = (page: Page, path = '/views?kind=task') =>
+  openShell(page, path, { items: layoutItems(), head: 40, smart: { filters: SMART_ALL, runs: {}, truncated: {} } });
+
+/** Open the More menu: a pop-over on a wide window, folded in the Filters sheet on a phone. */
+async function openMore(page: Page) {
   if (wide(page)) {
-    await page.getByRole('main').getByRole('button', { name: 'More', exact: true }).click();
-  } else {
-    // a phone: More is folded into the bottom of the Filters sheet
-    await page.locator('[data-filters-open]').click();
-    await sheetOf(page).getByText('More: other layouts, smart filters, saved views').click();
+    await page.locator('[data-tickets-more-open]').click();
+    return page.locator('[data-tickets-more]');
   }
-  await page.getByRole('group', { name: 'Other layouts' }).getByRole('button', { name: 'Table' }).click();
-  await expect(page.getByRole('table', { name: 'Tasks, table' })).toBeVisible();
-  await expect(page).toHaveURL(/view=table/);
-  await page.getByRole('button', { name: 'Back to the ticket list' }).click();
-  await expect.poll(() => shown(page)).toEqual(['FT-11', 'FT-13', 'FT-12']);
+  await page.locator('[data-filters-open]').click();
+  const sheet = sheetOf(page);
+  await sheet.getByText('More: layout, smart filters, saved views').click();
+  return sheet;
+}
+
+async function pickLayout(page: Page, label: string) {
+  const menu = await openMore(page);
+  await menu.getByRole('radiogroup', { name: 'Layout' }).getByRole('radio', { name: label }).click();
+  // picking a layout closes the menu (and the phone's sheet)
+  await expect(page.getByRole('radiogroup', { name: 'Layout' })).toBeHidden();
+}
+
+test('More is a compact menu: the layouts as a radio group with the current one ticked, and only ticket smart filters', async ({ page }) => {
+  await openLayouts(page);
+  const menu = await openMore(page);
+  const radios = menu.getByRole('radiogroup', { name: 'Layout' }).getByRole('radio');
+  await expect(radios).toHaveText(['✓List', 'Table', 'Timeline', 'Board']);
+  await expect(menu.getByRole('radio', { name: 'List' })).toHaveAttribute('aria-checked', 'true');
+  // Recent decisions and Shop & fleet are not ticket views: not offered here
+  await expect(menu.locator('[data-smart] button')).toHaveText(['Blocked on me', 'Due this week']);
+  await expect(menu.getByRole('button', { name: 'Save this view' })).toBeVisible();
+  if (wide(page)) {
+    // Escape closes the menu and gives focus back to More
+    await page.keyboard.press('Escape');
+    await expect(page.locator('[data-tickets-more]')).toHaveCount(0);
+    await expect(page.locator('[data-tickets-more-open]')).toBeFocused();
+  }
+});
+
+test('the layout stays on the Tickets screen, is kept in the address and remembered on this device', async ({ page }) => {
+  await openLayouts(page);
+  await pickLayout(page, 'Table');
+  // still the Tickets screen: its header, lanes and switch; not the old Views screen
+  await expect(page.getByRole('main').getByRole('heading', { name: 'Tickets', exact: true })).toBeVisible();
+  await expect(page.locator('[data-lanes]')).toBeVisible();
+  await expect(page.getByRole('switch', { name: 'Hide FlynnOS' })).toBeVisible();
+  await expect(page.locator('[data-back-to-tickets]')).toHaveCount(0);
+  await expect(page.getByRole('table', { name: 'Tickets, table' })).toBeVisible();
+  await expect(page).toHaveURL(/kind=task&layout=table/);
+  await page.reload();
+  await expect(page.getByRole('table', { name: 'Tickets, table' })).toBeVisible();
+  // the address without a layout opens the one kept on this device
+  await page.goto('/views?kind=task');
+  await expect(page.getByRole('table', { name: 'Tickets, table' })).toBeVisible();
+  await expect(page).toHaveURL(/layout=table/);
+  const menu = await openMore(page);
+  await expect(menu.getByRole('radio', { name: 'Table' })).toHaveAttribute('aria-checked', 'true');
+  await menu.getByRole('radio', { name: 'List' }).click();
+  await expect.poll(() => groups(page)).toEqual(['FT-10', 'none']);
   await expect(page).toHaveURL(/\/views\?kind=task$/);
 });
+
+test('Table: sortable columns with a kind icon, the sort in the address', async ({ page }) => {
+  await openLayouts(page, '/views?kind=task&layout=table');
+  const table = page.getByRole('table', { name: 'Tickets, table' });
+  await expect(table.getByRole('columnheader')).toHaveText(['ID', 'Kind', 'Title', 'Status', 'Priority', 'Area', 'Epic', 'Due', 'Updated▼']);
+  // newest change first to start with; the done ticket is left out (Status is Open)
+  await expect.poll(() => shown(page)).toEqual(['FT-33', 'FT-32', 'FT-31']);
+  await expect(table.getByRole('columnheader', { name: /Updated/ })).toHaveAttribute('aria-sort', 'descending');
+  const r = table.getByRole('row').filter({ has: page.locator('[data-ticket="FT-32"]') });
+  await expect(r.getByRole('img', { name: 'Bug' })).toBeVisible();
+  await expect(r).toContainText('fixing');
+  await expect(r).toContainText('urgent');
+  await expect(table.getByRole('row').filter({ has: page.locator('[data-ticket="FT-31"]') })).toContainText('Synthetic garden project');
+  await table.getByRole('button', { name: /^ID/ }).click();
+  await expect(table.getByRole('columnheader', { name: /^ID/ })).toHaveAttribute('aria-sort', 'ascending');
+  await expect.poll(() => shown(page)).toEqual(['FT-31', 'FT-32', 'FT-33']);
+  await table.getByRole('button', { name: /^ID/ }).click();
+  await expect(table.getByRole('columnheader', { name: /^ID/ })).toHaveAttribute('aria-sort', 'descending');
+  await expect.poll(() => shown(page)).toEqual(['FT-33', 'FT-32', 'FT-31']);
+  await table.getByRole('button', { name: /^Priority/ }).click();
+  await expect.poll(() => shown(page)).toEqual(['FT-32', 'FT-31', 'FT-33']);
+  await expect(page).toHaveURL(/sort=priority&dir=asc/);
+  await page.reload();
+  await expect.poll(() => shown(page)).toEqual(['FT-32', 'FT-31', 'FT-33']);
+  // only the table scrolls sideways, never the page
+  const sideways = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+  expect(sideways).toBeLessThanOrEqual(1);
+  if (wide(page)) {
+    // a row opens its ticket in the right pane; the table stays
+    await table.locator('[data-ticket="FT-31"]').click();
+    await expect(page).toHaveURL(/\/i\/FT-31$/);
+    await expect(page.locator('[data-ticket-pane]')).toBeVisible();
+    await expect(page.getByRole('table', { name: 'Tickets, table' })).toBeVisible();
+  }
+});
+
+test('Timeline: dated tickets on weeks with a Today line, the rest under No date', async ({ page }) => {
+  await openLayouts(page, '/views?kind=task&layout=timeline');
+  const tl = page.locator('[data-ticket-timeline]');
+  await expect(tl).toBeVisible();
+  await expect(tl.locator('[data-week="2026-01-05"] [data-ticket]')).toHaveText(/FT-31/);
+  await expect(tl.locator('[data-week="2026-01-19"] [data-ticket]')).toHaveText(/FT-32/);
+  await expect(tl.locator('[data-today]')).toHaveCount(1);
+  await expect(tl.locator('[data-timeline-nodate] [data-ticket]')).toHaveCount(1);
+  await expect(tl.locator('[data-timeline-nodate]')).toContainText('No date');
+  await expect(tl.locator('[data-timeline-nodate]')).toContainText('FT-33');
+  await expect(tl.locator('[data-timeline-note]')).toHaveText('2 of 3 with a date');
+  // by last change every ticket has a day, so No date goes
+  await tl.getByRole('radio', { name: 'Last change' }).click();
+  await expect(tl.locator('[data-timeline-nodate]')).toHaveCount(0);
+  await expect(page).toHaveURL(/layout=timeline&by=updated/);
+  // nothing dated: a clear empty state, the tickets still listed under No date
+  await filterBy(page, 'Kind', 'idea', 'Idea');
+  await tl.getByRole('radio', { name: 'Due date' }).click();
+  await expect(tl.locator('[data-timeline-empty]')).toContainText('No dates to place');
+  await expect.poll(() => shown(page)).toEqual(['FT-33']);
+});
+
+test('Board: one column per status group, Done only when the Status filter has it, a move changes the status', async ({ page }) => {
+  const state = await openLayouts(page, '/views?kind=task&layout=board');
+  const board = page.getByRole('group', { name: 'Tickets, board' });
+  const col = (k: string) => board.locator(`[data-board-col="${k}"]`);
+  await expect(board.locator('[data-board-col]')).toHaveCount(4);
+  await expect(board.locator('h3')).toHaveText([/^Backlog\s*1$/, /^To do\s*1$/, /^Active\s*1$/, /^Waiting\s*0$/]);
+  await expect(col('backlog').locator('[data-card="FT-33"]')).toBeVisible();
+  await expect(col('todo').locator('[data-card="FT-31"]')).toBeVisible();
+  await expect(col('active').locator('[data-card="FT-32"]')).toBeVisible();
+  // a card: id, the kind's icon, the title and a priority dot
+  const card = col('active').locator('[data-card="FT-32"]');
+  await expect(card).toContainText('FT-32');
+  await expect(card).toContainText('Beta synthetic bug');
+  await expect(card.getByRole('img', { name: 'Bug' })).toBeVisible();
+  await expect(card.locator('.dot.p-urgent')).toHaveCount(1);
+  // no fixed-height scroll boxes: a column is as tall as its cards
+  const scrolls = await board.locator('[data-board-col]').evaluateAll((els) => els.map((e) => getComputedStyle(e).overflowY));
+  expect(scrolls.every((o) => o === 'visible')).toBe(true);
+  const sideways = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+  expect(sideways).toBeLessThanOrEqual(1);
+
+  // moving a card plans, then applies, the kind's own status in that group
+  await page.getByRole('combobox', { name: 'Move FT-31 to' }).selectOption('active');
+  await expect(col('active').locator('[data-card="FT-31"]')).toBeVisible();
+  expect(state.commands.map((c) => c.mode)).toEqual(['plan', 'apply']);
+  expect(state.commands[0]!.ops).toEqual([{ op: 'update', id: 'FT-31', set: { status: 'doing' }, expected_version: 'v:1' }]);
+
+  await filterBy(page, 'Status', 'all', 'All');
+  await expect(board.locator('[data-board-col]')).toHaveCount(5);
+  await expect(col('done').locator('[data-card="FT-34"]')).toBeVisible();
+});
+
+for (const [layout, structure] of [
+  ['list', '[data-group]'],
+  ['table', 'table'],
+  ['timeline', '[data-ticket-timeline]'],
+  ['board', '[data-ticket-board]'],
+] as const) {
+  test(`the ${layout} layout obeys Hide FlynnOS and the Kind filter`, async ({ page }) => {
+    await openLayouts(page, `/views?kind=task&layout=${layout}`);
+    await expect(page.locator(`[data-ticket-rows] ${structure}`).first()).toBeVisible();
+    await expect.poll(async () => (await shown(page)).sort()).toEqual(['FT-31', 'FT-32', 'FT-33']);
+    await page.getByRole('switch', { name: 'Hide FlynnOS' }).check();
+    await expect.poll(async () => (await shown(page)).sort()).toEqual(['FT-31', 'FT-33']);
+    await page.getByRole('switch', { name: 'Hide FlynnOS' }).uncheck();
+    await filterBy(page, 'Kind', 'bug', 'Bug');
+    await expect.poll(() => shown(page)).toEqual(['FT-32']);
+    await expect(page).toHaveURL(layout === 'list' ? /\/views\?kind=task&type=bug$/ : new RegExp(`type=bug&layout=${layout}`));
+  });
+}
 
 test('Codex keeps the Views screen: no ticket controls there', async ({ page }) => {
   await openShell(page, '/views?kind=article', { items: [...items(), row(30, 'article', 'Synthetic notes article', { seq: 31 })], head: 40 });
