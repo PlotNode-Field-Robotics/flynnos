@@ -277,6 +277,9 @@ export interface MockItem {
   due?: string;
   start?: string;
   planned?: string;
+  /** What blocks it (FT-691), when a test gives it; else worked out from its page's own links, as the server does. */
+  blocked_by?: string[];
+  other_blockers?: number;
 }
 
 export interface HomeMock {
@@ -968,6 +971,21 @@ function peerOf(state: MockState, id: unknown): MockPeer | null {
   return { id: String(id), kind: (it?.kind ?? d?.kind)!, title: it?.title ?? d?.title ?? null, status: it?.status ?? null, closed: !!d?.closed };
 }
 
+/** The open tickets that block `id`, by its page's links; none for a closed ticket (portal_find.rs blockers_of). */
+function blockersOf(state: MockState, id: string): MockPeer[] {
+  const d = detailOf(state, id);
+  if (!d || d.closed) return [];
+  return (d.links ?? []).flatMap((l) => {
+    const p = l.ty === 'blocks' && l.dir === 'in' ? peerOf(state, l.id) : null;
+    return p && !p.closed ? [p] : [];
+  });
+}
+
+/** A changed item brings the tickets it blocks in the next delta too (portal_find.rs touched_since). */
+function touchBlocked(state: MockState, id: unknown) {
+  for (const it of state.items) if (detailOf(state, it.id)?.links?.some((l) => l.ty === 'blocks' && l.dir === 'in' && l.id === id)) it.seq = state.head;
+}
+
 /** Every link one item page shows that the named record is. */
 const withLink = (state: MockState, link: unknown): MockDetail[] =>
   Object.values(state.detail as Record<string, MockDetail>).filter((d) => d.links?.some((l) => l.link === link));
@@ -977,7 +995,7 @@ const withLink = (state: MockState, link: unknown): MockDetail[] =>
  * body), or the preview row of one it would. The words are the server's own
  * (crates/flynnos-items/src/plan.rs, crates/flynnos-links/src/check.rs).
  */
-function planLink(state: MockState, op: Record<string, unknown>, i: number): { refuse: [number, unknown] } | { row: Record<string, unknown>; warn?: string } {
+function planLink(state: MockState, op: Record<string, unknown>, i: number, handles: ReadonlySet<unknown>): { refuse: [number, unknown] } | { row: Record<string, unknown>; warn?: string } {
   const no = (code: string, at: string, message: string): { refuse: [number, unknown] } => ({
     refuse: [422, { error: code, message: '1 problem(s); nothing was written', problems: [{ path: `/ops/${i}${at}`, code, message }] }],
   });
@@ -995,7 +1013,8 @@ function planLink(state: MockState, op: Record<string, unknown>, i: number): { r
   }
   const { from, to, type } = op as { from: string; to: string; type: string };
   const end = peerOf(state, from);
-  if (!end || !peerOf(state, to)) return no('not_found', '/from', `${from} does not exist`);
+  // the far end may be an item this same plan makes, named by its handle
+  if (!end || !(handles.has(to) || peerOf(state, to))) return no('not_found', '/from', `${from} does not exist`);
   if (end.closed) return no('illegal_state', '/id', `${from} is closed and cannot be changed`);
   const has = (a: string, b: string) => detailOf(state, a)?.links?.some((l) => l.ty === type && l.id === b && l.dir === 'out') || detailOf(state, b)?.links?.some((l) => l.ty === type && l.id === a && l.dir === 'in');
   if (has(from, to) || (type === 'relates' && has(to, from))) return { row: { i, op: 'link', no_change: true }, warn: `${from} already has this ${type} link` };
@@ -1006,6 +1025,9 @@ function planLink(state: MockState, op: Record<string, unknown>, i: number): { r
 /** Write a link, unlink or move the plan took, on every page it shows on. */
 function applyLink(state: MockState, op: Record<string, unknown>, link: string) {
   if (op.op === 'unlink') {
+    const blocked = withLink(state, op.link).filter((d) => d.links?.some((l) => l.link === op.link && l.ty === 'blocks' && l.dir === 'in'));
+    state.head += 1;
+    for (const it of state.items) if (blocked.includes(detailOf(state, it.id)!)) it.seq = state.head;
     for (const d of withLink(state, op.link)) d.links = d.links?.filter((l) => l.link !== op.link);
     return;
   }
@@ -1021,6 +1043,10 @@ function applyLink(state: MockState, op: Record<string, unknown>, link: string) 
   ] as const) {
     const says = LINK_CHOICES.find((c) => c.ty === op.type && (c.dir === dir || c.ty === 'relates'))!.says;
     detailOf(state, here)?.links?.push({ link, ty: String(op.type), dir, says, removable: true, ...peerOf(state, there)! });
+  }
+  if (op.type === 'blocks') {
+    state.head += 1;
+    touchBlocked(state, op.from);
   }
 }
 
@@ -1263,7 +1289,7 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
       if (!/^[A-Z]{1,3}-[0-9]{1,12}$/.test(id)) return json(route, 400, { error: 'bad_id' });
       const found = state.detail[id];
       // a ticket's answer says what it may be linked to; an article's does not
-      if (found && id.startsWith('FT-')) return json(route, 200, { link_choices: LINK_CHOICES, ...(found as object) });
+      if (found && id.startsWith('FT-')) return json(route, 200, { link_choices: LINK_CHOICES, blocked_by: blockersOf(state, id), other_blockers: 0, ...(found as object) });
       return found ? json(route, 200, found) : json(route, 404, { error: 'not_found' });
     }
 
@@ -1352,6 +1378,7 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
           const ops = env.ops ?? [];
           const preview: unknown[] = [];
           const warnings: unknown[] = [];
+          const handles = new Set(ops.filter((op) => op.op === 'create' && op.as).map((op) => op.as));
           for (const [i, op] of ops.entries()) {
             if (isCategoryOp(op)) {
               // a top-level category is the owner's (TK-010, TK-014): this route never runs one
@@ -1385,7 +1412,7 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
               continue;
             }
             if (op.op === 'link' || op.op === 'unlink' || op.op === 'move') {
-              const r = planLink(state, op, i);
+              const r = planLink(state, op, i, handles);
               if ('refuse' in r) return json(route, ...r.refuse);
               preview.push(r.row);
               if (r.warn) warnings.push({ path: `/ops/${i}`, code: 'no_change', message: r.warn });
@@ -1441,6 +1468,8 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         const rc = `rc-${state.receipts.size + 1}`;
         const was: { id: string; field: string; was: unknown }[] = [];
         const created: string[] = [];
+        /** The items this plan made, by their handle. */
+        const made = new Map<unknown, string>();
         for (const op of ops) {
           if (isCategoryOp(op)) {
             categoryOp(state, op, false);
@@ -1455,8 +1484,9 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
               id,
               kind: String(op.kind ?? 'task'),
               title: fields.subject ?? '',
-              status: 'open',
+              status: fields.status ?? 'open',
               tags: [],
+              parent: op.parent as string | undefined,
               updated: Date.now(),
               v: 'v:1',
               seq: state.head,
@@ -1481,6 +1511,7 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
               history: [],
             };
             created.push(id);
+            if (op.as) made.set(op.as, id);
             continue;
           }
           if (op.op === 'attach') {
@@ -1507,7 +1538,7 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
           }
           if (op.op === 'link' || op.op === 'unlink' || op.op === 'move') {
             linkNo += 1;
-            applyLink(state, op, `LK-${linkNo}`);
+            applyLink(state, { ...op, to: made.get(op.to) ?? op.to }, `LK-${linkNo}`);
             const it = op.op === 'move' ? state.items.find((x) => x.id === op.id) : undefined;
             if (it) {
               it.parent = (op.parent as string | null) ?? undefined;
@@ -1538,6 +1569,7 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
           }
           state.head += 1;
           it.seq = state.head;
+          touchBlocked(state, it.id);
           it.v = `v:${Number(it.v.slice(2)) + 1}`;
         }
         state.receipts.set(rc, was);
@@ -1694,6 +1726,9 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
           .filter(({ i, n }) => n > after && (delta ? i.seq > Number(since) : !i.gone));
         const size = state.pageSize > 0 ? state.pageSize : all.length;
         const part = all.slice(0, size);
+        const blockedBy = (i: MockItem) => i.blocked_by ?? blockersOf(state, i.id).map((b) => b.id);
+        // a blocked ticket that needs nobody is in the server's blocked_waiting lane
+        const laneOf = (i: MockItem) => (i.lane && blockedBy(i).length > 0 && !['needs_flynn', 'done'].includes(i.lane) ? 'blocked_waiting' : i.lane);
         const rows = part.map(({ i }) =>
           i.gone
             ? { id: i.id, gone: true }
@@ -1710,11 +1745,14 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
                 parent: i.parent,
                 category_label: i.category_label,
                 area_label: i.area_label,
-                lane: i.lane,
+                lane: laneOf(i),
                 needs_you: i.needs_you,
                 due: i.due,
                 start: i.start,
                 planned: i.planned,
+                // left out when none, as the server does
+                blocked_by: blockedBy(i).length > 0 ? blockedBy(i) : undefined,
+                other_blockers: i.other_blockers,
               },
         );
         const next = all.length > size ? String(part[part.length - 1]!.n) : null;

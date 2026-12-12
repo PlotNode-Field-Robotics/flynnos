@@ -86,7 +86,7 @@
 //!   of the write and the text, clipped. A comment is free text, so any id
 //!   token of a hidden kind in it reads `[hidden]` (RL-53).
 
-use crate::portal_find::{HIDDEN_KINDS, Labels, TITLE_FIELDS, clip, plain_str};
+use crate::portal_find::{HIDDEN_KINDS, Labels, TITLE_FIELDS, blockers_of, clip, plain_str};
 use flynnos_items::ids::display;
 use flynnos_items::model::{ATTACHMENT, Event, ItemState, Meta, View, id_of_ref};
 use flynnos_items::plan::parse_id;
@@ -955,6 +955,14 @@ pub fn render(schema: &dyn Schema, v: &View, n: u64, now: i64) -> Option<Value> 
             "link_choices".into(),
             json!(link_choices(&table, &s.prefix)),
         );
+        // what blocks it, by the index row's rule (FT-691)
+        let (named, other) = blockers_of(v, s, n, it);
+        let named: Vec<Value> = named
+            .into_iter()
+            .filter_map(|b| peer(schema, v, b))
+            .collect();
+        o.insert("blocked_by".into(), json!(named));
+        o.insert("other_blockers".into(), json!(other));
     }
     if let Some(a) = article {
         if let Some(o) = out.as_object_mut() {

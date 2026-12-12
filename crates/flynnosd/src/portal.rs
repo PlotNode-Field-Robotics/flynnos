@@ -919,6 +919,38 @@ mod tests {
             }
         }
 
+        // a ticket and its blocker in one plan, all or nothing (FT-691): the
+        // New ticket form's "Blocked by"
+        let both = |blocker: &str| {
+            json!({"ops": [
+                {"op": "create", "kind": "task", "as": "$new", "fields": {"subject": "a synthetic dimmer"}},
+                {"op": "link", "from": blocker, "type": "blocks", "to": "$new"},
+            ]})
+        };
+        let p = send("plan", both(&b));
+        assert_eq!(p.status, StatusCode::OK, "{}", p.body);
+        let r = send("apply", json!({"plan_id": p.body["plan_id"]}));
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert_eq!(r.body["created"].as_array().unwrap().len(), 1);
+        let new = r.body["created"][0].as_str().unwrap().to_owned();
+        let by = &page(&new)["blocked_by"];
+        assert_eq!(by[0]["id"], json!(b));
+        assert_eq!(by[0]["title"], "a synthetic new socket");
+        assert_eq!(page(&new)["other_blockers"], 0);
+        assert_eq!(page(&b)["blocked_by"], json!([]));
+        // the blocker closes: free again, though the link stays
+        save(json!({"op": "close", "id": b, "expected_version": page(&b)["v"]}));
+        assert_eq!(page(&new)["blocked_by"], json!([]));
+        assert_eq!(page(&new)["links"].as_array().unwrap().len(), 1);
+        // a closed blocker refuses the whole plan, in words
+        let r = send("plan", both(&b));
+        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
+        let why = r.body["problems"][0]["message"].as_str().unwrap();
+        assert_eq!(why, format!("{b} is closed and cannot be changed"));
+        save(json!({"op": "reopen", "id": b, "expected_version": page(&b)["v"]}));
+        assert_eq!(page(&new)["blocked_by"][0]["id"], json!(b));
+        save(json!({"op": "unlink", "link": page(&new)["links"][0]["link"]}));
+
         // the same link again changes nothing, and the plan says so
         let blocks = |x: &str, y: &str| json!({"op": "link", "from": x, "type": "blocks", "to": y});
         save(blocks(&a, &b));

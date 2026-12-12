@@ -4,11 +4,12 @@
   // A ticket is placed by its due day (or a planned or start day when the row
   // carries one); "By last change" places every ticket by when it last
   // changed instead. Tickets with no date are listed under "No date".
+  import BlockedMark from './BlockedMark.svelte';
   import KindIcon from './KindIcon.svelte';
   import type { IndexItem } from './localIndex.svelte';
   import { itemHref, openItem } from './router.svelte';
   import { ticketDate, timelineWeeks } from './ticketLayouts';
-  import { statusGroup, statusWord } from './tickets';
+  import { isBlocked, statusGroup, statusWord } from './tickets';
 
   interface Props {
     rows: readonly IndexItem[];
@@ -95,7 +96,10 @@
       <KindIcon kind={i.kind} size={14} />
       <span class="t">{i.title || '(untitled)'}</span>
     </a>
-    {#if i.status}<span class="st g-{g ?? 'none'}">{statusWord(i.status)}</span>{/if}
+    <span class="sts" class:blocked={isBlocked(i)}>
+      {#if i.status}<span class="st g-{g ?? 'none'}">{statusWord(i.status)}</span>{/if}
+      <BlockedMark by={i.blockedBy} other={i.otherBlockers} />
+    </span>
   </li>
 {/snippet}
 
@@ -260,6 +264,7 @@
   }
 
   .id {
+    flex: none;
     font-family: var(--font-mono);
     color: var(--live);
   }
@@ -289,6 +294,12 @@
 
   .nodate .d {
     display: none;
+  }
+
+  .sts {
+    display: flex;
+    align-items: center;
+    gap: 6px;
   }
 
   .st {
@@ -340,8 +351,18 @@
       min-height: 44px;
     }
 
-    .it .st {
+    /* no room for the status here, unless the ticket is blocked: then both go under the title */
+    .it .sts {
       display: none;
+    }
+
+    .it .sts.blocked {
+      display: flex;
+      grid-column: 2;
+    }
+
+    .nodate .it .sts.blocked {
+      grid-column: 1;
     }
 
     .nodate .it {

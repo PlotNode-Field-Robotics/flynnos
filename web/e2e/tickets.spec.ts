@@ -191,7 +191,7 @@ test('the lane pills count from the data and narrow the same list', async ({ pag
   await openShell(page, '/views?kind=task', { items: laned(), head: 50 });
   const lanes = page.getByRole('group', { name: 'Lanes' });
   await expect(lanes.locator('[data-lane="all"]')).toHaveText(/All\s*6/);
-  await expect(lanes.locator('[data-lane="waiting"]')).toHaveText(/Waiting\s*1/);
+  await expect(lanes.locator('[data-lane="waiting"]')).toHaveText(/^Blocked or waiting\s*1$/);
   await expect(lanes.locator('[data-lane="progress"]')).toHaveText(/In progress\s*3/);
   await expect(lanes.locator('[data-lane="ready"]')).toHaveText(/Ready\s*1/);
   await expect(lanes.locator('[data-lane="ideas"]')).toHaveText(/Backlog\s*1/);
@@ -949,7 +949,7 @@ test('each row names its kind by an icon with an accessible name and a hover tit
 test('the filters offer All everywhere, one Open, status groups in words and every kind in order (FT-667)', async ({ page }) => {
   await openShell(page, '/views?kind=task', { items: mixed(), head: 30 });
   await expect.poll(() => shown(page)).toHaveLength(5);
-  const status = ['Open', 'All', 'Backlog', 'To do', 'Active', 'Waiting', 'Done', 'Canceled'];
+  const status = ['Open', 'All', 'Blocked', 'Backlog', 'To do', 'Active', 'Waiting', 'Done', 'Canceled'];
   const kinds = ['All', 'Epic', 'Task', 'Build', 'Bug', 'Idea', 'Question', 'Chore', 'Errand', 'Maintenance', 'Purchase'];
   if (wide(page)) {
     await expect(page.getByRole('combobox', { name: 'Status' }).locator('option')).toHaveText(status);

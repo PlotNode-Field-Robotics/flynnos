@@ -180,6 +180,17 @@ pub struct IndexRow {
     pub start: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub planned: Option<String>,
+    /// The open tickets that block this one, by display id; open tickets only
+    /// (FT-691). Left out when nothing blocks it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub blocked_by: Vec<String>,
+    /// Open blockers that are not named in `blocked_by`: only how many.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub other_blockers: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// What the route asks the source for.

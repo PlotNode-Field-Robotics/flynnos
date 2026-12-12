@@ -190,6 +190,10 @@ export interface ItemResponse {
   links: ItemLink[];
   /** What a ticket may be linked to, in the order offered. Absent for other items and from an older server. */
   link_choices?: LinkChoice[];
+  /** The open tickets that block this one (FT-691). Absent for other items and from an older server. */
+  blocked_by?: ItemPeer[];
+  /** How many more block it that the page may not name. */
+  other_blockers?: number;
   /** Absent from an answer older than photo to fact (FT-292): no files. */
   attachments?: ItemAttachment[];
   history: ItemHistoryEntry[];
