@@ -115,6 +115,10 @@
     gap: 10px;
     align-items: flex-start;
     overflow-x: auto;
+    /* its width never comes from its columns: a phone page must not widen (and zoom out) to fit them */
+    max-width: 100%;
+    min-width: 0;
+    contain: inline-size;
     padding-bottom: var(--sp-2);
   }
 
@@ -269,7 +273,7 @@
     }
 
     .col {
-      flex: 0 0 78vw;
+      flex: 0 0 min(20rem, 82%);
       max-width: 20rem;
       scroll-snap-align: start;
     }

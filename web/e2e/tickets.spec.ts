@@ -402,6 +402,8 @@ test('Board: one column per status group, Done only when the Status filter has i
   // no fixed-height scroll boxes: a column is as tall as its cards
   const scrolls = await board.locator('[data-board-col]').evaluateAll((els) => els.map((e) => getComputedStyle(e).overflowY));
   expect(scrolls.every((o) => o === 'visible')).toBe(true);
+  // the page is not widened (a phone would zoom out to fit a too-wide board)
+  expect(await page.evaluate(() => window.innerWidth)).toBe(page.viewportSize()!.width);
   const sideways = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
   expect(sideways).toBeLessThanOrEqual(1);
 
