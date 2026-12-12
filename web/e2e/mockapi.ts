@@ -630,6 +630,43 @@ export function newState(over: Partial<MockState> = {}): MockState {
         ],
         history: [],
       },
+      // a question waiting for Flynn (FT-657): choices and the AI's pick go in the
+      // answer card; a claim, two comments (one Flynn's) and a status change
+      'FT-25': {
+        id: 'FT-25',
+        kind: 'question',
+        v: 'v:4',
+        title: 'Synthetic battery setup: pair locally or keep cloud polling',
+        created: T0,
+        updated: T0 + 7_200_000,
+        closed: null,
+        provenance: { by: 'claude', prov: 'agent' },
+        claim: { by: 'claude', until: T0 + 9_000_000 },
+        fields: [
+          { name: 'subject', type: 'text', value: 'Synthetic battery setup: pair locally or keep cloud polling', prov: 'agent' },
+          { name: 'status', type: 'enum', value: 'asked', prov: 'agent' },
+          { name: 'priority', type: 'enum', value: 'high', prov: 'flynn' },
+          { name: 'category', type: 'text', value: 'synthetic.power', prov: 'agent' },
+          { name: 'tags', type: 'list', value: ['battery', 'synthetic'], prov: 'flynn' },
+          { name: 'waiting_on', type: 'text', value: 'owner', prov: 'agent' },
+          { name: 'due', type: 'date', value: '2026-01-15', prov: 'flynn' },
+          { name: 'choices', type: 'list', value: ['Pair the synthetic battery locally', 'Keep synthetic cloud polling'], prov: 'agent' },
+          { name: 'recommendation', type: 'text', value: 'A: stays local when the line is down', prov: 'agent' },
+          { name: 'body', type: 'markdown', value: 'Pair the **synthetic** battery and check the fallback.', prov: 'agent' },
+        ],
+        parent: { id: 'FT-9', kind: 'epic', title: 'Synthetic upkeep' },
+        children: [],
+        links: [],
+        attachments: [],
+        comments: [
+          { no: 1, t: T0 + 60_000, by: 'flynn', prov: 'flynn', body: 'Moved the synthetic box off the charger.' },
+          { no: 2, t: T0 + 3_600_000, by: 'claude', prov: 'agent', body: 'Read the synthetic packs again.' },
+        ],
+        history: [
+          { seq: 12, t: T0 + 7_200_000, by: 'claude', prov: 'agent', what: 'changed', fields: ['status'], why: [] },
+          { seq: 11, t: T0, by: 'claude', prov: 'agent', what: 'created', fields: [], why: [] },
+        ],
+      },
       'FT-5': {
         id: 'FT-5',
         kind: 'idea',

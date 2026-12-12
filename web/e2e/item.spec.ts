@@ -15,11 +15,11 @@ test('an item address shows the fields as text, with the quiet provenance mark',
   const main = itemArea(page);
   await expect(page.getByRole('heading', { level: 1, name: 'Change the synthetic generator oil' })).toBeVisible();
   await expect(page.getByTestId('item-id')).toHaveText('FT-1');
-  // who made it, and from what kind of source: a short mark, no banner
-  await expect(page.getByTestId('item-prov')).toContainText('Made by Agent, desk-a');
+  // who made it, and from what kind of source: a short mark in the header strip, no banner
+  await expect(page.getByTestId('item-prov')).toHaveText('Agent · desk-a');
   await expect(page.getByTestId('item-prov')).toHaveAttribute('data-prov', 'agent');
   await expect(main.locator('[data-field="status"]')).toHaveText('open');
-  await expect(main.locator('[data-field="tags"]')).toHaveText('generator, maintenance');
+  await expect(main.locator('[data-field="tags"] .tag')).toHaveText(['generator', 'maintenance']);
   await expect(main.locator('[data-field="steps"]')).toContainText('[x] drain');
   await expect(main.locator('[data-field="steps"]')).toContainText('[ ] refill');
   // text that looks like markup is shown as text and never runs
@@ -31,6 +31,7 @@ test('an item address shows the fields as text, with the quiet provenance mark',
 
 test('the history shows who, when and the kind of source for each change', async ({ page }) => {
   await openShell(page, '/i/FT-1');
+  await page.getByRole('tab', { name: 'History' }).click();
   const rows = page.getByTestId('history-row');
   await expect(rows).toHaveCount(3);
   await expect(rows.nth(0)).toContainText('Changed: status');
@@ -45,19 +46,23 @@ test('the history shows who, when and the kind of source for each change', async
 test('connected items are links to their own pages', async ({ page }) => {
   await openShell(page, '/i/FT-1');
   const main = itemArea(page);
+  // the parent is also named on the dates line
+  await expect(page.getByTestId('item-parent')).toHaveText('FT-9 Synthetic upkeep');
+  await page.getByRole('tab', { name: 'Links 4' }).click();
   await expect(main.locator('[data-rel="parent"]')).toContainText('Synthetic upkeep');
   await expect(main.locator('[data-rel="child"]')).toContainText('Buy synthetic filter');
   await expect(main.locator('[data-rel="link"]').last()).toContainText('outside');
   await main.locator('[data-rel="link"]').first().getByRole('link', { name: 'FT-2' }).click();
   await expect(page).toHaveURL(/\/i\/FT-2$/);
   await expect(page.getByRole('heading', { level: 1, name: 'Replace the synthetic porch light' })).toBeVisible();
-  await expect(page.getByTestId('item-prov')).toContainText('Made by Flynn');
+  await expect(page.getByTestId('item-prov')).toHaveText('Flynn');
   await page.goBack();
   await expect(page).toHaveURL(/\/i\/FT-1$/);
 });
 
 test('attached files are links to the download route: shown types open, others are saved', async ({ page }) => {
   await openShell(page, '/i/FT-1');
+  await page.getByRole('tab', { name: 'Files 2' }).click();
   const rows = page.getByTestId('attachments').locator('li');
   await expect(rows).toHaveCount(2);
   // an image: opens in a new tab, never in this one
@@ -88,10 +93,12 @@ test('attached files are links to the download route: shown types open, others a
   await expect(page).toHaveURL(/\/i\/FT-1$/);
 });
 
-test('an item with no files shows no Files section', async ({ page }) => {
+test('an item with no files says so in its Files tab', async ({ page }) => {
   await openShell(page, '/i/FT-2');
   await expect(page.getByRole('heading', { level: 1, name: 'Replace the synthetic porch light' })).toBeVisible();
-  await expect(page.getByRole('heading', { name: 'Files' })).toHaveCount(0);
+  await page.getByRole('tab', { name: 'Files 0' }).click();
+  await expect(page.getByRole('tabpanel')).toHaveText('No files.');
+  await expect(page.getByTestId('attachments')).toHaveCount(0);
 });
 
 /** A GET from inside the page, so the mocked API answers (status and the headers that matter). */
@@ -197,15 +204,17 @@ test('an item with no guesses shows no guess note and no files', async ({ page }
   await openShell(page, '/i/FT-1');
   await expect(page.getByTestId('item-id')).toHaveText('FT-1');
   await expect(page.getByTestId('guess-note')).toHaveCount(0);
-  // FT-2 has no files: no Files section
+  // FT-2 has no files: none are listed
   await openShell(page, '/i/FT-2');
   await expect(page.getByTestId('item-id')).toHaveText('FT-2');
-  await expect(page.getByRole('heading', { name: 'Files' })).toHaveCount(0);
+  await page.getByRole('tab', { name: 'Files 0' }).click();
+  await expect(page.getByTestId('attachments')).toHaveCount(0);
 });
 
 test('Read this for me is offered on photos and PDFs only, and marks the item through the API', async ({ page }) => {
   const state = await openShell(page, '/i/FT-7');
   const main = itemArea(page);
+  await page.getByRole('tab', { name: 'Files 3' }).click();
   await expect(main.locator('[data-attachment="LK-1"]')).toContainText('plate.jpg');
   await expect(main.locator('[data-attachment="LK-1"]')).toContainText('Open, image/jpeg, 200.0 KB');
   // the same row is the download link: a shown type opens in a new tab, others are saved
@@ -224,7 +233,7 @@ test('Read this for me is offered on photos and PDFs only, and marks the item th
   expect(state.readMeLog[0]!.blob).toBe(`blob:sha256:${'a'.repeat(64)}`);
   expect(state.readMeLog[0]!.key).toMatch(/^portal-readme-/);
   // the page re-reads the item: it now carries the tag, and the buttons are gone
-  await expect(main.locator('[data-field="tags"]')).toHaveText('generator, read-me');
+  await expect(main.locator('[data-field="tags"] .tag')).toHaveText(['generator', 'read-me']);
   await expect(page.getByTestId('marked')).toHaveCount(2);
   await expect(main.getByRole('button', { name: 'Read this for me' })).toHaveCount(0);
 });
@@ -232,11 +241,12 @@ test('Read this for me is offered on photos and PDFs only, and marks the item th
 test('a refused or failed mark says so and shows nothing as marked', async ({ page }) => {
   const state = await openShell(page, '/i/FT-7', { readMeRefuse: { status: 422, error: 'nothing_to_read' } });
   const main = itemArea(page);
+  await page.getByRole('tab', { name: 'Files 3' }).click();
   await main.locator('[data-attachment="LK-2"]').getByRole('button', { name: 'Read this for me' }).click();
   await expect(page.getByTestId('mark-note')).toContainText('Only a photo or a PDF can be read.');
   await expect(page.getByTestId('mark-note')).toHaveAttribute('data-ok', 'false');
   await expect(page.getByTestId('marked')).toHaveCount(0);
-  await expect(main.locator('[data-field="tags"]')).toHaveText('generator');
+  await expect(main.locator('[data-field="tags"] .tag')).toHaveText(['generator']);
   // a server error: plain words, nothing written, and the button is there to try again
   state.readMeRefuse = { status: 500, error: 'internal' };
   await main.locator('[data-attachment="LK-2"]').getByRole('button', { name: 'Read this for me' }).click();
@@ -279,16 +289,16 @@ test('a field is edited in place and saved as one pinned command', async ({ page
   expect(state.commands.filter((c) => c.mode === 'apply')).toHaveLength(1);
 });
 
-test('the title and the body are edited in place; the body is shown as Markdown', async ({ page }) => {
+test('the title (a click on it) and the description are edited in place; the description is Markdown', async ({ page }) => {
   const state = await openShell(page, '/i/FT-1');
   const main = itemArea(page);
-  await main.getByRole('button', { name: 'Edit title' }).click();
+  await main.getByRole('heading', { level: 1 }).click();
   await main.getByRole('textbox', { name: 'Title' }).fill('Change the synthetic generator oil today');
   await main.getByRole('textbox', { name: 'Title' }).press('Enter');
   await expect(page.getByRole('heading', { level: 1, name: 'Change the synthetic generator oil today' })).toBeVisible();
 
-  await main.getByRole('button', { name: 'Edit Body' }).click();
-  await main.getByRole('textbox', { name: 'Body' }).fill('Use **synthetic** oil');
+  await main.getByRole('button', { name: 'Edit description' }).click();
+  await main.getByRole('textbox', { name: 'Description' }).fill('Use **synthetic** oil');
   await noSidewaysScroll(page);
   await main.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(main.locator('[data-field="body"] strong')).toHaveText('synthetic');
@@ -301,13 +311,14 @@ test('the title and the body are edited in place; the body is shown as Markdown'
 test('Cancel writes nothing, and a field nobody set is offered to add', async ({ page }) => {
   const state = await openShell(page, '/i/FT-2');
   const main = itemArea(page);
-  await main.getByRole('button', { name: 'Edit title' }).click();
+  await main.getByRole('heading', { level: 1 }).click();
   await main.getByRole('textbox', { name: 'Title' }).fill('something else');
   await main.getByRole('button', { name: 'Cancel' }).click();
   await expect(page.getByRole('heading', { level: 1, name: 'Replace the synthetic porch light' })).toBeVisible();
   expect(state.commands).toHaveLength(0);
   // FT-2 has no status yet: it is offered to add, never drawn as an empty value
   await expect(main.locator('[data-field="status"]')).toHaveCount(0);
+  await page.getByTestId('add-fields').getByRole('button', { name: '＋ Add field' }).click();
   await page.getByTestId('add-fields').getByRole('button', { name: 'Add Status' }).click();
   await main.getByRole('combobox', { name: 'Status' }).selectOption('doing');
   await main.getByRole('button', { name: 'Save', exact: true }).click();
@@ -325,7 +336,7 @@ test('a version conflict reloads the ticket, says so in one line and keeps what 
   d.title = 'Replace the synthetic porch light (newer)';
   d.fields[0]!.value = d.title;
 
-  await main.getByRole('button', { name: 'Edit title' }).click();
+  await main.getByRole('heading', { level: 1 }).click();
   await main.getByRole('textbox', { name: 'Title' }).fill('Replace the porch light today');
   await main.getByRole('button', { name: 'Save', exact: true }).click();
   const note = page.getByTestId('save-note');
@@ -360,8 +371,10 @@ test('a refused save says so plainly and writes nothing', async ({ page }) => {
 test('a comment is added through the command route and shown under the ticket', async ({ page }) => {
   const state = await openShell(page, '/i/FT-1');
   const main = itemArea(page);
-  await expect(main.getByText('No comments yet.')).toBeVisible();
-  const add = main.getByRole('button', { name: 'Add comment' });
+  // the Activity tab holds the comments, oldest first, and the status changes as small lines
+  await expect(page.getByTestId('comment')).toHaveCount(0);
+  await expect(page.getByTestId('status-change')).toHaveCount(1);
+  const add = main.getByRole('button', { name: 'Comment', exact: true });
   await expect(add).toBeDisabled();
   await main.getByRole('textbox', { name: 'Add a comment' }).fill('Drained the synthetic oil');
   await add.click();
@@ -381,7 +394,7 @@ test('Close and Reopen each send one pinned command and show the result', async 
   const state = await openShell(page, '/i/FT-2');
   const main = itemArea(page);
   const toggle = page.getByTestId('close-toggle');
-  await expect(toggle).toHaveText('Close ticket');
+  await expect(toggle).toHaveText('Close');
   await expect(page.getByTestId('closed-chip')).toHaveCount(0);
   await toggle.click();
   await expect(page.getByTestId('save-note')).toHaveText('Closed.');
@@ -390,10 +403,127 @@ test('Close and Reopen each send one pinned command and show the result', async 
   await toggle.click();
   await expect(page.getByTestId('save-note')).toHaveText('Reopened.');
   await expect(page.getByTestId('closed-chip')).toHaveCount(0);
-  await expect(toggle).toHaveText('Close ticket');
+  await expect(toggle).toHaveText('Close');
   expect(planned(state.commands)).toEqual([
     { op: 'close', id: 'FT-2', expected_version: 'v:1' },
     { op: 'reopen', id: 'FT-2', expected_version: 'v:2' },
   ]);
   await expect(main.getByText('v:3', { exact: true })).toBeVisible();
+});
+
+// FT-657: the ticket detail layout. A header strip on one line, the title
+// (click to edit, wraps in full), one line of dates and parent, a question's
+// answer card, the set fields in a grid (two columns in a wide box, one on a
+// phone), tabs and a comment box pinned to the bottom.
+
+test('the header strip names the kind, who made it, a claim, the save state and the version', async ({ page }) => {
+  await openShell(page, '/i/FT-25');
+  await expect(page.getByTestId('item-id')).toHaveText('FT-25');
+  await expect(page.getByTestId('item-prov')).toHaveText('Agent · claude');
+  await expect(page.getByTestId('claim-chip')).toContainText('claude · until');
+  await expect(page.getByTestId('save-state')).toHaveText('● Saved');
+  await expect(page.getByRole('main').getByText('v:4', { exact: true })).toBeVisible();
+  await expect(page.getByTestId('close-toggle')).toHaveText('Close');
+  // a ticket nobody holds shows no claim
+  await openShell(page, '/i/FT-1');
+  await expect(page.getByTestId('item-id')).toHaveText('FT-1');
+  await expect(page.getByTestId('claim-chip')).toHaveCount(0);
+});
+
+test('a question shows its choices and the AI pick; answering waits for the owner passkey step', async ({ page }) => {
+  const state = await openShell(page, '/i/FT-25');
+  const card = page.getByTestId('question-card');
+  await expect(card.getByRole('heading', { name: 'Question · your answer needed' })).toBeVisible();
+  await expect(card.getByTestId('choice')).toHaveCount(2);
+  await expect(card.getByTestId('choice').first()).toContainText('A. Pair the synthetic battery locally');
+  await expect(card.getByTestId('recommendation')).toContainText('A: stays local when the line is down');
+  // no answer path is faked: the buttons are there and say why they wait
+  const answer = card.getByTestId('answer-passkey');
+  await expect(answer).toHaveText('Answer with Face ID / Touch ID');
+  await expect(answer).toBeDisabled();
+  await expect(answer).toHaveAttribute('title', 'Coming with owner passkey actions');
+  await expect(card.getByRole('button', { name: 'Pick →' }).first()).toBeDisabled();
+  // the card holds the choices: they are not repeated in the fields
+  await expect(page.getByTestId('fields').locator('[data-field="choices"]')).toHaveCount(0);
+  expect(state.commands).toHaveLength(0);
+  // a task has no card
+  await openShell(page, '/i/FT-1');
+  await expect(page.getByTestId('item-id')).toHaveText('FT-1');
+  await expect(page.getByTestId('question-card')).toHaveCount(0);
+});
+
+test('only set fields are shown: status a pill, priority a dot, tags chips, an agent guess underlined', async ({ page }) => {
+  await openShell(page, '/i/FT-25');
+  const fields = page.getByTestId('fields');
+  await expect(fields.locator('[data-field="status"]')).toHaveText('asked');
+  await expect(fields.locator('[data-field="status"]')).toHaveAttribute('data-tone', 'waiting');
+  await expect(fields.locator('[data-field="priority"]')).toHaveAttribute('data-tone', 'high');
+  await expect(fields.locator('[data-field="tags"] .tag')).toHaveText(['battery', 'synthetic']);
+  await expect(fields.locator('[data-field="waiting_on"]')).toHaveText('you');
+  await expect(fields.locator('[data-field="category"] [data-testid="ai-guess"]')).toHaveText('synthetic.power');
+  await expect(fields.locator('[data-field="due"]')).toHaveText('2026-01-15');
+  // a field nobody set is not drawn
+  await expect(fields.locator('[data-field="start"]')).toHaveCount(0);
+  // the description sits under the grid, as Markdown
+  await expect(page.locator('[data-field="body"] strong')).toHaveText('synthetic');
+  // two columns in a wide box, one on a phone
+  const box = async (name: string) => (await fields.locator(`[data-field="${name}"]`).boundingBox())!;
+  const [status, priority] = [await box('status'), await box('priority')];
+  if (page.viewportSize()!.width >= 768) expect(Math.abs(status.y - priority.y)).toBeLessThan(4);
+  else expect(priority.y).toBeGreaterThan(status.y + 20);
+});
+
+test("activity lists comments oldest first, Flynn's tinted, with status changes as small lines", async ({ page }) => {
+  await openShell(page, '/i/FT-25');
+  await expect(page.getByRole('tab', { name: 'Activity 3' })).toHaveAttribute('aria-selected', 'true');
+  const comments = page.getByTestId('comment');
+  await expect(comments).toHaveCount(2);
+  await expect(comments.nth(0)).toContainText('Moved the synthetic box off the charger.');
+  await expect(comments.nth(0)).toHaveClass(/owner/);
+  await expect(comments.nth(1)).toContainText('Agent · claude');
+  await expect(comments.nth(1)).not.toHaveClass(/owner/);
+  await expect(page.getByTestId('status-change')).toContainText('status changed · claude');
+  // the tabs: arrow keys move along them
+  await page.getByRole('tab', { name: 'Activity 3' }).focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(page.getByRole('tab', { name: 'Links 1' })).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByRole('tabpanel').locator('[data-rel="parent"]')).toContainText('Synthetic upkeep');
+});
+
+test('the title wraps in full, and the comment box sits at the bottom of the screen', async ({ page }) => {
+  await openShell(page, '/i/FT-25');
+  const h1 = page.getByRole('heading', { level: 1, name: 'Synthetic battery setup: pair locally or keep cloud polling' });
+  await expect(h1).toBeVisible();
+  expect(await h1.evaluate((el) => getComputedStyle(el).textOverflow)).not.toBe('ellipsis');
+  expect(await h1.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+  const vh = page.viewportSize()!.height;
+  const b = (await page.getByRole('button', { name: 'Comment', exact: true }).boundingBox())!;
+  expect(b.y + b.height).toBeGreaterThan(vh - 90);
+  expect(b.y + b.height).toBeLessThanOrEqual(vh);
+  // a short ticket too: the box is at the bottom, not right under the last line
+  await openShell(page, '/i/FT-2');
+  await expect(page.getByTestId('item-id')).toHaveText('FT-2');
+  const b2 = (await page.getByRole('button', { name: 'Comment', exact: true }).boundingBox())!;
+  expect(b2.y + b2.height).toBeGreaterThan(vh - 90);
+  await noSidewaysScroll(page);
+});
+
+test('in a box of its own height the detail scrolls inside it with the comment box pinned', async ({ page }) => {
+  await openShell(page, '/i/FT-25');
+  await expect(page.getByTestId('item-id')).toHaveText('FT-25');
+  // stand in for the desktop split's right pane: a 420 px tall box around the detail
+  await page.getByTestId('item-detail').evaluate((el) => {
+    const pane = document.createElement('div');
+    pane.style.cssText = 'height:420px;display:flex;flex-direction:column;';
+    el.parentElement!.insertBefore(pane, el);
+    pane.appendChild(el);
+  });
+  const detail = page.getByTestId('item-detail');
+  const d = (await detail.boundingBox())!;
+  expect(Math.round(d.height)).toBeLessThanOrEqual(421);
+  const c = (await page.getByRole('button', { name: 'Comment', exact: true }).boundingBox())!;
+  expect(c.y + c.height).toBeLessThanOrEqual(d.y + d.height + 1);
+  expect(c.y + c.height).toBeGreaterThan(d.y + d.height - 80);
+  // the content scrolls inside the box, not the page
+  expect(await detail.locator('.scroll').evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(true);
 });

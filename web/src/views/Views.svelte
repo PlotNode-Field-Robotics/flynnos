@@ -1062,10 +1062,10 @@
   /* wide: the list on the left, the open ticket on the right, the panes scroll on their own */
   .tickets.split {
     grid-template-columns: minmax(340px, 600px) minmax(360px, 1fr);
-    height: calc(100dvh - var(--safe-t) - var(--top-h) - var(--sp-5) - var(--sp-6));
+    /* edge to edge under the top bar, as in the mockup: the shell's padding is taken back */
+    margin: calc(-1 * var(--sp-5)) calc(-1 * var(--sp-6)) calc(-1 * var(--sp-6));
+    height: calc(100dvh - var(--safe-t) - var(--top-h));
     min-height: 480px;
-    border: 1px solid var(--line);
-    border-radius: var(--radius);
     overflow: hidden;
   }
 
@@ -1080,11 +1080,14 @@
     border-right: 1px solid var(--line);
   }
 
+  /* the ticket page (views/Item.svelte) fills the pane, scrolls inside it and pins its comment box */
   .detail {
+    display: flex;
+    flex-direction: column;
     min-width: 0;
     min-height: 0;
-    overflow-y: auto;
-    padding: var(--sp-4) var(--sp-5);
+    overflow: hidden;
+    padding: 18px 28px 0;
   }
 
   .pick-one {

@@ -151,6 +151,11 @@ export interface ItemResponse {
   history: ItemHistoryEntry[];
   /** Absent from an answer older than the ticket editor (FT-542): none shown. */
   comments?: ItemComment[];
+  /**
+   * Who holds the item's claim and until when (ms), when someone does.
+   * Absent from today's answer (claims are not sent yet): then no claim is drawn.
+   */
+  claim?: { by: string; until: number } | null;
   /** Only for a Codex article: the reader view. Its `fields` is empty. */
   article?: ArticleView;
 }
