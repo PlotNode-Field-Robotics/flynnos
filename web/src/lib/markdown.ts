@@ -8,7 +8,11 @@ export type Span =
   | { t: 'code'; text: string }
   | { t: 'strong'; text: string }
   | { t: 'em'; text: string }
-  | { t: 'link'; text: string; href: string };
+  | { t: 'link'; text: string; href: string }
+  | { t: 'br' };
+
+/** How a table column lines up (from the colons in its `---` row). */
+export type Align = 'left' | 'center' | 'right';
 
 export type Block =
   | { t: 'h'; level: 1 | 2 | 3; spans: Span[] }
@@ -16,7 +20,8 @@ export type Block =
   | { t: 'ul'; items: Span[][] }
   | { t: 'ol'; items: Span[][] }
   | { t: 'quote'; spans: Span[] }
-  | { t: 'pre'; text: string };
+  | { t: 'pre'; text: string }
+  | { t: 'table'; align: Align[]; head: Span[][]; rows: Span[][][] };
 
 /** An address a link may point to: http(s) or an item page of ours. */
 export function safeHref(href: string): string | null {
@@ -35,6 +40,10 @@ const INLINE =
 const CHUNK = 2000;
 /** The most blocks one body is turned into; the rest is left out. */
 export const MAX_BLOCKS = 3000;
+/** The most columns a table may have; a wider one stays plain text. */
+const MAX_COLS = 50;
+/** The most cells drawn in all tables of one body; rows past it are shown as plain text. */
+const MAX_CELLS = 20_000;
 
 /** Inline spans of one line or paragraph (long text is read in pieces). */
 export function inline(src: string): Span[] {
@@ -64,13 +73,53 @@ function inlineChunk(src: string): Span[] {
   return out;
 }
 
-/** Blocks of a whole body. Headings, lists, quotes, fenced code, paragraphs. */
+/** The cells of one table line: split at each `|` that has no backslash before it. */
+function cells(line: string): string[] {
+  let s = line.trim();
+  if (s.startsWith('|')) s = s.slice(1);
+  const out: string[] = [];
+  let cell = '';
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === '\\' && s[i + 1] === '|') {
+      cell += '|';
+      i++;
+    } else if (s[i] === '|') {
+      out.push(cell.trim());
+      cell = '';
+    } else cell += s[i];
+  }
+  // text after the last bar is a cell too; a closing bar adds none
+  if (cell.trim() !== '') out.push(cell.trim());
+  return out;
+}
+
+/** The words of one cell; `<br>` in it, the usual way to write a new line there, is one. */
+function cellSpans(text: string): Span[] {
+  return text.split(/<br ?\/?>/i).flatMap((part, i): Span[] => (i ? [{ t: 'br' }, ...inline(part.trim())] : inline(part.trim())));
+}
+
+/** The columns of a table whose heading is `head` and whose next line is `rule`, or null when it is no table. */
+function tableStart(head: string, rule: string): { head: string[]; align: Align[] } | null {
+  if (!head.includes('|') || !rule.includes('|') || !/^[\s|:-]+$/.test(rule)) return null;
+  const marks = cells(rule);
+  if (marks.length > MAX_COLS || !marks.every((m) => /^:?-+:?$/.test(m))) return null;
+  const names = cells(head);
+  if (names.length !== marks.length) return null;
+  const align = marks.map((m): Align => (!m.endsWith(':') ? 'left' : m.startsWith(':') ? 'center' : 'right'));
+  return { head: names, align };
+}
+
+/** A line that begins another kind of block, so it ends a table. */
+const OTHER = /^\s*(?:```|>|#{1,3}\s|[-*+]\s|\d+[.)]\s)/;
+
+/** Blocks of a whole body. Headings, lists, quotes, fenced code, tables, paragraphs. */
 export function blocks(src: string): Block[] {
   const lines = src.replace(/\r\n?/g, '\n').split('\n');
   const out: Block[] = [];
   let para: string[] = [];
   let list: { kind: 'ul' | 'ol'; items: Span[][] } | null = null;
   let quote: string[] = [];
+  let drawn = 0;
 
   const flush = () => {
     if (para.length) out.push({ t: 'p', spans: inline(para.join(' ')) });
@@ -112,6 +161,29 @@ export function blocks(src: string): Block[] {
     if (q) {
       if (para.length || list) flush();
       quote.push(q[1] ?? '');
+      continue;
+    }
+    const table = tableStart(line, lines[i + 1] ?? '');
+    if (table) {
+      flush();
+      const cols = table.align.length;
+      const rows: Span[][][] = [];
+      const rest: string[] = [];
+      drawn += cols;
+      for (i += 2; i < lines.length; i++) {
+        const row = lines[i] ?? '';
+        if (!row.includes('|') || OTHER.test(row)) break;
+        if (drawn + cols > MAX_CELLS) {
+          rest.push(row);
+          continue;
+        }
+        drawn += cols;
+        const got = cells(row);
+        rows.push(table.align.map((_, c) => cellSpans(got[c] ?? '')));
+      }
+      i--; // the line that ended it is read next
+      out.push({ t: 'table', align: table.align, head: table.head.map(cellSpans), rows });
+      if (rest.length) out.push({ t: 'pre', text: rest.join('\n') });
       continue;
     }
     if (list || quote.length) flush();

@@ -1,19 +1,16 @@
 <script lang="ts">
   // The reader view of a Codex article (CDX-n): a reading column of about 640 px,
   // an attachment strip, the claims with a visible mark each, and the versions.
-  // Read only. The body is Markdown text from the server, turned into plain
-  // elements by lib/markdown.ts: no HTML is ever built from data, and nothing
+  // Read only. The body is Markdown text from the server, drawn as plain
+  // elements by Markdown.svelte: no HTML is ever built from data, and nothing
   // is drawn that the server did not send (RL-16).
-  import { blocks, type Span } from './markdown';
+  import Markdown from './Markdown.svelte';
   import { MARK, PROV, sizeText, WHAT, type ArticleApplies, type ArticleView } from './item';
 
   let { article }: { article: ArticleView } = $props();
 
   const day = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' });
   const when = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
-
-  const body = $derived(article.body ? blocks(article.body) : []);
-  const notes = $derived(article.notes ? blocks(article.notes) : []);
 
   function appliesText(a: ArticleApplies): string {
     const parts: string[] = [];
@@ -24,30 +21,6 @@
   }
   const wholeApplies = $derived(appliesText(article.applies));
 </script>
-
-{#snippet spans(list: Span[])}
-  {#each list as s, i (i)}
-    {#if s.t === 'code'}<code>{s.text}</code>
-    {:else if s.t === 'strong'}<strong>{s.text}</strong>
-    {:else if s.t === 'em'}<em>{s.text}</em>
-    {:else if s.t === 'link'}<a href={s.href} rel="noopener noreferrer">{s.text}</a>
-    {:else}{s.text}{/if}
-  {/each}
-{/snippet}
-
-{#snippet md(list: ReturnType<typeof blocks>)}
-  {#each list as b, i (i)}
-    {#if b.t === 'h'}
-      {#if b.level === 1}<h2>{@render spans(b.spans)}</h2>
-      {:else if b.level === 2}<h3>{@render spans(b.spans)}</h3>
-      {:else}<h4>{@render spans(b.spans)}</h4>{/if}
-    {:else if b.t === 'p'}<p>{@render spans(b.spans)}</p>
-    {:else if b.t === 'ul'}<ul>{#each b.items as it, j (j)}<li>{@render spans(it)}</li>{/each}</ul>
-    {:else if b.t === 'ol'}<ol>{#each b.items as it, j (j)}<li>{@render spans(it)}</li>{/each}</ol>
-    {:else if b.t === 'quote'}<blockquote>{@render spans(b.spans)}</blockquote>
-    {:else}<pre>{b.text}</pre>{/if}
-  {/each}
-{/snippet}
 
 <article class="reader" data-testid="article">
   <div class="meta">
@@ -95,8 +68,8 @@
     </section>
   {/if}
 
-  {#if body.length}
-    <div class="column" data-testid="article-body">{@render md(body)}</div>
+  {#if article.body?.trim()}
+    <div class="column" data-testid="article-body"><Markdown source={article.body} /></div>
   {:else}
     <p class="quiet">This article has no body text.</p>
   {/if}
@@ -108,10 +81,10 @@
     </section>
   {/if}
 
-  {#if notes.length}
+  {#if article.notes?.trim()}
     <section class="column" aria-labelledby="h-notes" data-testid="article-notes">
       <h2 id="h-notes">Notes</h2>
-      {@render md(notes)}
+      <Markdown source={article.notes} />
     </section>
   {/if}
 
@@ -181,40 +154,13 @@
 
   .column :global(p),
   .column :global(ul),
-  .column :global(ol),
-  .column :global(blockquote),
-  .column :global(pre) {
+  .column :global(ol) {
     margin: 0 0 var(--sp-3);
   }
 
   .column :global(ul),
   .column :global(ol) {
     padding-left: var(--sp-5);
-  }
-
-  .column :global(blockquote) {
-    padding-left: var(--sp-3);
-    border-left: 2px solid var(--line-strong);
-    color: var(--text-dim);
-  }
-
-  .column :global(pre) {
-    padding: var(--sp-3);
-    border-radius: var(--radius-s);
-    background: var(--ink-2);
-    border: 1px solid var(--line);
-    overflow-x: auto;
-    font-family: var(--font-mono);
-    font-size: var(--fs-s);
-    white-space: pre;
-  }
-
-  .column :global(code) {
-    font-family: var(--font-mono);
-    font-size: 0.92em;
-    padding: 0 var(--sp-1);
-    border-radius: 4px;
-    background: var(--ink-3);
   }
 
   .meta {
