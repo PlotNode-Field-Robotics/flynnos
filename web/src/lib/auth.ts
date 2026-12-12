@@ -62,9 +62,10 @@ export class PlanDiffers extends Error {}
 export async function asOwner(op: Record<string, unknown>, reason: string, shown?: string[]): Promise<void> {
   needPasskeys();
   const env: CommandEnvelope = { v: 1, mode: 'plan', ops: [op], idempotency_key: newKey(), reason };
-  const p = await postJson<{ plan_id: string; preview?: { id?: string }[]; step_up: RequestOptionsReply }>('/owner/begin', env);
+  const p = await postJson<{ plan_id: string; preview?: { op?: string; id?: string }[]; step_up: RequestOptionsReply }>('/owner/begin', env);
   if (shown) {
-    const planned = (p.preview ?? []).map((r) => r.id);
+    // one row per item; an op on several items also has a summary row first (op `bulk`, no id)
+    const planned = (p.preview ?? []).filter((r) => r.op !== 'bulk').map((r) => r.id);
     if (planned.length !== shown.length || !shown.every((id) => planned.includes(id))) throw new PlanDiffers();
   }
   const out = await getAssertion(p.step_up);

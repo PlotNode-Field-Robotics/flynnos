@@ -393,8 +393,9 @@ fn a_step_up_refuses_any_other_shape_of_a_category_op() {
 }
 
 /// The Portal compares these ids with what the person was shown before it
-/// asks for the passkey (FT-686), so the preview names every category the
-/// plan hides and nothing else.
+/// asks for the passkey (FT-686; `asOwner` in web/src/lib/auth.ts), so the
+/// preview has one row with its id for every category the plan hides and
+/// nothing else, after the one `bulk` row that sums them up.
 #[test]
 fn the_plan_to_hide_an_area_names_every_category_it_hides() {
     let mut t = rig();
@@ -443,13 +444,15 @@ fn the_plan_to_hide_an_area_names_every_category_it_hides() {
             t.env(json!([{"op":"archive_category","code":"home"}])),
         )
         .unwrap_or_else(|r| panic!("{}", r.body));
-    let mut got: Vec<String> = p.reply.body["preview"]
-        .as_array()
-        .unwrap()
+    want.sort();
+    let rows = p.reply.body["preview"].as_array().unwrap();
+    assert_eq!(rows[0]["op"], "bulk", "{rows:?}");
+    let summed: Vec<&String> = rows[0]["targets"].as_object().unwrap().keys().collect();
+    assert_eq!(summed, want.iter().collect::<Vec<_>>());
+    let mut got: Vec<String> = rows[1..]
         .iter()
         .map(|r| r["id"].as_str().unwrap().to_string())
         .collect();
     got.sort();
-    want.sort();
     assert_eq!(got, want);
 }

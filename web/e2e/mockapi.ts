@@ -1471,9 +1471,12 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         const why = categoryOp(state, op, true);
         if (why) return json(route, 422, { error: 'illegal_state', problems: [{ message: why }] });
         // what the plan changes: the area, and for a hide its live sub-categories
-        const preview = (state.categories ?? [])
+        const rows = (state.categories ?? [])
           .filter((c) => c.code === op.code || (op.op === 'archive_category' && !c.archived && c.code.startsWith(`${String(op.code)}.`)))
-          .map((c) => ({ i: 0, op: 'update', id: c.id }));
+          .map((c) => ({ i: 0, op: 'update', id: c.id, from_version: c.v }));
+        // an op on several items starts with a summary row, as the planner's does (bulk_rows in crates/flynnos-items/src/plan.rs)
+        const bulk = { op: 'bulk', at: '/ops/0', via: 'targets', count: rows.length, targets: Object.fromEntries(rows.map((r) => [r.id, r.from_version])) };
+        const preview = rows.length > 1 ? [bulk, ...rows] : rows;
         const id = `pl-own-${state.ownerPlans.size + 1}`;
         state.ownerPlans.set(id, op);
         return json(route, 200, { ok: true, plan_id: id, action: 'a'.repeat(64), preview, step_up: requestOptions() });
