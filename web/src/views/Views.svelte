@@ -18,7 +18,7 @@
   // Tickets (Portal stage 2B, FT-542; redesigned in FT-655): `?kind=task` with
   // no layout or smart filter chosen is the plain Tickets list: a small search
   // box ("/" focuses it), lane pills (Needs you, Waiting, In progress, Ready,
-  // Ideas: quick filters with counts from the data), filter chips (status,
+  // Backlog: quick filters with counts from the data), filter chips (status,
   // open by default; priority; kind; area by its label), a "Hide FlynnOS"
   // switch (kept on this device), a pinned "Needs you" group, then tickets in
   // cards under their parent epic ("No epic" last), and a New ticket form.

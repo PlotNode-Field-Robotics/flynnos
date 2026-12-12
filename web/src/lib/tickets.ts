@@ -219,7 +219,8 @@ export const LANES = [
   { id: 'waiting', label: 'Waiting' },
   { id: 'progress', label: 'In progress' },
   { id: 'ready', label: 'Ready' },
-  { id: 'ideas', label: 'Ideas' },
+  // lane `ideas` is the backlog: it holds tasks and builds not started too, so it reads Backlog
+  { id: 'ideas', label: 'Backlog' },
 ] as const;
 
 export type LaneId = (typeof LANES)[number]['id'];

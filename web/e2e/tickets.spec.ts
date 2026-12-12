@@ -192,7 +192,7 @@ test('the lane pills count from the data and narrow the same list', async ({ pag
   await expect(lanes.locator('[data-lane="waiting"]')).toHaveText(/Waiting\s*1/);
   await expect(lanes.locator('[data-lane="progress"]')).toHaveText(/In progress\s*2/);
   await expect(lanes.locator('[data-lane="ready"]')).toHaveText(/Ready\s*1/);
-  await expect(lanes.locator('[data-lane="ideas"]')).toHaveText(/Ideas\s*1/);
+  await expect(lanes.locator('[data-lane="ideas"]')).toHaveText(/Backlog\s*1/);
   await lanes.locator('[data-lane="progress"]').click();
   await expect(lanes.locator('[data-lane="progress"]')).toHaveAttribute('aria-pressed', 'true');
   await expect.poll(() => shown(page)).toEqual(['FT-42', 'FT-45']);
@@ -464,6 +464,24 @@ test('every ticket kind is listed (not epics, which head the groups), and Kind n
   await filterBy(page, 'Kind', '', 'All');
   await expect.poll(() => shown(page)).toHaveLength(5);
   await expect(page).not.toHaveURL(/type=/);
+});
+
+test('one kind on its own: Kind Idea from a bookmark shows the open ideas (status new), with the kind on the chip', async ({ page }) => {
+  await openShell(page, '/views?kind=task&type=idea', { items: mixed(), head: 30 });
+  // lane All and the default Open status: an idea's `new` counts as open
+  await expect.poll(() => shown(page)).toEqual(['FT-16']);
+  await expect(page.locator('[data-lane="ideas"]')).toHaveText(/Backlog\s*1/);
+  if (wide(page)) {
+    const kind = page.getByRole('combobox', { name: 'Kind' });
+    await expect(kind).toHaveValue('idea');
+    await expect(kind.locator('option:checked')).toHaveText('Idea');
+    await expect(page.locator('[data-tickets-controls] [data-kind-icon="idea"]')).toBeVisible();
+  } else {
+    await expect(page.locator('[data-filters-open]')).toHaveText(/Filters\s*· 1/);
+  }
+  await page.reload();
+  await expect(page).toHaveURL(/type=idea/);
+  await expect.poll(() => shown(page)).toEqual(['FT-16']);
 });
 
 test('each row names its kind by an icon with an accessible name and a hover title (FT-666)', async ({ page }) => {
