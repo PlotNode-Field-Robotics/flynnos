@@ -1094,10 +1094,11 @@ mod tests {
         assert_eq!(after(link(&one)), [one.as_str()]);
         assert_eq!(after(link(&two)), [one.as_str(), &two]);
         // unlinked
-        let unlink = json!({"op":"unlink","from":two,"type":"blocks","to":me});
+        let v = |s: &str| find(s).v;
+        let unlink =
+            json!({"op":"unlink","id":two,"expected_version":v("two"),"type":"blocks","to":me});
         assert_eq!(after(unlink), [one.as_str()]);
         // closed and reopened
-        let v = |s: &str| find(s).v;
         let close = json!({"op":"close","id":one,"expected_version":v("one")});
         assert_eq!(after(close), none);
         let reopen = json!({"op":"reopen","id":one,"expected_version":v("one")});
