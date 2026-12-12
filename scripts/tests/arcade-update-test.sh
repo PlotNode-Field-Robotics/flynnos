@@ -28,6 +28,7 @@ while [ $# -gt 0 ]; do
 done
 name=${url##*/}
 echo "$name" >> "$STUB_LOG"
+[ -z "${CURL_RC:-}" ] || { printf '%s' "${CURL_CODE:-000}"; exit "$CURL_RC"; }
 [ -f "$REL/$name" ] || exit 22
 if [ -n "$out" ]; then cp "$REL/$name" "$out"; else cat "$REL/$name"; fi
 EOF
@@ -125,6 +126,24 @@ env PATH="$w/stub:$PATH" STUB_LOG="$w/fetched" REL="$w/rel" STATE_DIR="$w/state"
 grep -q "^$sha .* checksum mismatch" "$w/state/arcade-failed" 2> /dev/null || no "a bad checksum was not listed"
 run SVC_UP=1 || no "listed after a bad checksum: exit $?"
 [ ! -s "$w/out" ] || no "listed after a bad checksum: wrote to the journal"
+
+# network errors: exit 0 with one line, counted; the Nth in a row fails; a real
+# HTTP error (404) fails at once; a good fetch resets the count
+(cd "$w/rel" && sha256sum "flynnos-aarch64-linux-$sha.tar.gz" > SHA256SUMS)
+echo "0000000 1600000000" > "$w/state/arcade-build"
+rm -f "$w/state/arcade-netfail"
+for i in 1 2 3 4 5; do
+  run CURL_RC=35 NET_FAIL_MAX=6 || no "network down: run $i exit $?"
+  grep -qx "flynnos-update: network unreachable (curl exit 35), will try next timer run ($i of 6 before an alert)" "$w/out" || no "network down: run $i line: $(cat "$w/out")"
+done
+run CURL_RC=35 NET_FAIL_MAX=6 && no "network down: the 6th run in a row did not fail"
+grep -q 'flynnos-update: failed: network unreachable for 6 runs' "$w/out" || no "6th: no failed line: $(cat "$w/out")"
+run CURL_RC=22 CURL_CODE=503 NET_FAIL_MAX=9 || no "HTTP 503: exit $?"
+grep -q 'network unreachable (HTTP 503)' "$w/out" || no "HTTP 503 not treated as network"
+run CURL_RC=22 CURL_CODE=404 && no "HTTP 404 did not fail"
+grep -q 'flynnos-update: failed: download failed' "$w/out" || no "404: no failed line"
+run SVC_UP=0 || no "recovery: exit $?"
+[ ! -e "$w/state/arcade-netfail" ] || no "a good fetch did not reset the network failure count"
 
 [ "$fail" = 0 ] && echo "arcade-update tests: ok"
 exit "$fail"
