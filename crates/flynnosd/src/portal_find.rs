@@ -3,7 +3,9 @@
 //! * [`StoreIndex`]: the compact item index behind `GET /api/v1/index`, read
 //!   from the item store's read model. It is an allowlist: a row is built
 //!   from the id, the kind, one title field, `status`, `tags`, the last
-//!   change time and the version, and from nothing else. A field the kind
+//!   change time and the version, the category, priority and parent, the
+//!   category's display labels (from the category records), the ticket lane
+//!   and a `needs_you` flag (FT-654), and from nothing else. A field the kind
 //!   marks sensitive is never the title, the status or a tag, and a kind the
 //!   schema does not know gets no field at all.
 //! * [`refusal_reply`]: how a refused plan reaches the page. A stale
@@ -14,12 +16,15 @@
 //! empty ledger), so "changed after position P" is exact even for the record
 //! at ledger seq 0.
 
-use flynnos_items::model::ItemState;
+use flynnos_items::model::{ItemState, View};
 use flynnos_items::plan::Refused;
 use flynnos_items::schema::{KindSpec, is_sensitive};
 use flynnos_items::store::ItemReader;
 use flynnos_portal_api::{CommandReply, IndexPage, IndexQuery, IndexRow, ItemIndex, StatusCode};
+use flynnos_tickets::computed::lane_of;
+use flynnos_tickets::kinds::{CATEGORY_KIND, parent_code};
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 
 /// The title fields, in the order tried (the MCP tools use the same three).
@@ -30,6 +35,8 @@ const MAX_TAG_CHARS: usize = 40;
 /// The longest category and priority an index row carries.
 const MAX_CATEGORY_CHARS: usize = 81;
 const MAX_PRIORITY_CHARS: usize = 16;
+/// The longest category label an index row carries.
+const MAX_LABEL_CHARS: usize = 80;
 /// Kinds that never go into the browser index. People records are the
 /// strictest privacy class (RL-53), and the index is cached in the browser, so
 /// the default is out until Flynn decides otherwise (FT-456). Not a setting:
@@ -72,16 +79,21 @@ where
 /// sensitive (or anything else the rows depend on) changes it.
 pub fn model_fingerprint(schema: &dyn flynnos_items::Schema) -> String {
     let mut t = format!(
-        "index/2|{}|hidden:{}",
+        "index/3|{}|hidden:{}",
         schema.name(),
         HIDDEN_KINDS.join(",")
     );
     for k in schema.kinds() {
         t.push_str(&format!("|{}", k.name));
-        for f in TITLE_FIELDS
-            .iter()
-            .chain(&["status", "tags", "category", "priority"])
-        {
+        for f in TITLE_FIELDS.iter().chain(&[
+            "status",
+            "tags",
+            "category",
+            "priority",
+            "waiting_on",
+            "code",
+            "label",
+        ]) {
             let c = match k.field(f) {
                 None => '-',
                 Some(f) if is_sensitive(&f.ty) => 's',
@@ -125,6 +137,10 @@ fn gone_row(n: u64) -> IndexRow {
         category: None,
         priority: None,
         parent: None,
+        category_label: None,
+        area_label: None,
+        lane: None,
+        needs_you: false,
     }
 }
 
@@ -148,6 +164,10 @@ pub fn row_of(spec: Option<&KindSpec>, n: u64, it: &ItemState) -> IndexRow {
         category: None,
         priority: None,
         parent: it.parent.map(flynnos_items::ids::display),
+        category_label: None,
+        area_label: None,
+        lane: None,
+        needs_you: false,
     };
     let Some(spec) = spec else { return row };
     row.category = plain_str(spec, it, "category").map(|s| clip(s, MAX_CATEGORY_CHARS));
@@ -170,11 +190,54 @@ pub fn row_of(spec: Option<&KindSpec>, n: u64, it: &ItemState) -> IndexRow {
     row
 }
 
+/// The display labels of the category records, by code. Built once per read
+/// from the read model; a code or label the category kind marks sensitive is
+/// left out, and an archived record never shadows a live one.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Labels(BTreeMap<String, String>);
+
+impl Labels {
+    pub fn of(v: &View, schema: &dyn flynnos_items::Schema) -> Self {
+        let mut m = BTreeMap::new();
+        let Some(spec) = schema.kind(CATEGORY_KIND) else {
+            return Labels(m);
+        };
+        if HIDDEN_KINDS.contains(&CATEGORY_KIND) {
+            return Labels(m);
+        }
+        for it in v
+            .items
+            .values()
+            .filter(|i| i.kind == CATEGORY_KIND && !i.voided)
+        {
+            let (Some(code), Some(label)) =
+                (plain_str(spec, it, "code"), plain_str(spec, it, "label"))
+            else {
+                continue;
+            };
+            let archived = it.fields.get("archived").and_then(Value::as_bool) == Some(true);
+            if archived && m.contains_key(code) {
+                continue;
+            }
+            m.insert(code.to_owned(), clip(label, MAX_LABEL_CHARS));
+        }
+        Labels(m)
+    }
+
+    /// The label of `code`, if a category record has one.
+    pub fn get(&self, code: &str) -> Option<&str> {
+        self.0.get(code).map(String::as_str)
+    }
+}
+
 /// [`row_of`] inside a read model: a parent of a hidden kind is not named
-/// either (its id alone would say such a record exists).
+/// either (its id alone would say such a record exists). The read model also
+/// gives the category labels, the lane and `needs_you` (FT-654), each only
+/// from fields the kind does not mark sensitive.
 pub fn row_in(
-    v: &flynnos_items::model::View,
+    v: &View,
     spec: Option<&KindSpec>,
+    labels: &Labels,
     n: u64,
     it: &ItemState,
 ) -> IndexRow {
@@ -186,7 +249,58 @@ pub fn row_in(
     {
         row.parent = None;
     }
+    let Some(spec) = spec.filter(|_| !row.gone) else {
+        return row;
+    };
+    if let Some(code) = plain_str(spec, it, "category") {
+        row.category_label = labels.get(code).map(str::to_owned);
+        row.area_label = parent_code(code)
+            .and_then(|a| labels.get(a))
+            .map(str::to_owned);
+    }
+    let plain = |f: &str| spec.field(f).is_none_or(|f| !is_sensitive(&f.ty));
+    if plain("status") && plain("waiting_on") {
+        row.lane = lane_of(v, it).map(str::to_owned);
+        // only an open ticket in the needs_flynn lane: a closed one that still
+        // says waiting_on = owner does not need him
+        row.needs_you = row.lane.as_deref() == Some("needs_flynn")
+            && plain_str(spec, it, "waiting_on").is_some_and(|w| w.trim() == "owner");
+    }
     row
+}
+
+/// What a delta after `since` must also bring though the item itself did not
+/// change: tickets whose lane may have moved because a `blocks` link into
+/// them was added or removed, or a blocker of theirs changed; and the codes
+/// of category records that changed (their tickets' labels may have).
+/// Only the record's current code is known, so tickets still filed under a
+/// renamed code are not re-sent until the next full sync (rare; accepted).
+fn touched_since(v: &View, since: u64) -> (BTreeSet<u64>, BTreeSet<String>) {
+    let mut ids = BTreeSet::new();
+    for rec in v.links.records().filter(|r| r.ty == "blocks") {
+        let moved = rec.seq + 1 > since || rec.removed.as_ref().is_some_and(|r| r.seq + 1 > since);
+        if moved && let Some(to) = flynnos_items::model::id_of_ref(&rec.to) {
+            ids.insert(to);
+        }
+    }
+    let mut codes = BTreeSet::new();
+    for it in v.items.values().filter(|i| changed_at(i) > since) {
+        ids.extend(it.links.iter().filter(|l| l.ty == "blocks").map(|l| l.to));
+        if it.kind == CATEGORY_KIND
+            && let Some(code) = it.fields.get("code").and_then(Value::as_str)
+        {
+            codes.insert(code.to_owned());
+        }
+    }
+    (ids, codes)
+}
+
+/// Is `it` in a category (or the area of one) named in `codes`?
+fn in_codes(it: &ItemState, codes: &BTreeSet<String>) -> bool {
+    it.fields
+        .get("category")
+        .and_then(Value::as_str)
+        .is_some_and(|c| codes.contains(c) || parent_code(c).is_some_and(|a| codes.contains(a)))
 }
 
 impl<S: disc::Store + Send + Sync + 'static> ItemIndex for StoreIndex<S>
@@ -213,6 +327,8 @@ where
             let reset = q.since.is_some_and(|s| s > head);
             let since = if reset { None } else { q.since };
             let from = q.after.map_or(Bound::Unbounded, Bound::Excluded);
+            let labels = Labels::of(v, &*schema);
+            let (touched, relabeled) = since.map(|s| touched_since(v, s)).unwrap_or_default();
             let mut rows = Vec::new();
             let mut more = false;
             for (n, it) in v.items.range((from, Bound::Unbounded)) {
@@ -222,7 +338,10 @@ where
                     continue;
                 }
                 let wanted = match since {
-                    Some(s) => changed_at(it) > s,
+                    Some(s) => {
+                        changed_at(it) > s
+                            || (!it.voided && (touched.contains(n) || in_codes(it, &relabeled)))
+                    }
                     None => !it.voided,
                 };
                 if !wanted {
@@ -232,7 +351,7 @@ where
                     more = true;
                     break;
                 }
-                rows.push(row_in(v, schema.kind(&it.kind), *n, it));
+                rows.push(row_in(v, schema.kind(&it.kind), &labels, *n, it));
             }
             IndexPage {
                 head,
@@ -291,7 +410,7 @@ pub fn refusal_reply(status: StatusCode, r: &Refused) -> CommandReply {
 mod tests {
     use super::*;
     use disc_store_file::MemStore;
-    use flynnos_items::model::Meta;
+    use flynnos_items::model::{Event, HistEntry, Meta};
     use flynnos_items::plan::Conflict;
     use flynnos_items::schema::{FieldSpec, FieldType, Problem};
     use flynnos_items::store::{CounterRng, ManualClock};
@@ -362,8 +481,20 @@ mod tests {
         for k in &keys {
             assert!(
                 [
-                    "id", "kind", "title", "status", "tags", "updated", "v", "category",
-                    "priority", "parent"
+                    "id",
+                    "kind",
+                    "title",
+                    "status",
+                    "tags",
+                    "updated",
+                    "v",
+                    "category",
+                    "priority",
+                    "parent",
+                    "category_label",
+                    "area_label",
+                    "lane",
+                    "needs_you"
                 ]
                 .contains(k),
                 "{k}"
@@ -401,7 +532,7 @@ mod tests {
         let mut v = flynnos_items::model::View::default();
         v.items
             .insert(epic, item("note", json!({"title": "an epic"}), false));
-        let row = row_in(&v, Some(&s), 5, &it);
+        let row = row_in(&v, Some(&s), &Labels::default(), 5, &it);
         let j = serde_json::to_value(&row).unwrap();
         assert_eq!(j["category"], "flynnos");
         assert_eq!(j["priority"], "high");
@@ -410,12 +541,21 @@ mod tests {
         let mut s2 = s.clone();
         let last = s2.fields.len() - 2;
         s2.fields[last].ty = FieldType::Sensitive(Box::new(FieldType::Text { max: 40 }));
-        assert_eq!(row_in(&v, Some(&s2), 5, &it).category, None);
+        assert_eq!(
+            row_in(&v, Some(&s2), &Labels::default(), 5, &it).category,
+            None
+        );
         // a parent of a hidden kind (or one not in the model) is not named
         v.items.get_mut(&epic).unwrap().kind = HIDDEN_KINDS[0].into();
-        assert_eq!(row_in(&v, Some(&s), 5, &it).parent, None);
+        assert_eq!(
+            row_in(&v, Some(&s), &Labels::default(), 5, &it).parent,
+            None
+        );
         v.items.clear();
-        assert_eq!(row_in(&v, Some(&s), 5, &it).parent, None);
+        assert_eq!(
+            row_in(&v, Some(&s), &Labels::default(), 5, &it).parent,
+            None
+        );
         // no parent, no key at all
         it.parent = None;
         let j = serde_json::to_value(row_of(Some(&s), 5, &it)).unwrap();
@@ -470,6 +610,287 @@ mod tests {
         let it = item("note", json!({"title": "x".repeat(500)}), false);
         let row = row_of(Some(&spec()), 5, &it);
         assert_eq!(row.title.unwrap().chars().count(), MAX_TITLE_CHARS);
+    }
+
+    /// The real ticket kinds and the category record.
+    fn tickets() -> Fp {
+        Fp(flynnos_tickets::kinds::kind_specs())
+    }
+
+    fn put(v: &mut View, prefix: &str, num: u64, kind: &str, fields: Value) -> u64 {
+        let id = flynnos_items::ids::make_id(prefix, num).unwrap();
+        let mut it = item(kind, fields, false);
+        it.id = id;
+        v.items.insert(id, it);
+        id
+    }
+
+    fn cats(v: &mut View) {
+        put(
+            v,
+            "CAT",
+            1,
+            "category",
+            json!({"code": "flynnos", "label": "FlynnOS"}),
+        );
+        put(
+            v,
+            "CAT",
+            2,
+            "category",
+            json!({"code": "flynnos.ha", "label": "Home Assistant"}),
+        );
+        // an archived record with the same code never shadows the live one
+        put(
+            v,
+            "CAT",
+            3,
+            "category",
+            json!({"code": "flynnos", "label": "Old synthetic", "archived": true}),
+        );
+    }
+
+    #[test]
+    fn a_ticket_row_carries_labels_lane_and_needs_you() {
+        let schema = tickets();
+        let task = schema.kind("task").unwrap();
+        let mut v = View::default();
+        cats(&mut v);
+        let labels = Labels::of(&v, &schema);
+        assert_eq!(labels.get("flynnos"), Some("FlynnOS"));
+        let a = put(
+            &mut v,
+            "FT",
+            1,
+            "task",
+            json!({"subject": "a", "status": "waiting", "waiting_on": "owner",
+                   "category": "flynnos.ha"}),
+        );
+        let b = put(
+            &mut v,
+            "FT",
+            2,
+            "task",
+            json!({"subject": "b", "status": "waiting",
+                   "waiting_on": "a synthetic part", "category": "flynnos"}),
+        );
+        let c = put(
+            &mut v,
+            "FT",
+            3,
+            "task",
+            json!({"subject": "c", "status": "todo", "category": "nowhere"}),
+        );
+        let row = |id: u64| row_in(&v, Some(task), &labels, id, &v.items[&id]);
+        let ra = row(a);
+        assert_eq!(ra.category_label.as_deref(), Some("Home Assistant"));
+        assert_eq!(ra.area_label.as_deref(), Some("FlynnOS"));
+        assert_eq!(ra.lane.as_deref(), Some("needs_flynn"));
+        assert!(ra.needs_you);
+        let rb = row(b);
+        assert_eq!(rb.category_label.as_deref(), Some("FlynnOS"));
+        assert_eq!(rb.area_label, None, "a top-level category has no area");
+        assert_eq!(rb.lane.as_deref(), Some("blocked_waiting"));
+        assert!(!rb.needs_you);
+        let jb = serde_json::to_string(&rb).unwrap();
+        assert!(
+            !jb.contains("synthetic part"),
+            "free-text waiting_on is never sent"
+        );
+        assert!(!jb.contains("needs_you"), "false is left out");
+        let rc = row(c);
+        assert_eq!(rc.category_label, None, "no record, no label");
+        assert_eq!(rc.lane.as_deref(), Some("todo"));
+        let jc = serde_json::to_value(row(a)).unwrap();
+        assert_eq!(jc["needs_you"], true);
+        assert_eq!(jc["lane"], "needs_flynn");
+        assert_eq!(jc["category_label"], "Home Assistant");
+        assert_eq!(jc["area_label"], "FlynnOS");
+        // a closed ticket that still says waiting_on = owner is done, not needs-you
+        let d = put(
+            &mut v,
+            "FT",
+            4,
+            "task",
+            json!({"subject": "d", "status": "waiting", "waiting_on": "owner"}),
+        );
+        v.items.get_mut(&d).unwrap().closed = Some(flynnos_items::model::Closed {
+            resolution: Some("done".into()),
+            t: 25,
+            agent: "flynn".into(),
+        });
+        let rd = row_in(&v, Some(task), &labels, d, &v.items[&d]);
+        assert_eq!(rd.lane.as_deref(), Some("done"));
+        assert!(!rd.needs_you);
+        // a non-ticket kind gets no lane (the lane follows the item's kind)
+        let e = put(
+            &mut v,
+            "FT",
+            5,
+            "note",
+            json!({"title": "e", "waiting_on": "owner"}),
+        );
+        let re = row_in(&v, Some(&spec()), &labels, e, &v.items[&e]);
+        assert_eq!(re.lane, None);
+        assert!(!re.needs_you);
+    }
+
+    #[test]
+    fn sensitive_fields_give_no_label_lane_or_flag() {
+        let mut v = View::default();
+        cats(&mut v);
+        let a = put(
+            &mut v,
+            "FT",
+            1,
+            "task",
+            json!({"subject": "a", "status": "waiting", "waiting_on": "owner",
+                   "category": "flynnos.ha"}),
+        );
+        let sens = |f: &mut FieldSpec| f.ty = FieldType::Sensitive(Box::new(f.ty.clone()));
+        // a sensitive waiting_on: no lane and no flag
+        let mut specs = flynnos_tickets::kinds::kind_specs();
+        let task = specs.iter_mut().find(|k| k.name == "task").unwrap();
+        sens(
+            task.fields
+                .iter_mut()
+                .find(|f| f.name == "waiting_on")
+                .unwrap(),
+        );
+        let s1 = Fp(specs);
+        let labels = Labels::of(&v, &s1);
+        let r = row_in(&v, s1.kind("task"), &labels, a, &v.items[&a]);
+        assert_eq!(r.lane, None);
+        assert!(!r.needs_you);
+        // a sensitive category label: no labels at all
+        let mut specs = flynnos_tickets::kinds::kind_specs();
+        let cat = specs.iter_mut().find(|k| k.name == "category").unwrap();
+        sens(cat.fields.iter_mut().find(|f| f.name == "label").unwrap());
+        let s2 = Fp(specs);
+        let labels = Labels::of(&v, &s2);
+        assert_eq!(labels, Labels::default());
+        let r = row_in(&v, s2.kind("task"), &labels, a, &v.items[&a]);
+        assert_eq!(r.category_label, None);
+        assert_eq!(r.area_label, None);
+        // and either change moves the model fingerprint
+        let plain = model_fingerprint(&tickets());
+        assert_ne!(plain, model_fingerprint(&s1));
+        assert_ne!(plain, model_fingerprint(&s2));
+    }
+
+    #[test]
+    fn a_changed_category_record_brings_its_tickets_in_a_delta() {
+        let mut v = View::default();
+        cats(&mut v);
+        let a = put(
+            &mut v,
+            "FT",
+            1,
+            "task",
+            json!({"subject": "a", "category": "flynnos.ha"}),
+        );
+        let cat1 = flynnos_items::ids::make_id("CAT", 1).unwrap();
+        v.items.get_mut(&cat1).unwrap().history.push(HistEntry {
+            version: 2,
+            seq: 9,
+            meta: meta(30),
+            ev: Event::Voided {},
+        });
+        let (ids, codes) = touched_since(&v, 5);
+        assert!(ids.is_empty());
+        assert!(codes.contains("flynnos"));
+        assert!(
+            in_codes(&v.items[&a], &codes),
+            "a ticket of a sub of the area"
+        );
+        let (_, codes) = touched_since(&v, 10);
+        assert!(codes.is_empty(), "nothing after the change");
+    }
+
+    fn tickets_tron() -> Tron<MemStore> {
+        let mut b = Plugins::builder();
+        b.add(flynnos_tickets::plugin(flynnos_tickets::computed::utc_day()))
+            .unwrap();
+        Tron::boot(
+            MemStore::new(),
+            b.build(),
+            TronConfig::default(),
+            Arc::new(ManualClock::new(1_800_000_000_000)),
+            Arc::new(CounterRng::default()),
+        )
+        .unwrap()
+    }
+
+    fn run(t: &Tron<MemStore>, key: &str, ops: Value) {
+        let who = Principal::mcp("claude", "s1");
+        let p = t
+            .plan(&who, &ops, None)
+            .unwrap_or_else(|r| panic!("{:?}", r.problems));
+        t.apply(&who, p.n, key).unwrap();
+    }
+
+    #[test]
+    fn a_delta_brings_a_ticket_whose_lane_moved_by_its_blocker() {
+        let t = tickets_tron();
+        let idx = StoreIndex::with_boot(t.reader(), [1, 2, 3, 4]);
+        run(
+            &t,
+            "key-lane-0001",
+            json!([
+                {"op":"create","kind":"task","fields":{"subject":"blocker","status":"todo"}},
+                {"op":"create","kind":"task","fields":{"subject":"blocked","status":"todo"}},
+            ]),
+        );
+        let q = |since| IndexQuery {
+            since,
+            after: None,
+            limit: 50,
+        };
+        let full = idx.page(&q(None));
+        let id = |s: &str| {
+            full.rows
+                .iter()
+                .find(|r| r.title.as_deref() == Some(s))
+                .unwrap()
+                .clone()
+        };
+        let (blocker, blocked) = (id("blocker"), id("blocked"));
+        assert_eq!(blocked.lane.as_deref(), Some("todo"));
+        let lane_in = |page: &IndexPage| {
+            page.rows
+                .iter()
+                .find(|r| r.id == blocked.id)
+                .and_then(|r| r.lane.clone())
+        };
+        // a link into it: the blocked ticket comes in the delta
+        let h0 = idx.head();
+        run(
+            &t,
+            "key-lane-0002",
+            json!([{"op":"link","from":blocker.id,"expected_version":blocker.v,
+                    "type":"blocks","to":blocked.id}]),
+        );
+        assert_eq!(
+            lane_in(&idx.page(&q(Some(h0)))).as_deref(),
+            Some("blocked_waiting")
+        );
+        // the blocker closes: it comes again, back in todo
+        let h1 = idx.head();
+        let bv = idx
+            .page(&q(None))
+            .rows
+            .into_iter()
+            .find(|r| r.id == blocker.id)
+            .unwrap()
+            .v;
+        run(
+            &t,
+            "key-lane-0003",
+            json!([{"op":"close","id":blocker.id,"expected_version":bv}]),
+        );
+        assert_eq!(lane_in(&idx.page(&q(Some(h1)))).as_deref(), Some("todo"));
+        // nothing after the head: no row
+        assert!(idx.page(&q(Some(idx.head()))).rows.is_empty());
     }
 
     fn tron() -> Tron<MemStore> {
