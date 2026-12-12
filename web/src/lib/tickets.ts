@@ -30,11 +30,11 @@ export function isFlynnos(category: string | null): boolean {
 
 /**
  * Whether an index item is a ticket the list shows: an `FT-n` id of any
- * ticket kind (task, idea, bug, build...). Epics are left out: they are the
- * group headings.
+ * ticket kind (task, idea, bug, build...), epics too (FT-689: the List draws
+ * them as group headings, the other layouts as rows and cards).
  */
 export function isTicket(i: IndexItem): boolean {
-  return /^FT-\d+$/.test(i.id) && i.kind !== 'epic';
+  return /^FT-\d+$/.test(i.id);
 }
 
 /** Where the "Hide FlynnOS" choice is kept on this device. */
@@ -104,18 +104,27 @@ export function groupLabel(key: string, byId: Map<string, IndexItem>): string {
   return p?.title ? `${p.title} (${key})` : key;
 }
 
+/** The one group of the list when Kind is Epic: the epics as plain rows. */
+export const EPICS_KEY = 'epics';
+
 /**
  * Tickets grouped under their parent (epic or project), in the order they came
- * (the list's sort is kept inside a group). Groups run by the parent's title;
- * "No epic" comes last.
+ * (the list's sort is kept inside a group). An epic among the rows is a
+ * heading, never a row, also with nothing under it and also when it has a
+ * parent itself (FT-689). Groups run by the parent's title; "No epic" comes last.
  */
 export function groupByParent(rows: IndexItem[], byId: Map<string, IndexItem>): Group[] {
   const m = new Map<string, IndexItem[]>();
+  const groupOf = (key: string): IndexItem[] => {
+    const had = m.get(key);
+    if (had) return had;
+    const g: IndexItem[] = [];
+    m.set(key, g);
+    return g;
+  };
   for (const r of rows) {
-    const k = r.parent ?? '';
-    const g = m.get(k);
-    if (g) g.push(r);
-    else m.set(k, [r]);
+    if (r.kind === 'epic') groupOf(r.id);
+    else groupOf(r.parent ?? '').push(r);
   }
   const groups = [...m.entries()].map(([key, rs]) => ({
     key,
@@ -128,6 +137,18 @@ export function groupByParent(rows: IndexItem[], byId: Map<string, IndexItem>): 
     return a.title.localeCompare(b.title) || idCompare(a.key, b.key);
   });
   return groups;
+}
+
+/**
+ * What an epic's group says when no ticket shows in it: it has none, they are
+ * pinned under Needs you, or the words and filters leave them out. `children`
+ * is everything on this device whose parent is the epic.
+ */
+export function emptyGroupText(children: readonly IndexItem[], pinned: number): string {
+  const n = children.filter((c) => c.kind !== 'epic').length;
+  if (n === 0) return children.length > 0 ? 'No tickets of its own, only epics' : 'No tickets yet';
+  if (pinned > 0) return pinned === 1 ? '1 ticket, under Needs you above' : `${pinned} tickets, under Needs you above`;
+  return n === 1 ? 'Its 1 ticket does not match the filters' : `None of its ${n} tickets match the filters`;
 }
 
 // ---- status groups, lanes and the row's words (FT-655) ----

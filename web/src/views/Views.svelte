@@ -22,6 +22,8 @@
   // open by default; priority; kind; area by its label), a "Hide FlynnOS"
   // switch (kept on this device), a pinned "Needs you" group, then tickets in
   // cards under their parent epic ("No epic" last), and a New ticket form.
+  // An epic is its group's heading, also with no tickets to show (FT-689): the
+  // chevron folds the group, the title opens the epic.
   // Its More menu holds the layouts, the ticket smart filters and saved views.
   // Other kinds (Codex) are unchanged.
   //
@@ -89,6 +91,7 @@
   } from '../lib/ticketSplit.svelte';
   import {
     ALL,
+    EPICS_KEY,
     LANES,
     PRIORITIES,
     STATUS_GROUP_WORDS,
@@ -99,6 +102,7 @@
     dueOf,
     dueSoon,
     dueText,
+    emptyGroupText,
     groupByParent,
     isLane,
     isStatusGroup,
@@ -114,6 +118,7 @@
     waitingOf,
     waitingText,
     withLabels,
+    type Group,
     type LaneId,
     type StatusGroup,
     type TicketFilter,
@@ -385,10 +390,10 @@
     for (const i of items) m.set(i.id, i);
     return m;
   });
-  // every ticket kind is listed (the address keeps `kind=task`, the menu's own);
-  // epics head the groups, and are rows only when Kind is Epic (FT-667)
+  // every ticket kind is listed, epics too (the address keeps `kind=task`, the menu's own);
+  // in the List an epic heads its group, and is a row only when Kind is Epic (FT-667, FT-689)
   const epicsAsked = $derived((filters.type ?? '') === 'epic');
-  const taskItems = $derived(tickets ? items.filter((i) => isTicket(i) || (epicsAsked && i.kind === 'epic' && /^FT-\d+$/.test(i.id))) : []);
+  const taskItems = $derived(tickets ? items.filter(isTicket) : []);
   const tFilter = $derived<TicketFilter>({
     status: filters.status ?? '',
     priority: filters.priority ?? '',
@@ -412,9 +417,27 @@
     return c;
   });
   const tRows = $derived(lane === '' ? tBase : tBase.filter((i) => laneOf(i) === lane));
-  /** Pinned on top in amber; not repeated in their epic's group. */
-  const needRows = $derived(needsKnown ? tRows.filter((i) => needsYou(i) === true) : []);
-  const tGroups = $derived(groupByParent(needRows.length > 0 ? tRows.filter((i) => needsYou(i) !== true) : tRows, byId));
+  /** Pinned on top in amber; not repeated in their epic's group. An epic that needs Flynn stays a heading, marked in amber. */
+  const isPinned = (i: IndexItem) => needsYou(i) === true && (epicsAsked || i.kind !== 'epic');
+  const needRows = $derived(tRows.filter(isPinned));
+  const tGroups = $derived.by((): Group[] => {
+    const rest = tRows.filter((i) => !isPinned(i));
+    if (!epicsAsked) return groupByParent(rest, byId);
+    // only epics are asked for: plain rows in one group, not headings with nothing under them
+    return rest.length > 0 ? [{ key: EPICS_KEY, title: 'Epics', label: 'Epics', rows: rest }] : [];
+  });
+  /** Everything under each parent on this device, shown or not: what an empty group's words go by. */
+  const childrenOf = $derived.by(() => {
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity
+    const m = new Map<string, IndexItem[]>();
+    for (const i of taskItems) {
+      if (!i.parent) continue;
+      const g = m.get(i.parent);
+      if (g) g.push(i);
+      else m.set(i.parent, [i]);
+    }
+    return m;
+  });
   /** An epic's title for a parent id (its id when the copy has no title). */
   const epicTitle = (id: string) => byId.get(id)?.title || id;
   const tSorted = $derived(layout === 'table' ? sortTickets(tRows, tSort, epicTitle) : tRows);
@@ -602,7 +625,7 @@
   /** A row clicked while the pane's form holds something: ask before it is lost. */
   function guardRow(e: MouseEvent) {
     if (!composing || !formDirty) return;
-    if (!(e.target instanceof Element) || !e.target.closest('a[data-ticket]')) return;
+    if (!(e.target instanceof Element) || !e.target.closest('a[data-ticket], a[data-epic]')) return;
     if (confirm(DISCARD)) {
       formDirty = false;
       return;
@@ -620,12 +643,12 @@
     linkClick(e, 'categories');
   }
 
-  /** Show a ticket's row: open its group and scroll it into view. */
+  /** Show a ticket's row (an epic's heading in the List): open its group and scroll it into view. */
   async function reveal(id: string) {
-    const it = byId.get(id);
-    collapsed.delete(it?.parent ?? '');
+    const g = tGroups.find((x) => x.rows.some((r) => r.id === id));
+    if (g) collapsed.delete(g.key);
     await tick();
-    document.querySelector(`[data-ticket="${id}"]`)?.scrollIntoView({ block: 'nearest' });
+    document.querySelector(`[data-ticket="${id}"], [data-epic="${id}"]`)?.scrollIntoView({ block: 'nearest' });
   }
 
   function created(id: string) {
@@ -1238,25 +1261,38 @@
             {/if}
             {#each tGroups as g (g.key)}
               {@const open = !collapsed.has(g.key)}
+              {@const count = `${g.label}, ${g.rows.length} ${g.rows.length === 1 ? 'ticket' : 'tickets'}`}
               <section class="group" class:noepic={g.key === ''}>
-                <button
-                  class="ghead"
-                  type="button"
-                  aria-expanded={open}
-                  aria-label={`${g.label}, ${g.rows.length} ${g.rows.length === 1 ? 'ticket' : 'tickets'}`}
-                  data-group={g.key || 'none'}
-                  onclick={() => toggleGroup(g.key)}
-                >
-                  <!-- a drawn chevron (a font's ▾ could show as a dot): points down when open, right when folded -->
-                  <svg class="chev" class:shut={!open} viewBox="0 0 12 12" aria-hidden="true" focusable="false"
-                    ><path d="M3 4.5 6 7.5 9 4.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg
-                  >
-                  <span class="gname">{g.title}</span>
-                  {#if g.key}<span class="gid">{g.key}</span>{/if}
-                  <span class="n">{g.rows.length}</span>
-                </button>
+                {#if g.key === '' || g.key === EPICS_KEY}
+                  <button class="ghead" type="button" aria-expanded={open} aria-label={count} data-group={g.key || 'none'} onclick={() => toggleGroup(g.key)}>
+                    {@render chevron(open)}
+                    <span class="gname">{g.title}</span>
+                    <span class="n">{g.rows.length}</span>
+                  </button>
+                {:else}
+                  <!-- two controls side by side: the chevron folds the group, the title opens the epic (FT-689) -->
+                  {@const epic = byId.get(g.key)}
+                  <div class="ghead split2" class:sel={openId === g.key} data-group={g.key}>
+                    <button class="fold" type="button" aria-expanded={open} aria-label={count} onclick={() => toggleGroup(g.key)}>{@render chevron(open)}</button>
+                    <a
+                      class="gopen"
+                      href={ticketHref(g.key)}
+                      data-epic={g.key}
+                      aria-current={openId === g.key ? 'true' : undefined}
+                      onclick={(e) => openItem(e, g.key)}
+                    >
+                      <span class="gname">{g.title}</span>
+                      <span class="gid">{g.key}{#if epic?.parent}&nbsp;in {epic.parent}{/if}</span>
+                    </a>
+                    {#if epic && needsYou(epic) === true}<span class="gneed">needs you</span>{/if}
+                    <span class="n" aria-hidden="true">{g.rows.length}</span>
+                  </div>
+                {/if}
                 {#if open}
                   {#each g.rows as i (i.id)}{@render ticketRow(i)}{/each}
+                  {#if g.rows.length === 0}
+                    <p class="gempty" data-group-empty={g.key}>{emptyGroupText(childrenOf.get(g.key) ?? [], needRows.filter((i) => i.parent === g.key).length)}</p>
+                  {/if}
                 {/if}
               </section>
             {/each}
@@ -1383,6 +1419,13 @@
       >
     </div>
   </div>
+{/snippet}
+
+{#snippet chevron(open: boolean)}
+  <!-- a drawn chevron (a font's ▾ could show as a dot): points down when open, right when folded -->
+  <svg class="chev" class:shut={!open} viewBox="0 0 12 12" aria-hidden="true" focusable="false"
+    ><path d="M3 4.5 6 7.5 9 4.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg
+  >
 {/snippet}
 
 {#snippet ticketRow(i: IndexItem)}
@@ -1960,6 +2003,74 @@
     cursor: pointer;
   }
 
+  /* an epic's heading holds two controls, each as tall as the heading (FT-689) */
+  .ghead.split2 {
+    position: relative;
+    align-items: stretch;
+    gap: 0;
+    padding: 0 var(--sp-3) 0 0;
+    cursor: default;
+  }
+
+  .fold {
+    flex: none;
+    display: flex;
+    align-items: center;
+    padding: 9px var(--sp-2) 9px var(--sp-3);
+    border: 0;
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+  }
+
+  .gopen {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    min-width: 0;
+    padding: 9px var(--sp-2) 9px 0;
+    color: inherit;
+    text-decoration: none;
+  }
+
+  .gopen:hover .gname {
+    text-decoration: underline;
+  }
+
+  .fold:hover {
+    background: color-mix(in srgb, var(--text) 6%, transparent);
+  }
+
+  /* the card clips what is outside it, so the focus ring sits inside */
+  .fold:focus-visible,
+  .gopen:focus-visible {
+    outline-offset: -2px;
+  }
+
+  .split2 .n,
+  .gneed {
+    align-self: center;
+  }
+
+  .gneed {
+    flex: none;
+    margin-right: var(--sp-2);
+    font: 500 var(--fs-xs) var(--font-mono);
+    color: var(--needs);
+    border: 1px solid color-mix(in srgb, var(--needs) 45%, transparent);
+    border-radius: 5px;
+    padding: 0 6px;
+  }
+
+  .gempty {
+    margin: 0;
+    padding: 8px var(--sp-3);
+    border-top: 1px solid var(--line);
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+  }
+
   .group.noepic .ghead {
     background: transparent;
     color: var(--text);
@@ -2038,6 +2149,7 @@
     background: var(--live-soft);
   }
 
+  .ghead.sel::before,
   .row.sel::before {
     content: '';
     position: absolute;
@@ -2213,9 +2325,17 @@
     .chip,
     .tog,
     .ghead,
+    .fold,
+    .gopen,
     .row,
     .mitem {
       min-height: 44px;
+    }
+
+    .fold {
+      min-width: 44px;
+      justify-content: center;
+      padding: 0;
     }
 
     .search input[type='search'] {
