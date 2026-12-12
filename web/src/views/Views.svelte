@@ -22,9 +22,16 @@
   // open by default; priority; kind; area by its label), a "Hide FlynnOS"
   // switch (kept on this device), a pinned "Needs you" group, then tickets in
   // cards under their parent epic ("No epic" last), and a New ticket form.
-  // The layouts, smart filters and saved views above sit behind its More
-  // button; picking a layout there opens the full Views screen for tickets,
-  // with a button back. Other kinds (Codex) are unchanged.
+  // Its More menu holds the layouts, the ticket smart filters and saved views.
+  // Other kinds (Codex) are unchanged.
+  //
+  // Layouts (FT-668): List (the grouped list, the default), Table (sortable
+  // columns), Timeline (by date on weeks, with a Today line) and Board (one
+  // column per status group; a card's move plans and applies a status change).
+  // All four are drawn here, inside the Tickets screen, over the same rows the
+  // words, lane pills, filter chips and Hide FlynnOS let through, beside the
+  // same split pane. The layout is `layout` in the address and kept on this
+  // device. (`?kind=task&view=...` still opens the full Views screen.)
   //
   // Split view (FT-656): from 1100 px wide the list sits on the left and the
   // open ticket (views/Item.svelte, as it is) on the right. A row opens its
@@ -105,9 +112,28 @@
     waitingOf,
     waitingText,
     type LaneId,
+    type StatusGroup,
     type TicketFilter,
   } from '../lib/tickets';
   import KindIcon, { TICKET_KINDS, kindWord } from '../lib/KindIcon.svelte';
+  import TicketBoard from '../lib/TicketBoard.svelte';
+  import TicketTable from '../lib/TicketTable.svelte';
+  import TicketTimeline from '../lib/TicketTimeline.svelte';
+  import {
+    LAYOUTS,
+    TICKET_SMART,
+    boardColumns,
+    firstDir,
+    isLayout,
+    isTableColumn,
+    loadLayout,
+    saveLayout,
+    sortTickets,
+    statusFor,
+    type LayoutId,
+    type TableColumn,
+    type TableSort,
+  } from '../lib/ticketLayouts';
   import {
     cellText,
     choices,
@@ -124,7 +150,7 @@
     type ViewDef,
   } from '../lib/registry';
 
-  const RESERVED = new Set(['kind', 'view', 'sort', 'dir', 'q', 'smart', 'month', 'new']);
+  const RESERVED = new Set(['kind', 'view', 'sort', 'dir', 'q', 'smart', 'month', 'new', 'layout', 'by']);
   /** The view id the page's own board layout uses (it is not in the registry's data). */
   const BOARD = 'board';
   /** The kind whose plain list is the Tickets screen. */
@@ -171,6 +197,19 @@
   // ---- the Tickets list ----
   let hideFlynnos = $state(loadHide());
   let more = $state(false);
+  let moreWrap = $state<HTMLElement>();
+  let moreBtn = $state<HTMLButtonElement>();
+  /** The Tickets layout (FT-668): the address's, else the one kept on this device. */
+  let layout = $state<LayoutId>(isLayout(start.get('layout') ?? '') ? (start.get('layout') as LayoutId) : loadLayout());
+  const DEFAULT_SORT: TableSort = { column: 'updated', dir: 'desc' };
+  /** The table's sort, from the address when it names a column of the table. */
+  let tSort = $state<TableSort>(
+    isTableColumn(start.get('sort') ?? '')
+      ? { column: start.get('sort') as TableColumn, dir: start.get('dir') === 'desc' ? 'desc' : 'asc' }
+      : DEFAULT_SORT,
+  );
+  /** What the timeline places tickets by. */
+  let tlBy = $state<'due' | 'updated'>(start.get('by') === 'updated' ? 'updated' : 'due');
   /** The phone's filters sheet (FT-659). */
   let sheetOpen = $state(false);
   let creating = $state(false);
@@ -371,6 +410,12 @@
   /** Pinned on top in amber; not repeated in their epic's group. */
   const needRows = $derived(needsKnown ? tRows.filter((i) => needsYou(i) === true) : []);
   const tGroups = $derived(groupByParent(needRows.length > 0 ? tRows.filter((i) => needsYou(i) !== true) : tRows, byId));
+  /** An epic's title for a parent id (its id when the copy has no title). */
+  const epicTitle = (id: string) => byId.get(id)?.title || id;
+  const tSorted = $derived(layout === 'table' ? sortTickets(tRows, tSort, epicTitle) : tRows);
+  const boardCols = $derived(boardColumns(tFilter.status));
+  /** The smart filters that ask about tickets ("Recent decisions" and "Shop & fleet" stay on All screens). */
+  const ticketSmart = $derived(smartList.filter((d) => TICKET_SMART.has(d.id)));
   const withPicked = (list: string[], v: string) => (v && !list.includes(v) ? [...list, v] : list);
   /** Status by group in words (FT-667: no raw codes, so no second "open"); an exact status from an older link is kept as picked. */
   const statusChoices = $derived<[string, string][]>([
@@ -435,6 +480,52 @@
   function setLane(l: LaneId | '') {
     filters.lane = l;
   }
+
+  /** Pick a Tickets layout (FT-668): drawn here, kept in the address and on this device. */
+  function setLayout(l: LayoutId) {
+    layout = l;
+    more = false;
+    sheetOpen = false;
+    moveError = '';
+  }
+
+  // the layout in use is the one kept on this device (picked, or from a link), so a ticket's address brings it back
+  $effect(() => {
+    if (ticketsAsked) saveLayout(layout);
+  });
+
+  function sortTable(c: TableColumn) {
+    tSort = tSort.column === c ? { column: c, dir: tSort.dir === 'asc' ? 'desc' : 'asc' } : { column: c, dir: firstDir(c) };
+  }
+
+  /** A board card moved to a status group: the kind's own status in that group, planned and applied. */
+  async function moveTicket(item: IndexItem, group: StatusGroup) {
+    const status = statusFor(item.kind, group);
+    if (!status) {
+      moveError = `A ${kindWord(item.kind).toLowerCase()} has no ${group === 'todo' ? 'to do' : group} status, so ${item.id} stays where it is. Nothing was written.`;
+      return;
+    }
+    await move(item, status);
+  }
+
+  // the More menu closes on Escape (focus back on More) and on a click outside it
+  $effect(() => {
+    if (!more) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      more = false;
+      moreBtn?.focus();
+    };
+    const onDown = (e: PointerEvent) => {
+      if (moreWrap && e.target instanceof Node && !moreWrap.contains(e.target)) more = false;
+    };
+    addEventListener('keydown', onKey);
+    addEventListener('pointerdown', onDown);
+    return () => {
+      removeEventListener('keydown', onKey);
+      removeEventListener('pointerdown', onDown);
+    };
+  });
 
   /** Back to the list's own address (a layout or a saved view picked while a ticket is open beside it). */
   function toList() {
@@ -590,6 +681,12 @@
       p.set('kind', kind.name);
       if (q.trim()) p.set('q', q.trim());
       for (const k of ['lane', 'type', 'status', 'priority', 'category']) if (filters[k]) p.set(k, filters[k]!);
+      if (layout !== 'list') p.set('layout', layout);
+      if (layout === 'table' && (tSort.column !== DEFAULT_SORT.column || tSort.dir !== DEFAULT_SORT.dir)) {
+        p.set('sort', tSort.column);
+        p.set('dir', tSort.dir);
+      }
+      if (layout === 'timeline' && tlBy === 'updated') p.set('by', 'updated');
       // the New ticket form in the pane (FT-670): a reload keeps it
       if (composing && split) p.set('new', '1');
       return p.toString();
@@ -630,6 +727,14 @@
     filters = Object.fromEntries([...p.entries()].filter(([k]) => !RESERVED.has(k)));
     sortOver = p.get('sort') ? { column: p.get('sort') ?? '', dir: p.get('dir') === 'desc' ? 'desc' : 'asc' } : null;
     smartId = p.get('smart') ?? '';
+    const l = p.get('layout') ?? '';
+    if (kindName === TICKETS && viewId === '') {
+      layout = isLayout(l) ? l : 'list';
+      tSort = sortOver && isTableColumn(sortOver.column) ? { column: sortOver.column, dir: sortOver.dir } : DEFAULT_SORT;
+      tlBy = p.get('by') === 'updated' ? 'updated' : 'due';
+      more = false;
+      sheetOpen = false;
+    }
     picked.clear();
   }
 
@@ -1064,19 +1169,28 @@
               <span class="caret" aria-hidden="true">▾</span>
             </label>
             {@render hideSwitch()}
-            <button class="chip" type="button" data-tickets-more-open aria-expanded={more} aria-controls="tickets-more" onclick={() => (more = !more)}
-              >More<span class="caret" aria-hidden="true">▾</span></button
-            >
+            <span class="morewrap" bind:this={moreWrap}>
+              <button
+                bind:this={moreBtn}
+                class="chip"
+                type="button"
+                data-tickets-more-open
+                aria-expanded={more}
+                aria-controls="tickets-more"
+                onclick={() => (more = !more)}
+                >{#if layout !== 'list'}<span class="laynow">{LAYOUTS.find((l) => l.id === layout)?.label}</span> · {/if}More<span class="caret" aria-hidden="true">▾</span></button
+              >
+              {#if more}
+                <div class="pop" id="tickets-more" role="region" aria-label="More" data-tickets-more>{@render moreBody()}</div>
+              {/if}
+            </span>
           </div>
-
-          {#if more}
-            <div class="more" id="tickets-more" data-tickets-more>{@render moreBody()}</div>
-          {/if}
         {/if}
 
         {#if createdNote}<p class="note pad" role="status" data-created-note>{createdNote}</p>{/if}
+        {#if moveError}<p class="note pad bad" role="alert" data-move-error>{moveError}</p>{/if}
 
-        <div class="rows" data-ticket-rows>
+        <div class="rows lay-{layout}" data-ticket-rows data-layout={layout}>
           {#if taskItems.length === 0}
             <Empty
               title="No tickets here"
@@ -1085,6 +1199,12 @@
           {:else if tRows.length === 0}
             <Empty title="Nothing matches" why={`No ticket fits the words and filters above${hideFlynnos ? ' (FlynnOS tickets are hidden)' : ''}.`} />
             {#if tNarrowed}<div><button class="btn" type="button" onclick={clearTickets}>Clear the filters</button></div>{/if}
+          {:else if layout === 'table'}
+            <TicketTable rows={tSorted} sort={tSort} onsort={sortTable} {epicTitle} {openId} fill={split} />
+          {:else if layout === 'timeline'}
+            <TicketTimeline rows={tRows} {today} by={tlBy} onby={(b) => (tlBy = b)} {openId} />
+          {:else if layout === 'board'}
+            <TicketBoard columns={boardCols} rows={tRows} onmove={moveTicket} {moving} {openId} />
           {:else}
             {#if needRows.length > 0}
               <section class="group need" aria-label={`Needs you, ${needRows.length} ${needRows.length === 1 ? 'ticket' : 'tickets'}`}>
@@ -1189,24 +1309,23 @@
 {/snippet}
 
 {#snippet moreBody()}
-  {#if kind && (kind.views.length > 0 || boardable)}
-    <div class="seg" role="group" aria-label="Other layouts">
-      {#each kind.views as v (v.id)}
-        <button class="btn seg-btn" type="button" onclick={() => pickView(v.id)}>{v.label}</button>
+  <p class="mh" id="tickets-layout-h">Layout</p>
+  <div class="mlist" role="radiogroup" aria-labelledby="tickets-layout-h" data-layouts>
+    {#each LAYOUTS as l (l.id)}
+      <button class="mitem" type="button" role="radio" aria-checked={layout === l.id} data-layout-id={l.id} onclick={() => setLayout(l.id)}>
+        <span class="tick" aria-hidden="true">{layout === l.id ? '✓' : ''}</span>{l.label}
+      </button>
+    {/each}
+  </div>
+  {#if ticketSmart.length > 0}
+    <p class="mh" id="tickets-smart-h">Smart filters</p>
+    <div class="mlist" role="group" aria-labelledby="tickets-smart-h" data-smart>
+      {#each ticketSmart as d (d.id)}
+        <button class="mitem" type="button" data-smart-id={d.id} onclick={() => pickSmart(d.id)}><span class="tick" aria-hidden="true"></span>{d.label}</button>
       {/each}
-      {#if boardable}
-        <button class="btn seg-btn" type="button" onclick={() => pickView(BOARD)}>Board</button>
-      {/if}
     </div>
   {/if}
-  {#if smartList.length > 0}
-    <div class="seg" role="group" aria-label="Smart filters" data-smart>
-      {#each smartList as d (d.id)}
-        <button class="btn seg-btn" type="button" data-smart-id={d.id} onclick={() => pickSmart(d.id)}>{d.label}</button>
-      {/each}
-    </div>
-  {/if}
-  <SavedViews {query} onopen={restore} />
+  <div class="msaved"><SavedViews {query} onopen={restore} /></div>
 {/snippet}
 
 {#snippet chipGroup(name: string, key: string, value: string, opts: [string, string][], icons = false)}
@@ -1233,7 +1352,7 @@
     ])}
     <div class="fline">{@render hideSwitch()}</div>
     <details class="fmore">
-      <summary>More: other layouts, smart filters, saved views</summary>
+      <summary>More: layout, smart filters, saved views</summary>
       <div class="more">{@render moreBody()}</div>
     </details>
     <div class="ffoot">
@@ -1694,12 +1813,91 @@
     border-radius: var(--radius);
   }
 
-  .list .more {
-    margin: var(--sp-3) var(--sp-4) 0;
-  }
-
   .more .btn {
     min-height: 44px;
+  }
+
+  /* the More menu (FT-668): a compact pop-over under its chip, the layouts ticked as a radio group */
+  .morewrap {
+    position: relative;
+  }
+
+  .laynow {
+    color: var(--live);
+    font-weight: 500;
+  }
+
+  .pop {
+    position: absolute;
+    z-index: 20;
+    top: calc(100% + 4px);
+    right: 0;
+    width: 16rem;
+    max-width: calc(100vw - 2 * var(--sp-4));
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 6px;
+    border: 1px solid var(--line-strong);
+    border-radius: 10px;
+    background: var(--glass-solid, var(--ink-2));
+    box-shadow: 0 10px 28px rgb(0 0 0 / 0.4);
+  }
+
+  .mh {
+    margin: 6px 8px 2px;
+    font-size: var(--fs-xs);
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--text-faint);
+  }
+
+  .mlist {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .mitem {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 30px;
+    padding: 0 8px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text);
+    font-size: var(--fs-s);
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .mitem:hover,
+  .mitem:focus-visible {
+    background: color-mix(in srgb, var(--text) 7%, transparent);
+  }
+
+  .mitem[aria-checked='true'] {
+    color: var(--live);
+  }
+
+  .tick {
+    width: 1rem;
+    flex: none;
+    text-align: center;
+    color: var(--live);
+  }
+
+  .msaved {
+    margin-top: 4px;
+    padding: 6px 4px 0;
+    border-top: 1px solid var(--line);
+  }
+
+  /* the table is its own scroller in the split (its header sticks) */
+  .split .rows.lay-table {
+    overflow: hidden;
   }
 
   .rows {
@@ -1986,7 +2184,8 @@
     .chip,
     .tog,
     .ghead,
-    .row {
+    .row,
+    .mitem {
       min-height: 44px;
     }
 
