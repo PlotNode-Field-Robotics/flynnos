@@ -1916,7 +1916,10 @@ fn subject_cap_applies_when_set_not_to_old_long_subjects() {
         }
     };
     run(json!({"op":"tag","id":id,"tags":["old"]}));
-    run(json!({"op":"comment","id":id,"body":"still here"}));
+    // a comment is applied inline, alone
+    let c = json!([{"op":"comment","id":id,"body":"still here"}]);
+    let done = tron.apply_inline(&a, &c, "k-old-long-comment").unwrap();
+    assert!(matches!(done, Done::Applied(_)));
     run(json!({"op":"close","id":id,"expected_version":format!("v:{}", version())}));
     run(json!({"op":"reopen","id":id,"expected_version":format!("v:{}", version())}));
     // setting a subject over 80 is refused, naming the limit
