@@ -47,7 +47,6 @@ test('the Tickets list shows open tickets grouped under their project, No projec
   await expect(page.locator('[data-ticket="FT-14"]')).toHaveCount(0);
   await expect(page.locator('[data-views-footer]')).toContainText('3 of 4 tickets shown');
   // the layouts, smart filters and saved views are behind More
-  await expect(page.getByRole('combobox', { name: 'Kind' })).toHaveCount(0);
   await expect(page.getByRole('group', { name: 'Other layouts' })).toHaveCount(0);
 });
 
@@ -162,4 +161,71 @@ test('the ticket controls are 44 px and the page does not scroll sideways', asyn
   for (const [name, h] of sizes) expect(h, name).toBeGreaterThanOrEqual(43.5);
   const wide = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
   expect(wide).toBeLessThanOrEqual(1);
+});
+
+// ---- every ticket kind, Hide FlynnOS sub-categories, and the stored copy's format ----
+
+const mixed = (): MockItem[] => [
+  ...items(),
+  row(15, 'bug', 'Synthetic kernel bug', { category: 'flynnos.kernel', priority: 'urgent', parent: 'FT-20' }),
+  row(16, 'idea', 'Synthetic idea for the shed', { status: 'new', category: 'home' }),
+];
+
+test('every ticket kind is listed (not epics, which head the groups), and Kind narrows it', async ({ page }) => {
+  await openShell(page, '/views?kind=task', { items: mixed(), head: 30 });
+  await expect.poll(() => shown(page)).toEqual(['FT-11', 'FT-15', 'FT-13', 'FT-16', 'FT-12']);
+  await expect(page.locator('[data-ticket="FT-10"]')).toHaveCount(0);
+  const kind = page.getByRole('combobox', { name: 'Kind' });
+  await kind.selectOption('bug');
+  await expect.poll(() => shown(page)).toEqual(['FT-15']);
+  await expect(page).toHaveURL(/type=bug/);
+  await kind.selectOption('idea');
+  await expect.poll(() => shown(page)).toEqual(['FT-16']);
+  await kind.selectOption('');
+  await expect.poll(() => shown(page)).toHaveLength(5);
+});
+
+test('Hide FlynnOS hides the flynnos sub-categories too', async ({ page }) => {
+  await openShell(page, '/views?kind=task', { items: mixed(), head: 30 });
+  await expect.poll(() => shown(page)).toContain('FT-15');
+  await page.getByRole('checkbox', { name: 'Hide FlynnOS' }).check();
+  await expect.poll(() => shown(page)).toEqual(['FT-11', 'FT-16', 'FT-12']);
+});
+
+test('a copy stored by an older build (no parent kept) is dropped and listed again', async ({ page }) => {
+  await open(page);
+  await expect.poll(() => groups(page)).toEqual(['FT-10', 'FT-20', 'none']);
+  // what an older build kept: rows without category, priority or parent, and
+  // a marker with no format, at the server's own epoch and head
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve, reject) => {
+        const req = indexedDB.open('flynn-index');
+        req.onerror = () => reject(new Error('no database'));
+        req.onsuccess = () => {
+          const db = req.result;
+          const tx = db.transaction(['rows', 'meta'], 'readwrite');
+          const rows = tx.objectStore('rows');
+          const all = rows.getAll();
+          all.onsuccess = () => {
+            for (const r of all.result as Record<string, unknown>[]) {
+              delete r.parent;
+              delete r.category;
+              delete r.priority;
+              rows.put(r);
+            }
+          };
+          tx.objectStore('meta').put({ epoch: 'e1', head: 30, at: Date.now() }, 'marker');
+          tx.oncomplete = () => {
+            db.close();
+            resolve();
+          };
+          tx.onerror = () => reject(new Error('write failed'));
+        };
+      }),
+  );
+  await page.reload();
+  // the old copy is not trusted: a full listing brings the projects back
+  await expect.poll(() => groups(page)).toEqual(['FT-10', 'FT-20', 'none']);
+  await expect.poll(() => shown(page)).toEqual(['FT-11', 'FT-13', 'FT-12']);
 });
