@@ -107,9 +107,30 @@ export function failText(e: unknown): string {
   if (e instanceof ApiFailure) {
     if (e.code === 'sign_in_required') return 'You are signed out. Nothing was saved.';
     if (e.status === 422 || e.code === 'invalid_argument' || e.code === 'refused') {
+      // the server's own words, when it gave them (a kind change it cannot make says why)
+      if (e.problems.length > 0) {
+        const said = e.problems.map((p) => p.replace(/[.\s]+$/, '')).join('; ');
+        return `The server refused it: ${said}. Nothing was saved.`;
+      }
       return 'The server refused that value. Nothing was saved.';
     }
     return `The server said no (${e.status}). Nothing was saved.`;
   }
   return 'Could not reach the server. Nothing was saved.';
+}
+
+/** Codes whose plain word is not just the code with a capital (FT-662). */
+const WORDS: Record<string, string> = { todo: 'To do', wont_fix: "Won't fix", none: 'None' };
+
+/**
+ * A stored code (a status, a priority, a kind) as a word to read: "todo" is
+ * "To do", "waiting_parts" is "Waiting parts". The code is what is stored and
+ * sent; this is only how it is drawn.
+ */
+export function codeWord(code: string): string {
+  if (!code) return '';
+  const w = WORDS[code];
+  if (w) return w;
+  const s = code.replace(/_/g, ' ');
+  return s.charAt(0).toUpperCase() + s.slice(1);
 }

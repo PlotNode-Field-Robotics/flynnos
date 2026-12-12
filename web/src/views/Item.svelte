@@ -48,6 +48,7 @@
     type ItemResponse,
   } from '../lib/item';
   import { newKey } from '../lib/bulk';
+  import { syncIndex } from '../lib/localIndex.svelte';
   import { fetchRegistry, savedRegistry, type FieldDef } from '../lib/registry';
   import { hrefFor, itemHref, linkClick, openItem, route } from '../lib/router.svelte';
   import { status } from '../lib/status.svelte';
@@ -55,6 +56,7 @@
   import {
     addComment,
     canEdit,
+    codeWord,
     draftOf,
     editableNames,
     editorFor,
@@ -84,14 +86,7 @@
       return;
     }
     const mine = ++seq;
-    if (shown !== id) {
-      load = { phase: 'loading' };
-      tab = 'activity';
-      menuOpen = false;
-      handOpen = false;
-      addOpen = false;
-      copied = false;
-    }
+    if (shown !== id) load = { phase: 'loading' };
     getItem(id)
       .then((item) => {
         if (mine !== seq) return;
@@ -105,6 +100,9 @@
         load = e instanceof ApiFailure && (e.status === 404 || e.status === 400) ? { phase: 'missing' } : { phase: 'failed' };
       });
   });
+
+  /** Is the page still on this ticket? A save that ends after Flynn moved on says nothing here. */
+  const still = (id: string) => route.id === id;
 
   const item = $derived(load.phase === 'ok' ? load.item : null);
   const heading = $derived(item ? (item.title ?? item.id) : (route.id ?? 'Item'));
@@ -138,8 +136,16 @@
   // the grid: every set field but the heading, the description and what the card shows
   const props = $derived(body.filter((f) => f.name !== 'body' && !inCard(f.name)));
   // editable fields nobody has set: offered as "add", never drawn as empty values
-  const unset = $derived(names.filter((n) => !body.some((f) => f.name === n)));
+  // (the description is not one of them: it always has its own box)
+  const unset = $derived(names.filter((n) => n !== 'body' && !body.some((f) => f.name === n)));
   const comments = $derived(item?.comments ?? []);
+  // the kinds a ticket can become (FT-664): the registry's kinds with the same
+  // id prefix (a kind change stays within one prefix, the server's rule)
+  const kindChoices = $derived.by((): string[] => {
+    if (!item) return [];
+    const prefix = item.id.split('-')[0];
+    return (registry?.kinds ?? []).filter((k) => k.prefix === prefix).map((k) => k.name);
+  });
   const guesses = $derived(body.filter(isGuess).length);
   // an answer without the list (an older server, a Codex article mock) has no files
   const files = $derived(item?.attachments ?? []);
@@ -152,15 +158,19 @@
 
   async function readThis(a: ItemAttachment) {
     if (!item || marking) return;
+    const id = item.id;
     marking = a.hash;
     markNote = null;
     try {
-      await markForClaude(item.id, blobId(a), `portal-readme-${crypto.randomUUID()}`);
+      await markForClaude(id, blobId(a), `portal-readme-${crypto.randomUUID()}`);
+      void syncIndex();
+      if (!still(id)) return;
       markNote = { blob: a.hash, ok: true, text: 'Marked. Claude will read it the next time it looks.' };
       // the change notice refreshes the page; this makes it show at once
-      const fresh = await getItem(item.id);
+      const fresh = await getItem(id);
       if (route.id === fresh.id) load = { phase: 'ok', item: fresh };
     } catch (e: unknown) {
+      if (!still(id)) return;
       const nothing = e instanceof ApiFailure && e.status === 422;
       markNote = {
         blob: a.hash,
@@ -191,9 +201,14 @@
     return s.charAt(0).toUpperCase() + s.slice(1);
   };
   const defOf = (name: string): FieldDef | undefined => defs.find((d) => d.name === name);
+  /** The fields stored as a code and read as a word (the code is still what is saved). */
+  const CODED = ['status', 'priority', 'kind'];
+  const word = (name: string, code: string): string => (CODED.includes(name) ? codeWord(code) : code);
+  /** A choice as the pick list shows it. */
+  const optionText = (name: string, o: string): string => (name === 'category' ? categoryName(o, item?.category_labels) : word(name, o));
   /** The choices of a list field, with the stored value kept even if the list no longer has it. */
   function choices(name: string, current: string): string[] {
-    const opts = defOf(name)?.options ?? [];
+    const opts = name === 'kind' ? kindChoices : (defOf(name)?.options ?? []);
     return current && !opts.includes(current) ? [current, ...opts] : opts;
   }
 
@@ -205,15 +220,28 @@
   /** How the open field is edited. Worked out as it is drawn, so the kind's choices show once the registry arrives. */
   function editorOf(e: Editing): Editor {
     if (e.name === headField) return 'text';
+    if (e.name === 'kind') return 'select';
     return editorFor(e.name, defOf(e.name), item?.fields.find((x) => x.name === e.name), e.before);
+  }
+
+  /** A field's value as its editor holds it: the heading, the kind, or the stored field. */
+  function currentOf(it: ItemResponse, name: string): string {
+    if (name === 'kind') return it.kind;
+    const f = it.fields.find((x) => x.name === name);
+    return name === headField ? (it.title ?? draftOf(f)) : draftOf(f);
   }
 
   function startEdit(name: string) {
     if (!item || saving) return;
-    const f = item.fields.find((x) => x.name === name);
-    const before = name === headField ? (item.title ?? draftOf(f)) : draftOf(f);
+    const before = currentOf(item, name);
     editing = { name, draft: before, before, v: item.v };
     note = null;
+    copied = false;
+  }
+
+  /** A pick list saves as soon as a choice is made (Escape still cancels before that). */
+  function picked() {
+    if (editing && editing.draft !== editing.before) void saveEdit();
   }
 
   function cancelEdit() {
@@ -255,7 +283,9 @@
       note = { where: e.name, state: 'failed', text: 'The title cannot be empty. Nothing was saved.' };
       return;
     }
-    const op = updateOp(item.id, e.v, e.name, editorOf(e), e.draft, e.before);
+    const id = item.id;
+    const statusBefore = currentOf(item, 'status');
+    const op = updateOp(id, e.v, e.name, editorOf(e), e.draft, e.before);
     if (!op) {
       editing = null;
       return;
@@ -263,18 +293,28 @@
     note = { where: e.name, state: 'saving', text: 'Saving' };
     try {
       await saveOp(op, `edited ${e.name} on the ticket page`);
-      const fresh = await reload(item.id);
+      void syncIndex();
+      if (!still(id)) return;
+      const fresh = await reload(id);
+      if (!still(id)) return;
       editing = null;
-      note = { where: e.name, state: 'saved', text: fresh ? 'Saved.' : 'Saved. Reload to see it.' };
+      let text = fresh ? 'Saved.' : 'Saved. Reload to see it.';
+      // a kind change may move the status: the server picks one the new kind has (FT-664)
+      const statusNow = fresh ? currentOf(fresh, 'status') : statusBefore;
+      if (e.name === 'kind' && fresh && statusNow !== statusBefore) {
+        text = `Saved. Status is now ${word('status', statusNow) || '(not set)'}: a ${e.draft} has no ${word('status', statusBefore)}.`;
+      }
+      note = { where: e.name, state: 'saved', text };
     } catch (err) {
+      if (!still(id)) return;
       if (isConflict(err)) {
         // keep what was typed: the editor stays open, now pinned to the fresh version
-        const fresh = await reload(item.id);
+        const fresh = await reload(id);
+        if (!still(id)) return;
         // say what the other writer left, so a second save is not a blind overwrite
         let now = '';
         if (fresh && editing) {
-          const f = fresh.fields.find((x) => x.name === e.name);
-          now = e.name === headField ? (fresh.title ?? draftOf(f)) : draftOf(f);
+          now = currentOf(fresh, e.name);
           editing = { ...editing, v: fresh.v, before: now };
         }
         const shownNow = !fresh ? 'Reload to see it.' : now === '' ? 'Now: (not set).' : `Now: ${now.length > 200 ? `${now.slice(0, 200)}…` : now}`;
@@ -287,23 +327,55 @@
 
   async function toggleClosed() {
     if (!item || saving) return;
+    const id = item.id;
     const closing = !item.closed;
-    const op = { op: closing ? 'close' : 'reopen', id: item.id, expected_version: item.v };
+    const op = { op: closing ? 'close' : 'reopen', id, expected_version: item.v };
+    editing = null;
+    copied = false;
     note = { where: 'close', state: 'saving', text: closing ? 'Closing' : 'Reopening' };
     try {
       await saveOp(op, closing ? 'closed on the ticket page' : 'reopened on the ticket page');
-      const fresh = await reload(item.id);
+      void syncIndex();
+      if (!still(id)) return;
+      const fresh = await reload(id);
+      if (!still(id)) return;
       const done = closing ? 'Closed.' : 'Reopened.';
       note = { where: 'close', state: 'saved', text: fresh ? done : `${done} Reload to see it.` };
     } catch (err) {
+      if (!still(id)) return;
       if (isConflict(err)) {
-        await reload(item.id);
+        await reload(id);
         note = { where: 'close', state: 'conflict', text: `${CONFLICT} Look again, then press the button again if you still want to.` };
       } else {
         note = { where: 'close', state: 'failed', text: failText(err) };
       }
     }
   }
+
+  // a success line goes away on its own after a few seconds (FT-662); a
+  // refusal or a conflict stays until the next action, because it asks for one
+  const NOTE_MS = 4000;
+  $effect(() => {
+    const n = note;
+    if (!n || n.state !== 'saved') return;
+    const t = setTimeout(() => {
+      if (note === n) note = null;
+    }, NOTE_MS);
+    return () => clearTimeout(t);
+  });
+  $effect(() => {
+    if (!copied) return;
+    const t = setTimeout(() => (copied = false), NOTE_MS);
+    return () => clearTimeout(t);
+  });
+  $effect(() => {
+    const m = markNote;
+    if (!m || !m.ok) return;
+    const t = setTimeout(() => {
+      if (markNote === m) markNote = null;
+    }, NOTE_MS);
+    return () => clearTimeout(t);
+  });
 
   // ---- the layout (FT-657) ----
 
@@ -381,6 +453,18 @@
     const sameDay = a.toDateString() === b.toDateString();
     return sameDay ? `${short.format(a)}–${clock.format(b)}` : `${short.format(a)} – ${short.format(b)}`;
   }
+  // the History tab (FT-665): the ticket's whole trail, newest first: every
+  // recorded change (who, when, what kind, which fields, why) and every comment
+  type Trail = { t: number; key: string; h: ItemHistoryEntry; c?: undefined } | { t: number; key: string; c: ItemComment; h?: undefined };
+  const trail = $derived.by((): Trail[] => {
+    if (!item) return [];
+    const out: Trail[] = [...item.history.map((h) => ({ t: h.t, key: `h${h.seq}`, h })), ...comments.map((c) => ({ t: c.t, key: `c${c.no}`, c }))];
+    return out.sort((a, b) => b.t - a.t);
+  });
+  const excerpt = (s: string) => {
+    const one = s.replace(/\s+/g, ' ').trim();
+    return one.length > 140 ? `${one.slice(0, 140)}…` : one;
+  };
   const linkCount = $derived(item ? (item.parent ? 1 : 0) + item.children.length + item.links.length : 0);
   const canHand = $derived(!!item && item.id.startsWith('FT-') && item.kind !== 'idea' && !item.closed);
 
@@ -429,19 +513,48 @@
     ev.preventDefault();
     const text = commentDraft.trim();
     if (!item || !text || saving) return;
+    const id = item.id;
+    copied = false;
     note = { where: 'comment', state: 'saving', text: 'Adding' };
     try {
       if (commentKey?.text !== text) commentKey = { text, key: newKey() };
-      await addComment(item.id, text, commentKey.key);
+      await addComment(id, text, commentKey.key);
+      void syncIndex();
+      if (!still(id)) return;
       commentKey = null;
       commentDraft = '';
-      const fresh = await reload(item.id);
+      const fresh = await reload(id);
+      if (!still(id)) return;
       note = { where: 'comment', state: 'saved', text: fresh ? 'Comment added.' : 'Comment added. Reload to see it.' };
     } catch (err) {
+      if (!still(id)) return;
       // the text stays in the box
       note = { where: 'comment', state: 'failed', text: failText(err) };
     }
   }
+
+  // per-ticket state (FT-662): what is typed, opened or said about one ticket
+  // belongs to that ticket. The desktop split keeps this page mounted while
+  // the address moves from ticket to ticket, so a new id starts clean (no
+  // "Closed." or open editor carried over from the last one). A pre effect
+  // runs at once when it is made, so it sits after every state it resets.
+  let stateFor: string | null = null;
+  $effect.pre(() => {
+    const id = route.id;
+    if (id === stateFor) return;
+    stateFor = id;
+    editing = null;
+    note = null;
+    commentDraft = '';
+    commentKey = null;
+    markNote = null;
+    tab = 'activity';
+    menuOpen = false;
+    handOpen = false;
+    addOpen = false;
+    copied = false;
+    runOpen = {};
+  });
 </script>
 
 <svelte:window onclick={outside} onkeydown={escape} />
@@ -488,9 +601,22 @@
   >
     <label class="sr-only" for="edit-{e.name}">{label(e.name)}</label>
     {#if editorOf(e) === 'select'}
-      <select id="edit-{e.name}" bind:value={e.draft} disabled={saving} onkeydown={keys} {@attach focusIn}>
-        <option value="">(none)</option>
-        {#each choices(e.name, e.before) as o (o)}<option value={o}>{e.name === 'category' ? categoryName(o, item?.category_labels) : o}</option>{/each}
+      {@const opts = choices(e.name, e.before)}
+      <!-- a pick list saves as soon as a choice is made; Escape cancels -->
+      <select
+        id="edit-{e.name}"
+        value={e.draft}
+        disabled={saving}
+        onkeydown={keys}
+        onchange={(ev) => {
+          if (editing) editing.draft = ev.currentTarget.value;
+          picked();
+        }}
+        {@attach focusIn}
+      >
+        <!-- one "None" only: a list that has its own none code needs no empty choice; the kind is never empty -->
+        {#if e.name !== 'kind' && !opts.includes('none')}<option value="">{e.before === '' ? 'Choose…' : '(not set)'}</option>{/if}
+        {#each opts as o (o)}<option value={o}>{optionText(e.name, o)}</option>{/each}
       </select>
     {:else if editorOf(e) === 'markdown'}
       <textarea id="edit-{e.name}" bind:value={e.draft} rows="8" disabled={saving} autocapitalize="sentences" onkeydown={keys} {@attach focusIn}></textarea>
@@ -503,7 +629,11 @@
       {#if editorOf(e) === 'tags'}<span class="hint">Separate tags with commas.</span>{/if}
     {/if}
     <div class="actions">
-      <button class="btn btn-primary" type="submit" disabled={saving || (e.name === 'subject' && e.draft.trim().length > MAX_SUBJECT)}>{saving ? 'Saving' : 'Save'}</button>
+      {#if editorOf(e) !== 'select'}
+        <button class="btn btn-primary" type="submit" disabled={saving || (e.name === 'subject' && e.draft.trim().length > MAX_SUBJECT)}>{saving ? 'Saving' : 'Save'}</button>
+      {:else if saving}
+        <span class="hint" role="status">Saving</span>
+      {/if}
       <button class="btn" type="button" onclick={cancelEdit} disabled={saving}>Cancel</button>
     </div>
   </form>
@@ -527,15 +657,15 @@
 <!-- a field's value as the grid draws it: status a pill, priority a dot, tags chips -->
 {#snippet value(f: ItemField)}
   {#if f.name === 'status'}
-    <span class="st" data-tone={TONE[fieldText(f)] ?? 'todo'} data-field={f.name} data-prov={f.prov ?? undefined}>{@render plain(f, fieldText(f))}</span>
+    <span class="st" data-tone={TONE[fieldText(f)] ?? 'todo'} data-field={f.name} data-code={fieldText(f)} data-prov={f.prov ?? undefined}>{@render plain(f, word(f.name, fieldText(f)))}</span>
   {:else if f.name === 'priority'}
-    <span class="pr" data-tone={fieldText(f)} data-field={f.name} data-prov={f.prov ?? undefined}>{@render plain(f, fieldText(f))}</span>
+    <span class="pr" data-tone={fieldText(f)} data-field={f.name} data-code={fieldText(f)} data-prov={f.prov ?? undefined}>{@render plain(f, word(f.name, fieldText(f)))}</span>
   {:else if f.name === 'tags' && Array.isArray(f.value)}
     <span class="tags" data-field={f.name} data-prov={f.prov ?? undefined}>
       {#each f.value as t, i (i)}<span class="tag">{typeof t === 'string' ? t : JSON.stringify(t)}</span>{/each}
     </span>
   {:else if f.name === 'category' && item?.category_label}
-    <span data-field={f.name} data-prov={f.prov ?? undefined}>{#if item.area_label}<span class="area" data-testid="category-area">{item.area_label} › </span>{/if}{@render plain(f, item.category_label)}</span>
+    <span data-field={f.name} data-prov={f.prov ?? undefined}>{#if item.area_label}<span class="area" data-testid="category-area">{`${item.area_label} › `}</span>{/if}{@render plain(f, item.category_label)}</span>
   {:else if f.name === 'waiting_on' && f.value === 'owner'}
     <span data-field={f.name} data-prov={f.prov ?? undefined}>{@render plain(f, 'you')}</span>
   {:else}
@@ -576,17 +706,29 @@
 {/snippet}
 
 {#snippet historyList()}
-  {#if !item || item.history.length === 0}
+  {#if trail.length === 0}
     <p class="quiet">No changes are recorded.</p>
   {:else}
+    <!-- the whole trail, newest first: every change and every comment, with who and when -->
     <ol class="history">
-      {#each item.history as h (h.seq)}
-        <li data-prov={h.prov} data-testid="history-row">
-          <span class="what">{WHAT[h.what] ?? h.what}{h.fields.length ? `: ${h.fields.join(', ')}` : ''}</span>
-          <span class="prov" data-prov={h.prov} title={PROV[h.prov].means}>{PROV[h.prov].word}{h.prov === 'flynn' ? '' : `, ${h.by}`}</span>
-          <span class="hint">{when.format(new Date(h.t))}</span>
-          {#each h.why as w, i (i)}<span class="why">{w}</span>{/each}
-        </li>
+      {#each trail as r (r.key)}
+        {#if r.h}
+          {@const h = r.h}
+          <li data-prov={h.prov} data-testid="history-row" data-what={h.what}>
+            <span class="what">{WHAT[h.what] ?? h.what}{h.fields.length ? `: ${h.fields.join(', ')}` : ''}</span>
+            <span class="prov" data-prov={h.prov} title={PROV[h.prov].means}>{PROV[h.prov].word}{h.prov === 'flynn' ? '' : `, ${h.by}`}</span>
+            <span class="hint">{when.format(new Date(h.t))}</span>
+            {#each h.why as w, i (i)}<span class="why">{w}</span>{/each}
+          </li>
+        {:else if r.c}
+          {@const c = r.c}
+          <li data-prov={c.prov} data-testid="history-row" data-what="comment">
+            <span class="what">Comment added</span>
+            <span class="prov" data-prov={c.prov} title={PROV[c.prov].means}>{PROV[c.prov].word}{c.prov === 'flynn' ? '' : `, ${c.by}`}</span>
+            <span class="hint">{when.format(new Date(c.t))}</span>
+            <span class="why">{excerpt(c.body)}</span>
+          </li>
+        {/if}
       {/each}
     </ol>
   {/if}
@@ -763,8 +905,23 @@
         </section>
       {/if}
 
-      {#if props.length || unset.length || (editing && editing.name !== headField && editing.name !== 'body')}
+      {#if editable || props.length}
         <section aria-label="Fields" class="props" data-testid="fields">
+          {#if editable}
+            <!-- the kind, as a word, with the kinds a ticket can become (FT-664) -->
+            <div class="prop" class:wide={editing?.name === 'kind'} data-testid="kind-cell">
+              <span class="k">Kind</span>
+              {#if editing && editing.name === 'kind'}
+                <div class="v editing">{@render fieldEditor(editing)}</div>
+              {:else}
+                <button class="v pv" type="button" aria-label="Edit Kind" disabled={saving || kindChoices.length < 2} onclick={() => startEdit('kind')}>
+                  <span data-field="kind" data-code={item.kind}>{word('kind', item.kind)}</span>
+                  {#if kindChoices.length > 1}<span class="caret" aria-hidden="true">▾</span>{/if}
+                </button>
+              {/if}
+              {@render noteLine('kind')}
+            </div>
+          {/if}
           {#each props as f (f.name)}
             <div class="prop" class:wide={wide(f) || editing?.name === f.name}>
               <span class="k">{label(f.name)}</span>
@@ -803,10 +960,10 @@
             <div class="addcell" data-testid="add-fields">
               <button class="addf" type="button" aria-expanded={addOpen} disabled={saving} onclick={() => (addOpen = !addOpen)}>＋ Add field</button>
               {#if addOpen}
-                <span class="addlist" role="group" aria-label="Fields to add">
+                <span class="addlist" role="group" aria-label="Fields to add" data-testid="add-menu">
                   {#each unset.filter((n) => n !== editing?.name) as n (n)}
                     <button
-                      class="btn btn-quiet small"
+                      class="addopt"
                       type="button"
                       aria-label="Add {label(n)}"
                       disabled={saving}
@@ -829,11 +986,12 @@
         </p>
       {/if}
 
-      {#if desc || editing?.name === 'body'}
-        <section class="desc" aria-labelledby="h-desc">
+      <!-- the description, in its own box; on a ticket it is always there, empty or not (FT-663) -->
+      {#if desc || editable}
+        <section class="desc" aria-labelledby="h-desc" data-testid="description">
           <div class="sect">
             <h2 id="h-desc">Description</h2>
-            {#if editable && names.includes('body') && editing?.name !== 'body'}
+            {#if editable && desc && editing?.name !== 'body'}
               <button class="link" type="button" aria-label="Edit description" disabled={saving} onclick={() => startEdit('body')}>Edit</button>
             {/if}
           </div>
@@ -841,6 +999,8 @@
             {@render fieldEditor(editing)}
           {:else if desc}
             <div class="mdbox" data-field="body" data-prov={desc.prov ?? undefined}>{@render markdown(desc)}</div>
+          {:else}
+            <button class="adddesc" type="button" disabled={saving} onclick={() => startEdit('body')}>Add a description</button>
           {/if}
           {@render noteLine('body')}
         </section>
@@ -857,7 +1017,7 @@
           >Files <span class="n">{files.length}</span></button
         >
         <button id="tab-history" role="tab" type="button" aria-selected={tab === 'history'} aria-controls="panel" tabindex={tab === 'history' ? 0 : -1} onclick={() => pickTab('history')}
-          >History</button
+          >History <span class="n">{trail.length}</span></button
         >
       </div>
       <div id="panel" class="panel" role="tabpanel" aria-labelledby="tab-{tab}" data-tab={tab}>
@@ -959,6 +1119,13 @@
     padding-bottom: var(--sp-4);
   }
 
+  /* nothing in the column shrinks when the content is taller than the box: a
+     part that scrolls sideways (the tab row) would otherwise be squeezed to
+     nothing on a long Links tab (FT-663) */
+  .scroll > * {
+    flex-shrink: 0;
+  }
+
   h1 {
     overflow-wrap: anywhere;
   }
@@ -1042,8 +1209,10 @@
     color: var(--text-faint);
   }
 
-  .btn.small {
-    min-height: 34px;
+  /* buttons are sized to their words with a little padding (FT-662); a
+     finger (a coarse pointer or a phone-sized window) gets 44 px, below */
+  .item :global(.btn) {
+    min-height: 30px;
     padding: 0 var(--sp-3);
     font-weight: 500;
     font-size: var(--fs-s);
@@ -1406,19 +1575,66 @@
     border-color: var(--live);
   }
 
+  /* the fields to add: a small menu under the button that reads as choices */
   .addlist {
+    position: absolute;
+    z-index: 20;
+    top: calc(100% - 4px);
+    right: 0;
     display: flex;
-    flex-wrap: wrap;
-    justify-content: flex-end;
-    gap: var(--sp-1);
-    flex-basis: 100%;
+    flex-direction: column;
+    min-width: 11rem;
+    padding: var(--sp-1);
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-s);
+    background: var(--glass-solid);
+    box-shadow: 0 8px 24px rgb(0 0 0 / 0.35);
+  }
+
+  .addopt {
+    min-height: 32px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: 6px;
+    background: none;
+    color: var(--text);
+    font: inherit;
+    font-size: var(--fs-s);
+    text-align: left;
+  }
+
+  .addopt:hover,
+  .addopt:focus-visible {
+    background: var(--ink-3);
+    color: var(--live);
   }
 
   /* ---- description ---- */
+  /* the description sits in a card like the field grid's (FT-663) */
   .desc {
     display: flex;
     flex-direction: column;
     gap: 6px;
+    padding: var(--sp-2) var(--sp-3) var(--sp-3);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-s);
+    background: var(--ink-2);
+  }
+
+  .adddesc {
+    align-self: flex-start;
+    min-height: 32px;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--text-dim);
+    font: inherit;
+    font-size: var(--fs-s);
+    cursor: text;
+  }
+
+  .adddesc:hover {
+    color: var(--live);
   }
 
   .sect {
@@ -1442,8 +1658,6 @@
   }
 
   .mdbox {
-    padding: 2px 0 2px var(--sp-3);
-    border-left: 2px solid var(--line-strong);
     overflow-wrap: anywhere;
   }
 
@@ -1586,11 +1800,11 @@
   .crow textarea {
     flex: 1;
     min-width: 0;
-    min-height: 44px;
+    min-height: 36px;
     max-height: 10rem;
     field-sizing: content;
     box-sizing: border-box;
-    padding: 10px var(--sp-3);
+    padding: 7px var(--sp-3);
     /* 16 px at least: a phone does not zoom into a field it can read */
     font-size: max(16px, 1em);
     font-family: inherit;
@@ -1615,8 +1829,8 @@
   .editor textarea {
     width: 100%;
     box-sizing: border-box;
-    min-height: 44px;
-    padding: var(--sp-2) var(--sp-3);
+    min-height: 36px;
+    padding: 6px var(--sp-3);
     /* 16 px at least: a phone does not zoom into a field it can read */
     font-size: max(16px, 1em);
     color: inherit;
@@ -1754,12 +1968,17 @@
     }
   }
 
-  @media (pointer: coarse) {
-    .btn.small,
+  @media (pointer: coarse), (max-width: 600px) {
+    .item :global(.btn),
     .pv,
     .pick,
     .link,
-    .addf {
+    .addf,
+    .addopt,
+    .adddesc,
+    .editor input,
+    .editor select,
+    .crow textarea {
       min-height: 44px;
     }
   }
