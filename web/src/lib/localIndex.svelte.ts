@@ -33,6 +33,16 @@ export interface IndexItem {
   category: string | null;
   priority: string | null;
   parent: string | null;
+  /**
+   * The display labels of the category and, for a second-level one, its area
+   * (`Home Assistant`, `FlynnOS`), from the category records (FT-654).
+   */
+  categoryLabel: string | null;
+  areaLabel: string | null;
+  /** The server's ticket lane (`needs_flynn` ... `done`); tickets only. */
+  lane: string | null;
+  /** The ticket waits on Flynn (`waiting_on = owner`). */
+  needsYou: boolean;
   /** Lower-cased copies for matching, built on load; never stored. */
   lc: { id: string; title: string; tags: string[]; kind: string; status: string };
 }
@@ -49,6 +59,10 @@ interface WireRow {
   category?: string;
   priority?: string;
   parent?: string;
+  category_label?: string;
+  area_label?: string;
+  lane?: string;
+  needs_you?: boolean;
 }
 
 interface WirePage {
@@ -73,8 +87,9 @@ interface Marker {
  * epoch alone cannot tell (the daemon may have changed first), so a copy of
  * any other format is dropped and the index listed again once.
  * 2: category, priority and parent (FT-542).
+ * 3: category and area labels, lane and needs-you (FT-654).
  */
-export const FORMAT = 2;
+export const FORMAT = 3;
 
 /** Kinds that never enter the browser copy. */
 const NEVER = new Set(['person']);
@@ -134,6 +149,10 @@ function build(r: WireRow): IndexItem | null {
     category: typeof r.category === 'string' ? r.category : null,
     priority: typeof r.priority === 'string' ? r.priority : null,
     parent: typeof r.parent === 'string' ? r.parent : null,
+    categoryLabel: typeof r.category_label === 'string' ? r.category_label : null,
+    areaLabel: typeof r.area_label === 'string' ? r.area_label : null,
+    lane: typeof r.lane === 'string' ? r.lane : null,
+    needsYou: r.needs_you === true,
     lc: {
       id: r.id.toLowerCase(),
       title: title.toLowerCase(),
@@ -153,6 +172,10 @@ function stored(i: IndexItem): WireRow {
   if (i.category !== null) o.category = i.category;
   if (i.priority !== null) o.priority = i.priority;
   if (i.parent !== null) o.parent = i.parent;
+  if (i.categoryLabel !== null) o.category_label = i.categoryLabel;
+  if (i.areaLabel !== null) o.area_label = i.areaLabel;
+  if (i.lane !== null) o.lane = i.lane;
+  if (i.needsYou) o.needs_you = true;
   return o;
 }
 

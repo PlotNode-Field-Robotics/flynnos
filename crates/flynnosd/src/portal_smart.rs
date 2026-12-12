@@ -21,7 +21,7 @@
 //! plugin set, so a bad edit fails CI; the service skips (and logs) a filter
 //! the running schema cannot parse instead of refusing to start.
 
-use crate::portal_find::{HIDDEN_KINDS, row_in};
+use crate::portal_find::{HIDDEN_KINDS, Labels, row_in};
 use flynnos_items::Schema;
 use flynnos_items::model::View;
 use flynnos_items::query::{State, Where};
@@ -176,10 +176,11 @@ fn run_def(
         .collect();
     hits.sort_by(|a, b| b.updated.t.cmp(&a.updated.t).then(a.id.cmp(&b.id)));
     let total = hits.len();
+    let labels = Labels::of(v, schema);
     let rows = hits
         .into_iter()
         .take(MAX_ROWS)
-        .map(|it| row_in(v, schema.kind(&it.kind), it.id, it))
+        .map(|it| row_in(v, schema.kind(&it.kind), &labels, it.id, it))
         .collect();
     Ok((rows, total))
 }
