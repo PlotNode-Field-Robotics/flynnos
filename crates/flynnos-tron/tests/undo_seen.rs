@@ -897,6 +897,45 @@ fn mark_seen_applies_inline_with_a_key_that_survives_a_restart() {
     assert_eq!(r.problems[0].code, "not_supported");
 }
 
+/// What a page may rely on when the answer to an apply was lost (FT-694):
+/// the same plan under the same key is the first write again, past the plan's
+/// life and after a restart; one that wrote nothing is gone, never made late.
+#[test]
+fn an_apply_sent_again_is_the_first_write_past_its_plans_life_and_a_restart() {
+    let (t, clock) = boot();
+    seed(&t);
+    let me = Principal::web_human("flynn", "portal:s-1");
+    let ops = json!([{"op": "create", "kind": "task", "fields": {"title": "Synthetic"}}]);
+    let plan = || t.plan(&me, &ops, None).unwrap().n;
+    let n = plan();
+    let rc = match t.apply(&me, n, "k-again-01").unwrap() {
+        Done::Applied(a) => a.committed.no,
+        other => panic!("{other:?}"),
+    };
+    let head = t.reader().head();
+    let again = || match t.apply(&me, n, "k-again-01").unwrap() {
+        Done::Replay { rc: r, .. } => assert_eq!(r, rc),
+        other => panic!("{other:?}"),
+    };
+    again();
+    clock.advance(flynnos_tron::PLAN_TTL_MS + 1);
+    again();
+    t.forget_memory();
+    again();
+    // never applied: expired, then used up; and gone after a restart
+    let late = plan();
+    clock.advance(flynnos_tron::PLAN_TTL_MS + 1);
+    let r = t.apply(&me, late, "k-again-02");
+    assert!(matches!(r, Err(flynnos_tron::ApplyErr::Expired)));
+    let r = t.apply(&me, late, "k-again-02");
+    assert!(matches!(r, Err(flynnos_tron::ApplyErr::NotFound)));
+    let held = plan();
+    t.forget_memory();
+    let r = t.apply(&me, held, "k-again-03");
+    assert!(matches!(r, Err(flynnos_tron::ApplyErr::NotFound)));
+    assert_eq!(t.reader().head(), head, "nothing more was written");
+}
+
 // ------------------------------------------------------- review fixes
 
 #[test]

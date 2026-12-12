@@ -10,8 +10,13 @@
   // Blocked by (FT-691) picks the open tickets that must be finished first; the
   // ticket and its links are one plan and one apply, so all of it is made or none.
   // Create sends that through the command route (plan, then apply that
-  // plan; lib/tickets.ts createTicket). Cancel (and Escape in the pane) asks
+  // plan; lib/tickets.ts planTicket, sendTicket). Cancel (and Escape in the pane) asks
   // first when something was typed, and so does leaving the page.
+  //
+  // When no clear answer comes back, the ticket may have been made (FT-694):
+  // the form says so and keeps that try, and Create sends the very same try
+  // again, which can never make a second ticket. If the form says something
+  // else by then, or the server no longer knows the try, the person chooses.
   //
   // New category (FT-685) opens a small box under the Category list; the one
   // made is picked for this ticket and everything typed stays.
@@ -23,7 +28,7 @@
   import { onMount, tick } from 'svelte';
   import KindIcon, { TICKET_KINDS, kindWord } from './KindIcon.svelte';
   import AddCategory from './AddCategory.svelte';
-  import { ApiFailure } from './api';
+  import { ApiFailure, Unconfirmed } from './api';
   import { explain } from './bulk';
   import { categories, liveCodes, loadCategories } from './categories.svelte';
   import { MAX_SUBJECT } from './captureKeys.svelte';
@@ -32,7 +37,7 @@
   import { syncIndex, type IndexItem } from './localIndex.svelte';
   import { hrefFor, linkClick } from './router.svelte';
   import { sizeText } from './item';
-  import { MAX_TAGS, PRIORITIES, areaGroups, createTicket, isOpen, isTicket, present, statusGroup, statusWord, statusesOf, tagSlugs } from './tickets';
+  import { MAX_TAGS, PRIORITIES, areaGroups, contentOf, isOpen, isTicket, planTicket, PlanGone, present, sendTicket, statusGroup, statusWord, statusesOf, tagSlugs, type Attempt, type NewTicket } from './tickets';
   import { addAll, dropZone, holdFor, MAX_FILE_MB, pick, type Picked } from './upload';
 
   let {
@@ -79,6 +84,14 @@
   /** The ticket is made (Create must never run again), but its id is not known. */
   let made = $state(false);
   let error = $state('');
+  /** A try whose outcome is not known, kept to be sent again as it was. */
+  let attempt = $state.raw<Attempt | null>(null);
+  /** The server does not know that try any more, so sending it again tells nothing. */
+  let lost = $state(false);
+  /** Tickets with the same subject that were there before that try. */
+  let before: readonly string[] = [];
+  /** The first try did make a ticket, but the form has been changed since: its id. */
+  let firstMade = $state('');
   let subjectBox = $state<HTMLInputElement>();
 
   const statuses = $derived(statusesOf(kind));
@@ -91,7 +104,26 @@
   const openTickets = $derived(items.filter((i) => isTicket(i) && isOpen(i)));
   /** Picked tickets that were closed (or removed) since: they block nothing, and the server refuses them. */
   const shut = $derived(blockers.filter((b) => !openTickets.some((i) => i.id === b.id)).map((b) => b.id));
-  const ready = $derived(subjectOk && waitingOk && tagsOk && shut.length === 0 && !busy && !made);
+  const complete = $derived(subjectOk && waitingOk && tagsOk && shut.length === 0 && !busy && !made);
+  const ticket = $derived<NewTicket>({
+    subject,
+    kind,
+    status,
+    category,
+    priority,
+    tags,
+    parent,
+    blocked_by: blockers.map((b) => b.id),
+    due,
+    waiting_on: waiting || waitingOn.trim() !== '' ? waitingOn : '',
+    body,
+  });
+  const changed = $derived(attempt !== null && attempt.content !== contentOf(ticket));
+  /** Create cannot tell what is meant: the buttons beside the message ask. */
+  const choosing = $derived(attempt !== null && (changed || lost || shut.length > 0));
+  const ready = $derived(complete && !choosing);
+  /** Tickets with that subject that came since the try. */
+  const maybe = $derived(attempt && lost ? items.filter((i) => isTicket(i) && i.title === attempt?.subject && !before.includes(i.id)) : []);
   /** What still stops Create, in words. */
   const missing = $derived(
     [
@@ -201,12 +233,21 @@
     subjectBox?.focus();
   });
 
+  /** The newest rows, for a few seconds at most; the copy on this device has to do when they do not come. */
+  async function freshRows() {
+    try {
+      await Promise.race([syncIndex(), new Promise((done) => setTimeout(done, 5000))]);
+    } catch {
+      // the reason for the failed Create is what matters, and it is shown without them
+    }
+    await tick();
+  }
+
   /** Why Create failed, in plain words. Everything typed stays. */
   async function whyNot(e: unknown): Promise<string> {
     if (blockers.length === 0 || !(e instanceof ApiFailure) || (e.status !== 409 && e.status !== 422)) return explain(e);
     // a picked ticket may have been closed meanwhile: get the rows again to see
-    await syncIndex();
-    await tick();
+    await freshRows();
     if (shut.length > 0) {
       const [was, it] = shut.length === 1 ? ['was', 'it'] : ['were', 'them'];
       return `${shut.join(' and ')} ${was} closed meanwhile, so nothing is left to wait for there. Nothing was written. Take ${it} off Blocked by, then press Create again.`;
@@ -214,24 +255,49 @@
     return e.code === 'conflict' ? 'Something changed while this was being saved. Nothing was written. Press Create again.' : explain(e);
   }
 
+  /** Give up on the try that was kept and make what the form says now. The person chose it. */
+  function makeNew() {
+    if (!complete) return;
+    attempt = null;
+    lost = false;
+    void save();
+  }
+
+  /** Open the ticket the first try made; what was typed since is not in it. */
+  function openFirst(id: string) {
+    if (dirty && !confirm(DISCARD)) return;
+    dirty = false;
+    oncreated(id);
+  }
+
+  /** Make the ticket. With a try kept, send that same one again instead. */
   async function save() {
-    if (!ready) return;
+    if (busy || made || (!attempt && !ready)) return;
     busy = true;
     error = '';
+    firstMade = '';
+    const again = attempt !== null;
+    const edited = changed;
+    let sent = attempt;
     try {
-      const id = await createTicket({
-        subject,
-        kind,
-        status,
-        category,
-        priority,
-        tags,
-        parent,
-        blocked_by: blockers.map((b) => b.id),
-        due,
-        waiting_on: waiting || waitingOn.trim() !== '' ? waitingOn : '',
-        body,
-      });
+      if (!sent) {
+        sent = await planTicket(ticket);
+        const { subject: same } = sent;
+        before = items.filter((i) => i.title === same).map((i) => i.id);
+      }
+      const id = await sendTicket(sent, again);
+      attempt = null;
+      lost = false;
+      if (edited && !id) {
+        error = 'The first ticket was made, but the server did not say its number. What you changed since is not in it. Find it in the list and change it there, or press Create to make this one as well.';
+        return;
+      }
+      if (edited) {
+        // it was made as it was asked for then: what is in the form now is not in it
+        firstMade = id;
+        void freshRows();
+        return;
+      }
       if (!id && picked.length > 0) {
         made = true;
         error = 'The ticket was made, but the server did not say its number, so the files were not added. Open it from the list and add them on its Files tab.';
@@ -250,6 +316,16 @@
       dirty = false;
       oncreated(id);
     } catch (e) {
+      if (e instanceof Unconfirmed) {
+        attempt = sent;
+        lost = e instanceof PlanGone;
+        // it may be in the list already
+        void freshRows();
+        return;
+      }
+      attempt = null;
+      lost = false;
+      error = explain(e);
       error = await whyNot(e);
     } finally {
       busy = false;
@@ -266,7 +342,7 @@
   {@attach dropZone(addFiles, (on) => (dropping = on))}
   onsubmit={(e) => {
     e.preventDefault();
-    void save();
+    if (ready) void save();
   }}
 >
   {#if pane}
@@ -471,6 +547,30 @@
   </div>
 
   {#if error}<p class="bad" role="alert" data-new-ticket-error>{error}</p>{/if}
+  {#if attempt && !busy}
+    <div class="unsure" role="alert" data-new-ticket-unknown>
+      {#if lost}
+        <p>It is not known whether “{attempt.subject}” was made, and the server cannot tell any more. {maybe.length > 0 ? 'A ticket with that subject is in the list now:' : 'Look for it in the list of tickets before you make it again.'}</p>
+      {:else if choosing}
+        <p>“{attempt.subject}” may have been made already, as it was when you pressed Create. Find out first, or make what the form says now as a ticket of its own.</p>
+      {:else}
+        <p>No clear answer came back, so it is not known whether the ticket was made. Press Create again: it asks for the same ticket and never makes a second one.</p>
+      {/if}
+      {#if choosing}
+        <div class="addrow">
+          {#each maybe as m (m.id)}<button class="btn" type="button" onclick={() => openFirst(m.id)}>Open {m.id}</button>{/each}
+          {#if !lost}<button class="btn" type="button" onclick={() => void save()}>Find out about the first one</button>{/if}
+          <button class="btn" type="button" disabled={!complete} onclick={makeNew}>Make a new ticket</button>
+        </div>
+      {/if}
+    </div>
+  {/if}
+  {#if firstMade}
+    <div class="unsure" role="alert" data-new-ticket-first>
+      <p>The first ticket was made: {firstMade}. What you changed since, and any files, are not in it. Open it and change it there, or press Create to make this one as well.</p>
+      <div class="addrow"><button class="btn" type="button" onclick={() => openFirst(firstMade)}>Open {firstMade}</button></div>
+    </div>
+  {/if}
   <div class="acts">
     {#if missing.length > 0}<p class="hint why" data-new-ticket-missing>Needs {missing.join(' and ')}.</p>{/if}
     {#if pane}<button class="btn" type="button" onclick={cancel}>Cancel</button>{/if}
@@ -565,6 +665,20 @@
     display: flex;
     flex-direction: column;
     gap: var(--sp-1);
+  }
+
+  .unsure {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-2);
+    padding: var(--sp-3);
+    border: 1px solid var(--needs);
+    border-radius: var(--radius-s);
+    font-size: var(--fs-s);
+  }
+
+  .unsure p {
+    margin: 0;
   }
 
   .mono {

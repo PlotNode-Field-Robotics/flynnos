@@ -321,6 +321,17 @@ fn plan_reply(out: &flynnos_tron::interim::PlanOut) -> CommandReply {
     }
 }
 
+/// The ids of the items write `rc` made, in the order they were numbered.
+fn created_by(v: &flynnos_items::model::View, rc: u64) -> Vec<String> {
+    v.journal.get(&rc).map_or_else(Vec::new, |j| {
+        j.touched
+            .keys()
+            .filter(|id| v.items.get(id).is_some_and(|i| i.created.rc == rc))
+            .map(|id| display(*id))
+            .collect()
+    })
+}
+
 fn done<S: disc::Store>(
     r: Result<Done<ApplyOk>, ApplyErr>,
     reader: &flynnos_items::ItemReader<S>,
@@ -355,8 +366,10 @@ where
             status: StatusCode::OK,
             // `receipt` stays the journal number as a string (Portal undo
             // reads it); `proof` is the chain block of FT-204, the same as
-            // the first answer's.
+            // the first answer's. `created` names what that first write made,
+            // so a page whose answer was lost still finds it (FT-694).
             body: json!({"ok": true, "replayed": true, "receipt": format!("rc-{rc}"),
+                "created": reader.read(|v, _| created_by(v, rc)),
                 "proof": reader.receipt_for(rc).map_or(Value::Null, |r| r.to_json())}),
         },
         Ok(Done::Reused { .. }) => refused(
@@ -847,6 +860,48 @@ mod tests {
         });
         two_step(json!([{"op": "detach", "link": link}]), "key-up-0004");
         assert!(matches!(src.blob(&hex), BlobAnswer::NotFound));
+    }
+
+    /// FT-694: a New ticket whose answer was lost is sent again as it was;
+    /// the answer names the one ticket the first try made, and only that.
+    #[test]
+    fn a_create_sent_again_names_the_ticket_it_made_and_makes_no_other() {
+        let t = t("again");
+        let send = |body: Value| {
+            let env = CommandEnvelope::parse(body.to_string().as_bytes()).unwrap();
+            t.cmds.run_as("flynn", "portal:s-test-1", env)
+        };
+        let made = t.run(
+            "apply",
+            json!([{"op": "capture", "subject": "a synthetic blocker"}]),
+            "key-ag-0001",
+        );
+        let b = made.body["created"][0].as_str().unwrap().to_owned();
+        let p = send(
+            json!({"v": 1, "mode": "plan", "idempotency_key": "key-ag-0002", "ops": [
+            {"op": "create", "kind": "task", "as": "$new", "fields": {"subject": "a synthetic lamp"}},
+            {"op": "link", "from": b, "type": "blocks", "to": "$new"}]}),
+        );
+        assert_eq!(p.status, StatusCode::OK, "{}", p.body);
+        let apply = |key: &str| {
+            send(
+                json!({"v": 1, "mode": "apply", "plan_id": p.body["plan_id"], "idempotency_key": key}),
+            )
+        };
+        let first = apply("key-ag-0003");
+        assert_eq!(first.body["created"].as_array().unwrap().len(), 1);
+        let head = t.head();
+        let again = apply("key-ag-0003");
+        assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+        assert_eq!(again.body["replayed"], true);
+        for k in ["created", "receipt", "proof"] {
+            assert_eq!(again.body[k], first.body[k], "{k}");
+        }
+        // under another key the plan is used up
+        let r = apply("key-ag-0004");
+        assert_eq!(r.status, StatusCode::NOT_FOUND);
+        assert_eq!(r.body["error"], "plan_not_found");
+        assert_eq!(t.head(), head, "nothing more was written");
     }
 
     /// FT-690: everything the ticket page offers to link is accepted by the

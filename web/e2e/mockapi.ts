@@ -126,6 +126,8 @@ export interface MockState {
   ownerApplied: Record<string, unknown>[];
   /** Writes whose answer is lost once, though the write is done: an op name. Taken out as it is used. */
   loseAnswer: Set<string>;
+  /** What a lost answer looks like: the connection drops (null), or a gateway's error status. */
+  loseAnswerAs: number | null;
   /** The physical OK page (Portal stage 11): one synthetic waiting approval. */
   approvals: ApprovalMock;
 }
@@ -911,6 +913,7 @@ export function newState(over: Partial<MockState> = {}): MockState {
     ownerPlans: new Map(),
     ownerApplied: [],
     loseAnswer: new Set(),
+    loseAnswerAs: null,
     ...over,
   };
 }
@@ -1116,7 +1119,10 @@ function clientData(s: string): { type: string; challenge: string; origin: strin
  */
 export async function mockApi(page: Page, state: MockState = newState()): Promise<MockState> {
   /** Plans the ticket page made: their apply changes the item page's answer. */
+  let planNo = 0;
   const pagePlans = new Set<string>();
+  /** Every apply key used: the plan it was for and what that wrote. Kept past the plan, as the server keeps it in the ledger. */
+  const applied = new Map<string, { plan: string; receipt: string; created: string[] }>();
   /** The last attachment link number given out. */
   let linkNo = 900;
   page.on('request', (r) => {
@@ -1369,7 +1375,7 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         return json(route, 200, { filters: state.smart.filters });
       case 'POST /command': {
         if (await deny()) return;
-        const env = body as unknown as { mode: string; ops?: Record<string, unknown>[]; plan_id?: string; reason?: string };
+        const env = body as unknown as { mode: string; ops?: Record<string, unknown>[]; plan_id?: string; reason?: string; idempotency_key?: string };
         state.commands.push(env as Record<string, unknown>);
         // the ticket page (FT-542) pins to the item page's answer; every other screen to the index row
         const fromPage = (env.reason ?? '').endsWith('on the ticket page');
@@ -1447,7 +1453,8 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
               ],
             });
           }
-          const id = `pl-${state.plans.size + 1}`;
+          planNo += 1;
+          const id = `pl-${planNo}`;
           state.plans.set(id, ops);
           if (fromPage) pagePlans.add(id);
           return json(route, 200, { ok: true, plan_id: id, expires_in_s: 900, digest: 'd', counts: { update: ops.length }, preview, warnings });
@@ -1463,8 +1470,15 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
           }
           return json(route, 200, { ok: true, applied: inline.length, created: [], warnings: [], receipt: `rc-${state.receipts.size + 1}` });
         }
+        // the key first, then the plan (crates/flynnos-tron/src/interim.rs apply)
+        const key = env.idempotency_key ?? '';
+        const had = applied.get(key);
+        if (had && had.plan !== env.plan_id) return json(route, 409, { error: 'idempotency_key_reused', message: 'that key was used for a different request; nothing was written', problems: [] });
+        if (had) return json(route, 200, { ok: true, replayed: true, receipt: had.receipt, created: had.created });
         const ops = state.plans.get(env.plan_id ?? '');
-        if (!ops) return json(route, 404, { error: 'plan_not_found' });
+        if (!ops) return json(route, 404, { error: 'plan_not_found', message: 'the plan was lost, or is not yours; plan again', problems: [] });
+        // single use
+        state.plans.delete(env.plan_id ?? '');
         const rc = `rc-${state.receipts.size + 1}`;
         const was: { id: string; field: string; was: unknown }[] = [];
         const created: string[] = [];
@@ -1573,7 +1587,8 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
           it.v = `v:${Number(it.v.slice(2)) + 1}`;
         }
         state.receipts.set(rc, was);
-        if (ops.some((op) => state.loseAnswer.delete(String(op.op)))) return route.abort();
+        if (key) applied.set(key, { plan: env.plan_id ?? '', receipt: rc, created });
+        if (ops.some((op) => state.loseAnswer.delete(String(op.op)))) return state.loseAnswerAs ? route.fulfill({ status: state.loseAnswerAs, contentType: 'text/html', body: 'bad gateway' }) : route.abort();
         return json(route, 200, { ok: true, applied: ops.length, created, warnings: [], receipt: rc });
       }
       case 'GET /tiles':
