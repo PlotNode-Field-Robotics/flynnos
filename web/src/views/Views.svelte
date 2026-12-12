@@ -37,7 +37,19 @@
   // native modal dialog: focus stays inside, Escape or the backdrop closes it)
   // with the same filters as chip groups, Hide FlynnOS, Clear and "Show N
   // tickets"; the header's New button becomes a round ＋ floating bottom right.
-  import { onMount } from 'svelte';
+  //
+  // Resizable split (FT-669): the line between the list and the pane is a
+  // separator that drags (pointer capture, no text selection while dragging),
+  // moves with the arrow keys and resets on a double-click. Each side keeps a
+  // minimum width and the list's width is kept on this device.
+  //
+  // New ticket in the pane (FT-670): on a wide window New fills the right pane
+  // with the full form (lib/TicketForm.svelte); the address carries `new=1`
+  // so a reload keeps it. Create opens the new ticket beside the list and
+  // shows its row; Cancel or Escape goes back to the ticket shown before (or
+  // the empty pane), asking first when something was typed. A phone keeps the
+  // sheet (lib/NewTicket.svelte), with the same form inside.
+  import { onMount, tick } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import Board from '../lib/Board.svelte';
   import BulkBar from '../lib/BulkBar.svelte';
@@ -45,6 +57,7 @@
   import Empty from '../lib/Empty.svelte';
   import Gallery from '../lib/Gallery.svelte';
   import NewTicket from '../lib/NewTicket.svelte';
+  import TicketForm from '../lib/TicketForm.svelte';
   import SavedViews from '../lib/SavedViews.svelte';
   import Sheet from '../lib/Sheet.svelte';
   import { apply, editable, explain, plan, setOp } from '../lib/bulk';
@@ -56,7 +69,16 @@
   import { day } from '../lib/find';
   import { allItems, localIndex, openIndex, syncIndex, type IndexItem } from '../lib/localIndex.svelte';
   import { itemHref as ticketHref, navigateHref, openItem, route } from '../lib/router.svelte';
-  import { isTicketId, splitWide } from '../lib/ticketSplit.svelte';
+  import {
+    LIST_DEFAULT,
+    LIST_MIN,
+    clampList,
+    isTicketId,
+    listMax,
+    loadListWidth,
+    saveListWidth,
+    splitWide,
+  } from '../lib/ticketSplit.svelte';
   import {
     ALL,
     LANES,
@@ -102,7 +124,7 @@
     type ViewDef,
   } from '../lib/registry';
 
-  const RESERVED = new Set(['kind', 'view', 'sort', 'dir', 'q', 'smart', 'month']);
+  const RESERVED = new Set(['kind', 'view', 'sort', 'dir', 'q', 'smart', 'month', 'new']);
   /** The view id the page's own board layout uses (it is not in the registry's data). */
   const BOARD = 'board';
   /** The kind whose plain list is the Tickets screen. */
@@ -153,6 +175,20 @@
   let sheetOpen = $state(false);
   let creating = $state(false);
   let createdNote = $state('');
+  /** The New ticket form fills the right pane (wide windows; `new=1` in the address, FT-670). */
+  let composing = $state(start.get('new') === '1');
+  /** The ticket shown in the pane when New was pressed: Cancel goes back to it. */
+  let composeFrom: string | null = null;
+  /** Something is typed in the pane's form. */
+  let formDirty = $state(false);
+
+  // ---- the resizable split (FT-669) ----
+  /** The list's width as kept (it is held to the limits of the window when drawn). */
+  let listWidth = $state(loadListWidth());
+  /** The whole split's width, measured. */
+  let splitWidth = $state(0);
+  /** A drag in progress: where it started. */
+  let drag = $state<{ x: number; w: number } | null>(null);
   /** Epic groups folded shut, by parent id ('' is "No epic"). */
   const collapsed = new SvelteSet<string>();
   let searchBox = $state<HTMLInputElement>();
@@ -352,8 +388,6 @@
   );
   /** Every ticket kind in its order, then any other kind on this device. */
   const kindChoices = $derived(withPicked([...TICKET_KINDS, ...present(taskItems, 'kind').filter((k) => !TICKET_KINDS.includes(k))], tFilter.kind));
-  /** The categories a new ticket may take: every one in use on this device, across kinds. */
-  const allCategories = $derived(tickets ? present(items, 'category') : []);
   const allAreaWords = $derived(areaLabels(tickets ? items : []));
   const tNarrowed = $derived(
     q.trim() !== '' || tFilter.status !== '' || tFilter.priority !== '' || tFilter.category !== '' || tFilter.kind !== '' || hideFlynnos || lane !== '',
@@ -422,14 +456,124 @@
     return () => removeEventListener('keydown', onKey);
   });
 
+  const DISCARD = 'Discard this new ticket? What you typed is lost.';
+
+  /** New: the form in the right pane on a wide window, the sheet on a phone. */
+  function startNew() {
+    createdNote = '';
+    if (narrow) {
+      creating = true;
+      return;
+    }
+    if (composing) return;
+    composeFrom = openId;
+    composing = true;
+    // from an open ticket (/i/FT-n) back to the list's own address, with new=1: Cancel steps back to it
+    if (route.view !== 'views') navigateHref(`/views?${query || `kind=${TICKETS}&new=1`}`, 'tickets');
+  }
+
+  /** Cancel in the pane (already confirmed when something was typed): the ticket shown before, or the empty pane. */
+  function cancelNew() {
+    composing = false;
+    formDirty = false;
+    const from = composeFrom;
+    composeFrom = null;
+    if (from && route.view === 'views') history.back();
+  }
+
+  // a ticket opened while the form was up (a row, Back) ends the form
+  $effect(() => {
+    if (!openId) return;
+    composing = false;
+    composeFrom = null;
+    formDirty = false;
+  });
+
+  // a phone (or a window made narrow) with new=1 gets the sheet instead
+  $effect(() => {
+    if (!composing || !narrow) return;
+    composing = false;
+    composeFrom = null;
+    creating = true;
+  });
+
+  /** A row clicked while the pane's form holds something: ask before it is lost. */
+  function guardRow(e: MouseEvent) {
+    if (!composing || !formDirty) return;
+    if (!(e.target instanceof Element) || !e.target.closest('a[data-ticket]')) return;
+    if (confirm(DISCARD)) {
+      formDirty = false;
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+  }
+
+  /** Show a ticket's row: open its group and scroll it into view. */
+  async function reveal(id: string) {
+    const it = byId.get(id);
+    collapsed.delete(it?.parent ?? '');
+    await tick();
+    document.querySelector(`[data-ticket="${id}"]`)?.scrollIntoView({ block: 'nearest' });
+  }
+
   function created(id: string) {
     creating = false;
-    void syncIndex();
+    const fromPane = composing;
+    composing = false;
+    composeFrom = null;
+    formDirty = false;
     if (id) {
+      // the form's step becomes the plain list (no new=1), and the new ticket opens beside it
+      if (fromPane && route.view === 'views') history.replaceState(history.state, '', `${location.pathname}?${query}`);
       navigateHref(ticketHref(id));
+      void syncIndex().then(() => reveal(id));
     } else {
+      void syncIndex();
       createdNote = 'Created. It shows in the list once this device has synced.';
     }
+  }
+
+  // ---- the resizable split (FT-669) ----
+
+  /** The list's width as drawn: the kept width, held to this window. */
+  const listW = $derived(clampList(listWidth, splitWidth));
+  const listHi = $derived(splitWidth > 0 ? listMax(splitWidth) : listW);
+
+  function setList(w: number) {
+    listWidth = clampList(w, splitWidth);
+    saveListWidth(listWidth);
+  }
+
+  function dragStart(e: PointerEvent) {
+    if (e.button !== 0) return;
+    // no text selection, and every move comes here even off the line
+    e.preventDefault();
+    const el = e.currentTarget as HTMLElement;
+    el.setPointerCapture(e.pointerId);
+    el.focus();
+    drag = { x: e.clientX, w: listW };
+  }
+
+  function dragMove(e: PointerEvent) {
+    if (!drag) return;
+    listWidth = clampList(drag.w + e.clientX - drag.x, splitWidth);
+  }
+
+  function dragEnd() {
+    if (!drag) return;
+    drag = null;
+    saveListWidth(listWidth);
+  }
+
+  /** Arrow keys move the line (Shift: further), Home and End to the limits. */
+  function splitKey(e: KeyboardEvent) {
+    const step = e.shiftKey ? 64 : 16;
+    const to =
+      e.key === 'ArrowLeft' ? listW - step : e.key === 'ArrowRight' ? listW + step : e.key === 'Home' ? LIST_MIN : e.key === 'End' ? listHi : null;
+    if (to === null) return;
+    e.preventDefault();
+    setList(to);
   }
 
   const smartLabel = $derived(smartList.find((d) => d.id === smartId)?.label ?? smartRun?.label ?? smartId);
@@ -446,6 +590,8 @@
       p.set('kind', kind.name);
       if (q.trim()) p.set('q', q.trim());
       for (const k of ['lane', 'type', 'status', 'priority', 'category']) if (filters[k]) p.set(k, filters[k]!);
+      // the New ticket form in the pane (FT-670): a reload keeps it
+      if (composing && split) p.set('new', '1');
       return p.toString();
     }
     if (smartOn) {
@@ -785,12 +931,13 @@
 {/if}
 
 {#if creating}
-  <NewTicket open={creating} categories={allCategories} labels={allAreaWords} onclose={() => (creating = false)} oncreated={created} />
+  <NewTicket open={creating} items={tickets ? items : []} labels={allAreaWords} onclose={() => (creating = false)} oncreated={created} />
 {/if}
 
 {#snippet ticketsScreen()}
-  <div class="tickets" class:split data-tickets>
-    <section class="list" aria-labelledby="tickets-h" data-ticket-list>
+  <div class="tickets" class:split class:dragging={drag !== null} data-tickets bind:clientWidth={splitWidth} style:--list-w={split ? `${listW}px` : undefined}>
+    <!-- the capture only guards a row click while the pane's form holds something (FT-670) -->
+    <section class="list" id="tickets-list" aria-labelledby="tickets-h" data-ticket-list onclickcapture={guardRow}>
       <div class="lhead">
         <h1 id="tickets-h">Tickets</h1>
         {#if tickets}<span class="count" data-tickets-count aria-label={`${tRows.length} shown`}>{tRows.length}</span>{/if}
@@ -812,7 +959,7 @@
             type="button"
             aria-label="New ticket"
             data-new-ticket-open
-            onclick={() => ((createdNote = ''), (creating = true))}><span aria-hidden="true">＋</span> New</button
+            onclick={startNew}><span aria-hidden="true">＋</span> New</button
           >
         {/if}
       </div>
@@ -988,7 +1135,7 @@
         type="button"
         aria-label="New ticket"
         data-new-ticket-open
-        onclick={() => ((createdNote = ''), (creating = true))}><span aria-hidden="true">＋</span></button
+        onclick={startNew}><span aria-hidden="true">＋</span></button
       >
       <Sheet open={sheetOpen} title="Filters" onclose={() => (sheetOpen = false)}>
         {#if sheetOpen}{@render filterSheet()}{/if}
@@ -996,8 +1143,35 @@
     {/if}
 
     {#if split}
-      <section class="detail" aria-label="Open ticket" data-ticket-pane>
-        {#if openId}
+      <!-- the line between the list and the pane drags, and moves with the arrow keys (FT-669):
+           a focusable separator is a widget in WAI-ARIA (the window splitter pattern), which the lint does not know -->
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
+      <div
+        class="splitter"
+        role="separator"
+        tabindex="0"
+        aria-orientation="vertical"
+        aria-label="Resize the ticket list"
+        aria-controls="tickets-list"
+        aria-valuenow={listW}
+        aria-valuemin={LIST_MIN}
+        aria-valuemax={listHi}
+        title="Drag to resize, double-click to reset"
+        data-split-handle
+        onpointerdown={dragStart}
+        onpointermove={dragMove}
+        onpointerup={dragEnd}
+        onpointercancel={dragEnd}
+        onlostpointercapture={dragEnd}
+        ondblclick={() => setList(LIST_DEFAULT)}
+        onkeydown={splitKey}
+      >
+        <span class="grip" aria-hidden="true"></span>
+      </div>
+      <section class="detail" aria-label={composing && !openId ? 'New ticket' : 'Open ticket'} data-ticket-pane>
+        {#if composing && !openId}
+          <TicketForm pane items={tickets ? items : []} labels={allAreaWords} bind:dirty={formDirty} oncancel={cancelNew} oncreated={created} />
+        {:else if openId}
           <Item />
         {:else}
           <p class="note pick-one" data-ticket-pick>Pick a ticket on the left to open it here.</p>
@@ -1179,7 +1353,8 @@
 
   /* wide: the list on the left, the open ticket on the right, the panes scroll on their own */
   .tickets.split {
-    grid-template-columns: minmax(340px, 600px) minmax(360px, 1fr);
+    /* the list's width is the dragged one (FT-669), held to its limits by the script; the line is its own 1 px column */
+    grid-template-columns: var(--list-w, 480px) 1px minmax(0, 1fr);
     /* edge to edge under the top bar, as in the mockup: the shell's padding is taken back */
     margin: calc(-1 * var(--sp-5)) calc(-1 * var(--sp-6)) calc(-1 * var(--sp-6));
     height: calc(100dvh - var(--safe-t) - var(--top-h));
@@ -1194,8 +1369,72 @@
     min-height: 0;
   }
 
-  .split .list {
-    border-right: 1px solid var(--line);
+  /* the line between the list and the pane (FT-669): 1 px drawn, a wider hit area, a grip on hover */
+  .splitter {
+    position: relative;
+    z-index: 2;
+    background: var(--line);
+    cursor: col-resize;
+    touch-action: none;
+    outline: none;
+  }
+
+  .splitter::after {
+    content: '';
+    position: absolute;
+    inset: 0 -5px;
+  }
+
+  .grip {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 6px;
+    height: 36px;
+    transform: translate(-50%, -50%);
+    border-radius: 999px;
+    border: 1px solid var(--line-strong);
+    background: var(--ink-3);
+    opacity: 0;
+    transition: opacity var(--t-fast) var(--ease);
+    pointer-events: none;
+  }
+
+  .splitter:hover,
+  .splitter:focus-visible,
+  .dragging .splitter {
+    background: var(--live);
+  }
+
+  .splitter:hover .grip,
+  .splitter:focus-visible .grip,
+  .dragging .grip {
+    opacity: 1;
+    border-color: var(--live);
+  }
+
+  .splitter:focus-visible .grip {
+    outline: 2px solid var(--live);
+    outline-offset: 2px;
+  }
+
+  /* while dragging: no text selection, and the resize cursor wherever the pointer is */
+  .tickets.dragging,
+  .tickets.dragging :global(*) {
+    user-select: none;
+    -webkit-user-select: none;
+    cursor: col-resize;
+  }
+
+  /* a touch screen: a finger-wide hit area */
+  @media (pointer: coarse) {
+    .splitter::after {
+      inset: 0 -22px;
+    }
+
+    .grip {
+      opacity: 1;
+    }
   }
 
   /* the ticket page (views/Item.svelte) fills the pane, scrolls inside it and pins its comment box */

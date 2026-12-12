@@ -228,18 +228,19 @@ test('tickets that need Flynn are pinned on top in amber and not repeated in the
   await expect.poll(() => shown(page)).toEqual(['FT-47', 'FT-46']);
 });
 
-test('New ticket makes a ticket through the command route and opens its page', async ({ page }) => {
+test('New ticket makes a ticket through the command route and opens it', async ({ page }) => {
   const state = await open(page);
   await page.getByRole('button', { name: 'New ticket' }).click();
-  const dlg = page.getByRole('dialog', { name: 'New ticket' });
-  await expect(dlg).toBeVisible();
-  const create = dlg.getByRole('button', { name: 'Create' });
+  // a wide window: the form fills the right pane (FT-670); a phone: the sheet
+  const box = wide(page) ? page.locator('[data-ticket-pane]') : page.getByRole('dialog', { name: 'New ticket' });
+  await expect(box.locator('[data-new-ticket]')).toBeVisible();
+  const create = box.getByRole('button', { name: 'Create' });
   // the subject is required
   await expect(create).toBeDisabled();
-  await expect(dlg.getByLabel('Kind')).toHaveValue('task');
-  await dlg.getByRole('textbox', { name: 'Subject' }).fill('Buy synthetic seed packets');
-  await dlg.getByLabel('Priority').selectOption('normal');
-  await dlg.getByLabel('Category').selectOption('home');
+  await expect(box.getByRole('radio', { name: 'Task' })).toBeChecked();
+  await box.getByRole('textbox', { name: /^Subject/ }).fill('Buy synthetic seed packets');
+  await box.getByRole('combobox', { name: /^Priority/ }).selectOption('normal');
+  await box.getByRole('combobox', { name: /^Category/ }).selectOption('home');
   await create.click();
   await expect(page).toHaveURL(/\/i\/FT-21$/);
   const plan = state.commands.find((c) => c.mode === 'plan');
@@ -382,7 +383,14 @@ test('on a phone New is a round button bottom right that opens the form; the hea
     expect(box.y + box.height).toBeLessThanOrEqual(vp.height);
   }
   await fab.click();
-  await expect(page.getByRole('dialog', { name: 'New ticket' })).toBeVisible();
+  const dlg = page.getByRole('dialog', { name: 'New ticket' });
+  await expect(dlg).toBeVisible();
+  // the same full form as the desktop pane (FT-670), every control a 44 px target
+  await expect(dlg.getByRole('combobox', { name: /^Parent epic/ })).toBeVisible();
+  for (const el of await dlg.locator('[data-new-ticket] :is(input:not([type="radio"]), select, textarea, .kchip, button)').all()) {
+    const b = await el.boundingBox();
+    if (b) expect(b.height, await el.evaluate((e) => e.outerHTML.slice(0, 80))).toBeGreaterThanOrEqual(44);
+  }
 });
 
 test('on a phone the lane pills stay on one row that scrolls on its own; the page never scrolls sideways', async ({ page }) => {
@@ -439,6 +447,193 @@ test('a ticket address opened directly on a wide window shows the list beside it
     await expect(page.locator('[data-ticket-list]')).toHaveCount(0);
     await expect(page.getByRole('main')).toContainText('FT-13');
   }
+});
+
+// ---- the resizable split (FT-669) and New in the pane (FT-670): wide windows only ----
+
+/** A phone has no split: no line to drag, and New opens the sheet, not a pane (true: the test is done). */
+async function phoneKeepsSheet(page: Page): Promise<boolean> {
+  if (wide(page)) return false;
+  await expect(page.locator('[data-split-handle]')).toHaveCount(0);
+  await expect(page.locator('[data-ticket-pane]')).toHaveCount(0);
+  return true;
+}
+
+test('the line between the list and the pane drags, moves with the keys, resets on a double-click and is remembered', async ({ page }) => {
+  await openShell(page, '/i/FT-13', { items: items(), head: 30 });
+  if (await phoneKeepsSheet(page)) return;
+  const line = page.getByRole('separator', { name: 'Resize the ticket list' });
+  await expect(line).toHaveAttribute('aria-orientation', 'vertical');
+  await expect(line).toHaveAttribute('aria-valuemin', '380');
+  await expect(line).toHaveAttribute('aria-valuenow', '480');
+  const list = page.locator('[data-ticket-list]');
+  const listWidth = async () => Math.round((await list.boundingBox())?.width ?? 0);
+  expect(await listWidth()).toBe(480);
+
+  // a drag 100 px to the right widens the list, and selects no text on the way
+  const b = await line.boundingBox();
+  expect(b).not.toBeNull();
+  const x = b!.x + b!.width / 2;
+  const y = b!.y + b!.height / 2;
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x + 50, y, { steps: 4 });
+  await page.mouse.move(x + 100, y, { steps: 4 });
+  await page.mouse.up();
+  await expect(line).toHaveAttribute('aria-valuenow', '580');
+  expect(await listWidth()).toBe(580);
+  expect(await page.evaluate(() => String(getSelection() ?? ''))).toBe('');
+
+  // the keys: Left 16 px, Shift+Left 64, Home the least, End as far as the pane allows
+  await line.focus();
+  await page.keyboard.press('ArrowLeft');
+  await expect(line).toHaveAttribute('aria-valuenow', '564');
+  await page.keyboard.press('Shift+ArrowLeft');
+  await expect(line).toHaveAttribute('aria-valuenow', '500');
+  await page.keyboard.press('Home');
+  await expect(line).toHaveAttribute('aria-valuenow', '380');
+  expect(await listWidth()).toBe(380);
+  await page.keyboard.press('End');
+  const max = await line.getAttribute('aria-valuemax');
+  await expect(line).toHaveAttribute('aria-valuenow', max ?? '');
+  expect(Math.round((await page.locator('[data-ticket-pane]').boundingBox())?.width ?? 0)).toBeGreaterThanOrEqual(420);
+
+  // kept on this device
+  await page.keyboard.press('Home');
+  await page.keyboard.press('ArrowRight');
+  await expect(line).toHaveAttribute('aria-valuenow', '396');
+  await page.reload();
+  await expect(line).toHaveAttribute('aria-valuenow', '396');
+  expect(await listWidth()).toBe(396);
+
+  // a double-click puts it back
+  await line.dblclick();
+  await expect(line).toHaveAttribute('aria-valuenow', '480');
+  await page.reload();
+  await expect(line).toHaveAttribute('aria-valuenow', '480');
+});
+
+test('New fills the right pane, the address keeps it, and Escape goes back to the ticket shown before', async ({ page }) => {
+  await openShell(page, '/i/FT-13', { items: items(), head: 30 });
+  if (await phoneKeepsSheet(page)) return;
+  const pane = page.locator('[data-ticket-pane]');
+  await expect(pane).toContainText('FT-13');
+  await page.getByRole('button', { name: 'New ticket' }).click();
+  await expect(pane.getByRole('heading', { name: 'New ticket' })).toBeVisible();
+  await expect(page).toHaveURL(/\/views\?kind=task&new=1$/);
+  // no sheet on a wide window, and the list stays
+  await expect(page.getByRole('dialog', { name: 'New ticket' })).toHaveCount(0);
+  await expect.poll(() => shown(page)).toEqual(['FT-11', 'FT-13', 'FT-12']);
+  // the cursor starts in the subject; with nothing typed Escape goes straight back
+  await expect(pane.getByRole('textbox', { name: /^Subject/ })).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(page).toHaveURL(/\/i\/FT-13$/);
+  await expect(pane).toContainText('FT-13');
+  await expect(pane.locator('[data-new-ticket]')).toHaveCount(0);
+});
+
+test('the New form survives a reload, says what it still needs, and asks before dropping what was typed', async ({ page }) => {
+  await openShell(page, '/views?kind=task&new=1', { items: items(), head: 30 });
+  if (await phoneKeepsSheet(page)) {
+    // a phone: new=1 opens the sheet with the same form
+    await expect(page.getByRole('dialog', { name: 'New ticket' }).locator('[data-new-ticket]')).toBeVisible();
+    return;
+  }
+  const form = page.locator('[data-ticket-pane] [data-new-ticket]');
+  await expect(form).toBeVisible();
+  const create = form.getByRole('button', { name: 'Create' });
+  const missing = form.locator('[data-new-ticket-missing]');
+  await expect(create).toBeDisabled();
+  await expect(missing).toContainText('a subject');
+
+  // 80 characters at most, counted
+  const subject = form.getByRole('textbox', { name: /^Subject/ });
+  await subject.fill('x'.repeat(90));
+  await expect(subject).toHaveValue('x'.repeat(80));
+  await expect(form.getByTestId('subject-count')).toHaveText('80/80');
+  await subject.fill('Order synthetic fence posts');
+  await expect(create).toBeEnabled();
+  await expect(missing).toHaveCount(0);
+
+  // a waiting status needs what it waits on
+  const status = form.getByRole('combobox', { name: /^Status/ });
+  await status.selectOption('waiting');
+  await expect(create).toBeDisabled();
+  await expect(missing).toContainText('what it is waiting on');
+  await form.getByRole('textbox', { name: /^Waiting on/ }).fill('owner');
+  await expect(create).toBeEnabled();
+
+  // the statuses are the kind's own, as words; a kind without the picked one goes to its default
+  await form.getByRole('radio', { name: 'Idea' }).check();
+  await expect(status).toHaveValue('new');
+  await expect(status.locator('option')).toHaveText(['New (default)', 'Exploring', 'Parked', 'Promoted', 'Dropped']);
+  await expect(form.locator('.kchip [data-kind-icon="idea"]')).toHaveCount(1);
+
+  // Cancel with something typed asks; No keeps the form as it was
+  page.once('dialog', (d) => void d.dismiss());
+  await form.locator('[data-new-ticket-cancel]').click();
+  await expect(form).toBeVisible();
+  await expect(subject).toHaveValue('Order synthetic fence posts');
+
+  // so does a row clicked in the list
+  page.once('dialog', (d) => void d.dismiss());
+  await page.locator('[data-ticket="FT-11"]').click();
+  await expect(page).toHaveURL(/new=1/);
+  await expect(form).toBeVisible();
+
+  // Escape, and Yes: the empty pane, and the address drops new=1
+  await subject.focus();
+  page.once('dialog', (d) => void d.accept());
+  await page.keyboard.press('Escape');
+  await expect(form).toHaveCount(0);
+  await expect(page.locator('[data-ticket-pick]')).toBeVisible();
+  await expect(page).toHaveURL(/\/views\?kind=task$/);
+});
+
+test('Create in the pane sends every field, then opens the new ticket beside the list and marks its row', async ({ page }) => {
+  const state = await open(page);
+  if (await phoneKeepsSheet(page)) return;
+  await page.getByRole('button', { name: 'New ticket' }).click();
+  const form = page.locator('[data-ticket-pane] [data-new-ticket]');
+  await form.getByRole('textbox', { name: /^Subject/ }).fill('Fix the synthetic shed door');
+  await form.getByRole('radio', { name: 'Bug' }).check();
+  await form.getByRole('combobox', { name: /^Status/ }).selectOption('confirmed');
+  await form.getByRole('combobox', { name: /^Priority/ }).selectOption('high');
+  await form.getByRole('combobox', { name: /^Category/ }).selectOption('home');
+  // the parent epic: open epics, found by words
+  const epic = form.getByRole('combobox', { name: /^Parent epic/ });
+  await form.getByRole('searchbox', { name: 'Find an epic' }).fill('garden');
+  await expect(epic.locator('option')).toHaveText(['No epic', 'FT-10 · Synthetic garden project']);
+  await epic.selectOption('FT-10');
+  await form.getByRole('textbox', { name: /^Tags/ }).fill('Shed, spring repair');
+  await form.locator('input[type="date"]').fill('2026-12-20');
+  await form.getByRole('textbox', { name: /^Description/ }).fill('Synthetic **notes**.');
+  await form.getByRole('button', { name: 'Create' }).click();
+  await expect(page).toHaveURL(/\/i\/FT-21$/);
+  const plan = state.commands.find((c) => c.mode === 'plan');
+  expect(plan?.ops).toEqual([
+    {
+      op: 'create',
+      kind: 'bug',
+      parent: 'FT-10',
+      fields: {
+        subject: 'Fix the synthetic shed door',
+        status: 'confirmed',
+        priority: 'high',
+        category: 'home',
+        tags: ['shed', 'spring', 'repair'],
+        due: '2026-12-20',
+        body: 'Synthetic **notes**.',
+      },
+    },
+  ]);
+  // the new ticket's row is marked and in view; Back is the list, not the form again
+  const row = page.locator('[data-ticket="FT-21"]');
+  await expect(row).toHaveAttribute('aria-current', 'true');
+  await expect(row).toBeInViewport();
+  await page.goBack();
+  await expect(page).toHaveURL(/\/views\?kind=task$/);
+  await expect(page.locator('[data-new-ticket]')).toHaveCount(0);
 });
 
 // ---- every ticket kind, Hide FlynnOS sub-categories, and the stored copy's format ----
