@@ -147,6 +147,8 @@ pub struct ApiState {
     pub(crate) home: Option<Arc<dyn crate::home::HomeSource>>,
     /// The recent change sets behind `/api/v1/changes` (`None`: 501 after the gate).
     pub(crate) changes: Option<Arc<dyn crate::changes::ChangeSource>>,
+    /// The status updates behind `GET /api/v1/status-updates` (`None`: 501 after the gate).
+    pub(crate) status_updates: Option<Arc<dyn crate::status_updates::StatusSource>>,
     /// The work overview behind `GET /api/v1/work` (`None`: 501 after the gate).
     pub(crate) work: Option<Arc<dyn crate::work::WorkSource>>,
     /// Checkpoints and open loops behind `GET /api/v1/loops` (`None`: 501 after the gate).
@@ -194,6 +196,7 @@ impl ApiState {
             smart: None,
             home: None,
             changes: None,
+            status_updates: None,
             work: None,
             loops: None,
             decisions: None,
@@ -276,6 +279,15 @@ impl ApiState {
     /// Where `/api/v1/changes` reads the recent change sets from.
     pub fn with_changes(mut self, changes: Arc<dyn crate::changes::ChangeSource>) -> ApiState {
         self.changes = Some(changes);
+        self
+    }
+
+    /// Where `GET /api/v1/status-updates` reads the status updates from.
+    pub fn with_status_updates(
+        mut self,
+        s: Arc<dyn crate::status_updates::StatusSource>,
+    ) -> ApiState {
+        self.status_updates = Some(s);
         self
     }
 
@@ -386,6 +398,8 @@ pub fn router(state: ApiState) -> Router {
         // recent changes and undo by change set (stage 5)
         .route("/api/v1/changes", any(crate::changes::list))
         .route("/api/v1/changes/undo", any(crate::changes::undo))
+        // the status updates above it (FT-677): read only, the whole log
+        .route("/api/v1/status-updates", any(crate::status_updates::list))
         // the work overview (stage 6): same gate, read only
         .route("/api/v1/work", any(crate::work::work))
         // checkpoints and open loops per project (stage 6): read only

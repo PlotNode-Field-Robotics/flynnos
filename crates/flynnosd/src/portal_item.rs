@@ -920,7 +920,7 @@ fn add_category_labels(out: &mut Value, spec: Option<&KindSpec>, it: &ItemState,
 }
 
 /// The id prefixes of the hidden kinds (`PE` for people).
-fn hidden_prefixes(schema: &dyn Schema) -> Vec<String> {
+pub(crate) fn hidden_prefixes(schema: &dyn Schema) -> Vec<String> {
     HIDDEN_KINDS
         .iter()
         .filter_map(|k| schema.kind(k))
@@ -950,7 +950,7 @@ fn token_len(rest: &[u8], prefixes: &[String]) -> Option<usize> {
 
 /// `text` with every id token of a hidden kind (`PE-7`) replaced by
 /// `[hidden]`: a person record is never named, even in free text.
-fn scrub(text: &str, prefixes: &[String]) -> String {
+pub(crate) fn scrub(text: &str, prefixes: &[String]) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let (mut i, mut last) = (0, 0);

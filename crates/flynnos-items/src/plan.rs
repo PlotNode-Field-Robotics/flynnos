@@ -564,8 +564,8 @@ pub fn is_capture_shape(schema: &dyn Schema, op: &Op) -> bool {
 }
 
 /// Is `op` a merge-safe create: a quick capture ([`is_capture`]), or a
-/// plain create of an append-only kind ([`Schema::append_only`], such as a
-/// meter reading) with no parent, links or handle? Neither can conflict with
+/// plain create of a kind that stands alone ([`Schema::stands_alone`], such as
+/// a meter reading or a status update) with no parent, links or handle? Neither can conflict with
 /// any other writer, so both may go to `apply` without a plan and neither
 /// counts against the create limit.
 pub fn is_merge_safe_create(schema: &dyn Schema, op: &Op) -> bool {
@@ -573,7 +573,7 @@ pub fn is_merge_safe_create(schema: &dyn Schema, op: &Op) -> bool {
         return true;
     }
     matches!(op, Op::Create { kind, parent, links, handle, .. }
-        if schema.append_only(kind) && parent.is_none() && links.is_empty() && handle.is_none())
+        if schema.stands_alone(kind) && parent.is_none() && links.is_empty() && handle.is_none())
 }
 
 /// A tag list after taking tags off and putting tags on (an untag op takes

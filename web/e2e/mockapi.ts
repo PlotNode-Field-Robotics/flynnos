@@ -1286,6 +1286,10 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         if (await deny()) return;
         if (state.work.fail) return json(route, 500, { error: 'internal' });
         return json(route, 200, state.work.body);
+      case 'GET /status-updates':
+        // none yet; changes.spec.ts answers with its own
+        if (await deny()) return;
+        return json(route, 200, { now_ms: T0, total: 0, updates: [], next: null });
       case 'GET /loops':
         if (await deny()) return;
         return json(route, state.loopsStatus, state.loops);

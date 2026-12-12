@@ -343,3 +343,81 @@ fn addenda_hold_pos_and_heading_and_refs_take_the_padded_form() {
     let m = json!({"group_of": "D-0006"});
     assert!(!validate_fields(&schema, ld, m.as_object().unwrap(), "/f", false).is_empty());
 }
+
+/// FT-677: a status update is a kind of the checkpoint type with its own
+/// counter. It is written in one call with no plan, and can be corrected and
+/// voided with its history kept.
+#[test]
+fn a_status_update_is_one_call_and_can_be_corrected() {
+    assert_eq!(type_of("status_update"), Some("checkpoint"));
+    let t = boot();
+    let who = Principal::mcp("claude", "s1");
+    let create = |fields: Value| json!([{"op":"create","kind":"status_update","fields":fields}]);
+    let ok = create(
+        json!({"title":"Shed wired","body":"- **Panel** in","health":"on_track",
+        "items":["FT-1"]}),
+    );
+    let Ok(Done::Applied(a)) = t.apply_inline(&who, &ok, "k-status-0001") else {
+        panic!("not applied");
+    };
+    let id = a.committed.created[0].0;
+    assert_eq!(display(id), "SU-1");
+    t.reader().read(|v, _| {
+        let it = &v.items[&id];
+        assert_eq!(it.created.agent, "claude");
+        assert!(flynnos_records::corrected(it).is_none());
+    });
+
+    for (i, bad) in [
+        json!({"title":"t"}),
+        json!({"body":"b"}),
+        json!({"title":" ","body":"b"}),
+        json!({"title":"t","body":" \n "}),
+        json!({"title":"two\nlines","body":"b"}),
+        json!({"title":"t","body":"x".repeat(4001)}),
+        json!({"title":"t","body":"b","health":"fine"}),
+        json!({"title":"t","body":"b","items":["PE-1"]}),
+        json!({"title":"t","body":"b","at":"2026-12-12"}),
+        json!({"title":"t","body":"b","author":"flynn"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = t.apply_inline(&who, &create(bad.clone()), &format!("k-status-bad-{i}"));
+        assert!(r.is_err(), "{bad}");
+    }
+    // a create with a link still goes through a plan, like any other
+    let linked = json!([{"op":"create","kind":"status_update","as":"$s",
+        "fields":{"title":"t","body":"b"}}]);
+    assert!(t.apply_inline(&who, &linked, "k-status-0002").is_err());
+
+    let fix = json!([{"op":"update","id":"SU-1","expected_version":"v:1",
+        "set":{"title":"Shed half wired"}}]);
+    assert!(matches!(
+        t.apply_inline(&who, &fix, "k-status-0003"),
+        Ok(Done::Applied(_))
+    ));
+    t.reader().read(|v, _| {
+        assert_eq!(
+            flynnos_records::corrected(&v.items[&id]).unwrap().agent,
+            "claude"
+        );
+        assert_eq!(flynnos_records::status_updates(v, None).count(), 1);
+        assert_eq!(flynnos_records::status_updates(v, Some(1)).count(), 0);
+    });
+    let p = t
+        .plan(
+            &who,
+            &json!([{"op":"void","id":"SU-1","expected_version":"v:2","reason":"wrong"}]),
+            None,
+        )
+        .unwrap();
+    assert!(matches!(
+        t.apply(&who, p.n, "k-status-0004"),
+        Ok(Done::Applied(_))
+    ));
+    t.reader().read(|v, _| {
+        assert_eq!(v.items[&id].history.len(), 3);
+        assert_eq!(flynnos_records::status_updates(v, None).count(), 0);
+    });
+}

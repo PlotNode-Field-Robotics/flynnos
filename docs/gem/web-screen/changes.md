@@ -1,13 +1,27 @@
 ---
 id: changes
 kind: web-screen
-summary: Recent changes: who, when and why, with undo by change set inside the window
+summary: Recent changes: the dated status updates, and below them every raw change with undo inside the window
 spec_hash: 39b5721f4befb31c
 ---
 
 # changes
 
-The recent change sets, at `/changes` (All screens, then Recent changes). A change set is one batch of writes that went in together (one TRON receipt, `rc-12`): an agent's tidy-up of ten tickets is one row, not ten. Each row shows who made it, when, why (the reason recorded with it, or "No reason was recorded"), how many items it touched with a few titles, and what kinds of change it made (update, close, tag).
+What got done, at `/changes` (All screens, then Recent changes). The page has two parts.
+
+## Status updates
+
+The main part is a timeline of status updates (`SU-n`), newest first. Each one is a short block: the date and time, a health chip when one was set (On track, At risk, Off track, Complete), a title, a few lines of text, links to what it is about, and who wrote it. A corrected one says when and by whom. **Show older** brings the next ten; the whole log is there, not only the last day. A new one appears by itself.
+
+Say "update status" to Claude and it writes one covering what happened since the last. They are written there, not on this page. Before the first one the page says what the list is for.
+
+Example: "Dec 12, 2026, 10:15 AM · On track · Shed wired", three bullet points, and a link to FT-1.
+
+Why: the raw list shows machine batches, so to a person nothing ever seemed to change (FT-677, F-079).
+
+## Every change (raw)
+
+Below the timeline, closed until you open it, is the list of recent change sets. A change set is one batch of writes that went in together (one TRON receipt, `rc-12`): an agent's tidy-up of ten tickets is one row, not ten. Each row shows who made it, when, why (the reason recorded with it, or "No reason was recorded"), how many items it touched with a few titles, and what kinds of change it made (update, close, tag).
 
 Where undo is allowed the row has an **Undo** button and says how long it has left. Where it is not, the row says why in plain words instead of a dead button:
 
@@ -29,7 +43,8 @@ Why: a batch of writes should be one thing you can take back in one tap, without
 
 ## The routes behind it
 
-Both need a signed-in session (an agent token is refused), like every route but health and build, and the write is checked for same-origin like every other Portal write.
+All need a signed-in session (an agent token is refused), like every route but health and build, and the write is checked for same-origin like every other Portal write.
 
+- `GET /api/v1/status-updates`: `{now_ms, total, updates: [...], next}`, newest first. Each update: `id`, `at_ms`, `who {name, role}`, `title`, `health`, `body` (Markdown), `edited {at_ms, by}` or null, and `items [{id, kind, title}]` (only records the Portal may show). `limit` is 1 to 50 (default 10); `before=SU-12` gives the ones before it, and `next` is the value to send for the next page, or null. Person ids are scrubbed from every text. Read only.
 - `GET /api/v1/changes`: `{now_ms, window_s, changes: [...]}`, newest first, the last day and at most 30. Each change: `receipt`, `v` (a version of what the row showed), `who {name, role}`, `at_ms`, `age_s`, `why`, `items {count, sample[]}`, `actions`, `undoes`, `undone_by`, and `undo`: either `{allowed: true, expires_in_s}` or `{allowed: false, code, reason}` (`too_late`, `not_permitted`, `not_supported`, `touches_hidden`, `already_undone`). Takes no parameters. Claims, uploads and settings writes are not change sets and are not listed.
 - `POST /api/v1/changes/undo` with `{receipt, v, idempotency_key, reason?}`. The receipt must be in the list now with that very `v`: not listed is 404 `not_listed`, a moved-on row is 409 `changed_since_listed`, too late is 409 `too_late`, not yours is 403 `not_permitted`; each answer carries a plain `message` and `refresh: true`. Otherwise it plans one `undo` op and then applies that plan, through the same runner as every Portal write: the shared write checks, TRON's own undo (its window, its rights, its per-item version pins, so a field that changed since is a `conflict` and nothing is half-undone), and the same provenance as a command from the Portal. There is no second undo implementation. The `v` and the listing are not authorisation: they only stop a click on a stale page, and TRON decides again at apply time. A retry of a click that already went through gets 409 `changed_since_listed` ("it may already have been undone"), and the same idempotency key replays in TRON without writing twice.
