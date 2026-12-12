@@ -102,7 +102,10 @@ export function explain(e: unknown): string {
         return 'The preview ran out. Nothing was written. Preview again.';
       case 'invalid_argument':
       case 'refused':
-        return 'The server refused one of the changes. Nothing was written.';
+        // the server's own reasons, so the person knows what to fix
+        return e.problems.length > 0
+          ? `The server refused this: ${e.problems.join('; ')}. Nothing was written.`
+          : 'The server refused one of the changes. Nothing was written.';
       case 'sign_in_required':
         return 'You are signed out.';
       default:
