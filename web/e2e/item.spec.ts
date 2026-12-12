@@ -471,10 +471,11 @@ test('only set fields are shown: status a pill, priority a dot, tags chips, an a
   // the description sits under the grid, as Markdown
   await expect(page.locator('[data-field="body"] strong')).toHaveText('synthetic');
   // two columns in a wide box, one on a phone
-  const box = async (name: string) => (await fields.locator(`[data-field="${name}"]`).boundingBox())!;
-  const [status, priority] = [await box('status'), await box('priority')];
-  if (page.viewportSize()!.width >= 768) expect(Math.abs(status.y - priority.y)).toBeLessThan(4);
-  else expect(priority.y).toBeGreaterThan(status.y + 20);
+  // the Kind comes first (FT-664), so it shares the first row with the status
+  const cellOf = async (name: string) => (await fields.locator('.prop', { has: page.locator(`[data-field="${name}"]`) }).boundingBox())!;
+  const [kind, status] = [await cellOf('kind'), await cellOf('status')];
+  if (page.viewportSize()!.width >= 768) expect(Math.abs(kind.y - status.y)).toBeLessThan(4);
+  else expect(status.y).toBeGreaterThan(kind.y + 20);
 });
 
 test("activity lists comments oldest first, Flynn's tinted, with status changes as small lines", async ({ page }) => {
@@ -583,7 +584,8 @@ function registryWithBug() {
     singular: 'bug',
     accent: 'down',
     default_view: 'table',
-    views: [],
+    // the page skips a kind with no view it can draw, as it does with the server's registry
+    views: task.views,
     fields: [
       { name: 'subject', type: 'text', required: true },
       { name: 'status', type: 'select', required: false, options: ['new', 'fixing', 'fixed'] },
