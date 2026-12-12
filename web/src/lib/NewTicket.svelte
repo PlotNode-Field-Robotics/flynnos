@@ -23,7 +23,7 @@
   let busy = $state(false);
   let error = $state('');
 
-  const ready = $derived(subject.trim() !== '' && !busy);
+  const ready = $derived(subject.trim() !== '' && subject.trim().length <= MAX_SUBJECT && !busy);
 
   // a fresh form each time it opens
   $effect(() => {
@@ -62,8 +62,8 @@
   >
     <label class="field">
       <span>Subject</span>
-      <input type="text" bind:value={subject} required maxlength={MAX_SUBJECT} autocomplete="off" autocapitalize="sentences" />
-      {#if subject.length >= MAX_SUBJECT - 20}<span class="count" data-testid="subject-count" aria-live="polite">{subject.length}/{MAX_SUBJECT}</span>{/if}
+      <input type="text" bind:value={subject} required autocomplete="off" autocapitalize="sentences" />
+      {#if subject.length >= MAX_SUBJECT - 20}<span class="count" class:over={subject.length >= MAX_SUBJECT} data-testid="subject-count" aria-live="polite">{subject.length}/{MAX_SUBJECT}</span>{/if}
     </label>
     <div class="row">
       <label class="field">
@@ -151,6 +151,10 @@
     margin: 0;
     color: var(--down);
   }
+  .count.over {
+    color: var(--down);
+  }
+
   .count {
     text-align: right;
     color: var(--text-dim);

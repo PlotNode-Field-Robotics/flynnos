@@ -1905,6 +1905,20 @@ fn subject_cap_applies_when_set_not_to_old_long_subjects() {
     });
     assert_eq!(subject, json!(long));
     assert_eq!(status, json!("doing"));
+    // tag, comment, close and reopen work on it too
+    let mut n_key = 0;
+    let mut run = |op: Value| {
+        n_key += 1;
+        let p = tron.plan(&a, &json!([op]), None).unwrap();
+        match tron.apply(&a, p.n, &format!("k-old-long-ops-{n_key}")) {
+            Ok(Done::Applied(_)) => {}
+            other => panic!("{other:?}"),
+        }
+    };
+    run(json!({"op":"tag","id":id,"tags":["old"]}));
+    run(json!({"op":"comment","id":id,"body":"still here"}));
+    run(json!({"op":"close","id":id,"expected_version":format!("v:{}", version())}));
+    run(json!({"op":"reopen","id":id,"expected_version":format!("v:{}", version())}));
     // setting a subject over 80 is refused, naming the limit
     let bad = json!([{"op":"update","id":id,"expected_version":format!("v:{}", version()),"set":{"subject":"t".repeat(81)}}]);
     let err = tron.apply_inline(&a, &bad, "k-old-long-3").err().unwrap();

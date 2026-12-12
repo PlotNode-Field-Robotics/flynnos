@@ -110,14 +110,13 @@
         bind:this={input}
         bind:value={text}
         type="text"
-        maxlength={MAX_SUBJECT}
         placeholder="Capture a thought"
         autocomplete="off"
         autocapitalize="sentences"
         enterkeyhint="send"
       />
     </label>
-    {#if text.length >= MAX_SUBJECT - 20}<p class="count" data-testid="subject-count" aria-live="polite">{text.length}/{MAX_SUBJECT}</p>{/if}
+    {#if text.length >= MAX_SUBJECT - 20}<p class="count" class:bad={text.length >= MAX_SUBJECT} data-testid="subject-count" aria-live="polite">{text.length}/{MAX_SUBJECT}</p>{/if}
     {#if tooLong}<p class="bad">Too long: {MAX_SUBJECT} characters at most.</p>{/if}
     <Toolbar label="Capture actions" ids={['capture.file', 'capture.send-now']} primary={['capture.file']} {busy} />
   </form>

@@ -57,9 +57,9 @@ impl TicketSchema {
         }
     }
 
-    /// The model as it was before the subject cap, with `subject` allowed up
-    /// to `max` characters. Only for tests that need a ticket whose subject
-    /// is longer than today's cap (the 183-character ones written before it).
+    /// TESTS ONLY: never use this in a service. The model as it was before
+    /// the subject cap, with `subject` allowed up to `max` characters, so a
+    /// test can write a ticket like the 183-character ones made before it.
     #[doc(hidden)]
     pub fn with_legacy_subject_max(mut self, max: usize) -> Self {
         for k in &mut self.kinds {
@@ -104,7 +104,8 @@ pub fn plugin(day: DayFn) -> flynnos_tron::Plugin {
     plugin_with(TicketSchema::new(day))
 }
 
-/// The tickets plugin over a schema made by hand (tests).
+/// TESTS ONLY: the tickets plugin over a schema made by hand. Services use
+/// [`plugin`].
 #[doc(hidden)]
 pub fn plugin_with(schema: TicketSchema) -> flynnos_tron::Plugin {
     flynnos_tron::Plugin {
