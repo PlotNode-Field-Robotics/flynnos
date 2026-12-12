@@ -10,6 +10,8 @@ import { mockApi, newState } from './mockapi';
 // where it does not (too late, someone else's change), sends the receipt and
 // the version it read, and on a conflict says so and reads the list again.
 // This file has its own mock for /changes so the shared mock stays untouched.
+// Above the raw list: the status updates (FT-677), a timeline that pages and
+// refreshes; the raw list sits under "Every change (raw)", closed at first.
 
 interface Row {
   receipt: string;
@@ -92,12 +94,14 @@ async function mockChanges(page: Page, m: Mock) {
   });
 }
 
+/** Opens the page and, as these tests are about it, the raw section. */
 async function open(page: Page, rows: Row[]) {
   const m: Mock = { rows, undos: [], next: null, lists: 0 };
   await mockApi(page, newState({ signedIn: true }));
   await mockChanges(page, m);
   await page.goto('/changes');
   await expect(page.getByRole('heading', { name: 'Recent changes', exact: true })).toBeVisible();
+  await page.getByText('Every change (raw)').click();
   return m;
 }
 
@@ -214,4 +218,118 @@ test('with nothing changed it says so, and All screens links to the page', async
   await page.getByRole('button', { name: /Recent changes/ }).click();
   await expect(page).toHaveURL(/\/changes$/);
   await expect(page.getByRole('heading', { name: 'Recent changes', exact: true })).toBeVisible();
+});
+
+// ---- status updates (FT-677) ----
+
+interface Update {
+  id: string;
+  at_ms: number;
+  who: { name: string; role: string | null };
+  title: string;
+  health: string | null;
+  body: string;
+  edited: { at_ms: number; by: string } | null;
+  items: { id: string; kind: string; title: string | null }[];
+}
+
+const HOUR = 3_600_000;
+
+/** `n` synthetic updates, newest first: SU-n an hour ago, SU-(n-1) two hours ago... */
+const updates = (n: number): Update[] =>
+  Array.from({ length: n }, (_, k) => ({
+    id: `SU-${n - k}`,
+    at_ms: NOW - (k + 1) * HOUR,
+    who: { name: 'helper-a', role: 'agent' },
+    title: `Synthetic update ${n - k}`,
+    health: null,
+    body: 'Done.',
+    edited: null,
+    items: [],
+  }));
+
+/** The route as the server answers it: `limit` and `before`, newest first. */
+async function openLog(page: Page, log: Update[], over: Parameters<typeof newState>[0] = {}) {
+  const m = { log, queries: [] as string[], fail: false, raw: 0 };
+  await mockApi(page, newState({ signedIn: true, ...over }));
+  await page.route('**/api/v1/changes**', (route) => {
+    m.raw += 1;
+    return route.fulfill({ json: { now_ms: NOW, window_s: 900, changes: rows() } });
+  });
+  await page.route('**/api/v1/status-updates**', (route) => {
+    const q = new URL(route.request().url()).searchParams;
+    m.queries.push(q.toString());
+    if (m.fail) return route.fulfill({ status: 500, json: { error: 'internal' } });
+    const num = (id: string) => Number(id.slice(3));
+    const before = q.get('before');
+    const rest = m.log.filter((u) => !before || num(u.id) < num(before));
+    const part = rest.slice(0, Number(q.get('limit') ?? 10));
+    const next = rest.length > part.length ? part[part.length - 1]!.id : null;
+    return route.fulfill({ json: { now_ms: NOW, total: m.log.length, updates: part, next } });
+  });
+  await page.goto('/changes');
+  await expect(page.getByRole('heading', { name: 'Status updates', exact: true })).toBeVisible();
+  return m;
+}
+
+test('the status updates are a timeline: when, health, title, Markdown body, who and links', async ({ page }) => {
+  const log = updates(2);
+  Object.assign(log[0]!, {
+    health: 'at_risk',
+    body: 'The shed is **wired**.\n\n- Panel in\n- <img src=x onerror=alert(1)>',
+    items: [{ id: 'FT-1', kind: 'task', title: 'Synthetic generator oil' }],
+    edited: { at_ms: NOW, by: 'helper-b' },
+  });
+  await openLog(page, log);
+  const all = page.getByTestId('status-update');
+  await expect(all).toHaveCount(2);
+  const first = all.first();
+  await expect(first.locator('time')).toHaveAttribute('datetime', new Date(NOW - HOUR).toISOString());
+  await expect(first).toContainText('1 hour ago');
+  await expect(first.getByText('At risk')).toBeVisible();
+  await expect(first.getByRole('heading', { name: 'Synthetic update 2' })).toBeVisible();
+  await expect(first.locator('strong')).toHaveText('wired');
+  // markup in the text stays text
+  await expect(first.locator('img')).toHaveCount(0);
+  await expect(first).toContainText('<img src=x');
+  await expect(first).toContainText('helper-a, corrected');
+  await expect(first.getByRole('link', { name: /FT-1/ })).toHaveAttribute('href', '/i/FT-1');
+  await expect(all.nth(1).locator('.health')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Show older' })).toHaveCount(0);
+  // nothing is wider than the screen
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
+});
+
+test('Show older pages through the log, and a refresh brings a new one without losing the older ones', async ({ page }) => {
+  const m = await openLog(page, updates(23));
+  const all = page.getByTestId('status-update');
+  const more = page.getByRole('button', { name: 'Show older' });
+  await expect(all).toHaveCount(10);
+  await more.click();
+  await expect(all).toHaveCount(20);
+  expect(m.queries.at(-1)).toContain('before=SU-14');
+  m.log = [{ ...updates(24)[0]!, title: 'Synthetic newest' }, ...m.log];
+  await page.getByRole('button', { name: 'Refresh changes' }).click();
+  await expect(all.first()).toContainText('Synthetic newest');
+  await expect(all).toHaveCount(21);
+  await more.click();
+  await expect(all).toHaveCount(24);
+  await expect(all.last()).toHaveAttribute('data-id', 'SU-1');
+  await expect(more).toHaveCount(0);
+  // a failed refresh says so and keeps what was read
+  m.fail = true;
+  await page.getByRole('button', { name: 'Refresh changes' }).click();
+  await expect(page.getByText('The updates may be out of date')).toBeVisible();
+  await expect(all).toHaveCount(24);
+});
+
+test('with none yet it says what they are for, and the raw list is closed and unread until opened', async ({ page }) => {
+  const m = await openLog(page, []);
+  await expect(page.getByText('No status updates yet')).toBeVisible();
+  await expect(page.getByText('update status')).toBeVisible();
+  await expect(page.getByTestId('change')).toHaveCount(0);
+  expect(m.raw).toBe(0);
+  await page.getByText('Every change (raw)').click();
+  await expect(page.getByTestId('change')).toHaveCount(3);
+  await expect(page.getByTestId('undo').first()).toBeVisible();
 });

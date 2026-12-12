@@ -11,7 +11,8 @@
 //! - `procedure` (`PRC-n`), an instruction-record subtype: a skill's files as
 //!   blobs, the manifest digest as its content hash, live only on the
 //!   owner's confirm ([`procedure`]);
-//! - `checkpoint` and `handoff` (`CP-n`, one counter) and `open_loop`
+//! - `checkpoint` and `handoff` (`CP-n`, one counter), `status_update`
+//!   (`SU-n`, a dated note of what was done, FT-677) and `open_loop`
 //!   (`OL-n`);
 //! - the minimal `person` (`PE-n`), `service` (`SV-n`) and `device` (`DV-n`).
 //!
@@ -29,12 +30,13 @@ pub mod rules;
 pub mod source;
 pub mod types;
 
-use flynnos_items::model::View;
+use flynnos_items::ids::{MAX_NUM, make_id};
+use flynnos_items::model::{Event, ItemState, Meta, View};
 use flynnos_items::schema::{FieldMap, KindSpec, LinkType, Problem, Schema};
 use kinds::{
     CHECKPOINT, DECISION, DECISION_STATUSES, DEVICE, GOES_LIVE, HANDOFF, HANDOFF_STATES,
     INSTRUCTION, LEGACY_DECISION, LOOP_STATES, OPEN_LOOP, PERSON, PROCEDURE, PROCEDURE_STATES,
-    RULE, RULE_STATES, SERVICE,
+    RULE, RULE_STATES, SERVICE, STATUS_UPDATE, STATUS_UPDATE_PREFIX,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -86,6 +88,29 @@ pub fn check_view(view: &View, schema: &dyn Schema) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The live (not voided) status updates with a number below `before` (all of
+/// them when `None`), newest first: ids are handed out in the order of writing.
+pub fn status_updates(v: &View, before: Option<u64>) -> impl Iterator<Item = &ItemState> {
+    let id = |n: u64| make_id(STATUS_UPDATE_PREFIX, n);
+    let last = before.map_or(MAX_NUM, |b| b.saturating_sub(1).min(MAX_NUM));
+    id(1)
+        .zip(id(last))
+        .into_iter()
+        .flat_map(|(lo, hi)| v.items.range(lo..=hi).rev())
+        .map(|(_, it)| it)
+        .filter(|it| it.kind == STATUS_UPDATE && !it.voided)
+}
+
+/// Who last changed a status update's text after it was written, and when;
+/// `None` when nobody did (a link to it or a comment is not a correction).
+pub fn corrected(it: &ItemState) -> Option<&Meta> {
+    it.history
+        .iter()
+        .rev()
+        .find(|h| matches!(h.ev, Event::Patched { .. }))
+        .map(|h| &h.meta)
 }
 
 fn bad(path: String, msg: impl Into<String>) -> Problem {
@@ -150,6 +175,29 @@ fn validate_procedure(fields: &FieldMap, path: &str) -> Vec<Problem> {
     out
 }
 
+/// A status update's own checks, on whatever of its fields the map holds: a
+/// title of one line, and neither it nor the body blank.
+fn validate_status_update(fields: &FieldMap, path: &str) -> Vec<Problem> {
+    let mut out = Vec::new();
+    for key in ["title", "body"] {
+        let Some(s) = fields.get(key).and_then(Value::as_str) else {
+            continue;
+        };
+        if s.trim().is_empty() {
+            out.push(bad(
+                format!("{path}/{key}"),
+                format!("{key} must not be blank"),
+            ));
+        } else if key == "title" && s.contains(['\n', '\r']) {
+            out.push(bad(format!("{path}/{key}"), "title is one line").fix("put the rest in body"));
+        }
+    }
+    out
+}
+
+/// When to write a status update, as `@kinds` says it.
+const STATUS_UPDATE_USE: &str = "When Flynn says \"update status\", write one covering what was done since the newest (brief: status_updates)";
+
 /// The one field that names an item of each kind in a compact row.
 fn title_field(kind: &str) -> &'static str {
     match kind {
@@ -187,6 +235,7 @@ impl Schema for RecordSchema {
             PROCEDURE => &["name", "version", "state", "digest"],
             CHECKPOINT => &["summary", "project", "by_kind"],
             HANDOFF => &["objective", "receiver", "state"],
+            STATUS_UPDATE => &["title", "health"],
             OPEN_LOOP => &["text", "owes", "state"],
             PERSON => &["relation"],
             SERVICE | DEVICE => &["name"],
@@ -197,6 +246,9 @@ impl Schema for RecordSchema {
     fn validate(&self, kind: &KindSpec, fields: &FieldMap, path: &str) -> Vec<Problem> {
         if kind.name == PROCEDURE {
             return validate_procedure(fields, path);
+        }
+        if kind.name == STATUS_UPDATE {
+            return validate_status_update(fields, path);
         }
         let key = title_field(&kind.name);
         let blank = fields
@@ -250,6 +302,11 @@ impl Schema for RecordSchema {
     fn append_only(&self, kind: &str) -> bool {
         kinds::is_append_only(kind)
     }
+    /// A status update can be corrected later, but writing one touches
+    /// nothing else: `apply` takes the create with no plan.
+    fn stands_alone(&self, kind: &str) -> bool {
+        self.append_only(kind) || kind == STATUS_UPDATE
+    }
     /// Records are read with their kind named (`find {"kinds":["rule"]}`):
     /// the ticket views list tickets only, and the brief serves records
     /// through its own sections (the next work package).
@@ -267,21 +324,25 @@ impl Schema for RecordSchema {
             .iter()
             .map(|k| {
                 let ty = type_of(&k.name).unwrap_or("");
-                json!({
+                let mut row = json!({
                     "kind": k.name,
                     "prefix": k.prefix,
                     "type": ty,
                     "class": class_of(ty),
                     "append_only": kinds::is_append_only(&k.name),
                     "fields": k.fields.iter().map(|f| if f.required { format!("{}*", f.name) } else { f.name.clone() }).collect::<Vec<_>>(),
-                })
+                });
+                if k.name == STATUS_UPDATE {
+                    row["use"] = json!(STATUS_UPDATE_USE);
+                }
+                row
             })
             .collect();
         Some(json!({ "kinds": rows }))
     }
     fn describe(&self) -> String {
         format!(
-            "Model {}. Records, read with find {{kinds:[..]}}: decision F-N (title*, status, words, words_label, reading, body; keeps its number, shown F-058), legacy_decision D-N (append-only), rule RL-N and instruction IN-N (proposed until the owner confirms), procedure PRC-N (a skill: name, version, files as blobs, digest; op propose, live on the owner's confirm; read get @skill/<name>), checkpoint and handoff CP-N, open_loop OL-N, person PE-N, service SV-N, device DV-N. Flat fields, closed lists; get @kinds shows each kind's type and fields.",
+            "Model {}. Records, read with find {{kinds:[..]}}: decision F-N (title*, status, words, words_label, reading, body; keeps its number, shown F-058), legacy_decision D-N (append-only), rule RL-N and instruction IN-N (proposed until the owner confirms), procedure PRC-N (a skill: name, version, files as blobs, digest; op propose, live on the owner's confirm; read get @skill/<name>), checkpoint and handoff CP-N, status_update SU-N (title*, body*, health, items; when Flynn says \"update status\", write one covering what was done since the newest in status_updates, in one call: apply {{\"ops\":[{{\"op\":\"create\",\"kind\":\"status_update\",\"fields\":{{..}}}}]}}), open_loop OL-N, person PE-N, service SV-N, device DV-N. Flat fields, closed lists; get @kinds shows each kind's type and fields.",
             self.name()
         )
     }
@@ -294,7 +355,7 @@ mod tests {
     #[test]
     fn describe_stays_small() {
         let d = RecordSchema::default().describe();
-        assert!(d.len() < 700, "describe is {} bytes", d.len());
+        assert!(d.len() < 1000, "describe is {} bytes", d.len());
     }
 
     #[test]

@@ -57,3 +57,8 @@ function newKey(): string {
 export function undoChange(receipt: string, v: string, key: string = newKey()): Promise<UndoResponse> {
   return postJson<UndoResponse>('/changes/undo', { receipt, v, idempotency_key: key });
 }
+
+/** The writer as the page names him: Flynn himself on the Portal is "You". */
+export function sayWho(w: { name: string; role: string | null }): string {
+  return w.name === 'flynn' && w.role === 'human' ? 'You (Portal)' : w.name;
+}

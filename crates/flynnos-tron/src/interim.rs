@@ -1006,6 +1006,8 @@ where
     ///   optionally body, tags and an existing parent) or a `create` of the
     ///   schema's capture kind setting only its required fields, with no
     ///   parent, links or handle;
+    /// - such a `create` of a kind that stands alone
+    ///   ([`flynnos_items::Schema::stands_alone`]: a reading, a status update);
     /// - `tag` / `untag` of one item by `id`, with no version;
     /// - `comment` (`{"op":"comment","id":"FT-3","body":"..."}`); comments
     ///   are their own append-only batch, so a list of comments may not mix
@@ -1124,7 +1126,7 @@ where
                         format!("/ops/{i}/op"),
                         "not_supported",
                         format!(
-                            "apply without a plan takes only merge-safe ops (capture, a create of the capture kind with only its required fields, a reading, tag and untag by id with no version, comment) or one update of one item (id, expected_version, set, optional reason); {name:?} needs plan, then apply"
+                            "apply without a plan takes only merge-safe ops (capture, a create of the capture kind with only its required fields, a reading, a status_update, tag and untag by id with no version, comment) or one update of one item (id, expected_version, set, optional reason); {name:?} needs plan, then apply"
                         ),
                     )
                     .fix("send this batch to plan, then apply the plan_id"),
@@ -1181,7 +1183,7 @@ where
                     Problem::new(
                         so.src.clone(),
                         "not_supported",
-                        "apply without a plan takes a create only as a quick capture (op capture: the capture kind, its required fields, and optionally body, tags and parent) or of an append-only kind (a reading), with no parent, links or handle",
+                        "apply without a plan takes a create only as a quick capture (op capture: the capture kind, its required fields, and optionally body, tags and parent) or of a kind that stands alone (a reading, a status_update), with no parent, links or handle",
                     )
                     .fix("send this batch to plan, then apply the plan_id"),
                 );
