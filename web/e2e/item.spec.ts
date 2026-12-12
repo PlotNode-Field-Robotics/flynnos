@@ -924,3 +924,55 @@ test("an agent's long description gets one badge by its heading, not a dotted un
   // a short value an agent wrote keeps its underline
   await expect(page.getByTestId('fields').locator('[data-field="status"] [data-testid="ai-guess"]')).toHaveText('Asked');
 });
+
+test('the unconfirmed badge under a field label never covers the value, at any pane width (FT-693)', async ({ page }) => {
+  const long = 'Synthetic first words of a value that runs on for long enough to fill the line and wrap to the next one';
+  const field = (name: string, type: string, prov: string | null) => ({ name, type, value: type === 'checklist' ? [{ text: long, done: false }, { text: 'second', done: true }] : long, prov });
+  const fields = [
+    { name: 'subject', type: 'text', value: 'Synthetic badge ticket', prov: 'flynn' },
+    field('acceptance', 'checklist', 'agent'),
+    field('steps', 'checklist', null),
+    field('origin_note', 'markdown', 'agent'),
+    field('recommendation', 'markdown', null),
+    field('a_synthetic_unbrokenlongfieldname', 'markdown', 'agent'),
+    field('notes', 'markdown', 'flynn'),
+  ];
+  const id = 'FT-77';
+  const T = 1_760_000_000_000;
+  const detail = { id, kind: 'task', v: 'v:1', title: 'Synthetic badge ticket', created: T, updated: T, closed: null, provenance: { by: 'desk-a', prov: 'agent' }, fields, parent: null, children: [], links: [], attachments: [], history: [], comments: [] };
+  await openShell(page, `/i/${id}`, { items: [{ id, kind: 'task', title: 'Synthetic badge ticket', status: 'todo', tags: [], updated: T, v: 'v:1', seq: 1 }], detail: { [id]: detail } });
+  const box = page.getByTestId('fields');
+  const badges = box.locator('.k .badge');
+  await expect(badges).toHaveCount(5);
+  const check = async (where: string) => {
+    const rows = await box.locator('.prop', { has: page.locator('.badge') }).evaluateAll((els) =>
+      els.map((el) => {
+        const r = (q: string) => el.querySelector(q)!.getBoundingClientRect();
+        return { name: el.querySelector('.k')!.textContent, label: r('.k').right, badge: r('.badge').right, value: r('.v').left, width: r('.v').width, over: el.scrollWidth - el.clientWidth };
+      }),
+    );
+    for (const r of rows) {
+      const what = `${where}: ${r.name}`;
+      expect(Math.round(r.badge), what).toBeLessThanOrEqual(Math.round(r.label));
+      expect(Math.round(r.badge), what).toBeLessThanOrEqual(Math.round(r.value));
+      expect(Math.round(r.width), what).toBeGreaterThanOrEqual(120);
+      expect(r.over, what).toBeLessThanOrEqual(1);
+    }
+  };
+  await check('as it opens');
+  if ((page.viewportSize()?.width ?? 0) < 1100) return;
+  // the line between the list and the ticket at both of its ends, also in the smallest split window
+  const line = page.getByRole('separator', { name: 'Resize the ticket list' });
+  for (const width of [1440, 1100]) {
+    await page.setViewportSize({ width, height: 900 });
+    for (const key of ['Home', 'End']) {
+      // pressed again if the window's new size was not measured yet
+      await expect(async () => {
+        await line.press(key);
+        expect(await line.getAttribute('aria-valuenow')).toBe(await line.getAttribute(key === 'Home' ? 'aria-valuemin' : 'aria-valuemax'));
+        if (key === 'End') expect(Math.round((await page.locator('[data-ticket-pane]').boundingBox())!.width)).toBeLessThanOrEqual(425);
+      }).toPass();
+      await check(`${width} px, ${key}`);
+    }
+  }
+});

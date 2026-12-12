@@ -197,3 +197,65 @@ test('a changed form can be made as a ticket of its own, under a new key', async
   const keys = sent(state, 'apply').map((c) => c.idempotency_key);
   expect(new Set(keys).size).toBe(2);
 });
+
+// ---- leaving the form while nobody knows (FT-693) ----
+
+const MAYBE = `“${SUBJECT}” may already have been made. Check the list of tickets before you make it again. Leave this form? What you typed is lost.`;
+const wide = (page: Page) => (page.viewportSize()?.width ?? 0) >= 1100;
+
+/** Answer the next question, and say what it asked. */
+function answer(page: Page, yes: boolean): Promise<string> {
+  return new Promise((done) => page.once('dialog', (d) => void (yes ? d.accept() : d.dismiss()).then(() => done(d.message()))));
+}
+
+test('leaving the form after a lost answer says the ticket may have been made; No keeps it', async ({ page }) => {
+  const state = await filled(page);
+  // before any try: the plain question (a phone's sheet just closes, as before)
+  if (wide(page)) {
+    const plain = answer(page, false);
+    await form(page).locator('[data-new-ticket-cancel]').click();
+    expect(await plain).toBe('Discard this new ticket? What you typed is lost.');
+  }
+  state.loseAnswer.add('create');
+  await create(page).click();
+  await expect(unknown(page)).toBeVisible();
+  const ways = wide(page)
+    ? [() => form(page).locator('[data-new-ticket-cancel]').click(), () => page.keyboard.press('Escape'), () => page.locator('[data-ticket="FT-31"]').click()]
+    : [() => page.getByRole('dialog', { name: 'New ticket' }).getByRole('button', { name: 'Close' }).click(), () => page.keyboard.press('Escape')];
+  for (const leave of ways) {
+    const asked = answer(page, false);
+    await leave();
+    expect(await asked).toBe(MAYBE);
+    await expect(unknown(page)).toBeVisible();
+    await expect(subject(page)).toHaveValue(SUBJECT);
+  }
+  const asked = answer(page, true);
+  await ways[0]!();
+  expect(await asked).toBe(MAYBE);
+  await expect(form(page)).toHaveCount(0);
+  // and the list has it
+  await expect(page.locator('[data-ticket="FT-61"]')).toBeVisible();
+});
+
+test('a form left while Create is still running gets the new ticket into the list when the answer is lost', async ({ page }) => {
+  const state = await filled(page);
+  state.loseAnswer.add('create');
+  let release = () => {};
+  const held = new Promise<void>((r) => (release = r));
+  await page.route('**/api/v1/command', async (r) => {
+    if ((r.request().postDataJSON() as { mode: string }).mode === 'apply') await held;
+    await r.fallback();
+  });
+  const sending = page.waitForRequest((r) => r.url().endsWith('/api/v1/command') && (r.postDataJSON() as { mode: string }).mode === 'apply');
+  await create(page).click();
+  await sending;
+  const asked = answer(page, true);
+  if (wide(page)) await page.locator('[data-ticket="FT-31"]').click();
+  else await page.getByRole('dialog', { name: 'New ticket' }).getByRole('button', { name: 'Close' }).click();
+  expect(await asked).toBe(MAYBE);
+  await expect(form(page)).toHaveCount(0);
+  await expect(page.locator('[data-ticket="FT-61"]')).toHaveCount(0);
+  release();
+  await expect(page.locator('[data-ticket="FT-61"]')).toBeVisible();
+  expect(made(state)).toHaveLength(1);
+});

@@ -37,7 +37,7 @@
   import { syncIndex, type IndexItem } from './localIndex.svelte';
   import { hrefFor, linkClick } from './router.svelte';
   import { sizeText } from './item';
-  import { MAX_TAGS, PRIORITIES, areaGroups, contentOf, isOpen, isTicket, planTicket, PlanGone, present, sendTicket, statusGroup, statusWord, statusesOf, tagSlugs, type Attempt, type NewTicket } from './tickets';
+  import { MAX_TAGS, PRIORITIES, areaGroups, contentOf, isOpen, isTicket, leaveQuestion, planTicket, PlanGone, present, sendTicket, statusGroup, statusWord, statusesOf, tagSlugs, type Attempt, type NewTicket } from './tickets';
   import { addAll, dropZone, holdFor, MAX_FILE_MB, pick, type Picked } from './upload';
 
   let {
@@ -45,6 +45,7 @@
     labels = new Map(),
     pane = false,
     dirty = $bindable(false),
+    maybeMade = $bindable(''),
     oncancel,
     oncreated,
   }: {
@@ -56,6 +57,8 @@
     pane?: boolean;
     /** Something was typed or picked (the parent guards its own ways out with it). */
     dirty?: boolean;
+    /** The subject of a ticket that may have been made, with no clear answer yet ('' for none): leaving says so. */
+    maybeMade?: string;
     /** Leave the form (already confirmed when something was typed). */
     oncancel: () => void;
     oncreated: (id: string) => void;
@@ -86,6 +89,8 @@
   let error = $state('');
   /** A try whose outcome is not known, kept to be sent again as it was. */
   let attempt = $state.raw<Attempt | null>(null);
+  /** The subject of the try that is on its way to the server now. */
+  let sending = $state('');
   /** The server does not know that try any more, so sending it again tells nothing. */
   let lost = $state(false);
   /** Tickets with the same subject that were there before that try. */
@@ -135,7 +140,12 @@
   );
 
   $effect(() => {
+    maybeMade = sending || (attempt?.subject ?? '');
+  });
+
+  $effect(() => {
     dirty =
+      attempt !== null ||
       subject.trim() !== '' ||
       kind !== 'task' ||
       status !== (statusesOf(kind)[0] ?? '') ||
@@ -180,11 +190,9 @@
     if (!busy && !made) picked.push(...files.map(pick));
   }
 
-  const DISCARD = 'Discard this new ticket? What you typed is lost.';
-
   /** To the Categories page: that leaves the form, so it asks first like Cancel. */
   function toCategories(e: MouseEvent) {
-    if (dirty && !made && !confirm(DISCARD)) {
+    if (dirty && !made && !confirm(leaveQuestion(maybeMade))) {
       e.preventDefault();
       return;
     }
@@ -194,7 +202,7 @@
   /** Cancel: asks first when something was typed. */
   function cancel() {
     if (busy) return;
-    if (dirty && !made && !confirm(DISCARD)) return;
+    if (dirty && !made && !confirm(leaveQuestion(maybeMade))) return;
     oncancel();
   }
 
@@ -265,7 +273,7 @@
 
   /** Open the ticket the first try made; what was typed since is not in it. */
   function openFirst(id: string) {
-    if (dirty && !confirm(DISCARD)) return;
+    if (dirty && !confirm(leaveQuestion(''))) return;
     dirty = false;
     oncreated(id);
   }
@@ -285,7 +293,9 @@
         const { subject: same } = sent;
         before = items.filter((i) => i.title === same).map((i) => i.id);
       }
+      sending = sent.subject;
       const id = await sendTicket(sent, again);
+      sending = '';
       attempt = null;
       lost = false;
       if (edited && !id) {
@@ -319,15 +329,15 @@
       if (e instanceof Unconfirmed) {
         attempt = sent;
         lost = e instanceof PlanGone;
-        // it may be in the list already
+        // it may be in the list already; also when the form was left meanwhile
         void freshRows();
         return;
       }
       attempt = null;
       lost = false;
-      error = explain(e);
       error = await whyNot(e);
     } finally {
+      sending = '';
       busy = false;
     }
   }

@@ -140,6 +140,8 @@ test('a blocked epic says so on its heading; a click on the mark folds, only the
   const fold = head.getByRole('button');
   await head.evaluate((e) => e.scrollIntoView({ block: 'center' }));
   await expect(fold).toHaveAttribute('aria-expanded', 'true');
+  // the button lies over the mark, so it carries the mark's words for the mouse
+  await expect(fold).toHaveAttribute('title', 'Blocked by FT-31');
   const b = (await head.locator('[data-blocked]').boundingBox())!;
   await page.mouse.click(b.x + b.width / 2, b.y + b.height / 2);
   await expect(fold).toHaveAttribute('aria-expanded', 'false');

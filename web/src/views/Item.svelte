@@ -1938,7 +1938,18 @@
     white-space: nowrap;
   }
   .k .badge {
+    /* on a line of its own under the label */
+    display: block;
+    width: max-content;
     margin-top: 2px;
+  }
+
+  /* the badge is wider than the label column: that column grows to hold it, the value gets the rest (FT-693) */
+  .k:has(.badge) {
+    width: auto;
+    min-width: 5.5rem;
+    max-width: 9rem;
+    overflow-wrap: anywhere;
   }
 
   .sect h2 {
