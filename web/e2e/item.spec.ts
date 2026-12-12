@@ -243,3 +243,154 @@ test('a refused or failed mark says so and shows nothing as marked', async ({ pa
   // each try has its own key
   expect(new Set(state.readMeLog.map((l) => l.key)).size).toBe(2);
 });
+
+// Portal stage 2A (FT-542): a ticket is edited on its own page. Every save is
+// one command (plan, then apply) pinned to the version the page read; the
+// mock checks the version as the server does. Every test here runs at 1440 px
+// and at 390 px (the projects in playwright.config.ts).
+
+/** The page never scrolls sideways (on a phone the editor stays inside the screen). */
+async function noSidewaysScroll(page: Page) {
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(true);
+}
+
+/** The first op of each plan the page sent, in order. */
+const planned = (commands: Record<string, unknown>[]) =>
+  commands.filter((c) => c.mode === 'plan').map((c) => (c.ops as Record<string, unknown>[])[0]);
+
+test('a field is edited in place and saved as one pinned command', async ({ page }) => {
+  const state = await openShell(page, '/i/FT-1');
+  const main = page.getByRole('main');
+  await expect(main.locator('[data-field="status"]')).toHaveText('open');
+  await main.getByRole('button', { name: 'Edit Status' }).click();
+  // the choices are the kind's statuses, from the registry
+  const pick = main.getByRole('combobox', { name: 'Status' });
+  await expect(pick.locator('option')).toHaveText(['(none)', 'open', 'doing', 'done']);
+  await pick.selectOption('doing');
+  await noSidewaysScroll(page);
+  await main.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(page.getByTestId('save-note')).toHaveText('Saved.');
+  await expect(main.locator('[data-field="status"]')).toHaveText('doing');
+  await expect(main.getByText('v:3', { exact: true })).toBeVisible();
+  expect(planned(state.commands)).toEqual([{ op: 'update', id: 'FT-1', expected_version: 'v:2', set: { status: 'doing' } }]);
+  expect(state.commands.filter((c) => c.mode === 'apply')).toHaveLength(1);
+});
+
+test('the title and the body are edited in place; the body is shown as Markdown', async ({ page }) => {
+  const state = await openShell(page, '/i/FT-1');
+  const main = page.getByRole('main');
+  await main.getByRole('button', { name: 'Edit title' }).click();
+  await main.getByRole('textbox', { name: 'Title' }).fill('Change the synthetic generator oil today');
+  await main.getByRole('textbox', { name: 'Title' }).press('Enter');
+  await expect(page.getByRole('heading', { level: 1, name: 'Change the synthetic generator oil today' })).toBeVisible();
+
+  await main.getByRole('button', { name: 'Edit Body' }).click();
+  await main.getByRole('textbox', { name: 'Body' }).fill('Use **synthetic** oil');
+  await noSidewaysScroll(page);
+  await main.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(main.locator('[data-field="body"] strong')).toHaveText('synthetic');
+  expect(planned(state.commands)).toEqual([
+    { op: 'update', id: 'FT-1', expected_version: 'v:2', set: { title: 'Change the synthetic generator oil today' } },
+    { op: 'update', id: 'FT-1', expected_version: 'v:3', set: { body: 'Use **synthetic** oil' } },
+  ]);
+});
+
+test('Cancel writes nothing, and a field nobody set is offered to add', async ({ page }) => {
+  const state = await openShell(page, '/i/FT-2');
+  const main = page.getByRole('main');
+  await main.getByRole('button', { name: 'Edit title' }).click();
+  await main.getByRole('textbox', { name: 'Title' }).fill('something else');
+  await main.getByRole('button', { name: 'Cancel' }).click();
+  await expect(page.getByRole('heading', { level: 1, name: 'Replace the synthetic porch light' })).toBeVisible();
+  expect(state.commands).toHaveLength(0);
+  // FT-2 has no status yet: it is offered to add, never drawn as an empty value
+  await expect(main.locator('[data-field="status"]')).toHaveCount(0);
+  await page.getByTestId('add-fields').getByRole('button', { name: 'Add Status' }).click();
+  await main.getByRole('combobox', { name: 'Status' }).selectOption('doing');
+  await main.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(main.locator('[data-field="status"]')).toHaveText('doing');
+  await expect(page.getByTestId('add-fields')).toHaveCount(0);
+});
+
+test('a version conflict reloads the ticket, says so in one line and keeps what was typed', async ({ page }) => {
+  const state = await openShell(page, '/i/FT-2');
+  const main = page.getByRole('main');
+  await expect(page.getByRole('heading', { level: 1, name: 'Replace the synthetic porch light' })).toBeVisible();
+  // someone else changes the ticket after the page read it
+  const d = state.detail['FT-2'] as { v: string; title: string; fields: { name: string; value: unknown }[] };
+  d.v = 'v:5';
+  d.title = 'Replace the synthetic porch light (newer)';
+  d.fields[0]!.value = d.title;
+
+  await main.getByRole('button', { name: 'Edit title' }).click();
+  await main.getByRole('textbox', { name: 'Title' }).fill('Replace the porch light today');
+  await main.getByRole('button', { name: 'Save', exact: true }).click();
+  const note = page.getByTestId('save-note');
+  await expect(note).toHaveAttribute('data-state', 'conflict');
+  await expect(note).toContainText('Someone else changed this ticket');
+  await expect(note).toContainText('nothing of yours was saved');
+  // the other writer's value is named, so saving again is not a blind overwrite
+  await expect(note).toContainText('Now: Replace the synthetic porch light (newer)');
+  // the page shows the newer version; what was typed is still in the box
+  await expect(main.getByText('v:5', { exact: true })).toBeVisible();
+  await expect(main.getByRole('textbox', { name: 'Title' })).toHaveValue('Replace the porch light today');
+  expect(state.commands.filter((c) => c.mode === 'apply')).toHaveLength(0);
+  // saving again writes it, pinned to the version the page now shows
+  await main.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(page.getByRole('heading', { level: 1, name: 'Replace the porch light today' })).toBeVisible();
+  expect(planned(state.commands).at(-1)!.expected_version).toBe('v:5');
+});
+
+test('a refused save says so plainly and writes nothing', async ({ page }) => {
+  const state = await openShell(page, '/i/FT-1', { planRefuse: { status: 422, error: 'invalid_argument' } });
+  const main = page.getByRole('main');
+  await main.getByRole('button', { name: 'Edit Tags' }).click();
+  await main.getByRole('textbox', { name: 'Tags' }).fill('generator, oil');
+  await main.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(page.getByTestId('save-note')).toHaveAttribute('data-state', 'failed');
+  await expect(page.getByTestId('save-note')).toContainText('Nothing was saved.');
+  expect(state.commands.filter((c) => c.mode === 'apply')).toHaveLength(0);
+  // tags are sent as a list
+  expect(planned(state.commands)[0]!.set).toEqual({ tags: ['generator', 'oil'] });
+});
+
+test('a comment is added through the command route and shown under the ticket', async ({ page }) => {
+  const state = await openShell(page, '/i/FT-1');
+  const main = page.getByRole('main');
+  await expect(main.getByText('No comments yet.')).toBeVisible();
+  const add = main.getByRole('button', { name: 'Add comment' });
+  await expect(add).toBeDisabled();
+  await main.getByRole('textbox', { name: 'Add a comment' }).fill('Drained the synthetic oil');
+  await add.click();
+  const rows = page.getByTestId('comment');
+  await expect(rows).toHaveCount(1);
+  await expect(rows.first()).toContainText('Drained the synthetic oil');
+  await expect(rows.first()).toHaveAttribute('data-prov', 'flynn');
+  await expect(main.getByRole('textbox', { name: 'Add a comment' })).toHaveValue('');
+  await noSidewaysScroll(page);
+  const sent = state.commands.at(-1)!;
+  expect(sent.mode).toBe('apply');
+  expect(sent.plan_id).toBeUndefined();
+  expect(sent.ops).toEqual([{ op: 'comment', id: 'FT-1', body: 'Drained the synthetic oil' }]);
+});
+
+test('Close and Reopen each send one pinned command and show the result', async ({ page }) => {
+  const state = await openShell(page, '/i/FT-2');
+  const main = page.getByRole('main');
+  const toggle = page.getByTestId('close-toggle');
+  await expect(toggle).toHaveText('Close ticket');
+  await expect(page.getByTestId('closed-chip')).toHaveCount(0);
+  await toggle.click();
+  await expect(page.getByTestId('save-note')).toHaveText('Closed.');
+  await expect(page.getByTestId('closed-chip')).toBeVisible();
+  await expect(toggle).toHaveText('Reopen');
+  await toggle.click();
+  await expect(page.getByTestId('save-note')).toHaveText('Reopened.');
+  await expect(page.getByTestId('closed-chip')).toHaveCount(0);
+  await expect(toggle).toHaveText('Close ticket');
+  expect(planned(state.commands)).toEqual([
+    { op: 'close', id: 'FT-2', expected_version: 'v:1' },
+    { op: 'reopen', id: 'FT-2', expected_version: 'v:2' },
+  ]);
+  await expect(main.getByText('v:3', { exact: true })).toBeVisible();
+});

@@ -335,7 +335,9 @@ where
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
             return Ok(d);
         }
-        let blob = json!({"interim": 1, "op": "comment", "key": key, "hash": hash, "item": item});
+        // role and channel as an apply records them: the Portal reads who wrote
+        // a comment (Flynn, agent, outside) from these, never from the writer
+        let blob = json!({"interim": 1, "op": "comment", "key": key, "hash": hash, "item": item, "role": who.role().as_str(), "channel": who.channel().as_str()});
         let c = self
             .writer
             .comment(&actor, &self.stamp(who), item, body, blob)?;
@@ -356,7 +358,7 @@ where
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
             return Ok(d);
         }
-        let blob = json!({"interim": 1, "op": "comment", "key": key, "hash": hash, "items": list.iter().map(|(i, _)| *i).collect::<Vec<_>>()});
+        let blob = json!({"interim": 1, "op": "comment", "key": key, "hash": hash, "items": list.iter().map(|(i, _)| *i).collect::<Vec<_>>(), "role": who.role().as_str(), "channel": who.channel().as_str()});
         let c = self
             .writer
             .comment_many(&actor, &self.stamp(who), list, blob)?;

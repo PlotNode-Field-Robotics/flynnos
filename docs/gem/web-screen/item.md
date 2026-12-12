@@ -1,23 +1,37 @@
 ---
 id: item
 kind: web-screen
-summary: Item page: one item at a permanent address, with who made it, its connections and its history
+summary: Item page: one item at a permanent address, with who made it, its connections and its history; a ticket is edited in place
 spec_hash: 9fdf4dff72bbc321
 ---
 
 # item
 
-One item at a permanent address, `/i/FT-21` (the id as it is shown everywhere). The link is the same on every device, so a Find card, a Home line, a sticker or a message can all point at it. The page only reads, with two exceptions: "Read this for me" on a photo or PDF (below), which writes a single tag, and the Hand to Claude box (below).
+One item at a permanent address, `/i/FT-21` (the id as it is shown everywhere). The link is the same on every device, so a Find card, a Home line, a sticker or a message can all point at it. A ticket (`FT-n`, not a Codex article) is edited right on this page: its title, its fields, close and reopen, and comments (below). An article and any other record only read, with two exceptions on every item: "Read this for me" on a photo or PDF (below), which writes a single tag, and the Hand to Claude box (below).
 
 It shows:
 
 - **Header:** the id, the kind, whether it is closed, and a quiet "Made by" mark (below), with when it was created and last changed, and its version.
-- **Details:** the item's fields as plain text, in the order its kind lists them. Text that looks like markup is shown as the characters it is; nothing from an item is ever drawn as HTML. A field nobody set is not shown. A field whose last writer was an agent has a **dotted underline**: an AI guess, not confirmed (see below).
+- **Details:** the item's fields as plain text (the body as Markdown, drawn by the same safe reader as an article), in the order its kind lists them. Text that looks like markup is shown as the characters it is; nothing from an item is ever drawn as HTML. A field nobody set is not shown. A field whose last writer was an agent has a **dotted underline**: an AI guess, not confirmed (see below).
 - **Files:** the live attachments (only when there are some), one row each: the file name as a link, then a hint with `Open` or `Download`, the type the server sniffed from the bytes and the size in plain words (`12 bytes`, `3.4 KB`), and any caption (the answer's `attachments` rows are `link`, `hash` as bare hex, `filename`, `caption`, `size`, `mime`, `inline`). The link goes to `GET /api/v1/blob/<hash>`: a picture, a PDF or a plain text file opens in a new tab; anything else (an archive) is saved to the device under its own name. A photo or a PDF also has a **Read this for me** button (see below). Nothing is drawn from the file's contents on this page.
 - **Connected:** the item it belongs to, the items it contains, and its live links in both directions, each a link to that item's page. An end outside the system (a web address, a GitHub issue) is shown as text and marked outside.
+- **Comments:** every comment on the item, oldest first, each with the same source mark as the history, who and when, as plain text. A ticket also has a box to add one.
 - **History:** the newest changes first, each with what kind of change, which fields, who, the source mark and when, and the reasons the writer gave (only when the reason is tied to this item and the change touched plain fields only; reasons from older multi-item writes, or about a sensitive or unknown field, are not sent).
 
 An id that is not there, a voided item, an address that is not an id, and every people record all give the same plain "Not found". Signed out, the address goes to sign-in and comes back here after.
+
+## Editing a ticket (FT-542)
+
+On a ticket everything Flynn may change is changed where it is shown, the same on a phone and on a big screen:
+
+- **Title:** an **Edit** button beside the heading turns it into a text box. It cannot be saved empty.
+- **Fields:** each editable field has a quiet **Edit** button. The fields offered are `status`, `priority`, `category`, `tags`, `due`, `start`, `planned`, `waiting_on` and `body`, and only those the ticket's kind names in the registry (`GET /api/v1/registry`) or the ticket already holds. A field with a closed list (status per kind, priority, and any other the kind lists) is a pick list of exactly the server's choices; a plain day is a date picker; tags are one line separated by commas; the body is a Markdown text box. An editable field nobody has set is not drawn as an empty value: it is offered under **Add**. Emptying a field takes it off the ticket.
+- **Close / Reopen:** one button in the header. Close lets the server pick the kind's done status.
+- **Comments:** a box under the comments and an **Add comment** button.
+
+Each save is one command through `POST /api/v1/command`, the route the Views bulk edit uses: a `plan` (the server's own checks; nothing is written) and then the `apply` of that plan, so it is one recorded change, written as Flynn on the Portal. An update, a close and a reopen carry the version the page read as `expected_version`. A comment is append-only and never versioned, so it is one `apply` with a single `comment` op and no plan.
+
+While a save runs the page says **Saving** and the buttons wait; then **Saved.** (or Closed, Reopened, Comment added) appears where the change was made, after the page has read the ticket again, so nothing is shown as saved until the server said it was. A refusal says so in one plain line and nothing is written. If someone else changed the ticket since the page read it, the server refuses with `conflict`; the page reads the ticket again and shows the newer version, says so in one line, and keeps what was typed in the box, now pinned to the new version, so pressing Save again writes it. Nothing is lost without a word. Escape cancels an edit; Cmd or Ctrl and Enter saves.
 
 ## Hand to Claude (the drop box)
 
@@ -65,9 +79,8 @@ Needs a signed-in session (an agent token is refused), like every route but heal
 
 - `POST /api/v1/items/{id}/read-me`: body `{"idempotency_key": "...", "blob"?: "blob:sha256:<64 hex>"}` and nothing else (a writer, an op or a tag in the body is refused, 400 `bad_read_me`). Same session gate and same-origin rule as Capture. The item must exist (404) and hold a photo or PDF, or the named one (else 422 `nothing_to_read`, nothing written). It runs one `tag` op with the tag `read-me`; sending it again is safe.
 - `GET /api/v1/items/{id}`: the id must look like `FT-21` (one to three capital letters, a dash, digits), else 400 `bad_id`; no query is taken (400 `bad_query`). Unknown, voided or hidden: 404 `not_found`.
-- Answer: `id`, `kind`, `v` (the version token), `title`, `created`, `updated` (milliseconds, UTC), `closed` (or null), `provenance` (`by`, `prov`), `fields` (`name`, `type`, `value`, and `prov`: `agent`, `flynn`, `outside` or null (no write found), the label of the write that last set it, from the role and channel TRON recorded), `attachments` (`link`, `hash`, `filename`, `caption`, `size`, `mime`, and `inline`, whether the browser may show the type; attached files are not repeated under `links`), `parent`, `children` and `links` (id, kind, title of the other end; `dir` and `ty` for links), and `history` (up to 50 entries: `seq`, `t`, `by`, `prov`, `what`, `fields`, `why`).
+- Answer: `id`, `kind`, `v` (the version token), `title`, `created`, `updated` (milliseconds, UTC), `closed` (or null), `provenance` (`by`, `prov`), `fields` (`name`, `type`, `value`, and `prov`: `agent`, `flynn`, `outside` or null (no write found), the label of the write that last set it, from the role and channel TRON recorded), `attachments` (`link`, `hash`, `filename`, `caption`, `size`, `mime`, and `inline`, whether the browser may show the type; attached files are not repeated under `links`), `parent`, `children` and `links` (id, kind, title of the other end; `dir` and `ty` for links), `history` (up to 50 entries: `seq`, `t`, `by`, `prov`, `what`, `fields`, `why`), and `comments` (oldest first, the newest 200: `no`, `t`, `by`, `prov`, `body` as plain text, clipped, with any person record's id replaced by `[hidden]`).
 - For an article (`kind` is `article`) the answer also has an `article` section and `fields` is empty. The section holds `type`, `area`, `why`, `body` and `notes` (Markdown source as plain text, never HTML), `tags`, `need`, `applies`, `claims` (`text`, `mark` or null, `applies`, `source`, `at`), `pinned`, `favorite`, `label`, `files` (`name`, `blob`, `size`, `mime`, `at`, `by`, `caption`, `versions`, `older`), `current` and `versions` (`v`, `t`, `by`, `prov`, `what`, `fields`). It follows the same rules as `fields`: a sensitive field is never in it, a person record's id (such as `PE-7`) written anywhere in an article's answer (body, claims, file names, reasons, titles of connected items) is replaced by `[hidden]`, its files are not repeated in `links`, and a change that touched only sensitive or unknown fields is not listed as a version.
-- No comments are sent yet.
 - `POST /api/v1/handoff`: `{about, note, idempotency_key}` and nothing else (400 `bad_capture` otherwise). Runs one `capture` op as you (an idea, parent `about`, tag `handoff`, subject the note's first line, body the whole note). The id must look like `FT-21`; the note is 1 to 3000 bytes (a wide script gets fewer characters). An item that cannot take a child is refused 422.
 
 ### Downloading a file

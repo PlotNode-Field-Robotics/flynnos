@@ -83,6 +83,9 @@ test('an article reads in a column of about 640 px, with its header facts', asyn
   await expect(page.getByTestId('article-type')).toHaveText('manual');
   await expect(page.getByTestId('article-why')).toContainText('settings are one page away');
   await expect(page.getByTestId('article-applies')).toHaveText('Applies to SYN-100, rev B');
+  // an article keeps its reader: the ticket editor (FT-542) is not offered here
+  await expect(page.getByRole('main').getByRole('button', { name: /^Edit/ })).toHaveCount(0);
+  await expect(page.getByTestId('close-toggle')).toHaveCount(0);
   const box = await page.getByTestId('article-body').boundingBox();
   expect(box).not.toBeNull();
   expect(box!.width).toBeLessThanOrEqual(641);

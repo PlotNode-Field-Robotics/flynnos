@@ -681,6 +681,39 @@ export function newState(over: Partial<MockState> = {}): MockState {
   };
 }
 
+/** The part of an item page answer the mock's command route changes (FT-542). */
+export interface MockDetail {
+  v: string;
+  title: string | null;
+  updated: number;
+  closed: { t: number; by: string } | null;
+  fields: { name: string; type: string; value: unknown; prov?: string | null }[];
+  comments?: { no: number; t: number; by: string; prov: string; body: string }[];
+}
+
+function detailOf(state: MockState, id: unknown): MockDetail | undefined {
+  return typeof id === 'string' ? (state.detail[id] as MockDetail | undefined) : undefined;
+}
+
+/** Apply one update, close or reopen to an item page answer, as Flynn on the Portal. */
+function applyToDetail(d: MockDetail, op: Record<string, unknown>) {
+  if (op.op === 'close') d.closed = { t: T0 + 7_200_000, by: 'flynn' };
+  if (op.op === 'reopen') d.closed = null;
+  for (const [name, value] of Object.entries((op.set ?? {}) as Record<string, unknown>)) {
+    const f = d.fields.find((x) => x.name === name);
+    if (f) {
+      f.value = value;
+      f.prov = 'flynn';
+    } else {
+      d.fields.push({ name, type: Array.isArray(value) ? 'list' : 'text', value, prov: 'flynn' });
+    }
+    if (name === 'title' || name === 'subject') d.title = String(value);
+  }
+  for (const name of (op.unset ?? []) as string[]) d.fields = d.fields.filter((x) => x.name !== name);
+  d.v = `v:${Number(d.v.slice(2)) + 1}`;
+  d.updated = T0 + 7_200_000;
+}
+
 function json(route: Route, status: number, body: unknown) {
   return route.fulfill({
     status,
@@ -701,6 +734,8 @@ function clientData(s: string): { type: string; challenge: string; origin: strin
  * look at what was sent, or change who is signed in.
  */
 export async function mockApi(page: Page, state: MockState = newState()): Promise<MockState> {
+  /** Plans the ticket page made: their apply changes the item page's answer. */
+  const pagePlans = new Set<string>();
   page.on('request', (r) => {
     state.urls.push(r.url());
     const body = r.postData();
@@ -930,8 +965,10 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         return json(route, 200, { filters: state.smart.filters });
       case 'POST /command': {
         if (await deny()) return;
-        const env = body as unknown as { mode: string; ops?: Record<string, unknown>[]; plan_id?: string };
+        const env = body as unknown as { mode: string; ops?: Record<string, unknown>[]; plan_id?: string; reason?: string };
         state.commands.push(env as Record<string, unknown>);
+        // the ticket page (FT-542) pins to the item page's answer; every other screen to the index row
+        const fromPage = (env.reason ?? '').endsWith('on the ticket page');
         if (env.mode === 'plan') {
           if (state.planRefuse) return json(route, state.planRefuse.status, { error: state.planRefuse.error, problems: [] });
           const ops = env.ops ?? [];
@@ -948,19 +985,40 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
               continue;
             }
             const it = state.items.find((x) => x.id === op.id);
-            if (!it) return json(route, 404, { error: 'not_found' });
-            if (op.expected_version !== it.v) return json(route, 409, { error: 'conflict', problems: [] });
-            const set = op.set as Record<string, string>;
+            const d = fromPage ? detailOf(state, op.id) : undefined;
+            const have = fromPage ? d?.v : it?.v;
+            if (have === undefined) return json(route, 404, { error: 'not_found' });
+            if (op.expected_version !== have) return json(route, 409, { error: 'conflict', problems: [] });
+            if (op.op === 'close' || op.op === 'reopen') {
+              preview.push({ i, op: op.op, id: op.id });
+              continue;
+            }
+            const set = (op.set ?? {}) as Record<string, unknown>;
             preview.push({
               i,
               op: 'update',
-              id: it.id,
-              changes: Object.entries(set).map(([field, to]) => ({ field, from: (it as unknown as Record<string, unknown>)[field] ?? null, to })),
+              id: op.id,
+              changes: [
+                ...Object.entries(set).map(([field, to]) => ({ field, from: (it as unknown as Record<string, unknown> | undefined)?.[field] ?? null, to })),
+                ...((op.unset ?? []) as string[]).map((field) => ({ field, from: null, to: null })),
+              ],
             });
           }
           const id = `pl-${state.plans.size + 1}`;
           state.plans.set(id, ops);
+          if (fromPage) pagePlans.add(id);
           return json(route, 200, { ok: true, plan_id: id, expires_in_s: 900, digest: 'd', counts: { update: ops.length }, preview, warnings: [] });
+        }
+        // an apply with no plan: comments only (append-only, never versioned), as the server takes them
+        const inline = env.ops ?? [];
+        if (!env.plan_id && inline.length > 0 && inline.every((op) => op.op === 'comment')) {
+          for (const op of inline) {
+            const d = detailOf(state, op.id);
+            if (!d) return json(route, 404, { error: 'not_found' });
+            const list = (d.comments ??= []);
+            list.push({ no: list.length + 1, t: T0 + 7_200_000 + list.length * 60_000, by: 'flynn', prov: 'flynn', body: String(op.body) });
+          }
+          return json(route, 200, { ok: true, applied: inline.length, created: [], warnings: [], receipt: `rc-${state.receipts.size + 1}` });
         }
         const ops = state.plans.get(env.plan_id ?? '');
         if (!ops) return json(route, 404, { error: 'plan_not_found' });
@@ -999,9 +1057,11 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
             }
             continue;
           }
+          const d = pagePlans.has(env.plan_id ?? '') ? detailOf(state, op.id) : undefined;
+          if (d) applyToDetail(d, op);
           const it = state.items.find((x) => x.id === op.id);
           if (!it) continue;
-          for (const [field, to] of Object.entries(op.set as Record<string, string>)) {
+          for (const [field, to] of Object.entries((op.set ?? {}) as Record<string, string>)) {
             was.push({ id: it.id, field, was: (it as unknown as Record<string, unknown>)[field] });
             (it as unknown as Record<string, unknown>)[field] = to;
           }

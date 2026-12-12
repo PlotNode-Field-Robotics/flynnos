@@ -123,6 +123,15 @@ export interface ArticleView {
   versions: ArticleVersion[];
 }
 
+/** One comment on an item, oldest first. The text is plain, never HTML. */
+export interface ItemComment {
+  no: number;
+  t: number;
+  by: string;
+  prov: Prov;
+  body: string;
+}
+
 /** GET /api/v1/items/{id} */
 export interface ItemResponse {
   id: string;
@@ -140,6 +149,8 @@ export interface ItemResponse {
   /** Absent from an answer older than photo to fact (FT-292): no files. */
   attachments?: ItemAttachment[];
   history: ItemHistoryEntry[];
+  /** Absent from an answer older than the ticket editor (FT-542): none shown. */
+  comments?: ItemComment[];
   /** Only for a Codex article: the reader view. Its `fields` is empty. */
   article?: ArticleView;
 }
