@@ -39,6 +39,9 @@
   --needs-soft: rgb(255 181 71 / 0.14);
   --up-soft: rgb(61 220 151 / 0.14);
   --down-soft: rgb(255 92 108 / 0.14);
+  /* ticket status groups (FT-655): to do and in progress, beside needs (waiting) and up (done) */
+  --todo: #60a5fa;
+  --doing: #a78bfa;
 
   --on-live: #0e1014; /* text on a live-coloured button */
   --live-hover: #6ff0f3;
@@ -77,6 +80,8 @@
   --needs-soft: rgb(255 138 61 / 0.16);
   --up-soft: rgb(143 227 107 / 0.14);
   --down-soft: rgb(255 106 85 / 0.16);
+  --todo: #ffe0a3;
+  --doing: #ffc46b;
 
   --on-live: #0c0803;
   --live-hover: #fff0b3;
@@ -117,6 +122,8 @@
   --needs-soft: rgb(255 225 77 / 0.14);
   --up-soft: rgb(61 255 154 / 0.14);
   --down-soft: rgb(255 95 126 / 0.16);
+  --todo: #6fb2ff;
+  --doing: #b98cff;
 
   --on-live: #090912;
   --live-hover: #ff8de9;

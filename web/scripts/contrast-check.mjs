@@ -86,6 +86,8 @@ export function readThemes(css) {
 const SURFACES = ['--ink', '--ink-2', '--ink-3'];
 const TEXT = ['--text', '--text-dim', '--text-faint'];
 const MEANING = ['--live', '--needs', '--up', '--down'];
+// ticket status pills (FT-655): drawn as text on the surfaces
+const STATUS = ['--todo', '--doing'];
 const SOFT = { '--live': '--live-soft', '--needs': '--needs-soft', '--up': '--up-soft', '--down': '--down-soft' };
 
 /** Every pair for one theme: { name, ratio, min }. */
@@ -105,6 +107,7 @@ export function pairs(tokens) {
       const chip = over(get(SOFT[t]), bg);
       out.push({ name: `${t} text on ${SOFT[t]} over ${s}`, ratio: ratio(get(t), chip), min: 4.5 });
     }
+    for (const t of STATUS) out.push({ name: `${t} text on ${s}`, ratio: ratio(get(t), bg), min: 4.5 });
     // the focus ring and a selected control's outline must be seen against the surface
     out.push({ name: `focus ring (--live) against ${s}`, ratio: ratio(get('--live'), bg), min: 3 });
     // a selected control: text on the live tint

@@ -16,6 +16,7 @@
   import { registerGlobalActions } from './lib/globalActions';
   import { lightNow, paintChrome, refreshLight, startLight } from './lib/light.svelte';
   import { clearIndex, syncIndex } from './lib/localIndex.svelte';
+  import { splitItem } from './lib/ticketSplit.svelte';
   import { applyStart } from './lib/startPage.svelte';
   import { litKey } from './lib/menu';
   import { closeSheet, goTo, here, hrefFor, isApprovePath, isOpenView, linkClick, redirect, route, screenOf } from './lib/router.svelte';
@@ -63,8 +64,13 @@
 
   const open = $derived(isOpenView(route.view));
   const signedIn = $derived(status.auth === 'signed_in');
-  const screen = $derived(screenOf(route.view));
+  // A ticket's address on a wide screen draws the Tickets list with the ticket
+  // beside it (FT-656): the list screen stays mounted as rows are opened, so
+  // it keeps its scroll, filters and open groups.
+  const split = $derived(splitItem());
+  const screen = $derived(screenOf(split ? 'views' : route.view));
   const Page = $derived(screen ? pages[`./views/${screen.component}.svelte`] : undefined);
+  const pageKey = $derived(`${screen?.remount_on_show ? follow.moves : 0}:${shell.visit}:${split ? 'tickets' : litKey()}`);
 
   // Signed-out routing. Every screen except sign-in and enrol needs a session.
   // Signed out on any other path: remember the path, go to sign-in. Signed in
@@ -226,7 +232,7 @@
       {#if Page}
         <!-- a show, or Back or Forward across one, redraws the screens that read their address once;
              so does another menu entry on the same screen (Tickets, then Codex), by a click or Back and Forward -->
-        {#key `${screen?.remount_on_show ? follow.moves : 0}:${shell.visit}:${litKey()}`}<Page />{/key}
+        {#key pageKey}<Page />{/key}
       {:else}
         <div class="lost">
           <h1>Not found</h1>

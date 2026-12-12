@@ -7,9 +7,12 @@ import { mockApi, newState, PNG_HASH, ZIP_HASH } from './mockapi';
 // API is the mock in mockapi.ts (synthetic data); the real route and its
 // allowlist are tested in Rust (crates/flynnos-portal-api, crates/flynnosd).
 
+/** The item page itself: on a wide window a ticket opens beside the Tickets list (FT-656), in its own pane. */
+const itemArea = (page: Page) => ((page.viewportSize()?.width ?? 0) >= 1100 ? page.locator('[data-ticket-pane]') : page.getByRole('main'));
+
 test('an item address shows the fields as text, with the quiet provenance mark', async ({ page }) => {
   await openShell(page, '/i/FT-1');
-  const main = page.getByRole('main');
+  const main = itemArea(page);
   await expect(page.getByRole('heading', { level: 1, name: 'Change the synthetic generator oil' })).toBeVisible();
   await expect(page.getByTestId('item-id')).toHaveText('FT-1');
   // who made it, and from what kind of source: a short mark in the header strip, no banner
@@ -42,7 +45,7 @@ test('the history shows who, when and the kind of source for each change', async
 
 test('connected items are links to their own pages', async ({ page }) => {
   await openShell(page, '/i/FT-1');
-  const main = page.getByRole('main');
+  const main = itemArea(page);
   // the parent is also named on the dates line
   await expect(page.getByTestId('item-parent')).toHaveText('FT-9 Synthetic upkeep');
   await page.getByRole('tab', { name: 'Links 4' }).click();
@@ -141,7 +144,7 @@ test('an id that is not there says not found, plainly', async ({ page }) => {
 test('a failed read says so and invents nothing', async ({ page }) => {
   await openShell(page, '/i/FT-1', { itemFail: true });
   await expect(page.getByText('Cannot read this item right now')).toBeVisible();
-  await expect(page.getByRole('main')).not.toContainText('generator oil');
+  await expect(itemArea(page)).not.toContainText('generator oil');
 });
 
 test('signed out, an item address goes to sign-in and comes back after', async ({ page }) => {
@@ -173,7 +176,7 @@ test('Home digest rows link to the item page', async ({ page }) => {
 
 test('an AI-guessed field has a dotted underline and a link to Review; Flynn-written fields have none', async ({ page }) => {
   await openShell(page, '/i/FT-7');
-  const main = page.getByRole('main');
+  const main = itemArea(page);
   const guess = main.locator('[data-field="description"] [data-testid="ai-guess"]');
   await expect(guess).toHaveText('Rated 3000 W, model SYN-3000');
   await expect(main.locator('[data-field="description"]')).toHaveAttribute('data-prov', 'agent');
@@ -188,7 +191,7 @@ test('an AI-guessed field has a dotted underline and a link to Review; Flynn-wri
 
 test('a field with no label is drawn as unknown, never as Flynn\'s', async ({ page }) => {
   await openShell(page, '/i/FT-8');
-  const main = page.getByRole('main');
+  const main = itemArea(page);
   // null and absent labels are both unknown, and both are underlined
   await expect(main.locator('[data-field="description"] [data-testid="unknown-source"]')).toHaveText('Nobody can say who wrote this');
   await expect(main.locator('[data-field="status"] [data-testid="unknown-source"]')).toHaveText('todo');
@@ -210,7 +213,7 @@ test('an item with no guesses shows no guess note and no files', async ({ page }
 
 test('Read this for me is offered on photos and PDFs only, and marks the item through the API', async ({ page }) => {
   const state = await openShell(page, '/i/FT-7');
-  const main = page.getByRole('main');
+  const main = itemArea(page);
   await page.getByRole('tab', { name: 'Files 3' }).click();
   await expect(main.locator('[data-attachment="LK-1"]')).toContainText('plate.jpg');
   await expect(main.locator('[data-attachment="LK-1"]')).toContainText('Open, image/jpeg, 200.0 KB');
@@ -237,7 +240,7 @@ test('Read this for me is offered on photos and PDFs only, and marks the item th
 
 test('a refused or failed mark says so and shows nothing as marked', async ({ page }) => {
   const state = await openShell(page, '/i/FT-7', { readMeRefuse: { status: 422, error: 'nothing_to_read' } });
-  const main = page.getByRole('main');
+  const main = itemArea(page);
   await page.getByRole('tab', { name: 'Files 3' }).click();
   await main.locator('[data-attachment="LK-2"]').getByRole('button', { name: 'Read this for me' }).click();
   await expect(page.getByTestId('mark-note')).toContainText('Only a photo or a PDF can be read.');
@@ -270,7 +273,7 @@ const planned = (commands: Record<string, unknown>[]) =>
 
 test('a field is edited in place and saved as one pinned command', async ({ page }) => {
   const state = await openShell(page, '/i/FT-1');
-  const main = page.getByRole('main');
+  const main = itemArea(page);
   await expect(main.locator('[data-field="status"]')).toHaveText('open');
   await main.getByRole('button', { name: 'Edit Status' }).click();
   // the choices are the kind's statuses, from the registry
@@ -288,7 +291,7 @@ test('a field is edited in place and saved as one pinned command', async ({ page
 
 test('the title (a click on it) and the description are edited in place; the description is Markdown', async ({ page }) => {
   const state = await openShell(page, '/i/FT-1');
-  const main = page.getByRole('main');
+  const main = itemArea(page);
   await main.getByRole('heading', { level: 1 }).click();
   await main.getByRole('textbox', { name: 'Title' }).fill('Change the synthetic generator oil today');
   await main.getByRole('textbox', { name: 'Title' }).press('Enter');
@@ -307,7 +310,7 @@ test('the title (a click on it) and the description are edited in place; the des
 
 test('Cancel writes nothing, and a field nobody set is offered to add', async ({ page }) => {
   const state = await openShell(page, '/i/FT-2');
-  const main = page.getByRole('main');
+  const main = itemArea(page);
   await main.getByRole('heading', { level: 1 }).click();
   await main.getByRole('textbox', { name: 'Title' }).fill('something else');
   await main.getByRole('button', { name: 'Cancel' }).click();
@@ -325,7 +328,7 @@ test('Cancel writes nothing, and a field nobody set is offered to add', async ({
 
 test('a version conflict reloads the ticket, says so in one line and keeps what was typed', async ({ page }) => {
   const state = await openShell(page, '/i/FT-2');
-  const main = page.getByRole('main');
+  const main = itemArea(page);
   await expect(page.getByRole('heading', { level: 1, name: 'Replace the synthetic porch light' })).toBeVisible();
   // someone else changes the ticket after the page read it
   const d = state.detail['FT-2'] as { v: string; title: string; fields: { name: string; value: unknown }[] };
@@ -354,7 +357,7 @@ test('a version conflict reloads the ticket, says so in one line and keeps what 
 
 test('a refused save says so plainly and writes nothing', async ({ page }) => {
   const state = await openShell(page, '/i/FT-1', { planRefuse: { status: 422, error: 'invalid_argument' } });
-  const main = page.getByRole('main');
+  const main = itemArea(page);
   await main.getByRole('button', { name: 'Edit Tags' }).click();
   await main.getByRole('textbox', { name: 'Tags' }).fill('generator, oil');
   await main.getByRole('button', { name: 'Save', exact: true }).click();
@@ -367,7 +370,7 @@ test('a refused save says so plainly and writes nothing', async ({ page }) => {
 
 test('a comment is added through the command route and shown under the ticket', async ({ page }) => {
   const state = await openShell(page, '/i/FT-1');
-  const main = page.getByRole('main');
+  const main = itemArea(page);
   // the Activity tab holds the comments, oldest first, and the status changes as small lines
   await expect(page.getByTestId('comment')).toHaveCount(0);
   await expect(page.getByTestId('status-change')).toHaveCount(1);
@@ -389,7 +392,7 @@ test('a comment is added through the command route and shown under the ticket', 
 
 test('Close and Reopen each send one pinned command and show the result', async ({ page }) => {
   const state = await openShell(page, '/i/FT-2');
-  const main = page.getByRole('main');
+  const main = itemArea(page);
   const toggle = page.getByTestId('close-toggle');
   await expect(toggle).toHaveText('Close');
   await expect(page.getByTestId('closed-chip')).toHaveCount(0);

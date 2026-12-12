@@ -212,6 +212,11 @@ export interface MockItem {
   category?: string;
   priority?: string;
   parent?: string;
+  /** The Tickets list's own fields (FT-654), when a test gives them: labels, the lane and needs-you. */
+  category_label?: string;
+  area_label?: string;
+  lane?: string;
+  needs_you?: boolean;
 }
 
 export interface HomeMock {
@@ -1226,6 +1231,10 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
                 category: i.category,
                 priority: i.priority,
                 parent: i.parent,
+                category_label: i.category_label,
+                area_label: i.area_label,
+                lane: i.lane,
+                needs_you: i.needs_you,
               },
         );
         const next = all.length > size ? String(part[part.length - 1]!.n) : null;

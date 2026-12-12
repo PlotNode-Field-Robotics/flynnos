@@ -12,9 +12,17 @@
   let {
     open,
     categories,
+    labels = new Map(),
     onclose,
     oncreated,
-  }: { open: boolean; categories: string[]; onclose: () => void; oncreated: (id: string) => void } = $props();
+  }: {
+    open: boolean;
+    categories: string[];
+    /** The words for a category code (FT-655: labels, not codes); a code with none shows as itself. */
+    labels?: ReadonlyMap<string, string>;
+    onclose: () => void;
+    oncreated: (id: string) => void;
+  } = $props();
 
   let subject = $state('');
   let kind = $state('task');
@@ -89,7 +97,7 @@
       <select bind:value={category}>
         <option value="">Not set</option>
         {#each categories as c (c)}
-          <option value={c}>{c}</option>
+          <option value={c}>{labels.get(c) ?? c}</option>
         {/each}
       </select>
     </label>
