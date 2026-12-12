@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import type { Page } from '@playwright/test';
 import { expect, openShell, test } from './fixtures';
-import { mockApi, newState, PNG_HASH, ZIP_HASH } from './mockapi';
+import { mockApi, newRegistry, newState, PNG_HASH, ZIP_HASH } from './mockapi';
 
 // Portal stage 5: the item page at a stable address (/i/FT-1), read only. The
 // API is the mock in mockapi.ts (synthetic data); the real route and its
@@ -18,7 +18,7 @@ test('an item address shows the fields as text, with the quiet provenance mark',
   // who made it, and from what kind of source: a short mark in the header strip, no banner
   await expect(page.getByTestId('item-prov')).toHaveText('Agent · desk-a');
   await expect(page.getByTestId('item-prov')).toHaveAttribute('data-prov', 'agent');
-  await expect(main.locator('[data-field="status"]')).toHaveText('open');
+  await expect(main.locator('[data-field="status"]')).toHaveText('Open');
   await expect(main.locator('[data-field="tags"] .tag')).toHaveText(['generator', 'maintenance']);
   await expect(main.locator('[data-field="steps"]')).toContainText('[x] drain');
   await expect(main.locator('[data-field="steps"]')).toContainText('[ ] refill');
@@ -194,7 +194,7 @@ test('a field with no label is drawn as unknown, never as Flynn\'s', async ({ pa
   const main = itemArea(page);
   // null and absent labels are both unknown, and both are underlined
   await expect(main.locator('[data-field="description"] [data-testid="unknown-source"]')).toHaveText('Nobody can say who wrote this');
-  await expect(main.locator('[data-field="status"] [data-testid="unknown-source"]')).toHaveText('todo');
+  await expect(main.locator('[data-field="status"] [data-testid="unknown-source"]')).toHaveText('To do');
   await expect(main.locator('[data-testid="ai-guess"]')).toHaveCount(0);
   expect(await main.locator('[data-testid="unknown-source"]').first().evaluate((el) => getComputedStyle(el).textDecorationStyle)).toBe('dotted');
   await expect(page.getByTestId('guess-note')).toBeVisible();
@@ -274,16 +274,18 @@ const planned = (commands: Record<string, unknown>[]) =>
 test('a field is edited in place and saved as one pinned command', async ({ page }) => {
   const state = await openShell(page, '/i/FT-1');
   const main = itemArea(page);
-  await expect(main.locator('[data-field="status"]')).toHaveText('open');
+  await expect(main.locator('[data-field="status"]')).toHaveText('Open');
   await main.getByRole('button', { name: 'Edit Status' }).click();
   // the choices are the kind's statuses, from the registry
   const pick = main.getByRole('combobox', { name: 'Status' });
-  await expect(pick.locator('option')).toHaveText(['(none)', 'open', 'doing', 'done']);
-  await pick.selectOption('doing');
+  // shown as words, stored as codes; one empty choice
+  await expect(pick.locator('option')).toHaveText(['(not set)', 'Open', 'Doing', 'Done']);
   await noSidewaysScroll(page);
-  await main.getByRole('button', { name: 'Save', exact: true }).click();
+  // a pick list saves on the choice itself: no Save button (FT-662)
+  await expect(main.getByRole('button', { name: 'Save', exact: true })).toHaveCount(0);
+  await pick.selectOption('doing');
   await expect(page.getByTestId('save-note')).toHaveText('Saved.');
-  await expect(main.locator('[data-field="status"]')).toHaveText('doing');
+  await expect(main.locator('[data-field="status"]')).toHaveText('Doing');
   await expect(main.getByText('v:3', { exact: true })).toBeVisible();
   expect(planned(state.commands)).toEqual([{ op: 'update', id: 'FT-1', expected_version: 'v:2', set: { status: 'doing' } }]);
   expect(state.commands.filter((c) => c.mode === 'apply')).toHaveLength(1);
@@ -321,8 +323,7 @@ test('Cancel writes nothing, and a field nobody set is offered to add', async ({
   await page.getByTestId('add-fields').getByRole('button', { name: '＋ Add field' }).click();
   await page.getByTestId('add-fields').getByRole('button', { name: 'Add Status' }).click();
   await main.getByRole('combobox', { name: 'Status' }).selectOption('doing');
-  await main.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(main.locator('[data-field="status"]')).toHaveText('doing');
+  await expect(main.locator('[data-field="status"]')).toHaveText('Doing');
   await expect(page.getByTestId('add-fields')).toHaveCount(0);
 });
 
@@ -455,7 +456,7 @@ test('a question shows its choices and the AI pick; answering waits for the owne
 test('only set fields are shown: status a pill, priority a dot, tags chips, an agent guess underlined', async ({ page }) => {
   await openShell(page, '/i/FT-25');
   const fields = page.getByTestId('fields');
-  await expect(fields.locator('[data-field="status"]')).toHaveText('asked');
+  await expect(fields.locator('[data-field="status"]')).toHaveText('Asked');
   await expect(fields.locator('[data-field="status"]')).toHaveAttribute('data-tone', 'waiting');
   await expect(fields.locator('[data-field="priority"]')).toHaveAttribute('data-tone', 'high');
   await expect(fields.locator('[data-field="tags"] .tag')).toHaveText(['battery', 'synthetic']);
@@ -566,4 +567,243 @@ test('in a box of its own height the detail scrolls inside it with the comment b
   expect(c.y + c.height).toBeGreaterThan(d.y + d.height - 80);
   // the content scrolls inside the box, not the page
   expect(await detail.locator('.scroll').evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(true);
+});
+
+// FT-662..665: the ticket pane after Flynn's first use of it.
+
+/** The synthetic registry with a bug kind and a priority list that has its own "none" code. */
+function registryWithBug() {
+  const r = newRegistry();
+  const task = r.kinds.find((k) => k.name === 'task')!;
+  task.fields = [...task.fields, { name: 'priority', type: 'select', required: false, options: ['none', 'low', 'normal', 'high'] }];
+  r.kinds.push({
+    name: 'bug',
+    prefix: 'FT',
+    label: 'Bugs',
+    singular: 'bug',
+    accent: 'down',
+    default_view: 'table',
+    views: [],
+    fields: [
+      { name: 'subject', type: 'text', required: true },
+      { name: 'status', type: 'select', required: false, options: ['new', 'fixing', 'fixed'] },
+    ],
+  });
+  return r;
+}
+
+test('moving to another ticket starts clean: no note, editor, draft or closed state carried over', async ({ page }) => {
+  await openShell(page, '/i/FT-1');
+  const area = itemArea(page);
+  await expect(page.getByTestId('item-id')).toHaveText('FT-1');
+  await area.getByRole('textbox', { name: 'Add a comment' }).fill('A synthetic draft for FT-1 only');
+  await page.getByTestId('close-toggle').click();
+  await expect(page.getByTestId('save-note')).toHaveText('Closed.');
+  await expect(page.getByTestId('closed-chip')).toBeVisible();
+  // to FT-2 through a link inside the same page (in the split, the same pane)
+  await area.getByRole('tab', { name: /^Links/ }).click();
+  await area.locator('[data-rel="link"]').first().getByRole('link', { name: 'FT-2' }).click();
+  await expect(page.getByTestId('item-id')).toHaveText('FT-2');
+  await expect(page.getByTestId('closed-chip')).toHaveCount(0);
+  await expect(page.getByTestId('save-note')).toHaveCount(0);
+  await expect(page.getByTestId('close-toggle')).toHaveText('Close');
+  await expect(area.getByRole('tab', { name: /^Activity/ })).toHaveAttribute('aria-selected', 'true');
+  await expect(area.getByRole('textbox', { name: 'Add a comment' })).toHaveValue('');
+  // and back: FT-1 is closed (the server says so), with no stale note; Reopen works
+  await page.goBack();
+  await expect(page.getByTestId('item-id')).toHaveText('FT-1');
+  await expect(page.getByTestId('closed-chip')).toBeVisible();
+  await expect(page.getByTestId('save-note')).toHaveCount(0);
+  await page.getByTestId('close-toggle').click();
+  await expect(page.getByTestId('save-note')).toHaveText('Reopened.');
+  await expect(page.getByTestId('closed-chip')).toHaveCount(0);
+  await area.getByRole('tab', { name: /^Links/ }).click();
+  await area.locator('[data-rel="link"]').first().getByRole('link', { name: 'FT-2' }).click();
+  await expect(page.getByTestId('item-id')).toHaveText('FT-2');
+  await expect(page.getByTestId('save-note')).toHaveCount(0);
+  await expect(page.getByTestId('closed-chip')).toHaveCount(0);
+});
+
+test('an open editor does not follow Flynn to the next ticket', async ({ page }) => {
+  await openShell(page, '/i/FT-1');
+  const area = itemArea(page);
+  await area.getByRole('button', { name: 'Edit Tags' }).click();
+  await expect(area.getByRole('textbox', { name: 'Tags' })).toBeVisible();
+  await page.getByTestId('item-parent').click();
+  await expect(page).toHaveURL(/\/i\/FT-9$/);
+  await page.goBack();
+  await expect(page.getByTestId('item-id')).toHaveText('FT-1');
+  await expect(area.getByRole('textbox', { name: 'Tags' })).toHaveCount(0);
+});
+
+test('a change on the ticket shows on its list row too', async ({ page }) => {
+  await openShell(page, '/views?kind=task');
+  const split = (page.viewportSize()?.width ?? 0) >= 1100;
+  const row = page.locator('[data-ticket="FT-1"]');
+  await expect(row).toContainText('open');
+  await row.click();
+  await expect(page).toHaveURL(/\/i\/FT-1$/);
+  const area = itemArea(page);
+  await area.getByRole('button', { name: 'Edit Status' }).click();
+  await area.getByRole('combobox', { name: 'Status' }).selectOption('doing');
+  await expect(area.locator('[data-field="status"]')).toHaveText('Doing');
+  // in the split the row beside the pane changes at once; narrower, the list shows it on the way back
+  if (!split) await page.goBack();
+  await expect(row).toContainText('doing');
+});
+
+test('a success line goes away on its own; a refusal stays', async ({ page }) => {
+  await openShell(page, '/i/FT-1');
+  const area = itemArea(page);
+  await area.getByRole('textbox', { name: 'Add a comment' }).fill('Synthetic oil is in');
+  await area.getByRole('button', { name: 'Comment', exact: true }).click();
+  const note = page.getByTestId('save-note');
+  await expect(note).toHaveText('Comment added.');
+  await expect(note).toHaveCount(0, { timeout: 10_000 });
+});
+
+test('a refused save keeps its line until the next action', async ({ page }) => {
+  await openShell(page, '/i/FT-1', { planRefuse: { status: 422, error: 'invalid_argument' } });
+  const area = itemArea(page);
+  await area.getByRole('button', { name: 'Edit Tags' }).click();
+  await area.getByRole('textbox', { name: 'Tags' }).fill('generator, oil');
+  await area.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(page.getByTestId('save-note')).toHaveAttribute('data-state', 'failed');
+  await page.waitForTimeout(5000);
+  await expect(page.getByTestId('save-note')).toHaveAttribute('data-state', 'failed');
+});
+
+test('buttons are sized to their words; a finger gets 44 px', async ({ page }) => {
+  await openShell(page, '/i/FT-1');
+  const close = (await page.getByTestId('close-toggle').boundingBox())!;
+  const comment = (await itemArea(page).getByRole('button', { name: 'Comment', exact: true }).boundingBox())!;
+  if ((page.viewportSize()?.width ?? 0) >= 1100) {
+    expect(close.height).toBeLessThan(40);
+    expect(close.width).toBeLessThan(120);
+    expect(comment.height).toBeLessThan(40);
+  } else {
+    expect(close.height).toBeGreaterThanOrEqual(44);
+    expect(comment.height).toBeGreaterThanOrEqual(44);
+  }
+});
+
+test('the description is a card, and a ticket without one offers to add it', async ({ page }) => {
+  const state = await openShell(page, '/i/FT-2');
+  const area = itemArea(page);
+  const desc = page.getByTestId('description');
+  await expect(desc.getByRole('heading', { name: 'Description' })).toBeVisible();
+  expect(await desc.evaluate((el) => getComputedStyle(el).borderTopWidth)).toBe('1px');
+  expect(await desc.evaluate((el) => getComputedStyle(el).backgroundColor)).not.toBe('rgba(0, 0, 0, 0)');
+  // not hidden under Add field
+  await page.getByTestId('add-fields').getByRole('button', { name: '＋ Add field' }).click();
+  const menu = page.getByTestId('add-menu');
+  await expect(menu.getByRole('button')).toHaveText(['Status']);
+  // the menu reads as a menu: it floats on its own panel
+  expect(await menu.evaluate((el) => getComputedStyle(el).position)).toBe('absolute');
+  await page.keyboard.press('Escape');
+  await desc.getByRole('button', { name: 'Add a description' }).click();
+  await area.getByRole('textbox', { name: 'Description' }).fill('A **synthetic** note');
+  await area.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(desc.locator('[data-field="body"] strong')).toHaveText('synthetic');
+  expect(planned(state.commands)).toEqual([{ op: 'update', id: 'FT-2', expected_version: 'v:1', set: { body: 'A **synthetic** note' } }]);
+});
+
+test('on an epic with many children the tabs stay on screen on every tab', async ({ page }) => {
+  await openShell(page, '/i/FT-70');
+  await expect(page.getByTestId('item-id')).toHaveText('FT-70');
+  // a pane of its own height, as the desktop split gives it
+  await page.getByTestId('item-detail').evaluate((el) => {
+    const pane = document.createElement('div');
+    pane.style.cssText = 'height:420px;display:flex;flex-direction:column;';
+    el.parentElement!.insertBefore(pane, el);
+    pane.appendChild(el);
+  });
+  const tabs = page.getByRole('tablist', { name: 'Ticket sections' });
+  for (const name of [/^Links/, /^Files/, /^History/, /^Activity/, /^Links/]) {
+    await tabs.getByRole('tab', { name }).click();
+    const box = (await tabs.boundingBox())!;
+    expect(box.height).toBeGreaterThan(30);
+    await expect(tabs.getByRole('tab', { name: /^History/ })).toBeVisible();
+  }
+  await expect(page.getByRole('tabpanel').locator('[data-rel="child"]')).toHaveCount(30);
+});
+
+test('codes read as words: status, priority and kind; the category area has its space', async ({ page }) => {
+  await openShell(page, '/i/FT-25');
+  const fields = page.getByTestId('fields');
+  await expect(fields.locator('[data-field="status"]')).toHaveText('Asked');
+  await expect(fields.locator('[data-field="status"]')).toHaveAttribute('data-code', 'asked');
+  await expect(fields.locator('[data-field="priority"]')).toHaveText('High');
+  await expect(fields.locator('[data-field="kind"]')).toHaveText('Question');
+  await expect(fields.locator('[data-field="category"]')).toHaveText('Synthetic › Synthetic Power');
+});
+
+test('a list with its own none code offers one None, and saves on the choice', async ({ page }) => {
+  const state = await openShell(page, '/i/FT-1', { registry: registryWithBug() });
+  const area = itemArea(page);
+  await page.getByTestId('add-fields').getByRole('button', { name: '＋ Add field' }).click();
+  await page.getByTestId('add-menu').getByRole('button', { name: 'Add Priority' }).click();
+  const pick = area.getByRole('combobox', { name: 'Priority' });
+  await expect(pick.locator('option')).toHaveText(['None', 'Low', 'Normal', 'High']);
+  await pick.selectOption('high');
+  await expect(area.locator('[data-field="priority"]')).toHaveText('High');
+  expect(planned(state.commands).at(-1)).toEqual({ op: 'update', id: 'FT-1', expected_version: 'v:2', set: { priority: 'high' } });
+});
+
+test('Escape on a pick list cancels and writes nothing', async ({ page }) => {
+  const state = await openShell(page, '/i/FT-1');
+  const area = itemArea(page);
+  await area.getByRole('button', { name: 'Edit Status' }).click();
+  await area.getByRole('combobox', { name: 'Status' }).press('Escape');
+  await expect(area.getByRole('combobox', { name: 'Status' })).toHaveCount(0);
+  expect(state.commands).toHaveLength(0);
+});
+
+test('the kind is a field: picked from the ticket kinds and saved as one pinned update', async ({ page }) => {
+  const state = await openShell(page, '/i/FT-26', { registry: registryWithBug() });
+  const area = itemArea(page);
+  const cell = page.getByTestId('kind-cell');
+  await expect(cell.locator('[data-field="kind"]')).toHaveText('Task');
+  await cell.getByRole('button', { name: 'Edit Kind' }).click();
+  const pick = cell.getByRole('combobox', { name: 'Kind' });
+  // the kinds with the ticket's own prefix, as words; no empty choice
+  await expect(pick.locator('option')).toHaveText(['Task', 'Epic', 'Bug']);
+  await pick.selectOption('bug');
+  // the server moves a status the new kind lacks; the page says so plainly
+  await expect(cell.getByTestId('save-note')).toHaveText('Saved. Status is now New: a bug has no Doing.');
+  await expect(cell.locator('[data-field="kind"]')).toHaveText('Bug');
+  await expect(area.locator('[data-field="status"]')).toHaveText('New');
+  expect(planned(state.commands)).toEqual([{ op: 'update', id: 'FT-26', expected_version: 'v:2', set: { kind: 'bug' } }]);
+});
+
+test('a kind change the server refuses shows its own words and writes nothing', async ({ page }) => {
+  const state = await openShell(page, '/i/FT-1', { registry: registryWithBug() });
+  const cell = page.getByTestId('kind-cell');
+  await cell.getByRole('button', { name: 'Edit Kind' }).click();
+  await cell.getByRole('combobox', { name: 'Kind' }).selectOption('bug');
+  const note = cell.getByTestId('save-note');
+  await expect(note).toHaveAttribute('data-state', 'failed');
+  await expect(note).toHaveText('The server refused it: child FT-3 is a task, which cannot sit under a bug; move it first. Nothing was saved.');
+  expect(state.commands.filter((c) => c.mode === 'apply')).toHaveLength(0);
+});
+
+test('History is the whole trail: changes and comments, newest first, with who and when', async ({ page }) => {
+  await openShell(page, '/i/FT-25');
+  const area = itemArea(page);
+  await area.getByRole('tab', { name: 'History 4' }).click();
+  const rows = area.getByTestId('history-row');
+  await expect(rows).toHaveCount(4);
+  await expect(rows.nth(0)).toContainText('Changed: status');
+  await expect(rows.nth(0)).toContainText('Agent, claude');
+  await expect(rows.nth(1)).toHaveAttribute('data-what', 'comment');
+  await expect(rows.nth(1)).toContainText('Comment added');
+  await expect(rows.nth(1)).toContainText('Read the synthetic packs again.');
+  await expect(rows.nth(2)).toHaveAttribute('data-prov', 'flynn');
+  await expect(rows.nth(2)).toContainText('Flynn');
+  await expect(rows.nth(3)).toContainText('Created');
+  // a comment added here joins the trail at the top
+  await area.getByRole('textbox', { name: 'Add a comment' }).fill('Synthetic follow-up');
+  await area.getByRole('button', { name: 'Comment', exact: true }).click();
+  await expect(rows).toHaveCount(5);
+  await expect(rows.nth(0)).toContainText('Synthetic follow-up');
 });

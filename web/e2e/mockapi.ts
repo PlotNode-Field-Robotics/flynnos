@@ -733,6 +733,23 @@ export function newState(over: Partial<MockState> = {}): MockState {
         links: [],
         history: [],
       },
+      // an epic with many children (FT-663): its Links tab is taller than the pane
+      'FT-70': {
+        id: 'FT-70',
+        kind: 'epic',
+        v: 'v:1',
+        title: 'Synthetic epic with many parts',
+        created: T0,
+        updated: T0,
+        closed: null,
+        provenance: { by: 'flynn', prov: 'flynn' },
+        fields: [{ name: 'title', type: 'text', value: 'Synthetic epic with many parts', prov: 'flynn' }],
+        parent: null,
+        children: Array.from({ length: 30 }, (_, k) => ({ id: `FT-${71 + k}`, kind: 'task', title: `Synthetic part ${k + 1}` })),
+        links: [],
+        attachments: [],
+        history: [],
+      },
     },
     itemFail: false,
     readMeLog: [],
@@ -761,6 +778,8 @@ export function newState(over: Partial<MockState> = {}): MockState {
 
 /** The part of an item page answer the mock's command route changes (FT-542). */
 export interface MockDetail {
+  kind?: string;
+  children?: { id: string; kind: string; title: string | null }[];
   v: string;
   title: string | null;
   updated: number;
@@ -774,10 +793,27 @@ function detailOf(state: MockState, id: unknown): MockDetail | undefined {
 }
 
 /** Apply one update, close or reopen to an item page answer, as Flynn on the Portal. */
-function applyToDetail(d: MockDetail, op: Record<string, unknown>) {
+/** The status choices a kind has in the mock's registry (none when it lists none). */
+function statusesOf(registry: unknown, kind: string): string[] {
+  const kinds = (registry as { kinds?: { name: string; fields: { name: string; options?: string[] }[] }[] } | null)?.kinds ?? [];
+  return kinds.find((k) => k.name === kind)?.fields.find((f) => f.name === 'status')?.options ?? [];
+}
+
+function applyToDetail(d: MockDetail, op: Record<string, unknown>, registry: unknown) {
   if (op.op === 'close') d.closed = { t: T0 + 7_200_000, by: 'flynn' };
   if (op.op === 'reopen') d.closed = null;
   for (const [name, value] of Object.entries((op.set ?? {}) as Record<string, unknown>)) {
+    if (name === 'kind') {
+      // as the server does: a status the new kind does not have moves to its first one
+      d.kind = String(value);
+      const opts = statusesOf(registry, d.kind);
+      const st = d.fields.find((x) => x.name === 'status');
+      if (st && opts.length > 0 && !opts.includes(String(st.value))) {
+        st.value = opts[0];
+        st.prov = 'flynn';
+      }
+      continue;
+    }
     const f = d.fields.find((x) => x.name === name);
     if (f) {
       f.value = value;
@@ -1072,6 +1108,15 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
               continue;
             }
             const set = (op.set ?? {}) as Record<string, unknown>;
+            // a kind change the server cannot make: children only an epic can hold (its words, as it says them)
+            const kid = d?.children?.[0];
+            if (typeof set.kind === 'string' && set.kind !== 'epic' && kid) {
+              return json(route, 422, {
+                error: 'invalid_argument',
+                message: '1 problem(s); nothing was written',
+                problems: [{ path: `/ops/${i}/set/kind`, code: 'invalid_argument', message: `child ${kid.id} is a ${kid.kind}, which cannot sit under a ${set.kind}; move it first` }],
+              });
+            }
             preview.push({
               i,
               op: 'update',
@@ -1136,7 +1181,7 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
             continue;
           }
           const d = pagePlans.has(env.plan_id ?? '') ? detailOf(state, op.id) : undefined;
-          if (d) applyToDetail(d, op);
+          if (d) applyToDetail(d, op, state.registry);
           const it = state.items.find((x) => x.id === op.id);
           if (!it) continue;
           for (const [field, to] of Object.entries((op.set ?? {}) as Record<string, string>)) {

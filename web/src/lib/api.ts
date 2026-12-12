@@ -12,6 +12,8 @@ export class ApiFailure extends Error {
     readonly code: string,
     /** The server's own plain sentence, when it sent one. */
     readonly detail: string = '',
+    /** The message of each problem the server listed (a refused plan), plain text. */
+    readonly problems: string[] = [],
   ) {
     super(`${status} ${code}`);
   }
@@ -32,6 +34,7 @@ export function setSignedOutHandler(f: (() => void) | undefined) {
 async function failure(res: Response): Promise<ApiFailure> {
   let code = 'error';
   let detail = '';
+  const problems: string[] = [];
   try {
     const body: unknown = await res.json();
     if (body && typeof body === 'object' && 'error' in body && typeof body.error === 'string') {
@@ -40,11 +43,16 @@ async function failure(res: Response): Promise<ApiFailure> {
     if (body && typeof body === 'object' && 'message' in body && typeof body.message === 'string') {
       detail = body.message.slice(0, 400);
     }
+    if (body && typeof body === 'object' && 'problems' in body && Array.isArray(body.problems)) {
+      for (const p of body.problems.slice(0, 5) as unknown[]) {
+        if (p && typeof p === 'object' && 'message' in p && typeof p.message === 'string' && p.message) problems.push(p.message.slice(0, 300));
+      }
+    }
   } catch {
     // not JSON: the status is all there is
   }
   if (res.status === 401 && code === 'sign_in_required') onSignedOut?.();
-  return new ApiFailure(res.status, code, detail);
+  return new ApiFailure(res.status, code, detail, problems);
 }
 
 /** A GET under /api/v1. Same origin only: the CSP's connect-src is 'self'. */
