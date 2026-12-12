@@ -359,8 +359,8 @@ test('a version conflict reloads the ticket, says so in one line and keeps what 
 test('a refused save says so plainly and writes nothing', async ({ page }) => {
   const state = await openShell(page, '/i/FT-1', { planRefuse: { status: 422, error: 'invalid_argument' } });
   const main = itemArea(page);
-  await main.getByRole('textbox', { name: 'Add a tag' }).fill('oil');
-  await main.getByRole('textbox', { name: 'Add a tag' }).press('Enter');
+  await main.getByLabel('Add a tag', { exact: true }).fill('oil');
+  await main.getByLabel('Add a tag', { exact: true }).press('Enter');
   await expect(page.getByTestId('save-note')).toHaveAttribute('data-state', 'failed');
   await expect(page.getByTestId('save-note')).toContainText('Nothing was saved.');
   expect(state.commands.filter((c) => c.mode === 'apply')).toHaveLength(0);
@@ -631,7 +631,7 @@ test('an open editor does not follow Flynn to the next ticket', async ({ page })
   await openShell(page, '/i/FT-1');
   const area = itemArea(page);
   // a half-typed tag (not added: no Enter or comma) stays with its ticket too
-  await area.getByRole('textbox', { name: 'Add a tag' }).fill('half-typed');
+  await area.getByLabel('Add a tag', { exact: true }).fill('half-typed');
   await area.getByRole('heading', { level: 1 }).click();
   await expect(area.getByRole('textbox', { name: 'Title' })).toBeVisible();
   await page.getByTestId('item-parent').click();
@@ -639,7 +639,7 @@ test('an open editor does not follow Flynn to the next ticket', async ({ page })
   await page.goBack();
   await expect(page.getByTestId('item-id')).toHaveText('FT-1');
   await expect(area.getByRole('textbox', { name: 'Title' })).toHaveCount(0);
-  await expect(area.getByRole('textbox', { name: 'Add a tag' })).toHaveValue('');
+  await expect(area.getByLabel('Add a tag', { exact: true })).toHaveValue('');
 });
 
 test('a change on the ticket shows on its list row too', async ({ page }) => {
@@ -852,8 +852,9 @@ test('tags are chips: ✕ removes one, Enter or a comma adds one, existing tags 
   await expect(chips).toHaveText(['ui-test']);
   expect(planned(state.commands).at(-1)!.set).toEqual({ tags: ['ui-test'] });
   expect(planned(state.commands).at(-1)!.expected_version).toBe('v:6');
-  // Enter adds; the word is made a tag (lower case)
-  const box = area.getByRole('textbox', { name: 'Add a tag' });
+  // Enter adds; the word is made a tag (lower case). Found by its label: with
+  // suggestions (a datalist) the box's role is combobox, without them textbox
+  const box = area.getByLabel('Add a tag', { exact: true });
   await box.fill('Wiring');
   await box.press('Enter');
   await expect(chips).toHaveText(['ui-test', 'wiring']);
