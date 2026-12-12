@@ -217,8 +217,10 @@ export interface MockItem {
   area_label?: string;
   lane?: string;
   needs_you?: boolean;
-  /** A due day (`2026-12-13`), for the Tickets timeline (FT-668). */
+  /** The due, start and planned days (`2026-12-13`), for the list and the Tickets timeline (FT-668, FT-674). */
   due?: string;
+  start?: string;
+  planned?: string;
 }
 
 export interface HomeMock {
@@ -1389,6 +1391,8 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
                 lane: i.lane,
                 needs_you: i.needs_you,
                 due: i.due,
+                start: i.start,
+                planned: i.planned,
               },
         );
         const next = all.length > size ? String(part[part.length - 1]!.n) : null;

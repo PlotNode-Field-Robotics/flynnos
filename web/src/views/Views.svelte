@@ -96,6 +96,7 @@
     areaOf,
     clockText,
     dueOf,
+    dueSoon,
     dueText,
     groupByParent,
     isLane,
@@ -1200,7 +1201,7 @@
             <Empty title="Nothing matches" why={`No ticket fits the words and filters above${hideFlynnos ? ' (FlynnOS tickets are hidden)' : ''}.`} />
             {#if tNarrowed}<div><button class="btn" type="button" onclick={clearTickets}>Clear the filters</button></div>{/if}
           {:else if layout === 'table'}
-            <TicketTable rows={tSorted} sort={tSort} onsort={sortTable} {epicTitle} {openId} fill={split} />
+            <TicketTable rows={tSorted} sort={tSort} onsort={sortTable} {epicTitle} {openId} fill={split} {today} />
           {:else if layout === 'timeline'}
             <TicketTimeline rows={tRows} {today} by={tlBy} onby={(b) => (tlBy = b)} {openId} />
           {:else if layout === 'board'}
@@ -1386,7 +1387,9 @@
     </span>
     <span class="end">
       {#if i.priority && i.priority !== 'none'}<span class="pr p-{i.priority}">{i.priority}</span>{/if}
-      {#if due}<span class="due">due {dueText(due)}</span>{/if}
+      {#if due}<span class="due" class:soon={group !== 'done' && group !== 'canceled' && dueSoon(due, today)} data-due={due}
+          >due {dueText(due)}</span
+        >{/if}
     </span>
   </a>
 {/snippet}
@@ -1641,12 +1644,12 @@
     white-space: nowrap;
   }
 
+  /* desktop: the pills wrap to a second line rather than cut the last one off (FT-674) */
   .lanes {
     display: flex;
+    flex-wrap: wrap;
     gap: 6px;
     padding: 0 var(--sp-4) 10px;
-    overflow-x: auto;
-    scrollbar-width: none;
   }
 
   .lane {
@@ -2137,7 +2140,13 @@
     color: var(--text-faint);
   }
 
+  /* a due date is quiet until it is close: amber when overdue or within three days */
   .due {
+    color: var(--text-faint);
+    font-family: var(--font-mono);
+  }
+
+  .due.soon {
     color: var(--needs);
   }
 
@@ -2221,6 +2230,15 @@
   @media (max-width: 1099px) {
     .list {
       padding-bottom: calc(56px + var(--sp-5));
+    }
+
+    /* phone: one line that scrolls sideways, fading at the right edge to say there is more */
+    .lanes {
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      scrollbar-width: none;
+      padding-right: 28px;
+      mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
     }
   }
 

@@ -206,6 +206,22 @@ test('the lane pills count from the data and narrow the same list', async ({ pag
   await expect.poll(() => shown(page)).toHaveLength(5);
 });
 
+test('the lane pills all fit beside the open ticket on a wide window: they wrap, none is cut off', async ({ page }) => {
+  await open(page);
+  if (!wide(page)) return;
+  await page.locator('[data-ticket="FT-11"]').click();
+  await expect(page.locator('[data-ticket-pane]')).toBeVisible();
+  const box = await page.locator('[data-lanes]').evaluate((e) => {
+    const r = e.getBoundingClientRect();
+    return { right: r.right, sw: e.scrollWidth, cw: e.clientWidth };
+  });
+  const rights = await page.locator('[data-lanes] button').evaluateAll((els) => els.map((e) => e.getBoundingClientRect().right));
+  expect(rights.length).toBe(6);
+  for (const r of rights) expect(r).toBeLessThanOrEqual(box.right + 0.5);
+  expect(box.sw).toBeLessThanOrEqual(box.cw + 1);
+  await expect(page.locator('[data-lanes] [data-lane="ideas"]')).toBeInViewport({ ratio: 1 });
+});
+
 test('tickets that need Flynn are pinned on top in amber and not repeated in their epic', async ({ page }) => {
   await openShell(page, '/views?kind=task', {
     items: [
@@ -382,6 +398,48 @@ test('Timeline: dated tickets on weeks with a Today line, the rest under No date
   await tl.getByRole('radio', { name: 'Due date' }).click();
   await expect(tl.locator('[data-timeline-empty]')).toContainText('No dates to place');
   await expect.poll(() => shown(page)).toEqual(['FT-33']);
+});
+
+test('a row shows its due date, amber only when it is past or within three days', async ({ page }) => {
+  const soon = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
+  await openShell(page, '/views?kind=task', {
+    items: [
+      row(51, 'task', 'Synthetic task due soon', { status: 'todo', due: soon }),
+      row(52, 'task', 'Synthetic task due later', { status: 'todo', due: '2099-06-15' }),
+      row(53, 'task', 'Synthetic task overdue', { status: 'todo', due: '2026-01-05' }),
+      row(54, 'task', 'Synthetic task with no date', { status: 'todo' }),
+    ],
+    head: 60,
+  });
+  await expect.poll(() => shown(page)).toHaveLength(4);
+  const due = (id: string) => page.locator(`[data-ticket="${id}"] .due`);
+  await expect(due('FT-52')).toHaveText('due Jun 15');
+  await expect(due('FT-52')).not.toHaveClass(/soon/);
+  await expect(due('FT-51')).toHaveClass(/soon/);
+  await expect(due('FT-53')).toHaveText('due Jan 5');
+  await expect(due('FT-53')).toHaveClass(/soon/);
+  await expect(due('FT-54')).toHaveCount(0);
+  // the Table's Due column shows the same days
+  await pickLayout(page, 'Table');
+  const table = page.getByRole('table', { name: 'Tickets, table' });
+  await expect(table.locator('td.c-due[data-due="2099-06-15"]')).toHaveText('Jun 15');
+  await expect(table.locator('td.c-due[data-due="2026-01-05"]')).toHaveClass(/soon/);
+});
+
+test('Timeline places a ticket by its planned or start date when it has no due date', async ({ page }) => {
+  await openShell(page, '/views?kind=task&layout=timeline', {
+    items: [
+      row(61, 'task', 'Synthetic planned task', { status: 'todo', planned: '2026-02-04' }),
+      row(62, 'task', 'Synthetic started task', { status: 'todo', start: '2026-02-11' }),
+      row(63, 'task', 'Synthetic undated task', { status: 'todo' }),
+    ],
+    head: 70,
+  });
+  const tl = page.locator('[data-ticket-timeline]');
+  await expect(tl.locator('[data-week="2026-02-02"] [data-ticket]')).toHaveText(/FT-61/);
+  await expect(tl.locator('[data-week="2026-02-09"] [data-ticket]')).toHaveText(/FT-62/);
+  await expect(tl.locator('[data-timeline-nodate] [data-ticket]')).toHaveText(/FT-63/);
+  await expect(tl.locator('[data-timeline-note]')).toHaveText('2 of 3 with a date');
 });
 
 test('Board: one column per status group, Done only when the Status filter has it, a move changes the status', async ({ page }) => {
@@ -565,15 +623,19 @@ test('on a phone New is a round button bottom right that opens the form; the hea
   }
 });
 
-test('on a phone the lane pills stay on one row that scrolls on its own; the page never scrolls sideways', async ({ page }) => {
+test('on a phone the lane pills stay on one row that scrolls on its own, fading at the edge; the page never scrolls sideways', async ({ page }) => {
   await open(page);
   if (await desktopUnchanged(page)) return;
   await expect.poll(() => shown(page)).toHaveLength(3);
   const tops = await page.locator('[data-lanes] button').evaluateAll((els) => els.map((e) => Math.round(e.getBoundingClientRect().top)));
   expect(tops.length).toBe(6);
   expect(new Set(tops).size).toBe(1);
-  const lanes = await page.locator('[data-lanes]').evaluate((e) => ({ sw: e.scrollWidth, cw: e.clientWidth, ox: getComputedStyle(e).overflowX }));
+  const lanes = await page.locator('[data-lanes]').evaluate((e) => {
+    const cs = getComputedStyle(e);
+    return { sw: e.scrollWidth, cw: e.clientWidth, ox: cs.overflowX, mask: cs.maskImage || cs.getPropertyValue('-webkit-mask-image') };
+  });
   expect(lanes.ox).toBe('auto');
+  expect(lanes.mask).toContain('gradient');
   expect(lanes.sw).toBeGreaterThanOrEqual(lanes.cw);
   const sideways = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
   expect(sideways).toBeLessThanOrEqual(1);
