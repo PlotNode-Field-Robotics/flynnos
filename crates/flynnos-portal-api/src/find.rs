@@ -45,7 +45,7 @@
 //! id, so the Tickets list can group by project; `category_label` and
 //! `area_label` are the display labels of the category records for the
 //! category and, for a second-level one, its area; `lane` is the ticket lane
-//! the server works out; `needs_you` is `true` only when the ticket waits on
+//! the server works out; `needs_you` is `true` only when an open ticket waits on
 //! the owner, and the free text of `waiting_on` is never sent), or
 //! `{"id","gone":true}` for an item voided since `since`. Only those fields
 //! are ever sent, whatever the item holds. A field a kind marks sensitive is
@@ -167,7 +167,7 @@ pub struct IndexRow {
     /// `blocked_waiting`, `ideas`, `todo`, `in_progress`, `done`); tickets only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lane: Option<String>,
-    /// True when the ticket waits on the owner (`waiting_on = owner`); the
+    /// True when an open ticket waits on the owner (`waiting_on = owner`, lane `needs_flynn`); the
     /// free text of `waiting_on` is never sent.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub needs_you: bool,

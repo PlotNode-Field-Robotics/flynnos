@@ -261,7 +261,9 @@ pub fn row_in(
     let plain = |f: &str| spec.field(f).is_none_or(|f| !is_sensitive(&f.ty));
     if plain("status") && plain("waiting_on") {
         row.lane = lane_of(v, it).map(str::to_owned);
-        row.needs_you = row.lane.is_some()
+        // only an open ticket in the needs_flynn lane: a closed one that still
+        // says waiting_on = owner does not need him
+        row.needs_you = row.lane.as_deref() == Some("needs_flynn")
             && plain_str(spec, it, "waiting_on").is_some_and(|w| w.trim() == "owner");
     }
     row
@@ -271,6 +273,8 @@ pub fn row_in(
 /// change: tickets whose lane may have moved because a `blocks` link into
 /// them was added or removed, or a blocker of theirs changed; and the codes
 /// of category records that changed (their tickets' labels may have).
+/// Only the record's current code is known, so tickets still filed under a
+/// renamed code are not re-sent until the next full sync (rare; accepted).
 fn touched_since(v: &View, since: u64) -> (BTreeSet<u64>, BTreeSet<String>) {
     let mut ids = BTreeSet::new();
     for rec in v.links.records().filter(|r| r.ty == "blocks") {
@@ -702,6 +706,22 @@ mod tests {
         assert_eq!(jc["lane"], "needs_flynn");
         assert_eq!(jc["category_label"], "Home Assistant");
         assert_eq!(jc["area_label"], "FlynnOS");
+        // a closed ticket that still says waiting_on = owner is done, not needs-you
+        let d = put(
+            &mut v,
+            "FT",
+            4,
+            "task",
+            json!({"subject": "d", "status": "waiting", "waiting_on": "owner"}),
+        );
+        v.items.get_mut(&d).unwrap().closed = Some(flynnos_items::model::Closed {
+            resolution: Some("done".into()),
+            t: 25,
+            agent: "flynn".into(),
+        });
+        let rd = row_in(&v, Some(task), &labels, d, &v.items[&d]);
+        assert_eq!(rd.lane.as_deref(), Some("done"));
+        assert!(!rd.needs_you);
         // a non-ticket kind gets no lane
         assert_eq!(
             row_in(&v, Some(&spec()), &labels, a, &v.items[&a]).lane,
