@@ -86,6 +86,53 @@ test('an .md file is added on the Files tab, read in place and removed', async (
   await expect(page.getByRole('tabpanel')).toContainText('No files.');
 });
 
+test('a table in an .md file is drawn as a table; a wide one scrolls inside its own box', async ({ page }) => {
+  await filesTab(page);
+  const wide = Array.from({ length: 12 }, (_, i) => `column${i}`);
+  const md = [
+    'Cells:',
+    '| Part | Count | Note |',
+    '|:---|---:|:---:|',
+    '| **Cell** | 4 | a \\| b |',
+    '| Wire | 12 | one<br>two <b>x</b> |',
+    '| Short |',
+    'After the table.',
+    '',
+    'a | b is only words',
+    '',
+    `| ${wide.join(' | ')} |`,
+    `|${wide.map(() => '---').join('|')}|`,
+    `| ${wide.join(' | ')} |`,
+    '',
+    '```',
+    '| not | a table |',
+    '|---|---|',
+    '```',
+    '',
+  ].join('\n');
+  await page.getByTestId('file-input').setInputFiles(textFile('tables.md', md));
+  await page.getByRole('button', { name: 'Read tables.md' }).click();
+  const text = page.getByTestId('file-text');
+  await expect(text.locator('table')).toHaveCount(2);
+  const table = text.locator('table').first();
+  await expect(table.locator('th')).toHaveText(['Part', 'Count', 'Note']);
+  await expect(table.locator('tbody tr')).toHaveCount(3);
+  await expect(table.locator('tbody tr').nth(0).locator('td')).toHaveText(['Cell', '4', 'a | b']);
+  await expect(table.locator('strong')).toHaveText('Cell');
+  await expect(table.locator('tbody tr').nth(2).locator('td')).toHaveText(['Short', '', '']);
+  await expect(table.locator('td').nth(1)).toHaveCSS('text-align', 'right');
+  await expect(table.locator('td').nth(2)).toHaveCSS('text-align', 'center');
+  // <br> is a new line; any other markup stays words
+  await expect(table.locator('br')).toHaveCount(1);
+  await expect(table).toContainText('<b>x</b>');
+  await expect(text.locator('p').filter({ hasText: 'After the table.' })).toBeVisible();
+  await expect(text.locator('p').filter({ hasText: 'a | b is only words' })).toBeVisible();
+  await expect(text.locator('pre')).toContainText('| not | a table |');
+  const box = text.getByRole('region', { name: 'Table' }).nth(1);
+  expect(await box.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(true);
+  await noSidewaysScroll(page);
+});
+
 test('files dropped on the ticket are added from any tab; markup is never offered to read', async ({ page }) => {
   await openShell(page, '/i/FT-2');
   await expect(page.getByTestId('item-id')).toHaveText('FT-2');
