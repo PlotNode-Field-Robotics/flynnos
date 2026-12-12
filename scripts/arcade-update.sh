@@ -214,7 +214,41 @@ bad_build() { # $1 = short sha, rest = why. Never try this build again by itself
 cleanup_leftovers() { for b in $BINS; do sudo rm -f "$BIN_DIR/.$b.new"; done; }
 cleanup_leftovers # from an earlier interrupted run
 
-fetch() { curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL -o "$1" "$2"; }
+# A download retries inside the run (3 tries, backoff, 60 s at most) on any
+# error, then tells a network failure (curl: DNS, connect, TLS, timeout, reset;
+# HTTP 5xx or 429) from a real one (a 404, say). Unattended, a network failure
+# is not a failed run: it writes one journal line and exits 0, and the next
+# timer run tries again; only NET_FAIL_MAX in a row (6 = about half an hour)
+# fail the unit, so the owner hears about a network that stays down.
+NET_FAIL_MAX=${NET_FAIL_MAX:-30}
+NET_FAILS="$STATE_DIR/arcade-netfail"
+fetch() {
+  code=$(curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
+    --connect-timeout 15 --max-time 300 --retry 3 --retry-all-errors --retry-max-time 60 \
+    -w '%{http_code}' -o "$1" "$2") && return 0
+  rc=$?
+  code=${code:-000}
+  case "$rc" in
+    6 | 7 | 18 | 28 | 35 | 52 | 55 | 56) net_down "curl exit $rc" ;;
+    22) case "$code" in 429 | 5??) net_down "HTTP $code" ;; esac ;;
+  esac
+  die "download failed (curl exit $rc, HTTP $code): $2"
+}
+net_ok() { [ ! -e "$NET_FAILS" ] || sudo rm -f "$NET_FAILS"; } # the run got as far as it needed to
+net_down() { # $1 = why. Unattended: count it, and only fail after NET_FAIL_MAX in a row.
+  [ "$AUTO" = 1 ] || die "network unreachable ($1)"
+  n=0
+  if [ -r "$NET_FAILS" ]; then read -r n < "$NET_FAILS" || true; fi
+  case "$n" in '' | *[!0-9]*) n=0 ;; esac
+  n=$((n + 1))
+  if [ "$n" -ge "$NET_FAIL_MAX" ]; then
+    die "network unreachable for $n runs in a row ($1)"
+  fi
+  printf '%s\n' "$n" | sudo tee "$NET_FAILS" > /dev/null || die "cannot write $NET_FAILS"
+  # not journal(): that would keep this run's output as $LOG and overwrite the last real one
+  printf 'flynnos-update: network unreachable (%s), will try next timer run (%s of %s before an alert)\n' "$1" "$n" "$NET_FAIL_MAX" >&3
+  exit 0
+}
 
 wait_for() { # $@ = a command that succeeds when the service is right
   i=0
@@ -269,10 +303,12 @@ build_sha=${topdir#flynnos-aarch64-linux-}
 # The cheap check: the few bytes of SHA256SUMS say whether there is anything to do.
 if [ "$FORCE" != 1 ]; then
   if [ "$build_sha" = "$old_sha" ]; then
+    net_ok
     [ "$AUTO" = 1 ] || say "Already up to date ($build_sha). FORCE=1 reinstalls."
     exit 0
   fi
   if is_failed "$build_sha"; then
+    net_ok
     [ "$AUTO" != 1 ] || exit 0
     die "build $build_sha failed or was rolled back before (see $FAILED); FORCE=1 tries it again"
   fi
@@ -289,6 +325,7 @@ if [ "$AUTO" = 1 ]; then
 fi
 
 fetch "$work/$tarball" "$BASE/$tarball"
+net_ok
 
 say "Verifying checksum"
 if ! (cd "$work" && sha256sum -c SHA256SUMS); then

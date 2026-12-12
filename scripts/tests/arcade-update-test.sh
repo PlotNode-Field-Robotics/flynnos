@@ -17,6 +17,8 @@ mkdir -p "$w/stub" "$w/rel" "$w/state" "$w/bin" "$w/lib" "$w/web" "$w/creds"
 sha=abc1234
 printf 'not a real tarball\n' > "$w/rel/flynnos-aarch64-linux-$sha.tar.gz"
 (cd "$w/rel" && sha256sum "flynnos-aarch64-linux-$sha.tar.gz" > SHA256SUMS)
+printf '{"ok":true}' > "$w/rel/health"
+printf '{}' > "$w/rel/build"
 printf 'synthetic-test-token\n' > "$w/creds/gh-token"
 
 # curl: serve files from $w/rel by name, log each one
@@ -28,6 +30,7 @@ while [ $# -gt 0 ]; do
 done
 name=${url##*/}
 echo "$name" >> "$STUB_LOG"
+if [ -n "${CURL_RC:-}" ] && { [ -z "${CURL_ONLY:-}" ] || [ "$name" = "$CURL_ONLY" ]; }; then printf '%s' "${CURL_CODE:-000}"; exit "$CURL_RC"; fi
 [ -f "$REL/$name" ] || exit 22
 if [ -n "$out" ]; then cp "$REL/$name" "$out"; else cat "$REL/$name"; fi
 EOF
@@ -37,12 +40,14 @@ cat > "$w/stub/systemctl" << 'EOF'
 case "$*" in
   *sea-backup*) exit 3 ;;
   *is-active*) [ "${SVC_UP:-0}" = 1 ] ;;
-  *MainPID*) echo 0 ;;
+  *MainPID*) if [ "${SVC_UP:-0}" = 1 ]; then echo 4242; else echo 0; fi ;;
   *) exit 1 ;;
 esac
 EOF
 cat > "$w/stub/sudo" << 'EOF'
 #!/usr/bin/env bash
+# the running process is the installed file: /proc/<pid>/exe is the stub flynnosd
+if [ "$1" = sha256sum ] && [ "${2#/proc/}" != "$2" ]; then shift; set -- sha256sum "$BIN_DIR/flynnosd"; fi
 "$@"
 EOF
 cat > "$w/stub/gh" << 'EOF'
@@ -125,6 +130,34 @@ env PATH="$w/stub:$PATH" STUB_LOG="$w/fetched" REL="$w/rel" STATE_DIR="$w/state"
 grep -q "^$sha .* checksum mismatch" "$w/state/arcade-failed" 2> /dev/null || no "a bad checksum was not listed"
 run SVC_UP=1 || no "listed after a bad checksum: exit $?"
 [ ! -s "$w/out" ] || no "listed after a bad checksum: wrote to the journal"
+
+# network errors: exit 0 with one line, counted; the Nth in a row fails; a real
+# HTTP error (404) fails at once; a good fetch resets the count
+(cd "$w/rel" && sha256sum "flynnos-aarch64-linux-$sha.tar.gz" > SHA256SUMS)
+echo "0000000 1600000000" > "$w/state/arcade-build"
+rm -f "$w/state/arcade-netfail"
+for i in 1 2 3 4 5; do
+  run CURL_RC=35 NET_FAIL_MAX=6 || no "network down: run $i exit $?"
+  grep -qx "flynnos-update: network unreachable (curl exit 35), will try next timer run ($i of 6 before an alert)" "$w/out" || no "network down: run $i line: $(cat "$w/out")"
+done
+run CURL_RC=35 NET_FAIL_MAX=6 && no "network down: the 6th run in a row did not fail"
+grep -q 'flynnos-update: failed: network unreachable for 6 runs' "$w/out" || no "6th: no failed line: $(cat "$w/out")"
+run CURL_RC=22 CURL_CODE=503 NET_FAIL_MAX=9 || no "HTTP 503: exit $?"
+grep -q 'network unreachable (HTTP 503)' "$w/out" || no "HTTP 503 not treated as network"
+run CURL_RC=22 CURL_CODE=404 && no "HTTP 404 did not fail"
+grep -q 'flynnos-update: failed: download failed' "$w/out" || no "404: no failed line"
+# the tarball keeps failing while SHA256SUMS works: the count must still reach the alert
+rm -f "$w/state/arcade-netfail" "$w/state/arcade-failed"
+cp "$w/state/arcade-update.log" "$w/log.before"
+for i in 1 2 3 4 5; do
+  run SVC_UP=1 CURL_RC=35 CURL_ONLY="flynnos-aarch64-linux-$sha.tar.gz" NET_FAIL_MAX=6 || no "tarball down: run $i exit $?"
+  grep -q "will try next timer run ($i of 6" "$w/out" || no "tarball down: run $i line: $(cat "$w/out") $(cat "$w/err")"
+done
+cmp -s "$w/log.before" "$w/state/arcade-update.log" || no "net-down runs overwrote the log"
+run SVC_UP=1 CURL_RC=35 CURL_ONLY="flynnos-aarch64-linux-$sha.tar.gz" NET_FAIL_MAX=6 && no "tarball down: the 6th run did not fail"
+echo "$sha 1700000000" > "$w/state/arcade-build"
+run || no "recovery: exit $?"
+[ ! -e "$w/state/arcade-netfail" ] || no "a good fetch did not reset the network failure count"
 
 [ "$fail" = 0 ] && echo "arcade-update tests: ok"
 exit "$fail"

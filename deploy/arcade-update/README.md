@@ -66,3 +66,7 @@ If the build on `arcade-latest` is the one installed, the first run writes nothi
 - Stop it: `sudo systemctl disable --now flynnos-update.timer`.
 - Try a listed build again: delete its line from `/usr/local/share/flynnos/arcade-failed`, or run `FORCE=1 scripts/arcade-update.sh` by hand as `flynn`.
 - A run by hand (`scripts/arcade-update.sh` as `flynn`) waits for nobody: if the timer's run holds the lock it says so and stops.
+
+## Network errors
+
+A download retries inside the run (3 tries with backoff, 60 seconds at most). If the network is still down (DNS, connect, TLS, timeout, HTTP 5xx or 429), an unattended run writes `network unreachable ..., will try next timer run` and exits 0, so the unit does not fail. The count of runs in a row is kept in `/usr/local/share/flynnos/arcade-netfail`; at 30 in a row (`NET_FAIL_MAX`, about half an hour at one run a minute) the run fails, so you hear about a network that stays down. The count resets when a run gets its tarball, or finds nothing new to install. Install, checksum, attestation and rollback failures still fail the unit at once.
