@@ -376,14 +376,20 @@ export function statusesOf(kind: string): string[] {
 /** The most tags a ticket takes (the server's SlugList limit). */
 export const MAX_TAGS = 20;
 
-/** Tags typed as words, commas or spaces between them, made into slugs (lower case, hyphens), each once. */
+/** The longest tag the server takes. */
+const MAX_TAG_CHARS = 40;
+
+/** Tags typed as words, commas or spaces between them, made into slugs, each once: a-z, 0-9 and dashes only, as the server takes them (an underscore becomes a dash). */
 export function tagSlugs(text: string): string[] {
   const out: string[] = [];
   for (const raw of text.split(/[,\s]+/)) {
     const s = raw
       .toLowerCase()
-      .replace(/[^a-z0-9_-]+/g, '-')
-      .replace(/^-+|-+$/g, '');
+      .replace(/[^a-z0-9-]+/g, '-')
+      .replace(/-{2,}/g, '-')
+      .replace(/^-+/, '')
+      .slice(0, MAX_TAG_CHARS)
+      .replace(/-+$/, '');
     if (s && !out.includes(s)) out.push(s);
   }
   return out;

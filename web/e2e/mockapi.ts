@@ -114,7 +114,7 @@ export interface MockState {
   /** Receipts the mock gave, by id: what each update replaced (for undo). */
   receipts: Map<string, { id: string; field: string; was: unknown }[]>;
   /** Refuse the next plan with this status and error code (null = accept). */
-  planRefuse: { status: number; error: string } | null;
+  planRefuse: { status: number; error: string; problems?: string[] } | null;
   /** The physical OK page (Portal stage 11): one synthetic waiting approval. */
   approvals: ApprovalMock;
 }
@@ -1158,7 +1158,7 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         // the ticket page (FT-542) pins to the item page's answer; every other screen to the index row
         const fromPage = (env.reason ?? '').endsWith('on the ticket page');
         if (env.mode === 'plan') {
-          if (state.planRefuse) return json(route, state.planRefuse.status, { error: state.planRefuse.error, problems: [] });
+          if (state.planRefuse) return json(route, state.planRefuse.status, { error: state.planRefuse.error, problems: (state.planRefuse.problems ?? []).map((message) => ({ message })) });
           const ops = env.ops ?? [];
           const preview: unknown[] = [];
           for (const [i, op] of ops.entries()) {
@@ -1169,6 +1169,10 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
             if (op.op === 'create') {
               const fields = (op.fields ?? {}) as Record<string, unknown>;
               if (typeof fields.subject !== 'string' || !fields.subject) return json(route, 422, { error: 'invalid_argument', problems: [] });
+              // the server's tag rule (crates/flynnos-items/src/schema.rs is_slug)
+              if (((fields.tags ?? []) as string[]).some((t) => !/^[a-z0-9][a-z0-9-]{0,39}$/.test(t))) {
+                return json(route, 422, { error: 'invalid_argument', problems: [{ path: `/ops/${i}/fields/tags`, code: 'invalid_argument', message: 'tags must be a list of slugs' }] });
+              }
               preview.push({ i, op: 'create', kind: op.kind });
               continue;
             }
