@@ -67,7 +67,7 @@
 //!   of the write and the text, clipped. A comment is free text, so any id
 //!   token of a hidden kind in it reads `[hidden]` (RL-53).
 
-use crate::portal_find::{HIDDEN_KINDS, TITLE_FIELDS, clip, plain_str};
+use crate::portal_find::{HIDDEN_KINDS, Labels, TITLE_FIELDS, clip, plain_str};
 use flynnos_items::ids::display;
 use flynnos_items::model::{ATTACHMENT, Event, ItemState, Meta, View, id_of_ref};
 use flynnos_items::plan::parse_id;
@@ -97,9 +97,6 @@ const MAX_SHORT: usize = 400;
 const MAX_COMMENTS: usize = 200;
 /// The kind the reader view is for.
 const ARTICLE: &str = "article";
-/// The kind whose records give a category code its display label.
-const CATEGORY_KIND: &str = flynnos_tickets::kinds::CATEGORY_KIND;
-const MAX_LABEL: usize = 80;
 const MARKS: [&str; 4] = ["source-says", "flynn-saw", "tested", "disputed"];
 
 /// The item source over the store's read model.
@@ -611,35 +608,6 @@ pub fn render(schema: &dyn Schema, v: &View, n: u64, now: i64) -> Option<Value> 
     Some(out)
 }
 
-/// The display label of every category code, from the category records. A
-/// code or label the category kind marks sensitive is left out, a voided
-/// record is ignored and an archived record never shadows a live one.
-fn category_labels(schema: &dyn Schema, v: &View) -> BTreeMap<String, String> {
-    let mut m = BTreeMap::new();
-    let Some(spec) = schema.kind(CATEGORY_KIND) else {
-        return m;
-    };
-    if HIDDEN_KINDS.contains(&CATEGORY_KIND) {
-        return m;
-    }
-    for it in v
-        .items
-        .values()
-        .filter(|i| i.kind == CATEGORY_KIND && !i.voided)
-    {
-        let (Some(code), Some(label)) = (plain_str(spec, it, "code"), plain_str(spec, it, "label"))
-        else {
-            continue;
-        };
-        let archived = it.fields.get("archived").and_then(Value::as_bool) == Some(true);
-        if archived && m.contains_key(code) {
-            continue;
-        }
-        m.insert(code.to_owned(), clip(label, MAX_LABEL));
-    }
-    m
-}
-
 /// The live claim on `n` as the page shows it: who and until when (ms).
 fn claim_of(v: &View, n: u64, now: i64) -> Value {
     v.live_claim(n, now).map_or(
@@ -661,7 +629,7 @@ fn add_category_labels(
     else {
         return;
     };
-    let labels = category_labels(schema, v);
+    let labels = Labels::of(v, schema);
     let code = plain_str(spec, it, "category");
     let label = code.and_then(|c| labels.get(c));
     let area = code
@@ -670,7 +638,7 @@ fn add_category_labels(
     if let Some(o) = out.as_object_mut() {
         o.insert("category_label".into(), json!(label));
         o.insert("area_label".into(), json!(area));
-        o.insert("category_labels".into(), json!(labels));
+        o.insert("category_labels".into(), json!(labels.all()));
     }
 }
 
