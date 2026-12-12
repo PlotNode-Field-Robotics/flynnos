@@ -275,6 +275,13 @@
     gap: var(--sp-2);
   }
 
+  /* 44 px with a mouse too (web/STYLE.md): the ticket page makes its own
+     buttons smaller on a desktop, and `button` here outranks that rule */
+  .acts > button.btn,
+  .far > button.btn {
+    min-height: 44px;
+  }
+
   .box {
     display: flex;
     flex-direction: column;
