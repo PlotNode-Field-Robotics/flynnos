@@ -839,7 +839,7 @@ test('Create in the pane sends every field, then opens the new ticket beside the
   await form.getByRole('searchbox', { name: 'Find an epic' }).fill('garden');
   await expect(epic.locator('option')).toHaveText(['No epic', 'FT-10 · Synthetic garden project']);
   await epic.selectOption('FT-10');
-  await form.getByRole('textbox', { name: /^Tags/ }).fill('Shed, spring repair');
+  await form.getByRole('textbox', { name: /^Tags/ }).fill('Shed, spring repair, Extra_hardware');
   await form.locator('input[type="date"]').fill('2026-12-20');
   await form.getByRole('textbox', { name: /^Description/ }).fill('Synthetic **notes**.');
   await form.getByRole('button', { name: 'Create' }).click();
@@ -855,7 +855,7 @@ test('Create in the pane sends every field, then opens the new ticket beside the
         status: 'confirmed',
         priority: 'high',
         category: 'home',
-        tags: ['shed', 'spring', 'repair'],
+        tags: ['shed', 'spring', 'repair', 'extra-hardware'],
         due: '2026-12-20',
         body: 'Synthetic **notes**.',
       },
@@ -1002,4 +1002,17 @@ test('a copy stored by an older build (no parent kept) is dropped and listed aga
   // the old copy is not trusted: a full listing brings the epics back
   await expect.poll(() => groups(page)).toEqual(['FT-10', 'FT-20', 'none']);
   await expect.poll(() => shown(page)).toEqual(['FT-11', 'FT-13', 'FT-12']);
+});
+
+test('a refused Create gives the reason the server gave and keeps the form', async ({ page }) => {
+  const state = await open(page);
+  if (await phoneKeepsSheet(page)) return;
+  await page.getByRole('button', { name: 'New ticket' }).click();
+  const form = page.locator('[data-ticket-pane] [data-new-ticket]');
+  const subject = form.getByRole('textbox', { name: /^Subject/ });
+  await subject.fill('Fix the synthetic gate');
+  state.planRefuse = { status: 422, error: 'invalid_argument', problems: ['a synthetic reason'] };
+  await form.getByRole('button', { name: 'Create' }).click();
+  await expect(form.locator('[data-new-ticket-error]')).toHaveText('The server refused this: a synthetic reason. Nothing was written.');
+  await expect(subject).toHaveValue('Fix the synthetic gate');
 });
