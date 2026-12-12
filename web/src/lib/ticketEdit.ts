@@ -135,6 +135,16 @@ export function codeWord(code: string): string {
   return s.charAt(0).toUpperCase() + s.slice(1);
 }
 
+/** The status word's group (crates/flynnos-tickets/src/kinds.rs), for its colour only. */
+export const TONE: Record<string, string> = {
+  new: 'backlog', backlog: 'backlog', wanted: 'backlog',
+  open: 'todo', todo: 'todo', scheduled: 'todo', confirmed: 'todo',
+  doing: 'active', active: 'active', exploring: 'active', researching: 'active', fixing: 'active', review: 'active',
+  waiting: 'waiting', waiting_parts: 'waiting', parked: 'waiting', asked: 'waiting', ordered: 'waiting',
+  done: 'done', promoted: 'done', received: 'done', fixed: 'done', answered: 'done',
+  canceled: 'canceled', dropped: 'canceled', skipped: 'canceled', wont_fix: 'canceled',
+};
+
 /** A field name as a label: `body` reads "Description", `waiting_on` "Waiting on". */
 export function fieldLabel(name: string): string {
   if (name === 'body') return 'Description';

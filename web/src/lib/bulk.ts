@@ -28,6 +28,8 @@ export interface Plan {
   planId: string;
   rows: PreviewRow[];
   warnings: string[];
+  /** Every op would leave things as they are (a link that is already there): the server's words for it. Null: the plan changes something. */
+  noChange: string | null;
 }
 
 const str = (v: unknown): string => (typeof v === 'string' ? v : '');
@@ -67,7 +69,13 @@ export function parsePlan(raw: unknown): Plan | null {
   const warnings = (Array.isArray(o.warnings) ? (o.warnings as unknown[]) : []).map((w) =>
     w && typeof w === 'object' && typeof (w as { message?: unknown }).message === 'string' ? str((w as { message: string }).message) : shown(w),
   );
-  return { planId, rows, warnings };
+  const preview = Array.isArray(o.preview) ? (o.preview as unknown[]) : [];
+  const idle = preview.length > 0 && preview.every((r) => !!r && typeof r === 'object' && (r as { no_change?: unknown }).no_change === true);
+  const same = (Array.isArray(o.warnings) ? (o.warnings as unknown[]) : []).find(
+    (w): w is { message?: unknown } => !!w && typeof w === 'object' && (w as { code?: unknown }).code === 'no_change',
+  );
+  const noChange = idle ? str(same?.message) || 'It is already so' : null;
+  return { planId, rows, warnings, noChange };
 }
 
 /** The dry run: validates and previews, writes nothing. */

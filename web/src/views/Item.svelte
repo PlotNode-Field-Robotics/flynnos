@@ -23,14 +23,13 @@
   // scrolls inside it; the width rules are container queries, not the window.
   import { untrack } from 'svelte';
   import type { Attachment } from 'svelte/attachments';
-  import { ApiFailure } from '../lib/api';
+  import { ApiFailure, confirmed, Unconfirmed } from '../lib/api';
   import Article from '../lib/Article.svelte';
   import Empty from '../lib/Empty.svelte';
   import HandOff from '../lib/HandOff.svelte';
-  import KindIcon from '../lib/KindIcon.svelte';
   import Markdown from '../lib/Markdown.svelte';
   import TagChips from '../lib/TagChips.svelte';
-  import { statusGroup } from '../lib/tickets';
+  import TicketLinks from '../lib/TicketLinks.svelte';
   import {
     categoryName,
     fieldText,
@@ -54,7 +53,7 @@
     type ItemHistoryEntry,
     type ItemResponse,
   } from '../lib/item';
-  import { newKey } from '../lib/bulk';
+  import { apply, newKey, plan } from '../lib/bulk';
   import { blocks, MAX_BLOCKS } from '../lib/markdown';
   import { addAll, dropZone, MAX_FILE_MB, pick, takeHeld, type Picked } from '../lib/upload';
   import { syncIndex } from '../lib/localIndex.svelte';
@@ -77,6 +76,7 @@
     isConflict,
     saveOp,
     titleField,
+    TONE,
     updateOp,
     type Editor,
   } from '../lib/ticketEdit';
@@ -453,6 +453,62 @@
     }
   }
 
+  /**
+   * Setting the parent gives the ticket a new version. An editor left open
+   * moves on to it, when its own field is still what it was opened on, so our
+   * own change is not taken for someone else's.
+   */
+  function keepPin(was: ItemResponse, fresh: ItemResponse) {
+    if (editing && editing.v === was.v && currentOf(fresh, editing.name) === editing.before) editing = { ...editing, v: fresh.v };
+  }
+
+  /**
+   * One write from the Links tab (FT-690): a link added or removed, or the
+   * parent. Planned first, so the server's own checks answer before anything
+   * is written. True when it was taken; the ticket is read again either way.
+   * A field or description being edited stays open with what was typed.
+   */
+  async function saveLinks(op: Record<string, unknown>, doing: string, done: string): Promise<boolean> {
+    if (!item || saving) return false;
+    const id = item.id;
+    const was = item;
+    copied = false;
+    note = { where: 'links', state: 'saving', text: doing };
+    try {
+      const reason = 'changed links on the ticket page';
+      const p = await plan([op], reason);
+      if (p.noChange) {
+        // the server takes it but it would do nothing (the link is already there): its words say which
+        await reload(id);
+        if (still(id)) note = { where: 'links', state: 'failed', text: `${p.noChange}. Nothing was changed.` };
+        return false;
+      }
+      await confirmed(apply(p.planId, reason));
+      void syncIndex();
+      if (!still(id)) return true;
+      const fresh = await reload(id);
+      if (fresh) keepPin(was, fresh);
+      if (still(id)) note = { where: 'links', state: 'saved', text: fresh ? done : `${done} Reload to see it.` };
+      return true;
+    } catch (err) {
+      if (!still(id)) return false;
+      const fresh = await reload(id);
+      if (!still(id)) return false;
+      if (err instanceof Unconfirmed) {
+        // the change was sent and its answer was lost: it may be written
+        void syncIndex();
+        if (fresh) keepPin(was, fresh);
+        const look = fresh ? 'The list below shows what the server has now: look at it before you try again.' : 'Reload the page and look at the list before you try again.';
+        note = { where: 'links', state: 'failed', text: `No clear answer came back, so it is not known whether this was saved. ${look}` };
+        return false;
+      }
+      note = isConflict(err)
+        ? { where: 'links', state: 'conflict', text: `${CONFLICT} Look again, then try again if you still want to.` }
+        : { where: 'links', state: 'failed', text: failText(err) };
+      return false;
+    }
+  }
+
   /** The tag words of the tags field. */
   const tagList = (f: ItemField): string[] => (Array.isArray(f.value) ? f.value.filter((t): t is string => typeof t === 'string') : []);
 
@@ -520,16 +576,6 @@
 
   /** Who made it, in the strip: "Flynn", "Agent · claude", "Outside · conn". */
   const whoText = (p: { prov: keyof typeof PROV; by: string }) => (p.prov === 'flynn' ? PROV.flynn.word : `${PROV[p.prov].word} · ${p.by}`);
-
-  /** The status word's group (crates/flynnos-tickets/src/kinds.rs), for its colour only. */
-  const TONE: Record<string, string> = {
-    new: 'backlog', backlog: 'backlog', wanted: 'backlog',
-    open: 'todo', todo: 'todo', scheduled: 'todo', confirmed: 'todo',
-    doing: 'active', active: 'active', exploring: 'active', researching: 'active', fixing: 'active', review: 'active',
-    waiting: 'waiting', waiting_parts: 'waiting', parked: 'waiting', asked: 'waiting', ordered: 'waiting',
-    done: 'done', promoted: 'done', received: 'done', fixed: 'done', answered: 'done',
-    canceled: 'canceled', dropped: 'canceled', skipped: 'canceled', wont_fix: 'canceled',
-  };
 
   /** A long value (Markdown, a checklist, a long line) takes the grid's full width. */
   const wide = (f: ItemField) => ['markdown', 'checklist', 'object'].includes(f.type) || fieldText(f).length > 48 || fieldText(f).includes('\n');
@@ -816,52 +862,6 @@
   {/if}
 {/snippet}
 
-<!-- a connected ticket's kind icon (hover names the kind) and its status as a word pill (FT-673) -->
-{#snippet peerStatus(kind: string | undefined, st: string | null | undefined, closed: boolean | undefined)}
-  {#if st || closed}
-    {@const tone = (st ? (statusGroup(kind ?? '', st) ?? TONE[st]) : null) ?? (closed ? 'done' : 'todo')}
-    <span class="st" data-testid="link-status" data-tone={tone} data-code={st ?? 'closed'}>{st ? codeWord(st) : 'Closed'}</span>
-  {/if}
-{/snippet}
-
-<!-- one connected ticket as a row of the links grid: relation · kind icon · id · title (one line, the
-     whole title on hover) · status pill. Every cell is always there, so the columns line up. -->
-{#snippet peerRow(rel: string, relText: string, id: string, kind: string | undefined, title: string | null | undefined, st: string | null | undefined, closed: boolean | undefined)}
-  {@const name = title ?? kind ?? ''}
-  <li data-rel={rel}>
-    <span class="rel">{relText}</span>
-    <span class="lk" data-testid={kind ? 'link-kind' : undefined} data-kind={kind}>{#if kind}<KindIcon {kind} size={14} />{/if}</span>
-    <a class="mono lid" href={itemHref(id)} onclick={(e) => openItem(e, id)}>{id}</a>
-    <span class="lt" title={name}>{name}</span>
-    <span class="ls">{@render peerStatus(kind, st, closed)}</span>
-  </li>
-{/snippet}
-
-{#snippet linksList()}
-  <ul class="rows links">
-    {#if item?.parent}
-      {@const p = item.parent}
-      {@render peerRow('parent', 'Part of', p.id, p.kind, p.title, p.status, p.closed)}
-    {/if}
-    {#each item?.children ?? [] as c (c.id)}
-      {@render peerRow('child', 'Contains', c.id, c.kind, c.title, c.status, c.closed)}
-    {/each}
-    {#each item?.links ?? [] as l, i (i)}
-      {@const relText = l.dir === 'out' ? l.ty : `${l.ty} (from)`}
-      {#if l.id}
-        {@render peerRow('link', relText, l.id, l.kind, l.title, l.status, l.closed)}
-      {:else}
-        <li data-rel="link">
-          <span class="rel">{relText}</span>
-          <span class="lk"></span>
-          <span class="mono lt ext" title={l.ref}>{l.ref}</span>
-          <span class="ls hint">outside</span>
-        </li>
-      {/if}
-    {/each}
-  </ul>
-{/snippet}
-
 {#snippet historyList()}
   {#if trail.length === 0}
     <p class="quiet">No changes are recorded.</p>
@@ -1021,7 +1021,7 @@
         {#if linkCount}
           <section aria-labelledby="h-links">
             <h2 id="h-links">Connected</h2>
-            {@render linksList()}
+            <TicketLinks {item} />
           </section>
         {/if}
         <section aria-labelledby="h-history">
@@ -1284,7 +1284,9 @@
             </ol>
           {/if}
         {:else if tab === 'links'}
-          {#if linkCount}{@render linksList()}{:else}<p class="quiet">No links.</p>{/if}
+          {@render noteLine('links')}
+          <!-- what is half filled in belongs to its ticket -->
+          {#key item.id}<TicketLinks {item} {editable} busy={saving} save={saveLinks} />{/key}
         {:else if tab === 'files'}
           {@render filesTab()}
         {:else}
@@ -2127,44 +2129,6 @@
     flex-wrap: wrap;
     align-items: center;
     gap: var(--sp-2);
-  }
-
-  .rel {
-    color: var(--text-dim);
-    min-width: 7ch;
-  }
-
-  /* a linked ticket's kind icon and status pill (FT-673) */
-  /* the links grid: relation · kind icon · id · title · status, the columns
-     lined up across rows (subgrid); a long title stays on one line and ends
-     in an ellipsis, the whole title in its hover */
-  .links {
-    display: grid;
-    grid-template-columns: max-content 16px max-content minmax(0, 1fr) max-content;
-    column-gap: var(--sp-2);
-    row-gap: 0;
-  }
-  .links li {
-    display: grid;
-    grid-column: 1 / -1;
-    grid-template-columns: subgrid;
-    align-items: center;
-  }
-  .lk {
-    display: inline-flex;
-    color: var(--text-dim);
-  }
-  .lt {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .ls {
-    justify-self: end;
-  }
-  .rows .st {
-    white-space: nowrap;
   }
 
   /* one field's change in a history row, each on its own line (FT-673) */

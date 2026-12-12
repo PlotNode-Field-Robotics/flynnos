@@ -612,8 +612,8 @@ export function newState(over: Partial<MockState> = {}): MockState {
         children: [{ id: 'FT-3', kind: 'task', title: 'Buy synthetic filter' }],
         attachments: [],
         links: [
-          { ty: 'blocks', dir: 'out', id: 'FT-2', kind: 'task', title: 'Replace the synthetic porch light' },
-          { ty: 'references', dir: 'out', ref: 'url:https://example.test/manual', external: true },
+          { link: 'LK-1', ty: 'blocks', dir: 'out', says: 'blocks', removable: true, id: 'FT-2', kind: 'task', title: 'Replace the synthetic porch light' },
+          { link: 'LK-2', ty: 'references', dir: 'out', says: 'references', removable: true, ref: 'url:https://example.test/manual', external: true },
         ],
         // one file the browser shows (an image) and one it only saves (an archive)
         attachments: [
@@ -788,9 +788,9 @@ export function newState(over: Partial<MockState> = {}): MockState {
         parent: { id: 'FT-9', kind: 'epic', title: 'Synthetic upkeep', status: 'active', closed: false },
         children: [{ id: 'FT-3', kind: 'task', title: 'Buy synthetic filter', status: 'done', closed: true }],
         links: [
-          { ty: 'blocks', dir: 'out', id: 'FT-2', kind: 'task', title: 'Replace the synthetic porch light', status: 'doing', closed: false },
-          { ty: 'relates', dir: 'in', id: 'FT-28', kind: 'bug', title: 'Synthetic breaker trips', status: 'confirmed', closed: false },
-          { ty: 'references', dir: 'out', ref: 'url:https://example.test/wiring', external: true },
+          { link: 'LK-3', ty: 'blocks', dir: 'out', says: 'blocks', removable: true, id: 'FT-2', kind: 'task', title: 'Replace the synthetic porch light', status: 'doing', closed: false },
+          { link: 'LK-4', ty: 'relates', dir: 'in', says: 'relates to', removable: true, id: 'FT-28', kind: 'bug', title: 'Synthetic breaker trips', status: 'confirmed', closed: false },
+          { link: 'LK-5', ty: 'references', dir: 'out', says: 'references', removable: true, ref: 'url:https://example.test/wiring', external: true },
         ],
         attachments: [],
         comments: [{ no: 1, t: T0 + 30_000, by: 'flynn', prov: 'flynn', body: 'The synthetic switch is in the box.' }],
@@ -933,6 +933,95 @@ export interface MockDetail {
   closed: { t: number; by: string } | null;
   fields: { name: string; type: string; value: unknown; prov?: string | null }[];
   comments?: { no: number; t: number; by: string; prov: string; body: string }[];
+  parent?: MockPeer | null;
+  links?: MockLink[];
+}
+
+interface MockPeer {
+  id: string;
+  kind: string;
+  title: string | null;
+  status: string | null;
+  closed: boolean;
+}
+
+type MockLink = Partial<MockPeer> & { link: string; ty: string; dir: 'out' | 'in'; says: string; removable: boolean; ref?: string; external?: boolean };
+
+/** What a ticket may be linked to, as the server lists it (portal_item.rs link_choices, FT-690). */
+const LINK_CHOICES = [
+  { ty: 'blocks', dir: 'out', says: 'blocks', ends: ['FT'] },
+  { ty: 'blocks', dir: 'in', says: 'blocked by', ends: ['FT'] },
+  { ty: 'fixes', dir: 'out', says: 'fixes', ends: ['FT'] },
+  { ty: 'fixes', dir: 'in', says: 'fixed by', ends: ['FT'] },
+  { ty: 'relates', dir: 'out', says: 'relates to', ends: ['FT', 'CDX'] },
+  { ty: 'duplicates', dir: 'out', says: 'duplicates', ends: ['FT'] },
+  { ty: 'duplicates', dir: 'in', says: 'duplicated by', ends: ['FT'] },
+  { ty: 'references', dir: 'out', says: 'references', ends: ['CDX'] },
+  { ty: 'references', dir: 'in', says: 'referenced by', ends: ['CDX'] },
+];
+
+/** An item as the other end of a link or a parent. */
+function peerOf(state: MockState, id: unknown): MockPeer | null {
+  const it = state.items.find((x) => x.id === id);
+  const d = detailOf(state, id);
+  if (!it && !d) return null;
+  return { id: String(id), kind: (it?.kind ?? d?.kind)!, title: it?.title ?? d?.title ?? null, status: it?.status ?? null, closed: !!d?.closed };
+}
+
+/** Every link one item page shows that the named record is. */
+const withLink = (state: MockState, link: unknown): MockDetail[] =>
+  Object.values(state.detail as Record<string, MockDetail>).filter((d) => d.links?.some((l) => l.link === link));
+
+/**
+ * A link, unlink or move the server would not take, as its answer (status,
+ * body), or the preview row of one it would. The words are the server's own
+ * (crates/flynnos-items/src/plan.rs, crates/flynnos-links/src/check.rs).
+ */
+function planLink(state: MockState, op: Record<string, unknown>, i: number): { refuse: [number, unknown] } | { row: Record<string, unknown>; warn?: string } {
+  const no = (code: string, at: string, message: string): { refuse: [number, unknown] } => ({
+    refuse: [422, { error: code, message: '1 problem(s); nothing was written', problems: [{ path: `/ops/${i}${at}`, code, message }] }],
+  });
+  if (op.op === 'unlink') {
+    if (withLink(state, op.link).length === 0) return no('conflict', '/link', `link ${String(op.link)} is already removed`);
+    return { row: { i, op: 'unlink', link: op.link } };
+  }
+  if (op.op === 'move') {
+    const d = detailOf(state, op.id);
+    if (!d || op.expected_version !== d.v) return { refuse: [409, { error: 'conflict', problems: [] }] };
+    if (d.closed) return no('illegal_state', '/id', `${d.id} is closed and cannot be changed`);
+    const to = op.parent === null ? null : peerOf(state, op.parent);
+    if (to?.closed) return no('illegal_state', '/parent', `${to.id} is closed`);
+    return { row: { i, op: 'move', id: d.id, from_parent: d.parent?.id ?? null, to_parent: to?.id ?? null } };
+  }
+  const { from, to, type } = op as { from: string; to: string; type: string };
+  const end = peerOf(state, from);
+  if (!end || !peerOf(state, to)) return no('not_found', '/from', `${from} does not exist`);
+  if (end.closed) return no('illegal_state', '/id', `${from} is closed and cannot be changed`);
+  const has = (a: string, b: string) => detailOf(state, a)?.links?.some((l) => l.ty === type && l.id === b && l.dir === 'out') || detailOf(state, b)?.links?.some((l) => l.ty === type && l.id === a && l.dir === 'in');
+  if (has(from, to) || (type === 'relates' && has(to, from))) return { row: { i, op: 'link', no_change: true }, warn: `${from} already has this ${type} link` };
+  if (type === 'blocks' && has(to, from)) return no('cycle', '', `a blocks link from ${from} to ${to} would make a cycle`);
+  return { row: { i, op: 'link', from, type, to } };
+}
+
+/** Write a link, unlink or move the plan took, on every page it shows on. */
+function applyLink(state: MockState, op: Record<string, unknown>, link: string) {
+  if (op.op === 'unlink') {
+    for (const d of withLink(state, op.link)) d.links = d.links?.filter((l) => l.link !== op.link);
+    return;
+  }
+  if (op.op === 'move') {
+    const d = detailOf(state, op.id)!;
+    d.parent = op.parent === null ? null : peerOf(state, op.parent);
+    d.v = `v:${Number(d.v.slice(2)) + 1}`;
+    return;
+  }
+  for (const [dir, here, there] of [
+    ['out', op.from, op.to],
+    ['in', op.to, op.from],
+  ] as const) {
+    const says = LINK_CHOICES.find((c) => c.ty === op.type && (c.dir === dir || c.ty === 'relates'))!.says;
+    detailOf(state, here)?.links?.push({ link, ty: String(op.type), dir, says, removable: true, ...peerOf(state, there)! });
+  }
 }
 
 function detailOf(state: MockState, id: unknown): MockDetail | undefined {
@@ -1173,6 +1262,8 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
       const id = decodeURIComponent(path.slice('/items/'.length));
       if (!/^[A-Z]{1,3}-[0-9]{1,12}$/.test(id)) return json(route, 400, { error: 'bad_id' });
       const found = state.detail[id];
+      // a ticket's answer says what it may be linked to; an article's does not
+      if (found && id.startsWith('FT-')) return json(route, 200, { link_choices: LINK_CHOICES, ...(found as object) });
       return found ? json(route, 200, found) : json(route, 404, { error: 'not_found' });
     }
 
@@ -1260,6 +1351,7 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
           if (state.planRefuse) return json(route, state.planRefuse.status, { error: state.planRefuse.error, problems: (state.planRefuse.problems ?? []).map((message) => ({ message })) });
           const ops = env.ops ?? [];
           const preview: unknown[] = [];
+          const warnings: unknown[] = [];
           for (const [i, op] of ops.entries()) {
             if (isCategoryOp(op)) {
               // a top-level category is the owner's (TK-010, TK-014): this route never runs one
@@ -1290,6 +1382,13 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
               const known = op.op === 'attach' ? detailOf(state, op.id) && state.uploads.has(String(op.blob).replace('blob:sha256:', '')) : holderOf(state, op.link);
               if (!known) return json(route, 404, { error: 'not_found' });
               preview.push({ i, op: op.op });
+              continue;
+            }
+            if (op.op === 'link' || op.op === 'unlink' || op.op === 'move') {
+              const r = planLink(state, op, i);
+              if ('refuse' in r) return json(route, ...r.refuse);
+              preview.push(r.row);
+              if (r.warn) warnings.push({ path: `/ops/${i}`, code: 'no_change', message: r.warn });
               continue;
             }
             const it = state.items.find((x) => x.id === op.id);
@@ -1324,7 +1423,7 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
           const id = `pl-${state.plans.size + 1}`;
           state.plans.set(id, ops);
           if (fromPage) pagePlans.add(id);
-          return json(route, 200, { ok: true, plan_id: id, expires_in_s: 900, digest: 'd', counts: { update: ops.length }, preview, warnings: [] });
+          return json(route, 200, { ok: true, plan_id: id, expires_in_s: 900, digest: 'd', counts: { update: ops.length }, preview, warnings });
         }
         // an apply with no plan: comments only (append-only, never versioned), as the server takes them
         const inline = env.ops ?? [];
@@ -1404,6 +1503,18 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
           if (op.op === 'detach') {
             const d = holderOf(state, op.link);
             if (d) d.attachments = d.attachments?.filter((a) => a.link !== op.link);
+            continue;
+          }
+          if (op.op === 'link' || op.op === 'unlink' || op.op === 'move') {
+            linkNo += 1;
+            applyLink(state, op, `LK-${linkNo}`);
+            const it = op.op === 'move' ? state.items.find((x) => x.id === op.id) : undefined;
+            if (it) {
+              it.parent = (op.parent as string | null) ?? undefined;
+              it.v = `v:${Number(it.v.slice(2)) + 1}`;
+              state.head += 1;
+              it.seq = state.head;
+            }
             continue;
           }
           if (op.op === 'undo') {
