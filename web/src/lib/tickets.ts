@@ -19,9 +19,6 @@ export const CLOSED = new Set(['answered', 'canceled', 'done', 'dropped', 'fixed
 /** Priorities in the order they are offered, most pressing first. */
 export const PRIORITIES = ['urgent', 'high', 'normal', 'low', 'none'];
 
-/** The kinds a new ticket may be, `task` first (the default). */
-export const NEW_KINDS = ['task', 'idea', 'chore', 'errand', 'bug', 'question', 'purchase', 'maintenance', 'build'];
-
 /** The category of the FlynnOS build's own tickets: what "Hide FlynnOS" hides, with its sub-categories (`flynnos.kernel`). */
 export const FLYNNOS_CATEGORY = 'flynnos';
 
@@ -347,14 +344,53 @@ export interface NewTicket {
   kind: string;
   category: string;
   priority: string;
+  /** The kind's status; '' (or the kind's first, its default) is not sent. */
+  status?: string;
+  tags?: string[];
+  /** The parent epic's id (FT-n). */
+  parent?: string;
+  /** A day, `2026-12-13`. */
+  due?: string;
+  waiting_on?: string;
+  /** Markdown. */
+  body?: string;
+}
+
+/** A kind's statuses in the kind's own order (its first is the default), from crates/flynnos-tickets/src/kinds.rs. */
+export function statusesOf(kind: string): string[] {
+  return Object.keys(STATUS_GROUPS[kind] ?? {});
+}
+
+/** The most tags a ticket takes (the server's SlugList limit). */
+export const MAX_TAGS = 20;
+
+/** Tags typed as words, commas or spaces between them, made into slugs (lower case, hyphens), each once. */
+export function tagSlugs(text: string): string[] {
+  const out: string[] = [];
+  for (const raw of text.split(/[,\s]+/)) {
+    const s = raw
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '');
+    if (s && !out.includes(s)) out.push(s);
+  }
+  return out;
 }
 
 /** The create op for a new ticket: only the fields filled in are sent. */
 export function createOp(t: NewTicket): Record<string, unknown> {
-  const fields: Record<string, string> = { subject: t.subject.trim() };
+  const kind = t.kind || 'task';
+  const fields: Record<string, unknown> = { subject: t.subject.trim() };
+  if (t.status && t.status !== statusesOf(kind)[0]) fields.status = t.status;
   if (t.category.trim()) fields.category = t.category.trim();
   if (t.priority) fields.priority = t.priority;
-  return { op: 'create', kind: t.kind || 'task', fields };
+  if (t.tags && t.tags.length > 0) fields.tags = t.tags;
+  if (t.due?.trim()) fields.due = t.due.trim();
+  if (t.waiting_on?.trim()) fields.waiting_on = t.waiting_on.trim();
+  if (t.body?.trim()) fields.body = t.body;
+  const op: Record<string, unknown> = { op: 'create', kind, fields };
+  if (t.parent) op.parent = t.parent;
+  return op;
 }
 
 /** Make a ticket: plan the create, then apply that plan. Resolves with the new id, or '' if the server named none. */

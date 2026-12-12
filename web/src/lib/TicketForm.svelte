@@ -1,0 +1,510 @@
+<script lang="ts">
+  // The full New ticket form (FT-670). On a desktop it fills the Tickets
+  // screen's right pane (views/Views.svelte); on a phone it sits in the New
+  // ticket sheet (lib/NewTicket.svelte). Every field a ticket takes at
+  // creation: Subject (required, 80 characters), Kind (every ticket kind, each
+  // with its icon), Status (the kind's own, as words; its first is the
+  // default), Priority, Category (grouped by area, as the list's Area filter),
+  // Tags, Parent epic (an open epic, found by words), Due date, Waiting on
+  // (needed while the status is a waiting one) and Description (markdown).
+  // Create sends one create through the command route (plan, then apply that
+  // plan; lib/tickets.ts createTicket). Cancel (and Escape in the pane) asks
+  // first when something was typed, and so does leaving the page.
+  import KindIcon, { TICKET_KINDS, kindWord } from './KindIcon.svelte';
+  import { explain } from './bulk';
+  import { MAX_SUBJECT } from './captureKeys.svelte';
+  import type { IndexItem } from './localIndex.svelte';
+  import { MAX_TAGS, PRIORITIES, areaGroups, createTicket, isOpen, present, statusGroup, statusWord, statusesOf, tagSlugs } from './tickets';
+
+  let {
+    items,
+    labels = new Map(),
+    pane = false,
+    dirty = $bindable(false),
+    oncancel,
+    oncreated,
+  }: {
+    /** The rows on this device: the categories and the open epics to offer come from them. */
+    items: IndexItem[];
+    /** The words for a category code; a code with none shows as itself. */
+    labels?: ReadonlyMap<string, string>;
+    /** Drawn in the desktop pane: its own heading, Cancel, and Escape cancels. */
+    pane?: boolean;
+    /** Something was typed or picked (the parent guards its own ways out with it). */
+    dirty?: boolean;
+    /** Leave the form (already confirmed when something was typed). */
+    oncancel: () => void;
+    oncreated: (id: string) => void;
+  } = $props();
+
+  const uid = $props.id();
+  const MAX_WAITING = 80;
+
+  let subject = $state('');
+  let kind = $state('task');
+  let status = $state(statusesOf('task')[0] ?? '');
+  let priority = $state('');
+  let category = $state('');
+  let tagText = $state('');
+  let parent = $state('');
+  let epicWords = $state('');
+  let due = $state('');
+  let waitingOn = $state('');
+  let body = $state('');
+  let busy = $state(false);
+  let error = $state('');
+  let subjectBox = $state<HTMLInputElement>();
+
+  const statuses = $derived(statusesOf(kind));
+  const tags = $derived(tagSlugs(tagText));
+  const waiting = $derived(statusGroup(kind, status) === 'waiting');
+  const subjectOk = $derived(subject.trim() !== '' && subject.trim().length <= MAX_SUBJECT);
+  const waitingOk = $derived(!waiting || waitingOn.trim() !== '');
+  const tagsOk = $derived(tags.length <= MAX_TAGS);
+  const ready = $derived(subjectOk && waitingOk && tagsOk && !busy);
+  /** What still stops Create, in words. */
+  const missing = $derived(
+    [
+      subjectOk ? '' : 'a subject',
+      waitingOk ? '' : 'what it is waiting on',
+      tagsOk ? '' : `at most ${MAX_TAGS} tags`,
+    ].filter((s) => s !== ''),
+  );
+
+  $effect(() => {
+    dirty =
+      subject.trim() !== '' ||
+      kind !== 'task' ||
+      status !== (statusesOf(kind)[0] ?? '') ||
+      priority !== '' ||
+      category !== '' ||
+      tagText.trim() !== '' ||
+      parent !== '' ||
+      due !== '' ||
+      waitingOn.trim() !== '' ||
+      body.trim() !== '';
+  });
+
+  /** The categories in use on this device, grouped by top-level area like the list's Area filter. */
+  const areas = $derived(areaGroups(present(items, 'category'), items, labels as Map<string, string>, false));
+  /** Open epics (FT-n), by title. */
+  const epics = $derived(
+    items
+      .filter((i) => i.kind === 'epic' && /^FT-\d+$/.test(i.id) && isOpen(i))
+      .sort((a, b) => (a.title || a.id).localeCompare(b.title || b.id)),
+  );
+  /** The epics whose id or title has every word typed; the picked one always stays. */
+  const epicChoices = $derived.by(() => {
+    const words = epicWords.toLowerCase().split(/\s+/).filter(Boolean);
+    return epics.filter((e) => e.id === parent || words.every((w) => `${e.id} ${e.title}`.toLowerCase().includes(w)));
+  });
+
+  const word = (s: string) => {
+    const w = statusWord(s);
+    return w.charAt(0).toUpperCase() + w.slice(1);
+  };
+
+  function pickKind(k: string) {
+    kind = k;
+    // a status the new kind does not have goes back to its default
+    if (!statusesOf(k).includes(status)) status = statusesOf(k)[0] ?? '';
+  }
+
+  /** Cancel: asks first when something was typed. */
+  function cancel() {
+    if (busy) return;
+    if (dirty && !confirm('Discard this new ticket? What you typed is lost.')) return;
+    oncancel();
+  }
+
+  // the pane's Escape (a sheet's dialog has its own); never while a dialog is open over the page
+  $effect(() => {
+    if (!pane) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented || document.querySelector('dialog[open]')) return;
+      e.preventDefault();
+      cancel();
+    };
+    addEventListener('keydown', onKey);
+    return () => removeEventListener('keydown', onKey);
+  });
+
+  // leaving the page (reload, close, another site) with something typed asks first
+  $effect(() => {
+    if (!dirty) return;
+    const onLeave = (e: BeforeUnloadEvent) => e.preventDefault();
+    addEventListener('beforeunload', onLeave);
+    return () => removeEventListener('beforeunload', onLeave);
+  });
+
+  // the cursor starts in the subject
+  $effect(() => {
+    subjectBox?.focus();
+  });
+
+  async function save() {
+    if (!ready) return;
+    busy = true;
+    error = '';
+    try {
+      const id = await createTicket({
+        subject,
+        kind,
+        status,
+        category,
+        priority,
+        tags,
+        parent,
+        due,
+        waiting_on: waiting || waitingOn.trim() !== '' ? waitingOn : '',
+        body,
+      });
+      dirty = false;
+      oncreated(id);
+    } catch (e) {
+      error = explain(e);
+    } finally {
+      busy = false;
+    }
+  }
+</script>
+
+<form
+  class="tform"
+  class:pane
+  data-new-ticket
+  aria-labelledby={pane ? `${uid}-h` : undefined}
+  onsubmit={(e) => {
+    e.preventDefault();
+    void save();
+  }}
+>
+  {#if pane}
+    <div class="fhead">
+      <h2 id={`${uid}-h`}>New ticket</h2>
+      <button class="btn btn-quiet" type="button" data-new-ticket-cancel onclick={cancel}>Cancel</button>
+    </div>
+  {/if}
+
+  <div class="fields">
+    <label class="field">
+      <span class="lbl">Subject <span class="req" aria-hidden="true">*</span></span>
+      <input
+        bind:this={subjectBox}
+        type="text"
+        bind:value={subject}
+        required
+        maxlength={MAX_SUBJECT}
+        autocomplete="off"
+        autocapitalize="sentences"
+        aria-describedby={`${uid}-count`}
+      />
+      <span class="count" class:near={subject.length >= MAX_SUBJECT - 10} id={`${uid}-count`} data-testid="subject-count"
+        >{subject.length}/{MAX_SUBJECT}</span
+      >
+    </label>
+
+    <fieldset class="field kinds">
+      <legend class="lbl">Kind</legend>
+      <div class="kchips">
+        {#each TICKET_KINDS as k (k)}
+          <label class="kchip" class:on={kind === k}>
+            <input type="radio" name={`${uid}-kind`} value={k} checked={kind === k} onchange={() => pickKind(k)} />
+            <KindIcon kind={k} decorative />
+            <span>{kindWord(k)}</span>
+          </label>
+        {/each}
+      </div>
+    </fieldset>
+
+    <div class="two">
+      <label class="field">
+        <span class="lbl">Status</span>
+        <select bind:value={status}>
+          {#each statuses as s, n (s)}
+            <option value={s}>{word(s)}{n === 0 ? ' (default)' : ''}</option>
+          {/each}
+        </select>
+      </label>
+      <label class="field">
+        <span class="lbl">Priority</span>
+        <select bind:value={priority}>
+          <option value="">Not set</option>
+          {#each PRIORITIES as p (p)}
+            <option value={p}>{word(p)}</option>
+          {/each}
+        </select>
+      </label>
+    </div>
+
+    <div class="two">
+      <label class="field">
+        <span class="lbl">Category</span>
+        <select bind:value={category}>
+          <option value="">Not set</option>
+          {#each areas as g (g.top)}
+            {#if g.codes.length > 1}
+              <optgroup label={g.label}>
+                {#each g.codes as c (c)}
+                  <option value={c}>{labels.get(c) ?? c}</option>
+                {/each}
+              </optgroup>
+            {:else}
+              <option value={g.codes[0]}>{labels.get(g.codes[0]!) ?? g.codes[0]}</option>
+            {/if}
+          {/each}
+        </select>
+      </label>
+      <label class="field">
+        <span class="lbl">Due date</span>
+        <input type="date" bind:value={due} />
+      </label>
+    </div>
+
+    <div class="field">
+      <label class="lbl" for={`${uid}-epic`}>Parent epic</label>
+      <input
+        class="find"
+        type="search"
+        bind:value={epicWords}
+        placeholder="Find an epic"
+        aria-label="Find an epic"
+        autocomplete="off"
+      />
+      <select id={`${uid}-epic`} bind:value={parent}>
+        <option value="">No epic</option>
+        {#each epicChoices as e (e.id)}
+          <option value={e.id}>{e.id} · {e.title || '(untitled)'}</option>
+        {/each}
+      </select>
+      {#if epics.length === 0}<span class="hint">No open epics on this device.</span>{/if}
+    </div>
+
+    <label class="field">
+      <span class="lbl">Tags</span>
+      <input type="text" bind:value={tagText} placeholder="garden, spring" autocomplete="off" autocapitalize="none" aria-describedby={`${uid}-tags`} />
+      <span class="hint" id={`${uid}-tags`}
+        >{#if tags.length > 0}{tags.join(' · ')}{:else}Words, commas between them.{/if}{#if !tagsOk}
+          (at most {MAX_TAGS}){/if}</span
+      >
+    </label>
+
+    <label class="field">
+      <span class="lbl">Waiting on{#if waiting}&nbsp;<span class="req" aria-hidden="true">*</span>{/if}</span>
+      <input
+        type="text"
+        bind:value={waitingOn}
+        maxlength={MAX_WAITING}
+        required={waiting}
+        placeholder="owner, a part, the weather"
+        autocomplete="off"
+      />
+      {#if waiting}<span class="hint">A waiting status needs what it waits on (owner means you).</span>{/if}
+    </label>
+
+    <label class="field">
+      <span class="lbl">Description</span>
+      <textarea bind:value={body} rows={pane ? 8 : 5} placeholder="Why it exists, what done looks like. Markdown works."></textarea>
+    </label>
+  </div>
+
+  {#if error}<p class="bad" role="alert" data-new-ticket-error>{error}</p>{/if}
+  <div class="acts">
+    {#if missing.length > 0}<p class="hint why" data-new-ticket-missing>Needs {missing.join(' and ')}.</p>{/if}
+    {#if pane}<button class="btn" type="button" onclick={cancel}>Cancel</button>{/if}
+    <button class="btn btn-primary" type="submit" disabled={!ready}>{busy ? 'Creating' : 'Create'}</button>
+  </div>
+</form>
+
+<style>
+  .tform {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-3);
+    min-width: 0;
+  }
+
+  /* the pane: the fields scroll, the heading and the buttons stay */
+  .tform.pane {
+    flex: 1;
+    min-height: 0;
+    gap: 0;
+  }
+
+  .fhead {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    padding-bottom: var(--sp-3);
+    border-bottom: 1px solid var(--line);
+  }
+
+  .fhead h2 {
+    flex: 1;
+    margin: 0;
+    font-size: var(--fs-l);
+  }
+
+  .fields {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-3);
+    min-width: 0;
+  }
+
+  .pane .fields {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: var(--sp-4) 2px;
+  }
+
+  .two {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--sp-3);
+  }
+
+  .two > .field {
+    flex: 1 1 12rem;
+  }
+
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-1);
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+
+  .lbl {
+    font-size: var(--fs-s);
+    color: var(--text-dim);
+    padding: 0;
+  }
+
+  .req {
+    color: var(--needs);
+  }
+
+  select,
+  input,
+  textarea {
+    min-height: 40px;
+    font: inherit;
+    font-size: var(--fs-m);
+    padding: 0 var(--sp-3);
+    border-radius: var(--radius-s);
+    border: 1px solid var(--line-strong);
+    background: var(--ink-3);
+    color: var(--text);
+    min-width: 0;
+  }
+
+  textarea {
+    padding: var(--sp-2) var(--sp-3);
+    resize: vertical;
+    line-height: var(--lh);
+  }
+
+  .find {
+    margin-bottom: var(--sp-1);
+  }
+
+  .kchips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--sp-2);
+  }
+
+  .kchip {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 34px;
+    padding: 0 var(--sp-3);
+    border: 1px solid var(--line-strong);
+    border-radius: 999px;
+    color: var(--text-dim);
+    font-size: var(--fs-s);
+    cursor: pointer;
+  }
+
+  .kchip.on {
+    border-color: var(--live);
+    color: var(--text);
+    background: var(--live-soft);
+  }
+
+  /* the radio itself is drawn by its chip; it stays focusable */
+  .kchip input {
+    position: absolute;
+    inset: 0;
+    opacity: 0;
+    margin: 0;
+    min-height: 0;
+    cursor: pointer;
+  }
+
+  .kchip:has(input:focus-visible) {
+    outline: 2px solid var(--live);
+    outline-offset: 2px;
+  }
+
+  .count {
+    align-self: flex-end;
+    color: var(--text-dim);
+    font-size: var(--fs-xs);
+  }
+
+  .count.near {
+    color: var(--needs);
+  }
+
+  .hint {
+    color: var(--text-dim);
+    font-size: var(--fs-xs);
+  }
+
+  .acts {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--sp-2);
+  }
+
+  .pane .acts {
+    padding: var(--sp-3) 0;
+    border-top: 1px solid var(--line);
+  }
+
+  .why {
+    flex: 1;
+    margin: 0;
+  }
+
+  .bad {
+    margin: 0;
+    color: var(--down);
+  }
+
+  .pane .bad {
+    padding-top: var(--sp-2);
+  }
+
+  /* a touch screen or the phone's sheet: every control is a 44 px target, 16 px text (no zoom on focus) */
+  .tform:not(.pane) :is(select, input:not([type='radio']), textarea, .kchip, .btn) {
+    min-height: 44px;
+    font-size: 16px;
+  }
+
+  @media (pointer: coarse) {
+    .tform :is(select, input:not([type='radio']), textarea, .kchip, .btn) {
+      min-height: 44px;
+      font-size: 16px;
+    }
+  }
+</style>
