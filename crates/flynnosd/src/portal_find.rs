@@ -6,9 +6,9 @@
 //!   change time and the version, the category, priority and parent, the
 //!   category's display labels (from the category records), the ticket lane
 //!   and a `needs_you` flag (FT-654), the `due`, `start` and `planned` dates
-//!   (FT-674), and from nothing else. A field the kind
-//!   marks sensitive is never the title, the status or a tag, and a kind the
-//!   schema does not know gets no field at all.
+//!   (FT-674), the ids of its open blockers (FT-691), and from nothing else.
+//!   A field the kind marks sensitive is never the title, the status or a tag,
+//!   and a kind the schema does not know gets no field at all.
 //! * [`refusal_reply`]: how a refused plan reaches the page. A stale
 //!   `expected_version` is 409 `conflict` with the current state (what the
 //!   offline queue shows as "conflict"), not a general 422.
@@ -39,6 +39,8 @@ const MAX_PRIORITY_CHARS: usize = 16;
 /// The longest date (`due`, `start`, `planned`) an index row carries: a day
 /// (`2026-12-08`) or a day and time as stored.
 const MAX_DATE_CHARS: usize = 40;
+/// The most blockers an index row names; the rest are only counted.
+const MAX_BLOCKERS: usize = 16;
 /// The longest category label an index row carries.
 const MAX_LABEL_CHARS: usize = 80;
 /// Kinds that never go into the browser index. People records are the
@@ -83,7 +85,7 @@ where
 /// sensitive (or anything else the rows depend on) changes it.
 pub fn model_fingerprint(schema: &dyn flynnos_items::Schema) -> String {
     let mut t = format!(
-        "index/4|{}|hidden:{}",
+        "index/5|{}|hidden:{}",
         schema.name(),
         HIDDEN_KINDS.join(",")
     );
@@ -151,6 +153,8 @@ fn gone_row(n: u64) -> IndexRow {
         due: None,
         start: None,
         planned: None,
+        blocked_by: Vec::new(),
+        other_blockers: 0,
     }
 }
 
@@ -181,6 +185,8 @@ pub fn row_of(spec: Option<&KindSpec>, n: u64, it: &ItemState) -> IndexRow {
         due: None,
         start: None,
         planned: None,
+        blocked_by: Vec::new(),
+        other_blockers: 0,
     };
     let Some(spec) = spec else { return row };
     row.category = plain_str(spec, it, "category").map(|s| clip(s, MAX_CATEGORY_CHARS));
@@ -274,7 +280,7 @@ impl Labels {
 /// [`row_of`] inside a read model: a parent of a hidden kind is not named
 /// either (its id alone would say such a record exists). The read model also
 /// gives the category labels, the lane and `needs_you` (FT-654), each only
-/// from fields the kind does not mark sensitive.
+/// from fields the kind does not mark sensitive, and what blocks it (FT-691).
 pub fn row_in(
     v: &View,
     spec: Option<&KindSpec>,
@@ -307,7 +313,34 @@ pub fn row_in(
         row.needs_you = row.lane.as_deref() == Some("needs_flynn")
             && plain_str(spec, it, "waiting_on").is_some_and(|w| w.trim() == "owner");
     }
+    let (named, other) = blockers_of(v, spec, n, it);
+    row.blocked_by = named.into_iter().map(flynnos_items::ids::display).collect();
+    row.other_blockers = other;
     row
+}
+
+/// The open blockers of ticket `n`: those that may be named (at most
+/// [`MAX_BLOCKERS`]) and how many more there are. One of a hidden kind is only
+/// counted, as on the Work screen. Empty for a finished ticket, whatever still
+/// links to it, and, like the lane, for a kind that keeps its status secret.
+pub(crate) fn blockers_of(v: &View, spec: &KindSpec, n: u64, it: &ItemState) -> (Vec<u64>, usize) {
+    let secret = spec.field("status").is_some_and(|f| is_sensitive(&f.ty));
+    if secret || lane_of(v, it).is_none_or(|l| l == "done") {
+        return (Vec::new(), 0);
+    }
+    let all = v.open_blockers(n);
+    let named: Vec<u64> = all
+        .iter()
+        .copied()
+        .filter(|b| {
+            v.items
+                .get(b)
+                .is_some_and(|b| !HIDDEN_KINDS.contains(&b.kind.as_str()))
+        })
+        .take(MAX_BLOCKERS)
+        .collect();
+    let other = all.len() - named.len();
+    (named, other)
 }
 
 /// What a delta after `since` must also bring though the item itself did not
@@ -538,7 +571,9 @@ mod tests {
                     "needs_you",
                     "due",
                     "start",
-                    "planned"
+                    "planned",
+                    "blocked_by",
+                    "other_blockers"
                 ]
                 .contains(k),
                 "{k}"
@@ -1007,6 +1042,122 @@ mod tests {
         assert_eq!(lane_in(&idx.page(&q(Some(h1)))).as_deref(), Some("todo"));
         // nothing after the head: no row
         assert!(idx.page(&q(Some(idx.head()))).rows.is_empty());
+    }
+
+    /// Every way a ticket becomes blocked or free (FT-691): the delta after
+    /// each step brings it again with the blockers it has then.
+    #[test]
+    fn a_delta_brings_a_ticket_each_time_its_blockers_change() {
+        let t = tickets_tron();
+        let idx = StoreIndex::with_boot(t.reader(), [1, 2, 3, 4]);
+        let q = |since| IndexQuery {
+            since,
+            after: None,
+            limit: 50,
+        };
+        run(
+            &t,
+            "key-blk-0001",
+            json!([
+                {"op":"create","kind":"task","fields":{"subject":"one","status":"todo"}},
+                {"op":"create","kind":"bug","fields":{"subject":"two"}},
+                {"op":"create","kind":"epic","fields":{"subject":"blocked","status":"todo"}},
+            ]),
+        );
+        let find = |s: &str| {
+            let rows = idx.page(&q(None)).rows;
+            rows.into_iter()
+                .find(|r| r.title.as_deref() == Some(s))
+                .unwrap()
+        };
+        let (one, two, me) = (find("one").id, find("two").id, find("blocked").id);
+        assert_eq!(find("blocked").blocked_by, Vec::<String>::new());
+        let step = std::cell::Cell::new(1);
+        // run one op and give the blockers the delta after it says `me` has
+        let after = |op: Value| {
+            let head = idx.head();
+            step.set(step.get() + 1);
+            run(&t, &format!("key-blk-{:04}", step.get()), json!([op]));
+            let d = idx.page(&q(Some(head)));
+            let r = d.rows.into_iter().find(|r| r.id == me);
+            let r = r.unwrap_or_else(|| panic!("step {}: not in the delta", step.get()));
+            assert_eq!(r, find("blocked"), "the delta row is the full row");
+            let waits = r.lane.as_deref() == Some("blocked_waiting");
+            assert_eq!(waits, !r.blocked_by.is_empty());
+            assert_eq!(r.status.as_deref(), Some("todo"), "its own status stays");
+            assert_eq!(r.other_blockers, 0);
+            r.blocked_by
+        };
+        let none: [&str; 0] = [];
+        let link = |from: &str| json!({"op":"link","from":from,"type":"blocks","to":me});
+        // linked, by one and by two
+        assert_eq!(after(link(&one)), [one.as_str()]);
+        assert_eq!(after(link(&two)), [one.as_str(), &two]);
+        // unlinked
+        let unlink = json!({"op":"unlink","from":two,"type":"blocks","to":me});
+        assert_eq!(after(unlink), [one.as_str()]);
+        // closed and reopened
+        let v = |s: &str| find(s).v;
+        let close = json!({"op":"close","id":one,"expected_version":v("one")});
+        assert_eq!(after(close), none);
+        let reopen = json!({"op":"reopen","id":one,"expected_version":v("one")});
+        assert_eq!(after(reopen), [one.as_str()]);
+        // voided
+        let void = json!({"op":"void","id":one,"expected_version":v("one")});
+        assert_eq!(after(void), none);
+    }
+
+    #[test]
+    fn a_row_names_open_blockers_and_only_counts_hidden_ones() {
+        let schema = tickets();
+        let task = schema.kind("task").unwrap();
+        let labels = Labels::default();
+        let mut v = View::default();
+        let todo = || json!({"subject": "x", "status": "todo"});
+        let me = put(&mut v, "FT", 1, "task", todo());
+        let open = put(&mut v, "FT", 2, "task", todo());
+        let closed = put(&mut v, "FT", 3, "task", todo());
+        let person = put(&mut v, "PE", 4, "person", json!({"title": "synthetic"}));
+        v.items.get_mut(&closed).unwrap().closed = Some(flynnos_items::model::Closed {
+            resolution: None,
+            t: 25,
+            agent: "flynn".into(),
+        });
+        let plain = row_in(&v, Some(task), &labels, me, &v.items[&me]);
+        let j = serde_json::to_value(&plain).unwrap();
+        assert!(j.get("blocked_by").is_none() && j.get("other_blockers").is_none());
+        for from in [open, closed, person] {
+            v.inbound
+                .entry(me)
+                .or_default()
+                .insert(("blocks".to_owned(), from));
+        }
+        let r = row_in(&v, Some(task), &labels, me, &v.items[&me]);
+        let j = serde_json::to_value(&r).unwrap();
+        assert_eq!(j["blocked_by"], json!(["FT-2"]));
+        assert_eq!(j["other_blockers"], 1);
+        assert!(!j.to_string().contains("PE-"), "{j}");
+        // a kind that keeps its status secret says nothing of it
+        let mut secret = task.clone();
+        let st = secret.fields.iter_mut().find(|f| f.name == "status");
+        let st = st.unwrap();
+        st.ty = FieldType::Sensitive(Box::new(st.ty.clone()));
+        let r = row_in(&v, Some(&secret), &labels, me, &v.items[&me]);
+        assert!(r.blocked_by.is_empty() && r.other_blockers == 0);
+        // a long list is cut and the rest counted
+        for k in 0..MAX_BLOCKERS as u64 {
+            let b = put(&mut v, "FT", 100 + k, "task", todo());
+            v.inbound
+                .entry(me)
+                .or_default()
+                .insert(("blocks".to_owned(), b));
+        }
+        let r = row_in(&v, Some(task), &labels, me, &v.items[&me]);
+        assert_eq!((r.blocked_by.len(), r.other_blockers), (MAX_BLOCKERS, 2));
+        // a finished ticket is not blocked
+        v.items.get_mut(&me).unwrap().closed = v.items[&closed].closed.clone();
+        let r = row_in(&v, Some(task), &labels, me, &v.items[&me]);
+        assert!(r.blocked_by.is_empty() && r.other_blockers == 0);
     }
 
     #[test]
