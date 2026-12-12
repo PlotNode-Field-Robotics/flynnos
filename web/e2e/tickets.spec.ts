@@ -7,7 +7,8 @@ import type { MockItem } from './mockapi';
 // default), Hide FlynnOS (a switch kept on this device), a pinned Needs you
 // group, epic groups, quick create through the command route, and on a wide
 // window the open ticket beside the list. Runs at both sizes (desktop 1440 and
-// phone 390). Every row is synthetic.
+// phone 390). On a phone (FT-659) the filters sit in a sheet behind one
+// "Filters" chip and New is a floating button. Every row is synthetic.
 
 const T0 = 1_760_000_000_000;
 
@@ -37,6 +38,21 @@ const shown = (page: Page) => page.locator('[data-ticket]').evaluateAll((els) =>
 const groups = (page: Page) => page.locator('[data-group]').evaluateAll((els) => els.map((e) => e.getAttribute('data-group')));
 /** The list and the open ticket side by side (FT-656): 1100 px and wider. */
 const wide = (page: Page) => (page.viewportSize()?.width ?? 0) >= 1100;
+type FilterName = 'Status' | 'Priority' | 'Kind' | 'Area';
+const sheetOf = (page: Page) => page.getByRole('dialog', { name: 'Filters' });
+
+/** Set one of the four filters: its chip's list on a wide window, the Filters sheet on a phone (FT-659). */
+async function filterBy(page: Page, name: FilterName, value: string, label = value) {
+  if (wide(page)) {
+    await page.getByRole('combobox', { name }).selectOption(value);
+    return;
+  }
+  await page.locator('[data-filters-open]').click();
+  const sheet = sheetOf(page);
+  await sheet.getByRole('group', { name }).getByRole('button', { name: label, exact: true }).click();
+  await sheet.getByRole('button', { name: /^Show \d+ tickets?$/ }).click();
+  await expect(sheet).toBeHidden();
+}
 
 test('the Tickets list shows open tickets grouped under their epic, No epic last', async ({ page }) => {
   await open(page);
@@ -66,10 +82,16 @@ test('the Tickets list shows open tickets grouped under their epic, No epic last
 test('a group folds shut and opens again', async ({ page }) => {
   await open(page);
   const head = page.getByRole('button', { name: 'Synthetic garden project (FT-10), 1 ticket' });
+  // a drawn chevron, not a font glyph: it turns to point right when the group is shut
+  const chev = head.locator('svg.chev');
+  await expect(chev).toBeVisible();
+  await expect(chev).not.toHaveClass(/shut/);
   await head.click();
   await expect(head).toHaveAttribute('aria-expanded', 'false');
+  await expect(chev).toHaveClass(/shut/);
   await expect.poll(() => shown(page)).toEqual(['FT-13', 'FT-12']);
   await head.click();
+  await expect(chev).not.toHaveClass(/shut/);
   await expect.poll(() => shown(page)).toEqual(['FT-11', 'FT-13', 'FT-12']);
 });
 
@@ -91,22 +113,23 @@ test('the search box narrows by words, "/" focuses it, and the address keeps the
 
 test('status, priority and area chips filter the list', async ({ page }) => {
   await open(page);
-  const status = page.getByRole('combobox', { name: 'Status' });
-  await expect(status).toHaveValue('');
-  await status.selectOption('all');
+  if (wide(page)) await expect(page.getByRole('combobox', { name: 'Status' })).toHaveValue('');
+  else await expect(page.locator('[data-filters-open]')).toHaveText('Filters');
+  await filterBy(page, 'Status', 'all', 'All');
   await expect.poll(() => shown(page)).toEqual(['FT-11', 'FT-13', 'FT-14', 'FT-12']);
-  await status.selectOption('doing');
+  await filterBy(page, 'Status', 'doing');
   await expect.poll(() => shown(page)).toEqual(['FT-12']);
   await expect(page).toHaveURL(/status=doing/);
-  await status.selectOption('');
-  await page.getByRole('combobox', { name: 'Priority' }).selectOption('high');
+  await filterBy(page, 'Status', '', 'Open');
+  await filterBy(page, 'Priority', 'high');
   await expect.poll(() => shown(page)).toEqual(['FT-11']);
-  await page.getByRole('combobox', { name: 'Priority' }).selectOption('');
-  await page.getByRole('combobox', { name: 'Area' }).selectOption('flynnos');
+  await filterBy(page, 'Priority', '', 'Any');
+  await filterBy(page, 'Area', 'flynnos');
   await expect.poll(() => shown(page)).toEqual(['FT-13']);
   // a reload comes back to the same filter
   await page.reload();
-  await expect(page.getByRole('combobox', { name: 'Area' })).toHaveValue('flynnos');
+  if (wide(page)) await expect(page.getByRole('combobox', { name: 'Area' })).toHaveValue('flynnos');
+  else await expect(page.locator('[data-filters-open]')).toHaveText(/Filters\s*· 1/);
   await expect.poll(() => shown(page)).toEqual(['FT-13']);
 });
 
@@ -121,9 +144,15 @@ test('Area shows the category labels the server sends, never a code it has a lab
   await expect.poll(() => shown(page)).toHaveLength(2);
   await expect(page.locator('[data-ticket="FT-31"]')).toContainText('task · Garden');
   await expect(page.locator('[data-ticket="FT-32"]')).toContainText('task · shed');
-  const area = page.getByRole('combobox', { name: 'Area' });
-  await expect(area.locator('option')).toHaveText(['Any', 'Garden', 'shed']);
-  await area.selectOption('home.garden');
+  if (wide(page)) {
+    await expect(page.getByRole('combobox', { name: 'Area' }).locator('option')).toHaveText(['Any', 'Garden', 'shed']);
+  } else {
+    await page.locator('[data-filters-open]').click();
+    await expect(sheetOf(page).getByRole('group', { name: 'Area' }).getByRole('button')).toHaveText(['Any', 'Garden', 'shed']);
+    await page.keyboard.press('Escape');
+    await expect(sheetOf(page)).toBeHidden();
+  }
+  await filterBy(page, 'Area', 'home.garden', 'Garden');
   await expect.poll(() => shown(page)).toEqual(['FT-31']);
 });
 
@@ -219,7 +248,13 @@ test('New ticket makes a ticket through the command route and opens its page', a
 
 test('More opens the other layouts, and a button comes back to the list', async ({ page }) => {
   await open(page);
-  await page.getByRole('main').getByRole('button', { name: 'More', exact: true }).click();
+  if (wide(page)) {
+    await page.getByRole('main').getByRole('button', { name: 'More', exact: true }).click();
+  } else {
+    // a phone: More is folded into the bottom of the Filters sheet
+    await page.locator('[data-filters-open]').click();
+    await sheetOf(page).getByText('More: other layouts, smart filters, saved views').click();
+  }
   await page.getByRole('group', { name: 'Other layouts' }).getByRole('button', { name: 'Table' }).click();
   await expect(page.getByRole('table', { name: 'Tasks, table' })).toBeVisible();
   await expect(page).toHaveURL(/view=table/);
@@ -253,11 +288,121 @@ test('on a phone every ticket control is a 44 px target; no size scrolls sideway
   expect(sideways).toBeLessThanOrEqual(1);
 });
 
+// ---- the phone: the filters sheet and the floating New button (FT-659) ----
+
+/** On a wide window none of the phone layout shows: the four chips and the header's New stay (true: the test is done). */
+async function desktopUnchanged(page: Page): Promise<boolean> {
+  if (!wide(page)) return false;
+  for (const name of ['Status', 'Priority', 'Kind', 'Area']) await expect(page.getByRole('combobox', { name })).toBeVisible();
+  await expect(page.locator('.lhead [data-new-ticket-open]')).toBeVisible();
+  await expect(page.locator('[data-filters-open]')).toHaveCount(0);
+  await expect(page.locator('.fab')).toHaveCount(0);
+  await expect(sheetOf(page)).toHaveCount(0);
+  return true;
+}
+
+test('on a phone the filters sit in a sheet: it opens, keeps focus inside, and Escape, the backdrop or Close shut it', async ({ page }) => {
+  await open(page);
+  if (await desktopUnchanged(page)) return;
+  await expect.poll(() => shown(page)).toHaveLength(3);
+  // one Filters chip and the switch, no chip lists
+  await expect(page.getByRole('combobox', { name: 'Status' })).toHaveCount(0);
+  await expect(page.locator('[data-tickets-controls]').getByRole('switch', { name: 'Hide FlynnOS' })).toBeVisible();
+  const chip = page.locator('[data-filters-open]');
+  const sheet = sheetOf(page);
+  await chip.click();
+  await expect(sheet).toBeVisible();
+  for (const g of ['Status', 'Priority', 'Kind', 'Area']) await expect(sheet.getByRole('group', { name: g })).toBeVisible();
+  await expect(sheet.getByRole('switch', { name: 'Hide FlynnOS' })).toBeVisible();
+  await expect(sheet.getByRole('button', { name: 'Show 3 tickets' })).toBeVisible();
+  // a modal: focus is inside it, and stays there through Tab
+  const inside = () => page.evaluate(() => document.activeElement?.closest('dialog')?.getAttribute('aria-label') ?? null);
+  await expect.poll(inside).toBe('Filters');
+  for (let n = 0; n < 6; n += 1) await page.keyboard.press('Tab');
+  await expect.poll(inside).toBe('Filters');
+  // every target in the sheet is at least 44 px tall
+  const sizes = await sheet
+    .locator('header button, [data-filter-group] button, .tog, summary, .ffoot button')
+    .evaluateAll((els) => els.map((e) => [e.textContent ?? '', e.getBoundingClientRect().height] as const));
+  expect(sizes.length).toBeGreaterThan(12);
+  for (const [name, h] of sizes) expect(h, name).toBeGreaterThanOrEqual(43.5);
+  await page.keyboard.press('Escape');
+  await expect(sheet).toBeHidden();
+  // the backdrop (above the sheet) closes it too
+  await chip.click();
+  await expect(sheet).toBeVisible();
+  await page.mouse.click(195, 20);
+  await expect(sheet).toBeHidden();
+  await chip.click();
+  await sheet.getByRole('button', { name: 'Close' }).click();
+  await expect(sheet).toBeHidden();
+});
+
+test('on a phone a filter picked in the sheet applies, counts on the chip, and Clear undoes it', async ({ page }) => {
+  await open(page);
+  if (await desktopUnchanged(page)) return;
+  await expect.poll(() => shown(page)).toHaveLength(3);
+  await page.locator('[data-filters-open]').click();
+  const sheet = sheetOf(page);
+  const high = sheet.getByRole('group', { name: 'Priority' }).getByRole('button', { name: 'high', exact: true });
+  await high.click();
+  await expect(high).toHaveAttribute('aria-pressed', 'true');
+  // the real count of what the list now shows
+  await expect(sheet.getByRole('button', { name: 'Show 1 ticket', exact: true })).toBeVisible();
+  await sheet.getByRole('switch', { name: 'Hide FlynnOS' }).check();
+  await sheet.getByRole('button', { name: 'Clear' }).click();
+  await expect(high).toHaveAttribute('aria-pressed', 'false');
+  await expect(sheet.getByRole('switch', { name: 'Hide FlynnOS' })).not.toBeChecked();
+  await expect(sheet.getByRole('button', { name: 'Show 3 tickets' })).toBeVisible();
+  await high.click();
+  await sheet.getByRole('button', { name: 'Show 1 ticket', exact: true }).click();
+  await expect(sheet).toBeHidden();
+  await expect.poll(() => shown(page)).toEqual(['FT-11']);
+  await expect(page).toHaveURL(/priority=high/);
+  await expect(page.locator('[data-filters-open]')).toHaveText(/Filters\s*· 1/);
+});
+
+test('on a phone New is a round button bottom right that opens the form; the header has none', async ({ page }) => {
+  await open(page);
+  if (await desktopUnchanged(page)) return;
+  await expect.poll(() => shown(page)).toHaveLength(3);
+  await expect(page.locator('.lhead [data-new-ticket-open]')).toHaveCount(0);
+  const fab = page.getByRole('button', { name: 'New ticket' });
+  await expect(fab).toBeVisible();
+  const box = await fab.boundingBox();
+  const vp = page.viewportSize();
+  expect(box).not.toBeNull();
+  expect(vp).not.toBeNull();
+  if (box && vp) {
+    expect(box.width).toBeGreaterThanOrEqual(44);
+    expect(box.height).toBeGreaterThanOrEqual(44);
+    expect(box.x + box.width).toBeGreaterThan(vp.width - 40);
+    expect(box.y + box.height).toBeGreaterThan(vp.height - 60);
+    expect(box.y + box.height).toBeLessThanOrEqual(vp.height);
+  }
+  await fab.click();
+  await expect(page.getByRole('dialog', { name: 'New ticket' })).toBeVisible();
+});
+
+test('on a phone the lane pills stay on one row that scrolls on its own; the page never scrolls sideways', async ({ page }) => {
+  await open(page);
+  if (await desktopUnchanged(page)) return;
+  await expect.poll(() => shown(page)).toHaveLength(3);
+  const tops = await page.locator('[data-lanes] button').evaluateAll((els) => els.map((e) => Math.round(e.getBoundingClientRect().top)));
+  expect(tops.length).toBe(6);
+  expect(new Set(tops).size).toBe(1);
+  const lanes = await page.locator('[data-lanes]').evaluate((e) => ({ sw: e.scrollWidth, cw: e.clientWidth, ox: getComputedStyle(e).overflowX }));
+  expect(lanes.ox).toBe('auto');
+  expect(lanes.sw).toBeGreaterThanOrEqual(lanes.cw);
+  const sideways = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+  expect(sideways).toBeLessThanOrEqual(1);
+});
+
 // ---- the split view (FT-656) ----
 
 test('a row opens its ticket: beside the list on a wide window, on its own page on a phone', async ({ page }) => {
   await open(page);
-  await page.getByRole('combobox', { name: 'Priority' }).selectOption('high');
+  await filterBy(page, 'Priority', 'high');
   await expect.poll(() => shown(page)).toEqual(['FT-11']);
   await page.locator('[data-ticket="FT-11"]').click();
   await expect(page).toHaveURL(/\/i\/FT-11$/);
@@ -307,13 +452,12 @@ test('every ticket kind is listed (not epics, which head the groups), and Kind n
   await openShell(page, '/views?kind=task', { items: mixed(), head: 30 });
   await expect.poll(() => shown(page)).toEqual(['FT-11', 'FT-15', 'FT-13', 'FT-16', 'FT-12']);
   await expect(page.locator('[data-ticket="FT-10"]')).toHaveCount(0);
-  const kind = page.getByRole('combobox', { name: 'Kind' });
-  await kind.selectOption('bug');
+  await filterBy(page, 'Kind', 'bug');
   await expect.poll(() => shown(page)).toEqual(['FT-15']);
   await expect(page).toHaveURL(/type=bug/);
-  await kind.selectOption('idea');
+  await filterBy(page, 'Kind', 'idea');
   await expect.poll(() => shown(page)).toEqual(['FT-16']);
-  await kind.selectOption('');
+  await filterBy(page, 'Kind', '', 'Any');
   await expect.poll(() => shown(page)).toHaveLength(5);
 });
 

@@ -31,6 +31,12 @@
   // ticket at /i/FT-n without leaving this screen, so the list keeps its
   // scroll, filters and open groups; App.svelte draws this screen for a
   // ticket's address on a wide window. Narrower, a row opens the ticket page.
+  //
+  // Phone (FT-659): narrower than 1100 px the four filter chips and More fold
+  // into one "Filters · N" chip that opens a bottom sheet (lib/Sheet.svelte, a
+  // native modal dialog: focus stays inside, Escape or the backdrop closes it)
+  // with the same filters as chip groups, Hide FlynnOS, Clear and "Show N
+  // tickets"; the header's New button becomes a round ＋ floating bottom right.
   import { onMount } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import Board from '../lib/Board.svelte';
@@ -40,6 +46,7 @@
   import Gallery from '../lib/Gallery.svelte';
   import NewTicket from '../lib/NewTicket.svelte';
   import SavedViews from '../lib/SavedViews.svelte';
+  import Sheet from '../lib/Sheet.svelte';
   import { apply, editable, explain, plan, setOp } from '../lib/bulk';
   import { fetchSmart, fetchSmartList, type SmartDef, type SmartRun } from '../lib/smart';
   import Timeline from '../lib/Timeline.svelte';
@@ -138,6 +145,8 @@
   // ---- the Tickets list ----
   let hideFlynnos = $state(loadHide());
   let more = $state(false);
+  /** The phone's filters sheet (FT-659). */
+  let sheetOpen = $state(false);
   let creating = $state(false);
   let createdNote = $state('');
   /** Epic groups folded shut, by parent id ('' is "No epic"). */
@@ -337,11 +346,21 @@
   );
   /** The list beside the open ticket (wide windows only). */
   const split = $derived(splitWide.current && ticketsAsked);
+  /** Narrower than the split (a phone): the filters sit in a sheet and New floats (FT-659). */
+  const narrow = $derived(!splitWide.current);
+  /** How many of the sheet's four filters are set (Open, the default status, is not one). */
+  const setCount = $derived([tFilter.status, tFilter.priority, tFilter.kind, tFilter.category].filter((v) => v !== '').length);
   /** The ticket open in the right pane (its row is marked). */
   const openId = $derived(route.view === 'item' && isTicketId(route.id) ? route.id : null);
 
   function setFilter(name: string, value: string) {
     filters[name] = value;
+  }
+
+  /** The sheet's Clear: its four filters and Hide FlynnOS (not the words or the lane). */
+  function clearSheet() {
+    for (const k of ['status', 'priority', 'type', 'category']) filters[k] = '';
+    setHide(false);
   }
 
   function setHide(on: boolean) {
@@ -357,6 +376,7 @@
   /** Back to the plain Tickets list from a layout or a smart filter picked under More. */
   function backToTickets() {
     picked.clear();
+    sheetOpen = false;
     smartId = '';
     kindName = TICKETS;
     viewId = '';
@@ -457,6 +477,7 @@
 
   function pickSmart(id: string) {
     toList();
+    sheetOpen = false;
     smartId = smartId === id ? '' : id;
     sortOver = null;
     q = '';
@@ -530,6 +551,7 @@
 
   function pickView(id: string) {
     toList();
+    sheetOpen = false;
     picked.clear();
     viewId = id;
     sortOver = null;
@@ -772,13 +794,15 @@
           />
           <kbd aria-hidden="true">/</kbd>
         </label>
-        <button
-          class="btn btn-primary new"
-          type="button"
-          aria-label="New ticket"
-          data-new-ticket-open
-          onclick={() => ((createdNote = ''), (creating = true))}><span aria-hidden="true">＋</span> New</button
-        >
+        {#if !narrow}
+          <button
+            class="btn btn-primary new"
+            type="button"
+            aria-label="New ticket"
+            data-new-ticket-open
+            onclick={() => ((createdNote = ''), (creating = true))}><span aria-hidden="true">＋</span> New</button
+          >
+        {/if}
       </div>
 
       {#if phase === 'loading'}
@@ -816,78 +840,72 @@
           {/each}
         </div>
 
-        <div class="filters" data-tickets-controls>
-          <label class="chip" class:set={tFilter.status !== ALL}>
-            <span>Status</span>
-            <select aria-label="Status" value={tFilter.status} onchange={(e) => setFilter('status', e.currentTarget.value)}>
-              <option value="">Open</option>
-              <option value={ALL}>All</option>
-              {#each statusChoices as v (v)}
-                <option value={v}>{statusWord(v)}</option>
-              {/each}
-            </select>
-            <span class="caret" aria-hidden="true">▾</span>
-          </label>
-          <label class="chip" class:set={tFilter.priority !== ''}>
-            <span>Priority</span>
-            <select aria-label="Priority" value={tFilter.priority} onchange={(e) => setFilter('priority', e.currentTarget.value)}>
-              <option value="">Any</option>
-              {#each PRIORITIES as v (v)}
-                <option value={v}>{v}</option>
-              {/each}
-            </select>
-            <span class="caret" aria-hidden="true">▾</span>
-          </label>
-          <label class="chip" class:set={tFilter.kind !== ''}>
-            <span>Kind</span>
-            <select aria-label="Kind" value={tFilter.kind} onchange={(e) => setFilter('type', e.currentTarget.value)}>
-              <option value="">Any</option>
-              {#each kindChoices as v (v)}
-                <option value={v}>{v}</option>
-              {/each}
-            </select>
-            <span class="caret" aria-hidden="true">▾</span>
-          </label>
-          <label class="chip" class:set={tFilter.category !== ''}>
-            <span>Area</span>
-            <select aria-label="Area" value={tFilter.category} onchange={(e) => setFilter('category', e.currentTarget.value)}>
-              <option value="">Any</option>
-              {#each categoryChoices as v (v)}
-                <option value={v}>{areaWords.get(v) ?? v}</option>
-              {/each}
-            </select>
-            <span class="caret" aria-hidden="true">▾</span>
-          </label>
-          <label class="tog">
-            <span>Hide FlynnOS</span>
-            <input class="sw" type="checkbox" role="switch" checked={hideFlynnos} onchange={(e) => setHide(e.currentTarget.checked)} />
-          </label>
-          <button class="chip" type="button" data-tickets-more-open aria-expanded={more} aria-controls="tickets-more" onclick={() => (more = !more)}
-            >More<span class="caret" aria-hidden="true">▾</span></button
-          >
-        </div>
-
-        {#if more}
-          <div class="more" id="tickets-more" data-tickets-more>
-            {#if kind && (kind.views.length > 0 || boardable)}
-              <div class="seg" role="group" aria-label="Other layouts">
-                {#each kind.views as v (v.id)}
-                  <button class="btn seg-btn" type="button" onclick={() => pickView(v.id)}>{v.label}</button>
-                {/each}
-                {#if boardable}
-                  <button class="btn seg-btn" type="button" onclick={() => pickView(BOARD)}>Board</button>
-                {/if}
-              </div>
-            {/if}
-            {#if smartList.length > 0}
-              <div class="seg" role="group" aria-label="Smart filters" data-smart>
-                {#each smartList as d (d.id)}
-                  <button class="btn seg-btn" type="button" data-smart-id={d.id} onclick={() => pickSmart(d.id)}>{d.label}</button>
-                {/each}
-              </div>
-            {/if}
-            <SavedViews {query} onopen={restore} />
+        {#if narrow}
+          <!-- a phone: one Filters chip (the sheet holds the rest) and the switch (FT-659) -->
+          <div class="filters" data-tickets-controls>
+            <button
+              class="chip"
+              class:set={setCount > 0}
+              type="button"
+              aria-haspopup="dialog"
+              aria-expanded={sheetOpen}
+              data-filters-open
+              onclick={() => (sheetOpen = true)}>Filters{#if setCount > 0}&nbsp;<b>· {setCount}</b>{/if}</button
+            >
+            {@render hideSwitch()}
           </div>
+        {:else}
+          <div class="filters" data-tickets-controls>
+            <label class="chip" class:set={tFilter.status !== ALL}>
+              <span>Status</span>
+              <select aria-label="Status" value={tFilter.status} onchange={(e) => setFilter('status', e.currentTarget.value)}>
+                <option value="">Open</option>
+                <option value={ALL}>All</option>
+                {#each statusChoices as v (v)}
+                  <option value={v}>{statusWord(v)}</option>
+                {/each}
+              </select>
+              <span class="caret" aria-hidden="true">▾</span>
+            </label>
+            <label class="chip" class:set={tFilter.priority !== ''}>
+              <span>Priority</span>
+              <select aria-label="Priority" value={tFilter.priority} onchange={(e) => setFilter('priority', e.currentTarget.value)}>
+                <option value="">Any</option>
+                {#each PRIORITIES as v (v)}
+                  <option value={v}>{v}</option>
+                {/each}
+              </select>
+              <span class="caret" aria-hidden="true">▾</span>
+            </label>
+            <label class="chip" class:set={tFilter.kind !== ''}>
+              <span>Kind</span>
+              <select aria-label="Kind" value={tFilter.kind} onchange={(e) => setFilter('type', e.currentTarget.value)}>
+                <option value="">Any</option>
+                {#each kindChoices as v (v)}
+                  <option value={v}>{v}</option>
+                {/each}
+              </select>
+              <span class="caret" aria-hidden="true">▾</span>
+            </label>
+            <label class="chip" class:set={tFilter.category !== ''}>
+              <span>Area</span>
+              <select aria-label="Area" value={tFilter.category} onchange={(e) => setFilter('category', e.currentTarget.value)}>
+                <option value="">Any</option>
+                {#each categoryChoices as v (v)}
+                  <option value={v}>{areaWords.get(v) ?? v}</option>
+                {/each}
+              </select>
+              <span class="caret" aria-hidden="true">▾</span>
+            </label>
+            {@render hideSwitch()}
+            <button class="chip" type="button" data-tickets-more-open aria-expanded={more} aria-controls="tickets-more" onclick={() => (more = !more)}
+              >More<span class="caret" aria-hidden="true">▾</span></button
+            >
+          </div>
+
+          {#if more}
+            <div class="more" id="tickets-more" data-tickets-more>{@render moreBody()}</div>
+          {/if}
         {/if}
 
         {#if createdNote}<p class="note pad" role="status" data-created-note>{createdNote}</p>{/if}
@@ -923,7 +941,10 @@
                   data-group={g.key || 'none'}
                   onclick={() => toggleGroup(g.key)}
                 >
-                  <span class="chev" aria-hidden="true">{open ? '▾' : '▸'}</span>
+                  <!-- a drawn chevron (a font's ▾ could show as a dot): points down when open, right when folded -->
+                  <svg class="chev" class:shut={!open} viewBox="0 0 12 12" aria-hidden="true" focusable="false"
+                    ><path d="M3 4.5 6 7.5 9 4.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg
+                  >
                   <span class="gname">{g.title}</span>
                   {#if g.key}<span class="gid">{g.key}</span>{/if}
                   <span class="n">{g.rows.length}</span>
@@ -942,6 +963,19 @@
       {/if}
     </section>
 
+    {#if narrow && tickets}
+      <button
+        class="fab"
+        type="button"
+        aria-label="New ticket"
+        data-new-ticket-open
+        onclick={() => ((createdNote = ''), (creating = true))}><span aria-hidden="true">＋</span></button
+      >
+      <Sheet open={sheetOpen} title="Filters" onclose={() => (sheetOpen = false)}>
+        {#if sheetOpen}{@render filterSheet()}{/if}
+      </Sheet>
+    {/if}
+
     {#if split}
       <section class="detail" aria-label="Open ticket" data-ticket-pane>
         {#if openId}
@@ -951,6 +985,69 @@
         {/if}
       </section>
     {/if}
+  </div>
+{/snippet}
+
+{#snippet hideSwitch()}
+  <label class="tog">
+    <span>Hide FlynnOS</span>
+    <input class="sw" type="checkbox" role="switch" checked={hideFlynnos} onchange={(e) => setHide(e.currentTarget.checked)} />
+  </label>
+{/snippet}
+
+{#snippet moreBody()}
+  {#if kind && (kind.views.length > 0 || boardable)}
+    <div class="seg" role="group" aria-label="Other layouts">
+      {#each kind.views as v (v.id)}
+        <button class="btn seg-btn" type="button" onclick={() => pickView(v.id)}>{v.label}</button>
+      {/each}
+      {#if boardable}
+        <button class="btn seg-btn" type="button" onclick={() => pickView(BOARD)}>Board</button>
+      {/if}
+    </div>
+  {/if}
+  {#if smartList.length > 0}
+    <div class="seg" role="group" aria-label="Smart filters" data-smart>
+      {#each smartList as d (d.id)}
+        <button class="btn seg-btn" type="button" data-smart-id={d.id} onclick={() => pickSmart(d.id)}>{d.label}</button>
+      {/each}
+    </div>
+  {/if}
+  <SavedViews {query} onopen={restore} />
+{/snippet}
+
+{#snippet chipGroup(name: string, key: string, value: string, opts: [string, string][])}
+  <div class="fgroup">
+    <h3 id={`fs-${key}`}>{name}</h3>
+    <div class="fchips" role="group" aria-labelledby={`fs-${key}`} data-filter-group={key}>
+      {#each opts as [v, text] (v)}
+        <button class="fchip" type="button" aria-pressed={value === v} onclick={() => setFilter(key, v)}>{text}</button>
+      {/each}
+    </div>
+  </div>
+{/snippet}
+
+{#snippet filterSheet()}
+  <div class="fsheet" data-filter-sheet>
+    {@render chipGroup('Status', 'status', tFilter.status, [
+      ['', 'Open'],
+      [ALL, 'All'],
+      ...statusChoices.map((v): [string, string] => [v, statusWord(v)]),
+    ])}
+    {@render chipGroup('Priority', 'priority', tFilter.priority, [['', 'Any'], ...PRIORITIES.map((v): [string, string] => [v, v])])}
+    {@render chipGroup('Kind', 'type', tFilter.kind, [['', 'Any'], ...kindChoices.map((v): [string, string] => [v, v])])}
+    {@render chipGroup('Area', 'category', tFilter.category, [['', 'Any'], ...categoryChoices.map((v): [string, string] => [v, areaWords.get(v) ?? v])])}
+    <div class="fline">{@render hideSwitch()}</div>
+    <details class="fmore">
+      <summary>More: other layouts, smart filters, saved views</summary>
+      <div class="more">{@render moreBody()}</div>
+    </details>
+    <div class="ffoot">
+      <button class="btn" type="button" data-filters-clear onclick={clearSheet}>Clear</button>
+      <button class="btn btn-primary" type="button" data-filters-show onclick={() => (sheetOpen = false)}
+        >Show {tRows.length} {tRows.length === 1 ? 'ticket' : 'tickets'}</button
+      >
+    </div>
   </div>
 {/snippet}
 
@@ -1399,9 +1496,21 @@
   }
 
   .chev {
+    flex: none;
     width: 0.9rem;
-    font-size: var(--fs-xs);
+    height: 0.9rem;
     opacity: 0.8;
+    transition: transform var(--t-fast) var(--ease);
+  }
+
+  .chev.shut {
+    transform: rotate(-90deg);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .chev {
+      transition: none;
+    }
   }
 
   .gname {
@@ -1633,6 +1742,136 @@
     .tog {
       margin-left: 0;
     }
+
+    /* a phone row: the Filters chip on the left, the switch on the right (FT-659) */
+    .filters [data-filters-open] {
+      padding: 0 var(--sp-3);
+    }
+
+    .filters [data-filters-open] b {
+      font-weight: 500;
+      color: var(--live);
+    }
+
+    .filters [data-filters-open] + .tog {
+      margin-left: auto;
+    }
+  }
+
+  /* room under the last row so the floating New button never covers it (FT-659) */
+  @media (max-width: 1099px) {
+    .list {
+      padding-bottom: calc(56px + var(--sp-5));
+    }
+  }
+
+  /* the round New button, bottom right above the safe area (phone, FT-659) */
+  .fab {
+    position: fixed;
+    z-index: 10;
+    right: calc(var(--sp-4) + env(safe-area-inset-right, 0px));
+    bottom: calc(var(--sp-5) + var(--safe-b));
+    width: 56px;
+    height: 56px;
+    display: grid;
+    place-items: center;
+    padding: 0;
+    border: 0;
+    border-radius: 16px;
+    background: var(--live);
+    color: var(--on-live);
+    font-size: 28px;
+    line-height: 1;
+    box-shadow: 0 8px 24px rgb(0 0 0 / 0.45);
+    cursor: pointer;
+  }
+
+  .fab:focus-visible {
+    outline: 2px solid var(--text);
+    outline-offset: 3px;
+  }
+
+  /* the filters sheet: chip groups, the switch, then Clear and Show pinned at the bottom */
+  .fsheet {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-4);
+  }
+
+  .fgroup h3 {
+    margin: 0 0 var(--sp-2);
+    font-size: var(--fs-xs);
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--text-faint);
+  }
+
+  .fchips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--sp-2);
+  }
+
+  .fchip {
+    min-height: 44px;
+    padding: 0 var(--sp-4);
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: var(--ink-2);
+    color: var(--text-dim);
+    font-size: var(--fs-s);
+    cursor: pointer;
+  }
+
+  .fchip[aria-pressed='true'] {
+    background: var(--live-soft);
+    border-color: var(--live);
+    color: var(--live);
+  }
+
+  .fline {
+    display: flex;
+    justify-content: space-between;
+    border-top: 1px solid var(--line);
+    padding-top: var(--sp-2);
+  }
+
+  .fline .tog {
+    flex: 1;
+    justify-content: space-between;
+    min-height: 44px;
+    margin: 0;
+    font-size: var(--fs-m);
+    color: var(--text);
+  }
+
+  .fmore summary {
+    display: flex;
+    align-items: center;
+    min-height: 44px;
+    color: var(--text-dim);
+    font-size: var(--fs-s);
+    cursor: pointer;
+  }
+
+  .ffoot {
+    position: sticky;
+    bottom: 0;
+    display: flex;
+    gap: var(--sp-2);
+    padding-top: var(--sp-3);
+    background: var(--glass-solid);
+  }
+
+  .ffoot .btn {
+    flex: 1;
+    min-height: 44px;
+    justify-content: center;
+  }
+
+  .ffoot .btn-primary {
+    flex: 2;
   }
 
   .controls {
