@@ -16,7 +16,8 @@
 //! alone. The one exception is the owner step-up (FT-466): a plan made on
 //! `/api/v1/owner/begin` and applied on `/api/v1/owner/finish` with a fresh
 //! passkey check for that exact plan runs as `Principal::web_owner`, which
-//! TRON limits to confirming an asset and undoing an agent's change.
+//! TRON limits to confirming an asset, undoing an agent's change, and adding,
+//! hiding or showing a top-level ticket category.
 //!
 //! "Show me" (stage 7, FT-283): with `[portal] show` on (the default) a
 //! thread follows `<data>/show/requests.jsonl` ([`crate::portal_show`]) and
@@ -510,6 +511,10 @@ pub fn start(
             .with_changes(Arc::new(StoreChanges::new(Arc::clone(&rt.tron))))
             // the status updates, newest first (FT-677)
             .with_status_updates(Arc::new(StoreStatus::new(rt.tron.reader())))
+            // the ticket categories with their open counts (FT-685)
+            .with_categories(Arc::new(crate::portal_categories::StoreCategories::new(
+                rt.tron.reader(),
+            )))
             // the work overview (stage 6): one index over the ledger
             .with_work(Arc::new(StoreWork::new(rt.tron.reader())))
             // checkpoints and open loops per project (stage 6)

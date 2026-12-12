@@ -5,6 +5,9 @@
 //! - `add_category {code, label, parent?}` -> `create` of a category
 //!   (top level owner-only: CLU TK-010).
 //! - `archive_category {code}` -> `update` of that category, `archived`.
+//! - `unarchive_category {code}` -> the same for showing it again: that one
+//!   category alone (an area is the owner's: CLU TK-014; a sub needs its area
+//!   live: TK-011).
 //! - `merge_tags {from[], into}` -> a `for_each` of merge-safe `tag` ops
 //!   (no versions), one per ticket that carries a `from` tag.
 
@@ -182,6 +185,33 @@ fn archive_category(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> 
     }
 }
 
+fn unarchive_category(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
+    let path = ctx.path;
+    let o = op.as_object().cloned().unwrap_or_default();
+    let mut errs = only_keys(&o, &["op", "kind", "code"], path);
+    let code = str_arg(&o, "code", path, &mut errs);
+    if !errs.is_empty() {
+        return Err(errs);
+    }
+    match category(ctx, code) {
+        None => Err(vec![
+            Problem::new(
+                format!("{path}/code"),
+                "not_found",
+                format!("no category {code}"),
+            )
+            .fix("see get @categories"),
+        ]),
+        Some((_, _, false)) => Err(vec![Problem::new(
+            format!("{path}/code"),
+            "illegal_state",
+            format!("{code} is not archived"),
+        )]),
+        Some((id, v, true)) => Ok(json!({"op": "update", "id": display(id),
+            "expected_version": format!("v:{v}"), "set": {"archived": false}})),
+    }
+}
+
 fn slug_ok(s: &str) -> bool {
     let b = s.as_bytes();
     !b.is_empty()
@@ -276,6 +306,12 @@ pub fn specs() -> Vec<OpSpec> {
             kinds: &[CATEGORY_KIND],
             roles: &[Role::Owner, Role::Agent],
             handler: archive_category,
+        },
+        OpSpec {
+            op: "unarchive_category",
+            kinds: &[CATEGORY_KIND],
+            roles: &[Role::Owner, Role::Agent],
+            handler: unarchive_category,
         },
         OpSpec {
             op: "merge_tags",

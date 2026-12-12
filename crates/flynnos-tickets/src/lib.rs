@@ -8,8 +8,8 @@
 //! - **rules**: CLU rules `TK-n` ([`rules`]): status group matches open or
 //!   closed, waiting needs `waiting_on`, category exists, top-level
 //!   categories are the owner's, a question's answer is the owner's;
-//! - **ops**: `add_category`, `archive_category`, `merge_tags` ([`ops`]),
-//!   each turned into a core op;
+//! - **ops**: `add_category`, `archive_category`, `unarchive_category`,
+//!   `merge_tags` ([`ops`]), each turned into a core op;
 //! - **reads**: computed fields ([`computed`]: `group`, `lane`, `ready`,
 //!   `overdue`, `due_soon`, `urgency`), registries `@kinds`, `@categories`,
 //!   `@tags`, and brief sections.

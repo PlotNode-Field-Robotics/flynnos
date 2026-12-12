@@ -68,6 +68,7 @@
   import SavedViews from '../lib/SavedViews.svelte';
   import Sheet from '../lib/Sheet.svelte';
   import { apply, editable, explain, plan, setOp } from '../lib/bulk';
+  import { categories, liveCodes, loadCategories } from '../lib/categories.svelte';
   import { fetchSmart, fetchSmartList, type SmartDef, type SmartRun } from '../lib/smart';
   import Timeline from '../lib/Timeline.svelte';
   import VirtualRows from '../lib/VirtualRows.svelte';
@@ -75,7 +76,7 @@
   import { dateColumn, dayValue, monthOf, validMonth } from '../lib/viewsLayouts';
   import { day } from '../lib/find';
   import { allItems, localIndex, openIndex, syncIndex, type IndexItem } from '../lib/localIndex.svelte';
-  import { itemHref as ticketHref, navigateHref, openItem, route } from '../lib/router.svelte';
+  import { hrefFor, itemHref as ticketHref, linkClick, navigateHref, openItem, route } from '../lib/router.svelte';
   import {
     LIST_DEFAULT,
     LIST_MIN,
@@ -112,6 +113,7 @@
     statusWord,
     waitingOf,
     waitingText,
+    withLabels,
     type LaneId,
     type StatusGroup,
     type TicketFilter,
@@ -280,6 +282,8 @@
   onMount(() => {
     void load();
     void openIndex().then(() => syncIndex());
+    // every category the server knows, for the Area filter and the New ticket form (FT-685)
+    if (ticketsAsked) void loadCategories();
     // the names of the smart filters; if the server lists none, none are offered
     void fetchSmartList()
       .then((l) => (smartList = l))
@@ -427,14 +431,20 @@
       ? [[tFilter.status, statusWord(tFilter.status)] as [string, string]]
       : []),
   ]);
-  const areaWords = $derived(areaLabels(taskItems));
+  const areaWords = $derived(withLabels(areaLabels(taskItems), categories.list));
+  /**
+   * The codes the Area filter offers: every category not hidden, and any the
+   * tickets here are in (a hidden one too, so its tickets can be found). With
+   * no list from the server, only the latter.
+   */
+  const areaCodes = $derived([...new Set([...(liveCodes(categories.list) ?? []), ...present(taskItems, 'category')])]);
   /** Area choices by top-level area (FlynnOS › its sub-areas); Hide FlynnOS leaves FlynnOS's out. */
   const areaChoices = $derived(
-    areaGroups(withPicked(present(taskItems, 'category'), tFilter.category), taskItems, areaWords, hideFlynnos, tFilter.category),
+    areaGroups(withPicked(areaCodes, tFilter.category), taskItems, areaWords, hideFlynnos, tFilter.category),
   );
   /** Every ticket kind in its order, then any other kind on this device. */
   const kindChoices = $derived(withPicked([...TICKET_KINDS, ...present(taskItems, 'kind').filter((k) => !TICKET_KINDS.includes(k))], tFilter.kind));
-  const allAreaWords = $derived(areaLabels(tickets ? items : []));
+  const allAreaWords = $derived(withLabels(areaLabels(tickets ? items : []), categories.list));
   const tNarrowed = $derived(
     q.trim() !== '' || tFilter.status !== '' || tFilter.priority !== '' || tFilter.category !== '' || tFilter.kind !== '' || hideFlynnos || lane !== '',
   );
@@ -599,6 +609,15 @@
     }
     e.preventDefault();
     e.stopPropagation();
+  }
+
+  /** The Categories link: ask before a ticket being typed is lost. */
+  function guardLeave(e: MouseEvent) {
+    if (composing && formDirty && !confirm(DISCARD)) {
+      e.preventDefault();
+      return;
+    }
+    linkClick(e, 'categories');
   }
 
   /** Show a ticket's row: open its group and scroll it into view. */
@@ -1326,6 +1345,7 @@
       {/each}
     </div>
   {/if}
+  <a class="mitem" href={hrefFor('categories')} data-categories-link onclick={guardLeave}><span class="tick" aria-hidden="true"></span>Categories</a>
   <div class="msaved"><SavedViews {query} onopen={restore} /></div>
 {/snippet}
 

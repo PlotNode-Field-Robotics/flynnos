@@ -209,18 +209,24 @@ pub fn row_of(spec: Option<&KindSpec>, n: u64, it: &ItemState) -> IndexRow {
 
 /// The display labels of the category records, by code. Built once per read
 /// from the read model; a code or label the category kind marks sensitive is
-/// left out, and an archived record never shadows a live one.
+/// left out, and an archived record never shadows a live one. A hidden
+/// (archived) category keeps its label here, so a ticket still in it reads
+/// right; [`Labels::live`] is what a picker may offer.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Labels(BTreeMap<String, String>);
+pub struct Labels {
+    all: BTreeMap<String, String>,
+    /// The codes whose own record is not archived.
+    unarchived: BTreeSet<String>,
+}
 
 impl Labels {
     pub fn of(v: &View, schema: &dyn flynnos_items::Schema) -> Self {
-        let mut m = BTreeMap::new();
+        let mut l = Labels::default();
         let Some(spec) = schema.kind(CATEGORY_KIND) else {
-            return Labels(m);
+            return l;
         };
         if HIDDEN_KINDS.contains(&CATEGORY_KIND) {
-            return Labels(m);
+            return l;
         }
         for it in v
             .items
@@ -233,22 +239,35 @@ impl Labels {
                 continue;
             };
             let archived = it.fields.get("archived").and_then(Value::as_bool) == Some(true);
-            if archived && m.contains_key(code) {
+            if archived && l.all.contains_key(code) {
                 continue;
             }
-            m.insert(code.to_owned(), clip(label, MAX_LABEL_CHARS));
+            if !archived {
+                l.unarchived.insert(code.to_owned());
+            }
+            l.all.insert(code.to_owned(), clip(label, MAX_LABEL_CHARS));
         }
-        Labels(m)
+        l
     }
 
-    /// Every code and its label.
-    pub fn all(&self) -> &BTreeMap<String, String> {
-        &self.0
+    /// Not hidden: its record is not archived, and neither is its area's.
+    pub fn is_live(&self, code: &str) -> bool {
+        self.unarchived.contains(code)
+            && parent_code(code).is_none_or(|a| self.unarchived.contains(a))
     }
 
-    /// The label of `code`, if a category record has one.
+    /// Every code that is not hidden, with its label.
+    pub fn live(&self) -> BTreeMap<&str, &str> {
+        self.all
+            .iter()
+            .filter(|(c, _)| self.is_live(c))
+            .map(|(c, l)| (c.as_str(), l.as_str()))
+            .collect()
+    }
+
+    /// The label of `code`, hidden or not, if a category record has one.
     pub fn get(&self, code: &str) -> Option<&str> {
-        self.0.get(code).map(String::as_str)
+        self.all.get(code).map(String::as_str)
     }
 }
 

@@ -292,7 +292,7 @@ fn a_step_up_for_one_plan_does_not_apply_another_and_is_not_kept() {
 }
 
 #[test]
-fn a_step_up_plans_only_its_two_actions() {
+fn a_step_up_plans_only_its_few_actions() {
     let t = rig();
     let r = t
         .cmds
@@ -305,4 +305,89 @@ fn a_step_up_plans_only_its_two_actions() {
         .expect("refused");
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
     assert!(r.body.to_string().contains("not_permitted"), "{}", r.body);
+}
+
+/// The labels of the category records, by code.
+fn areas(t: &Rig) -> Vec<(String, String)> {
+    t.cmds.core.tron.reader().read(|v, _| {
+        v.items
+            .values()
+            .filter(|i| i.kind == "category")
+            .map(|i| {
+                let f = |k: &str| i.fields[k].as_str().unwrap().to_owned();
+                (f("code"), f("label"))
+            })
+            .collect()
+    })
+}
+
+fn new_area(label: &str) -> Value {
+    json!([{"op":"add_category","code":"home","label":label}])
+}
+
+#[test]
+fn a_fresh_passkey_adds_the_area_it_was_shown_and_no_other_label() {
+    let mut t = rig();
+    let session = format!("portal:{}", t.me.session_id());
+    // a plain session cannot, planned or applied in one go
+    let human = t.cmds.run_as("flynn", &session, t.env(new_area("Home")));
+    assert_eq!(human.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        human.body.to_string().contains("not_permitted"),
+        "{}",
+        human.body
+    );
+    let body = json!({"v": 1, "mode": "apply", "ops": new_area("Home"), "idempotency_key": "k-plain-area"});
+    let env = CommandEnvelope::parse(body.to_string().as_bytes()).unwrap();
+    assert_ne!(t.cmds.run_as("flynn", &session, env).status, StatusCode::OK);
+    assert!(areas(&t).is_empty());
+
+    let plan = |t: &Rig, label: &str| {
+        let p = t
+            .cmds
+            .owner_plan(&t.stamp(), &t.cred(), t.env(new_area(label)))
+            .unwrap_or_else(|r| panic!("{}", r.body));
+        let id = p.reply.body["plan_id"].as_str().unwrap().to_string();
+        (p.action, id)
+    };
+    let (shown, shown_id) = plan(&t, "Home");
+    let (other, other_id) = plan(&t, "Somewhere else");
+    assert_ne!(shown, other, "the label is part of what is approved");
+    let proof = t.step_up(&shown);
+    // the answer for "Home" does not apply the plan with another label
+    let r = t.apply(&proof, &other_id, "k-area-other");
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    assert!(areas(&t).is_empty());
+    // nor does a plain session apply the owner's plan
+    let body =
+        json!({"v": 1, "mode": "apply", "plan_id": shown_id, "idempotency_key": "k-plain-plan"});
+    let env = CommandEnvelope::parse(body.to_string().as_bytes()).unwrap();
+    assert_eq!(
+        t.cmds.run_as("flynn", &session, env).status,
+        StatusCode::NOT_FOUND
+    );
+    assert!(areas(&t).is_empty());
+    let r = t.apply(&proof, &shown_id, "k-area-home");
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(areas(&t), [("home".to_string(), "Home".to_string())]);
+}
+
+#[test]
+fn a_step_up_refuses_any_other_shape_of_a_category_op() {
+    let t = rig();
+    for ops in [
+        json!([{"op":"add_category","code":"home.solar","label":"Solar"}]),
+        json!([{"op":"add_category","code":"home","label":"Home","parent":"x"}]),
+        json!([{"op":"add_category","code":"home","label":"Home"},{"op":"add_category","code":"shed","label":"Shed"}]),
+        json!([{"op":"archive_category","code":"home.solar"}]),
+        json!([{"op":"unarchive_category","code":"home","id":"CAT-1"}]),
+    ] {
+        let r = t
+            .cmds
+            .owner_plan(&t.stamp(), &t.cred(), t.env(ops.clone()))
+            .err()
+            .expect("refused");
+        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{ops}");
+        assert!(r.body.to_string().contains("not_permitted"), "{}", r.body);
+    }
 }

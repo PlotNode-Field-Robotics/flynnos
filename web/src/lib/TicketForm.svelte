@@ -11,14 +11,21 @@
   // plan; lib/tickets.ts createTicket). Cancel (and Escape in the pane) asks
   // first when something was typed, and so does leaving the page.
   //
+  // New category (FT-685) opens a small box under the Category list; the one
+  // made is picked for this ticket and everything typed stays.
+  //
   // Files (FT-676) are picked or dropped here and sent on Create, after the
   // ticket is made. One that fails never undoes the ticket or makes it again:
   // the ticket's own page opens on its Files tab with that file, why it was
   // not added, and a way to try again (lib/upload.ts).
+  import { onMount, tick } from 'svelte';
   import KindIcon, { TICKET_KINDS, kindWord } from './KindIcon.svelte';
+  import AddCategory from './AddCategory.svelte';
   import { explain } from './bulk';
+  import { categories, liveCodes, loadCategories } from './categories.svelte';
   import { MAX_SUBJECT } from './captureKeys.svelte';
   import type { IndexItem } from './localIndex.svelte';
+  import { hrefFor, linkClick } from './router.svelte';
   import { sizeText } from './item';
   import { MAX_TAGS, PRIORITIES, areaGroups, createTicket, isOpen, present, statusGroup, statusWord, statusesOf, tagSlugs } from './tickets';
   import { addAll, dropZone, holdFor, MAX_FILE_MB, pick, type Picked } from './upload';
@@ -98,8 +105,18 @@
       picked.length > 0;
   });
 
-  /** The categories in use on this device, grouped by top-level area like the list's Area filter. */
-  const areas = $derived(areaGroups(present(items, 'category'), items, labels as Map<string, string>, false));
+  /** Every category that is not hidden (with no list from the server, those in use on this device), grouped by area like the list's Area filter. */
+  const areas = $derived(areaGroups(liveCodes(categories.list) ?? present(items, 'category'), items, labels as Map<string, string>, false));
+  /** The New category box is open in the form (FT-685); what was typed stays. */
+  let adding = $state(false);
+
+  /** A category just made here is the ticket's. */
+  async function added(code: string) {
+    adding = false;
+    // its option is drawn first: a select cannot hold a value it has no option for
+    await tick();
+    category = code;
+  }
   /** Open epics (FT-n), by title. */
   const epics = $derived(
     items
@@ -127,10 +144,21 @@
     if (!busy && !made) picked.push(...files.map(pick));
   }
 
+  const DISCARD = 'Discard this new ticket? What you typed is lost.';
+
+  /** To the Categories page: that leaves the form, so it asks first like Cancel. */
+  function toCategories(e: MouseEvent) {
+    if (dirty && !made && !confirm(DISCARD)) {
+      e.preventDefault();
+      return;
+    }
+    linkClick(e, 'categories');
+  }
+
   /** Cancel: asks first when something was typed. */
   function cancel() {
     if (busy) return;
-    if (dirty && !made && !confirm('Discard this new ticket? What you typed is lost.')) return;
+    if (dirty && !made && !confirm(DISCARD)) return;
     oncancel();
   }
 
@@ -153,6 +181,9 @@
     addEventListener('beforeunload', onLeave);
     return () => removeEventListener('beforeunload', onLeave);
   });
+
+  // a fresh list each time the form opens (a category may have been added meanwhile)
+  onMount(() => void loadCategories());
 
   // the cursor starts in the subject
   $effect(() => {
@@ -289,6 +320,17 @@
         <input type="date" bind:value={due} />
       </label>
     </div>
+    <!-- needs the server's list: without it a taken name could not be told -->
+    {#if categories.list}
+      {#if adding}
+        <AddCategory onadded={(code) => void added(code)} oncancel={() => (adding = false)} />
+      {:else}
+        <div class="addrow">
+          <button class="btn" type="button" data-new-category onclick={() => (adding = true)}>New category</button>
+          <a class="btn btn-quiet" href={hrefFor('categories')} onclick={toCategories}>All categories</a>
+        </div>
+      {/if}
+    {/if}
 
     <div class="field">
       <label class="lbl" for={`${uid}-epic`}>Parent epic</label>

@@ -7,10 +7,10 @@
 //! | `POST /api/v1/owner/finish` | `{plan_id, idempotency_key, assertion}` | check the passkey answer against that action and apply the plan |
 //!
 //! Both need a signed-in session (the cookie, never an agent token) and pass
-//! the same-origin guard of every write. Only two actions plan at all:
-//! confirming an asset and undoing an agent's change (TRON's
-//! `step_up::STEP_UP_OPS`); anything else is refused before any challenge is
-//! made.
+//! the same-origin guard of every write. Only a few actions plan at
+//! all: confirming an asset, undoing an agent's change, and adding, hiding or
+//! showing a top-level ticket category (TRON's `step_up::STEP_UP_OPS`);
+//! anything else is refused before any challenge is made.
 //!
 //! What a reviewer should check:
 //!

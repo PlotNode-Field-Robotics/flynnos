@@ -6,6 +6,7 @@
 
 import { postJson } from './api';
 import { newKey } from './bulk';
+import type { Category } from './categories.svelte';
 import type { CommandEnvelope } from './types';
 import type { IndexItem } from './localIndex.svelte';
 import { idCompare } from './registry';
@@ -277,6 +278,11 @@ export function areaLabels(items: IndexItem[]): Map<string, string> {
     else if (!m.has(i.category)) m.set(i.category, i.category);
   }
   return m;
+}
+
+/** The words for each code: the server's list (hidden ones too) over the ones the tickets on this device carry. */
+export function withLabels(base: ReadonlyMap<string, string>, list: Category[] | null): Map<string, string> {
+  return new Map([...base, ...(list ?? []).map((c): [string, string] => [c.code, c.label])]);
 }
 
 /** One top-level area in the Area filter: its label and its category codes (the area itself first, then its sub-areas). */

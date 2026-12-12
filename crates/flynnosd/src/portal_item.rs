@@ -70,9 +70,11 @@
 //! * **Category labels** (FT-657): when the kind's `category` field is plain,
 //!   `category_label` (the label of the category record with that code) and
 //!   `area_label` (the label of the area, the part before the first dot), each
-//!   `null` when no record has one, and `category_labels`, every live code and
-//!   its label, for the page's picker. A code or label the category kind marks
-//!   sensitive is left out; the stored value stays the code.
+//!   `null` when no record has one, and `category_labels`, every code that is
+//!   not hidden (archived, or under an archived area) and its label, for the
+//!   page's picker; a ticket in a hidden category still gets its labels. A
+//!   code or label the category kind marks sensitive is left out; the stored
+//!   value stays the code.
 //!
 //! * **Comments** (FT-542): the item's comments, oldest first (the newest
 //!   [`MAX_COMMENTS`]), each with its number, when, who, the provenance label
@@ -915,7 +917,7 @@ fn add_category_labels(out: &mut Value, spec: Option<&KindSpec>, it: &ItemState,
     if let Some(o) = out.as_object_mut() {
         o.insert("category_label".into(), json!(label));
         o.insert("area_label".into(), json!(area));
-        o.insert("category_labels".into(), json!(labels.all()));
+        o.insert("category_labels".into(), json!(labels.live()));
     }
 }
 
@@ -2603,6 +2605,19 @@ mod tests {
         // the picker's map holds the live code, the archived record never shadows it
         assert_eq!(out["category_labels"]["home"], "Home");
         assert_eq!(out["category_labels"]["old"], "Newer label");
+        // a hidden category, or one under a hidden area, is not offered; a ticket in it keeps its label
+        v.items.insert(54, category(54, "shed", "Shed", true));
+        v.items
+            .insert(55, category(55, "shed.tools", "Shed tools", false));
+        v.items
+            .insert(56, category(56, "home.attic", "Attic", true));
+        set(&mut v, "home.attic");
+        let out = render(&s, &v, NOTE, 0).unwrap();
+        assert_eq!(out["category_label"], "Attic");
+        assert_eq!(
+            out["category_labels"],
+            json!({"home": "Home", "home.ha": "Home Assistant", "old": "Newer label"})
+        );
         // a code nobody has a record for has no label
         set(&mut v, "nowhere.else");
         let out = render(&s, &v, NOTE, 0).unwrap();

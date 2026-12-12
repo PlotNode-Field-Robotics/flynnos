@@ -51,6 +51,7 @@ test('on a sub-page opened from a link, Back goes up to its list or screen', asy
   for (const [path, up, title] of [
     ['/i/FT-1', /\/views\?kind=task$/, 'Tickets'],
     ['/i/CDX-1', /\/views\?kind=article$/, 'Codex'],
+    ['/categories', /\/views\?kind=task$/, 'Tickets'],
     ['/profile', /\/settings$/, 'Settings'],
     ['/notifications', /\/$/, 'Home'],
   ] as const) {

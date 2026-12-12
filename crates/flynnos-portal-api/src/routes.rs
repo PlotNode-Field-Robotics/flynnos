@@ -149,6 +149,8 @@ pub struct ApiState {
     pub(crate) changes: Option<Arc<dyn crate::changes::ChangeSource>>,
     /// The status updates behind `GET /api/v1/status-updates` (`None`: 501 after the gate).
     pub(crate) status_updates: Option<Arc<dyn crate::status_updates::StatusSource>>,
+    /// The ticket categories behind `GET /api/v1/categories` (`None`: 501 after the gate).
+    pub(crate) categories: Option<Arc<dyn crate::categories::CategorySource>>,
     /// The work overview behind `GET /api/v1/work` (`None`: 501 after the gate).
     pub(crate) work: Option<Arc<dyn crate::work::WorkSource>>,
     /// Checkpoints and open loops behind `GET /api/v1/loops` (`None`: 501 after the gate).
@@ -201,6 +203,7 @@ impl ApiState {
             home: None,
             changes: None,
             status_updates: None,
+            categories: None,
             work: None,
             loops: None,
             decisions: None,
@@ -294,6 +297,12 @@ impl ApiState {
         s: Arc<dyn crate::status_updates::StatusSource>,
     ) -> ApiState {
         self.status_updates = Some(s);
+        self
+    }
+
+    /// Where `GET /api/v1/categories` reads the ticket categories from.
+    pub fn with_categories(mut self, c: Arc<dyn crate::categories::CategorySource>) -> ApiState {
+        self.categories = Some(c);
         self
     }
 
@@ -418,6 +427,8 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/changes/undo", any(crate::changes::undo))
         // the status updates above it (FT-677): read only, the whole log
         .route("/api/v1/status-updates", any(crate::status_updates::list))
+        // the ticket categories (FT-685): same gate, read only
+        .route("/api/v1/categories", any(crate::categories::list))
         // the work overview (stage 6): same gate, read only
         .route("/api/v1/work", any(crate::work::work))
         // checkpoints and open loops per project (stage 6): read only

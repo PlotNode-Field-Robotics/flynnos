@@ -1,7 +1,8 @@
 //! FT-466: a fresh Portal passkey (the step-up owner, `Principal::web_owner`)
 //! counts as the owner for undoing an agent's change and confirming an asset,
-//! and for nothing else. The asset half is in the assets plugin's tests (it
-//! needs that plugin's kinds and rules). Every id and value is synthetic.
+//! for adding, hiding or showing a top-level category (FT-685), and for
+//! nothing else. The asset and category parts are in those plugins' tests
+//! (they need their kinds and rules). Every id and value is synthetic.
 
 use disc_store_file::MemStore;
 use flynnos_items::store::CounterRng;
@@ -161,7 +162,7 @@ fn a_step_up_does_not_undo_the_owners_or_a_persons_own_write() {
 }
 
 #[test]
-fn a_step_up_runs_nothing_but_its_two_ops() {
+fn a_step_up_runs_nothing_but_its_few_ops() {
     let t = boot();
     let rc = changed_by(&t, &agent());
     let v = ver(&t, "FT-1");
@@ -176,6 +177,12 @@ fn a_step_up_runs_nothing_but_its_two_ops() {
         // the right op in a shape that could pick other targets
         json!([{"op": "undo", "receipt": format!("rc-{rc}"), "where": {"all": true}}]),
         json!([{"op": "for_each", "values": [rc], "template": {"op": "undo", "receipt": "rc-{value}"}}]),
+        // a category op in any shape but its own, or on a sub-category
+        json!([{"op": "add_category", "code": "home.solar", "label": "Solar"}]),
+        json!([{"op": "add_category", "code": "home", "label": "Home", "parent": null}]),
+        json!([{"op": "archive_category", "code": "home.solar"}]),
+        json!([{"op": "unarchive_category", "code": "home.solar"}]),
+        json!([{"op": "archive_category", "where": {"all": true}}]),
         // a good op beside a bad one: all or nothing
         json!([{"op": "undo", "receipt": format!("rc-{rc}")}, {"op": "create", "kind": "task", "fields": {"title": "Two"}}]),
         json!([]),

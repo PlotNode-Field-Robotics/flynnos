@@ -1255,6 +1255,109 @@ fn archiving_an_area_is_the_owners_and_takes_its_subs() {
     assert_eq!(saws["area_archived"], json!(true));
 }
 
+/// FT-685: a fresh Portal passkey (the step-up owner) adds, hides and shows
+/// an area; a plain Portal session and an agent cannot, by any shape.
+#[test]
+fn a_passkey_step_up_manages_areas_and_a_plain_session_only_what_is_under_them() {
+    let t = boot();
+    let person = Principal::web_human("flynn", "portal:s-1");
+    let me = Principal::web_owner("flynn", "portal:s-1", "pk-0001");
+    let add = json!([{"op":"add_category","code":"home","label":"Home","reason":"new area"}]);
+    for who in [&person, &agent()] {
+        let r = t.refused(who, add.clone());
+        assert_eq!(codes(&r), ["not_permitted"], "{who:?}");
+        assert!(has_rule(&r, "TK-010"), "{who:?}");
+        // a raw create is no way round it
+        let r = t.refused(
+            who,
+            json!([{"op":"create","kind":"category","fields":{"code":"home","label":"Home"}}]),
+        );
+        assert!(has_rule(&r, "TK-010"), "{who:?}");
+    }
+    t.run(&me, add);
+    // the plain session adds and renames under it
+    t.run(
+        &person,
+        json!([{"op":"add_category","code":"home.solar","label":"Solar"}]),
+    );
+    let id = |code: &str| {
+        t.registry("@categories")["categories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["code"] == json!(code))
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let (home, solar) = (id("home"), id("home.solar"));
+    for cat in [&home, &solar] {
+        t.run(
+            &person,
+            json!([{"op":"update","id":cat,"expected_version":t.v(cat),"set":{"label":"Renamed"},"reason":"rename"}]),
+        );
+    }
+    let archived = |id: &str| t.item(id).fields.get("archived") == Some(&json!(true));
+    // a sub is hidden and shown by the plain session, the area never
+    t.run(
+        &person,
+        json!([{"op":"archive_category","code":"home.solar"}]),
+    );
+    assert!(archived(&solar));
+    t.run(
+        &person,
+        json!([{"op":"unarchive_category","code":"home.solar"}]),
+    );
+    assert!(!archived(&solar));
+    for who in [&person, &agent()] {
+        let r = t.refused(who, json!([{"op":"archive_category","code":"home"}]));
+        assert!(has_rule(&r, "TK-014"), "{who:?}");
+    }
+    let r = t.refused(&me, json!([{"op":"unarchive_category","code":"home"}]));
+    assert_eq!(codes(&r), ["illegal_state"]);
+    let r = t.refused(&me, json!([{"op":"unarchive_category","code":"nowhere"}]));
+    assert_eq!(codes(&r), ["not_found"]);
+    // the step-up hides the area with its sub, and shows the area alone
+    t.run(&me, json!([{"op":"archive_category","code":"home"}]));
+    assert!(archived(&home) && archived(&solar));
+    for who in [&person, &agent()] {
+        let r = t.refused(
+            who,
+            json!([{"op":"unarchive_category","code":"home","reason":"needed"}]),
+        );
+        assert!(has_rule(&r, "TK-014"), "{who:?}");
+        // a sub does not come back before its area
+        let r = t.refused(
+            who,
+            json!([{"op":"unarchive_category","code":"home.solar","reason":"needed"}]),
+        );
+        assert!(has_rule(&r, "TK-011"), "{who:?}");
+    }
+    t.run(&me, json!([{"op":"unarchive_category","code":"home"}]));
+    assert!(!archived(&home) && archived(&solar));
+    t.run(
+        &person,
+        json!([{"op":"unarchive_category","code":"home.solar","reason":"needed"}]),
+    );
+    assert!(!archived(&solar));
+    // the step-up is not the owner for anything else about categories
+    for ops in [
+        json!([{"op":"add_category","code":"home.roof","label":"Roof"}]),
+        json!([{"op":"add_category","code":"shed","label":"Shed","kind":"category"}]),
+        json!([{"op":"add_category","code":"shed","label":"Shed"},{"op":"add_category","code":"barn","label":"Barn"}]),
+        json!([{"op":"archive_category","code":"home.solar"}]),
+        json!([{"op":"update","id":home,"expected_version":t.v(&home),"set":{"label":"x"}}]),
+        json!([{"op":"update","id":home,"expected_version":t.v(&home),"set":{"archived":true}}]),
+        json!([{"op":"void","id":home,"expected_version":t.v(&home)}]),
+        json!([{"op":"create","kind":"category","fields":{"code":"shed","label":"Shed"}}]),
+    ] {
+        let r = t.refused(&me, ops.clone());
+        assert_eq!(codes(&r)[0], "not_permitted", "{ops}");
+    }
+    assert!(!archived(&home));
+}
+
 // ------------------------------------------------------------------- tags
 
 #[test]
