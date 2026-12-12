@@ -891,4 +891,21 @@ test('the Links tab shows each ticket with its kind icon and status pill', async
   await expect(links.nth(0).getByTestId('link-status')).toHaveAttribute('data-tone', 'active');
   await expect(links.nth(1).getByTestId('link-status')).toHaveText('Confirmed');
   await expect(links.nth(1).getByTestId('link-status')).toHaveAttribute('data-tone', 'todo');
+  // each row is one line: relation, icon, id, title and status side by side; a long title ends in an ellipsis, whole in its hover
+  const title = links.nth(0).locator('.lt');
+  await expect(title).toHaveAttribute('title', 'Replace the synthetic porch light');
+  expect(await title.evaluate((el) => getComputedStyle(el).whiteSpace)).toBe('nowrap');
+  expect(await title.evaluate((el) => getComputedStyle(el).textOverflow)).toBe('ellipsis');
+  const idBox = (await links.nth(0).getByRole('link', { name: 'FT-2' }).boundingBox())!;
+  const titleBox = (await title.boundingBox())!;
+  expect(Math.abs(idBox.y + idBox.height / 2 - (titleBox.y + titleBox.height / 2))).toBeLessThan(4);
+});
+
+test("an agent's long description gets one badge by its heading, not a dotted underline on every line", async ({ page }) => {
+  await openShell(page, '/i/FT-25');
+  const desc = page.getByTestId('description');
+  await expect(desc.getByTestId('ai-badge')).toHaveText('AI · unconfirmed');
+  await expect(desc.locator('[data-testid="ai-guess"], .guess')).toHaveCount(0);
+  // a short value an agent wrote keeps its underline
+  await expect(page.getByTestId('fields').locator('[data-field="status"] [data-testid="ai-guess"]')).toHaveText('Asked');
 });
