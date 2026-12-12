@@ -40,6 +40,11 @@
 //!   it is closed, FT-673) of the other end, for live links only, and only for
 //!   ends that exist, are not voided and are not hidden kinds. An end outside
 //!   the store (a URL, a GitHub issue) is sent as its text, marked `external`.
+//!   Each link also has its record (`link`, the `LK-n` an `unlink` names), its
+//!   words seen from this item (`says`, from the link table) and `removable`:
+//!   whether a plain `unlink` is how it goes (not a server-written link). A
+//!   ticket also gets `link_choices`, what may be linked from its page
+//!   (FT-690).
 //!
 //! * **Per-field provenance** (photo to fact, FT-292): each field carries
 //!   `prov`, the label of the write that last set it, so the page can mark an
@@ -87,7 +92,7 @@ use flynnos_items::model::{ATTACHMENT, Event, ItemState, Meta, View, id_of_ref};
 use flynnos_items::plan::parse_id;
 use flynnos_items::schema::{FieldType, KindSpec, Schema};
 use flynnos_items::store::{ItemReader, reasons_of};
-use flynnos_links::Ref;
+use flynnos_links::{LinkTable, Ref, SetBy};
 use flynnos_portal_api::{ItemAnswer, ItemSource, markup_name, served_type};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -767,7 +772,55 @@ fn changes_of(
     out
 }
 
-fn links_of(schema: &dyn Schema, v: &View, n: u64) -> Vec<Value> {
+/// The link types a ticket's page offers, in the order shown, and the far
+/// ends each is offered for. The link table still has the last word: a pair
+/// it would refuse is left out ([`link_choices`]).
+const OFFERED: [(&str, &[&str]); 5] = [
+    ("blocks", &["FT"]),
+    ("fixes", &["FT"]),
+    ("relates", &["FT", "CDX"]),
+    ("duplicates", &["FT"]),
+    ("references", &["CDX"]),
+];
+
+/// What the page of an item with id prefix `here` may link, as
+/// `{ty, dir, says, ends}`: one row per direction (one for a symmetric type),
+/// `ends` the id prefixes the far end may have. `dir` is `out` when the link
+/// starts at this item and `in` when it ends here.
+fn link_choices(table: &LinkTable, here: &str) -> Vec<Value> {
+    let near = Ref::item(here, 1);
+    let mut out = Vec::new();
+    for (ty, ends) in OFFERED {
+        let Some(rule) = table.get(ty).filter(|r| r.set_by == SetBy::Link) else {
+            continue;
+        };
+        for inward in [false, true] {
+            if inward && rule.symmetric {
+                continue;
+            }
+            let ok: Vec<&str> = ends
+                .iter()
+                .copied()
+                .filter(|p| {
+                    let far = Ref::item(p, 2);
+                    let (from, to) = if inward { (&far, &near) } else { (&near, &far) };
+                    rule.accepts_from(from) && rule.accepts_to(to, from)
+                })
+                .collect();
+            if !ok.is_empty() {
+                out.push(json!({
+                    "ty": ty,
+                    "dir": if inward { "in" } else { "out" },
+                    "says": rule.phrase(inward),
+                    "ends": ok,
+                }));
+            }
+        }
+    }
+    out
+}
+
+fn links_of(schema: &dyn Schema, table: &LinkTable, v: &View, n: u64) -> Vec<Value> {
     let mut out = Vec::new();
     let ends = v
         .links_out(n)
@@ -782,21 +835,32 @@ fn links_of(schema: &dyn Schema, v: &View, n: u64) -> Vec<Value> {
         if rec.ty == ATTACHMENT && blob_hash(far).is_some() {
             continue;
         }
-        match id_of_ref(far) {
-            Some(id) => {
-                if let Some(Value::Object(mut o)) = peer(schema, v, id) {
-                    o.insert("ty".into(), json!(rec.ty));
-                    o.insert("dir".into(), json!(dir));
-                    out.push(Value::Object(o));
-                }
-            }
-            None => out.push(json!({
-                "ty": rec.ty,
-                "dir": dir,
-                "ref": clip(&far.to_string(), MAX_EXTERNAL),
-                "external": true,
-            })),
-        }
+        let mut o = match id_of_ref(far) {
+            Some(id) => match peer(schema, v, id) {
+                Some(Value::Object(o)) => o,
+                _ => continue,
+            },
+            None => serde_json::Map::from_iter([
+                (
+                    "ref".to_owned(),
+                    json!(clip(&far.to_string(), MAX_EXTERNAL)),
+                ),
+                ("external".to_owned(), json!(true)),
+            ]),
+        };
+        let rule = table.get(&rec.ty);
+        o.insert("link".into(), json!(rec.display()));
+        o.insert("ty".into(), json!(rec.ty));
+        o.insert("dir".into(), json!(dir));
+        o.insert(
+            "says".into(),
+            json!(rule.map_or(rec.ty.as_str(), |r| r.phrase(dir == "in"))),
+        );
+        o.insert(
+            "removable".into(),
+            json!(rec.ty != ATTACHMENT && rule.is_some_and(|r| r.set_by == SetBy::Link)),
+        );
+        out.push(Value::Object(o));
     }
     out
 }
@@ -847,7 +911,8 @@ pub fn render(schema: &dyn Schema, v: &View, n: u64, now: i64) -> Option<Value> 
     } else {
         fields
     };
-    let mut links = links_of(schema, v, n);
+    let table = schema.link_table();
+    let mut links = links_of(schema, &table, v, n);
     if article.is_some() {
         // an article's files are shown in its attachment strip, not as links
         links.retain(|l| l["ty"] != flynnos_items::model::ATTACHMENT);
@@ -883,6 +948,14 @@ pub fn render(schema: &dyn Schema, v: &View, n: u64, now: i64) -> Option<Value> 
         "claim": claim_of(v, n, now),
     });
     add_category_labels(&mut out, spec, it, &labels);
+    if let Some(s) = spec.filter(|s| s.prefix == flynnos_tickets::kinds::PREFIX)
+        && let Some(o) = out.as_object_mut()
+    {
+        o.insert(
+            "link_choices".into(),
+            json!(link_choices(&table, &s.prefix)),
+        );
+    }
     if let Some(a) = article {
         if let Some(o) = out.as_object_mut() {
             o.insert("article".into(), a);
@@ -1301,6 +1374,24 @@ mod tests {
     }
 
     const NOTE: u64 = 1;
+
+    fn record(no: u64, from: Ref, ty: &str, to: Ref) -> LinkRecord {
+        LinkRecord {
+            no,
+            from,
+            ty: ty.into(),
+            to,
+            note: None,
+            anchor: None,
+            meta: None,
+            by: "desk-a".into(),
+            session: "s".into(),
+            at: 0,
+            seq: no,
+            removed: None,
+            unverified: false,
+        }
+    }
 
     /// A view with a note (agent wrote it, Flynn changed a field), a child, a
     /// link to a synthetic person, an external link and a voided neighbour.
@@ -2876,6 +2967,85 @@ mod tests {
             .push(hist(50, patch(json!({"title": "ask PE-7 about it"}), &[])));
         let out = render(&s, &v, NOTE, 0).unwrap();
         assert_eq!(entry(&out, 50)["changes"][0]["to"], "ask [hidden] about it");
+    }
+
+    /// FT-690: each link names its record, reads as words from this end, and
+    /// says whether a plain unlink may remove it.
+    #[test]
+    fn a_link_names_its_record_its_words_and_whether_it_may_go() {
+        let s = schema();
+        let mut v = view();
+        let (me, child) = (Ref::item("FT", 1), Ref::item("FT", 2));
+        v.links.add(record(10, child.clone(), "blocks", me.clone()));
+        v.links.add(record(11, me.clone(), "fixes", child.clone()));
+        v.links.add(record(12, me, "instance_of", child));
+        let out = render(&s, &v, NOTE, 0).unwrap();
+        let of = |lk: &str| {
+            out["links"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|l| l["link"] == lk)
+                .unwrap_or_else(|| panic!("no {lk}: {}", out["links"]))
+                .clone()
+        };
+        let words = |lk: &str| {
+            let l = of(lk);
+            (
+                l["says"].as_str().unwrap().to_owned(),
+                l["removable"] == true,
+            )
+        };
+        assert_eq!(words("LK-10"), ("blocked by".into(), true));
+        assert_eq!(of("LK-10")["dir"], "in");
+        assert_eq!(words("LK-11"), ("fixes".into(), true));
+        assert_eq!(words("LK-3"), ("relates to".into(), true));
+        // the link to a web address can go too; the server's own cannot
+        assert_eq!(of("LK-4")["external"], true);
+        assert_eq!(words("LK-4"), ("relates to".into(), true));
+        assert_eq!(words("LK-12"), ("instance of".into(), false));
+    }
+
+    #[test]
+    fn a_ticket_lists_what_it_may_link_in_both_directions() {
+        let choices = link_choices(&LinkTable::standard(), "FT");
+        let rows: Vec<(String, String, String)> = choices
+            .iter()
+            .map(|c| {
+                let ends: Vec<&str> = c["ends"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|e| e.as_str().unwrap())
+                    .collect();
+                (
+                    c["says"].as_str().unwrap().into(),
+                    c["dir"].as_str().unwrap().into(),
+                    ends.join(" "),
+                )
+            })
+            .collect();
+        let want = [
+            ("blocks", "out", "FT"),
+            ("blocked by", "in", "FT"),
+            ("fixes", "out", "FT"),
+            ("fixed by", "in", "FT"),
+            ("relates to", "out", "FT CDX"),
+            ("duplicates", "out", "FT"),
+            ("duplicated by", "in", "FT"),
+            ("references", "out", "CDX"),
+            ("referenced by", "in", "CDX"),
+        ];
+        assert_eq!(
+            rows,
+            want.map(|(a, b, c)| (a.to_owned(), b.to_owned(), c.to_owned()))
+        );
+        // a ticket's page has the list; an article's, which only reads, does not
+        let out = render(&schema(), &view(), NOTE, 0).unwrap();
+        assert_eq!(out["link_choices"], json!(choices));
+        let (v, n) = article_view();
+        let out = render(&article_schema(), &v, n, 0).unwrap();
+        assert!(out.get("link_choices").is_none());
     }
 
     #[test]

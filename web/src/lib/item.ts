@@ -44,8 +44,14 @@ export interface ItemPeer {
 }
 
 export interface ItemLink {
+  /** The link's own record (`LK-n`), what an unlink names. Absent from an older server (before FT-690), like the next two. */
+  link?: string;
   ty: string;
   dir: 'out' | 'in';
+  /** The link in words, seen from this item: "blocks", "blocked by". */
+  says?: string;
+  /** A plain unlink takes it away (false: the server wrote it). */
+  removable?: boolean;
   /** An item at the other end. */
   id?: string;
   kind?: string;
@@ -56,6 +62,16 @@ export interface ItemLink {
   /** An end outside the store (a URL, a GitHub issue), as text. */
   ref?: string;
   external?: boolean;
+}
+
+/** One way this ticket may be linked (FT-690), from the server's link table. */
+export interface LinkChoice {
+  ty: string;
+  /** `out`: the link starts at this ticket; `in`: it ends here. */
+  dir: 'out' | 'in';
+  says: string;
+  /** The id prefixes the other end may have (`FT`, `CDX`). */
+  ends: string[];
 }
 
 export interface ItemHistoryEntry {
@@ -172,6 +188,8 @@ export interface ItemResponse {
   parent: ItemPeer | null;
   children: ItemPeer[];
   links: ItemLink[];
+  /** What a ticket may be linked to, in the order offered. Absent for other items and from an older server. */
+  link_choices?: LinkChoice[];
   /** Absent from an answer older than photo to fact (FT-292): no files. */
   attachments?: ItemAttachment[];
   history: ItemHistoryEntry[];

@@ -876,6 +876,17 @@ test('Create in the pane sends every field, then opens the new ticket beside the
   await expect(page.locator('[data-new-ticket]')).toHaveCount(0);
 });
 
+test('epics in the form are listed by number, the highest first, and the find box keeps that order', async ({ page }) => {
+  const epics = [69, 688, 7, 70].map((n, k): MockItem => ({ id: `FT-${n}`, kind: 'epic', title: `${'bdac'[k]} synthetic epic`, status: 'active', tags: [], updated: 1_760_000_000_000, v: 'v:1', seq: 100 + k }));
+  await openShell(page, '/views?kind=task', { items: epics, head: 200 });
+  await page.getByRole('button', { name: 'New ticket' }).click();
+  const form = page.locator('[data-new-ticket]');
+  const options = form.getByRole('combobox', { name: /^Parent epic/ }).locator('option');
+  await expect(options).toHaveText(['No epic', 'FT-688 · d synthetic epic', 'FT-70 · c synthetic epic', 'FT-69 · b synthetic epic', 'FT-7 · a synthetic epic']);
+  await form.getByRole('searchbox', { name: 'Find an epic' }).fill('ft-6');
+  await expect(options).toHaveText(['No epic', 'FT-688 · d synthetic epic', 'FT-69 · b synthetic epic']);
+});
+
 // ---- every ticket kind, Hide FlynnOS sub-categories, and the stored copy's format ----
 
 const mixed = (): MockItem[] => [

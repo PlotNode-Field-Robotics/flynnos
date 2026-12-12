@@ -61,6 +61,9 @@ pub(super) const LINK_TYPES: &[(&str, &str, bool)] = &[
     ("relates to", "relates", false),
     ("duplicates", "duplicates", false),
     ("sparked", "sparked", false),
+    ("duplicated by", "duplicates", true),
+    ("fixes", "fixes", false),
+    ("fixed by", "fixes", true),
 ];
 
 /// The waiting reasons the editor offers (spec §4.1).

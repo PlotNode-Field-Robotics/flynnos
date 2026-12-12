@@ -97,11 +97,18 @@ impl LinkRule {
         }
     }
 
+    /// A type a plugin declared by name only. Its outward words are the name;
+    /// the projects plugin's two read as English from the far end too.
     fn legacy(name: &str, acyclic: bool, description: &str) -> LinkRule {
+        let inward = match name {
+            "needs" => "needed by".to_owned(),
+            "tracks" => "tracked by".to_owned(),
+            _ => format!("{name} (inward)"),
+        };
         LinkRule {
             name: name.to_owned(),
             outward: name.to_owned(),
-            inward: format!("{name} (inward)"),
+            inward,
             from: vec![End::Any],
             to: vec![End::Any],
             symmetric: false,
@@ -158,7 +165,7 @@ impl LinkTable {
         LinkTable::default()
     }
 
-    /// The twelve link types of the tickets spec (section 3).
+    /// The thirteen link types of the tickets spec (section 3).
     pub fn standard() -> Self {
         let mut parent = rule(
             "parent",
@@ -199,6 +206,16 @@ impl LinkTable {
             vec![p("FT")],
             vec![p("FT")],
             "closing with resolution=duplicate requires one",
+        );
+
+        // a plain relation: closing the fix does not close what it fixes
+        let fixes = rule(
+            "fixes",
+            "fixes",
+            "fixed by",
+            vec![p("FT")],
+            vec![p("FT")],
+            "the work that repairs another ticket; closes nothing by itself",
         );
 
         let supersedes = rule(
@@ -285,6 +302,7 @@ impl LinkTable {
                 blocks,
                 relates,
                 duplicates,
+                fixes,
                 supersedes,
                 sparked,
                 references,
@@ -347,9 +365,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_standard_table_has_the_twelve_types_with_both_wordings() {
+    fn the_standard_table_has_the_thirteen_types_with_both_wordings() {
         let t = LinkTable::standard();
-        assert_eq!(t.rules().len(), 12);
+        assert_eq!(t.rules().len(), 13);
         let b = t.get("blocks").unwrap();
         assert_eq!((b.phrase(false), b.phrase(true)), ("blocks", "blocked by"));
         assert!(b.acyclic);
@@ -358,6 +376,30 @@ mod tests {
         assert_eq!(r.phrase(true), "relates to");
         assert_eq!(t.get("in_project").unwrap().max_out, Some(1));
         assert_eq!(t.get("parent").unwrap().set_by, SetBy::MoveOnly);
+    }
+
+    /// `fixes` is a plain relation between two tickets, like `duplicates`.
+    #[test]
+    fn fixes_joins_two_tickets_and_limits_nothing() {
+        let t = LinkTable::standard();
+        let f = t.get("fixes").unwrap();
+        assert_eq!((f.phrase(false), f.phrase(true)), ("fixes", "fixed by"));
+        let (a, b) = (Ref::item("FT", 1), Ref::item("FT", 2));
+        assert!(f.accepts_from(&a) && f.accepts_to(&b, &a));
+        assert!(!f.accepts_from(&Ref::item("CDX", 1)));
+        assert!(!f.accepts_to(&Ref::item("CDX", 1), &a));
+        assert!(!f.acyclic && !f.symmetric);
+        assert_eq!((f.max_out, f.max_in), (None, None));
+        assert_eq!((f.set_by, f.requires.is_none()), (SetBy::Link, true));
+    }
+
+    #[test]
+    fn a_projects_link_reads_as_words_from_the_far_end() {
+        let mut t = LinkTable::standard();
+        t.declare("tracks", false, "x");
+        t.declare("needs", true, "x");
+        assert_eq!(t.get("tracks").unwrap().phrase(true), "tracked by");
+        assert_eq!(t.get("needs").unwrap().phrase(true), "needed by");
     }
 
     #[test]

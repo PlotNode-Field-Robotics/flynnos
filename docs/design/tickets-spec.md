@@ -88,6 +88,7 @@ A link is stored **once**, as its own record: `LK-n {from, type, to, note? ≤50
 | `blocks` | blocks / blocked by | ticket → ticket | acyclic (batch edges included); feeds `ready` |
 | `relates` | relates to | any → any | symmetric, stored once with `from < to` |
 | `duplicates` | duplicates / duplicated by | ticket → ticket | closing with `resolution=duplicate` requires one |
+| `fixes` | fixes / fixed by | ticket → ticket | a plain relation: closing the fix closes nothing by itself |
 | `supersedes` | supersedes / superseded by | same kind family | none |
 | `sparked` | sparked / sparked by | any → ticket | a ticket's `sparked_by` is the inward side |
 | `references` | references / referenced by | any → `KS`, `url:`, `gh:`, blob, any | `anchor` allowed |
