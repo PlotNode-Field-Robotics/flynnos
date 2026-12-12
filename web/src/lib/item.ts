@@ -152,10 +152,15 @@ export interface ItemResponse {
   /** Absent from an answer older than the ticket editor (FT-542): none shown. */
   comments?: ItemComment[];
   /**
-   * Who holds the item's claim and until when (ms), when someone does.
-   * Absent from today's answer (claims are not sent yet): then no claim is drawn.
+   * Who holds the item's claim and until when (ms), when a live claim holds it.
+   * Absent or null: no claim is drawn.
    */
   claim?: { by: string; until: number } | null;
+  /** The display label of the item's category code, and of its area (the part before the first dot). Absent or null: none. */
+  category_label?: string | null;
+  area_label?: string | null;
+  /** The label of every category code, for the picker. The stored value stays the code. */
+  category_labels?: Record<string, string> | null;
   /** Only for a Codex article: the reader view. Its `fields` is empty. */
   article?: ArticleView;
 }
@@ -268,4 +273,12 @@ export function fieldText(f: ItemField): string {
     return v.map((x: unknown) => (typeof x === 'string' ? x : JSON.stringify(x))).join(', ');
   }
   return JSON.stringify(v);
+}
+
+/** A category code as the picker shows it: its label, with the area's label before it (`FlynnOS › Home Assistant`); the code itself when nothing names it. */
+export function categoryName(code: string, labels: Record<string, string> | null | undefined): string {
+  const label = labels?.[code];
+  if (!label) return code;
+  const area = code.includes('.') ? labels?.[code.slice(0, code.indexOf('.'))] : undefined;
+  return area ? `${area} › ${label}` : label;
 }

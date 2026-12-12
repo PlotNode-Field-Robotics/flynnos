@@ -28,6 +28,7 @@
   import HandOff from '../lib/HandOff.svelte';
   import Markdown from '../lib/Markdown.svelte';
   import {
+    categoryName,
     fieldText,
     getItem,
     blobHref,
@@ -439,7 +440,7 @@
     {#if editorOf(e) === 'select'}
       <select id="edit-{e.name}" bind:value={e.draft} disabled={saving} onkeydown={keys} {@attach focusIn}>
         <option value="">(none)</option>
-        {#each choices(e.name, e.before) as o (o)}<option value={o}>{o}</option>{/each}
+        {#each choices(e.name, e.before) as o (o)}<option value={o}>{e.name === 'category' ? categoryName(o, item?.category_labels) : o}</option>{/each}
       </select>
     {:else if editorOf(e) === 'markdown'}
       <textarea id="edit-{e.name}" bind:value={e.draft} rows="8" disabled={saving} autocapitalize="sentences" onkeydown={keys} {@attach focusIn}></textarea>
@@ -483,6 +484,8 @@
     <span class="tags" data-field={f.name} data-prov={f.prov ?? undefined}>
       {#each f.value as t, i (i)}<span class="tag">{typeof t === 'string' ? t : JSON.stringify(t)}</span>{/each}
     </span>
+  {:else if f.name === 'category' && item?.category_label}
+    <span data-field={f.name} data-prov={f.prov ?? undefined}>{#if item.area_label}<span class="area" data-testid="category-area">{item.area_label} › </span>{/if}{@render plain(f, item.category_label)}</span>
   {:else if f.name === 'waiting_on' && f.value === 'owner'}
     <span data-field={f.name} data-prov={f.prov ?? undefined}>{@render plain(f, 'you')}</span>
   {:else}
@@ -947,6 +950,11 @@
   .claim {
     color: var(--live);
     border-color: var(--live);
+  }
+
+  .area {
+    color: var(--text-faint);
+    font-size: 0.9em;
   }
 
   .end {

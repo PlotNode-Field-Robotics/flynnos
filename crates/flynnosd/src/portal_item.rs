@@ -51,6 +51,17 @@
 //!   not), and a person-record id token in the text reads `[hidden]`. For an
 //!   article `fields` is empty: the section replaces it.
 //!
+//! * **Claim** (FT-657): `claim: {by, until}` when the item is held by a claim
+//!   that is live now (not released, not expired, not superseded): the
+//!   holder's agent name and the expiry in ms. Otherwise `null`. No token or
+//!   note is sent.
+//! * **Category labels** (FT-657): when the kind's `category` field is plain,
+//!   `category_label` (the label of the category record with that code) and
+//!   `area_label` (the label of the area, the part before the first dot), each
+//!   `null` when no record has one, and `category_labels`, every live code and
+//!   its label, for the page's picker. A code or label the category kind marks
+//!   sensitive is left out; the stored value stays the code.
+//!
 //! * **Comments** (FT-542): the item's comments, oldest first (the newest
 //!   [`MAX_COMMENTS`]), each with its number, when, who, the provenance label
 //!   of the write and the text, clipped. A comment is free text, so any id
@@ -86,6 +97,9 @@ const MAX_SHORT: usize = 400;
 const MAX_COMMENTS: usize = 200;
 /// The kind the reader view is for.
 const ARTICLE: &str = "article";
+/// The kind whose records give a category code its display label.
+const CATEGORY_KIND: &str = flynnos_tickets::kinds::CATEGORY_KIND;
+const MAX_LABEL: usize = 80;
 const MARKS: [&str; 4] = ["source-says", "flynn-saw", "tested", "disputed"];
 
 /// The item source over the store's read model.
@@ -125,7 +139,7 @@ where
         let Ok(n) = parse_id(&*schema, id) else {
             return ItemAnswer::NotFound;
         };
-        let found = self.reader.read(|v, _| render(&*schema, v, n));
+        let found = self.reader.read(|v, now| render(&*schema, v, n, now));
         let Some(mut page) = found else {
             return ItemAnswer::NotFound;
         };
@@ -506,7 +520,7 @@ fn links_of(schema: &dyn Schema, v: &View, n: u64) -> Vec<Value> {
 }
 
 /// The page's JSON for item `n`, or `None` when the page must say not found.
-pub fn render(schema: &dyn Schema, v: &View, n: u64) -> Option<Value> {
+pub fn render(schema: &dyn Schema, v: &View, n: u64, now: i64) -> Option<Value> {
     let it = v.items.get(&n)?;
     if !shown(it) {
         return None;
@@ -583,7 +597,9 @@ pub fn render(schema: &dyn Schema, v: &View, n: u64) -> Option<Value> {
         "attachments": attachments_of(v, n),
         "history": history_of(schema, v, it, spec),
         "comments": comments_of(schema, v, n),
+        "claim": claim_of(v, n, now),
     });
+    add_category_labels(&mut out, schema, spec, v, it);
     if let Some(a) = article {
         if let Some(o) = out.as_object_mut() {
             o.insert("article".into(), a);
@@ -593,6 +609,69 @@ pub fn render(schema: &dyn Schema, v: &View, n: u64) -> Option<Value> {
         scrub_value(&mut out, &hidden_prefixes(schema));
     }
     Some(out)
+}
+
+/// The display label of every category code, from the category records. A
+/// code or label the category kind marks sensitive is left out, a voided
+/// record is ignored and an archived record never shadows a live one.
+fn category_labels(schema: &dyn Schema, v: &View) -> BTreeMap<String, String> {
+    let mut m = BTreeMap::new();
+    let Some(spec) = schema.kind(CATEGORY_KIND) else {
+        return m;
+    };
+    if HIDDEN_KINDS.contains(&CATEGORY_KIND) {
+        return m;
+    }
+    for it in v
+        .items
+        .values()
+        .filter(|i| i.kind == CATEGORY_KIND && !i.voided)
+    {
+        let (Some(code), Some(label)) = (plain_str(spec, it, "code"), plain_str(spec, it, "label"))
+        else {
+            continue;
+        };
+        let archived = it.fields.get("archived").and_then(Value::as_bool) == Some(true);
+        if archived && m.contains_key(code) {
+            continue;
+        }
+        m.insert(code.to_owned(), clip(label, MAX_LABEL));
+    }
+    m
+}
+
+/// The live claim on `n` as the page shows it: who and until when (ms).
+fn claim_of(v: &View, n: u64, now: i64) -> Value {
+    v.live_claim(n, now).map_or(
+        Value::Null,
+        |c| json!({"by": clip(&c.holder.agent, MAX_TITLE), "until": c.expires_ms}),
+    )
+}
+
+/// Add `category_label`, `area_label` and `category_labels` when the item's
+/// kind has a plain `category` field.
+fn add_category_labels(
+    out: &mut Value,
+    schema: &dyn Schema,
+    spec: Option<&KindSpec>,
+    v: &View,
+    it: &ItemState,
+) {
+    let Some(spec) = spec.filter(|s| s.field("category").is_some_and(|f| !holds_sensitive(&f.ty)))
+    else {
+        return;
+    };
+    let labels = category_labels(schema, v);
+    let code = plain_str(spec, it, "category");
+    let label = code.and_then(|c| labels.get(c));
+    let area = code
+        .and_then(|c| c.split_once('.'))
+        .and_then(|(a, _)| labels.get(a));
+    if let Some(o) = out.as_object_mut() {
+        o.insert("category_label".into(), json!(label));
+        o.insert("area_label".into(), json!(area));
+        o.insert("category_labels".into(), json!(labels));
+    }
 }
 
 /// The id prefixes of the hidden kinds (`PE` for people).
@@ -882,6 +961,7 @@ mod tests {
                 fields: vec![
                     FieldSpec::new("title", FieldType::Text { max: 200 }, true, "title"),
                     text("body"),
+                    text("category"),
                     sensitive("secret"),
                     FieldSpec::new(
                         "nested",
@@ -907,6 +987,22 @@ mod tests {
                 prefix: "PE".into(),
                 parent_kinds: vec![],
                 fields: vec![text("title")],
+            },
+            KindSpec {
+                name: "category".into(),
+                prefix: "CT".into(),
+                parent_kinds: vec![],
+                fields: vec![
+                    text("code"),
+                    text("label"),
+                    FieldSpec::new("archived", FieldType::Bool, false, "archived"),
+                ],
+            },
+            KindSpec {
+                name: "vaulted".into(),
+                prefix: "VT".into(),
+                parent_kinds: vec![],
+                fields: vec![text("title"), sensitive("category")],
             },
         ])
     }
@@ -1055,7 +1151,7 @@ mod tests {
     #[test]
     fn a_sensitive_field_is_never_sent_whole_or_in_part() {
         let s = schema();
-        let out = render(&s, &view(), NOTE).unwrap();
+        let out = render(&s, &view(), NOTE, 0).unwrap();
         let text = out.to_string();
         for leak in [
             "synthetic-secret-value-9931",
@@ -1082,7 +1178,7 @@ mod tests {
     #[test]
     fn provenance_comes_from_the_recorded_role() {
         let s = schema();
-        let out = render(&s, &view(), NOTE).unwrap();
+        let out = render(&s, &view(), NOTE, 0).unwrap();
         assert_eq!(out["provenance"]["prov"], "agent");
         assert_eq!(out["provenance"]["by"], "desk-a");
         assert_eq!(out["history"][0]["prov"], "flynn");
@@ -1091,11 +1187,11 @@ mod tests {
         // a write whose role was not recorded reads as an agent's
         let mut v = view();
         v.journal.clear();
-        let out = render(&s, &v, NOTE).unwrap();
+        let out = render(&s, &v, NOTE, 0).unwrap();
         assert_eq!(out["history"][0]["prov"], "agent");
         v.journal.insert(2, journal(2, "connector", json!({})));
         assert_eq!(
-            render(&s, &v, NOTE).unwrap()["history"][0]["prov"],
+            render(&s, &v, NOTE, 0).unwrap()["history"][0]["prov"],
             "outside"
         );
     }
@@ -1105,8 +1201,8 @@ mod tests {
         let s = schema();
         let v = view();
         let person_id = flynnos_items::ids::make_id("PE", 7).unwrap();
-        assert!(render(&s, &v, person_id).is_none());
-        let text = render(&s, &v, NOTE).unwrap().to_string();
+        assert!(render(&s, &v, person_id, 0).is_none());
+        let text = render(&s, &v, NOTE, 0).unwrap().to_string();
         assert!(!text.contains("Synthetic Person Name"), "{text}");
         assert!(!text.contains("PE-"), "{text}");
     }
@@ -1114,7 +1210,7 @@ mod tests {
     #[test]
     fn links_and_children_name_only_live_visible_ends() {
         let s = schema();
-        let out = render(&s, &view(), NOTE).unwrap();
+        let out = render(&s, &view(), NOTE, 0).unwrap();
         let text = out.to_string();
         assert!(
             !text.contains("Synthetic voided") && !text.contains("FT-3"),
@@ -1135,7 +1231,7 @@ mod tests {
         );
         // and the child sees its parent
         let child_id = flynnos_items::ids::make_id("FT", 2).unwrap();
-        let c = render(&s, &view(), child_id).unwrap();
+        let c = render(&s, &view(), child_id, 0).unwrap();
         assert_eq!(c["parent"]["id"], "FT-1");
         assert!(
             c["links"]
@@ -1198,7 +1294,7 @@ mod tests {
                 before: serde_json::Map::new(),
             },
         );
-        let out = render(&s, &v, NOTE).unwrap();
+        let out = render(&s, &v, NOTE, 0).unwrap();
         let text = out.to_string();
         assert!(!text.contains("synthetic-old-person-reason-8812"), "{text}");
         assert!(!text.contains("synthetic-old-own-reason-8813"), "{text}");
@@ -1239,7 +1335,7 @@ mod tests {
                 },
             );
         }
-        let out = render(&s, &v, NOTE).unwrap();
+        let out = render(&s, &v, NOTE, 0).unwrap();
         let text = out.to_string();
         assert!(!text.contains("synthetic-reason-secret-4417"), "{text}");
         assert!(
@@ -1258,7 +1354,7 @@ mod tests {
                 before: serde_json::Map::new(),
             },
         );
-        let out = render(&s, &v, NOTE).unwrap();
+        let out = render(&s, &v, NOTE, 0).unwrap();
         assert_eq!(
             out["history"][0]["why"],
             json!(["rotated to synthetic-reason-secret-4417"])
@@ -1293,7 +1389,7 @@ mod tests {
                 before: serde_json::Map::new(),
             },
         );
-        let out = render(&s, &v, NOTE).unwrap();
+        let out = render(&s, &v, NOTE, 0).unwrap();
         // the agent last set the title: an AI guess until Flynn writes it
         assert_eq!(field_prov(&out, "title"), "agent");
         // Flynn set the body after creation
@@ -1311,7 +1407,7 @@ mod tests {
                 before: serde_json::Map::new(),
             },
         );
-        let out = render(&s, &v, NOTE).unwrap();
+        let out = render(&s, &v, NOTE, 0).unwrap();
         assert_eq!(field_prov(&out, "title"), "flynn");
         // a field the agent set and then cleared has no value to mark
         push_change(
@@ -1324,7 +1420,10 @@ mod tests {
                 before: serde_json::Map::new(),
             },
         );
-        assert_eq!(field_prov(&render(&s, &v, NOTE).unwrap(), "body"), "agent");
+        assert_eq!(
+            field_prov(&render(&s, &v, NOTE, 0).unwrap(), "body"),
+            "agent"
+        );
         // a tag change is a write of the tags field, by whoever made it
         push_change(
             &mut v,
@@ -1335,7 +1434,7 @@ mod tests {
                 remove: vec![],
             },
         );
-        let out = render(&s, &v, NOTE).unwrap();
+        let out = render(&s, &v, NOTE, 0).unwrap();
         assert_eq!(field_prov(&out, "body"), "agent");
         assert_eq!(field_prov(&out, "tags"), "agent");
         // a kind change that sets a field counts too
@@ -1351,7 +1450,10 @@ mod tests {
                 before: serde_json::Map::new(),
             },
         );
-        assert_eq!(field_prov(&render(&s, &v, NOTE).unwrap(), "body"), "flynn");
+        assert_eq!(
+            field_prov(&render(&s, &v, NOTE, 0).unwrap(), "body"),
+            "flynn"
+        );
     }
 
     #[test]
@@ -1370,7 +1472,7 @@ mod tests {
                     count: 1,
                 },
             );
-            render(&s, &v, NOTE).unwrap()["history"][0]["prov"].clone()
+            render(&s, &v, NOTE, 0).unwrap()["history"][0]["prov"].clone()
         };
         assert_eq!(label(json!({"role": "human", "channel": "web"})), "flynn");
         assert_eq!(label(json!({"role": "owner", "channel": "cli"})), "flynn");
@@ -1420,7 +1522,7 @@ mod tests {
             removed: None,
             unverified: false,
         });
-        let out = render(&s, &v, NOTE).unwrap();
+        let out = render(&s, &v, NOTE, 0).unwrap();
         assert_eq!(
             out["attachments"],
             json!([{
@@ -1443,14 +1545,17 @@ mod tests {
         );
         // an item with none says so with an empty list
         let child_id = flynnos_items::ids::make_id("FT", 2).unwrap();
-        assert_eq!(render(&s, &v, child_id).unwrap()["attachments"], json!([]));
+        assert_eq!(
+            render(&s, &v, child_id, 0).unwrap()["attachments"],
+            json!([])
+        );
     }
 
     #[test]
     fn code_link_is_added_only_when_a_folder_is_configured() {
         let s = schema();
         let v = view();
-        let mut page = render(&s, &v, NOTE).unwrap();
+        let mut page = render(&s, &v, NOTE, 0).unwrap();
         add_code_link(&mut page, None);
         assert!(page.get("code_link").is_none());
         add_code_link(&mut page, Some("/work/repo"));
@@ -1460,7 +1565,7 @@ mod tests {
         assert!(link.contains(id));
         assert!(link.ends_with("&folder=%2Fwork%2Frepo"));
         // a folder that is not a safe absolute path gives no field
-        let mut page = render(&s, &v, NOTE).unwrap();
+        let mut page = render(&s, &v, NOTE, 0).unwrap();
         add_code_link(&mut page, Some("relative"));
         assert!(page.get("code_link").is_none());
     }
@@ -1475,7 +1580,7 @@ mod tests {
             .unwrap()
             .fields
             .insert("title".into(), json!(evil));
-        let mut page = render(&s, &v, NOTE).unwrap();
+        let mut page = render(&s, &v, NOTE, 0).unwrap();
         assert_eq!(page["title"], json!(evil));
         add_code_link(&mut page, Some("/work/repo"));
         let link = page["code_link"].as_str().unwrap();
@@ -1488,7 +1593,7 @@ mod tests {
         let s = schema();
         let mut v = view();
         v.items.get_mut(&NOTE).unwrap().history.clear();
-        let out = render(&s, &v, NOTE).unwrap();
+        let out = render(&s, &v, NOTE, 0).unwrap();
         assert_eq!(out["provenance"]["prov"], "outside");
         assert_eq!(out["history"], json!([]));
     }
@@ -1498,8 +1603,8 @@ mod tests {
         let s = schema();
         let v = view();
         let gone = flynnos_items::ids::make_id("FT", 3).unwrap();
-        assert!(render(&s, &v, gone).is_none());
-        assert!(render(&s, &v, flynnos_items::ids::make_id("FT", 99).unwrap()).is_none());
+        assert!(render(&s, &v, gone, 0).is_none());
+        assert!(render(&s, &v, flynnos_items::ids::make_id("FT", 99).unwrap(), 0).is_none());
     }
 
     const H_OK: &str = "aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11";
@@ -1619,7 +1724,7 @@ mod tests {
         });
         let vis = visible_blob(&v, H_LOOSE).unwrap();
         assert!(!vis.show);
-        let out = render(&schema(), &v, NOTE).unwrap();
+        let out = render(&schema(), &v, NOTE, 0).unwrap();
         let row = out["attachments"]
             .as_array()
             .unwrap()
@@ -1635,7 +1740,7 @@ mod tests {
     fn the_page_lists_attachments_of_a_shown_item_and_never_names_hidden_ones() {
         let s = schema();
         let v = view_with_blobs();
-        let out = render(&s, &v, NOTE).unwrap();
+        let out = render(&s, &v, NOTE, 0).unwrap();
         let rows = out["attachments"].as_array().unwrap();
         let names: Vec<&str> = rows
             .iter()
@@ -1664,7 +1769,7 @@ mod tests {
         }
         // an item with no attachments sends an empty list
         let child = flynnos_items::ids::make_id("FT", 2).unwrap();
-        assert_eq!(render(&s, &v, child).unwrap()["attachments"], json!([]));
+        assert_eq!(render(&s, &v, child, 0).unwrap()["attachments"], json!([]));
     }
 
     fn article_schema() -> Sch {
@@ -1819,7 +1924,7 @@ mod tests {
     fn an_article_gets_a_reader_section_with_inert_text_and_no_sensitive_field() {
         let s = article_schema();
         let (v, id) = article_view();
-        let out = render(&s, &v, id).unwrap();
+        let out = render(&s, &v, id, 0).unwrap();
         let text = out.to_string();
         for leak in [
             "synthetic-article-secret-3301",
@@ -1848,7 +1953,7 @@ mod tests {
     fn claims_carry_a_known_mark_or_none() {
         let s = article_schema();
         let (v, id) = article_view();
-        let out = render(&s, &v, id).unwrap();
+        let out = render(&s, &v, id, 0).unwrap();
         let c = out["article"]["claims"].as_array().unwrap();
         assert_eq!(c.len(), 3);
         assert_eq!(c[0]["mark"], "tested");
@@ -1863,7 +1968,7 @@ mod tests {
     fn files_group_by_name_newest_first_and_skip_removed_links() {
         let s = article_schema();
         let (v, id) = article_view();
-        let out = render(&s, &v, id).unwrap();
+        let out = render(&s, &v, id, 0).unwrap();
         let files = out["article"]["files"].as_array().unwrap();
         assert_eq!(files.len(), 1, "{files:?}");
         let f = &files[0];
@@ -1880,7 +1985,7 @@ mod tests {
     fn article_versions_list_only_changes_to_plain_fields() {
         let s = article_schema();
         let (v, id) = article_view();
-        let out = render(&s, &v, id).unwrap();
+        let out = render(&s, &v, id, 0).unwrap();
         let vs = out["article"]["versions"].as_array().unwrap();
         // v3 touched only the sensitive field: not listed, not named
         assert_eq!(vs.len(), 2, "{vs:?}");
@@ -1894,7 +1999,7 @@ mod tests {
     #[test]
     fn a_note_has_no_article_section_and_keeps_its_fields() {
         let s = article_schema();
-        let out = render(&s, &view(), NOTE).unwrap();
+        let out = render(&s, &view(), NOTE, 0).unwrap();
         assert!(out.get("article").is_none());
         assert!(!out["fields"].as_array().unwrap().is_empty());
     }
@@ -1926,7 +2031,7 @@ mod tests {
         c.parent = Some(id);
         v.items.insert(child, c);
         v.children.entry(id).or_default().insert(child);
-        let out = render(&s, &v, id).unwrap();
+        let out = render(&s, &v, id, 0).unwrap();
         let text = out.to_string();
         assert!(!text.contains("PE-"), "{text}");
         assert_eq!(out["history"][0]["why"], json!(["asked [hidden] about it"]));
@@ -1959,7 +2064,7 @@ mod tests {
             v.links.add(r);
         }
         v.items.get_mut(&id).unwrap().parent = Some(person);
-        let out = render(&s, &v, id).unwrap();
+        let out = render(&s, &v, id, 0).unwrap();
         let text = out.to_string();
         for leak in ["Synthetic Person Name", "Synthetic voided", "PE-", "FT-3\""] {
             assert!(!text.contains(leak), "{leak} in {text}");
@@ -1987,7 +2092,7 @@ mod tests {
             };
             v.links.add(rec);
         }
-        let out = render(&s, &v, id).unwrap();
+        let out = render(&s, &v, id, 0).unwrap();
         let files = out["article"]["files"].as_array().unwrap();
         let hidden: Vec<&Value> = files
             .iter()
@@ -2018,7 +2123,7 @@ mod tests {
                     remove: vec![],
                 },
             });
-        let out = render(&s, &v, id).unwrap();
+        let out = render(&s, &v, id, 0).unwrap();
         assert!(!out["article"]["versions"].to_string().contains("tagged"));
     }
 
@@ -2154,9 +2259,129 @@ mod tests {
                 meta: meta(2, 300, "flynn"),
             }],
         );
-        let out = render(&s, &v, NOTE).unwrap();
+        let out = render(&s, &v, NOTE, 0).unwrap();
         assert_eq!(out["comments"][0]["body"], "ask [hidden] about it");
         assert_eq!(out["comments"][0]["prov"], "flynn");
         assert_eq!(out["comments"][0]["t"], 300);
+    }
+    fn category(n: u64, code: &str, label: &str, archived: bool) -> ItemState {
+        item(
+            n,
+            "category",
+            json!({"code": code, "label": label, "archived": archived}),
+        )
+    }
+
+    fn claim_rec(
+        no: u64,
+        item: u64,
+        by: &str,
+        expires: i64,
+        released: bool,
+    ) -> flynnos_items::model::ClaimRec {
+        flynnos_items::model::ClaimRec {
+            no,
+            rc: 1,
+            seq: 1,
+            holder: flynnos_items::model::Actor {
+                agent: by.into(),
+                session: "synthetic-session".into(),
+            },
+            token_hash: "synthetic-token-hash".into(),
+            items: BTreeMap::from([(item, 1)]),
+            acquired_ms: 0,
+            ttl_ms: expires,
+            expires_ms: expires,
+            released,
+            note: Some("synthetic claim note".into()),
+        }
+    }
+
+    fn hold(v: &mut View, rec: flynnos_items::model::ClaimRec, item: u64) {
+        v.item_claim.insert(item, rec.no);
+        v.item_gen.insert(item, 1);
+        v.claims.insert(rec.no, rec);
+    }
+
+    #[test]
+    fn a_live_claim_is_sent_with_holder_and_expiry_only() {
+        let s = schema();
+        let mut v = view();
+        assert_eq!(render(&s, &v, NOTE, 100).unwrap()["claim"], Value::Null);
+        hold(&mut v, claim_rec(1, NOTE, "desk-a", 5_000, false), NOTE);
+        let out = render(&s, &v, NOTE, 100).unwrap();
+        assert_eq!(out["claim"], json!({"by": "desk-a", "until": 5_000}));
+        let text = out.to_string();
+        assert!(!text.contains("synthetic-token-hash") && !text.contains("synthetic claim note"));
+        // expired: none
+        assert_eq!(render(&s, &v, NOTE, 5_000).unwrap()["claim"], Value::Null);
+        // released: none
+        hold(&mut v, claim_rec(2, NOTE, "desk-a", 9_000, true), NOTE);
+        assert_eq!(render(&s, &v, NOTE, 100).unwrap()["claim"], Value::Null);
+        // an older generation (superseded): none
+        hold(&mut v, claim_rec(3, NOTE, "desk-b", 9_000, false), NOTE);
+        v.item_gen.insert(NOTE, 2);
+        assert_eq!(render(&s, &v, NOTE, 100).unwrap()["claim"], Value::Null);
+    }
+
+    #[test]
+    fn the_category_comes_with_its_label_and_its_area_label() {
+        let s = schema();
+        let mut v = view();
+        v.items.insert(50, category(50, "home", "Home", false));
+        v.items
+            .insert(51, category(51, "home.ha", "Home Assistant", false));
+        v.items.insert(52, category(52, "old", "Old label", true));
+        v.items
+            .insert(53, category(53, "old", "Newer label", false));
+        let set = |v: &mut View, code: &str| {
+            v.items
+                .get_mut(&NOTE)
+                .unwrap()
+                .fields
+                .insert("category".into(), json!(code));
+        };
+        set(&mut v, "home.ha");
+        let out = render(&s, &v, NOTE, 0).unwrap();
+        assert_eq!(out["category_label"], "Home Assistant");
+        assert_eq!(out["area_label"], "Home");
+        // the stored value stays the code
+        let stored = out["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == "category")
+            .unwrap();
+        assert_eq!(stored["value"], "home.ha");
+        // the picker's map holds the live code, the archived record never shadows it
+        assert_eq!(out["category_labels"]["home"], "Home");
+        assert_eq!(out["category_labels"]["old"], "Newer label");
+        // a code nobody has a record for has no label
+        set(&mut v, "nowhere.else");
+        let out = render(&s, &v, NOTE, 0).unwrap();
+        assert_eq!(out["category_label"], Value::Null);
+        assert_eq!(out["area_label"], Value::Null);
+        // a voided record gives no label
+        v.items.get_mut(&51).unwrap().voided = true;
+        set(&mut v, "home.ha");
+        let out = render(&s, &v, NOTE, 0).unwrap();
+        assert_eq!(out["category_label"], Value::Null);
+        assert_eq!(out["area_label"], "Home");
+    }
+
+    #[test]
+    fn a_sensitive_category_gets_no_labels() {
+        let s = schema();
+        let mut v = view();
+        v.items.insert(50, category(50, "home", "Home", false));
+        v.items.insert(
+            60,
+            item(60, "vaulted", json!({"title": "t", "category": "home"})),
+        );
+        let out = render(&s, &v, 60, 0).unwrap();
+        for k in ["category_label", "area_label", "category_labels"] {
+            assert!(out.get(k).is_none(), "{k}");
+        }
+        assert!(!out.to_string().contains("home"));
     }
 }
