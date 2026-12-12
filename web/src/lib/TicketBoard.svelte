@@ -111,6 +111,8 @@
 
 <style>
   .board {
+    /* positioned, so the hidden priority words (absolute) stay inside its scroller instead of widening the page */
+    position: relative;
     display: flex;
     gap: 10px;
     align-items: flex-start;
@@ -174,6 +176,7 @@
   }
 
   .card {
+    position: relative;
     display: flex;
     flex-direction: column;
     gap: 4px;
