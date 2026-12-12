@@ -165,10 +165,9 @@ test('a lost answer to a removed link says so, and does not claim a list it coul
 test('a half-typed description survives a link and a new parent, and an edit made while the picker is open is no conflict', async ({ page }) => {
   const { state, area, panel } = await openLinks(page);
   const note = page.getByTestId('save-note');
-  // the picker is open; the priority is changed meanwhile, which gives the ticket a new version
+  // the picker is open; a tag is taken off meanwhile, which gives the ticket a new version
   await panel.getByTestId('set-parent').click();
-  await area.getByTestId('fields').locator('[data-field="priority"]').first().click();
-  await area.getByRole('combobox', { name: 'Priority' }).selectOption('low');
+  await area.getByRole('button', { name: 'Remove tag scratch' }).click();
   await expect(note).toHaveText('Saved.');
   const desc = area.getByTestId('description');
   await desc.getByRole('button', { name: /^Edit/ }).click();
