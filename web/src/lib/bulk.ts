@@ -28,6 +28,8 @@ export interface Plan {
   planId: string;
   rows: PreviewRow[];
   warnings: string[];
+  /** Every op would leave things as they are (a link that is already there). */
+  noChange: boolean;
 }
 
 const str = (v: unknown): string => (typeof v === 'string' ? v : '');
@@ -67,7 +69,9 @@ export function parsePlan(raw: unknown): Plan | null {
   const warnings = (Array.isArray(o.warnings) ? (o.warnings as unknown[]) : []).map((w) =>
     w && typeof w === 'object' && typeof (w as { message?: unknown }).message === 'string' ? str((w as { message: string }).message) : shown(w),
   );
-  return { planId, rows, warnings };
+  const preview = Array.isArray(o.preview) ? (o.preview as unknown[]) : [];
+  const noChange = preview.length > 0 && preview.every((r) => !!r && typeof r === 'object' && (r as { no_change?: unknown }).no_change === true);
+  return { planId, rows, warnings, noChange };
 }
 
 /** The dry run: validates and previews, writes nothing. */

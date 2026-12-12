@@ -24,10 +24,11 @@
   import { explain } from './bulk';
   import { categories, liveCodes, loadCategories } from './categories.svelte';
   import { MAX_SUBJECT } from './captureKeys.svelte';
+  import { matchEpics, openEpics } from './epics';
   import { syncIndex, type IndexItem } from './localIndex.svelte';
   import { hrefFor, linkClick } from './router.svelte';
   import { sizeText } from './item';
-  import { MAX_TAGS, PRIORITIES, areaGroups, createTicket, isOpen, present, statusGroup, statusWord, statusesOf, tagSlugs } from './tickets';
+  import { MAX_TAGS, PRIORITIES, areaGroups, createTicket, present, statusGroup, statusWord, statusesOf, tagSlugs } from './tickets';
   import { addAll, dropZone, holdFor, MAX_FILE_MB, pick, type Picked } from './upload';
 
   let {
@@ -117,17 +118,8 @@
     await tick();
     category = code;
   }
-  /** Open epics (FT-n), by title. */
-  const epics = $derived(
-    items
-      .filter((i) => i.kind === 'epic' && /^FT-\d+$/.test(i.id) && isOpen(i))
-      .sort((a, b) => (a.title || a.id).localeCompare(b.title || b.id)),
-  );
-  /** The epics whose id or title has every word typed; the picked one always stays. */
-  const epicChoices = $derived.by(() => {
-    const words = epicWords.toLowerCase().split(/\s+/).filter(Boolean);
-    return epics.filter((e) => e.id === parent || words.every((w) => `${e.id} ${e.title}`.toLowerCase().includes(w)));
-  });
+  const epics = $derived(openEpics(items));
+  const epicChoices = $derived(matchEpics(epics, epicWords, parent));
 
   const word = (s: string) => {
     const w = statusWord(s);

@@ -849,6 +849,109 @@ mod tests {
         assert!(matches!(src.blob(&hex), BlobAnswer::NotFound));
     }
 
+    /// FT-690: everything the ticket page offers to link is accepted by the
+    /// real rules, goes away again by its record, and the refusals it shows
+    /// carry a plain message.
+    #[test]
+    fn a_person_adds_and_removes_every_offered_link_and_moves_a_ticket() {
+        use flynnos_portal_api::{ItemAnswer, ItemSource};
+        let t = t("links");
+        let made = t.run(
+            "apply",
+            json!([{"op": "capture", "subject": "a synthetic broken lamp"},
+                   {"op": "capture", "subject": "a synthetic new socket"}]),
+            "key-ln-0001",
+        );
+        let a = made.body["created"][0].as_str().unwrap().to_owned();
+        let b = made.body["created"][1].as_str().unwrap().to_owned();
+        let pages = StoreItem::new(t.cmds.core.tron.reader());
+        let page = |id: &str| match pages.item(id) {
+            ItemAnswer::Found(v) => v,
+            ItemAnswer::NotFound => panic!("{id} has no page"),
+        };
+        let n = std::cell::Cell::new(0);
+        let send = |mode: &str, rest: Value| {
+            n.set(n.get() + 1);
+            let mut body = json!({"v": 1, "mode": mode, "reason": "links on the ticket page",
+                "idempotency_key": format!("key-ln-1{:03}", n.get())});
+            for (k, v) in rest.as_object().unwrap() {
+                body[k] = v.clone();
+            }
+            let env = CommandEnvelope::parse(body.to_string().as_bytes()).unwrap();
+            t.cmds.run_as("flynn", "portal:s-test-1", env)
+        };
+        let save = |op: Value| {
+            let p = send("plan", json!({"ops": [op]}));
+            assert_eq!(p.status, StatusCode::OK, "{op}: {}", p.body);
+            let r = send("apply", json!({"plan_id": p.body["plan_id"]}));
+            assert_eq!(r.status, StatusCode::OK, "{op}: {}", r.body);
+            r.body
+        };
+        let cdx = save(json!({"op": "create", "kind": "article",
+            "fields": {"title": "Synthetic lamp notes", "type": "how-to"}}))["created"][0]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let epic = save(json!({"op": "create", "kind": "epic",
+            "fields": {"subject": "Synthetic lighting"}}))["created"][0]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let choices = page(&a)["link_choices"].as_array().unwrap().clone();
+        assert!(choices.iter().any(|c| c["says"] == "fixed by"));
+        for c in &choices {
+            for end in c["ends"].as_array().unwrap() {
+                let far = if end == "CDX" { &cdx } else { &b };
+                let (from, to) = if c["dir"] == "in" {
+                    (far, &a)
+                } else {
+                    (&a, far)
+                };
+                save(json!({"op": "link", "from": from, "type": c["ty"], "to": to}));
+                let links = page(&a)["links"].as_array().unwrap().clone();
+                assert_eq!(links.len(), 1, "{c}: {links:?}");
+                assert_eq!(links[0]["id"], json!(far));
+                assert_eq!(links[0]["says"], c["says"]);
+                assert_eq!(links[0]["removable"], true);
+                save(json!({"op": "unlink", "link": links[0]["link"]}));
+                assert_eq!(page(&a)["links"], json!([]), "{c}");
+            }
+        }
+
+        // the same link again changes nothing, and the plan says so
+        let blocks = |x: &str, y: &str| json!({"op": "link", "from": x, "type": "blocks", "to": y});
+        save(blocks(&a, &b));
+        let again = send("plan", json!({"ops": [blocks(&a, &b)]}));
+        assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+        assert_eq!(again.body["preview"][0]["no_change"], true);
+        assert_eq!(again.body["warnings"][0]["code"], "no_change");
+        // a loop is refused in words
+        let r = send("plan", json!({"ops": [blocks(&b, &a)]}));
+        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
+        let why = r.body["problems"][0]["message"].as_str().unwrap();
+        assert!(why.contains("cycle"), "{why}");
+
+        // the parent: set, then cleared, with the version the page read
+        let mv = |parent: Value| json!({"op": "move", "id": a, "expected_version": page(&a)["v"], "parent": parent});
+        save(mv(json!(epic)));
+        assert_eq!(page(&a)["parent"]["id"], json!(epic));
+        save(mv(Value::Null));
+        assert_eq!(page(&a)["parent"], Value::Null);
+
+        // `fixes` closes nothing by itself; a closed ticket starts no link
+        save(json!({"op": "link", "from": a, "type": "fixes", "to": b}));
+        save(json!({"op": "close", "id": a, "expected_version": page(&a)["v"]}));
+        assert_eq!(page(&b)["closed"], Value::Null);
+        let r = send(
+            "plan",
+            json!({"ops": [{"op": "link", "from": a, "type": "relates", "to": b}]}),
+        );
+        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
+        let why = r.body["problems"][0]["message"].as_str().unwrap();
+        assert!(why.contains("is closed"), "{why}");
+    }
+
     #[test]
     fn an_upload_needs_a_name_attach_takes_and_room_in_the_store() {
         use flynnos_portal_api::UploadSink;

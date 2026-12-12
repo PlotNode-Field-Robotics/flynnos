@@ -256,6 +256,8 @@ impl State {
                     let ty = match (l.ty.as_str(), l.inward) {
                         ("blocks", true) => "blocked by".to_string(),
                         ("sparked", true) => "sparked by".to_string(),
+                        ("duplicates", true) => "duplicated by".to_string(),
+                        ("fixes", true) => "fixed by".to_string(),
                         ("parent", true) => "epic".to_string(),
                         ("parent", false) => "child".to_string(),
                         (ty, _) => ty.replace('_', " "),
