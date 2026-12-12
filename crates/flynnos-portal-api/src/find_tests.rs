@@ -29,6 +29,10 @@ fn row(n: u64, title: &str) -> IndexRow {
         category: None,
         priority: None,
         parent: None,
+        category_label: None,
+        area_label: None,
+        lane: None,
+        needs_you: false,
     }
 }
 
@@ -46,6 +50,10 @@ fn gone(n: u64) -> IndexRow {
         category: None,
         priority: None,
         parent: None,
+        category_label: None,
+        area_label: None,
+        lane: None,
+        needs_you: false,
     }
 }
 

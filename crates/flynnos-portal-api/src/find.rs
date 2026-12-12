@@ -40,11 +40,23 @@
 //! is then a full listing and the client drops its copy first.
 //!
 //! A row is `{"id","kind","title","status","tags","updated","v","category",
-//! "priority","parent"}` (the last three when the item has them; `parent` is
-//! the parent's display id, so the Tickets list can group by project), or
+//! "priority","parent","category_label","area_label","lane","needs_you"}`
+//! (the last seven when the item has them; `parent` is the parent's display
+//! id, so the Tickets list can group by project; `category_label` and
+//! `area_label` are the display labels of the category records for the
+//! category and, for a second-level one, its area; `lane` is the ticket lane
+//! the server works out; `needs_you` is `true` only when an open ticket waits on
+//! the owner, and the free text of `waiting_on` is never sent), or
 //! `{"id","gone":true}` for an item voided since `since`. Only those fields
 //! are ever sent, whatever the item holds. A field a kind marks sensitive is
-//! never used for the title or the tags, and no other field is looked at.
+//! never used for any of them (a sensitive `status` or `waiting_on` means no
+//! `lane` and no `needs_you`; a sensitive category `code` or `label` means no
+//! label).
+//!
+//! A delta also brings a ticket whose own record did not change but whose
+//! derived fields did: one whose `blocks` link was added or removed, or whose
+//! blocker changed (closed, reopened, voided), so its `lane` moves; and every
+//! ticket of a category record that changed (its label, say).
 //!
 //! Caching: the answer carries an `ETag` made from the epoch, the head and the query; a
 //! request with a matching `If-None-Match` gets 304 with no body and no
@@ -143,6 +155,22 @@ pub struct IndexRow {
     /// The parent's display id (`FT-540`), when it has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    /// The display label of the item's category (`Home Assistant` for
+    /// `flynnos.ha`), from the category records, when there is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category_label: Option<String>,
+    /// The display label of the category's area (`FlynnOS` for `flynnos.ha`),
+    /// only for a second-level category.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub area_label: Option<String>,
+    /// The ticket's lane, worked out by the server (`needs_flynn`,
+    /// `blocked_waiting`, `ideas`, `todo`, `in_progress`, `done`); tickets only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lane: Option<String>,
+    /// True when an open ticket waits on the owner (`waiting_on = owner`, lane `needs_flynn`); the
+    /// free text of `waiting_on` is never sent.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub needs_you: bool,
 }
 
 /// What the route asks the source for.
