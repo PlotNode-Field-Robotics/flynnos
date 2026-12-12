@@ -42,7 +42,12 @@ export function isTicket(i: IndexItem): boolean {
 /** Where the "Hide FlynnOS" choice is kept on this device. */
 export const HIDE_KEY = 'flynnos-tickets-hide-flynnos';
 
-/** The status filter: '' is open tickets only (the default), 'all' is every one, anything else is that status. */
+/**
+ * The status filter: '' is open tickets only (the default), 'all' is every
+ * one, a status group (`backlog`, `todo`, `active`, `waiting`, `done`,
+ * `canceled`) is the tickets whose status is in that group (FT-667), and
+ * anything else (an older link) is that exact status.
+ */
 export const ALL = 'all';
 
 export interface TicketFilter {
@@ -61,7 +66,9 @@ export function isOpen(i: IndexItem): boolean {
 /** Whether a ticket passes the filters (the words are applied before this). */
 export function passes(i: IndexItem, f: TicketFilter): boolean {
   if (f.status === '' && !isOpen(i)) return false;
-  if (f.status !== '' && f.status !== ALL && i.status !== f.status) return false;
+  if (f.status !== '' && f.status !== ALL) {
+    if (isStatusGroup(f.status) ? statusGroup(i.kind, i.status) !== f.status : i.status !== f.status) return false;
+  }
   if (f.priority !== '' && (i.priority ?? 'none') !== f.priority) return false;
   if (f.category !== '' && i.category !== f.category) return false;
   if (f.kind !== '' && i.kind !== f.kind) return false;
@@ -143,6 +150,20 @@ const STATUS_GROUPS: Record<string, Record<string, StatusGroup>> = {
   question: { open: 'todo', asked: 'waiting', answered: 'done', dropped: 'canceled' },
   epic: { backlog: 'backlog', todo: 'todo', active: 'active', done: 'done', canceled: 'canceled' },
 };
+
+/** The status groups as the Status filter offers them, in order, with their words (FT-667). */
+export const STATUS_GROUP_WORDS: [StatusGroup, string][] = [
+  ['backlog', 'Backlog'],
+  ['todo', 'To do'],
+  ['active', 'Active'],
+  ['waiting', 'Waiting'],
+  ['done', 'Done'],
+  ['canceled', 'Canceled'],
+];
+
+export function isStatusGroup(v: string): v is StatusGroup {
+  return STATUS_GROUP_WORDS.some(([g]) => g === v);
+}
 
 /** The group of a ticket's status, or null when the kind or the status is not one this page knows. */
 export function statusGroup(kind: string, status: string | null): StatusGroup | null {
@@ -258,6 +279,45 @@ export function areaLabels(items: IndexItem[]): Map<string, string> {
     else if (!m.has(i.category)) m.set(i.category, i.category);
   }
   return m;
+}
+
+/** One top-level area in the Area filter: its label and its category codes (the area itself first, then its sub-areas). */
+export interface AreaGroup {
+  top: string;
+  label: string;
+  codes: string[];
+}
+
+/**
+ * The Area filter's choices grouped by top-level area (FT-667): `flynnos`
+ * and `flynnos.kernel` sit under FlynnOS. Groups run by label; inside one the
+ * area itself comes first, then its sub-areas by label. `hide` leaves out the
+ * FlynnOS ones (Hide FlynnOS), except a picked code.
+ */
+export function areaGroups(codes: string[], items: IndexItem[], labels: Map<string, string>, hide: boolean, picked = ''): AreaGroup[] {
+  const topLabel = new Map<string, string>();
+  for (const i of items) {
+    if (!i.category) continue;
+    const top = i.category.split('.')[0]!;
+    const a = textOf(i, 'areaLabel');
+    if (top !== i.category && a && !topLabel.has(top)) topLabel.set(top, a);
+  }
+  const m = new Map<string, string[]>();
+  for (const c of codes) {
+    if (hide && isFlynnos(c) && c !== picked) continue;
+    const top = c.split('.')[0]!;
+    const g = m.get(top);
+    if (g) g.push(c);
+    else m.set(top, [c]);
+  }
+  const word = (c: string) => labels.get(c) ?? c;
+  return [...m.entries()]
+    .map(([top, cs]) => ({
+      top,
+      label: labels.get(top) ?? topLabel.get(top) ?? top,
+      codes: cs.sort((a, b) => (a === top ? -1 : b === top ? 1 : word(a).localeCompare(word(b)))),
+    }))
+    .sort((a, b) => a.label.localeCompare(b.label));
 }
 
 const SHORT_DAY = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
