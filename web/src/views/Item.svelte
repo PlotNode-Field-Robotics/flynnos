@@ -288,10 +288,20 @@
   const CODED = ['status', 'priority', 'kind'];
   const word = (name: string, code: string): string => (CODED.includes(name) ? codeWord(code) : code);
   /** A choice as the pick list shows it. */
-  const optionText = (name: string, o: string): string => (name === 'category' ? categoryName(o, item?.category_labels) : word(name, o));
+  function optionText(name: string, o: string): string {
+    if (name !== 'category') return word(name, o);
+    // the list holds no hidden category: the ticket's own label still names the one it is in
+    const own = o === editing?.before ? item?.category_label : null;
+    if (own && !item?.category_labels?.[o]) return item?.area_label ? `${item.area_label} › ${own}` : own;
+    return o === 'unsorted' ? 'Unsorted' : categoryName(o, item?.category_labels);
+  }
+  /** The categories a ticket can move to (FT-685: the server leaves hidden ones out), by name. */
+  const categoryCodes = $derived(
+    Object.keys(item?.category_labels ?? {}).sort((a, b) => categoryName(a, item?.category_labels).localeCompare(categoryName(b, item?.category_labels))),
+  );
   /** The choices of a list field, with the stored value kept even if the list no longer has it. */
   function choices(name: string, current: string): string[] {
-    const opts = name === 'kind' ? kindChoices : (defOf(name)?.options ?? []);
+    const opts = name === 'kind' ? kindChoices : name === 'category' ? categoryCodes : (defOf(name)?.options ?? []);
     return current && !opts.includes(current) ? [current, ...opts] : opts;
   }
 
@@ -303,7 +313,7 @@
   /** How the open field is edited. Worked out as it is drawn, so the kind's choices show once the registry arrives. */
   function editorOf(e: Editing): Editor {
     if (e.name === headField) return 'text';
-    if (e.name === 'kind') return 'select';
+    if (e.name === 'kind' || (e.name === 'category' && categoryCodes.length > 0)) return 'select';
     return editorFor(e.name, defOf(e.name), item?.fields.find((x) => x.name === e.name), e.before);
   }
 

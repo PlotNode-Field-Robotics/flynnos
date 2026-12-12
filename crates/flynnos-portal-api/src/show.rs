@@ -72,6 +72,10 @@ pub const REFUSED: &[(&str, &str)] = &[
     ("/review", "confirming, rejecting and undoing act on a tap"),
     ("/changes", "undo acts on a tap"),
     (
+        "/categories",
+        "adding, renaming and hiding categories act on a tap",
+    ),
+    (
         "/help",
         "not allowed yet: a look-only follow of it has not been decided",
     ),

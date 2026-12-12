@@ -24,7 +24,8 @@
 //! owner on the web channel, made by the Portal's step-up route only after a
 //! fresh passkey assertion for that very action verified. It carries the
 //! passkey's short id, and TRON lets it run only the ops in
-//! [`crate::step_up`] (confirm an asset, undo an agent's change).
+//! [`crate::step_up`] (confirm an asset, undo an agent's change, add, hide
+//! or show a top-level category).
 
 use flynnos_items::Actor;
 
@@ -141,7 +142,8 @@ impl Principal {
     /// route makes one, after the assertion for that action verified; no MCP
     /// or agent path does. TRON refuses every op outside
     /// [`crate::step_up::STEP_UP_OPS`] for it, so it is the owner for
-    /// confirming an asset and undoing an agent's change and nothing else.
+    /// confirming an asset, undoing an agent's change, and adding, hiding or
+    /// showing a top-level category, and nothing else.
     pub fn web_owner(
         agent: impl Into<String>,
         session: impl Into<String>,

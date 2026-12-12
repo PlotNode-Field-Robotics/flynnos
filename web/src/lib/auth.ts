@@ -4,7 +4,9 @@
 // credential.
 
 import { ApiFailure, getJson, postJson } from './api';
+import { newKey } from './bulk';
 import type {
+  CommandEnvelope,
   CreationOptionsReply,
   ExtAuthorizeParams,
   ExtAuthorizeReply,
@@ -45,6 +47,23 @@ export async function reauth(): Promise<void> {
   const opts = await postJson<RequestOptionsReply>(`${A}/reauth/begin`);
   const out = await getAssertion(opts);
   await postJson(`${A}/reauth/finish`, { challenge_id: opts.challenge_id, ...out });
+}
+
+/**
+ * One owner-only change (the owner step-up, /api/v1/owner): the server plans
+ * exactly this op, the passkey check is for that plan and nothing else, and
+ * the plan is applied. The server refuses every op but its few.
+ */
+export async function asOwner(op: Record<string, unknown>, reason: string): Promise<void> {
+  needPasskeys();
+  const env: CommandEnvelope = { v: 1, mode: 'plan', ops: [op], idempotency_key: newKey(), reason };
+  const p = await postJson<{ plan_id: string; step_up: RequestOptionsReply }>('/owner/begin', env);
+  const out = await getAssertion(p.step_up);
+  await postJson('/owner/finish', {
+    plan_id: p.plan_id,
+    idempotency_key: newKey(),
+    assertion: { challenge_id: p.step_up.challenge_id, ...out },
+  });
 }
 
 export function securityPage(signal?: AbortSignal): Promise<SecurityPage> {

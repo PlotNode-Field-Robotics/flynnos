@@ -585,6 +585,11 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
         "Checkpoints and open loops per project: the latest checkpoint and the open loops with their ages, read only",
     ),
     (
+        "categories",
+        "/categories",
+        "Areas and sub-categories for tickets: add, rename, hide",
+    ),
+    (
         "decisions",
         "/decisions",
         "Decisions: the register, read only, with Flynn's words kept apart from Claude's reading",

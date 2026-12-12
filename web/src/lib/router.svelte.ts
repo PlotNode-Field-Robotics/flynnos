@@ -324,12 +324,13 @@ export function canGoForward(): boolean {
 /**
  * Where a sub-page's Back goes up to, as an address and the menu entry to
  * light: an item goes to its list (a Codex article to Codex, anything else to
- * Tickets), any other sub-page to the screen named in its `up`.
+ * Tickets), Categories to Tickets, any other sub-page to the screen named in its `up`.
  */
 export function upTarget(): { href: string; menu: string | null } | null {
   const up = upOf(route.view);
   if (!up) return null;
-  if (route.view === 'item') {
+  // Categories is reached from Tickets and goes back up to it
+  if (route.view === 'item' || route.view === 'categories') {
     const key = route.id?.startsWith('CDX-') ? 'codex' : 'tickets';
     const defs = screenOf(up)?.menu;
     const m = (Array.isArray(defs) ? defs : defs ? [defs] : []).find((d) => d.key === key);

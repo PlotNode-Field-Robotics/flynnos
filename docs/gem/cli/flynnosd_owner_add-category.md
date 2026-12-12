@@ -7,7 +7,7 @@ spec_hash: a6aa18b4b7492db7
 
 # flynnosd owner add-category
 
-Adds a top-level ticket category (an "area") as the owner. Agents may only add second-level ones (`area.sub`); the top level is the owner's (rule TK-010), and until Touch ID exists this is how you add one.
+Adds a top-level ticket category (an "area") as the owner. Agents may only add second-level ones (`area.sub`); the top level is the owner's (rule TK-010). The everyday way is the Portal's Categories page with Face ID (FT-685); this is the way from the box itself.
 
 ```
 sudo flynnosd owner add-category saw "S.A.W."

@@ -119,9 +119,59 @@ export interface MockState {
   receipts: Map<string, { id: string; field: string; was: unknown }[]>;
   /** Refuse the next plan with this status and error code (null = accept). */
   planRefuse: { status: number; error: string; problems?: string[] } | null;
+  /** The ticket categories GET /categories answers (synthetic); null: an older server without the route. */
+  categories: CategoryMock[] | null;
+  /** Owner plans waiting for a passkey answer, by plan id, and the ops applied that way. */
+  ownerPlans: Map<string, Record<string, unknown>>;
+  ownerApplied: Record<string, unknown>[];
   /** The physical OK page (Portal stage 11): one synthetic waiting approval. */
   approvals: ApprovalMock;
 }
+
+export interface CategoryMock {
+  id: string;
+  v: string;
+  code: string;
+  label: string;
+  archived?: boolean;
+  open: number;
+}
+
+/** A few synthetic categories: two areas (one with subs), one hidden sub, one hidden area with a sub. */
+export const CATEGORIES = (): CategoryMock[] => [
+  { id: 'CAT-1', v: 'v:1', code: 'home', label: 'Home', open: 2 },
+  { id: 'CAT-2', v: 'v:1', code: 'home.garden', label: 'Garden', open: 3 },
+  { id: 'CAT-3', v: 'v:1', code: 'home.roof', label: 'Roof', open: 0 },
+  { id: 'CAT-4', v: 'v:2', code: 'home.attic', label: 'Attic', archived: true, open: 1 },
+  { id: 'CAT-5', v: 'v:1', code: 'shop', label: 'Workshop', open: 0 },
+  { id: 'CAT-6', v: 'v:2', code: 'boats', label: 'Boats', archived: true, open: 0 },
+  { id: 'CAT-7', v: 'v:2', code: 'boats.sails', label: 'Sails', archived: true, open: 0 },
+];
+
+/** Run a category op on the mock's list, as the tickets plugin does; its refusal, or '' when done. `dry` changes nothing. */
+function categoryOp(state: MockState, op: Record<string, unknown>, dry: boolean): string {
+  const list = state.categories ?? [];
+  if (op.op === 'update') {
+    const c = list.find((x) => x.id === op.id)!;
+    if (!dry) {
+      c.label = String((op.set as Record<string, unknown>).label);
+      c.v = `v:${Number(c.v.slice(2)) + 1}`;
+    }
+    return '';
+  }
+  const code = String(op.code);
+  const had = list.find((x) => x.code === code);
+  if (op.op === 'add_category') {
+    if (had) return `category ${code} already exists`;
+    if (!dry) list.push({ id: `CAT-${list.length + 1}`, v: 'v:1', code, label: String(op.label), open: 0 });
+    return '';
+  }
+  if (!had) return `no category ${code}`;
+  const hide = op.op === 'archive_category';
+  if (!dry) for (const c of list) if (c === had || (hide && c.code.startsWith(`${code}.`))) c.archived = hide;
+  return '';
+}
+const isCategoryOp = (op: Record<string, unknown>) => /^(add|archive|unarchive)_category$/.test(String(op.op)) || /^CAT-/.test(String(op.id));
 
 export interface ApprovalMock {
   /** The record GET /approvals lists and open answers with (null: nothing waits). */
@@ -852,6 +902,9 @@ export function newState(over: Partial<MockState> = {}): MockState {
     plans: new Map(),
     receipts: new Map(),
     planRefuse: null,
+    categories: null,
+    ownerPlans: new Map(),
+    ownerApplied: [],
     ...over,
   };
 }
@@ -1205,6 +1258,16 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
           const ops = env.ops ?? [];
           const preview: unknown[] = [];
           for (const [i, op] of ops.entries()) {
+            if (isCategoryOp(op)) {
+              // a top-level category is the owner's (TK-010, TK-014): this route never runs one
+              const area = op.op !== 'update' && !String(op.code).includes('.');
+              const why = area ? 'Only the owner adds a top-level category' : categoryOp(state, op, true);
+              if (why) return json(route, 422, { error: area ? 'not_permitted' : 'illegal_state', problems: [{ message: why }] });
+              const have = state.categories?.find((c) => c.id === op.id)?.v;
+              if (op.op === 'update' && op.expected_version !== have) return json(route, 409, { error: 'conflict', problems: [] });
+              preview.push({ i, op: op.op });
+              continue;
+            }
             if (op.op === 'undo') {
               preview.push({ i, op: 'undo', receipt: op.receipt });
               continue;
@@ -1277,6 +1340,10 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         const was: { id: string; field: string; was: unknown }[] = [];
         const created: string[] = [];
         for (const op of ops) {
+          if (isCategoryOp(op)) {
+            categoryOp(state, op, false);
+            continue;
+          }
           if (op.op === 'create') {
             const fields = (op.fields ?? {}) as Record<string, string>;
             const top = Math.max(0, ...state.items.filter((x) => x.id.startsWith('FT-')).map((x) => Number(x.id.slice(3)) || 0));
@@ -1379,6 +1446,40 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         // none yet; changes.spec.ts answers with its own
         if (await deny()) return;
         return json(route, 200, { now_ms: T0, total: 0, updates: [], next: null });
+      case 'GET /categories': {
+        if (await deny()) return;
+        if (!state.categories) return json(route, 404, { error: 'not_found' });
+        const shut = new Set(state.categories.filter((c) => c.archived).map((c) => c.code));
+        return json(route, 200, {
+          unsorted_open: 4,
+          categories: state.categories.map(({ archived, ...c }) => ({ ...c, hidden: archived === true || shut.has(c.code.split('.')[0]!) })),
+        });
+      }
+      // the owner step-up: one op, a plan and a passkey request bound to it
+      case 'POST /owner/begin': {
+        if (await deny()) return;
+        const env = body as unknown as { mode: string; ops: Record<string, unknown>[] };
+        const op = env.ops[0]!;
+        if (env.mode !== 'plan' || env.ops.length !== 1 || !isCategoryOp(op) || op.op === 'update' || String(op.code).includes('.')) {
+          return json(route, 422, { error: 'not_permitted', problems: [{ message: 'a passkey step-up may not run this' }] });
+        }
+        const why = categoryOp(state, op, true);
+        if (why) return json(route, 422, { error: 'illegal_state', problems: [{ message: why }] });
+        const id = `pl-own-${state.ownerPlans.size + 1}`;
+        state.ownerPlans.set(id, op);
+        return json(route, 200, { ok: true, plan_id: id, action: 'a'.repeat(64), step_up: requestOptions() });
+      }
+      case 'POST /owner/finish': {
+        if (await deny()) return;
+        const b = body as unknown as { plan_id: string; assertion: Record<string, string> };
+        const op = state.ownerPlans.get(b.plan_id);
+        if (!op) return json(route, 404, { error: 'plan_not_found' });
+        if (checkAnswer(b.assertion, 'webauthn.get')) return json(route, 401, { error: 'failed' });
+        state.ownerPlans.delete(b.plan_id);
+        categoryOp(state, op, false);
+        state.ownerApplied.push(op);
+        return json(route, 200, { ok: true, applied: 1, receipt: 'rc-own-1' });
+      }
       case 'GET /loops':
         if (await deny()) return;
         return json(route, state.loopsStatus, state.loops);

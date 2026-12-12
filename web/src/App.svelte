@@ -12,6 +12,7 @@
   import { connectEvents } from './lib/events';
   import { follow, onShow, startFollow } from './lib/follow.svelte';
   import { refreshNeeds } from './lib/needs.svelte';
+  import { clearCategories } from './lib/categories.svelte';
   import { startQueue } from './lib/captureQueue.svelte';
   import { registerGlobalActions } from './lib/globalActions';
   import { lightNow, paintChrome, refreshLight, startLight } from './lib/light.svelte';
@@ -107,6 +108,7 @@
   $effect(() => {
     if (status.auth === 'signed_out') {
       wasOut = true;
+      clearCategories();
       void clearIndex();
     } else if (status.auth === 'signed_in' && wasOut) {
       wasOut = false;
