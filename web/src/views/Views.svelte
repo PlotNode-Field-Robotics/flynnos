@@ -18,7 +18,7 @@
   // Tickets (Portal stage 2B, FT-542; redesigned in FT-655): `?kind=task` with
   // no layout or smart filter chosen is the plain Tickets list: a small search
   // box ("/" focuses it), lane pills (Needs you, Waiting, In progress, Ready,
-  // Ideas: quick filters with counts from the data), filter chips (status,
+  // Backlog: quick filters with counts from the data), filter chips (status,
   // open by default; priority; kind; area by its label), a "Hide FlynnOS"
   // switch (kept on this device), a pinned "Needs you" group, then tickets in
   // cards under their parent epic ("No epic" last), and a New ticket form.
@@ -61,6 +61,8 @@
     ALL,
     LANES,
     PRIORITIES,
+    STATUS_GROUP_WORDS,
+    areaGroups,
     areaLabels,
     areaOf,
     clockText,
@@ -68,6 +70,7 @@
     dueText,
     groupByParent,
     isLane,
+    isStatusGroup,
     isTicket,
     laneOf,
     loadHide,
@@ -82,6 +85,7 @@
     type LaneId,
     type TicketFilter,
   } from '../lib/tickets';
+  import KindIcon, { TICKET_KINDS, kindWord } from '../lib/KindIcon.svelte';
   import {
     cellText,
     choices,
@@ -301,8 +305,10 @@
     for (const i of items) m.set(i.id, i);
     return m;
   });
-  // every ticket kind is listed (the address keeps `kind=task`, the menu's own)
-  const taskItems = $derived(tickets ? items.filter(isTicket) : []);
+  // every ticket kind is listed (the address keeps `kind=task`, the menu's own);
+  // epics head the groups, and are rows only when Kind is Epic (FT-667)
+  const epicsAsked = $derived((filters.type ?? '') === 'epic');
+  const taskItems = $derived(tickets ? items.filter((i) => isTicket(i) || (epicsAsked && i.kind === 'epic' && /^FT-\d+$/.test(i.id))) : []);
   const tFilter = $derived<TicketFilter>({
     status: filters.status ?? '',
     priority: filters.priority ?? '',
@@ -330,14 +336,22 @@
   const needRows = $derived(needsKnown ? tRows.filter((i) => needsYou(i) === true) : []);
   const tGroups = $derived(groupByParent(needRows.length > 0 ? tRows.filter((i) => needsYou(i) !== true) : tRows, byId));
   const withPicked = (list: string[], v: string) => (v && !list.includes(v) ? [...list, v] : list);
-  const statusChoices = $derived(
-    withPicked([...new Set([...(statusField?.options ?? []), ...present(taskItems, 'status')])], tFilter.status === ALL ? '' : tFilter.status),
-  );
+  /** Status by group in words (FT-667: no raw codes, so no second "open"); an exact status from an older link is kept as picked. */
+  const statusChoices = $derived<[string, string][]>([
+    ['', 'Open'],
+    [ALL, 'All'],
+    ...STATUS_GROUP_WORDS,
+    ...(tFilter.status !== '' && tFilter.status !== ALL && !isStatusGroup(tFilter.status)
+      ? [[tFilter.status, statusWord(tFilter.status)] as [string, string]]
+      : []),
+  ]);
   const areaWords = $derived(areaLabels(taskItems));
-  const categoryChoices = $derived(
-    withPicked(present(taskItems, 'category'), tFilter.category).sort((a, b) => (areaWords.get(a) ?? a).localeCompare(areaWords.get(b) ?? b)),
+  /** Area choices by top-level area (FlynnOS › its sub-areas); Hide FlynnOS leaves FlynnOS's out. */
+  const areaChoices = $derived(
+    areaGroups(withPicked(present(taskItems, 'category'), tFilter.category), taskItems, areaWords, hideFlynnos, tFilter.category),
   );
-  const kindChoices = $derived(withPicked(present(taskItems, 'kind'), tFilter.kind));
+  /** Every ticket kind in its order, then any other kind on this device. */
+  const kindChoices = $derived(withPicked([...TICKET_KINDS, ...present(taskItems, 'kind').filter((k) => !TICKET_KINDS.includes(k))], tFilter.kind));
   /** The categories a new ticket may take: every one in use on this device, across kinds. */
   const allCategories = $derived(tickets ? present(items, 'category') : []);
   const allAreaWords = $derived(areaLabels(tickets ? items : []));
@@ -417,8 +431,6 @@
       createdNote = 'Created. It shows in the list once this device has synced.';
     }
   }
-
-  const kindArea = (i: IndexItem) => [i.kind, areaOf(i)].filter(Boolean).join(' · ');
 
   const smartLabel = $derived(smartList.find((d) => d.id === smartId)?.label ?? smartRun?.label ?? smartId);
   const narrowed = $derived(q.trim() !== '' || Object.values(active).some((v) => v !== ''));
@@ -859,10 +871,8 @@
             <label class="chip" class:set={tFilter.status !== ALL}>
               <span>Status</span>
               <select aria-label="Status" value={tFilter.status} onchange={(e) => setFilter('status', e.currentTarget.value)}>
-                <option value="">Open</option>
-                <option value={ALL}>All</option>
-                {#each statusChoices as v (v)}
-                  <option value={v}>{statusWord(v)}</option>
+                {#each statusChoices as [v, text] (v)}
+                  <option value={v}>{text}</option>
                 {/each}
               </select>
               <span class="caret" aria-hidden="true">▾</span>
@@ -870,7 +880,7 @@
             <label class="chip" class:set={tFilter.priority !== ''}>
               <span>Priority</span>
               <select aria-label="Priority" value={tFilter.priority} onchange={(e) => setFilter('priority', e.currentTarget.value)}>
-                <option value="">Any</option>
+                <option value="">All</option>
                 {#each PRIORITIES as v (v)}
                   <option value={v}>{v}</option>
                 {/each}
@@ -879,10 +889,11 @@
             </label>
             <label class="chip" class:set={tFilter.kind !== ''}>
               <span>Kind</span>
+              {#if tFilter.kind !== ''}<KindIcon kind={tFilter.kind} decorative />{/if}
               <select aria-label="Kind" value={tFilter.kind} onchange={(e) => setFilter('type', e.currentTarget.value)}>
-                <option value="">Any</option>
+                <option value="">All</option>
                 {#each kindChoices as v (v)}
-                  <option value={v}>{v}</option>
+                  <option value={v}>{kindWord(v)}</option>
                 {/each}
               </select>
               <span class="caret" aria-hidden="true">▾</span>
@@ -890,9 +901,17 @@
             <label class="chip" class:set={tFilter.category !== ''}>
               <span>Area</span>
               <select aria-label="Area" value={tFilter.category} onchange={(e) => setFilter('category', e.currentTarget.value)}>
-                <option value="">Any</option>
-                {#each categoryChoices as v (v)}
-                  <option value={v}>{areaWords.get(v) ?? v}</option>
+                <option value="">All</option>
+                {#each areaChoices as g (g.top)}
+                  {#if g.codes.length > 1}
+                    <optgroup label={g.label}>
+                      {#each g.codes as v (v)}
+                        <option value={v}>{areaWords.get(v) ?? v}</option>
+                      {/each}
+                    </optgroup>
+                  {:else}
+                    <option value={g.codes[0]}>{areaWords.get(g.codes[0]!) ?? g.codes[0]}</option>
+                  {/if}
                 {/each}
               </select>
               <span class="caret" aria-hidden="true">▾</span>
@@ -1016,12 +1035,14 @@
   <SavedViews {query} onopen={restore} />
 {/snippet}
 
-{#snippet chipGroup(name: string, key: string, value: string, opts: [string, string][])}
+{#snippet chipGroup(name: string, key: string, value: string, opts: [string, string][], icons = false)}
   <div class="fgroup">
     <h3 id={`fs-${key}`}>{name}</h3>
     <div class="fchips" role="group" aria-labelledby={`fs-${key}`} data-filter-group={key}>
       {#each opts as [v, text] (v)}
-        <button class="fchip" type="button" aria-pressed={value === v} onclick={() => setFilter(key, v)}>{text}</button>
+        <button class="fchip" type="button" aria-pressed={value === v} onclick={() => setFilter(key, v)}
+          >{#if icons && v !== ''}<KindIcon kind={v} decorative />{/if}{text}</button
+        >
       {/each}
     </div>
   </div>
@@ -1029,14 +1050,13 @@
 
 {#snippet filterSheet()}
   <div class="fsheet" data-filter-sheet>
-    {@render chipGroup('Status', 'status', tFilter.status, [
-      ['', 'Open'],
-      [ALL, 'All'],
-      ...statusChoices.map((v): [string, string] => [v, statusWord(v)]),
+    {@render chipGroup('Status', 'status', tFilter.status, statusChoices)}
+    {@render chipGroup('Priority', 'priority', tFilter.priority, [['', 'All'], ...PRIORITIES.map((v): [string, string] => [v, v])])}
+    {@render chipGroup('Kind', 'type', tFilter.kind, [['', 'All'], ...kindChoices.map((v): [string, string] => [v, kindWord(v)])], true)}
+    {@render chipGroup('Area', 'category', tFilter.category, [
+      ['', 'All'],
+      ...areaChoices.flatMap((g) => g.codes.map((v): [string, string] => [v, areaWords.get(v) ?? v])),
     ])}
-    {@render chipGroup('Priority', 'priority', tFilter.priority, [['', 'Any'], ...PRIORITIES.map((v): [string, string] => [v, v])])}
-    {@render chipGroup('Kind', 'type', tFilter.kind, [['', 'Any'], ...kindChoices.map((v): [string, string] => [v, v])])}
-    {@render chipGroup('Area', 'category', tFilter.category, [['', 'Any'], ...categoryChoices.map((v): [string, string] => [v, areaWords.get(v) ?? v])])}
     <div class="fline">{@render hideSwitch()}</div>
     <details class="fmore">
       <summary>More: other layouts, smart filters, saved views</summary>
@@ -1067,7 +1087,8 @@
     <span class="t">{i.title || '(untitled)'}</span>
     <span class="meta">
       {#if i.status}<span class="st g-{group ?? 'none'}" data-status-group={group ?? 'none'}>{statusWord(i.status)}</span>{/if}
-      <span class="km">{kindArea(i)}</span>
+      <KindIcon kind={i.kind} />
+      {#if areaOf(i)}<span class="km">{areaOf(i)}</span>{/if}
       {#if waits && waits.trim() !== 'owner'}<span class="on">on: {waitingText(waits)}</span>{/if}
     </span>
     <span class="end">
@@ -1822,6 +1843,12 @@
     color: var(--text-dim);
     font-size: var(--fs-s);
     cursor: pointer;
+  }
+
+  .fchip {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-2);
   }
 
   .fchip[aria-pressed='true'] {

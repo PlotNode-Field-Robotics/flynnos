@@ -62,13 +62,14 @@ test('the Tickets list shows open tickets grouped under their epic, No epic last
   await expect(page.getByRole('button', { name: 'Synthetic garden project (FT-10), 1 ticket' })).toHaveAttribute('aria-expanded', 'true');
   await expect(page.locator('[data-group="none"]')).toContainText('No epic');
   await expect(page.locator('[data-ticket="FT-11"]')).toHaveAttribute('href', '/i/FT-11');
-  // a row: the id, the title, the status pill coloured by its group, kind and area, the priority
+  // a row: the id, the title, the status pill coloured by its group, the kind's icon (named) and area, the priority
   const r = page.locator('[data-ticket="FT-12"]');
   await expect(r).toContainText('FT-12');
   await expect(r).toContainText('Fix the synthetic gate latch');
   await expect(r.locator('[data-status-group]')).toHaveText('doing');
   await expect(r.locator('[data-status-group]')).toHaveAttribute('data-status-group', 'active');
-  await expect(r).toContainText('task · home');
+  await expect(r.getByRole('img', { name: 'Task' })).toBeVisible();
+  await expect(r.locator('.km')).toHaveText('home');
   await expect(page.locator('[data-ticket="FT-11"]')).toContainText('high');
   // the done ticket is not open: left out until the status filter says All
   await expect(page.locator('[data-ticket="FT-14"]')).toHaveCount(0);
@@ -117,13 +118,13 @@ test('status, priority and area chips filter the list', async ({ page }) => {
   else await expect(page.locator('[data-filters-open]')).toHaveText('Filters');
   await filterBy(page, 'Status', 'all', 'All');
   await expect.poll(() => shown(page)).toEqual(['FT-11', 'FT-13', 'FT-14', 'FT-12']);
-  await filterBy(page, 'Status', 'doing');
+  await filterBy(page, 'Status', 'active', 'Active');
   await expect.poll(() => shown(page)).toEqual(['FT-12']);
-  await expect(page).toHaveURL(/status=doing/);
+  await expect(page).toHaveURL(/status=active/);
   await filterBy(page, 'Status', '', 'Open');
   await filterBy(page, 'Priority', 'high');
   await expect.poll(() => shown(page)).toEqual(['FT-11']);
-  await filterBy(page, 'Priority', '', 'Any');
+  await filterBy(page, 'Priority', '', 'All');
   await filterBy(page, 'Area', 'flynnos');
   await expect.poll(() => shown(page)).toEqual(['FT-13']);
   // a reload comes back to the same filter
@@ -142,13 +143,13 @@ test('Area shows the category labels the server sends, never a code it has a lab
     head: 40,
   });
   await expect.poll(() => shown(page)).toHaveLength(2);
-  await expect(page.locator('[data-ticket="FT-31"]')).toContainText('task · Garden');
-  await expect(page.locator('[data-ticket="FT-32"]')).toContainText('task · shed');
+  await expect(page.locator('[data-ticket="FT-31"] .km')).toHaveText('Garden');
+  await expect(page.locator('[data-ticket="FT-32"] .km')).toHaveText('shed');
   if (wide(page)) {
-    await expect(page.getByRole('combobox', { name: 'Area' }).locator('option')).toHaveText(['Any', 'Garden', 'shed']);
+    await expect(page.getByRole('combobox', { name: 'Area' }).locator('option')).toHaveText(['All', 'Garden', 'shed']);
   } else {
     await page.locator('[data-filters-open]').click();
-    await expect(sheetOf(page).getByRole('group', { name: 'Area' }).getByRole('button')).toHaveText(['Any', 'Garden', 'shed']);
+    await expect(sheetOf(page).getByRole('group', { name: 'Area' }).getByRole('button')).toHaveText(['All', 'Garden', 'shed']);
     await page.keyboard.press('Escape');
     await expect(sheetOf(page)).toBeHidden();
   }
@@ -191,7 +192,7 @@ test('the lane pills count from the data and narrow the same list', async ({ pag
   await expect(lanes.locator('[data-lane="waiting"]')).toHaveText(/Waiting\s*1/);
   await expect(lanes.locator('[data-lane="progress"]')).toHaveText(/In progress\s*2/);
   await expect(lanes.locator('[data-lane="ready"]')).toHaveText(/Ready\s*1/);
-  await expect(lanes.locator('[data-lane="ideas"]')).toHaveText(/Ideas\s*1/);
+  await expect(lanes.locator('[data-lane="ideas"]')).toHaveText(/Backlog\s*1/);
   await lanes.locator('[data-lane="progress"]').click();
   await expect(lanes.locator('[data-lane="progress"]')).toHaveAttribute('aria-pressed', 'true');
   await expect.poll(() => shown(page)).toEqual(['FT-42', 'FT-45']);
@@ -452,13 +453,81 @@ test('every ticket kind is listed (not epics, which head the groups), and Kind n
   await openShell(page, '/views?kind=task', { items: mixed(), head: 30 });
   await expect.poll(() => shown(page)).toEqual(['FT-11', 'FT-15', 'FT-13', 'FT-16', 'FT-12']);
   await expect(page.locator('[data-ticket="FT-10"]')).toHaveCount(0);
-  await filterBy(page, 'Kind', 'bug');
+  await filterBy(page, 'Kind', 'bug', 'Bug');
   await expect.poll(() => shown(page)).toEqual(['FT-15']);
   await expect(page).toHaveURL(/type=bug/);
-  await filterBy(page, 'Kind', 'idea');
+  await filterBy(page, 'Kind', 'idea', 'Idea');
   await expect.poll(() => shown(page)).toEqual(['FT-16']);
-  await filterBy(page, 'Kind', '', 'Any');
+  // Epic shows the epics themselves as rows
+  await filterBy(page, 'Kind', 'epic', 'Epic');
+  await expect.poll(() => shown(page)).toEqual(['FT-20', 'FT-10']);
+  await filterBy(page, 'Kind', '', 'All');
   await expect.poll(() => shown(page)).toHaveLength(5);
+  await expect(page).not.toHaveURL(/type=/);
+});
+
+test('one kind on its own: Kind Idea from a bookmark shows the open ideas (status new), with the kind on the chip', async ({ page }) => {
+  await openShell(page, '/views?kind=task&type=idea', { items: mixed(), head: 30 });
+  // lane All and the default Open status: an idea's `new` counts as open
+  await expect.poll(() => shown(page)).toEqual(['FT-16']);
+  await expect(page.locator('[data-lane="ideas"]')).toHaveText(/Backlog\s*1/);
+  if (wide(page)) {
+    const kind = page.getByRole('combobox', { name: 'Kind' });
+    await expect(kind).toHaveValue('idea');
+    await expect(kind.locator('option:checked')).toHaveText('Idea');
+    await expect(page.locator('[data-tickets-controls] [data-kind-icon="idea"]')).toBeVisible();
+  } else {
+    await expect(page.locator('[data-filters-open]')).toHaveText(/Filters\s*· 1/);
+  }
+  await page.reload();
+  await expect(page).toHaveURL(/type=idea/);
+  await expect.poll(() => shown(page)).toEqual(['FT-16']);
+});
+
+test('each row names its kind by an icon with an accessible name and a hover title (FT-666)', async ({ page }) => {
+  await openShell(page, '/views?kind=task', { items: mixed(), head: 30 });
+  await expect.poll(() => shown(page)).toHaveLength(5);
+  for (const [id, word] of [
+    ['FT-11', 'Task'],
+    ['FT-15', 'Bug'],
+    ['FT-16', 'Idea'],
+  ]) {
+    const icon = page.locator(`[data-ticket="${id}"]`).getByRole('img', { name: word, exact: true });
+    await expect(icon).toBeVisible();
+    await expect(icon.locator('title')).toHaveText(word);
+  }
+  // the kind word itself is not in the row any more: the icon stands for it
+  await expect(page.locator('[data-ticket="FT-15"] .meta')).not.toContainText('bug');
+});
+
+test('the filters offer All everywhere, one Open, status groups in words and every kind in order (FT-667)', async ({ page }) => {
+  await openShell(page, '/views?kind=task', { items: mixed(), head: 30 });
+  await expect.poll(() => shown(page)).toHaveLength(5);
+  const status = ['Open', 'All', 'Backlog', 'To do', 'Active', 'Waiting', 'Done', 'Canceled'];
+  const kinds = ['All', 'Epic', 'Task', 'Build', 'Bug', 'Idea', 'Question', 'Chore', 'Errand', 'Maintenance', 'Purchase'];
+  if (wide(page)) {
+    await expect(page.getByRole('combobox', { name: 'Status' }).locator('option')).toHaveText(status);
+    await expect(page.getByRole('combobox', { name: 'Kind' }).locator('option')).toHaveText(kinds);
+    await expect(page.getByRole('combobox', { name: 'Priority' }).locator('option').first()).toHaveText('All');
+    // Area groups FlynnOS with its sub-areas
+    const area = page.getByRole('combobox', { name: 'Area' });
+    await expect(area.locator('option').first()).toHaveText('All');
+    await expect(area.locator('optgroup')).toHaveCount(1);
+    await expect(area.locator('optgroup option')).toHaveText(['flynnos', 'flynnos.kernel']);
+    // Hide FlynnOS leaves its areas out of the list
+    await page.getByRole('switch', { name: 'Hide FlynnOS' }).check();
+    await expect(area.locator('option')).toHaveText(['All', 'home']);
+  } else {
+    await page.locator('[data-filters-open]').click();
+    const sheet = sheetOf(page);
+    await expect(sheet.getByRole('group', { name: 'Status' }).getByRole('button')).toHaveText(status);
+    await expect(sheet.getByRole('group', { name: 'Kind' }).getByRole('button')).toHaveText(kinds);
+    await expect(sheet.getByRole('group', { name: 'Priority' }).getByRole('button').first()).toHaveText('All');
+    await expect(sheet.getByRole('group', { name: 'Area' }).getByRole('button').first()).toHaveText('All');
+    // the Kind chips carry the kind's icon beside the word
+    await expect(sheet.getByRole('group', { name: 'Kind' }).locator('[data-kind-icon="bug"]')).toHaveCount(1);
+    await page.keyboard.press('Escape');
+  }
 });
 
 test('Hide FlynnOS hides the flynnos sub-categories too', async ({ page }) => {
