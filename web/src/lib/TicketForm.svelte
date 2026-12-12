@@ -24,7 +24,7 @@
   import { explain } from './bulk';
   import { categories, liveCodes, loadCategories } from './categories.svelte';
   import { MAX_SUBJECT } from './captureKeys.svelte';
-  import type { IndexItem } from './localIndex.svelte';
+  import { syncIndex, type IndexItem } from './localIndex.svelte';
   import { hrefFor, linkClick } from './router.svelte';
   import { sizeText } from './item';
   import { MAX_TAGS, PRIORITIES, areaGroups, createTicket, isOpen, present, statusGroup, statusWord, statusesOf, tagSlugs } from './tickets';
@@ -183,7 +183,14 @@
   });
 
   // a fresh list each time the form opens (a category may have been added meanwhile)
-  onMount(() => void loadCategories());
+  /** The form was left. What it had started still finishes, but it moves nobody. */
+  let gone = false;
+  onMount(() => {
+    void loadCategories();
+    return () => {
+      gone = true;
+    };
+  });
 
   // the cursor starts in the subject
   $effect(() => {
@@ -217,6 +224,11 @@
         id,
         picked.filter((p) => p.state !== 'done'),
       );
+      if (gone) {
+        // left meanwhile: the list on this device still gets the new ticket
+        void syncIndex();
+        return;
+      }
       dirty = false;
       oncreated(id);
     } catch (e) {

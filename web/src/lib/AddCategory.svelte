@@ -4,7 +4,7 @@
   // sub-category does not. Used on the Categories page (where the place is
   // given) and inside the New ticket form (where it is picked). It is not a
   // <form>, because the New ticket form around it is one.
-  import { categories, codeOf, codeTaken, isArea, loadCategories } from './categories.svelte';
+  import { categories, codeOf, codeTaken, isArea, loadCategories, noteAdded } from './categories.svelte';
   import { addCategory, sayCategory } from './categoryEdit';
 
   let {
@@ -48,11 +48,13 @@
     try {
       await addCategory(made.code, made.label);
       await loadCategories();
+      // it is added even when the list could not be read again
+      noteAdded(made.code, made.label);
       onadded(made.code, made.label);
     } catch (e) {
+      // someone may have added it meanwhile, or it may be in after all: look again
+      await loadCategories();
       error = sayCategory(e);
-      // someone may have added it meanwhile: look again
-      void loadCategories();
     } finally {
       busy = false;
     }
@@ -102,7 +104,7 @@
   <div class="acts">
     <button class="btn" type="button" onclick={oncancel} disabled={busy}>Cancel</button>
     <button class="btn btn-primary" type="button" onclick={() => void add()} disabled={!ready}>
-      {busy ? 'Adding' : under === '' ? 'Add with Face ID' : 'Add'}
+      {busy ? 'Adding' : under === '' ? 'Add with passkey' : 'Add'}
     </button>
   </div>
 </div>

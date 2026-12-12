@@ -391,3 +391,68 @@ fn a_step_up_refuses_any_other_shape_of_a_category_op() {
         assert!(r.body.to_string().contains("not_permitted"), "{}", r.body);
     }
 }
+
+/// The Portal compares these ids with what the person was shown before it
+/// asks for the passkey (FT-686; `asOwner` in web/src/lib/auth.ts), so the
+/// preview has one row with its id for every category the plan hides and
+/// nothing else, after the one `bulk` row that sums them up.
+#[test]
+fn the_plan_to_hide_an_area_names_every_category_it_hides() {
+    let mut t = rig();
+    let p = t
+        .cmds
+        .owner_plan(&t.stamp(), &t.cred(), t.env(new_area("Home")))
+        .unwrap_or_else(|r| panic!("{}", r.body));
+    let plan_id = p.reply.body["plan_id"].as_str().unwrap().to_string();
+    let proof = t.step_up(&p.action);
+    let r = t.apply(&proof, &plan_id, "k-area-home");
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let mut want = vec![r.body["created"][0].as_str().unwrap().to_string()];
+
+    let session = format!("portal:{}", t.me.session_id());
+    let run = |ops: Value, key: &str| {
+        let plan = t.cmds.run_as("flynn", &session, t.env(ops));
+        assert_eq!(plan.status, StatusCode::OK, "{}", plan.body);
+        let body = json!({"v": 1, "mode": "apply", "plan_id": plan.body["plan_id"], "idempotency_key": key});
+        let env = CommandEnvelope::parse(body.to_string().as_bytes()).unwrap();
+        let r = t.cmds.run_as("flynn", &session, env);
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        r.body
+    };
+    for (code, label) in [("home.garden", "Garden"), ("home.roof", "Roof")] {
+        let r = run(
+            json!([{"op":"add_category","code":code,"label":label}]),
+            &format!("k-add-{label}"),
+        );
+        want.push(r["created"][0].as_str().unwrap().to_string());
+    }
+    // one already hidden is not hidden again
+    run(
+        json!([{"op":"add_category","code":"home.attic","label":"Attic"}]),
+        "k-add-attic",
+    );
+    run(
+        json!([{"op":"archive_category","code":"home.attic"}]),
+        "k-hide-attic",
+    );
+
+    let p = t
+        .cmds
+        .owner_plan(
+            &t.stamp(),
+            &t.cred(),
+            t.env(json!([{"op":"archive_category","code":"home"}])),
+        )
+        .unwrap_or_else(|r| panic!("{}", r.body));
+    want.sort();
+    let rows = p.reply.body["preview"].as_array().unwrap();
+    assert_eq!(rows[0]["op"], "bulk", "{rows:?}");
+    let summed: Vec<&String> = rows[0]["targets"].as_object().unwrap().keys().collect();
+    assert_eq!(summed, want.iter().collect::<Vec<_>>());
+    let mut got: Vec<String> = rows[1..]
+        .iter()
+        .map(|r| r["id"].as_str().unwrap().to_string())
+        .collect();
+    got.sort();
+    assert_eq!(got, want);
+}

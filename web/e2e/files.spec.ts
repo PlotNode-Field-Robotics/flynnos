@@ -200,3 +200,44 @@ test('a file that fails on Create keeps the one ticket and waits on its Files ta
   const creates = state.commands.filter((c) => c.mode === 'plan' && (c.ops as { op: string }[]).some((o) => o.op === 'create'));
   expect(creates).toHaveLength(1);
 });
+
+test('Try again after a lost attach answer finds the file on the ticket and adds no second one', async ({ page }) => {
+  const state = await filesTab(page);
+  state.loseAnswer.add('attach');
+  await page.getByTestId('file-input').setInputFiles(textFile('once.md', 'once'));
+  await page.getByRole('button', { name: 'Try again: once.md' }).click();
+  await expect(page.getByTestId('uploads')).toHaveCount(0);
+  await expect(page.getByRole('tab', { name: 'Files 1' })).toBeVisible();
+  await expect(page.getByTestId('attachments').locator('li')).toHaveCount(1);
+  await expect(page.getByTestId('attachments')).toContainText('once.md');
+  const attaches = state.commands.filter((c) => c.mode === 'plan' && (c.ops as { op: string }[]).some((o) => o.op === 'attach'));
+  expect(attaches).toHaveLength(1);
+  expect(state.uploads.size).toBe(1);
+});
+
+test('leaving the form while its files upload moves nobody later; the files still arrive', async ({ page }) => {
+  const state = await newTicket(page, 'Synthetic ticket left early');
+  let release = () => {};
+  const held = new Promise<void>((r) => (release = r));
+  await page.route('**/api/v1/upload', async (r) => {
+    await held;
+    await r.fallback();
+  });
+  await form(page).locator('input[type="file"]').setInputFiles(textFile('slow.md', 'slow'));
+  const sent = page.waitForRequest('**/api/v1/upload');
+  await form(page).getByRole('button', { name: 'Create' }).click();
+  await sent;
+  // off to another screen inside the app, as the menu does
+  page.on('dialog', (d) => void d.accept());
+  await page.evaluate(() => {
+    history.pushState({}, '', '/settings');
+    dispatchEvent(new PopStateEvent('popstate', { state: {} }));
+  });
+  await expect(form(page)).toHaveCount(0);
+  release();
+  const made = () => Object.values(state.detail as Record<string, { title: string; attachments?: { filename: string }[] }>).find((d) => d.title === 'Synthetic ticket left early');
+  await expect.poll(() => made()?.attachments?.map((a) => a.filename)).toEqual(['slow.md']);
+  // long enough for the old jump to have shown
+  await page.waitForTimeout(500);
+  await expect(page).toHaveURL(/\/settings$/);
+});

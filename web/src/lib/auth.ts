@@ -3,7 +3,7 @@
 // screens only show them. Nothing here ever logs or stores a link or a
 // credential.
 
-import { ApiFailure, getJson, postJson } from './api';
+import { ApiFailure, confirmed, getJson, postJson } from './api';
 import { newKey } from './bulk';
 import type {
   CommandEnvelope,
@@ -49,21 +49,33 @@ export async function reauth(): Promise<void> {
   await postJson(`${A}/reauth/finish`, { challenge_id: opts.challenge_id, ...out });
 }
 
+/** The plan would change other items than the person was shown. Nothing was asked or written. */
+export class PlanDiffers extends Error {}
+
 /**
  * One owner-only change (the owner step-up, /api/v1/owner): the server plans
  * exactly this op, the passkey check is for that plan and nothing else, and
- * the plan is applied. The server refuses every op but its few.
+ * the plan is applied. The server refuses every op but its few. With `shown`
+ * (the ids the person was told it changes), a plan for any other set throws
+ * `PlanDiffers` before the passkey check.
  */
-export async function asOwner(op: Record<string, unknown>, reason: string): Promise<void> {
+export async function asOwner(op: Record<string, unknown>, reason: string, shown?: string[]): Promise<void> {
   needPasskeys();
   const env: CommandEnvelope = { v: 1, mode: 'plan', ops: [op], idempotency_key: newKey(), reason };
-  const p = await postJson<{ plan_id: string; step_up: RequestOptionsReply }>('/owner/begin', env);
+  const p = await postJson<{ plan_id: string; preview?: { op?: string; id?: string }[]; step_up: RequestOptionsReply }>('/owner/begin', env);
+  if (shown) {
+    // one row per item; an op on several items also has a summary row first (op `bulk`, no id)
+    const planned = (p.preview ?? []).filter((r) => r.op !== 'bulk').map((r) => r.id);
+    if (planned.length !== shown.length || !shown.every((id) => planned.includes(id))) throw new PlanDiffers();
+  }
   const out = await getAssertion(p.step_up);
-  await postJson('/owner/finish', {
-    plan_id: p.plan_id,
-    idempotency_key: newKey(),
-    assertion: { challenge_id: p.step_up.challenge_id, ...out },
-  });
+  await confirmed(
+    postJson('/owner/finish', {
+      plan_id: p.plan_id,
+      idempotency_key: newKey(),
+      assertion: { challenge_id: p.step_up.challenge_id, ...out },
+    }),
+  );
 }
 
 export function securityPage(signal?: AbortSignal): Promise<SecurityPage> {
