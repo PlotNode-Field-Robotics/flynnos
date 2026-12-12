@@ -220,12 +220,12 @@ cleanup_leftovers # from an earlier interrupted run
 # is not a failed run: it writes one journal line and exits 0, and the next
 # timer run tries again; only NET_FAIL_MAX in a row (6 = about half an hour)
 # fail the unit, so the owner hears about a network that stays down.
-NET_FAIL_MAX=${NET_FAIL_MAX:-6}
+NET_FAIL_MAX=${NET_FAIL_MAX:-30}
 NET_FAILS="$STATE_DIR/arcade-netfail"
 fetch() {
   code=$(curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
     --connect-timeout 15 --max-time 300 --retry 3 --retry-all-errors --retry-max-time 60 \
-    -w '%{http_code}' -o "$1" "$2") && { [ ! -e "$NET_FAILS" ] || sudo rm -f "$NET_FAILS"; return 0; }
+    -w '%{http_code}' -o "$1" "$2") && return 0
   rc=$?
   code=${code:-000}
   case "$rc" in
@@ -234,8 +234,9 @@ fetch() {
   esac
   die "download failed (curl exit $rc, HTTP $code): $2"
 }
+net_ok() { [ ! -e "$NET_FAILS" ] || sudo rm -f "$NET_FAILS"; } # the run got as far as it needed to
 net_down() { # $1 = why. Unattended: count it, and only fail after NET_FAIL_MAX in a row.
-  [ "$AUTO" = 1 ] || die "network unreachable ($1))"
+  [ "$AUTO" = 1 ] || die "network unreachable ($1)"
   n=0
   if [ -r "$NET_FAILS" ]; then read -r n < "$NET_FAILS" || true; fi
   case "$n" in '' | *[!0-9]*) n=0 ;; esac
@@ -243,8 +244,9 @@ net_down() { # $1 = why. Unattended: count it, and only fail after NET_FAIL_MAX 
   if [ "$n" -ge "$NET_FAIL_MAX" ]; then
     die "network unreachable for $n runs in a row ($1)"
   fi
-  printf '%s\n' "$n" | sudo tee "$NET_FAILS" > /dev/null || true
-  journal "network unreachable ($1), will try next timer run ($n of $NET_FAIL_MAX before an alert)"
+  printf '%s\n' "$n" | sudo tee "$NET_FAILS" > /dev/null || die "cannot write $NET_FAILS"
+  # not journal(): that would keep this run's output as $LOG and overwrite the last real one
+  printf 'flynnos-update: network unreachable (%s), will try next timer run (%s of %s before an alert)\n' "$1" "$n" "$NET_FAIL_MAX" >&3
   exit 0
 }
 
@@ -301,10 +303,12 @@ build_sha=${topdir#flynnos-aarch64-linux-}
 # The cheap check: the few bytes of SHA256SUMS say whether there is anything to do.
 if [ "$FORCE" != 1 ]; then
   if [ "$build_sha" = "$old_sha" ]; then
+    net_ok
     [ "$AUTO" = 1 ] || say "Already up to date ($build_sha). FORCE=1 reinstalls."
     exit 0
   fi
   if is_failed "$build_sha"; then
+    net_ok
     [ "$AUTO" != 1 ] || exit 0
     die "build $build_sha failed or was rolled back before (see $FAILED); FORCE=1 tries it again"
   fi
@@ -321,6 +325,7 @@ if [ "$AUTO" = 1 ]; then
 fi
 
 fetch "$work/$tarball" "$BASE/$tarball"
+net_ok
 
 say "Verifying checksum"
 if ! (cd "$work" && sha256sum -c SHA256SUMS); then
