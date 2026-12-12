@@ -322,15 +322,7 @@ where
                 if self.open_question(id).is_some() {
                     return Ok(());
                 }
-                let mut subject = format!("{name} is {}", state.word());
-                if let Some(w) = why {
-                    subject.push_str(&format!(": {w}"));
-                }
-                let subject = format!(
-                    "{}{}",
-                    subject.chars().take(180).collect::<String>(),
-                    marker(id)
-                );
+                let subject = question_subject(id, name, state.word(), why.as_deref());
                 self.run(json!([{"op": "ask", "fields": {
                     "subject": subject,
                     "choices": ["I will look at it", "Leave it for now"],
@@ -380,6 +372,18 @@ fn marker(id: &str) -> String {
     format!(" (up:{id})")
 }
 
+/// A ticket subject is at most 80 characters: the marker always stays (the
+/// open question is found by it) and the words before it are cut to fit.
+fn question_subject(id: &str, name: &str, word: &str, why: Option<&str>) -> String {
+    let mut subject = format!("{name} is {word}");
+    if let Some(w) = why {
+        subject.push_str(&format!(": {w}"));
+    }
+    let m = marker(id);
+    let room = 80usize.saturating_sub(m.chars().count());
+    format!("{}{m}", subject.chars().take(room).collect::<String>())
+}
+
 impl<S: disc::Store + Send + Sync> Sink for LedgerSink<S>
 where
     S::Error: std::fmt::Debug,
@@ -391,5 +395,20 @@ where
                 logging::warn("up: could not record", &[("error", &f.text)]);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod subject_tests {
+    use super::*;
+
+    #[test]
+    fn a_long_name_keeps_the_marker_inside_80() {
+        let name = "n".repeat(300);
+        let s = question_subject("web-1", &name, "down", Some(&"w".repeat(300)));
+        assert_eq!(s.chars().count(), 80);
+        assert!(s.ends_with(&marker("web-1")));
+        let short = question_subject("web-1", "web", "down", None);
+        assert_eq!(short, "web is down (up:web-1)");
     }
 }

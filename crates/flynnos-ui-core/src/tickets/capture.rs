@@ -10,8 +10,8 @@ pub(super) const OV_CAPTURE: &str = "tickets.capture";
 pub(super) const OV_QUESTION: &str = "tickets.question";
 /// The most ideas one capture call takes (spec section 8.1).
 pub const CAPTURE_MAX: usize = 200;
-/// The longest idea (spec section 8.1: a subject is 1 to 200 characters).
-pub const IDEA_MAX: usize = 200;
+/// The longest idea (spec section 8.1: a subject is 1 to 80 characters).
+pub const IDEA_MAX: usize = 80;
 /// The most text one paste into the capture box may carry. A bigger paste is
 /// refused whole, so a stray clipboard cannot flood the view.
 pub const PASTE_MAX: usize = 64 * 1024;

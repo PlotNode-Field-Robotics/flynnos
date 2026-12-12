@@ -103,7 +103,7 @@ pub const MAX_TAG_CHARS: usize = 40;
 /// The largest capture body.
 pub const MAX_CAPTURE_BYTES: usize = 32 * 1024;
 /// Capture text bounds, in characters.
-pub const MAX_SUBJECT_CHARS: usize = 500;
+pub const MAX_SUBJECT_CHARS: usize = 80;
 pub const MAX_NOTE_CHARS: usize = 20_000;
 /// A body smaller than this is sent as it is, not gzipped.
 const GZIP_MIN: usize = 1024;

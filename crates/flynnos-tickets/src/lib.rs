@@ -57,6 +57,21 @@ impl TicketSchema {
         }
     }
 
+    /// TESTS ONLY: never use this in a service. The model as it was before
+    /// the subject cap, with `subject` allowed up to `max` characters, so a
+    /// test can write a ticket like the 183-character ones made before it.
+    #[doc(hidden)]
+    pub fn with_legacy_subject_max(mut self, max: usize) -> Self {
+        for k in &mut self.kinds {
+            for f in &mut k.fields {
+                if f.name == "subject" {
+                    f.ty = flynnos_items::schema::FieldType::Text { max };
+                }
+            }
+        }
+        self
+    }
+
     /// The same model with other urgency weights.
     pub fn with_weights(mut self, w: Weights) -> Self {
         self.weights = w;
@@ -86,8 +101,15 @@ impl TicketSchema {
 
 /// The tickets plugin, ready for `PluginsBuilder::add`.
 pub fn plugin(day: DayFn) -> flynnos_tron::Plugin {
+    plugin_with(TicketSchema::new(day))
+}
+
+/// TESTS ONLY: the tickets plugin over a schema made by hand. Services use
+/// [`plugin`].
+#[doc(hidden)]
+pub fn plugin_with(schema: TicketSchema) -> flynnos_tron::Plugin {
     flynnos_tron::Plugin {
-        schema: Arc::new(TicketSchema::new(day)),
+        schema: Arc::new(schema),
         ops: ops::specs(),
         rules: rules::pack(),
     }

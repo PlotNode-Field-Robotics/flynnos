@@ -116,6 +116,7 @@
         enterkeyhint="send"
       />
     </label>
+    {#if text.length >= MAX_SUBJECT - 20}<p class="count" class:bad={text.length >= MAX_SUBJECT} data-testid="subject-count" aria-live="polite">{text.length}/{MAX_SUBJECT}</p>{/if}
     {#if tooLong}<p class="bad">Too long: {MAX_SUBJECT} characters at most.</p>{/if}
     <Toolbar label="Capture actions" ids={['capture.file', 'capture.send-now']} primary={['capture.file']} {busy} />
   </form>
@@ -243,5 +244,11 @@
     flex: 1;
     overflow-wrap: anywhere;
     white-space: pre-wrap;
+  }
+  .count {
+    margin: 0;
+    text-align: right;
+    color: var(--text-dim);
+    font-size: var(--fs-s);
   }
 </style>

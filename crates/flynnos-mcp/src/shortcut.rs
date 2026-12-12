@@ -33,11 +33,11 @@ use crate::hub::allow::AllowSpec;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncWrite, AsyncWriteExt};
 
-/// The most bytes of stdin `capture` reads (a subject is at most 200
+/// The most bytes of stdin `capture` reads (a subject is at most 80
 /// characters; four bytes each, and room for the line end).
-pub const MAX_INPUT_BYTES: usize = 802;
+pub const MAX_INPUT_BYTES: usize = 322;
 /// The most characters in a capture (the ticket subject's own limit).
-pub const MAX_CHARS: usize = 200;
+pub const MAX_CHARS: usize = 80;
 /// How long the whole exchange may take.
 pub const TIMEOUT_SECS: u64 = 30;
 
@@ -410,7 +410,7 @@ mod tests {
         assert!(
             check_line(longer.as_bytes())
                 .unwrap_err()
-                .contains("over 200")
+                .contains("over 80")
         );
         for (raw, why) in [
             (&b""[..], "empty"),

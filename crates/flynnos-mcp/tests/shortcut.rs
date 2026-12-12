@@ -289,10 +289,10 @@ fn bad_input_is_refused_and_nothing_is_filed() {
     let (total, marker) = (desk.total(), desk.marker());
 
     let oversized = vec![b'x'; 5000];
-    let long_line = "y".repeat(201);
+    let long_line = "y".repeat(81);
     let cases: Vec<(&str, Vec<u8>)> = vec![
         ("oversized", oversized),
-        ("over 200 characters", long_line.into_bytes()),
+        ("over 80 characters", long_line.into_bytes()),
         ("multi-line", b"one\ntwo\n".to_vec()),
         ("multi-line, carriage return", b"one\rtwo".to_vec()),
         ("binary", vec![0xff, 0xfe, 0x00, 0x01, b'a']),

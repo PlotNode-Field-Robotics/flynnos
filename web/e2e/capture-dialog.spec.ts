@@ -104,8 +104,8 @@ test('a refused capture is kept to change, and empty or too long text is not sen
   const dlg = await openCapture(page);
   await dlg.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(dlg.getByRole('alert')).toContainText('Type something to capture first.');
-  await box(page).fill('x'.repeat(501));
-  await expect(dlg).toContainText('Too long: 500 characters at most.');
+  await box(page).fill('x'.repeat(81));
+  await expect(dlg).toContainText('Too long: 80 characters at most.');
   await dlg.getByRole('button', { name: 'Save', exact: true }).click();
   expect(state.captureLog).toHaveLength(0);
   await box(page).fill('refuse this synthetic idea');

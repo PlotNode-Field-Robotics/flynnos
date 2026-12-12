@@ -8,7 +8,7 @@
 // screen warn that the earlier try may have gone through.
 
 /** The longest subject the server takes, in characters. */
-export const MAX_SUBJECT = 500;
+export const MAX_SUBJECT = 80;
 
 /** The keys of tries that may have been filed, by the text they carried. */
 const uncertain = $state<Record<string, string>>({});
