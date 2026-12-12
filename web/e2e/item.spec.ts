@@ -97,7 +97,7 @@ test('an item with no files says so in its Files tab', async ({ page }) => {
   await openShell(page, '/i/FT-2');
   await expect(page.getByRole('heading', { level: 1, name: 'Replace the synthetic porch light' })).toBeVisible();
   await page.getByRole('tab', { name: 'Files 0' }).click();
-  await expect(page.getByRole('tabpanel')).toHaveText('No files.');
+  await expect(page.getByRole('tabpanel')).toContainText('No files.');
   await expect(page.getByTestId('attachments')).toHaveCount(0);
 });
 
@@ -223,7 +223,7 @@ test('Read this for me is offered on photos and PDFs only, and marks the item th
   await expect(main.locator('[data-attachment="LK-3"]')).toContainText('Download, application/zip, 512 bytes');
   await expect(main.locator('[data-attachment="LK-2"]').getByRole('button', { name: 'Read this for me' })).toBeVisible();
   // a zip is not something Claude can read
-  await expect(main.locator('[data-attachment="LK-3"]').getByRole('button')).toHaveCount(0);
+  await expect(main.locator('[data-attachment="LK-3"]').getByRole('button', { name: 'Read this for me' })).toHaveCount(0);
 
   await main.locator('[data-attachment="LK-1"]').getByRole('button', { name: 'Read this for me' }).click();
   await expect(page.getByTestId('mark-note')).toContainText('Marked');

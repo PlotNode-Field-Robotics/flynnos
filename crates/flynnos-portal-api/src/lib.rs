@@ -111,6 +111,9 @@ mod test_support;
 mod tiles;
 #[cfg(test)]
 mod tiles_tests;
+mod upload;
+#[cfg(test)]
+mod upload_tests;
 mod work;
 #[cfg(test)]
 mod work_tests;
@@ -147,6 +150,7 @@ pub use show::ShowRequest;
 pub use smart::SmartSource;
 pub use status_updates::{StatusQuery, StatusSource};
 pub use tiles::TileSource;
+pub use upload::{MAX_UPLOAD_BYTES, MAX_UPLOADS, UploadSink};
 pub use work::WorkSource;
 
 /// The API version in every `health` and `build` answer.

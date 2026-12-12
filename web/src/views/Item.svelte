@@ -21,6 +21,7 @@
   // History) and a comment box pinned to the bottom. It fills whatever box
   // holds it (the full page or the right pane of the desktop split) and
   // scrolls inside it; the width rules are container queries, not the window.
+  import { untrack } from 'svelte';
   import type { Attachment } from 'svelte/attachments';
   import { ApiFailure } from '../lib/api';
   import Article from '../lib/Article.svelte';
@@ -36,12 +37,15 @@
     getItem,
     blobHref,
     blobId,
+    blobText,
     guessKind,
     isGuess,
+    isMarkdown,
     isMarked,
     markForClaude,
     PROV,
     readable,
+    readsHere,
     sizeText,
     WHAT,
     type ItemAttachment,
@@ -51,6 +55,8 @@
     type ItemResponse,
   } from '../lib/item';
   import { newKey } from '../lib/bulk';
+  import { blocks, MAX_BLOCKS } from '../lib/markdown';
+  import { addAll, dropZone, MAX_FILE_MB, pick, takeHeld, type Picked } from '../lib/upload';
   import { syncIndex } from '../lib/localIndex.svelte';
   import { fetchRegistry, savedRegistry, type FieldDef } from '../lib/registry';
   import { hrefFor, itemHref, linkClick, openItem, route } from '../lib/router.svelte';
@@ -188,6 +194,80 @@
       marking = null;
     }
   }
+
+  // ---- adding, reading and removing files (FT-676) ----
+
+  let fileBox = $state<HTMLInputElement>();
+  let dropping = $state(false);
+  /** Files on their way to a ticket. Each stays with its ticket: one that fails after Flynn moved on is still there when he comes back. */
+  let sending = $state<{ ticket: string; p: Picked }[]>([]);
+  const queue = $derived(sending.filter((s) => s.ticket === item?.id));
+  const inFlight = $derived(sending.some((s) => s.p.state === 'waiting' || s.p.state === 'sending'));
+  /** The one text file open in place: its link id and, once read, its words. */
+  let reading = $state<{ link: string; text: string | null; failed: boolean } | null>(null);
+
+  /** Send what waits for ticket `id`, then show the fresh list. */
+  async function sendFiles(id: string) {
+    const mine = sending.filter((s) => s.ticket === id && s.p.state === 'waiting').map((s) => s.p);
+    const added = await addAll(id, mine, 'on the ticket page');
+    if (added > 0 && still(id)) {
+      const fresh = await reload(id);
+      const what = added === 1 ? 'File added.' : `${added} files added.`;
+      if (still(id) && !saving) note = { where: 'files', state: 'saved', text: fresh ? what : `${what} Reload to see it.` };
+    }
+    sending = sending.filter((s) => s.p.state !== 'done');
+  }
+
+  function addFiles(files: File[]) {
+    if (!item || !editable || files.length === 0) return;
+    const id = item.id;
+    tab = 'files';
+    note = note?.where === 'files' ? null : note;
+    sending.push(...files.map((f) => ({ ticket: id, p: pick(f) })));
+    void sendFiles(id);
+  }
+
+  function tryAgain(p: Picked) {
+    if (!item) return;
+    p.state = 'waiting';
+    void sendFiles(item.id);
+  }
+
+  async function removeFile(a: ItemAttachment) {
+    if (!item || saving) return;
+    const id = item.id;
+    if (!confirm(`Remove ${a.filename} from ${id}?`)) return;
+    note = { where: 'files', state: 'saving', text: 'Removing' };
+    try {
+      await saveOp({ op: 'detach', link: a.link }, 'removed a file on the ticket page');
+      if (!still(id)) return;
+      if (reading?.link === a.link) reading = null;
+      const fresh = await reload(id);
+      if (!still(id)) return;
+      note = { where: 'files', state: 'saved', text: fresh ? 'File removed.' : 'File removed. Reload to see it.' };
+    } catch (err) {
+      if (still(id)) note = { where: 'files', state: 'failed', text: failText(err) };
+    }
+  }
+
+  async function toggleRead(a: ItemAttachment) {
+    if (reading?.link === a.link) {
+      reading = null;
+      return;
+    }
+    reading = { link: a.link, text: null, failed: false };
+    const text = await blobText(a.hash).catch(() => null);
+    // another file (or ticket) was opened meanwhile
+    if (reading?.link === a.link) reading = { link: a.link, text, failed: text === null };
+  }
+
+  // leaving the page while a file is on its way asks first
+  $effect(() => {
+    if (!inFlight) return;
+    const onLeave = (e: BeforeUnloadEvent) => e.preventDefault();
+    addEventListener('beforeunload', onLeave);
+    return () => removeEventListener('beforeunload', onLeave);
+  });
 
   // ---- editing (FT-542) ----
 
@@ -589,6 +669,13 @@
     addOpen = false;
     copied = false;
     runOpen = {};
+    reading = null;
+    // files a new ticket was made without: they wait here, on its Files tab
+    const left = id ? takeHeld(id) : [];
+    if (id && left.length > 0) {
+      untrack(() => sending.push(...left.map((p) => ({ ticket: id, p }))));
+      tab = 'files';
+    }
   });
 </script>
 
@@ -791,6 +878,56 @@
   {/if}
 {/snippet}
 
+<!-- the Files tab: the button, the files on their way (or not added, and why), then the files -->
+{#snippet filesTab()}
+  {#if editable}
+    <div class="addrow">
+      <button class="btn" type="button" data-testid="add-file" onclick={() => fileBox?.click()}>Add file</button>
+      <span class="hint">Or drop files here. At most {MAX_FILE_MB} MB each.</span>
+      <input
+        bind:this={fileBox}
+        type="file"
+        multiple
+        hidden
+        data-testid="file-input"
+        onchange={(e) => {
+          addFiles([...(e.currentTarget.files ?? [])]);
+          // the same file can be picked again
+          e.currentTarget.value = '';
+        }}
+      />
+    </div>
+  {/if}
+  {#if queue.length}
+    <ul class="rows" data-testid="uploads">
+      {#each queue as { p } (p.key)}
+        <li data-state={p.state}>
+          <span class="file">{p.file.name}</span>
+          <span class="hint">{sizeText(p.file.size)}</span>
+          {#if p.state === 'failed'}
+            <span class="note bad" role="alert">Not added. {p.error}</span>
+            {#if !p.hopeless}<button class="btn" type="button" aria-label="Try again: {p.file.name}" onclick={() => tryAgain(p)}>Try again</button>{/if}
+            <button class="btn btn-quiet" type="button" aria-label="Dismiss {p.file.name}" onclick={() => (sending = sending.filter((s) => s.p.key !== p.key))}>Dismiss</button>
+          {:else}
+            <progress max="100" value={p.percent} aria-label="Sending {p.file.name}"></progress>
+            <span class="hint" role="status">{p.state === 'waiting' ? 'Waiting' : p.percent < 100 ? `Sending ${p.percent}%` : 'Saving'}</span>
+          {/if}
+        </li>
+      {/each}
+    </ul>
+  {/if}
+  {@render noteLine('files')}
+  {#if files.length}{@render filesList()}{:else if !queue.length}<p class="quiet">No files.</p>{/if}
+{/snippet}
+
+<!-- a text file read in place: Markdown through the same safe reader as a description, the rest as it
+     is. A file too long for that reader is shown as plain text, so nothing is left out. -->
+{#snippet fileText(name: string, text: string)}
+  <div class="filetext" data-testid="file-text">
+    {#if isMarkdown(name) && blocks(text).length < MAX_BLOCKS}<Markdown source={text} />{:else}<pre>{text}</pre>{/if}
+  </div>
+{/snippet}
+
 {#snippet filesList()}
   <ul class="rows" data-testid="attachments">
     {#each files as a (a.link)}
@@ -814,12 +951,23 @@
         {#if markNote && markNote.blob === a.hash}
           <span class="hint" role="status" data-testid="mark-note" data-ok={markNote.ok}>{markNote.text}</span>
         {/if}
+        {#if readsHere(a)}
+          <button class="btn" type="button" aria-label="{reading?.link === a.link ? 'Hide' : 'Read'} {a.filename}" aria-expanded={reading?.link === a.link} onclick={() => void toggleRead(a)}>{reading?.link === a.link ? 'Hide' : 'Read'}</button>
+        {/if}
+        {#if editable}
+          <button class="btn btn-quiet" type="button" aria-label="Remove {a.filename}" disabled={saving} onclick={() => void removeFile(a)}>Remove</button>
+        {/if}
+        {#if reading?.link === a.link}
+          {#if reading.text !== null}{@render fileText(a.filename, reading.text)}
+          {:else if reading.failed}<span class="note bad" role="alert">Could not read the file. Try again.</span>
+          {:else}<span class="note" role="status">Loading</span>{/if}
+        {/if}
       </li>
     {/each}
   </ul>
 {/snippet}
 
-<div class="item" data-testid="item-detail">
+<div class="item" class:dropping={dropping && editable} data-testid="item-detail" {@attach dropZone(addFiles, (on) => (dropping = on))}>
   <div class="scroll">
     {#if load.phase === 'loading'}
       <h1 class="mono">{route.id ?? 'Item'}</h1>
@@ -1120,7 +1268,7 @@
         {:else if tab === 'links'}
           {#if linkCount}{@render linksList()}{:else}<p class="quiet">No links.</p>{/if}
         {:else if tab === 'files'}
-          {#if files.length}{@render filesList()}{:else}<p class="quiet">No files.</p>{/if}
+          {@render filesTab()}
         {:else}
           {@render historyList()}
         {/if}
@@ -1171,6 +1319,11 @@
     :global(main.content) > .item {
       min-height: calc(100dvh - var(--safe-t) - var(--top-h) - var(--sp-5) - var(--sp-6));
     }
+  }
+
+  .item.dropping {
+    outline: 2px dashed var(--live);
+    outline-offset: -2px;
   }
 
   .scroll {
@@ -2003,6 +2156,39 @@
   }
 
   .file {
+    overflow-wrap: anywhere;
+  }
+
+  .addrow {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--sp-2);
+  }
+
+  progress {
+    flex: 1 1 6rem;
+    min-width: 0;
+    max-width: 16rem;
+    accent-color: var(--live);
+  }
+
+  /* a file read in place: its own box under the row, as wide as the pane and no wider */
+  .filetext {
+    flex: 1 0 100%;
+    min-width: 0;
+    max-width: 100%;
+    padding: var(--sp-3);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-s);
+    background: var(--ink-2);
+  }
+
+  .filetext > pre {
+    margin: 0;
+    font-family: var(--font-mono);
+    font-size: var(--fs-s);
+    white-space: pre-wrap;
     overflow-wrap: anywhere;
   }
 

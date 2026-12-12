@@ -165,6 +165,10 @@ pub struct ApiState {
     pub(crate) blobs: Option<Arc<dyn crate::blob::BlobSource>>,
     /// Slots for downloads in flight (a download holds one until it ends).
     pub(crate) blob_slots: Arc<Semaphore>,
+    /// Where `POST /api/v1/upload` stores a file (`None`: 501 after the gate).
+    pub(crate) uploads: Option<Arc<dyn crate::upload::UploadSink>>,
+    /// Slots for uploads in flight (one is held until the file is stored).
+    pub(crate) upload_slots: Arc<Semaphore>,
     /// The Review stack behind `GET /api/v1/review` (`None`: 501 after the gate).
     pub(crate) review: Option<Arc<dyn crate::review::ReviewSource>>,
     hub: Arc<Hub>,
@@ -205,6 +209,8 @@ impl ApiState {
             items: None,
             blobs: None,
             blob_slots: Arc::new(Semaphore::new(crate::blob::MAX_BLOB_STREAMS)),
+            uploads: None,
+            upload_slots: Arc::new(Semaphore::new(crate::upload::MAX_UPLOADS)),
             review: None,
             hub,
             build,
@@ -330,6 +336,18 @@ impl ApiState {
         self
     }
 
+    /// What stores the files `POST /api/v1/upload` takes.
+    pub fn with_uploads(mut self, uploads: Arc<dyn crate::upload::UploadSink>) -> ApiState {
+        self.uploads = Some(uploads);
+        self
+    }
+
+    /// How many uploads may run at once (default 2); the next gets 503.
+    pub fn with_upload_slots(mut self, n: usize) -> ApiState {
+        self.upload_slots = Arc::new(Semaphore::new(n));
+        self
+    }
+
     /// Where `GET /api/v1/review` reads the Review stack from. The decisions
     /// themselves run through the command runner ([`Self::with_commands`]).
     pub fn with_review(mut self, review: Arc<dyn crate::review::ReviewSource>) -> ApiState {
@@ -416,6 +434,8 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/items/{id}", any(crate::item::item))
         // an attached file (stage 8): same gate, only what the item page may show
         .route("/api/v1/blob/{hash}", any(crate::blob::blob))
+        // a file from a signed-in person (FT-676): stored, attached to nothing yet
+        .route(crate::upload::UPLOAD_PATH, any(crate::upload::upload))
         // the Review stack (stage 5): read it, decide on a card
         .route("/api/v1/review", any(crate::review::stack))
         .route("/api/v1/review/act", any(crate::review::act))

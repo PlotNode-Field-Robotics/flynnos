@@ -20,6 +20,7 @@ use tower::ServiceExt;
 const GATED: &[(&str, &str)] = &[
     ("GET", "/events"),
     ("POST", "/api/v1/command"),
+    ("POST", "/api/v1/upload"),
     ("POST", "/api/v1/owner/begin"),
     ("POST", "/api/v1/owner/finish"),
     ("GET", "/api/v1/items"),

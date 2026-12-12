@@ -15,8 +15,8 @@ use crate::core::{Core, Ident, arg_refused};
 use crate::result::{write_done, write_refused};
 use crate::validate::ArgError;
 use flynnos_items::model::View;
-use flynnos_items::store::BlobIn;
-use flynnos_tron::Done;
+use flynnos_items::store::{BlobIn, Committed, Failure};
+use flynnos_tron::{Done, Principal};
 use rmcp::model::{CallToolResult, ContentBlock, Resource};
 use serde_json::{Value, json};
 use std::fs::File;
@@ -310,6 +310,19 @@ pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
 enum Src {
     File(File, String),
     Bytes(Vec<u8>, String),
+}
+
+/// What recording stored files in the ledger answered: per file, whether it
+/// was recorded before, and the commit.
+pub type Recorded = Result<Done<(Vec<bool>, Committed)>, Failure>;
+
+/// Why files were not stored. Nothing was recorded.
+#[derive(Debug)]
+pub enum StoreErr {
+    /// The blob store said no (too large, over its quota, busy) or failed.
+    Blob(flynnos_blobs::Error),
+    /// A file's bytes changed between the hash and the copy.
+    Changed,
 }
 
 fn err(argument: String, code: &'static str, message: String) -> ArgError {
@@ -626,31 +639,6 @@ where
         if !errs.is_empty() {
             return arg_refused(self.def(op), &errs);
         }
-        // hash first, so a replayed or reused key stores nothing
-        let mut recs = Vec::with_capacity(srcs.len());
-        for s in &mut srcs {
-            let d = match s {
-                Src::File(f, _) => digest(&mut *f, up.max_file).and_then(|d| {
-                    f.rewind()?;
-                    Ok(d)
-                }),
-                Src::Bytes(b, _) => digest(b.as_slice(), up.max_file),
-            };
-            match d {
-                Ok((_, size, _)) if size > up.max_file => {
-                    return self.blob_error(
-                        op,
-                        flynnos_blobs::Error::FileTooLarge { limit: up.max_file },
-                    );
-                }
-                Ok((hash, size, head)) => recs.push(BlobIn {
-                    hash,
-                    size,
-                    mime: flynnos_blobs::sniff_media_type(&head).to_owned(),
-                }),
-                Err(e) => return self.blob_error(op, e.into()),
-            }
-        }
         let key = args["idempotency_key"].as_str().unwrap_or("").to_owned();
         let principal = self.principal(&actor);
         let names: Vec<String> = srcs
@@ -659,28 +647,13 @@ where
                 Src::File(_, n) | Src::Bytes(_, n) => n.clone(),
             })
             .collect();
-        let early = self.tron.upload_seen(&principal, &recs, &key);
-        if early.is_none() {
-            // then the bytes (content-addressed: a retry stores nothing new),
-            // then one ledger batch for the hashes not yet recorded
-            let store = match up.open() {
-                Ok(s) => s,
-                Err(e) => return self.blob_error(op, e),
-            };
-            for (s, r) in srcs.into_iter().zip(&recs) {
-                let put = match s {
-                    Src::File(f, _) => store.put(f.take(up.max_file + 1)),
-                    Src::Bytes(b, _) => store.put_bytes(&b),
-                };
-                match put {
-                    Ok(o) if o.id.hex() == r.hash => {}
-                    Ok(_) => {
-                        return write_refused(op, "conflict", "a file changed while it was being uploaded; nothing was recorded, send it again".into(), json!({}), json!({}));
-                    }
-                    Err(e) => return self.blob_error(op, e),
-                }
+        let (recs, done) = match self.store_files(&up, &principal, srcs, &key) {
+            Ok(x) => x,
+            Err(StoreErr::Blob(e)) => return self.blob_error(op, e),
+            Err(StoreErr::Changed) => {
+                return write_refused(op, "conflict", "a file changed while it was being uploaded; nothing was recorded, send it again".into(), json!({}), json!({}));
             }
-        }
+        };
         let rows = |existed: &[bool]| -> Vec<Value> {
             recs.iter()
                 .zip(&names)
@@ -691,18 +664,8 @@ where
                 })
                 .collect()
         };
-        let done = match early {
-            Some(d) => Ok(d),
-            None => self.tron.record_blobs(&principal, &recs, &key),
-        };
         match done {
             Ok(Done::Applied((existed, c))) => {
-                // ingest: previews are made in the background, by the host
-                if let Some(p) = &self.previews {
-                    for r in &recs {
-                        p.request(&r.hash, &r.mime);
-                    }
-                }
                 let blobs = rows(&existed);
                 let mws = json!({"shape": "write-result/0.2", "outcome": "applied", "repeat": "same_key", "operation": op,
                     "applied_count": blobs.len(), "changed": ["/blobs"],
@@ -743,6 +706,82 @@ where
                 json!({}),
             ),
         }
+    }
+
+    /// Store checked files and record them under `who`: the one path every
+    /// upload takes (the MCP `upload` tool and the Portal's upload route), so
+    /// the store, its quota and the ledger record are the same for both.
+    fn store_files(
+        &self,
+        up: &Uploads,
+        who: &Principal,
+        mut srcs: Vec<Src>,
+        key: &str,
+    ) -> Result<(Vec<BlobIn>, Recorded), StoreErr> {
+        // hash first, so a replayed or reused key stores nothing
+        let mut recs = Vec::with_capacity(srcs.len());
+        for s in &mut srcs {
+            let (hash, size, head) = match s {
+                Src::File(f, _) => digest(&mut *f, up.max_file).and_then(|d| {
+                    f.rewind()?;
+                    Ok(d)
+                }),
+                Src::Bytes(b, _) => digest(b.as_slice(), up.max_file),
+            }
+            .map_err(|e| StoreErr::Blob(e.into()))?;
+            if size > up.max_file {
+                return Err(StoreErr::Blob(flynnos_blobs::Error::FileTooLarge {
+                    limit: up.max_file,
+                }));
+            }
+            recs.push(BlobIn {
+                hash,
+                size,
+                mime: flynnos_blobs::sniff_media_type(&head).to_owned(),
+            });
+        }
+        if let Some(d) = self.tron.upload_seen(who, &recs, key) {
+            return Ok((recs, Ok(d)));
+        }
+        // then the bytes (content-addressed: a retry stores nothing new),
+        // then one ledger batch for the hashes not yet recorded
+        let store = up.open().map_err(StoreErr::Blob)?;
+        for (s, r) in srcs.into_iter().zip(&recs) {
+            let put = match s {
+                Src::File(f, _) => store.put(f.take(up.max_file + 1)),
+                Src::Bytes(b, _) => store.put_bytes(&b),
+            }
+            .map_err(StoreErr::Blob)?;
+            if put.id.hex() != r.hash {
+                return Err(StoreErr::Changed);
+            }
+        }
+        let done = self.tron.record_blobs(who, &recs, key);
+        // ingest: previews are made in the background, by the host
+        if let (Ok(Done::Applied(_)), Some(p)) = (&done, &self.previews) {
+            for r in &recs {
+                p.request(&r.hash, &r.mime);
+            }
+        }
+        Ok((recs, done))
+    }
+
+    /// Store one file the host already holds in memory (the Portal's upload
+    /// route) and record it under `who`. The host has decided who that is and
+    /// checked the name; `key` is the request's idempotency key. `None`: this
+    /// core has no blob store.
+    pub fn upload_bytes(
+        &self,
+        who: &Principal,
+        bytes: Vec<u8>,
+        key: &str,
+    ) -> Option<Result<(BlobIn, Recorded), StoreErr>> {
+        let up = self.uploads.as_ref()?;
+        let one = vec![Src::Bytes(bytes, String::new())];
+        Some(
+            self.store_files(up, who, one, key)
+                .map(|(mut recs, done)| (recs.remove(0), done)),
+        )
     }
 
     fn blob_error(&self, op: &str, e: flynnos_blobs::Error) -> CallToolResult {

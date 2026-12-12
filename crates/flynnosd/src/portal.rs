@@ -412,7 +412,7 @@ fn guard_core(rt: &Runtime) -> Arc<Core<FileStore>> {
             Ok(u) => core.with_uploads(u),
             Err(e) => {
                 logging::warn(
-                    "portal: procedures cannot be proposed, the blob store cannot be opened",
+                    "portal: no uploads and no proposed procedures, the blob store cannot be opened",
                     &[("reason", &e)],
                 );
                 core
@@ -496,11 +496,14 @@ pub fn start(
     state = state.with_gem(Arc::new(crate::portal_gem::GemView));
     // sign-in, when a host names it; otherwise DenyAll stays the gate
     if let Some(auth) = rt.portal_auth.as_ref() {
+        let core = guard_core(rt);
         state = state
             .with_auth(Arc::clone(auth))
             .with_commands(Arc::new(TronCommands {
-                core: guard_core(rt),
+                core: Arc::clone(&core),
             }))
+            // files a person uploads (FT-676): the same blob store as MCP
+            .with_uploads(Arc::new(crate::portal_upload::StoreUpload::new(core)))
             // the compact item index for the browser (stage 4)
             .with_index(Arc::new(StoreIndex::new(rt.tron.reader())))
             // recent changes and undo by change set (stage 5)
@@ -757,6 +760,122 @@ mod tests {
         fn head(&self) -> Option<(u64, String)> {
             self.cmds.core.tron.reader().head()
         }
+    }
+
+    /// FT-676: a file sent to the upload route is stored and recorded as the
+    /// person, is served only while it is attached to an item, and both the
+    /// attach and the detach run through the ordinary command route.
+    #[test]
+    fn a_person_uploads_attaches_reads_and_removes_a_file() {
+        use flynnos_portal_api::{BlobAnswer, BlobSource, UploadSink};
+        let t = t("upload");
+        let up = crate::portal_upload::StoreUpload::new(Arc::clone(&t.cmds.core));
+        let reader = t.cmds.core.tron.reader();
+        let src = StoreBlob::new(t.cmds.core.tron.reader(), t.dir.join("blobs"));
+        let text = b"# A synthetic chat\n\nhello\n".to_vec();
+        let name = up.clean_name("chat\u{200b}.md").unwrap();
+        let send = |key: &str| up.store_as("flynn", "portal:s-test-1", &name, text.clone(), key);
+        let r = send("key-up-0001");
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert_eq!(r.body["filename"], "chat.md");
+        assert_eq!(r.body["mime"], "text/plain");
+        assert_eq!(r.body["size"], text.len());
+        let blob = r.body["blob"].as_str().unwrap().to_owned();
+        let hex = blob.strip_prefix("blob:sha256:").unwrap().to_owned();
+        // recorded under the person and the sign-in, not an agent
+        let by = reader.read(|v, _| v.blobs[&hex].meta.clone());
+        assert_eq!(
+            (by.agent.as_str(), by.session.as_str()),
+            ("flynn", "portal:s-test-1")
+        );
+        // the same request again records nothing new; its key is not for another file
+        let head = t.head();
+        assert_eq!(send("key-up-0001").body["replayed"], true);
+        let other = up.store_as(
+            "flynn",
+            "portal:s-test-1",
+            "b.md",
+            b"other".to_vec(),
+            "key-up-0001",
+        );
+        assert_eq!(other.status, StatusCode::CONFLICT, "{}", other.body);
+        assert_eq!(t.head(), head);
+        // stored but attached to nothing: the download route has no such file
+        assert!(matches!(src.blob(&hex), BlobAnswer::NotFound));
+        let made = t.run(
+            "apply",
+            json!([{"op": "capture", "subject": "a ticket with a file"}]),
+            "key-up-0002",
+        );
+        let id = made.body["created"][0].as_str().unwrap().to_owned();
+        // the page plans, then applies
+        let two_step = |ops: Value, key: &str| {
+            let run = |body: Value| {
+                let env = CommandEnvelope::parse(body.to_string().as_bytes()).unwrap();
+                let r = t.cmds.run_as("flynn", "portal:s-test-1", env);
+                assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+                r.body
+            };
+            let p = run(
+                json!({"v": 1, "mode": "plan", "ops": ops, "reason": "a file",
+                "idempotency_key": format!("{key}-plan")}),
+            );
+            run(
+                json!({"v": 1, "mode": "apply", "plan_id": p["plan_id"], "reason": "a file",
+                "idempotency_key": key}),
+            );
+        };
+        two_step(
+            json!([{"op": "attach", "id": id, "blob": blob, "filename": "chat.md"}]),
+            "key-up-0003",
+        );
+        let BlobAnswer::Found(f) = src.blob(&hex) else {
+            panic!("an attached file is not served")
+        };
+        assert_eq!((f.filename.as_str(), f.show), ("chat.md", true));
+        let link = reader.read(|v, _| {
+            v.blob_attachments(&hex)
+                .into_iter()
+                .find(|l| l.live())
+                .map(|l| l.display())
+                .unwrap()
+        });
+        two_step(json!([{"op": "detach", "link": link}]), "key-up-0004");
+        assert!(matches!(src.blob(&hex), BlobAnswer::NotFound));
+    }
+
+    #[test]
+    fn an_upload_needs_a_name_attach_takes_and_room_in_the_store() {
+        use flynnos_portal_api::UploadSink;
+        let t = t("upload-no");
+        let up = crate::portal_upload::StoreUpload::new(Arc::clone(&t.cmds.core));
+        let long = "a".repeat(256);
+        for bad in ["", "  ", "..", "a/b.md", "..\\b.md", "\u{202e}", &long] {
+            assert!(up.clean_name(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(up.clean_name(" a\r\nb.md ").unwrap(), "ab.md");
+        // the store's quota holds here as it does for the MCP tool
+        let small = Core::new(
+            Arc::clone(&t.cmds.core.tron),
+            flynnos_mcp::Config {
+                read_only: false,
+                human: false,
+                default_actor: None,
+                time_zone: HomeZone::default(),
+            },
+        )
+        .with_uploads(flynnos_mcp::blobs::Uploads::new(t.dir.join("small"), &[], None, 4).unwrap());
+        let up = crate::portal_upload::StoreUpload::new(Arc::new(small));
+        let before = t.head();
+        let r = up.store_as(
+            "flynn",
+            "portal:s",
+            "a.md",
+            b"12345".to_vec(),
+            "key-up-0009",
+        );
+        assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{}", r.body);
+        assert_eq!(t.head(), before, "nothing was recorded");
     }
 
     const SKILL: &str = "---\nname: work-ticket\ndescription: Work one Sea ticket from claim to PR.\n---\n# Work a ticket\n\n1. Claim it.\n";

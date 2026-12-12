@@ -16,6 +16,10 @@ pub struct Limits {
     /// The time a request has to get its response started (a stream's
     /// response starts at once, then runs on).
     pub request: Duration,
+    /// The same for `POST /api/v1/upload`, whose body is a whole file: a phone
+    /// on a slow link needs longer. The route itself cuts off a body that
+    /// stalls.
+    pub upload: Duration,
     /// The longest a connection lives; then it is closed gracefully. Longer
     /// than an event stream's own lifetime.
     pub connection_max: Duration,
@@ -28,6 +32,7 @@ impl Default for Limits {
         Limits {
             header_read: Duration::from_secs(10),
             request: Duration::from_secs(30),
+            upload: Duration::from_secs(10 * 60),
             connection_max: Duration::from_secs(40 * 60),
             max_connections: 128,
         }
@@ -85,11 +90,15 @@ pub async fn serve(
                         // the typed peer, set here and nowhere else: a
                         // request cannot bring its own
                         req.extensions_mut().insert(peer);
-                        let resp =
-                            match tokio::time::timeout(limits.request, app.oneshot(req)).await {
-                                Ok(r) => r.unwrap_or_else(|never| match never {}),
-                                Err(_) => timeout_response(),
-                            };
+                        let limit = if req.uri().path() == crate::upload::UPLOAD_PATH {
+                            limits.upload
+                        } else {
+                            limits.request
+                        };
+                        let resp = match tokio::time::timeout(limit, app.oneshot(req)).await {
+                            Ok(r) => r.unwrap_or_else(|never| match never {}),
+                            Err(_) => timeout_response(),
+                        };
                         Ok::<_, std::convert::Infallible>(resp)
                     }
                 });

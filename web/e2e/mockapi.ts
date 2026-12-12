@@ -77,6 +77,10 @@ export interface MockState {
   readMeLog: { id: string; blob: string | undefined; key: string }[];
   /** Answer a read-me request with this status (and an error code) instead of marking. */
   readMeRefuse: { status: number; error: string } | null;
+  /** Files that reached POST /upload, by hash: served only while attached to an item. */
+  uploads: Map<string, { name: string; text: string; key: string }>;
+  /** Names the upload route refuses, and how. Taken off the list as they are used. */
+  uploadRefuse: { name: string; status: number; error: string }[];
   /** Captures received: idempotency key to the id given. */
   captured: Map<string, string>;
   /** Hand-offs received (idempotency key, item, note), in order. */
@@ -828,6 +832,8 @@ export function newState(over: Partial<MockState> = {}): MockState {
     itemFail: false,
     readMeLog: [],
     readMeRefuse: null,
+    uploads: new Map(),
+    uploadRefuse: [],
     captured: new Map(),
     handoffs: [],
     handoffMode: 'ok',
@@ -851,7 +857,18 @@ export function newState(over: Partial<MockState> = {}): MockState {
 }
 
 /** The part of an item page answer the mock's command route changes (FT-542). */
+export interface MockAttachment {
+  link: string;
+  hash: string;
+  filename: string;
+  caption: string | null;
+  size: number;
+  mime: string;
+  inline: boolean;
+}
+
 export interface MockDetail {
+  attachments?: MockAttachment[];
   kind?: string;
   children?: { id: string; kind: string; title: string | null }[];
   v: string;
@@ -864,6 +881,11 @@ export interface MockDetail {
 
 function detailOf(state: MockState, id: unknown): MockDetail | undefined {
   return typeof id === 'string' ? (state.detail[id] as MockDetail | undefined) : undefined;
+}
+
+/** The item page answer that holds attachment link `link`. */
+function holderOf(state: MockState, link: unknown): MockDetail | undefined {
+  return Object.values(state.detail as Record<string, MockDetail>).find((d) => d.attachments?.some((a) => a.link === link));
 }
 
 /** Apply one update, close or reopen to an item page answer, as Flynn on the Portal. */
@@ -924,6 +946,8 @@ function clientData(s: string): { type: string; challenge: string; origin: strin
 export async function mockApi(page: Page, state: MockState = newState()): Promise<MockState> {
   /** Plans the ticket page made: their apply changes the item page's answer. */
   const pagePlans = new Set<string>();
+  /** The last attachment link number given out. */
+  let linkNo = 900;
   page.on('request', (r) => {
     state.urls.push(r.url());
     const body = r.postData();
@@ -1004,6 +1028,23 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
     const path = new URL(req.url()).pathname.replace('/api/v1', '');
     if (path === '/build' || path === '/health') return route.fallback();
     state.calls.push(`${req.method()} ${path}`);
+    // a file's raw bytes, never JSON (FT-676): name and key are headers
+    if (path === '/upload' && req.method() === 'POST') {
+      if (!state.signedIn) return json(route, 401, { error: 'sign_in_required' });
+      const h = req.headers();
+      const name = decodeURIComponent(h['x-flynn-filename'] ?? '');
+      const key = h['x-flynn-key'] ?? '';
+      if (!name || key.length < 8) return json(route, 400, { error: 'bad_name' });
+      const no = state.uploadRefuse.findIndex((r) => r.name === name);
+      if (no >= 0) {
+        const [r] = state.uploadRefuse.splice(no, 1);
+        return json(route, r!.status, { error: r!.error });
+      }
+      const text = req.postDataBuffer()?.toString('utf8') ?? '';
+      const hash = (state.uploads.size + 1).toString(16).padStart(64, 'e');
+      state.uploads.set(hash, { name, text, key });
+      return json(route, 200, { ok: true, blob: `blob:sha256:${hash}`, size: text.length, mime: 'text/plain', filename: name });
+    }
     const body = req.method() === 'POST' ? (JSON.parse(req.postData() || '{}') as Record<string, string>) : {};
 
     const deny = async () => {
@@ -1035,7 +1076,9 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
       if (await deny()) return;
       const hash = decodeURIComponent(path.slice('/blob/'.length));
       if (!/^[0-9a-f]{64}$/.test(hash)) return json(route, 400, { error: 'bad_hash' });
-      const f = BLOBS[hash];
+      const up = state.uploads.get(hash);
+      const on = Object.values(state.detail as Record<string, MockDetail>).flatMap((d) => d.attachments ?? []).find((a) => a.hash === hash);
+      const f = up && on ? { type: on.inline ? 'text/plain; charset=utf-8' : 'application/octet-stream', disposition: on.inline ? 'inline' : 'attachment', body: up.text } : BLOBS[hash];
       if (!f) return json(route, 404, { error: 'not_found' });
       return route.fulfill({
         status: 200,
@@ -1176,6 +1219,13 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
               preview.push({ i, op: 'create', kind: op.kind });
               continue;
             }
+            // links carry no version, so neither op is pinned (FT-676)
+            if (op.op === 'attach' || op.op === 'detach') {
+              const known = op.op === 'attach' ? detailOf(state, op.id) && state.uploads.has(String(op.blob).replace('blob:sha256:', '')) : holderOf(state, op.link);
+              if (!known) return json(route, 404, { error: 'not_found' });
+              preview.push({ i, op: op.op });
+              continue;
+            }
             const it = state.items.find((x) => x.id === op.id);
             const d = fromPage ? detailOf(state, op.id) : undefined;
             const have = fromPage ? d?.v : it?.v;
@@ -1244,7 +1294,46 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
               category: fields.category,
               priority: fields.priority,
             });
+            // the new ticket has a page of its own
+            state.detail[id] ??= {
+              id,
+              kind: String(op.kind ?? 'task'),
+              v: 'v:1',
+              title: fields.subject ?? '',
+              created: T0,
+              updated: T0,
+              closed: null,
+              provenance: { by: 'flynn', prov: 'flynn' },
+              fields: [{ name: 'subject', type: 'text', value: fields.subject ?? '', prov: 'flynn' }],
+              parent: null,
+              children: [],
+              links: [],
+              attachments: [],
+              history: [],
+            };
             created.push(id);
+            continue;
+          }
+          if (op.op === 'attach') {
+            const d = detailOf(state, op.id)!;
+            const hash = String(op.blob).replace('blob:sha256:', '');
+            const filename = String(op.filename);
+            linkNo += 1;
+            (d.attachments ??= []).push({
+              link: `LK-${linkNo}`,
+              hash,
+              filename,
+              caption: null,
+              size: state.uploads.get(hash)?.text.length ?? 0,
+              mime: 'text/plain',
+              // markup is never shown, whatever its bytes look like
+              inline: !/\.(html?|svg|xml|js)$/i.test(filename),
+            });
+            continue;
+          }
+          if (op.op === 'detach') {
+            const d = holderOf(state, op.link);
+            if (d) d.attachments = d.attachments?.filter((a) => a.link !== op.link);
             continue;
           }
           if (op.op === 'undo') {

@@ -46,6 +46,7 @@ pub mod portal_review;
 pub mod portal_show;
 pub mod portal_smart;
 pub mod portal_status;
+pub mod portal_upload;
 pub mod portal_work;
 pub mod previews;
 pub mod secrets;

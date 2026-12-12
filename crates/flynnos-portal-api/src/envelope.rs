@@ -71,6 +71,11 @@ impl std::fmt::Display for EnvelopeError {
     }
 }
 
+/// Is this an idempotency key a write route takes?
+pub(crate) fn key_ok(k: &str) -> bool {
+    (KEY_MIN..=KEY_MAX).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_graphic())
+}
+
 impl CommandEnvelope {
     /// Parse and check the shape. Looks at nothing else: no state, no actor.
     pub fn parse(body: &[u8]) -> Result<CommandEnvelope, EnvelopeError> {
@@ -79,8 +84,7 @@ impl CommandEnvelope {
         if e.v != VERSION {
             return Err(EnvelopeError::Version(e.v));
         }
-        let k = &e.idempotency_key;
-        if !(KEY_MIN..=KEY_MAX).contains(&k.len()) || !k.bytes().all(|b| b.is_ascii_graphic()) {
+        if !key_ok(&e.idempotency_key) {
             return Err(EnvelopeError::Key);
         }
         if e.ops.len() > MAX_OPS || e.ops.iter().any(|o| !o.is_object()) {
