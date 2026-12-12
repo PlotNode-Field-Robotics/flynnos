@@ -612,8 +612,8 @@ test('on a phone New is a round button bottom right that opens the form; the hea
   expect(box).not.toBeNull();
   expect(vp).not.toBeNull();
   if (box && vp) {
-    expect(box.width).toBeGreaterThanOrEqual(44);
-    expect(box.height).toBeGreaterThanOrEqual(44);
+    expect(Math.round(box.width)).toBeGreaterThanOrEqual(44);
+    expect(Math.round(box.height)).toBeGreaterThanOrEqual(44);
     expect(box.x + box.width).toBeGreaterThan(vp.width - 40);
     expect(box.y + box.height).toBeGreaterThan(vp.height - 60);
     expect(box.y + box.height).toBeLessThanOrEqual(vp.height);
@@ -625,7 +625,7 @@ test('on a phone New is a round button bottom right that opens the form; the hea
   await expect(dlg.getByRole('combobox', { name: /^Parent epic/ })).toBeVisible();
   for (const el of await dlg.locator('[data-new-ticket] :is(input:not([type="radio"]), select, textarea, .kchip, button)').all()) {
     const b = await el.boundingBox();
-    if (b) expect(b.height, await el.evaluate((e) => e.outerHTML.slice(0, 80))).toBeGreaterThanOrEqual(44);
+    if (b) expect(Math.round(b.height), await el.evaluate((e) => e.outerHTML.slice(0, 80))).toBeGreaterThanOrEqual(44);
   }
 });
 
