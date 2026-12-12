@@ -348,6 +348,39 @@
     }
     return out.sort((a, b) => a.t - b.t);
   });
+
+  // agent runs (FT-658): two or more agent entries in a row by the same writer,
+  // with nothing from anyone else between them, fold into one line. The item
+  // answer carries no run or session id, so a run is writer + adjacency here.
+  // Flynn's comments and outside entries never fold.
+  type Row = { a: Act } | { run: Act[]; by: string; key: string };
+  const actBy = (a: Act) => (a.comment ? a.comment.by : a.change!.by);
+  const actProv = (a: Act) => (a.comment ? a.comment.prov : a.change!.prov);
+  const rows = $derived.by((): Row[] => {
+    // first gather runs of the same agent writer, then keep only the ones of two or more
+    const groups: Act[][] = [];
+    for (const a of activity) {
+      const g = groups.at(-1);
+      const prev = g?.at(-1);
+      if (g && prev && actProv(a) === 'agent' && actProv(prev) === 'agent' && actBy(a) === actBy(prev)) g.push(a);
+      else groups.push([a]);
+    }
+    return groups.map((g): Row => {
+      const [first] = g;
+      if (g.length < 2 || !first) return { a: first! };
+      return { run: g, by: actBy(first), key: `${actBy(first)}@${first.t}` };
+    });
+  });
+  // what Flynn opened or closed; a run he has not touched is folded, except the
+  // newest when it is the last thing on the page, so the latest agent word reads without a click
+  let runOpen = $state<Record<string, boolean>>({});
+  const isOpen = (r: { key: string }, last: boolean) => runOpen[r.key] ?? last;
+  function runSpan(run: Act[]): string {
+    const a = new Date(run[0]?.t ?? 0);
+    const b = new Date(run.at(-1)?.t ?? 0);
+    const sameDay = a.toDateString() === b.toDateString();
+    return sameDay ? `${short.format(a)}–${clock.format(b)}` : `${short.format(a)} – ${short.format(b)}`;
+  }
   const linkCount = $derived(item ? (item.parent ? 1 : 0) + item.children.length + item.links.length : 0);
   const canHand = $derived(!!item && item.id.startsWith('FT-') && item.kind !== 'idea' && !item.closed);
 
@@ -412,6 +445,23 @@
 </script>
 
 <svelte:window onclick={outside} onkeydown={escape} />
+
+{#snippet actEntry(a: Act)}
+  {#if a.comment}
+    {@const c = a.comment}
+    <li class="cm" class:owner={c.prov === 'flynn'} data-testid="comment" data-prov={c.prov}>
+      <div class="h">
+        <b class="prov" data-prov={c.prov} title={PROV[c.prov].means}>{whoText(c)}</b> · {short.format(new Date(c.t))}
+      </div>
+      <p class="text">{c.body}</p>
+    </li>
+  {:else if a.change}
+    {@const h = a.change}
+    <li class="change mono" data-testid="status-change" data-prov={h.prov}>
+      {h.what === 'changed' ? 'status changed' : (WHAT[h.what] ?? h.what).toLowerCase()} · {h.prov === 'flynn' ? 'Flynn' : h.by} · {short.format(new Date(h.t))}
+    </li>
+  {/if}
+{/snippet}
 
 {#snippet noteLine(where: string)}
   {#if note && note.where === where}
@@ -816,20 +866,29 @@
             <p class="quiet">No comments yet.</p>
           {:else}
             <ol class="act">
-              {#each activity as a, i (i)}
-                {#if a.comment}
-                  {@const c = a.comment}
-                  <li class="cm" class:owner={c.prov === 'flynn'} data-testid="comment" data-prov={c.prov}>
-                    <div class="h">
-                      <b class="prov" data-prov={c.prov} title={PROV[c.prov].means}>{whoText(c)}</b> · {short.format(new Date(c.t))}
-                    </div>
-                    <p class="text">{c.body}</p>
+              {#each rows as r, i (i)}
+                {#if 'run' in r}
+                  {@const open = isOpen(r, i === rows.length - 1)}
+                  <li class="run" data-testid="agent-run" data-by={r.by}>
+                    <button
+                      type="button"
+                      class="run-line"
+                      aria-expanded={open}
+                      aria-controls="run-{i}"
+                      onclick={() => (runOpen[r.key] = !open)}
+                    >
+                      <span class="tri" aria-hidden="true">{open ? '▾' : '▸'}</span>
+                      <b>{r.by}</b> · {r.run.length} updates · {runSpan(r.run)}
+                      <span class="show">{open ? 'Hide' : 'Show'}</span>
+                    </button>
+                    {#if open}
+                      <ol class="act" id="run-{i}">
+                        {#each r.run as a, k (k)}{@render actEntry(a)}{/each}
+                      </ol>
+                    {/if}
                   </li>
-                {:else if a.change}
-                  {@const h = a.change}
-                  <li class="change mono" data-testid="status-change" data-prov={h.prov}>
-                    {h.what === 'changed' ? 'status changed' : (WHAT[h.what] ?? h.what).toLowerCase()} · {h.prov === 'flynn' ? 'Flynn' : h.by} · {short.format(new Date(h.t))}
-                  </li>
+                {:else}
+                  {@render actEntry(r.a)}
                 {/if}
               {/each}
             </ol>
@@ -1465,6 +1524,37 @@
     margin: 0;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
+  }
+
+  .run-line {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    width: 100%;
+    padding: 8px var(--sp-3);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-s);
+    background: transparent;
+    color: var(--text-dim);
+    font: inherit;
+    font-size: var(--fs-xs);
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .run-line b {
+    color: var(--text);
+    font-weight: 500;
+  }
+
+  .run-line .show {
+    margin-left: auto;
+  }
+
+  .run > .act {
+    margin-top: var(--sp-2);
+    padding-left: var(--sp-3);
+    border-left: 1px solid var(--line);
   }
 
   .change {
