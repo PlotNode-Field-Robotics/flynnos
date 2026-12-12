@@ -24,10 +24,20 @@
 //! * **History**: the newest changes first, each with who, when, the label,
 //!   what kind of change, which (plain) fields, and the reasons the writer
 //!   gave. Claims and link records are bookkeeping and are left out.
-//! * **Links and children**: ids, kinds and titles of the other end, for live
-//!   links only, and only for ends that exist, are not voided and are not
-//!   hidden kinds. An end outside the store (a URL, a GitHub issue) is sent as
-//!   its text, marked `external`.
+//! * **History values** (FT-673): each change also carries `changes`, what it
+//!   did to each plain field: `{field, from, to}` for a short value (status,
+//!   priority, kind, category with `from_label`/`to_label`, dates, waiting_on,
+//!   subject; text clipped to [`MAX_VALUE`] characters, hidden-kind ids read
+//!   `[hidden]`), `{field: "tags", added, removed}` for tags and
+//!   `{field, edited: true}` for the description and any other long value.
+//!   The old value is read by replaying the item's own history. A field that
+//!   is sensitive in the item's kind now or in the kind it had then is left
+//!   out (its name is not sent either), and nothing is said about a change
+//!   made while the item was a hidden kind.
+//! * **Links and children**: ids, kinds, titles and the status (and whether
+//!   it is closed, FT-673) of the other end, for live links only, and only for
+//!   ends that exist, are not voided and are not hidden kinds. An end outside
+//!   the store (a URL, a GitHub issue) is sent as its text, marked `external`.
 //!
 //! * **Per-field provenance** (photo to fact, FT-292): each field carries
 //!   `prov`, the label of the write that last set it, so the page can mark an
@@ -95,6 +105,12 @@ const MAX_FILES: usize = 100;
 const MAX_OLDER: usize = 20;
 const MAX_SHORT: usize = 400;
 const MAX_COMMENTS: usize = 200;
+/// The longest value a history change shows (FT-673).
+const MAX_VALUE: usize = 120;
+/// The most changes one history entry lists, and tags one change lists.
+const MAX_CHANGES: usize = 20;
+const MAX_TAG: usize = 40;
+const MAX_STATUS: usize = 40;
 /// The kind the reader view is for.
 const ARTICLE: &str = "article";
 const MARKS: [&str; 4] = ["source-says", "flynn-saw", "tested", "disputed"];
@@ -405,10 +421,18 @@ fn peer(schema: &dyn Schema, v: &View, id: u64) -> Option<Value> {
     if !shown(it) {
         return None;
     }
+    let spec = schema.kind(&it.kind);
+    let status = spec
+        .and_then(|s| showable(s, "status"))
+        .and_then(|_| it.fields.get("status"))
+        .and_then(Value::as_str)
+        .map(|s| clip(s, MAX_STATUS));
     Some(json!({
         "id": display(id),
         "kind": it.kind,
-        "title": title_of(schema.kind(&it.kind), it),
+        "title": title_of(spec, it),
+        "status": status,
+        "closed": it.closed.is_some(),
     }))
 }
 
@@ -429,7 +453,7 @@ fn history_of(
     it: &ItemState,
     spec: Option<&KindSpec>,
 ) -> Vec<Value> {
-    let _ = schema;
+    let changes = changes_of(schema, v, it, spec);
     let mut out = Vec::new();
     for h in it.history.iter().rev() {
         // A reason is free text and may quote what it was about, so it is
@@ -473,10 +497,216 @@ fn history_of(
             "prov": prov_of(v, &h.meta),
             "what": what,
             "fields": fields,
+            "changes": changes.get(&h.seq).cloned().unwrap_or_default(),
             "why": why,
         }));
         if out.len() == MAX_HISTORY {
             break;
+        }
+    }
+    out
+}
+
+/// A field every one of `then` shows plainly; `now` (the item's kind today)
+/// must be known. Returns the field as the kind today has it.
+fn plain_in<'a>(
+    now: Option<&'a KindSpec>,
+    then: &[Option<&KindSpec>],
+    name: &str,
+) -> Option<&'a flynnos_items::schema::FieldSpec> {
+    let f = showable(now?, name)?;
+    for s in then {
+        showable((*s)?, name)?;
+    }
+    Some(f)
+}
+
+/// A value as a history change shows it: `Some(null)` for none, a short
+/// scalar (text clipped and scrubbed), or `None` when it is not a scalar.
+fn short_value(v: Option<&Value>, hidden: &[String]) -> Option<Value> {
+    match v {
+        None | Some(Value::Null) => Some(Value::Null),
+        Some(Value::String(s)) => Some(Value::String(scrub(&clip(s, MAX_VALUE), hidden))),
+        Some(x @ (Value::Bool(_) | Value::Number(_))) => Some(x.clone()),
+        Some(_) => None,
+    }
+}
+
+/// The tag words of a stored tags value.
+fn tag_words(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `{field: "tags", added, removed}`, or `None` when nothing moved.
+fn tags_change(added: &[String], removed: &[String], hidden: &[String]) -> Option<Value> {
+    let words = |xs: &[String], not: &[String]| -> Vec<String> {
+        let mut out: Vec<&String> = Vec::new();
+        for x in xs {
+            if !not.contains(x) && !out.contains(&x) {
+                out.push(x);
+            }
+        }
+        out.into_iter()
+            .take(MAX_CHANGES)
+            .map(|t| scrub(&clip(t, MAX_TAG), hidden))
+            .collect()
+    };
+    let (a, r) = (words(added, removed), words(removed, added));
+    (!a.is_empty() || !r.is_empty()).then(|| json!({"field": "tags", "added": a, "removed": r}))
+}
+
+/// Does the history only say this field was edited (the description, a
+/// list, a checklist, an object), never its value?
+fn long_value(name: &str, ty: &FieldType) -> bool {
+    name == "body"
+        || matches!(
+            ty,
+            FieldType::Markdown { .. }
+                | FieldType::Checklist { .. }
+                | FieldType::Object { .. }
+                | FieldType::List { .. }
+                | FieldType::TextList { .. }
+                | FieldType::SlugList { .. }
+        )
+}
+
+/// The labels and hidden-kind prefixes a history change is drawn with.
+struct ChangeCtx<'a> {
+    now: Option<&'a KindSpec>,
+    labels: Labels,
+    hidden: Vec<String>,
+}
+
+impl ChangeCtx<'_> {
+    /// What one write did to field `name`, or `None` when the page must not
+    /// say (sensitive now or then, unknown) or nothing changed.
+    fn field(
+        &self,
+        then: &[Option<&KindSpec>],
+        name: &str,
+        from: Option<&Value>,
+        to: Option<&Value>,
+    ) -> Option<Value> {
+        let f = plain_in(self.now, then, name)?;
+        if from == to {
+            return None;
+        }
+        if name == "tags" {
+            let (a, b) = (tag_words(from), tag_words(to));
+            let added: Vec<String> = b.iter().filter(|t| !a.contains(t)).cloned().collect();
+            let removed: Vec<String> = a.iter().filter(|t| !b.contains(t)).cloned().collect();
+            return tags_change(&added, &removed, &self.hidden);
+        }
+        let edited = || json!({"field": name, "edited": true});
+        if long_value(name, &f.ty) {
+            return Some(edited());
+        }
+        let (Some(fv), Some(tv)) = (
+            short_value(from, &self.hidden),
+            short_value(to, &self.hidden),
+        ) else {
+            return Some(edited());
+        };
+        let mut c = json!({"field": name, "from": fv, "to": tv});
+        if name == "category" {
+            let label = |x: Option<&Value>| {
+                x.and_then(Value::as_str)
+                    .and_then(|code| self.labels.get(code))
+            };
+            c["from_label"] = json!(label(from));
+            c["to_label"] = json!(label(to));
+        }
+        Some(c)
+    }
+}
+
+/// The `changes` of each history entry (by seq), read by replaying the
+/// item's history: the value before a write is the write's own `before`
+/// when it kept one, else what the writes before it left.
+fn changes_of(
+    schema: &dyn Schema,
+    v: &View,
+    it: &ItemState,
+    now: Option<&KindSpec>,
+) -> BTreeMap<u64, Vec<Value>> {
+    let ctx = ChangeCtx {
+        now,
+        labels: Labels::of(v, schema),
+        hidden: hidden_prefixes(schema),
+    };
+    let hidden_kind = |k: &str| HIDDEN_KINDS.contains(&k);
+    let mut out = BTreeMap::new();
+    let mut state = serde_json::Map::new();
+    let mut kind = it
+        .history
+        .iter()
+        .find_map(|h| match &h.ev {
+            Event::Created { kind, .. } => Some(kind.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| it.kind.clone());
+    for h in &it.history {
+        let mut list: Vec<Value> = Vec::new();
+        match &h.ev {
+            Event::Created {
+                kind: k, fields, ..
+            } => {
+                kind = k.clone();
+                state = fields.clone();
+            }
+            Event::Patched { set, unset, before }
+            | Event::KindChanged {
+                set, unset, before, ..
+            } => {
+                let was_kind = kind.clone();
+                if let Event::KindChanged { from, to, .. } = &h.ev {
+                    if !hidden_kind(from) && !hidden_kind(to) {
+                        list.push(json!({
+                            "field": "kind",
+                            "from": clip(from, MAX_STATUS),
+                            "to": clip(to, MAX_STATUS),
+                        }));
+                    }
+                    kind = to.clone();
+                }
+                // nothing is said about a write made to or from a hidden kind
+                if !hidden_kind(&was_kind) && !hidden_kind(&kind) {
+                    let then = [schema.kind(&was_kind), schema.kind(&kind)];
+                    let old = |k: &str| before.get(k).or_else(|| state.get(k)).cloned();
+                    for (k, x) in set {
+                        let o = old(k);
+                        list.extend(ctx.field(&then, k, o.as_ref(), Some(x)));
+                    }
+                    for k in unset {
+                        let o = old(k);
+                        list.extend(ctx.field(&then, k, o.as_ref(), None));
+                    }
+                }
+                for (k, x) in set {
+                    state.insert(k.clone(), x.clone());
+                }
+                for k in unset {
+                    state.remove(k);
+                }
+            }
+            Event::Tagged { add, remove } => {
+                if !hidden_kind(&kind) && plain_in(now, &[schema.kind(&kind)], "tags").is_some() {
+                    list.extend(tags_change(add, remove, &ctx.hidden));
+                }
+                flynnos_items::model::apply_tags(&mut state, add, remove);
+            }
+            _ => {}
+        }
+        if !list.is_empty() {
+            list.truncate(MAX_CHANGES);
+            out.insert(h.seq, list);
         }
     }
     out
@@ -930,6 +1160,8 @@ mod tests {
                     FieldSpec::new("title", FieldType::Text { max: 200 }, true, "title"),
                     text("body"),
                     text("category"),
+                    text("status"),
+                    text("priority"),
                     sensitive("secret"),
                     FieldSpec::new(
                         "nested",
@@ -2351,5 +2583,268 @@ mod tests {
             assert!(out.get(k).is_none(), "{k}");
         }
         assert!(!out.to_string().contains("home"));
+    }
+
+    fn hist(seq: u64, ev: Event) -> flynnos_items::model::HistEntry {
+        flynnos_items::model::HistEntry {
+            version: 1,
+            seq,
+            meta: meta(2, 100 + seq as i64, "flynn"),
+            ev,
+        }
+    }
+
+    fn obj(v: Value) -> serde_json::Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    fn patch(set: Value, unset: &[&str]) -> Event {
+        Event::Patched {
+            set: obj(set),
+            unset: unset.iter().map(|s| s.to_string()).collect(),
+            before: serde_json::Map::new(),
+        }
+    }
+
+    fn entry(out: &Value, seq: u64) -> Value {
+        out["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["seq"] == seq)
+            .cloned()
+            .unwrap_or_else(|| panic!("no entry {seq}"))
+    }
+
+    /// A note with a replayable history: created, then status, title, body
+    /// and a secret changed, tags added and removed, the category moved.
+    fn valued_view() -> View {
+        let mut v = view();
+        v.items.insert(50, category(50, "home", "Home", false));
+        v.items
+            .insert(51, category(51, "home.ha", "Home Assistant", false));
+        let note = v.items.get_mut(&NOTE).unwrap();
+        note.history = vec![
+            hist(
+                5,
+                Event::Created {
+                    kind: "note".into(),
+                    prefix: "FT".into(),
+                    fields: obj(json!({
+                        "title": "Synthetic first",
+                        "status": "backlog",
+                        "category": "home",
+                        "tags": ["home"],
+                        "secret": "synthetic-secret-before-3301"
+                    })),
+                    parent: None,
+                    links: vec![],
+                },
+            ),
+            hist(
+                20,
+                patch(
+                    json!({
+                        "status": "todo",
+                        "priority": "high",
+                        "body": "a synthetic long description",
+                        "secret": "synthetic-secret-after-3302"
+                    }),
+                    &[],
+                ),
+            ),
+            hist(
+                21,
+                Event::Tagged {
+                    add: vec!["ui-test".into(), "scratch".into()],
+                    remove: vec!["home".into()],
+                },
+            ),
+            hist(22, patch(json!({"category": "home.ha"}), &[])),
+            hist(23, patch(json!({"tags": ["scratch"]}), &[])),
+            hist(24, patch(json!({"title": "x".repeat(500)}), &["priority"])),
+        ];
+        v
+    }
+
+    #[test]
+    fn history_shows_old_and_new_values() {
+        let s = schema();
+        let out = render(&s, &valued_view(), NOTE, 0).unwrap();
+        let c = entry(&out, 20)["changes"].clone();
+        let changes = c.as_array().unwrap();
+        assert!(changes.contains(&json!({"field": "status", "from": "backlog", "to": "todo"})));
+        assert!(changes.contains(&json!({"field": "priority", "from": null, "to": "high"})));
+        // the description is only said to be edited
+        assert!(changes.contains(&json!({"field": "body", "edited": true})));
+        assert!(!c.to_string().contains("synthetic long description"));
+        // the category carries its labels, old and new
+        let cat = &entry(&out, 22)["changes"][0];
+        assert_eq!(cat["from"], "home");
+        assert_eq!(cat["to"], "home.ha");
+        assert_eq!(cat["from_label"], "Home");
+        assert_eq!(cat["to_label"], "Home Assistant");
+        // a long value is clipped, an unset reads as none
+        let last = entry(&out, 24)["changes"].clone();
+        let title = last
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["field"] == "title")
+            .unwrap();
+        assert_eq!(title["from"], "Synthetic first");
+        assert_eq!(title["to"].as_str().unwrap().chars().count(), MAX_VALUE);
+        assert!(
+            last.as_array()
+                .unwrap()
+                .contains(&json!({"field": "priority", "from": "high", "to": null}))
+        );
+    }
+
+    #[test]
+    fn history_tags_show_what_was_added_and_removed() {
+        let s = schema();
+        let out = render(&s, &valued_view(), NOTE, 0).unwrap();
+        assert_eq!(
+            entry(&out, 21)["changes"],
+            json!([{"field": "tags", "added": ["ui-test", "scratch"], "removed": ["home"]}])
+        );
+        // a whole-list update is diffed against what the history left
+        assert_eq!(
+            entry(&out, 23)["changes"],
+            json!([{"field": "tags", "added": [], "removed": ["ui-test"]}])
+        );
+    }
+
+    #[test]
+    fn history_never_shows_a_sensitive_value_or_name() {
+        let s = schema();
+        let out = render(&s, &valued_view(), NOTE, 0).unwrap();
+        let text = out.to_string();
+        for leak in [
+            "synthetic-secret-before-3301",
+            "synthetic-secret-after-3302",
+            "secret",
+        ] {
+            assert!(!text.contains(leak), "{leak} in {text}");
+        }
+        // a change of the secret alone lists nothing
+        let mut v = valued_view();
+        v.items
+            .get_mut(&NOTE)
+            .unwrap()
+            .history
+            .push(hist(30, patch(json!({"secret": "synthetic-3303"}), &[])));
+        let out = render(&s, &v, NOTE, 0).unwrap();
+        assert_eq!(entry(&out, 30)["changes"], json!([]));
+        assert!(!out.to_string().contains("synthetic-3303"));
+    }
+
+    #[test]
+    fn history_kind_change_shows_the_kinds_and_hides_hidden_ones() {
+        let s = schema();
+        let mut v = valued_view();
+        let note = v.items.get_mut(&NOTE).unwrap();
+        // a field sensitive in the kind it had then is not shown either
+        note.history.push(hist(
+            40,
+            Event::KindChanged {
+                from: "note".into(),
+                to: "vaulted".into(),
+                set: obj(json!({"category": "synthetic-vaulted-4401"})),
+                unset: vec![],
+                before: serde_json::Map::new(),
+            },
+        ));
+        note.history.push(hist(
+            41,
+            Event::KindChanged {
+                from: "vaulted".into(),
+                to: "note".into(),
+                set: obj(json!({"category": "home"})),
+                unset: vec![],
+                before: serde_json::Map::new(),
+            },
+        ));
+        note.history.push(hist(
+            42,
+            Event::KindChanged {
+                from: "note".into(),
+                to: "person".into(),
+                set: obj(json!({"title": "Synthetic Person Value"})),
+                unset: vec![],
+                before: serde_json::Map::new(),
+            },
+        ));
+        note.history.push(hist(
+            43,
+            Event::KindChanged {
+                from: "person".into(),
+                to: "note".into(),
+                set: obj(json!({"title": "Synthetic back"})),
+                unset: vec![],
+                before: serde_json::Map::new(),
+            },
+        ));
+        let out = render(&s, &v, NOTE, 0).unwrap();
+        assert_eq!(
+            entry(&out, 40)["changes"],
+            json!([{"field": "kind", "from": "note", "to": "vaulted"}])
+        );
+        assert_eq!(
+            entry(&out, 41)["changes"],
+            json!([{"field": "kind", "from": "vaulted", "to": "note"}])
+        );
+        assert_eq!(entry(&out, 42)["changes"], json!([]));
+        assert_eq!(entry(&out, 43)["changes"], json!([]));
+        let text = out.to_string();
+        for leak in ["synthetic-vaulted-4401", "Synthetic Person Value", "person"] {
+            assert!(!text.contains(leak), "{leak} in {text}");
+        }
+    }
+
+    #[test]
+    fn a_history_value_never_names_a_hidden_kind_record() {
+        let s = schema();
+        let mut v = valued_view();
+        v.items
+            .get_mut(&NOTE)
+            .unwrap()
+            .history
+            .push(hist(50, patch(json!({"title": "ask PE-7 about it"}), &[])));
+        let out = render(&s, &v, NOTE, 0).unwrap();
+        assert_eq!(entry(&out, 50)["changes"][0]["to"], "ask [hidden] about it");
+    }
+
+    #[test]
+    fn linked_tickets_carry_their_status_and_closed() {
+        let s = schema();
+        let mut v = view();
+        let child_id = flynnos_items::ids::make_id("FT", 2).unwrap();
+        let child = v.items.get_mut(&child_id).unwrap();
+        child.fields.insert("status".into(), json!("doing"));
+        let out = render(&s, &v, NOTE, 0).unwrap();
+        let l = out["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["id"] == "FT-2")
+            .unwrap()
+            .clone();
+        assert_eq!(l["kind"], "note");
+        assert_eq!(l["status"], "doing");
+        assert_eq!(l["closed"], false);
+        assert_eq!(out["children"][0]["status"], "doing");
+        // a kind that names no status sends none
+        v.items.insert(
+            61,
+            item(
+                61,
+                "vaulted",
+                json!({"title": "t", "status": "synthetic-st"}),
+            ),
+        );
+        let p = peer(&s, &v, 61).unwrap();
+        assert_eq!(p["status"], Value::Null);
     }
 }

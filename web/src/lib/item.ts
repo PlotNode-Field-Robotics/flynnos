@@ -37,6 +37,10 @@ export interface ItemPeer {
   id: string;
   kind: string;
   title: string | null;
+  /** The other end's status code (FT-673); absent or null when its kind has none to show. */
+  status?: string | null;
+  /** Whether the other end is closed (FT-673). */
+  closed?: boolean;
 }
 
 export interface ItemLink {
@@ -46,6 +50,9 @@ export interface ItemLink {
   id?: string;
   kind?: string;
   title?: string | null;
+  /** The other end's status code and whether it is closed (FT-673). */
+  status?: string | null;
+  closed?: boolean;
   /** An end outside the store (a URL, a GitHub issue), as text. */
   ref?: string;
   external?: boolean;
@@ -58,7 +65,26 @@ export interface ItemHistoryEntry {
   prov: Prov;
   what: string;
   fields: string[];
+  /** What the change did to each plain field (FT-673). Absent from an older server: only the names show. */
+  changes?: ItemChange[];
   why: string[];
+}
+
+/**
+ * One field's change in a history entry (FT-673): old and new value for a
+ * short value (`from`/`to`, null for none; a category also has its labels),
+ * tags added and removed, or only `edited` for the description and other
+ * long values. A sensitive field is never in the list.
+ */
+export interface ItemChange {
+  field: string;
+  from?: string | number | boolean | null;
+  to?: string | number | boolean | null;
+  from_label?: string | null;
+  to_label?: string | null;
+  added?: string[];
+  removed?: string[];
+  edited?: boolean;
 }
 
 /** The four marks a Codex claim can carry (RL-78). */

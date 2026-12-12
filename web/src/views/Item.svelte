@@ -26,7 +26,10 @@
   import Article from '../lib/Article.svelte';
   import Empty from '../lib/Empty.svelte';
   import HandOff from '../lib/HandOff.svelte';
+  import KindIcon from '../lib/KindIcon.svelte';
   import Markdown from '../lib/Markdown.svelte';
+  import TagChips from '../lib/TagChips.svelte';
+  import { statusGroup } from '../lib/tickets';
   import {
     categoryName,
     fieldText,
@@ -54,9 +57,13 @@
   import { status } from '../lib/status.svelte';
   import { MAX_SUBJECT } from '../lib/captureKeys.svelte';
   import {
+    activityChanges,
     addComment,
     canEdit,
+    changeText,
     codeWord,
+    fieldLabel,
+    inActivity,
     draftOf,
     editableNames,
     editorFor,
@@ -195,11 +202,7 @@
   /** One key per comment text until it is added, so a retry after a lost reply cannot add it twice. */
   let commentKey: { text: string; key: string } | null = null;
 
-  const label = (name: string): string => {
-    if (name === 'body') return 'Description';
-    const s = name.replace(/_/g, ' ');
-    return s.charAt(0).toUpperCase() + s.slice(1);
-  };
+  const label = fieldLabel;
   const defOf = (name: string): FieldDef | undefined => defs.find((d) => d.name === name);
   /** The fields stored as a code and read as a word (the code is still what is saved). */
   const CODED = ['status', 'priority', 'kind'];
@@ -352,6 +355,37 @@
     }
   }
 
+  /** The tag words of the tags field. */
+  const tagList = (f: ItemField): string[] => (Array.isArray(f.value) ? f.value.filter((t): t is string => typeof t === 'string') : []);
+
+  /** Save the tag chips' new list (FT-673): one update, pinned to the version the page read. */
+  async function saveTags(next: string[]) {
+    if (!item || saving) return;
+    const id = item.id;
+    const before = draftOf(item.fields.find((x) => x.name === 'tags'));
+    const op = updateOp(id, item.v, 'tags', 'tags', next.join(', '), before);
+    if (!op) return;
+    editing = null;
+    copied = false;
+    note = { where: 'tags', state: 'saving', text: 'Saving' };
+    try {
+      await saveOp(op, 'edited tags on the ticket page');
+      void syncIndex();
+      if (!still(id)) return;
+      const fresh = await reload(id);
+      if (!still(id)) return;
+      note = { where: 'tags', state: 'saved', text: fresh ? 'Saved.' : 'Saved. Reload to see it.' };
+    } catch (err) {
+      if (!still(id)) return;
+      if (isConflict(err)) {
+        await reload(id);
+        note = { where: 'tags', state: 'conflict', text: `${CONFLICT} Look at the tags again, then change them again if you still want to.` };
+      } else {
+        note = { where: 'tags', state: 'failed', text: failText(err) };
+      }
+    }
+  }
+
   // a success line goes away on its own after a few seconds (FT-662); a
   // refusal or a conflict stays until the next action, because it asks for one
   const NOTE_MS = 4000;
@@ -410,13 +444,14 @@
     return { word: 'Saved', state: 'saved' };
   });
 
-  // the Activity tab: comments oldest first, with the status changes between them as small lines
+  // the Activity tab: comments oldest first, with the status, priority, tags,
+  // kind and description changes between them as small lines (FT-673)
   type Act = { t: number; comment: ItemComment; change?: undefined } | { t: number; change: ItemHistoryEntry; comment?: undefined };
   const activity = $derived.by((): Act[] => {
     if (!item) return [];
     const out: Act[] = comments.map((c) => ({ t: c.t, comment: c }));
     for (const h of item.history) {
-      if (h.fields.includes('status') || h.what === 'closed' || h.what === 'reopened') out.push({ t: h.t, change: h });
+      if (inActivity(h)) out.push({ t: h.t, change: h });
     }
     return out.sort((a, b) => a.t - b.t);
   });
@@ -570,8 +605,9 @@
     </li>
   {:else if a.change}
     {@const h = a.change}
+    {@const cs = activityChanges(h)}
     <li class="change mono" data-testid="status-change" data-prov={h.prov}>
-      {h.what === 'changed' ? 'status changed' : (WHAT[h.what] ?? h.what).toLowerCase()} · {h.prov === 'flynn' ? 'Flynn' : h.by} · {short.format(new Date(h.t))}
+      {cs.length ? cs.map(changeText).join('; ') : h.what === 'changed' ? 'status changed' : (WHAT[h.what] ?? h.what).toLowerCase()} · {h.prov === 'flynn' ? 'Flynn' : h.by} · {short.format(new Date(h.t))}
     </li>
   {/if}
 {/snippet}
@@ -673,21 +709,36 @@
   {/if}
 {/snippet}
 
+<!-- a connected ticket's kind icon (hover names the kind) and its status as a word pill (FT-673) -->
+{#snippet peerKind(kind: string | undefined)}
+  {#if kind}<span class="lk" data-testid="link-kind" data-kind={kind}><KindIcon {kind} size={14} /></span>{/if}
+{/snippet}
+{#snippet peerStatus(kind: string | undefined, st: string | null | undefined, closed: boolean | undefined)}
+  {#if st || closed}
+    {@const tone = (st ? (statusGroup(kind ?? '', st) ?? TONE[st]) : null) ?? (closed ? 'done' : 'todo')}
+    <span class="st" data-testid="link-status" data-tone={tone} data-code={st ?? 'closed'}>{st ? codeWord(st) : 'Closed'}</span>
+  {/if}
+{/snippet}
+
 {#snippet linksList()}
   <ul class="rows">
     {#if item?.parent}
       {@const p = item.parent}
       <li data-rel="parent">
         <span class="rel">Part of</span>
+        {@render peerKind(p.kind)}
         <a class="mono" href={itemHref(p.id)} onclick={(e) => openItem(e, p.id)}>{p.id}</a>
         {p.title ?? p.kind}
+        {@render peerStatus(p.kind, p.status, p.closed)}
       </li>
     {/if}
     {#each item?.children ?? [] as c (c.id)}
       <li data-rel="child">
         <span class="rel">Contains</span>
+        {@render peerKind(c.kind)}
         <a class="mono" href={itemHref(c.id)} onclick={(e) => openItem(e, c.id)}>{c.id}</a>
         {c.title ?? c.kind}
+        {@render peerStatus(c.kind, c.status, c.closed)}
       </li>
     {/each}
     {#each item?.links ?? [] as l, i (i)}
@@ -695,8 +746,10 @@
         <span class="rel">{l.dir === 'out' ? l.ty : `${l.ty} (from)`}</span>
         {#if l.id}
           {@const lid = l.id}
+          {@render peerKind(l.kind)}
           <a class="mono" href={itemHref(lid)} onclick={(e) => openItem(e, lid)}>{lid}</a>
           {l.title ?? l.kind}
+          {@render peerStatus(l.kind, l.status, l.closed)}
         {:else}
           <span class="mono">{l.ref}</span> <span class="hint">outside</span>
         {/if}
@@ -715,7 +768,12 @@
         {#if r.h}
           {@const h = r.h}
           <li data-prov={h.prov} data-testid="history-row" data-what={h.what}>
-            <span class="what">{WHAT[h.what] ?? h.what}{h.fields.length ? `: ${h.fields.join(', ')}` : ''}</span>
+            {#if h.changes?.length}
+              <!-- old → new for each field (FT-673); the description only says it was edited -->
+              <span class="what">{#each h.changes as c, k (k)}<span class="chg" data-testid="history-change" data-field={c.field}>{changeText(c)}</span>{/each}</span>
+            {:else}
+              <span class="what">{WHAT[h.what] ?? h.what}{h.fields.length ? `: ${h.fields.join(', ')}` : ''}</span>
+            {/if}
             <span class="prov" data-prov={h.prov} title={PROV[h.prov].means}>{PROV[h.prov].word}{h.prov === 'flynn' ? '' : `, ${h.by}`}</span>
             <span class="hint">{when.format(new Date(h.t))}</span>
             {#each h.why as w, i (i)}<span class="why">{w}</span>{/each}
@@ -927,11 +985,17 @@
               <span class="k">{label(f.name)}</span>
               {#if editing && editing.name === f.name}
                 <div class="v editing">{@render fieldEditor(editing)}</div>
+              {:else if f.name === 'tags' && names.includes('tags') && Array.isArray(f.value)}
+                <!-- tags as chips (FT-673): ✕ removes one, the box adds on Enter or a comma -->
+                <div class="v block">
+                  {#key item.id}
+                    <TagChips tags={tagList(f)} prov={f.prov} disabled={saving} onchange={(next) => void saveTags(next)} />
+                  {/key}
+                </div>
               {:else if names.includes(f.name) && !wide(f)}
                 <button class="v pv" type="button" aria-label="Edit {label(f.name)}" disabled={saving} onclick={() => startEdit(f.name)}>
                   {@render value(f)}
                   {#if f.name === 'status' || f.name === 'priority'}<span class="caret" aria-hidden="true">▾</span>{/if}
-                  {#if f.name === 'tags'}<span class="tag add-tag" aria-hidden="true">＋</span>{/if}
                 </button>
               {:else if wide(f) && (f.type === 'markdown' || f.type === 'checklist')}
                 <div class="v block" class:md={f.type === 'markdown'} data-field={f.name} data-prov={f.prov ?? undefined}>
@@ -1452,8 +1516,7 @@
     cursor: pointer;
   }
 
-  .pv:hover .caret,
-  .pv:hover .add-tag {
+  .pv:hover .caret {
     color: var(--live);
   }
 
@@ -1536,10 +1599,6 @@
     border: 1px solid var(--line);
     border-radius: 5px;
     padding: 1px 7px;
-  }
-
-  .add-tag {
-    color: var(--text-dim);
   }
 
   /* an AI guess: a dotted underline on the value itself, nothing louder */
@@ -1885,6 +1944,21 @@
   .rel {
     color: var(--text-dim);
     min-width: 7ch;
+  }
+
+  /* a linked ticket's kind icon and status pill (FT-673) */
+  .lk {
+    display: inline-flex;
+    color: var(--text-dim);
+  }
+  .rows .st {
+    white-space: nowrap;
+  }
+
+  /* one field's change in a history row, each on its own line (FT-673) */
+  .chg {
+    display: block;
+    overflow-wrap: anywhere;
   }
 
   .file {
