@@ -722,11 +722,17 @@ mod tests {
         let rd = row_in(&v, Some(task), &labels, d, &v.items[&d]);
         assert_eq!(rd.lane.as_deref(), Some("done"));
         assert!(!rd.needs_you);
-        // a non-ticket kind gets no lane
-        assert_eq!(
-            row_in(&v, Some(&spec()), &labels, a, &v.items[&a]).lane,
-            None
+        // a non-ticket kind gets no lane (the lane follows the item's kind)
+        let e = put(
+            &mut v,
+            "FT",
+            5,
+            "note",
+            json!({"title": "e", "waiting_on": "owner"}),
         );
+        let re = row_in(&v, Some(&spec()), &labels, e, &v.items[&e]);
+        assert_eq!(re.lane, None);
+        assert!(!re.needs_you);
     }
 
     #[test]
