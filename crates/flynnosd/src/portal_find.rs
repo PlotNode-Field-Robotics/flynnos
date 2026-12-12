@@ -224,6 +224,11 @@ impl Labels {
         Labels(m)
     }
 
+    /// Every code and its label.
+    pub fn all(&self) -> &BTreeMap<String, String> {
+        &self.0
+    }
+
     /// The label of `code`, if a category record has one.
     pub fn get(&self, code: &str) -> Option<&str> {
         self.0.get(code).map(String::as_str)

@@ -642,6 +642,9 @@ export function newState(over: Partial<MockState> = {}): MockState {
         closed: null,
         provenance: { by: 'claude', prov: 'agent' },
         claim: { by: 'claude', until: T0 + 9_000_000 },
+        category_label: 'Synthetic Power',
+        area_label: 'Synthetic',
+        category_labels: { synthetic: 'Synthetic', 'synthetic.power': 'Synthetic Power' },
         fields: [
           { name: 'subject', type: 'text', value: 'Synthetic battery setup: pair locally or keep cloud polling', prov: 'agent' },
           { name: 'status', type: 'enum', value: 'asked', prov: 'agent' },

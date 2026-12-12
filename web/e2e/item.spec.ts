@@ -420,7 +420,7 @@ test('the header strip names the kind, who made it, a claim, the save state and 
   await openShell(page, '/i/FT-25');
   await expect(page.getByTestId('item-id')).toHaveText('FT-25');
   await expect(page.getByTestId('item-prov')).toHaveText('Agent · claude');
-  await expect(page.getByTestId('claim-chip')).toContainText('claude · until');
+  await expect(page.getByTestId('claim-chip')).toContainText(/^claude · until \d{1,2}:\d{2}/);
   await expect(page.getByTestId('save-state')).toHaveText('● Saved');
   await expect(page.getByRole('main').getByText('v:4', { exact: true })).toBeVisible();
   await expect(page.getByTestId('close-toggle')).toHaveText('Close');
@@ -460,7 +460,10 @@ test('only set fields are shown: status a pill, priority a dot, tags chips, an a
   await expect(fields.locator('[data-field="priority"]')).toHaveAttribute('data-tone', 'high');
   await expect(fields.locator('[data-field="tags"] .tag')).toHaveText(['battery', 'synthetic']);
   await expect(fields.locator('[data-field="waiting_on"]')).toHaveText('you');
-  await expect(fields.locator('[data-field="category"] [data-testid="ai-guess"]')).toHaveText('synthetic.power');
+  // the category shows its label, the area's label first and muted; the stored code is not drawn
+  await expect(fields.locator('[data-field="category"] [data-testid="ai-guess"]')).toHaveText('Synthetic Power');
+  await expect(fields.locator('[data-field="category"] [data-testid="category-area"]')).toHaveText('Synthetic ›');
+  await expect(fields.locator('[data-field="category"]')).not.toContainText('synthetic.power');
   await expect(fields.locator('[data-field="due"]')).toHaveText('2026-01-15');
   // a field nobody set is not drawn
   await expect(fields.locator('[data-field="start"]')).toHaveCount(0);
