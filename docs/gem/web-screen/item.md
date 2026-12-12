@@ -18,6 +18,8 @@ It shows:
 - **Comments:** every comment on the item, oldest first, each with the same source mark as the history, who and when, as plain text. A ticket also has a box to add one.
 - **History:** the newest changes first, each with what kind of change, which fields, who, the source mark and when, and the reasons the writer gave (only when the reason is tied to this item and the change touched plain fields only; reasons from older multi-item writes, or about a sensitive or unknown field, are not sent).
 
+On a window 1100 px or wider a ticket's address (`/i/FT-n`) shows this page in the right pane of the Tickets list (the split view, FT-656, see `web-screen/views`): the list stays on the left and picking another row there changes this pane and the address. The page itself is the same. Narrower, and for a Codex article or any other record, the page is on its own.
+
 An id that is not there, a voided item, an address that is not an id, and every people record all give the same plain "Not found". Signed out, the address goes to sign-in and comes back here after.
 
 ## Editing a ticket (FT-542)

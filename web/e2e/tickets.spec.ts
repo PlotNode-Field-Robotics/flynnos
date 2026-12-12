@@ -1,10 +1,13 @@
+import type { Page } from '@playwright/test';
 import { expect, openShell, test } from './fixtures';
 import type { MockItem } from './mockapi';
 
-// Portal stage 2B (FT-542): the plain Tickets list at /views?kind=task. Search,
-// filters (open by default), Hide FlynnOS (kept on this device), groups by
-// parent project, and quick create through the command route. Runs at both
-// sizes (desktop 1440 and phone 390). Every row is synthetic.
+// The Tickets list at /views?kind=task (Portal stage 2B, FT-542; redesigned
+// in FT-655, split view FT-656). Search, lane pills, filter chips (open by
+// default), Hide FlynnOS (a switch kept on this device), a pinned Needs you
+// group, epic groups, quick create through the command route, and on a wide
+// window the open ticket beside the list. Runs at both sizes (desktop 1440 and
+// phone 390). Every row is synthetic.
 
 const T0 = 1_760_000_000_000;
 
@@ -29,23 +32,33 @@ const items = (): MockItem[] => [
   row(14, 'task', 'Old synthetic chore', { status: 'done', category: 'home' }),
 ];
 
-const open = (page: import('@playwright/test').Page) => openShell(page, '/views?kind=task', { items: items(), head: 30 });
-const shown = (page: import('@playwright/test').Page) =>
-  page.locator('[data-ticket]').evaluateAll((els) => els.map((e) => e.getAttribute('data-ticket')));
-const groups = (page: import('@playwright/test').Page) =>
-  page.locator('[data-group]').evaluateAll((els) => els.map((e) => e.getAttribute('data-group')));
+const open = (page: Page) => openShell(page, '/views?kind=task', { items: items(), head: 30 });
+const shown = (page: Page) => page.locator('[data-ticket]').evaluateAll((els) => els.map((e) => e.getAttribute('data-ticket')));
+const groups = (page: Page) => page.locator('[data-group]').evaluateAll((els) => els.map((e) => e.getAttribute('data-group')));
+/** The list and the open ticket side by side (FT-656): 1100 px and wider. */
+const wide = (page: Page) => (page.viewportSize()?.width ?? 0) >= 1100;
 
-test('the Tickets list shows open tickets grouped under their project, No project last', async ({ page }) => {
+test('the Tickets list shows open tickets grouped under their epic, No epic last', async ({ page }) => {
   await open(page);
   await expect(page.getByRole('main').getByRole('heading', { name: 'Tickets', exact: true })).toBeVisible();
   await expect.poll(() => groups(page)).toEqual(['FT-10', 'FT-20', 'none']);
   await expect.poll(() => shown(page)).toEqual(['FT-11', 'FT-13', 'FT-12']);
   await expect(page.getByRole('button', { name: 'Synthetic garden project (FT-10), 1 ticket' })).toHaveAttribute('aria-expanded', 'true');
+  await expect(page.locator('[data-group="none"]')).toContainText('No epic');
   await expect(page.locator('[data-ticket="FT-11"]')).toHaveAttribute('href', '/i/FT-11');
+  // a row: the id, the title, the status pill coloured by its group, kind and area, the priority
+  const r = page.locator('[data-ticket="FT-12"]');
+  await expect(r).toContainText('FT-12');
+  await expect(r).toContainText('Fix the synthetic gate latch');
+  await expect(r.locator('[data-status-group]')).toHaveText('doing');
+  await expect(r.locator('[data-status-group]')).toHaveAttribute('data-status-group', 'active');
+  await expect(r).toContainText('task · home');
   await expect(page.locator('[data-ticket="FT-11"]')).toContainText('high');
   // the done ticket is not open: left out until the status filter says All
   await expect(page.locator('[data-ticket="FT-14"]')).toHaveCount(0);
-  await expect(page.locator('[data-views-footer]')).toContainText('3 of 4 tickets shown');
+  await expect(page.locator('[data-views-footer]')).toContainText('3 of 4 shown');
+  await expect(page.locator('[data-views-footer]')).toContainText(/Synced \d\d:\d\d/);
+  await expect(page.locator('[data-tickets-count]')).toHaveText('3');
   // the layouts, smart filters and saved views are behind More
   await expect(page.getByRole('group', { name: 'Other layouts' })).toHaveCount(0);
 });
@@ -60,19 +73,23 @@ test('a group folds shut and opens again', async ({ page }) => {
   await expect.poll(() => shown(page)).toEqual(['FT-11', 'FT-13', 'FT-12']);
 });
 
-test('the search box narrows by words and the address keeps them', async ({ page }) => {
+test('the search box narrows by words, "/" focuses it, and the address keeps the words', async ({ page }) => {
   await open(page);
-  await page.getByRole('searchbox', { name: 'Search tickets' }).fill('latch');
+  const search = page.getByRole('searchbox', { name: 'Search tickets' });
+  await expect.poll(() => shown(page)).toHaveLength(3);
+  await page.keyboard.press('/');
+  await expect(search).toBeFocused();
+  await search.fill('latch');
   await expect.poll(() => shown(page)).toEqual(['FT-12']);
   await expect.poll(() => groups(page)).toEqual(['none']);
   await expect(page).toHaveURL(/q=latch/);
-  await page.getByRole('searchbox', { name: 'Search tickets' }).fill('zzzz');
+  await search.fill('zzzz');
   await expect(page.getByText('Nothing matches')).toBeVisible();
   await page.getByRole('button', { name: 'Clear the filters' }).click();
   await expect.poll(() => shown(page)).toEqual(['FT-11', 'FT-13', 'FT-12']);
 });
 
-test('status, priority and category filter the list', async ({ page }) => {
+test('status, priority and area chips filter the list', async ({ page }) => {
   await open(page);
   const status = page.getByRole('combobox', { name: 'Status' });
   await expect(status).toHaveValue('');
@@ -85,28 +102,100 @@ test('status, priority and category filter the list', async ({ page }) => {
   await page.getByRole('combobox', { name: 'Priority' }).selectOption('high');
   await expect.poll(() => shown(page)).toEqual(['FT-11']);
   await page.getByRole('combobox', { name: 'Priority' }).selectOption('');
-  await page.getByRole('combobox', { name: 'Category' }).selectOption('flynnos');
+  await page.getByRole('combobox', { name: 'Area' }).selectOption('flynnos');
   await expect.poll(() => shown(page)).toEqual(['FT-13']);
   // a reload comes back to the same filter
   await page.reload();
-  await expect(page.getByRole('combobox', { name: 'Category' })).toHaveValue('flynnos');
+  await expect(page.getByRole('combobox', { name: 'Area' })).toHaveValue('flynnos');
   await expect.poll(() => shown(page)).toEqual(['FT-13']);
 });
 
-test('Hide FlynnOS is off at first, hides the FlynnOS tickets, and is remembered', async ({ page }) => {
+test('Area shows the category labels the server sends, never a code it has a label for', async ({ page }) => {
+  await openShell(page, '/views?kind=task', {
+    items: [
+      row(31, 'task', 'Synthetic labelled ticket', { status: 'todo', category: 'home.garden', category_label: 'Garden' }),
+      row(32, 'task', 'Synthetic unlabelled ticket', { status: 'todo', category: 'shed' }),
+    ],
+    head: 40,
+  });
+  await expect.poll(() => shown(page)).toHaveLength(2);
+  await expect(page.locator('[data-ticket="FT-31"]')).toContainText('task · Garden');
+  await expect(page.locator('[data-ticket="FT-32"]')).toContainText('task · shed');
+  const area = page.getByRole('combobox', { name: 'Area' });
+  await expect(area.locator('option')).toHaveText(['Any', 'Garden', 'shed']);
+  await area.selectOption('home.garden');
+  await expect.poll(() => shown(page)).toEqual(['FT-31']);
+});
+
+test('Hide FlynnOS is a switch: off at first, hides the FlynnOS tickets, and is remembered', async ({ page }) => {
   await open(page);
-  const hide = page.getByRole('checkbox', { name: 'Hide FlynnOS' });
+  const hide = page.getByRole('switch', { name: 'Hide FlynnOS' });
   await expect(hide).not.toBeChecked();
   await expect.poll(() => shown(page)).toContain('FT-13');
   await hide.check();
   await expect.poll(() => shown(page)).toEqual(['FT-11', 'FT-12']);
-  // its project has nothing left to show, so its heading goes too
+  // its epic has nothing left to show, so its heading goes too
   await expect.poll(() => groups(page)).toEqual(['FT-10', 'none']);
+  await expect(page.locator('[data-views-footer]')).toContainText('2 of 4 shown · FlynnOS hidden');
   await page.reload();
-  await expect(page.getByRole('checkbox', { name: 'Hide FlynnOS' })).toBeChecked();
+  await expect(page.getByRole('switch', { name: 'Hide FlynnOS' })).toBeChecked();
   await expect.poll(() => shown(page)).toEqual(['FT-11', 'FT-12']);
-  await page.getByRole('checkbox', { name: 'Hide FlynnOS' }).uncheck();
+  await page.getByRole('switch', { name: 'Hide FlynnOS' }).uncheck();
   await expect.poll(() => shown(page)).toEqual(['FT-11', 'FT-13', 'FT-12']);
+});
+
+// ---- lanes and the pinned Needs you group ----
+
+const laned = (): MockItem[] => [
+  row(40, 'epic', 'Synthetic shed epic', { status: 'active' }),
+  row(41, 'task', 'Synthetic waiting job', { status: 'waiting', parent: 'FT-40' }),
+  row(42, 'task', 'Synthetic doing job', { status: 'doing', parent: 'FT-40' }),
+  row(43, 'task', 'Synthetic ready job', { status: 'todo' }),
+  row(44, 'idea', 'Synthetic shed idea', { status: 'new' }),
+  row(45, 'bug', 'Synthetic fixing job', { status: 'fixing' }),
+];
+
+test('the lane pills count from the data and narrow the same list', async ({ page }) => {
+  await openShell(page, '/views?kind=task', { items: laned(), head: 50 });
+  const lanes = page.getByRole('group', { name: 'Lanes' });
+  await expect(lanes.locator('[data-lane="all"]')).toHaveText(/All\s*5/);
+  await expect(lanes.locator('[data-lane="waiting"]')).toHaveText(/Waiting\s*1/);
+  await expect(lanes.locator('[data-lane="progress"]')).toHaveText(/In progress\s*2/);
+  await expect(lanes.locator('[data-lane="ready"]')).toHaveText(/Ready\s*1/);
+  await expect(lanes.locator('[data-lane="ideas"]')).toHaveText(/Ideas\s*1/);
+  await lanes.locator('[data-lane="progress"]').click();
+  await expect(lanes.locator('[data-lane="progress"]')).toHaveAttribute('aria-pressed', 'true');
+  await expect.poll(() => shown(page)).toEqual(['FT-42', 'FT-45']);
+  await expect(page).toHaveURL(/lane=progress/);
+  // the same pill again is All
+  await lanes.locator('[data-lane="progress"]').click();
+  await expect.poll(() => shown(page)).toHaveLength(5);
+  await lanes.locator('[data-lane="ideas"]').click();
+  await expect.poll(() => shown(page)).toEqual(['FT-44']);
+  await lanes.locator('[data-lane="all"]').click();
+  await expect.poll(() => shown(page)).toHaveLength(5);
+});
+
+test('tickets that need Flynn are pinned on top in amber and not repeated in their epic', async ({ page }) => {
+  await openShell(page, '/views?kind=task', {
+    items: [
+      ...laned(),
+      row(46, 'question', 'Synthetic question for the owner', { status: 'asked', lane: 'needs_flynn', parent: 'FT-40' }),
+      row(47, 'task', 'Synthetic job waiting on the owner', { status: 'waiting', lane: 'needs_flynn', needs_you: true }),
+    ],
+    head: 50,
+  });
+  await expect.poll(() => shown(page)).toHaveLength(7);
+  const needs = page.getByRole('group', { name: 'Lanes' }).locator('[data-lane="needs"]');
+  await expect(needs).toHaveText(/Needs you\s*2/);
+  await expect.poll(() => groups(page)).toEqual(['needs', 'FT-40', 'none']);
+  const pinned = page.getByRole('region', { name: /^Needs you, 2 tickets/ });
+  await expect(pinned.locator('[data-ticket]')).toHaveCount(2);
+  // FT-46 belongs to FT-40 but shows only once, in Needs you
+  await expect(page.locator('[data-ticket="FT-46"]')).toHaveCount(1);
+  await expect(page.getByRole('button', { name: 'Synthetic shed epic (FT-40), 2 tickets' })).toBeVisible();
+  await needs.click();
+  await expect.poll(() => shown(page)).toEqual(['FT-47', 'FT-46']);
 });
 
 test('New ticket makes a ticket through the command route and opens its page', async ({ page }) => {
@@ -144,23 +233,66 @@ test('Codex keeps the Views screen: no ticket controls there', async ({ page }) 
   await expect(page.getByRole('main').getByRole('heading', { name: 'Views', exact: true })).toBeVisible();
   await expect(page.getByRole('list', { name: 'Codex articles, list' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'New ticket' })).toHaveCount(0);
-  await expect(page.getByRole('checkbox', { name: 'Hide FlynnOS' })).toHaveCount(0);
+  await expect(page.getByRole('switch', { name: 'Hide FlynnOS' })).toHaveCount(0);
+  await expect(page.locator('[data-ticket-pane]')).toHaveCount(0);
 });
 
-test('the ticket controls are 44 px and the page does not scroll sideways', async ({ page }) => {
+test('on a phone every ticket control is a 44 px target; no size scrolls sideways', async ({ page }) => {
   await open(page);
   await expect.poll(() => shown(page)).toEqual(['FT-11', 'FT-13', 'FT-12']);
   const sizes = await page
-    .locator('main [data-tickets-controls] select, main [data-tickets-controls] input, main [data-tickets-controls] .tick, main [data-tickets-controls] button, main [data-new-ticket-open], main [data-group], main [data-ticket]')
-    .evaluateAll((els) =>
-      els
-        .filter((e) => !(e instanceof HTMLInputElement && e.type === 'checkbox'))
-        .map((e) => [e.getAttribute('aria-label') ?? e.textContent ?? '', e.getBoundingClientRect().height] as const),
-    );
-  expect(sizes.length).toBeGreaterThan(8);
-  for (const [name, h] of sizes) expect(h, name).toBeGreaterThanOrEqual(43.5);
-  const wide = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
-  expect(wide).toBeLessThanOrEqual(1);
+    .locator(
+      'main [data-tickets-controls] .chip, main [data-tickets-controls] .tog, main [data-lanes] button, main .search, main [data-new-ticket-open], main [data-group], main [data-ticket]',
+    )
+    .evaluateAll((els) => els.map((e) => [e.getAttribute('aria-label') ?? e.textContent ?? '', e.getBoundingClientRect().height] as const));
+  expect(sizes.length).toBeGreaterThan(12);
+  // the desktop list is compact (the mockup's sizes); below the split width everything is a finger target
+  const min = wide(page) ? 27.5 : 43.5;
+  for (const [name, h] of sizes) expect(h, name).toBeGreaterThanOrEqual(min);
+  const sideways = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+  expect(sideways).toBeLessThanOrEqual(1);
+});
+
+// ---- the split view (FT-656) ----
+
+test('a row opens its ticket: beside the list on a wide window, on its own page on a phone', async ({ page }) => {
+  await open(page);
+  await page.getByRole('combobox', { name: 'Priority' }).selectOption('high');
+  await expect.poll(() => shown(page)).toEqual(['FT-11']);
+  await page.locator('[data-ticket="FT-11"]').click();
+  await expect(page).toHaveURL(/\/i\/FT-11$/);
+  if (wide(page)) {
+    // the list stays, with its filter; the ticket opens in the right pane and its row is marked
+    const pane = page.locator('[data-ticket-pane]');
+    await expect(pane).toContainText('FT-11');
+    await expect(page.locator('[data-ticket="FT-11"]')).toHaveAttribute('aria-current', 'true');
+    await expect(page.getByRole('combobox', { name: 'Priority' })).toHaveValue('high');
+    await page.goBack();
+    await expect(page).toHaveURL(/\/views\?kind=task&priority=high$/);
+    await expect(page.locator('[data-ticket-pick]')).toBeVisible();
+    await expect(page.locator('[data-ticket="FT-11"]')).not.toHaveAttribute('aria-current', 'true');
+  } else {
+    // a phone: the ticket page alone, and Back returns to the list as it was
+    await expect(page.locator('[data-ticket-list]')).toHaveCount(0);
+    await page.goBack();
+    await expect(page).toHaveURL(/\/views\?kind=task&priority=high$/);
+    await expect.poll(() => shown(page)).toEqual(['FT-11']);
+  }
+});
+
+test('a ticket address opened directly on a wide window shows the list beside it; a phone shows the ticket alone', async ({ page }) => {
+  await openShell(page, '/i/FT-13', { items: items(), head: 30 });
+  if (wide(page)) {
+    await expect.poll(() => shown(page)).toEqual(['FT-11', 'FT-13', 'FT-12']);
+    await expect(page.locator('[data-ticket="FT-13"]')).toHaveAttribute('aria-current', 'true');
+    await expect(page.locator('[data-ticket-pane]')).toContainText('FT-13');
+    // a Codex article still opens on its own page
+    await page.goto('/i/CDX-1');
+    await expect(page.locator('[data-ticket-list]')).toHaveCount(0);
+  } else {
+    await expect(page.locator('[data-ticket-list]')).toHaveCount(0);
+    await expect(page.getByRole('main')).toContainText('FT-13');
+  }
 });
 
 // ---- every ticket kind, Hide FlynnOS sub-categories, and the stored copy's format ----
@@ -188,7 +320,7 @@ test('every ticket kind is listed (not epics, which head the groups), and Kind n
 test('Hide FlynnOS hides the flynnos sub-categories too', async ({ page }) => {
   await openShell(page, '/views?kind=task', { items: mixed(), head: 30 });
   await expect.poll(() => shown(page)).toContain('FT-15');
-  await page.getByRole('checkbox', { name: 'Hide FlynnOS' }).check();
+  await page.getByRole('switch', { name: 'Hide FlynnOS' }).check();
   await expect.poll(() => shown(page)).toEqual(['FT-11', 'FT-16', 'FT-12']);
 });
 
@@ -225,7 +357,7 @@ test('a copy stored by an older build (no parent kept) is dropped and listed aga
       }),
   );
   await page.reload();
-  // the old copy is not trusted: a full listing brings the projects back
+  // the old copy is not trusted: a full listing brings the epics back
   await expect.poll(() => groups(page)).toEqual(['FT-10', 'FT-20', 'none']);
   await expect.poll(() => shown(page)).toEqual(['FT-11', 'FT-13', 'FT-12']);
 });

@@ -15,13 +15,22 @@
   // questions the server runs), saved views (on this device), and bulk edit
   // (pick rows, preview the server's plan, apply as one change with undo).
   //
-  // Tickets (Portal stage 2B, FT-542): `?kind=task` with no layout or smart
-  // filter chosen is the plain Tickets list: a search box, status (open by
-  // default), priority and category filters, a "Hide FlynnOS" tick box (kept
-  // on this device), tickets grouped under their parent project, and a New
-  // ticket form. The layouts, smart filters and saved views above sit behind
-  // its More button; picking a layout there opens the full Views screen for
-  // tickets, with a button back. Other kinds (Codex) are unchanged.
+  // Tickets (Portal stage 2B, FT-542; redesigned in FT-655): `?kind=task` with
+  // no layout or smart filter chosen is the plain Tickets list: a small search
+  // box ("/" focuses it), lane pills (Needs you, Waiting, In progress, Ready,
+  // Ideas: quick filters with counts from the data), filter chips (status,
+  // open by default; priority; kind; area by its label), a "Hide FlynnOS"
+  // switch (kept on this device), a pinned "Needs you" group, then tickets in
+  // cards under their parent epic ("No epic" last), and a New ticket form.
+  // The layouts, smart filters and saved views above sit behind its More
+  // button; picking a layout there opens the full Views screen for tickets,
+  // with a button back. Other kinds (Codex) are unchanged.
+  //
+  // Split view (FT-656): from 1100 px wide the list sits on the left and the
+  // open ticket (views/Item.svelte, as it is) on the right. A row opens its
+  // ticket at /i/FT-n without leaving this screen, so the list keeps its
+  // scroll, filters and open groups; App.svelte draws this screen for a
+  // ticket's address on a wide window. Narrower, a row opens the ticket page.
   import { onMount } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import Board from '../lib/Board.svelte';
@@ -35,11 +44,37 @@
   import { fetchSmart, fetchSmartList, type SmartDef, type SmartRun } from '../lib/smart';
   import Timeline from '../lib/Timeline.svelte';
   import VirtualRows from '../lib/VirtualRows.svelte';
+  import Item from './Item.svelte';
   import { dateColumn, dayValue, monthOf, validMonth } from '../lib/viewsLayouts';
   import { day } from '../lib/find';
   import { allItems, localIndex, openIndex, syncIndex, type IndexItem } from '../lib/localIndex.svelte';
-  import { navigateHref } from '../lib/router.svelte';
-  import { ALL, PRIORITIES, groupByParent, isTicket, lines, loadHide, passes, present, saveHide, type Line, type TicketFilter } from '../lib/tickets';
+  import { itemHref as ticketHref, navigateHref, openItem, route } from '../lib/router.svelte';
+  import { isTicketId, splitWide } from '../lib/ticketSplit.svelte';
+  import {
+    ALL,
+    LANES,
+    PRIORITIES,
+    areaLabels,
+    areaOf,
+    clockText,
+    dueOf,
+    dueText,
+    groupByParent,
+    isLane,
+    isTicket,
+    laneOf,
+    loadHide,
+    needsYou,
+    passes,
+    present,
+    saveHide,
+    statusGroup,
+    statusWord,
+    waitingOf,
+    waitingText,
+    type LaneId,
+    type TicketFilter,
+  } from '../lib/tickets';
   import {
     cellText,
     choices,
@@ -79,7 +114,8 @@
   let failed = $state(false);
   let phase = $state<'loading' | 'ready'>('loading');
   const saved = savedRegistry();
-  let kindName = $state(start.get('kind') ?? '');
+  // a ticket's address on a wide window draws this screen as the Tickets list (FT-656)
+  let kindName = $state(start.get('kind') ?? (route.view === 'item' ? TICKETS : ''));
   let viewId = $state(start.get('view') ?? '');
   let q = $state(start.get('q') ?? '');
   /** The calendar's month, `YYYY-MM`; empty is this month. */
@@ -104,8 +140,9 @@
   let more = $state(false);
   let creating = $state(false);
   let createdNote = $state('');
-  /** Project groups folded shut, by parent id ('' is "No project"). */
+  /** Epic groups folded shut, by parent id ('' is "No epic"). */
   const collapsed = new SvelteSet<string>();
+  let searchBox = $state<HTMLInputElement>();
 
   let ctl: AbortController | null = null;
   let smartCtl: AbortController | null = null;
@@ -264,20 +301,44 @@
     kind: filters.type ?? '',
     hideFlynnos,
   });
-  const tRows = $derived(
+  /** The tickets that pass the words and filters, before a lane pill narrows them (the pills count these). */
+  const tBase = $derived(
     tickets ? shape(taskItems, { kind: '', q, filters: {}, sort: { column: 'updated', dir: 'desc' } }).filter((i) => passes(i, tFilter)) : [],
   );
-  const tLines = $derived(lines(groupByParent(tRows, byId), collapsed));
-  const tResetKey = $derived(`tickets|${q}|${JSON.stringify(tFilter)}`);
+  const lane = $derived<LaneId | ''>(isLane(filters.lane ?? '') ? (filters.lane as LaneId) : '');
+  /** The server says which tickets need Flynn (FT-654); an older server says nothing and no group or count is shown. */
+  const needsKnown = $derived(taskItems.some((i) => needsYou(i) !== null));
+  const laneCounts = $derived.by(() => {
+    const c: Record<LaneId, number> = { needs: 0, waiting: 0, progress: 0, ready: 0, ideas: 0 };
+    for (const i of tBase) {
+      const l = laneOf(i);
+      if (l) c[l] += 1;
+    }
+    return c;
+  });
+  const tRows = $derived(lane === '' ? tBase : tBase.filter((i) => laneOf(i) === lane));
+  /** Pinned on top in amber; not repeated in their epic's group. */
+  const needRows = $derived(needsKnown ? tRows.filter((i) => needsYou(i) === true) : []);
+  const tGroups = $derived(groupByParent(needRows.length > 0 ? tRows.filter((i) => needsYou(i) !== true) : tRows, byId));
   const withPicked = (list: string[], v: string) => (v && !list.includes(v) ? [...list, v] : list);
   const statusChoices = $derived(
     withPicked([...new Set([...(statusField?.options ?? []), ...present(taskItems, 'status')])], tFilter.status === ALL ? '' : tFilter.status),
   );
-  const categoryChoices = $derived(withPicked(present(taskItems, 'category'), tFilter.category));
+  const areaWords = $derived(areaLabels(taskItems));
+  const categoryChoices = $derived(
+    withPicked(present(taskItems, 'category'), tFilter.category).sort((a, b) => (areaWords.get(a) ?? a).localeCompare(areaWords.get(b) ?? b)),
+  );
   const kindChoices = $derived(withPicked(present(taskItems, 'kind'), tFilter.kind));
   /** The categories a new ticket may take: every one in use on this device, across kinds. */
   const allCategories = $derived(tickets ? present(items, 'category') : []);
-  const tNarrowed = $derived(q.trim() !== '' || tFilter.status !== '' || tFilter.priority !== '' || tFilter.category !== '' || tFilter.kind !== '' || hideFlynnos);
+  const allAreaWords = $derived(areaLabels(tickets ? items : []));
+  const tNarrowed = $derived(
+    q.trim() !== '' || tFilter.status !== '' || tFilter.priority !== '' || tFilter.category !== '' || tFilter.kind !== '' || hideFlynnos || lane !== '',
+  );
+  /** The list beside the open ticket (wide windows only). */
+  const split = $derived(splitWide.current && ticketsAsked);
+  /** The ticket open in the right pane (its row is marked). */
+  const openId = $derived(route.view === 'item' && isTicketId(route.id) ? route.id : null);
 
   function setFilter(name: string, value: string) {
     filters[name] = value;
@@ -303,17 +364,41 @@
     more = false;
   }
 
+  function setLane(l: LaneId | '') {
+    filters.lane = l;
+  }
+
+  /** Back to the list's own address (a layout or a saved view picked while a ticket is open beside it). */
+  function toList() {
+    if (route.view !== 'views') navigateHref(`/views?kind=${TICKETS}`, 'tickets');
+  }
+
+  // "/" puts the cursor in the search box (not while typing somewhere else)
+  $effect(() => {
+    if (!tickets) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== '/' || e.metaKey || e.ctrlKey || e.altKey || e.defaultPrevented) return;
+      const t = e.target as HTMLElement | null;
+      if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
+      if (!searchBox) return;
+      e.preventDefault();
+      searchBox.focus();
+    };
+    addEventListener('keydown', onKey);
+    return () => removeEventListener('keydown', onKey);
+  });
+
   function created(id: string) {
     creating = false;
     void syncIndex();
-    if (id && reg) {
-      navigateHref(itemHref(reg, id));
+    if (id) {
+      navigateHref(ticketHref(id));
     } else {
       createdNote = 'Created. It shows in the list once this device has synced.';
     }
   }
 
-  const ticketMeta = (i: IndexItem) => [i.id, i.status, i.priority, i.category].filter(Boolean).join(' · ');
+  const kindArea = (i: IndexItem) => [i.kind, areaOf(i)].filter(Boolean).join(' · ');
 
   const smartLabel = $derived(smartList.find((d) => d.id === smartId)?.label ?? smartRun?.label ?? smartId);
   const narrowed = $derived(q.trim() !== '' || Object.values(active).some((v) => v !== ''));
@@ -328,7 +413,7 @@
     if (tickets) {
       p.set('kind', kind.name);
       if (q.trim()) p.set('q', q.trim());
-      for (const k of ['type', 'status', 'priority', 'category']) if (filters[k]) p.set(k, filters[k]!);
+      for (const k of ['lane', 'type', 'status', 'priority', 'category']) if (filters[k]) p.set(k, filters[k]!);
       return p.toString();
     }
     if (smartOn) {
@@ -350,13 +435,15 @@
   });
 
   $effect(() => {
-    if (phase !== 'ready' || query === '') return;
+    // a ticket open beside the list owns the address (/i/FT-n); the list's own comes back with Back
+    if (phase !== 'ready' || query === '' || route.view !== 'views') return;
     // keep the history step's state: it names the menu entry that opened it
     history.replaceState(history.state, '', `${location.pathname}?${query}`);
   });
 
   /** Put a saved view's choices back. */
   function restore(qs: string) {
+    toList();
     const p = new URLSearchParams(qs);
     kindName = p.get('kind') ?? '';
     viewId = p.get('view') ?? '';
@@ -369,6 +456,7 @@
   }
 
   function pickSmart(id: string) {
+    toList();
     smartId = smartId === id ? '' : id;
     sortOver = null;
     q = '';
@@ -441,6 +529,7 @@
   }
 
   function pickView(id: string) {
+    toList();
     picked.clear();
     viewId = id;
     sortOver = null;
@@ -460,7 +549,7 @@
     filters = {};
   }
 
-  /** Clear the words and filters of the Tickets list, the Hide FlynnOS tick too. */
+  /** Clear the words, filters and lane of the Tickets list, the Hide FlynnOS switch too. */
   function clearTickets() {
     clear();
     setHide(false);
@@ -483,6 +572,12 @@
       .filter(Boolean)
       .join(' · ');
 
+  const syncedClock = $derived.by(() => {
+    if (localIndex.state === 'offline') return 'Offline';
+    if (localIndex.syncedAt === null) return localIndex.state === 'syncing' ? 'Syncing' : 'Not synced yet';
+    return `Synced ${clockText(localIndex.syncedAt)}`;
+  });
+
   const synced = $derived.by(() => {
     if (localIndex.state === 'offline') return 'Offline: showing the copy on this device';
     if (localIndex.syncedAt === null) return localIndex.state === 'syncing' ? 'Syncing' : 'Not synced yet';
@@ -494,12 +589,12 @@
   );
 </script>
 
+{#if ticketsAsked}
+  {@render ticketsScreen()}
+{:else}
 <div class="page">
   <div class="titlebar">
-    <h1>{ticketsAsked ? 'Tickets' : 'Views'}</h1>
-    {#if tickets}
-      <button class="btn btn-primary" type="button" data-new-ticket-open onclick={() => ((createdNote = ''), (creating = true))}>New ticket</button>
-    {/if}
+    <h1>Views</h1>
   </div>
 
   {#if phase === 'loading'}
@@ -513,9 +608,6 @@
     {:else if source === 'basic'}
       <p class="note" role="status" data-views-source="basic">The server sent no views, so these are plain ones made from the items on this device.</p>
     {/if}
-    {#if tickets}
-      {@render ticketsScreen()}
-    {:else}
     {#if kindName === TICKETS}
       <div><button class="btn" type="button" data-back-to-tickets onclick={backToTickets}>Back to the ticket list</button></div>
     {/if}
@@ -654,133 +746,238 @@
         {rows.length} of {total} {kind.label.toLowerCase()}. {synced}.
       {/if}
     </p>
-    {/if}
   {/if}
 </div>
+{/if}
 
 {#if creating}
-  <NewTicket open={creating} categories={allCategories} onclose={() => (creating = false)} oncreated={created} />
+  <NewTicket open={creating} categories={allCategories} labels={allAreaWords} onclose={() => (creating = false)} oncreated={created} />
 {/if}
 
 {#snippet ticketsScreen()}
-  <div class="controls" data-tickets-controls>
-    <label class="field grow">
-      <span>Search tickets</span>
-      <input type="search" bind:value={q} placeholder="Words in the id, title, status or tags" autocomplete="off" />
-    </label>
-    <label class="field">
-      <span>Status</span>
-      <select value={tFilter.status} onchange={(e) => setFilter('status', e.currentTarget.value)}>
-        <option value="">Open</option>
-        <option value={ALL}>All</option>
-        {#each statusChoices as v (v)}
-          <option value={v}>{v}</option>
-        {/each}
-      </select>
-    </label>
-    <label class="field">
-      <span>Priority</span>
-      <select value={tFilter.priority} onchange={(e) => setFilter('priority', e.currentTarget.value)}>
-        <option value="">Any</option>
-        {#each PRIORITIES as v (v)}
-          <option value={v}>{v}</option>
-        {/each}
-      </select>
-    </label>
-    <label class="field">
-      <span>Kind</span>
-      <select value={tFilter.kind} onchange={(e) => setFilter('type', e.currentTarget.value)}>
-        <option value="">Any</option>
-        {#each kindChoices as v (v)}
-          <option value={v}>{v}</option>
-        {/each}
-      </select>
-    </label>
-    <label class="field">
-      <span>Category</span>
-      <select value={tFilter.category} onchange={(e) => setFilter('category', e.currentTarget.value)}>
-        <option value="">Any</option>
-        {#each categoryChoices as v (v)}
-          <option value={v}>{v}</option>
-        {/each}
-      </select>
-    </label>
-    <label class="tick">
-      <input type="checkbox" checked={hideFlynnos} onchange={(e) => setHide(e.currentTarget.checked)} />
-      <span>Hide FlynnOS</span>
-    </label>
-    <button class="btn" type="button" aria-expanded={more} aria-controls="tickets-more" onclick={() => (more = !more)}>More</button>
-  </div>
+  <div class="tickets" class:split data-tickets>
+    <section class="list" aria-labelledby="tickets-h" data-ticket-list>
+      <div class="lhead">
+        <h1 id="tickets-h">Tickets</h1>
+        {#if tickets}<span class="count" data-tickets-count aria-label={`${tRows.length} shown`}>{tRows.length}</span>{/if}
+        <label class="search">
+          <span class="glyph" aria-hidden="true">⌕</span>
+          <input
+            bind:this={searchBox}
+            type="search"
+            bind:value={q}
+            aria-label="Search tickets"
+            placeholder="Search"
+            autocomplete="off"
+          />
+          <kbd aria-hidden="true">/</kbd>
+        </label>
+        <button
+          class="btn btn-primary new"
+          type="button"
+          aria-label="New ticket"
+          data-new-ticket-open
+          onclick={() => ((createdNote = ''), (creating = true))}><span aria-hidden="true">＋</span> New</button
+        >
+      </div>
 
-  {#if more}
-    <div class="more" id="tickets-more" data-tickets-more>
-      {#if kind && (kind.views.length > 0 || boardable)}
-        <div class="seg" role="group" aria-label="Other layouts">
-          {#each kind.views as v (v.id)}
-            <button class="btn seg-btn" type="button" onclick={() => pickView(v.id)}>{v.label}</button>
+      {#if phase === 'loading'}
+        <p class="note pad" role="status">Loading the tickets</p>
+      {:else if !tickets}
+        <div class="pad">
+          <Empty title="Nothing to show yet" why="The server sent no views and this device holds no tickets to list. It fills when the server answers." />
+          <button class="btn" type="button" onclick={() => void load()}>Try again</button>
+        </div>
+      {:else}
+        {#if source === 'saved'}
+          <p class="note pad" role="status" data-views-source="saved">The server did not answer, so these are the views last saved on this device.</p>
+        {:else if source === 'basic'}
+          <p class="note pad" role="status" data-views-source="basic">The server sent no views, so these are plain ones made from the items on this device.</p>
+        {/if}
+        <div class="lanes" role="group" aria-label="Lanes" data-lanes>
+          <button class="lane" type="button" aria-pressed={lane === ''} data-lane="all" onclick={() => setLane('')}>All <b>{tBase.length}</b></button>
+          {#each LANES as l (l.id)}
+            {#if l.id === 'needs'}
+              <button
+                class="lane need"
+                type="button"
+                aria-pressed={lane === 'needs'}
+                data-lane="needs"
+                disabled={!needsKnown}
+                title={needsKnown ? undefined : 'The server does not say yet which tickets need you'}
+                onclick={() => setLane(lane === 'needs' ? '' : 'needs')}
+                ><span aria-hidden="true">●</span> {l.label}{#if needsKnown}&nbsp;<b>{laneCounts.needs}</b>{/if}</button
+              >
+            {:else}
+              <button class="lane" type="button" aria-pressed={lane === l.id} data-lane={l.id} onclick={() => setLane(lane === l.id ? '' : l.id)}
+                >{l.label} <b>{laneCounts[l.id]}</b></button
+              >
+            {/if}
           {/each}
-          {#if boardable}
-            <button class="btn seg-btn" type="button" onclick={() => pickView(BOARD)}>Board</button>
+        </div>
+
+        <div class="filters" data-tickets-controls>
+          <label class="chip" class:set={tFilter.status !== ALL}>
+            <span>Status</span>
+            <select aria-label="Status" value={tFilter.status} onchange={(e) => setFilter('status', e.currentTarget.value)}>
+              <option value="">Open</option>
+              <option value={ALL}>All</option>
+              {#each statusChoices as v (v)}
+                <option value={v}>{statusWord(v)}</option>
+              {/each}
+            </select>
+            <span class="caret" aria-hidden="true">▾</span>
+          </label>
+          <label class="chip" class:set={tFilter.priority !== ''}>
+            <span>Priority</span>
+            <select aria-label="Priority" value={tFilter.priority} onchange={(e) => setFilter('priority', e.currentTarget.value)}>
+              <option value="">Any</option>
+              {#each PRIORITIES as v (v)}
+                <option value={v}>{v}</option>
+              {/each}
+            </select>
+            <span class="caret" aria-hidden="true">▾</span>
+          </label>
+          <label class="chip" class:set={tFilter.kind !== ''}>
+            <span>Kind</span>
+            <select aria-label="Kind" value={tFilter.kind} onchange={(e) => setFilter('type', e.currentTarget.value)}>
+              <option value="">Any</option>
+              {#each kindChoices as v (v)}
+                <option value={v}>{v}</option>
+              {/each}
+            </select>
+            <span class="caret" aria-hidden="true">▾</span>
+          </label>
+          <label class="chip" class:set={tFilter.category !== ''}>
+            <span>Area</span>
+            <select aria-label="Area" value={tFilter.category} onchange={(e) => setFilter('category', e.currentTarget.value)}>
+              <option value="">Any</option>
+              {#each categoryChoices as v (v)}
+                <option value={v}>{areaWords.get(v) ?? v}</option>
+              {/each}
+            </select>
+            <span class="caret" aria-hidden="true">▾</span>
+          </label>
+          <label class="tog">
+            <span>Hide FlynnOS</span>
+            <input class="sw" type="checkbox" role="switch" checked={hideFlynnos} onchange={(e) => setHide(e.currentTarget.checked)} />
+          </label>
+          <button class="chip" type="button" data-tickets-more-open aria-expanded={more} aria-controls="tickets-more" onclick={() => (more = !more)}
+            >More<span class="caret" aria-hidden="true">▾</span></button
+          >
+        </div>
+
+        {#if more}
+          <div class="more" id="tickets-more" data-tickets-more>
+            {#if kind && (kind.views.length > 0 || boardable)}
+              <div class="seg" role="group" aria-label="Other layouts">
+                {#each kind.views as v (v.id)}
+                  <button class="btn seg-btn" type="button" onclick={() => pickView(v.id)}>{v.label}</button>
+                {/each}
+                {#if boardable}
+                  <button class="btn seg-btn" type="button" onclick={() => pickView(BOARD)}>Board</button>
+                {/if}
+              </div>
+            {/if}
+            {#if smartList.length > 0}
+              <div class="seg" role="group" aria-label="Smart filters" data-smart>
+                {#each smartList as d (d.id)}
+                  <button class="btn seg-btn" type="button" data-smart-id={d.id} onclick={() => pickSmart(d.id)}>{d.label}</button>
+                {/each}
+              </div>
+            {/if}
+            <SavedViews {query} onopen={restore} />
+          </div>
+        {/if}
+
+        {#if createdNote}<p class="note pad" role="status" data-created-note>{createdNote}</p>{/if}
+
+        <div class="rows" data-ticket-rows>
+          {#if taskItems.length === 0}
+            <Empty
+              title="No tickets here"
+              why={localIndex.state === 'ok' ? 'The copy on this device holds no tickets.' : 'The copy on this device holds none yet. It fills from the server when you are online.'}
+            />
+          {:else if tRows.length === 0}
+            <Empty title="Nothing matches" why={`No ticket fits the words and filters above${hideFlynnos ? ' (FlynnOS tickets are hidden)' : ''}.`} />
+            {#if tNarrowed}<div><button class="btn" type="button" onclick={clearTickets}>Clear the filters</button></div>{/if}
+          {:else}
+            {#if needRows.length > 0}
+              <section class="group need" aria-label={`Needs you, ${needRows.length} ${needRows.length === 1 ? 'ticket' : 'tickets'}`}>
+                <div class="ghead" data-group="needs">
+                  <span aria-hidden="true">●</span>
+                  <span class="gname">Needs you</span>
+                  <span class="n">{needRows.length}</span>
+                </div>
+                {#each needRows as i (i.id)}{@render ticketRow(i)}{/each}
+              </section>
+            {/if}
+            {#each tGroups as g (g.key)}
+              {@const open = !collapsed.has(g.key)}
+              <section class="group" class:noepic={g.key === ''}>
+                <button
+                  class="ghead"
+                  type="button"
+                  aria-expanded={open}
+                  aria-label={`${g.label}, ${g.rows.length} ${g.rows.length === 1 ? 'ticket' : 'tickets'}`}
+                  data-group={g.key || 'none'}
+                  onclick={() => toggleGroup(g.key)}
+                >
+                  <span class="chev" aria-hidden="true">{open ? '▾' : '▸'}</span>
+                  <span class="gname">{g.title}</span>
+                  {#if g.key}<span class="gid">{g.key}</span>{/if}
+                  <span class="n">{g.rows.length}</span>
+                </button>
+                {#if open}
+                  {#each g.rows as i (i.id)}{@render ticketRow(i)}{/each}
+                {/if}
+              </section>
+            {/each}
           {/if}
         </div>
+        <p class="lfoot" role="status" data-views-footer>
+          <span>{tRows.length} of {taskItems.length} shown{hideFlynnos ? ' · FlynnOS hidden' : ''}</span>
+          <span>{syncedClock}</span>
+        </p>
       {/if}
-      {#if smartList.length > 0}
-        <div class="seg" role="group" aria-label="Smart filters" data-smart>
-          {#each smartList as d (d.id)}
-            <button class="btn seg-btn" type="button" data-smart-id={d.id} onclick={() => pickSmart(d.id)}>{d.label}</button>
-          {/each}
-        </div>
-      {/if}
-      <SavedViews {query} onopen={restore} />
-    </div>
-  {/if}
+    </section>
 
-  {#if createdNote}<p class="note" role="status" data-created-note>{createdNote}</p>{/if}
-
-  {#if taskItems.length === 0}
-    <Empty
-      title="No tickets here"
-      why={localIndex.state === 'ok' ? 'The copy on this device holds no tickets.' : 'The copy on this device holds none yet. It fills from the server when you are online.'}
-    />
-  {:else if tRows.length === 0}
-    <Empty title="Nothing matches" why={`No ticket fits the words and filters above${hideFlynnos ? ' (FlynnOS tickets are hidden)' : ''}.`} />
-    {#if tNarrowed}<div><button class="btn" type="button" onclick={clearTickets}>Clear the filters</button></div>{/if}
-  {:else}
-    <div class="box">
-      <VirtualRows
-        layout="list"
-        items={tLines}
-        resetKey={tResetKey}
-        rowHeight={64}
-        label="Tickets by project"
-        itemKey={(l) => (l.head ? `group:${l.group.key}` : l.item.id)}
-        row={ticketLine}
-      />
-    </div>
-  {/if}
-  <p class="note" role="status" data-views-footer>{tRows.length} of {taskItems.length} tickets shown. {synced}.</p>
+    {#if split}
+      <section class="detail" aria-label="Open ticket" data-ticket-pane>
+        {#if openId}
+          <Item />
+        {:else}
+          <p class="note pick-one" data-ticket-pick>Pick a ticket on the left to open it here.</p>
+        {/if}
+      </section>
+    {/if}
+  </div>
 {/snippet}
 
-{#snippet ticketLine(l: Line)}
-  {#if l.head}
-    <button
-      class="ghead"
-      type="button"
-      aria-expanded={l.open}
-      aria-label={`${l.group.label}, ${l.group.rows.length} ${l.group.rows.length === 1 ? 'ticket' : 'tickets'}`}
-      data-group={l.group.key || 'none'}
-      onclick={() => toggleGroup(l.group.key)}
-    >
-      <span class="chev" aria-hidden="true">{l.open ? '▾' : '▸'}</span>
-      <span class="gname">{l.group.label}</span>
-      <span class="gcount" aria-hidden="true">{l.group.rows.length}</span>
-    </button>
-  {:else if reg}
-    <a class="lrow" href={itemHref(reg, l.item.id)} data-ticket={l.item.id}>
-      <span class="ltitle">{l.item.title || '(untitled)'}</span>
-      <span class="lmeta">{ticketMeta(l.item)}</span>
-    </a>
-  {/if}
+{#snippet ticketRow(i: IndexItem)}
+  {@const group = statusGroup(i.kind, i.status)}
+  {@const due = dueOf(i)}
+  {@const waits = waitingOf(i)}
+  <a
+    class="row"
+    class:sel={openId === i.id}
+    href={ticketHref(i.id)}
+    data-ticket={i.id}
+    aria-current={openId === i.id ? 'true' : undefined}
+    onclick={(e) => openItem(e, i.id)}
+  >
+    <span class="id">{i.id}</span>
+    <span class="t">{i.title || '(untitled)'}</span>
+    <span class="meta">
+      {#if i.status}<span class="st g-{group ?? 'none'}" data-status-group={group ?? 'none'}>{statusWord(i.status)}</span>{/if}
+      <span class="km">{kindArea(i)}</span>
+      {#if waits && waits.trim() !== 'owner'}<span class="on">on: {waitingText(waits)}</span>{/if}
+    </span>
+    <span class="end">
+      {#if i.priority && i.priority !== 'none'}<span class="pr p-{i.priority}">{i.priority}</span>{/if}
+      {#if due}<span class="due">due {dueText(due)}</span>{/if}
+    </span>
+  </a>
 {/snippet}
 
 {#snippet pick(i: IndexItem)}
@@ -854,28 +1051,278 @@
     margin: 0;
   }
 
-  .titlebar .btn {
-    min-height: 44px;
+  /* ---- the Tickets list (FT-655) and the split view (FT-656) ---- */
+
+  .tickets {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    min-width: 0;
   }
 
-  .tick {
+  /* wide: the list on the left, the open ticket on the right, the panes scroll on their own */
+  .tickets.split {
+    grid-template-columns: minmax(340px, 600px) minmax(360px, 1fr);
+    height: calc(100dvh - var(--safe-t) - var(--top-h) - var(--sp-5) - var(--sp-6));
+    min-height: 480px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    overflow: hidden;
+  }
+
+  .list {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+  }
+
+  .split .list {
+    border-right: 1px solid var(--line);
+  }
+
+  .detail {
+    min-width: 0;
+    min-height: 0;
+    overflow-y: auto;
+    padding: var(--sp-4) var(--sp-5);
+  }
+
+  .pick-one {
+    padding: var(--sp-5) 0;
+  }
+
+  .pad {
+    padding: 0 var(--sp-4) var(--sp-3);
+  }
+
+  .lhead {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--sp-2) 10px;
+    padding: var(--sp-4) var(--sp-4) 10px;
+  }
+
+  .lhead h1 {
+    margin: 0;
+    font-size: var(--fs-l);
+  }
+
+  .count {
+    color: var(--text-dim);
+    font: var(--fs-xs) var(--font-mono);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 1px 8px;
+  }
+
+  .search {
+    margin-left: auto;
     display: flex;
     align-items: center;
     gap: var(--sp-2);
-    min-height: 44px;
+    width: 230px;
+    max-width: 100%;
+    height: 34px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-s);
+    background: var(--ink-2);
+    padding: 0 10px;
+    color: var(--text-faint);
     font-size: var(--fs-s);
-    color: var(--text);
+  }
+
+  .search:focus-within {
+    border-color: var(--live);
+  }
+
+  .search input[type='search'] {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    height: 100%;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    font-size: var(--fs-s);
+    outline: none;
+  }
+
+  .search kbd {
+    font: var(--fs-xs) var(--font-mono);
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    padding: 0 5px;
+  }
+
+  .new {
+    height: 34px;
+    min-height: 34px;
+    padding: 0 var(--sp-3);
+    white-space: nowrap;
+  }
+
+  .lanes {
+    display: flex;
+    gap: 6px;
+    padding: 0 var(--sp-4) 10px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .lane {
+    flex: none;
+    min-height: 28px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 4px 11px;
+    background: transparent;
+    color: var(--text-dim);
+    font-size: var(--fs-xs);
+    white-space: nowrap;
     cursor: pointer;
   }
 
-  .tick input {
-    width: 24px;
-    height: 24px;
+  .lane b {
+    font: 600 var(--fs-xs) var(--font-mono);
+    color: var(--text-faint);
   }
 
-  .controls > .btn,
-  .more .btn {
-    min-height: 44px;
+  .lane[aria-pressed='true'] {
+    background: var(--live-soft);
+    border-color: var(--live);
+    color: var(--live);
+  }
+
+  .lane[aria-pressed='true'] b {
+    color: var(--live);
+  }
+
+  .lane.need {
+    color: var(--needs);
+    border-color: color-mix(in srgb, var(--needs) 40%, transparent);
+  }
+
+  .lane.need b {
+    color: var(--needs);
+  }
+
+  .lane.need[aria-pressed='true'] {
+    background: var(--needs-soft);
+    border-color: var(--needs);
+  }
+
+  .lane:disabled {
+    cursor: default;
+    opacity: 0.6;
+  }
+
+  .filters {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+    padding: 0 var(--sp-4) var(--sp-3);
+    border-bottom: 1px solid var(--line);
+  }
+
+  .chip {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 28px;
+    padding: 0 9px;
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    background: var(--ink-2);
+    color: var(--text-dim);
+    font-size: var(--fs-xs);
+    white-space: nowrap;
+    cursor: pointer;
+  }
+
+  .chip.set {
+    border-color: color-mix(in srgb, var(--live) 45%, transparent);
+  }
+
+  .chip select {
+    appearance: none;
+    /* as wide as the value shown, not the longest choice (where the browser can) */
+    field-sizing: content;
+    min-height: 0;
+    height: 100%;
+    padding: 0 12px 0 0;
+    margin-right: -12px;
+    border: 0;
+    background: transparent;
+    color: var(--text);
+    font-size: var(--fs-xs);
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .chip.set select {
+    color: var(--live);
+  }
+
+  .chip select option {
+    background: var(--ink-2);
+    color: var(--text);
+  }
+
+  .caret {
+    pointer-events: none;
+    font-size: 0.65rem;
+    color: var(--text-faint);
+  }
+
+  .tog {
+    margin-left: auto;
+    min-height: 28px;
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+    white-space: nowrap;
+    cursor: pointer;
+  }
+
+  .sw {
+    appearance: none;
+    position: relative;
+    width: 30px;
+    height: 17px;
+    margin: 0;
+    border-radius: 9px;
+    background: var(--line-strong);
+    cursor: pointer;
+    transition: background var(--t-fast) var(--ease);
+  }
+
+  .sw::after {
+    content: '';
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 13px;
+    height: 13px;
+    border-radius: 50%;
+    background: var(--text-dim);
+    transition: left var(--t-fast) var(--ease);
+  }
+
+  .sw:checked {
+    background: var(--live);
+  }
+
+  .sw:checked::after {
+    left: 15px;
+    background: var(--on-live);
   }
 
   .more {
@@ -887,39 +1334,302 @@
     border-radius: var(--radius);
   }
 
+  .list .more {
+    margin: var(--sp-3) var(--sp-4) 0;
+  }
+
+  .more .btn {
+    min-height: 44px;
+  }
+
+  .rows {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 10px var(--sp-3);
+    min-height: 0;
+  }
+
+  .split .rows {
+    flex: 1;
+    overflow-y: auto;
+  }
+
+  .group {
+    flex: none;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: color-mix(in srgb, var(--ink-2) 92%, transparent);
+    overflow: hidden;
+  }
+
   .ghead {
     display: flex;
     align-items: center;
     gap: var(--sp-2);
     width: 100%;
-    height: 100%;
-    min-height: 44px;
-    padding: 0;
-    background: transparent;
+    padding: 9px var(--sp-3);
     border: 0;
-    color: var(--text);
+    /* an epic's heading is tinted so the groups stand out (FT-655, owner's request) */
+    background: var(--live-soft);
+    color: color-mix(in srgb, var(--live) 45%, var(--text));
+    font-size: var(--fs-s);
     font-weight: 600;
     text-align: left;
     cursor: pointer;
   }
 
+  .group.noepic .ghead {
+    background: transparent;
+    color: var(--text);
+  }
+
+  .group.need {
+    border-color: color-mix(in srgb, var(--needs) 40%, transparent);
+    background: var(--needs-soft);
+  }
+
+  .group.need .ghead {
+    background: transparent;
+    color: var(--needs);
+    cursor: default;
+  }
+
   .chev {
-    width: 1.25rem;
-    color: var(--text-dim);
+    width: 0.9rem;
+    font-size: var(--fs-xs);
+    opacity: 0.8;
   }
 
   .gname {
-    flex: 1;
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
-  .gcount {
-    color: var(--text-dim);
+  .gid {
+    flex: none;
+    font: 400 var(--fs-xs) var(--font-mono);
+    color: var(--text-faint);
+  }
+
+  .n {
+    flex: none;
+    margin-left: auto;
+    font: 400 var(--fs-xs) var(--font-mono);
+    color: inherit;
+    border: 1px solid currentColor;
+    border-radius: 10px;
+    padding: 0 7px;
+    opacity: 0.85;
+  }
+
+  .row {
+    position: relative;
+    display: grid;
+    grid-template-columns: 62px minmax(0, 1fr) auto;
+    gap: 2px 10px;
+    align-items: center;
+    padding: 8px var(--sp-3);
+    border-top: 1px solid var(--line);
+    color: var(--text);
+    text-decoration: none;
+  }
+
+  .row:hover {
+    background: color-mix(in srgb, var(--text) 4%, transparent);
+  }
+
+  .row.sel {
+    background: var(--live-soft);
+  }
+
+  .row.sel::before {
+    content: '';
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: 3px;
+    background: var(--live);
+  }
+
+  .row .id {
+    grid-row: 1 / 3;
+    font: var(--fs-xs) var(--font-mono);
+    color: var(--live);
+  }
+
+  .row .t {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     font-size: var(--fs-s);
-    font-weight: 400;
+  }
+
+  .row .meta {
+    grid-column: 2;
+    display: flex;
+    gap: var(--sp-2);
+    align-items: center;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+  }
+
+  .km,
+  .on {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .on {
+    color: var(--text-faint);
+  }
+
+  .row .end {
+    grid-row: 1 / 3;
+    grid-column: 3;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 3px;
+    font: var(--fs-xs) var(--font-mono);
+    color: var(--text-dim);
+  }
+
+  /* a status pill, coloured by its group (the kind's own word inside) */
+  .st {
+    flex: none;
+    font: 500 var(--fs-xs) var(--font-mono);
+    border: 1px solid;
+    border-radius: 5px;
+    padding: 0 6px;
+  }
+
+  .g-backlog,
+  .g-none {
+    color: var(--text-dim);
+    border-color: var(--line-strong);
+  }
+
+  .g-todo {
+    color: var(--todo);
+    border-color: color-mix(in srgb, var(--todo) 40%, transparent);
+  }
+
+  .g-active {
+    color: var(--doing);
+    border-color: color-mix(in srgb, var(--doing) 45%, transparent);
+  }
+
+  .g-waiting {
+    color: var(--needs);
+    border-color: color-mix(in srgb, var(--needs) 45%, transparent);
+  }
+
+  .g-done,
+  .g-canceled {
+    color: var(--up);
+    border-color: color-mix(in srgb, var(--up) 40%, transparent);
+  }
+
+  .pr {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .pr::before {
+    content: '';
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: currentColor;
+  }
+
+  .p-urgent {
+    color: var(--down);
+  }
+
+  .p-high {
+    color: var(--needs);
+  }
+
+  .p-normal {
+    color: var(--text-dim);
+  }
+
+  .p-low {
+    color: var(--text-faint);
+  }
+
+  .due {
+    color: var(--needs);
+  }
+
+  .lfoot {
+    display: flex;
+    gap: var(--sp-3);
+    margin: 0;
+    margin-top: auto;
+    padding: var(--sp-2) var(--sp-4);
+    border-top: 1px solid var(--line);
+    font: var(--fs-xs) var(--font-mono);
+    color: var(--text-faint);
+  }
+
+  .lfoot span:last-child {
+    margin-left: auto;
+  }
+
+  /* narrower than the split, or a touch screen: every control is a 44 px target */
+  @media (max-width: 1099px), (pointer: coarse) {
+    .lhead {
+      padding: 0 0 10px;
+    }
+
+    .lanes,
+    .filters {
+      padding-left: 0;
+      padding-right: 0;
+    }
+
+    .rows {
+      padding-left: 0;
+      padding-right: 0;
+    }
+
+    .lfoot {
+      padding-left: 0;
+      padding-right: 0;
+    }
+
+    .search,
+    .new,
+    .lane,
+    .chip,
+    .tog,
+    .ghead,
+    .row {
+      min-height: 44px;
+    }
+
+    .search input[type='search'] {
+      font-size: 16px;
+    }
+
+    .search {
+      flex: 1 1 12rem;
+      width: auto;
+    }
+
+    .tog {
+      margin-left: 0;
+    }
   }
 
   .controls {

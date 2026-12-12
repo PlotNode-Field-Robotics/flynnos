@@ -80,15 +80,21 @@ export function present(items: IndexItem[], field: 'category' | 'priority' | 'st
 }
 
 export interface Group {
-  /** The parent's id, or '' for tickets with no project. */
+  /** The parent's id, or '' for tickets with no parent epic. */
   key: string;
+  /** The parent's title (its id when the copy has no title), or "No epic". */
+  title: string;
+  /** The words a screen reader hears for the heading: the title and the id. */
   label: string;
   rows: IndexItem[];
 }
 
+/** The heading of the tickets with no parent epic (FT-655: "project" read as something else). */
+export const NO_EPIC = 'No epic';
+
 /** The words under which a parent's tickets are grouped. */
 export function groupLabel(key: string, byId: Map<string, IndexItem>): string {
-  if (key === '') return 'No project';
+  if (key === '') return NO_EPIC;
   const p = byId.get(key);
   return p?.title ? `${p.title} (${key})` : key;
 }
@@ -96,7 +102,7 @@ export function groupLabel(key: string, byId: Map<string, IndexItem>): string {
 /**
  * Tickets grouped under their parent (epic or project), in the order they came
  * (the list's sort is kept inside a group). Groups run by the parent's title;
- * "No project" comes last.
+ * "No epic" comes last.
  */
 export function groupByParent(rows: IndexItem[], byId: Map<string, IndexItem>): Group[] {
   const m = new Map<string, IndexItem[]>();
@@ -106,26 +112,173 @@ export function groupByParent(rows: IndexItem[], byId: Map<string, IndexItem>): 
     if (g) g.push(r);
     else m.set(k, [r]);
   }
-  const groups = [...m.entries()].map(([key, rs]) => ({ key, label: groupLabel(key, byId), rows: rs }));
+  const groups = [...m.entries()].map(([key, rs]) => ({
+    key,
+    title: key === '' ? NO_EPIC : byId.get(key)?.title || key,
+    label: groupLabel(key, byId),
+    rows: rs,
+  }));
   groups.sort((a, b) => {
     if ((a.key === '') !== (b.key === '')) return a.key === '' ? 1 : -1;
-    return a.label.localeCompare(b.label) || idCompare(a.key, b.key);
+    return a.title.localeCompare(b.title) || idCompare(a.key, b.key);
   });
   return groups;
 }
 
-/** One line of the grouped list: a group heading or a ticket. */
-export type Line = { head: true; group: Group; open: boolean } | { head: false; item: IndexItem };
+// ---- status groups, lanes and the row's words (FT-655) ----
 
-/** The groups as lines, leaving out the tickets of a collapsed group. */
-export function lines(groups: Group[], collapsed: ReadonlySet<string>): Line[] {
-  const out: Line[] = [];
-  for (const g of groups) {
-    const open = !collapsed.has(g.key);
-    out.push({ head: true, group: g, open });
-    if (open) for (const item of g.rows) out.push({ head: false, item });
+/** The status groups of crates/flynnos-tickets/src/kinds.rs: what colours a status pill. */
+export type StatusGroup = 'backlog' | 'todo' | 'active' | 'waiting' | 'done' | 'canceled';
+
+/** Each ticket kind's statuses and their group (kinds.rs, §4.2). */
+const STATUS_GROUPS: Record<string, Record<string, StatusGroup>> = {
+  idea: { new: 'backlog', exploring: 'active', parked: 'waiting', promoted: 'done', dropped: 'canceled' },
+  task: { backlog: 'backlog', todo: 'todo', doing: 'active', waiting: 'waiting', done: 'done', canceled: 'canceled' },
+  chore: { todo: 'todo', doing: 'active', done: 'done', skipped: 'canceled' },
+  errand: { todo: 'todo', done: 'done', canceled: 'canceled' },
+  maintenance: { todo: 'todo', scheduled: 'todo', doing: 'active', waiting_parts: 'waiting', done: 'done', skipped: 'canceled' },
+  purchase: { wanted: 'backlog', researching: 'active', ordered: 'waiting', received: 'done', canceled: 'canceled' },
+  build: { backlog: 'backlog', todo: 'todo', doing: 'active', review: 'active', waiting: 'waiting', done: 'done', canceled: 'canceled' },
+  bug: { new: 'backlog', confirmed: 'todo', fixing: 'active', review: 'active', waiting: 'waiting', fixed: 'done', wont_fix: 'canceled' },
+  question: { open: 'todo', asked: 'waiting', answered: 'done', dropped: 'canceled' },
+  epic: { backlog: 'backlog', todo: 'todo', active: 'active', done: 'done', canceled: 'canceled' },
+};
+
+/** The group of a ticket's status, or null when the kind or the status is not one this page knows. */
+export function statusGroup(kind: string, status: string | null): StatusGroup | null {
+  if (!status) return null;
+  return STATUS_GROUPS[kind]?.[status] ?? null;
+}
+
+/** A status as words: `waiting_parts` reads "waiting parts". */
+export function statusWord(status: string): string {
+  return status.replace(/_/g, ' ');
+}
+
+// The list's own row fields (FT-654: lane, needs_you, category and area
+// labels; due and waiting_on when a server sends them). They are read
+// defensively: a copy from an older server or web build has none of them.
+function textOf(i: IndexItem, name: string): string | null {
+  const v = (i as unknown as Record<string, unknown>)[name];
+  return typeof v === 'string' && v !== '' ? v : null;
+}
+
+/** The server's lane of a ticket (`needs_flynn`, `blocked_waiting`, `ideas`, `todo`, `in_progress`, `done`), or null. */
+export function laneField(i: IndexItem): string | null {
+  return textOf(i, 'lane');
+}
+
+/** The ticket's due date (`2026-12-13`), when the row carries it. */
+export function dueOf(i: IndexItem): string | null {
+  return textOf(i, 'due');
+}
+
+/** What the ticket waits on, when the row carries it. */
+export function waitingOf(i: IndexItem): string | null {
+  return textOf(i, 'waitingOn');
+}
+
+/**
+ * Does the ticket need Flynn? Only from what the server says: it says
+ * `needs_you` (waiting on the owner), or its lane is `needs_flynn` (an asked
+ * question too). Null when the server sent neither (an older server):
+ * nothing is guessed.
+ */
+export function needsYou(i: IndexItem): boolean | null {
+  const n = (i as unknown as Record<string, unknown>).needsYou;
+  const lane = laneField(i);
+  if (n === true || lane === 'needs_flynn') return true;
+  if (typeof n === 'boolean' || lane !== null) return false;
+  return null;
+}
+
+/** The lane pills over the list (All is no lane). */
+export const LANES = [
+  { id: 'needs', label: 'Needs you' },
+  { id: 'waiting', label: 'Waiting' },
+  { id: 'progress', label: 'In progress' },
+  { id: 'ready', label: 'Ready' },
+  { id: 'ideas', label: 'Ideas' },
+] as const;
+
+export type LaneId = (typeof LANES)[number]['id'];
+
+export function isLane(v: string): v is LaneId {
+  return LANES.some((l) => l.id === v);
+}
+
+/**
+ * The lane pill a ticket counts under: the server's lane when it sends one
+ * (crates/flynnos-tickets/src/computed.rs, `lane_of`), else its status group
+ * (waiting, active, todo, backlog). Null for a finished ticket or one this
+ * page cannot place.
+ */
+export function laneOf(i: IndexItem): LaneId | null {
+  if (needsYou(i) === true) return 'needs';
+  switch (laneField(i)) {
+    case 'needs_flynn':
+      return 'needs';
+    case 'blocked_waiting':
+      return 'waiting';
+    case 'in_progress':
+      return 'progress';
+    case 'todo':
+      return 'ready';
+    case 'ideas':
+      return 'ideas';
+    case 'done':
+      return null;
   }
-  return out;
+  switch (statusGroup(i.kind, i.status)) {
+    case 'waiting':
+      return 'waiting';
+    case 'active':
+      return 'progress';
+    case 'todo':
+      return 'ready';
+    case 'backlog':
+      return 'ideas';
+    default:
+      return null;
+  }
+}
+
+/** A category as words: the label the server sends, else its code. */
+export function areaOf(i: IndexItem): string {
+  return textOf(i, 'categoryLabel') ?? textOf(i, 'areaLabel') ?? i.category ?? '';
+}
+
+/** The words for each category code the copy holds: the server's label, else the code itself. */
+export function areaLabels(items: IndexItem[]): Map<string, string> {
+  const m = new Map<string, string>();
+  for (const i of items) {
+    if (!i.category) continue;
+    const label = textOf(i, 'categoryLabel') ?? textOf(i, 'areaLabel');
+    if (label) m.set(i.category, label);
+    else if (!m.has(i.category)) m.set(i.category, i.category);
+  }
+  return m;
+}
+
+const SHORT_DAY = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
+
+/** A due date (`2026-12-13`) as "Dec 13"; anything else as it came. */
+export function dueText(due: string): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(due);
+  if (!m) return due;
+  const t = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  return Number.isNaN(t) ? due : SHORT_DAY.format(t);
+}
+
+/** What a ticket waits on, as a hint: the owner is "you". */
+export function waitingText(w: string): string {
+  return w.trim() === 'owner' ? 'you' : w.trim();
+}
+
+/** The clock time of a sync, "18:42". */
+export function clockText(ms: number): string {
+  const d = new Date(ms);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 
 export interface NewTicket {
