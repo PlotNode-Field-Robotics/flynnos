@@ -53,7 +53,7 @@ pub fn type_of(kind: &str) -> Option<&'static str> {
         "decision" | "legacy_decision" => "decision",
         // a procedure is an instruction-record subtype (Stage 4)
         "rule" | "instruction" | "procedure" => "rule",
-        "checkpoint" | "handoff" => "checkpoint",
+        "checkpoint" | "handoff" | "status_update" => "checkpoint",
         "open_loop" => "open_loop",
         "person" => "person",
         "service" => "service",

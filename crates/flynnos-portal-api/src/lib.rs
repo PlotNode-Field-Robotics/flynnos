@@ -103,6 +103,9 @@ mod show_tests;
 mod smart;
 #[cfg(test)]
 mod smart_tests;
+mod status_updates;
+#[cfg(test)]
+mod status_updates_tests;
 #[cfg(test)]
 mod test_support;
 mod tiles;
@@ -145,6 +148,7 @@ pub use routes::{ApiState, BuildInfo, PeerAddr, router};
 pub use serve::{Limits, serve};
 pub use show::ShowRequest;
 pub use smart::SmartSource;
+pub use status_updates::{StatusQuery, StatusSource};
 pub use tiles::TileSource;
 pub use upload::{MAX_UPLOAD_BYTES, MAX_UPLOADS, UploadSink};
 pub use work::WorkSource;

@@ -30,6 +30,7 @@ use crate::portal_decisions::StoreDecisions;
 use crate::portal_find::{StoreIndex, refusal_reply};
 use crate::portal_home::StoreHome;
 use crate::portal_item::StoreItem;
+use crate::portal_status::StoreStatus;
 use crate::portal_work::StoreWork;
 use crate::store::AUTH_DIR;
 use disc_store_file::FileStore;
@@ -507,6 +508,8 @@ pub fn start(
             .with_index(Arc::new(StoreIndex::new(rt.tron.reader())))
             // recent changes and undo by change set (stage 5)
             .with_changes(Arc::new(StoreChanges::new(Arc::clone(&rt.tron))))
+            // the status updates, newest first (FT-677)
+            .with_status_updates(Arc::new(StoreStatus::new(rt.tron.reader())))
             // the work overview (stage 6): one index over the ledger
             .with_work(Arc::new(StoreWork::new(rt.tron.reader())))
             // checkpoints and open loops per project (stage 6)

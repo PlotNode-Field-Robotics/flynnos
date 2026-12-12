@@ -22,6 +22,10 @@ pub const CHECKPOINT: &str = "checkpoint";
 pub const HANDOFF: &str = "handoff";
 /// Checkpoints and handoffs share one counter.
 pub const CHECKPOINT_PREFIX: &str = "CP";
+/// A status update (FT-677, F-079): a short dated note of what was done since
+/// the last one. A kind inside the `checkpoint` type with its own counter.
+pub const STATUS_UPDATE: &str = "status_update";
+pub const STATUS_UPDATE_PREFIX: &str = "SU";
 pub const OPEN_LOOP: &str = "open_loop";
 pub const OPEN_LOOP_PREFIX: &str = "OL";
 pub const PERSON: &str = "person";
@@ -66,6 +70,15 @@ pub const INSTRUCTION_FILES: &[&str] =
     &["RULES.md", "STANDING-ORDERS.md", "AGENTS.md", "CLAUDE.md"];
 /// Who wrote a checkpoint.
 pub const CHECKPOINT_BY: &[&str] = &["written", "mechanical"];
+/// How the work stands, as a status update may say it; none is the default.
+pub const HEALTHS: &[&str] = &["on_track", "at_risk", "off_track", "complete"];
+/// The longest body of a status update, in characters.
+pub const STATUS_BODY_MAX: usize = 4000;
+/// The id prefixes a status update's `items` may name: every record but a
+/// person, who is never named in one.
+pub const STATUS_ITEMS: &[&str] = &[
+    "FT", "AS", "PL", "CDX", "PJ", "ST", "SP", "F", "D", "RL", "IN", "PRC", "CP", "OL", "SV", "DV",
+];
 /// The state of a handoff; the first is the default.
 pub const HANDOFF_STATES: &[&str] = &["open", "accepted", "expired"];
 /// The state of an open loop; the first is the default.
@@ -563,6 +576,34 @@ fn handoff() -> KindSpec {
     }
 }
 
+/// When and by whom are the write's own time and writer, so neither is a field.
+fn status_update() -> KindSpec {
+    KindSpec {
+        name: STATUS_UPDATE.into(),
+        prefix: STATUS_UPDATE_PREFIX.into(),
+        parent_kinds: Vec::new(),
+        fields: vec![
+            f("title", text(200), true, "one line: what happened"),
+            f(
+                "body",
+                md(STATUS_BODY_MAX),
+                true,
+                "what was done since the last one, short and high level",
+            ),
+            f("health", one_of(HEALTHS), false, "how the work stands"),
+            f(
+                "items",
+                FieldType::List {
+                    item: Box::new(refs(STATUS_ITEMS)),
+                    max_items: 30,
+                },
+                false,
+                "the ids it is about",
+            ),
+        ],
+    }
+}
+
 fn open_loop() -> KindSpec {
     KindSpec {
         name: OPEN_LOOP.into(),
@@ -665,6 +706,7 @@ pub fn kind_specs() -> Vec<KindSpec> {
         procedure(),
         checkpoint(),
         handoff(),
+        status_update(),
         open_loop(),
         person(),
         service(),

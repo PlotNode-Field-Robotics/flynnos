@@ -55,6 +55,11 @@ pub const PEERS_ROWS: usize = 8;
 /// (`[sextant].peers_window_min`). A session is never awake past the sextant's
 /// own live limit (30 minutes), so the setting only narrows it.
 pub const PEERS_WINDOW_MIN: u32 = 30;
+/// Status updates in one brief (FT-677).
+pub const STATUS_ROWS: usize = 3;
+/// Characters of body an older status update keeps, and the fewest the newest
+/// one keeps under a tight budget.
+pub const STATUS_CLIP: usize = 200;
 /// The needs-Flynn list is never trimmed below this many rows.
 pub const NEEDS_FLOOR: usize = 5;
 /// Characters per token the budget estimator assumes (same as tool-tokens.json).
@@ -344,6 +349,8 @@ struct Gathered {
     /// Procedure loads told of a change by these retractions: (digest
     /// loaded, digest current now).
     proc_told: Vec<(String, Option<String>)>,
+    /// The newest status updates; `None` when there are none.
+    status: Option<Value>,
     you: Vec<Value>,
     others: Vec<Value>,
     needs: Vec<(String, Value)>,
@@ -791,6 +798,9 @@ where
         if let Some(r) = reconcile {
             o.push("reconcile", r);
         }
+        if let Some(s) = &g.status {
+            o.push("status_updates", s.clone());
+        }
         o.push("you", json!(g.you));
         o.push("others", json!(g.others));
         for (k, x) in &g.needs {
@@ -1009,6 +1019,43 @@ where
                 "from": Self::creator(it).map_or("", |m| m.agent.as_str()), "age_s": age(it)}));
         }
         out
+    }
+
+    /// The newest status updates (FT-677): how long ago the newest was
+    /// written, the marker of that write (`history` or `brief` with it as
+    /// `since` gives what changed after it), and up to [`STATUS_ROWS`] rows
+    /// with the newest body whole and the others clipped. Their text is what
+    /// an agent or a person wrote, so every row carries its `prov`.
+    fn status_rows(&self, v: &View, now: i64) -> Option<Value> {
+        let live: Vec<&ItemState> = flynnos_records::status_updates(v, None).collect();
+        let newest = live.first()?;
+        let rows: Vec<Value> = live
+            .iter()
+            .take(STATUS_ROWS)
+            .enumerate()
+            .map(|(i, it)| {
+                let text = |f: &str| it.fields.get(f).and_then(Value::as_str);
+                let mut r = json!({"id": id_str(self, v, it.id), "title": title_of(it),
+                    "by": it.created.agent, "prov": self.item_prov(v, it),
+                    "at": self.local(it.created.t), "body": text("body").unwrap_or("")});
+                if let Some(h) = text("health") {
+                    r["health"] = json!(h);
+                }
+                if let Some(m) = flynnos_records::corrected(it) {
+                    r["edited_by"] = json!(m.agent);
+                }
+                if i > 0 {
+                    clip_body(&mut r, STATUS_CLIP);
+                }
+                r
+            })
+            .collect();
+        Some(json!({
+            "newest_age_s": (now - newest.created.t).max(0) / 1000,
+            "newest_marker": marker_text(newest.history.first().map_or(0, |h| h.seq)),
+            "total": live.len(),
+            "recent": rows,
+        }))
     }
 
     /// The read-model part of a brief (one read, no side effects).
@@ -1386,6 +1433,7 @@ where
             rules,
             computed,
             proc_told,
+            status: self.status_rows(v, now),
             you,
             others,
             needs,
@@ -1410,6 +1458,7 @@ where
         // the version of every item a row names, for the read log
         let mut found = BTreeSet::new();
         for x in [
+            json!(g.status),
             json!(g.you),
             json!(g.others),
             json!(g.projects),
@@ -1432,6 +1481,39 @@ where
             .collect();
         g
     }
+}
+
+/// Cut a status row's `body` to `max` characters and say so (`body_cut`).
+fn clip_body(row: &mut Value, max: usize) {
+    let Some(b) = row.get("body").and_then(Value::as_str) else {
+        return;
+    };
+    if b.chars().count() > max {
+        let b: String = b.chars().take(max).collect();
+        row["body"] = json!(b);
+        row["body_cut"] = json!(true);
+    }
+}
+
+/// Shorten the newest status update's body in steps, to [`STATUS_CLIP`] at the
+/// least, until `over` says the text fits. Whether anything was cut.
+fn cut_status_body(o: &mut Ordered, over: &dyn Fn(&Ordered) -> bool) -> bool {
+    let mut cut = false;
+    for max in [2000, 1000, 500, STATUS_CLIP] {
+        if !over(o) {
+            break;
+        }
+        let Some(mut s) = o.get("status_updates").cloned() else {
+            break;
+        };
+        let Some(row) = s.pointer_mut("/recent/0") else {
+            break;
+        };
+        clip_body(row, max);
+        cut |= row.get("body_cut").is_some();
+        o.push("status_updates", s);
+    }
+    cut
 }
 
 /// Trim rows from the bottom of lists until the text fits `budget` tokens,
@@ -1463,12 +1545,21 @@ fn cut_to_budget(o: &mut Ordered, budget: usize, tail_keys: &[String]) -> Vec<St
         ("others", 0),
         ("github.open_prs", 0),
         ("github.since", 0),
+        // the older ones go, the newest stays (its body shortened if it must)
+        ("status_updates.recent", 1),
+        ("status_updates.body", 0),
         ("needs_flynn", NEEDS_FLOOR),
         ("you", 0),
     ]);
     for (name, floor) in order {
         if !over(o) {
             break;
+        }
+        if name == "status_updates.body" {
+            if cut_status_body(o, &over) {
+                cut.push(name.to_owned());
+            }
+            continue;
         }
         // `block.list`: a list inside an object (changes.recent, github.since)
         let (key, sub) = match name.split_once('.') {

@@ -193,6 +193,11 @@ impl Schema for Registry {
             .get(kind)
             .is_some_and(|i| self.plugins[*i].append_only(kind))
     }
+    fn stands_alone(&self, kind: &str) -> bool {
+        self.owner
+            .get(kind)
+            .is_some_and(|i| self.plugins[*i].stands_alone(kind))
+    }
     /// Every plugin's prefixes, each under its own plugin's name.
     fn namespaces(&self) -> flynnos_links::Namespaces {
         let mut n = flynnos_links::Namespaces::new();

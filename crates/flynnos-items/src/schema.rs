@@ -299,6 +299,13 @@ pub trait Schema: Send + Sync {
     fn append_only(&self, _kind: &str) -> bool {
         false
     }
+    /// Whether a plain create of `kind` (no parent, links or handle) cannot
+    /// conflict with any other writer, so `apply` takes it without a plan.
+    /// Default: the append-only kinds. A kind whose items may be corrected
+    /// later can still say yes.
+    fn stands_alone(&self, kind: &str) -> bool {
+        self.append_only(kind)
+    }
 
     fn kind(&self, name: &str) -> Option<&KindSpec> {
         self.kinds().iter().find(|k| k.name == name)

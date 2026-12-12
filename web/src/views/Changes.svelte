@@ -1,21 +1,31 @@
 <script lang="ts">
-  // Recent changes (stage 5): the change sets from the last day, newest
-  // first: who, when, why and how many items, with one Undo button where the
-  // server says undo is allowed. Where it is not, the plain reason is shown
-  // instead (too late, someone else's change, already undone). The page
-  // decides nothing: the server's list says what may be undone, and an undo
-  // that no longer matches what was listed is refused with a message and the
-  // list is read again.
+  // Recent changes: the status updates first (FT-677), a dated log of what was
+  // done, newest first. Below it, closed until asked for, every raw change set
+  // of the last day (stage 5): who, when, why and how many items, with one
+  // Undo button where the server says undo is allowed. Where it is not, the
+  // plain reason is shown instead (too late, someone else's change, already
+  // undone). The page decides nothing: the server's list says what may be
+  // undone, and an undo that no longer matches what was listed is refused with
+  // a message and the list is read again.
   import { onMount } from 'svelte';
   import { registerActions } from '../lib/actions.svelte';
   import { ApiFailure } from '../lib/api';
   import { sayError } from '../lib/auth';
-  import { getChanges, undoChange, type ChangeRow, type ChangesResponse } from '../lib/changes';
+  import { getChanges, sayWho, undoChange, type ChangeRow, type ChangesResponse } from '../lib/changes';
   import Empty from '../lib/Empty.svelte';
   import { ago } from '../lib/greeting';
   import { status } from '../lib/status.svelte';
+  import StatusTimeline from '../lib/StatusTimeline.svelte';
+  import { getStatusUpdates, merge, type StatusPage } from '../lib/statusUpdates';
   import Toolbar from '../lib/Toolbar.svelte';
 
+  let log = $state<StatusPage | null>(null);
+  let logFailed = $state(false);
+  let olderBusy = $state(false);
+  let olderFailed = $state(false);
+
+  /** The raw section is open: only then is its list read. */
+  let raw = $state(false);
   let list = $state<ChangesResponse | null>(null);
   let loadFailed = $state(false);
   let busy = $state<string | null>(null);
@@ -26,6 +36,35 @@
 
   // the newest answer wins: an older, slower one never overwrites it
   let seq = 0;
+
+  let logSeq = 0;
+
+  async function loadLog() {
+    const mine = ++logSeq;
+    try {
+      const p = await getStatusUpdates(null, log?.updates.length);
+      if (mine !== logSeq) return;
+      log = merge(log, p, false);
+      logFailed = false;
+    } catch {
+      if (mine === logSeq) logFailed = true;
+    }
+  }
+
+  async function older() {
+    if (olderBusy || !log?.next) return;
+    olderBusy = true;
+    olderFailed = false;
+    try {
+      log = merge(log, await getStatusUpdates(log.next), true);
+    } catch {
+      olderFailed = true;
+    } finally {
+      olderBusy = false;
+    }
+  }
+
+  const refresh = () => Promise.all([loadLog(), raw ? load() : undefined]);
 
   async function load() {
     const mine = ++seq;
@@ -66,19 +105,19 @@
   }
 
   onMount(() => {
-    void load();
+    void refresh();
     const stop = registerActions([
       {
         id: 'changes.refresh',
         label: 'Refresh changes',
         touch: 'button',
-        run: () => load(),
+        run: async () => void (await refresh()),
       },
     ]);
     // the clock behind "can be undone for" and the window: a slow look, so a
     // change that has just gone past the window says "too late"
     const tick = setInterval(() => {
-      if (document.visibilityState === 'visible') void load();
+      if (document.visibilityState === 'visible') void refresh();
     }, 30_000);
     return () => {
       stop();
@@ -90,11 +129,9 @@
   $effect(() => {
     const s = status.lastSeq;
     if (s === null) return;
-    const t = setTimeout(() => void load(), 800);
+    const t = setTimeout(() => void refresh(), 800);
     return () => clearTimeout(t);
   });
-
-  const who = (c: ChangeRow) => (c.who.name === 'flynn' && c.who.role === 'human' ? 'You (Portal)' : c.who.name);
 
   const mins = (s: number) => {
     const m = Math.max(1, Math.ceil(s / 60));
@@ -110,61 +147,95 @@
 
 <div class="page">
   <h1>Recent changes</h1>
-  <p class="hint">
-    Each row is one batch of changes. You can undo a change within
-    {list ? mins(list.window_s) : '15 minutes'} of it being made; an undo is recorded as a change too.
-  </p>
   <Toolbar label="Recent changes actions" ids={['changes.refresh']} busy={busy !== null} />
 
-  <div class="msg" role="status" aria-live="polite" data-testid="note">{note}</div>
-  {#if problem}<p class="problem" role="alert" data-testid="problem">{problem}</p>{/if}
+  <section class="updates" aria-labelledby="updates-h">
+    <h2 id="updates-h">Status updates</h2>
+    {#if !log}
+      {#if logFailed}
+        <Empty title="Could not load the status updates" why="The server did not answer. Try Refresh changes." />
+      {:else}
+        <p class="quiet">Loading</p>
+      {/if}
+    {:else}
+      {#if logFailed}<p class="problem" role="alert">The updates may be out of date: the last refresh failed.</p>{/if}
+      {#if log.updates.length === 0}
+        <Empty
+          title="No status updates yet"
+          why="This is the log of what got done, newest first. Say &quot;update status&quot; to Claude and it writes the first one."
+        />
+      {:else}
+        <StatusTimeline page={log} busy={olderBusy} onolder={() => void older()} />
+        {#if olderFailed}<p class="problem" role="alert">The older updates did not load. Try again.</p>{/if}
+      {/if}
+    {/if}
+  </section>
 
-  {#if loadFailed && !list}
-    <Empty title="Could not load recent changes" why="The server did not answer the list. Try Refresh changes." />
-  {:else if !list}
-    <p class="quiet">Loading</p>
-  {:else if list.changes.length === 0}
-    <Empty title="No recent changes" why="Nothing was changed in the last day." />
-  {:else}
-    {#if loadFailed}<p class="problem" role="alert">The list may be out of date: the last refresh failed.</p>{/if}
-    <ul class="changes" aria-label="Recent changes">
-      {#each list.changes as c (c.receipt)}
-        <li class="change" data-testid="change" data-receipt={c.receipt}>
-          <div class="head">
-            <span class="who">{who(c)}</span>
-            <span class="rc">{c.receipt}</span>
-            <time datetime={new Date(c.at_ms).toISOString()} title={when.format(new Date(c.at_ms))}>{ago(c.age_s)}</time>
-          </div>
-          <p class="why" data-testid="why">{c.why ?? 'No reason was recorded.'}</p>
-          <p class="what">
-            {items(c)}{c.actions.length ? ` (${c.actions.join(', ')})` : ''}
-          </p>
-          {#if c.undoes.length}<p class="tag">Undid {c.undoes.join(', ')}</p>{/if}
-          {#if c.undone_by}<p class="tag">Undone by {c.undone_by}</p>{/if}
-          {#if c.undo.allowed}
-            <div class="row">
-              <button
-                class="btn btn-primary"
-                type="button"
-                data-testid="undo"
-                disabled={busy !== null}
-                aria-label={`Undo ${c.receipt}`}
-                onclick={() => void undo(c)}
-              >
-                {busy === c.receipt ? 'Undoing' : 'Undo'}
-              </button>
-              <span class="quiet">can be undone for {mins(c.undo.expires_in_s)} more</span>
-            </div>
-          {:else}
-            <p class="cant" data-testid="cant" data-code={c.undo.code}>
-              {#if c.undo.code === 'too_late'}<strong>Too late.</strong>{/if}
-              {c.undo.reason}
-            </p>
-          {/if}
-        </li>
-      {/each}
-    </ul>
-  {/if}
+  <details
+    class="raw"
+    data-testid="raw"
+    ontoggle={(e) => {
+      raw = e.currentTarget.open;
+      if (raw) void load();
+    }}
+  >
+    <summary>Every change (raw)</summary>
+    <div class="rawbody">
+      <p class="hint">
+        Each row is one batch of changes. You can undo a change within
+        {list ? mins(list.window_s) : '15 minutes'} of it being made; an undo is recorded as a change too.
+      </p>
+      <div class="msg" role="status" aria-live="polite" data-testid="note">{note}</div>
+      {#if problem}<p class="problem" role="alert" data-testid="problem">{problem}</p>{/if}
+
+      {#if loadFailed && !list}
+        <Empty title="Could not load recent changes" why="The server did not answer the list. Try Refresh changes." />
+      {:else if !list}
+        <p class="quiet">Loading</p>
+      {:else if list.changes.length === 0}
+        <Empty title="No recent changes" why="Nothing was changed in the last day." />
+      {:else}
+        {#if loadFailed}<p class="problem" role="alert">The list may be out of date: the last refresh failed.</p>{/if}
+        <ul class="changes" aria-label="Recent changes">
+          {#each list.changes as c (c.receipt)}
+            <li class="change" data-testid="change" data-receipt={c.receipt}>
+              <div class="head">
+                <span class="who">{sayWho(c.who)}</span>
+                <span class="rc">{c.receipt}</span>
+                <time datetime={new Date(c.at_ms).toISOString()} title={when.format(new Date(c.at_ms))}>{ago(c.age_s)}</time>
+              </div>
+              <p class="why" data-testid="why">{c.why ?? 'No reason was recorded.'}</p>
+              <p class="what">
+                {items(c)}{c.actions.length ? ` (${c.actions.join(', ')})` : ''}
+              </p>
+              {#if c.undoes.length}<p class="tag">Undid {c.undoes.join(', ')}</p>{/if}
+              {#if c.undone_by}<p class="tag">Undone by {c.undone_by}</p>{/if}
+              {#if c.undo.allowed}
+                <div class="row">
+                  <button
+                    class="btn btn-primary"
+                    type="button"
+                    data-testid="undo"
+                    disabled={busy !== null}
+                    aria-label={`Undo ${c.receipt}`}
+                    onclick={() => void undo(c)}
+                  >
+                    {busy === c.receipt ? 'Undoing' : 'Undo'}
+                  </button>
+                  <span class="quiet">can be undone for {mins(c.undo.expires_in_s)} more</span>
+                </div>
+              {:else}
+                <p class="cant" data-testid="cant" data-code={c.undo.code}>
+                  {#if c.undo.code === 'too_late'}<strong>Too late.</strong>{/if}
+                  {c.undo.reason}
+                </p>
+              {/if}
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    </div>
+  </details>
 </div>
 
 <style>
@@ -179,6 +250,32 @@
   .quiet {
     color: var(--text-dim);
     font-size: var(--fs-s);
+  }
+
+  h2 {
+    margin: 0;
+    font-size: var(--fs-l);
+  }
+
+  .updates,
+  .rawbody {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-3);
+    min-width: 0;
+  }
+
+  .raw {
+    margin-top: var(--sp-4);
+    border-top: 1px solid var(--line);
+  }
+
+  summary {
+    min-height: 44px;
+    display: list-item;
+    padding: var(--sp-3) 0;
+    cursor: pointer;
+    color: var(--text-dim);
   }
 
   .msg {
