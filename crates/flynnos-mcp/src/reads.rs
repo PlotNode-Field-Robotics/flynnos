@@ -763,6 +763,13 @@ where
                                 cut = true;
                                 partial.push(json!(r));
                             }
+                            // the pages Flynn starred, only when asked for by name
+                            if r == crate::gem_pages::INDEX
+                                && sel.as_ref().is_some_and(|l| l.iter().any(|f| f == "favourites"))
+                            {
+                                let all = scan.get_or_insert_with(|| crate::gem_marks::scan(self, v));
+                                j["fields"]["favourites"] = json!(crate::gem_marks::favourites(all));
+                            }
                             // Flynn's marks on a manual page come after it, in their
                             // own part, within what is left of the budget (FT-717)
                             if r.starts_with(crate::gem_pages::PAGE_PREFIX) {

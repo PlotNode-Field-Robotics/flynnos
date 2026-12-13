@@ -546,6 +546,22 @@ where
     marks
 }
 
+/// The pages Flynn starred, as `kind/slug` of a page that exists, sorted.
+/// `get {"ids":["@gem"],"fields":["favourites"]}` answers with this.
+pub fn favourites(all: &[MarkRec]) -> Vec<String> {
+    let mut v: Vec<String> = all
+        .iter()
+        .filter(|r| r.mark.style == "star")
+        .filter(|r| {
+            gem_pages::home_of_id(&format!("{}{}", gem_pages::PAGE_PREFIX, r.home)).is_some()
+        })
+        .map(|r| r.home.clone())
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
 /// Flynn's marks on the page `id` (`@gem/<kind>/<slug>`), from a [`scan`].
 pub fn marks_on(all: &[MarkRec], id: &str, budget: usize) -> Option<Value> {
     let (home, page) = gem_pages::home_of_id(id)?;
