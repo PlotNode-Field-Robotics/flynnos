@@ -322,9 +322,18 @@ test('pressing a mark offers to change its colour', async ({ page }) => {
     markRow(st, { target: TARGET, style: 'yellow', quote: 'Use a mark' });
   });
   await body(page).locator('.mk.y').click();
+  // the cursor that a press moves (told late by Safari) does not close the bar
+  await page.evaluate(() => document.dispatchEvent(new Event('selectionchange')));
+  await page.waitForTimeout(400);
+  await expect(bar(page)).toBeVisible();
   await bar(page).getByRole('button', { name: 'Blue highlight' }).click();
   await expect(body(page).locator('.mk.b')).toHaveText('Use a mark');
   await expect.poll(() => s.marks.list[0]!.style).toBe('blue');
+  // a press anywhere else does
+  await body(page).locator('.mk.b').click();
+  await expect(bar(page)).toBeVisible();
+  await page.getByRole('heading', { level: 1 }).first().click();
+  await expect(bar(page)).toHaveCount(0);
 });
 
 test('the star marks a page as a favourite, and the front page lists it', async ({ page }) => {

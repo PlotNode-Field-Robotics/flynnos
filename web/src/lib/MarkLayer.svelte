@@ -53,6 +53,9 @@
   let docked = $state(false);
   const barEl = () => document.querySelector('[data-testid="mark-bar"]');
 
+  /** The bar is about a mark that was pressed, with no words selected. */
+  const byPress = () => sel !== null && sel.id !== null && range === null;
+
   function hide() {
     sel = null;
     range = null;
@@ -78,6 +81,8 @@
     if (!s || s.rangeCount === 0 || s.isCollapsed) {
       // a press on the bar may collapse it on some browsers: the bar stays
       if (Date.now() - pressed < 400 || barEl()?.contains(document.activeElement)) return;
+      // a press on a mark opened the bar: Safari tells of the moved cursor only after the press, and that must not close it
+      if (byPress()) return;
       return hide();
     }
     const r = s.getRangeAt(0);
@@ -148,6 +153,14 @@
     said = 'Mark bar open. Press Alt and M to move to it.';
   }
 
+  /** A press anywhere else closes a bar that a press on a mark opened. */
+  function elsewhere(e: MouseEvent) {
+    const t = e.target as Element | null;
+    if (!byPress() || t?.closest?.('[data-testid="mark-bar"]')) return;
+    if (root?.contains(t) && markAt(t)) return;
+    hide();
+  }
+
   function keydown(e: KeyboardEvent) {
     if (!sel && !replacing) return;
     if (e.altKey && e.code === 'KeyM') {
@@ -205,6 +218,7 @@
     document.addEventListener('selectionchange', changed);
     document.addEventListener('keydown', keydown);
     document.addEventListener('pointerdown', down, true);
+    document.addEventListener('click', elsewhere);
     addEventListener('resize', reposition);
     addEventListener('scroll', scrolled, true);
     // words may already be selected when the layer arrives (the marks answered after the selection was made)
@@ -213,6 +227,7 @@
       document.removeEventListener('selectionchange', changed);
       document.removeEventListener('keydown', keydown);
       document.removeEventListener('pointerdown', down, true);
+      document.removeEventListener('click', elsewhere);
       removeEventListener('resize', reposition);
       removeEventListener('scroll', scrolled, true);
     };
