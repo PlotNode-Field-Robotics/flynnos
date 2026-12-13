@@ -939,65 +939,68 @@ fn resolve(args: &[String], width: usize, prog: &str) -> Result<Doc, Failure> {
     let mut bad_part: Option<(&'static Page, String, Vec<Anchor>)> = None;
     // the longest name first: `flynnosd owner show` is one name, `bug fixing`
     // is a name and a part
-    for cut in (1..=args.len()).rev() {
-        let name = args[..cut].join(" ");
-        let part = args[cut..].join(" ");
-        let found = lookup(&name);
-        if found.is_empty() {
-            continue;
-        }
-        let mut ok: Vec<(&'static Page, Option<Anchor>)> = Vec::new();
-        for p in found {
-            if part.is_empty() {
-                ok.push((p, None));
+    // exact names first, over every way to cut the words; looser matches after
+    for loose in [false, true] {
+        for cut in (1..=args.len()).rev() {
+            let name = args[..cut].join(" ");
+            let part = args[cut..].join(" ");
+            let found = lookup(&name);
+            if found.is_empty() || (!loose && !found.iter().all(|p| named_exactly(p, &name))) {
                 continue;
             }
-            let drawn = draw_page(home_of(p), width);
-            let hits = parts_matching(&drawn.anchors, &part);
-            match hits.as_slice() {
-                [one] => ok.push((p, Some((*one).clone()))),
-                [] => bad_part = bad_part.take().or(Some((p, part.clone(), drawn.anchors))),
+            let mut ok: Vec<(&'static Page, Option<Anchor>)> = Vec::new();
+            for p in found {
+                if part.is_empty() {
+                    ok.push((p, None));
+                    continue;
+                }
+                let drawn = draw_page(home_of(p), width);
+                let hits = parts_matching(&drawn.anchors, &part);
+                match hits.as_slice() {
+                    [one] => ok.push((p, Some((*one).clone()))),
+                    [] => bad_part = bad_part.take().or(Some((p, part.clone(), drawn.anchors))),
+                    many => {
+                        return fail(
+                            1,
+                            format!(
+                                "\"{part}\" is not one part of {}. It could be: {}",
+                                home_of(p).id,
+                                many.iter()
+                                    .map(|a| a.title.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ),
+                        );
+                    }
+                }
+            }
+            match ok.as_slice() {
+                [] => {}
+                [(p, a)] => {
+                    let mut doc = show(p, a.as_ref(), width);
+                    let mut bits = Vec::new();
+                    if !named_exactly(p, &name) {
+                        let h = home_of(p);
+                        bits.push(format!(
+                            "showing {}({}) for \"{name}\"",
+                            h.id,
+                            section_name(&h.kind)
+                        ));
+                    }
+                    if let Some(a) = a
+                        && norm_title(&a.title) != norm_title(&part)
+                    {
+                        bits.push(format!("part \"{}\" for \"{part}\"", a.title));
+                    }
+                    doc.note = (!bits.is_empty()).then(|| bits.join("; "));
+                    return Ok(doc);
+                }
                 many => {
-                    return fail(
-                        1,
-                        format!(
-                            "\"{part}\" is not one part of {}. It could be: {}",
-                            home_of(p).id,
-                            many.iter()
-                                .map(|a| a.title.as_str())
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        ),
-                    );
+                    // the same page asked for twice (by itself and as a part of itself) is one
+                    let mut homes: Vec<&'static Page> = many.iter().map(|(p, _)| *p).collect();
+                    homes.sort_by_key(|p| (p.kind.clone(), p.slug.clone()));
+                    ambiguous = ambiguous.take().or(Some(homes));
                 }
-            }
-        }
-        match ok.as_slice() {
-            [] => {}
-            [(p, a)] => {
-                let mut doc = show(p, a.as_ref(), width);
-                let mut bits = Vec::new();
-                if !named_exactly(p, &name) {
-                    let h = home_of(p);
-                    bits.push(format!(
-                        "showing {}({}) for \"{name}\"",
-                        h.id,
-                        section_name(&h.kind)
-                    ));
-                }
-                if let Some(a) = a
-                    && norm_title(&a.title) != norm_title(&part)
-                {
-                    bits.push(format!("part \"{}\" for \"{part}\"", a.title));
-                }
-                doc.note = (!bits.is_empty()).then(|| bits.join("; "));
-                return Ok(doc);
-            }
-            many => {
-                // the same page asked for twice (by itself and as a part of itself) is one
-                let mut homes: Vec<&'static Page> = many.iter().map(|(p, _)| *p).collect();
-                homes.sort_by_key(|p| (p.kind.clone(), p.slug.clone()));
-                ambiguous = ambiguous.take().or(Some(homes));
             }
         }
     }
