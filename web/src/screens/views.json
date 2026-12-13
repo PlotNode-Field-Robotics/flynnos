@@ -23,7 +23,8 @@
       "icon": "codex",
       "group": "main",
       "order": 30,
-      "query": "kind=article"
+      "query": "kind=article",
+      "help": "item-kind/article"
     }
   ]
 }

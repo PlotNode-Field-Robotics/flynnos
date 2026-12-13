@@ -191,10 +191,16 @@ test('the front page has the sections, the pages opened last, and a big search b
 });
 
 test('the ? opens the page of the screen you are on', async ({ page }) => {
-  for (const [at, id] of [['/', 'home'], ['/views?kind=task', 'views'], ['/settings', 'settings'], ['/help', 'help']]) {
+  for (const [at, id] of [
+    ['/', 'web-screen/home'],
+    ['/views?kind=task', 'web-screen/views'],
+    ['/views?kind=article', 'item-kind/article'],
+    ['/settings', 'web-screen/settings'],
+    ['/help', 'web-screen/help'],
+  ]) {
     await openShell(page, at);
     await page.getByTestId('top-help').click();
-    await expect(page).toHaveURL(new RegExp(`/help\\?p=web-screen/${id}$`));
+    await expect(page).toHaveURL(new RegExp(`/help\\?p=${id}$`));
   }
 });
 

@@ -25,9 +25,6 @@
   const back = $derived(upOf(route.view) !== null);
 
   const screen = $derived(screenOf(route.view));
-  // every screen has a GEM page under its own id (gem-check sees to that)
-  const helpHref = $derived(screen ? `/help?p=web-screen/${screen.id}` : '/help');
-
   function openHelp(e: MouseEvent) {
     if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     e.preventDefault();
@@ -45,6 +42,9 @@
     const key = litKey();
     return MENU.find((e) => e.key === key && e.screen === route.view);
   });
+  // every screen has a GEM page under its own id (gem-check sees to that); a
+  // menu entry may name a better one (Codex shares the Tickets screen)
+  const helpHref = $derived(screen ? `/help?p=${entry?.help ?? `web-screen/${screen.id}`}` : '/help');
   const title = $derived(
     route.view === 'item' && route.id
       ? route.id
