@@ -193,6 +193,11 @@ impl Schema for Registry {
             .get(kind)
             .is_some_and(|i| self.plugins[*i].append_only(kind))
     }
+    fn quiet(&self, kind: &str) -> bool {
+        self.owner
+            .get(kind)
+            .is_some_and(|i| self.plugins[*i].quiet(kind))
+    }
     fn stands_alone(&self, kind: &str) -> bool {
         self.owner
             .get(kind)

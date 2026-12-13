@@ -1380,6 +1380,13 @@ where
                 flynnos_items::HANDOFF_TAG,
                 "it marks Flynn's own hand-off notes",
             ));
+            out.extend(crate::rules::portal_only_kind_problems(
+                who,
+                planned,
+                v,
+                flynnos_items::MARK_KIND,
+                "it is Flynn's own highlight or note on a page",
+            ));
             out
         });
         if !tag_problems.is_empty() {

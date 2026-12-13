@@ -8,8 +8,8 @@
 
 use flynnos_items::schema::{FieldType, Schema};
 
-/// The thirteen record types.
-pub const RECORD_TYPES: [&str; 13] = [
+/// The fourteen record types.
+pub const RECORD_TYPES: [&str; 14] = [
     "ticket",
     "project",
     "article",
@@ -23,6 +23,7 @@ pub const RECORD_TYPES: [&str; 13] = [
     "person",
     "service",
     "device",
+    "mark",
 ];
 
 /// The ticket kinds (all numbered `FT`) and the category record.
@@ -58,6 +59,7 @@ pub fn type_of(kind: &str) -> Option<&'static str> {
         "person" => "person",
         "service" => "service",
         "device" => "device",
+        "mark" => "mark",
         _ => return None,
     };
     Some(t)
@@ -73,7 +75,7 @@ pub fn class_of(record_type: &str) -> Option<u8> {
     }
 }
 
-/// Every registered kind maps to one of the thirteen types, or the service
+/// Every registered kind maps to one of the fourteen types, or the service
 /// must not start.
 pub fn check_registry(schema: &dyn Schema) -> Result<(), String> {
     let stray: Vec<&str> = schema

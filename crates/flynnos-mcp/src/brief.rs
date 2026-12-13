@@ -1198,7 +1198,8 @@ where
         let mut ch: Vec<(u64, Value)> = Vec::new();
         let mut by_others: BTreeSet<String> = BTreeSet::new();
         let mut n_others = 0usize;
-        for it in v.items.values() {
+        // a quiet kind (a mark, FT-715) is never part of a change feed
+        for it in v.items.values().filter(|it| !schema.quiet(&it.kind)) {
             for h in it.history.iter().filter(|h| h.seq >= lo) {
                 ch.push((h.seq, self.hist_json_pub(v, it.id, h)));
                 if !mine(&h.meta) {
@@ -1208,7 +1209,12 @@ where
             }
         }
         for list in v.comments.values() {
-            for c in list.iter().filter(|c| c.seq >= lo) {
+            for c in list.iter().filter(|c| {
+                c.seq >= lo
+                    && v.items
+                        .get(&c.item)
+                        .is_none_or(|it| !schema.quiet(&it.kind))
+            }) {
                 ch.push((
                     c.seq,
                     json!({"seq": c.seq, "op": "comment", "agent": c.meta.agent, "t": c.meta.t,
