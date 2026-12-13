@@ -78,8 +78,14 @@ fn load<'a>(tree: &'a Tree, it: &Item, out: &mut Vec<Problem>) -> Option<&'a Pag
     };
     if page.id != it.id || page.kind != it.kind {
         bad(format!(
-            "{path}: its front matter or marker says {}/{}, expected {key}",
-            page.kind, page.id
+            "{path}: {} says {}/{}, expected {key}",
+            if found.section {
+                "a marker"
+            } else {
+                "front matter"
+            },
+            page.kind,
+            page.id
         ));
     }
     if page.spec_hash != it.spec_hash() {
