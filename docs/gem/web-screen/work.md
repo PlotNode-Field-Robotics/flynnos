@@ -38,5 +38,5 @@ The page asks again every 30 seconds while it is visible, and soon after any cha
 
 - [Home](../web-screen/home.md): what changed since you last looked
 - [Item](../web-screen/item.md): the page a row opens
-- [Views](../web-screen/views.md): the full ticket list
+- [Tickets](../web-screen/views.md): the full ticket list
 - [claim](../mcp-tool/claim.md): how an agent takes hold of a ticket

@@ -1,20 +1,35 @@
 ---
 id: profile
 kind: web-screen
-summary: Profile: Flynn's appearance (theme, text size, motion), how the side menu sits (docked, auto or hidden), and the way to Security, kept on this device
+summary: How the Portal looks and where its side menu sits, saved on this device
 spec_hash: f7b2b9ccc36d7349
 ---
 
 # profile
 
-Flynn's profile, at `/profile` (tap the name at the bottom of the side menu). Appearance lives here and only here; every other setting is on Settings.
+Address: `/profile`
 
-- **Theme:** Field Kit (the default: deep ink, cool greys, cyan for live), Amber BBS (warm amber on near black, one monospace face, square corners), and Neon Tiling (blue-black panes with thin bright outlines and magenta for live). The meaning colours keep their meaning in every theme: live, needs you, up, down.
-- **Text size:** Small, Default, Large, Larger, Largest. It scales the type, the spacing and the layout together, so nothing breaks at the largest.
-- **Motion:** Full or Reduced. Reduced stops the decorative animation (the sign-in floor, slide-ins).
-- **Side menu:** Docked keeps it at the left on a big screen, and the menu button makes it narrow. Auto opens it wide on a wide screen and makes it a narrow rail on a smaller one. Hidden keeps it behind the menu button on every screen size. On a phone it is always behind the menu button.
-- **Security:** a link to the Security page (passkeys, devices, tokens, sign out).
+Profile is where you set the look of the Portal on the device in your hand: the theme, the text size, the motion and the side menu. It shows your name, Flynn, at the top. Open it by tapping the name at the bottom of the side menu. Everything here is kept on this device only, and each device keeps its own.
 
-Each choice is a row of big buttons (at least 44 px) that you tap to change at once. Everything here is kept on this device only, in the browser's own storage, and is never sent to the server; each device keeps its own. The look is applied before the first paint, so the page does not flash the wrong look. A first visit always starts on Field Kit; the motion setting starts from the device's reduced-motion preference once and is saved, and after that your choice wins. Every theme's text and control colours are checked against WCAG contrast (4.5:1 for text, 3:1 for large text and controls) in CI, so a new look cannot ship unreadable.
+## What you can do
 
-Why: these are the settings Home Assistant keeps on the profile (FT-541).
+- **Pick a Theme.** Field Kit (deep ink, cool greys, cyan for live) is the default. Amber BBS is warm amber on near black with one monospace face and square corners. Neon Tiling is blue-black panes with thin bright outlines and magenta for live. The colours that mean live, needs you, up and down keep their meaning in every theme.
+- **Pick a Text size.** Small, Default, Large, Larger or Largest. It scales the type, the spacing and the layout together. A sample line shows the result.
+- **Pick Motion.** Full or Reduced. Reduced stops the decorative animation. The first time, it follows your device's own reduced motion setting. After you choose, your choice wins.
+- **Pick the Side menu.** Docked keeps it at the left on a big screen, and the menu button makes it narrow. Auto opens it wide on a wide screen and as a narrow rail on a smaller one. Hidden keeps it behind the menu button at every size. On a phone it is always behind the menu button.
+- **Open Security.** The button Open Security goes to passkeys, devices and signing out.
+
+A choice applies at once. The look is applied before the page first draws, so it does not flash the wrong one. A first visit always starts on Field Kit.
+
+## Example
+
+You read the Portal on a phone in the evening. You open Profile, press Amber BBS and then Large. The page changes at once, and the next time you open the app it still looks that way.
+
+## When something goes wrong
+
+Nothing here needs the server, so it works offline. If the browser cannot keep its storage, the choice lasts only until you close the page.
+
+## See also
+
+- [Settings](../web-screen/settings.md): the start page, Home tiles and menu editing
+- [Security](../web-screen/security.md): passkeys, devices and signing out

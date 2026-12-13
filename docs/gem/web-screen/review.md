@@ -1,33 +1,40 @@
 ---
 id: review
 kind: web-screen
-summary: Review: one stack of unconfirmed guesses and proposals, swipe or tap to confirm, reject or ask
+summary: One stack of guesses and proposals that nobody has checked yet, where you confirm, reject or ask about one card at a time
 spec_hash: 237140c54fd66b7f
 ---
 
 # review
 
-One stack of things nobody has verified yet, at `/review` (All screens, then Review; or Go to Review in the palette). One card at a time. **Swipe right to confirm, left to reject, up to ask.** Every swipe has a visible button of the same name (44 px, touch first), and the arrow keys do the same on a keyboard (right, left, up; `y`, `n` and `a` also work). A short drag springs back and decides nothing.
+Address: `/review`
 
-Only unverified facts and proposals come here, never routine agent writes (F-057.1). Today that means the unconfirmed assets: an asset an agent imported or guessed at, with who proposed it and, if someone assessed it, how sure they were and why. The stack is built from a list of providers on the server, so the two later kinds are more entries in that list and need no new screen: Home Assistant link suggestions (stage 10) and adopt-a-sticker proposals (stage 12). People records never appear.
+Review is a short stack of things an agent guessed or proposed and nobody has verified. Today these are unconfirmed assets, such as one an agent imported or guessed at. Routine agent writes never come here. You see one card at a time and decide. Open it from All screens, or press `g r`.
 
-What a card shows is text from the server: title, a few plain facts (type, make, model), a short note, who proposed it and the assessment. A serial number, plate or id in another system is never sent. Most sure first; cards you have asked about go last.
+## What you can do
 
-## The three decisions
+- **Read the card.** It shows the title, "Not confirmed", the kind and id, a few plain facts, a short note, who proposed it, and how sure the assessment was and why ("Nobody has assessed how sure this is." if no one did). A line above says how many are waiting. The most sure come first, and the ones you asked about go last.
+- **Confirm.** Swipe right, press Confirm, or press the right arrow or `y`. It says the thing is real and its details are right. The ledger takes it only for a guess assessed at 90% or more, or from the owner. If it refuses, the page says so and keeps the card.
+- **Reject.** Swipe left, press Reject, or press the left arrow or `n`. It says this is not something to track. It stays stored but out of plain reads.
+- **Ask.** Swipe up, press Ask, or press the up arrow or `a`. It leaves a question on the item and sends the card to the end of the stack marked "Asked, waiting for an answer".
+- **Add a note.** The box under the card is optional. It is the reason if you reject, or the question if you ask.
+- **Undo.** After a confirm or a reject, Undo (or `u`) puts it back for a little under 15 minutes. An ask has no undo.
 
-- **Confirm.** The asset is real and its details are right. It is the same `confirm` op the tools use, so the ledger's own rule holds: it takes the confirm only for a guess assessed at 0.9 or more, or from the owner (CLU `AS-002`). When it refuses, the page says so in plain words, keeps the card, and writes nothing. (Whether a signed-in Portal session should count as the owner for this is open; see the ticket.)
-- **Reject.** The `ignore` op: not something to track. The optional note box is the reason; without one the reason is "Rejected in the Review stack". It stays stored and stays out of plain reads.
-- **Ask.** Leaves a comment on the item that starts "Question from Flynn (Review stack)", with the note box as the question (a plain default when empty). Agents read it with the item. It changes nothing else: the card goes to the end of the stack marked "Asked, waiting for an answer", and comes back in order when an agent changes the item.
+A short drag springs back and decides nothing. Every swipe has a button of the same name.
 
-Each confirm and reject is recorded as Flynn on the Portal with the reason, like every Portal write (the writer comes from the passkey session alone). A decision on a card that changed since you looked answers 409 and writes nothing; the page says so and shows the latest.
+## Example
 
-**Undo.** After a confirm or reject, an Undo button puts it back, using the receipt of that write (the ledger's own undo, which works for 15 minutes and only for the same writer). An ask is a comment and has no undo.
+The stack says "2 waiting". The card is a charger an agent proposed, "Not confirmed", assessed 95% sure because its label matched. You swipe right. "Confirmed" shows with Undo, and the next card comes up. You then reject the other one with the note "Already tracked".
 
-## The routes behind it
+## When something goes wrong
 
-Signed-in session only, like every route but health and build; an agent token is refused. Writes also need the same-origin check.
+- **Offline or no answer:** the page says "Cannot load the stack" with Try again. A decision that cannot reach the server says "Cannot reach the server. Nothing changed." and the card stays.
+- **It changed since you looked:** "It changed since you looked, so nothing was done. Showing the latest."
+- **An empty stack:** "Nothing to review" means no guesses or proposals are waiting.
 
-- `GET /api/v1/review`: `{"head", "total", "asked", "items": [...]}`, at most 100 cards; `total` counts all.
-- `POST /api/v1/review/act`: `{"id", "action": "confirm" | "reject" | "ask" | "undo", "expected_version", "idempotency_key", "reason"?, "question"?, "receipt"?}` and nothing else. `confirm` and `reject` need `id` and `expected_version` (the `v` of the card); `ask` needs `id`; `undo` needs `receipt` and no `id`. Confirm, reject and undo are planned and applied in one request through the same runner as `/api/v1/command`. The answer carries `action`, `id` and the write's `receipt`. A stale version is 409 `conflict`; a rule refusal keeps the ledger's own error and problems.
+## See also
 
-Why: a guess that waits unseen is worth nothing, and a pile of routine writes to approve is a chore nobody does; this is the short list that is worth a thumb.
+- [Item](../web-screen/item.md): open the record behind a card
+- [asset](../item-kind/asset.md): what a card is today
+- [confirm](../plan-op/confirm.md): the change Confirm makes
+- [ignore](../plan-op/ignore.md): the change Reject makes

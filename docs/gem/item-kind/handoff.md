@@ -1,16 +1,45 @@
 ---
 id: handoff
 kind: item-kind
-summary: item kind `handoff`
+summary: A note from one session to the next saying what to do, what is settled, what is left and what must hold
 spec_hash: 9bf57a9b4e1251fe
 ---
 
 # handoff
 
-A handoff (`CP-n`, the same counter as checkpoints) is a note from one session to the next: what to do, what is settled, what is left and what must hold.
+A handoff (`CP-n`, the same counter as checkpoints) is a note from one session to the next: what to do, what is settled, what is left and what must hold. Work should survive the end of a chat, so the next session reads one record and carries on. Use a `checkpoint` for a plain note of where things stand with nobody in particular to receive it.
 
-Fields: `objective`*, `established`, `remaining`, `constraints`, `claim`, `worktree`, `branch`, `cursor`, `card_hash`, `receiver` (a surface name, or `any`), `state` (open, accepted, expired; default open), `accepted_by`.
+## Fields
 
-Example: `{"op":"create","kind":"handoff","fields":{"objective":"Finish the importer","receiver":"any"}}`
+| Field | What goes in it |
+|---|---|
+| `objective` | Required. What the next session is to do, up to 300 characters. |
+| `established` | What is settled: up to 20 texts of at most 200 characters |
+| `remaining` | What is left: up to 20 texts |
+| `constraints` | What must hold: up to 20 texts |
+| `claim` | The claim the work is under, up to 20 characters |
+| `worktree` | Where the code is, up to 200 characters |
+| `branch` | The branch, up to 120 characters |
+| `cursor` | The marker to wake from, a whole number |
+| `card_hash` | The orientation card it was written under, up to 16 characters |
+| `receiver` | Who it is for: `desk-a`, `code`, `next-chat` or `any`, up to 80 characters |
+| `state` | `open` (the default), `accepted` or `expired` |
+| `accepted_by` | The session that took it, up to 48 characters. `accept_handoff` sets it. |
 
-Why: work should survive the end of a chat; the next session reads one record and carries on.
+## Taking it
+
+`accept_handoff` is for the session that takes the handoff. It sets `state` to `accepted` and `accepted_by` to the session (or the agent name when there is no session). Only an `open` handoff can be accepted: one that is already `accepted` or `expired` is refused. FlynnOS never sets `expired` by itself. The brief shows an agent the open handoffs addressed to its name or to `any`, newest first, and stops showing one after the number of hours in the setting `flynnosd.records.handoff_expire_h` (72 by default).
+
+## Example
+
+```
+{"op":"create","kind":"handoff","fields":{"objective":"Finish the importer","remaining":["the dry run","the docs"],"receiver":"any"}}
+```
+
+Then the next session takes it: `{"op":"accept_handoff","id":"CP-7"}`.
+
+## See also
+
+- [checkpoint](../item-kind/checkpoint.md): where things stand, with nobody to receive it
+- [open_loop](../item-kind/open_loop.md): something owed that is not finished
+- [accept_handoff](../plan-op/accept_handoff.md): take a handoff
