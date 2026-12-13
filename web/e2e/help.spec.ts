@@ -151,7 +151,61 @@ test('on a phone it is the list, then the page, then back', async ({ page }) => 
   await expect(page.getByTestId('help-body').getByRole('heading', { name: 'gone' })).toBeInViewport();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await page.goBack();
-  await expect(page.getByRole('link', { name: /Demo thing/ })).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Demo thing A synthetic record' })).toBeVisible();
+  // and the page is among the ones opened last, above the list
+  await expect(page.getByRole('link', { name: 'Demo thing Records' })).toBeVisible();
+});
+
+test('each part of a page is in a box of its own, with a dot before a status', async ({ page }) => {
+  await openShell(page, '/help?p=item-kind/demo_thing');
+  const body = page.getByTestId('help-body');
+  await expect(body.locator('section.box > h3')).toHaveText(['Fields', 'Statuses']);
+  await expect(body.locator('section.box').nth(1).locator('.part h4')).toHaveText(['ready', 'gone']);
+  await expect(body.locator('.part h4 .dot')).toHaveCount(2);
+});
+
+test('"On this page" lights the part being read', async ({ page }) => {
+  await page.setViewportSize(WIDE);
+  await openShell(page, '/help?p=item-kind/demo_thing');
+  const side = page.getByRole('complementary', { name: 'On this page' });
+  await side.getByRole('button', { name: 'gone' }).click();
+  await expect(side.locator('[aria-current]')).toHaveText('gone');
+  await page.locator('article.doc').evaluate((el) => new Promise((r) => setTimeout(r, 300)).then(() => el.scrollTo(0, 300)));
+  await expect(side.locator('[aria-current]')).toHaveText('Fields');
+});
+
+test('the front page has the sections, the pages opened last, and a big search box', async ({ page }) => {
+  await page.setViewportSize(WIDE);
+  await openShell(page, '/help?p=item-kind/demo_thing');
+  await page.getByRole('link', { name: 'GEM', exact: true }).last().click();
+  const front = page.getByTestId('gem-front');
+  await expect(front.getByRole('link', { name: /Demo thing/ })).toBeVisible();
+  await front.getByRole('button', { name: /Terminal/ }).click();
+  await expect(fold(page, 'Terminal')).toHaveAttribute('aria-expanded', 'true');
+  await front.getByRole('searchbox', { name: 'Search every page' }).fill('brass');
+  await front.getByRole('link', { name: /Demo thing/ }).click();
+  await expect(page.getByTestId('help-body').locator('.found')).toContainText('brass lantern');
+  // GEM in the menu goes back to the front page
+  await page.locator('[data-menu="gem"]').first().click();
+  await expect(front).toBeVisible();
+});
+
+test('the ? opens the page of the screen you are on', async ({ page }) => {
+  for (const [at, id] of [['/', 'home'], ['/views?kind=task', 'views'], ['/settings', 'settings'], ['/help', 'help']]) {
+    await openShell(page, at);
+    await page.getByTestId('top-help').click();
+    await expect(page).toHaveURL(new RegExp(`/help\\?p=web-screen/${id}$`));
+  }
+});
+
+test('the ? asks first when a new ticket has something typed', async ({ page }) => {
+  await page.setViewportSize(WIDE);
+  await openShell(page, '/views?kind=task');
+  await page.getByRole('button', { name: 'New ticket' }).click();
+  await page.getByRole('textbox', { name: /Subject/ }).fill('Half a thought');
+  page.once('dialog', (d) => void d.dismiss());
+  await page.getByTestId('top-help').click();
+  await expect(page.getByRole('textbox', { name: /Subject/ })).toHaveValue('Half a thought');
 });
 
 test('a page address that names nothing says so', async ({ page }) => {

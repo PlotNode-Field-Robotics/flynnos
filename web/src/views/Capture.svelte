@@ -59,7 +59,7 @@
           tone: 'ok',
           words: r.replayed
             ? 'Already captured.'
-            : `Captured${r.id ? ` as ${r.id}` : ''}. It goes to the inbox with no kind.`,
+            : `Captured${r.id ? ` as ${r.id}` : ''}. It is an idea ticket in the inbox.`,
         };
       } else if (r.kind === 'queued') {
         say = {

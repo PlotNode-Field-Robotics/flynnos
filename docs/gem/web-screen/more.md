@@ -1,20 +1,33 @@
 ---
 id: more
 kind: web-screen
-summary: All screens: one list of every screen, built from the screen files (Tickets and Codex for Views), then this build and install; no settings
+summary: One list of every screen in the Portal, plus the build you are running and how to install it
 spec_hash: 6eb7a81d5e4ace22
 ---
 
 # more
 
-**All screens**, at `/more` (the side menu, near the bottom; or the palette, "Go to All screens", `g i`). The old address `/index` sends here without adding a history step (see `web-screen/index`).
+Address: `/more`
 
-One list of every place in the Portal, one row each: Home, Search, Capture, Notes, Assets, Settings, Profile, Security, Recent changes, Work, Decisions, Checkpoints and open loops, GitHub, Help, Review, Tickets and Codex today. The list is built from the screen files (`web/src/screens`, one per screen, in their `order`), so a new screen appears here by its file and the page keeps no second copy. A screen whose file has no `label` (sign-in, enrol, a single item) is not a place to land and is left out, and so is this page. Views is not a row of its own: it is listed by **Tickets** and **Codex**, the side-menu entries that open it preset to a kind.
+All screens lists every place in FlynnOS in one page, so you can reach a screen that is not in the side menu. Under the list are two sheets: what build you are running, and how to install the Portal on a device. There are no settings here.
 
-Under the list: **This build** (the app's version, the server's, and whether an update is ready) and **Install on a device** (how to add FlynnOS to an iPhone Home Screen: Safari, Share, Add to Home Screen; or the install icon in Chrome), each a sheet over the page.
+## What you can do
 
-No setting lives here. The start page and the Home tiles are on Settings (see `web-screen/settings`); theme, text size and motion are on Profile (see `web-screen/profile`).
+- **Open it.** Choose All screens under More in the side menu, or use the shortcut `g i`.
+- **Go to a screen.** Each row is a button with the screen's name and one line on what it is. The rows follow the order of the screen files: Home, Search, Capture, Notes, Assets, Settings, Profile, Security, Recent changes, Work, Decisions, Checkpoints and open loops, GitHub, Help, Review, Tickets, Codex and Categories. The list is built from the screen files, so a new screen shows up by itself. Screens that are not a place to land, such as sign-in or a single item, are left out. The ticket list opens as Tickets and Codex, never as a plain row.
+- **See This build.** It shows the version of this app, the newest version on the server, the server, and whether an update is ready. "Ready: reload to use it" means a newer one waits.
+- **Read Install on a device.** On an iPhone, open the page in Safari, tap Share, then Add to Home Screen. On Chrome use the install icon in the address bar. Once installed, the shell opens without a network, but data still needs the server.
 
-Each row is a big button (at least 44 px) with the screen's name and one line on what it is. The page follows Appearance, nothing on it scrolls sideways at the largest text size, and it is in the touch-size check on the phone.
+## Example
 
-Why: one page that shows every place, with no two pages of the same name (FT-541 audit).
+You want the list of past changes but it is not in the side menu. You press `g i`, then the row Recent changes. Later you open This build and read "Ready: reload to use it", so you reload.
+
+## When something goes wrong
+
+**Offline:** the list itself needs no connection. In This build, a value the app cannot read says "not known".
+
+## See also
+
+- [Settings](../web-screen/settings.md): the start page, Home tiles and the side menu
+- [Profile](../web-screen/profile.md): theme, text size and motion
+- [Home](../web-screen/home.md): where you land

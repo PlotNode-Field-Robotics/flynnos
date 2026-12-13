@@ -1,24 +1,38 @@
 ---
 id: capture
 kind: web-screen
-summary: Capture: one box, one press, with an offline queue that sends in order when the server is back
+summary: Write a thought down in one box and press once; if there is no connection it waits on this device and is sent later, in order
 spec_hash: 13881b28a3e509ad
 ---
 
 # capture
 
-Capture a thought: the **+** at the top right of every signed-in screen opens the Capture dialog in the middle of the screen, over a dimmed Portal. One text box, then a choice of where it goes: **Ticket (idea)** (an idea in the inbox, through the same capture path and queue as below) and **Note** (shown disabled: "Notes come in stage 4"). The choices come from one small registry (`web/src/lib/capture.svelte.ts`), so a new target is one entry there. **Save** or Enter files it; Shift+Enter is a new line.
+Address: `/capture`
 
-The Capture page, at `/capture`, still works and holds what waits or was refused (the dialog links to it). One text box and one button, **Capture it** (Enter works too on a keyboard). It never asks what kind of thing it is: the capture goes to the inbox and is filed later. A subject is one line, up to 80 characters.
+Capture is for a thought you do not want to lose. You type it, press once, and it lands in the inbox as an idea ticket, with no kind to choose. If the server cannot be reached, it is kept on this device and sent when the connection is back. The page holds what is still waiting and what the server refused.
 
-Every press puts the capture on this device first, then sends it to `POST /api/v1/capture` with an idempotency key made for it. If the server answers, the page says `Captured as FT-n`. If it answers 200 with `replayed` (the same key was filed before), that counts as sent: `Already captured`. Nothing is filed twice, because every retry carries the same key. The key logic is shared with the Capture card in Search (a try that may have gone through keeps its key for a retry of the same text).
+## What you can do
 
-When the server cannot be reached (offline, a 5xx, too many requests) or the session has ended, the capture stays in a queue kept in the browser's own IndexedDB database (separate from the search index). The page shows `Waiting to send (N)` with the texts and says why. The queue is sent oldest first, one at a time, each with its original key; a capture is never sent ahead of an older one. It is tried again when the browser comes back online, after a short wait, when you press **Send now**, and on the next sign-in. The queue survives a reload and closing the browser. If the browser cannot keep it (no IndexedDB), the page says so.
+- **Capture from anywhere.** The plus at the top right of every signed-in screen, or the shortcut `g c`, opens a Capture box in the middle of the screen. It has the choice Ticket (idea), which saves the text as an idea, and Note, which is switched off with "Notes come in stage 4". Save, or Enter, files it. Shift and Enter makes a new line.
+- **Capture on the page.** Here there is one box, "Capture a thought", and the button Capture it. A thought is one line of at most 80 characters, and a counter shows when you get near it.
+- **Read the answer.** "Captured as FT-n." says where it landed. "Already captured." means the same thought had been filed before, and nothing was doubled. "Saved on this device. It is waiting to send, and goes when the server is back." means it is queued.
+- **Check what is waiting.** Waiting to send (N) lists the thoughts kept on this device and why they wait. They go oldest first, one at a time, when the browser comes back online, about every 20 seconds while it keeps failing, and when you sign in. Send now tries at once.
+- **Fix what was refused.** Refused (N) lists a thought the server turned down, with the reason. Edit puts it back in the box. Discard throws it away. A refused thought does not hold back the ones after it.
 
-If the server refuses a capture (any 4xx other than "sign in", a 409 included: it means nothing was written), it is shown under `Refused (N)` with the reason and kept, and it does not hold back the ones after it. **Edit** takes it back into the box (it gets a new key when sent again); **Discard** throws it away.
+## Example
 
-Being signed out by the server does not clear the queue (unlike the search index): every Portal session is Flynn, the one principal, and the queued text is his own; the queue is only shown or sent while signed in. Signing out on purpose does, but only after a warning on the Security page that N unsent captures will be lost, with a Cancel button.
+You are on a site with no signal. You open the Capture box, type "Check the pump seal", and press Save. It says it is waiting to send. An hour later you are back online. The thought is sent by itself and now exists as an idea in the inbox. Press Send now if you do not want to wait.
 
-Only capture is queued: nothing risky is ever queued. No person records are involved.
+## When something goes wrong
 
-Why: a thought should be one press from safe, wherever you are, even with no signal; and a capture must land once, in order, and never be lost silently or doubled. Every action has a visible button (touch first).
+- **Offline or the server is down:** the thought waits in the list and is sent later. It survives a reload and closing the browser. If this device cannot keep it, the page says "Do not close this page until they are sent."
+- **Signed out:** "You are signed out. These go when you sign in again." Signing out on purpose asks first, and says how many unsent captures will be lost.
+- **Empty or too long:** "Type something to capture first." or "Too long: 80 characters at most."
+
+## See also
+
+- [Search](../web-screen/search.md): another way to capture, when nothing matches
+- [Notes](../web-screen/notes.md): not built yet
+- [Security](../web-screen/security.md): the sign out warning
+- [idea](../item-kind/idea.md): what a capture becomes
+- [capture](../plan-op/capture.md): the change behind it
