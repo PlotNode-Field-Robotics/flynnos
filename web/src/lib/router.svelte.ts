@@ -55,6 +55,8 @@ export interface MenuDef {
   order: number;
   /** A starting query, like `kind=task` (no leading `?`). */
   query?: string;
+  /** Its GEM page, when that is not the screen's own (`web-screen/<id>`). */
+  help?: string;
 }
 
 /** Every screen file. */
