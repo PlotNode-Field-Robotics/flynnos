@@ -11,7 +11,7 @@ Use a bug (`FT-n`) when something is broken. For a new thing you want, use a `bu
 
 ## Fields
 
-A bug has three fields of its own:
+Besides the fields every ticket has, a bug has three:
 
 | Field | What goes in it |
 |---|---|
@@ -29,7 +29,13 @@ All ticket kinds share the fields `subject`* (one line, at most 80 characters; p
 
 ## Why
 
-Two things make a bug quick to fix: steps that make it happen again, and a way to say how bad it is. Other kinds do not need those, so a bug is its own kind.
+Two things make a bug quick to fix: steps that make it happen again, and a way to say how bad it is. No other kind has `repro` or `severity`.
+
+## See also
+
+- [task](../item-kind/task.md): a job to do
+- [build](../item-kind/build.md): something new to make
+- [close](../plan-op/close.md): how to finish a ticket
 
 ## Statuses
 
@@ -64,7 +70,7 @@ Work has stopped because of something outside. Say what in `waiting_on`: `owner`
 {"op":"update","id":"FT-12","expected_version":"v:3","set":{"status":"waiting","waiting_on":"part"}}
 ```
 
-`waiting_on: owner` puts the bug in the group that needs Flynn. A bug that only waits for another ticket does not need this status: add a `blocks` link from that ticket, and the bug shows as blocked by itself.
+`waiting_on: owner` puts the bug in the group that needs Flynn. A bug that only waits for another ticket does not need this status: add a `blocks` link from that ticket, and the bug shows as blocked until that ticket is closed.
 
 ### fixed
 <!-- gem: status/bug.fixed | 301f12ce999fa88d -->
@@ -81,5 +87,12 @@ The fix works, and the bug is closed. Use `close`, not `update`:
 Closed on purpose without a fix. Say so with `resolution`: `wont_do`, `duplicate` or `obsolete`. The reason is for whoever finds the bug again later.
 
 ```
+{"op":"close","id":"FT-12","expected_version":"v:4","resolution":"wont_do","reason":"the old sensor is being replaced"}
+```
+
+A `duplicate` also needs a link to the bug it repeats, in the same plan. Without it FlynnOS refuses the close (rule `TK-006`).
+
+```
+{"op":"link","from":"FT-12","type":"duplicates","to":"FT-9"}
 {"op":"close","id":"FT-12","expected_version":"v:4","resolution":"duplicate","reason":"same as FT-9"}
 ```

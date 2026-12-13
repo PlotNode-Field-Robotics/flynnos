@@ -103,6 +103,8 @@ pub struct Found {
 #[derive(Debug, Default)]
 pub struct Tree {
     pub found: BTreeMap<String, Found>,
+    /// page file -> its whole text
+    pub files: BTreeMap<String, String>,
     /// file, what is wrong with its sections
     pub problems: Vec<(String, String)>,
 }
@@ -112,6 +114,7 @@ impl Tree {
         let mut t = Tree::default();
         let mut sections = Vec::new();
         for (file, text) in files {
+            t.files.insert(file.clone(), text.clone());
             let mut page = Page::parse(text);
             if let Ok(p) = &mut page {
                 let s = section::split(&p.body);
@@ -187,13 +190,15 @@ impl Tree {
     }
 }
 
-/// A new stub page for an item.
-pub fn stub(it: &Item) -> String {
-    let body = format!(
-        "\n# {}\n\n{TODO_MARK}: a one-line plain-words explanation, two or three examples, and the why.\n",
-        it.id
-    );
-    render(&it.id, it.kind, &it.summary, &it.spec_hash(), None, &body)
+/// What to start a new page or section from. Printed, never written into the
+/// repo: every open spot says [`TODO_MARK`], so it cannot pass as it is.
+pub fn outline(it: &Item) -> String {
+    let body = crate::quality::outline(it);
+    if crate::layout::home(it).is_some() {
+        return body;
+    }
+    let summary = format!("{TODO_MARK}: one line that says more than the name");
+    render(&it.id, it.kind, &summary, &it.spec_hash(), None, &body)
 }
 
 /// Every page file under `docs/gem` (repo-relative, `/`-separated), the
