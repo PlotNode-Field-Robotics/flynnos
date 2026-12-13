@@ -52,6 +52,37 @@ test('finding a page opens the sections with a match, and clearing puts the list
   await expect(fold(page, 'For agents')).toHaveAttribute('aria-expanded', 'false');
 });
 
+test('a word that is only in the text finds the page, shows the line and opens there', async ({ page }) => {
+  await page.setViewportSize(WIDE);
+  await openShell(page, '/help');
+  const box = page.getByRole('searchbox', { name: 'Find a page' });
+  await box.fill('brass');
+  await expect(page.getByTestId('help-count')).toHaveText('1 found');
+  const row = page.getByRole('link', { name: /Demo thing/ });
+  await expect(row).toContainText('Keep the brass lantern');
+  await expect(row.locator('mark')).toHaveText('brass');
+  await row.click();
+  const line = page.getByTestId('help-body').locator('p', { hasText: 'brass lantern' });
+  await expect(line).toBeInViewport();
+  await expect(line).toHaveClass(/found/);
+  // the address keeps the spot
+  await page.reload();
+  await expect(line).toBeInViewport();
+});
+
+test('when the text cannot be searched, names still are', async ({ page }) => {
+  await openShell(page, '/help', { gemSearchFails: true });
+  await page.getByRole('searchbox', { name: 'Find a page' }).fill('sample');
+  await expect(page.getByRole('link', { name: /sample/ })).toBeVisible();
+  await expect(page.getByText('Only names were searched')).toBeVisible();
+});
+
+test('a page opened by its address is in view in the list', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 480 });
+  await openShell(page, '/help?p=mcp-tool/sample');
+  await expect(page.getByRole('navigation', { name: 'GEM pages' }).getByRole('link', { name: /sample/ })).toBeInViewport();
+});
+
 test('a page opens as safe Markdown, in the address', async ({ page }) => {
   await openShell(page, '/help?p=cli/demo-run');
   const body = page.getByTestId('help-body');

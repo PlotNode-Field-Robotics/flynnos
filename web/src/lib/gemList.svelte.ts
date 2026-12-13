@@ -3,7 +3,7 @@
 
 import type { Block, Span } from './markdown';
 import { blocks } from './markdown';
-import type { GemRow } from './gem';
+import type { GemHit, GemRow } from './gem';
 import { filterRows } from './gem';
 import { screenOf } from './router.svelte';
 
@@ -33,6 +33,9 @@ export function sectionOf(row: { kind: string; slug: string }): string {
   if (row.kind === 'guide' && row.slug.startsWith('agent')) return 'agents';
   return SECTIONS.find((s) => s.kinds.includes(row.kind))?.key ?? 'agents';
 }
+
+/** The words for it, as the list shows them. */
+export const sectionLabel = (row: { kind: string; slug: string }) => SECTIONS.find((s) => s.key === sectionOf(row))!.label;
 
 /** The smaller group a page is in, or '' when it sits straight under its section. */
 export function groupOf(row: GemRow): string {
@@ -82,13 +85,61 @@ export function hintOf(row: GemRow): string {
   return (s.charAt(0).toUpperCase() + s.slice(1)).replace(/`/g, '');
 }
 
+/** A row as it was found: how good the match is (0 is best) and the line that matched. */
+export interface Found {
+  row: GemRow;
+  rank: number;
+  line?: string;
+}
+
+/**
+ * What the words in the box find. The title a person sees is known only here,
+ * so a match in it comes first; the rest is the server's answer, or the names
+ * alone while there is none.
+ */
+export function findRows(rows: GemRow[], text: string, hits: GemHit[] | null): Found[] {
+  const want = text.trim().toLowerCase();
+  const list = hits ?? filterRows(rows, text).map((r): GemHit => ({ kind: r.kind, slug: r.slug, rank: 1 }));
+  const by: Record<string, GemHit | undefined> = Object.fromEntries(list.map((h) => [`${h.kind}/${h.slug}`, h]));
+  return rows.flatMap((row) => {
+    const title = titleOf(row).toLowerCase();
+    const hit = by[`${row.kind}/${row.slug}`];
+    if (title === want) return [{ row, rank: 0 }];
+    if (title.startsWith(want) || title.includes(` ${want}`)) return [{ row, rank: 1 }];
+    return hit ? [{ row, rank: hit.rank + 2, line: hit.line }] : [];
+  });
+}
+
+/** Letters and digits only, to compare a line with the text on the page. */
+const bare = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+
+/** The first of the page's blocks that holds `line`. */
+export function blockWith(root: ParentNode, line: string): HTMLElement | undefined {
+  const want = bare(line);
+  if (want === '') return undefined;
+  return [...root.querySelectorAll<HTMLElement>('h2, h3, h4, p, li, tr, pre, blockquote')].find((e) => bare(e.textContent ?? '').includes(want));
+}
+
+/** `line` in pieces, with the words that were asked for marked. */
+export function pieces(line: string, text: string): { text: string; on: boolean }[] {
+  const words = text.trim().split(/\s+/).filter(Boolean).map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  if (words.length === 0) return [{ text: line, on: false }];
+  return line
+    .split(new RegExp(`((?<![\\p{L}\\p{N}])(?:${words.join('|')}))`, 'giu'))
+    .map((t, i) => ({ text: t, on: i % 2 === 1 }))
+    .filter((p) => p.text !== '');
+}
+
 /**
  * The folding list. A part of a bigger page is not a row of its own, unless
- * the filter finds it.
+ * the words in the box find it.
  */
-export function sections(rows: GemRow[], text: string): GemSection[] {
-  const filtering = text.trim() !== '';
-  const want = filtering ? filterRows(rows, text) : rows.filter((r) => !r.part_of);
+export function sections(rows: GemRow[], found: Found[] | null = null): GemSection[] {
+  // the best match first, then by title; the groups below keep this order
+  const want = (found ?? rows.filter((r) => !r.part_of).map((row) => ({ row, rank: 0 })))
+    .slice()
+    .sort((a, b) => a.rank - b.rank || titleOf(a.row).localeCompare(titleOf(b.row)))
+    .map((f) => f.row);
   return SECTIONS.flatMap(({ key, label }) => {
     const mine = want.filter((r) => sectionOf(r) === key);
     if (mine.length === 0) return [];
@@ -99,7 +150,7 @@ export function sections(rows: GemRow[], text: string): GemSection[] {
       .map(([g, rs]) => ({
         key: `${key}/${g}`,
         label: g,
-        rows: rs.sort((a, b) => titleOf(a).localeCompare(titleOf(b))),
+        rows: rs,
       }));
     return [{ key, label, count: mine.length, groups }];
   });

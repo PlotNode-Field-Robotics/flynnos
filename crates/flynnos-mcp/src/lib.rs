@@ -24,6 +24,7 @@ pub mod forms;
 pub mod gate;
 pub mod gem;
 pub mod gem_pages;
+pub mod gem_search;
 pub mod hub;
 pub mod keyid;
 pub mod loads;

@@ -39,6 +39,24 @@ export function fetchGemPage(kind: string, slug: string, signal?: AbortSignal): 
   return getJson<GemPage>(`/gem/${kind}/${slug}`, signal);
 }
 
+/** A page with every word that was asked for. */
+export interface GemHit {
+  kind: string;
+  slug: string;
+  /** How good the match is; 0 is best. */
+  rank: number;
+  /** The text that matched, when it was not the name or the summary. */
+  line?: string;
+}
+
+/** The longest text the server searches for. */
+export const MAX_FIND = 100;
+
+/** Looks inside every page. */
+export async function searchGem(text: string, signal?: AbortSignal): Promise<GemHit[]> {
+  return (await getJson<{ pages: GemHit[] }>(`/gem/search?q=${encodeURIComponent(text)}`, signal)).pages;
+}
+
 /** `kind/slug` from the address, or null when it is not that shape. */
 export function parsePageParam(search: string): { kind: string; slug: string } | null {
   const p = new URLSearchParams(search).get('p');
@@ -46,7 +64,7 @@ export function parsePageParam(search: string): { kind: string; slug: string } |
   return m ? { kind: m[1]!, slug: m[2]! } : null;
 }
 
-/** Rows whose kind, name or summary holds every word of the filter. */
+/** Rows whose kind, name or summary holds every word of the filter: what is known before the server answers. */
 export function filterRows(rows: GemRow[], text: string): GemRow[] {
   const words = text.toLowerCase().split(/\s+/).filter(Boolean);
   if (words.length === 0) return rows;

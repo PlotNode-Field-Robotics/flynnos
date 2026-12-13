@@ -11,8 +11,8 @@
   import Markdown from '../lib/Markdown.svelte';
   import { ApiFailure } from '../lib/api';
   import { navigateHref } from '../lib/router.svelte';
-  import { fetchGemList, fetchGemPage, parsePageParam, type GemList, type GemPage } from '../lib/gem';
-  import { groupOf, headings, hintOf, loadOpen, readable, saveOpen, sectionOf, sections, titleOf, type Heading } from '../lib/gemList.svelte';
+  import { fetchGemList, fetchGemPage, MAX_FIND, parsePageParam, searchGem, type GemHit, type GemList, type GemPage, type GemRow } from '../lib/gem';
+  import { blockWith, findRows, groupOf, headings, hintOf, loadOpen, pieces, readable, saveOpen, sectionLabel, sectionOf, sections, titleOf, type Heading } from '../lib/gemList.svelte';
   import { splitWide } from '../lib/ticketSplit.svelte';
 
   const ANCHOR = 'gem-h';
@@ -48,9 +48,42 @@
 
   const split = $derived(splitWide.current);
   const filtering = $derived(text.trim() !== '');
-  const tree = $derived(list ? sections(list.pages, text) : []);
+  /** The server's answer to the words in the box; `pages` is null when it gave none. */
+  let hits = $state<{ text: string; pages: GemHit[] | null } | null>(null);
+  const asked = $derived(hits?.text === text.trim() ? hits : null);
+  const found = $derived(list && filtering ? findRows(list.pages, text, asked?.pages ?? null) : null);
+  const lines = $derived(new Map(found?.map((f) => [f.row, f.line])));
+  const tree = $derived(list ? sections(list.pages, found) : []);
   const shown = $derived(tree.reduce((n, s) => n + s.count, 0));
-  const whole = $derived(list ? sections(list.pages, '').reduce((n, s) => n + s.count, 0) : 0);
+  const whole = $derived(list ? sections(list.pages).reduce((n, s) => n + s.count, 0) : 0);
+
+  // ---- looking inside the pages ----
+
+  const waiting = $derived(filtering && text.trim().length > 1 && !asked);
+
+  $effect(() => {
+    const want = text.trim();
+    if (want.length < 2 || hits?.text === want) return;
+    const mine = new AbortController();
+    const t = setTimeout(() => {
+      searchGem(want, mine.signal).then(
+        (pages) => (hits = { text: want, pages }),
+        () => {
+          if (!mine.signal.aborted) hits = { text: want, pages: null };
+        },
+      );
+    }, 180);
+    return () => {
+      clearTimeout(t);
+      mine.abort();
+    };
+  });
+
+  /** The address of a row; with the line that matched, the page opens there. */
+  function hrefOf(r: GemRow): string {
+    const line = lines.get(r);
+    return `/help?p=${r.kind}/${r.slug}${line ? `&at=${encodeURIComponent(line)}` : ''}`;
+  }
 
   // ---- which sections are open ----
 
@@ -97,12 +130,33 @@
       list = await fetchGemList();
     } catch {
       listFailed = true;
+      return;
     }
+    await tick();
+    showRow();
+  }
+
+  /** Brings the open page's row into view; the list and the page may come in either order. */
+  function showRow() {
+    document.querySelector('[data-gem-list] [aria-current="page"]')?.scrollIntoView({ block: 'nearest' });
+  }
+
+  let lit: HTMLElement | undefined;
+  /** Goes to the text that was searched for, and marks it. */
+  function showText(line: string): boolean {
+    const el = readEl ? blockWith(readEl.querySelector('.md') ?? readEl, line) : undefined;
+    if (!el) return false;
+    el.scrollIntoView({ block: 'center' });
+    el.classList.add('found');
+    lit = el;
+    return true;
   }
 
   let ac: AbortController | undefined;
   async function loadPage(want: { kind: string; slug: string } | null) {
     ac?.abort();
+    lit?.classList.remove('found');
+    const line = new URLSearchParams(location.search).get('at');
     if (!want) {
       page = null;
       pageState = 'idle';
@@ -131,9 +185,11 @@
       if (mine.signal.aborted) return;
       const at = part ? toc.find((h) => h.page === part) : undefined;
       if (at) goTo(at, false);
-      else if (split) readEl?.scrollTo(0, 0);
+      else if (line && showText(line)) {
+        // it is in view
+      } else if (split) readEl?.scrollTo(0, 0);
       else scrollTo(0, 0);
-      document.querySelector('[data-gem-list] [aria-current="page"]')?.scrollIntoView({ block: 'nearest' });
+      showRow();
     } catch (e) {
       if (mine.signal.aborted) return;
       page = null;
@@ -253,6 +309,7 @@
             aria-label="Find a page"
             placeholder="Find a page"
             autocomplete="off"
+            maxlength={MAX_FIND}
             value={text}
             oninput={(e) => {
               text = e.currentTarget.value;
@@ -262,7 +319,7 @@
         </div>
         <div class="count">
           <span role="status" data-testid="help-count">
-            {#if list}{filtering ? `${shown} found` : `${whole} pages`}{/if}
+            {#if list}{waiting ? 'Looking' : filtering ? `${shown} found` : `${whole} pages`}{/if}
           </span>
           <button type="button" class="quiet-btn" onclick={collapseAll} disabled={filtering || unfolded.length === 0}>Collapse all</button>
         </div>
@@ -275,6 +332,7 @@
           <p class="quiet" role="status">The pages are not available right now.</p>
           <button type="button" class="again" onclick={() => void loadList()}>Try again</button>
         {:else}
+          {#if filtering && asked?.pages === null}<p class="quiet">Only names were searched: the text is not available right now.</p>{/if}
           {#each tree as s (s.key)}
             <section class:apart={s.key === 'agents'} data-section={s.key}>
               <h2 class="fold" class:here={here.includes(s.key)}>
@@ -298,12 +356,14 @@
                   {#if !g.label || isOpen(g.key)}
                     <ul>
                       {#each g.rows as r (`${r.kind}/${r.slug}`)}
+                        {@const line = lines.get(r)}
                         {@const on = page !== null && page.kind === r.kind && page.slug === r.slug}
                         <li>
-                          <a class="row" class:on aria-current={on ? 'page' : undefined} href={`/help?p=${r.kind}/${r.slug}`}>
+                          <a class="row" class:on aria-current={on ? 'page' : undefined} href={hrefOf(r)}>
                             <span class="name">{titleOf(r)}</span>
                             {#if r.stub}<span class="towrite">Not written yet</span>{/if}
-                            {#if !r.stub && hintOf(r)}<span class="hint">{hintOf(r)}</span>{/if}
+                            {#if line}<span class="hint">{#each pieces(line, text) as p, i (i)}{#if p.on}<mark>{p.text}</mark>{:else}{p.text}{/if}{/each}</span>
+                            {:else if !r.stub && hintOf(r)}<span class="hint">{hintOf(r)}</span>{/if}
                           </a>
                         </li>
                       {/each}
@@ -313,7 +373,7 @@
               {/if}
             </section>
           {:else}
-            <p class="quiet">No page matches that.</p>
+            {#if !waiting}<p class="quiet">No page matches that.</p>{/if}
           {/each}
         {/if}
       </nav>
@@ -358,8 +418,7 @@
             <p class="quiet" role="status">The page is not available right now.</p>
             <button type="button" class="again" onclick={() => sync()}>Try again</button>
           {:else if page}
-            {@const s = tree.find((x) => x.key === sectionOf(page!))}
-            <p class="kick">{s?.label ?? ''}</p>
+            <p class="kick">{sectionLabel(page)}</p>
             <div class="title">
               <h1>{titleOf(page)}</h1>
               {#if room && toc.length > 1}
@@ -598,6 +657,8 @@
     align-items: baseline;
     column-gap: var(--sp-2);
     min-height: 44px;
+    /* clear of the section and group lines that stay at the top */
+    scroll-margin: 96px 0 var(--sp-4);
     padding: 9px var(--sp-3) 9px var(--sp-6);
     border-radius: var(--radius-s);
     color: inherit;
@@ -625,6 +686,19 @@
     color: var(--text-dim);
     font-size: var(--fs-s);
     line-height: 1.4;
+  }
+
+  .hint mark {
+    background: none;
+    color: var(--live);
+    font-weight: 600;
+  }
+
+  /* the text a search opened the page at */
+  .in :global(.md .found) {
+    background: var(--live-soft);
+    box-shadow: 0 0 0 4px var(--live-soft);
+    border-radius: 2px;
   }
 
   .towrite {
