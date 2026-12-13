@@ -1,5 +1,5 @@
 //! `portal-drift`: CI drift checks for the Portal's data-driven views
-//! (build stage 5, FT-277). See `docs/gem/cli/portal-drift.md`.
+//! (build stage 5, FT-277). See `docs/gem/command/helpers.md`.
 //!
 //! The Portal draws its Views screen from data (`registry.json`), design
 //! tokens (CSS custom properties) and, later, field renderers. Each of those
