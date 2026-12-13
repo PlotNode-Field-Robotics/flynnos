@@ -418,8 +418,6 @@ fn a_wake_item_with_no_page_or_a_stale_hash_is_flagged() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
-const BUG: &str = "docs/gem/item-kind/bug.md";
-
 /// `bug` and its statuses, written as one page with sections. Returns the
 /// root, the items, and the page's path.
 fn bug_page(tag: &str) -> (PathBuf, Vec<Item>, PathBuf) {

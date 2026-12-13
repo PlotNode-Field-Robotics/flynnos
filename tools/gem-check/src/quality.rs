@@ -674,10 +674,9 @@ pub fn outline(it: &Item) -> String {
     s
 }
 
-/// What the second AI gets: how to judge, what the code says, and the page.
+/// What the second look starts from: how to judge, what the code says, and the page.
 pub fn packet(file: &str, text: &str, tree: &Tree, items: &[Item]) -> String {
-    let mut s = format!(
-        "A second look. Read as if you had not written it, for someone who does not know FlynnOS.\n\n\
+    let mut s = "A second look. Read as if you had not written it, for someone who does not know FlynnOS.\n\n\
          1. Read only the PAGE below. Answer, from the page alone:\n\
          \x20  a. What is this, and when would you use it?\n\
          \x20  b. How exactly do you use it? Give one real example.\n\
@@ -688,7 +687,7 @@ pub fn packet(file: &str, text: &str, tree: &Tree, items: &[Item]) -> String {
          4. If a marker or the front matter says the text needed no change, do you agree?\n\n\
          Fix the page when an answer is missing or wrong, a sentence is not true, or there is filler.\n\n\
          ===== WHAT THE CODE SAYS =====\n"
-    );
+    .to_string();
     for it in items.iter().chain(&layout::hosts()) {
         if tree.found.get(&it.path()).is_some_and(|f| f.file == file) {
             s += &format!("\n[{}]\n{}\n", it.key(), it.spec);
