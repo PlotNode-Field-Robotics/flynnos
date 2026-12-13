@@ -732,6 +732,15 @@ mod tests {
         if l.contains('\\') || l.contains("<br") || l.contains("](") && l.contains("http") {
             return None;
         }
+        // the Portal shows the words of bold text and of a link as they are,
+        // so markup inside them stays visible: not for this plain reading
+        if l.split("**")
+            .skip(1)
+            .step_by(2)
+            .any(|t| t.contains(['`', '[', '*']))
+        {
+            return None;
+        }
         // links to their words
         let mut out = String::new();
         let mut rest = l.as_str();
@@ -740,6 +749,9 @@ mod tests {
                 return None;
             };
             out.push_str(&rest[..open]);
+            if rest[open + 1..i].contains(['`', '*']) {
+                return None;
+            }
             out.push_str(&rest[open + 1..i]);
             rest = &rest[i + close + 1..];
         }
@@ -763,6 +775,7 @@ mod tests {
     #[test]
     fn every_embedded_page_finds_quotes_taken_across_its_markup() {
         let mut tested = 0;
+        let mut misses: Vec<String> = Vec::new();
         let mut kinds = [0usize; 4];
         for p in gem_pages::all().iter().filter(|p| p.part_of.is_none()) {
             let page = render(&p.body);
@@ -777,12 +790,9 @@ mod tests {
                 }
                 let Some(q) = drawn(line) else { continue };
                 let mark = m(1, "yellow", &q);
-                assert!(
-                    find_place(&page, &mark).is_some(),
-                    "{}/{}: {q:?} not found (line {line:?})",
-                    p.kind,
-                    p.slug
-                );
+                if find_place(&page, &mark).is_none() {
+                    misses.push(format!("{}/{}: {line:?}", p.kind, p.slug));
+                }
                 tested += 1;
                 kinds[0] += usize::from(line.contains('`'));
                 kinds[1] += usize::from(line.contains("**"));
@@ -790,6 +800,8 @@ mod tests {
                 kinds[3] += usize::from(line.trim().starts_with('|'));
             }
         }
+        misses.truncate(25);
+        assert!(misses.is_empty(), "not found:\n{}", misses.join("\n"));
         assert!(tested > 500, "{tested}");
         assert!(kinds.iter().all(|n| *n > 10), "{kinds:?}");
     }
