@@ -454,10 +454,18 @@ export interface MockMarks {
   lose: number;
   /** Writes that reached the server, in order: the op and its fields. */
   writes: Record<string, unknown>[];
+  /** A write about marked words with one of these quotes fails with a server error (500), every time. */
+  fail: string[];
+  /** How many writes were refused with a 500 so far. */
+  failed: number;
+  /** How many write requests reached the server (a repeat of one key counts too). */
+  sent: number;
+  /** The next applies of a plan find the plan expired (410), as a server that forgot it. */
+  expire: number;
 }
 
 export function newMarks(over: Partial<MockMarks> = {}): MockMarks {
-  return { on: true, list: [], n: 0, keys: new Map(), plans: new Map(), down: false, lose: 0, writes: [], ...over };
+  return { on: true, list: [], n: 0, keys: new Map(), plans: new Map(), down: false, lose: 0, writes: [], fail: [], failed: 0, sent: 0, expire: 0, ...over };
 }
 
 /** A mark the server already holds. */
@@ -1382,6 +1390,7 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
       const m = state.marks;
       if (m.down) return route.abort('failed');
       const key = markEnv.idempotency_key ?? '';
+      m.sent += 1;
       const answer = (status: number, out: Record<string, unknown>) => {
         if (status === 200 && m.lose > 0) {
           m.lose -= 1;
@@ -1391,6 +1400,21 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
       };
       const kept = m.keys.get(key);
       if (kept) return answer(200, { ...kept, replayed: true });
+      if (markEnv.mode !== 'plan') {
+        const named = (markEnv.plan_id ? (m.plans.get(markEnv.plan_id) ?? []) : (markEnv.ops ?? [])).some((op) => {
+          const q = (op.fields as Record<string, string> | undefined)?.quote ?? m.list.find((x) => x.id === op.id)?.quote ?? '';
+          return q !== '' && m.fail.includes(q);
+        });
+        if (named) {
+          m.failed += 1;
+          return json(route, 500, { error: 'internal' });
+        }
+        if (markEnv.plan_id && m.expire > 0) {
+          m.expire -= 1;
+          m.plans.delete(markEnv.plan_id);
+          return json(route, 410, { error: 'plan_expired' });
+        }
+      }
       let out: Record<string, unknown>;
       if (markEnv.mode === 'plan') {
         const id = `plan-mark-${m.plans.size + 1}`;

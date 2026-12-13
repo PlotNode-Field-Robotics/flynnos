@@ -50,7 +50,8 @@ Open Records, then Bug, then press `waiting` under On this page. The address `/h
 
 ## When something goes wrong
 
-- **Offline:** the pages come from the server and are not kept on this device. The screen says they are not available and shows Try again. Your marks are different: a change you make with no connection waits on this device and goes to the server, once, when the connection is back. The line over your notes says Waiting for the connection. Marks you read before stay readable. Signing out on purpose, after its warning, clears them and the changes still waiting from this device.
+- **Offline:** the pages come from the server and are not kept on this device. The screen says they are not available and shows Try again. Your marks are different: a change you make with no connection waits on this device and goes to the server, once, when the connection is back. The line over your notes says Waiting for the connection. Marks you read before stay readable. Signing out on purpose clears them and every change still waiting on this device. The warning first says how many captures, mark changes and notes that is, so you can cancel. Words you are still typing are kept for the next start if the page closes.
+- **The server keeps failing on one change:** after three tries it is set aside. The line over your notes says Not saved, and the change shows Try again and Discard. The other changes are sent as usual.
 - **A note changed on two devices:** nothing you typed is lost. Both texts are shown under the note and you choose Keep mine or Keep theirs.
 - **The server has no marks yet:** the star, the note button and the bar are not shown, and the pages read as before.
 - **Only names were searched:** the server could not look inside the pages just now. Names and summaries still work.

@@ -28,3 +28,15 @@ test('on a phone the notes are a sheet that slides up, opened by the note button
   await expect(page.getByTestId('help-body').locator('.mk.flash').first()).toBeVisible();
 });
 
+
+test('Escape closes the notes sheet and the cursor goes back to the button that opened it', async ({ page }) => {
+  const base = newState();
+  await openShell(page, '/help?p=item-kind/demo_marks', { gem: [...base.gem, DEMO], marks: base.marks });
+  const button = page.getByRole('button', { name: 'Your notes' });
+  await button.click();
+  const sheet = page.getByRole('dialog', { name: 'Your notes' });
+  await expect(sheet).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(sheet).toHaveCount(0);
+  await expect(button).toBeFocused();
+});

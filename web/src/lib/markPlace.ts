@@ -102,12 +102,26 @@ export function trimmed(l: Layout, start: number, end: number): [number, number]
   return a < b ? [a, b] : null;
 }
 
+/** The first `n` units of a text, never ending in half of a surrogate pair (an emoji, say). */
+export function head(s: string, n: number): string {
+  let out = s.slice(0, n);
+  if (out.length < s.length && /[\ud800-\udbff]$/.test(out)) out = out.slice(0, -1);
+  return out;
+}
+
+/** The last `n` units of a text, never starting in half of a surrogate pair. */
+export function tail(s: string, n: number): string {
+  let out = n >= s.length ? s : s.slice(s.length - n);
+  if (out.length < s.length && /^[\udc00-\udfff]/.test(out)) out = out.slice(1);
+  return out;
+}
+
 export function anchorOf(l: Layout, start: number, end: number): Anchor {
   return {
     quote: l.text.slice(start, end),
-    before: l.text.slice(Math.max(0, start - MAX_AROUND), start),
-    after: l.text.slice(end, end + MAX_AROUND),
-    section: sectionAt(l, start).slice(0, MAX_SECTION),
+    before: tail(l.text.slice(0, start), MAX_AROUND),
+    after: head(l.text.slice(end), MAX_AROUND),
+    section: head(sectionAt(l, start), MAX_SECTION),
   };
 }
 
@@ -136,10 +150,13 @@ function around(text: string, start: number, end: number, m: Findable): number {
   return n + k;
 }
 
+/** Several places: the best must have this many more matching letters around it than the next, or it is no choice at all. */
+export const LEAD = 6;
+
 /**
  * Where a mark is on this page. The quote must be on the page. One match: that
- * is the place. Several: the one the words around it and its heading clearly
- * favour; when two are as good as each other the answer is "many", never a guess.
+ * is the place. Several: the one the words around it clearly favour (a lead of
+ * `LEAD` letters over the next); otherwise the answer is "many", never a guess.
  */
 export function place(l: Layout, m: Findable): Place {
   const q = plain(m.quote ?? '').trim();
@@ -151,11 +168,7 @@ export function place(l: Layout, m: Findable): Place {
   if (at.length === 1) return one(at[0]!);
   const scored = at.map((i) => ({ i, n: around(l.text, i, i + q.length, m) })).sort((x, y) => y.n - x.n);
   const top = scored[0]!;
-  if (top.n - scored[1]!.n >= 2) return one(top.i);
-  const near = scored.filter((s) => s.n >= top.n - 1);
-  const mine = plain(m.section ?? '').trim();
-  const inside = mine === '' ? [] : near.filter((s) => sectionAt(l, s.i) === mine);
-  return inside.length === 1 ? one(inside[0]!.i) : { ok: false, why: 'many' };
+  return top.n - scored[1]!.n >= LEAD ? one(top.i) : { ok: false, why: 'many' };
 }
 
 // ---- drawing ----

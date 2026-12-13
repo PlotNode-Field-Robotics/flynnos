@@ -5,7 +5,7 @@
   // on the right under "On this page" on a wide window, and in a sheet on a
   // phone.
   import NoteField from './NoteField.svelte';
-  import { discard, marks, pageNoteOf, refOf, removeMark, resolve, retry, saveLine, setNote, setPageNote, unsent, type Card, type Lost, type Mark } from './marks.svelte';
+  import { discard, marks, type Entry, pageNoteOf, refOf, removeMark, resolve, retry, saveLine, setNote, setPageNote, unsent, type Card, type Lost, type Mark } from './marks.svelte';
 
   let {
     target,
@@ -40,6 +40,14 @@
   const KIND: Record<string, string> = { yellow: 'y', green: 'g', blue: 'b', note: 'y', bold: 'x', underline: 'x' };
   const NAME: Record<string, string> = { bold: 'Bold', underline: 'Underlined', yellow: 'Yellow', green: 'Green', blue: 'Blue', note: 'Note' };
 
+  /** Changes that are set aside or in conflict and that no card above shows: a removal, or one that hangs on a mark never made. */
+  const shown = $derived(new Set([...cards.map((c) => c.m.id), ...lost.map((x) => x.m.id), ...(pageNote ? [pageNote.id] : [])]));
+  const apart = $derived(marks.entries.filter((e) => e.state !== 'waiting' && !shown.has(e.id)));
+  const aboutWords = (e: Entry) => {
+    const q = e.fields?.quote ?? marks.server.find((x) => x.id === e.id)?.quote;
+    return q ? `“${q.length > 60 ? `${q.slice(0, 60)}…` : q}”` : 'a mark';
+  };
+
   function pick(id: string) {
     active = id;
     onshow(id);
@@ -67,11 +75,13 @@
 {/snippet}
 
 <section class="notes" aria-labelledby="mk-h" data-testid="mark-notes">
-  <h2 id="mk-h">
-    <span class:sr={sheet}>Your notes</span>
-    <span class="state" class:bad={line.text === 'Not saved'} role="status" data-testid="mark-state">{line.text}</span>
-    {#if line.retry}<button type="button" class="act" onclick={retry}>Try again</button>{/if}
-  </h2>
+  <div class="head" class:alone={sheet}>
+    <h2 id="mk-h" class:sr={sheet}>Your notes</h2>
+    <div class="line" class:own={line.text !== 'Saved'}>
+      <span class="state" class:bad={line.text === 'Not saved'} role="status" data-testid="mark-state">{line.text}</span>
+      {#if line.retry}<button type="button" class="act" onclick={retry}>Try again</button>{/if}
+    </div>
+  </div>
 
   <div class="pn">
     <NoteField
@@ -79,6 +89,7 @@
       label="Note on this page"
       placeholder="A note on this page"
       oncommit={(t) => setPageNote(target, t)}
+      who={() => ({ k: `page:${target}`, target, mark: pageNote?.id ?? null })}
     />
   </div>
   {#if pageNote}{@render trouble(pageNote.id)}{/if}
@@ -97,6 +108,7 @@
             placeholder="Your note"
             focus
             oncommit={(t) => setNote(c.m.id, t)}
+            who={() => ({ k: `mark:${refOf(c.m)}`, target, mark: c.m.id })}
             onleave={() => onedit(null)}
           />
         {:else if c.m.note}
@@ -124,6 +136,21 @@
       </li>
     {/each}
   </ul>
+  {#each apart as e (e.n)}
+    <div class="alert" role="group" aria-label="Not saved" data-testid="mark-apart">
+      <p>
+        {#if e.op === 'void'}Removing {aboutWords(e)} did not go through.{:else}A change to {aboutWords(e)} did not go through.{/if}
+        {e.why ?? ''}
+      </p>
+      {#if e.state === 'conflict'}
+        <button type="button" class="act" onclick={() => resolve(e.n, 'mine')}>Keep mine</button>
+        <button type="button" class="act" onclick={() => resolve(e.n, 'theirs')}>Keep theirs</button>
+      {:else}
+        <button type="button" class="act" onclick={retry}>Try again</button>
+        <button type="button" class="act" onclick={() => discard(e.n)}>Discard</button>
+      {/if}
+    </div>
+  {/each}
   {#if cards.length === 0 && lost.length === 0 && !pageNote && marks.state === 'ready'}
     <p class="empty">Select words on the page to mark them.</p>
   {/if}
@@ -134,17 +161,38 @@
     min-width: 0;
   }
 
-  h2 {
+  .head {
     display: flex;
+    flex-wrap: wrap;
     align-items: baseline;
     justify-content: space-between;
-    gap: var(--sp-2);
+    gap: 0 var(--sp-2);
     margin: 0 0 var(--sp-2);
+  }
+
+  h2 {
+    margin: 0;
     font-size: var(--fs-l);
   }
 
-  .state {
+  .line {
+    display: flex;
+    align-items: baseline;
+    gap: var(--sp-2);
     margin-left: auto;
+  }
+
+  /* anything but a plain Saved gets a line of its own, so nothing wraps in a narrow panel */
+  .line.own {
+    flex-basis: 100%;
+    margin-left: 0;
+  }
+
+  .head.alone {
+    justify-content: flex-end;
+  }
+
+  .state {
     color: var(--text-dim);
     font-size: var(--fs-s);
     font-weight: 400;

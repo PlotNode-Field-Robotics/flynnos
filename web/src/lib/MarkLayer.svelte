@@ -24,7 +24,7 @@
     layout: Layout | null;
     target: string;
     /** Where each mark is, by id. */
-    placed: Map<string, { start: number; end: number; style: Style }>;
+    placed: Map<string, { start: number; end: number; style: Style; t: number }>;
     /** The mark whose words are being picked again. */
     replacing: string | null;
     /** Open the note of a mark (or of a new one) for writing. */
@@ -62,7 +62,13 @@
   /** The newest mark that sits on exactly these words. */
   function exact(start: number, end: number): string | null {
     let at: string | null = null;
-    for (const [id, p] of placed) if (p.start === start && p.end === end) at = id;
+    let t = -Infinity;
+    for (const [id, p] of placed) {
+      if (p.start === start && p.end === end && p.t >= t) {
+        at = id;
+        t = p.t;
+      }
+    }
     return at;
   }
 
@@ -109,7 +115,17 @@
     });
   }
 
+  /** The bar had the keyboard: when it goes, the cursor goes back to where it came from (or the page text), not to nowhere. */
+  function giveBack() {
+    if (!barEl()?.contains(document.activeElement)) return;
+    const back = comeFrom && comeFrom.isConnected && !barEl()?.contains(comeFrom) ? comeFrom : root;
+    comeFrom = null;
+    back?.focus({ preventScroll: true });
+  }
+  let comeFrom: HTMLElement | null = null;
+
   function clear() {
+    giveBack();
     getSelection()?.removeAllRanges();
     hide();
   }
@@ -136,9 +152,12 @@
     if (!sel && !replacing) return;
     if (e.altKey && e.code === 'KeyM') {
       e.preventDefault();
+      const from = document.activeElement as HTMLElement | null;
+      if (from && from !== document.body && !barEl()?.contains(from)) comeFrom = from;
       bar?.focus();
-    } else if (e.key === 'Escape' && !barEl()?.contains(document.activeElement)) {
+    } else if (e.key === 'Escape') {
       if (replacing) onreplaced();
+      giveBack();
       hide();
     }
   }
@@ -159,9 +178,13 @@
   }
 
   function remove() {
+    const byKeys = barEl()?.contains(document.activeElement) ?? false;
     if (sel?.id) removeMark(sel.id);
     clear();
+    // the Undo line is the next thing a keyboard needs
+    if (byKeys) wantUndo = true;
   }
+  let wantUndo = false;
 
   function replace() {
     if (!sel || !layout || !replacing) return;
@@ -211,18 +234,36 @@
     hide();
   });
 
-  // the line of Remove stays for a moment; then Undo is gone
+  // the line of Remove stays for a moment, and while it has the cursor or the pointer; then Undo is gone
+  let holding = $state(false);
+  let undoEl = $state<HTMLElement | null>(null);
   $effect(() => {
     const u = marks.undo;
-    if (!u) return;
+    if (!u) {
+      holding = false;
+      return;
+    }
+    if (holding) return;
     const t = setTimeout(
       () => {
         if (marks.undo === u) marks.undo = null;
       },
-      Math.max(0, u.until - Date.now()),
+      Math.max(500, u.until - Date.now()),
     );
     return () => clearTimeout(t);
   });
+  $effect(() => {
+    if (undoEl && wantUndo) {
+      wantUndo = false;
+      undoEl.querySelector('button')?.focus();
+    }
+  });
+  function toastKey(e: KeyboardEvent) {
+    if (e.key !== 'Escape') return;
+    marks.undo = null;
+    holding = false;
+    root?.focus({ preventScroll: true });
+  }
 
   const mode = $derived(replacing ? 'replace' : sel?.long ? 'long' : sel?.id ? 'existing' : 'new');
   const show = $derived(replacing !== null || sel !== null);
@@ -245,9 +286,25 @@
 {/if}
 <p class="sr" role="status">{said}</p>
 {#if marks.undo}
-  <div class="toast" role="status" data-testid="mark-undo">
+  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+  <div
+    class="toast"
+    role="status"
+    data-testid="mark-undo"
+    bind:this={undoEl}
+    onfocusin={() => (holding = true)}
+    onfocusout={() => (holding = false)}
+    onmouseenter={() => (holding = true)}
+    onmouseleave={() => (holding = false)}
+    onkeydown={toastKey}
+  >
     <span>Removed.</span>
-    <button type="button" onclick={undoRemove}>Undo</button>
+    <button
+      type="button"
+      onclick={() => {
+        undoRemove();
+        root?.focus({ preventScroll: true });
+      }}>Undo</button>
   </div>
 {/if}
 

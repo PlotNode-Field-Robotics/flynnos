@@ -187,7 +187,7 @@
     const drawn: Drawn[] = [];
     // a plain Map on purpose: it is built fresh each time and nothing watches it
     // eslint-disable-next-line svelte/prefer-svelte-reactivity
-    const where = new Map<string, { start: number; end: number; style: Style }>();
+    const where = new Map<string, { start: number; end: number; style: Style; t: number }>();
     if (!layout) return { cards, lost, drawn, where };
     const found = [];
     for (const m of mine) {
@@ -202,7 +202,7 @@
       const num = f.m.note ? ++n : null;
       cards.push({ m: f.m, n: num });
       drawn.push({ id: refOf(f.m), style: f.m.style, start: f.start, end: f.end, n: num, t: f.m.created_ms });
-      where.set(refOf(f.m), { start: f.start, end: f.end, style: f.m.style });
+      where.set(refOf(f.m), { start: f.start, end: f.end, style: f.m.style, t: f.m.created_ms });
     }
     return { cards, lost, drawn, where };
   });
@@ -627,7 +627,7 @@
                   {@render tocLinks()}
                 </details>
               {/if}
-              <div data-testid="help-body" bind:this={bodyEl}><Markdown source={body} anchor={ANCHOR} boxed {dots} {marking} /></div>
+              <div data-testid="help-body" class="helpbody" tabindex="-1" bind:this={bodyEl}><Markdown source={body} anchor={ANCHOR} boxed {dots} {marking} /></div>
             {/if}
             {#if page.truncated}<p class="quiet">This page was cut short.</p>{/if}
           {:else if pageState === 'loading'}
@@ -1153,6 +1153,10 @@
 
   .icon-btn.on :global(path) {
     fill: currentColor;
+  }
+
+  .helpbody:focus {
+    outline: none;
   }
 
   .favs ul {

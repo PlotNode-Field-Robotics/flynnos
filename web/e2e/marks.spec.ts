@@ -1,5 +1,5 @@
 import { expect, openShell, test } from './fixtures';
-import { markRow, newState, type MockState } from './mockapi';
+import { markRow, mockApi, newState, type MockState } from './mockapi';
 
 // Highlights, underline, notes and stars on a GEM page (FT-716), against a
 // mocked /api/v1/marks and command route. The page and every mark are synthetic.
@@ -227,7 +227,7 @@ test('Delete takes a mark that needs a look away, and its words are never guesse
 
 test('where the words around it make one place clearly better, it is placed there', async ({ page }) => {
   await open(page, (st) => {
-    markRow(st, { target: TARGET, style: 'blue', quote: 'The same words sit here', before: 'Keep the lantern. ', after: ', after a door.', section: 'Why' });
+    markRow(st, { target: TARGET, style: 'blue', quote: 'The same words sit here', before: 'sit here, after a lamp. ', after: ', after a door.', section: 'Why' });
   });
   await expect(body(page).locator('.mk.b')).toHaveCount(1);
   await expect(body(page).locator('p', { hasText: 'after a door' }).locator('.mk.b')).toHaveText('The same words sit here');
@@ -417,4 +417,242 @@ test('a selection outside the page text does nothing', async ({ page }) => {
   });
   await page.waitForTimeout(400);
   await expect(bar(page)).toHaveCount(0);
+});
+
+// ---- the review of PR 537 (FT-716) ----
+
+/** What the marks database holds on this device: the unsent changes. */
+const queued = (page: Page) =>
+  page.evaluate(
+    () =>
+      new Promise<Record<string, unknown>[]>((resolve) => {
+        const open = indexedDB.open('flynn-marks');
+        open.onupgradeneeded = () => open.transaction?.abort();
+        open.onerror = () => resolve([]);
+        open.onsuccess = () => {
+          const g = open.result.transaction('queue').objectStore('queue').getAll();
+          g.onsuccess = () => resolve(g.result as Record<string, unknown>[]);
+          g.onerror = () => resolve([]);
+        };
+      }),
+  );
+
+const DRAFT = 'flynnos-mark-draft';
+
+test('signing out says how many marks and notes were never sent, and takes them with it', async ({ page }) => {
+  const s = await open(page);
+  s.marks.down = true;
+  await mark(page, 'Use a mark', 'Yellow highlight');
+  const panel = await notes(page);
+  await panel.getByLabel('Note on this page').fill('A thought that never got to the server');
+  await panel.getByLabel('Note on this page').blur();
+  await expect(panel.getByTestId('mark-state')).toHaveText('Waiting for the connection');
+  await expect.poll(() => queued(page).then((q) => q.length)).toBe(2);
+
+  await page.goto('/security');
+  await expect(page.getByText('Synthetic phone').first()).toBeVisible();
+  await page.getByRole('button', { name: 'Sign out', exact: true }).click();
+  await expect(page.getByRole('alert').filter({ hasText: '1 unsent mark change and 1 unsent note will be lost' })).toBeVisible();
+  // Cancel keeps them
+  await page.getByRole('button', { name: 'Cancel' }).click();
+  expect(await queued(page)).toHaveLength(2);
+  // signing out everywhere says it too
+  await page.getByRole('button', { name: 'Sign out everywhere' }).click();
+  await expect(page.getByRole('alert').filter({ hasText: '1 unsent mark change and 1 unsent note on this device will be lost' })).toBeVisible();
+  await page.getByRole('button', { name: 'Cancel' }).click();
+
+  await page.getByRole('button', { name: 'Sign out', exact: true }).click();
+  await page.getByRole('button', { name: 'Sign out and lose them' }).click();
+  await expect(page.getByRole('button', { name: 'Sign in with a passkey' })).toBeVisible();
+  await expect.poll(() => queued(page)).toEqual([]);
+});
+
+test('an entry the server keeps failing on is set aside after three tries, and the rest goes on', async ({ page }) => {
+  const s = await open(page);
+  s.marks.fail = ['Use a mark'];
+  await mark(page, 'Use a mark', 'Yellow highlight');
+  await expect.poll(() => s.marks.failed).toBe(1);
+  await mark(page, 'The steps that make it happen', 'Green highlight');
+  const panel = await notes(page);
+  await expect(panel.getByTestId('mark-state')).toHaveText('Waiting for the connection');
+  // the connection comes back twice: the same entry fails the second and the third time
+  for (const n of [2, 3]) {
+    await page.evaluate(() => dispatchEvent(new Event('online')));
+    await expect.poll(() => s.marks.failed).toBe(n);
+  }
+  // the other mark was not held up for ever
+  await expect.poll(() => stored(s)).toEqual(['green:The steps that make it happen']);
+  await expect(panel.getByTestId('mark-state')).toHaveText('Not saved');
+  const card = panel.locator('li', { hasText: 'Use a mark' });
+  await expect(card).toContainText('The server could not take this change');
+  await expect(card.getByRole('button', { name: 'Try again' })).toBeVisible();
+  await card.getByRole('button', { name: 'Discard' }).click();
+  await expect(panel.getByTestId('mark-state')).toHaveText('Saved');
+  expect(s.marks.failed).toBe(3);
+});
+
+test('words typed when the page is hidden go into the queue at once', async ({ page }) => {
+  const s = await open(page);
+  s.marks.down = true;
+  const panel = await notes(page);
+  await panel.getByLabel('Note on this page').fill('The last words typed');
+  // typed a moment ago, not sent yet: the draft is already kept, in a place that needs no waiting
+  expect(await page.evaluate((k) => localStorage.getItem(k), DRAFT)).toContain('The last words typed');
+  await page.evaluate(() => dispatchEvent(new Event('pagehide')));
+  await expect.poll(() => queued(page).then((q) => JSON.stringify(q))).toContain('The last words typed');
+  // the queue holds them, so the draft has done its work
+  await expect.poll(() => page.evaluate((k) => localStorage.getItem(k), DRAFT)).toBeNull();
+  expect(s.marks.list).toHaveLength(0);
+});
+
+test('words left only as a draft are put back on the next start', async ({ page }) => {
+  const s = await open(page);
+  await page.evaluate(
+    ([k, t]) => localStorage.setItem(k as string, JSON.stringify([{ k: `page:${t}`, target: t, mark: null, text: 'Typed just before closing' }])),
+    [DRAFT, TARGET],
+  );
+  await page.reload();
+  await expect(page.getByTestId('mark-star')).toBeVisible();
+  await expect.poll(() => stored(s)).toEqual(['page_note:Typed just before closing']);
+  await expect.poll(() => page.evaluate((k) => localStorage.getItem(k), DRAFT)).toBeNull();
+  const panel = await notes(page);
+  await expect(panel.getByLabel('Note on this page')).toHaveValue('Typed just before closing');
+});
+
+test('a change to a mark that was never saved can be seen and discarded', async ({ page }) => {
+  await open(page);
+  // what a crash between the create and its follow-up could have left: a change with a local id and no create
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) => {
+        const open = indexedDB.open('flynn-marks');
+        open.onsuccess = () => {
+          const tx = open.result.transaction('queue', 'readwrite');
+          tx.objectStore('queue').put({ n: 1_800_000_000_000.5, key: 'portal-mark-ghost', op: 'update', id: 'local-ghost', set: { style: 'green' }, state: 'waiting', why: null });
+          tx.oncomplete = () => resolve();
+        };
+      }),
+  );
+  await page.reload();
+  const panel = await notes(page);
+  await expect(panel.getByTestId('mark-state')).toHaveText('Not saved');
+  const apart = panel.getByTestId('mark-apart');
+  await expect(apart).toContainText('never saved');
+  await apart.getByRole('button', { name: 'Discard' }).click();
+  await expect(panel.getByTestId('mark-state')).toHaveText('Saved');
+  await expect.poll(() => queued(page)).toEqual([]);
+});
+
+test('two tabs send a waiting change once', async ({ page }) => {
+  const s = await open(page);
+  s.marks.down = true;
+  await mark(page, 'Use a mark', 'Yellow highlight');
+  await expect.poll(() => queued(page).then((q) => q.length)).toBe(1);
+  const other = await page.context().newPage();
+  await mockApi(other, s);
+  await other.goto('/help?p=item-kind/demo_marks');
+  await expect(other.getByTestId('help-body').locator('.mk.y')).toHaveText('Use a mark');
+  s.marks.down = false;
+  await Promise.all([page, other].map((p) => p.evaluate(() => dispatchEvent(new Event('online')))));
+  await expect.poll(() => s.marks.list.length).toBe(1);
+  await page.waitForTimeout(800);
+  // one request, not one from each tab
+  expect(s.marks.sent).toBe(1);
+  await other.close();
+});
+
+test('Undo in one tab wins over a delete another tab loaded', async ({ page }) => {
+  const s = await open(page, (st) => {
+    markRow(st, { target: TARGET, style: 'yellow', quote: 'Use a mark' });
+  });
+  await select(page, 'Use a mark');
+  await bar(page).getByRole('button', { name: 'Remove mark' }).click();
+  await expect.poll(() => queued(page).then((q) => q.length)).toBe(1);
+  const other = await page.context().newPage();
+  await mockApi(other, s);
+  await other.goto('/help?p=item-kind/demo_marks');
+  await expect(other.getByTestId('mark-star')).toBeVisible();
+  await expect(other.getByTestId('help-body').locator('.mk')).toHaveCount(0);
+  await page.getByTestId('mark-undo').getByRole('button', { name: 'Undo' }).click();
+  // the other tab's turn comes (6 s), reads the disk, and finds nothing to delete
+  await expect.poll(() => other.getByTestId('help-body').locator('.mk.y').count(), { timeout: 15_000 }).toBe(1);
+  expect(s.marks.list).toHaveLength(1);
+  expect(s.marks.sent).toBe(0);
+  await other.close();
+});
+
+test('a delete whose plan the server lost is planned again', async ({ page }) => {
+  const s = await open(page, (st) => {
+    markRow(st, { target: TARGET, style: 'green', quote: 'Use a mark' });
+  });
+  s.marks.expire = 1;
+  await select(page, 'Use a mark');
+  await bar(page).getByRole('button', { name: 'Remove mark' }).click();
+  await expect.poll(() => s.marks.list.length, { timeout: 15_000 }).toBe(0);
+  expect(s.marks.expire).toBe(0);
+  await expect(page.getByTestId('mark-state')).toHaveText('Saved');
+});
+
+test('with several places, words around it must clearly favour one, or it needs a look', async ({ page }) => {
+  await open(page, (st) => {
+    // five letters of lead only: the second place is nearly as good
+    markRow(st, { target: TARGET, style: 'blue', quote: 'The same words sit here', before: '', after: ', after a door.', section: 'Why' });
+  });
+  await expect(body(page).locator('.mk')).toHaveCount(0);
+  const panel = await notes(page);
+  await expect(panel.getByTestId('mark-lost')).toContainText('more than once');
+});
+
+test('two marks on the same words: Change and Remove act on the newest', async ({ page }) => {
+  const s = await open(page, (st) => {
+    markRow(st, { target: TARGET, style: 'yellow', quote: 'Use a mark' });
+    markRow(st, { target: TARGET, style: 'green', quote: 'Use a mark' });
+  });
+  await select(page, 'Use a mark');
+  await expect(bar(page).getByRole('button', { name: 'Green highlight' })).toHaveAttribute('aria-pressed', 'true');
+  await bar(page).getByRole('button', { name: 'Blue highlight' }).click();
+  await expect.poll(() => s.marks.list.map((m) => m.style)).toEqual(['yellow', 'blue']);
+});
+
+test('before and after are never cut through a surrogate pair', async ({ page }) => {
+  const base = newState();
+  const wide = {
+    kind: 'item-kind',
+    slug: 'demo_wide',
+    id: 'demo_wide',
+    summary: 'A synthetic page with emoji',
+    stub: false,
+    body: `# demo_wide\n\nx${'\u{1F600}'.repeat(70)} target words here ${'\u{1F600}'.repeat(70)}y\n`,
+  };
+  const s = await openShell(page, '/help?p=item-kind/demo_wide', { gem: [...base.gem, wide], marks: base.marks });
+  await expect(page.getByTestId('mark-star')).toBeVisible();
+  await mark(page, 'target words', 'Yellow highlight');
+  await expect.poll(() => s.marks.list.length).toBe(1);
+  const row = s.marks.list[0]!;
+  for (const text of [row.before ?? '', row.after ?? '']) expect(/\p{Surrogate}/u.test(text)).toBe(false);
+  expect(row.before!.length).toBeGreaterThan(100);
+});
+
+test('after the bar is used by keyboard the cursor goes back to the page, and Undo can be reached', async ({ page }) => {
+  await open(page, (st) => {
+    markRow(st, { target: TARGET, style: 'yellow', quote: 'Use a mark' });
+  });
+  await select(page, 'Use a mark');
+  await expect(bar(page)).toBeVisible();
+  await page.keyboard.press('Alt+KeyM');
+  await page.keyboard.press('Escape');
+  await expect(bar(page)).toHaveCount(0);
+  await expect(body(page)).toBeFocused();
+  // a Remove made with the keyboard hands the cursor to Undo, which stays while it has it
+  await select(page, 'Use a mark');
+  await expect(bar(page)).toBeVisible();
+  await page.keyboard.press('Alt+KeyM');
+  await bar(page).getByRole('button', { name: 'Remove mark' }).focus();
+  await page.keyboard.press('Enter');
+  const undo = page.getByTestId('mark-undo').getByRole('button', { name: 'Undo' });
+  await expect(undo).toBeFocused();
+  await page.waitForTimeout(7000);
+  await expect(undo).toBeVisible();
+  await page.keyboard.press('Enter');
+  await expect(body(page).locator('.mk.y')).toHaveText('Use a mark');
 });

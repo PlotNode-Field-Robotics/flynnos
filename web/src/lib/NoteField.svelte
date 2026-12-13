@@ -3,7 +3,7 @@
   // stops, and when they leave the box. Never lost: the box keeps the words
   // typed until the send has gone into the queue.
   import { onDestroy, onMount } from 'svelte';
-  import { typer } from './marks.svelte';
+  import { typer, type Who } from './marks.svelte';
 
   let {
     value,
@@ -12,20 +12,23 @@
     focus = false,
     oncommit,
     onleave,
+    who,
   }: {
     value: string;
     label: string;
     placeholder?: string;
     /** Put the cursor in the box when it appears. */
     focus?: boolean;
-    oncommit: (text: string) => void;
+    oncommit: (text: string) => void | Promise<void>;
     onleave?: () => void;
+    /** Whose words these are: they are kept as a draft until the queue holds them. */
+    who?: () => Who;
   } = $props();
 
   let el = $state<HTMLTextAreaElement | null>(null);
   /** What is typed while the box has the cursor; the stored words otherwise. */
   let draft = $state<string | null>(null);
-  const send = typer((t) => oncommit(t));
+  const send = typer((t) => oncommit(t), () => who?.());
 
   /** Tall enough for its words, up to a limit. */
   function fit() {
@@ -47,7 +50,7 @@
     }, 120);
     return () => clearTimeout(t);
   });
-  onDestroy(() => send.flush());
+  onDestroy(() => send.dispose());
 </script>
 
 <textarea
