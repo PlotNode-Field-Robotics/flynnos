@@ -387,3 +387,61 @@ fn a_section_asked_for_says_where_each_mark_sits() {
     let sec = &part["items"][0]["flynn_marks"]["marks"][0]["section"];
     assert!(sec.as_str().is_some_and(|s| !s.is_empty()), "{part}");
 }
+
+/// What the terminal reader asks (FT-717): the page with `fields:["id"]` and
+/// the favourites of the list, over a door that allows `get` only. Reading
+/// writes nothing: the ledger head does not move.
+#[test]
+fn the_terminal_reads_through_get_alone_and_writes_nothing() {
+    let core = rig();
+    flynn(
+        &core,
+        json!({"target": "gem:item-kind/bug", "style": "star"}),
+        "k-m-0001",
+    );
+    flynn(
+        &core,
+        json!({"target": "gem:status/bug.fixing", "style": "star"}),
+        "k-m-0002",
+    );
+    flynn(
+        &core,
+        json!({"target": "gem:item-kind/task", "style": "page_note", "note": "Synthetic."}),
+        "k-m-0003",
+    );
+    // a star on a page that is gone is not listed
+    flynn(
+        &core,
+        json!({"target": "gem:item-kind/no-such-page", "style": "star"}),
+        "k-m-0004",
+    );
+    let narrow = core
+        .for_client(core.cfg.clone())
+        .with_door_allow(Some(AllowSpec::parse("get", None).unwrap()));
+    let who = common::agent("gem-reader");
+    let head = core.store.head();
+    let (v, err) = read(
+        &narrow,
+        &who,
+        json!({"ids": ["@gem/item-kind/task"], "fields": ["id"], "max_bytes": 200_000}),
+    );
+    assert!(!err, "{v}");
+    let it = &v["items"][0];
+    assert_eq!(it["fields"], json!({"id": "task"}));
+    assert_eq!(it["flynn_marks"]["marks"][0]["note"], "Synthetic.");
+    let (v, err) = read(
+        &narrow,
+        &who,
+        json!({"ids": ["@gem"], "fields": ["favourites"]}),
+    );
+    assert!(!err, "{v}");
+    // both stars lead to the one page; the missing page is left out
+    assert_eq!(
+        v["items"][0]["fields"],
+        json!({"favourites": ["item-kind/bug"]})
+    );
+    // a list asked without `favourites` is as before
+    let (v, _) = read(&narrow, &who, json!({"ids": ["@gem"], "fields": ["count"]}));
+    assert!(v["items"][0]["fields"].get("favourites").is_none());
+    assert_eq!(core.store.head(), head, "a read wrote to the ledger");
+}

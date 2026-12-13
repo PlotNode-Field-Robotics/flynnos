@@ -13,6 +13,7 @@
 //! The short name `gem` is the same program started under that name
 //! ([`invoked_as_gem`]).
 
+use crate::gem_notes::{self, Fetch, NoNotes, Note, NotesSource, PageNotes};
 use crate::gem_render::{
     self as render, Anchor, INDENT, Line, SECTIONS, Style, clean, inline, section_of_kind, wrap,
 };
@@ -272,11 +273,111 @@ fn trim_blank(lines: &mut Vec<Line>) {
     }
 }
 
-/// The place at the end of a page for the reader's own notes (GEM 11). Nothing
-/// is shown today. When marks exist, their lines come from here, and nowhere
-/// else needs to change.
-fn notes(_page: &Page) -> Vec<Line> {
-    Vec::new()
+/// The line when the service was there and did not answer in time.
+const NOTES_DOWN: &str = "Your notes could not be read (FlynnOS did not answer)";
+
+/// One piece of Flynn's text, wrapped under the manual's indent. Every word
+/// goes through [`clean`] first.
+fn notes_text(text: &str, pad: &str, width: usize, out: &mut Vec<Line>) {
+    for para in clean(text).split('\n') {
+        for l in wrap(para, pad, pad, width) {
+            out.push(Line::new(Style::Plain, l));
+        }
+    }
+}
+
+fn quoted(words: &str) -> String {
+    let w: String = clean(words)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut short: String = w.chars().take(120).collect();
+    if w.chars().count() > 120 {
+        short.push('…');
+    }
+    format!("\"{short}\"")
+}
+
+fn capital(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
+        .unwrap_or_default()
+}
+
+/// The end of a page: his notes (the approved form: `On "words":` and then
+/// the note), highlights without a note listed briefly, or one quiet line when
+/// the service did not answer. Nothing when there is nothing to say.
+fn notes_lines(got: Fetch<PageNotes>, width: usize) -> Vec<Line> {
+    let pad = " ".repeat(INDENT);
+    let n = match got {
+        Fetch::Got(n) => n,
+        Fetch::Quiet => return Vec::new(),
+        Fetch::Down => return vec![Line::new(Style::Plain, NOTES_DOWN)],
+    };
+    if n.notes.is_empty() && !n.favourite && n.left_out == 0 {
+        return Vec::new();
+    }
+    let mut lines = vec![Line::new(Style::Head, "YOUR NOTES")];
+    let mut first = true;
+    let mut gap = |lines: &mut Vec<Line>| {
+        if !std::mem::take(&mut first) {
+            lines.push(Line::blank());
+        }
+    };
+    if n.favourite {
+        gap(&mut lines);
+        notes_text(
+            "You marked this page as a favourite.",
+            &pad,
+            width,
+            &mut lines,
+        );
+    }
+    let (with_note, plain): (Vec<&Note>, Vec<&Note>) =
+        n.notes.iter().partition(|m| !m.note.trim().is_empty());
+    for m in with_note {
+        gap(&mut lines);
+        let missing = if m.place.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", clean(&m.place))
+        };
+        let head = if m.words.trim().is_empty() {
+            "On the whole page:".to_string()
+        } else {
+            format!("On {}{missing}:", quoted(&m.words))
+        };
+        notes_text(&head, &pad, width, &mut lines);
+        notes_text(&m.note, &pad, width, &mut lines);
+    }
+    if !plain.is_empty() {
+        gap(&mut lines);
+        for m in plain {
+            let missing = if m.place.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", clean(&m.place))
+            };
+            let how = capital(&clean(&m.how));
+            notes_text(
+                &format!("{how}: {}{missing}", quoted(&m.words)),
+                &pad,
+                width,
+                &mut lines,
+            );
+        }
+    }
+    if n.left_out > 0 {
+        gap(&mut lines);
+        notes_text(
+            &format!("{} more not shown here (too many to list).", n.left_out),
+            &pad,
+            width,
+            &mut lines,
+        );
+    }
+    lines
 }
 
 // ---------------------------------------------------------------- the pages
@@ -434,7 +535,8 @@ struct Drawn {
     anchors: Vec<Anchor>,
 }
 
-fn draw_page(p: &Page, width: usize) -> Drawn {
+/// `tail` is the end of the page: his notes, when there are any.
+fn draw_page(p: &Page, width: usize, tail: Vec<Line>) -> Drawn {
     let body = render::render(&p.body, width, &p.kind);
     let mut lines = vec![
         bar(
@@ -483,7 +585,7 @@ fn draw_page(p: &Page, width: usize) -> Drawn {
             ..a.clone()
         })
         .collect();
-    let mut tail = notes(p);
+    let mut tail = tail;
     if !tail.is_empty() {
         lines.push(Line::blank());
         lines.append(&mut tail);
@@ -505,9 +607,10 @@ fn label_upper(p: &Page) -> String {
 
 /// A page, opened at a part when one is named. `thing` is what was asked for:
 /// a page, or a section of a page.
-fn show(thing: &'static Page, part: Option<&Anchor>, width: usize) -> Doc {
+fn show(thing: &'static Page, part: Option<&Anchor>, width: usize, src: &dyn NotesSource) -> Doc {
     let home = home_of(thing);
-    let drawn = draw_page(home, width);
+    // asked once, after the page is found, never for a list or a wrong name
+    let drawn = draw_page(home, width, notes_lines(src.page(home), width));
     let mut start = 0;
     if let Some(a) = part {
         start = drawn
@@ -550,7 +653,7 @@ const ART: &[&str] = &[
 /// Where the diamond ends and the letters begin.
 const ART_SPLIT: usize = 24;
 
-fn front_page(t: &Term) -> Doc {
+fn front_page(t: &Term, src: &dyn NotesSource) -> Doc {
     let mut lines = vec![Line::blank()];
     let art_width = ART.iter().map(|l| l.chars().count()).max().unwrap_or(0);
     if t.width >= art_width {
@@ -605,6 +708,25 @@ fn front_page(t: &Term) -> Doc {
         }
     }
     lines.push(Line::blank());
+    match src.favourites() {
+        Fetch::Got(list) if !list.is_empty() => {
+            let names: Vec<String> = list
+                .iter()
+                .map(|p| clean(&p.id).replace('_', " "))
+                .collect();
+            let head = "  Favourites  ";
+            let hang = " ".repeat(head.chars().count());
+            for l in wrap(&names.join(" · "), head, &hang, t.width) {
+                lines.push(Line::new(Style::Plain, l));
+            }
+            lines.push(Line::blank());
+        }
+        Fetch::Down => {
+            lines.push(Line::new(Style::Plain, format!("  {NOTES_DOWN}")));
+            lines.push(Line::blank());
+        }
+        _ => {}
+    }
     let ex = [
         ("bug", "read a page"),
         ("bug fixing", "jump to one part of it"),
@@ -934,7 +1056,12 @@ fn choices(list: &[&Page]) -> String {
 }
 
 /// Which page, and which part, `args` mean.
-fn resolve(args: &[String], width: usize, prog: &str) -> Result<Doc, Failure> {
+fn resolve(
+    args: &[String],
+    width: usize,
+    prog: &str,
+    src: &dyn NotesSource,
+) -> Result<Doc, Failure> {
     let mut ambiguous: Option<Vec<&'static Page>> = None;
     let mut bad_part: Option<(&'static Page, String, Vec<Anchor>)> = None;
     // the longest name first: `flynnosd owner show` is one name, `bug fixing`
@@ -954,7 +1081,7 @@ fn resolve(args: &[String], width: usize, prog: &str) -> Result<Doc, Failure> {
                     ok.push((p, None));
                     continue;
                 }
-                let drawn = draw_page(home_of(p), width);
+                let drawn = draw_page(home_of(p), width, Vec::new());
                 let hits = parts_matching(&drawn.anchors, &part);
                 match hits.as_slice() {
                     [one] => ok.push((p, Some((*one).clone()))),
@@ -977,7 +1104,7 @@ fn resolve(args: &[String], width: usize, prog: &str) -> Result<Doc, Failure> {
             match ok.as_slice() {
                 [] => {}
                 [(p, a)] => {
-                    let mut doc = show(p, a.as_ref(), width);
+                    let mut doc = show(p, a.as_ref(), width, src);
                     let mut bits = Vec::new();
                     if !named_exactly(p, &name) {
                         let h = home_of(p);
@@ -1040,8 +1167,13 @@ fn resolve(args: &[String], width: usize, prog: &str) -> Result<Doc, Failure> {
 
 /// What a command line shows.
 pub fn execute(args: &[String], t: &Term) -> Result<Doc, Failure> {
+    execute_with(args, t, &NoNotes)
+}
+
+/// [`execute`], with a source for Flynn's notes (the real door in `run`).
+pub fn execute_with(args: &[String], t: &Term, src: &dyn NotesSource) -> Result<Doc, Failure> {
     match args {
-        [] => Ok(front_page(t)),
+        [] => Ok(front_page(t, src)),
         [a] if matches!(a.as_str(), "help" | "--help" | "-h") => {
             let mut lines = Vec::new();
             for l in usage(&t.prog).lines() {
@@ -1060,7 +1192,7 @@ pub fn execute(args: &[String], t: &Term) -> Result<Doc, Failure> {
         ),
         [a, rest @ ..] if a == "find" => find(rest, t),
         [a, rest @ ..] if a == "list" => list(rest, t),
-        _ => resolve(args, t.width, &t.prog),
+        _ => resolve(args, t.width, &t.prog, src),
     }
 }
 
@@ -1203,7 +1335,14 @@ pub fn deliver(doc: &Doc, t: &Term) -> std::io::Result<()> {
 /// `flynnos gem ...` and `gem ...`: returns the exit code.
 pub fn run(args: &[String]) -> u8 {
     let t = Term::detect();
-    match execute(args, &t) {
+    // the door exists only on a machine that has it (ARCADE); nowhere else
+    // anything is started
+    let door = gem_notes::Door::system();
+    let src: &dyn NotesSource = match &door {
+        Some(d) => d,
+        None => &NoNotes,
+    };
+    match execute_with(args, &t, src) {
         Ok(doc) => {
             if let Some(n) = &doc.note {
                 eprintln!("{}: {}", t.prog, clean(n));

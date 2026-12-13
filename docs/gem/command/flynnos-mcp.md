@@ -232,6 +232,19 @@ When a client starts the service for you, it passes this value on. A short time 
 flynnos-mcp --data /var/lib/flynnos/disc.seg --agent desk-a --hub-idle 300
 ```
 
+### --join
+<!-- gem: cli/flynnos-mcp --join | af978319b1838e75 -->
+
+Use: `--join` | only join a ledger service that is already running; never start one
+
+For a client that must never be the one to start the shared ledger service. It needs `--data` and cannot be used with `--hub`, `--http` or `--shortcut`.
+
+It looks for the running service for a moment. If none answers, it says so in one line and exits with a failure. It creates no run folder, lock or log file, and it does not start anything. When the app closes its input, it exits. `gem` uses it to read Flynn's notes.
+
+```
+flynnos-mcp --data /var/lib/flynnos/disc.seg --read-only true --allow-tools get --join
+```
+
 ### --blobs
 <!-- gem: cli/flynnos-mcp --blobs | f8c5efe0ab66be3c -->
 

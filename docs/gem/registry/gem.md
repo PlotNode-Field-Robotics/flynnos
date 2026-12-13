@@ -2,7 +2,7 @@
 id: @gem
 kind: registry
 summary: The list of every GEM page and section this FlynnOS has
-spec_hash: 6afce6e1b0225b16
+spec_hash: 86716714525b90cd
 ---
 
 # @gem
@@ -12,6 +12,8 @@ The list of every manual page (GEM) this FlynnOS knows, so you can find the one 
 ## What comes back
 
 `get {"ids":["@gem"]}` gives `count`, `sections` (how many rows are sections), `stubs` (placeholders not yet written), `kinds` (a count per kind), `pages` and `next`. Each row has `kind`, `slug`, `id`, `summary` and `stub`. A section is a small part written inside a bigger page, such as one status; its row has `part_of`, the page it sits in.
+
+Ask for `fields: ["favourites"]` and the answer is only `favourites`: the pages Flynn starred, each as `kind/slug`, sorted. It is what the terminal reader uses for its front page, and it needs only `get`.
 
 The list is large. A call with a small `max_bytes` may come back `truncated`: raise it, for example to 200000. It needs only read access.
 
