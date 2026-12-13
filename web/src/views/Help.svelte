@@ -373,7 +373,7 @@
   {#if split || !open}
     <div class="list" id="gem-list" data-gem-list>
       <div class="head">
-        <h1 class="sr">GEM</h1>
+        {#if !split || open}<h1 class="sr">GEM</h1>{/if}
         <div class="filter">
           <Icon name="search" />
           <input

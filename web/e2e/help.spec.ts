@@ -151,7 +151,9 @@ test('on a phone it is the list, then the page, then back', async ({ page }) => 
   await expect(page.getByTestId('help-body').getByRole('heading', { name: 'gone' })).toBeInViewport();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await page.goBack();
-  await expect(page.getByRole('link', { name: /Demo thing/ })).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Demo thing A synthetic record' })).toBeVisible();
+  // and the page is among the ones opened last, above the list
+  await expect(page.getByRole('link', { name: 'Demo thing Records' })).toBeVisible();
 });
 
 test('each part of a page is in a box of its own, with a dot before a status', async ({ page }) => {
