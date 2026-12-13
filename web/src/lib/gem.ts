@@ -10,6 +10,8 @@ export interface GemRow {
   id: string;
   summary: string;
   stub: boolean;
+  /** kind/name of the bigger page this is a part of. */
+  part_of?: string;
 }
 
 export interface GemList {
@@ -19,6 +21,8 @@ export interface GemList {
 
 export interface GemPage extends GemRow {
   body: string;
+  /** The parts of this page that are about a thing of their own, in order. */
+  sections?: { page: string; title: string }[];
   truncated: boolean;
 }
 
@@ -50,13 +54,4 @@ export function filterRows(rows: GemRow[], text: string): GemRow[] {
     const hay = `${r.kind} ${r.slug} ${r.summary}`.toLowerCase();
     return words.every((w) => hay.includes(w));
   });
-}
-
-/** Rows grouped by kind, kinds and rows in name order. */
-export function groupByKind(rows: GemRow[]): { kind: string; rows: GemRow[] }[] {
-  const by = new Map<string, GemRow[]>();
-  for (const r of rows) by.set(r.kind, [...(by.get(r.kind) ?? []), r]);
-  return [...by.entries()]
-    .sort((a, b) => a[0].localeCompare(b[0]))
-    .map(([kind, rs]) => ({ kind, rows: rs.sort((a, b) => a.slug.localeCompare(b.slug)) }));
 }

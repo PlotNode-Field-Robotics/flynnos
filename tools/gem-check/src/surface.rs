@@ -515,7 +515,7 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
     (
         "help",
         "/help",
-        "Help: the GEM help pages in a list grouped by kind with a filter, and one page read as Markdown, read only",
+        "GEM: the manual pages in a list that folds by section, the open page beside it, and its headings to jump to, read only",
     ),
     (
         "item",

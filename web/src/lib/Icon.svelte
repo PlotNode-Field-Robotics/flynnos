@@ -32,6 +32,8 @@
     forward: 'M5 12h14m-6-6 6 6-6 6',
     // a pointer: Claude has put a page on this tab ("Show me")
     follow: 'M5 3l13 7.5-5.5 1.5L10 18zM12.5 12l5 5',
+    chevron: 'M9 6l6 6-6 6',
+    panel: 'M4 5h16v14H4zM15 5v14',
     dot: 'M12 12h.01',
   };
 </script>
