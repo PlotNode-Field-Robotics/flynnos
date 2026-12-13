@@ -2,7 +2,9 @@
 
 use gem_check::pages::{Page, TODO_MARK};
 use gem_check::surface::Item;
-use gem_check::{Base, Report, audit, check_pr, seed, stamp, stamp_stale, surface};
+use gem_check::{
+    Base, Report, audit, check_pr, mark_checked, quality, stamp, stamp_stale, surface,
+};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -36,14 +38,70 @@ fn base_of(root: &Path, items: &[Item]) -> Base {
     }
 }
 
-fn write_text(root: &Path, it: &Item, from: &str, to: &str) {
-    let p = root.join(it.path());
-    let t = std::fs::read_to_string(&p).unwrap().replace(from, to);
-    std::fs::write(p, t).unwrap();
+fn page_of(it: &Item, summary: &str, body: &str) -> String {
+    format!(
+        "---\nid: {}\nkind: {}\nsummary: {summary}\nspec_hash: {}\n---\n{body}",
+        it.id,
+        it.kind,
+        it.spec_hash()
+    )
 }
 
+/// An unfinished page, as they were written before today's rules.
+fn stub(it: &Item) -> String {
+    page_of(
+        it,
+        &it.summary,
+        &format!("\n# {}\n\n{TODO_MARK}: a line.\n", it.id),
+    )
+}
+
+/// A stub for every thing without a page.
+fn seed(root: &Path, its: &[Item]) {
+    for it in its {
+        let p = root.join(it.path());
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        if !p.exists() {
+            std::fs::write(p, stub(it)).unwrap();
+        }
+    }
+}
+
+/// The outline of `it` with every open spot filled in.
+fn filled(it: &Item) -> String {
+    let name = surface::slug(&it.id);
+    let mut s = quality::outline(it)
+        .replace(
+            "TODO: write: what it is or does, in one or two plain sentences.",
+            "Zebras read this offline, and after a restart.\n\nChanges: nothing, it only looks",
+        )
+        .replace(
+            "TODO: write: links, like [task](../item-kind/task.md)",
+            &format!("[this](../{}/{name}.md)", it.kind),
+        );
+    while let Some(i) = s.find("TODO: write: an example with ") {
+        s.replace_range(i..i + "TODO: write: an example with ".len(), "");
+    }
+    s.replace(TODO_MARK, "Some words")
+}
+
+/// The same as a page of its own.
+fn good(it: &Item) -> String {
+    let body: String = filled(it)
+        .split_inclusive('\n')
+        .filter(|l| !l.starts_with("<!-- gem:"))
+        .collect();
+    page_of(it, "Something zebras look at", &body)
+}
+
+fn check(root: &Path, rel: &str) {
+    mark_checked(root, rel, "a tester").unwrap();
+}
+
+/// Gives `it` a good page that a second reader has checked.
 fn written(root: &Path, it: &Item) {
-    write_text(root, it, TODO_MARK, "Written");
+    std::fs::write(root.join(it.path()), good(it)).unwrap();
+    check(root, &it.path());
 }
 
 fn texts(r: &Report) -> String {
@@ -89,11 +147,7 @@ fn the_surface_covers_every_kind_with_unique_paths() {
 fn seed_then_audit_finds_only_stubs_and_orphans_are_caught() {
     let root = scratch("seed");
     let its = items();
-    assert_eq!(seed(&root, &its).unwrap().len(), its.len());
-    assert!(
-        seed(&root, &its).unwrap().is_empty(),
-        "seed never overwrites"
-    );
+    seed(&root, &its);
     let a = audit(&root, &its);
     assert!(!a.failed());
     assert_eq!(a.todo_total(), its.len());
@@ -108,7 +162,7 @@ fn seed_then_audit_finds_only_stubs_and_orphans_are_caught() {
 fn pr_ignores_old_debt_but_fails_new_things_without_a_written_page() {
     let root = scratch("pr");
     let its = items();
-    seed(&root, &its).unwrap();
+    seed(&root, &its);
     let base = base_of(&root, &its);
     let r = check_pr(&root, &its, &base);
     assert!(r.problems.is_empty() && r.touched == 0, "{r:?}");
@@ -123,7 +177,7 @@ fn pr_ignores_old_debt_but_fails_new_things_without_a_written_page() {
         "{r:?}"
     );
     // only a stub
-    seed(&root, &its[..1]).unwrap();
+    seed(&root, &its[..1]);
     assert!(texts(&check_pr(&root, &its, &b2)).contains("still a stub"));
     // written
     written(&root, &its[0]);
@@ -135,7 +189,7 @@ fn pr_ignores_old_debt_but_fails_new_things_without_a_written_page() {
 fn every_item_needs_a_present_matching_page_with_the_current_hash() {
     let root = scratch("every");
     let its = items();
-    seed(&root, &its).unwrap();
+    seed(&root, &its);
     let base = base_of(&root, &its);
     // delete an untouched thing's page
     let p = root.join(its[3].path());
@@ -162,7 +216,7 @@ fn every_item_needs_a_present_matching_page_with_the_current_hash() {
 fn a_changed_thing_needs_new_text_unless_it_says_why_once() {
     let root = scratch("changed");
     let its = items();
-    seed(&root, &its).unwrap();
+    seed(&root, &its);
     let it = &its[1];
     written(&root, it);
     let base = changed_base(&root, &its, it);
@@ -173,7 +227,8 @@ fn a_changed_thing_needs_new_text_unless_it_says_why_once() {
     let r = check_pr(&root, &its, &b);
     assert!(texts(&r).contains("page text did not"), "{r:?}");
 
-    // stamping with a reason records it and `pr` passes, printing it
+    // stamping with a reason records it and `pr` passes, printing it, once
+    // the second reader agrees
     let mut base_text = Page::parse(&b.pages[&it.path()]).unwrap();
     base_text.spec_hash = "0000000000000000".into();
     assert!(
@@ -183,6 +238,8 @@ fn a_changed_thing_needs_new_text_unless_it_says_why_once() {
     );
     assert!(stamp(&root, it, Some(&base_text), Some("  ")).is_err());
     stamp(&root, it, Some(&base_text), Some("a typo fix in code only")).unwrap();
+    assert!(texts(&check_pr(&root, &its, &b)).contains("no second AI has checked"));
+    check(&root, &it.path());
     let r = check_pr(&root, &its, &b);
     assert!(r.problems.is_empty(), "{r:?}");
     assert!(
@@ -200,7 +257,12 @@ fn a_changed_thing_needs_new_text_unless_it_says_why_once() {
     assert!(texts(&check_pr(&root, &its, &b2)).contains("page text did not"));
 
     // real text change: passes, and a later stamp drops the reason
-    write_text(&root, it, "Written", "Written, and now it says more");
+    edit(
+        &root.join(it.path()),
+        "Zebras read",
+        "Lions and zebras read",
+    );
+    check(&root, &it.path());
     assert!(check_pr(&root, &its, &b).problems.is_empty());
     stamp(&root, it, Some(&base_text), None).unwrap();
     assert!(
@@ -216,7 +278,7 @@ fn a_changed_thing_needs_new_text_unless_it_says_why_once() {
 fn a_changed_thing_with_a_stub_page_fails() {
     let root = scratch("stubchg");
     let its = items();
-    seed(&root, &its).unwrap();
+    seed(&root, &its);
     let base = changed_base(&root, &its, &its[1]);
     let r = check_pr(&root, &its, &base);
     assert!(texts(&r).contains("still a stub"), "{r:?}");
@@ -227,7 +289,7 @@ fn a_changed_thing_with_a_stub_page_fails() {
 fn an_empty_or_unreadable_base_is_an_error_once_gem_is_on_main() {
     let root = scratch("base");
     let its = items();
-    seed(&root, &its).unwrap();
+    seed(&root, &its);
     let empty = Base {
         pages: BTreeMap::new(),
         initialized: true,
@@ -251,7 +313,7 @@ fn an_empty_or_unreadable_base_is_an_error_once_gem_is_on_main() {
 fn crlf_pages_parse_like_lf_pages() {
     let root = scratch("crlf");
     let its = items();
-    seed(&root, &its).unwrap();
+    seed(&root, &its);
     let p = root.join(its[0].path());
     let t = std::fs::read_to_string(&p).unwrap();
     std::fs::write(&p, t.replace('\n', "\r\n")).unwrap();
@@ -267,7 +329,7 @@ fn crlf_pages_parse_like_lf_pages() {
 fn stamp_fixes_a_stale_hash_after_an_edit_and_refuses_a_stub() {
     let root = scratch("stamp");
     let its = items();
-    seed(&root, &its).unwrap();
+    seed(&root, &its);
     let it = &its[2];
     let p = root.join(it.path());
     let page = Page::parse(&std::fs::read_to_string(&p).unwrap()).unwrap();
@@ -285,7 +347,7 @@ fn stamp_fixes_a_stale_hash_after_an_edit_and_refuses_a_stub() {
 fn stamp_stale_restamps_one_kind_with_one_reason_and_skips_current_pages() {
     let root = scratch("stampkind");
     let its = items();
-    seed(&root, &its).unwrap();
+    seed(&root, &its);
     for it in &its {
         written(&root, it);
         stamp(&root, it, None, None).unwrap();
@@ -338,7 +400,7 @@ fn the_wake_kinds_list_orient_and_the_resources() {
 fn a_wake_item_with_no_page_or_a_stale_hash_is_flagged() {
     let root = scratch("wake");
     let its = wake_items();
-    seed(&root, &its).unwrap();
+    seed(&root, &its);
     let base = base_of(&root, &its);
     assert!(check_pr(&root, &its, &base).problems.is_empty());
     for it in &its {
@@ -367,6 +429,8 @@ fn a_wake_item_with_no_page_or_a_stale_hash_is_flagged() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+const BUG: &str = "docs/gem/item-kind/bug.md";
+
 /// `bug` and its statuses, written as one page with sections. Returns the
 /// root, the items, and the page's path.
 fn bug_page(tag: &str) -> (PathBuf, Vec<Item>, PathBuf) {
@@ -377,10 +441,7 @@ fn bug_page(tag: &str) -> (PathBuf, Vec<Item>, PathBuf) {
         .filter(|i| i.key() == "item-kind/bug" || i.id.starts_with("bug."))
         .collect();
     let bug = its.iter().find(|i| i.id == "bug").unwrap();
-    let mut text = format!(
-        "---\nid: bug\nkind: item-kind\nsummary: s\nspec_hash: {}\n---\n\n# bug\n\nText.\n\n## Statuses\n\n",
-        bug.spec_hash()
-    );
+    let mut text = good(bug) + "\n## Statuses\n\n";
     for s in its.iter().filter(|i| i.kind == "status") {
         text += &format!(
             "### {}\n{}\n\nWritten.\n\n",
@@ -391,6 +452,7 @@ fn bug_page(tag: &str) -> (PathBuf, Vec<Item>, PathBuf) {
     let p = root.join(bug.path());
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
     std::fs::write(&p, text).unwrap();
+    check(&root, BUG);
     (root, its, p)
 }
 
@@ -403,7 +465,7 @@ fn edit(p: &Path, from: &str, to: &str) {
 /// The base with the old layout: a stub page per thing.
 fn old_layout(tag: &str, its: &[Item]) -> Base {
     let old = scratch(tag);
-    seed(&old, its).unwrap();
+    seed(&old, its);
     let b = base_of(&old, its);
     std::fs::remove_dir_all(&old).unwrap();
     b
@@ -417,7 +479,6 @@ fn sections_answer_for_their_things_and_moving_them_in_passes() {
     assert!(!a.failed() && a.todo_total() == 0, "{}", a.markdown());
     let r = check_pr(&root, &its, &old_layout("secold", &its));
     assert!(r.problems.is_empty(), "{r:?}");
-    assert!(seed(&root, &its).unwrap().is_empty());
     std::fs::remove_dir_all(&root).unwrap();
 }
 
@@ -426,7 +487,6 @@ fn a_blank_status_cannot_move_into_a_page() {
     let (root, its, p) = bug_page("secstub");
     edit(&p, "Written.", "TODO: write this");
     let r = check_pr(&root, &its, &old_layout("secstubold", &its));
-    assert_eq!(r.problems.len(), 1, "{r:?}");
     assert!(texts(&r).contains("still a stub"));
     let a = audit(&root, &its);
     assert_eq!(a.todo.get("status"), Some(&1));
@@ -438,6 +498,7 @@ fn a_blank_status_cannot_move_into_a_page() {
 fn a_section_with_only_a_heading_fails() {
     let (root, its, p) = bug_page("secblank");
     edit(&p, "Written.", "");
+    check(&root, BUG);
     let r = check_pr(&root, &its, &old_layout("secblankold", &its));
     assert_eq!(r.problems.len(), 1, "{r:?}");
     assert!(texts(&r).contains("nothing under it"));
@@ -469,12 +530,14 @@ fn a_stale_section_fails_until_it_is_rewritten_and_stamped() {
     assert!(stamp(&root, it, tree.page(it), None).is_err());
     // a reason, once
     stamp(&root, it, tree.page(it), Some("same meaning")).unwrap();
+    check(&root, BUG);
     let r = check_pr(&root, &its, &base);
     assert!(r.problems.is_empty() && r.notes.len() == 1, "{r:?}");
     // or new text; the other sections and the page are left alone
     let before = std::fs::read_to_string(&p).unwrap();
     edit(&p, "### bug.fixing", "### bug.fixing now");
     stamp(&root, it, tree.page(it), None).unwrap();
+    check(&root, BUG);
     let after = std::fs::read_to_string(&p).unwrap();
     assert!(check_pr(&root, &its, &base).problems.is_empty());
     assert_eq!(before.lines().count(), after.lines().count());
@@ -504,7 +567,7 @@ fn a_section_in_the_wrong_place_missing_twice_or_unknown_fails() {
     // twice
     std::fs::create_dir_all(root.join("docs/gem/status")).unwrap();
     let own = its.iter().find(|i| i.id == "bug.new").unwrap();
-    std::fs::write(root.join(own.path()), gem_check::pages::stub(own)).unwrap();
+    std::fs::write(root.join(own.path()), stub(own)).unwrap();
     assert!(check().contains("written twice"));
     std::fs::remove_file(root.join(own.path())).unwrap();
     // a marker nobody can read
@@ -562,15 +625,232 @@ fn a_thing_with_its_own_page_cannot_hide_as_a_section() {
 fn a_page_that_only_holds_sections_is_checked_once_it_exists() {
     let root = scratch("host");
     let its = items();
-    seed(&root, &its).unwrap();
+    seed(&root, &its);
     let base = base_of(&root, &its);
     let host = gem_check::layout::hosts().remove(0);
     let p = root.join(host.path());
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-    std::fs::write(&p, gem_check::pages::stub(&host)).unwrap();
+    std::fs::write(&p, stub(&host)).unwrap();
     assert!(texts(&check_pr(&root, &its, &base)).contains("still a stub"));
-    edit(&p, TODO_MARK, "Written");
-    assert!(check_pr(&root, &its, &base).problems.is_empty());
+    written(&root, &host);
+    let r = check_pr(&root, &its, &base);
+    assert!(r.problems.is_empty(), "{r:?}");
     assert!(audit(&root, &its).orphans.is_empty());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Every kind of thing: the outline as printed fails, and filled in it passes.
+#[test]
+fn an_outline_fails_as_it_is_and_passes_when_filled_in() {
+    let all = surface::collect();
+    let hosts = gem_check::layout::hosts();
+    let names = quality::Names::new(&all);
+    for it in all.iter().chain(&hosts) {
+        let section = gem_check::layout::home(it).is_some();
+        for (body, bad) in [(quality::outline(it), true), (filled(it), false)] {
+            let (file, text) = if section {
+                let host = "---\nid: x\nkind: x\nsummary: x\nspec_hash: x\n---\n# x\n\nText.\n\n";
+                ("docs/gem/x/x.md".to_string(), format!("{host}{body}"))
+            } else {
+                (it.path(), page_of(it, "Something zebras look at", &body))
+            };
+            let tree = gem_check::pages::Tree::new(
+                &[(file, text.clone())]
+                    .into_iter()
+                    .collect::<BTreeMap<_, _>>(),
+            );
+            let found = &tree.found[&it.path()];
+            let page = found.page.as_ref().unwrap();
+            let v = quality::problems(it, found, page, &text, &names);
+            assert_eq!(!v.is_empty(), bad, "{}: {v:?}\n{text}", it.key());
+            if !bad {
+                // a second stamp changes nothing
+                assert_eq!(quality::with_fact(&page.body, it), page.body);
+            }
+        }
+    }
+}
+
+/// One good page, changed in one way each time, and what the check says.
+#[test]
+fn each_lazy_habit_is_named() {
+    let all = surface::collect();
+    let root = scratch("lazy");
+    let of = |key: &str| all.iter().find(|i| i.key() == key).unwrap();
+    for (key, from, to, want) in [
+        (
+            "plan-op/close",
+            "## When it fails",
+            "## Other",
+            "`## When it fails` is missing",
+        ),
+        (
+            "plan-op/close",
+            "Something zebras look at",
+            "The plan op close",
+            "the summary",
+        ),
+        (
+            "plan-op/close",
+            "Zebras read this offline, and after a restart.",
+            "This is the close op.",
+            "only repeats the name",
+        ),
+        (
+            "plan-op/close",
+            "```\nclose\n```",
+            "```\nopen\n```",
+            "no example uses `close`",
+        ),
+        (
+            "plan-op/close",
+            "```\nclose\n```",
+            "```\n{\"op\":\"close\"}\n{\"op\":\"shut\"}\n```",
+            "no change called `shut`",
+        ),
+        (
+            "plan-op/close",
+            "```\nclose\n```",
+            "```\n{\"op\":\"create\",\"kind\":\"bugg\"}\nclose\n```",
+            "no kind of record called `bugg`",
+        ),
+        (
+            "plan-op/close",
+            "[this](../plan-op/close.md)",
+            "nothing",
+            "needs a link",
+        ),
+        (
+            "plan-op/close",
+            "(../plan-op/close.md)",
+            "(../plan-op/shut.md)",
+            "leads nowhere",
+        ),
+        (
+            "plan-op/close",
+            "Zebras",
+            "Coming soon. Zebras",
+            "is not help",
+        ),
+        (
+            "plan-op/close",
+            "```\nclose\n```",
+            "```\nflynnosd grants frob close\n```",
+            "is not a command",
+        ),
+        (
+            "plan-op/close",
+            "```\nclose\n```",
+            "```\nflynnosd grants --frob close\n```",
+            "has no option `--frob`",
+        ),
+        (
+            "mcp-tool/find",
+            "Writes: nothing, it only reads",
+            "Writes: yes",
+            "is missing or old",
+        ),
+        (
+            "mcp-tool/find",
+            "- `queries`",
+            "- `things`",
+            "`queries` is not explained",
+        ),
+        ("web-screen/home", "offline", "away", "offline"),
+    ] {
+        let it = of(key);
+        let p = root.join(it.path());
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, good(it)).unwrap();
+        assert!(
+            gem_check::rules(&root, &all, key)
+                .iter()
+                .all(|x| x.key != key),
+            "{key}"
+        );
+        edit(&p, from, to);
+        let v = gem_check::rules(&root, &all, key);
+        let t: Vec<&str> = v.iter().map(|x| x.text.as_str()).collect();
+        assert!(t.join("\n").contains(want), "{want}: {t:?}");
+        std::fs::remove_file(&p).unwrap();
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_setting_that_does_not_exist_and_a_copied_page_are_caught() {
+    let all = surface::collect();
+    let names = quality::Names::new(&all);
+    let toml = |t: &str| names.unreal("settings", "flynnosd.log", &format!("```\n{t}\n```\n"));
+    assert!(toml("[log]\nlevel = \"info\"").is_empty());
+    assert!(toml("[log]\nlevell = \"info\"")[0].contains("no setting `flynnosd.log.levell`"));
+
+    let root = scratch("copy");
+    let its: Vec<Item> = all
+        .into_iter()
+        .filter(|i| i.kind == "plan-op")
+        .take(2)
+        .collect();
+    let long = "Zebras walk to the river at dawn, drink for a while, look around for lions, and then \
+        go back up the hill where the grass is long and nobody bothers them until the evening comes. ";
+    for it in &its {
+        let p = root.join(it.path());
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, good(it).replace("Zebras", &format!("{long}Zebras"))).unwrap();
+    }
+    let v = gem_check::rules(&root, &its, &its[0].key());
+    assert!(
+        v.iter().any(|p| p.text.contains("nearly the same")),
+        "{v:?}"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn an_edit_needs_a_new_check_and_blanks_never_grow() {
+    let root = scratch("second");
+    let its = items();
+    for it in &its {
+        std::fs::create_dir_all(root.join(it.path()).parent().unwrap()).unwrap();
+        written(&root, it);
+    }
+    let base = base_of(&root, &its);
+    assert!(check_pr(&root, &its, &base).problems.is_empty());
+    let p = root.join(its[0].path());
+    // the thing did not change, its text did
+    edit(&p, "Zebras", "Lions");
+    let t = texts(&check_pr(&root, &its, &base));
+    assert!(t.contains("no second AI has checked"), "{t}");
+    check(&root, &its[0].path());
+    assert!(check_pr(&root, &its, &base).problems.is_empty());
+    assert!(mark_checked(&root, &its[0].path(), " ").is_err());
+    // a good page turned back into a stub
+    std::fs::write(&p, stub(&its[0])).unwrap();
+    let t = texts(&check_pr(&root, &its, &base));
+    assert!(
+        t.contains("may only go down") && t.contains("still a stub"),
+        "{t}"
+    );
+    assert!(mark_checked(&root, &its[0].path(), "x").is_err());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// The line the code fills in: put in by the stamp, kept true by the check,
+/// and never counted as new text.
+#[test]
+fn the_stamp_brings_the_codes_own_line_up_to_date() {
+    let root = scratch("fact");
+    let its = items();
+    seed(&root, &its);
+    let it = &its[0];
+    let fact = quality::fact(it).unwrap();
+    written(&root, it);
+    let p = root.join(it.path());
+    edit(&p, &fact, "Use: `something old`");
+    let old = Page::parse(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    assert!(stamp(&root, it, Some(&old), None).is_err(), "no new text");
+    stamp(&root, it, None, None).unwrap();
+    let t = std::fs::read_to_string(&p).unwrap();
+    assert!(t.contains(&fact) && !t.contains("something old"), "{t}");
     std::fs::remove_dir_all(&root).unwrap();
 }

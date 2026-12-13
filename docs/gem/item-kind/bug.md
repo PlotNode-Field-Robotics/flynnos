@@ -31,6 +31,12 @@ All ticket kinds share the fields `subject`* (one line, at most 80 characters; p
 
 Two things make a bug quick to fix: steps that make it happen again, and a way to say how bad it is. Other kinds do not need those, so a bug is its own kind.
 
+## See also
+
+- [task](../item-kind/task.md): a job to do
+- [build](../item-kind/build.md): something new to make
+- [close](../plan-op/close.md): how to finish a ticket
+
 ## Statuses
 
 `new` and `confirmed` are not started. `fixing` and `review` are work in progress. `waiting` has stopped. `fixed` and `wont_fix` are closed. FlynnOS does not insist on an order: a small bug can go straight from `new` to `fixed`.

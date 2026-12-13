@@ -1,5 +1,6 @@
-# The GEM checker and the lists it reads change only with Flynn's review
-# (docs/gem/README.md). Branch rules require a code-owner review on main.
+# The GEM checker and the lists it reads change only with Flynn's yes
+# (docs/gem/README.md). GitHub does not enforce it: the branch rules do not
+# require a code-owner review.
 /.github/CODEOWNERS @rafe-walker
 /tools/gem-check/ @rafe-walker
 /docs/gem/README.md @rafe-walker

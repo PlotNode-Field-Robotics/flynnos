@@ -15,6 +15,8 @@ pub struct Item {
     pub summary: String,
     /// The machine-readable spec the page's `spec_hash` covers.
     pub spec: String,
+    /// The names its page must explain: a kind's fields, a tool's arguments.
+    pub mentions: Vec<String>,
 }
 
 impl Item {
@@ -29,7 +31,13 @@ impl Item {
             id: id.into(),
             summary: one_line(&summary.into()),
             spec,
+            mentions: Vec::new(),
         }
+    }
+
+    fn mentioning(mut self, names: impl IntoIterator<Item = String>) -> Item {
+        self.mentions = names.into_iter().collect();
+        self
     }
 
     /// `kind/id`, how the tool names an item.
@@ -106,7 +114,14 @@ fn mcp_tools(v: &mut Vec<Item>) {
             t.write,
             t.always_load
         );
-        v.push(Item::new("mcp-tool", t.name, t.title, spec));
+        // `session` is on every tool and means the same everywhere
+        let args = t.schema["properties"]
+            .as_object()
+            .into_iter()
+            .flat_map(|p| p.keys().cloned())
+            .filter(|k| k != "session");
+        let args: Vec<String> = args.collect();
+        v.push(Item::new("mcp-tool", t.name, t.title, spec).mentioning(args));
     }
 }
 
@@ -250,12 +265,15 @@ fn kinds(v: &mut Vec<Item>, schema: &dyn Schema) {
                 f.description
             );
         }
-        v.push(Item::new(
-            "item-kind",
-            k.name.clone(),
-            format!("item kind `{}`", k.name),
-            spec,
-        ));
+        v.push(
+            Item::new(
+                "item-kind",
+                k.name.clone(),
+                format!("item kind `{}`", k.name),
+                spec,
+            )
+            .mentioning(k.fields.iter().map(|f| f.name.clone())),
+        );
     }
     for k in flynnos_tickets::kinds::KINDS {
         for (status, group) in k.statuses {
