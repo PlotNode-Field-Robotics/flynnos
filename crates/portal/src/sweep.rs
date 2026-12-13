@@ -1902,6 +1902,16 @@ impl<'a> Sweep<'a> {
             ));
             return;
         }
+        // the per-action pages were removed with the old app's GEM pages
+        // (FT-700): with no folder there is nothing to compare, not a page
+        // missing for every action
+        if !dir.is_dir() {
+            self.notes.push(format!(
+                "GEM action pages not checked: {} is not a folder",
+                dir.display()
+            ));
+            return;
+        }
         if !missing.is_empty() {
             let mut i = Issue {
                 kind: "gem-missing",

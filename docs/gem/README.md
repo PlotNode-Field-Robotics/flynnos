@@ -16,9 +16,10 @@ GEM is FlynnOS's help system (design: `docs/design/ui.md` section 6). This folde
 | `registry` | `get @...` registry | `flynnos_mcp::core::REGISTRIES`, `flynnos_tickets::REGISTRIES`, `flynnos_assets::REGISTRIES`, `flynnos_projects::REGISTRIES` (name and spec version) |
 | `item-kind`, `status`, `link-type` | item kind, each of its statuses, link type | `Schema::kinds()`, `flynnos_tickets::kinds::KINDS`, `flynnos_projects::kinds::STAGE_STATUSES` (and `waiting`), `Schema::link_types()` |
 | `cli` | `flynnosd` command and flag, `flynnos-mcp` flag | `flynnosd::cli::{COMMANDS, FLAGS}`, `flynnos_mcp::cli::FLAGS` (each with its help text) |
-| `ui-action`, `ui-screen`, `ui-lens` | UI action (with its keys), screen, lens | `flynnos_ui_core::Model` registry plus the installed lenses |
 | `config-key` | config key | `flynnosd::config::KEYS`, `flynnos_config::gem::KEYS`, `portal_live::config::{CONNECTOR_KEYS, TERMINAL_KEYS}` (each with type and default) |
 | `web-screen` | Portal web screen (an address in the app) | `gem_check::surface::WEB_SCREENS`, kept equal to the screen files in `web/src/screens` (one per screen) by a test |
+
+The old keyboard-driven terminal app (`flynnos-ui-core`, `flynnos-ui-tui`, `portal`) has no pages: the web Portal replaced it (F-056) and its UI action, screen and lens pages and the per-screen combined pages were removed (FT-700).
 
 A thing the code does not yet list anywhere (device plugins and their ops, `[ssh]`, `[[device]]`: design only in `docs/design/devices.md`) is not checked until its registry exists. When you add a registry-less thing, add it to a registry list with a unit test that keeps the list true to the parser, like the lists above.
 
@@ -39,15 +40,6 @@ ELI5, examples, the why.
 
 `spec_hash` is the first 16 hex digits of the SHA-256 of the thing's spec, written out explicitly (never a `Debug` dump). `text_unchanged: <reason>` is the optional one-time exception below. A page containing `TODO: write` is a stub.
 
-## Combined pages for people (F-042)
-
-The per-thing pages are for CI checks and agent lookups. For people, `cargo xtask gem-combine` builds one page per screen from the ui-action pages, with one fixed template, into `docs/gem/screens/<screen>.md` (`tickets`, `logs`, `gem`, and `ui` for the keys that work everywhere). They are committed (readable on GitHub), embedded in the ARCADE build like every page (the `flynnos-gem-pages` crate lists `docs/gem` at build time, nothing to regenerate), and `get @gem` serves them as kind `screens`.
-
-- **Do not edit them.** Edit the ui-action pages and run `cargo xtask gem-combine`; `cargo xtask gem-combine --check` and `gem-check pr` (so CI) fail when one is stale.
-- **Every `ui-action` page needs a `group:` line** in its front matter: one of `move`, `open`, `create`, `change`, `filter`, `questions`, `finish`, `global` (shown as Move, Open & read, Create, Change, Filter & views, Questions, Finish, Global, in that order on every screen). `gem-check` fails a page without one. The list is `flynnos_ui_core::gem::groups`, shared with the viewer, where a letter on a key page jumps to the group.
-- **Page shape:** title, one-line purpose and the count; jump links to the groups with their counts; a cheat-sheet table of the whole screen; the details of each group (key, name, what, example, why) with back-to-top links; a key legend. Inside a group the first key sorts a-z, then Shift, then Ctrl, then leader sequences (`space t`), then everything else (symbols, `enter`, arrows); next/previous pairs stay together. Output is deterministic: no dates, fixed order.
-- **What a page needs to read well:** the action page's first paragraph is "what", then `Example:` and `Why:` paragraphs.
-
 ## What the hash covers, and what it does not
 
 | thing | spec |
@@ -55,7 +47,6 @@ The per-thing pages are for CI checks and agent lookups. For people, `cargo xtas
 | MCP tool | name, title, description, input schema, annotations |
 | item kind | name, prefix, parents, every field (name, type, required, description) |
 | status, link type | kind and status with group; name, acyclic, description |
-| UI action, screen, lens | id, title, scope, keys, overrides, GEM id; a lens is the ids of everything it registers |
 | CLI command, flag, config key | synopsis or value plus its help text or type and default, written next to the list |
 | plan op (core), registry | name plus a hand-kept `spec_version` number |
 | plan op (plugin) | name, kinds, roles |
@@ -79,12 +70,11 @@ Honest limits:
 ## Your workflow
 
 1. Add or change the thing. `cargo run -p gem-check -- list` shows the pages you owe.
-2. `cargo run -p gem-check -- seed` writes stubs for new things. A new `ui-action` page also needs its `group:` line.
+2. `cargo run -p gem-check -- seed` writes stubs for new things.
 3. Write the page (replace the `TODO: write` line).
 4. `cargo run -p gem-check -- --stamp <kind/id>` rewrites the `spec_hash` to match the code. It refuses a stub and a page whose text equals `origin/main`'s (use `--text-unchanged "why"` if the change truly needs no doc change). Do this after editing the text, never instead of it.
    A spec change that touches every page of one kind (say a new optional property on all tools) needs one command, not one per page: `cargo run -p gem-check -- --stamp-kind mcp-tool [--text-unchanged "why"]` restamps every stale page of that kind with the same refusals; pages already current are left alone.
-5. A removed thing: delete its page (the nightly audit lists orphans).
-6. Changed a ui-action page or its group? `cargo xtask gem-combine`. (Added or removed pages need no list: the `flynnos-gem-pages` build script reads the folder.)
+5. A removed thing: delete its page (the nightly audit lists orphans). Added or removed pages need no list: the `flynnos-gem-pages` build script reads the folder.
 
 ## Changing the checker needs Flynn's review
 

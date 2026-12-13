@@ -76,8 +76,6 @@ fn the_surface_covers_every_kind_with_unique_paths() {
         "item-kind",
         "status",
         "cli",
-        "ui-action",
-        "ui-lens",
         "config-key",
         "web-screen",
         "mcp-prompt",
@@ -239,6 +237,11 @@ fn an_empty_or_unreadable_base_is_an_error_once_gem_is_on_main() {
     let mut bad = base_of(&root, &its);
     bad.pages.insert(its[0].path(), "garbage".into());
     assert!(texts(&check_pr(&root, &its, &bad)).contains("does not parse"));
+    // a base page of a thing that no longer exists is compared with nothing
+    let mut gone = base_of(&root, &its);
+    gone.pages
+        .insert("docs/gem/removed-kind/x.md".into(), "garbage".into());
+    assert!(check_pr(&root, &its, &gone).problems.is_empty());
     // before GEM is on the base: first run, existence and hashes only
     let r = check_pr(&root, &its, &Base::default());
     assert!(r.problems.is_empty() && r.touched == its.len());

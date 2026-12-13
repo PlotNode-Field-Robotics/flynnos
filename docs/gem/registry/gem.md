@@ -13,6 +13,6 @@ spec_hash: 0adb1c38449decd6
 get {"ids": ["@gem"], "max_bytes": 200000}
 ```
 
-A call that asks for fewer bytes may come back with `truncated`; raise `max_bytes` (the list is about 25 KB). Read-only, no scope beyond `flynnos:read`, nothing is looked up in the ledger.
+A call that asks for fewer bytes may come back with `truncated`; raise `max_bytes` (the list is large). Read-only, no scope beyond `flynnos:read`, nothing is looked up in the ledger.
 
-Why: Claude and the PORTAL viewer read the same pages through the one tool they already have, with no second protocol. To read a page see `@gem/page`.
+Why: Claude and the Portal's Help screen read the same pages through the one tool they already have, with no second protocol. To read a page see `@gem/page`.
