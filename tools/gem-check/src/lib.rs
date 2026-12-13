@@ -182,6 +182,11 @@ pub fn check_pr(root: &Path, items: &[Item], base: &Base) -> Report {
             match &page.text_unchanged {
                 Some(reason) if b.text_unchanged.as_ref() != Some(reason) => {
                     r.notes.push(format!("{key}: page text left unchanged on purpose: {reason}"));
+                    // an older text stays as it is; the second reader still
+                    // has to agree. A blank one, or one that moves, does not
+                    if !moved && !page.body.contains(TODO_MARK) {
+                        continue;
+                    }
                 }
                 _ => r.problems.push(Problem {
                     key: key.clone(),

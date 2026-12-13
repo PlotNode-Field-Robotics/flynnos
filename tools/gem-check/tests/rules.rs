@@ -854,3 +854,39 @@ fn the_stamp_brings_the_codes_own_line_up_to_date() {
     assert!(t.contains(&fact) && !t.contains("something old"), "{t}");
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+/// "No text change needed" also works for a page from before today's rules,
+/// once the second reader agrees.
+#[test]
+fn an_older_page_may_stay_as_it_is_with_a_reason() {
+    let root = scratch("older");
+    let its = items();
+    seed(&root, &its);
+    let it = &its[0];
+    let p = root.join(it.path());
+    edit(&p, TODO_MARK, "An old thin text");
+    let base = changed_base(&root, &its, it);
+    let old = Page::parse(&base.pages[&it.path()]).unwrap();
+    stamp(&root, it, Some(&old), Some("a new option")).unwrap();
+    assert!(texts(&check_pr(&root, &its, &base)).contains("no second AI"));
+    check(&root, &it.path());
+    let r = check_pr(&root, &its, &base);
+    assert!(r.problems.is_empty() && r.notes.len() == 1, "{r:?}");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn names_in_a_text_are_read_the_way_people_write_them() {
+    let all = surface::collect();
+    let names = quality::Names::new(&all);
+    let bad = |t: &str| names.unreal("plan-op", "close", t).join("; ");
+    for fine in [
+        "[site](https://example.com/a.md) and [t](../item-kind/task.md \"Task\") and [p](../item-kind/task.md#fields)",
+        "```\nflynnosd --help\nflynnosd --version\n```",
+        "Not a command: `flynnosd` alone, `flynnosd.toml`, 100 % caf\u{e9}",
+    ] {
+        assert_eq!(bad(fine), "", "{fine}");
+    }
+    assert!(bad("```\nflynnosd grants \\\n  --frob\n```").contains("--frob"));
+    assert!(bad("[x](task.md)").contains("../folder/name.md"));
+}

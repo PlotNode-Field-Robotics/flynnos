@@ -64,7 +64,7 @@ pub fn fact(it: &Item) -> Option<String> {
             Some(format!("Address: `{at}`"))
         }
         "mcp-tool" => Some(
-            if it.spec.contains("read_only=true") {
+            if it.spec.lines().last()?.contains("read_only=true") {
                 "Writes: nothing, it only reads"
             } else {
                 "Writes: yes"
@@ -129,6 +129,12 @@ pub fn with_fact(body: &str, it: &Item) -> String {
     let Some(fact) = fact(it) else {
         return body.to_string();
     };
+    let first = body
+        .lines()
+        .find(|l| !l.trim().is_empty() && !l.starts_with("<!-- gem:"));
+    if !first.is_some_and(is_heading) {
+        return body.to_string();
+    }
     if let Some(at) = fact_line(body) {
         return body
             .split_inclusive('\n')
@@ -293,6 +299,9 @@ impl<'a> Names<'a> {
         }
         for f in rest.iter().filter(|w| w.starts_with("--") && w.len() > 2) {
             let f = f.split('=').next().unwrap_or(f);
+            if f == "--help" || f == "--version" {
+                continue;
+            }
             let real = about.iter().any(|i| {
                 flag(&i.id) == Some(f)
                     || i.spec
@@ -343,6 +352,8 @@ impl<'a> Names<'a> {
         let c = code(body);
         let mut out = Vec::new();
         for b in &c.blocks {
+            // a line that ends in a backslash goes on in the next one
+            let b = b.replace("\\\n", " ");
             out.extend(b.lines().filter_map(|l| self.command_line(l)));
         }
         out.extend(
@@ -374,7 +385,12 @@ impl<'a> Names<'a> {
             }
         }
         for to in links(body) {
+            // `address "title"` is one link, and `#part` is inside the page
+            let to = to.split_whitespace().next().unwrap_or(to);
             let rel = to.split('#').next().unwrap_or(to);
+            if rel.contains("://") {
+                continue;
+            }
             if let Some(rel) = rel.strip_prefix("../") {
                 let path = format!("{}/{rel}", crate::DIR);
                 if !self.paths.contains(&path) {
@@ -449,6 +465,13 @@ pub fn problems(it: &Item, found: &Found, page: &Page, whole: &str, names: &Name
             "still a stub ({TODO_MARK}). New or changed things ship with a written page"
         ));
         return out;
+    }
+    let empty = body.lines().all(|l| l.trim().is_empty() || is_heading(l));
+    if found.section && empty {
+        return out; // said once already, with the section itself
+    }
+    if body.lines().any(|l| l.trim_start().starts_with("~~~")) {
+        out.push("start and end a code block with ```, not ~~~".into());
     }
     let low = body.to_lowercase();
     for f in FILLER {
@@ -536,17 +559,27 @@ pub fn problems(it: &Item, found: &Found, page: &Page, whole: &str, names: &Name
 
 /// The text under `## part`, to the next heading of that level.
 fn under(body: &str, part: &str) -> Option<String> {
-    let mut lines = body.lines();
-    lines.find(|l| {
-        l.strip_prefix("## ")
-            .is_some_and(|t| t.trim().eq_ignore_ascii_case(part))
-    })?;
-    Some(
-        lines
-            .take_while(|l| !l.starts_with("## ") && !l.starts_with("# "))
-            .collect::<Vec<_>>()
-            .join("\n"),
-    )
+    let mut found: Option<Vec<&str>> = None;
+    let mut fenced = false;
+    for l in body.lines() {
+        // a `## ` in a code block is not a heading
+        if l.trim_start().starts_with("```") {
+            fenced = !fenced;
+        }
+        if !fenced && (l.starts_with("## ") || l.starts_with("# ")) {
+            if found.is_some() {
+                break;
+            }
+            if l.strip_prefix("## ")
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case(part))
+            {
+                found = Some(Vec::new());
+            }
+        } else if let Some(v) = &mut found {
+            v.push(l);
+        }
+    }
+    found.map(|v| v.join("\n"))
 }
 
 /// The part is written as sections (a page's own text leaves them out).

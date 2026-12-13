@@ -65,8 +65,8 @@ Someone is working on the fix now.
 
 **Every page and section**
 - It opens with a plain sentence that says what the thing is or does. Repeating the name does not count, and neither does a summary that does.
-- It has an example, in a code block, that uses the real name (screens, statuses and links need none).
-- Every command, option, setting, change (`op`), kind of record and link in it exists.
+- It has an example, in a code block, that uses the real name (statuses, links, prompts and resources need none; a screen has an Example part).
+- Every command, option, change (`op`), kind of record and link to another page in it exists, and so does every setting in the examples of a settings page. Write links as `../folder/name.md`.
 - It is not nearly the same text as another one's.
 - It has no filler such as "coming soon".
 
@@ -114,7 +114,7 @@ Honest limits:
   - **Things added or changed** against `origin/main` (no base page, the base page's hash differs from the code's, or it moved into another page) also: the page text differs from the base page's (a new hash alone is not an update) and it is a good page as described above. An edited text is checked the same way, even when its thing did not change.
   - **Second AI:** every page file with new text carries a `checked` line for exactly that text.
   - **Unfinished things** (`TODO: write`) may only go down in number.
-  - **No doc change needed?** `--stamp <kind/id> --text-unchanged "why"` writes `text_unchanged: why` into the page. `pr` accepts it once and prints it for the reviewer; the next stamp drops it, and a reason already on `main` excuses nothing.
+  - **No doc change needed?** `--stamp <kind/id> --text-unchanged "why"` writes `text_unchanged: why` into the page. `pr` accepts it once, also for an older page that is below today's rules, and prints it for the reviewer. The second AI has to agree, so the page needs a new check; the next stamp drops it, and a reason already on `main` excuses nothing.
   - A base that has this README but no pages, or a base page that does not parse, is an error, not a first run.
   - Failures say what is missing and the path to create.
 - **Nightly** (`gem-check audit`, non-blocking, one issue "nightly: GEM audit"): everything, including orphan pages (pages whose thing no longer exists), stale pages, the total stub count, and how many older pages are below today's rules. That debt does not block PRs.
