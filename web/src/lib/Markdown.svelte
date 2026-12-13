@@ -3,12 +3,14 @@
   // that shows some (tickets, files, articles, help, status updates): no HTML is built from the text, and a link
   // is kept only when its address is http, https or one of our own pages.
   import { blocks, type Block, type Span } from './markdown';
+  import { groupKey, type Layout, type Leaf, type Piece } from './markPlace';
 
   let {
     source,
     anchor,
     boxed = false,
     dots = {},
+    marking,
   }: {
     source: string;
     /** Gives each heading the id `anchor` + its place, for links to it. */
@@ -17,6 +19,13 @@
     boxed?: boolean;
     /** A colour dot before the heading with this id. */
     dots?: Record<string, string>;
+    /**
+     * Marks over the text (GEM, FT-716). With it, every piece of text is drawn as an
+     * element that knows where it is in the page text (`data-o`), and the marked
+     * stretches are drawn inside the render, so a new render can never lose them.
+     * Without it the text is drawn exactly as before.
+     */
+    marking?: { layout: Layout; plan: Map<Leaf, Piece[]> };
   } = $props();
   const idOf = (i: number) => (anchor === undefined ? undefined : `${anchor}${i}`);
   const list = $derived(blocks(source));
@@ -37,13 +46,34 @@
   const isLong = (cell: Span[]) => cell.reduce((n, s) => n + (s.t === 'br' ? 0 : s.text.length), 0) > 40;
 </script>
 
-{#snippet spans(items: Span[])}
+{#snippet note(x: { n: number; id: string })}<button type="button" class="nn" data-n={x.n} data-note={x.id} aria-label={`Note ${x.n}`}></button>{/snippet}
+
+<!-- one line: a space between the tags would be a space in the text, and the places in it would be wrong -->
+{#snippet runs(ps: Piece[], inside: boolean)}
+  {#each ps as p, i (i)}{#if p.cls}<span class={p.cls} data-m={p.ids}>{p.t}</span>{:else}{p.t}{/if}{#if inside && p.num}{@render note(p.num)}{/if}{/each}
+{/snippet}
+
+<!-- the number of a note sits after a code, bold, italic or link piece: a button may not be inside a link -->
+{#snippet after(ps: Piece[])}
+  {#each ps as p, i (i)}{#if p.num}{@render note(p.num)}{/if}{/each}
+{/snippet}
+
+{#snippet spans(items: Span[], key: string)}
+  {@const lay = marking?.layout.groups.get(key)}
   {#each items as s, i (i)}
-    {#if s.t === 'code'}<code>{s.text}</code>
+    {@const leaf = lay?.[i]}
+    {#if s.t === 'br'}<br />
+    {:else if leaf && marking}
+      {@const ps = marking.plan.get(leaf) ?? [{ t: leaf.t, cls: '', ids: '', num: null }]}
+      {#if s.t === 'code'}<code data-o={leaf.o}>{@render runs(ps, false)}</code>{@render after(ps)}
+      {:else if s.t === 'strong'}<strong data-o={leaf.o}>{@render runs(ps, false)}</strong>{@render after(ps)}
+      {:else if s.t === 'em'}<em data-o={leaf.o}>{@render runs(ps, false)}</em>{@render after(ps)}
+      {:else if s.t === 'link'}<a href={s.href} rel="noopener noreferrer" data-o={leaf.o}>{@render runs(ps, false)}</a>{@render after(ps)}
+      {:else}<span data-o={leaf.o}>{@render runs(ps, true)}</span>{/if}
+    {:else if s.t === 'code'}<code>{s.text}</code>
     {:else if s.t === 'strong'}<strong>{s.text}</strong>
     {:else if s.t === 'em'}<em>{s.text}</em>
     {:else if s.t === 'link'}<a href={s.href} rel="noopener noreferrer">{s.text}</a>
-    {:else if s.t === 'br'}<br />
     {:else}{s.text}{/if}
   {/each}
 {/snippet}
@@ -51,24 +81,24 @@
 {#snippet block(b: Block, i: number)}
   {#if b.t === 'h'}
     {@const dot = dots[`${anchor}${i}`]}
-    {#if b.level === 1}<h2 id={idOf(i)}>{@render spans(b.spans)}</h2>
-    {:else if b.level === 2}<h3 id={idOf(i)}>{@render spans(b.spans)}</h3>
-    {:else}<h4 id={idOf(i)}>{#if dot}<i class="dot" data-tone={dot} aria-hidden="true"></i>{/if}{@render spans(b.spans)}</h4>{/if}
-  {:else if b.t === 'p'}<p>{@render spans(b.spans)}</p>
-  {:else if b.t === 'ul'}<ul>{#each b.items as it, j (j)}<li>{@render spans(it)}</li>{/each}</ul>
-  {:else if b.t === 'ol'}<ol>{#each b.items as it, j (j)}<li>{@render spans(it)}</li>{/each}</ol>
-  {:else if b.t === 'quote'}<blockquote>{@render spans(b.spans)}</blockquote>
+    {#if b.level === 1}<h2 id={idOf(i)}>{@render spans(b.spans, groupKey(i))}</h2>
+    {:else if b.level === 2}<h3 id={idOf(i)}>{@render spans(b.spans, groupKey(i))}</h3>
+    {:else}<h4 id={idOf(i)}>{#if dot}<i class="dot" data-tone={dot} aria-hidden="true"></i>{/if}{@render spans(b.spans, groupKey(i))}</h4>{/if}
+  {:else if b.t === 'p'}<p>{@render spans(b.spans, groupKey(i))}</p>
+  {:else if b.t === 'ul'}<ul>{#each b.items as it, j (j)}<li>{@render spans(it, groupKey(i, j))}</li>{/each}</ul>
+  {:else if b.t === 'ol'}<ol>{#each b.items as it, j (j)}<li>{@render spans(it, groupKey(i, j))}</li>{/each}</ol>
+  {:else if b.t === 'quote'}<blockquote>{@render spans(b.spans, groupKey(i))}</blockquote>
   {:else if b.t === 'table'}
     <!-- a wide table scrolls inside its own box; the box takes the keyboard so arrow keys can scroll it -->
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
     <div class="tablebox" role="region" aria-label="Table" tabindex="0">
       <table>
         <thead>
-          <tr>{#each b.head as c, j (j)}<th scope="col" data-align={b.align[j]}>{@render spans(c)}</th>{/each}</tr>
+          <tr>{#each b.head as c, j (j)}<th scope="col" data-align={b.align[j]}>{@render spans(c, groupKey(i, 'h', j))}</th>{/each}</tr>
         </thead>
         <tbody>
           {#each b.rows as r, k (k)}
-            <tr>{#each r as c, j (j)}<td data-align={b.align[j]} class:long={isLong(c)}>{@render spans(c)}</td>{/each}</tr>
+            <tr>{#each r as c, j (j)}<td data-align={b.align[j]} class:long={isLong(c)}>{@render spans(c, groupKey(i, k, j))}</td>{/each}</tr>
           {/each}
         </tbody>
       </table>
@@ -263,5 +293,89 @@
 
   [data-align='right'] {
     text-align: right;
+  }
+
+  /* marks over the text (FT-716): colours are fixed, so a mark reads the same in every theme */
+  .md :global(.mk) {
+    border-radius: 3px;
+    color: inherit;
+    -webkit-box-decoration-break: clone;
+    box-decoration-break: clone;
+  }
+
+  .md :global(.mk.n) {
+    background: rgb(255 214 70 / 0.18);
+    border-bottom: 2px dotted #ffd646;
+  }
+
+  .md :global(.mk.y) {
+    background: rgb(255 214 70 / 0.36);
+  }
+
+  .md :global(.mk.g) {
+    background: rgb(61 220 151 / 0.34);
+  }
+
+  .md :global(.mk.b) {
+    background: rgb(86 156 255 / 0.42);
+  }
+
+  .md :global(.mk.u) {
+    text-decoration: underline;
+    text-decoration-thickness: 2px;
+    text-underline-offset: 4px;
+    text-decoration-color: #ffd646;
+  }
+
+  .md :global(.mk.s) {
+    font-weight: 750;
+  }
+
+  .md :global(.mk.flash) {
+    outline: 2px solid var(--live);
+    outline-offset: 2px;
+  }
+
+  /* the number of a note: its text is drawn by CSS, so a copy never holds it */
+  .md :global(.nn) {
+    position: relative;
+    display: inline-grid;
+    place-items: center;
+    width: 17px;
+    height: 17px;
+    margin: 0 2px 0 4px;
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    background: #ffd646;
+    color: #14161c;
+    font: 700 11px/1 var(--font);
+    vertical-align: 2px;
+    cursor: pointer;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+
+  .md :global(.nn)::after {
+    content: attr(data-n);
+  }
+
+  .md :global(.nn.flash) {
+    outline: 2px solid var(--live);
+    outline-offset: 2px;
+  }
+
+  @media (pointer: coarse) {
+    .md :global(.nn)::before {
+      content: '';
+      position: absolute;
+      inset: -14px;
+    }
+  }
+
+  @media print {
+    .md :global(.nn) {
+      display: none;
+    }
   }
 </style>
