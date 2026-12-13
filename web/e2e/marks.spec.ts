@@ -590,7 +590,8 @@ test('a delete whose plan the server lost is planned again', async ({ page }) =>
   await bar(page).getByRole('button', { name: 'Remove mark' }).click();
   await expect.poll(() => s.marks.list.length, { timeout: 15_000 }).toBe(0);
   expect(s.marks.expire).toBe(0);
-  await expect(page.getByTestId('mark-state')).toHaveText('Saved');
+  const panel = await notes(page);
+  await expect(panel.getByTestId('mark-state')).toHaveText('Saved');
 });
 
 test('with several places, words around it must clearly favour one, or it needs a look', async ({ page }) => {
