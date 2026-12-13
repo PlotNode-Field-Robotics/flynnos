@@ -130,6 +130,15 @@ impl Tree {
             );
         }
         for (file, s) in sections {
+            if s.is_blank() {
+                t.problems.push((
+                    file.clone(),
+                    format!(
+                        "the section {}/{} has a heading and nothing under it. Write it",
+                        s.kind, s.id
+                    ),
+                ));
+            }
             let path = format!("{DIR}/{}/{}.md", s.kind, section::slug(&s.id));
             if let Some(other) = t.found.get(&path) {
                 t.problems.push((
@@ -176,21 +185,6 @@ impl Tree {
     pub fn page(&self, it: &Item) -> Option<&Page> {
         self.found.get(&it.path())?.page.as_ref().ok()
     }
-}
-
-/// `text` with the marker line of one section rewritten.
-pub fn restamp_section(text: &str, it: &Item, unchanged: Option<&str>) -> String {
-    let start = format!("<!-- gem: {} |", it.key());
-    let line = section::marker(it.kind, &it.id, &it.spec_hash(), unchanged);
-    text.split_inclusive('\n')
-        .map(|l| {
-            if l.trim_start().starts_with(&start) {
-                format!("{line}{}", if l.ends_with('\n') { "\n" } else { "" })
-            } else {
-                l.to_string()
-            }
-        })
-        .collect()
 }
 
 /// A new stub page for an item.

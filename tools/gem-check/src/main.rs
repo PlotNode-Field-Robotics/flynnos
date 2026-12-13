@@ -58,8 +58,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             };
             println!(
                 "gem-check pr: {} of {} things added or changed since {base}{mode}",
-                r.touched,
-                items.len()
+                r.touched, r.checked
             );
             for n in &r.notes {
                 println!("  NOTE {n}");

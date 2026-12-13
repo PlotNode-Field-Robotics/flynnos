@@ -30,6 +30,48 @@ pub struct Section {
     pub title: String,
     /// The heading and everything under it, without the marker line.
     pub body: String,
+    /// Which line of the text the marker is on, from 0.
+    pub marker_line: usize,
+}
+
+impl Section {
+    /// Nothing is written under the heading (more headings do not count).
+    pub fn is_blank(&self) -> bool {
+        !self
+            .body
+            .lines()
+            .any(|l| !l.trim().is_empty() && heading(l).is_none())
+    }
+}
+
+/// `text` with the marker of `kind/id` rewritten, or `None` when it has no
+/// such section. Every other byte stays, the line's own ending too.
+pub fn restamp(
+    text: &str,
+    kind: &str,
+    id: &str,
+    hash: &str,
+    unchanged: Option<&str>,
+) -> Option<String> {
+    let at = split(text)
+        .sections
+        .iter()
+        .find(|s| s.kind == kind && s.id == id)?
+        .marker_line;
+    let line = marker(kind, id, hash, unchanged);
+    Some(
+        text.split_inclusive('\n')
+            .enumerate()
+            .map(|(i, l)| {
+                if i == at {
+                    let end = &l[l.trim_end_matches(['\n', '\r']).len()..];
+                    format!("{line}{end}")
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect(),
+    )
 }
 
 /// A page's text taken apart.
@@ -154,6 +196,7 @@ pub fn split(text: &str) -> Split {
                             text_unchanged: m.unchanged,
                             title: title.to_string(),
                             body: String::new(),
+                            marker_line: i + 1,
                         },
                     ));
                 }
@@ -247,6 +290,26 @@ mod tests {
         }
         // an ordinary comment is not ours
         assert!(split("# a\n<!-- note -->\n").problems.is_empty());
+    }
+
+    #[test]
+    fn restamp_changes_only_the_real_marker() {
+        // a copy in a code block, odd spacing, and Windows line endings
+        let t = "```\r\n<!-- gem: k/a | old -->\r\n```\r\n## a\r\n<!-- gem:  k/a| old | unchanged: x -->\r\nText.\r\n";
+        let new = restamp(t, "k", "a", "new", None).unwrap();
+        assert_eq!(
+            new,
+            "```\r\n<!-- gem: k/a | old -->\r\n```\r\n## a\r\n<!-- gem: k/a | new -->\r\nText.\r\n"
+        );
+        assert!(restamp(t, "k", "b", "new", None).is_none());
+    }
+
+    #[test]
+    fn a_heading_with_nothing_under_it_is_blank() {
+        let blank = |t: &str| split(t).sections[0].is_blank();
+        assert!(blank("## a\n<!-- gem: k/a | h -->"));
+        assert!(blank("## a\n<!-- gem: k/a | h -->\n\n### More\n\n"));
+        assert!(!blank("## a\n<!-- gem: k/a | h -->\nText.\n"));
     }
 
     #[test]

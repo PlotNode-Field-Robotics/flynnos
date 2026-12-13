@@ -435,6 +435,17 @@ fn a_blank_status_cannot_move_into_a_page() {
 }
 
 #[test]
+fn a_section_with_only_a_heading_fails() {
+    let (root, its, p) = bug_page("secblank");
+    edit(&p, "Written.", "");
+    let r = check_pr(&root, &its, &old_layout("secblankold", &its));
+    assert_eq!(r.problems.len(), 1, "{r:?}");
+    assert!(texts(&r).contains("nothing under it"));
+    assert!(audit(&root, &its).failed());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn a_stale_section_fails_until_it_is_rewritten_and_stamped() {
     let (root, its, p) = bug_page("secstale");
     let it = its.iter().find(|i| i.id == "bug.fixing").unwrap();

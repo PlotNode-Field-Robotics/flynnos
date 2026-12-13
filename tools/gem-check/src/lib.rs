@@ -100,6 +100,9 @@ pub struct Report {
     pub notes: Vec<String>,
     /// things added or changed since the base
     pub touched: usize,
+    /// everything looked at: the registered things and the pages that only
+    /// hold sections
+    pub checked: usize,
 }
 
 /// The pull-request check. Every item: page exists, parses, names the item,
@@ -125,15 +128,23 @@ pub fn check_pr(root: &Path, items: &[Item], base: &Base) -> Report {
             // a base page of a thing that no longer exists (a removed kind's
             // pages, say) is compared with nothing: only the pages of today's
             // things must parse on the base
-            Err(e) if items.iter().any(|it| it.path() == *path) => r.problems.push(Problem {
-                key: path.clone(),
-                text: format!("the page on the base branch does not parse: {e}"),
-            }),
+            Err(e)
+                if items
+                    .iter()
+                    .chain(&layout::hosts())
+                    .any(|it| it.path() == *path) =>
+            {
+                r.problems.push(Problem {
+                    key: path.clone(),
+                    text: format!("the page on the base branch does not parse: {e}"),
+                })
+            }
             Err(_) => {}
         }
     }
     // a page that only holds sections is checked once it exists
     let hosts = written_hosts(&tree);
+    r.checked = items.len() + hosts.len();
     for it in items.iter().chain(&hosts) {
         let page = load(&tree, it, &mut r.problems);
         if bootstrap {
@@ -361,7 +372,8 @@ pub fn stamp(
     }
     let reason = if same { reason } else { None };
     let new = if found.section {
-        pages::restamp_section(&text, it, reason)
+        section::restamp(&text, it.kind, &it.id, &it.spec_hash(), reason)
+            .ok_or_else(|| format!("{rel}: no marker for {} to stamp", it.key()))?
     } else {
         // the whole file: `page` has its sections taken out
         Page::parse(&text)?.stamped(&it.spec_hash(), reason)

@@ -41,7 +41,9 @@ const STUB: &str = "TODO: write";
 /// without front matter has its slug as id and no summary.
 pub fn parse(kind: &str, slug: &str, text: &str) -> Vec<Page> {
     let (mut id, mut summary, mut hash) = (slug.to_string(), String::new(), String::new());
-    let mut body = text;
+    // the same page with Windows line endings, as `gem-check` reads it
+    let text = &text.replace("\r\n", "\n");
+    let mut body = text.as_str();
     if let Some(rest) = text.strip_prefix("---\n")
         && let Some(end) = rest.find("\n---")
     {
@@ -191,6 +193,7 @@ mod tests {
         assert!(!p.stub);
         let bare = parse("k", "s", "no front matter\nTODO: write").remove(0);
         assert_eq!(bare.id, "s");
+        assert_eq!(parse("mcp-tool", "get", &t.replace('\n', "\r\n")), all);
         assert!(bare.stub);
         assert_eq!(bare.body, "no front matter\nTODO: write");
     }
