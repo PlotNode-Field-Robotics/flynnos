@@ -4,9 +4,10 @@
 //! they are the ones written for exactly this code. Read-only, offline, no
 //! store access. (The lists `gem-check` reads are in `gem.rs`.)
 
-use serde_json::{Value, json};
+use std::sync::LazyLock;
 
-use flynnos_gem_pages::PAGES;
+use flynnos_gem_pages::{PAGES, section};
+use serde_json::{Value, json};
 
 /// The registry id of the page list.
 pub const INDEX: &str = "@gem";
@@ -16,23 +17,29 @@ pub const PAGE_PREFIX: &str = "@gem/";
 /// A page past this size is cut (a page is a few KB; this is a guard).
 const MAX_BODY: usize = 64 * 1024;
 
-/// One page as parsed from its file.
+/// One thing's help: a page of its own, or a section of a bigger page.
 #[derive(Debug, PartialEq, Eq)]
-pub struct Page<'a> {
-    pub kind: &'a str,
-    pub slug: &'a str,
+pub struct Page {
+    pub kind: String,
+    pub slug: String,
     pub id: String,
     pub summary: String,
     pub spec_hash: String,
-    /// The text under the front matter.
-    pub body: &'a str,
+    /// The text under the front matter, or the section's own text.
+    pub body: String,
     /// Still the generated placeholder (nobody has written it yet).
     pub stub: bool,
+    /// `kind/slug` of the page this is a section of.
+    pub part_of: Option<String>,
+    /// The sections inside this page, in order: `kind/slug` and heading.
+    pub sections: Vec<(String, String)>,
 }
 
-/// Splits a page file into its front matter fields and its body. A file
+const STUB: &str = "TODO: write";
+
+/// A page file: the page itself first, then each of its sections. A file
 /// without front matter has its slug as id and no summary.
-pub fn parse<'a>(kind: &'a str, slug: &'a str, text: &'a str) -> Page<'a> {
+pub fn parse(kind: &str, slug: &str, text: &str) -> Vec<Page> {
     let (mut id, mut summary, mut hash) = (slug.to_string(), String::new(), String::new());
     let mut body = text;
     if let Some(rest) = text.strip_prefix("---\n")
@@ -51,48 +58,97 @@ pub fn parse<'a>(kind: &'a str, slug: &'a str, text: &'a str) -> Page<'a> {
         }
         body = rest[end + 4..].trim_start_matches('\n');
     }
-    Page {
-        kind,
-        slug,
+    let split = section::split(body);
+    let home = format!("{kind}/{slug}");
+    let sections = split
+        .sections
+        .iter()
+        .map(|s| {
+            (
+                format!("{}/{}", s.kind, section::slug(&s.id)),
+                s.title.clone(),
+            )
+        })
+        .collect();
+    let parts = split.sections.into_iter().map(|s| Page {
+        slug: section::slug(&s.id),
+        summary: first_paragraph(&s.body),
+        stub: s.body.contains(STUB),
+        kind: s.kind,
+        id: s.id,
+        spec_hash: s.hash,
+        body: s.body,
+        part_of: Some(home.clone()),
+        sections: Vec::new(),
+    });
+    let mut out = vec![Page {
+        kind: kind.into(),
+        slug: slug.into(),
         id,
         summary,
         spec_hash: hash,
-        body,
-        stub: text.contains("TODO: write"),
-    }
+        stub: split.own.contains(STUB),
+        body: split.shown,
+        part_of: None,
+        sections,
+    }];
+    out.extend(parts);
+    out
 }
 
-fn pages() -> impl Iterator<Item = Page<'static>> {
-    PAGES.iter().map(|(k, s, t)| parse(k, s, t))
+/// A section has no front matter: its first paragraph, on one line.
+fn first_paragraph(body: &str) -> String {
+    body.lines()
+        .skip(1)
+        .skip_while(|l| l.trim().is_empty())
+        .take_while(|l| !l.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
-/// `get @gem`: every page's kind, slug, id and summary, and the counts.
+/// Every page and section, sorted by kind then slug. Built once: the files
+/// are part of this binary.
+static ALL: LazyLock<Vec<Page>> = LazyLock::new(|| {
+    let mut v: Vec<Page> = PAGES.iter().flat_map(|(k, s, t)| parse(k, s, t)).collect();
+    v.sort_by(|a, b| (&a.kind, &a.slug).cmp(&(&b.kind, &b.slug)));
+    v
+});
+
+/// `get @gem`: every page's and section's kind, slug, id and summary, and the
+/// counts. A section says which page it is `part_of`.
 pub fn index() -> Value {
     let mut kinds: std::collections::BTreeMap<&str, u64> = Default::default();
-    let mut stubs = 0u64;
-    let list: Vec<Value> = pages()
+    let (mut stubs, mut sections) = (0u64, 0u64);
+    let list: Vec<Value> = ALL
+        .iter()
         .map(|p| {
-            *kinds.entry(p.kind).or_default() += 1;
+            *kinds.entry(&p.kind).or_default() += 1;
             stubs += u64::from(p.stub);
-            json!({"kind": p.kind, "slug": p.slug, "id": p.id, "summary": p.summary, "stub": p.stub})
+            let mut row = json!({"kind": p.kind, "slug": p.slug, "id": p.id, "summary": p.summary, "stub": p.stub});
+            if let Some(home) = &p.part_of {
+                sections += 1;
+                row["part_of"] = json!(home);
+            }
+            row
         })
         .collect();
     json!({
         "count": list.len(),
+        "sections": sections,
         "stubs": stubs,
         "kinds": kinds,
         "pages": list,
-        "next": "get @gem/<kind>/<slug> reads one page (up to 50 per call)",
+        "next": "get @gem/<kind>/<slug> reads one page or section (up to 50 per call)",
     })
 }
 
-/// `get @gem/<kind>/<slug>`: one page, or `None` when there is none.
+/// `get @gem/<kind>/<slug>`: one page with all its sections, or only the one
+/// section asked for. `None` when there is none.
 pub fn page(id: &str) -> Option<Value> {
     let rest = id.strip_prefix(PAGE_PREFIX)?;
     let (kind, slug) = rest.split_once('/')?;
-    let (k, s, t) = PAGES.iter().find(|(k, s, _)| *k == kind && *s == slug)?;
-    let p = parse(k, s, t);
-    let mut body = p.body;
+    let p = ALL.iter().find(|p| p.kind == kind && p.slug == slug)?;
+    let mut body = p.body.as_str();
     let mut cut = false;
     if body.len() > MAX_BODY {
         let mut i = MAX_BODY;
@@ -102,10 +158,21 @@ pub fn page(id: &str) -> Option<Value> {
         body = &body[..i];
         cut = true;
     }
-    Some(json!({
+    let mut v = json!({
         "kind": p.kind, "slug": p.slug, "id": p.id, "summary": p.summary,
         "spec_hash": p.spec_hash, "stub": p.stub, "body": body, "truncated": cut,
-    }))
+    });
+    if let Some(home) = &p.part_of {
+        v["part_of"] = json!(home);
+    }
+    if !p.sections.is_empty() {
+        v["sections"] = p
+            .sections
+            .iter()
+            .map(|(page, title)| json!({"page": page, "title": title}))
+            .collect();
+    }
+    Some(v)
 }
 
 #[cfg(test)]
@@ -115,15 +182,54 @@ mod tests {
     #[test]
     fn parses_front_matter_and_body() {
         let t = "---\nid: get\nkind: mcp-tool\nsummary: Get items\nspec_hash: abc\n---\n\n# get\n\nText.\n";
-        let p = parse("mcp-tool", "get", t);
+        let all = parse("mcp-tool", "get", t);
+        assert_eq!(all.len(), 1);
+        let p = &all[0];
         assert_eq!((p.id.as_str(), p.summary.as_str()), ("get", "Get items"));
         assert_eq!(p.spec_hash, "abc");
         assert_eq!(p.body, "# get\n\nText.\n");
         assert!(!p.stub);
-        let bare = parse("k", "s", "no front matter\nTODO: write");
+        let bare = parse("k", "s", "no front matter\nTODO: write").remove(0);
         assert_eq!(bare.id, "s");
         assert!(bare.stub);
         assert_eq!(bare.body, "no front matter\nTODO: write");
+    }
+
+    #[test]
+    fn a_section_is_read_alone_and_its_page_whole() {
+        let t = "---\nid: bug\nkind: item-kind\nsummary: A bug\nspec_hash: abc\n---\n\n# bug\n\n## Statuses\n\n### new\n<!-- gem: status/bug.new | d1 -->\n\nJust in, and\nnot checked.\n\n### fixed\n<!-- gem: status/bug.fixed | d2 -->\n\nTODO: write\n";
+        let all = parse("item-kind", "bug", t);
+        assert_eq!(all.len(), 3);
+        assert!(all[0].body.contains("Just in") && !all[0].body.contains("<!--"));
+        assert!(!all[0].stub, "an unfinished section does not mark its page");
+        assert_eq!(
+            all[0].sections,
+            [
+                ("status/bug.new".to_string(), "new".to_string()),
+                ("status/bug.fixed".to_string(), "fixed".to_string())
+            ]
+        );
+        let new = &all[1];
+        assert_eq!(
+            (new.kind.as_str(), new.slug.as_str()),
+            ("status", "bug.new")
+        );
+        assert_eq!(new.part_of.as_deref(), Some("item-kind/bug"));
+        assert_eq!(new.summary, "Just in, and not checked.");
+        assert_eq!(new.spec_hash, "d1");
+        assert_eq!(new.body, "### new\n\nJust in, and\nnot checked.\n\n");
+        assert!(all[2].stub);
+    }
+
+    #[test]
+    fn the_embedded_bug_page_holds_its_statuses() {
+        let bug = page("@gem/item-kind/bug").unwrap();
+        assert!(bug["sections"].as_array().unwrap().len() >= 7);
+        let one = page("@gem/status/bug.fixing").unwrap();
+        assert_eq!(one["part_of"], "item-kind/bug");
+        let body = one["body"].as_str().unwrap();
+        assert!(body.starts_with("### fixing") && !body.contains("### new"));
+        assert!(bug["body"].as_str().unwrap().contains(body));
     }
 
     #[test]

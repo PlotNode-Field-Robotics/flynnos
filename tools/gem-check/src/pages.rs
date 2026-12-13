@@ -2,6 +2,8 @@
 //! lines, then Markdown. No YAML parser: values are single-line text.
 
 use crate::{DIR, surface::Item};
+use flynnos_gem_pages::section;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// A page that still carries this is a stub.
@@ -85,6 +87,110 @@ fn render(
     format!(
         "---\nid: {id}\nkind: {kind}\nsummary: {summary}\nspec_hash: {hash}\n{extra}---\n{body}"
     )
+}
+
+/// What one thing's help looks like in a set of page files: a page of its
+/// own, or a section of a bigger page read as if it were a page.
+#[derive(Debug)]
+pub struct Found {
+    pub page: Result<Page, String>,
+    /// The file it is in.
+    pub file: String,
+    pub section: bool,
+}
+
+/// Every thing the page files hold, by the path a page of its own would have.
+#[derive(Debug, Default)]
+pub struct Tree {
+    pub found: BTreeMap<String, Found>,
+    /// file, what is wrong with its sections
+    pub problems: Vec<(String, String)>,
+}
+
+impl Tree {
+    pub fn new<'a>(files: impl IntoIterator<Item = (&'a String, &'a String)>) -> Tree {
+        let mut t = Tree::default();
+        let mut sections = Vec::new();
+        for (file, text) in files {
+            let mut page = Page::parse(text);
+            if let Ok(p) = &mut page {
+                let s = section::split(&p.body);
+                p.body = s.own;
+                t.problems
+                    .extend(s.problems.into_iter().map(|e| (file.clone(), e)));
+                sections.extend(s.sections.into_iter().map(|x| (file.clone(), x)));
+            }
+            t.found.insert(
+                file.clone(),
+                Found {
+                    page,
+                    file: file.clone(),
+                    section: false,
+                },
+            );
+        }
+        for (file, s) in sections {
+            let path = format!("{DIR}/{}/{}.md", s.kind, section::slug(&s.id));
+            if let Some(other) = t.found.get(&path) {
+                t.problems.push((
+                    file.clone(),
+                    format!(
+                        "{}/{} is written twice: here and in {}. Keep one",
+                        s.kind, s.id, other.file
+                    ),
+                ));
+                continue;
+            }
+            t.found.insert(
+                path,
+                Found {
+                    page: Ok(Page {
+                        id: s.id,
+                        kind: s.kind,
+                        summary: s.title,
+                        spec_hash: s.hash,
+                        text_unchanged: s.text_unchanged,
+                        body: s.body,
+                    }),
+                    file,
+                    section: true,
+                },
+            );
+        }
+        t
+    }
+
+    /// The page files under `root`.
+    pub fn read(root: &Path) -> Tree {
+        let files: BTreeMap<String, String> = list(root)
+            .into_iter()
+            .filter_map(|rel| {
+                let text = std::fs::read_to_string(root.join(&rel)).ok()?;
+                Some((rel, text))
+            })
+            .collect();
+        Tree::new(&files)
+    }
+
+    /// The page or section of `it`, when there is one that parses.
+    pub fn page(&self, it: &Item) -> Option<&Page> {
+        self.found.get(&it.path())?.page.as_ref().ok()
+    }
+}
+
+/// `text` with the marker line of one section rewritten.
+pub fn restamp_section(text: &str, it: &Item, unchanged: Option<&str>) -> String {
+    let start = format!("<!-- gem: {} |", it.key());
+    let line = section::marker(it.kind, &it.id, &it.spec_hash(), unchanged);
+    text.split_inclusive('\n')
+        .map(|l| {
+            if l.trim_start().starts_with(&start) {
+                format!("{line}{}", if l.ends_with('\n') { "\n" } else { "" })
+            } else {
+                l.to_string()
+            }
+        })
+        .collect()
 }
 
 /// A new stub page for an item.

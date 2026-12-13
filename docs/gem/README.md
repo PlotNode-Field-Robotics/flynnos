@@ -8,7 +8,7 @@ GEM is FlynnOS's help system (design: `docs/design/ui.md` section 6). This folde
 
 `gem-check` reads the code's own registries, not the source text:
 
-| folder | one page per | read from |
+| folder | one page or section per | read from |
 |---|---|---|
 | `mcp-tool` | MCP tool | `flynnos_mcp::tools::catalog()` |
 | `mcp-prompt`, `mcp-resource` | MCP prompt (`orient`), read-only MCP resource (the card, the current rules, the syntax guide) | `flynnos_mcp::wake::{prompts, resources}` |
@@ -40,6 +40,25 @@ ELI5, examples, the why.
 
 `spec_hash` is the first 16 hex digits of the SHA-256 of the thing's spec, written out explicitly (never a `Debug` dump). `text_unchanged: <reason>` is the optional one-time exception below. A page containing `TODO: write` is a stub.
 
+## A page or a section
+
+Small things do not get a page of their own: a status is a section of its kind's page, an option of its command's page, a setting of its part of the settings file (F-083). The fixed list is `tools/gem-check/src/layout.rs`; `gem-check list` prints the page each thing is a section of.
+
+A section is a heading with a marker straight under it, and runs to the next heading of the same or a higher level:
+
+```
+### fixing
+<!-- gem: status/bug.fixing | 122a83e8f3724659 -->
+
+Someone is working on the fix now.
+```
+
+- The marker names the thing and carries its `spec_hash`. `--stamp status/bug.fixing` rewrites it, with the same refusals as for a page. `--text-unchanged` adds `| unchanged: why`.
+- Every old name still opens: `get @gem/status/bug.fixing` and the Portal address give just that section. The page gives everything.
+- Sections do not go inside sections.
+- Some pages are about no single thing and only hold sections (`command/`, `settings/`, `guide/`). They are checked from the moment they exist.
+- **Moving over, a few pages at a time:** until its bigger page holds it, a thing may keep the page of its own it has now. Delete that file in the same change that adds the section. A section must be written: a `TODO: write` cannot move in.
+
 ## What the hash covers, and what it does not
 
 | thing | spec |
@@ -61,7 +80,8 @@ Honest limits:
 
 - **Pull requests** (`gem-check pr`, a step of the `test` job, seconds):
   - **Every thing:** the page exists, parses, names that thing and carries the current `spec_hash`. Deleting or breaking a page fails.
-  - **Things added or changed** against `origin/main` (no base page, or the base page's hash differs from the code's) also: the page text differs from the base page's (a new hash alone is not an update) and there is no `TODO: write`.
+  - **Sections:** a marker that cannot be read, a section about nothing registered, a thing written twice, and a section in the wrong page all fail.
+  - **Things added or changed** against `origin/main` (no base page, the base page's hash differs from the code's, or it moved into another page) also: the page text differs from the base page's (a new hash alone is not an update) and there is no `TODO: write`.
   - **No doc change needed?** `--stamp <kind/id> --text-unchanged "why"` writes `text_unchanged: why` into the page. `pr` accepts it once and prints it for the reviewer; the next stamp drops it, and a reason already on `main` excuses nothing.
   - A base that has this README but no pages, or a base page that does not parse, is an error, not a first run.
   - Failures say what is missing and the path to create.
@@ -70,7 +90,7 @@ Honest limits:
 ## Your workflow
 
 1. Add or change the thing. `cargo run -p gem-check -- list` shows the pages you owe.
-2. `cargo run -p gem-check -- seed` writes stubs for new things.
+2. `cargo run -p gem-check -- seed` writes stubs for new things. For a section of a page that exists, add the section yourself; `pr` prints the marker line to use.
 3. Write the page (replace the `TODO: write` line).
 4. `cargo run -p gem-check -- --stamp <kind/id>` rewrites the `spec_hash` to match the code. It refuses a stub and a page whose text equals `origin/main`'s (use `--text-unchanged "why"` if the change truly needs no doc change). Do this after editing the text, never instead of it.
    A spec change that touches every page of one kind (say a new optional property on all tools) needs one command, not one per page: `cargo run -p gem-check -- --stamp-kind mcp-tool [--text-unchanged "why"]` restamps every stale page of that kind with the same refusals; pages already current are left alone.

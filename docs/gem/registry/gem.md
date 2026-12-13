@@ -2,12 +2,12 @@
 id: @gem
 kind: registry
 summary: `get` registry @gem
-spec_hash: 0adb1c38449decd6
+spec_hash: 6afce6e1b0225b16
 ---
 
 # @gem
 
-`get @gem` lists every GEM page the connected FlynnOS knows: its kind, slug, id, one-line summary, and whether it is still a generated placeholder (`stub`). It also gives the counts per kind. The pages are the files of `docs/gem`, built into the `flynnos-mcp` binary, so what ARCADE serves is always what was written for that exact code.
+`get @gem` lists every GEM page and section the connected FlynnOS knows: its kind, slug, id, one-line summary, and whether it is still a generated placeholder (`stub`). A section is a small thing, like one status, that is written inside a bigger page; its row says which one in `part_of` (`item-kind/bug`). The counts are per kind, and `sections` says how many of the rows are sections. The pages are the files of `docs/gem`, built into the `flynnos-mcp` binary, so what ARCADE serves is always what was written for that exact code.
 
 ```
 get {"ids": ["@gem"], "max_bytes": 200000}
