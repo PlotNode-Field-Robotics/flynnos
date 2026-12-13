@@ -664,6 +664,10 @@ fn an_outline_fails_as_it_is_and_passes_when_filled_in() {
             let v = quality::problems(it, found, page, &text, &names);
             assert_eq!(!v.is_empty(), bad, "{}: {v:?}\n{text}", it.key());
             if !bad {
+                // putting the line in and taking it out gives the same text back
+                let bare = quality::without_fact(&page.body);
+                let again = quality::with_fact(&bare, it);
+                assert_eq!(quality::without_fact(&again), bare, "{}", it.key());
                 // a second stamp changes nothing
                 assert_eq!(quality::with_fact(&page.body, it), page.body);
             }

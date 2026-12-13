@@ -115,10 +115,16 @@ fn fact_line(body: &str) -> Option<usize> {
 /// The text without its fact line. A new fact is the program's work, so it
 /// does not count as an updated text.
 pub fn without_fact(body: &str) -> String {
-    let at = fact_line(body);
+    let Some(at) = fact_line(body) else {
+        return body.to_string();
+    };
+    // `with_fact` puts an empty line before it: that goes too
+    let gap = at
+        .checked_sub(1)
+        .filter(|i| body.lines().nth(*i).is_some_and(|l| l.trim().is_empty()));
     body.split_inclusive('\n')
         .enumerate()
-        .filter(|(i, _)| Some(*i) != at)
+        .filter(|(i, _)| *i != at && Some(*i) != gap)
         .map(|(_, l)| l)
         .collect()
 }
