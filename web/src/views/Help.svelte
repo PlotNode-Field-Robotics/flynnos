@@ -752,16 +752,34 @@
 
   .split .doc {
     overflow-y: auto;
-    padding: var(--sp-5) var(--sp-6) var(--sp-6);
+    padding: 0 var(--sp-4);
   }
 
+  /* the strip the text is read on: a little wider than the text, and it hides the grid */
   .in {
-    max-width: 720px;
+    --ink-2: var(--page-2);
+    --ink-3: var(--page-2);
+    max-width: calc(720px + 2 * var(--sp-6));
+    min-height: 100%;
     margin: 0 auto;
+    padding: var(--sp-5) var(--sp-6) var(--sp-6);
+    border: solid var(--line);
+    border-width: 0 1px;
+    background: var(--page);
+  }
+
+  /* on a phone it goes from edge to edge */
+  .gem:not(.split) .in {
+    max-width: none;
+    min-height: 70dvh;
+    margin: calc(-1 * var(--sp-3)) calc(-1 * var(--sp-4)) 0;
+    padding: var(--sp-2) var(--sp-4) var(--sp-5);
+    border-width: 0;
   }
 
   .in :global(.md) {
     max-width: none;
+    line-height: 1.7;
   }
 
   /* a heading that was jumped to stops under the phone's top bar */
