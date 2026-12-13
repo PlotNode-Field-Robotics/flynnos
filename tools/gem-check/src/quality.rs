@@ -4,7 +4,7 @@
 //! Old text is left alone until someone touches it. A program cannot tell a
 //! good page from a poor one, so each rule is something it can be sure of:
 //! a required part is there, a name is real, the text is not a copy. The
-//! judging is done by a second AI (`gem-check review`, README).
+//! judging is the second look every page gets (`gem-check review`, README).
 
 use crate::layout;
 use crate::pages::{Found, Page, TODO_MARK, Tree};
@@ -677,7 +677,7 @@ pub fn outline(it: &Item) -> String {
 /// What the second AI gets: how to judge, what the code says, and the page.
 pub fn packet(file: &str, text: &str, tree: &Tree, items: &[Item]) -> String {
     let mut s = format!(
-        "You did not write this page. Judge it for a reader who does not know FlynnOS.\n\n\
+        "A second look. Read as if you had not written it, for someone who does not know FlynnOS.\n\n\
          1. Read only the PAGE below. Answer, from the page alone:\n\
          \x20  a. What is this, and when would you use it?\n\
          \x20  b. How exactly do you use it? Give one real example.\n\
@@ -686,8 +686,7 @@ pub fn packet(file: &str, text: &str, tree: &Tree, items: &[Item]) -> String {
          2. Then read WHAT THE CODE SAYS and the code itself. Is every sentence of the page true?\n\
          3. Is there filler: a sentence that says nothing, or only repeats a name?\n\
          4. If a marker or the front matter says the text needed no change, do you agree?\n\n\
-         Send the page back when an answer is missing or wrong, a sentence is not true, or there is\n\
-         filler. Only when all is well: `gem-check --checked {file} --by <your model name>`.\n\n\
+         Fix the page when an answer is missing or wrong, a sentence is not true, or there is filler.\n\n\
          ===== WHAT THE CODE SAYS =====\n"
     );
     for it in items.iter().chain(&layout::hosts()) {

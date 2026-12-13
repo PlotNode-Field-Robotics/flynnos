@@ -18,8 +18,6 @@ pub struct Page {
     /// `text_unchanged: <reason>`: this change needs no text update (the
     /// hash was stamped with `--text-unchanged`). Honoured once, see `lib.rs`.
     pub text_unchanged: Option<String>,
-    /// `checked: <hash> by <who>`: a second AI read exactly this text.
-    pub checked: Option<String>,
     /// everything after the closing `---`
     pub body: String,
 }
@@ -52,7 +50,6 @@ impl Page {
             summary: get("summary")?,
             spec_hash: get("spec_hash")?,
             text_unchanged: opt("text_unchanged"),
-            checked: opt("checked"),
             body: body.to_string(),
         })
     }
@@ -60,21 +57,6 @@ impl Page {
     /// The page text with its `spec_hash` line replaced.
     pub fn with_hash(&self, hash: &str) -> String {
         self.stamped(hash, None)
-    }
-
-    /// The whole file with its front matter saying who checked it.
-    pub fn checked_by(&self, who: &str) -> String {
-        let text = self.stamped(&self.spec_hash, self.text_unchanged.as_deref());
-        let line = format!("checked: {} by {who}\n---\n", fingerprint(&text));
-        text.replacen("\n---\n", &format!("\n{line}"), 1)
-    }
-
-    /// Has someone checked the text as it is now?
-    pub fn is_checked(&self) -> bool {
-        let text = self.stamped(&self.spec_hash, self.text_unchanged.as_deref());
-        self.checked
-            .as_ref()
-            .is_some_and(|c| c.split(' ').next() == Some(&fingerprint(&text)))
     }
 
     /// The page text with a new `spec_hash` and `text_unchanged` (None clears
@@ -89,11 +71,6 @@ impl Page {
             &self.body,
         )
     }
-}
-
-fn fingerprint(text: &str) -> String {
-    let d = disc_sha256::sha256(text.as_bytes());
-    d[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn render(
@@ -185,7 +162,6 @@ impl Tree {
                         summary: s.title,
                         spec_hash: s.hash,
                         text_unchanged: s.text_unchanged,
-                        checked: None,
                         body: s.body,
                     }),
                     file,

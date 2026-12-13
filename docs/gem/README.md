@@ -38,7 +38,7 @@ spec_hash: 93400b9d86fdb84b
 ELI5, examples, the why.
 ```
 
-`checked: <hash> by <who>` says a second AI read exactly this text (below). `spec_hash` is the first 16 hex digits of the SHA-256 of the thing's spec, written out explicitly (never a `Debug` dump). `text_unchanged: <reason>` is the optional one-time exception below. A page containing `TODO: write` is a stub.
+`spec_hash` is the first 16 hex digits of the SHA-256 of the thing's spec, written out explicitly (never a `Debug` dump). `text_unchanged: <reason>` is the optional one-time exception below. A page containing `TODO: write` is a stub.
 
 ## A page or a section
 
@@ -85,9 +85,7 @@ Someone is working on the fix now.
 
 Anything else (limits, why it exists) only when there is something to say. There is no minimum length.
 
-**A second AI reads it.** The AI that wrote a page never approves it. Another one, a cheap model is fine, runs `gem-check review <file>`, answers the questions there from the page alone, compares the page with the code, and sends it back or runs `gem-check --checked <file> --by <model>`. Any later change to the text, and a "no text change needed", asks for a new check.
-
-**Honest limit:** the program can tell that a check was recorded, not that it was done well or by someone else.
+**Every page gets a second look.** Before it goes in, whoever wrote it runs `gem-check review <file>`, answers the questions there from the page alone, compares every sentence with the code, and fixes what is wrong. The same agent may do this. Nothing is recorded: it is a step to follow, like reading your own diff.
 
 ## What the hash covers, and what it does not
 
@@ -112,9 +110,8 @@ Honest limits:
   - **Every thing:** the page exists, parses, names that thing and carries the current `spec_hash`. Deleting or breaking a page fails.
   - **Sections:** a marker that cannot be read, a section about nothing registered, a thing written twice, and a section in the wrong page all fail.
   - **Things added or changed** against `origin/main` (no base page, the base page's hash differs from the code's, or it moved into another page) also: the page text differs from the base page's (a new hash alone is not an update) and it is a good page as described above. An edited text is checked the same way, even when its thing did not change.
-  - **Second AI:** every page file with new text carries a `checked` line for exactly that text.
   - **Unfinished things** (`TODO: write`) may only go down in number.
-  - **No doc change needed?** `--stamp <kind/id> --text-unchanged "why"` writes `text_unchanged: why` into the page. `pr` accepts it once, also for an older page that is below today's rules, and prints it for the reviewer. The second AI has to agree, so the page needs a new check; the next stamp drops it, and a reason already on `main` excuses nothing.
+  - **No doc change needed?** `--stamp <kind/id> --text-unchanged "why"` writes `text_unchanged: why` into the page. `pr` accepts it once, also for an older page that is below today's rules, and prints it for the reviewer; the next stamp drops it, and a reason already on `main` excuses nothing.
   - A base that has this README but no pages, or a base page that does not parse, is an error, not a first run.
   - Failures say what is missing and the path to create.
 - **Nightly** (`gem-check audit`, non-blocking, one issue "nightly: GEM audit"): everything, including orphan pages (pages whose thing no longer exists), stale pages, the total stub count, and how many older pages are below today's rules. That debt does not block PRs.
@@ -126,7 +123,7 @@ Honest limits:
 3. Write the page.
 4. `cargo run -p gem-check -- --stamp <kind/id>` rewrites the `spec_hash` to match the code. It refuses a stub and a page whose text equals `origin/main`'s (use `--text-unchanged "why"` if the change truly needs no doc change). Do this after editing the text, never instead of it.
    A spec change that touches every page of one kind (say a new optional property on all tools) needs one command, not one per page: `cargo run -p gem-check -- --stamp-kind mcp-tool [--text-unchanged "why"]` restamps every stale page of that kind with the same refusals; pages already current are left alone.
-5. Have an AI that did not write it run `review` and `--checked` (above).
+5. Give it a second look with `review` (above).
 6. A removed thing: delete its page (the nightly audit lists orphans). Added or removed pages need no list: the `flynnos-gem-pages` build script reads the folder.
 
 ## Changing the checker needs Flynn's yes

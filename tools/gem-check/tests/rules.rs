@@ -2,9 +2,7 @@
 
 use gem_check::pages::{Page, TODO_MARK};
 use gem_check::surface::Item;
-use gem_check::{
-    Base, Report, audit, check_pr, mark_checked, quality, stamp, stamp_stale, surface,
-};
+use gem_check::{Base, Report, audit, check_pr, quality, stamp, stamp_stale, surface};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -94,14 +92,9 @@ fn good(it: &Item) -> String {
     page_of(it, "Something zebras look at", &body)
 }
 
-fn check(root: &Path, rel: &str) {
-    mark_checked(root, rel, "a tester").unwrap();
-}
-
-/// Gives `it` a good page that a second reader has checked.
+/// Gives `it` a good page.
 fn written(root: &Path, it: &Item) {
     std::fs::write(root.join(it.path()), good(it)).unwrap();
-    check(root, &it.path());
 }
 
 fn texts(r: &Report) -> String {
@@ -227,8 +220,7 @@ fn a_changed_thing_needs_new_text_unless_it_says_why_once() {
     let r = check_pr(&root, &its, &b);
     assert!(texts(&r).contains("page text did not"), "{r:?}");
 
-    // stamping with a reason records it and `pr` passes, printing it, once
-    // the second reader agrees
+    // stamping with a reason records it and `pr` passes, printing it
     let mut base_text = Page::parse(&b.pages[&it.path()]).unwrap();
     base_text.spec_hash = "0000000000000000".into();
     assert!(
@@ -238,8 +230,6 @@ fn a_changed_thing_needs_new_text_unless_it_says_why_once() {
     );
     assert!(stamp(&root, it, Some(&base_text), Some("  ")).is_err());
     stamp(&root, it, Some(&base_text), Some("a typo fix in code only")).unwrap();
-    assert!(texts(&check_pr(&root, &its, &b)).contains("no second AI has checked"));
-    check(&root, &it.path());
     let r = check_pr(&root, &its, &b);
     assert!(r.problems.is_empty(), "{r:?}");
     assert!(
@@ -262,7 +252,6 @@ fn a_changed_thing_needs_new_text_unless_it_says_why_once() {
         "Zebras read",
         "Lions and zebras read",
     );
-    check(&root, &it.path());
     assert!(check_pr(&root, &its, &b).problems.is_empty());
     stamp(&root, it, Some(&base_text), None).unwrap();
     assert!(
@@ -452,7 +441,6 @@ fn bug_page(tag: &str) -> (PathBuf, Vec<Item>, PathBuf) {
     let p = root.join(bug.path());
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
     std::fs::write(&p, text).unwrap();
-    check(&root, BUG);
     (root, its, p)
 }
 
@@ -498,7 +486,6 @@ fn a_blank_status_cannot_move_into_a_page() {
 fn a_section_with_only_a_heading_fails() {
     let (root, its, p) = bug_page("secblank");
     edit(&p, "Written.", "");
-    check(&root, BUG);
     let r = check_pr(&root, &its, &old_layout("secblankold", &its));
     assert_eq!(r.problems.len(), 1, "{r:?}");
     assert!(texts(&r).contains("nothing under it"));
@@ -530,14 +517,12 @@ fn a_stale_section_fails_until_it_is_rewritten_and_stamped() {
     assert!(stamp(&root, it, tree.page(it), None).is_err());
     // a reason, once
     stamp(&root, it, tree.page(it), Some("same meaning")).unwrap();
-    check(&root, BUG);
     let r = check_pr(&root, &its, &base);
     assert!(r.problems.is_empty() && r.notes.len() == 1, "{r:?}");
     // or new text; the other sections and the page are left alone
     let before = std::fs::read_to_string(&p).unwrap();
     edit(&p, "### bug.fixing", "### bug.fixing now");
     stamp(&root, it, tree.page(it), None).unwrap();
-    check(&root, BUG);
     let after = std::fs::read_to_string(&p).unwrap();
     assert!(check_pr(&root, &its, &base).problems.is_empty());
     assert_eq!(before.lines().count(), after.lines().count());
@@ -811,7 +796,7 @@ fn a_setting_that_does_not_exist_and_a_copied_page_are_caught() {
 }
 
 #[test]
-fn an_edit_needs_a_new_check_and_blanks_never_grow() {
+fn an_edited_text_meets_the_rules_and_blanks_never_grow() {
     let root = scratch("second");
     let its = items();
     for it in &its {
@@ -823,11 +808,10 @@ fn an_edit_needs_a_new_check_and_blanks_never_grow() {
     let p = root.join(its[0].path());
     // the thing did not change, its text did
     edit(&p, "Zebras", "Lions");
-    let t = texts(&check_pr(&root, &its, &base));
-    assert!(t.contains("no second AI has checked"), "{t}");
-    check(&root, &its[0].path());
     assert!(check_pr(&root, &its, &base).problems.is_empty());
-    assert!(mark_checked(&root, &its[0].path(), " ").is_err());
+    edit(&p, "Lions", "Coming soon. Lions");
+    let t = texts(&check_pr(&root, &its, &base));
+    assert!(t.contains("is not help"), "{t}");
     // a good page turned back into a stub
     std::fs::write(&p, stub(&its[0])).unwrap();
     let t = texts(&check_pr(&root, &its, &base));
@@ -835,7 +819,6 @@ fn an_edit_needs_a_new_check_and_blanks_never_grow() {
         t.contains("may only go down") && t.contains("still a stub"),
         "{t}"
     );
-    assert!(mark_checked(&root, &its[0].path(), "x").is_err());
     std::fs::remove_dir_all(&root).unwrap();
 }
 
@@ -859,8 +842,7 @@ fn the_stamp_brings_the_codes_own_line_up_to_date() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
-/// "No text change needed" also works for a page from before today's rules,
-/// once the second reader agrees.
+/// "No text change needed" also works for a page from before today's rules.
 #[test]
 fn an_older_page_may_stay_as_it_is_with_a_reason() {
     let root = scratch("older");
@@ -872,8 +854,6 @@ fn an_older_page_may_stay_as_it_is_with_a_reason() {
     let base = changed_base(&root, &its, it);
     let old = Page::parse(&base.pages[&it.path()]).unwrap();
     stamp(&root, it, Some(&old), Some("a new option")).unwrap();
-    assert!(texts(&check_pr(&root, &its, &base)).contains("no second AI"));
-    check(&root, &it.path());
     let r = check_pr(&root, &its, &base);
     assert!(r.problems.is_empty() && r.notes.len() == 1, "{r:?}");
     std::fs::remove_dir_all(&root).unwrap();

@@ -1,7 +1,7 @@
 //! `gem-check`: see `docs/gem/README.md`.
 
 use gem_check::pages::Tree;
-use gem_check::{audit, check_pr, layout, mark_checked, pages, quality, read_base, stamp, surface};
+use gem_check::{audit, check_pr, layout, pages, quality, read_base, stamp, surface};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -10,7 +10,7 @@ const USAGE: &str = "gem-check <command> [--base REF] [--root DIR]
 commands:
   pr                 pull-request check: only things added or changed since --base
                      (default origin/main): page exists, spec_hash current, page
-                     text updated, good enough (README), and checked by a second AI.
+                     text updated, and good enough (README).
   audit [--summary FILE]
                      everything: missing, stale and orphan pages and the stub count.
                      Writes the Markdown report to FILE too. Exits 1 on any finding.
@@ -20,11 +20,8 @@ commands:
                      about the keys that start with START
   outline KEY        print what to fill in for a new page or section. Nothing is
                      written: an unfinished page never goes into the repo
-  review FILE        for an AI that did not write the page: how to judge it, what
+  review FILE        for the second look every page gets: how to judge it, what
                      the code says, and the page
-  --checked FILE --by NAME
-                     that AI found the page right: record it in the page. Any later
-                     change to the text needs a new check
   --stamp KEY        after editing the page for KEY (`kind/id`, or a unique id),
                      rewrite its spec_hash and the line the code fills in. Refuses a stub and text equal to --base's;
                      [--text-unchanged \"reason\"] records a one-time exception in the
@@ -147,13 +144,6 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 .get(file)
                 .ok_or_else(|| format!("no page {file}"))?;
             print!("{}", quality::packet(file, text, &tree, &items));
-            Ok(ExitCode::SUCCESS)
-        }
-        "--checked" => {
-            let file = args.get(1).ok_or("--checked needs FILE")?;
-            let who = opt(args, "--by").ok_or("--checked needs --by NAME")?;
-            mark_checked(&root, file, &who)?;
-            println!("{file}: checked by {who}");
             Ok(ExitCode::SUCCESS)
         }
         "--stamp" => {

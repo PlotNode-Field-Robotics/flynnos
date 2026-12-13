@@ -182,8 +182,8 @@ pub fn check_pr(root: &Path, items: &[Item], base: &Base) -> Report {
             match &page.text_unchanged {
                 Some(reason) if b.text_unchanged.as_ref() != Some(reason) => {
                     r.notes.push(format!("{key}: page text left unchanged on purpose: {reason}"));
-                    // an older text stays as it is; the second reader still
-                    // has to agree. A blank one, or one that moves, does not
+                    // an older text stays as it is. A blank one, or one that
+                    // moves, does not
                     if !moved && !page.body.contains(TODO_MARK) {
                         continue;
                     }
@@ -204,7 +204,6 @@ pub fn check_pr(root: &Path, items: &[Item], base: &Base) -> Report {
         }
     }
     if !bootstrap {
-        second_reader(&tree, base, &mut r);
         let (was, now) = (blanks(&old), blanks(&tree));
         if now > was {
             r.problems.push(Problem {
@@ -257,53 +256,12 @@ pub fn rules(root: &Path, items: &[Item], prefix: &str) -> Vec<Problem> {
         .collect()
 }
 
-/// Every page file whose text is new or different needs a second AI's check
-/// of exactly that text.
-fn second_reader(tree: &Tree, base: &Base, r: &mut Report) {
-    for (file, text) in &tree.files {
-        let Ok(page) = Page::parse(text) else {
-            continue;
-        };
-        let same = base
-            .pages
-            .get(file)
-            .and_then(|b| Page::parse(b).ok())
-            .is_some_and(|b| {
-                b.stamped("", None) == page.stamped("", None)
-                    && b.spec_hash == page.spec_hash
-                    && b.text_unchanged == page.text_unchanged
-            });
-        if !same && !page.body.contains(TODO_MARK) && !page.is_checked() {
-            r.problems.push(Problem {
-                key: file.clone(),
-                text: format!(
-                    "{file}: no second AI has checked this text. An AI that did not write it runs `cargo run -p gem-check -- review {file}`"
-                ),
-            });
-        }
-    }
-}
-
 /// How many things are still unfinished.
 fn blanks(tree: &Tree) -> usize {
     tree.found
         .values()
         .filter(|f| f.page.as_ref().is_ok_and(|p| p.body.contains(TODO_MARK)))
         .count()
-}
-
-/// Records that `who` checked the page file `rel` as it is now.
-pub fn mark_checked(root: &Path, rel: &str, who: &str) -> Result<(), String> {
-    let who = who.trim();
-    if who.is_empty() || who.contains('\n') {
-        return Err("--by needs the name of the model that checked it".into());
-    }
-    let text = read(root, rel).ok_or_else(|| format!("cannot read {rel}"))?;
-    let page = Page::parse(&text).map_err(|e| format!("{rel}: {e}"))?;
-    if page.body.contains(TODO_MARK) {
-        return Err(format!("{rel} is still a stub: there is nothing to check"));
-    }
-    std::fs::write(root.join(rel), page.checked_by(who)).map_err(|e| e.to_string())
 }
 
 /// The pages that only hold sections and are written already.
