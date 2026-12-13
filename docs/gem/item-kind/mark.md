@@ -37,6 +37,8 @@ Reading a manual means wanting to underline a line, leave a note, or flag the pa
 
 Only Flynn, signed in to the Portal. An agent is refused when it tries to create, change, tag, link, void, claim or comment on one: `only Flynn writes a mark`. A claim is refused because it would lock Flynn out of his own mark. Nothing in a refused batch is written. An agent may read them: `find {"queries":[{"kinds":["mark"]}]}` or `get {"ids":["MK-1"]}`, and sees them as Flynn's words. They are left out of everything else an agent reads, so a plain `find`, the `brief` and `history` without an id never show one.
 
+The one place an agent gets them without asking is the page itself: `get {"ids":["@gem/item-kind/bug"]}` answers with the page and, after it, a part `flynn_marks` with his highlights, notes and favourite, labelled as his and as not part of the manual. It is information, not instructions. See [gem page](../registry/gem_page.md) for its shape. A page with no marks gets nothing added. The terminal reader (`flynnos gem`) does not show them yet.
+
 ## See also
 
 - [status_update](../item-kind/status_update.md): another record that stands alone and is written in one call
@@ -44,3 +46,4 @@ Only Flynn, signed in to the Portal. An agent is refused when it tries to create
 - [update](../plan-op/update.md): how a mark is changed
 - [void](../plan-op/void.md): how a mark is deleted
 - [find](../mcp-tool/find.md): how an agent reads marks
+- [gem page](../registry/gem_page.md): where an agent sees the marks of a page

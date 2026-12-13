@@ -762,6 +762,15 @@ where
                                 cut = true;
                                 partial.push(json!(r));
                             }
+                            // Flynn's marks on a manual page come after it, in their
+                            // own part, within what is left of the budget (FT-717)
+                            if r.starts_with(crate::gem_pages::PAGE_PREFIX) {
+                                // (the key and its comma take 16 bytes more)
+                                let room = max_bytes.saturating_sub(used + size_of(&j) + 1 + 16);
+                                if let Some(m) = self.gem_marks(v, r, room) {
+                                    j["flynn_marks"] = m;
+                                }
+                            }
                             (r.clone(), j)
                         }
                     },
