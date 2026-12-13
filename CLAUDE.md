@@ -9,9 +9,9 @@
 
 
 FlynnOS is a normal Rust workspace with normal CI. The code map below says what
-each part is and where to start. Whoever adds, moves or removes a big part
-updates `CODEMAP.md` in the same pull request. The built-in Explore and Plan
-agents do not load this file: tell them to read `CODEMAP.md` first.
+each part is and where to start, and it is kept up to date in the same pull
+request as the code. The built-in Explore and Plan agents do not load this file:
+tell them to read `CODEMAP.md` first.
 
 @CODEMAP.md
 

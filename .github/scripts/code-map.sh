@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Fails when CODEMAP.md names a file or folder that is not in the repository,
 # or when CLAUDE.md no longer loads the map (FT-721). A path is anything in
-# backticks with a slash and only path characters; commands, patterns and
-# placeholders have other characters and are skipped.
+# backticks with a slash and only path characters, so a top-level folder is
+# written with its slash (`web/`). Commands, patterns and placeholders have
+# other characters and are skipped.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 bad=0
