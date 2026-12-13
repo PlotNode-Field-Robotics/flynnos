@@ -37,7 +37,7 @@ test('Tickets, Codex and GEM open the existing screens; Notes says it is coming'
   for (const [name, url, heading] of [
     ['Tickets', /\/views\?kind=task/, 'Tickets'],
     ['Codex', /\/views\?kind=article/, 'Views'],
-    ['GEM', /\/help$/, 'Help'],
+    ['GEM', /\/help$/, 'GEM'],
     ['Notes', /\/notes$/, 'Notes'],
   ] as const) {
     await (await openMenu(page)).getByRole('link', { name, exact: true }).click();

@@ -1,7 +1,7 @@
 // A small, safe Markdown reader for article bodies. It turns text into a plain
 // tree of blocks and spans; the page draws that tree with ordinary elements.
 // Nothing here makes HTML: markup in the text stays characters, and a link is
-// kept only when its address is http, https or one of our own /i/ pages.
+// kept only when its address is http, https or one of our own item or help pages.
 
 export type Span =
   | { t: 'text'; text: string }
@@ -23,11 +23,12 @@ export type Block =
   | { t: 'pre'; text: string }
   | { t: 'table'; align: Align[]; head: Span[][]; rows: Span[][][] };
 
-/** An address a link may point to: http(s) or an item page of ours. */
+/** An address a link may point to: http(s), or an item or help page of ours. */
 export function safeHref(href: string): string | null {
   const h = href.trim();
   if (/^https?:\/\/[^\s<>"'\p{Cc}]{1,2000}$/iu.test(h)) return h;
   if (/^\/i\/[A-Z]{1,3}-[0-9]{1,12}$/.test(h)) return h;
+  if (/^\/help\?p=[A-Za-z0-9._-]{1,100}\/[A-Za-z0-9._-]{1,100}$/.test(h)) return h;
   return null;
 }
 

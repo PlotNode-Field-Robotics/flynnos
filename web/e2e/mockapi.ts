@@ -57,7 +57,7 @@ export interface MockState {
   github: unknown;
   githubStatus: number;
   /** The help pages GET /gem lists and GET /gem/<kind>/<name> reads (synthetic). */
-  gem: { kind: string; slug: string; id: string; summary: string; stub: boolean; body: string }[];
+  gem: { kind: string; slug: string; id: string; summary: string; stub: boolean; body: string; part_of?: string; sections?: { page: string; title: string }[] }[];
   /** What /api/v1/home answers (synthetic data). */
   home: HomeMock;
   /** What GET /work answers: the body, or `fail` for a 500 (synthetic data). */
@@ -582,7 +582,22 @@ export function newState(over: Partial<MockState> = {}): MockState {
     gem: [
       { kind: 'cli', slug: 'demo-run', id: 'demo run', summary: 'Runs the synthetic demo', stub: false, body: '# demo run\n\nRuns the **synthetic** demo with `--fast`.\n\n<script>window.__pwned = 1</script>\n\n- one\n- two\n' },
       { kind: 'mcp-tool', slug: 'sample', id: 'sample', summary: 'A sample tool page', stub: false, body: '# sample\n\nA sample tool.\n' },
-      { kind: 'web-screen', slug: 'demo-screen', id: 'demo-screen', summary: 'A synthetic screen', stub: false, body: '# demo-screen\n\nA screen.\n' },
+      { kind: 'web-screen', slug: 'demo-screen', id: 'demo-screen', summary: 'A synthetic screen', stub: false, body: '# demo-screen\n\nA screen. See [the thing](../item-kind/demo_thing.md).\n' },
+      {
+        kind: 'item-kind',
+        slug: 'demo_thing',
+        id: 'demo_thing',
+        summary: 'A synthetic record',
+        stub: false,
+        body: `# demo_thing\n\nA record.\n\n## Fields\n\n${'Some words.\n\n'.repeat(40)}## Statuses\n\n### ready\n\nIt is ready.\n\n### gone\n\nIt is gone.\n\n${'More words.\n\n'.repeat(60)}`,
+        sections: [
+          { page: 'status/demo_thing.ready', title: 'ready' },
+          { page: 'status/demo_thing.gone', title: 'gone' },
+        ],
+      },
+      { kind: 'status', slug: 'demo_thing.ready', id: 'demo_thing.ready', summary: 'It is ready.', stub: false, part_of: 'item-kind/demo_thing', body: '### ready\n\nIt is ready.\n' },
+      { kind: 'status', slug: 'demo_thing.gone', id: 'demo_thing.gone', summary: 'It is gone.', stub: false, part_of: 'item-kind/demo_thing', body: '### gone\n\nIt is gone.\n' },
+      { kind: 'item-kind', slug: 'demo_blank', id: 'demo_blank', summary: 'item kind `demo_blank`', stub: true, body: '# demo_blank\n\nTODO: write\n' },
     ],
     home: newHome(),
     work: { fail: false, body: newWork() },
@@ -1598,7 +1613,7 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         if (await deny()) return;
         return json(route, 200, {
           count: state.gem.length,
-          pages: state.gem.map((g) => ({ kind: g.kind, slug: g.slug, id: g.id, summary: g.summary, stub: g.stub })),
+          pages: state.gem.map((g) => ({ kind: g.kind, slug: g.slug, id: g.id, summary: g.summary, stub: g.stub, part_of: g.part_of })),
         });
       case 'GET /work':
         if (await deny()) return;

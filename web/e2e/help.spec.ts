@@ -1,31 +1,59 @@
 import { expect, openShell, test } from './fixtures';
 
-// The Help screen against a mocked /api/v1/gem. All pages are synthetic; the
+// The GEM screen against a mocked /api/v1/gem. All pages are synthetic; the
 // real route and its refusals are tested in Rust (crates/flynnos-portal-api).
 
-test('the list shows the pages grouped by kind', async ({ page }) => {
+const WIDE = { width: 1440, height: 900 };
+const PHONE = { width: 390, height: 844 };
+type Page = Parameters<typeof openShell>[0];
+const fold = (page: Page, name: string) => page.getByRole('navigation', { name: 'GEM pages' }).getByRole('button', { name });
+
+test('the list starts folded, each section with its number of pages', async ({ page }) => {
   await openShell(page, '/help');
-  await expect(page.getByRole('heading', { name: 'Help', exact: true })).toBeVisible();
-  await expect(page.getByTestId('help-count')).toHaveText('3 of 3 pages');
-  await expect(page.getByRole('heading', { level: 2 })).toHaveText(['cli', 'mcp-tool', 'web-screen']);
-  await expect(page.getByRole('link', { name: /demo run/ })).toContainText('Runs the synthetic demo');
+  await expect(page.getByTestId('help-count')).toHaveText('5 pages');
+  const nav = page.getByRole('navigation', { name: 'GEM pages' });
+  await expect(nav.getByRole('heading', { level: 2 })).toHaveText([/Portal screens\s*1/, /Records\s*2/, /Terminal\s*1/, /For agents\s*1/]);
+  await expect(nav.getByRole('link')).toHaveCount(0);
 });
 
-test('the filter narrows the list and says when nothing matches', async ({ page }) => {
+test('sections and their groups open with an arrow, and the device remembers', async ({ page }) => {
   await openShell(page, '/help');
-  const box = page.getByRole('searchbox', { name: 'Filter' });
-  await box.fill('sample');
-  await expect(page.getByTestId('help-count')).toHaveText('1 of 3 pages');
-  await expect(page.getByRole('link', { name: /sample/ })).toBeVisible();
+  await fold(page, 'Records').click();
+  await expect(page.getByRole('link', { name: /Demo thing/ })).toContainText('A synthetic record');
+  await expect(page.getByRole('link', { name: /Demo blank/ })).toContainText('Not written yet');
+  // a part of a bigger page is not a row of its own
+  await expect(page.getByRole('link', { name: /demo_thing\.ready/ })).toHaveCount(0);
+  await fold(page, 'Terminal').click();
   await expect(page.getByRole('link', { name: /demo run/ })).toHaveCount(0);
-  await box.fill('zzz-nothing');
-  await expect(page.getByText('No page matches that filter.')).toBeVisible();
+  await fold(page, 'Commands, one by one').click();
+  await expect(page.getByRole('link', { name: /demo run/ })).toBeVisible();
+
+  await page.reload();
+  await expect(page.getByRole('link', { name: /demo run/ })).toBeVisible();
+  await page.getByRole('button', { name: 'Collapse all' }).click();
+  await expect(page.getByRole('navigation', { name: 'GEM pages' }).getByRole('link')).toHaveCount(0);
 });
 
-test('a page opens as safe Markdown, in the address, and back returns to the list', async ({ page }) => {
+test('finding a page opens the sections with a match, and clearing puts the list back', async ({ page }) => {
   await openShell(page, '/help');
-  await page.getByRole('link', { name: /demo run/ }).click();
-  await expect(page).toHaveURL(/\/help\?p=cli\/demo-run$/);
+  await fold(page, 'Records').click();
+  const box = page.getByRole('searchbox', { name: 'Find a page' });
+  await box.fill('sample');
+  await expect(page.getByTestId('help-count')).toHaveText('1 found');
+  await expect(page.getByRole('link', { name: /sample/ })).toBeVisible();
+  await expect(fold(page, 'Records')).toHaveCount(0);
+  // a part is found by its own name
+  await box.fill('demo_thing.gone');
+  await expect(page.getByRole('link', { name: /demo_thing\.gone/ })).toBeVisible();
+  await box.fill('zzz-nothing');
+  await expect(page.getByText('No page matches that.')).toBeVisible();
+  await box.fill('');
+  await expect(fold(page, 'Records')).toHaveAttribute('aria-expanded', 'true');
+  await expect(fold(page, 'For agents')).toHaveAttribute('aria-expanded', 'false');
+});
+
+test('a page opens as safe Markdown, in the address', async ({ page }) => {
+  await openShell(page, '/help?p=cli/demo-run');
   const body = page.getByTestId('help-body');
   await expect(body.locator('strong')).toHaveText('synthetic');
   await expect(body.locator('code')).toHaveText('--fast');
@@ -34,8 +62,65 @@ test('a page opens as safe Markdown, in the address, and back returns to the lis
   await expect(body.locator('script')).toHaveCount(0);
   await expect(body).toContainText('<script>');
   expect(await page.evaluate(() => (window as unknown as { __pwned?: number }).__pwned)).toBeUndefined();
-  await page.getByRole('link', { name: 'All help pages' }).click();
-  await expect(page.getByRole('heading', { name: 'Help', exact: true })).toBeVisible();
+});
+
+test('on a computer the list stays beside the page, and its section is lit', async ({ page }) => {
+  await page.setViewportSize(WIDE);
+  await openShell(page, '/help?p=web-screen/demo-screen');
+  const row = page.getByRole('link', { name: /Demo screen/ });
+  await expect(row).toHaveAttribute('aria-current', 'page');
+  await expect(page.locator('h2.here')).toContainText('Portal screens');
+  // a link in the text opens the other page here, and lights its section
+  await page.getByRole('link', { name: 'the thing' }).click();
+  await expect(page).toHaveURL(/\/help\?p=item-kind\/demo_thing$/);
+  await expect(page.getByRole('heading', { name: 'Demo thing', level: 1 })).toBeVisible();
+  await expect(page.locator('h2.here')).toContainText('Records');
+  // Collapse all keeps the section you are in
+  await page.getByRole('button', { name: 'Collapse all' }).click();
+  await expect(page.getByRole('link', { name: /Demo thing/ })).toBeVisible();
+  await expect(row).toHaveCount(0);
+  await page.goBack();
+  await expect(page.getByRole('heading', { name: 'Demo screen', level: 1 })).toBeVisible();
+});
+
+test('the name of a part opens its page at that part', async ({ page }) => {
+  await page.setViewportSize(WIDE);
+  await openShell(page, '/help?p=status/demo_thing.gone');
+  await expect(page.getByRole('heading', { name: 'Demo thing', level: 1 })).toHaveCount(1);
+  await expect(page.getByTestId('help-body').getByRole('heading', { name: 'gone' })).toBeInViewport();
+  // and so does "On this page"
+  const side = page.getByRole('complementary', { name: 'On this page' });
+  await side.getByRole('button', { name: 'Fields' }).click();
+  await expect(page.getByTestId('help-body').getByRole('heading', { name: 'Fields' })).toBeInViewport();
+  await page.getByRole('button', { name: 'On this page' }).click();
+  await expect(side).toHaveCount(0);
+});
+
+test('the line beside the list moves with the keys, and the width is kept', async ({ page }) => {
+  await page.setViewportSize(WIDE);
+  await openShell(page, '/help');
+  const line = page.getByRole('separator', { name: 'Resize the page list' });
+  await expect(line).toHaveAttribute('aria-valuenow', '340');
+  await line.focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(line).toHaveAttribute('aria-valuenow', '356');
+  await page.reload();
+  await expect(line).toHaveAttribute('aria-valuenow', '356');
+});
+
+test('on a phone it is the list, then the page, then back', async ({ page }) => {
+  await page.setViewportSize(PHONE);
+  await openShell(page, '/help');
+  await fold(page, 'Records').click();
+  await page.getByRole('link', { name: /Demo thing/ }).click();
+  await expect(page.getByRole('heading', { name: 'Demo thing', level: 1 })).toBeVisible();
+  await expect(page.getByRole('navigation', { name: 'GEM pages' })).toHaveCount(0);
+  await page.getByText('On this page').click();
+  await page.getByRole('button', { name: 'gone' }).click();
+  await expect(page.getByTestId('help-body').getByRole('heading', { name: 'gone' })).toBeInViewport();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.goBack();
+  await expect(page.getByRole('link', { name: /Demo thing/ })).toBeVisible();
 });
 
 test('a page address that names nothing says so', async ({ page }) => {
@@ -43,7 +128,7 @@ test('a page address that names nothing says so', async ({ page }) => {
   await expect(page.getByRole('heading', { name: 'No such page' })).toBeVisible();
 });
 
-test('Help is reachable from All screens', async ({ page }) => {
+test('GEM is reachable from All screens', async ({ page }) => {
   await openShell(page, '/more');
   await page.getByRole('button', { name: /^Help/ }).click();
   await expect(page).toHaveURL(/\/help$/);

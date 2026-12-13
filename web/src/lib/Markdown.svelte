@@ -4,7 +4,8 @@
   // is kept only when its address is http, https or one of our own pages.
   import { blocks, type Span } from './markdown';
 
-  let { source }: { source: string } = $props();
+  let { source, anchor }: { source: string; /** Gives each heading the id `anchor` + its place, for links to it. */ anchor?: string } = $props();
+  const idOf = (i: number) => (anchor === undefined ? undefined : `${anchor}${i}`);
   const list = $derived(blocks(source));
 
   /** A table cell with a sentence in it, which needs room to read. */
@@ -25,9 +26,9 @@
 <div class="md">
   {#each list as b, i (i)}
     {#if b.t === 'h'}
-      {#if b.level === 1}<h2>{@render spans(b.spans)}</h2>
-      {:else if b.level === 2}<h3>{@render spans(b.spans)}</h3>
-      {:else}<h4>{@render spans(b.spans)}</h4>{/if}
+      {#if b.level === 1}<h2 id={idOf(i)}>{@render spans(b.spans)}</h2>
+      {:else if b.level === 2}<h3 id={idOf(i)}>{@render spans(b.spans)}</h3>
+      {:else}<h4 id={idOf(i)}>{@render spans(b.spans)}</h4>{/if}
     {:else if b.t === 'p'}<p>{@render spans(b.spans)}</p>
     {:else if b.t === 'ul'}<ul>{#each b.items as it, j (j)}<li>{@render spans(it)}</li>{/each}</ul>
     {:else if b.t === 'ol'}<ol>{#each b.items as it, j (j)}<li>{@render spans(it)}</li>{/each}</ol>
