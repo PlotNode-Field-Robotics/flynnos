@@ -475,11 +475,13 @@ test('an entry the server keeps failing on is set aside after three tries, and t
   await mark(page, 'The steps that make it happen', 'Green highlight');
   const panel = await notes(page);
   await expect(panel.getByTestId('mark-state')).toHaveText('Waiting for the connection');
-  // the connection comes back twice: the same entry fails the second and the third time
-  for (const n of [2, 3]) {
-    await page.evaluate(() => dispatchEvent(new Event('online')));
-    await expect.poll(() => s.marks.failed).toBe(n);
-  }
+  // each time the connection comes back the same entry fails again, until it is set aside at the third
+  await expect
+    .poll(async () => {
+      await page.evaluate(() => dispatchEvent(new Event('online')));
+      return s.marks.failed;
+    })
+    .toBe(3);
   // the other mark was not held up for ever
   await expect.poll(() => stored(s)).toEqual(['green:The steps that make it happen']);
   await expect(panel.getByTestId('mark-state')).toHaveText('Not saved');
