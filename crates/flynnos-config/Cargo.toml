@@ -32,6 +32,8 @@ serde_json = "1"
 flynnos-mcp = { path = "../flynnos-mcp" }
 
 [dev-dependencies]
+# The page text the reader's tests compare against (already in the tree).
+flynnos-gem-pages = { path = "../flynnos-gem-pages" }
 # Synthetic key blobs in the doctor's tests.
 flynnos-sextant = { path = "../flynnos-sextant" }
 

@@ -177,6 +177,7 @@ cleanup() {
     rm -f "$run_log"
   fi
   for b in $BINS; do sudo rm -f "$BIN_DIR/.$b.new" 2> /dev/null || true; done
+  sudo rm -f "$BIN_DIR/.gem.new" 2> /dev/null || true
   sudo rm -f "$LIB_DIR/.libpdfium.so.new" 2> /dev/null || true
   # a half-installed web build or link from an interrupted run
   if [ "$WEB" = 1 ]; then
@@ -213,6 +214,54 @@ bad_build() { # $1 = short sha, rest = why. Never try this build again by itself
 
 cleanup_leftovers() { for b in $BINS; do sudo rm -f "$BIN_DIR/.$b.new"; done; }
 cleanup_leftovers # from an earlier interrupted run
+
+# The short name for the manual: `gem` is a link to flynnos, which then acts as
+# `flynnos gem` (it looks at the name it was started under). Cosmetic: it runs
+# after the new build is proven healthy, and nothing in it can stop the update
+# or need a rollback. It never hides another `gem` (RubyGems, on ARCADE or on
+# root's PATH) and never replaces another program; if a real gem appears later,
+# our link (only ours) is taken away. On a Mac `gem` belongs to Ruby: ARCADE only.
+GEM_OTHER_DIRS=${GEM_OTHER_DIRS:-"/usr/bin /bin /usr/sbin /sbin /snap/bin"}
+link_gem() {
+  local ours=0 other="" d c
+  [ "$(readlink "$BIN_DIR/gem" 2> /dev/null || true)" != flynnos ] || ours=1
+  for d in $GEM_OTHER_DIRS; do
+    if [ -e "$d/gem" ]; then
+      other="$d/gem"
+      break
+    fi
+  done
+  if [ -z "$other" ]; then
+    c=$(command -v gem 2> /dev/null || true)
+    if [ -n "$c" ] && [ "$c" != "$BIN_DIR/gem" ]; then other=$c; fi
+  fi
+  if [ -n "$other" ]; then
+    if [ "$ours" = 1 ]; then
+      sudo rm -f "$BIN_DIR/gem" 2> /dev/null || true
+      err "note: $other is another gem, so the short name gem was taken away (flynnos gem works)"
+    else
+      err "note: $other is another gem, so the short name gem was not linked (flynnos gem works)"
+    fi
+    return 0
+  fi
+  if [ "$ours" = 1 ]; then return 0; fi
+  if [ -e "$BIN_DIR/gem" ] || [ -L "$BIN_DIR/gem" ]; then
+    err "note: $BIN_DIR/gem is another program, so the short name gem was not linked (flynnos gem works)"
+    return 0
+  fi
+  sudo rm -f "$BIN_DIR/.gem.new" 2> /dev/null || true
+  if [ -e "$BIN_DIR/.gem.new" ] || [ -L "$BIN_DIR/.gem.new" ]; then
+    err "note: $BIN_DIR/.gem.new is in the way, so the short name gem was not linked (flynnos gem works)"
+    return 0
+  fi
+  if sudo ln -s flynnos "$BIN_DIR/.gem.new" 2> /dev/null && sudo mv -T "$BIN_DIR/.gem.new" "$BIN_DIR/gem" 2> /dev/null; then
+    say "Linked $BIN_DIR/gem to flynnos (the manual: gem bug)"
+  else
+    sudo rm -f "$BIN_DIR/.gem.new" 2> /dev/null || true
+    err "note: could not link $BIN_DIR/gem, so the short name gem is missing (flynnos gem works)"
+  fi
+  return 0
+}
 
 # A download retries inside the run (3 tries, backoff, 60 s at most) on any
 # error, then tells a network failure (curl: DNS, connect, TLS, timeout, reset;
@@ -593,6 +642,8 @@ else
   fi
   exit 1
 fi
+
+link_gem || true
 
 # keep the newest WEB_KEEP builds, plus whatever `current` and `previous` name
 if [ "$WEB" = 1 ]; then
