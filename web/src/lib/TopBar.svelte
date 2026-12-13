@@ -2,14 +2,15 @@
   // The top bar of every signed-in screen (FT-541), 56 px like Home
   // Assistant's: the menu button (below 870 px, where the side menu is a
   // drawer), Back (on a sub-page only), the screen's title, then at the right the
-  // "Show me" pointer (only while Claude's show is in play), Capture and
-  // Search (the + opens the Capture dialog, CaptureDialog.svelte).
+  // "Show me" pointer (only while Claude's show is in play), the ? (this
+  // screen's GEM page, FT-713), Capture and Search (the + opens the Capture
+  // dialog, CaptureDialog.svelte).
   import { openCapture } from './capture.svelte';
   import FollowMark from './FollowMark.svelte';
   import Icon from './Icon.svelte';
   import { light, lightNow } from './light.svelte';
   import { MENU, litKey } from './menu';
-  import { goBack, navigate, route, screenOf, upOf } from './router.svelte';
+  import { goBack, navigate, navigateHref, route, screenOf, upOf } from './router.svelte';
   import { shell } from './shell.svelte';
   import Toolbar from './Toolbar.svelte';
 
@@ -24,6 +25,17 @@
   const back = $derived(upOf(route.view) !== null);
 
   const screen = $derived(screenOf(route.view));
+  // every screen has a GEM page under its own id (gem-check sees to that)
+  const helpHref = $derived(screen ? `/help?p=web-screen/${screen.id}` : '/help');
+
+  function openHelp(e: MouseEvent) {
+    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    e.preventDefault();
+    // a form with something typed objects to a page being left; ask it, as closing the tab would
+    const free = dispatchEvent(new Event('beforeunload', { cancelable: true }));
+    if (free || confirm('Leave this page? What you typed here is lost.')) navigateHref(helpHref);
+  }
+
   // Light as status (FT-263) where the side menu is out of sight (a phone): the
   // bar's bottom edge in the state's colour; the drawer and Home carry the words
   const lit = $derived(lightNow());
@@ -61,6 +73,9 @@
   {/if}
   <p class="title" data-testid="top-title">{title}</p>
   <FollowMark />
+  <a class="icon-btn" href={helpHref} aria-label="Help for this screen" title="Help for this screen" data-testid="top-help" onclick={openHelp}>
+    <Icon name="help" />
+  </a>
   <button class="icon-btn" type="button" aria-label="Capture" data-action="capture.open" onclick={openCapture}>
     <Icon name="capture" />
   </button>

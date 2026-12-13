@@ -1,21 +1,37 @@
 ---
 id: github
 kind: web-screen
-summary: GitHub status from PERISCOPE: open pull requests, runs and red main branches, read only
+summary: What GitHub looked like the last time PERISCOPE checked: open pull requests, running jobs and which repositories have a red main branch
 spec_hash: 63f2390f01e4ecc0
 ---
 
 # github
 
-What GitHub looked like the last time PERISCOPE looked, at `/github` (All screens, then GitHub). Read only: nothing here writes to GitHub, and the Portal never holds a GitHub token. The server reads the same saved PERISCOPE state the `brief` tool reads, so this screen and Claude see one picture.
+Address: `/github`
 
-- **Red first:** repositories whose main branch is failing come first, with the failing workflow names in words (not only a colour). Then the rest by name.
-- **Per repository:** whether main is red, green or not observed yet; how many runs are running and queued; what is building now; and the open pull requests, newest first, each with its number, title, a Draft tag, how long ago it was updated and a link to it on GitHub. PERISCOPE does not watch checks per pull request, and the screen says so rather than showing a made-up tick.
-- **Outside text:** pull request titles are written by other people. They are shown as plain text under a visible "Outside text" label, never as markup or links.
-- **How old it is:** the screen says when PERISCOPE last looked. If that is more than ten minutes ago, or PERISCOPE has never reported, or the server cannot be reached, it says **Old.** or "has not reported yet" and shows the real age. It never hides the age and never fills a gap (RL-16).
-- **Problems:** when PERISCOPE could not read a repository, the reason is shown as the server passes it, with web addresses and anything that looks like a key removed.
-- **Links** go to github.com and are made from the repository name and the number only, with `rel="noopener noreferrer"`. A name that is not a plain owner/name gets no link.
+GitHub answers "where are we?" without opening GitHub or asking Claude. It shows what PERISCOPE saw on its last look, which is the same picture Claude gets. It is read only: nothing here writes to GitHub, and the Portal never holds a GitHub token. Open it from the More group in the side menu.
 
-Example: after a merge, main goes red. Open All screens, GitHub: that repository is at the top, "Main is red", "Failing on main: ci", and "Observed by PERISCOPE 2 min ago".
+## What you can do
 
-Why: "where are we?" should be answered without opening GitHub or asking Claude, and a status screen that looks calm because its data is old is worse than none. Every control is at least 44px and has a visible label (touch first).
+- **Spot red first.** A repository whose main branch is failing comes first, with "Main is red" and "Failing on main:" followed by the names of the failing workflows. Then the rest by name. A repository shows "Main is green" or "Main not observed yet" otherwise.
+- **Read a repository.** It says how many jobs are running and queued, and when it was last looked at. "Building now" lists each job with its workflow, branch and start time.
+- **Read the pull requests.** Open pull requests (n) lists the newest ones with the number, the title, a Draft tag, and how long ago it was updated. "Open #12 on GitHub" opens it on github.com in a new tab. The page says that checks per pull request are not observed, instead of showing a made-up tick. If there are more than shown, it says "Showing the newest N of M."
+- **Go to GitHub.** Each repository has a link to it and a link to its runs.
+
+Pull request titles are written by other people, so the page labels them "Outside text" and shows them as plain text, never as markup or links.
+
+## Example
+
+After a merge, main goes red. You open GitHub and the repository is at the top: "Main is red", "Failing on main: ci", and "Observed by PERISCOPE 2 minutes ago". You open the runs link to see why.
+
+## When something goes wrong
+
+- **Offline or the server is down:** the page says "Cannot reach the server. This is the last answer, as of" and how long ago. Try again asks once more. With no earlier answer it says "GitHub status is not available right now."
+- **Old data:** if PERISCOPE has not reported lately, the line starts with "Old." and shows the real age. If it never reported, the page says "PERISCOPE has not reported yet, so there is nothing to show. Nothing is guessed."
+- **A repository could not be read:** the page shows "Problems reading GitHub" with the reason, with web addresses and anything that looks like a key removed.
+- **Not set up:** "GitHub status is not set up on this server."
+
+## See also
+
+- [Home](../web-screen/home.md): the health of your machines
+- [Work](../web-screen/work.md): the tickets behind the pull requests

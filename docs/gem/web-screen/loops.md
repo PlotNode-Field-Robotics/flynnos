@@ -1,20 +1,39 @@
 ---
 id: loops
 kind: web-screen
-summary: Checkpoints and open loops per project: the latest checkpoint and the open loops with their ages, read only
+summary: For each project, the latest checkpoint and the promises still open, with how long each has waited
 spec_hash: 553a5ec8a2c4d934
 ---
 
 # loops
 
-Where each project stands and what is still owed, at `/loops` (All screens, then Checkpoints and open loops). Read only: nothing here writes, and a loop is closed or handed back in chat.
+Address: `/loops`
 
-- **Per project:** the latest checkpoint (what was done, decided, what is next, what is blocked, who wrote it and how long ago, and how many it has written in all) and the project's open loops, oldest first. Each loop shows how long it has been open, who owes it, and links to its record. A loop about a step or stage shows under that project, with an "About" link to the item.
-- **No project:** the last group holds loops and a checkpoint that name no project.
-- **Links:** every row goes to `/i/<ID>`, the permanent address of that record.
-- **Out of date:** if the server cannot be read, the page says so. It keeps the last answer greyed out and says when it was read, with a Try again button. If nothing was ever read, it shows nothing. It never shows a count or an age it did not get from the server.
-- **Left out on purpose:** text in a field the record marks sensitive is dropped, person records are never shown, and a loop about a person is left out whole. Any line, summary or loop text that contains a person's id (like PE-12) is dropped. A person named in plain words with no id cannot be caught mechanically, so keep names out of loop and checkpoint text.
+Checkpoints and open loops shows where each project stands and what is still owed. A checkpoint is a short note on a project's progress. An open loop is something promised or to check that nobody has closed. It is read only: a loop is closed or handed back in chat, never here. Open it from All screens.
 
-Example: a morning check. The shed project says "Walls are up, roof next", blocked on timber, with one loop open four days that the owner owes. Tap the loop to read it.
+## What you can do
 
-Why: "where are we" should be answerable without opening a chat (F-057.2), and a promise made in a chat should stay visible, with its age, until someone closes or hands it back.
+- **Read a checkpoint.** Each project shows its latest one: a summary, then Done, Decided, Next and Blocked lists for those that have lines. A line under it says its id, who wrote it, how long ago, and how many checkpoints the project has in all. A project with none says "No checkpoint has been written yet."
+- **Read the open loops.** Under "Open loops, oldest first", each shows its id, its text, "Open" and how long, and who owes it ("Owed by Flynn", "Owed by" an agent, or "No owner named"). A loop about a step or stage also has an "About" link to that item. If there are more than listed, it says "And N more, newer than these."
+- **Open a record.** The project name, the checkpoint id and every loop open that record's page.
+- **Find the rest.** The last group, No project, holds the checkpoint and loops that name no project.
+- **Check how fresh it is.** A line says how many open loops there are and how long ago the page read them. It reads again every minute while you look, and when something changes.
+
+Text in a field marked sensitive is left out, person records are never shown, and a loop about a person is left out whole. A line that contains a person's id is dropped. A person named in plain words cannot be caught, so keep names out of loop and checkpoint text.
+
+## Example
+
+You check in on the morning. The shed project says "Walls are up, roof next", with Blocked: "Waiting for timber". One loop has been open 4 days and is owed by Flynn. You press it and read the record.
+
+## When something goes wrong
+
+- **Offline or the server is down:** with an earlier answer, the page says "Cannot read the latest. This is out of date: last read" and when, keeps the old answer, and offers Try again. With none, it says "Cannot load checkpoints and loops. Nothing is shown because nothing has been read." It never invents a count or an age.
+- **No projects:** the page says "There are no projects yet."
+
+## See also
+
+- [Item](../web-screen/item.md): the page a loop or checkpoint opens
+- [Home](../web-screen/home.md): open loops in the day's overview
+- [open_loop](../item-kind/open_loop.md): the record behind a loop
+- [checkpoint](../item-kind/checkpoint.md): the record behind a checkpoint
+- [close_loop](../plan-op/close_loop.md): the change that closes a loop
