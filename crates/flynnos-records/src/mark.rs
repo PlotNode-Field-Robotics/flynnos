@@ -7,7 +7,8 @@
 //!
 //! Only Flynn writes a mark: TRON refuses any other caller (see
 //! `flynnos_tron::rules::portal_only_kind_problems`). The checks here are the
-//! shape of one mark; they run on a create and on an update's merged fields.
+//! shape of one mark; the rules that tie fields together run on a create, the
+//! shape of each field on every write.
 
 use crate::kinds::MARK_STYLES;
 use flynnos_items::schema::FieldMap;
@@ -60,7 +61,12 @@ pub fn check(fields: &FieldMap) -> Vec<(&'static str, String)> {
     {
         out.push(("target", m));
     }
-    let style = text(fields, "style").filter(|s| MARK_STYLES.contains(s));
+    // The cross-field rules need the whole record: a create has `target`. An
+    // update is checked on the fields it sets alone, so it is held to the
+    // shape of each field and not to which fields go together.
+    let style = text(fields, "style")
+        .filter(|s| MARK_STYLES.contains(s))
+        .filter(|_| fields.contains_key("target"));
     let quote = text(fields, "quote");
     let note = text(fields, "note");
     let blank = |s: Option<&str>| s.is_none_or(|s| s.trim().is_empty());
@@ -81,7 +87,7 @@ pub fn check(fields: &FieldMap) -> Vec<(&'static str, String)> {
             ));
         }
     }
-    if quote.is_some() && blank(quote) {
+    if quote.is_some_and(|q| q.trim().is_empty()) {
         out.push(("quote", "quote must not be blank".into()));
     }
     out

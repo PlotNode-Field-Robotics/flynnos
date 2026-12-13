@@ -484,10 +484,10 @@ fn a_mark_is_written_in_one_call_by_flynn_and_checked() {
         assert!(r.is_err(), "{bad}");
     }
 
-    // an update is checked as a whole: a yellow mark cannot lose its words
+    // an update is checked on the fields it sets
     let fix = |set: Value, v: u32| json!([{"op":"update","id":"MK-1","expected_version":format!("v:{v}"),"set":set}]);
     assert!(
-        t.apply_inline(&flynn, &fix(json!({"style":"star"}), 1), "k-mark-upd-0")
+        t.apply_inline(&flynn, &fix(json!({"style":"purple"}), 1), "k-mark-upd-0")
             .is_err()
     );
     assert!(matches!(

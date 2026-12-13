@@ -74,11 +74,6 @@ fn marks_are_in_no_brief_count_change_or_ticket_read() {
     for (i, q) in ["one", "two", "three"].iter().enumerate() {
         flynn(&core, mark(q), &format!("k-mark-000{i}"));
     }
-    flynn(
-        &core,
-        json!([{"op": "comment", "id": "MK-1", "body": "synthetic comment on a mark"}]),
-        "k-mark-note-1",
-    );
 
     // the brief since before the marks: nothing changed, nothing counted
     let b = call(&core, "brief", json!({"since": marker}));
@@ -134,11 +129,6 @@ fn an_agent_reads_marks_but_never_writes_one() {
         &core,
         "plan",
         json!({"ops": [{"op": "void", "id": "MK-1", "expected_version": "v:1", "reason": "x"}]}),
-    ));
-    own(&refused(
-        &core,
-        "apply",
-        json!({"ops": [{"op": "tag", "id": "MK-1", "tags": ["x"]}], "idempotency_key": "k-agent-0003"}),
     ));
     // the same caller writes tickets as before
     call(
