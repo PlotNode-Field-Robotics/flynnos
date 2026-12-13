@@ -332,7 +332,7 @@ test('pressing a mark offers to change its colour', async ({ page }) => {
   // a press anywhere else does
   await body(page).locator('.mk.b').click();
   await expect(bar(page)).toBeVisible();
-  await page.getByRole('heading', { level: 1 }).first().click();
+  await body(page).getByText('after a door').click();
   await expect(bar(page)).toHaveCount(0);
 });
 
