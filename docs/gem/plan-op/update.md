@@ -1,20 +1,60 @@
 ---
 id: update
 kind: plan-op
-summary: plan/apply op `update`
+summary: Change, clear or add to fields of one existing item
 spec_hash: bbc999a8f1d23b44
 ---
 
 # update
 
-Changes fields of one item you have read. Send the version you read (`expected_version`).
+Changes fields of one item you have read. It needs the version you read, so it cannot overwrite what someone else wrote since.
 
-Examples:
+## What it needs
 
-- `{"op":"update","id":"FT-5","expected_version":"v:2","set":{"status":"doing"}}`
-- Clear an optional field by setting it to `null`, or by listing it in `unset`: `{"op":"update","id":"FT-5","expected_version":"v:2","set":{"body":null}}`. A field the kind requires cannot be cleared.
-- Moving a ticket off a waiting status also clears `waiting_on`, unless the same update sets or unsets it: `{"op":"update","id":"FT-5","expected_version":"v:3","set":{"status":"doing"}}` leaves it waiting on nothing.
-- An item made earlier in the same plan has no version yet: name it by its handle and send none: `{"op":"update","id":"$t","set":{"body":"cause found"}}`. It may not be closed yet in that plan.
-- Add to a body without rewriting it: `{"op":"update","id":"FT-5","expected_version":"v:2","append_body":"Cause found."}` appends the text after a newline. `set.body` replaces the whole body; if the new body is under half the old length the preview carries a `body_shrinks` warning. Use `append_body` to add text. It cannot be combined with `set.body` or unsetting body, and is not for items made in the same plan.
+- `id`: the item, like `FT-5`. Or a `$handle` made earlier in the same plan: then send no version, and the item may not be closed yet in that plan.
+- `expected_version`: the `v` you read, like `v:2`. Required for an item that exists. If an earlier op of the same plan already wrote the item, you may leave it out; if you send one it must be the version you read or the version after the earlier ops.
+- `set`: field names and new values. A `null` clears an optional field. `set.kind` changes the kind of the item, within the same id prefix, and needs the new kind's required fields in the same update.
+- `unset`: a list of field names to clear. A required field cannot be cleared, and a name may not be in both `set` and `unset`.
+- `append_body`: text added to the end of the body after a newline. Not with `set.body` or an unset body, and not for a `$handle`.
+- `reason`: optional, up to 500 characters, kept with the change in history. Any op takes it.
 
-Why: a ticket that no longer waits should not still say what it waits on, and a plan should be able to finish what it just made.
+Give at least one of `set`, `unset` or `append_body`.
+
+Moving a ticket off a waiting status also clears `waiting_on`, unless the same update sets or unsets it. `set.body` replaces the whole body: if the new body is under half the old length the preview carries a `body_shrinks` warning, so use `append_body` to add text.
+
+**Many items at once.** Instead of `id` and `expected_version`, give `targets` (an object of id to version, like `{"FT-12":"v:3"}`) or `where` (a `find`-style filter). One op may reach 200 items. A `where` that matches every item needs `"all":true`, and one that matches none is refused `not_found`. `move`, `unlink`, `close`, `reopen`, `void`, `tag` and `untag` take `targets` and `where` the same way. Open items are the default for `where`; `reopen` looks at closed ones.
+
+## What comes back
+
+`plan` gives a preview row per item: `from_version` and `changes`, each with `field`, `from` and `to` (secret values show as a mask). A kind change also shows the `kind` and the fields moved aside. If the op changes nothing the row says `no_change` and a warning says so. After `apply`, the item's new version is in `items`.
+
+## When it fails
+
+- `version_required`: no `expected_version`. Read the item with `get` and send its `v`.
+- `conflict`: the item changed since you read it, in a field this op also touches. The refusal names who changed what; read it again. If only other fields changed, the plan goes ahead and lists the item under `replanned`.
+- `not_found`: no such item, or it was voided.
+- `illegal_state`: the item is closed. Use `reopen` first.
+- `locked`: another session claimed the item. Wait, or `comment`. `stale_generation` means your own claim was superseded: claim again.
+- `invalid_argument`: an unknown field, a wrong type, an empty update, or a required field cleared.
+- A rule can refuse a change as well, and the refusal lists its ids in `rules`.
+
+## Example
+
+```
+{"op":"update","id":"FT-5","expected_version":"v:2","set":{"status":"doing"},"reason":"started"}
+```
+
+Add to the body without rewriting it:
+
+```
+{"op":"update","id":"FT-5","expected_version":"v:3","append_body":"Cause found."}
+```
+
+`apply` takes one such update of one existing item with no plan (not a kind change). Everything else goes through `plan`, then `apply`.
+
+## See also
+
+- [close](../plan-op/close.md): finish an item
+- [tag](../plan-op/tag.md): change tags with no version
+- [plan](../mcp-tool/plan.md): preview a batch
+- [apply](../mcp-tool/apply.md): write it
