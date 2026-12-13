@@ -1,7 +1,7 @@
 ---
 id: flynnosd
 kind: command
-summary: "flynnosd: run it, look at it, and the options every command takes"
+summary: flynnosd: run it, look at it, and the options every command takes
 spec_hash: 876851539c4d574c
 ---
 
