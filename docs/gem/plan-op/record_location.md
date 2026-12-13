@@ -18,7 +18,7 @@ Writes a location reading from a source that is not a person: a radio, a photo o
 
 ## What comes back
 
-A created reading. The asset's location follows the rule in [locate](../plan-op/locate.md): hints weigh less than a person's word.
+A created reading. `apply` takes the op in `ops` with no plan. The asset's location follows the rule in [locate](../plan-op/locate.md): hints weigh less than a person's word.
 
 ## When it fails
 

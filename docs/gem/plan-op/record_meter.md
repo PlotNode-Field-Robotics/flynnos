@@ -23,7 +23,7 @@ Records one reading of one of an asset's meters. It stands for a `create` of a r
 
 ## What comes back
 
-A created reading. It only adds a record, so it cannot conflict with another writer.
+A created reading. It only adds a record, so it cannot conflict with another writer, and `apply` takes it in `ops` with no plan.
 
 ## When it fails
 

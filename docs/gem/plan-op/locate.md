@@ -17,7 +17,7 @@ Writes a manual location reading: this asset is in this place. It stands for a `
 
 ## What comes back
 
-A created reading. The asset's computed `location` says `{place, since, source, confirmed, reading}`. The latest manual reading holds until a newer non-manual reading names another place with confidence 0.8 or more, or three non-manual readings in a row name it within 30 minutes (F-010).
+A created reading. `apply` takes the op in `ops` with no plan. The asset's computed `location` says `{place, since, source, confirmed, reading}`. The latest manual reading holds until a newer non-manual reading names another place with confidence 0.8 or more, or three non-manual readings in a row name it within 30 minutes (F-010).
 
 ## When it fails
 

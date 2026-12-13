@@ -56,5 +56,5 @@ brief {"session": "s-1-ab12", "reconcile": {"ack": ["r:12:FT-3"], "check": ["FT-
 
 - [get](../mcp-tool/get.md): read the items the brief names
 - [history](../mcp-tool/history.md): the change feed that `since` markers belong to
-- [orient](../mcp-prompt/orient.md): the prompt that asks for a fresh brief
+- [orient](../guide/agent_resources.md): the prompt that asks for a fresh brief
 - [orientation](../registry/orientation.md): numbers on how well orienting works
