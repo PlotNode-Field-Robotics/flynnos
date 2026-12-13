@@ -1,31 +1,41 @@
 ---
 id: @view
 kind: registry
-summary: `get` registry @view
+summary: What a stored file is, and the text and pages that can be shown from it
 spec_hash: cfc3709ae762bf59
 ---
 
 # @view
 
-The shared viewer's read side (F-024, phase 1). `get @view/sha256:<hex>` tells you what a stored file is and shows what can be shown of it, without a new tool.
+The shared viewer. It says what a stored file is and shows what can be shown of it: its text, or its pages, without a new tool. Use it to read an attachment.
+
+## What comes back
+
+The id is `@view/sha256:<hex>` (64 lowercase hex characters, from an `upload` or an attachment row). Add `/page/N` for page N, or `/text` for all the text. Only files this ledger recorded are shown, and only with the read scope.
+
+The answer has `blob`, `media` (read from the bytes), `size`, `format` (`pdf`, `image`, `text`, `markdown`, `html` or `other`), `filename`, `attached` (each item and `LK` link it is attached to) and `bytes`, the `flynn://blob/...` address of the raw file. By format:
+
+- PDF: `pages`, the first pages' `text`, and `page`, the address of page 1's picture.
+- Image: `pages` 1 and `page`.
+- Plain text and Markdown: `text` as it is, `editable` and how to `edit`.
+- HTML: sanitised, inert Markdown. Scripts, styles, frames and every attribute but safe links are gone. It is never shown live and is not editable here.
+
+A picture is read with `resources/read` on `flynn://view/sha256:<hex>/page/N?width=W`: a PNG `W` pixels wide, rounded up to 64, at most 2048. Text is cut to fit `max_bytes`; `text_truncated` and `text_more` say so. A page or text of a format that has none gets a `view` with `kind: "error"` and a reason.
+
+When this box cannot render (no worker, or macOS for now), `renders` is false and `renders_note` says why. Pages and PDF or HTML text are made by a jailed preview worker with no network, and cached.
+
+One `get` reads at most three `@view` ids. The others answer `busy`: ask again for them. An id that is not a stored blob is listed under `not_found`.
+
+To save an edit: `upload` the new text, then plan a [revise](../plan-op/revise.md).
+
+## Example
 
 ```
-get {"ids": ["@view/sha256:<hex>"]}          what it is, and its text
-get {"ids": ["@view/sha256:<hex>/page/3"]}   page 3's text and picture URI
-get {"ids": ["@view/sha256:<hex>/text"]}     all the text (a PDF page by page), for search
+get {"ids": ["@view/sha256:<hex>", "@view/sha256:<hex>/page/3"]}
 ```
 
-The fields: `blob`, `media` (sniffed from the bytes), `size`, `format` (`pdf`, `image`, `text`, `markdown`, `html` or `other`), `filename`, `attached` (each item and `LK` it is attached to), `bytes` (the `flynn://blob/...` URI of the raw file) and, by format:
+## See also
 
-- **PDF:** `pages`, the first pages' `text`, and `page`, the URI of page 1's picture. Read a picture with `resources/read flynn://view/sha256:<hex>/page/N?width=W`: a PNG `W` pixels wide (rounded up to 64, at most 2048).
-- **Image:** `pages` 1 and the `page` URI.
-- **Plain text and Markdown:** the `text` as it is, `editable` and how to `edit`.
-- **HTML:** sanitised, inert Markdown made from it: scripts, styles, frames and every attribute but safe links are gone, and every character of its text that Markdown or HTML would read as markup is escaped. It is never shown live and is not editable here.
-
-One `get` reads at most three `@view` ids (each may start the worker); the others answer `busy` with a reason, so ask again for them. Text is cut to fit `max_bytes`; `text_truncated` and `text_more` say so and where the rest is. When this box cannot render (no worker, or macOS for now) `renders` is false and `renders_note` says why.
-
-Every page and every PDF or HTML text is made by the jailed preview worker (no network, seccomp allow list) and cached by hash, page, width and deriver version. Only files this ledger recorded are shown, and only with the read scope.
-
-To save an edit: `upload` the new text, then plan [`revise`](gem://plan-op/revise).
-
-Why: one viewer for tickets, the Knowledge Store and GEM pages, with Claude and Flynn reading the same pages.
+- [upload](../mcp-tool/upload.md): store a file
+- [revise](../plan-op/revise.md): save an edited text
+- [get](../mcp-tool/get.md): how a lookup list is read

@@ -24,4 +24,11 @@ pub const OPS: &[(&str, u32)] = &[
     ("ask", 1),
     ("answer", 1),
     ("for_each", 1),
+    // Ops of `apply`, the comment tool and the server, not of the plan parser
+    // below: see `OUTSIDE_THE_PARSER` in plan.rs (FT-718).
+    ("comment", 1),
+    ("confirm_words", 1),
+    ("device", 1),
+    ("mark_seen", 1),
+    ("undo", 1),
 ];

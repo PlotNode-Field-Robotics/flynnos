@@ -86,6 +86,9 @@ mod item_tests;
 mod loops;
 #[cfg(test)]
 mod loops_tests;
+mod marks;
+#[cfg(test)]
+mod marks_tests;
 mod owner;
 #[cfg(test)]
 mod owner_tests;
@@ -143,6 +146,7 @@ pub use http::StatusCode;
 pub use hub::{Backlog, Hub, Notice, SHOW_REPLAY, Shown};
 pub use item::{ItemAnswer, ItemSource};
 pub use loops::LoopsSource;
+pub use marks::{MAX_MARKS, MarkQuery, MarkSource};
 pub use registry::RegistrySource;
 pub use review::{
     ASK_PREFIX, DEFAULT_QUESTION, DEFAULT_REJECT_REASON, MAX_QUESTION_CHARS, MAX_REASON_CHARS,

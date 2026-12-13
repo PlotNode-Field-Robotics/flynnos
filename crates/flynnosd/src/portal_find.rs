@@ -45,9 +45,11 @@ const MAX_BLOCKERS: usize = 16;
 const MAX_LABEL_CHARS: usize = 80;
 /// Kinds that never go into the browser index. People records are the
 /// strictest privacy class (RL-53), and the index is cached in the browser, so
-/// the default is out until Flynn decides otherwise (FT-456). Not a setting:
-/// a change is a code change with a decision behind it.
-pub const HIDDEN_KINDS: [&str; 1] = ["person"];
+/// the default is out until Flynn decides otherwise (FT-456). Marks (FT-715)
+/// are his highlights and notes on GEM pages: they are read through
+/// `GET /api/v1/marks` and are no part of any list, search or count. Not a
+/// setting: a change is a code change with a decision behind it.
+pub const HIDDEN_KINDS: [&str; 2] = ["person", "mark"];
 
 /// The item index over the store's read model.
 pub struct StoreIndex<S: disc::Store>

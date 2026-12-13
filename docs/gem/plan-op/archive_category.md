@@ -1,20 +1,39 @@
 ---
 id: archive_category
 kind: plan-op
-summary: plan/apply op `archive_category` (tickets plugin)
+summary: Hide a ticket category so nothing new is filed there
 spec_hash: 5992946eccec0cc5
 ---
 
 # archive_category
 
-Hides a category: no ticket can be filed there any more, and pickers stop offering it. Nothing is deleted, and tickets already in it keep it and its name.
+Hides (archives) a category: pickers stop offering it and no ticket can be filed there. Nothing is deleted, and tickets already in it keep it.
 
-`{"op":"archive_category","code":"home.garden"}`
+## What it needs
 
-`{"op":"archive_category","code":"home"}` hides the area and its live sub-categories in the same step.
+- `code`: the category, like `home.garden` or `home`.
 
-- **Sub-category:** anyone may hide one.
-- **Area:** the owner only (CLU `TK-014`). In the Portal that is a fresh passkey check for that one change (FT-685).
-- `unarchive_category` shows it again.
+Archiving an area also archives its live sub-categories in the same step.
 
-Why: a shelf nobody uses should leave the list without losing the history on it.
+## What comes back
+
+One `update` of the category, or one update of the area and each live sub-category, setting `archived` true.
+
+## When it fails
+
+- `not_found`: no category with that code. See `get @categories`.
+- `illegal_state`: it is archived already.
+- `not_permitted` (`TK-014`): hiding an area is the owner's. Anyone may hide an `area.sub`.
+- `invalid_argument`: `code` missing, or an unknown property.
+
+## Example
+
+```json
+{"op":"archive_category","code":"home.garden"}
+```
+
+## See also
+
+- [unarchive_category](../plan-op/unarchive_category.md): show it again
+- [add_category](../plan-op/add_category.md): make one
+- [categories](../registry/categories.md): the list of categories

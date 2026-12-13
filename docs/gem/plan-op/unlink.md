@@ -1,7 +1,7 @@
 ---
 id: unlink
 kind: plan-op
-summary: plan/apply op `unlink`
+summary: Take a link away, by its LK number or by its ends
 spec_hash: 99ac161ed38b4c69
 ---
 
@@ -9,13 +9,50 @@ spec_hash: 99ac161ed38b4c69
 
 Takes a link away. Both items stay as they are, and the history keeps that the link was there.
 
-Examples:
+## What it needs
 
-- By its record: `{"op":"unlink","link":"LK-4"}`. `get` lists each link's `LK-n`. This also clears a dangling link, one whose other end was voided.
-- By its ends: `{"op":"unlink","id":"FT-1","type":"blocks","to":"FT-2"}`. `id` is the end the link starts at; for `relates` either end will do.
+Either:
 
-No version is needed: a link is never changed, only added or removed. A link someone else removed first is refused `conflict`. A rule may need the link to stay (a maintenance ticket keeps one `about` link to an asset); then the refusal says so. To take an item out of its parent use `move` with `"parent":null`, and for a file use `detach`.
+- `link`: the record, like `LK-4`. `get` lists each link's `LK-n`. This also clears a dangling link, one whose other end was voided. Send nothing else with it.
 
-In the Portal this is the **✕** beside a link on a ticket's Links tab.
+Or the ends:
 
-Why: a wrong link is worse than none, so taking one off is one small step that can be undone.
+- `id`: the end the link starts at. For `relates` either end will do.
+- `type`: the link type.
+- `to`: the other end.
+
+No version is needed, because a link is never changed, only added or removed. The ends form takes `targets` and `where` like [update](../plan-op/update.md).
+
+## What comes back
+
+A plan row with the `link` (or `id`, `type`, `to`) removed. After `apply`, the link no longer shows in `get`, and undo can put it back as a new `LK-n`.
+
+## When it fails
+
+- `not_found`: no such link, or the item has no link of that type to `to`.
+- `conflict`: someone else removed the link first.
+- `illegal_state`: the item is closed (the ends form).
+- `locked`: someone else claimed the item.
+- A rule may need the link to stay (a maintenance ticket keeps one `about` link to an asset); the refusal says so.
+
+To take an item out of its parent use `move` with `"parent":null`, and for a file use `detach`.
+
+## Example
+
+```
+{"op":"unlink","link":"LK-4"}
+```
+
+By its ends:
+
+```
+{"op":"unlink","id":"FT-1","type":"blocks","to":"FT-2"}
+```
+
+In the Portal this is the **x** beside a link on a ticket's Links tab.
+
+## See also
+
+- [link](../plan-op/link.md): make one
+- [detach](../plan-op/detach.md): the same for files
+- [void](../plan-op/void.md): leaves dangling links

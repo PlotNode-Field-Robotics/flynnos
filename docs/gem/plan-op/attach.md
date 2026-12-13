@@ -1,20 +1,43 @@
 ---
 id: attach
 kind: plan-op
-summary: plan/apply op `attach`
+summary: Attach an uploaded file to an item, with a name and an optional caption
 spec_hash: f6c8099a2a98ba9e
 ---
 
 # attach
 
-Attach an uploaded file to an item. It is an `attachment` link from the item to the blob, carrying the file name and an optional caption.
+Attaches an uploaded file to an item. It is an `attachment` link from the item to the blob, carrying the file name and an optional caption.
 
-Examples:
+## What it needs
 
-- `{"op":"attach","id":"FT-12","blob":"blob:sha256:...","filename":"wiring.jpg"}`
-- With a caption: `{"op":"attach","id":"AS-3","blob":"blob:sha256:...","filename":"label.png","caption":"serial plate, left side"}`
-- In the same batch as the item it goes on: `{"op":"create","kind":"task","as":"$t","fields":{...}}` then `{"op":"attach","id":"$t",...}`
+- `id`: the item, or a `$handle` made earlier in the same plan.
+- `blob`: the id `upload` returned, like `blob:sha256:` and 64 hex digits.
+- `filename`: one name, with no `/` or `\`, at most 255 characters.
+- `caption`: optional, at most 500 characters.
 
-Rules: the blob must have been uploaded (`upload`), else `not_found`. `filename` is one name (no `/` or `\`, at most 255 characters); `caption` is at most 500. The same file may be attached to many items: one blob, one link each. Attaching takes no version and never conflicts (merge-safe, F-012). Undo removes the link.
+Control, bidi and invisible characters are refused in the name and caption. The same file may be attached to many items: one blob, one link each. No version is needed.
 
-Why: attachments are links, so they show in `get` (view work or full) as `attachments` rows with a `resource_link`, show in history, and undo like any other link.
+## What comes back
+
+A plan row for the new link. After `apply`, `get` with view `work` or `full` lists it under `attachments` with a `resource_link`, and the history shows it.
+
+## When it fails
+
+- `not_found`: the blob was never uploaded. Use `upload` first.
+- `invalid_argument`: a bad blob id, a missing or bad `filename`, or a caption that is too long.
+- `illegal_state`: the item is closed. `locked`: someone else claimed it.
+
+Undo removes the link.
+
+## Example
+
+```
+{"op":"attach","id":"FT-12","blob":"blob:sha256:0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f","filename":"wiring.jpg","caption":"left side"}
+```
+
+## See also
+
+- [upload](../mcp-tool/upload.md): store the file first
+- [detach](../plan-op/detach.md): remove it
+- [revise](../plan-op/revise.md): save a new version

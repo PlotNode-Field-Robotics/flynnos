@@ -306,6 +306,14 @@ pub trait Schema: Send + Sync {
     fn stands_alone(&self, kind: &str) -> bool {
         self.append_only(kind)
     }
+    /// Whether writes to `kind` stay out of every change feed (the brief's
+    /// `changes`, `history` without an id, Recent changes): a record that is
+    /// the owner's own working surface (a mark on a GEM page, FT-715) and
+    /// would only bury the real changes. The item and its history are still
+    /// read by id. Default false.
+    fn quiet(&self, _kind: &str) -> bool {
+        false
+    }
 
     fn kind(&self, name: &str) -> Option<&KindSpec> {
         self.kinds().iter().find(|k| k.name == name)

@@ -31,6 +31,7 @@ use crate::portal_decisions::StoreDecisions;
 use crate::portal_find::{StoreIndex, refusal_reply};
 use crate::portal_home::StoreHome;
 use crate::portal_item::StoreItem;
+use crate::portal_marks::StoreMarks;
 use crate::portal_status::StoreStatus;
 use crate::portal_work::StoreWork;
 use crate::store::AUTH_DIR;
@@ -524,6 +525,8 @@ pub fn start(
             .with_changes(Arc::new(StoreChanges::new(Arc::clone(&rt.tron))))
             // the status updates, newest first (FT-677)
             .with_status_updates(Arc::new(StoreStatus::new(rt.tron.reader())))
+            // Flynn's marks on GEM pages (FT-715)
+            .with_marks(Arc::new(StoreMarks::new(rt.tron.reader())))
             // the ticket categories with their open counts (FT-685)
             .with_categories(Arc::new(crate::portal_categories::StoreCategories::new(
                 rt.tron.reader(),
@@ -685,6 +688,10 @@ pub fn start(
 /// The owner step-up through the real runner and TRON (FT-466).
 #[cfg(test)]
 mod owner_tests;
+
+/// Flynn's marks through the real runner and TRON (FT-715).
+#[cfg(test)]
+mod marks_tests;
 
 #[cfg(test)]
 mod tests {

@@ -1,0 +1,45 @@
+---
+id: undo
+kind: plan-op
+summary: Reverse an earlier write by its receipt, within 15 minutes
+spec_hash: cc46e54ea6592b9e
+---
+
+# undo
+
+Turns an earlier write into ordinary inverse ops, which are planned, previewed and applied like any others. Undoing an undo redoes it.
+
+## What it needs
+
+- `receipt`: the write's receipt, like `rc-12`. It is in the write's result under `data.ledger.receipt`, in `history`, and as `data.undo` in an `apply` result that can be undone.
+- `reason`: optional, kept with the change.
+
+It takes nothing else. Only the agent that made the write, with the same role, or the owner may undo it, and only for 15 minutes after the write. It goes in a plan, not in `apply` alone.
+
+It covers `update` (set and unset), `close`, `reopen`, `tag`, `untag`, `link` and `unlink`. Comments are kept. It cannot undo a `create`, `move`, `void`, a kind change, a claim or a settings write.
+
+## What comes back
+
+A plan row for the undo with the inverse ops and the comments it `kept`. Each inverse op pins the item's current version, so a write that lands between plan and apply refuses the undo. The undo has its own receipt.
+
+## When it fails
+
+- `not_found`: no such receipt.
+- `not_permitted`: you are neither its writer nor the owner.
+- `illegal_state`: the write is more than 15 minutes old.
+- `not_supported`: the receipt holds something undo does not cover. Nothing is undone.
+- `conflict`: a field or tag changed after the write, so undo would revert someone else's change. It names the field and who changed it. Change it by hand.
+- `invalid_argument`: a bad receipt id, an unknown key, or the same receipt twice in one plan.
+- A rule can still judge an inverse op: undoing a field the owner set needs a `reason` (rule KR-001).
+
+## Example
+
+```
+{"op":"undo","receipt":"rc-12","reason":"set the wrong status"}
+```
+
+## See also
+
+- [plan](../mcp-tool/plan.md): preview the undo
+- [update](../plan-op/update.md): an undoable write
+- [history](../mcp-tool/history.md): where receipts are listed
