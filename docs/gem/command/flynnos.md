@@ -107,9 +107,11 @@ Reads this manual in the terminal, like the old man pages. It shows the same pag
 
 On a terminal the page is shown with `less`, which takes over the terminal and is started with fixed options and no shell: `q` quits, `/` searches. If `less` is not there, is not GNU `less`, or the output is a pipe or a file, the page is printed as plain text with no colour and no escape codes. Colour is used only on a terminal, and `NO_COLOR` and `TERM=dumb` turn it off. The text is at most 80 columns wide, or the width of a narrower terminal. Code lines are never wrapped or cut, so they can be copied. `$PAGER` is not used.
 
+Flynn's own notes show at the end of a page, under `YOUR NOTES`, and his favourites on the front page, under `Favourites`. They are read-only: you make them in the Portal. The pages always open first and never wait for the notes. Only `gem NAME` and the front page look for notes; `gem list`, `gem find` and a name that fits no page never do. To read them, `flynnos gem` runs one fixed command with no shell: `/usr/bin/sudo -n -u flynnos /usr/local/bin/flynnos-mcp --data /var/lib/flynnos/disc.seg --read-only true --allow-tools get`. It can only read, it needs the account to run it without a password (`sudo -n` never asks), and it is tried only where both programs belong to root, so on a Mac or any other machine nothing is started and nothing is said. Nothing you type goes into that command. It has one second in all, then it is stopped. If it is there but does not answer in time, the page ends with the line `Your notes could not be read (FlynnOS did not answer)`. With no notes, nothing is added. The text of a note is cleaned of escape codes like the rest of the page.
+
 On a Mac the name `gem` already belongs to Ruby, so there is no link. From the Mac use `ssh -t arcade gem bug`.
 
-Changes: nothing, it only shows pages.
+Changes: nothing, it only shows pages and reads Flynn's notes.
 
 ```
 flynnos gem bug fixing
