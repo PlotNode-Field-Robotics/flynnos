@@ -43,6 +43,13 @@ export interface Draft {
   /** The mark the words belong to, or null for the note of a whole page not made yet. */
   mark: string | null;
   text: string;
+  /** The note as it was when typing began: a different note now means the other device changed it meanwhile. Null: there was none. */
+  was?: string | null;
+  /** The idempotency key of the mark this draft makes, so restoring it twice ends in one mark. */
+  key?: string;
+  /** The page that last touched the draft and when, for browsers with no Web Locks. */
+  owner?: string;
+  t?: number;
   /** A note on words that has no mark yet: what is needed to make it. */
   create?: { style: string; quote: string | null; before: string | null; after: string | null; section: string | null };
 }

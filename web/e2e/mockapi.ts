@@ -460,12 +460,14 @@ export interface MockMarks {
   failed: number;
   /** How many write requests reached the server (a repeat of one key counts too). */
   sent: number;
+  /** Every request is answered with this status (503: a server that is restarting); 0: no. */
+  status: number;
   /** The next applies of a plan find the plan expired (410), as a server that forgot it. */
   expire: number;
 }
 
 export function newMarks(over: Partial<MockMarks> = {}): MockMarks {
-  return { on: true, list: [], n: 0, keys: new Map(), plans: new Map(), down: false, lose: 0, writes: [], fail: [], failed: 0, sent: 0, expire: 0, ...over };
+  return { on: true, list: [], n: 0, keys: new Map(), plans: new Map(), down: false, lose: 0, writes: [], fail: [], failed: 0, sent: 0, status: 0, expire: 0, ...over };
 }
 
 /** A mark the server already holds. */
@@ -1376,6 +1378,7 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
       const m = state.marks;
       if (!m.on) return json(route, 404, { error: 'not_found' });
       if (m.down) return route.abort('failed');
+      if (m.status) return json(route, m.status, { error: 'unavailable' });
       const t = new URL(req.url()).searchParams.get('target');
       const marks = m.list.filter((x) => !t || x.target === t).sort((a, b) => b.created_ms - a.created_ms);
       return json(route, 200, { count: marks.length, truncated: false, marks });
@@ -1389,6 +1392,7 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
       if (await deny()) return;
       const m = state.marks;
       if (m.down) return route.abort('failed');
+      if (m.status) return json(route, m.status, { error: 'unavailable' });
       const key = markEnv.idempotency_key ?? '';
       m.sent += 1;
       const answer = (status: number, out: Record<string, unknown>) => {

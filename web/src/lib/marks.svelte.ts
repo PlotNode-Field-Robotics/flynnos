@@ -16,9 +16,13 @@
 //     when the browser is online, after a short wait, or on "Try again". A 401
 //     does not clear anything: only the person signing out does, after a
 //     warning;
-//   - 5xx or 408: the same, but an entry that fails three times is set aside
-//     as refused (Try again, Discard) and the pass goes on with the entries
-//     that do not depend on it (those about other marks);
+//   - 502, 503, 504: the server or the way to it is down (a restart): the same,
+//     and never the entry's fault;
+//   - 500 or 408: counted against the entry only when the list can be read
+//     right after, so the server is proven to work. An entry that fails three
+//     times so is set aside as refused (Try again, Discard) and the pass goes
+//     on with the entries that do not depend on it (those about other marks).
+//     It gets one new try after a later start or a successful send;
 //   - 409 or 412 on a change or a delete (the mark was changed on another
 //     device): the list is read again. Words typed in a note are never thrown
 //     away: when the note differs, both are kept and the person chooses;
@@ -95,6 +99,8 @@ export interface Entry {
   tries?: number;
   /** Server errors in a row on this entry. */
   fails?: number;
+  /** Set aside because of server errors: it gets one new try after a later start or a successful send. */
+  byServer?: boolean;
   /** It is on the disk (set here, not stored): another tab may have taken it away from there. */
   saved?: boolean;
 }
@@ -310,6 +316,7 @@ function openStore(): Promise<void> {
       marks.durable = false;
     }
     strand(false);
+    revive();
     marks.loaded = true;
   })();
   return opening;
@@ -340,7 +347,8 @@ async function read(target?: string) {
     marks.truncated = first.truncated === true;
     marks.state = 'ready';
     marks.unread = false;
-    restoreDrafts();
+    // drafts left by a page that closed are put back once per start, in the next pass
+    if (!draftsDone && readDrafts().length > 0) void flush();
     void store(COPY, (s) => void s.put({ marks: $state.snapshot(marks.server), truncated: marks.truncated }, 'all'));
   } catch (e) {
     if (e instanceof ApiFailure && e.status === 404) {
@@ -401,7 +409,10 @@ let stopped = false;
 let started = false;
 let inflight: Entry | null = null;
 
-function retryLater(ms = RETRY_MS) {
+/** Passes in a row that ended with no way through: the wait before the next grows (20 s, 40 s, 80 s, 160 s). */
+let misses = 0;
+
+function retryLater(ms = RETRY_MS * 2 ** Math.min(3, misses)) {
   if (stopped) return;
   clearTimeout(timer);
   timer = setTimeout(() => void flush(), ms);
@@ -425,24 +436,18 @@ async function versionOf(id: string): Promise<Mark | null | undefined> {
   return m;
 }
 
-function classify(e: Entry, err: unknown): 'stop' | 'conflict' | 'next' {
+function classify(e: Entry, err: unknown): 'stop' | 'conflict' | 'next' | 'maybe' {
   if (err instanceof ApiFailure) {
     if (err.status === 401) {
       marks.trouble = 'signed_out';
       return 'stop';
     }
-    if (err.status >= 500 || err.status === 408) {
-      // the same entry failing again and again must not hold up the rest for ever
-      e.fails = (e.fails ?? 0) + 1;
-      if (e.fails >= FAILS) {
-        e.state = 'refused';
-        e.why = 'The server could not take this change. Try again, or discard it.';
-        return 'next';
-      }
+    if (err.status === 500 || err.status === 408) {
+      // the entry's fault only if the server is otherwise well: sendOne finds out
       marks.trouble = 'server';
-      return 'stop';
+      return 'maybe';
     }
-    if (err.status === 429) {
+    if (err.status >= 500 || err.status === 429) {
       marks.trouble = 'server';
       return 'stop';
     }
@@ -553,7 +558,19 @@ async function sendOne(e: Entry): Promise<boolean> {
     return true;
   } catch (err) {
     if (gone(e)) return true;
-    const how = classify(e, err);
+    let how = classify(e, err);
+    if (how === 'maybe') {
+      // the same entry failing again and again must not hold up the rest for ever, but only when the server proves well: the list reads right after
+      await refresh();
+      if (marks.unread || marks.state === 'off') return false;
+      e.fails = (e.fails ?? 0) + 1;
+      if (e.fails < FAILS) return false;
+      e.state = 'refused';
+      e.why = 'The server could not take this change. Try again, or discard it.';
+      e.byServer = true;
+      marks.trouble = null;
+      how = 'next';
+    }
     if (how === 'conflict') {
       await conflicted(e);
       return true;
@@ -613,6 +630,18 @@ function ready(e: Entry): boolean {
 /** A change to a mark that was never made (its create is not in the queue): it can only be seen and discarded. */
 export const stranded = (e: Entry) => isLocal(e.id) && e.op !== 'create' && !marks.entries.some((x) => x.op === 'create' && x.id === e.id);
 
+/** Entries set aside for server errors get one more try (a single failure sets them aside again). */
+function revive() {
+  for (const e of marks.entries) {
+    if (e.state !== 'refused' || !e.byServer) continue;
+    e.state = 'waiting';
+    e.why = null;
+    e.fails = FAILS - 1;
+    e.byServer = false;
+    void save(e);
+  }
+}
+
 function strand(write: boolean) {
   for (const e of marks.entries) {
     if (e.state !== 'waiting' || !stranded(e)) continue;
@@ -667,6 +696,10 @@ async function pass() {
   await openStore();
   await withLock(async () => {
     await reloadQueue();
+    if (!draftsDone && marks.state === 'ready' && !marks.unread) {
+      draftsDone = true;
+      await restoreDrafts();
+    }
     strand(true);
     marks.trouble = null;
     let sent = 0;
@@ -675,11 +708,17 @@ async function pass() {
       if (!e) break;
       const before = marks.entries.length;
       if (!(await sendOne(e))) break;
-      if (marks.entries.length < before) sent += 1;
+      if (marks.entries.length < before) {
+        sent += 1;
+        revive();
+      }
     }
     if (sent > 0) await refresh();
-    if (marks.trouble === 'offline' || marks.trouble === 'server') retryLater();
-    else {
+    if (marks.trouble === 'offline' || marks.trouble === 'server') {
+      misses = sent > 0 ? 0 : misses + 1;
+      retryLater();
+    } else {
+      misses = 0;
       // a delete held back for Undo is sent when its time comes
       const next = marks.entries.filter((e) => e.state === 'waiting' && !e.held && e.after !== undefined && e.after > Date.now()).map((e) => e.after!);
       if (next.length > 0) retryLater(Math.max(50, Math.min(...next) - Date.now() + 20));
@@ -750,15 +789,15 @@ function nextN(): number {
 
 const newKey = () => `portal-mark-${crypto.randomUUID()}`;
 
-function push(e: Omit<Entry, 'n' | 'key' | 'state' | 'why'>): Entry {
-  const entry: Entry = { ...e, n: nextN(), key: newKey(), state: 'waiting', why: null };
+function push(e: Omit<Entry, 'n' | 'key' | 'state' | 'why'>, key = newKey()): Entry {
+  const entry: Entry = { ...e, n: nextN(), key, state: 'waiting', why: null };
   marks.entries.push(entry);
   void save(entry).then(() => flush());
   return entry;
 }
 
 /** A new mark. A note with no words yet is kept here, not sent, until it has some. */
-export function addMark(target: string, style: Style, anchor: Anchor | null, note = ''): string {
+export function addMark(target: string, style: Style, anchor: Anchor | null, note = '', key?: string): string {
   const id = `local-${crypto.randomUUID()}`;
   const fields: Fields = {
     target,
@@ -769,7 +808,7 @@ export function addMark(target: string, style: Style, anchor: Anchor | null, not
     section: anchor?.section ?? null,
     note: note.trim() === '' ? null : note,
   };
-  push({ op: 'create', id, fields, held: isNoteStyle(style) && note.trim() === '' });
+  push({ op: 'create', id, fields, held: isNoteStyle(style) && note.trim() === '' }, key);
   return id;
 }
 
@@ -903,6 +942,7 @@ export function retry() {
       e.state = 'waiting';
       e.why = null;
       e.fails = 0;
+      e.byServer = false;
       void save(e);
     }
   }
@@ -950,11 +990,17 @@ function flushTypers() {
 
 function putDraft(w: Who, text: string) {
   const create = w.mark ? marks.entries.find((e) => e.op === 'create' && e.id === w.mark)?.fields : undefined;
+  // what the note was when typing began, and the key of the mark it may make, stay the same until the words are in the queue
+  const prev = readDrafts().find((x) => x.k === w.k);
   const d: Draft = {
     k: w.k,
     target: w.target,
     mark: w.mark,
     text,
+    was: prev ? prev.was : w.mark ? (find(w.mark)?.note ?? null) : null,
+    key: prev?.key ?? newKey(),
+    owner: tabId,
+    t: Date.now(),
     ...(create ? { create: { style: create.style, quote: create.quote, before: create.before, after: create.after, section: create.section } } : {}),
   };
   writeDrafts([...readDrafts().filter((x) => x.k !== w.k), d]);
@@ -973,29 +1019,76 @@ function rekeyDrafts(from: string, to: string) {
   if (list.some((d) => d.mark === from)) writeDrafts(list.map((d) => (d.mark === from ? { ...d, mark: to, create: undefined } : d)));
 }
 
-/** Words typed before the page closed, put into the queue now that the list is known. */
-function restoreDrafts() {
-  if (marks.state !== 'ready' || marks.unread) return;
+/** This page, for telling its own drafts from another page's. */
+const tabId = crypto.randomUUID();
+let draftsDone = false;
+
+/** Is a note field in some open page typing this draft right now? A lock per open note field says so exactly; with no locks, a draft touched in the last seconds by another page counts. */
+async function live(d: Draft): Promise<boolean> {
+  const locks = typeof navigator === 'undefined' ? undefined : navigator.locks;
+  if (locks?.request) return (await locks.request(`flynnos-mark-draft-${d.k}`, { ifAvailable: true }, (got) => got === null)) as boolean;
+  return d.owner === tabId || Date.now() - (d.t ?? 0) < 5000;
+}
+
+/** Words typed over a note that is not the one that was there: both are kept and he chooses. */
+function restoreNote(m: Mark, d: Draft): Promise<void> {
+  const now = m.note ?? '';
+  if (d.was !== undefined && now !== (d.was ?? '') && now !== d.text) {
+    const e: Entry = {
+      n: nextN(),
+      key: newKey(),
+      op: 'update',
+      id: m.id,
+      set: { note: d.text },
+      was: d.was,
+      state: 'conflict',
+      theirs: m.note,
+      why: 'This note was changed on another device.',
+    };
+    marks.entries.push(e);
+    void save(e);
+    return settled();
+  }
+  return setNote(m.id, d.text);
+}
+
+/**
+ * Words typed before the page closed, put into the queue (once per start, inside
+ * the queue lock, after the queue was read again). A draft some open note field
+ * still owns is left alone. A mark a draft makes carries the draft's own key,
+ * so the same draft restored twice is one mark.
+ */
+async function restoreDrafts() {
   for (const d of readDrafts()) {
-    if (restoring.has(d.k)) continue;
+    if (restoring.has(d.k) || (await live(d))) continue;
     let done: Promise<void> | null = null;
-    if (d.k.startsWith('page:')) done = setPageNote(d.target, d.text);
-    else {
+    const made = d.key !== undefined && marks.entries.some((e) => e.key === d.key);
+    if (made) done = settled();
+    else if (d.k.startsWith('page:')) {
+      const m = pageNoteOf(all(), d.target);
+      if (m) done = restoreNote(m, d);
+      else if (d.text.trim() !== '') {
+        addMark(d.target, 'page_note', null, d.text, d.key);
+        done = settled();
+      }
+    } else {
       const m = d.mark ? find(d.mark) : undefined;
-      if (m) done = setNote(m.id, d.text);
+      if (m) done = restoreNote(m, d);
       else if (d.create && d.text.trim() !== '') {
         const c = d.create;
-        addMark(d.target, c.style as Style, c.quote ? { quote: c.quote, before: c.before ?? '', after: c.after ?? '', section: c.section ?? '' } : null, d.text);
+        addMark(d.target, c.style as Style, c.quote ? { quote: c.quote, before: c.before ?? '', after: c.after ?? '', section: c.section ?? '' } : null, d.text, d.key);
         done = settled();
-      } else writeDrafts(readDrafts().filter((x) => x.k !== d.k));
+      }
     }
-    if (done) {
-      restoring.add(d.k);
-      void done.then(() => {
-        restoring.delete(d.k);
-        clearDraft(d.k, d.text);
-      });
+    if (!done) {
+      writeDrafts(readDrafts().filter((x) => x.k !== d.k));
+      continue;
     }
+    restoring.add(d.k);
+    void done.then(() => {
+      restoring.delete(d.k);
+      clearDraft(d.k, d.text);
+    });
   }
 }
 // eslint-disable-next-line svelte/prefer-svelte-reactivity
@@ -1020,16 +1113,36 @@ export function typer(commit: (text: string) => void | Promise<void>, who?: () =
     const w = last;
     void Promise.resolve(commit(v)).then(() => {
       if (w) clearDraft(w.k, v);
+      if (waiting === null) let_go();
     });
   };
   const me = { flush: run };
   typers.add(me);
+  // while words of this box are not in the queue, other pages (and this one, at its start) know the draft is live
+  const locks = typeof navigator === 'undefined' ? undefined : navigator.locks;
+  let release: (() => void) | null = null;
+  let claim = 0;
+  const hold = (k: string) => {
+    if (claim !== 0 || !locks?.request) return;
+    const mine = (claim = Date.now() + Math.random());
+    void locks
+      .request(`flynnos-mark-draft-${k}`, () => new Promise<void>((resolve) => (claim === mine ? (release = resolve) : resolve())))
+      .catch(() => undefined);
+  };
+  const let_go = () => {
+    claim = 0;
+    release?.();
+    release = null;
+  };
   return {
     input(v: string) {
       if (waiting === null) marks.typing += 1;
       waiting = v;
       last = who?.() ?? null;
-      if (last) putDraft(last, v);
+      if (last) {
+        putDraft(last, v);
+        hold(last.k);
+      }
       clearTimeout(t);
       t = setTimeout(run, ms);
     },
@@ -1037,6 +1150,7 @@ export function typer(commit: (text: string) => void | Promise<void>, who?: () =
     dispose() {
       run();
       typers.delete(me);
+      if (waiting === null) let_go();
     },
   };
 }

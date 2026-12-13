@@ -659,3 +659,88 @@ test('after the bar is used by keyboard the cursor goes back to the page, and Un
   await page.keyboard.press('Enter');
   await expect(body(page).locator('.mk.y')).toHaveText('Use a mark');
 });
+
+// ---- the second review of PR 537 (FT-716) ----
+
+test('a server that is restarting (503) sets nothing aside, and the waiting notes go out by themselves', async ({ page }) => {
+  const s = await open(page);
+  s.marks.status = 503;
+  await mark(page, 'Use a mark', 'Yellow highlight');
+  const panel = await notes(page);
+  await panel.getByLabel('Note on this page').fill('A page note while the server restarts');
+  await panel.getByLabel('Note on this page').blur();
+  await mark(page, 'The steps that make it happen', 'Green highlight');
+  // many tries in a minute of outage: never the entries' fault, so nothing is set aside
+  for (let i = 0; i < 5; i++) {
+    await page.evaluate(() => dispatchEvent(new Event('online')));
+    await page.waitForTimeout(150);
+  }
+  await expect(panel.getByTestId('mark-state')).toHaveText('Waiting for the connection');
+  expect(s.marks.list).toHaveLength(0);
+  // the server is back: no click, only the connection coming back
+  s.marks.status = 0;
+  await page.evaluate(() => dispatchEvent(new Event('online')));
+  await expect.poll(() => stored(s).sort()).toEqual(['green:The steps that make it happen', 'page_note:A page note while the server restarts', 'yellow:Use a mark']);
+  await expect(panel.getByTestId('mark-state')).toHaveText('Saved');
+});
+
+test('words typed before the page closed, over a note the other device changed meanwhile, give the choice', async ({ page }) => {
+  const s = await open(page, (st) => {
+    markRow(st, { target: TARGET, style: 'note', quote: 'lantern near', note: 'what the other device wrote' });
+  });
+  await page.evaluate(
+    ([k, t]) =>
+      localStorage.setItem(
+        k as string,
+        JSON.stringify([{ k: 'mark:MK-1', target: t, mark: 'MK-1', text: 'my typed words', was: 'the note as I saw it', key: 'portal-mark-draft-a' }]),
+      ),
+    [DRAFT, TARGET],
+  );
+  await page.reload();
+  const panel = await notes(page);
+  const alert = panel.getByRole('group', { name: 'Changed on another device' });
+  await expect(alert).toContainText('my typed words');
+  await expect(alert).toContainText('what the other device wrote');
+  // nothing was overwritten
+  expect(s.marks.list[0]!.note).toBe('what the other device wrote');
+  await alert.getByRole('button', { name: 'Keep mine' }).click();
+  await expect.poll(() => s.marks.list[0]!.note).toBe('my typed words');
+});
+
+test('a draft a note field is still typing is not put back by another tab', async ({ page }) => {
+  const s = await open(page);
+  // a note field in the middle of a sentence has its draft and holds a lock on it (here: set by hand, so nothing sends it)
+  await page.evaluate(
+    ([k, t]) => {
+      localStorage.setItem(k as string, JSON.stringify([{ k: `page:${t}`, target: t, mark: null, text: 'Words in the middle of typing', was: null, key: 'portal-mark-live' }]));
+      void navigator.locks.request(`flynnos-mark-draft-page:${t}`, () => new Promise<void>(() => undefined));
+    },
+    [DRAFT, TARGET],
+  );
+  const other = await page.context().newPage();
+  await mockApi(other, s);
+  await other.goto('/help?p=item-kind/demo_marks');
+  await expect(other.getByTestId('mark-star')).toBeVisible();
+  await other.waitForTimeout(1500);
+  // the other tab made nothing from it: the field that owns it is the one to send it
+  expect(stored(s)).toEqual([]);
+  expect(await other.evaluate((k) => localStorage.getItem(k), DRAFT)).toContain('portal-mark-live');
+  await other.close();
+});
+
+test('the same draft restored by two tabs at once ends in one mark', async ({ page }) => {
+  const s = await open(page);
+  await page.evaluate(
+    ([k, t]) => localStorage.setItem(k as string, JSON.stringify([{ k: `page:${t}`, target: t, mark: null, text: 'Left from before', was: null, key: 'portal-mark-fixed-key' }])),
+    [DRAFT, TARGET],
+  );
+  const other = await page.context().newPage();
+  await mockApi(other, s);
+  await Promise.all([page.reload(), other.goto('/help?p=item-kind/demo_marks')]);
+  await expect(page.getByTestId('mark-star')).toBeVisible();
+  await expect.poll(() => stored(s)).toEqual(['page_note:Left from before']);
+  await page.waitForTimeout(1200);
+  expect(stored(s)).toEqual(['page_note:Left from before']);
+  expect(s.marks.keys.has('portal-mark-fixed-key')).toBe(true);
+  await other.close();
+});
