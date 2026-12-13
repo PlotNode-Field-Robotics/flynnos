@@ -11,17 +11,6 @@ use crate::pages::{Found, Page, TODO_MARK, Tree};
 use crate::surface::Item;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Real, but in none of the lists the code gives us, so they have no page and
-/// a page may still name them. Each leaves this list when it joins its own
-/// (FT-704: Flynn says yes to new entries).
-const UNLISTED_OPS: &[&str] = &["comment", "confirm_words", "device", "mark_seen", "undo"];
-const UNLISTED_COMMANDS: &[&str] = &[
-    "flynnos-copy import",
-    "flynnos-copy copy",
-    "flynnos-copy verify",
-    "flynnos-copy check-config",
-];
-
 /// Words that stand for text nobody wrote.
 const FILLER: &[&str] = &[
     "tbd",
@@ -254,10 +243,7 @@ impl<'a> Names<'a> {
                 .chain(&layout::hosts())
                 .map(Item::path)
                 .collect(),
-            ops: of("plan-op")
-                .map(|i| i.id.as_str())
-                .chain(UNLISTED_OPS.iter().copied())
-                .collect(),
+            ops: of("plan-op").map(|i| i.id.as_str()).collect(),
             kinds: of("item-kind").map(|i| i.id.as_str()).collect(),
             settings: of("config-key").map(|i| i.id.replace("[]", "")).collect(),
             programs,
@@ -282,11 +268,6 @@ impl<'a> Names<'a> {
             .iter()
             .filter_map(|i| i.id.split_once(' ').map(|(_, r)| r))
             .filter(|r| !r.starts_with("--"))
-            .chain(
-                UNLISTED_COMMANDS
-                    .iter()
-                    .filter_map(|c| c.strip_prefix(program)?.strip_prefix(' ')),
-            )
             .collect();
         let typed = rest
             .iter()

@@ -1,16 +1,38 @@
 ---
 id: ignore
 kind: plan-op
-summary: plan/apply op `ignore` (assets plugin)
+summary: Mark an asset as not worth tracking
 spec_hash: 50ec7fcadd54728d
 ---
 
 # ignore
 
-Marks an asset as ignored: not something to track (a guest's phone seen once on the network). It stays stored and stays out of plain reads.
+Marks an asset ignored: it stays stored, so a re-import does not make it again, and it leaves plain reads. It stands for an `update` setting `confirm` to `ignored`. Owner and agents only.
 
-`{"op":"ignore","id":"AS-20","reason":"a guest device, seen once"}`
+## What it needs
 
-An agent must give a reason; the owner need not. CLU `AS-006` holds this for every op, so a plain `update` setting `confirm` to `ignored` needs the reason too. Bring one back with `{"op":"update","id":"AS-20","expected_version":"v:3","set":{"confirm":"unconfirmed"}}`.
+- `id`: the asset, like `AS-20`.
+- `reason`: required from an agent, optional for the owner (`AS-006`).
+- `expected_version`: optional.
 
-Why: imports bring in noise. Ignoring keeps the record (so a re-import does not make it again) without cluttering lists.
+## What comes back
+
+An `update` of `confirm`. To bring it back, update `confirm` to `unconfirmed`.
+
+## When it fails
+
+- `not_permitted`: an agent gave no `reason`.
+- `not_found`: `id` is not a live asset.
+- `illegal_state`: it is ignored already.
+- `invalid_argument`: an unknown property.
+
+## Example
+
+```json
+{"op":"ignore","id":"AS-20","reason":"a guest device, seen once"}
+```
+
+## See also
+
+- [confirm](../plan-op/confirm.md): the opposite
+- [import_asset](../plan-op/import_asset.md): where noise comes from
