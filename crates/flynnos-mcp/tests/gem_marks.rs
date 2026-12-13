@@ -152,7 +152,7 @@ fn marks_follow_the_page_in_their_own_labelled_part() {
     );
     assert_eq!(m["favourite"], true);
     let l = m["marks"].as_array().unwrap();
-    // page note, then page order, then the words that are gone
+    // page note, then page order, then the words that are not found
     assert_eq!(l[0]["how"], "note on the whole page");
     assert_eq!(l[0]["note"], "Read first.");
     assert_eq!(l.len(), 4, "{l:?}");
@@ -176,8 +176,8 @@ fn marks_follow_the_page_in_their_own_labelled_part() {
         .unwrap();
     assert_eq!(note["note"], "Check this against the task page.");
     assert_eq!(l[3]["words"], "words nobody can find on the page");
-    assert!(l[3]["gone"].as_str().unwrap().contains("no longer"));
-    assert!(l[1].get("gone").is_none() && l[2].get("gone").is_none());
+    assert_eq!(l[3]["place"], "not found in the page text");
+    assert!(l[1].get("place").is_none() && l[2].get("place").is_none());
     // the marks come after the page in the text too
     let text = v.to_string();
     assert!(text.find("\"body\"").unwrap() < text.find("flynn_marks").unwrap());
@@ -267,7 +267,7 @@ fn escape_codes_in_a_note_are_taken_out() {
     flynn(
         &core,
         json!({"target": "gem:item-kind/bug", "style": "page_note",
-            "note": "see\u{1b}[31m red\u{7} \u{9b}2Jdone"}),
+            "note": "see\u{1b}[31m red\u{7} \u{9b}2Jdone\u{202e}\u{200b}\u{2028}"}),
         "k-m-0001",
     );
     let v = page(&core, BUG);
@@ -366,4 +366,24 @@ fn the_list_and_a_field_pick_stay_as_they_were() {
         json!({"ids": [BUG], "fields": ["summary"]}),
     );
     assert_eq!(v["items"][0]["flynn_marks"]["favourite"], true);
+}
+
+#[test]
+fn a_section_asked_for_says_where_each_mark_sits() {
+    let core = rig();
+    let (a, _) = real_words(&core);
+    flynn(
+        &core,
+        json!({"target": "gem:item-kind/bug", "style": "yellow", "quote": a}),
+        "k-m-0001",
+    );
+    let whole = page(&core, BUG);
+    assert!(
+        whole["items"][0]["flynn_marks"]["marks"][0]
+            .get("section")
+            .is_none()
+    );
+    let part = page(&core, "@gem/status/bug.fixing");
+    let sec = &part["items"][0]["flynn_marks"]["marks"][0]["section"];
+    assert!(sec.as_str().is_some_and(|s| !s.is_empty()), "{part}");
 }

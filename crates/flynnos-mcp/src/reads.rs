@@ -746,6 +746,7 @@ where
             let mut used = 200usize;
             let mut cut = false;
             let mut sizes: BTreeMap<&str, usize> = BTreeMap::new();
+            let mut scan: Option<Vec<crate::gem_marks::MarkRec>> = None;
             for t in &targets {
                 let (label, j) = match t {
                     Target::Registry(r) => match registries.get(r.as_str()).cloned().flatten() {
@@ -767,7 +768,9 @@ where
                             if r.starts_with(crate::gem_pages::PAGE_PREFIX) {
                                 // (the key and its comma take 16 bytes more)
                                 let room = max_bytes.saturating_sub(used + size_of(&j) + 1 + 16);
-                                if let Some(m) = self.gem_marks(v, r, room) {
+                                // one scan of the ledger for the whole call
+                                let all = scan.get_or_insert_with(|| crate::gem_marks::scan(self, v));
+                                if let Some(m) = crate::gem_marks::marks_on(all, r, room) {
                                     j["flynn_marks"] = m;
                                 }
                             }

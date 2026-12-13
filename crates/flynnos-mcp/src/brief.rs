@@ -890,9 +890,15 @@ where
     /// The `prov` label of an item: who created it, from the role TRON
     /// recorded for that write. An item with no history reads as `outside`.
     pub(crate) fn item_prov(&self, v: &View, it: &ItemState) -> &'static str {
-        let Some(h) = it.history.first() else {
-            return "outside";
-        };
+        match it.history.first() {
+            Some(h) => self.entry_prov(v, h),
+            None => "outside",
+        }
+    }
+
+    /// The `prov` label of one change of an item, by the role TRON recorded
+    /// for it.
+    pub(crate) fn entry_prov(&self, v: &View, h: &flynnos_items::model::HistEntry) -> &'static str {
         let role = v
             .journal
             .get(&h.meta.rc)
