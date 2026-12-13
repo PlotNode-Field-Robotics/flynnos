@@ -35,7 +35,7 @@ Reading a manual means wanting to underline a line, leave a note, or flag the pa
 
 ## Who may write
 
-Only Flynn, signed in to the Portal. An agent is refused when it tries to create, change, tag, link or void one: `only Flynn writes a mark`. An agent may read them: `find {"queries":[{"kinds":["mark"]}]}` or `get {"ids":["MK-1"]}`, and sees them as Flynn's words. They are left out of everything else an agent reads, so a plain `find`, the `brief` and `history` without an id never show one.
+Only Flynn, signed in to the Portal. An agent is refused when it tries to create, change, tag, link, void, claim or comment on one: `only Flynn writes a mark`. A claim is refused because it would lock Flynn out of his own mark. Nothing in a refused batch is written. An agent may read them: `find {"queries":[{"kinds":["mark"]}]}` or `get {"ids":["MK-1"]}`, and sees them as Flynn's words. They are left out of everything else an agent reads, so a plain `find`, the `brief` and `history` without an id never show one.
 
 ## See also
 

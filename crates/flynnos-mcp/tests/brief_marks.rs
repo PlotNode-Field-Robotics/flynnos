@@ -134,6 +134,57 @@ fn an_agent_reads_marks_but_never_writes_one() {
         "plan",
         json!({"ops": [{"op": "void", "id": "MK-1", "expected_version": "v:1", "reason": "x"}]}),
     ));
+    // a claim would lock Flynn out of his own mark; a comment is a write too
+    call(
+        &core,
+        "apply",
+        json!({"ops": [{"op": "capture", "subject": "Synthetic idea"}], "idempotency_key": "k-cap-0000"}),
+    );
+    for (tool, args) in [
+        (
+            "claim",
+            json!({"ids": ["MK-1"], "idempotency_key": "k-agent-0004"}),
+        ),
+        (
+            "claim",
+            json!({"ids": ["FT-1", "MK-1"], "idempotency_key": "k-agent-0005"}),
+        ),
+        (
+            "comment",
+            json!({"id": "MK-1", "body": "synthetic-agent-comment", "idempotency_key": "k-agent-0006"}),
+        ),
+        (
+            "comment",
+            json!({"comments": [{"id": "FT-1", "body": "synthetic-batch-body"},
+                {"id": "MK-1", "body": "synthetic-agent-comment"}],
+                "idempotency_key": "k-agent-0007"}),
+        ),
+        (
+            "apply",
+            json!({"ops": [{"op": "comment", "id": "MK-1", "body": "synthetic-agent-comment"}],
+                "idempotency_key": "k-agent-0008"}),
+        ),
+    ] {
+        let text = refused(&core, tool, args);
+        assert!(
+            text.contains("only Flynn writes a mark") || text.contains("registry record"),
+            "{tool}: {text}"
+        );
+    }
+    // nothing was written by the refused batches, and Flynn's own update of the
+    // mark still goes through: no claim holds it
+    let t = call(&core, "get", json!({"ids": ["FT-1"], "view": "full"})).to_string();
+    assert!(
+        !t.contains("synthetic-batch-body") && !t.contains("cl-"),
+        "{t}"
+    );
+    let me = Principal::web_human("flynn", "portal:s-test-1");
+    let up = json!([{"op": "update", "id": "MK-1", "expected_version": "v:1",
+        "set": {"style": "green"}}]);
+    assert!(matches!(
+        core.tron.apply_inline(&me, &up, "k-mark-upd-1"),
+        Ok(Done::Applied(_))
+    ));
     // the same caller writes tickets as before
     call(
         &core,

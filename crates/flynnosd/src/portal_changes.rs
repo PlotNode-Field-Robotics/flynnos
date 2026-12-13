@@ -201,9 +201,11 @@ fn row_of(
     let mut touched_hidden = false;
     for id in j.touched.keys() {
         let Some(it) = v.items.get(id) else { continue };
-        // a quiet kind (a mark, FT-715) is not part of a change set at all:
-        // not shown, not counted, and it does not block undo
+        // a quiet kind (a mark, FT-715) is not shown or counted, and a batch
+        // that also touched one is not undone from here: the undo would take
+        // the mark back too, which the page never showed
         if schema.quiet(&it.kind) {
+            touched_hidden = true;
             continue;
         }
         if HIDDEN_KINDS.contains(&it.kind.as_str()) {
@@ -573,8 +575,8 @@ mod tests {
     }
 
     /// FT-715: a mark is no part of a change set. A batch of only marks gives
-    /// no row, and in a mixed batch a mark is not counted, not named and does
-    /// not block undo.
+    /// no row, and in a mixed batch a mark is not counted or named, and the batch
+    /// is not offered for undo.
     #[test]
     fn marks_are_not_in_recent_changes_alone_or_in_a_mixed_batch() {
         let t = boot();
@@ -599,7 +601,8 @@ mod tests {
         let r = t.row(rc);
         assert_eq!(r["items"]["count"], 1, "{r}");
         assert_eq!(r["actions"], json!(["update"]));
-        assert_ne!(r["undo"]["code"], "touches_hidden", "{r}");
+        assert_eq!(r["undo"]["allowed"], false, "{r}");
+        assert_eq!(r["undo"]["code"], "touches_hidden", "{r}");
         let text = r.to_string();
         assert!(!text.contains("MK-") && !text.contains("three"), "{text}");
     }

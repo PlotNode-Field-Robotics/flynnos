@@ -7,8 +7,8 @@
 //!
 //! Only Flynn writes a mark: TRON refuses any other caller (see
 //! `flynnos_tron::rules::portal_only_kind_problems`). The checks here are the
-//! shape of one mark; the rules that tie fields together run on a create, the
-//! shape of each field on every write.
+//! shape of one mark; they run on a create and, as a whole record, on every
+//! update.
 
 use crate::kinds::MARK_STYLES;
 use flynnos_items::schema::FieldMap;
@@ -61,9 +61,9 @@ pub fn check(fields: &FieldMap) -> Vec<(&'static str, String)> {
     {
         out.push(("target", m));
     }
-    // The cross-field rules need the whole record: a create has `target`. An
-    // update is checked on the fields it sets alone, so it is held to the
-    // shape of each field and not to which fields go together.
+    // The planner checks an update twice: on the fields it sets alone, then
+    // on the whole record after the change. The rules that tie fields
+    // together need the whole record, which always has `target`.
     let style = text(fields, "style")
         .filter(|s| MARK_STYLES.contains(s))
         .filter(|_| fields.contains_key("target"));

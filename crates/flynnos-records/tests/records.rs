@@ -484,14 +484,40 @@ fn a_mark_is_written_in_one_call_by_flynn_and_checked() {
         assert!(r.is_err(), "{bad}");
     }
 
-    // an update is checked on the fields it sets
-    let fix = |set: Value, v: u32| json!([{"op":"update","id":"MK-1","expected_version":format!("v:{v}"),"set":set}]);
-    assert!(
-        t.apply_inline(&flynn, &fix(json!({"style":"purple"}), 1), "k-mark-upd-0")
-            .is_err()
-    );
+    // an update is checked as the whole record that results
+    let fix = |id: &str, set: Value, v: u32| json!([{"op":"update","id":id,"expected_version":format!("v:{v}"),"set":set}]);
+    let refused = |ops: Value, key: &str| t.apply_inline(&flynn, &ops, key).is_err();
+    // MK-1 is yellow with a quote; MK-3 is a page note (no quote); MK-4 a star
+    assert!(refused(
+        fix("MK-1", json!({"style":"star"}), 1),
+        "k-mark-upd-0"
+    ));
+    assert!(refused(
+        fix("MK-1", json!({"style":"purple"}), 1),
+        "k-mark-upd-1"
+    ));
+    assert!(refused(
+        fix("MK-3", json!({"style":"yellow"}), 1),
+        "k-mark-upd-2"
+    ));
+    assert!(refused(
+        fix("MK-4", json!({"quote":"w"}), 1),
+        "k-mark-upd-3"
+    ));
+    // taking the quote off a highlight, planned
+    let unset = json!([{"op":"update","id":"MK-1","expected_version":"v:1","unset":["quote"]}]);
+    assert!(t.plan(&flynn, &unset, None).is_err());
+    // a change that keeps the record whole goes through
     assert!(matches!(
-        t.apply_inline(&flynn, &fix(json!({"style":"green"}), 1), "k-mark-upd-1"),
+        t.apply_inline(
+            &flynn,
+            &fix("MK-1", json!({"style":"green"}), 1),
+            "k-mark-upd-4"
+        ),
         Ok(Done::Applied(_))
+    ));
+    assert!(refused(
+        fix("MK-1", json!({"style":"page_note","note":"n"}), 2),
+        "k-mark-upd-5"
     ));
 }
