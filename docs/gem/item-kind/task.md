@@ -1,16 +1,90 @@
 ---
 id: task
 kind: item-kind
-summary: item kind `task`
+summary: One job to do, the everyday ticket, with the fields every ticket has and six statuses
 spec_hash: 023f045635e4351f
 ---
 
 # task
 
-A task (`FT-n`) is one piece of work to do.
+A task (`FT-n`) is one job to do. It has no fields of its own, so it is the ticket to reach for when nothing more specific fits. For something broken use a `bug`, for a feature that ships as pull requests a `build`, for a goal made of many tickets an `epic`, and for a thought you may never act on an `idea`.
 
-All ticket kinds share the fields `subject`* (one line, at most 80 characters; put the rest in `body`), `status`, `category` (a code from `@categories`; default `unsorted`), `tags`, `priority`, `body`, `origin_note`, `start`, `planned`, `due` and `waiting_on` (required while waiting). `get @kinds` lists each kind's statuses and extra fields.
+## Fields
 
-Statuses: backlog, todo, doing, waiting, done, canceled. Example: `{"op":"create","kind":"task","fields":{"subject":"Fix the gate latch"}}`.
+A task has only the fields every ticket has. Only `subject` is required.
 
-Why: the everyday kind, with the shared statuses most work needs.
+| Field | What goes in it |
+|---|---|
+| `subject` | One line, at most 80 characters. Put the rest in `body`. |
+| `status` | One of the six below. A new task starts at `backlog`. |
+| `category` | A code from `@categories`: an area, or `area.sub`. Default `unsorted`. |
+| `tags` | Up to 20 short labels. |
+| `priority` | `none` (the default), `low`, `normal`, `high` or `urgent`. |
+| `body` | The longer text, in Markdown, up to 65,536 characters. |
+| `origin_note` | What sparked it, when that is not another ticket. Up to 500 characters. |
+| `start` | The day it may begin. Before then it is not ready. |
+| `planned` | When you mean to do it. |
+| `due` | The hard deadline. Once it has passed, the task shows as overdue. |
+| `waiting_on` | What it waits for, up to 80 characters. Needed while the status is `waiting`. |
+
+## Example
+
+```
+{"op":"create","kind":"task","fields":{"subject":"Fix the gate latch","priority":"high","due":"2026-12-20"}}
+```
+
+## See also
+
+- [bug](../item-kind/bug.md): something broken
+- [build](../item-kind/build.md): a feature with pull requests
+- [epic](../item-kind/epic.md): a goal that holds other tickets
+- [idea](../item-kind/idea.md): a thought saved for later
+- [close](../plan-op/close.md): how to finish a ticket
+
+## Statuses
+
+`backlog` and `todo` are not started. `doing` is work in progress. `waiting` has stopped. `done` and `canceled` are closed. FlynnOS does not insist on an order: a small task can go straight from `backlog` to `done`. Change an open status with `update`. Finish a task with `close`, and bring it back with `reopen`, which puts it at `todo`.
+
+### backlog
+<!-- gem: status/task.backlog | d40ae8cffba064df -->
+
+Known, but not planned yet. A new task starts here. Next: decide if it is worth doing, then move it to `todo`.
+
+### todo
+<!-- gem: status/task.todo | d71b4dfb9f837dd6 -->
+
+Planned, and nobody has started it. A task is ready to pick up while it is `todo`, nothing blocks it, nobody holds it and its `start` day has come. A reopened task comes back here.
+
+### doing
+<!-- gem: status/task.doing | 3354a58e657b9074 -->
+
+Someone is working on it now. It counts as work in progress.
+
+### waiting
+<!-- gem: status/task.waiting | 494cda467e55b005 -->
+
+The task cannot move until something outside happens, such as a part arriving, the weather clearing or Flynn deciding. Name it in `waiting_on`. FlynnOS refuses a `waiting` task with an empty `waiting_on` (rule `TK-002`). One value is special: `owner` puts the task in the lane that needs Flynn. Anything else is plain text, such as `part`, `weather` or `agent:<name>`.
+
+```
+{"op":"update","id":"FT-12","expected_version":"v:3","set":{"status":"waiting","waiting_on":"weather"}}
+```
+
+If it only waits for another ticket, skip this status and add a `blocks` link from that ticket. The task then shows as blocked until that ticket closes.
+
+### done
+<!-- gem: status/task.done | 818e57d645aaa2f3 -->
+
+The job is finished, and the task is closed. Use `close`, not `update`:
+
+```
+{"op":"close","id":"FT-12","expected_version":"v:4","reason":"gate latch replaced"}
+```
+
+### canceled
+<!-- gem: status/task.canceled | 05b45182c2408436 -->
+
+Closed on purpose without doing it. Say why with `resolution`: `wont_do`, `duplicate` or `obsolete`. A `duplicate` also needs a `duplicates` link to the task it repeats, in the same plan (rule `TK-006`).
+
+```
+{"op":"close","id":"FT-12","expected_version":"v:4","resolution":"obsolete","reason":"the gate was removed"}
+```
