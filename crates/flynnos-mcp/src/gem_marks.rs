@@ -722,6 +722,10 @@ mod tests {
     /// The words of one source line as the Portal shows them, worked out the
     /// plain way (signs taken out), for lines where that is unambiguous.
     fn drawn(line: &str) -> Option<String> {
+        // a doubled backtick is no code span for the Portal
+        if line.contains("``") {
+            return None;
+        }
         let mut l = line.trim().to_owned();
         if l.starts_with('#') || l.starts_with("```") || l.starts_with('>') {
             return None;
