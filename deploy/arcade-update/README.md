@@ -10,6 +10,7 @@
 4. Downloads the tarball and checks the checksum **and** the build attestation (signed by `arcade-build.yml` on `main`). The attestation is always required in this mode.
 5. Runs the usual install, with every guard the script has: tarball path checks, the pinned libpdfium, the new binaries run before anything is replaced, no downgrade, `.prev` copies, the web build in its own folder with the `current` and `previous` links.
 6. Restarts `flynnosd` and checks it locally (systemd, `flynnosd status`, the running file) and then through Caddy: `PORTAL_URL/api/v1/health`, `PORTAL_URL/api/v1/build` (the daemon's version and the web build it serves) and `PORTAL_URL/build.json` (the web build Caddy serves). Any failure puts the previous binaries and web build back.
+   The same step makes `/usr/local/bin/gem`, a link to `flynnos`, so `gem bug` is `flynnos gem bug` (the manual in the terminal, FT-710). It only does that when the name is free or already the link, never over another program, and a rollback of a first install takes it away again.
 7. Writes one line to the journal: `installed`, `skip`, `refused` or `rolled back`.
 
 A build that was refused or rolled back goes on the failed list (`/usr/local/share/flynnos/arcade-failed`) and is never tried again by itself; the next build from `main` is. The timer stays off from 03:00 to 04:00 (sea-backup stops `flynnosd` at 03:17; the custody check runs from 03:30), and the script skips 03:10-04:00 and any time `sea-backup.service` is running.

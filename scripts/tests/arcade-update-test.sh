@@ -159,5 +159,22 @@ echo "$sha 1700000000" > "$w/state/arcade-build"
 run || no "recovery: exit $?"
 [ ! -e "$w/state/arcade-netfail" ] || no "a good fetch did not reset the network failure count"
 
+# the short name `gem`: a link to flynnos, made over a free name or our own,
+# never over another program (the block is run by itself, in an empty bin dir)
+blk=$(sed -n '/^# The short name for the manual/,/^fi$/p' "$S")
+[ -n "$blk" ] || no "the gem link step is gone from the script"
+g=$w/gem-bin
+mkdir -p "$g"
+try_link() { (BIN_DIR=$g; sudo() { "$@"; }; err() { echo "$*" >&2; }; eval "$blk"); }
+try_link 2> "$w/gem-err" || no "gem link: first run failed"
+[ "$(readlink "$g/gem")" = flynnos ] || no "gem link: not a link to flynnos"
+try_link 2> "$w/gem-err" || no "gem link: second run failed"
+[ ! -s "$w/gem-err" ] || no "gem link: said something over its own link: $(cat "$w/gem-err")"
+rm -f "$g/gem"
+printf '#!/bin/sh\n' > "$g/gem"
+try_link 2> "$w/gem-err" || no "gem link: refusal was an error"
+[ -f "$g/gem" ] && [ ! -L "$g/gem" ] || no "gem link: replaced another program"
+grep -q 'another program' "$w/gem-err" || no "gem link: no note over another program"
+
 [ "$fail" = 0 ] && echo "arcade-update tests: ok"
 exit "$fail"

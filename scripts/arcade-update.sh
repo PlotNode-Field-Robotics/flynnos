@@ -177,6 +177,7 @@ cleanup() {
     rm -f "$run_log"
   fi
   for b in $BINS; do sudo rm -f "$BIN_DIR/.$b.new" 2> /dev/null || true; done
+  sudo rm -f "$BIN_DIR/.gem.new" 2> /dev/null || true
   sudo rm -f "$LIB_DIR/.libpdfium.so.new" 2> /dev/null || true
   # a half-installed web build or link from an interrupted run
   if [ "$WEB" = 1 ]; then
@@ -211,7 +212,10 @@ bad_build() { # $1 = short sha, rest = why. Never try this build again by itself
   exit 1
 }
 
-cleanup_leftovers() { for b in $BINS; do sudo rm -f "$BIN_DIR/.$b.new"; done; }
+cleanup_leftovers() {
+  for b in $BINS; do sudo rm -f "$BIN_DIR/.$b.new"; done
+  sudo rm -f "$BIN_DIR/.gem.new"
+}
 cleanup_leftovers # from an earlier interrupted run
 
 # A download retries inside the run (3 tries, backoff, 60 s at most) on any
@@ -511,6 +515,16 @@ fresh=""
 for b in $BINS; do [ -f "$BIN_DIR/$b" ] || fresh="$fresh $b"; done
 for b in $BINS; do sudo install -m 0755 "$src/$b" "$BIN_DIR/.$b.new"; done
 for b in $BINS; do sudo mv -f "$BIN_DIR/.$b.new" "$BIN_DIR/$b"; done
+# The short name for the manual: `gem` is a link to flynnos, which then acts as
+# `flynnos gem` (it looks at the name it was started under). Only when the name
+# is free or already ours, never over another program. ARCADE only: on a Mac
+# `gem` belongs to Ruby.
+if [ ! -e "$BIN_DIR/gem" ] && [ ! -L "$BIN_DIR/gem" ]; then
+  sudo ln -sfn flynnos "$BIN_DIR/.gem.new"
+  sudo mv -T "$BIN_DIR/.gem.new" "$BIN_DIR/gem"
+elif [ "$(readlink "$BIN_DIR/gem" 2> /dev/null || true)" != flynnos ]; then
+  err "note: $BIN_DIR/gem is another program, so the short name gem was not linked (flynnos gem works)"
+fi
 sudo install -d -m 0755 -o root -g root "$LIB_DIR"
 sudo install -m 0644 -o root -g root "$src/libpdfium.so" "$LIB_DIR/.libpdfium.so.new"
 sudo mv -f "$LIB_DIR/.libpdfium.so.new" "$LIB_DIR/libpdfium.so"
@@ -569,6 +583,10 @@ else
     done
     for b in $BINS; do [ ! -f "$BIN_DIR/.$b.new" ] || sudo mv -f "$BIN_DIR/.$b.new" "$BIN_DIR/$b"; done
     for b in $fresh; do sudo rm -f "$BIN_DIR/$b"; done
+    # the gem link goes with a flynnos that was not there before
+    case " $fresh " in
+      *" flynnos "*) [ "$(readlink "$BIN_DIR/gem" 2> /dev/null || true)" != flynnos ] || sudo rm -f "$BIN_DIR/gem" ;;
+    esac
     if sudo systemctl restart "$SERVICE" && wait_for plain_ok; then rollback_ok=1; fi
     if systemctl cat flynnos-periscope.service > /dev/null 2>&1; then
       sudo systemctl try-restart flynnos-periscope.service || err "note: flynnos-periscope.service did not restart"

@@ -990,6 +990,7 @@ version = "0.1.0"
 dependencies = [
  "disc-sha256",
  "flynnos-copy",
+ "flynnos-gem-pages",
  "flynnos-mcp",
  "flynnos-platform",
  "flynnos-sextant",
