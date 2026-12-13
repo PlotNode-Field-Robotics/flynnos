@@ -34,6 +34,6 @@ A new project needs its own shelf. You press Add area, type "Boat shed", see the
 
 ## See also
 
-- [Views](../web-screen/views.md): the ticket list and the New ticket form
+- [Tickets](../web-screen/views.md): the ticket list and the New ticket form
 - [category](../item-kind/category.md): the record behind each shelf
 - [add_category](../plan-op/add_category.md): the change Add makes
