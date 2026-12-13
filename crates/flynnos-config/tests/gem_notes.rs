@@ -137,7 +137,7 @@ fn his_notes_come_at_the_end_of_the_page() {
     assert_eq!(
         sudo_args,
         format!(
-            "-n\n-u\nflynnos\n{mcp}\n--data\n/synthetic/ledger.seg\n--read-only\ntrue\n--allow-tools\nget\n"
+            "-n\n-u\nflynnos\n{mcp}\n--data\n/synthetic/ledger.seg\n--read-only\ntrue\n--allow-tools\nget\n--join\n"
         )
     );
     let sent = std::fs::read_to_string(r.dir.join("stdin.txt")).unwrap();
