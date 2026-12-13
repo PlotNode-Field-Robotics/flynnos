@@ -23,6 +23,7 @@ pub mod devices;
 pub mod forms;
 pub mod gate;
 pub mod gem;
+pub mod gem_marks;
 pub mod gem_pages;
 pub mod gem_search;
 pub mod hub;

@@ -15,7 +15,7 @@ pub const REGISTRIES: &[(&str, u32)] = &[
     (crate::skills::REGISTRY, 2),
     ("@gem", 2),
     // `@gem/<kind>/<slug>`
-    ("@gem/page", 2),
+    ("@gem/page", 3),
 ];
 
 /// Every flag of the binary and its value, for GEM (`gem-check`). A test keeps

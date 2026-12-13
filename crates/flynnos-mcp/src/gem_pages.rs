@@ -149,6 +149,33 @@ pub fn index() -> Value {
     })
 }
 
+/// The key (`kind/slug`) of the page that holds `kind/slug`: the page itself,
+/// or the page a section is part of. A name that is no page at all is its own
+/// home, so a mark on a page that is gone can still be told apart. Marks sit
+/// on the home page, so an old name or a section leads to the same marks.
+pub fn home_key(kind: &str, slug: &str) -> String {
+    match ALL.iter().find(|p| p.kind == kind && p.slug == slug) {
+        Some(p) => p
+            .part_of
+            .clone()
+            .unwrap_or_else(|| format!("{}/{}", p.kind, p.slug)),
+        None => format!("{kind}/{slug}"),
+    }
+}
+
+/// The home page of `@gem/<kind>/<slug>` (the page itself, or the page a
+/// section is part of), with its key. `None` when there is no such page.
+pub fn home_of_id(id: &str) -> Option<(String, &'static Page)> {
+    let (kind, slug) = id.strip_prefix(PAGE_PREFIX)?.split_once('/')?;
+    ALL.iter().find(|p| p.kind == kind && p.slug == slug)?;
+    let key = home_key(kind, slug);
+    let (hk, hs) = key.split_once('/')?;
+    let home = ALL
+        .iter()
+        .find(|p| p.part_of.is_none() && p.kind == hk && p.slug == hs)?;
+    Some((key, home))
+}
+
 /// `get @gem/<kind>/<slug>`: one page with all its sections, or only the one
 /// section asked for. `None` when there is none.
 pub fn page(id: &str) -> Option<Value> {
@@ -258,6 +285,17 @@ mod tests {
         assert!(p["body"].as_str().unwrap().contains("# get"));
         assert_eq!(p["truncated"], false);
         assert!(!p["body"].as_str().unwrap().starts_with("---"));
+    }
+
+    #[test]
+    fn a_section_and_an_old_name_have_their_pages_home() {
+        assert_eq!(home_key("status", "bug.fixing"), "item-kind/bug");
+        assert_eq!(home_key("item-kind", "bug"), "item-kind/bug");
+        assert_eq!(home_key("item-kind", "no-such"), "item-kind/no-such");
+        let (key, home) = home_of_id("@gem/status/bug.fixing").unwrap();
+        assert_eq!((key.as_str(), home.slug.as_str()), ("item-kind/bug", "bug"));
+        assert!(home_of_id("@gem/status/no-such").is_none());
+        assert!(home_of_id("@system").is_none());
     }
 
     #[test]
