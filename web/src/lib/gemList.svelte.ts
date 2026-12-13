@@ -5,7 +5,9 @@ import type { Block, Span } from './markdown';
 import { blocks } from './markdown';
 import type { GemHit, GemRow } from './gem';
 import { filterRows } from './gem';
+import { MENU } from './menu';
 import { screenOf } from './router.svelte';
+import { statusGroup } from './tickets';
 
 export interface GemGroup {
   key: string;
@@ -69,7 +71,8 @@ export function groupOf(row: GemRow): string {
 /** The words a person would use for a page; its exact name is shown under them. */
 export function titleOf(row: { kind: string; id: string }): string {
   if (row.kind === 'web-screen') {
-    const label = screenOf(row.id)?.label ?? screenOf(row.id)?.title;
+    // the menu's word first: the screen `views` is Tickets to everyone
+    const label = MENU.find((e) => e.screen === row.id)?.label ?? screenOf(row.id)?.label ?? screenOf(row.id)?.title;
     if (label) return label;
   }
   if (!['web-screen', 'item-kind', 'guide'].includes(row.kind)) return row.id;
@@ -186,6 +189,16 @@ export function headings(body: string, anchor: string, parts: { page: string; ti
   });
 }
 
+/** The colour of the dot before a status, by the group it is in; by heading id. */
+export function statusDots(toc: Heading[]): Record<string, string> {
+  return Object.fromEntries(
+    toc.flatMap((h) => {
+      const [, kind, status] = /^status\/([^.]+)\.(.+)$/.exec(h.page ?? '') ?? [];
+      return kind && status ? [[h.id, statusGroup(kind, status) ?? 'backlog']] : [];
+    }),
+  );
+}
+
 /** The text to draw: its title is drawn above it, and links to other pages are made addresses here. */
 export function readable(body: string): string {
   return body
@@ -211,4 +224,28 @@ export function saveOpen(keys: string[]) {
   } catch {
     // no storage (private mode): it lasts for this page only
   }
+}
+
+const RECENT_KEY = 'flynnos-gem-recent';
+const MAX_RECENT = 6;
+
+/** The pages opened last on this device, newest first, as kind/name. */
+export function loadRecent(): string[] {
+  try {
+    const v: unknown = JSON.parse(localStorage.getItem(RECENT_KEY) ?? '[]');
+    return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string').slice(0, MAX_RECENT) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Puts a page at the front; returns the new list. */
+export function addRecent(list: string[], key: string): string[] {
+  const next = [key, ...list.filter((k) => k !== key)].slice(0, MAX_RECENT);
+  try {
+    localStorage.setItem(RECENT_KEY, JSON.stringify(next));
+  } catch {
+    // no storage (private mode): it lasts for this page only
+  }
+  return next;
 }

@@ -79,9 +79,9 @@ show = false
 ```
 
 ### portal.extension_ids
-<!-- gem: config-key/flynnosd.portal.extension_ids | e9545cb17bd4e319 -->
+<!-- gem: config-key/flynnosd.portal.extension_ids | 355dab902ec00ede | unchanged: the page already said 30 minutes; only the code's own help line was wrong -->
 
-Value: list of up to 4 Chrome extension ids (32 letters a to p), default none: the extensions that may open the authorize page and get a 15-minute scoped token after a passkey tap; none = no extension can connect
+Value: list of up to 4 Chrome extension ids (32 letters a to p), default none: the extensions that may open the authorize page and get a 30-minute scoped token after a passkey tap; none = no extension can connect
 
 The FlynnOS Chrome extensions that may connect to the Portal. Each entry is the extension's id: 32 letters from `a` to `p`, as `chrome://extensions` shows it. Up to 4. The default is none, and then no extension can connect.
 

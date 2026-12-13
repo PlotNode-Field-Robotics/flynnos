@@ -6,13 +6,13 @@
   // as everything else: no HTML is built from the text. The page is in the
   // address (?p=kind/name), so back, reload and a shared link work; the name
   // of a part opens its bigger page at that part.
-  import { onMount, tick } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import Icon from '../lib/Icon.svelte';
   import Markdown from '../lib/Markdown.svelte';
   import { ApiFailure } from '../lib/api';
-  import { navigateHref } from '../lib/router.svelte';
+  import { navigateHref, route } from '../lib/router.svelte';
   import { fetchGemList, fetchGemPage, MAX_FIND, parsePageParam, searchGem, type GemHit, type GemList, type GemPage, type GemRow } from '../lib/gem';
-  import { blockWith, findRows, groupOf, headings, hintOf, loadOpen, pieces, readable, saveOpen, sectionLabel, sectionOf, sections, titleOf, type Heading } from '../lib/gemList.svelte';
+  import { addRecent, blockWith, findRows, groupOf, headings, hintOf, loadOpen, loadRecent, pieces, readable, saveOpen, sectionLabel, sectionOf, sections, statusDots, titleOf, type Heading } from '../lib/gemList.svelte';
   import { splitWide } from '../lib/ticketSplit.svelte';
 
   const ANCHOR = 'gem-h';
@@ -56,6 +56,45 @@
   const tree = $derived(list ? sections(list.pages, found) : []);
   const shown = $derived(tree.reduce((n, s) => n + s.count, 0));
   const whole = $derived(list ? sections(list.pages).reduce((n, s) => n + s.count, 0) : 0);
+
+  // ---- the front page (FT-713) ----
+
+  const WHAT: Record<string, string> = {
+    screens: 'What each screen does and how to use it',
+    records: 'Tickets, decisions and everything else FlynnOS keeps',
+    terminal: 'Commands and settings for ARCADE',
+    agents: 'What the AIs use. Search finds these too',
+  };
+  let recent = $state(loadRecent());
+  /** The pages opened last; one that is gone from the server is left out. */
+  const lately = $derived(recent.flatMap((k) => list?.pages.filter((r) => `${r.kind}/${r.slug}` === k) ?? []));
+  const best = $derived(
+    (found ?? [])
+      .slice()
+      .sort((a, b) => a.rank - b.rank || titleOf(a.row).localeCompare(titleOf(b.row)))
+      .slice(0, 12)
+      .map((f) => f.row),
+  );
+  /** The words were typed in the big box, so the answers show under it. */
+  let big = $state(false);
+
+  function find(words: string, inBig: boolean) {
+    text = words;
+    big = inBig;
+    shut = [];
+  }
+
+  /** A section's card: opens it in the list and brings it into view. */
+  async function openSection(key: string) {
+    if (!unfolded.includes(key)) {
+      unfolded = [...unfolded, key];
+      saveOpen(unfolded);
+    }
+    await tick();
+    const el = document.querySelector<HTMLElement>(`[data-gem-list] [data-section="${key}"]`);
+    el?.scrollIntoView({ block: 'start' });
+    el?.querySelector('button')?.focus({ preventScroll: true });
+  }
 
   // ---- looking inside the pages ----
 
@@ -121,6 +160,7 @@
   let side = $state(kept(SIDE_KEY) !== 'off');
   const body = $derived(page ? readable(page.body) : '');
   const toc = $derived(page ? headings(body, ANCHOR, page.sections) : []);
+  const dots = $derived(statusDots(toc));
   const room = $derived(split && readWidth >= 900);
   const sideOpen = $derived(room && side && toc.length > 1);
 
@@ -152,6 +192,17 @@
     return true;
   }
 
+  /** The part being read, for "On this page": the last heading above the top third. */
+  let current = $state('');
+  let held = 0;
+  function follows() {
+    if (!readEl || toc.length === 0 || Date.now() < held) return;
+    const line = readEl.getBoundingClientRect().top + readEl.clientHeight / 3;
+    const end = readEl.scrollTop > 0 && readEl.scrollTop + readEl.clientHeight >= readEl.scrollHeight - 2;
+    const above = toc.filter((h) => (document.getElementById(h.id)?.getBoundingClientRect().top ?? Infinity) < (end ? Infinity : line));
+    current = above.at(-1)?.id ?? '';
+  }
+
   let ac: AbortController | undefined;
   async function loadPage(want: { kind: string; slug: string } | null) {
     ac?.abort();
@@ -176,6 +227,8 @@
       if (mine.signal.aborted) return;
       page = got;
       pageState = 'idle';
+      current = '';
+      recent = addRecent(recent, `${got.kind}/${got.slug}`);
       const fresh = here.filter((k) => !unfolded.includes(k));
       if (fresh.length > 0) {
         unfolded = [...unfolded, ...fresh];
@@ -189,6 +242,7 @@
         // it is in view
       } else if (split) readEl?.scrollTo(0, 0);
       else scrollTo(0, 0);
+      follows();
       showRow();
     } catch (e) {
       if (mine.signal.aborted) return;
@@ -212,12 +266,15 @@
     if (!plain(e) || !(href === '/help' || href.startsWith('/help?p='))) return;
     e.preventDefault();
     if (href !== location.pathname + location.search) navigateHref(href);
-    sync();
+    else sync();
   }
 
   function goTo(h: Heading, focus: boolean) {
     const el = document.getElementById(h.id);
     el?.scrollIntoView({ block: 'start' });
+    // the scroll this starts must not light the part above a short one
+    current = h.id;
+    held = Date.now() + 200;
     if (focus && el) {
       el.tabIndex = -1;
       el.focus({ preventScroll: true });
@@ -266,14 +323,16 @@
     setWidth(to);
   }
 
+  // every step that lands here opens its page: a link, the ? or GEM in the menu, Back
+  $effect(() => {
+    void route.search;
+    void route.n;
+    if (route.view === 'help') untrack(sync);
+  });
+
   onMount(() => {
     void loadList();
-    void loadPage(open);
-    addEventListener('popstate', sync);
-    return () => {
-      removeEventListener('popstate', sync);
-      ac?.abort();
-    };
+    return () => ac?.abort();
   });
 </script>
 
@@ -281,10 +340,23 @@
   <ul class="toc">
     {#each toc as h (h.id)}
       <li>
-        <button type="button" class:sub={h.level > 2} onclick={() => goTo(h, true)}>{h.text}</button>
+        <button type="button" class:sub={h.level > 2} class:cur={h.id === current} aria-current={h.id === current ? 'true' : undefined} onclick={() => goTo(h, true)}>{h.text}</button>
       </li>
     {/each}
   </ul>
+{/snippet}
+
+{#snippet recents()}
+  {#if lately.length > 0}
+    <section class="lately" aria-labelledby="gem-lately">
+      <h2 id="gem-lately">Recently opened</h2>
+      <ul>
+        {#each lately.slice(0, split ? 6 : 3) as r (`${r.kind}/${r.slug}`)}
+          <li><a href={`/help?p=${r.kind}/${r.slug}`}><b>{titleOf(r)}</b><span>{sectionLabel(r)}</span></a></li>
+        {/each}
+      </ul>
+    </section>
+  {/if}
 {/snippet}
 
 <!-- the clicks are on links inside, which take the keyboard themselves -->
@@ -311,10 +383,7 @@
             autocomplete="off"
             maxlength={MAX_FIND}
             value={text}
-            oninput={(e) => {
-              text = e.currentTarget.value;
-              shut = [];
-            }}
+            oninput={(e) => find(e.currentTarget.value, false)}
           />
         </div>
         <div class="count">
@@ -333,6 +402,7 @@
           <button type="button" class="again" onclick={() => void loadList()}>Try again</button>
         {:else}
           {#if filtering && asked?.pages === null}<p class="quiet">Only names were searched: the text is not available right now.</p>{/if}
+          {#if !split && !filtering}{@render recents()}{/if}
           {#each tree as s (s.key)}
             <section class:apart={s.key === 'agents'} data-section={s.key}>
               <h2 class="fold" class:here={here.includes(s.key)}>
@@ -408,7 +478,7 @@
 
   {#if split || open}
     <div class="read" class:withside={sideOpen} bind:clientWidth={readWidth}>
-      <article class="doc" bind:this={readEl} aria-busy={pageState === 'loading'}>
+      <article class="doc" bind:this={readEl} aria-busy={pageState === 'loading'} onscroll={follows}>
         <div class="in">
           {#if !split}<p class="back"><a href="/help">All pages</a></p>{/if}
           {#if pageState === 'missing' && open}
@@ -418,7 +488,7 @@
             <p class="quiet" role="status">The page is not available right now.</p>
             <button type="button" class="again" onclick={() => sync()}>Try again</button>
           {:else if page}
-            <p class="kick">{sectionLabel(page)}</p>
+            <p class="kick">{#if split}<a href="/help">GEM</a> / {/if}{sectionLabel(page)}</p>
             <div class="title">
               <h1>{titleOf(page)}</h1>
               {#if room && toc.length > 1}
@@ -436,13 +506,62 @@
                   {@render tocLinks()}
                 </details>
               {/if}
-              <div data-testid="help-body"><Markdown source={body} anchor={ANCHOR} /></div>
+              <div data-testid="help-body"><Markdown source={body} anchor={ANCHOR} boxed {dots} /></div>
             {/if}
             {#if page.truncated}<p class="quiet">This page was cut short.</p>{/if}
           {:else if pageState === 'loading'}
             <p class="quiet" role="status">Loading the page</p>
           {:else}
-            <p class="empty">Pick a page from the list.</p>
+            <div class="front" data-testid="gem-front">
+              <h1>GEM</h1>
+              <p class="kick">The FlynnOS manual</p>
+              <div class="filter bigbox">
+                <Icon name="search" />
+                <input
+                  type="search"
+                  aria-label="Search every page"
+                  placeholder="What do you want to know?"
+                  autocomplete="off"
+                  maxlength={MAX_FIND}
+                  value={text}
+                  oninput={(e) => find(e.currentTarget.value, true)}
+                />
+              </div>
+              {#if filtering && big}
+                <section class="lately" aria-labelledby="gem-answers">
+                  <h2 id="gem-answers">Found</h2>
+                  {#if best.length > 0}
+                    <ul>
+                      {#each best as r (`${r.kind}/${r.slug}`)}
+                        {@const line = lines.get(r)}
+                        <li>
+                          <a href={hrefOf(r)}>
+                            <b>{titleOf(r)}</b><span>{sectionLabel(r)}</span>
+                            <span class="hint">{#if line}{#each pieces(line, text) as p, i (i)}{#if p.on}<mark>{p.text}</mark>{:else}{p.text}{/if}{/each}{:else}{hintOf(r)}{/if}</span>
+                          </a>
+                        </li>
+                      {/each}
+                    </ul>
+                    {#if shown > best.length}<p class="quiet">The list on the left shows all {shown}.</p>{/if}
+                  {:else}
+                    <p class="quiet">{waiting ? 'Looking' : 'No page matches that.'}</p>
+                  {/if}
+                </section>
+              {:else}
+                {#if tree.length > 0}
+                  <h2>Sections</h2>
+                  <div class="cards">
+                    {#each tree as s (s.key)}
+                      <button type="button" class="card" onclick={() => void openSection(s.key)}>
+                        <b>{s.label}</b><span class="n">{s.count}</span>
+                        <span class="what">{WHAT[s.key]}</span>
+                      </button>
+                    {/each}
+                  </div>
+                {/if}
+                {@render recents()}
+              {/if}
+            </div>
           {/if}
         </div>
       </article>
@@ -813,6 +932,8 @@
     flex: 1;
     min-width: 0;
     margin: 2px 0 0;
+    font-size: 2.1rem;
+    line-height: 1.2;
     overflow-wrap: anywhere;
   }
 
@@ -880,8 +1001,18 @@
     background: var(--ink-3);
   }
 
+  .toc button.cur {
+    background: var(--live-soft);
+    box-shadow: inset 3px 0 0 var(--live);
+    color: var(--live);
+    font-weight: 600;
+  }
+
   .toc button.sub {
     padding-left: var(--sp-5);
+  }
+
+  .toc button.sub:not(.cur) {
     color: var(--text-dim);
   }
 
@@ -915,10 +1046,120 @@
     padding: var(--sp-3);
   }
 
-  .empty {
-    padding: 20vh 0;
+  .kick a {
+    color: inherit;
+  }
+
+  .front {
+    padding-top: var(--sp-5);
+  }
+
+  .front h1 {
+    margin: 0;
+    font-size: 2.1rem;
+  }
+
+  .front h2,
+  .lately h2 {
+    margin: var(--sp-6) 0 var(--sp-3);
+    color: var(--live);
+    font-size: 1.35rem;
+  }
+
+  .rows .lately {
+    margin-bottom: var(--sp-4);
+  }
+
+  .rows .lately h2 {
+    margin: var(--sp-2) 0;
+    font-size: var(--fs-m);
+  }
+
+  .bigbox {
+    min-height: 60px;
+    margin-top: var(--sp-5);
+    padding: 0 var(--sp-4);
+    border-color: var(--live);
+    box-shadow: 0 0 0 4px var(--live-soft);
+    font-size: var(--fs-l);
+  }
+
+  .bigbox input {
+    min-height: 58px;
+    font-size: inherit;
+  }
+
+  .cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: var(--sp-3);
+  }
+
+  .card,
+  .lately ul {
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-s);
+    background: color-mix(in srgb, var(--ink-3) 45%, transparent);
+  }
+
+  .card {
+    display: flex;
+    flex-wrap: wrap;
+    align-content: start;
+    align-items: baseline;
+    gap: var(--sp-1) var(--sp-2);
+    padding: var(--sp-3) var(--sp-4);
+    box-shadow: inset 4px 0 0 var(--live);
+    color: var(--text);
+    text-align: left;
+  }
+
+  .card b {
+    flex: 1;
+    font-size: var(--fs-l);
+  }
+
+  .what {
+    flex-basis: 100%;
     color: var(--text-dim);
-    text-align: center;
+    font-size: var(--fs-s);
+  }
+
+  .lately ul {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+
+  .lately li + li {
+    border-top: 1px solid var(--line);
+  }
+
+  .lately a {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0 var(--sp-3);
+    min-height: 48px;
+    padding: var(--sp-2) var(--sp-4);
+    color: var(--text);
+    text-decoration: none;
+  }
+
+  .lately a b {
+    flex: 1;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .lately a span {
+    color: var(--text-dim);
+    font-size: var(--fs-s);
+  }
+
+  .card:hover,
+  .lately a:hover {
+    background: var(--live-soft);
   }
 
   .back {
