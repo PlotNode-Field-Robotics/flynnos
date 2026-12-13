@@ -126,6 +126,8 @@ export interface MockState {
   ownerPlans: Map<string, Record<string, unknown>>;
   ownerApplied: Record<string, unknown>[];
   /** Writes whose answer is lost once, though the write is done: an op name. Taken out as it is used. */
+  /** Flynn's marks on GEM pages (FT-716): the server's list, and how it misbehaves (synthetic). */
+  marks: MockMarks;
   loseAnswer: Set<string>;
   /** What a lost answer looks like: the connection drops (null), or a gateway's error status. */
   loseAnswerAs: number | null;
@@ -424,6 +426,49 @@ function newWork(): Record<string, unknown> {
 }
 
 /** What GET /loops answers: two projects, one of them with no checkpoint, and a no-project bucket. */
+export interface MockMark {
+  id: string;
+  v: string;
+  target: string;
+  style: string;
+  quote: string | null;
+  before: string | null;
+  after: string | null;
+  section: string | null;
+  note: string | null;
+  created_ms: number;
+  updated_ms: number;
+}
+
+export interface MockMarks {
+  /** False: GET /marks answers 404, as a server from before marks. */
+  on: boolean;
+  list: MockMark[];
+  n: number;
+  /** The answers kept by idempotency key. */
+  keys: Map<string, Record<string, unknown>>;
+  plans: Map<string, Record<string, unknown>[]>;
+  /** Every request fails with no answer (offline). */
+  down: boolean;
+  /** The next writes are done, but their answers never arrive. */
+  lose: number;
+  /** Writes that reached the server, in order: the op and its fields. */
+  writes: Record<string, unknown>[];
+}
+
+export function newMarks(over: Partial<MockMarks> = {}): MockMarks {
+  return { on: true, list: [], n: 0, keys: new Map(), plans: new Map(), down: false, lose: 0, writes: [], ...over };
+}
+
+/** A mark the server already holds. */
+export function markRow(state: MockState, fields: Partial<MockMark> & { target: string; style: string }): MockMark {
+  const m = state.marks;
+  m.n += 1;
+  const row: MockMark = { id: `MK-${m.n}`, v: 'v:1', quote: null, before: null, after: null, section: null, note: null, created_ms: 1_800_000_000_000 + m.n, updated_ms: 1_800_000_000_000 + m.n, ...fields };
+  m.list.push(row);
+  return row;
+}
+
 export function newLoops(): Record<string, unknown> {
   const DAY = 86_400_000;
   return {
@@ -929,6 +974,7 @@ export function newState(over: Partial<MockState> = {}): MockState {
     categories: null,
     ownerPlans: new Map(),
     ownerApplied: [],
+    marks: newMarks(),
     loseAnswer: new Set(),
     loseAnswerAs: null,
     ...over,
@@ -1314,6 +1360,69 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
       // a ticket's answer says what it may be linked to; an article's does not
       if (found && id.startsWith('FT-')) return json(route, 200, { link_choices: LINK_CHOICES, blocked_by: blockersOf(state, id), other_blockers: 0, ...(found as object) });
       return found ? json(route, 200, found) : json(route, 404, { error: 'not_found' });
+    }
+
+    // Flynn's marks (FT-716). The real routes are crates/flynnosd/src/portal_marks.rs and the command route.
+    if (path === '/marks' && req.method() === 'GET') {
+      if (await deny()) return;
+      const m = state.marks;
+      if (!m.on) return json(route, 404, { error: 'not_found' });
+      if (m.down) return route.abort('failed');
+      const t = new URL(req.url()).searchParams.get('target');
+      const marks = m.list.filter((x) => !t || x.target === t).sort((a, b) => b.created_ms - a.created_ms);
+      return json(route, 200, { count: marks.length, truncated: false, marks });
+    }
+    const markEnv = body as unknown as { mode?: string; ops?: Record<string, unknown>[]; plan_id?: string; idempotency_key?: string };
+    if (
+      path === '/command' &&
+      req.method() === 'POST' &&
+      (markEnv.ops?.some((op) => op.kind === 'mark' || String(op.id ?? '').startsWith('MK-')) || (markEnv.plan_id && state.marks.plans.has(markEnv.plan_id)))
+    ) {
+      if (await deny()) return;
+      const m = state.marks;
+      if (m.down) return route.abort('failed');
+      const key = markEnv.idempotency_key ?? '';
+      const answer = (status: number, out: Record<string, unknown>) => {
+        if (status === 200 && m.lose > 0) {
+          m.lose -= 1;
+          return route.abort('failed');
+        }
+        return json(route, status, out);
+      };
+      const kept = m.keys.get(key);
+      if (kept) return answer(200, { ...kept, replayed: true });
+      let out: Record<string, unknown>;
+      if (markEnv.mode === 'plan') {
+        const id = `plan-mark-${m.plans.size + 1}`;
+        m.plans.set(id, markEnv.ops ?? []);
+        out = { plan_id: id, preview: [] };
+      } else {
+        const ops = markEnv.plan_id ? (m.plans.get(markEnv.plan_id) ?? []) : (markEnv.ops ?? []);
+        const created: string[] = [];
+        for (const op of ops) {
+          if (op.op === 'create') {
+            const f = op.fields as Record<string, string>;
+            if (!f.target || !f.style || (!['page_note', 'star'].includes(f.style) && !f.quote) || (['note', 'page_note'].includes(f.style) && !f.note)) return json(route, 422, { error: 'invalid' });
+            m.n += 1;
+            m.list.push({ id: `MK-${m.n}`, v: 'v:1', quote: null, before: null, after: null, section: null, note: null, ...f, created_ms: 1_800_000_000_000 + m.n, updated_ms: 1_800_000_000_000 + m.n } as MockMark);
+            created.push(`MK-${m.n}`);
+          } else {
+            const row = m.list.find((x) => x.id === op.id);
+            if (!row) return json(route, 404, { error: 'not_found' });
+            if (row.v !== op.expected_version) return json(route, 409, { error: 'conflict' });
+            if (op.op === 'void') m.list = m.list.filter((x) => x !== row);
+            else {
+              Object.assign(row, op.set ?? {});
+              for (const k of (op.unset as string[] | undefined) ?? []) (row as unknown as Record<string, unknown>)[k] = null;
+              row.v = `v:${Number(row.v.slice(2)) + 1}`;
+            }
+          }
+          m.writes.push(op);
+        }
+        out = created.length > 0 ? { created } : { receipt: 'r-mark' };
+      }
+      m.keys.set(key, out);
+      return answer(200, out);
     }
 
     if (req.method() === 'GET' && path.startsWith('/gem/')) {

@@ -20,6 +20,7 @@
     signOutEverywhere,
   } from '../lib/auth';
   import { clearQueue, openQueue, queue } from '../lib/captureQueue.svelte';
+  import { wipeMarks } from '../lib/markHook';
   import { checkSession } from '../lib/status.svelte';
   import Toolbar from '../lib/Toolbar.svelte';
   import type { SecurityPage } from '../lib/types';
@@ -93,6 +94,7 @@
       await checkSession();
       // not awaited: the page must not wait on the disk
       void clearQueue();
+      wipeMarks(true);
     });
 
   function ask(p: Pending) {
@@ -136,11 +138,13 @@
         await checkSession();
         // not awaited: the page must not wait on the disk
         void clearQueue();
+      wipeMarks(true);
       } else {
         await signOutEverywhere();
         await checkSession();
         // not awaited: the page must not wait on the disk
         void clearQueue();
+      wipeMarks(true);
       }
     });
 

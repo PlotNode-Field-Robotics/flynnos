@@ -9,11 +9,18 @@
   import { onMount, tick, untrack } from 'svelte';
   import Icon from '../lib/Icon.svelte';
   import Markdown from '../lib/Markdown.svelte';
+  import MarkLayer from '../lib/MarkLayer.svelte';
+  import MarkNotes from '../lib/MarkNotes.svelte';
+  import Sheet from '../lib/Sheet.svelte';
   import { ApiFailure } from '../lib/api';
   import { navigateHref, route } from '../lib/router.svelte';
   import { fetchGemList, fetchGemPage, MAX_FIND, parsePageParam, searchGem, type GemHit, type GemList, type GemPage, type GemRow } from '../lib/gem';
   import { addRecent, blockWith, findRows, groupOf, headings, hintOf, loadOpen, loadRecent, pieces, readable, saveOpen, sectionLabel, sectionOf, sections, statusDots, titleOf, type Heading } from '../lib/gemList.svelte';
   import { splitWide } from '../lib/ticketSplit.svelte';
+  import { blocks } from '../lib/markdown';
+  import { flash } from '../lib/markDom';
+  import { drawPlan, layoutOf, place, type Drawn, type Style } from '../lib/markPlace';
+  import { all as allMarks, favourites, leaveMarks, marks, onTarget, refOf, refresh as readMarks, setStar, startMarks, starsOf, type Card, type Lost } from '../lib/marks.svelte';
 
   const ANCHOR = 'gem-h';
   const MIN = 280;
@@ -162,7 +169,86 @@
   const toc = $derived(page ? headings(body, ANCHOR, page.sections) : []);
   const dots = $derived(statusDots(toc));
   const room = $derived(split && readWidth >= 900);
-  const sideOpen = $derived(room && side && toc.length > 1);
+
+  // ---- marks: highlights, notes and stars (FT-716) ----
+  // Drawn by the Markdown component from the page's plain text, so they never
+  // change the page, its links or its code. With no marks route on the server
+  // nothing here shows and the page is as it always was.
+
+  const marksOn = $derived(marks.state === 'ready');
+  const target = $derived(page ? `gem:${page.kind}/${page.slug}` : null);
+  const everything = $derived(marksOn ? allMarks() : []);
+  const mine = $derived(target ? onTarget(everything, target) : []);
+  /** The words of the page can be marked. */
+  const layout = $derived(marksOn && page && !page.stub ? layoutOf(blocks(body)) : null);
+  const seen = $derived.by(() => {
+    const cards: Card[] = [];
+    const lost: Lost[] = [];
+    const drawn: Drawn[] = [];
+    // a plain Map on purpose: it is built fresh each time and nothing watches it
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity
+    const where = new Map<string, { start: number; end: number; style: Style }>();
+    if (!layout) return { cards, lost, drawn, where };
+    const found = [];
+    for (const m of mine) {
+      if (m.style === 'page_note' || m.style === 'star') continue;
+      const p = place(layout, m);
+      if (p.ok) found.push({ m, start: p.start, end: p.end });
+      else lost.push({ m, why: p.why });
+    }
+    found.sort((a, b) => a.start - b.start || a.end - b.end);
+    let n = 0;
+    for (const f of found) {
+      const num = f.m.note ? ++n : null;
+      cards.push({ m: f.m, n: num });
+      drawn.push({ id: refOf(f.m), style: f.m.style, start: f.start, end: f.end, n: num, t: f.m.created_ms });
+      where.set(refOf(f.m), { start: f.start, end: f.end, style: f.m.style });
+    }
+    return { cards, lost, drawn, where };
+  });
+  const marking = $derived(layout ? { layout, plan: drawPlan(layout, seen.drawn) } : undefined);
+  const starred = $derived(target !== null && starsOf(mine, target).length > 0);
+  const favs = $derived(
+    favourites(everything).flatMap((t) => list?.pages.find((r) => `gem:${r.kind}/${r.slug}` === t) ?? []),
+  );
+  let bodyEl = $state<HTMLElement | null>(null);
+  /** The mark whose note is being written, and the one whose words are being picked again. */
+  let editing = $state<string | null>(null);
+  let replacing = $state<string | null>(null);
+  let notesSheet = $state(false);
+
+  const sideOpen = $derived(room && side && (toc.length > 1 || layout !== null));
+  const notesInline = $derived(sideOpen && layout !== null);
+
+  function openNotes() {
+    if (notesInline) {
+      const box = document.querySelector<HTMLElement>('[data-testid="mark-notes"] textarea');
+      box?.scrollIntoView({ block: 'nearest' });
+      box?.focus();
+    } else notesSheet = true;
+  }
+
+  function writeNote(id: string) {
+    editing = id;
+    if (!notesInline) notesSheet = true;
+  }
+
+  async function showMark(id: string) {
+    notesSheet = false;
+    await tick();
+    if (bodyEl) flash(bodyEl, id, matchMedia('(prefers-reduced-motion: reduce)').matches);
+  }
+
+  function pickAgain(id: string) {
+    notesSheet = false;
+    replacing = id;
+  }
+
+  // the page, or the front page, is read for marks when it opens
+  $effect(() => {
+    const t = target ?? undefined;
+    untrack(() => void readMarks(t));
+  });
 
   async function loadList() {
     listFailed = false;
@@ -332,7 +418,11 @@
 
   onMount(() => {
     void loadList();
-    return () => ac?.abort();
+    startMarks();
+    return () => {
+      ac?.abort();
+      leaveMarks();
+    };
   });
 </script>
 
@@ -344,6 +434,10 @@
       </li>
     {/each}
   </ul>
+{/snippet}
+
+{#snippet notes(t: string, sheet = false)}
+  <MarkNotes {sheet} target={t} all={mine} cards={seen.cards} lost={seen.lost} {editing} onedit={(id) => (editing = id)} onshow={(id) => void showMark(id)} onplace={pickAgain} />
 {/snippet}
 
 {#snippet recents()}
@@ -491,7 +585,21 @@
             <p class="kick">{#if split}<a href="/help">GEM</a> / {/if}{sectionLabel(page)}</p>
             <div class="title">
               <h1>{titleOf(page)}</h1>
-              {#if room && toc.length > 1}
+              {#if marksOn && target}
+                <button
+                  type="button"
+                  class="icon-btn star"
+                  class:on={starred}
+                  aria-pressed={starred}
+                  aria-label="Favourite"
+                  title={starred ? 'Take away from favourites' : 'Add to favourites'}
+                  data-testid="mark-star"
+                  onclick={() => setStar(target, !starred)}><Icon name="star" /></button>
+                {#if layout}
+                  <button type="button" class="icon-btn" aria-label="Your notes" title="Your notes" data-testid="mark-notes-button" onclick={openNotes}><Icon name="note" /></button>
+                {/if}
+              {/if}
+              {#if room && (toc.length > 1 || layout)}
                 <button type="button" class="icon-btn" aria-pressed={side} aria-label="On this page" title="On this page" onclick={flipSide}><Icon name="panel" /></button>
               {/if}
             </div>
@@ -506,7 +614,7 @@
                   {@render tocLinks()}
                 </details>
               {/if}
-              <div data-testid="help-body"><Markdown source={body} anchor={ANCHOR} boxed {dots} /></div>
+              <div data-testid="help-body" bind:this={bodyEl}><Markdown source={body} anchor={ANCHOR} boxed {dots} {marking} /></div>
             {/if}
             {#if page.truncated}<p class="quiet">This page was cut short.</p>{/if}
           {:else if pageState === 'loading'}
@@ -548,6 +656,16 @@
                   {/if}
                 </section>
               {:else}
+                {#if favs.length > 0}
+                  <section class="favs" aria-labelledby="gem-favs" data-testid="gem-favs">
+                    <h2 id="gem-favs">Favourites</h2>
+                    <ul>
+                      {#each favs as r (`${r.kind}/${r.slug}`)}
+                        <li><a href={`/help?p=${r.kind}/${r.slug}`}><Icon name="star" />{titleOf(r)}</a></li>
+                      {/each}
+                    </ul>
+                  </section>
+                {/if}
                 {#if tree.length > 0}
                   <h2>Sections</h2>
                   <div class="cards">
@@ -566,12 +684,26 @@
         </div>
       </article>
       {#if sideOpen}
-        <aside class="side" aria-label="On this page">
-          <h2>On this page</h2>
-          {@render tocLinks()}
+        <aside class="side" class:withnotes={notesInline} aria-label="On this page">
+          {#if toc.length > 1}
+            <div class="tocbox">
+              <h2>On this page</h2>
+              {@render tocLinks()}
+            </div>
+          {/if}
+          {#if notesInline && target}
+            <div class="yn">{@render notes(target)}</div>
+          {/if}
         </aside>
       {/if}
     </div>
+  {/if}
+
+  {#if layout && target}
+    <MarkLayer root={bodyEl} {layout} {target} placed={seen.where} {replacing} onnote={writeNote} onreplaced={() => (replacing = null)} />
+    <Sheet open={notesSheet && !notesInline} title="Your notes" onclose={() => (notesSheet = false)}>
+      {#if notesSheet && !notesInline}<div class="sheetnotes">{@render notes(target, true)}</div>{/if}
+    </Sheet>
   {/if}
 </div>
 
@@ -984,6 +1116,77 @@
     font-weight: 600;
   }
 
+  /* with notes under it, the part list and the notes each scroll on their own */
+  .side.withnotes {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .tocbox {
+    flex: 0 1 auto;
+    max-height: 50%;
+    min-height: 120px;
+    overflow-y: auto;
+  }
+
+  .yn {
+    flex: 1 1 auto;
+    min-height: 0;
+    margin-top: var(--sp-3);
+    padding: var(--sp-4) var(--sp-1) var(--sp-3);
+    border-top: 1px solid var(--line);
+    overflow-y: auto;
+  }
+
+  .sheetnotes {
+    padding: 0 var(--sp-4) var(--sp-4);
+  }
+
+  .icon-btn.on {
+    color: #ffd646;
+  }
+
+  .icon-btn.on :global(path) {
+    fill: currentColor;
+  }
+
+  .favs ul {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--sp-2);
+    margin: 0 0 var(--sp-5);
+    padding: 0;
+    list-style: none;
+  }
+
+  .favs a {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    min-height: 44px;
+    padding: 0 var(--sp-4) 0 var(--sp-3);
+    border: 1px solid var(--line-strong);
+    border-radius: 22px;
+    background: color-mix(in srgb, var(--ink-3) 45%, transparent);
+    color: var(--text);
+    text-decoration: none;
+  }
+
+  .favs a :global(svg) {
+    width: 16px;
+    height: 16px;
+    color: #ffd646;
+  }
+
+  .favs a :global(path) {
+    fill: currentColor;
+  }
+
+  .favs a:hover {
+    background: var(--live-soft);
+  }
+
   .toc button {
     width: 100%;
     min-height: 36px;
@@ -1060,6 +1263,7 @@
   }
 
   .front h2,
+  .favs h2,
   .lately h2 {
     margin: var(--sp-6) 0 var(--sp-3);
     color: var(--live);
