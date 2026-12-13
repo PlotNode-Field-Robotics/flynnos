@@ -79,15 +79,8 @@ pub struct Body {
 /// Removes control characters (and the invisible ones that reorder text), keeps
 /// line ends and tabs, and turns `\r\n` into `\n`.
 pub fn clean(s: &str) -> String {
-    s.replace("\r\n", "\n")
-        .chars()
-        .filter(|c| {
-            *c == '\n'
-                || *c == '\t'
-                || !(c.is_control()
-                    || matches!(*c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'))
-        })
-        .collect()
+    // one function for the terminal and for what agents are given
+    flynnos_mcp::gem_marks::clean(s)
 }
 
 /// The four parts of the manual: name, what is in it, and the page folders
