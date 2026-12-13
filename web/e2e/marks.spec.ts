@@ -203,7 +203,7 @@ test('words that moved are found again, words that are gone need a look, and Pla
   await lost.getByRole('button', { name: 'Place again' }).click();
   await closeSheet(page);
   await select(page, 'The steps that make it happen');
-  const place = bar(page);
+  const place = page.getByRole('toolbar', { name: 'Place the note again' });
   await expect(place.getByText('Place it on these words?')).toBeVisible();
   await place.getByRole('button', { name: 'Place here' }).click();
   await expect(body(page).locator('.mk.g')).toHaveText('The steps that make it happen');
