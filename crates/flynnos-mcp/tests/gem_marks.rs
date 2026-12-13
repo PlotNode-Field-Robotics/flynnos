@@ -328,7 +328,7 @@ fn whoever_cannot_read_a_record_gets_no_notes() {
     let r = who(Some(ScopeSet::read_only()));
     let (v, err) = read(&core, &r, ask.clone());
     assert!(!err && v.to_string().contains("Private."), "{v}");
-    let (m, err) = read(&core, &r, json!({"ids": ["MK-1"]}));
+    let (m, err) = read(&core, &r, json!({"ids": ["MK-1"], "view": "full"}));
     assert!(!err && m.to_string().contains("Private."), "{m}");
     // a narrow door without `get`: refused, with no notes in the refusal
     let narrow = core
