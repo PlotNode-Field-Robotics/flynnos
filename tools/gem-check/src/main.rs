@@ -1,7 +1,7 @@
 //! `gem-check`: see `docs/gem/README.md`.
 
 use gem_check::pages::Tree;
-use gem_check::{DIR, audit, check_pr, layout, read_base, seed, stamp, surface};
+use gem_check::{audit, check_pr, layout, pages, quality, read_base, stamp, surface};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -10,15 +10,20 @@ const USAGE: &str = "gem-check <command> [--base REF] [--root DIR]
 commands:
   pr                 pull-request check: only things added or changed since --base
                      (default origin/main): page exists, spec_hash current, page
-                     text updated, no stub left. Fails with what to create or update.
+                     text updated, and good enough (README).
   audit [--summary FILE]
                      everything: missing, stale and orphan pages and the stub count.
                      Writes the Markdown report to FILE too. Exits 1 on any finding.
   list               every registered thing, its page path, and the page it is a
                      section of
-  seed               write a stub page for every thing that has none
+  rules [START]      what today's rules say about every page, old ones too, or
+                     about the keys that start with START
+  outline KEY        print what to fill in for a new page or section. Nothing is
+                     written: an unfinished page never goes into the repo
+  review FILE        for the second look every page gets: how to judge it, what
+                     the code says, and the page
   --stamp KEY        after editing the page for KEY (`kind/id`, or a unique id),
-                     rewrite its spec_hash. Refuses a stub and text equal to --base's;
+                     rewrite its spec_hash and the line the code fills in. Refuses a stub and text equal to --base's;
                      [--text-unchanged \"reason\"] records a one-time exception in the
                      page (`pr` prints it for the reviewer).
   --stamp-kind KIND  the same for every stale page of one kind (e.g. `mcp-tool`), for
@@ -31,6 +36,26 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("gem-check: {e}");
             ExitCode::from(2)
+        }
+    }
+}
+
+/// The thing called `key` (`kind/id`, or an id only one thing has).
+fn find(items: &[surface::Item], key: &str) -> Result<surface::Item, String> {
+    let hits: Vec<_> = items
+        .iter()
+        .cloned()
+        .chain(layout::hosts())
+        .filter(|i| i.key() == *key || i.id == *key)
+        .collect();
+    match hits.as_slice() {
+        [one] => Ok(one.clone()),
+        [] => Err(format!(
+            "no registered thing {key}; `gem-check list` shows them"
+        )),
+        many => {
+            let keys: Vec<_> = many.iter().map(|i| i.key()).collect();
+            Err(format!("{key} is ambiguous: {}", keys.join(", ")))
         }
     }
 }
@@ -94,31 +119,36 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        "seed" => {
-            let w = seed(&root, &items).map_err(|e| e.to_string())?;
-            println!("wrote {} stub pages under {DIR}", w.len());
+        "rules" => {
+            let start = args.get(1).filter(|a| !a.starts_with("--"));
+            let v = gem_check::rules(&root, &items, start.map_or("", String::as_str));
+            for p in &v {
+                println!("{}: {}", p.key, p.text);
+            }
+            Ok(if v.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            })
+        }
+        "outline" => {
+            let key = args.get(1).ok_or("outline needs KEY")?;
+            print!("{}", pages::outline(&find(&items, key)?));
+            Ok(ExitCode::SUCCESS)
+        }
+        "review" => {
+            let file = args.get(1).ok_or("review needs FILE")?;
+            let tree = Tree::read(&root);
+            let text = tree
+                .files
+                .get(file)
+                .ok_or_else(|| format!("no page {file}"))?;
+            print!("{}", quality::packet(file, text, &tree, &items));
             Ok(ExitCode::SUCCESS)
         }
         "--stamp" => {
             let key = args.get(1).ok_or("--stamp needs KEY")?;
-            let hosts = layout::hosts();
-            let hits: Vec<_> = items
-                .iter()
-                .chain(&hosts)
-                .filter(|i| i.key() == *key || i.id == *key)
-                .collect();
-            let it = match hits.as_slice() {
-                [one] => *one,
-                [] => {
-                    return Err(format!(
-                        "no registered thing {key}; `gem-check list` shows them"
-                    ));
-                }
-                many => {
-                    let keys: Vec<_> = many.iter().map(|i| i.key()).collect();
-                    return Err(format!("{key} is ambiguous: {}", keys.join(", ")));
-                }
-            };
+            let it = &find(&items, key)?;
             let old = Tree::new(&read_base(&root, &base)?.pages);
             let rel = stamp(
                 &root,

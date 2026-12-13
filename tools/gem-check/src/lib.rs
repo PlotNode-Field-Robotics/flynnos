@@ -2,10 +2,12 @@
 
 pub mod layout;
 pub mod pages;
+pub mod quality;
 pub mod surface;
 
 use flynnos_gem_pages::section;
 use pages::{Page, TODO_MARK, Tree};
+use quality::{Copies, Names};
 use std::collections::BTreeMap;
 use std::path::Path;
 use surface::Item;
@@ -54,7 +56,7 @@ fn load<'a>(tree: &'a Tree, it: &Item, out: &mut Vec<Problem>) -> Option<&'a Pag
                 section::marker(it.kind, &it.id, &it.spec_hash(), None)
             ),
             _ => format!(
-                "no GEM page. Create {path} (`cargo run -p gem-check -- seed` writes a stub; then write it)"
+                "no GEM page. Create {path}; `cargo run -p gem-check -- outline {key}` prints what to fill in"
             ),
         });
         return None;
@@ -150,6 +152,8 @@ pub fn check_pr(root: &Path, items: &[Item], base: &Base) -> Report {
     }
     // a page that only holds sections is checked once it exists
     let hosts = written_hosts(&tree);
+    let names = Names::new(items);
+    let copies = Copies::new(&tree, items);
     r.checked = items.len() + hosts.len();
     for it in items.iter().chain(&hosts) {
         let page = load(&tree, it, &mut r.problems);
@@ -162,18 +166,27 @@ pub fn check_pr(root: &Path, items: &[Item], base: &Base) -> Report {
         let place = |t: &Tree| t.found.get(&it.path()).map(|f| f.file.clone());
         let moved = page.is_some() && place(&old) != place(&tree);
         let changed = moved || bp.is_some_and(|b| b.spec_hash != it.spec_hash());
-        if bp.is_some() && !changed {
+        // an edit to the text of a thing that did not change is checked too
+        let edited = bp
+            .zip(page)
+            .is_some_and(|(b, p)| quality::without_fact(&b.body) != quality::without_fact(&p.body));
+        if bp.is_some() && !changed && !edited {
             continue;
         }
         r.touched += 1;
         let Some(page) = page else { continue };
         let (key, path) = (it.key(), place(&tree).unwrap_or_else(|| it.path()));
         if let Some(b) = bp
-            && b.body == page.body
+            && !edited
         {
             match &page.text_unchanged {
                 Some(reason) if b.text_unchanged.as_ref() != Some(reason) => {
                     r.notes.push(format!("{key}: page text left unchanged on purpose: {reason}"));
+                    // an older text stays as it is. A blank one, or one that
+                    // moves, does not
+                    if !moved && !page.body.contains(TODO_MARK) {
+                        continue;
+                    }
                 }
                 _ => r.problems.push(Problem {
                     key: key.clone(),
@@ -183,16 +196,72 @@ pub fn check_pr(root: &Path, items: &[Item], base: &Base) -> Report {
                 }),
             }
         }
-        if page.body.contains(TODO_MARK) {
+        for text in quality_of(it, &tree, &names, &copies) {
             r.problems.push(Problem {
-                key,
+                key: key.clone(),
+                text: format!("{path}: {text}"),
+            });
+        }
+    }
+    if !bootstrap {
+        let (was, now) = (blanks(&old), blanks(&tree));
+        if now > was {
+            r.problems.push(Problem {
+                key: "unfinished".into(),
                 text: format!(
-                    "{path}: still a stub ({TODO_MARK}). New or changed things ship with a written page"
+                    "{now} things are unfinished ({TODO_MARK}), main has {was}. The number may only go down"
                 ),
             });
         }
     }
     r
+}
+
+/// What is wrong with the text about `it` (`quality.rs`).
+fn quality_of(it: &Item, tree: &Tree, names: &Names, copies: &Copies) -> Vec<String> {
+    let Some(found) = tree.found.get(&it.path()) else {
+        return Vec::new();
+    };
+    let Ok(page) = &found.page else {
+        return Vec::new();
+    };
+    let whole = tree.files.get(&found.file).map_or("", String::as_str);
+    let mut v = quality::problems(it, found, page, whole, names);
+    if let Some(other) = copies.of(it) {
+        v.push(format!(
+            "the text is nearly the same as {other}'s. Say what is different, or link to it"
+        ));
+    }
+    v
+}
+
+/// What today's rules say about the text of every thing whose key starts with
+/// `prefix`, old text too: the to-do list for the writers.
+pub fn rules(root: &Path, items: &[Item], prefix: &str) -> Vec<Problem> {
+    let tree = Tree::read(root);
+    let names = Names::new(items);
+    let copies = Copies::new(&tree, items);
+    items
+        .iter()
+        .chain(&written_hosts(&tree))
+        .filter(|it| it.key().starts_with(prefix))
+        .flat_map(|it| {
+            quality_of(it, &tree, &names, &copies)
+                .into_iter()
+                .map(|text| Problem {
+                    key: it.key(),
+                    text,
+                })
+        })
+        .collect()
+}
+
+/// How many things are still unfinished.
+fn blanks(tree: &Tree) -> usize {
+    tree.found
+        .values()
+        .filter(|f| f.page.as_ref().is_ok_and(|p| p.body.contains(TODO_MARK)))
+        .count()
 }
 
 /// The pages that only hold sections and are written already.
@@ -238,6 +307,9 @@ pub struct Audit {
     pub orphans: Vec<Problem>,
     /// stub pages per page folder
     pub todo: BTreeMap<String, usize>,
+    /// written before today's rules and below them, per page folder. Not a
+    /// failure: each is put right when it is next changed
+    pub below: BTreeMap<String, usize>,
 }
 
 /// Everything: missing, stale, orphans, and the stub count.
@@ -250,6 +322,8 @@ pub fn audit(root: &Path, items: &[Item]) -> Audit {
     a.stale = section_problems(&tree, items);
     let mut known = std::collections::BTreeSet::new();
     let hosts = written_hosts(&tree);
+    let names = Names::new(items);
+    let copies = Copies::new(&tree, items);
     for it in items.iter().chain(&hosts) {
         known.insert(it.path());
         let mut p = Vec::new();
@@ -263,6 +337,8 @@ pub fn audit(root: &Path, items: &[Item]) -> Audit {
         }
         if tree.page(it).is_some_and(|p| p.body.contains(TODO_MARK)) {
             *a.todo.entry(it.kind.to_string()).or_default() += 1;
+        } else if !quality_of(it, &tree, &names, &copies).is_empty() {
+            *a.below.entry(it.kind.to_string()).or_default() += 1;
         }
     }
     for rel in pages::list(root) {
@@ -289,19 +365,22 @@ impl Audit {
     pub fn markdown(&self) -> String {
         let mut s = String::from("## GEM audit\n\n");
         s += &format!(
-            "- registered things: {}\n- missing pages: {}\n- stale pages (spec_hash differs): {}\n- orphan pages: {}\n- stub pages (`{TODO_MARK}`): {}\n\n",
+            "- registered things: {}\n- missing pages: {}\n- stale pages (spec_hash differs): {}\n- orphan pages: {}\n- stub pages (`{TODO_MARK}`): {}\n- written, but below today's rules: {}\n\n",
             self.items,
             self.missing.len(),
             self.stale.len(),
             self.orphans.len(),
-            self.todo_total()
+            self.todo_total(),
+            self.below.values().sum::<usize>()
         );
-        if !self.todo.is_empty() {
-            s += "Stubs by folder:\n";
-            for (k, n) in &self.todo {
-                s += &format!("- {k}: {n}\n");
+        for (title, list) in [("Stubs", &self.todo), ("Below today's rules", &self.below)] {
+            if !list.is_empty() {
+                s += &format!("{title} by folder:\n");
+                for (k, n) in list {
+                    s += &format!("- {k}: {n}\n");
+                }
+                s += "\n";
             }
-            s += "\n";
         }
         for (title, list) in [
             ("Missing", &self.missing),
@@ -321,28 +400,6 @@ impl Audit {
     }
 }
 
-/// Writes a stub for every item with no page. A section of a page that exists
-/// gets none: it is written into that page by hand. Returns the paths written.
-pub fn seed(root: &Path, items: &[Item]) -> std::io::Result<Vec<String>> {
-    let mut written = Vec::new();
-    let tree = Tree::read(root);
-    for it in items {
-        let rel = it.path();
-        let full = root.join(&rel);
-        // has a page, is a section, or belongs in a page that is there
-        let home = layout::home(it).map(|(k, id)| Item::new(k, id, "", String::new()).path());
-        if tree.found.contains_key(&rel) || home.is_some_and(|h| tree.found.contains_key(&h)) {
-            continue;
-        }
-        if let Some(dir) = full.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        std::fs::write(&full, pages::stub(it))?;
-        written.push(rel);
-    }
-    Ok(written)
-}
-
 /// Rewrites a page's `spec_hash` to the code's. Refuses a page that is still
 /// a stub, and a page whose text equals `base`'s unless `text_unchanged` gives
 /// a reason (written into the page as `text_unchanged: <reason>`, honoured by
@@ -357,7 +414,7 @@ pub fn stamp(
     let found = tree
         .found
         .get(&it.path())
-        .ok_or_else(|| format!("no page at {}; run `seed` first", it.path()))?;
+        .ok_or_else(|| format!("no page at {}; write it first", it.path()))?;
     let rel = found.file.clone();
     let text = read(root, &rel).ok_or_else(|| format!("cannot read {rel}"))?;
     let page = found.page.as_ref().map_err(|e| format!("{rel}: {e}"))?;
@@ -370,7 +427,8 @@ pub fn stamp(
     {
         return Err("--text-unchanged needs a one-line reason".into());
     }
-    let same = base.is_some_and(|b| b.body == page.body);
+    let same =
+        base.is_some_and(|b| quality::without_fact(&b.body) == quality::without_fact(&page.body));
     if same && reason.is_none() {
         return Err(format!(
             "{rel}: the text equals the base branch's. Update it for the change, or pass --text-unchanged \"reason\" if the change needs no doc change"
@@ -378,14 +436,28 @@ pub fn stamp(
     }
     let reason = if same { reason } else { None };
     let new = if found.section {
-        section::restamp(&text, it.kind, &it.id, &it.spec_hash(), reason)
-            .ok_or_else(|| format!("{rel}: no marker for {} to stamp", it.key()))?
+        let new = section::restamp(&text, it.kind, &it.id, &it.spec_hash(), reason)
+            .ok_or_else(|| format!("{rel}: no marker for {} to stamp", it.key()))?;
+        section_fact(&new, it)
     } else {
         // the whole file: `page` has its sections taken out
-        Page::parse(&text)?.stamped(&it.spec_hash(), reason)
+        let mut whole = Page::parse(&text)?;
+        whole.body = quality::with_fact(&whole.body, it);
+        whole.stamped(&it.spec_hash(), reason)
     };
     std::fs::write(root.join(&rel), new).map_err(|e| e.to_string())?;
     Ok(rel)
+}
+
+/// `text` with the code's own line put into the section of `it`.
+fn section_fact(text: &str, it: &Item) -> String {
+    let at = section::split(text)
+        .sections
+        .iter()
+        .find(|s| s.kind == it.kind && s.id == it.id)
+        .map_or(0, |s| s.marker_line.saturating_sub(1));
+    let cut: usize = text.split_inclusive('\n').take(at).map(str::len).sum();
+    format!("{}{}", &text[..cut], quality::with_fact(&text[cut..], it))
 }
 
 /// Stamps every page of `kind` whose `spec_hash` is stale, one `stamp` each,

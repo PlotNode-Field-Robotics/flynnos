@@ -59,6 +59,34 @@ Someone is working on the fix now.
 - Some pages are about no single thing and only hold sections (`command/`, `settings/`, `guide/`). They are checked from the moment they exist.
 - **Moving over, a few pages at a time:** until its bigger page holds it, a thing may keep the page of its own it has now. Delete that file in the same change that adds the section. A section must be written: a `TODO: write` cannot move in.
 
+## What a good page is
+
+`gem-check` refuses a new or changed text (F-083, FT-704) when one of these is true. Old pages are left alone until someone changes them; `gem-check rules` lists what each would need.
+
+**Every page and section**
+- It opens with a plain sentence that says what the thing is or does. Repeating the name does not count, and neither does a summary that does.
+- It has an example, in a code block, that uses the real name (statuses, links, prompts and resources need none; a screen has an Example part).
+- Every command, option, change (`op`), kind of record and link to another page in it exists, and so does every setting in the examples of a settings page. Write links as `../folder/name.md`.
+- It is not nearly the same text as another one's.
+- It has no filler such as "coming soon".
+
+**The code's own line.** Straight under the heading, `--stamp` writes what the code knows: `Use:` for a command, `Value:` for a setting, `Address:` for a screen, `Writes:` for a tool. Do not write it by hand. A new line there does not count as an updated text.
+
+**Parts a page must have,** as `##` headings:
+
+| Page | Parts | And |
+|---|---|---|
+| Portal screen | What you can do, Example, See also | what happens offline |
+| Kind of record | Fields, Example, See also | every field by name; its statuses are sections |
+| AI tool, agent change (`plan-op`) | What it needs, What comes back, When it fails, Example, See also | a tool: every argument by name |
+| Lookup list (`registry`) | What comes back, Example, See also | |
+| Command family | See also | each command: a line `Changes: nothing, it only looks` or `Changes: ...` |
+| Settings | Example, See also | whether a change needs a restart |
+
+Anything else (limits, why it exists) only when there is something to say. There is no minimum length.
+
+**Every page gets a second look.** Before it goes in, whoever wrote it runs `gem-check review <file>`, answers the questions there from the page alone, compares every sentence with the code, and fixes what is wrong. The same agent may do this. Nothing is recorded: it is a step to follow, like reading your own diff.
+
 ## What the hash covers, and what it does not
 
 | thing | spec |
@@ -81,27 +109,29 @@ Honest limits:
 - **Pull requests** (`gem-check pr`, a step of the `test` job, seconds):
   - **Every thing:** the page exists, parses, names that thing and carries the current `spec_hash`. Deleting or breaking a page fails.
   - **Sections:** a marker that cannot be read, a section about nothing registered, a thing written twice, and a section in the wrong page all fail.
-  - **Things added or changed** against `origin/main` (no base page, the base page's hash differs from the code's, or it moved into another page) also: the page text differs from the base page's (a new hash alone is not an update) and there is no `TODO: write`.
-  - **No doc change needed?** `--stamp <kind/id> --text-unchanged "why"` writes `text_unchanged: why` into the page. `pr` accepts it once and prints it for the reviewer; the next stamp drops it, and a reason already on `main` excuses nothing.
+  - **Things added or changed** against `origin/main` (no base page, the base page's hash differs from the code's, or it moved into another page) also: the page text differs from the base page's (a new hash alone is not an update) and it is a good page as described above. An edited text is checked the same way, even when its thing did not change.
+  - **Unfinished things** (`TODO: write`) may only go down in number.
+  - **No doc change needed?** `--stamp <kind/id> --text-unchanged "why"` writes `text_unchanged: why` into the page. `pr` accepts it once, also for an older page that is below today's rules, and prints it for the reviewer; the next stamp drops it, and a reason already on `main` excuses nothing.
   - A base that has this README but no pages, or a base page that does not parse, is an error, not a first run.
   - Failures say what is missing and the path to create.
-- **Nightly** (`gem-check audit`, non-blocking, one issue "nightly: GEM audit"): everything, including orphan pages (pages whose thing no longer exists), stale pages and the total stub count. Existing stubs are debt: they do not block PRs, but nobody may add one.
+- **Nightly** (`gem-check audit`, non-blocking, one issue "nightly: GEM audit"): everything, including orphan pages (pages whose thing no longer exists), stale pages, the total stub count, and how many older pages are below today's rules. That debt does not block PRs.
 
 ## Your workflow
 
 1. Add or change the thing. `cargo run -p gem-check -- list` shows the pages you owe.
-2. `cargo run -p gem-check -- seed` writes stubs for new things. For a section of a page that exists, add the section yourself; `pr` prints the marker line to use.
-3. Write the page (replace the `TODO: write` line).
+2. `cargo run -p gem-check -- outline <kind/id>` prints what to fill in, for a page or a section. It writes nothing: unfinished pages never go into the repo.
+3. Write the page.
 4. `cargo run -p gem-check -- --stamp <kind/id>` rewrites the `spec_hash` to match the code. It refuses a stub and a page whose text equals `origin/main`'s (use `--text-unchanged "why"` if the change truly needs no doc change). Do this after editing the text, never instead of it.
    A spec change that touches every page of one kind (say a new optional property on all tools) needs one command, not one per page: `cargo run -p gem-check -- --stamp-kind mcp-tool [--text-unchanged "why"]` restamps every stale page of that kind with the same refusals; pages already current are left alone.
-5. A removed thing: delete its page (the nightly audit lists orphans). Added or removed pages need no list: the `flynnos-gem-pages` build script reads the folder.
+5. Give it a second look with `review` (above).
+6. A removed thing: delete its page (the nightly audit lists orphans). Added or removed pages need no list: the `flynnos-gem-pages` build script reads the folder.
 
-## Changing the checker needs Flynn's review
+## Changing the checker needs Flynn's yes
 
-The check itself and the lists it reads are code-owned by Flynn (`.github/CODEOWNERS`): `tools/gem-check/`, this README, and the `gem.rs` file of each crate that holds a list. A pull request that touches any of them needs his approving review on GitHub before it can merge (the main branch rules require a code-owner review). Adding an entry to a list (a new op, flag or key) is such a change too: the list is where the thing becomes known to GEM.
+The check itself and the lists it reads are code-owned by Flynn (`.github/CODEOWNERS`): `tools/gem-check/`, this README, and the `gem.rs` file of each crate that holds a list. Anyone who wants to change them asks Flynn first. **GitHub does not enforce this today:** agents open pull requests under his account, and the branch rules do not require a code-owner review. A separate account for agents would make a real lock possible (FT-708). Adding an entry to a list (a new op, flag or key) is such a change too: the list is where the thing becomes known to GEM.
 
 How the approval happens (F-032 #5):
 - Flynn's yes to a list change is asked in chat first: the agent says in plain words what is being added to the docs check's lists and recommends yes or no, and he answers there. The question and his answer are recorded in his source notes (the private design repo's `docs/source/`), not in this repository.
-- The GitHub code-owner review is the mechanical gate that follows. Approvals so far (F-036 #4): the `config-key` entries for `flynnos.toml`, the assets entries, and the attach, detach and upload entries.
+- Approvals so far (F-036 #4): the `config-key` entries for `flynnos.toml`, the assets entries, and the attach, detach and upload entries.
 - **New sources for the lists** are folders and registries as they appear; the ones approved since the first version are: config (`flynnos_config::gem::KEYS` and the `flynnos` commands, `docs/gem/cli/flynnos_*`), assets (kinds, ops, rules, registries from `flynnos-assets`), and attach/detach and the upload settings (`flynnos-mcp --blobs`, `--blob-quota`, `--upload-root`). A new list needs its own approval; a new entry in an approved list needs one too.
 - **Nightly:** `gem-check audit` runs the full check every night and files one "nightly: GEM audit" issue; it never blocks a merge.
