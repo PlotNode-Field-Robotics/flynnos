@@ -113,11 +113,13 @@ export function findRows(rows: GemRow[], text: string, hits: GemHit[] | null): F
 /** Letters and digits only, to compare a line with the text on the page. */
 const bare = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
 
-/** The first of the page's blocks that holds `line`. */
+/** The first of the page's blocks that holds `line`; inside a list in a list, the inner one. */
 export function blockWith(root: ParentNode, line: string): HTMLElement | undefined {
   const want = bare(line);
   if (want === '') return undefined;
-  return [...root.querySelectorAll<HTMLElement>('h2, h3, h4, p, li, tr, pre, blockquote')].find((e) => bare(e.textContent ?? '').includes(want));
+  const all = [...root.querySelectorAll<HTMLElement>('h2, h3, h4, p, li, tr, pre, blockquote')].filter((e) => bare(e.textContent ?? '').includes(want));
+  // a whole block that says just this, before a longer one that happens to hold it
+  return all.find((e) => bare(e.textContent ?? '') === want) ?? all.find((e) => !all.some((o) => o !== e && e.contains(o)));
 }
 
 /** `line` in pieces, with the words that were asked for marked. */

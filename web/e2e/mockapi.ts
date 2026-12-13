@@ -1325,7 +1325,7 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         const pages = state.gem.flatMap((g) => {
           if (`${g.id} ${g.summary}`.toLowerCase().includes(q)) return [{ kind: g.kind, slug: g.slug, rank: 1 }];
           const line = g.part_of || g.stub ? undefined : g.body.split('\n').find((l) => l.toLowerCase().includes(q));
-          return line ? [{ kind: g.kind, slug: g.slug, rank: 2, line: line.replace(/[*`#]/g, '').trim() }] : [];
+          return line ? [{ kind: g.kind, slug: g.slug, rank: 2, line: line.replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/[*`#]/g, '').trim() }] : [];
         });
         return json(route, 200, { count: pages.length, pages });
       }

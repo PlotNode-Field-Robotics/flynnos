@@ -65,25 +65,40 @@ fn starts(hay: &str, w: &str) -> Option<usize> {
     })
 }
 
-/// A line as it reads on the page: no link addresses and no Markdown signs.
+/// A line as it reads on the page: no list number, no link addresses and no
+/// Markdown signs.
 fn plain(line: &str) -> String {
-    let mut s = line
+    let mut l = line
         .trim()
-        .trim_start_matches(['#', '>', '-', '|'])
-        .trim()
-        .to_string();
-    while let Some(mid) = s.find("](") {
-        let (Some(open), Some(close)) = (s[..mid].rfind('['), s[mid..].find(')')) else {
-            break;
-        };
-        s = format!(
-            "{}{}{}",
-            &s[..open],
-            &s[open + 1..mid],
-            &s[mid + close + 1..]
-        );
+        .trim_start_matches(['#', '>', '-', '+', '|'])
+        .trim();
+    let digits = l.len() - l.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    if digits > 0
+        && let Some(rest) = l[digits..]
+            .strip_prefix(". ")
+            .or(l[digits..].strip_prefix(") "))
+    {
+        l = rest.trim();
     }
-    s.replace(['*', '`'], "")
+    let mut out = String::with_capacity(l.len());
+    let mut rest = l;
+    while let Some(mid) = rest.find("](") {
+        let (text, link) = rest.split_at(mid);
+        match (text.rfind('['), link.find(')')) {
+            (Some(open), Some(close)) => {
+                out.push_str(&text[..open]);
+                out.push_str(&text[open + 1..]);
+                rest = &link[close + 1..];
+            }
+            // not a link: kept as it is, and the next one is still looked at
+            _ => {
+                out.push_str(&rest[..mid + 2]);
+                rest = &rest[mid + 2..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out.replace(['*', '`'], "")
 }
 
 /// At most [`LINE`] characters of `line`, with the byte `at` in it.
@@ -101,7 +116,7 @@ fn cut(line: &str, at: usize) -> String {
     let mid: String = line.chars().skip(from).take(LINE).collect();
     // not from the middle of a word
     let mid = match mid.split_once(' ') {
-        Some((_, rest)) if from > 0 => rest,
+        Some((half, rest)) if from > 0 && half.chars().count() < 20 => rest,
         _ => &mid,
     };
     format!(
@@ -269,6 +284,25 @@ mod tests {
                 ["item-kind/kettle Sign with Face ID before you pour."]
             );
         }
+    }
+
+    #[test]
+    fn a_line_reads_as_it_does_on_the_page() {
+        for (md, page) in [
+            ("1. Write the [page](../a/b.md)", "Write the page"),
+            ("  - a **b** `c_d`", "a b c_d"),
+            (
+                "odd](x) then [two](y) and [three](z)",
+                "odd](x) then two and three",
+            ),
+            ("3 pages, 2.5 kB", "3 pages, 2.5 kB"),
+            ("| a | [b](c) |", "a | b |"),
+        ] {
+            assert_eq!(plain(md), page, "{md}");
+        }
+        // one long word before the match does not take the match with it
+        let l = format!("{}/needle and {}", "x".repeat(200), "y ".repeat(100));
+        assert!(cut(&l, l.find("needle").unwrap()).contains("needle"));
     }
 
     #[test]

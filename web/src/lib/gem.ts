@@ -64,12 +64,12 @@ export function parsePageParam(search: string): { kind: string; slug: string } |
   return m ? { kind: m[1]!, slug: m[2]! } : null;
 }
 
-/** Rows whose kind, name or summary holds every word of the filter: what is known before the server answers. */
+/** Rows whose name or summary holds every word of the filter: what is known before the server answers. */
 export function filterRows(rows: GemRow[], text: string): GemRow[] {
   const words = text.toLowerCase().split(/\s+/).filter(Boolean);
   if (words.length === 0) return rows;
   return rows.filter((r) => {
-    const hay = `${r.kind} ${r.slug} ${r.summary}`.toLowerCase();
+    const hay = `${r.id} ${r.slug} ${r.summary}`.toLowerCase();
     return words.every((w) => hay.includes(w));
   });
 }
