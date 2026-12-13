@@ -7,28 +7,44 @@ spec_hash: 19f3af6bd024a7a9
 
 # get
 
-Reads items, registries and device state by id, several at once.
+Writes: nothing, it only reads
+
+Reads up to 50 items or lookup lists by id in one call. Items are ids like `FT-12`. Lookup lists start with `@`, like `@kinds`.
+
+## What it needs
+
+- `ids` (required): 1 to 50 item ids or `@` names. Each `@` name has its own page under [registry](../registry/kinds.md). Several `@view` ids per call are limited to three; the others answer `busy`, ask again.
+- `view`: `summary` (the default: the kind's main `fields` and `tags`, `state`, `parent`, `held_by`), `work` (the same fields plus `links`, `linked_from`, `blocked_by`, `children`, `claim`, `attachments`, `comments` with the count and the last one, and computed fields), `full` (work with every field, and who created and last changed it) or `history` (the last 20 changes; older ones are counted in `history_omitted`).
+- `fields`: up to 20 field names to keep. A name no kind has is ignored and a `warnings` line says so and names the closest real field. On a lookup list it picks top-level keys.
+- `seen`: true adds your seen marker and what changed since to each item. It needs an identity on the connection.
+- `show`: true with exactly one item id also puts that item's page on Flynn's open Portal screen. The answer adds `show` with `sent` true or false. A false is not an error: it carries a `note` saying why nothing was sent.
+- `max_bytes`: 500 to 200000, default 24000. The answer is cut at this size.
+- `cost_hint`: true adds `cost`, what this read cost and what a cheaper one would cost.
+- `session`: your session handle, see [brief](../mcp-tool/brief.md).
+
+## What comes back
+
+`view`, `items` and, when needed, `not_found` (ids that do not exist), `warnings`, `truncated` with `omitted_ids` and a `narrow` hint. Each item has `id`, `kind`, `v`, `fields` and `prov`, who wrote its text. Send `v` back as `expected_version` when you write. `url` is the item's permanent Portal address, only when the owner set a Portal origin. Link records (`LK-n`) never change either end's version. `relates` is stored once, with the lower id first, so read it from either side.
+
+A lookup list comes as an item with `kind: "registry"` and its data under `fields`.
+
+## When it fails
+
+- `invalid_argument`: an id that is not an id, `ids` empty or over 50, an argument the tool does not know, or `show` with a list or an `@` name. The message names the argument.
+- `not_found`: none of the ids exist. The error lists them. Look one up with [find](../mcp-tool/find.md). If only some are missing, the call works and `not_found` lists those.
+- `not_permitted` with `needs_scope`: `@devices`, `@device/...` and `@health` need the `devices:read` scope on top of read. Only the owner can add it.
+- An answer over `max_bytes` is not a failure. `truncated` and `omitted_ids` say what to ask for again alone.
+
+## Example
 
 ```
-get {"ids": ["T-12", "@devices", "@view/sha256:<hex>/page/2"]}
+get {"ids": ["FT-12", "@kinds"], "view": "work"}
+get {"ids": ["FT-12"], "view": "full", "fields": ["subject", "status"]}
 ```
 
-New in this change: `@view/sha256:<hex>` reads a stored file through the shared viewer: what it is, its text, and its pages (`/page/N`, `/text`); see [`@view`](gem://registry/view). `@devices` and `@device/<id>` (with `/ops` and `/ops/<op>`) read the device hub; they need the `devices:read` scope and never contact a device.
+## See also
 
-`views` are `summary` (the default), `work`, `full` and `history`; `@system` full adds sparklines.
-
-A name in `fields` that no item kind has is ignored, and the answer carries a `warnings` line naming the closest real field (`title` gets "did you mean subject?"), so a typo is not mistaken for an empty field.
-
-Links (FT-361): an item's `links` are the links it starts and `linked_from` the ones that end at it. A link is its own record (`LK-n`) and never changes either end's version, so it is not in `touched` for any type. `relates` is symmetric: it is stored once with the lower id first, so it shows under `links` on the lower item and under `linked_from` on the other, and the row says `symmetric: true`. Read it from either side.
-
-`session` (optional, every tool): pass the session handle a `brief` gave you on every call. Write calls made with a good handle are stamped with it in the item history; a handle that is not yours, or unknown, is ignored. A caller that sends none is served exactly as before. `get {"ids":["@sessions"]}` lists the live sessions. `get {"ids":["@orientation"]}` shows the orientation counters (orient-first rate, gate refusals, retraction acknowledgement time, open-loop age, mechanical checkpoint share, exam score) with their windows; see [`@orientation`](gem://registry/orientation).
-
-`get {"ids":["@card"]}` returns the signed orientation card for your session (`card`), the current key's `kid` and `pubkey`, and `prev`, the public halves of replaced keys (empty when the server was not given any). With no good `session` the card has no session. The same document is served by `resources/read flynn://orientation/card` (optionally `?session=<handle>`).
-
-Portal links (FT-284): when the owner has configured the Portal origin (`[sextant].portal_origin`), each item `get` returns carries `url`, its permanent address `<origin>/i/<ID>`. It is built from the id alone, never carries a token or session, and is absent when no valid origin is set. Give it in a reply when you name the record.
-
-Every result of every tool ends with a separate last text block, the drift footer, for example `DISC:1254 · session:1250 · retractions:0 · safe:yes` (head marker, your session's cursor or `none`, open retractions, health). It grows only when relevant (`drift:`, `ack:`, `gate:`, `call brief`) and is at most 160 characters; humans and read-only callers, who never get sessions, are not told `call brief`; `structured_content` is unchanged.
-
-"Show me" (FT-283): `get {"ids":["FT-21"],"show":true}` also puts that item's Portal page on Flynn's open Portal screen, so you can say "look at this" and he is already looking at it. It takes exactly one item id (a list or an `@registry` is refused as `invalid_argument`) and no path: the page is always `/i/<id>`, checked against the Portal's own look-only allowlist (never an approval, security, sign-in or capture page, a sheet, or any other path) before one line is appended to `<data>/show/requests.jsonl`. The service and the browser check again. The answer is the read as usual plus `show`: `{"sent":true,"path":"/i/FT-21"}`, or `{"sent":false,"note":"..."}` when nothing was sent, which is not an error: with `[portal] show = false` ([`flynnosd.portal.show`](gem://config-key/flynnosd.portal.show)), with no Portal reading requests on this box, when the drop file is not private to the service's user, or when this process has shown too often (at least 5 seconds apart, 20 an hour; the service adds its own limits). A show moves no data and is not written to the ledger. A narrow door (`--allow-tools`) that does not list `get` cannot use it; one that does can.
-
-Detail kept off the tool description to fit the token budget: `@system` shows this machine's CPU, memory, disk, power and links (view `full` adds sparklines); an item in view `work` shows its links, blockers, children, claim and last comment; `{"ids":["FT-1","FT-2","FT-3"],"view":"work"}` reads several at once.
+- [find](../mcp-tool/find.md): search for the ids
+- [history](../mcp-tool/history.md): who changed what
+- [kinds](../registry/kinds.md): the lookup lists
+- [apply](../mcp-tool/apply.md): write what you read

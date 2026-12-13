@@ -619,6 +619,11 @@ struct Parser<'a> {
 }
 
 pub use crate::gem::OPS;
+/// Listed in [`OPS`] for GEM, but not parsed by this parser: `comment` is
+/// answered with how to comment, and the others are applied by the server
+/// (`apply` inline ops, `plan` for a device, the owner's words, undo).
+#[cfg(test)]
+const OUTSIDE_THE_PARSER: [&str; 5] = ["comment", "confirm_words", "device", "mark_seen", "undo"];
 const OP_NAMES: &str = "create, capture, update, move, link, unlink, attach, detach, revise, close, reopen, void, tag, untag, ask, answer, for_each, add_category";
 /// Ops that act on one existing item by `id` and so also take `targets` or `where`.
 const BULK_OPS: [&str; 8] = [
@@ -5926,21 +5931,33 @@ mod tests {
     #[test]
     fn ops_list_matches_the_fix_text_and_the_parser() {
         let names: Vec<&str> = super::OPS.iter().map(|(n, _)| *n).collect();
+        let parsed: Vec<&str> = names
+            .iter()
+            .copied()
+            .filter(|n| !super::OUTSIDE_THE_PARSER.contains(n))
+            .collect();
         // add_category is a tickets-plugin op the kernel routes before this
         // parser, so it is listed in the fix text but not in OPS (FT-359)
         assert_eq!(
-            format!("{}, add_category", names.join(", ")),
+            format!("{}, add_category", parsed.join(", ")),
             super::OP_NAMES
         );
         let s = TestSchema::default();
-        for n in names {
+        for n in &names {
             let e = parse_ops(&s, &json!([{ "op": n }]))
                 .err()
                 .unwrap_or_default();
-            assert!(
-                !e.iter().any(|p| p.message.contains("unknown op")),
-                "{n} is not an op the parser knows"
+            let unknown = e.iter().any(|p| p.message.contains("unknown op"));
+            // the ops outside the parser are the ones it does not know, and
+            // `comment` says how to comment instead
+            assert_eq!(
+                unknown,
+                super::OUTSIDE_THE_PARSER.contains(n) && *n != "comment",
+                "{n}"
             );
+        }
+        for n in super::OUTSIDE_THE_PARSER {
+            assert!(names.contains(&n), "{n} is not in OPS");
         }
         let e = parse_ops(&s, &json!([{ "op": "no_such_op" }])).unwrap_err();
         assert!(e.iter().any(|p| p.message.contains("unknown op")));

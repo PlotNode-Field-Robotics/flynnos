@@ -1,10 +1,37 @@
 ---
 id: void
 kind: plan-op
-summary: plan/apply op `void`
+summary: Hide an item as a mistake; it is not erased
 spec_hash: 445463d45553c01c
 ---
 
 # void
 
-TODO: write: a one-line plain-words explanation, two or three examples, and the why.
+Voids an item that should never have been made. It is hidden, not erased, and the history keeps it. For work that was real but is not going ahead, use `close`.
+
+## What it needs
+
+- `id`: the item. A closed item may be voided.
+- `expected_version`: the `v` you read (see [update](../plan-op/update.md); `targets` and `where` work too).
+
+## What comes back
+
+A plan row with `open_children` (items under it that stay, with a hidden parent) and `dangling`, the links that stay stored until someone runs `unlink`. A warning `open_children` appears when there are open items under it.
+
+## When it fails
+
+- `not_found`: no such item, or it is already voided.
+- `conflict`, `version_required`, `locked`: as for `update`.
+- A rule can refuse it; the refusal lists its ids in `rules`.
+- `undo` does not cover a void.
+
+## Example
+
+```
+{"op":"void","id":"FT-31","expected_version":"v:1","reason":"made twice by mistake"}
+```
+
+## See also
+
+- [close](../plan-op/close.md): finish real work
+- [unlink](../plan-op/unlink.md): clear links left behind

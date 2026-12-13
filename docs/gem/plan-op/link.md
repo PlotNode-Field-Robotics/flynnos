@@ -1,24 +1,54 @@
 ---
 id: link
 kind: plan-op
-summary: plan/apply op `link`
+summary: Say how two items relate, such as one blocking another
 spec_hash: 309cd4af28d9dbf1
 ---
 
 # link
 
-Says how two items relate: "FT-1 blocks FT-2". A link is its own record (`LK-n`), stored once and read from both ends, so it changes neither item's version and takes none.
+Says how two items relate: "FT-1 blocks FT-2". A link is its own record (`LK-n`), stored once and read from both ends, so it changes neither item's version.
 
-Examples:
+## What it needs
 
-- `{"op":"link","from":"FT-1","type":"blocks","to":"FT-2"}`. "FT-1 is blocked by FT-2" is the same type with the ends swapped: `from` FT-2, `to` FT-1.
-- `{"op":"link","from":"FT-8","type":"fixes","to":"FT-5"}`: FT-8 is the work that repairs FT-5. It is a plain relation: closing FT-8 does not close FT-5.
-- To something outside, with a note: `{"op":"link","from":"CDX-3","type":"references","to":"url:https://example.test/manual","note":"page 12","anchor":{"page":12}}`. An anchor goes on `references` only.
+- `from`: an item id or a `$handle`. Not closed.
+- `type`: the kind of link. The types a caller writes are `blocks`, `relates`, `duplicates`, `fixes` (ticket to ticket, but `relates` joins any two items), `supersedes`, `sparked`, `references`, `about`, `in_project`, `scheduled_as`, and the roadmap's `needs` and `tracks`. The parent is set with `move`, a file with `attach`, and `instance_of` is the server's.
+- `to`: an item id or `$handle`, or something outside, like `url:https://example.test/manual`, `gh:` or `blob:`.
+- `note`: optional text, 1 to 500 characters. `anchor`: optional, on `references` only, like `{"page":12}`.
 
-The types a caller writes: `blocks`, `relates`, `duplicates`, `fixes` (ticket to ticket, but `relates` joins any two items), `supersedes`, `sparked`, `references`, `about`, `in_project`, `scheduled_as`, and the roadmap's `needs` and `tracks`. The parent is set with `move`, a file with `attach`, and `instance_of` is the server's.
+No version is needed: a link commutes with other writers. "FT-1 is blocked by FT-2" is the same type with the ends swapped: `from` FT-2, `to` FT-1. `fixes` is a plain relation: closing the fix does not close the bug.
 
-Refused: a loop of `blocks` (`cycle`), ends the type does not take, a closed `from`, and an item someone else has claimed. Asking for a link that is already there is not an error: the plan says `no_change` and nothing is written.
+## What comes back
+
+A plan row with `from`, `type` and `to` (and `unverified` for something outside). Asking for a link that is already there is not an error: the row says `no_change` and nothing is written. After `apply`, `get` lists the link under the item with its `LK-n`.
+
+## When it fails
+
+- `cycle`: a loop of `blocks`, or an item linked to itself.
+- `invalid_argument`: an unknown type (the fix lists them), `parent` (use `move`), ends the type does not take, or a bad note or anchor.
+- `not_permitted`: a type the server writes, like `instance_of`.
+- `illegal_state`: the type allows only so many links from or to that item, and this would pass it. Unlink the old one in the same plan.
+- `not_supported`: an id prefix that no plugin registered.
+- `not_found`: an end that does not exist, or a `blob:` that was never uploaded.
+- `illegal_state`: `from` is closed.
+- `locked`: someone else claimed the item.
+
+## Example
+
+```
+{"op":"link","from":"FT-1","type":"blocks","to":"FT-2"}
+```
+
+To something outside, with a note:
+
+```
+{"op":"link","from":"CDX-3","type":"references","to":"url:https://example.test/manual","note":"page 12","anchor":{"page":12}}
+```
 
 In the Portal this is **Add link** on a ticket's Links tab.
 
-Why: links show what waits on what, and one record read from both ends can never disagree with itself.
+## See also
+
+- [unlink](../plan-op/unlink.md): take one away
+- [attach](../plan-op/attach.md): link a file
+- [move](../plan-op/move.md): set the parent

@@ -391,8 +391,9 @@ fn cli(v: &mut Vec<Item>) {
             format!("flynnos-channel command: {synopsis} | {help}"),
         ));
     }
-    for (name, synopsis, help) in flynnos_copy::pin::COMMANDS
+    for (name, synopsis, help) in flynnos_copy::COMMANDS
         .iter()
+        .chain(flynnos_copy::pin::COMMANDS)
         .chain(flynnos_copy::plugin::COMMANDS)
     {
         v.push(Item::new(

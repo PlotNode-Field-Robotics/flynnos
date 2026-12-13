@@ -93,4 +93,4 @@ flynnos-anchor help
 ## See also
 
 - [brief](../mcp-tool/brief.md): the tool every session is reminded to call
-- [orient](../mcp-prompt/orient.md): the prompt that asks for a fresh `brief`
+- [orient](../guide/agent_resources.md): the prompt that asks for a fresh `brief`

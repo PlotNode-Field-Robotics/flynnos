@@ -7,19 +7,43 @@ spec_hash: a4487d40232737fa
 
 # history
 
-Shows who changed what and when, for one item, many items, or the whole feed.
+Writes: nothing, it only reads
+
+Shows who changed what and when: one item's changes, several items' changes, or the feed of everything after a marker.
+
+## What it needs
+
+All arguments are optional. Use one of the three ways.
+
+- `id`: one item. Its changes come newest first.
+- `ids`: 1 to 50 items in one answer with one shared byte budget. Newest first for each. Do not send it with `id` or `since`.
+- `since`: a marker such as `"m:120"` from `brief` or from the `marker` or `next_since` of an earlier answer. Every change after it comes oldest first, so you can follow the feed. With `id` it limits that item to changes after the marker. With none of the three you get the whole feed from the start.
+- `limit`: 1 to 100, default 20. With `ids` it applies per item.
+- `max_bytes`: 500 to 200000, default 24000.
+- `session`: your session handle, see [brief](../mcp-tool/brief.md).
+
+## What comes back
+
+For `id` or `since`: `total`, `shown`, `entries` and `marker` (the ledger head now). Each entry has `seq`, `v`, `t` and `t_local`, `agent`, `session`, `op`, `changed` (field names), `receipt` and `id`. `reasons` is a list of strings and is left out when empty. A row written by an undo names what it undid.
+
+A feed that was cut says `truncated` and, for the feed, `next_since`: send it as `since` next. For `ids` you get `items`, each with `id`, `total`, `shown`, `entries` and `truncated` when cut, plus `not_found` for unknown ids and `omitted_ids` for items the budget could not fit: ask for those alone.
+
+## When it fails
+
+- `not_found`: the item does not exist, or with `ids`, none of them do. Find the id with [find](../mcp-tool/find.md).
+- `invalid_argument` on `/since`: it is not a marker. Markers look like `"m:120"`.
+- `invalid_argument`: `ids` together with `id` or `since`, or a `max_bytes` too small for that many ids (the message gives the minimum).
+
+## Example
 
 ```
-history {"id": "T-12"}
+history {"id": "FT-12", "limit": 5}
 history {"since": "m:120", "limit": 50}
+history {"ids": ["FT-12", "FT-13"], "limit": 3}
 ```
 
-Why: It is the audit trail, and a feed you can follow from a marker.
+## See also
 
-Paging (FT-360): a feed read (`since` or no `id`) that is cut says `truncated` and `next_since`; send it as `since` in the next call. In a `brief` `changes` block `more` is a bool (as in the log feeds) and `next_since` is the same marker (FT-412). The old `{tool, arguments}` pointer is kept one release as `changes.more_call`.
-
-`session` (optional, every tool): pass the session handle a `brief` gave you on every call. Write calls made with a good handle are stamped with it in the item history; a handle that is not yours, or unknown, is ignored. A caller that sends none is served exactly as before. `get {"ids":["@sessions"]}` lists the live sessions.
-
-Every result of every tool ends with a separate last text block, the drift footer, for example `DISC:1254 · session:1250 · retractions:0 · safe:yes` (head marker, your session's cursor or `none`, open retractions, health). It grows only when relevant (`drift:`, `ack:`, `gate:`, `call brief`) and is at most 160 characters; humans and read-only callers, who never get sessions, are not told `call brief`; `structured_content` is unchanged.
-
-Reasons (FT-372): one shape everywhere. A history entry, a `get` history view, a codex `versions` row and a `changed_since_seen` change each carry `reasons`, a list of strings, and leave it out when there is none. There is no singular `reason` in a result (the `reason` you send on an op or a release is still singular). `changed_since_seen.reasons` is the sorted union over its changes. A release's reason shows in the claim-released history entry as `reasons: [..]`.
+- [get](../mcp-tool/get.md): `view: history` gives the last 20 changes inside a read
+- [brief](../mcp-tool/brief.md): where markers come from
+- [apply](../mcp-tool/apply.md): each write returns a receipt

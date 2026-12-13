@@ -1,16 +1,35 @@
 ---
 id: @kinds
 kind: registry
-summary: `get` registry @kinds
+summary: Every kind of record the store knows, with its fields and statuses
 spec_hash: fba4631d9f493b89
 ---
 
 # @kinds
 
-`get @kinds` lists every kind the store knows, one row each, with the record `type` it belongs to (one of the thirteen record types: ticket, project, article, asset, place, reading, decision, rule, checkpoint, open_loop, person, service, device).
+The list of every kind of record, with the fields each takes and, for tickets, the statuses. Read it once instead of guessing field names.
 
-The ticket rows come first: `kind`, `type` (always `ticket`), `statuses` (each with its group) and the fields beyond the shared ones. The rows of the newer record kinds follow: `kind`, `prefix`, `type`, `class` (1 agents write freely, 2 stays proposed until the owner confirms), `append_only` `fields` (a trailing `*` marks a required one) and, on `status_update`, `use` (when to write one). Beside the rows come `prefix`, `groups`, `base_fields`, `resolutions`, `priorities`, `computed` and `lanes`, which describe tickets.
+## What comes back
 
-Example: `get {"ids":["@kinds"]}`.
+`get {"ids":["@kinds"]}` gives one object with these keys beside `kinds`:
 
-Why: an agent can learn every kind and its fields in one read instead of guessing.
+- `prefix` (`FT`), `groups`, `base_fields` (a trailing `*` marks the required one), `resolutions`, `priorities`, `computed` and `lanes`. They describe tickets.
+
+`kinds` holds the rows. The ticket rows come first: `kind`, `type` (always `ticket`), `statuses` (pairs of status and group) and `fields`, the fields beyond the shared ones. The `idea` row also has a `note` on how to capture one. The rows of the other record kinds follow:
+
+- `kind`, `prefix`, `type` (the record type it belongs to) and `fields` (a trailing `*` marks a required one);
+- `class`: 1 means agents write freely, 2 means the record stays proposed until the owner confirms;
+- `append_only`: true when records of the kind are only added;
+- `use`, on `status_update` only: when to write one.
+
+## Example
+
+```
+get {"ids": ["@kinds"]}
+```
+
+## See also
+
+- [bug](../item-kind/bug.md): one kind's page, with its fields and statuses
+- [create](../plan-op/create.md): make a record of a kind
+- [get](../mcp-tool/get.md): how a lookup list is read
