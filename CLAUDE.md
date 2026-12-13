@@ -8,8 +8,12 @@
 - If FlynnOS is unreachable, say so in one line, only read and think, and list what you could not record.
 
 
-FlynnOS is a normal Rust workspace with normal CI. Read `README.md` first for
-what it is, the crates and the stage table.
+FlynnOS is a normal Rust workspace with normal CI. The code map below says what
+each part is and where to start. Whoever adds, moves or removes a big part
+updates `CODEMAP.md` in the same pull request. The built-in Explore and Plan
+agents do not load this file: tell them to read `CODEMAP.md` first.
+
+@CODEMAP.md
 
 ## Rules that survive from before
 
