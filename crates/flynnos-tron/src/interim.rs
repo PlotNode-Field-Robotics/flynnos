@@ -320,6 +320,23 @@ where
         )))
     }
 
+    /// Refuse a claim or comment that names a mark when the caller is not
+    /// Flynn (FT-715); the whole call is refused, nothing is written.
+    fn refuse_marks(&self, who: &Principal, ids: &[u64]) -> Result<(), Failure> {
+        let problems = self.reader.read(|v, _| {
+            crate::rules::portal_only_item_problems(who, v, ids, flynnos_items::MARK_KIND, "/ids")
+        });
+        if problems.is_empty() {
+            return Ok(());
+        }
+        Err(Failure {
+            code: "not_permitted",
+            message: problems[0].message.clone(),
+            problems,
+            ..Default::default()
+        })
+    }
+
     /// One comment, one batch. Comments are append-only: never locked, never
     /// versioned.
     pub fn comment(
@@ -329,6 +346,7 @@ where
         body: &str,
         key: &str,
     ) -> Result<Done<Committed>, Failure> {
+        self.refuse_marks(who, &[item])?;
         let actor = who.actor();
         let hash = hash_value(&json!({"op": "comment", "id": item, "body": body}));
         let mut im = self.im();
@@ -352,6 +370,8 @@ where
         list: &[(u64, String)],
         key: &str,
     ) -> Result<Done<Committed>, Failure> {
+        let ids: Vec<u64> = list.iter().map(|(i, _)| *i).collect();
+        self.refuse_marks(who, &ids)?;
         let actor = who.actor();
         let hash = hash_value(&json!({"op": "comment", "comments": list}));
         let mut im = self.im();
@@ -422,6 +442,7 @@ where
         note: Option<&Value>,
         key: &str,
     ) -> Result<Done<ClaimGrant>, Failure> {
+        self.refuse_marks(who, ids)?;
         let actor = who.actor();
         // the token is a secret: it is not part of the request hash; the note
         // is hashed as sent and stored only when it is a string
@@ -1379,6 +1400,13 @@ where
                 v,
                 flynnos_items::HANDOFF_TAG,
                 "it marks Flynn's own hand-off notes",
+            ));
+            out.extend(crate::rules::portal_only_kind_problems(
+                who,
+                planned,
+                v,
+                flynnos_items::MARK_KIND,
+                "it is Flynn's own highlight or note on a page",
             ));
             out
         });

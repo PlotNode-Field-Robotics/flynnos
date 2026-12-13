@@ -26,6 +26,11 @@ pub const CHECKPOINT_PREFIX: &str = "CP";
 /// the last one. A kind inside the `checkpoint` type with its own counter.
 pub const STATUS_UPDATE: &str = "status_update";
 pub const STATUS_UPDATE_PREFIX: &str = "SU";
+/// A mark (FT-715, F-082): one highlight, note or favourite Flynn made on a
+/// GEM page. The page is never changed; the mark is stored apart and drawn on
+/// top. Its own record type, so nothing that lists work ever shows it.
+pub const MARK: &str = flynnos_items::MARK_KIND;
+pub const MARK_PREFIX: &str = "MK";
 pub const OPEN_LOOP: &str = "open_loop";
 pub const OPEN_LOOP_PREFIX: &str = "OL";
 pub const PERSON: &str = "person";
@@ -79,6 +84,25 @@ pub const STATUS_BODY_MAX: usize = 4000;
 pub const STATUS_ITEMS: &[&str] = &[
     "FT", "AS", "PL", "CDX", "PJ", "ST", "SP", "F", "D", "RL", "IN", "PRC", "CP", "OL", "SV", "DV",
 ];
+/// The kinds of mark: three highlight colours, bold, underline, a note on a
+/// piece of text, a note on the whole page, and a favourite (star).
+pub const MARK_STYLES: &[&str] = &[
+    "yellow",
+    "green",
+    "blue",
+    "bold",
+    "underline",
+    "note",
+    "page_note",
+    "star",
+];
+/// The longest `target`, `quote`, `before`/`after`, `section` and `note` of a
+/// mark, in characters.
+pub const MARK_TARGET_MAX: usize = 210;
+pub const MARK_QUOTE_MAX: usize = 1000;
+pub const MARK_AROUND_MAX: usize = 120;
+pub const MARK_SECTION_MAX: usize = 200;
+pub const MARK_NOTE_MAX: usize = 4000;
 /// The state of a handoff; the first is the default.
 pub const HANDOFF_STATES: &[&str] = &["open", "accepted", "expired"];
 /// The state of an open loop; the first is the default.
@@ -604,6 +628,44 @@ fn status_update() -> KindSpec {
     }
 }
 
+/// Who and when are the write's own, so neither is a field.
+fn mark() -> KindSpec {
+    KindSpec {
+        name: MARK.into(),
+        prefix: MARK_PREFIX.into(),
+        parent_kinds: Vec::new(),
+        fields: vec![
+            f(
+                "target",
+                text(MARK_TARGET_MAX),
+                true,
+                "what it is on: gem:<kind>/<name>",
+            ),
+            f("style", one_of(MARK_STYLES), true, "which kind of mark"),
+            f("quote", text(MARK_QUOTE_MAX), false, "the marked words"),
+            f(
+                "before",
+                text(MARK_AROUND_MAX),
+                false,
+                "the words just before the quote",
+            ),
+            f(
+                "after",
+                text(MARK_AROUND_MAX),
+                false,
+                "the words just after the quote",
+            ),
+            f(
+                "section",
+                text(MARK_SECTION_MAX),
+                false,
+                "the heading it is under",
+            ),
+            f("note", text(MARK_NOTE_MAX), false, "Flynn's note"),
+        ],
+    }
+}
+
 fn open_loop() -> KindSpec {
     KindSpec {
         name: OPEN_LOOP.into(),
@@ -707,6 +769,7 @@ pub fn kind_specs() -> Vec<KindSpec> {
         checkpoint(),
         handoff(),
         status_update(),
+        mark(),
         open_loop(),
         person(),
         service(),

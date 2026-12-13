@@ -1024,6 +1024,7 @@ where
                 }
             },
         };
+        let schema = self.store.schema().clone();
         let out = self.store.read(|v, _| {
             let mut all: Vec<(u64, Value)> = Vec::new();
             let mut consider = |it: &ItemState| {
@@ -1038,7 +1039,13 @@ where
                     Some(it) => consider(it),
                     None => return Err(()),
                 },
-                None => v.items.values().for_each(&mut consider),
+                // the whole feed leaves out a quiet kind (a mark, FT-715);
+                // its own history is read by id
+                None => v
+                    .items
+                    .values()
+                    .filter(|it| !schema.quiet(&it.kind))
+                    .for_each(&mut consider),
             }
             // one item without since: newest first; a feed (from the start or since): oldest first
             if id.is_some() && since.is_none() {

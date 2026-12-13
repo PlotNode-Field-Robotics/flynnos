@@ -1,4 +1,4 @@
-//! Stage 3 WP-A acceptance: the closed list of thirteen record types, flat
+//! Stage 3 WP-A acceptance: the closed list of fourteen record types, flat
 //! payloads, closed lists, decision numbers that survive, and the removed
 //! ticket kind. Every value is synthetic.
 
@@ -40,9 +40,9 @@ fn boot() -> Tron<MemStore> {
 }
 
 /// T1: every registered kind belongs to a type and the list of types is the
-/// thirteen, all of them present.
+/// fourteen, all of them present.
 #[test]
-fn every_kind_is_in_one_of_the_thirteen_types() {
+fn every_kind_is_in_one_of_the_fourteen_types() {
     let p = plugins();
     let schema = p.schema().clone();
     check_registry(&*schema).unwrap();
@@ -52,8 +52,8 @@ fn every_kind_is_in_one_of_the_thirteen_types() {
         .map(|k| type_of(&k.name).expect(&k.name))
         .collect();
     let all: BTreeSet<&str> = RECORD_TYPES.into_iter().collect();
-    assert_eq!(RECORD_TYPES.len(), 13);
-    assert_eq!(all.len(), 13);
+    assert_eq!(RECORD_TYPES.len(), 14);
+    assert_eq!(all.len(), 14);
     assert_eq!(seen, all);
     // the removed ticket kind is gone, and a made-up kind is in no type
     assert!(
@@ -420,4 +420,104 @@ fn a_status_update_is_one_call_and_can_be_corrected() {
         assert_eq!(v.items[&id].history.len(), 3);
         assert_eq!(flynnos_records::status_updates(v, None).count(), 0);
     });
+}
+
+/// FT-715: a mark is its own type with its own counter, written in one call
+/// and only by Flynn on the Portal. The shape of one is checked on a create
+/// and on an update's merged fields.
+#[test]
+fn a_mark_is_written_in_one_call_by_flynn_and_checked() {
+    assert_eq!(type_of("mark"), Some("mark"));
+    assert_eq!(flynnos_records::class_of("mark"), Some(1));
+    let t = boot();
+    let flynn = Principal::web_human("flynn", "portal:s1");
+    let create = |fields: Value| json!([{"op":"create","kind":"mark","fields":fields}]);
+    let page = "gem:item-kind/bug";
+    for (i, ok) in [
+        json!({"target":page,"style":"yellow","quote":"synthetic words","before":"a","after":"b","section":"Fields"}),
+        json!({"target":page,"style":"note","quote":"words","note":"why"}),
+        json!({"target":page,"style":"page_note","note":"about the page"}),
+        json!({"target":page,"style":"star"}),
+        json!({"target":"gem:mcp-tool/apply","style":"underline","quote":"x"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = t.apply_inline(&flynn, &create(ok.clone()), &format!("k-mark-ok-{i}"));
+        assert!(matches!(r, Ok(Done::Applied(_))), "{ok}");
+    }
+    t.reader().read(|v, _| {
+        assert_eq!(flynnos_records::marks(v, None).count(), 5);
+        assert_eq!(flynnos_records::marks(v, Some(page)).count(), 4);
+        let newest = flynnos_records::marks(v, None).next().unwrap();
+        assert_eq!(display(newest.id), "MK-5");
+        assert_eq!(newest.created.agent, "flynn");
+    });
+
+    let long = |n: usize| "x".repeat(n);
+    for (i, bad) in [
+        json!({"style":"star"}),
+        json!({"target":page}),
+        json!({"target":"CDX-1","style":"star"}),
+        json!({"target":"gem:item-kind","style":"star"}),
+        json!({"target":"gem:../bug","style":"star"}),
+        json!({"target":"https://example.test/a","style":"star"}),
+        json!({"target":page,"style":"purple","quote":"w"}),
+        json!({"target":page,"style":"yellow"}),
+        json!({"target":page,"style":"yellow","quote":" "}),
+        json!({"target":page,"style":"note","quote":"w"}),
+        json!({"target":page,"style":"page_note"}),
+        json!({"target":page,"style":"page_note","note":"n","quote":"w"}),
+        json!({"target":page,"style":"star","quote":"w"}),
+        json!({"target":page,"style":"yellow","quote":long(1001)}),
+        json!({"target":page,"style":"yellow","quote":"w","before":long(121)}),
+        json!({"target":page,"style":"yellow","quote":"w","after":long(121)}),
+        json!({"target":page,"style":"yellow","quote":"w","section":long(201)}),
+        json!({"target":page,"style":"page_note","note":long(4001)}),
+        json!({"target":format!("gem:a/{}",long(210)),"style":"star"}),
+        json!({"target":page,"style":"star","color":"red"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = t.apply_inline(&flynn, &create(bad.clone()), &format!("k-mark-bad-{i}"));
+        assert!(r.is_err(), "{bad}");
+    }
+
+    // an update is checked as the whole record that results
+    let fix = |id: &str, set: Value, v: u32| json!([{"op":"update","id":id,"expected_version":format!("v:{v}"),"set":set}]);
+    let refused = |ops: Value, key: &str| t.apply_inline(&flynn, &ops, key).is_err();
+    // MK-1 is yellow with a quote; MK-3 is a page note (no quote); MK-4 a star
+    assert!(refused(
+        fix("MK-1", json!({"style":"star"}), 1),
+        "k-mark-upd-0"
+    ));
+    assert!(refused(
+        fix("MK-1", json!({"style":"purple"}), 1),
+        "k-mark-upd-1"
+    ));
+    assert!(refused(
+        fix("MK-3", json!({"style":"yellow"}), 1),
+        "k-mark-upd-2"
+    ));
+    assert!(refused(
+        fix("MK-4", json!({"quote":"w"}), 1),
+        "k-mark-upd-3"
+    ));
+    // taking the quote off a highlight, planned
+    let unset = json!([{"op":"update","id":"MK-1","expected_version":"v:1","unset":["quote"]}]);
+    assert!(t.plan(&flynn, &unset, None).is_err());
+    // a change that keeps the record whole goes through
+    assert!(matches!(
+        t.apply_inline(
+            &flynn,
+            &fix("MK-1", json!({"style":"green"}), 1),
+            "k-mark-upd-4"
+        ),
+        Ok(Done::Applied(_))
+    ));
+    assert!(refused(
+        fix("MK-1", json!({"style":"page_note","note":"n"}), 2),
+        "k-mark-upd-5"
+    ));
 }

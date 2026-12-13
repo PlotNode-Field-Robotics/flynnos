@@ -110,6 +110,114 @@ pub(crate) fn portal_only_tag_problems(
     out
 }
 
+/// A write that creates, changes, moves, closes, tags, links or voids an item
+/// of `kind` from anyone but a signed-in Portal person or the owner. Marks
+/// (FT-715) are Flynn's own highlights and notes: an agent may read them, and
+/// the ledger shows them as his, so an agent must never write one. Like
+/// [`portal_only_tag_problems`] this reads the planned effects, so it holds
+/// after `for_each`, `where` and `undo` have expanded. `purpose` finishes the
+/// message ("a mark is ...").
+pub(crate) fn portal_only_kind_problems(
+    who: &Principal,
+    planned: &Planned,
+    view: &View,
+    kind: &str,
+    purpose: &str,
+) -> Vec<flynnos_items::schema::Problem> {
+    use crate::principal::Role;
+    use flynnos_items::plan::Effect;
+    use flynnos_items::schema::Problem;
+    if is_portal_person(who) || who.role() == Role::Owner {
+        return Vec::new();
+    }
+    let is = |id: u64| view.items.get(&id).is_some_and(|it| it.kind == kind);
+    let mut out = Vec::new();
+    for (i, e) in planned.effects.iter().enumerate() {
+        let bad = match e {
+            Effect::Create {
+                kind: k,
+                parent,
+                links,
+                ..
+            } => {
+                let to_mark = |t: &flynnos_items::plan::Tgt| matches!(t, flynnos_items::plan::Tgt::Item(id) if is(*id));
+                k == kind
+                    || parent.as_ref().is_some_and(to_mark)
+                    || links.iter().any(|(_, t)| to_mark(t))
+            }
+            Effect::KindChange { id, to, .. } => to == kind || is(*id),
+            Effect::Move { id, to } => {
+                is(*id) || matches!(to, Some(flynnos_items::plan::Tgt::Item(t)) if is(*t))
+            }
+            Effect::Patch { id, .. }
+            | Effect::Close { id, .. }
+            | Effect::Reopen { id }
+            | Effect::Tag { id, .. }
+            | Effect::Void { id }
+            | Effect::Unlink { id, .. } => is(*id),
+            Effect::Link { from, to, .. } => [from, to]
+                .iter()
+                .any(|t| matches!(t, flynnos_items::plan::Tgt::Item(id) if is(*id))),
+            Effect::CloseNew { .. } => false,
+        };
+        if bad {
+            let at = planned
+                .effect_op
+                .get(i)
+                .and_then(|n| planned.ops.get(*n))
+                .map_or_else(String::new, |o| o.src.clone());
+            out.push(
+                Problem::new(
+                    at,
+                    "not_permitted",
+                    format!(
+                        "only Flynn writes a {kind} ({purpose}); this caller is {} on {}",
+                        who.role().as_str(),
+                        who.channel().as_str()
+                    ),
+                )
+                .fix("leave it alone; agents may read marks (find with kinds [\"mark\"]) but not write them"),
+            );
+        }
+    }
+    out
+}
+
+/// The same refusal for the writes that name an item by id outside a plan: a
+/// claim, a comment, a batch of comments. `ids` are item numbers; `path` is
+/// where they sit in the request (`/ids`, `/id`, `/ops`). A caller who is not
+/// a Portal person or the owner is refused when any id is of `kind`, and
+/// the whole batch is refused with it.
+pub(crate) fn portal_only_item_problems(
+    who: &Principal,
+    view: &View,
+    ids: &[u64],
+    kind: &str,
+    path: &str,
+) -> Vec<flynnos_items::schema::Problem> {
+    use crate::principal::Role;
+    use flynnos_items::schema::Problem;
+    if is_portal_person(who) || who.role() == Role::Owner {
+        return Vec::new();
+    }
+    ids.iter()
+        .enumerate()
+        .filter(|(_, id)| view.items.get(id).is_some_and(|it| it.kind == kind))
+        .map(|(i, _)| {
+            Problem::new(
+                format!("{path}/{i}"),
+                "not_permitted",
+                format!(
+                    "only Flynn writes a {kind}: it cannot be claimed or commented on; this caller is {} on {}",
+                    who.role().as_str(),
+                    who.channel().as_str()
+                ),
+            )
+            .fix("leave it alone; agents may read marks but not write them")
+        })
+        .collect()
+}
+
 pub(crate) fn steps_of(planned: &Planned, reasons: &BTreeMap<usize, String>) -> Vec<Step> {
     (0..planned.effects.len())
         .map(|i| {

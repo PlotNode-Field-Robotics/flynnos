@@ -22,6 +22,8 @@ The list of every kind of record, with the fields each takes and, for tickets, t
 - `append_only`: true when records of the kind are only added;
 - `use`, on `status_update` only: when to write one.
 
+Only Flynn writes a `mark`; its row is there so an agent can read them.
+
 ## Example
 
 ```
@@ -33,3 +35,4 @@ get {"ids": ["@kinds"]}
 - [bug](../item-kind/bug.md): one kind's page, with its fields and statuses
 - [create](../plan-op/create.md): make a record of a kind
 - [get](../mcp-tool/get.md): how a lookup list is read
+- [mark](../item-kind/mark.md): the record kind Flynn's highlights and notes use

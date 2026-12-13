@@ -151,6 +151,8 @@ pub struct ApiState {
     pub(crate) status_updates: Option<Arc<dyn crate::status_updates::StatusSource>>,
     /// The ticket categories behind `GET /api/v1/categories` (`None`: 501 after the gate).
     pub(crate) categories: Option<Arc<dyn crate::categories::CategorySource>>,
+    /// Flynn's marks behind `GET /api/v1/marks` (`None`: 501 after the gate).
+    pub(crate) marks: Option<Arc<dyn crate::marks::MarkSource>>,
     /// The work overview behind `GET /api/v1/work` (`None`: 501 after the gate).
     pub(crate) work: Option<Arc<dyn crate::work::WorkSource>>,
     /// Checkpoints and open loops behind `GET /api/v1/loops` (`None`: 501 after the gate).
@@ -203,6 +205,7 @@ impl ApiState {
             home: None,
             changes: None,
             status_updates: None,
+            marks: None,
             categories: None,
             work: None,
             loops: None,
@@ -303,6 +306,12 @@ impl ApiState {
     /// Where `GET /api/v1/categories` reads the ticket categories from.
     pub fn with_categories(mut self, c: Arc<dyn crate::categories::CategorySource>) -> ApiState {
         self.categories = Some(c);
+        self
+    }
+
+    /// Where `GET /api/v1/marks` reads Flynn's marks from.
+    pub fn with_marks(mut self, s: Arc<dyn crate::marks::MarkSource>) -> ApiState {
+        self.marks = Some(s);
         self
     }
 
@@ -429,6 +438,8 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/status-updates", any(crate::status_updates::list))
         // the ticket categories (FT-685): same gate, read only
         .route("/api/v1/categories", any(crate::categories::list))
+        // Flynn's marks on GEM pages (FT-715): read only; writes use /command
+        .route("/api/v1/marks", any(crate::marks::list))
         // the work overview (stage 6): same gate, read only
         .route("/api/v1/work", any(crate::work::work))
         // checkpoints and open loops per project (stage 6): read only

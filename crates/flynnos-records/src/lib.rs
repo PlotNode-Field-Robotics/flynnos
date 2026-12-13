@@ -1,6 +1,6 @@
 //! FlynnOS record types (Stage 3 WP-A; F-061.3).
 //!
-//! The thirteen record types are a closed list ([`types::RECORD_TYPES`]);
+//! The fourteen record types are a closed list ([`types::RECORD_TYPES`]);
 //! a kind inside a type is data. This crate registers the new kinds:
 //!
 //! - `decision` (`F-n`) and the append-only `legacy_decision` (`D-n`): the
@@ -14,6 +14,8 @@
 //! - `checkpoint` and `handoff` (`CP-n`, one counter), `status_update`
 //!   (`SU-n`, a dated note of what was done, FT-677) and `open_loop`
 //!   (`OL-n`);
+//! - `mark` (`MK-n`, its own type, FT-715): Flynn's highlights, notes and
+//!   favourites on GEM pages, stored apart from the page ([`mark`]);
 //! - the minimal `person` (`PE-n`), `service` (`SV-n`) and `device` (`DV-n`).
 //!
 //! Payloads are flat (at most two levels) and every list is closed; the item
@@ -24,6 +26,7 @@
 #![forbid(unsafe_code)]
 
 pub mod kinds;
+pub mod mark;
 pub mod ops;
 pub mod procedure;
 pub mod rules;
@@ -35,8 +38,8 @@ use flynnos_items::model::{Event, ItemState, Meta, View};
 use flynnos_items::schema::{FieldMap, KindSpec, LinkType, Problem, Schema};
 use kinds::{
     CHECKPOINT, DECISION, DECISION_STATUSES, DEVICE, GOES_LIVE, HANDOFF, HANDOFF_STATES,
-    INSTRUCTION, LEGACY_DECISION, LOOP_STATES, OPEN_LOOP, PERSON, PROCEDURE, PROCEDURE_STATES,
-    RULE, RULE_STATES, SERVICE, STATUS_UPDATE, STATUS_UPDATE_PREFIX,
+    INSTRUCTION, LEGACY_DECISION, LOOP_STATES, MARK, OPEN_LOOP, PERSON, PROCEDURE,
+    PROCEDURE_STATES, RULE, RULE_STATES, SERVICE, STATUS_UPDATE, STATUS_UPDATE_PREFIX,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -69,7 +72,7 @@ pub fn plugin() -> flynnos_tron::Plugin {
 
 /// The start-up checks over a ledger's view: no ticket of the removed kind
 /// `decision` may be there (R7: the kind moved to its own series), and no
-/// item may have a kind that is in none of the thirteen types.
+/// item may have a kind that is in none of the fourteen types.
 pub fn check_view(view: &View, schema: &dyn Schema) -> Result<(), String> {
     for it in view.items.values().filter(|i| !i.voided) {
         let (prefix, _) = flynnos_items::ids::split_id(it.id).unwrap_or_default();
@@ -101,6 +104,22 @@ pub fn status_updates(v: &View, before: Option<u64>) -> impl Iterator<Item = &It
         .flat_map(|(lo, hi)| v.items.range(lo..=hi).rev())
         .map(|(_, it)| it)
         .filter(|it| it.kind == STATUS_UPDATE && !it.voided)
+}
+
+/// The live (not voided) marks, newest first: ids are handed out in the order
+/// of writing. `target` keeps only the marks on that target.
+pub fn marks<'a>(v: &'a View, target: Option<&'a str>) -> impl Iterator<Item = &'a ItemState> {
+    let id = |n: u64| make_id(kinds::MARK_PREFIX, n);
+    id(1)
+        .zip(id(MAX_NUM))
+        .into_iter()
+        .flat_map(|(lo, hi)| v.items.range(lo..=hi).rev())
+        .map(|(_, it)| it)
+        .filter(move |it| {
+            it.kind == MARK
+                && !it.voided
+                && target.is_none_or(|t| it.fields.get("target").and_then(Value::as_str) == Some(t))
+        })
 }
 
 /// Who last changed a status update's text after it was written, and when;
@@ -195,6 +214,14 @@ fn validate_status_update(fields: &FieldMap, path: &str) -> Vec<Problem> {
     out
 }
 
+/// A mark's own checks, on whatever of its fields the map holds ([`mark`]).
+fn validate_mark(fields: &FieldMap, path: &str) -> Vec<Problem> {
+    mark::check(fields)
+        .into_iter()
+        .map(|(key, msg)| bad(format!("{path}/{key}"), msg))
+        .collect()
+}
+
 /// When to write a status update, as `@kinds` says it.
 const STATUS_UPDATE_USE: &str = "When Flynn says \"update status\", write one covering what was done since the newest (brief: status_updates)";
 
@@ -204,6 +231,7 @@ fn title_field(kind: &str) -> &'static str {
         RULE | OPEN_LOOP => "text",
         CHECKPOINT => "summary",
         HANDOFF => "objective",
+        MARK => "target",
         INSTRUCTION => "code",
         PERSON => "full_name",
         SERVICE | DEVICE | PROCEDURE => "name",
@@ -236,6 +264,7 @@ impl Schema for RecordSchema {
             CHECKPOINT => &["summary", "project", "by_kind"],
             HANDOFF => &["objective", "receiver", "state"],
             STATUS_UPDATE => &["title", "health"],
+            MARK => &["target", "style", "quote"],
             OPEN_LOOP => &["text", "owes", "state"],
             PERSON => &["relation"],
             SERVICE | DEVICE => &["name"],
@@ -249,6 +278,9 @@ impl Schema for RecordSchema {
         }
         if kind.name == STATUS_UPDATE {
             return validate_status_update(fields, path);
+        }
+        if kind.name == MARK {
+            return validate_mark(fields, path);
         }
         let key = title_field(&kind.name);
         let blank = fields
@@ -305,7 +337,11 @@ impl Schema for RecordSchema {
     /// A status update can be corrected later, but writing one touches
     /// nothing else: `apply` takes the create with no plan.
     fn stands_alone(&self, kind: &str) -> bool {
-        self.append_only(kind) || kind == STATUS_UPDATE
+        self.append_only(kind) || kind == STATUS_UPDATE || kind == MARK
+    }
+    /// A mark never shows in a change feed (FT-715).
+    fn quiet(&self, kind: &str) -> bool {
+        kind == MARK
     }
     /// Records are read with their kind named (`find {"kinds":["rule"]}`):
     /// the ticket views list tickets only, and the brief serves records
@@ -342,7 +378,7 @@ impl Schema for RecordSchema {
     }
     fn describe(&self) -> String {
         format!(
-            "Model {}. Records, read with find {{kinds:[..]}}: decision F-N (title*, status, words, words_label, reading, body; keeps its number, shown F-058), legacy_decision D-N (append-only), rule RL-N and instruction IN-N (proposed until the owner confirms), procedure PRC-N (a skill: name, version, files as blobs, digest; op propose, live on the owner's confirm; read get @skill/<name>), checkpoint and handoff CP-N, status_update SU-N (title*, body*, health, items; when Flynn says \"update status\", write one covering what was done since the newest in status_updates, in one call: apply {{\"ops\":[{{\"op\":\"create\",\"kind\":\"status_update\",\"fields\":{{..}}}}]}}), open_loop OL-N, person PE-N, service SV-N, device DV-N. Flat fields, closed lists; get @kinds shows each kind's type and fields.",
+            "Model {}. Records, read with find {{kinds:[..]}}: decision F-N (title*, status, words, words_label, reading, body; keeps its number, shown F-058), legacy_decision D-N (append-only), rule RL-N and instruction IN-N (proposed until the owner confirms), procedure PRC-N (a skill: name, version, files as blobs, digest; op propose, live on the owner's confirm; read get @skill/<name>), checkpoint and handoff CP-N, mark MK-N (Flynn's own highlights and notes on GEM pages: target*, style*, quote, before, after, section, note; only Flynn writes one, never shown in changes or the brief; read with find {{kinds:[\"mark\"]}}), status_update SU-N (title*, body*, health, items; when Flynn says \"update status\", write one covering what was done since the newest in status_updates, in one call: apply {{\"ops\":[{{\"op\":\"create\",\"kind\":\"status_update\",\"fields\":{{..}}}}]}}), open_loop OL-N, person PE-N, service SV-N, device DV-N. Flat fields, closed lists; get @kinds shows each kind's type and fields.",
             self.name()
         )
     }
@@ -355,7 +391,7 @@ mod tests {
     #[test]
     fn describe_stays_small() {
         let d = RecordSchema::default().describe();
-        assert!(d.len() < 1000, "describe is {} bytes", d.len());
+        assert!(d.len() < 1300, "describe is {} bytes", d.len());
     }
 
     #[test]
