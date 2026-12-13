@@ -66,8 +66,8 @@ fn starts(hay: &str, w: &str) -> Option<usize> {
 }
 
 /// A line as it reads on the page: no list number, no link addresses and no
-/// Markdown signs.
-fn plain(line: &str) -> String {
+/// Markdown signs. The terminal reader uses this to say where a hit is.
+pub fn plain(line: &str) -> String {
     let mut l = line
         .trim()
         .trim_start_matches(['#', '>', '-', '+', '|'])

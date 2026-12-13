@@ -116,8 +116,8 @@ static ALL: LazyLock<Vec<Page>> = LazyLock::new(|| {
     v
 });
 
-/// Every page and section.
-pub(crate) fn all() -> &'static [Page] {
+/// Every page and section (the terminal reader uses this too).
+pub fn all() -> &'static [Page] {
     &ALL
 }
 
