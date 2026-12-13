@@ -13,7 +13,7 @@ pub const REGISTRIES: &[(&str, u32)] = &[
     (crate::orientation::REGISTRY, 1),
     // `@skill` and `@skill/<name>[@sha256:<hex>]` (2: the list's load counts)
     (crate::skills::REGISTRY, 2),
-    ("@gem", 2),
+    ("@gem", 3),
     // `@gem/<kind>/<slug>`
     ("@gem/page", 3),
 ];
@@ -64,6 +64,11 @@ pub const FLAGS: &[(&str, &str, &str)] = &[
         "--hub-idle",
         "SECS",
         "seconds the shared service stays up with no client",
+    ),
+    (
+        "--join",
+        "",
+        "only join a ledger service that is already running; never start one",
     ),
     (
         "--blobs",

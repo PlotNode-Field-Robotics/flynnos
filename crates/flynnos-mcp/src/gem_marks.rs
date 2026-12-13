@@ -47,14 +47,17 @@ pub struct MarkRec {
 }
 
 /// Whether `c` is invisible or reorders text: bidi controls, zero-width
-/// characters, the byte order mark, and the line and paragraph separators.
+/// characters, the Arabic letter mark, the byte order mark, the tag
+/// characters, and the line and paragraph separators.
 fn hidden(c: char) -> bool {
     matches!(
         c,
-        '\u{200b}'..='\u{200f}'
+        '\u{061c}'
+            | '\u{200b}'..='\u{200f}'
             | '\u{2028}'..='\u{202e}'
             | '\u{2066}'..='\u{2069}'
             | '\u{feff}'
+            | '\u{e0000}'..='\u{e007f}'
     )
 }
 
@@ -727,7 +730,7 @@ mod tests {
     #[test]
     fn control_and_invisible_characters_are_taken_out() {
         let mut x = m(1, "note", "steps that make it happen");
-        x.note = "hi\u{1b}[31m red\u{7}\u{0}\tok\nline\u{202e}x\u{200b}y\u{2028}z\u{2029}\u{feff}"
+        x.note = "hi\u{1b}[31m red\u{7}\u{0}\tok\nline\u{202e}x\u{200b}y\u{2028}z\u{2029}\u{feff}\u{61c}\u{e0041}\u{e007f}"
             .into();
         let v = b(&[x], 10_000).unwrap();
         let n = v["marks"][0]["note"].as_str().unwrap();

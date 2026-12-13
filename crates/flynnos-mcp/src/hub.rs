@@ -619,6 +619,9 @@ pub const DRAIN_CAP: Duration = Duration::from_secs(10);
 // ---------------------------------------------------------------------------
 // The client: a stdio MCP server that forwards to the hub.
 
+/// How long a joining client (`--join`) waits for a running service to greet it.
+const JOIN_REPLY: Duration = Duration::from_secs(1);
+
 /// How a client finds or starts its hub.
 #[derive(Debug, Clone)]
 pub struct ClientOptions {
@@ -629,6 +632,9 @@ pub struct ClientOptions {
     pub start: Option<(PathBuf, Vec<String>)>,
     /// How long to keep trying to reach a hub before giving up.
     pub patience: Duration,
+    /// Only join a service that runs (`--join`): the greeting is waited for
+    /// at most [`JOIN_REPLY`], and nothing is ever created.
+    pub join_only: bool,
 }
 
 /// The hub's last words, for a clear error when it would not start.
@@ -793,7 +799,12 @@ pub async fn connect(opts: &ClientOptions) -> Result<Connected, String> {
                 }
             }
         }
-        match try_connect(&sock, &opts.hello).await? {
+        let reply = if opts.join_only {
+            JOIN_REPLY
+        } else {
+            REPLY_TIMEOUT
+        };
+        match try_connect(&sock, &opts.hello, reply).await? {
             Attempt::Ready(c) => return Ok(c),
             // a hub was there and went away: progress, not a stuck lock
             Attempt::Lost => busy = None,
@@ -867,7 +878,7 @@ enum Attempt {
     Lost,
 }
 
-async fn try_connect(sock: &Path, hello: &Hello) -> Result<Attempt, String> {
+async fn try_connect(sock: &Path, hello: &Hello, reply: Duration) -> Result<Attempt, String> {
     let dir = sock.parent().unwrap_or(Path::new("."));
     match std::fs::symlink_metadata(dir) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Attempt::Nobody),
@@ -920,14 +931,14 @@ async fn try_connect(sock: &Path, hello: &Hello) -> Result<Attempt, String> {
     }
     // The hub answers once its kernel is up; replaying a big ledger takes a
     // while, but not forever.
-    let line = match tokio::time::timeout(REPLY_TIMEOUT, read_hello_line(&mut stream)).await {
+    let line = match tokio::time::timeout(reply, read_hello_line(&mut stream)).await {
         Ok(Ok(l)) => l,
         Ok(Err(_)) => return Ok(Attempt::Lost),
         Err(_) => {
             return Err(format!(
-                "the ledger service on {} did not answer within {} s",
+                "the ledger service on {} did not answer in time ({:?})",
                 sock.display(),
-                REPLY_TIMEOUT.as_secs()
+                reply
             ));
         }
     };

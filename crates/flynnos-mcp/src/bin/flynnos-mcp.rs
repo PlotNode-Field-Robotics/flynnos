@@ -320,10 +320,52 @@ async fn main() {
 /// How long a started hub stays up with no client, unless `--hub-idle`.
 const DEFAULT_HUB_IDLE_SECS: u64 = 60;
 
+/// The hello this client sends its ledger service.
+fn client_hello(o: &Opts) -> flynnos_mcp::hub::Hello {
+    use flynnos_mcp::hub::Hello;
+    // one window, one session: the same --agent in many windows stays apart
+    let session = if o.session_set {
+        o.session.clone()
+    } else {
+        format!("stdio-{}", std::process::id())
+    };
+    // Stage 6: the key this SSH session signed in with, when sshd exposes it
+    let door = flynnos_mcp::hub::door_from_env();
+    let key_fp = match (door, flynnos_mcp::keyid::key_fp_from_env()) {
+        (flynnos_mcp::core::Door::Ssh, Some(Ok(fp))) => Some(fp),
+        (flynnos_mcp::core::Door::Ssh, Some(Err(e))) => {
+            eprintln!("flynnos-mcp: the SSH key is not known ({e}); sending none");
+            None
+        }
+        _ => None,
+    };
+    Hello {
+        agent: o.agent.clone(),
+        human: o.human,
+        session,
+        read_only: o.read_only,
+        time_zone: o.time_zone.clone(),
+        door,
+        key_fp,
+        allow: o.allow.clone(),
+    }
+}
+
 /// How a client of the ledger's shared service connects: its hello and how to
 /// start the service when none is running.
 fn client_options(o: &Opts, ledger: std::path::PathBuf) -> flynnos_mcp::hub::ClientOptions {
-    use flynnos_mcp::hub::{ClientOptions, Hello};
+    use flynnos_mcp::hub::ClientOptions;
+    let hello = client_hello(o);
+    // `--join`: only a running service, never a started one, a short wait
+    if o.join {
+        return ClientOptions {
+            ledger,
+            hello,
+            start: None,
+            patience: std::time::Duration::from_millis(300),
+            join_only: true,
+        };
+    }
     let exe = std::env::current_exe().unwrap_or_else(|e| {
         die(&format!(
             "cannot find this program to start the ledger service: {e}"
@@ -358,36 +400,12 @@ fn client_options(o: &Opts, ledger: std::path::PathBuf) -> flynnos_mcp::hub::Cli
     if let Some(q) = o.blob_quota {
         args.extend(["--blob-quota".to_string(), q.to_string()]);
     }
-    // one window, one session: the same --agent in many windows stays apart
-    let session = if o.session_set {
-        o.session.clone()
-    } else {
-        format!("stdio-{}", std::process::id())
-    };
-    // Stage 6: the key this SSH session signed in with, when sshd exposes it
-    let door = flynnos_mcp::hub::door_from_env();
-    let key_fp = match (door, flynnos_mcp::keyid::key_fp_from_env()) {
-        (flynnos_mcp::core::Door::Ssh, Some(Ok(fp))) => Some(fp),
-        (flynnos_mcp::core::Door::Ssh, Some(Err(e))) => {
-            eprintln!("flynnos-mcp: the SSH key is not known ({e}); sending none");
-            None
-        }
-        _ => None,
-    };
     ClientOptions {
         ledger,
-        hello: Hello {
-            agent: o.agent.clone(),
-            human: o.human,
-            session,
-            read_only: o.read_only,
-            time_zone: o.time_zone.clone(),
-            door,
-            key_fp,
-            allow: o.allow.clone(),
-        },
+        hello,
         start: Some((exe, args)),
         patience: std::time::Duration::from_secs(30),
+        join_only: false,
     }
 }
 
@@ -396,7 +414,10 @@ fn client_options(o: &Opts, ledger: std::path::PathBuf) -> flynnos_mcp::hub::Cli
 async fn run_client(o: &Opts, ledger: std::path::PathBuf) -> ! {
     use flynnos_mcp::hub;
     let opts = client_options(o, ledger);
-    if let Err(e) = hub::preflight(&opts.ledger) {
+    // a joining client starts nothing, so it has nothing to prepare
+    if !o.join
+        && let Err(e) = hub::preflight(&opts.ledger)
+    {
         die(&e);
     }
     eprintln!(

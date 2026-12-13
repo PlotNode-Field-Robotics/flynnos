@@ -62,7 +62,6 @@ fn rig(name: &str, server: &str, answer: &Value) -> Rig {
         ledger: "/synthetic/ledger.seg".into(),
         user: "flynnos".into(),
         direct: false,
-        guard: None,
         kill: "/bin/kill".into(),
         root_only: false,
         limit: Duration::from_millis(1500),
@@ -338,19 +337,62 @@ fn only_a_found_page_or_the_front_page_asks() {
 }
 
 #[test]
-fn the_service_being_down_is_said_and_no_client_is_started() {
-    let dir = folder("guard");
-    let down = script(&dir, "systemctl", "exit 3");
-    let mut r = rig("guard2", SERVER, &page_answer(Value::Null));
-    r.door.guard = Some((down, "flynnosd".into()));
-    let t = text(&r, &["bug"]);
-    assert!(t.contains("could not be read (FlynnOS did not answer)"));
-    assert!(
-        !r.dir.join("server.started").exists(),
-        "a client was started"
+fn an_old_server_that_does_not_know_join_leaves_one_line() {
+    // exit code 2 and no output, as flynnos-mcp does for an unknown flag
+    let r = rig(
+        "oldserver",
+        "echo 'flynnos-mcp: unknown argument --join' >&2; exit 2",
+        &Value::Null,
     );
-    // no such unit on this machine: quiet
-    let none = script(&dir, "systemctl4", "exit 4");
-    r.door.guard = Some((none, "flynnosd".into()));
-    assert_eq!(text(&r, &["bug"]), plain(&["bug"]));
+    let t = text(&r, &["bug"]);
+    assert!(
+        t.contains("could not be read (FlynnOS did not answer)"),
+        "{t}"
+    );
+    let head: String = plain(&["bug"]).chars().take(120).collect();
+    assert!(t.contains(&head), "the page still shows");
+    // the flag is part of the one fixed command
+    let argv = r.door.argv();
+    assert_eq!(argv.last().map(String::as_str), Some("--join"));
+    assert!(!argv.iter().any(|a| a.contains("systemctl")));
+}
+
+#[test]
+fn a_command_that_cannot_be_stopped_never_hangs_the_reader() {
+    // TERM ignored, and kill(1) refuses: the reader must still come back in
+    // about the limit plus the short stop wait, not wait for the command
+    let server = r#"D="$(dirname "$0")"
+trap '' TERM HUP INT
+echo $$ > "$D/server.pid"
+while true; do sleep 1; done"#;
+    let mut r = rig("unstoppable", server, &Value::Null);
+    r.door.kill = "/bin/false".into();
+    r.door.limit = Duration::from_millis(300);
+    let t0 = Instant::now();
+    let t = text(&r, &["bug"]);
+    let took = t0.elapsed();
+    assert!(took < Duration::from_millis(1200), "{took:?}");
+    assert!(t.contains("could not be read"));
+    // clean up what the test started
+    if let Ok(s) = std::fs::read_to_string(r.dir.join("server.pid")) {
+        let _ = std::process::Command::new("/bin/kill")
+            .args(["-KILL", s.trim()])
+            .status();
+    }
+}
+
+#[test]
+fn only_plain_root_owned_files_in_root_owned_folders_are_trusted() {
+    // a real door by the rules: these test files belong to this user, so not
+    // root's, so no door
+    let mut r = rig("trust", SERVER, &Value::Null);
+    assert!(r.door.usable());
+    r.door.root_only = true;
+    assert!(!r.door.usable());
+    // a link is refused even where ownership is not checked
+    r.door.root_only = false;
+    let link = r.dir.join("sudo-link");
+    std::os::unix::fs::symlink(&r.door.sudo, &link).unwrap();
+    r.door.sudo = link;
+    assert!(!r.door.usable());
 }

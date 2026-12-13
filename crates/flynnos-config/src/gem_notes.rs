@@ -9,18 +9,23 @@
 //! it:
 //!
 //! ```text
-//! /usr/bin/sudo -n -u flynnos /usr/local/bin/flynnos-mcp --data /var/lib/flynnos/disc.seg --read-only true --allow-tools get
+//! /usr/bin/sudo -n -u flynnos /usr/local/bin/flynnos-mcp --data /var/lib/flynnos/disc.seg --read-only true --allow-tools get --join
 //! ```
 //!
 //! It is the same stdio client every agent door runs, narrowed to `get`, so it
-//! can read and cannot write. It is tried only where both programs are there,
+//! can read and cannot write. `--join` makes it a client that only joins a
+//! running service: it never starts one, waits a moment, and fails clearly
+//! when there is none. A server older than `--join` refuses the flag, and the
+//! page then shows with the one line. It is tried only where both programs are there,
 //! belong to root and cannot be written by others, so on a Mac or any other
 //! machine nothing is started. The person's own account must have the right to
 //! run it without a password (`sudo -n` never asks and never prints); when it
 //! does not, the page shows as usual and nothing is said.
 //!
-//! One total limit (a second) covers everything, then the command and what it
-//! started are stopped and waited for. The page key goes only into the JSON
+//! One total limit (a second) covers everything. Then the command is told to
+//! stop (its input closes, then TERM, which `sudo` passes on) and given about
+//! 200 ms; after that the reader goes on without it. Nothing here waits
+//! without a limit. The page key goes only into the JSON
 //! request, and only as the `kind/slug` of a page this program itself has.
 
 use flynnos_mcp::gem_pages::Page;
@@ -35,6 +40,8 @@ use std::time::{Duration, Instant};
 
 /// The total time everything here may take.
 pub const LIMIT: Duration = Duration::from_millis(1000);
+/// How long a stopping command is given to go.
+const STOP_WAIT: Duration = Duration::from_millis(200);
 /// The most bytes of one answer line that are read.
 const MAX_LINE: usize = 1 << 20;
 /// The most notes that are shown for one page.
@@ -106,9 +113,6 @@ pub struct Door {
     pub user: String,
     /// Run the program itself, with no sudo (already that user).
     pub direct: bool,
-    /// `systemctl` and the service's name: do not start a client when the
-    /// service is down (it would start a shared ledger service of its own).
-    pub guard: Option<(PathBuf, String)>,
     /// `kill(1)`, to stop the whole group (no unsafe code here).
     pub kill: PathBuf,
     /// Programs must belong to root and not be writable by others. Always
@@ -117,12 +121,26 @@ pub struct Door {
     pub limit: Duration,
 }
 
-/// Whether `path` is a file the door may run.
+/// Whether `path` is a file the door may run: a real file (not a link), and
+/// with `root_only`, owned by root, not writable by group or others, and so is
+/// every folder above it up to `/` (none of them a link).
 fn trusted(path: &Path, root_only: bool) -> bool {
-    let Ok(m) = std::fs::metadata(path) else {
+    let Ok(m) = std::fs::symlink_metadata(path) else {
         return false;
     };
-    m.is_file() && (!root_only || (m.uid() == 0 && m.mode() & 0o022 == 0))
+    if !m.is_file() {
+        return false;
+    }
+    if !root_only {
+        return true;
+    }
+    let sound = |m: &std::fs::Metadata| m.uid() == 0 && m.mode() & 0o022 == 0;
+    if !sound(&m) || !path.is_absolute() {
+        return false;
+    }
+    path.ancestors()
+        .skip(1)
+        .all(|dir| std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && sound(&m)))
 }
 
 /// The user id of the account called `name`, from the passwd file.
@@ -147,7 +165,6 @@ impl Door {
             ledger: crate::keys::DEFAULT_DATA.into(),
             user: user.into(),
             direct,
-            guard: Some(("/usr/bin/systemctl".into(), "flynnosd".into())),
             kill: "/bin/kill".into(),
             root_only: true,
             limit: LIMIT,
@@ -174,6 +191,7 @@ impl Door {
             "true",
             "--allow-tools",
             "get",
+            "--join",
         ] {
             v.push(s.to_owned());
         }
@@ -194,65 +212,63 @@ impl Door {
         c
     }
 
-    /// The whole group, then the child itself, then wait for it. Never leaves
-    /// the command or what it started behind.
-    fn stop(&self, child: &mut Child) {
-        // the program ends by itself when its input closes
+    /// Tells the command to stop and gives it a moment; never waits without
+    /// a limit. Its input closes (it ends by itself then), the group gets TERM
+    /// (`sudo` passes it on to what it runs, and may refuse to be killed by
+    /// us), and the exit is polled for about 200 ms. After that the reader goes
+    /// on, and a thread of its own collects the exit whenever it comes.
+    fn stop(&self, child: Child) {
+        let mut child = child;
         drop(child.stdin.take());
-        let _ = Command::new(&self.kill)
-            .args(["-KILL", "--", &format!("-{}", child.id())])
+        if child.try_wait().is_ok_and(|s| s.is_some()) {
+            return;
+        }
+        let _ = self.signal("TERM", child.id());
+        let until = Instant::now() + STOP_WAIT;
+        while Instant::now() < until {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => return,
+                Ok(None) => std::thread::sleep(Duration::from_millis(2)),
+            }
+        }
+        // still there: one more push, then leave it to its own thread
+        let _ = self.signal("KILL", child.id());
+        let _ = child.kill();
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+
+    /// `kill -SIG -- -PGID`, started and not waited for beyond a moment.
+    fn signal(&self, sig: &str, pgid: u32) -> bool {
+        let Ok(mut k) = Command::new(&self.kill)
+            .args([&format!("-{sig}"), "--", &format!("-{pgid}")])
             .env_clear()
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-
-    /// `systemctl is-active --quiet NAME`: `Ok(true)` active, `Ok(false)` the
-    /// service is not running, `Err` no such unit here or no answer.
-    fn service_up(&self, until: Instant) -> Result<bool, ()> {
-        let Some((systemctl, name)) = &self.guard else {
-            return Ok(true);
-        };
-        if !systemctl.is_file() {
-            return Ok(true);
-        }
-        let mut c = self.command(systemctl);
-        let mut child = c
-            .args(["is-active", "--quiet", name])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
             .spawn()
-            .map_err(|_| ())?;
-        loop {
-            match child.try_wait() {
-                Ok(Some(st)) => {
-                    return match st.code() {
-                        Some(0) => Ok(true),
-                        // 4: there is no such unit on this machine
-                        Some(4) => Err(()),
-                        _ => Ok(false),
-                    };
-                }
-                Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(2)),
-                _ => {
-                    self.stop(&mut child);
-                    return Ok(false);
-                }
+        else {
+            return false;
+        };
+        let until = Instant::now() + Duration::from_millis(50);
+        while Instant::now() < until {
+            match k.try_wait() {
+                Ok(Some(st)) => return st.success(),
+                Ok(None) => std::thread::sleep(Duration::from_millis(1)),
+                Err(_) => return false,
             }
         }
+        let _ = k.kill();
+        std::thread::spawn(move || {
+            let _ = k.wait();
+        });
+        false
     }
 
     /// Sends `lines` to the command and returns the answer to request 2.
     fn ask(&self, lines: &[String]) -> Fetch<Value> {
         let until = Instant::now() + self.limit;
-        match self.service_up(until) {
-            Err(()) => return Fetch::Quiet,
-            Ok(false) => return Fetch::Down,
-            Ok(true) => {}
-        }
         let mut cmd = self.command(self.program());
         let mut child = match cmd
             .args(self.argv())
@@ -300,7 +316,7 @@ impl Door {
             }
             _ => None,
         };
-        self.stop(&mut child);
+        self.stop(child);
         match got {
             Ok(Got::Answer(v)) => Fetch::Got(v),
             Ok(Got::End { output: false }) if code == Some(1) => Fetch::Quiet,

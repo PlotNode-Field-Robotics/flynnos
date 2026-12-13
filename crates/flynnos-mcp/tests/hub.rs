@@ -708,3 +708,41 @@ fn enforce_mode_refuses_an_ssh_client_without_a_key() {
     assert!(err.contains("ExposeAuthInfo"), "{err}");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// `--join` only joins a running service: with none running it fails fast and
+/// leaves nothing behind (no hub, no run directory, no lock, no log).
+#[test]
+fn join_with_no_service_fails_fast_and_creates_nothing() {
+    let d = dir("join");
+    let ledger = d.join("l.seg");
+    let before: Vec<_> = std::fs::read_dir(&d).unwrap().flatten().collect();
+    assert!(before.is_empty());
+    let started = Instant::now();
+    let out = Command::new(BIN)
+        .args(["--data"])
+        .arg(&ledger)
+        .args(["--read-only", "true", "--allow-tools", "get", "--join"])
+        .env_remove("FLYNNOS_AGENT")
+        .env_remove("FLYNNOS_SESSION")
+        .env_remove("FLYNNOS_READ_ONLY")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("no ledger service answered"), "{err}");
+    // nothing appeared in the data folder
+    let after: Vec<_> = std::fs::read_dir(&d).unwrap().flatten().collect();
+    assert!(after.is_empty(), "{after:?}");
+    // and no hub is left running for this ledger
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(std::fs::read_dir(&d).unwrap().next().is_none());
+    let _ = std::fs::remove_dir_all(&d);
+}

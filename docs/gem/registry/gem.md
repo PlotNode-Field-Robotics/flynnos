@@ -2,7 +2,7 @@
 id: @gem
 kind: registry
 summary: The list of every GEM page and section this FlynnOS has
-spec_hash: 6afce6e1b0225b16
+spec_hash: 86716714525b90cd
 ---
 
 # @gem
