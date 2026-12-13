@@ -140,6 +140,5 @@ cert_warn_days = 21
 
 ## See also
 
-- [flynnosd](../command/flynnosd.md): the service these settings are for
 - [Security](../web-screen/security.md): where you end an extension's token
 - [Help](../web-screen/help.md): the manual screen
