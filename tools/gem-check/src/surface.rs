@@ -2,13 +2,12 @@
 //! from grepping source). One [`Item`] per thing that needs a GEM page.
 
 use flynnos_items::schema::Schema;
-use flynnos_ui_core::Model;
 
 /// One registered thing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
     /// The page folder: `mcp-tool`, `plan-op`, `registry`, `item-kind`,
-    /// `status`, `link-type`, `cli`, `ui-action`, `ui-screen`, `ui-lens`,
+    /// `status`, `link-type`, `cli`,
     /// `config-key`, `web-screen`, `mcp-prompt`, `mcp-resource`.
     pub kind: &'static str,
     pub id: String,
@@ -95,7 +94,6 @@ pub fn collect() -> Vec<Item> {
     registries(&mut v, &schema);
     kinds(&mut v, &schema);
     cli(&mut v);
-    ui(&mut v);
     config(&mut v);
     web_screens(&mut v);
     v.sort_by_key(Item::key);
@@ -424,98 +422,6 @@ fn cli(v: &mut Vec<Item>) {
             format!("flynnos-mcp {f}"),
             format!("flynnos-mcp flag {f} {value}"),
             format!("flynnos-mcp flag {f} {value} | {help}"),
-        ));
-    }
-}
-
-/// One UI action as the registry has it, for the combined pages.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UiAction {
-    pub id: String,
-    pub title: String,
-    /// `global`, `screen:x`, `panel:x` or `overlay:x`.
-    pub scope: String,
-    /// Default keys in display order.
-    pub keys: Vec<String>,
-}
-
-/// Every UI action of the installed lenses, sorted by id.
-pub fn ui_actions() -> Vec<UiAction> {
-    let mut m = Model::new();
-    for l in portal_live::registry_lenses() {
-        let id = l.id();
-        m.install(l).unwrap_or_else(|e| panic!("lens {id}: {e}"));
-    }
-    let mut v: Vec<UiAction> = m
-        .registry()
-        .iter()
-        .map(|a| UiAction {
-            id: a.id.to_string(),
-            title: a.title.clone(),
-            scope: a.scope.to_string(),
-            keys: a.keys.iter().map(ToString::to_string).collect(),
-        })
-        .collect();
-    v.sort_by(|a, b| a.id.cmp(&b.id));
-    v
-}
-
-fn ui(v: &mut Vec<Item>) {
-    let mut m = Model::new();
-    let mut lenses: Vec<String> = Vec::new();
-    for l in portal_live::registry_lenses() {
-        let id = l.id();
-        lenses.push(id.to_string());
-        m.install(l).unwrap_or_else(|e| panic!("lens {id}: {e}"));
-    }
-    for a in m.registry().iter() {
-        let keys: Vec<String> = a.keys.iter().map(ToString::to_string).collect();
-        let over: Vec<String> = a.overrides.iter().map(ToString::to_string).collect();
-        let spec = format!(
-            "action {} title={} scope={} keys={} overrides={} gem={}",
-            a.id,
-            a.title,
-            a.scope,
-            keys.join(","),
-            over.join(","),
-            a.gem
-        );
-        v.push(Item::new(
-            "ui-action",
-            a.id.as_str(),
-            format!("{} (action {})", a.title, a.id),
-            spec,
-        ));
-    }
-    for s in m.screens() {
-        v.push(Item::new(
-            "ui-screen",
-            s.id.clone(),
-            format!("{} (screen {})", s.title, s.id),
-            format!("screen {} title={} lens={}", s.id, s.title, s.lens),
-        ));
-    }
-    // a lens: its id with the ids of everything it registers
-    lenses.sort();
-    for id in lenses {
-        let mut parts: Vec<String> = m
-            .registry()
-            .iter()
-            .filter(|a| a.id.owner() == id)
-            .map(|a| format!("action:{}", a.id))
-            .collect();
-        parts.extend(
-            m.screens()
-                .iter()
-                .filter(|s| s.lens == id)
-                .map(|s| format!("screen:{}", s.id)),
-        );
-        parts.sort();
-        v.push(Item::new(
-            "ui-lens",
-            id.clone(),
-            format!("UI lens `{id}`"),
-            format!("lens {id} registers {}", parts.join(",")),
         ));
     }
 }
