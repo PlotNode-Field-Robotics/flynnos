@@ -83,7 +83,11 @@ fn marks_are_in_no_brief_count_change_or_ticket_read() {
     assert!(b["counts"].get("mark").is_none(), "{}", b["counts"]);
     assert_eq!(b["dangling_total"], 0);
     assert_eq!(b["counts"]["idea"], before["counts"]["idea"]);
-    assert!(!b.to_string().contains("MK-"), "{b}");
+    // (the model text names the kind, so look at the data, not the whole brief)
+    for k in ["changes", "counts", "dangling", "needs_flynn"] {
+        let t = b.get(k).map(|x| x.to_string()).unwrap_or_default();
+        assert!(!t.contains("MK-"), "{k}: {t}");
+    }
 
     // the whole change feed leaves them out; their own history is by id
     let h = call(&core, "history", json!({}));
