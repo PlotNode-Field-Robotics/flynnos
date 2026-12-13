@@ -2,11 +2,36 @@
   // Markdown text drawn as plain elements by lib/markdown.ts, for every page
   // that shows some (tickets, files, articles, help, status updates): no HTML is built from the text, and a link
   // is kept only when its address is http, https or one of our own pages.
-  import { blocks, type Span } from './markdown';
+  import { blocks, type Block, type Span } from './markdown';
 
-  let { source, anchor }: { source: string; /** Gives each heading the id `anchor` + its place, for links to it. */ anchor?: string } = $props();
+  let {
+    source,
+    anchor,
+    boxed = false,
+    dots = {},
+  }: {
+    source: string;
+    /** Gives each heading the id `anchor` + its place, for links to it. */
+    anchor?: string;
+    /** Draws each `##` part in a box of its own, with its `###` parts apart inside it (GEM, FT-706). */
+    boxed?: boolean;
+    /** A colour dot before the heading with this id. */
+    dots?: Record<string, string>;
+  } = $props();
   const idOf = (i: number) => (anchor === undefined ? undefined : `${anchor}${i}`);
   const list = $derived(blocks(source));
+
+  type Placed = { b: Block; i: number };
+  /** The blocks as boxes of parts. The first box and the first part of a box may have no heading. */
+  const boxes = $derived.by(() => {
+    const out: Placed[][][] = [[[]]];
+    list.forEach((b, i) => {
+      if (b.t === 'h' && b.level < 3) out.push([[]]);
+      else if (b.t === 'h') out.at(-1)!.push([]);
+      out.at(-1)!.at(-1)!.push({ b, i });
+    });
+    return out;
+  });
 
   /** A table cell with a sentence in it, which needs room to read. */
   const isLong = (cell: Span[]) => cell.reduce((n, s) => n + (s.t === 'br' ? 0 : s.text.length), 0) > 40;
@@ -23,33 +48,54 @@
   {/each}
 {/snippet}
 
+{#snippet block(b: Block, i: number)}
+  {#if b.t === 'h'}
+    {@const dot = dots[`${anchor}${i}`]}
+    {#if b.level === 1}<h2 id={idOf(i)}>{@render spans(b.spans)}</h2>
+    {:else if b.level === 2}<h3 id={idOf(i)}>{@render spans(b.spans)}</h3>
+    {:else}<h4 id={idOf(i)}>{#if dot}<i class="dot" data-tone={dot} aria-hidden="true"></i>{/if}{@render spans(b.spans)}</h4>{/if}
+  {:else if b.t === 'p'}<p>{@render spans(b.spans)}</p>
+  {:else if b.t === 'ul'}<ul>{#each b.items as it, j (j)}<li>{@render spans(it)}</li>{/each}</ul>
+  {:else if b.t === 'ol'}<ol>{#each b.items as it, j (j)}<li>{@render spans(it)}</li>{/each}</ol>
+  {:else if b.t === 'quote'}<blockquote>{@render spans(b.spans)}</blockquote>
+  {:else if b.t === 'table'}
+    <!-- a wide table scrolls inside its own box; the box takes the keyboard so arrow keys can scroll it -->
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+    <div class="tablebox" role="region" aria-label="Table" tabindex="0">
+      <table>
+        <thead>
+          <tr>{#each b.head as c, j (j)}<th scope="col" data-align={b.align[j]}>{@render spans(c)}</th>{/each}</tr>
+        </thead>
+        <tbody>
+          {#each b.rows as r, k (k)}
+            <tr>{#each r as c, j (j)}<td data-align={b.align[j]} class:long={isLong(c)}>{@render spans(c)}</td>{/each}</tr>
+          {/each}
+        </tbody>
+      </table>
+    </div>
+  {:else}<pre>{b.text}</pre>{/if}
+{/snippet}
+
 <div class="md">
-  {#each list as b, i (i)}
-    {#if b.t === 'h'}
-      {#if b.level === 1}<h2 id={idOf(i)}>{@render spans(b.spans)}</h2>
-      {:else if b.level === 2}<h3 id={idOf(i)}>{@render spans(b.spans)}</h3>
-      {:else}<h4 id={idOf(i)}>{@render spans(b.spans)}</h4>{/if}
-    {:else if b.t === 'p'}<p>{@render spans(b.spans)}</p>
-    {:else if b.t === 'ul'}<ul>{#each b.items as it, j (j)}<li>{@render spans(it)}</li>{/each}</ul>
-    {:else if b.t === 'ol'}<ol>{#each b.items as it, j (j)}<li>{@render spans(it)}</li>{/each}</ol>
-    {:else if b.t === 'quote'}<blockquote>{@render spans(b.spans)}</blockquote>
-    {:else if b.t === 'table'}
-      <!-- a wide table scrolls inside its own box; the box takes the keyboard so arrow keys can scroll it -->
-      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-      <div class="tablebox" role="region" aria-label="Table" tabindex="0">
-        <table>
-          <thead>
-            <tr>{#each b.head as c, j (j)}<th scope="col" data-align={b.align[j]}>{@render spans(c)}</th>{/each}</tr>
-          </thead>
-          <tbody>
-            {#each b.rows as r, k (k)}
-              <tr>{#each r as c, j (j)}<td data-align={b.align[j]} class:long={isLong(c)}>{@render spans(c)}</td>{/each}</tr>
-            {/each}
-          </tbody>
-        </table>
-      </div>
-    {:else}<pre>{b.text}</pre>{/if}
-  {/each}
+  {#if boxed}
+    {#each boxes as parts, n (n)}
+      {@const head = n > 0 ? parts[0]![0] : undefined}
+      {@const rest = parts[0]!.slice(head ? 1 : 0)}
+      {#if head}
+        <section class="box">
+          {@render block(head.b, head.i)}
+          {#if rest.length > 0}<div class="part">{#each rest as p (p.i)}{@render block(p.b, p.i)}{/each}</div>{/if}
+          {#each parts.slice(1) as part (part[0]!.i)}
+            <div class="part">{#each part as p (p.i)}{@render block(p.b, p.i)}{/each}</div>
+          {/each}
+        </section>
+      {:else}
+        {#each parts as part, k (k)}{#each part as p (p.i)}{@render block(p.b, p.i)}{/each}{/each}
+      {/if}
+    {/each}
+  {:else}
+    {#each list as b, i (i)}{@render block(b, i)}{/each}
+  {/if}
 </div>
 
 <style>
@@ -103,6 +149,63 @@
     padding: 0 var(--sp-1);
     border-radius: 4px;
     background: var(--ink-3);
+  }
+
+  .box {
+    margin: var(--sp-5) 0;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-s);
+    background: color-mix(in srgb, var(--ink-3) 45%, transparent);
+  }
+
+  .box > :global(:is(h2, h3)) {
+    margin: 0;
+    padding: var(--sp-3) var(--sp-4);
+    border-bottom: 1px solid color-mix(in srgb, var(--live) 40%, transparent);
+    border-radius: calc(var(--radius-s) - 1px) calc(var(--radius-s) - 1px) 0 0;
+    background: var(--live-soft);
+    box-shadow: inset 4px 0 0 var(--live);
+    color: var(--live);
+    font-size: 1.35em;
+    line-height: 1.3;
+  }
+
+  .part {
+    padding: var(--sp-4) var(--sp-4) var(--sp-1);
+  }
+
+  .part + .part {
+    border-top: 1px solid var(--line-strong);
+  }
+
+  .part > :global(h4) {
+    margin-top: 0;
+    font-size: 1.1em;
+  }
+
+  .dot {
+    display: inline-block;
+    width: 11px;
+    height: 11px;
+    margin-right: var(--sp-2);
+    border-radius: 50%;
+    background: var(--text-faint);
+  }
+
+  .dot[data-tone='todo'] {
+    background: var(--todo);
+  }
+
+  .dot[data-tone='active'] {
+    background: var(--doing);
+  }
+
+  .dot[data-tone='waiting'] {
+    background: var(--needs);
+  }
+
+  .dot[data-tone='done'] {
+    background: var(--up);
   }
 
   .tablebox {

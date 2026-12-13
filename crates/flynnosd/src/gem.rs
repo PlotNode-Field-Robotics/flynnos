@@ -272,7 +272,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     (
         "portal.extension_ids",
-        "list of up to 4 Chrome extension ids (32 letters a to p), default none: the extensions that may open the authorize page and get a 15-minute scoped token after a passkey tap; none = no extension can connect",
+        "list of up to 4 Chrome extension ids (32 letters a to p), default none: the extensions that may open the authorize page and get a 30-minute scoped token after a passkey tap; none = no extension can connect",
     ),
     (
         "ssh.source_address",
