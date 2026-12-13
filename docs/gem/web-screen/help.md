@@ -16,7 +16,10 @@ GEM is the manual for FlynnOS, read here in the Portal. Open it when you want to
 - **Open a section.** The list has four: Portal screens, Records, Terminal and For agents. Each shows its number of pages. Press the arrow to open or close it. Big sections hold smaller groups that fold the same way.
 - **See where you are.** Opening a page opens its section. That section is lit, and its name stays at the top while the list scrolls.
 - **Collapse all** closes everything except the section you are in. This device remembers what you leave open.
-- **Find a page.** Type in the box above the list. It looks at names and summaries, not yet inside the pages. Sections with a match open by themselves. Clear the box and the list is as it was.
+- **Find a page.** Type in the box above the list. It looks at names, summaries and all the text inside the pages.
+  - Every word you type has to be in the page. A few words also find another word for the same thing: `passkey` finds Face ID.
+  - Under a match you see the line it was found in. Press it and the page opens at that line, marked.
+  - Sections with a match open by themselves, the best match first. Clear the box and the list is as it was.
 - **Jump inside a page** with On this page. On a computer it is on the right, and the button beside the title hides it. In a narrow window or on a phone it folds out above the text.
 - **Change the list's width.** Drag the line beside it, or use the arrow keys on it. Double-click puts it back.
 
@@ -31,6 +34,7 @@ Open Records, then Bug, then press `waiting` under On this page. The address `/h
 ## When something goes wrong
 
 - **Offline:** the pages come from the server and are not kept on this device. The screen says they are not available and shows Try again.
+- **Only names were searched:** the server could not look inside the pages just now. Names and summaries still work.
 - **No such page:** the address names a page this server does not have. Pick one from the list.
 
 ## See also

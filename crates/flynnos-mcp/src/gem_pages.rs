@@ -116,6 +116,11 @@ static ALL: LazyLock<Vec<Page>> = LazyLock::new(|| {
     v
 });
 
+/// Every page and section.
+pub(crate) fn all() -> &'static [Page] {
+    &ALL
+}
+
 /// `get @gem`: every page's and section's kind, slug, id and summary, and the
 /// counts. A section says which page it is `part_of`.
 pub fn index() -> Value {

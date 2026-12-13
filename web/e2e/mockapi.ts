@@ -58,6 +58,7 @@ export interface MockState {
   githubStatus: number;
   /** The help pages GET /gem lists and GET /gem/<kind>/<name> reads (synthetic). */
   gem: { kind: string; slug: string; id: string; summary: string; stub: boolean; body: string; part_of?: string; sections?: { page: string; title: string }[] }[];
+  gemSearchFails: boolean;
   /** What /api/v1/home answers (synthetic data). */
   home: HomeMock;
   /** What GET /work answers: the body, or `fail` for a 500 (synthetic data). */
@@ -589,7 +590,7 @@ export function newState(over: Partial<MockState> = {}): MockState {
         id: 'demo_thing',
         summary: 'A synthetic record',
         stub: false,
-        body: `# demo_thing\n\nA record.\n\n## Fields\n\n${'Some words.\n\n'.repeat(40)}## Statuses\n\n### ready\n\nIt is ready.\n\n### gone\n\nIt is gone.\n\n${'More words.\n\n'.repeat(60)}`,
+        body: `# demo_thing\n\nA record.\n\n## Fields\n\n${'Some words.\n\n'.repeat(40)}## Statuses\n\n### ready\n\nIt is ready.\n\n### gone\n\nIt is gone.\n\n${'More words.\n\n'.repeat(20)}Keep the **brass** lantern [here](../web-screen/demo-screen.md).\n\n${'More words.\n\n'.repeat(60)}`,
         sections: [
           { page: 'status/demo_thing.ready', title: 'ready' },
           { page: 'status/demo_thing.gone', title: 'gone' },
@@ -599,6 +600,7 @@ export function newState(over: Partial<MockState> = {}): MockState {
       { kind: 'status', slug: 'demo_thing.gone', id: 'demo_thing.gone', summary: 'It is gone.', stub: false, part_of: 'item-kind/demo_thing', body: '### gone\n\nIt is gone.\n' },
       { kind: 'item-kind', slug: 'demo_blank', id: 'demo_blank', summary: 'item kind `demo_blank`', stub: true, body: '# demo_blank\n\nTODO: write\n' },
     ],
+    gemSearchFails: false,
     home: newHome(),
     work: { fail: false, body: newWork() },
     loops: newLoops(),
@@ -1316,6 +1318,17 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
 
     if (req.method() === 'GET' && path.startsWith('/gem/')) {
       if (await deny()) return;
+      if (path === '/gem/search') {
+        // the real one is crates/flynnos-mcp/src/gem_search.rs
+        if (state.gemSearchFails) return json(route, 503, { error: 'unavailable' });
+        const q = (new URL(req.url()).searchParams.get('q') ?? '').toLowerCase();
+        const pages = state.gem.flatMap((g) => {
+          if (`${g.id} ${g.summary}`.toLowerCase().includes(q)) return [{ kind: g.kind, slug: g.slug, rank: 1 }];
+          const line = g.part_of || g.stub ? undefined : g.body.split('\n').find((l) => l.toLowerCase().includes(q));
+          return line ? [{ kind: g.kind, slug: g.slug, rank: 2, line: line.replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/[*`#]/g, '').trim() }] : [];
+        });
+        return json(route, 200, { count: pages.length, pages });
+      }
       const [kind, slug] = path.slice('/gem/'.length).split('/');
       const found = state.gem.find((g) => g.kind === kind && g.slug === slug);
       return found ? json(route, 200, { ...found, truncated: false }) : json(route, 404, { error: 'not_found' });

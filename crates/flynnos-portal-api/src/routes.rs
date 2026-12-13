@@ -440,6 +440,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/github", any(crate::github::github))
         // the help pages: same gate, read only, compiled in
         .route("/api/v1/gem", any(crate::gem::list))
+        .route("/api/v1/gem/search", any(crate::gem::search))
         .route("/api/v1/gem/{kind}/{name}", any(crate::gem::page))
         // the item page (stage 5): one item, same gate, read only
         .route("/api/v1/items/{id}", any(crate::item::item))
