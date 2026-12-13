@@ -184,6 +184,8 @@
     document.addEventListener('pointerdown', down, true);
     addEventListener('resize', reposition);
     addEventListener('scroll', scrolled, true);
+    // words may already be selected when the layer arrives (the marks answered after the selection was made)
+    changed();
     return () => {
       document.removeEventListener('selectionchange', changed);
       document.removeEventListener('keydown', keydown);

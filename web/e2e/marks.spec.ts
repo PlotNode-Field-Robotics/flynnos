@@ -38,7 +38,10 @@ const DEMO = {
 async function open(page: Page, seed: (s: MockState) => void = () => undefined, over: Partial<MockState> = {}) {
   const base = newState();
   seed(base);
-  return openShell(page, '/help?p=item-kind/demo_marks', { gem: [...base.gem, DEMO], marks: base.marks, ...over });
+  const shell = await openShell(page, '/help?p=item-kind/demo_marks', { gem: [...base.gem, DEMO], marks: base.marks, ...over });
+  // the marks are read once the page is up: wait for the star that says so
+  if (over.marks?.on !== false) await expect(page.getByTestId('mark-star')).toBeVisible();
+  return shell;
 }
 
 /** Select words of the page text (they may cross code, bold, a link or a cell), as a keyboard or a drag would. */
@@ -190,7 +193,7 @@ test('words that moved are found again, words that are gone need a look, and Pla
     markRow(st, { target: TARGET, style: 'yellow', quote: 'brass lantern', before: 'an old line about ', after: ' that was cut', section: 'Gone' });
     markRow(st, { target: TARGET, style: 'green', quote: 'words that were cut', before: 'a line that ', after: ' from the page' });
   });
-  await expect(body(page).locator('.mk.y')).toHaveText('brass lantern');
+  await expect.poll(() => body(page).locator('.mk.y').allTextContents().then((t) => t.join(''))).toBe('brass lantern');
   await expect(body(page).locator('.mk.g')).toHaveCount(0);
   const panel = await notes(page);
   const lost = panel.getByTestId('mark-lost');
@@ -333,8 +336,8 @@ test('the star marks a page as a favourite, and the front page lists it', async 
   await expect.poll(() => stored(s)).toEqual(['star:']);
   await page.goto('/help');
   const favs = page.getByTestId('gem-favs');
-  await expect(favs.getByRole('link', { name: /demo_marks/ })).toBeVisible();
-  await favs.getByRole('link', { name: /demo_marks/ }).click();
+  await expect(favs.getByRole('link', { name: /Demo marks/ })).toBeVisible();
+  await favs.getByRole('link', { name: /Demo marks/ }).click();
   await expect(star).toHaveAttribute('aria-pressed', 'true');
 });
 
@@ -351,7 +354,7 @@ test('with no favourites the front page has no Favourites; two stars from two de
   await star.click();
   await expect.poll(() => s.marks.list.length).toBe(0);
   await page.goto('/help');
-  await expect(page.getByTestId('gem-front')).toBeVisible();
+  await expect(page.getByRole('navigation', { name: 'GEM pages' })).toBeVisible();
   await expect(page.getByTestId('gem-favs')).toHaveCount(0);
 });
 

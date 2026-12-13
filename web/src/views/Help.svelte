@@ -440,6 +440,19 @@
   <MarkNotes {sheet} target={t} all={mine} cards={seen.cards} lost={seen.lost} {editing} onedit={(id) => (editing = id)} onshow={(id) => void showMark(id)} onplace={pickAgain} />
 {/snippet}
 
+{#snippet starred_pages()}
+  {#if favs.length > 0}
+    <section class="favs" aria-labelledby="gem-favs" data-testid="gem-favs">
+      <h2 id="gem-favs">Favourites</h2>
+      <ul>
+        {#each favs as r (`${r.kind}/${r.slug}`)}
+          <li><a href={`/help?p=${r.kind}/${r.slug}`}><Icon name="star" />{titleOf(r)}</a></li>
+        {/each}
+      </ul>
+    </section>
+  {/if}
+{/snippet}
+
 {#snippet recents()}
   {#if lately.length > 0}
     <section class="lately" aria-labelledby="gem-lately">
@@ -496,7 +509,7 @@
           <button type="button" class="again" onclick={() => void loadList()}>Try again</button>
         {:else}
           {#if filtering && asked?.pages === null}<p class="quiet">Only names were searched: the text is not available right now.</p>{/if}
-          {#if !split && !filtering}{@render recents()}{/if}
+          {#if !split && !filtering}{@render starred_pages()}{@render recents()}{/if}
           {#each tree as s (s.key)}
             <section class:apart={s.key === 'agents'} data-section={s.key}>
               <h2 class="fold" class:here={here.includes(s.key)}>
@@ -656,16 +669,7 @@
                   {/if}
                 </section>
               {:else}
-                {#if favs.length > 0}
-                  <section class="favs" aria-labelledby="gem-favs" data-testid="gem-favs">
-                    <h2 id="gem-favs">Favourites</h2>
-                    <ul>
-                      {#each favs as r (`${r.kind}/${r.slug}`)}
-                        <li><a href={`/help?p=${r.kind}/${r.slug}`}><Icon name="star" />{titleOf(r)}</a></li>
-                      {/each}
-                    </ul>
-                  </section>
-                {/if}
+                {@render starred_pages()}
                 {#if tree.length > 0}
                   <h2>Sections</h2>
                   <div class="cards">
