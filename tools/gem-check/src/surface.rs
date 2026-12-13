@@ -18,7 +18,7 @@ pub struct Item {
 }
 
 impl Item {
-    fn new(
+    pub(crate) fn new(
         kind: &'static str,
         id: impl Into<String>,
         summary: impl Into<String>,
@@ -54,23 +54,7 @@ fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// A file-name-safe form of an id: `@system` is `system`, `[]` is dropped,
-/// anything else outside `A-Za-z0-9._-` becomes `_`.
-pub fn slug(id: &str) -> String {
-    let s: String = id
-        .replace("[]", "")
-        .chars()
-        .filter(|c| *c != '@')
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    s.trim_start_matches('_').to_string()
-}
+pub use flynnos_gem_pages::section::slug;
 
 /// Every registered thing, sorted by key. Panics on a clash of two items on
 /// one page path, compared case-insensitively (an id scheme bug, found the

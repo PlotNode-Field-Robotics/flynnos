@@ -1,6 +1,8 @@
 //! Every page of `docs/gem` as `(kind, slug, text)`, sorted by kind then slug,
 //! embedded when this crate is built. The list comes from `build.rs`.
 
+pub mod section;
+
 include!(concat!(env!("OUT_DIR"), "/gem_files.rs"));
 
 #[cfg(test)]

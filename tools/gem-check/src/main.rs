@@ -1,6 +1,7 @@
 //! `gem-check`: see `docs/gem/README.md`.
 
-use gem_check::{DIR, audit, base_page, check_pr, read_base, seed, stamp, surface};
+use gem_check::pages::Tree;
+use gem_check::{DIR, audit, check_pr, layout, read_base, seed, stamp, surface};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -13,7 +14,8 @@ commands:
   audit [--summary FILE]
                      everything: missing, stale and orphan pages and the stub count.
                      Writes the Markdown report to FILE too. Exits 1 on any finding.
-  list               every registered thing and its page path
+  list               every registered thing, its page path, and the page it is a
+                     section of
   seed               write a stub page for every thing that has none
   --stamp KEY        after editing the page for KEY (`kind/id`, or a unique id),
                      rewrite its spec_hash. Refuses a stub and text equal to --base's;
@@ -56,8 +58,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             };
             println!(
                 "gem-check pr: {} of {} things added or changed since {base}{mode}",
-                r.touched,
-                items.len()
+                r.touched, r.checked
             );
             for n in &r.notes {
                 println!("  NOTE {n}");
@@ -86,7 +87,10 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         }
         "list" => {
             for it in &items {
-                println!("{}\t{}", it.key(), it.path());
+                match layout::home(it) {
+                    None => println!("{}\t{}", it.key(), it.path()),
+                    Some((k, id)) => println!("{}\t{}\tsection of {k}/{id}", it.key(), it.path()),
+                }
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -97,8 +101,10 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         }
         "--stamp" => {
             let key = args.get(1).ok_or("--stamp needs KEY")?;
+            let hosts = layout::hosts();
             let hits: Vec<_> = items
                 .iter()
+                .chain(&hosts)
                 .filter(|i| i.key() == *key || i.id == *key)
                 .collect();
             let it = match hits.as_slice() {
@@ -113,11 +119,11 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                     return Err(format!("{key} is ambiguous: {}", keys.join(", ")));
                 }
             };
-            let basepage = base_page(&root, &base, &it.path());
+            let old = Tree::new(&read_base(&root, &base)?.pages);
             let rel = stamp(
                 &root,
                 it,
-                basepage.as_deref(),
+                old.page(it),
                 opt(args, "--text-unchanged").as_deref(),
             )?;
             println!("stamped {rel}");
@@ -126,8 +132,8 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         "--stamp-kind" => {
             let kind = args.get(1).ok_or("--stamp-kind needs KIND")?;
             let reason = opt(args, "--text-unchanged");
-            let lookup = |rel: &str| base_page(&root, &base, rel);
-            let done = gem_check::stamp_stale(&root, &items, kind, &lookup, reason.as_deref())?;
+            let old = read_base(&root, &base)?;
+            let done = gem_check::stamp_stale(&root, &items, kind, &old, reason.as_deref())?;
             for rel in &done {
                 println!("stamped {rel}");
             }
