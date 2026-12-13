@@ -100,12 +100,12 @@ Use: `flynnos gem [NAME [PART]] | gem find WORDS | gem list [SECTION]`
 Reads this manual in the terminal, like the old man pages. It shows the same pages as the Portal, taken from the program itself, so it works with no network, no service and no `flynnos.toml`. On ARCADE the short name `gem` does the same: a link named `gem` that points at `flynnos`.
 
 - `flynnos gem` shows the front page, with the four sections and how many pages each holds.
-- `flynnos gem NAME` shows one page. The name can be the page name, such as `bug`, or an older name, such as `status/bug.fixing`, a setting such as `flynnosd.ha_read`, or a command such as `flynnosd owner show`. A name that fits more than one page lists them and exits 1. A name that fits none suggests the closest ones and exits 1.
+- `flynnos gem NAME` shows one page. The name can be the page name, such as `bug`, or an older name, such as `status/bug.fixing`, a setting such as `flynnosd.ha_read`, or a command such as `flynnosd owner show`. A name that fits more than one page lists them and exits 1. A name that fits none suggests the closest ones and exits 1. When a name or a part matched only loosely, one line on the error output says which page or part is shown.
 - `flynnos gem NAME PART` opens the page at one part of it, for example `flynnos gem bug fixing`.
 - `flynnos gem find WORDS` searches every page. For each hit it shows the page, the part and the line found.
 - `flynnos gem list SECTION` lists the pages of one section: `screens`, `records`, `terminal` or `agents`. Without a section it lists them all.
 
-On a terminal the page is shown with `less`, started with fixed options and no shell: `q` quits, `/` searches. If `less` is not there, or the output is a pipe or a file, the page is printed as plain text with no colour and no escape codes. Colour is used only on a terminal, and `NO_COLOR` and `TERM=dumb` turn it off. The text is at most 80 columns wide, or the width of a narrower terminal. Code lines are never wrapped or cut, so they can be copied. `$PAGER` is not used.
+On a terminal the page is shown with `less`, which takes over the terminal and is started with fixed options and no shell: `q` quits, `/` searches. If `less` is not there, is not GNU `less`, or the output is a pipe or a file, the page is printed as plain text with no colour and no escape codes. Colour is used only on a terminal, and `NO_COLOR` and `TERM=dumb` turn it off. The text is at most 80 columns wide, or the width of a narrower terminal. Code lines are never wrapped or cut, so they can be copied. `$PAGER` is not used.
 
 On a Mac the name `gem` already belongs to Ruby, so there is no link. From the Mac use `ssh -t arcade gem bug`.
 

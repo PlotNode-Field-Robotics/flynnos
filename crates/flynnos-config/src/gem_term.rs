@@ -159,6 +159,9 @@ pub struct Doc {
     pub start: usize,
     /// What the pager's last line calls it.
     pub name: String,
+    /// One short line for the reader when a name or part matched only loosely
+    /// (said on stderr, so the text itself is unchanged).
+    pub note: Option<String>,
 }
 
 const RESET: &str = "\x1b[0m";
@@ -327,6 +330,18 @@ pub fn lookup(name: &str) -> Vec<&'static Page> {
         .find(|hit| !hit.is_empty())
         .map(one_per_page)
         .unwrap_or_default()
+}
+
+/// Whether `name` is the page's own name (or `kind/name`), not a looser match.
+fn named_exactly(p: &Page, name: &str) -> bool {
+    let name = name.strip_prefix("@gem/").unwrap_or(name);
+    let n = norm(name);
+    let own = |x: &str| norm(x) == n;
+    own(&p.slug)
+        || own(&p.id)
+        || norm(p.id.trim_start_matches('@')) == n.trim_start_matches('@')
+        || own(&format!("{}/{}", p.kind, p.slug))
+        || own(&format!("{}/{}", p.kind, p.id))
 }
 
 /// A page and a section of that same page are one answer: the page. Sections
@@ -515,6 +530,7 @@ fn show(thing: &'static Page, part: Option<&Anchor>, width: usize) -> Doc {
         lines: drawn.lines,
         start,
         name: home.id.clone(),
+        note: None,
     }
 }
 
@@ -608,6 +624,7 @@ fn front_page(t: &Term) -> Doc {
         lines,
         start: 0,
         name: "gem".into(),
+        note: None,
     }
 }
 
@@ -729,6 +746,7 @@ fn list(args: &[String], t: &Term) -> Result<Doc, Failure> {
         lines,
         start: 0,
         name: "list".into(),
+        note: None,
     })
 }
 
@@ -852,6 +870,7 @@ fn find(words: &[String], t: &Term) -> Result<Doc, Failure> {
         lines,
         start: 0,
         name: format!("find {query}"),
+        note: None,
     })
 }
 
@@ -955,7 +974,25 @@ fn resolve(args: &[String], width: usize, prog: &str) -> Result<Doc, Failure> {
         }
         match ok.as_slice() {
             [] => {}
-            [(p, a)] => return Ok(show(p, a.as_ref(), width)),
+            [(p, a)] => {
+                let mut doc = show(p, a.as_ref(), width);
+                let mut bits = Vec::new();
+                if !named_exactly(p, &name) {
+                    let h = home_of(p);
+                    bits.push(format!(
+                        "showing {}({}) for \"{name}\"",
+                        h.id,
+                        section_name(&h.kind)
+                    ));
+                }
+                if let Some(a) = a
+                    && norm_title(&a.title) != norm_title(&part)
+                {
+                    bits.push(format!("part \"{}\" for \"{part}\"", a.title));
+                }
+                doc.note = (!bits.is_empty()).then(|| bits.join("; "));
+                return Ok(doc);
+            }
             many => {
                 // the same page asked for twice (by itself and as a part of itself) is one
                 let mut homes: Vec<&'static Page> = many.iter().map(|(p, _)| *p).collect();
@@ -1011,6 +1048,7 @@ pub fn execute(args: &[String], t: &Term) -> Result<Doc, Failure> {
                 lines,
                 start: 0,
                 name: "help".into(),
+                note: None,
             })
         }
         [a, ..] if a.starts_with('-') => fail(
@@ -1064,10 +1102,66 @@ pub fn less_args(doc: &Doc) -> Vec<String> {
     a
 }
 
-/// Shows the text in `less` (hardened: no shell, no editor, no pipes, no
-/// preprocessor). `Err` when less cannot be started, so the caller prints.
-fn page_with_less(less: &Path, text: &str, doc: &Doc) -> std::io::Result<()> {
-    let mut child = std::process::Command::new(less)
+/// Whether this `less` is one we know the options of: GNU less (and the one
+/// macOS ships) says `less NNN` for `--version`; a busybox or other pager that
+/// would refuse the options does not, and the page is printed instead.
+fn is_known_less(less: &Path) -> bool {
+    std::process::Command::new(less)
+        .arg("--version")
+        .env("LESSSECURE", "1")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|o| o.status.success() && version_is_less(&String::from_utf8_lossy(&o.stdout)))
+}
+
+fn version_is_less(out: &str) -> bool {
+    out.starts_with("less ")
+}
+
+/// The text in a private file that is already unlinked: created new (never
+/// followed through a link), mode 0600, rewound, ready to be less's input.
+fn private_text(text: &str) -> std::io::Result<std::fs::File> {
+    use std::io::Seek;
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = std::env::temp_dir();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let mut last = None;
+    for n in 0..20u32 {
+        let path = dir.join(format!("gem-{}-{nanos}-{n}", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(mut f) => {
+                let _ = std::fs::remove_file(&path);
+                f.write_all(text.as_bytes())?;
+                f.rewind()?;
+                return Ok(f);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("no private file")))
+}
+
+/// Hands the terminal to `less` by replacing this process with it (hardened: no
+/// shell, no editor, no pipes, no preprocessor). Replacing, not waiting, means
+/// Ctrl-C and a closed terminal reach less alone and the shell and less never
+/// fight over the terminal. It only returns when less could not be started.
+fn exec_less(less: &Path, text: &str, doc: &Doc) -> std::io::Error {
+    use std::os::unix::process::CommandExt;
+    let input = match private_text(text) {
+        Ok(f) => f,
+        Err(e) => return e,
+    };
+    std::process::Command::new(less)
         .args(less_args(doc))
         // LESSSECURE: no shell escapes, no editor, no `|`, no log files
         .env("LESSSECURE", "1")
@@ -1077,13 +1171,8 @@ fn page_with_less(less: &Path, text: &str, doc: &Doc) -> std::io::Result<()> {
         .env_remove("LESSEDIT")
         .env_remove("LESSKEY")
         .env_remove("LESSKEYIN")
-        .stdin(std::process::Stdio::piped())
-        .spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        // the reader may quit before the end: that is not an error
-        let _ = stdin.write_all(text.as_bytes());
-    }
-    child.wait().map(|_| ())
+        .stdin(std::process::Stdio::from(input))
+        .exec()
 }
 
 fn print_all(text: &str) -> std::io::Result<()> {
@@ -1100,9 +1189,10 @@ pub fn deliver(doc: &Doc, t: &Term) -> std::io::Result<()> {
     let text = doc.text(t.colour);
     if t.pager
         && let Some(less) = std::env::var("PATH").ok().and_then(|p| find_less(&p))
-        && page_with_less(&less, &text, doc).is_ok()
+        && is_known_less(&less)
     {
-        return Ok(());
+        // only returns when less could not be started: then the page is printed
+        let _ = exec_less(&less, &text, doc);
     }
     print_all(&text)
 }
@@ -1111,13 +1201,18 @@ pub fn deliver(doc: &Doc, t: &Term) -> std::io::Result<()> {
 pub fn run(args: &[String]) -> u8 {
     let t = Term::detect();
     match execute(args, &t) {
-        Ok(doc) => match deliver(&doc, &t) {
-            Ok(()) => 0,
-            Err(e) => {
-                eprintln!("{}: {e}", t.prog);
-                1
+        Ok(doc) => {
+            if let Some(n) = &doc.note {
+                eprintln!("{}: {}", t.prog, clean(n));
             }
-        },
+            match deliver(&doc, &t) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("{}: {e}", t.prog);
+                    1
+                }
+            }
+        }
         Err(f) => {
             let who = if t.prog == "gem" {
                 "gem"
@@ -1223,6 +1318,7 @@ mod tests {
             lines: Vec::new(),
             start: 41,
             name: "a.b?c:d%e\\f".into(),
+            note: None,
         };
         let args = less_args(&doc);
         assert_eq!(&args[..4], ["-F", "-R", "-X", "-i"]);
@@ -1231,6 +1327,56 @@ mod tests {
         assert_eq!(args.last().unwrap(), "+42g");
         let top = less_args(&Doc { start: 0, ..doc });
         assert!(top.iter().all(|a| !a.starts_with('+')));
+    }
+
+    #[test]
+    fn only_a_pager_that_says_less_is_used() {
+        assert!(version_is_less(
+            "less 668 (PCRE2 regular expressions)\nCopyright"
+        ));
+        assert!(version_is_less("less 487 (POSIX regular expressions)"));
+        assert!(!version_is_less("Usage: less [-E] [FILE...]"));
+        assert!(!version_is_less(""));
+    }
+
+    #[test]
+    fn the_text_goes_to_a_private_file_that_is_already_gone() {
+        use std::io::Read;
+        use std::os::unix::fs::MetadataExt;
+        let mut f = private_text("page text\n").unwrap();
+        let meta = f.metadata().unwrap();
+        assert_eq!(meta.mode() & 0o777, 0o600);
+        assert_eq!(meta.nlink(), 0, "unlinked");
+        let mut got = String::new();
+        f.read_to_string(&mut got).unwrap();
+        assert_eq!(got, "page text\n");
+    }
+
+    #[test]
+    fn a_loose_name_is_said_and_an_exact_one_is_not() {
+        let t = Term::plain(80, "gem");
+        assert!(execute(&["bug".into()], &t).unwrap().note.is_none());
+        assert!(execute(&["BUG".into()], &t).unwrap().note.is_none());
+        assert!(
+            execute(&["status/bug.fixing".into()], &t)
+                .unwrap()
+                .note
+                .is_none()
+        );
+        assert!(
+            execute(&["bug".into(), "fixing".into()], &t)
+                .unwrap()
+                .note
+                .is_none()
+        );
+        let n = execute(&["bug".into(), "fixin".into()], &t)
+            .unwrap()
+            .note
+            .unwrap();
+        assert!(n.contains("part \"fixing\" for \"fixin\""), "{n}");
+        // the letters alone find a status, and it is said which one
+        let n = execute(&["bugfixing".into()], &t).unwrap().note.unwrap();
+        assert!(n.contains("showing bug(records) for \"bugfixing\""), "{n}");
     }
 
     #[test]
