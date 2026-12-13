@@ -127,7 +127,10 @@ fn no_markdown_signs_or_markers_are_left_outside_code() {
             "{kind}/{slug}: a control character"
         );
         assert!(
-            !text.contains("spec_hash"),
+            !text.contains(
+                "
+id: "
+            ) && !text.starts_with("---"),
             "{kind}/{slug}: front matter shows"
         );
     }

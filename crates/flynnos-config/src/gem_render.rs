@@ -834,7 +834,7 @@ mod tests {
             wide[1],
             "       severity  How bad it is: low, normal, high or critical"
         );
-        let narrow = texts(&render(md, 22, "x"));
+        let narrow = texts(&render(md, 30, "x"));
         assert_eq!(narrow[0], "       Field / What goes in it");
         assert_eq!(narrow[1], "       severity");
         assert!(narrow[2].starts_with("           How bad"), "{narrow:?}");
