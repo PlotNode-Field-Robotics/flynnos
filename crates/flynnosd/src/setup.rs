@@ -88,6 +88,8 @@ where
              hostname: \"{host}\"\n\
              manage_etc_hosts: true\n\
              ssh_pwauth: false\n\
+             # Raspberry Pi OS's own switch for SSH\n\
+             enable_ssh: true\n\
              users:\n\
              \x20 - name: claude\n\
              \x20   shell: /bin/bash\n\
