@@ -2,7 +2,7 @@
 id: home_assistant
 kind: mcp-tool
 summary: Do anything in Home Assistant, from any chat
-spec_hash: f7590c162ce10bd3
+spec_hash: c1d4fe5023d8a028
 ---
 
 # home_assistant

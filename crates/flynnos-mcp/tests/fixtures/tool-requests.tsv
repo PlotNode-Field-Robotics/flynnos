@@ -98,3 +98,6 @@ home_assistant	make an automation in Home Assistant
 home_assistant	add a card to the dashboard
 home_assistant	which sensors and switches are in the garage
 home_assistant	show the history of a sensor
+home_assistant	run the good night scene
+home_assistant	turn off the lights in the kitchen area
+home_assistant	why did this automation not run, look at its trace
