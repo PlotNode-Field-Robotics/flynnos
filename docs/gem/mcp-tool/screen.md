@@ -11,7 +11,7 @@ Writes: yes
 
 Shows the screen of a computer that a PiKVM is plugged into, and uses its mouse, keyboard, USB drive and power button. Nothing is installed on that computer: it sees a normal screen, keyboard and USB stick. So it also works for an installer, a recovery screen or a program without an API. Where SSH, the browser tools or an API exist, use those: they are faster and more exact.
 
-FlynnOS finds the PiKVM on its device list (its name, job or system says PiKVM) and reaches it over SSH. The program that does the work goes along with each call and leaves nothing there.
+FlynnOS finds the PiKVM on its device list (its name or system says PiKVM) and reaches it over SSH. The program that does the work goes along with each call and is not kept there; only an empty lock file stays in the PiKVM's memory until it restarts.
 
 ## Where it stops
 
@@ -28,7 +28,7 @@ FlynnOS finds the PiKVM on its device list (its name, job or system says PiKVM) 
 - `look`: a picture of the screen, of a part of it, or only its text.
 - `act`: does the `steps` in order and gives a picture of the end.
 - `drive`: puts an image in as a USB stick or CD, or takes it out.
-- `power`: presses a button of a PC that is wired to the PiKVM's power board.
+- `power`: presses a button of a PC that is wired to the PiKVM's power board. This has not been tried on a PC yet.
 - `status`: what the PiKVM's record says about it, whether there is a picture and USB, what is in the drive, the images it has, the power light, and which chat works the screen.
 
 The other arguments:
@@ -36,12 +36,12 @@ The other arguments:
 - `device`: the PiKVM, by name or id like `DV-3`, or the computer, if the PiKVM's notes name its id. Leave it out when there is only one PiKVM.
 - `steps`: the steps of `act`, up to 40, see below.
 - `step_pictures`: with `act`, also a smaller picture after every step, for up to 12 steps. This is the proof for a test run.
-- `picture`: the number of the picture the points belong to. Left out, it is the last one this chat got.
+- `picture`: the number of the picture the points belong to. Left out, it is the last one this chat got. A number from another chat does not work.
 - `part`: `[left, top, right, bottom]` in that picture: only this part comes back, in full sharpness.
 - `text`: the text instead of a picture. A full screen takes about 8 seconds. Dim text and icons are often read wrong.
-- `image`: the image for `drive`: one from `status`, or a full path on the PiKVM. [device_copy](../mcp-tool/device_copy.md) can put one there.
+- `image`: the image for `drive`, by its name from `status`. Only files in the PiKVM's images folder, `/var/lib/kvmd/msd`, can go in. That folder is read-only most of the time: `kvmd-helper-otgmsd-remount rw` on the PiKVM opens it, then [device_copy](../mcp-tool/device_copy.md) can put an image there.
 - `as`: `stick`, `cd` or `out`.
-- `writable`: the computer may write on the stick. Left out, it can't.
+- `writable`: the computer may write on the stick. Left out, it can't. The images folder has to be open for writing then, see `image`.
 - `replug`: allows the PiKVM to unplug and plug in its USB, see below.
 - `press`: `power`, `hold` (over five seconds, forces a PC off) or `reset`.
 - `why`: needed for `act`, `drive` and `power`, up to 200 characters. It is recorded.
@@ -66,7 +66,7 @@ When a text is not there, the act stops: the steps after it are not done, and th
 
 ## What comes back
 
-`look` and `act` give an image the chat sees directly, its number (`picture`) and its `size`. `act` also says `steps_done`, and `stopped` with the reason if it ended early. One act has about 40 seconds; then it stops and says so. `no_picture` means the computer is asleep or off: `keys shift` may wake it.
+`look` and `act` give an image the chat sees directly, its number (`picture`) and its `size`. `act` also says `steps_done`, and `stopped` with the reason if it ended early. One act has about 40 seconds; then it stops and says so. `no_picture` means the computer is asleep or off: `keys shift` may wake it. `careful` means a key or button may still be held down: look, and tell Flynn if it is. `step_pictures` says when some were left out because the answer got too big.
 
 Pictures are not stored. Every `act`, `drive` and `power` call is recorded before it is sent, with who and why; `record` is its number. Of typed, expected and waited-for text only the length is recorded.
 

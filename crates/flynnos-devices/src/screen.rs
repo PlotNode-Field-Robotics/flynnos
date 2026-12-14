@@ -155,6 +155,14 @@ impl Screens {
         }
     }
 
+    /// `chat` did not get to work after all: the screen is free again.
+    pub fn free(&self, device: &str, chat: &str) {
+        let mut s = self.lock();
+        if s.held.get(device).is_some_and(|h| h.chat == chat) {
+            s.held.remove(device);
+        }
+    }
+
     /// Who works the screen now, and why.
     pub fn busy(&self, device: &str, now_ms: i64) -> Option<String> {
         let s = self.lock();
@@ -162,20 +170,14 @@ impl Screens {
         Some(format!("{} ({}): {}", h.by, h.chat, h.why))
     }
 
-    /// Picture `no` of `device`, or the last one `chat` got of it.
+    /// Picture `no` of `device`, or the last one, of those `chat` got.
     pub fn view(&self, device: &str, chat: &str, no: Option<u64>) -> Option<View> {
         let s = self.lock();
         s.views
             .iter()
             .rev()
-            .find(|v| v.device == device && no.map_or(v.chat == chat, |n| v.no == n))
+            .find(|v| v.device == device && v.chat == chat && no.is_none_or(|n| v.no == n))
             .cloned()
-    }
-
-    /// The newest picture of `device`, whoever got it.
-    pub fn newest(&self, device: &str) -> Option<View> {
-        let s = self.lock();
-        s.views.iter().rev().find(|v| v.device == device).cloned()
     }
 
     /// Remember the picture the program's `head` describes.
@@ -211,6 +213,12 @@ impl Screens {
         }
         Some(v)
     }
+}
+
+/// Is `name` the name of an image, as `status` lists them: a path inside the
+/// images folder and nothing else? The program checks the file itself.
+pub fn is_image(name: &str) -> bool {
+    !name.chars().any(char::is_control) && name.split('/').all(|p| !matches!(p, "" | "." | ".."))
 }
 
 /// The steps of an act, ready to send.
@@ -285,6 +293,9 @@ fn key(name: &str) -> Option<String> {
 
 /// One chord, like `cmd+space`.
 fn chord(s: &str) -> Result<Vec<String>, String> {
+    if s.split('+').count() > 6 {
+        return Err("a keyboard holds at most 6 keys at once".into());
+    }
     s.split('+')
         .map(|k| {
             key(k).ok_or_else(|| {
@@ -536,7 +547,9 @@ mod tests {
         assert_eq!(p.for_mouse(0.0, 0.0).unwrap(), [16384, 8192]);
         assert!(p.no > v.no);
         assert_eq!(s.view("DV-3", "a", None), Some(p));
-        assert_eq!(s.view("DV-3", "b", Some(v.no)), Some(v));
+        assert_eq!(s.view("DV-3", "a", Some(v.no)), Some(v.clone()));
+        // a number of another chat's picture means nothing here
+        assert_eq!(s.view("DV-3", "b", Some(v.no)), None);
         assert_eq!(s.view("DV-3", "b", None), None);
         assert!(s.keep("DV-3", "a", &json!({"frame": [1, 1]}), 0).is_none());
     }
@@ -601,6 +614,7 @@ mod tests {
             ("click 900 5", "not on picture"),
             ("keys cmd+spcae", "no key \"spcae\""),
             ("scroll 1 2 sideways", "write scroll"),
+            ("keys a+b+c+d+e+f+g", "at most 6 keys"),
             ("wait 31", "at most 30"),
             ("wait", "write wait"),
             ("wait for", "write wait"),
@@ -632,6 +646,29 @@ mod tests {
         assert!(s.take("DV-3", "s-2", "phone", "me too", 219_000).is_err());
         assert!(s.busy("DV-3", 219_000).is_some());
         s.take("DV-3", "s-2", "phone", "me too", 221_000).unwrap();
+        s.free("DV-3", "s-1");
+        assert!(s.busy("DV-3", 221_000).is_some());
+        s.free("DV-3", "s-2");
+        assert!(s.busy("DV-3", 221_000).is_none());
+    }
+
+    #[test]
+    fn an_image_is_a_name_inside_the_folder() {
+        for good in ["a.iso", "linux/b.img", "..b.img", "with space.img"] {
+            assert!(is_image(good), "{good}");
+        }
+        for bad in [
+            "/etc/shadow",
+            "../x",
+            "a/../../x",
+            "a//b",
+            "./a",
+            "",
+            "a\nb",
+            "a/",
+        ] {
+            assert!(!is_image(bad), "{bad}");
+        }
     }
 
     #[test]
@@ -709,6 +746,7 @@ class FakeHands(Hands):
         self.keyboard = lambda m, k: ("keys", sorted(u.n for u in m), [u.n for u in k if u])
         self.mouse = lambda a, b, x, y, wx, wy: ("mouse", b, x, y, wx, wy)
         self.mods, self.held, self.at, self.buttons, self.moved, self.report = set(), [], (0, 0), 0, False, 7
+        self.keyed = False
     def out(self, dev, report):
         global sent
         sent = True
@@ -723,6 +761,7 @@ def run(steps, **more):
     global sent
     sent = False
     log.clear()
+    stuck.clear()
     known = {"frame": [1920, 1080], "screen": [0, 0, 1920, 1080]}
     return act({"steps": steps, "exact": False, "each": False, "known": known, **more})
 "#;
@@ -746,6 +785,8 @@ try:
     raise SystemExit("typed")
 except No as e:
     assert "é" in str(e) and not log
+    # the ledger gets no character of it
+    assert "é" not in e.record and "1 of the characters" in e.record
 # the screen has another size than in the picture
 try:
     run([["click", 5, 6, 1, 1]], exact=True, known={"frame": [800, 600], "screen": [0, 0, 800, 600]})
@@ -763,11 +804,11 @@ except No as e:
             r#"
 texts[:] = ["File  Edit\nSIGN in"]
 head, _ = run([["expect", "Sign In", None], ["type", "a"]])
-assert head["done"] == 2 and len(log) == 2
+assert head["done"] == 2 and [r for r in log if r[0] == "keys"] == log[:2]
 texts[:] = ["something else"]
 head, raw = run([["type", "b"], ["expect", "Sign in", [0, 0, 50, 50]], ["type", "a"]])
 assert head["done"] == 1 and "is not on the screen part" in head["stopped"] and raw == b"J", head
-assert not any("KeyA" in r[2] for r in log)
+assert not any("KeyA" in r[2] for r in log if r[0] == "keys")
 # it shows up, then it goes away
 texts[:] = ["", "", "Ready", "Loading", ""]
 head, _ = run([["for", 9, "ready", None], ["gone", 9, "loading", None], ["type", "a"]])
@@ -783,5 +824,160 @@ head, _ = run([["type", "a"], ["wait", 50], ["type", "b"]])
 assert head["done"] == 1 and "time of one call" in head["stopped"]
 "#
         ));
+    }
+
+    #[test]
+    fn letting_go_tries_both_and_says_what_failed() {
+        python(&format!(
+            "{FAKE}{}",
+            r#"
+head, _ = run([["click", 5, 6, 1, 1], ["keys", [["KeyA"]]]])
+assert not stuck
+class Bad(FakeHands):
+    def release(self):
+        self.out = lambda dev, r: self.last(dev, r)
+        super().release()
+    def last(self, dev, report):
+        log.append(("released", dev))
+        if dev in self.dead: raise No("gone")
+Hands = Bad
+for dead, says in (((MOUSE,), ["a mouse button"]), ((KEYBOARD,), ["a key"]),
+                   ((MOUSE, KEYBOARD), ["a key", "a mouse button"]), ((), [])):
+    Bad.dead = dead
+    head, _ = run([["click", 5, 6, 1, 1], ["keys", [["KeyA"]]]])
+    assert stuck == says, stuck
+    assert sorted(r[1] for r in log if r[0] == "released") == sorted([MOUSE, KEYBOARD]), log
+# a key whose own release failed is let go again
+class Up(FakeHands):
+    n = 0
+    def out(self, dev, report):
+        Up.n += 1
+        if Up.n == 2: raise No("gone")
+        super().out(dev, report)
+Hands = Up
+head, _ = run([["keys", [["KeyA"]]]])
+assert Up.n == 3 and not stuck and head["stopped"] == "gone", (Up.n, head)
+"#
+        ));
+    }
+
+    #[test]
+    fn an_answer_is_never_too_big_to_be_read() {
+        let most = format!("MOST = {}", crate::reach::ANSWER_MAX);
+        python(&format!(
+            "{FAKE}{most}{}",
+            r#"
+small = lambda img, edge, most: (b"J" * 300_000, [1568, 882])
+head, raw = run([["type", "a"]] * 12, each=True)
+assert head["done"] == 12 and head["dropped"] == 9, head
+assert [p[0] for p in head["proof"]] == [1, 2] and len(raw) == 900_000
+assert TOTAL + 100_000 < MOST
+"#
+        ));
+    }
+
+    #[test]
+    fn only_real_files_of_the_folder_are_images() {
+        python(
+            r#"
+import tempfile, shutil
+top = os.path.realpath(tempfile.mkdtemp())
+IMAGES = top + "/msd"
+try:
+    os.makedirs(IMAGES + "/sub")
+    os.makedirs(top + "/msd-other")
+    for f in ("/msd/a.iso", "/msd/sub/b.img", "/secret", "/msd-other/c.img"):
+        with open(top + f, "wb") as out: out.write(b"x" * 600)
+    os.symlink(top + "/secret", IMAGES + "/link.img")
+    os.symlink(IMAGES + "/a.iso", IMAGES + "/inside.img")
+    os.mkfifo(IMAGES + "/pipe.img")
+    assert image("a.iso") == IMAGES + "/a.iso" and image("sub/b.img")
+    assert image("inside.img") == IMAGES + "/a.iso"
+    for bad in (top + "/secret", "../secret", "../msd-other/c.img", "link.img", "pipe.img",
+                "sub", "", ".", "nothing", "../nothing"):
+        assert image(bad) is None, bad
+    assert [i["image"] for i in images()] == ["a.iso", "inside.img", "sub/b.img"], images()
+    says = set()
+    for bad in ("../secret", "../nothing", "nothing", "link.img"):
+        try: drive({"as": "stick", "image": bad, "replug": False, "writable": True})
+        except No as e: says.add(str(e))
+    assert len(says) == 1 and not sent, says
+finally:
+    shutil.rmtree(top)
+"#,
+        );
+    }
+
+    #[test]
+    fn the_power_button_is_let_go_and_a_stuck_one_is_said() {
+        python(
+            r#"
+time.sleep = lambda s: None
+calls, level, fails = [], {}, []
+class Done:
+    def __init__(self, out): self.stdout = out
+def run(args, **_):
+    calls.append(args[1:])
+    _, do, pin, *rest = args
+    if do == "set":
+        if rest[-1] in fails:
+            if fails.count(rest[-1]) < 9: fails.remove(rest[-1])
+            raise subprocess.CalledProcessError(1, "pinctrl")
+        if "ignored" not in fails: level[pin] = rest[-1]
+    return Done("%s: op -- pd | %s // x" % (pin, "hi" if level.get(pin) == "dh" else "lo"))
+subprocess.run = run
+board = lambda: {"power_led_pin": 4, "power_led_inverted": False, "power_switch_pin": 23, "reset_switch_pin": 27}
+def press(what, *f):
+    global sent
+    sent = False
+    calls.clear(); level.clear(); stuck.clear(); fails[:] = f
+    try: power({"press": what}); return None
+    except (No, subprocess.CalledProcessError) as e: return str(e)
+assert press("power") is None and sent and not stuck
+assert [c for c in calls if c[0] == "set"] == [["set", "23", "op", "dh"], ["set", "23", "op", "dl"]], calls
+assert press("reset") is None and calls[1][1] == "27"
+# letting go fails twice, then works
+assert press("hold", "dl", "dl") is None and level["23"] == "dl" and not stuck
+# it never works
+assert "letting it go failed" in press("power", *["dl"] * 9) and sent
+assert stuck == ["the power button of the computer"]
+# the press itself did not go out
+assert press("power", "dh") and not sent and not stuck
+assert "was not pressed" in press("power", "ignored") and not sent and not stuck
+"#,
+        );
+    }
+
+    #[test]
+    fn a_program_that_is_ended_lets_go_first() {
+        python(&format!(
+            "{FAKE}{}",
+            r#"
+signal.signal(signal.SIGTERM, ended)
+class Killed(FakeHands):
+    def out(self, dev, report):
+        super().out(dev, report)
+        if len(log) == 2: os.kill(os.getpid(), signal.SIGTERM)
+Hands = Killed
+try:
+    run([["keys", [["MetaLeft", "KeyA"]]], ["type", "b"]])
+    raise SystemExit("went on")
+except Ended:
+    assert log[-1] == bytes(8) and len(log) == 3, log
+"#
+        ));
+    }
+
+    #[test]
+    fn status_answers_without_the_power_board() {
+        python(
+            r#"
+subprocess.run = lambda *a, **k: type("R", (), {"stdout": "\tActive width: 800\n\tActive height: 600\n"})
+def board(): raise ValueError("no")
+usb, in_drive, images, online = lambda: "configured", lambda: None, lambda: [], lambda s: None
+head, _ = status({})
+assert head["power_light"] == "could not be read" and head["picture"] == "800x600", head
+"#,
+        );
     }
 }

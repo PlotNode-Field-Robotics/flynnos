@@ -282,6 +282,20 @@ fn what_changes_needs_a_reason_and_an_unsure_end_is_recorded_as_one() {
     );
     let (o, _) = r.ok("desk-a", put);
     assert_eq!(o["now"]["drive"]["as"], "stick");
+    // only a name from the folder goes to the PiKVM at all
+    let n = (r.sent(), r.records().len());
+    for path in ["/etc/kvmd/htpasswd", "../../x", "sub/../../x"] {
+        let (code, says) = r.no(
+            "desk-a",
+            json!({"do": "drive", "as": "stick", "image": path, "writable": true, "why": "x"}),
+        );
+        assert_eq!(code, "invalid_argument");
+        assert!(
+            says.contains("not a path") && !says.contains(path),
+            "{says}"
+        );
+    }
+    assert_eq!((r.sent(), r.records().len()), n);
     *r.fake.breaks.lock().unwrap() = true;
     let (_, says) = r.no(
         "desk-a",
@@ -326,4 +340,48 @@ fn it_says_which_pikvms_there_are_and_who_may_use_them() {
     );
     assert_eq!(x["error"]["needs_scope"], "devices:shell");
     assert_eq!(r.sent(), 0);
+}
+
+#[test]
+fn the_ledger_gets_no_character_and_the_chat_hears_what_is_stuck() {
+    let r = rig();
+    r.add("PiKVM 9", "");
+    r.says(
+        r#"{"error": "the keyboard has no key for \u00e9", "record": "the keyboard has no key for 1 of the characters", "sent": false}"#,
+        b"",
+    );
+    let (_, says) = r.no("desk-a", act(&["type \u{e9}"]));
+    assert!(says.contains('\u{e9}'), "{says}");
+    let all = json!(r.records()).to_string();
+    assert!(
+        all.contains("1 of the characters") && !all.contains('\u{e9}'),
+        "{all}"
+    );
+
+    r.says(r#"{"done": 1, "stuck": "a key", "dropped": 3}"#, b"");
+    let (o, _) = r.ok("desk-a", act(&["keys esc"]));
+    assert!(
+        o["careful"]
+            .as_str()
+            .unwrap()
+            .contains("a key may still be held down")
+    );
+    assert!(
+        o["step_pictures"]
+            .as_str()
+            .unwrap()
+            .contains("3 of them were left out")
+    );
+    r.says(
+        r#"{"error": "letting it go failed", "record": "letting it go failed", "stuck": "the power button of the computer", "sent": true}"#,
+        b"",
+    );
+    let (_, says) = r.no(
+        "desk-a",
+        json!({"do": "power", "press": "power", "why": "x"}),
+    );
+    assert!(
+        says.contains("the power button of the computer may still be held down"),
+        "{says}"
+    );
 }

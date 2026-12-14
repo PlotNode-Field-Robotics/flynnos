@@ -64,7 +64,7 @@ where
         let all: Vec<Kvm> = self.store.read(|v, _| {
             ready_items(v)
                 .filter(|it| {
-                    ["name", "system", "job"]
+                    ["name", "system"]
                         .iter()
                         .any(|f| text(it, f).to_lowercase().contains("pikvm"))
                 })
@@ -98,9 +98,7 @@ where
         Err(error(
             "not_found",
             match (list.is_empty(), hits.is_empty()) {
-                (true, _) => {
-                    "no ready device on the list is a PiKVM (its name, job or system says so)"
-                }
+                (true, _) => "no ready device on the list is a PiKVM (its name or system says so)",
                 (_, true) => "that device is no PiKVM, and no PiKVM's notes name it by its id",
                 _ => "there are several PiKVMs: say which one as device",
             },
@@ -151,8 +149,7 @@ where
         if no.is_some() && view.is_none() {
             return bad("that picture is not known (any more): look again, and use its number");
         }
-        let newest = screens.newest(&m.id);
-        let known = view.as_ref().or(newest.as_ref()).map(View::known);
+        let known = view.as_ref().map(View::known);
         let part = match &args["part"] {
             Value::Null => None,
             p => {
@@ -205,6 +202,9 @@ where
                         "stick and cd need an image, out takes none; status lists the images",
                     );
                 }
+                if kind != "out" && !screen::is_image(image) {
+                    return bad("image is a name from the list that status gives, not a path");
+                }
                 req["image"] = json!(image);
                 req["as"] = json!(kind);
                 req["writable"] = json!(yes("writable"));
@@ -243,6 +243,7 @@ where
             {
                 Ok(no) => record = Some((p, no)),
                 Err(e) => {
+                    screens.free(&m.id, chat);
                     return error(
                         "unavailable",
                         format!("it could not be recorded ({e}), so nothing was done"),
@@ -284,10 +285,23 @@ where
                 &[],
             );
         };
+        // letting go failed: the chat must know, whatever else happened
+        let stuck = a.head["stuck"]
+            .as_str()
+            .map(|s| format!("{s} may still be held down: look, and tell Flynn if it is"));
         if let Some(e) = a.head["error"].as_str() {
             let sent = a.head["sent"] == true;
-            done((!sent).then_some(false), e);
+            // the chat may read what it typed, the ledger never does
+            let record = a.head["record"].as_str().unwrap_or("it failed");
+            let record = [Some(record), stuck.as_deref()];
+            done(
+                (!sent).then_some(false),
+                &record.into_iter().flatten().collect::<Vec<_>>().join(". "),
+            );
             let mut e = hide.text(e);
+            if let Some(s) = &stuck {
+                e.push_str(&format!(". Careful: {s}"));
+            }
             if changes && sent {
                 e.push_str(". Part of it may have been done: look before you go on");
             }
@@ -300,6 +314,9 @@ where
         }
 
         let mut o = json!({"device": m.id});
+        if let Some(s) = &stuck {
+            o["careful"] = json!(s);
+        }
         if let Some(no) = number {
             o["record"] = json!(no);
         }
@@ -320,7 +337,12 @@ where
                             &format!("stopped after {} steps: {s}", a.head["done"]),
                         );
                     }
-                    None => done(Some(true), "done"),
+                    None => done(Some(true), stuck.as_deref().unwrap_or("done")),
+                }
+                if let Some(n) = a.head["dropped"].as_u64() {
+                    o["step_pictures"] = json!(format!(
+                        "{n} of them were left out: the answer would have been too big"
+                    ));
                 }
             }
             for k in ["no_picture", "text"] {

@@ -9,7 +9,9 @@ import io
 import json
 import os
 import select
+import signal
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -28,19 +30,43 @@ EDGE, PIXELS, BYTES = 1568, 1_150_000, 600_000
 STEP_EDGE, STEPS_BYTES, LAST_BYTES = 1000, 420_000, 250_000
 # one call answers within this many seconds; the connector ends it at 60
 TIME = 40
+# the most all pictures of one answer have; FlynnOS reads no more than 2 MB
+TOTAL = 900_000
 NO_PICTURE = "the PiKVM gets no picture: the computer is asleep or off, or the HDMI cable is out"
 
 
 class No(Exception):
-    """Why not, in plain words."""
+    """Why not, in plain words. `record` is what the ledger may keep of it,
+    when the words themselves hold something the chat typed."""
+
+    def __init__(self, words, record=None):
+        super().__init__(words)
+        self.record = record or words
 
 
 class Stop(Exception):
     """An act that ends early on purpose: a text is not there."""
 
 
+class Ended(BaseException):
+    """Somebody ends this program. It unwinds, so every key is let go."""
+
+
 sent = False  # did anything reach the computer?
+stuck = []  # what may still be pressed, because letting go failed
 began = time.time()
+SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+
+
+def calm():
+    """From here on nothing interrupts: something is being let go."""
+    for s in SIGNALS:
+        signal.signal(s, signal.SIG_IGN)
+
+
+def ended(*_):
+    calm()
+    raise Ended("the program on the PiKVM was ended from outside")
 
 
 def left():
@@ -110,7 +136,7 @@ class Camera:
                     self.own = subprocess.Popen(
                         ["ustreamer", "--device=" + VIDEO, "--dv-timings", "--format=uyvy",
                          "--encoder=m2m-image", "--workers=3", "--quality=90",
-                         "--unix=" + OWN, "--unix-rm"],
+                         "--unix=" + OWN, "--unix-rm", "--exit-on-parent-death"],
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 time.sleep(0.2)
         except BaseException:
@@ -121,7 +147,11 @@ class Camera:
     def __exit__(self, *_):
         if self.own:
             self.own.terminate()
-            self.own.wait()
+            try:
+                self.own.wait(2)
+            except subprocess.TimeoutExpired:
+                self.own.kill()
+                self.own.wait()
             if os.path.exists(OWN):
                 os.remove(OWN)
 
@@ -240,7 +270,8 @@ class Hands:
         self.keys_of = text_to_web_keys
         self.keyboard, self.mouse = make_keyboard_report, make_mouse_report
         self.files, self.mods, self.held = {}, set(), []
-        self.at, self.buttons, self.moved = (0, 0), 0, False
+        self.at, self.buttons = (0, 0), 0
+        self.moved = self.keyed = False  # was it used at all?
         self.report = int(read(GADGET + "/functions/hid.usb1/report_length"))
 
     def out(self, dev, report):
@@ -269,6 +300,7 @@ class Hands:
             self.held.append(u)
         elif not down and u in self.held:
             self.held.remove(u)
+        self.keyed = True
         self.out(KEYBOARD, self.keyboard(self.mods, (self.held + [None] * 6)[:6]))
         time.sleep(0.003)
 
@@ -281,12 +313,17 @@ class Hands:
         time.sleep(0.02)
 
     def release(self):
-        self.buttons = 0
-        if self.moved:
-            self.point()
-        if self.mods or self.held:
-            self.mods, self.held = set(), []
-            self.out(KEYBOARD, bytes(8))
+        """Let go of everything, each on its own: one that fails does not
+        stop the other, and the chat is told."""
+        self.buttons, self.mods, self.held = 0, set(), []
+        for used, what, let_go in (
+                (self.keyed, "a key", lambda: self.out(KEYBOARD, bytes(8))),
+                (self.moved, "a mouse button", self.point)):
+            if used:
+                try:
+                    let_go()
+                except Exception:
+                    stuck.append(what)
 
     def check(self, steps):
         """Say no before the first step, not in the middle."""
@@ -294,11 +331,12 @@ class Hands:
             if s[0] == "type":
                 bad = [c for c in sorted(set(s[1])) if not list(self.keys_of(c, self.symbols))]
                 if bad:
-                    raise No("nothing was typed: the keyboard has no key for " + " ".join(bad))
+                    says = "nothing was typed: the keyboard has no key for "
+                    raise No(says + " ".join(bad), says + "%d of the characters" % len(bad))
             elif s[0] == "keys":
                 for k in sum(s[1], []):
                     if k not in self.keymap:
-                        raise No("no key " + k)
+                        raise No("the PiKVM knows no key " + k, "the PiKVM does not know a key")
 
     def do(self, step):
         what, *a = step
@@ -428,10 +466,8 @@ def act(req):
                 raise
             why = str(e)
         finally:
-            try:
-                hands.release()
-            except No:
-                pass
+            calm()
+            hands.release()
         time.sleep(0.6)
         try:
             if cam.sock is None or not online(cam.sock):
@@ -444,8 +480,16 @@ def act(req):
     head["done"] = done
     if why:
         head["stopped"] = why
-    head["proof"] = [[n, len(p)] for n, p in proof]
-    return head, b"".join(p for _, p in proof) + raw
+    # the steps ran: an answer that is too big must not hide that
+    room, fit = TOTAL - len(raw), []
+    for n, p in proof:
+        if len(p) <= room:
+            room -= len(p)
+            fit.append((n, p))
+    if len(fit) < len(proof):
+        head["dropped"] = len(proof) - len(fit)
+    head["proof"] = [[n, len(p)] for n, p in fit]
+    return head, b"".join(p for _, p in fit) + raw
 
 
 def look(req):
@@ -462,31 +506,45 @@ def in_drive():
             "writable": read(LUN + "ro") == "0"} if f else None
 
 
+def image(name):
+    """The file of an image. Only a real file inside the images folder is
+    one: this runs as root, and the computer could read anything else."""
+    top = os.path.realpath(IMAGES)
+    path = os.path.realpath(os.path.join(top, name))
+    if path.startswith(top + "/"):
+        try:
+            if stat.S_ISREG(os.stat(path).st_mode):
+                return path
+        except OSError:
+            pass
+    return None
+
+
 def images():
-    all_ = [(os.path.join(d, n), n) for d, _, names in os.walk(IMAGES) for n in names
-            if not n.startswith(".")]
-    return [{"image": os.path.relpath(p, IMAGES), "mb": round(os.path.getsize(p) / 1e6, 1)}
-            for p, _ in sorted(all_)][:50]
+    names = sorted(os.path.relpath(os.path.join(d, n), IMAGES)
+                   for d, _, names in os.walk(IMAGES) for n in names if not n.startswith("."))
+    return [{"image": n, "mb": round(os.path.getsize(image(n)) / 1e6, 1)}
+            for n in names if image(n)][:50]
 
 
 def drive(req):
     global sent
     if req["as"] == "out":
-        sent = True
         write(LUN + "forced_eject", "")
+        sent = True
         return {"drive": in_drive(), "usb": usb()}, b""
-    path = os.path.realpath(os.path.join(IMAGES, req["image"]))
-    if not os.path.isfile(path):
-        raise No("no image %s on the PiKVM" % path)
+    path = image(req["image"])
+    if not path:
+        raise No("there is no such image: status lists the ones there are")
     if os.path.getsize(path) < 512:
-        raise No("%s is empty" % path)
+        raise No("that image is empty")
     cd = "1" if req["as"] == "cd" else "0"
     turn = read(LUN + "cdrom") != cd
     if turn and not req["replug"]:
         raise No("the computer knows the drive as a %s. To turn it into a %s the PiKVM's USB is unplugged and plugged in again: keyboard and mouse are gone for some seconds, and the computer may ask somebody at it to allow the accessory. If that is fine, send this again with replug true"
                  % (("stick", "cd") if cd == "1" else ("cd", "stick")))
-    sent = True
     write(LUN + "forced_eject", "")
+    sent = True
     write(LUN + "cdrom", cd)
     write(LUN + "ro", "0" if req["writable"] and cd == "0" else "1")
     try:
@@ -495,6 +553,7 @@ def drive(req):
         raise No("the image could not go in (%s); the drive is empty" % e.strerror)
     finally:
         if turn:
+            calm()
             port = read(GADGET + "/UDC")
             write(GADGET + "/UDC", "")
             time.sleep(1)
@@ -516,9 +575,30 @@ def board():
     return c if c.get("type") == "gpio" else None
 
 
+def pinctrl(*words):
+    return subprocess.run(["pinctrl", *words], capture_output=True, text=True,
+                          check=True, timeout=3).stdout
+
+
+def high(pin):
+    return "| hi" in pinctrl("get", str(pin))
+
+
 def light(c):
-    r = subprocess.run(["pinctrl", "get", str(c["power_led_pin"])], capture_output=True, text=True)
-    return "on" if ("| hi" in r.stdout) != bool(c["power_led_inverted"]) else "off"
+    return "on" if high(c["power_led_pin"]) != bool(c["power_led_inverted"]) else "off"
+
+
+def let_go(pin):
+    """pinctrl does not say when a pin did not change, so look."""
+    for _ in range(4):
+        try:
+            pinctrl("set", pin, "op", "dl")
+            if "| lo" in pinctrl("get", pin):
+                return True
+        except (OSError, subprocess.SubprocessError):
+            pass
+        time.sleep(0.2)
+    return False
 
 
 def power(req):
@@ -527,14 +607,27 @@ def power(req):
     if not c:
         raise No("this PiKVM is set up without the power board")
     pin = str(c["reset_switch_pin" if req["press"] == "reset" else "power_switch_pin"])
-    before = light(c)
-    sent = True
+    before, free = light(c), True
     try:
-        subprocess.run(["pinctrl", "set", pin, "dh"], check=True)
+        try:
+            # kvmd holds these pins and its web login is Flynn's, so this goes
+            # around it. The pins are outputs already; op keeps them so
+            pinctrl("set", pin, "op", "dh")
+            sent = True
+        except subprocess.TimeoutExpired:
+            sent = True
+            raise
+        if not high(pin):
+            sent = False
+            raise No("the button was not pressed: the PiKVM's pin did not change")
         time.sleep(5.5 if req["press"] == "hold" else 0.3)
     finally:
-        # never leave a finger on the button
-        subprocess.run(["pinctrl", "set", pin, "dl"], check=True)
+        calm()
+        free = let_go(pin)
+        if not free and sent:
+            stuck.append("the %s button of the computer" % ("reset" if req["press"] == "reset" else "power"))
+    if not free:
+        raise No("the button was pressed, but letting it go failed")
     time.sleep(2)
     return {"power_light_before": before, "power_light": light(c)}, b""
 
@@ -542,15 +635,21 @@ def power(req):
 def status(_):
     r = subprocess.run(["v4l2-ctl", "-d", VIDEO, "--query-dv-timings"], capture_output=True, text=True)
     size = [w.split()[-1] for w in r.stdout.splitlines() if "Active" in w]
-    c = board()
+    try:
+        c = board()
+        power_light = light(c) if c else None
+    except Exception:
+        power_light = "could not be read"
     return {"picture": "x".join(size) if size and "0" not in size else None,
             "usb": usb(), "web_view_open": online(WEB_VIEW) is not None,
             "drive": in_drive(), "images": images(),
-            "power_light": light(c) if c else None}, b""
+            "power_light": power_light}, b""
 
 
 def main():
     req = json.loads(sys.stdin.buffer.read())
+    for s in SIGNALS:
+        signal.signal(s, ended)
     try:
         with open(LOCK, "w") as lock:
             end = time.time() + 8
@@ -564,9 +663,13 @@ def main():
                     time.sleep(0.1)
             head, raw = {"look": look, "act": act, "drive": drive, "power": power,
                          "status": status}[req["do"]](req)
-    except Exception as e:
-        why = str(e) if isinstance(e, No) else "the PiKVM failed: %s: %s" % (type(e).__name__, e)
-        head, raw = {"error": why[:600], "sent": sent}, b""
+    except (Exception, Ended) as e:
+        kind = "the PiKVM failed: " + type(e).__name__
+        why, record = {No: lambda: (str(e), e.record), Ended: lambda: (str(e), str(e))}.get(
+            type(e), lambda: ("%s: %s" % (kind, e), kind))()
+        head, raw = {"error": why[:600], "record": record[:200], "sent": sent}, b""
+    if stuck:
+        head["stuck"] = " and ".join(stuck)
     sys.stdout.buffer.write(json.dumps(head).encode() + b"\n" + raw)
 
 

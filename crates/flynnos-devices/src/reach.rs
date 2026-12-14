@@ -38,7 +38,7 @@ pub const MAX_COMMAND: usize = 64 * 1024;
 pub const OUTPUT_DEFAULT: usize = 12_000;
 pub const OUTPUT_MAX: usize = 100_000;
 /// The most one `ssh` may answer: a screen's pictures are the biggest.
-const ANSWER_MAX: usize = 2_000_000;
+pub(crate) const ANSWER_MAX: usize = 2_000_000;
 /// How many calls reach devices at once.
 const IN_FLIGHT_MAX: usize = 8;
 /// How long one address gets to answer.
