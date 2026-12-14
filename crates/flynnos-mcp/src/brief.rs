@@ -57,6 +57,8 @@ pub const PEERS_ROWS: usize = 8;
 pub const PEERS_WINDOW_MIN: u32 = 30;
 /// How many tickets in `doing` the brief names.
 const WORKING_ROWS: usize = 5;
+/// How many of them a tight budget leaves: the three the card names.
+const WORKING_FLOOR: usize = 3;
 /// Status updates in one brief (FT-677).
 pub const STATUS_ROWS: usize = 3;
 /// Characters of body an older status update keeps, and the fewest the newest
@@ -1589,7 +1591,8 @@ fn cut_to_budget(o: &mut Ordered, budget: usize, tail_keys: &[String]) -> Vec<St
     }
     order.extend([
         ("next", 0),
-        ("working_on.items", 0),
+        // the names the card shows stay (FT-738)
+        ("working_on.items", WORKING_FLOOR),
         ("changes.recent", 0),
         ("decisions_since", 0),
         ("focus_items", 0),
@@ -1665,6 +1668,21 @@ mod tests {
                 .map(|i| json!({"id": format!("FT-{i}")}))
                 .collect::<Vec<_>>()
         )
+    }
+
+    /// FT-738: the first brief of a new connection is full, and the card
+    /// still names what is being worked on.
+    #[test]
+    fn a_full_brief_keeps_three_names_being_worked_on() {
+        let mut o = Ordered::new();
+        o.push("next", list(20));
+        o.push("working_on", json!({"total": 9, "items": list(5)}));
+        o.push("others", list(400));
+        let cut = cut_to_budget(&mut o, BUDGET_MIN, &[]);
+        assert!(cut.iter().any(|c| c == "working_on.items"), "{cut:?}");
+        let w = o.get("working_on").expect("it stays");
+        assert_eq!(w["total"], 9);
+        assert_eq!(w["items"], list(3));
     }
 
     /// C-27: a long `rules` block does not make the cutter drop rows, and the
