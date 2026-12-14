@@ -15,7 +15,6 @@
 
 use crate::mask::Masker;
 use crate::plugin::{Credentials, NoCredentials};
-use crate::ssh::ExecOut;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::ToSocketAddrs;
@@ -48,7 +47,12 @@ const CONNECT: Duration = Duration::from_secs(3);
 const SCRIPT: &str = r#"umask 077
 J="$HOME/.hydrap0id/jobs"; D="$J/$2"; W=$3; L=$4; M=$5
 boot() { cat /proc/sys/kernel/random/boot_id 2>/dev/null || sysctl -n kern.boottime 2>/dev/null; }
-alive() { P=$(cat "$D/pid" 2>/dev/null) && [ -n "$P" ] && [ "$(cat "$D/boot" 2>/dev/null)" = "$(boot)" ] && kill -0 "$P" 2>/dev/null; }
+alive() { P=$(cat "$D/pid" 2>/dev/null) && [ -n "$P" ] && [ "$(cat "$D/boot" 2>/dev/null)" = "$(boot)" ] && mine; }
+mine() {
+  if [ -r "/proc/$P/cmdline" ]; then A=$(tr "\0" " " < "/proc/$P/cmdline"); else A=$(ps -o args= -p "$P" 2>/dev/null); fi
+  case "$A" in *"$D/run"*) return 0 ;; esac
+  return 1
+}
 hit() { kill -s "$1" -- "-$P" 2>/dev/null; sudo -n kill -s "$1" -- "-$P" 2>/dev/null; }
 hold() {
   E=$(( $(date +%s) + $1 ))
@@ -99,6 +103,8 @@ HYDRAEND
     perl -e "use POSIX; POSIX::setsid(); exec @ARGV" sh "$D/run" "$D" "$L" </dev/null >"$D/out" 2>"$D/err" &
   fi
   echo $! > "$D/pid"
+  N=0
+  while [ ! -f "$D/wd" ] && [ ! -f "$D/exit" ] && [ "$N" -lt 50 ]; do sleep 0.1 2>/dev/null || sleep 1; N=$((N + 1)); done
   hold "$W"; report ;;
 check)
   [ -d "$D" ] || { echo "hydrap0id gone"; exit 0; }
@@ -217,32 +223,36 @@ fn failed<T>(trouble: Trouble, message: impl Into<String>) -> Result<T, Failed> 
     })
 }
 
+/// What `ssh` gave back. The output stays bytes: the script counts bytes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Raw {
+    pub status: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: String,
+}
+
 /// The two things that touch the network; tests use a fake.
 pub trait Carry: Send + Sync {
     /// Does something listen at `host`:`port`?
     fn answers(&self, host: &str, port: u16) -> bool;
     /// Run `ssh` with these arguments, feed it `stdin`, wait up to `timeout`.
-    fn ssh(&self, args: &[String], stdin: &[u8], timeout: Duration) -> Result<ExecOut, String>;
+    fn ssh(&self, args: &[String], stdin: &[u8], timeout: Duration) -> Result<Raw, String>;
 }
 
 /// The real thing.
 pub struct SystemCarry;
 
-fn drain(
-    mut r: impl Read + Send + 'static,
-    max: usize,
-) -> std::thread::JoinHandle<(Vec<u8>, bool)> {
+fn drain(mut r: impl Read + Send + 'static, max: usize) -> std::thread::JoinHandle<Vec<u8>> {
     std::thread::spawn(move || {
-        let (mut out, mut cut, mut buf) = (Vec::new(), false, [0u8; 8192]);
+        let (mut out, mut buf) = (Vec::new(), [0u8; 8192]);
         while let Ok(n) = r.read(&mut buf) {
             if n == 0 {
                 break;
             }
             let take = n.min(max - out.len());
             out.extend_from_slice(&buf[..take]);
-            cut |= take < n;
         }
-        (out, cut)
+        out
     })
 }
 
@@ -253,7 +263,7 @@ impl Carry for SystemCarry {
             .is_ok_and(|mut l| l.any(|a| std::net::TcpStream::connect_timeout(&a, CONNECT).is_ok()))
     }
 
-    fn ssh(&self, args: &[String], stdin: &[u8], timeout: Duration) -> Result<ExecOut, String> {
+    fn ssh(&self, args: &[String], stdin: &[u8], timeout: Duration) -> Result<Raw, String> {
         let ssh = crate::ca::tool_path("ssh").map_err(|e| e.to_string())?;
         let mut child = Command::new(ssh)
             .args(args)
@@ -283,13 +293,12 @@ impl Carry for SystemCarry {
             }
         };
         let _ = feed.join();
-        let (o, c1) = out.join().unwrap_or_default();
-        let (e, c2) = err.join().unwrap_or_default();
-        Ok(ExecOut {
+        let stdout = out.join().unwrap_or_default();
+        let stderr = err.join().unwrap_or_default();
+        Ok(Raw {
             status: status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&o).into_owned(),
-            stderr: String::from_utf8_lossy(&e).into_owned(),
-            truncated: c1 || c2,
+            stdout,
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
         })
     }
 }
@@ -544,7 +553,7 @@ impl Reach {
                 r.stderr = hide.text(&r.stderr);
                 Ok(r)
             }
-            Some(Err("gone")) => failed(
+            Some(Err(w)) if w == "gone" => failed(
                 Trouble::NoSuchJob,
                 format!(
                     "{} no longer has this job (they are kept 14 days, and a wipe removes them)",
@@ -558,7 +567,13 @@ impl Reach {
                     m.name
                 ),
             ),
-            None => Err(explain(m, &out)),
+            None => {
+                let mut f = explain(m, &out);
+                // ssh may name the key's path, the device may print anything
+                let dir = self.dir.display().to_string();
+                f.message = self.masker().text(&f.message.replace(&dir, "<key store>"));
+                Err(f)
+            }
         }
     }
 
@@ -633,16 +648,19 @@ fn private_dir(p: &Path) -> Result<(), String> {
 
 /// The answer of the script: the line it starts with, then both outputs. A
 /// login banner may come before it. `None`: the script never answered.
-fn parse(out: &str) -> Option<Result<JobReport, &str>> {
-    let at = if out.starts_with("hydrap0id ") {
+fn parse(out: &[u8]) -> Option<Result<JobReport, String>> {
+    let head: &[u8] = b"hydrap0id ";
+    let at = if out.starts_with(head) {
         0
     } else {
-        out.find("\nhydrap0id ")? + 1
+        let find = [b"\n", head].concat();
+        out.windows(find.len()).position(|w| w == find)? + 1
     };
-    let (line, rest) = out[at..].split_once('\n')?;
+    let end = at + out[at..].iter().position(|b| *b == b'\n')?;
+    let (line, rest) = (std::str::from_utf8(&out[at..end]).ok()?, &out[end + 1..]);
     let w: Vec<&str> = line.split(' ').collect();
     let [_, state, exit, total_out, shown_out, total_err, shown_err] = w[..] else {
-        return Some(Err(w.get(1).copied().unwrap_or("")));
+        return Some(Err(w.get(1).copied().unwrap_or("").to_owned()));
     };
     let state = match state {
         "running" => JobState::Running,
@@ -652,17 +670,13 @@ fn parse(out: &str) -> Option<Result<JobReport, &str>> {
         _ => JobState::Lost,
     };
     let n = |s: &str| s.parse::<usize>().unwrap_or(0);
-    // the text was made valid UTF-8 on the way, so a byte count can land
-    // inside a replaced character: step to the next whole one
-    let mut cut = n(shown_out).min(rest.len());
-    while !rest.is_char_boundary(cut) {
-        cut += 1;
-    }
+    let (o, e) = rest.split_at(n(shown_out).min(rest.len()));
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
     Some(Ok(JobReport {
         state,
         exit: exit.parse().ok(),
-        stdout: rest[..cut].to_owned(),
-        stderr: rest[cut..].to_owned(),
+        stdout: text(o),
+        stderr: text(e),
         stdout_bytes: n(total_out),
         stderr_bytes: n(total_err),
         stdout_shown: n(shown_out),
@@ -671,7 +685,7 @@ fn parse(out: &str) -> Option<Result<JobReport, &str>> {
 }
 
 /// What `ssh` said, in plain words.
-fn explain(m: &Machine, out: &ExecOut) -> Failed {
+fn explain(m: &Machine, out: &Raw) -> Failed {
     let e = &out.stderr;
     let has = |l: &[&str]| l.iter().any(|s| e.contains(s));
     let (trouble, message) = if has(&["Host key verification failed", "IDENTIFICATION HAS CHANGED"])
@@ -741,7 +755,7 @@ mod tests {
         fn answers(&self, host: &str, _: u16) -> bool {
             host == "bench-old.example"
         }
-        fn ssh(&self, args: &[String], stdin: &[u8], _: Duration) -> Result<ExecOut, String> {
+        fn ssh(&self, args: &[String], stdin: &[u8], _: Duration) -> Result<Raw, String> {
             let mut c = Command::new("sh")
                 .arg("-c")
                 .arg(args.last().unwrap())
@@ -753,11 +767,10 @@ mod tests {
                 .unwrap();
             c.stdin.take().unwrap().write_all(stdin).unwrap();
             let o = c.wait_with_output().unwrap();
-            Ok(ExecOut {
+            Ok(Raw {
                 status: o.status.code().unwrap_or(-1),
-                stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+                stdout: o.stdout,
                 stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
-                truncated: false,
             })
         }
     }
@@ -841,18 +854,39 @@ mod tests {
         assert_eq!(o.state, JobState::Timeout);
     }
 
+    #[test]
+    fn output_that_is_not_text_stays_on_its_own_side() {
+        let j = parse(b"banner\nhydrap0id done 0 3 3 2 2\n\xff\xfe\nok").unwrap();
+        let j = j.unwrap();
+        assert_eq!(j.stderr, "ok");
+        assert!(j.stdout.ends_with('\n'));
+    }
+
+    #[test]
+    fn a_process_that_is_not_the_job_is_never_stopped() {
+        let r = here("reused");
+        let m = machine();
+        r.start(&m, 0, "J-1", "sleep 100", 0, 600, 10).unwrap();
+        // the number now belongs to another process: this test itself
+        let dir = r.dir.join(".hydrap0id/jobs/J-1");
+        let pid = std::fs::read_to_string(dir.join("pid")).unwrap();
+        std::fs::write(dir.join("pid"), std::process::id().to_string()).unwrap();
+        assert_eq!(r.stop(&m, 0, "J-1", 10).unwrap().state, JobState::Lost);
+        std::fs::write(dir.join("pid"), pid).unwrap();
+        assert_eq!(r.stop(&m, 0, "J-1", 10).unwrap().state, JobState::Stopped);
+    }
+
     struct Says(&'static str);
 
     impl Carry for Says {
         fn answers(&self, _: &str, _: u16) -> bool {
             self.0 != "off"
         }
-        fn ssh(&self, _: &[String], _: &[u8], _: Duration) -> Result<ExecOut, String> {
-            Ok(ExecOut {
+        fn ssh(&self, _: &[String], _: &[u8], _: Duration) -> Result<Raw, String> {
+            Ok(Raw {
                 status: 255,
-                stdout: String::new(),
+                stdout: Vec::new(),
                 stderr: self.0.into(),
-                truncated: false,
             })
         }
     }
