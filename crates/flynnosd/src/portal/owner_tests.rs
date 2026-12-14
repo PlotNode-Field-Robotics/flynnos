@@ -456,3 +456,174 @@ fn the_plan_to_hide_an_area_names_every_category_it_hides() {
     got.sort();
     assert_eq!(got, want);
 }
+
+// ---- accepting a waiting device (FT-746) ----
+
+/// Run `ops` as an agent (a device writes itself in as waiting this way).
+fn as_agent(t: &Rig, ops: Value, key: &str) {
+    let tron = &t.cmds.core.tron;
+    let agent = Principal::mcp("desk-a", "desk-a-s1");
+    let p = tron.plan(&agent, &ops, None).unwrap();
+    tron.apply(&agent, p.n, key).unwrap();
+}
+
+fn new_device(t: &Rig, name: &str, addr: &str, key: &str) {
+    as_agent(
+        t,
+        json!([{"op":"create","kind":"device","fields":{"name":name,
+            "addresses":[addr],"host_keys":["ssh-ed25519 AAAASyntheticOnly"]}}]),
+        key,
+    );
+}
+
+fn state_of(t: &Rig, id: &str) -> (String, bool) {
+    let n = flynnos_items::plan::parse_id(&**t.cmds.core.tron.reader().schema(), id).unwrap();
+    t.cmds.core.tron.reader().read(|v, _| {
+        let it = &v.items[&n];
+        (
+            it.fields["state"].as_str().unwrap_or("").to_owned(),
+            it.voided,
+        )
+    })
+}
+
+fn accept(id: &str, replaces: Option<&str>) -> Value {
+    match replaces {
+        None => json!([{"op":"accept_device","id":id}]),
+        Some(r) => json!([{"op":"accept_device","id":id,"replaces":r}]),
+    }
+}
+
+#[test]
+fn a_fresh_passkey_accepts_a_waiting_device_as_flynn_on_the_web() {
+    let mut t = rig();
+    new_device(&t, "bench", "192.0.2.10", "k-dev-new-1");
+    assert_eq!(state_of(&t, "DV-1").0, "waiting");
+    let planned = t
+        .cmds
+        .owner_plan(&t.stamp(), &t.cred(), t.env(accept("DV-1", None)))
+        .unwrap_or_else(|r| panic!("{}", r.body));
+    let plan_id = planned.reply.body["plan_id"].as_str().unwrap().to_string();
+    assert_eq!(state_of(&t, "DV-1").0, "waiting", "a plan writes nothing");
+    let proof = t.step_up(&planned.action);
+    let r = t.apply(&proof, &plan_id, "k-dev-apply-1");
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(state_of(&t, "DV-1").0, "ready");
+    let blob = t.cmds.core.tron.reader().read(|v, _| {
+        v.journal
+            .values()
+            .rfind(|j| j.blob.get("key").and_then(Value::as_str) == Some("k-dev-apply-1"))
+            .unwrap()
+            .blob
+            .clone()
+    });
+    assert_eq!(blob["role"], "owner");
+    assert_eq!(blob["channel"], "web");
+    assert_eq!(blob["passkey"], t.cred());
+    // the same proof applies nothing twice, and a late one nothing at all
+    let again = t.apply(&proof, &plan_id, "k-dev-apply-2");
+    assert_ne!(again.status, StatusCode::OK);
+}
+
+#[test]
+fn only_a_waiting_device_is_accepted_and_nothing_else_about_a_device_changes() {
+    let t = rig();
+    new_device(&t, "bench", "192.0.2.10", "k-dev-new-1");
+    new_device(&t, "tablet", "192.0.2.20", "k-dev-new-2");
+    as_agent(
+        &t,
+        json!([{"op":"update","id":"DV-2","expected_version":"v:1","set":{"state":"ready"}}]),
+        "k-dev-ready-2",
+    );
+    as_agent(
+        &t,
+        json!([{"op":"update","id":"DV-1","expected_version":"v:1","set":{"state":"retired"}}]),
+        "k-dev-retire-1",
+    );
+    let refused = |ops: Value| {
+        let r = t
+            .cmds
+            .owner_plan(&t.stamp(), &t.cred(), t.env(ops))
+            .err()
+            .expect("refused");
+        assert!(r.status.is_client_error(), "{}", r.body);
+    };
+    // ready and retired devices
+    refused(accept("DV-2", None));
+    refused(accept("DV-1", None));
+    // raw ops: other fields, other states, a batch of two, a void alone
+    new_device(&t, "shed", "192.0.2.30", "k-dev-new-3");
+    for set in [
+        json!({"state":"ready","notes":"x"}),
+        json!({"state":"ready","addresses":["192.0.2.99"]}),
+        json!({"state":"retired"}),
+        json!({"notes":"x"}),
+    ] {
+        refused(json!([{"op":"update","id":"DV-3","expected_version":"v:1","set":set}]));
+    }
+    refused(json!([{"op":"void","id":"DV-3","expected_version":"v:1"}]));
+    // an accept_device with anything extra, or beside another op
+    refused(json!([{"op":"accept_device","id":"DV-3","set":{"notes":"x"}}]));
+    refused(json!([{"op":"accept_device","id":"DV-3"},{"op":"accept_device","id":"DV-3"}]));
+    // a replaced device that is not ready
+    refused(accept("DV-3", Some("DV-1")));
+    assert_eq!(state_of(&t, "DV-3").0, "waiting");
+}
+
+#[test]
+fn a_device_changed_after_the_plan_is_a_conflict_and_nothing_is_written() {
+    let mut t = rig();
+    new_device(&t, "bench", "192.0.2.10", "k-dev-new-1");
+    let planned = t
+        .cmds
+        .owner_plan(&t.stamp(), &t.cred(), t.env(accept("DV-1", None)))
+        .unwrap_or_else(|r| panic!("{}", r.body));
+    let plan_id = planned.reply.body["plan_id"].as_str().unwrap().to_string();
+    // the device rewrites itself before Flynn touches the key
+    as_agent(
+        &t,
+        json!([{"op":"update","id":"DV-1","expected_version":"v:1","set":{"addresses":["192.0.2.66"]}}]),
+        "k-dev-change-1",
+    );
+    let proof = t.step_up(&planned.action);
+    let r = t.apply(&proof, &plan_id, "k-dev-apply-1");
+    assert_ne!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(state_of(&t, "DV-1").0, "waiting");
+}
+
+#[test]
+fn the_same_device_set_up_again_is_one_approved_action_over_both_records() {
+    let mut t = rig();
+    new_device(&t, "bench", "192.0.2.10", "k-dev-new-1");
+    as_agent(
+        &t,
+        json!([{"op":"update","id":"DV-1","expected_version":"v:1","set":{"state":"ready"}}]),
+        "k-dev-ready-1",
+    );
+    new_device(&t, "bench", "192.0.2.11", "k-dev-new-2");
+    // without replaces the same name is a conflict
+    let r = t
+        .cmds
+        .owner_plan(&t.stamp(), &t.cred(), t.env(accept("DV-2", None)))
+        .err()
+        .expect("refused");
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+    let planned = t
+        .cmds
+        .owner_plan(&t.stamp(), &t.cred(), t.env(accept("DV-2", Some("DV-1"))))
+        .unwrap_or_else(|r| panic!("{}", r.body));
+    let plan_id = planned.reply.body["plan_id"].as_str().unwrap().to_string();
+    let proof = t.step_up(&planned.action);
+    let r = t.apply(&proof, &plan_id, "k-dev-apply-1");
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(state_of(&t, "DV-1"), ("ready".to_owned(), false));
+    assert!(state_of(&t, "DV-2").1, "the new record is voided");
+    let n = flynnos_items::plan::parse_id(&**t.cmds.core.tron.reader().schema(), "DV-1").unwrap();
+    let addr = t
+        .cmds
+        .core
+        .tron
+        .reader()
+        .read(|v, _| v.items[&n].fields["addresses"].clone());
+    assert_eq!(addr, json!(["192.0.2.11"]));
+}

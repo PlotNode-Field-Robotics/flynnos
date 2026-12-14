@@ -19,7 +19,7 @@ Runs any command on one of Flynn's devices, from any chat. FlynnOS on ARCADE loo
 - `run`: needs `device`, `command` and `why`.
 - `check`: how a job stands. Needs `job`.
 - `stop`: ends a job and everything it started. Needs `job`.
-- `accept`: makes a waiting device ready, after Flynn said yes. Needs `device`.
+- `accept`: makes a waiting device ready, after Flynn said yes in this chat. Needs `device`. Flynn can also say yes himself in the Portal, behind a passkey check; either way the same write is made.
 
 The other arguments:
 
@@ -65,5 +65,6 @@ device {"do": "accept", "device": "DV-7", "replaces": "bench"}
 
 ## See also
 
+- [add a device](../guide/add_a_device.md): the whole way, from the setup line to taking one off
 - [device](../item-kind/device.md): the list itself, and how to add, rename or retire one
 - [brief](../mcp-tool/brief.md): names the devices at the start of every chat

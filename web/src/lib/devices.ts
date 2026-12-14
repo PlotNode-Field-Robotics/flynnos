@@ -4,6 +4,7 @@
 // is made up in the page (RL-16). Read only.
 
 import { getJson } from './api';
+import { asOwner } from './auth';
 
 /** A command that was run on a device (the ledger's own record of it). */
 export interface DeviceJob {
@@ -40,6 +41,8 @@ interface DeviceBase {
 /** A device that waits for Flynn's yes: only what it wrote about itself, none of it checked. */
 export interface WaitingDevice extends DeviceBase {
   state: 'waiting';
+  /** When it asked to join. */
+  asked_ms: number;
   says_about_itself: DeviceSays;
 }
 
@@ -72,4 +75,16 @@ export interface DevicesResponse {
 
 export function getDevices(signal?: AbortSignal): Promise<DevicesResponse> {
   return getJson<DevicesResponse>('/devices', signal);
+}
+
+/**
+ * Flynn's yes to a waiting device, with a fresh passkey check for exactly this
+ * one (the owner step-up). `replaces`: the same device set up again. Nothing
+ * else about a device can be changed this way.
+ */
+export function approveDevice(id: string, replaces?: string): Promise<void> {
+  const op: Record<string, unknown> = { op: 'accept_device', id };
+  if (replaces) op.replaces = replaces;
+  const shown = replaces ? [replaces, id] : [id];
+  return asOwner(op, 'Flynn approved a new device in the Portal', shown);
 }

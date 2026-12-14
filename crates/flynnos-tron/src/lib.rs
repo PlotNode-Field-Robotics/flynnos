@@ -33,6 +33,7 @@
 #![allow(clippy::result_large_err)]
 
 pub mod core;
+pub mod device_accept;
 pub mod interim;
 pub mod mws;
 pub mod plugin;

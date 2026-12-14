@@ -491,7 +491,7 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
     (
         "devices",
         "/devices",
-        "Devices: your own devices, up or off, how to reach them, notes and the last commands run on them (read only)",
+        "Devices: your own devices, up or off, how to reach them, notes and the last commands run on them; Approve a waiting device with a fresh passkey check",
     ),
     (
         "loops",

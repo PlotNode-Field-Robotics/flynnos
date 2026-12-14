@@ -216,7 +216,11 @@ where
                 body: json!({"error": "invalid_argument", "message": "a step-up starts with a plan"}),
             });
         }
-        let ops = self.with_reason(env.ops, env.reason.as_deref());
+        let mut list = env.ops;
+        if list.iter().any(|o| o["op"] == "accept_device") {
+            list = self.accept_device_ops(&list)?;
+        }
+        let ops = self.with_reason(list, env.reason.as_deref());
         if let Some(refusal) = self.refuse_bad_ops(&ops) {
             return Err(refusal);
         }
@@ -232,6 +236,75 @@ where
             action,
             reply: plan_reply(&out),
         })
+    }
+
+    /// `[{"op":"accept_device","id":"DV-4","replaces":"DV-1"}]` (`replaces`
+    /// optional) as the ops that do it, from the one shared builder the MCP
+    /// `device` tool uses (FT-746). Nothing else may be in the batch.
+    fn accept_device_ops(&self, list: &[Value]) -> Result<Vec<Value>, CommandReply> {
+        let refuse = |status: StatusCode, code: &str, message: String| CommandReply {
+            status,
+            body: json!({"error": code, "message": message}),
+        };
+        let shaped = match list {
+            [o] => o.as_object().filter(|m| {
+                m.keys()
+                    .all(|k| matches!(k.as_str(), "op" | "id" | "replaces" | "reason"))
+            }),
+            _ => None,
+        };
+        let (Some(o), id) = (shaped, shaped.and_then(|m| m.get("id")?.as_str())) else {
+            return Err(refuse(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_argument",
+                "accept_device is the only op in its batch, with an id and an optional replaces"
+                    .into(),
+            ));
+        };
+        let replaces = match o.get("replaces") {
+            None | Some(Value::Null) => None,
+            Some(r) => match r.as_str() {
+                Some(r) => Some(r),
+                None => {
+                    return Err(refuse(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "invalid_argument",
+                        "replaces is a device id".into(),
+                    ));
+                }
+            },
+        };
+        let id = id.filter(|i| i.starts_with("DV-")).ok_or_else(|| {
+            refuse(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_argument",
+                "id is a device id like DV-4".into(),
+            )
+        })?;
+        if replaces.is_some_and(|r| !r.starts_with("DV-")) {
+            return Err(refuse(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_argument",
+                "replaces is a device id like DV-1".into(),
+            ));
+        }
+        let built = self
+            .core
+            .tron
+            .reader()
+            .read(|v, _| flynnos_tron::device_accept::accept_ops(v, id, replaces));
+        match built {
+            Ok((_, ops)) => Ok(ops.as_array().cloned().unwrap_or_default()),
+            Err((code, message)) => Err(refuse(
+                if code == "not_found" {
+                    StatusCode::NOT_FOUND
+                } else {
+                    StatusCode::CONFLICT
+                },
+                code,
+                message,
+            )),
+        }
     }
 
     /// Step-up part 2: apply plan `plan_id` as the owner on the web, only

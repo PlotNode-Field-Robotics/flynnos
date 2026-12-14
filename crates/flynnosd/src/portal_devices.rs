@@ -99,7 +99,7 @@ where
                 if text(it, "state") != "ready" {
                     // not accepted: anybody on the home network can have written
                     // all of it, so it is only ever under says_about_itself
-                    return json!({"id": id, "state": "waiting",
+                    return json!({"id": id, "state": "waiting", "asked_ms": it.created.t,
                         "says_about_itself": {"name": text(it, "name"),
                             "job": text(it, "job"), "system": text(it, "system"),
                             "addresses": texts(it, "addresses"),

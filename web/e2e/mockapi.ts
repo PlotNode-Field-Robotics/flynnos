@@ -473,6 +473,7 @@ export function newDevices(): Record<string, unknown> {
       {
         id: 'DV-4',
         state: 'waiting',
+        asked_ms: now - 600_000,
         says_about_itself: { name: 'newbie', job: 'Test <b>rig</b>', system: 'Synthetic Linux', addresses: ['192.0.2.30'], login: 'claude', port: 22, tags: [], notes: 'Plugged in today.' },
       },
     ],
@@ -1844,6 +1845,17 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         if (await deny()) return;
         const env = body as unknown as { mode: string; ops: Record<string, unknown>[] };
         const op = env.ops[0]!;
+        if (op.op === 'accept_device') {
+          // the plan of an accept: the waiting record, and the older one when it is set up again
+          const devs = (state.devices as { devices: { id: string; state: string }[] }).devices;
+          const waiting = devs.find((d) => d.id === op.id && d.state === 'waiting');
+          const older = op.replaces === undefined ? undefined : devs.find((d) => d.id === op.replaces && d.state === 'ready');
+          if (!waiting || (op.replaces !== undefined && !older)) return json(route, 404, { error: 'not_found' });
+          const preview = older ? [{ op: 'update', id: older.id }, { op: 'void', id: waiting.id }] : [{ op: 'update', id: waiting.id }];
+          const id = `pl-own-${state.ownerPlans.size + 1}`;
+          state.ownerPlans.set(id, op);
+          return json(route, 200, { ok: true, plan_id: id, action: 'a'.repeat(64), preview, step_up: requestOptions() });
+        }
         if (env.mode !== 'plan' || env.ops.length !== 1 || !isCategoryOp(op) || op.op === 'update' || String(op.code).includes('.')) {
           return json(route, 422, { error: 'not_permitted', problems: [{ message: 'a passkey step-up may not run this' }] });
         }
@@ -1867,7 +1879,16 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         if (!op) return json(route, 404, { error: 'plan_not_found' });
         if (checkAnswer(b.assertion, 'webauthn.get')) return json(route, 401, { error: 'failed' });
         state.ownerPlans.delete(b.plan_id);
-        categoryOp(state, op, false);
+        if (op.op === 'accept_device') {
+          const body = state.devices as { devices: Record<string, unknown>[] };
+          const at = body.devices.findIndex((d) => d.id === op.id);
+          const w = body.devices[at] as { says_about_itself: { name: string } };
+          if (op.replaces === undefined) {
+            body.devices[at] = { id: op.id, state: 'ready', name: w.says_about_itself.name, job: '', system: '', notes: '', addresses: [], port: 22, login: 'claude', tags: [], up: null, checked_ms: null, last_used_ms: null, jobs: [] };
+          } else {
+            body.devices.splice(at, 1);
+          }
+        } else categoryOp(state, op, false);
         state.ownerApplied.push(op);
         if (state.loseAnswer.delete(String(op.op))) return route.abort();
         return json(route, 200, { ok: true, applied: 1, receipt: 'rc-own-1' });

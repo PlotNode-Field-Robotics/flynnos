@@ -8,7 +8,9 @@
   // out and says what to do. Text is only text; notes use the safe markdown.
   import { onMount } from 'svelte';
   import Markdown from '../lib/Markdown.svelte';
-  import { getDevices, type Device, type DeviceJob, type DevicesResponse, type ReadyDevice } from '../lib/devices';
+  import { ApiFailure, Unconfirmed } from '../lib/api';
+  import { PlanDiffers, sayError } from '../lib/auth';
+  import { approveDevice, getDevices, type Device, type DeviceJob, type DevicesResponse, type ReadyDevice, type WaitingDevice } from '../lib/devices';
   import { ago } from '../lib/greeting';
   import { navigateHref, route } from '../lib/router.svelte';
   import { status } from '../lib/status.svelte';
@@ -82,6 +84,7 @@
   function pick(e: MouseEvent, id: string) {
     if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     e.preventDefault();
+    done = null;
     navigateHref(href(id), 'devices');
   }
 
@@ -98,6 +101,51 @@
     if (d.checked_ms !== null) return { word: 'Unknown', key: 'unknown' };
     if (!data?.reach || giveUp) return { word: 'Not checked yet', key: 'unknown' };
     return { word: 'Checking', key: 'checking' };
+  }
+
+  // Approve: one waiting device at a time, behind a fresh passkey check
+  let choice = $state<'same' | 'other' | null>(null);
+  let working = $state(false);
+  /** Said above the list after a yes, whatever the pane shows now. */
+  let done = $state<string | null>(null);
+  let note = $state<{ text: string } | null>(null);
+  $effect(() => {
+    // a different device: start the question again
+    void openId;
+    choice = null;
+    note = null;
+  });
+
+  const sameName = (w: WaitingDevice): ReadyDevice | null => {
+    const n = w.says_about_itself.name.trim().toLowerCase();
+    if (!n) return null;
+    return (data?.devices.find((d) => d.state === 'ready' && d.name.trim().toLowerCase() === n) as ReadyDevice | undefined) ?? null;
+  };
+
+  function sayApprove(e: unknown): string {
+    if (e instanceof PlanDiffers || (e instanceof ApiFailure && (e.code === 'conflict' || e.status === 409 || e.status === 404))) {
+      return 'It changed while you looked, or it is no longer waiting. Nothing changed. Look again.';
+    }
+    if (e instanceof Unconfirmed) return 'No clear answer came back, so it is not known if this worked. Look at the list before you try again.';
+    return sayError(e);
+  }
+
+  async function approve(w: WaitingDevice, replaces?: string) {
+    if (working) return;
+    working = true;
+    note = null;
+    done = null;
+    try {
+      await approveDevice(w.id, replaces);
+      await load();
+      // the older record stays when a device was set up again: show that one
+      if (replaces) navigateHref(href(replaces), 'devices');
+      done = `Approved. Claude can now run commands on ${label(w) || w.id}.`;
+    } catch (e) {
+      note = { text: sayApprove(e) };
+    } finally {
+      working = false;
+    }
   }
 
   const label = (d: Device) => (d.state === 'waiting' ? d.says_about_itself.name || d.id : d.name);
@@ -130,9 +178,11 @@
       {#if !data.reach}Up or off is not known: this service has no way to reach devices.{/if}
     </p>
 
+    {#if done}<p class="ok" role="status" data-testid="approved">{done}</p>{/if}
+
     {#if data.devices.length === 0}
       <p class="quiet" data-testid="empty">
-        No devices yet. To add one, ask Claude in a chat for the setup line, run it once on the device, and tell Claude yes.
+        No devices yet. To add one, ask Claude in a chat for the setup line, run it once on the device, then approve it here. <a href="/help?p=guide/add_a_device">How to add a device</a>
       </p>
     {:else}
       <div class="split" class:has-open={open !== null} data-stale={failed ? 'true' : 'false'}>
@@ -167,7 +217,7 @@
               <div class="alert" role="note" data-testid="waiting">
                 <p><strong>This device is new and waits for your yes.</strong></p>
                 <p>
-                  Nothing can run on it until you tell Claude yes to it in a chat. Everything below is what the device wrote about itself; nobody has checked it.
+                  Nothing can run on it until you say yes: here, or by telling Claude yes in a chat. Everything below is what the device wrote about itself; nobody has checked it.
                 </p>
               </div>
               <dl class="facts">
@@ -179,6 +229,31 @@
                 {#if s.tags.length}<dt>Tags</dt><dd>{s.tags.join(', ')}</dd>{/if}
               </dl>
               {#if s.notes}<p class="plain">{s.notes}</p>{/if}
+              <p class="hint"><a href="/help?p=guide/add_a_device">How adding a device works</a></p>
+              <p class="hint">Asked to join {age(open.asked_ms)}, {when.format(new Date(open.asked_ms))}.</p>
+              {@const old = sameName(open)}
+              <div class="approve" data-testid="approve">
+                <p>Approving lets Claude run commands on it with full admin rights.</p>
+                {#if old}
+                  <fieldset class="same">
+                    <legend>A device called {old.name} ({old.id}) is already on the list.</legend>
+                    <label><input type="radio" name="same" value="same" bind:group={choice} /> It is {old.name}, set up again</label>
+                    <label><input type="radio" name="same" value="other" bind:group={choice} /> It is another device</label>
+                  </fieldset>
+                  {#if choice === 'other'}
+                    <p class="quiet" data-testid="rename">Give it another name first, then approve it. Ask Claude in a chat to rename it.</p>
+                  {/if}
+                {/if}
+                <button
+                  type="button"
+                  class="go"
+                  disabled={working || (old !== null && choice !== 'same')}
+                  onclick={() => approve(open, old && choice === 'same' ? old.id : undefined)}
+                >
+                  {working ? 'Waiting for your passkey' : 'Approve'}
+                </button>
+                {#if note}<p class="problem" role="alert" data-testid="approve-note">{note.text}</p>{/if}
+              </div>
             {:else}
               <dl class="facts">
                 <dt>For</dt><dd>{open.job || 'not written down'}</dd>
@@ -403,6 +478,52 @@
     border-radius: var(--radius-s);
     border: 1px solid var(--needs);
     background: var(--needs-soft);
+  }
+
+  .approve {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--sp-2);
+  }
+
+  .same {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-1);
+    margin: 0;
+    padding: var(--sp-3);
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-s);
+  }
+
+  .same label {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    min-height: 44px;
+  }
+
+  .go {
+    min-height: 44px;
+    padding: 0 var(--sp-5);
+    border-radius: var(--radius-s);
+    border: 1px solid var(--live);
+    background: var(--live);
+    color: var(--on-live);
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .go:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+
+  .ok {
+    color: var(--up);
+    font-size: var(--fs-s);
   }
 
   .facts {

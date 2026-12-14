@@ -155,7 +155,7 @@ fn up_off_waiting_and_the_last_commands_without_a_secret() {
     // and none of it sits outside says_about_itself
     let mut keys: Vec<&String> = newbie.as_object().unwrap().keys().collect();
     keys.sort();
-    assert_eq!(keys, ["id", "says_about_itself", "state"]);
+    assert_eq!(keys, ["asked_ms", "id", "says_about_itself", "state"]);
     assert_eq!(newbie["state"], "waiting");
     assert_eq!(newbie["says_about_itself"]["name"], "newbie");
     assert_eq!(newbie["says_about_itself"]["login"], "newlogin");
