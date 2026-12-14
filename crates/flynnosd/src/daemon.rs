@@ -147,7 +147,7 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
                         .reader()
                         .read(|v, _| flynnos_mcp::reach::ready_machines(v));
                     reach.look(&list, crate::up::now_ms());
-                    if stop.sleep(Duration::from_secs(120)) {
+                    if stop.sleep(Duration::from_secs(crate::devices::LOOK_EVERY_S)) {
                         break;
                     }
                 }

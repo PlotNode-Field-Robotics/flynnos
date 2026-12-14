@@ -213,21 +213,38 @@ where
         })
     }
 
-    /// The newest `max` commands run on `device` (`DV-3`), newest first.
-    pub fn device_jobs_of(&self, device: &str, max: usize) -> Vec<(u64, JobOf)> {
-        let nos: Vec<u64> = self.reader.read(|v, _| {
-            v.device_actions
-                .iter()
-                .rev()
-                .filter(|(_, d)| {
-                    d.rec.phase == "intent" && d.rec.action == RUN && d.rec.device == device
-                })
-                .map(|(no, _)| *no)
-                .take(max)
-                .collect()
+    /// The newest `max` commands run on each of `devices` (`DV-3`), newest
+    /// first, found in one pass over the history that stops once every device
+    /// has enough.
+    pub fn device_jobs_of(
+        &self,
+        devices: &[String],
+        max: usize,
+    ) -> std::collections::BTreeMap<String, Vec<(u64, JobOf)>> {
+        let mut nos: std::collections::BTreeMap<&str, Vec<u64>> =
+            devices.iter().map(|d| (d.as_str(), Vec::new())).collect();
+        self.reader.read(|v, _| {
+            for (no, d) in v.device_actions.iter().rev() {
+                if d.rec.phase == "intent"
+                    && d.rec.action == RUN
+                    && let Some(l) = nos.get_mut(d.rec.device.as_str())
+                    && l.len() < max
+                {
+                    l.push(*no);
+                }
+                if nos.values().all(|l| l.len() >= max) {
+                    break;
+                }
+            }
         });
         nos.into_iter()
-            .filter_map(|n| Some((n, self.device_job(n)?)))
+            .map(|(d, l)| {
+                let jobs = l
+                    .into_iter()
+                    .filter_map(|n| Some((n, self.device_job(n)?)))
+                    .collect();
+                (d.to_owned(), jobs)
+            })
             .collect()
     }
 

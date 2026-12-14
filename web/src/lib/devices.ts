@@ -27,28 +27,41 @@ export interface DeviceSays {
   job: string;
   system: string;
   addresses: string[];
+  login: string;
+  port: number | null;
+  tags: string[];
   notes: string;
 }
 
-export interface Device {
+interface DeviceBase {
   id: string;
-  state: 'waiting' | 'ready';
-  /** Null for a device that is waiting; its words are in `says_about_itself`. */
-  name: string | null;
-  job: string | null;
-  system: string | null;
-  notes: string | null;
+}
+
+/** A device that waits for Flynn's yes: only what it wrote about itself, none of it checked. */
+export interface WaitingDevice extends DeviceBase {
+  state: 'waiting';
+  says_about_itself: DeviceSays;
+}
+
+export interface ReadyDevice extends DeviceBase {
+  state: 'ready';
+  name: string;
+  job: string;
+  system: string;
+  notes: string;
   addresses: string[];
   port: number;
-  login: string | null;
+  login: string;
   tags: string[];
-  /** True or false from the last look, null when not looked at yet. */
+  /** True or false from a recent look; null when not looked at yet or the look is too old. */
   up: boolean | null;
+  /** When the last look was, even when it is too old to say. */
   checked_ms: number | null;
   last_used_ms: number | null;
   jobs: DeviceJob[];
-  says_about_itself?: DeviceSays;
 }
+
+export type Device = WaitingDevice | ReadyDevice;
 
 export interface DevicesResponse {
   at_ms: number;

@@ -8,7 +8,7 @@
   // out and says what to do. Text is only text; notes use the safe markdown.
   import { onMount } from 'svelte';
   import Markdown from '../lib/Markdown.svelte';
-  import { getDevices, type Device, type DevicesResponse } from '../lib/devices';
+  import { getDevices, type Device, type DeviceJob, type DevicesResponse, type ReadyDevice } from '../lib/devices';
   import { ago } from '../lib/greeting';
   import { navigateHref, route } from '../lib/router.svelte';
   import { status } from '../lib/status.svelte';
@@ -35,7 +35,7 @@
   }
 
   // a device not looked at yet: ask again soon, a few times, to fill it in
-  const unlooked = $derived(!!data?.reach && data.devices.some((d) => d.state === 'ready' && d.up === null));
+  const unlooked = $derived(!!data?.reach && data.devices.some((d) => d.state === 'ready' && d.up === null && d.checked_ms === null));
   $effect(() => {
     if (!unlooked || fills >= 6) return;
     const t = setTimeout(() => {
@@ -91,15 +91,17 @@
   }
 
   type How = { word: string; key: 'up' | 'off' | 'checking' | 'unknown' };
-  function how(d: Device): How {
+  function how(d: ReadyDevice): How {
     if (d.up === true) return { word: 'Up', key: 'up' };
     if (d.up === false) return { word: 'Off', key: 'off' };
+    // looked at, but too long ago to say anything about now
+    if (d.checked_ms !== null) return { word: 'Unknown', key: 'unknown' };
     if (!data?.reach || giveUp) return { word: 'Not checked yet', key: 'unknown' };
     return { word: 'Checking', key: 'checking' };
   }
 
-  const label = (d: Device) => d.name ?? d.says_about_itself?.name ?? d.id;
-  const result = (j: Device['jobs'][number]) =>
+  const label = (d: Device) => (d.state === 'waiting' ? d.says_about_itself.name || d.id : d.name);
+  const result = (j: DeviceJob) =>
     j.ok === true ? 'worked' : j.ok === false ? (j.summary ?? 'did not work') : j.state === 'running' ? 'still running' : (j.summary ?? j.state);
 </script>
 
@@ -160,7 +162,7 @@
             <h2>{label(open)} <span class="mono">{open.id}</span></h2>
             {@render chip(open)}
 
-            {#if open.state === 'waiting' && open.says_about_itself}
+            {#if open.state === 'waiting'}
               {@const s = open.says_about_itself}
               <div class="alert" role="note" data-testid="waiting">
                 <p><strong>This device is new and waits for your yes.</strong></p>
@@ -173,6 +175,8 @@
                 <dt>For</dt><dd>{s.job || 'none given'}</dd>
                 <dt>System</dt><dd>{s.system || 'none given'}</dd>
                 <dt>Addresses</dt><dd>{s.addresses.join(', ') || 'none given'}</dd>
+                <dt>Login</dt><dd>{s.login || 'none given'}{s.port ? `, port ${s.port}` : ''}</dd>
+                {#if s.tags.length}<dt>Tags</dt><dd>{s.tags.join(', ')}</dd>{/if}
               </dl>
               {#if s.notes}<p class="plain">{s.notes}</p>{/if}
             {:else}
@@ -181,7 +185,7 @@
                 <dt>System</dt><dd>{open.system || 'not written down'}</dd>
                 <dt>Seen</dt>
                 <dd>
-                  {#if open.checked_ms !== null && open.up !== null}{open.up ? 'Answered' : 'Did not answer'} {age(open.checked_ms)}{:else}Not looked at yet{/if}
+                  {#if open.up !== null && open.checked_ms !== null}{open.up ? 'Answered' : 'Did not answer'} {age(open.checked_ms)}{:else if open.checked_ms !== null}Last seen {age(open.checked_ms)}, too long ago to say if it is up{:else}Not looked at yet{/if}
                 </dd>
                 <dt>Last used</dt>
                 <dd data-testid="last-used">{open.last_used_ms !== null ? age(open.last_used_ms) : 'Nothing has been run on it'}</dd>
@@ -193,7 +197,7 @@
               {:else}
                 <ul class="ways" data-testid="ways">
                   {#each open.addresses as a (a)}
-                    <li class="mono">{open.login ?? 'claude'}@{a}{open.port === 22 ? '' : `:${open.port}`}</li>
+                    <li class="mono">{open.login}@{a}{open.port === 22 ? '' : `:${open.port}`}</li>
                   {/each}
                 </ul>
               {/if}

@@ -6,7 +6,7 @@
 //! already found ([`Reach::seen`], refreshed every two minutes by the
 //! `device-look` thread): this never contacts a device, so the answer is at
 //! once and a page that asks often costs nothing. `up` is `null` when it was
-//! not looked at yet, and always so when the service has no way to reach
+//! not looked at yet or the look is older than three rounds (`checked_ms` says when), and always so when the service has no way to reach
 //! devices (`reach: false`). A device still `waiting` has said everything
 //! about itself unchecked, so its row carries those words under
 //! `says_about_itself` and nothing is trusted from it.
@@ -16,6 +16,7 @@
 //! reason masked again with the tool's masker. Never sent: `host_keys`, key
 //! paths, or what a command printed (that is never kept).
 
+use crate::devices::LOOK_EVERY_S;
 use flynnos_devices::reach::Reach;
 use flynnos_items::ids::display;
 use flynnos_items::model::ItemState;
@@ -82,53 +83,59 @@ where
         items.sort_by_key(|it| it.id);
         let hide = self.reach.as_ref().map(|r| r.masker());
         let mask = |s: &str| hide.as_ref().map_or_else(|| s.to_owned(), |m| m.text(s));
+        let now = reader.now_ms();
+        // a look older than three rounds says nothing about now
+        let stale_ms = i64::try_from(3 * LOOK_EVERY_S * 1000).unwrap_or(i64::MAX);
+        let ready_ids: Vec<String> = items
+            .iter()
+            .filter(|it| text(it, "state") == "ready")
+            .map(|it| display(it.id))
+            .collect();
+        let mut jobs_of = self.tron.device_jobs_of(&ready_ids, JOBS_SHOWN);
         let devices: Vec<Value> = items
             .iter()
             .map(|it| {
                 let id = display(it.id);
-                let waiting = text(it, "state") == "waiting";
-                let jobs: Vec<Value> = if waiting {
-                    Vec::new()
-                } else {
-                    self.tron
-                        .device_jobs_of(&id, JOBS_SHOWN)
-                        .into_iter()
-                        .map(|(no, j)| {
-                            json!({"job": job_id(no), "by": j.by, "at_ms": j.started_ms,
-                                "why": mask(&j.why), "state": j.state, "ok": j.ok,
-                                "summary": j.summary.as_deref().map(&mask),
-                                "command": mask(&j.command).chars().take(COMMAND_SHOWN).collect::<String>()})
-                        })
-                        .collect()
-                };
+                if text(it, "state") != "ready" {
+                    // not accepted: anybody on the home network can have written
+                    // all of it, so it is only ever under says_about_itself
+                    return json!({"id": id, "state": "waiting",
+                        "says_about_itself": {"name": text(it, "name"),
+                            "job": text(it, "job"), "system": text(it, "system"),
+                            "addresses": texts(it, "addresses"),
+                            "login": text(it, "login"),
+                            "port": it.fields.get("port").and_then(Value::as_u64),
+                            "tags": texts(it, "tags"),
+                            "notes": text(it, "notes")}});
+                }
+                let jobs: Vec<Value> = jobs_of
+                    .remove(&id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(no, j)| {
+                        json!({"job": job_id(no), "by": j.by, "at_ms": j.started_ms,
+                            "why": mask(&j.why), "state": j.state, "ok": j.ok,
+                            "summary": j.summary.as_deref().map(&mask),
+                            "command": mask(&j.command).chars().take(COMMAND_SHOWN).collect::<String>()})
+                    })
+                    .collect();
                 let seen = self.reach.as_ref().and_then(|r| r.seen(&id));
-                let about = json!({"name": text(it, "name"), "job": text(it, "job"),
-                    "system": text(it, "system"), "addresses": texts(it, "addresses"),
-                    "notes": text(it, "notes")});
-                let mut o = json!({
-                    "id": id, "state": if waiting { "waiting" } else { "ready" },
+                let fresh = seen.as_ref().filter(|s| now - s.at_ms <= stale_ms);
+                json!({
+                    "id": id, "state": "ready",
                     "name": text(it, "name"), "job": text(it, "job"),
-                    "system": text(it, "system"), "notes": text(it, "notes"),
+                    "system": text(it, "system"), "notes": mask(text(it, "notes")),
                     "addresses": texts(it, "addresses"),
                     "port": it.fields.get("port").and_then(Value::as_u64).unwrap_or(22),
                     "login": match text(it, "login") { "" => "claude", l => l },
                     "tags": texts(it, "tags"),
-                    "up": if waiting { None } else { seen.as_ref().map(|s| s.up) },
-                    "checked_ms": if waiting { None } else { seen.as_ref().map(|s| s.at_ms) },
+                    "up": fresh.map(|s| s.up),
+                    "checked_ms": seen.as_ref().map(|s| s.at_ms),
                     "last_used_ms": jobs.first().map(|j| j["at_ms"].clone()),
                     "jobs": jobs,
-                });
-                if waiting {
-                    // anybody on the home network can have written this
-                    o["says_about_itself"] = about;
-                    for k in ["name", "job", "system", "notes", "addresses", "login"] {
-                        o[k] = Value::Null;
-                    }
-                    o["addresses"] = json!([]);
-                }
-                o
+                })
             })
             .collect();
-        json!({"at_ms": reader.now_ms(), "reach": self.reach.is_some(), "devices": devices})
+        json!({"at_ms": now, "reach": self.reach.is_some(), "devices": devices})
     }
 }

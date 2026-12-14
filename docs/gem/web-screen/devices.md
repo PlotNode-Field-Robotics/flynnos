@@ -19,7 +19,7 @@ Devices shows the machines Claude may work on for you. It only reads: nothing he
 
 ## Up, off and checking
 
-Up or off is what the last look found; the page never contacts a device when it opens, so the list appears at once. A device not looked at yet says "Checking" and fills in within a moment. If it still has no answer after a short while, or this service cannot reach devices at all, it says "Not checked yet". Off is normal for some devices, such as a tablet asleep or a Raspberry Pi in its case, so it is shown quietly and never as a fault.
+Up or off is what the last look found; the page never contacts a device when it opens, so the list appears at once. A device not looked at yet says "Checking" and fills in within a moment. If it still has no answer after a short while, or this service cannot reach devices at all, it says "Not checked yet". If its last look is more than a few minutes old, it says "Unknown" and the open device shows when it was last seen. Off is normal for some devices, such as a tablet asleep or a Raspberry Pi in its case, so it is shown quietly and never as a fault.
 
 ## What is never shown
 

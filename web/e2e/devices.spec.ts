@@ -9,6 +9,7 @@ test('the list shows up, off, checking and waiting, and off is not an alarm', as
   await expect(list.locator('[data-device="DV-1"] [data-how]')).toHaveText('Up');
   await expect(list.locator('[data-device="DV-2"] [data-how]')).toHaveText('Off');
   await expect(list.locator('[data-device="DV-3"] [data-how]')).toHaveText('Checking');
+  await expect(list.locator('[data-device="DV-5"] [data-how]')).toHaveText('Unknown');
   await expect(list.locator('[data-device="DV-4"] [data-how]')).toHaveText('Waiting for your yes');
   await expect(list.locator('[data-device="DV-1"]')).toContainText('Test bench for the pump board');
   // off is drawn in the quiet colour, not the colour of a fault

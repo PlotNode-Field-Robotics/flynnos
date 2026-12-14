@@ -111,7 +111,8 @@ fn up_off_waiting_and_the_last_commands_without_a_secret() {
     write(
         &core,
         json!({"op": "create", "kind": "device", "fields": {"name": "newbie",
-            "addresses": ["192.0.2.30"], "host_keys": [KEY]}}),
+            "addresses": ["192.0.2.30"], "host_keys": [KEY], "login": "newlogin",
+            "port": 2222, "tags": ["rig"], "notes": "hello"}}),
         "k-dev-newbie-1",
     );
     let src = StoreDevices::new(Arc::clone(&tron), Some(Arc::clone(&reach)));
@@ -151,10 +152,19 @@ fn up_off_waiting_and_the_last_commands_without_a_secret() {
     assert_eq!(bench["jobs"][0]["ok"], true);
     assert!(bench["last_used_ms"].is_i64());
     // a device that is waiting says things about itself; none of it is trusted
+    // and none of it sits outside says_about_itself
+    let mut keys: Vec<&String> = newbie.as_object().unwrap().keys().collect();
+    keys.sort();
+    assert_eq!(keys, ["id", "says_about_itself", "state"]);
     assert_eq!(newbie["state"], "waiting");
-    assert_eq!(newbie["name"], Value::Null);
     assert_eq!(newbie["says_about_itself"]["name"], "newbie");
-    assert_eq!(newbie["up"], Value::Null);
+    assert_eq!(newbie["says_about_itself"]["login"], "newlogin");
+    assert_eq!(newbie["says_about_itself"]["port"], 2222);
+    assert_eq!(newbie["says_about_itself"]["tags"], json!(["rig"]));
+    let outside = json!({"id": newbie["id"], "state": newbie["state"]}).to_string();
+    for w in ["192.0.2.30", "newbie", "newlogin", "2222", "rig"] {
+        assert!(!outside.contains(w), "{w}");
+    }
     // no host key, no token, anywhere in the answer
     let all = v.to_string();
     assert!(!all.contains("AAAASynthetic"), "{all}");
@@ -174,4 +184,32 @@ fn without_a_way_to_reach_devices_up_stays_unknown() {
     let v = StoreDevices::new(tron, None).view();
     assert_eq!(v["reach"], false);
     assert_eq!(v["devices"][0]["up"], Value::Null);
+}
+
+#[test]
+fn a_look_older_than_three_rounds_is_unknown_but_keeps_its_time() {
+    let (core, tron, reach) = rig();
+    write(
+        &core,
+        json!({"op": "create", "kind": "device", "fields": {"name": "bench",
+            "addresses": ["192.0.2.10"]}}),
+        "k-dev-bench-3",
+    );
+    ready(&core, "k-dev-bench-ready");
+    // looked at long before the ledger's clock now
+    let long_ago = 1_796_472_000_000 - 1000 * (3 * crate::devices::LOOK_EVERY_S as i64 + 1);
+    reach.look(
+        &[flynnos_devices::reach::Machine {
+            id: "DV-1".into(),
+            name: "bench".into(),
+            addresses: vec!["192.0.2.10".into()],
+            port: 22,
+            login: "claude".into(),
+            host_keys: vec![],
+        }],
+        long_ago,
+    );
+    let v = StoreDevices::new(tron, Some(reach)).view();
+    assert_eq!(v["devices"][0]["up"], Value::Null);
+    assert_eq!(v["devices"][0]["checked_ms"], long_ago);
 }

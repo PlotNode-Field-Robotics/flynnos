@@ -20,10 +20,13 @@ impl DeviceSource for Fixed {
 
 fn sample() -> Value {
     json!({
-        "now_ms": 1000,
-        "projects": [{"id": "PJ-1", "name": "Synthetic bench",
-                      "checkpoint": null, "devices": {"total": 0, "rows": []}}],
-        "no_project": {"checkpoint": null, "devices": {"total": 0, "rows": []}}
+        "at_ms": 1000,
+        "reach": true,
+        "devices": [{"id": "DV-1", "state": "ready", "name": "Synthetic bench",
+                     "job": "test bench", "system": "Synthetic Linux", "notes": "",
+                     "addresses": ["192.0.2.10"], "port": 22, "login": "claude",
+                     "tags": [], "up": true, "checked_ms": 900, "last_used_ms": null,
+                     "jobs": []}]
     })
 }
 
@@ -78,7 +81,7 @@ async fn any_query_parameter_is_a_400() {
     let src = Arc::new(Fixed(sample(), AtomicUsize::new(0)));
     let app = router(rig.state().with_devices(src.clone()));
     let cookie = rig.first_session(&app, &phone()).await;
-    for q in ["?project=PJ-1", "?x", "?limit=1&limit=2"] {
+    for q in ["?device=DV-1", "?x", "?limit=1&limit=2"] {
         let r = send(&app, get(&format!("/api/v1/devices{q}"), Some(&cookie))).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{q}");
         assert_eq!(r.headers["cache-control"], "no-store");
