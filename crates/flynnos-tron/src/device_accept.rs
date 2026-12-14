@@ -78,6 +78,16 @@ pub fn fully_shown(it: &ItemState) -> Result<(), String> {
     fields_fully_shown(&it.fields)
 }
 
+/// A host key line is pinned into known_hosts as it is, so it is exactly two
+/// or three words split by single spaces, with no control or hidden character
+/// (a line break would pin a second, unseen key).
+fn one_entry(k: &str) -> bool {
+    let words = k.split(' ').count();
+    (2..=3).contains(&words)
+        && k.split(' ').all(|w| !w.is_empty())
+        && shown::tame(k, usize::MAX, false) == k
+}
+
 /// [`fully_shown`] on a record's fields.
 pub fn fields_fully_shown(fields: &flynnos_items::model::FieldMap) -> Result<(), String> {
     let again = "run the setup line on the device again";
@@ -258,6 +268,9 @@ mod tests {
     const KEY: &str =
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEes/YKi+hfQyEN1HK0vQtAc8a8kroYoi40mxRvsWM1s";
 
+    const KEY2: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINz+OM1EG/9vz8eeaDVf2WEmVEWQ2Ts4vcmuwQ0XO5Pl";
+
     fn ok(v: Value) -> Result<(), String> {
         fields_fully_shown(&v.as_object().unwrap().clone().into_iter().collect())
     }
@@ -271,6 +284,10 @@ mod tests {
             json!({"name": "bench", "addresses": nine}),
             json!({"name": "bench", "addresses": [format!("{}.example", "a".repeat(250))]}),
             json!({"name": "bench", "host_keys": [KEY, "ssh-ed25519 AAAASyntheticOnly"]}),
+            json!({"name": "bench", "host_keys": [format!("{KEY}\n{KEY2}")]}),
+            json!({"name": "bench", "host_keys": [format!("{KEY}\t{KEY2}")]}),
+            json!({"name": "bench", "host_keys": [format!("{KEY} a b")]}),
+            json!({"name": "bench", "host_keys": [format!("{KEY}\u{202E}")]}),
             json!({"name": "bench", "host_keys": [KEY, "ssh-rsa AAAAC3NzaC1lZDI1NTE5AAAAIEes/YKi+hfQyEN1HK0vQtAc8a8kroYoi40mxRvsWM1s"]}),
             json!({"name": "x".repeat(121)}),
             json!({"name": "bench", "job": "x".repeat(201)}),
