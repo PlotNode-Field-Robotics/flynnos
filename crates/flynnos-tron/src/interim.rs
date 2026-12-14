@@ -17,6 +17,7 @@
 //! keys used before this change still replay.
 
 mod devices;
+pub mod ha;
 pub mod reach;
 pub use devices::{DeviceApplyErr, DeviceApplyOk, DevicePlanOut, StepResult};
 

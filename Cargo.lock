@@ -1041,6 +1041,15 @@ name = "flynnos-gem-pages"
 version = "0.1.0"
 
 [[package]]
+name = "flynnos-ha"
+version = "0.1.0"
+dependencies = [
+ "flynnos-ha-read",
+ "serde_json",
+ "tungstenite",
+]
+
+[[package]]
 name = "flynnos-ha-export"
 version = "0.1.0"
 dependencies = [
@@ -1107,6 +1116,7 @@ dependencies = [
  "flynnos-codex",
  "flynnos-devices",
  "flynnos-gem-pages",
+ "flynnos-ha",
  "flynnos-items",
  "flynnos-links",
  "flynnos-periscope",

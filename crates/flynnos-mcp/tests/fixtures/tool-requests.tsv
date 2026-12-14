@@ -93,3 +93,11 @@ device	stop the long job that runs on the pi
 device_copy	back up a folder from the pi to arcade before a wipe
 device_copy	put a file from arcade on a device
 device_copy	copy files between a device and arcade
+home_assistant	turn on the porch light
+home_assistant	make an automation in Home Assistant
+home_assistant	add a card to the dashboard
+home_assistant	which sensors and switches are in the garage
+home_assistant	show the history of a sensor
+home_assistant	run the good night scene
+home_assistant	turn off the lights in the kitchen area
+home_assistant	why did this automation not run, look at its trace

@@ -62,6 +62,8 @@ serde_json = "1"
 flynnos-periscope = { path = "../flynnos-periscope" }
 # The device hub: `get @devices` and `device` ops (docs/design/devices.md).
 flynnos-devices = { path = "../flynnos-devices" }
+# Home Assistant for the `home_assistant` tool (FT-67).
+flynnos-ha = { path = "../flynnos-ha" }
 # The attachment blob store: `upload` writes bytes here (WP-8a).
 flynnos-blobs = { path = "../flynnos-blobs" }
 # The shared viewer (F-024): pages and text made by the jailed worker, cached.

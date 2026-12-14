@@ -306,7 +306,8 @@ fn serve_mcp_socket(
             Some(h) => core.with_devices(Arc::clone(h)).with_up(rt.up.clone()),
             None => core.with_up(rt.up.clone()),
         }
-        .with_reach(rt.reach.clone()),
+        .with_reach(rt.reach.clone())
+        .with_ha_key(crate::devices::ha_key(&rt.dirs.data)),
     );
 
     logging::info(
@@ -401,7 +402,8 @@ fn serve_remote(
             Some(h) => core.with_devices(Arc::clone(h)).with_up(rt.up.clone()),
             None => core.with_up(rt.up.clone()),
         }
-        .with_reach(rt.reach.clone()),
+        .with_reach(rt.reach.clone())
+        .with_ha_key(crate::devices::ha_key(&rt.dirs.data)),
     );
 
     let state = Arc::new(remote::Remote::new(
