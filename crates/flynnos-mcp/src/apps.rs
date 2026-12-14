@@ -37,6 +37,29 @@ pub const EXTENSION_ID: &str = "io.modelcontextprotocol/ui";
 pub const MIME: &str = "text/html;profile=mcp-app";
 /// The one view.
 pub const COCKPIT_URI: &str = "ui://flynnos/cockpit";
+
+/// The address handed out for the view: [`COCKPIT_URI`] plus a mark made from
+/// the page's own script and style. A host may keep a page it has read; a
+/// changed page has a new address, so the old copy is not shown (FT-738).
+pub fn cockpit_uri() -> &'static str {
+    static URI: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let sum = disc_sha256::sha256([SCRIPT, STYLE].concat().as_bytes());
+        let mark: String = sum[..4].iter().map(|b| format!("{b:02x}")).collect();
+        format!("{COCKPIT_URI}/{mark}")
+    });
+    &URI
+}
+
+/// Is `uri` the view? An address from before the page last changed still
+/// opens it, as it is now.
+pub fn is_cockpit(uri: &str) -> bool {
+    uri.strip_prefix(COCKPIT_URI).is_some_and(|rest| {
+        rest.is_empty()
+            || rest
+                .strip_prefix('/')
+                .is_some_and(|m| m.len() == 8 && m.bytes().all(|b| b.is_ascii_hexdigit()))
+    })
+}
 /// The URI scheme of views.
 pub const UI_SCHEME: &str = "ui://";
 /// The tool the view is linked from.
@@ -58,7 +81,7 @@ pub fn link(tool: Tool) -> Tool {
     let mut m = tool.meta.clone().map(|m| m.0).unwrap_or_default();
     m.insert(
         "ui".into(),
-        json!({"resourceUri": COCKPIT_URI, "visibility": ["model"]}),
+        json!({"resourceUri": cockpit_uri(), "visibility": ["model"]}),
     );
     tool.with_meta(MetaObject(m))
 }
@@ -304,7 +327,7 @@ fn resource_meta() -> MetaObject {
 
 /// The entry `resources/list` shows to a client that declares the extension.
 pub fn resource() -> Resource {
-    Resource::new(COCKPIT_URI, "cockpit")
+    Resource::new(cockpit_uri(), "cockpit")
         .with_title("FlynnOS cockpit")
         .with_description(
             "A compact read-only card of the brief: safe, health, what needs Flynn, the tickets being worked on, the newest status update, Portal links. Shows the result of brief; calls no tool.",
@@ -313,9 +336,9 @@ pub fn resource() -> Resource {
         .with_meta(resource_meta())
 }
 
-/// `resources/read` of [`COCKPIT_URI`].
-pub fn read(portal: Option<&str>) -> ResourceContents {
-    ResourceContents::text(cockpit_html(portal), COCKPIT_URI)
+/// `resources/read` of the view, under the address it was asked for.
+pub fn read(uri: &str, portal: Option<&str>) -> ResourceContents {
+    ResourceContents::text(cockpit_html(portal), uri)
         .with_mime_type(MIME)
         .with_meta(resource_meta())
 }

@@ -4,6 +4,7 @@
 //! type and a tight CSP, and the page loads nothing from outside and never
 //! uses innerHTML. Synthetic data only.
 
+use flynnos_mcp::apps::cockpit_uri;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -12,6 +13,7 @@ const NEW: &str = "2026-07-28";
 const OLD: &str = "2025-11-25";
 const UI: &str = "io.modelcontextprotocol/ui";
 const MIME: &str = "text/html;profile=mcp-app";
+/// The plain address: it opens the view, but is not the one handed out.
 const URI: &str = "ui://flynnos/cockpit";
 
 struct Srv {
@@ -135,7 +137,7 @@ fn the_brief_links_the_cockpit_only_for_a_client_that_declares_apps() {
     let mut s = start("link");
     let with = s.req("tools/list", json!({"_meta": meta(apps_caps())}));
     let m = brief_meta(&with);
-    assert_eq!(m["ui"]["resourceUri"], json!(URI), "{with}");
+    assert_eq!(m["ui"]["resourceUri"], json!(cockpit_uri()), "{with}");
     // the view calls no tool: not even brief
     assert_eq!(m["ui"]["visibility"], json!(["model"]), "{with}");
     // the tool's other _meta is kept
@@ -183,7 +185,11 @@ fn the_old_handshake_links_it_too() {
     assert!(i.get("error").is_none(), "{i}");
     s.send(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
     let l = s.req("tools/list", json!({}));
-    assert_eq!(brief_meta(&l)["ui"]["resourceUri"], json!(URI), "{l}");
+    assert_eq!(
+        brief_meta(&l)["ui"]["resourceUri"],
+        json!(cockpit_uri()),
+        "{l}"
+    );
     let r = s.req("resources/list", json!({}));
     assert!(card(&r).is_some(), "{r}");
 }
@@ -194,7 +200,7 @@ fn card(l: &Value) -> Option<&Value> {
     l["result"]["resources"]
         .as_array()?
         .iter()
-        .find(|r| r["uri"] == json!(URI))
+        .find(|r| r["uri"] == json!(cockpit_uri()))
 }
 
 #[test]
@@ -266,6 +272,19 @@ fn the_resource_is_listed_and_read_with_the_app_mime_and_a_tight_csp() {
     }
     // no Portal origin configured: none in the page, so no links
     assert!(!html.contains("portal-origin"));
+
+    // the address handed out, and one from before the page changed, open the
+    // same page under the address asked for (FT-738)
+    assert!(cockpit_uri().starts_with("ui://flynnos/cockpit/"));
+    for uri in [cockpit_uri(), "ui://flynnos/cockpit/00000000"] {
+        let g = s.req(
+            "resources/read",
+            json!({"uri": uri, "_meta": meta(apps_caps())}),
+        );
+        let c = &g["result"]["contents"][0];
+        assert_eq!(c["uri"], json!(uri), "{g}");
+        assert_eq!(c["text"].as_str(), Some(html), "{uri}");
+    }
 
     // an unknown view is not found
     let nf = s.req(
