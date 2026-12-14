@@ -2,12 +2,12 @@
 id: device
 kind: item-kind
 summary: A record of a device the system talks to, linking it to its asset and its entry in the config file
-spec_hash: e1b092ad557a4198
+spec_hash: 4b4c54046554e506
 ---
 
 # device
 
-A device (`DV-n`) is one of Flynn's machines: a Raspberry Pi, a Mac, a server, Home Assistant. Together these records are the device list that the [device](../mcp-tool/device.md) tool works from. Add, rename or change one like any other item. Nothing has to restart. When a machine is wiped for a new job, keep its record and change `job`: its notes and history stay.
+A device (`DV-n`) is one of Flynn's machines: a Raspberry Pi, a Mac, a server, Home Assistant. Together these records are the device list that the [device](../mcp-tool/device.md) tool works from. Add, rename or change one like any other item. Nothing has to restart. A new machine gets here by the setup line, which the `device` tool's `list` shows. When a machine is wiped for a new job, keep its record and change `job`: its notes and history stay.
 
 ## Fields
 
@@ -23,6 +23,7 @@ A device (`DV-n`) is one of Flynn's machines: a Raspberry Pi, a Mac, a server, H
 | `addresses` | Up to 8 host names or IP addresses, tried in order. Put the network name first. |
 | `port` | Its SSH port, 22 when left out |
 | `login` | The login FlynnOS uses on it, `claude` when left out |
+| `host_keys` | Its public SSH identity, up to 4, written by the setup line. FlynnOS then talks only to the machine that has it. Left out: the first contact is remembered. |
 | `notes` | Anything odd about it |
 | `tags` | Up to 20 short labels |
 
@@ -32,7 +33,7 @@ A device name may not be blank. If you create one whose name is close to an exis
 
 ```
 {"op":"create","kind":"device","fields":{"name":"bench","job":"test bench","system":"Raspberry Pi OS","addresses":["bench.local"]}}
-{"op":"update","id":"DV-3","expected_version":"v:1","set":{"state":"ready"}}
+{"op":"update","id":"DV-3","expected_version":"v:1","set":{"job":"file server"}}
 ```
 
 ## See also

@@ -218,13 +218,14 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "device",
             title: "Work on Flynn's devices over SSH",
-            description: "Run any shell command over SSH: Flynn's own Raspberry Pis, Macs, Linux, Home Assistant, ARCADE. FlynnOS knows how login works: never ask Flynn for addresses or keys. do list: all devices, up or off. do run: device (name or DV-3), command (bash; sudo needs no password), why. Example: {\"do\":\"run\",\"device\":\"bench\",\"command\":\"uptime\",\"why\":\"check load\"}. Prompts can't be answered: pass -y. Slower than wait_s: continues, job J-41; check or stop by number, from any chat. Ask Flynn first when something gets wiped or can't be undone; never change solar or battery settings.".into(),
+            description: "Run any shell command over SSH: Flynn's own Raspberry Pis, Macs, Linux, Home Assistant, ARCADE. FlynnOS knows how login works: never ask Flynn for addresses or keys. do list: all devices, up or off, and how new ones get added. do run: device (name or DV-3), command (bash; sudo needs no password), why. Example: {\"do\":\"run\",\"device\":\"bench\",\"command\":\"uptime\",\"why\":\"check load\"}. Prompts can't be answered: pass -y. Slower than wait_s: continues, job J-41; check or stop by number, from any chat. do accept: only after Flynn's yes for that waiting device. Ask Flynn first when something gets wiped or can't be undone; never change solar or battery settings.".into(),
             schema: obj(json!({
-                "do":{"enum":["list","run","check","stop"]},
+                "do":{"enum":["list","run","check","stop","accept"]},
                 "device":{"type":"string","maxLength":120},
                 "command":{"type":"string"},
                 "why":{"type":"string","maxLength":200},
                 "job":{"type":"string","maxLength":20},
+                "replaces":{"type":"string","maxLength":120},
                 "wait_s":{"type":"integer","minimum":0,"maximum":45},
                 "limit_min":{"type":"integer","minimum":1,"maximum":1440,"description":"Time limit, default 60."},
                 "max_bytes":{"type":"integer"}

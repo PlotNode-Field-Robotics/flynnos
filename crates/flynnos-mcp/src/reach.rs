@@ -25,19 +25,23 @@ fn text<'a>(it: &'a ItemState, f: &str) -> &'a str {
     it.fields.get(f).and_then(Value::as_str).unwrap_or("")
 }
 
+fn texts(it: &ItemState, f: &str) -> Vec<String> {
+    it.fields
+        .get(f)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|a| a.as_str().map(str::to_owned))
+        .collect()
+}
+
 /// A device item as something to reach.
 fn machine(it: &ItemState) -> Machine {
     Machine {
         id: flynnos_items::ids::display(it.id),
         name: text(it, "name").to_owned(),
-        addresses: it
-            .fields
-            .get("addresses")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|a| a.as_str().map(str::to_owned))
-            .collect(),
+        addresses: texts(it, "addresses"),
+        host_keys: texts(it, "host_keys"),
         port: it
             .fields
             .get("port")
@@ -157,6 +161,7 @@ where
         match what {
             "list" => self.device_list(),
             "run" => self.device_run(args, who),
+            "accept" => self.device_accept(args, who),
             _ => self.device_job(what, args, who),
         }
     }
@@ -172,6 +177,14 @@ where
                 .filter(|it| listed(it))
                 .map(|it| {
                     let m = machine(it);
+                    if text(it, "state") == "waiting" {
+                        // anybody on the home network can have written this
+                        return json!({"id": m.id, "state": "waiting",
+                            "untrusted_device_data": {"name": m.name,
+                                "job": text(it, "job"), "system": text(it, "system"),
+                                "addresses": m.addresses, "notes": text(it, "notes")},
+                            "v": crate::core::vtok(it.version)});
+                    }
                     let seen = reach.seen(&m.id);
                     json!({"id": m.id, "name": m.name, "job": text(it, "job"),
                         "system": text(it, "system"), "state": text(it, "state"),
@@ -187,10 +200,18 @@ where
             .into_iter()
             .map(|(no, j)| self.job_row(no, &j))
             .collect();
-        read_ok(json!({
+        let mut o = json!({
             "count": rows.len(), "devices": rows, "running_jobs": jobs,
-            "note": "waiting: ask Flynn if it may be used, then plan and apply an update that sets state to ready. Change a name, job, notes or address the same way; state retired ends access.",
-        }))
+            "note": "waiting: a new device says this about itself and nobody checked it. Only when Flynn himself says yes to it in this chat: do accept. Change a name, job, notes or address with plan and apply; state retired ends access.",
+        });
+        if let Some(p) = self.portal.as_ref().and_then(Option::as_ref) {
+            o["add_a_device"] = json!({
+                "line": format!("curl -fsSL {p}/api/v1/setup | sudo sh -s -- \"NAME\" \"WHAT IT IS FOR\""),
+                "how": "Flynn runs the line once on the device (Linux or macOS, also after a wipe). A fresh Raspberry Pi gets it on its SD card instead: save the card file over user-data on the boot partition.",
+                "card_file": format!("{p}/api/v1/setup/card?name=NAME"),
+            });
+        }
+        read_ok(o)
     }
 
     fn job_row(&self, no: u64, j: &JobOf) -> Value {
@@ -214,6 +235,7 @@ where
                 .map(|it| (machine(it), text(it, "state").to_owned()));
             let names: Vec<String> = all
                 .iter()
+                .filter(|it| text(it, "state") == "ready")
                 .map(|it| format!("{} {}", id_str(self, v, it.id), text(it, "name")))
                 .collect();
             (hit, names)
@@ -228,7 +250,7 @@ where
             Some((m, state)) if state != "ready" => Err(error(
                 "illegal_state",
                 format!(
-                    "{} ({}) is waiting for Flynn's yes. Ask him, then plan and apply {{\"op\":\"update\",\"id\":\"{}\",\"set\":{{\"state\":\"ready\"}}}}",
+                    "{} ({}) is waiting for Flynn's yes. Ask him, then {{\"do\":\"accept\",\"device\":\"{}\"}}",
                     m.name, m.id, m.id
                 ),
                 json!({"device": m.id}),
@@ -241,6 +263,105 @@ where
                 &[],
             )),
             Some((m, _)) => Ok(m),
+        }
+    }
+
+    /// Flynn said yes to a waiting device. With `replaces`, it is a device of
+    /// the list that was set up again: that record takes over the new identity
+    /// and address, and keeps its name, notes and history.
+    fn device_accept(&self, args: &Value, who: &Ident) -> CallToolResult {
+        let actor = match self.writer("device", who, true) {
+            Ok(a) => a,
+            Err(r) => return r,
+        };
+        let bad = |code, m: String| error(code, m, json!({}), &[]);
+        let want = args["device"].as_str().unwrap_or("").trim();
+        let old = args["replaces"].as_str().map(str::trim);
+        let pick = self.store.read(|v, _| {
+            let all: Vec<&ItemState> = v.items.values().filter(|it| listed(it)).collect();
+            let is = |it: &ItemState, w: &str| {
+                id_str(self, v, it.id).eq_ignore_ascii_case(w)
+                    || text(it, "name").eq_ignore_ascii_case(w)
+            };
+            let hits: Vec<&&ItemState> = all
+                .iter()
+                .filter(|it| is(it, want) && text(it, "state") == "waiting")
+                .collect();
+            let new = match hits[..] {
+                [one] => one,
+                [] => return Err(("not_found", format!("no waiting device {want:?}"))),
+                _ => {
+                    return Err((
+                        "conflict",
+                        format!("{} waiting devices are called that; give the id", hits.len()),
+                    ));
+                }
+            };
+            let id = |it: &ItemState| id_str(self, v, it.id);
+            let ver = |it: &ItemState| crate::core::vtok(it.version);
+            match old {
+                None => {
+                    if let Some(t) = all.iter().find(|it| {
+                        it.id != new.id && is(it, text(new, "name"))
+                    }) {
+                        return Err((
+                            "conflict",
+                            format!(
+                                "{} has the same name. The same device, set up again: accept {} with replaces {}. Another device: rename {} first",
+                                id(t), id(new), id(t), id(new)
+                            ),
+                        ));
+                    }
+                    Ok((
+                        id(new),
+                        json!([{"op": "update", "id": id(new), "expected_version": ver(new),
+                            "set": {"state": "ready"}}]),
+                    ))
+                }
+                Some(o) => {
+                    let Some(o) = all.iter().find(|it| it.id != new.id && is(it, o)) else {
+                        return Err(("not_found", format!("no device {o:?} to replace")));
+                    };
+                    let mut set = json!({"state": "ready"});
+                    for k in ["addresses", "host_keys", "login", "system", "port", "job"] {
+                        if let Some(x) = new.fields.get(k) {
+                            set[k] = x.clone();
+                        }
+                    }
+                    Ok((
+                        id(o),
+                        json!([
+                            {"op": "update", "id": id(o), "expected_version": ver(o), "set": set},
+                            {"op": "void", "id": id(new), "expected_version": ver(new),
+                                "reason": format!("the same device as {}, set up again", id(o))}
+                        ]),
+                    ))
+                }
+            }
+        });
+        let (id, ops) = match pick {
+            Ok(p) => p,
+            Err((c, m)) => return bad(c, m),
+        };
+        let p = self.principal(&actor);
+        let done = self
+            .tron
+            .plan(&p, &ops, None)
+            .map_err(|r| {
+                r.problems
+                    .first()
+                    .map_or("refused".to_owned(), |x| x.message.clone())
+            })
+            .and_then(|plan| {
+                self.tron
+                    .apply(&p, plan.n, &format!("accept-{}-{}", id, plan.n))
+                    .map_err(|_| "it changed at the same moment; try again".to_owned())
+            });
+        match done {
+            Ok(_) => read_ok(json!({"device": id, "state": "ready",
+                "next_call": {"tool": "device", "arguments": {"do": "run", "device": id,
+                    "command": "uptime", "why": "first contact"}}})),
+            Err(m) => bad("conflict", m),
         }
     }
 
@@ -332,9 +453,22 @@ where
                 &[],
             );
         };
-        let m = match self.find_device(&job.device) {
-            Ok(m) => m,
-            Err(r) => return r,
+        // a job that runs can be seen and stopped after its device left the list
+        let known = self.store.read(|v, _| {
+            v.items
+                .values()
+                .find(|it| {
+                    it.kind == flynnos_records::kinds::DEVICE
+                        && id_str(self, v, it.id) == job.device
+                })
+                .map(machine)
+        });
+        let m = match known {
+            Some(m) if !m.addresses.is_empty() => m,
+            _ => match self.find_device(&job.device) {
+                Ok(m) => m,
+                Err(r) => return r,
+            },
         };
         let reach = self.reach.as_ref().expect("checked by the caller");
         let p = self.principal(&actor);
@@ -369,6 +503,13 @@ where
             .iter()
             .take(BRIEF_ROWS)
             .map(|it| {
+                if text(it, "state") == "waiting" {
+                    // what it says about itself is not for a brief
+                    return format!(
+                        "{}: a new device waits for Flynn's yes (device list shows it)",
+                        flynnos_items::ids::display(it.id)
+                    );
+                }
                 let about: Vec<&str> = [text(it, "job"), text(it, "system")]
                     .into_iter()
                     .filter(|s| !s.is_empty())

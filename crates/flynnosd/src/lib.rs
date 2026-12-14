@@ -52,6 +52,7 @@ pub mod portal_upload;
 pub mod portal_work;
 pub mod previews;
 pub mod secrets;
+pub mod setup;
 pub mod sextant;
 pub mod sshpolicy;
 pub mod store;

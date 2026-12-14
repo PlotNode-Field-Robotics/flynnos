@@ -163,6 +163,8 @@ pub struct ApiState {
     pub(crate) github: Option<Arc<dyn crate::github::GithubSource>>,
     /// The help pages behind `GET /api/v1/gem` (`None`: 501 after the gate).
     pub(crate) gem: Option<Arc<dyn crate::gem::GemSource>>,
+    /// The setup line of a new device (`None`: 404).
+    pub(crate) setup: Option<Arc<dyn crate::setup::SetupDesk>>,
     /// One item for `GET /api/v1/items/{id}` (`None`: 501 after the gate).
     pub(crate) items: Option<Arc<dyn crate::item::ItemSource>>,
     /// Attached files for `GET /api/v1/blob/{hash}` (`None`: 501 after the gate).
@@ -212,6 +214,7 @@ impl ApiState {
             decisions: None,
             github: None,
             gem: None,
+            setup: None,
             items: None,
             blobs: None,
             blob_slots: Arc::new(Semaphore::new(crate::blob::MAX_BLOB_STREAMS)),
@@ -279,6 +282,12 @@ impl ApiState {
     /// Where `GET /api/v1/gem*` reads the help pages from.
     pub fn with_gem(mut self, gem: Arc<dyn crate::gem::GemSource>) -> ApiState {
         self.gem = Some(gem);
+        self
+    }
+
+    /// Who answers the setup line of a new device.
+    pub fn with_setup(mut self, desk: Arc<dyn crate::setup::SetupDesk>) -> ApiState {
+        self.setup = Some(desk);
         self
     }
 
@@ -471,6 +480,9 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/owner/finish", any(crate::owner::finish))
         // photo to fact (stage 8): mark an item's photo or PDF for Claude
         .route("/api/v1/items/{id}/read-me", any(crate::read_me::read_me))
+        // a new device's setup line (FT-730): no sign-in, see setup.rs
+        .route("/api/v1/setup", any(crate::setup::setup))
+        .route("/api/v1/setup/{step}", any(crate::setup::setup))
         .route("/api/v1", any(gated_unknown))
         .route("/api/v1/{*rest}", any(api_rest))
         // the browser extension's door (F-064.5): bearer token only

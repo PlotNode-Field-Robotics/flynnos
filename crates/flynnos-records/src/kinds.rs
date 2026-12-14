@@ -771,6 +771,12 @@ fn device() -> KindSpec {
             ),
             f("port", int(1, 65535), false, "its SSH port; default 22"),
             f("login", text(32), false, "the login FlynnOS uses on it"),
+            f(
+                "host_keys",
+                list(4, 1000),
+                false,
+                "its public SSH identity, from the setup line",
+            ),
             f("notes", md(4 * 1024), false, "anything odd about it"),
             tags(),
         ],
