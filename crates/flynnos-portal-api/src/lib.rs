@@ -61,6 +61,9 @@ mod commands;
 mod decisions;
 #[cfg(test)]
 mod decisions_tests;
+mod devices;
+#[cfg(test)]
+mod devices_tests;
 mod envelope;
 mod ext_routes;
 #[cfg(test)]
@@ -137,6 +140,7 @@ pub use changes::MAX_REASON_CHARS as MAX_CHANGE_REASON_CHARS;
 pub use changes::{ChangeRefusal, ChangeSource, DEFAULT_REASON};
 pub use commands::{CommandReply, Commands, NoCommands, OwnerPlanned};
 pub use decisions::{DecisionQuery, DecisionSource};
+pub use devices::DeviceSource;
 pub use envelope::{CommandEnvelope, EnvelopeError, Mode};
 pub use find::{IndexPage, IndexQuery, IndexRow, ItemIndex};
 pub use gate::{Access, Denied, DenyAll, Gate};

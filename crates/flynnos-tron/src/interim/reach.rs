@@ -45,6 +45,10 @@ pub struct JobOf {
     pub by: String,
     /// How it stood at the last record: `running`, `done`, ...
     pub state: String,
+    /// Whether it worked, once it ended; `None` while it runs.
+    pub ok: Option<bool>,
+    /// The one line the last record gave (already masked when written).
+    pub summary: Option<String>,
 }
 
 /// `J-41`.
@@ -181,12 +185,14 @@ where
             if d.rec.action != RUN || d.rec.phase != "intent" {
                 return None;
             }
-            let state = v
+            let last = v
                 .device_actions
                 .range(no + 1..)
                 .rev()
                 .find(|(_, o)| o.rec.intent == Some(no))
-                .and_then(|(_, o)| o.rec.code.clone())
+                .map(|(_, o)| &o.rec);
+            let state = last
+                .and_then(|r| r.code.clone())
                 .unwrap_or_else(|| JobState::Running.as_str().to_owned());
             Some(JobOf {
                 device: d.rec.device.clone(),
@@ -201,8 +207,28 @@ where
                 started_ms: d.meta.t,
                 by: d.meta.agent.clone(),
                 state,
+                ok: last.and_then(|r| r.ok),
+                summary: last.and_then(|r| r.summary.clone()),
             })
         })
+    }
+
+    /// The newest `max` commands run on `device` (`DV-3`), newest first.
+    pub fn device_jobs_of(&self, device: &str, max: usize) -> Vec<(u64, JobOf)> {
+        let nos: Vec<u64> = self.reader.read(|v, _| {
+            v.device_actions
+                .iter()
+                .rev()
+                .filter(|(_, d)| {
+                    d.rec.phase == "intent" && d.rec.action == RUN && d.rec.device == device
+                })
+                .map(|(no, _)| *no)
+                .take(max)
+                .collect()
+        });
+        nos.into_iter()
+            .filter_map(|n| Some((n, self.device_job(n)?)))
+            .collect()
     }
 
     /// The jobs that were still running at their last record, newest first.

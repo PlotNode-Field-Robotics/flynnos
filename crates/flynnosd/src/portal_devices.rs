@@ -1,0 +1,134 @@
+//! Flynn's devices for the Portal (FT-745): the daemon's side of
+//! `GET /api/v1/devices`.
+//!
+//! The list is the `device` items that are not closed, voided or retired, in
+//! id order. Whether one is up is only read from what the service's own look
+//! already found ([`Reach::seen`], refreshed every two minutes by the
+//! `device-look` thread): this never contacts a device, so the answer is at
+//! once and a page that asks often costs nothing. `up` is `null` when it was
+//! not looked at yet, and always so when the service has no way to reach
+//! devices (`reach: false`). A device still `waiting` has said everything
+//! about itself unchecked, so its row carries those words under
+//! `says_about_itself` and nothing is trusted from it.
+//!
+//! The last commands are the ledger's own records (the same ones the `device`
+//! tool's job numbers come from), newest first, the command text and the
+//! reason masked again with the tool's masker. Never sent: `host_keys`, key
+//! paths, or what a command printed (that is never kept).
+
+use flynnos_devices::reach::Reach;
+use flynnos_items::ids::display;
+use flynnos_items::model::ItemState;
+use flynnos_portal_api::DeviceSource;
+use flynnos_tron::Tron;
+use flynnos_tron::interim::reach::job_id;
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+/// The most commands shown for one device.
+const JOBS_SHOWN: usize = 8;
+/// The longest command text sent, in characters.
+const COMMAND_SHOWN: usize = 500;
+
+pub struct StoreDevices<S: disc::Store>
+where
+    S::Error: std::fmt::Debug,
+{
+    tron: Arc<Tron<S>>,
+    reach: Option<Arc<Reach>>,
+}
+
+impl<S: disc::Store> StoreDevices<S>
+where
+    S::Error: std::fmt::Debug,
+{
+    pub fn new(tron: Arc<Tron<S>>, reach: Option<Arc<Reach>>) -> Self {
+        StoreDevices { tron, reach }
+    }
+}
+
+fn text<'a>(it: &'a ItemState, f: &str) -> &'a str {
+    it.fields.get(f).and_then(Value::as_str).unwrap_or("")
+}
+
+fn texts(it: &ItemState, f: &str) -> Vec<String> {
+    it.fields
+        .get(f)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|a| a.as_str().map(str::to_owned))
+        .collect()
+}
+
+impl<S: disc::Store + Send + Sync + 'static> DeviceSource for StoreDevices<S>
+where
+    S::Error: std::fmt::Debug,
+{
+    fn view(&self) -> Value {
+        let reader = self.tron.reader();
+        let mut items: Vec<ItemState> = reader.read(|v, _| {
+            v.items
+                .values()
+                .filter(|it| {
+                    it.kind == flynnos_records::kinds::DEVICE
+                        && it.closed.is_none()
+                        && !it.voided
+                        && text(it, "state") != "retired"
+                })
+                .cloned()
+                .collect()
+        });
+        items.sort_by_key(|it| it.id);
+        let hide = self.reach.as_ref().map(|r| r.masker());
+        let mask = |s: &str| hide.as_ref().map_or_else(|| s.to_owned(), |m| m.text(s));
+        let devices: Vec<Value> = items
+            .iter()
+            .map(|it| {
+                let id = display(it.id);
+                let waiting = text(it, "state") == "waiting";
+                let jobs: Vec<Value> = if waiting {
+                    Vec::new()
+                } else {
+                    self.tron
+                        .device_jobs_of(&id, JOBS_SHOWN)
+                        .into_iter()
+                        .map(|(no, j)| {
+                            json!({"job": job_id(no), "by": j.by, "at_ms": j.started_ms,
+                                "why": mask(&j.why), "state": j.state, "ok": j.ok,
+                                "summary": j.summary.as_deref().map(&mask),
+                                "command": mask(&j.command).chars().take(COMMAND_SHOWN).collect::<String>()})
+                        })
+                        .collect()
+                };
+                let seen = self.reach.as_ref().and_then(|r| r.seen(&id));
+                let about = json!({"name": text(it, "name"), "job": text(it, "job"),
+                    "system": text(it, "system"), "addresses": texts(it, "addresses"),
+                    "notes": text(it, "notes")});
+                let mut o = json!({
+                    "id": id, "state": if waiting { "waiting" } else { "ready" },
+                    "name": text(it, "name"), "job": text(it, "job"),
+                    "system": text(it, "system"), "notes": text(it, "notes"),
+                    "addresses": texts(it, "addresses"),
+                    "port": it.fields.get("port").and_then(Value::as_u64).unwrap_or(22),
+                    "login": match text(it, "login") { "" => "claude", l => l },
+                    "tags": texts(it, "tags"),
+                    "up": if waiting { None } else { seen.as_ref().map(|s| s.up) },
+                    "checked_ms": if waiting { None } else { seen.as_ref().map(|s| s.at_ms) },
+                    "last_used_ms": jobs.first().map(|j| j["at_ms"].clone()),
+                    "jobs": jobs,
+                });
+                if waiting {
+                    // anybody on the home network can have written this
+                    o["says_about_itself"] = about;
+                    for k in ["name", "job", "system", "notes", "addresses", "login"] {
+                        o[k] = Value::Null;
+                    }
+                    o["addresses"] = json!([]);
+                }
+                o
+            })
+            .collect();
+        json!({"at_ms": reader.now_ms(), "reach": self.reach.is_some(), "devices": devices})
+    }
+}

@@ -66,6 +66,9 @@ export interface MockState {
   /** The body and status GET /loops answers with (synthetic checkpoints and loops). */
   loops: unknown;
   loopsStatus: number;
+  /** The body and status GET /devices answers with (synthetic devices). */
+  devices: unknown;
+  devicesStatus: number;
   /** The item index the mock serves (synthetic rows; `seq` is the ledger position of the last change). */
   epoch: string;
   head: number;
@@ -425,6 +428,62 @@ function newWork(): Record<string, unknown> {
   };
 }
 
+/** What GET /devices answers: one up, one off, one not looked at yet, one waiting for Flynn's yes (synthetic). */
+export function newDevices(): Record<string, unknown> {
+  const now = Date.now();
+  const base = { port: 22, tags: [], addresses: [] as string[], jobs: [] as unknown[], up: null, checked_ms: null, last_used_ms: null };
+  return {
+    at_ms: now,
+    reach: true,
+    devices: [
+      {
+        ...base,
+        id: 'DV-1',
+        state: 'ready',
+        name: 'bench',
+        job: 'Test bench for the pump board',
+        system: 'Synthetic Linux 12',
+        login: 'claude',
+        addresses: ['bench.example', '192.0.2.10'],
+        notes: 'On the shelf by the window.\n\n- Power from the **left** socket\n- Do not unplug the <b>fan</b>',
+        up: true,
+        checked_ms: now - 60_000,
+        last_used_ms: now - 3_600_000,
+        jobs: [
+          { job: 'J-2', by: 'desk-a', at_ms: now - 3_600_000, why: 'Check the disk', state: 'done', ok: true, summary: 'finished', command: 'df -h' },
+          { job: 'J-1', by: 'desk-b', at_ms: now - 86_400_000, why: 'Look at the log', state: 'done', ok: false, summary: 'ended with code 2', command: 'cat /var/log/missing\ncurl -H "Authorization: [masked]" x' },
+        ],
+      },
+      {
+        ...base,
+        id: 'DV-2',
+        state: 'ready',
+        name: 'tablet',
+        job: 'Wall tablet in the hall',
+        system: 'Synthetic Android',
+        login: 'claude',
+        port: 8022,
+        addresses: ['192.0.2.20'],
+        notes: '',
+        up: false,
+        checked_ms: now - 90_000,
+      },
+      { ...base, id: 'DV-3', state: 'ready', name: 'shed-pi', job: 'Shed sensors', system: 'Synthetic Linux', login: 'claude', addresses: ['192.0.2.40'], notes: '' },
+      {
+        ...base,
+        id: 'DV-4',
+        state: 'waiting',
+        name: null,
+        job: null,
+        system: null,
+        notes: null,
+        login: null,
+        says_about_itself: { name: 'newbie', job: 'Test <b>rig</b>', system: 'Synthetic Linux', addresses: ['192.0.2.30'], notes: 'Plugged in today.' },
+      },
+    ],
+  };
+}
+
 /** What GET /loops answers: two projects, one of them with no checkpoint, and a no-project bucket. */
 export interface MockMark {
   id: string;
@@ -660,6 +719,8 @@ export function newState(over: Partial<MockState> = {}): MockState {
     work: { fail: false, body: newWork() },
     loops: newLoops(),
     loopsStatus: 200,
+    devices: newDevices(),
+    devicesStatus: 200,
     epoch: 'e1',
     head: 10,
     items: [
@@ -1816,6 +1877,8 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         if (state.loseAnswer.delete(String(op.op))) return route.abort();
         return json(route, 200, { ok: true, applied: 1, receipt: 'rc-own-1' });
       }
+      case 'GET /devices':
+        return json(route, state.devicesStatus, state.devices);
       case 'GET /loops':
         if (await deny()) return;
         return json(route, state.loopsStatus, state.loops);
