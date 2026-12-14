@@ -26,6 +26,7 @@ Whoever adds, moves or removes a big part updates this page in the same pull req
 | The `flynnos` command and `flynnos.toml` | `crates/flynnos-config` | `crates/flynnos-config/src/cli.rs` |
 | GEM (the manual) | `docs/gem`, built in by `crates/flynnos-gem-pages` | `docs/gem/README.md`; the checker is `tools/gem-check` |
 | GitHub status | `crates/flynnos-periscope` | `crates/flynnos-periscope/src/service.rs` |
+| The screen behind a PiKVM (the `screen` tool) | `crates/flynnos-devices/src/screen.rs` | `crates/flynnos-devices/src/screen.py` is what runs on the PiKVM; the tool is `crates/flynnos-mcp/src/screen.rs` |
 | Home Assistant, solar, network | `crates/flynnos-ha` (the `home_assistant` tool), `crates/flynnos-ha-read`, `crates/flynnos-ha-export`, `crates/eg4-reader`, `crates/ecoflow-reader`, `crates/eero-reader`, `addons/` | power equipment: never change a setting |
 | Getting builds onto ARCADE | `.github/workflows/arcade-build.yml`, `scripts/arcade-update.sh`, `deploy/` | `deploy/arcade-update/README.md` |
 | Claude plugin and skills | `plugins/flynnos-anchor`, `skills/` | |

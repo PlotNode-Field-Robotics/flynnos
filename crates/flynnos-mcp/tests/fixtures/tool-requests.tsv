@@ -101,3 +101,10 @@ home_assistant	show the history of a sensor
 home_assistant	run the good night scene
 home_assistant	turn off the lights in the kitchen area
 home_assistant	why did this automation not run, look at its trace
+screen	look at the screen of the computer on the PiKVM
+screen	take a screenshot of my Mac and read it to me
+screen	click the button and type into the window
+screen	open a website on my computer with the mouse and keyboard
+screen	put this image in as a USB stick
+screen	press the power button of the PC
+screen	test the sign in page like a real user, with a picture per step

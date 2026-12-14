@@ -32,6 +32,7 @@ pub mod mask;
 pub mod plugin;
 pub mod reach;
 pub mod schema;
+pub mod screen;
 pub mod secrets;
 pub mod ssh;
 pub mod untrusted;

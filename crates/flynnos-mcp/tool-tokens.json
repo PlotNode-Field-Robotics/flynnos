@@ -1,6 +1,6 @@
 {
   "estimated": true,
-  "hash": "47e151d5b84ff99d5b3b881968096f5a07addea0b8a16eae728dd2982612a6e7",
+  "hash": "6d5e8f5b4cc2154dcd605f80030affbcf464d644cdec19beecf930e2c2b0aa54",
   "instructions_tokens": 232,
   "method": "estimate: characters / 1.96, rounded up (calibrated on the 2026-12-06 and 2026-12-09 count_tokens refreshes so the estimate is at least the exact count); refresh with `cargo run -p flynnos-mcp --features dev-tools --bin tool-budget -- refresh`",
   "tools": [
@@ -55,6 +55,10 @@
     {
       "name": "home_assistant",
       "tokens": 611
+    },
+    {
+      "name": "screen",
+      "tokens": 650
     }
   ]
 }
