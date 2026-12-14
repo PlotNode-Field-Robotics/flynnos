@@ -70,3 +70,38 @@ test('a device that changed since it was shown is not approved, and the page sho
   await expect(page.getByTestId('waiting')).toBeVisible();
   expect(state.ownerApplied).toEqual([]);
 });
+
+type Mock = { devices: { id: string; says_about_itself?: { name: string; host_key_fingerprints: string[] } }[] };
+const BENCH_PRINT = 'SHA256:SyntheticBenchPrintAAAAAAAAAAAAAAAAAAAAAAAAA';
+
+test('the fingerprint warning shows when the set differs at all, an extra key included', async ({ page }) => {
+  const devices = newDevices() as unknown as Mock;
+  const w = devices.devices.find((d) => d.says_about_itself)!.says_about_itself!;
+  w.name = 'bench';
+  // the real key, and one of its own beside it
+  w.host_key_fingerprints = [BENCH_PRINT, 'SHA256:SyntheticExtraPrintCCCCCCCCCCCCCCCCCCCCCCCCCC'];
+  await enrolled(page, devices as unknown as Record<string, unknown>);
+  await page.getByLabel('It is bench, set up again').check();
+  await expect(page.getByTestId('print-differs')).toBeVisible();
+});
+
+test('the same fingerprint set shows no warning', async ({ page }) => {
+  const devices = newDevices() as unknown as Mock;
+  const w = devices.devices.find((d) => d.says_about_itself)!.says_about_itself!;
+  w.name = 'bench';
+  w.host_key_fingerprints = [BENCH_PRINT];
+  await enrolled(page, devices as unknown as Record<string, unknown>);
+  await page.getByLabel('It is bench, set up again').check();
+  await expect(page.getByTestId('compare')).toBeVisible();
+  await expect(page.getByTestId('print-differs')).toHaveCount(0);
+});
+
+test('two waiting devices with one name are said to be so', async ({ page }) => {
+  const devices = newDevices() as unknown as Mock;
+  const list = devices.devices;
+  const w = list.find((d) => d.says_about_itself)!;
+  w.says_about_itself!.name = 'rig';
+  list.push({ ...structuredClone(w), id: 'DV-9', says_about_itself: { ...w.says_about_itself!, name: ' RIG ' } });
+  await enrolled(page, devices as unknown as Record<string, unknown>);
+  await expect(page.getByTestId('twins')).toContainText('DV-9 is also waiting');
+});

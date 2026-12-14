@@ -274,6 +274,9 @@ fn refuse_accept(
             "a passkey step-up accepts only a device that is waiting; {new} is not one"
         ));
     };
+    if let Err(m) = crate::device_accept::fully_shown(n) {
+        return bad(format!("{new} cannot be approved here: {m}"));
+    }
     let Some(old) = old else {
         // a plain accept: no other device on the list has this name
         return crate::device_accept::name_taken(view, n).map(|t| {

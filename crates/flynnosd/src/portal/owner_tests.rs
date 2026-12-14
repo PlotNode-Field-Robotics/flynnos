@@ -471,7 +471,7 @@ fn new_device(t: &Rig, name: &str, addr: &str, key: &str) {
     as_agent(
         t,
         json!([{"op":"create","kind":"device","fields":{"name":name,
-            "addresses":[addr],"host_keys":["ssh-ed25519 AAAASyntheticOnly"]}}]),
+            "addresses":[addr],"host_keys":["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEes/YKi+hfQyEN1HK0vQtAc8a8kroYoi40mxRvsWM1s"]}}]),
         key,
     );
 }
@@ -757,4 +757,66 @@ fn an_id_is_matched_as_an_id_never_as_a_name_and_the_names_must_agree() {
         .err()
         .expect("same name, plain accept refused");
     assert!(r.body.to_string().contains("same name"), "{}", r.body);
+}
+
+#[test]
+fn a_device_that_is_more_than_the_page_shows_cannot_be_approved() {
+    let t = rig();
+    let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEes/YKi+hfQyEN1HK0vQtAc8a8kroYoi40mxRvsWM1s";
+    let nine: Vec<String> = (1..=9).map(|n| format!("192.0.2.{n}")).collect();
+    for (n, fields) in [
+        json!({"name":"nine","addresses":nine,"host_keys":[key]}),
+        json!({"name":"nokey","addresses":["192.0.2.20"],"host_keys":[key, "ssh-ed25519 AAAASyntheticOnly"]}),
+        json!({"name":"wordy","job":"x".repeat(201),"addresses":["192.0.2.21"],"host_keys":[key]}),
+        json!({"name":"hidden\u{202E}","addresses":["192.0.2.22"],"host_keys":[key]}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        as_agent(
+            &t,
+            json!([{"op":"create","kind":"device","fields":fields}]),
+            &format!("k-dev-big-{n}"),
+        );
+        let id = format!("DV-{}", n + 1);
+        let r = t
+            .cmds
+            .owner_plan(&t.stamp(), &t.cred(), t.env(accept(&t, &id, None)))
+            .err()
+            .unwrap_or_else(|| panic!("{id} was approved"));
+        assert!(r.body.to_string().contains("setup line"), "{id}: {}", r.body);
+        assert_eq!(state_of(&t, &id).0, "waiting");
+    }
+}
+
+#[test]
+fn a_change_to_a_field_the_plan_does_not_write_is_still_refused_at_apply() {
+    let mut t = rig();
+    new_device(&t, "bench", "192.0.2.10", "k-dev-new-1");
+    as_agent(
+        &t,
+        json!([{"op":"update","id":"DV-1","expected_version":"v:1","set":{"state":"ready"}}]),
+        "k-dev-ready-1",
+    );
+    new_device(&t, "bench", "192.0.2.11", "k-dev-new-2");
+    let planned = t
+        .cmds
+        .owner_plan(
+            &t.stamp(),
+            &t.cred(),
+            t.env(accept(&t, "DV-2", Some("DV-1"))),
+        )
+        .unwrap_or_else(|r| panic!("{}", r.body));
+    let plan_id = planned.reply.body["plan_id"].as_str().unwrap().to_string();
+    // the older record gets new notes; the plan writes no notes
+    let v = version(&t, "DV-1");
+    as_agent(
+        &t,
+        json!([{"op":"update","id":"DV-1","expected_version":v,"set":{"notes":"changed"}}]),
+        "k-dev-change-notes",
+    );
+    let proof = t.step_up(&planned.action);
+    let r = t.apply(&proof, &plan_id, "k-dev-apply-2");
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+    assert_eq!(state_of(&t, "DV-2"), ("waiting".to_owned(), false));
 }

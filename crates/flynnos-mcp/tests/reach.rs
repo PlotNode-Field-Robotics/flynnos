@@ -273,7 +273,7 @@ fn a_yes_makes_a_device_ready_and_a_wiped_one_keeps_its_record() {
     // set up again after a wipe: the same name, a new identity
     r.write(
         json!({"op": "create", "kind": "device", "fields": {"name": "bench",
-            "addresses": ["bench2.example"], "host_keys": ["ssh-ed25519 AAAAsynthetic2"]}}),
+            "addresses": ["bench2.example"], "host_keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINz+OM1EG/9vz8eeaDVf2WEmVEWQ2Ts4vcmuwQ0XO5Pl"]}}),
         "k-create-again",
     );
     let desk = common::agent("desk-a");
@@ -290,7 +290,10 @@ fn a_yes_makes_a_device_ready_and_a_wiped_one_keeps_its_record() {
     let v = r.ok("get", json!({"ids": ["DV-1"], "view": "full"}));
     let f = &v["items"][0]["fields"];
     assert_eq!(f["addresses"], json!(["bench2.example"]));
-    assert_eq!(f["host_keys"], json!(["ssh-ed25519 AAAAsynthetic2"]));
+    assert_eq!(
+        f["host_keys"],
+        json!(["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINz+OM1EG/9vz8eeaDVf2WEmVEWQ2Ts4vcmuwQ0XO5Pl"])
+    );
     assert_eq!(
         (&f["job"], &f["state"]),
         (&json!("test bench"), &json!("ready"))

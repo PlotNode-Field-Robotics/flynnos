@@ -15,7 +15,8 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
 
-const KEY: &str = "ssh-ed25519 AAAASyntheticHostKeyOnlyForTests";
+const KEY: &str =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEes/YKi+hfQyEN1HK0vQtAc8a8kroYoi40mxRvsWM1s";
 const TOKEN: &str = "Bearer syntheticTokenValue0123456789abcdefABCDEF";
 
 struct Fake;
@@ -179,7 +180,7 @@ fn up_off_waiting_and_the_last_commands_without_a_secret() {
     }
     // no host key, no token, anywhere in the answer
     let all = v.to_string();
-    assert!(!all.contains("AAAASynthetic"), "{all}");
+    assert!(!all.contains("AAAAC3NzaC1lZDI1NTE5"), "{all}");
     assert!(!all.contains("syntheticTokenValue"), "{all}");
     assert!(!all.contains("host_keys"), "{all}");
 }
@@ -224,4 +225,60 @@ fn a_look_older_than_three_rounds_is_unknown_but_keeps_its_time() {
     let v = StoreDevices::new(tron, Some(reach)).view();
     assert_eq!(v["devices"][0]["up"], Value::Null);
     assert_eq!(v["devices"][0]["checked_ms"], long_ago);
+}
+
+#[test]
+fn the_copied_set_is_exactly_what_was_shown() {
+    let (core, tron, reach) = rig("copied");
+    write(
+        &core,
+        json!({"op": "create", "kind": "device", "fields": {"name": "bench",
+            "addresses": ["192.0.2.10"], "host_keys": [KEY]}}),
+        "k-dev-copied-1",
+    );
+    ready(&core, "k-dev-copied-ready");
+    write(
+        &core,
+        json!({"op": "create", "kind": "device", "fields": {"name": "Bench ",
+            "job": "test bench", "system": "Synthetic Linux", "login": "newlogin", "port": 2222,
+            "addresses": ["192.0.2.30", "192.0.2.31"], "host_keys": [KEY]}}),
+        "k-dev-copied-2",
+    );
+    let v = StoreDevices::new(Arc::clone(&tron), Some(reach)).view();
+    let shown = &v["devices"][1]["says_about_itself"];
+    let (_, ops) = tron
+        .reader()
+        .read(|v, _| flynnos_tron::device_accept::accept_ops(v, "DV-2", Some("DV-1")))
+        .unwrap();
+    let set = &ops[0]["set"];
+    for k in ["addresses", "job", "system", "login", "port"] {
+        assert_eq!(set[k], shown[k], "{k}");
+    }
+    let prints: Vec<_> = set["host_keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| flynnos_devices::fingerprint::of(k.as_str().unwrap()).unwrap())
+        .collect();
+    assert_eq!(json!(prints), shown["host_key_fingerprints"]);
+    assert_eq!(
+        set.as_object().unwrap().len(),
+        7,
+        "the state and the six copied fields, nothing else: {set}"
+    );
+}
+
+#[test]
+fn a_ready_devices_own_words_are_cleaned_like_a_waiting_ones() {
+    let (core, tron, _) = rig("clean");
+    write(
+        &core,
+        json!({"op": "create", "kind": "device", "fields": {"name": "ben\u{202E}ch",
+            "notes": "a\u{7}b"}}),
+        "k-dev-clean-1",
+    );
+    ready(&core, "k-dev-clean-ready");
+    let v = StoreDevices::new(tron, None).view();
+    assert_eq!(v["devices"][0]["name"], "bench");
+    assert_eq!(v["devices"][0]["notes"], "ab");
 }

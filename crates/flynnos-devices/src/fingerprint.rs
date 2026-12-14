@@ -45,8 +45,14 @@ fn encode(data: &[u8]) -> String {
 /// `SHA256:...` for a public key line (`ssh-ed25519 AAAA...`), or `None` when
 /// it is not one.
 pub fn of(key: &str) -> Option<String> {
-    let blob = decode(key.split_whitespace().nth(1)?)?;
-    (!blob.is_empty()).then(|| format!("SHA256:{}", encode(&disc_sha256::sha256(&blob))))
+    let mut words = key.split_whitespace();
+    let (kind, b64) = (words.next()?, words.next()?);
+    let blob = decode(b64)?;
+    // the blob starts with its own key type, length first, and it is the
+    // type the line names; anything else is not a key
+    let n = u32::from_be_bytes(blob.get(..4)?.try_into().ok()?) as usize;
+    (blob.get(4..4usize.checked_add(n)?)? == kind.as_bytes() && !kind.is_empty())
+        .then(|| format!("SHA256:{}", encode(&disc_sha256::sha256(&blob))))
 }
 
 #[cfg(test)]
@@ -64,5 +70,11 @@ mod tests {
         );
         assert_eq!(of("ssh-ed25519"), None);
         assert_eq!(of("ssh-ed25519 not*base64"), None);
+        // a comment after the key is fine; another type than the blob's is not
+        assert!(of(&format!("{key} root@host")).is_some());
+        assert_eq!(of(&key.replace("ssh-ed25519", "ssh-rsa")), None);
+        // a key line whose bytes are not a key at all
+        assert_eq!(of("ssh-ed25519 AAAASyntheticOnly"), None);
+        assert_eq!(of("ssh-ed25519 AAAA"), None);
     }
 }

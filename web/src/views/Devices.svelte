@@ -116,12 +116,22 @@
     note = null;
   });
 
+  // the same rule as the server, on the cleaned names it sends: edges
+  // trimmed, ASCII letters in any case
+  const key = (name: string) => name.trim().replace(/[A-Z]/g, (c) => c.toLowerCase());
   const sameName = (w: WaitingDevice): ReadyDevice | null => {
-    // the same rule as the server: any case, edges trimmed
-    const n = w.says_about_itself.name.trim().toLowerCase();
+    const n = key(w.says_about_itself.name);
     if (!n) return null;
-    return (data?.devices.find((d) => d.state === 'ready' && d.name.trim().toLowerCase() === n) as ReadyDevice | undefined) ?? null;
+    return (data?.devices.find((d) => d.state === 'ready' && key(d.name) === n) as ReadyDevice | undefined) ?? null;
   };
+  /** Other waiting devices called the same: the server will not take either until one is renamed. */
+  const twins = (w: WaitingDevice): WaitingDevice[] => {
+    const n = key(w.says_about_itself.name);
+    if (!n) return [];
+    return (data?.devices ?? []).filter((d): d is WaitingDevice => d.state === 'waiting' && d.id !== w.id && key(d.says_about_itself.name) === n);
+  };
+  /** The fingerprint sets differ at all: one more, or one fewer, is a difference. */
+  const printsDiffer = (a: string[], b: string[]) => a.length !== b.length || a.some((f) => !b.includes(f)) || b.some((f) => !a.includes(f));
 
   function sayApprove(e: unknown): string {
     if (e instanceof PlanDiffers || (e instanceof ApiFailure && (e.code === 'conflict' || e.status === 409 || e.status === 404))) {
@@ -238,6 +248,11 @@
               {@const old = sameName(open)}
               <div class="approve" data-testid="approve">
                 <p>Approving lets Claude run commands on it with full admin rights.</p>
+                {#if twins(open).length}
+                  <p class="alert" role="note" data-testid="twins">
+                    {twins(open).map((t) => t.id).join(', ')} is also waiting with the same name. FlynnOS will not approve either until one has another name. Ask Claude in a chat to rename one.
+                  </p>
+                {/if}
                 {#if old}
                   <fieldset class="same">
                     <legend>A device called {old.name} ({old.id}) is already on the list.</legend>
@@ -245,7 +260,7 @@
                     <label><input type="radio" name="same" value="other" bind:group={choice} /> It is another device</label>
                   </fieldset>
                   {#if choice === 'same'}
-                    {@const differs = !s.host_key_fingerprints.some((f) => old.host_key_fingerprints.includes(f))}
+                    {@const differs = printsDiffer(s.host_key_fingerprints, old.host_key_fingerprints)}
                     <table class="compare" data-testid="compare">
                       <thead><tr><th></th><th>On the list ({old.id})</th><th>New ({open.id})</th></tr></thead>
                       <tbody>
@@ -258,7 +273,7 @@
                     </table>
                     {#if differs}
                       <p class="alert" role="note" data-testid="print-differs">
-                        The SSH fingerprint is different. That is normal after a wipe. If you did not wipe it, this may be another machine pretending to be this one.
+                        The SSH fingerprints are not the same set. That is normal after a wipe. If you did not wipe it, this may be another machine pretending to be this one.
                       </p>
                     {/if}
                   {/if}

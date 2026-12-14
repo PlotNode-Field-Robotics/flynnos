@@ -48,29 +48,29 @@ where
     }
 }
 
-/// Text a device wrote about itself, made safe to show: no control or hidden
-/// direction characters (a line break stays when `lines` is set), and cut to
-/// `max` characters.
-fn tame(s: &str, max: usize, lines: bool) -> String {
-    s.chars()
-        .filter(|c| {
-            if *c == '\n' && lines {
-                return true;
-            }
-            !c.is_control()
-                && !matches!(*c,
-                    '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
-                    | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
-        })
-        .take(max)
-        .collect()
-}
+use flynnos_tron::device_accept::shown::{self, tame};
 
 /// The fingerprints of a record's host keys, as `ssh-keygen -l` prints them.
 fn prints(it: &ItemState) -> Vec<String> {
     texts(it, "host_keys")
         .iter()
         .filter_map(|k| flynnos_devices::fingerprint::of(k))
+        .collect()
+}
+
+fn addresses(it: &ItemState) -> Vec<String> {
+    texts(it, "addresses")
+        .iter()
+        .take(shown::ADDRESSES)
+        .map(|a| tame(a, shown::ADDRESS, false))
+        .collect()
+}
+
+fn tags(it: &ItemState) -> Vec<String> {
+    texts(it, "tags")
+        .iter()
+        .take(shown::TAGS)
+        .map(|a| tame(a, shown::TAG, false))
         .collect()
 }
 
@@ -127,17 +127,15 @@ where
                     // all of it, so it is only ever under says_about_itself
                     return json!({"id": id, "state": "waiting", "asked_ms": it.created.t,
                         "v": flynnos_items::engine::version_token(it.version),
-                        "says_about_itself": {"name": tame(text(it, "name"), 120, false),
-                            "job": tame(text(it, "job"), 200, false),
-                            "system": tame(text(it, "system"), 80, false),
-                            "addresses": texts(it, "addresses").iter().take(8)
-                                .map(|a| tame(a, 253, false)).collect::<Vec<_>>(),
-                            "login": tame(text(it, "login"), 32, false),
+                        "says_about_itself": {"name": tame(text(it, "name"), shown::NAME, false),
+                            "job": tame(text(it, "job"), shown::JOB, false),
+                            "system": tame(text(it, "system"), shown::SYSTEM, false),
+                            "addresses": addresses(it),
+                            "login": tame(text(it, "login"), shown::LOGIN, false),
                             "port": it.fields.get("port").and_then(Value::as_u64),
-                            "tags": texts(it, "tags").iter().take(20)
-                                .map(|a| tame(a, 40, false)).collect::<Vec<_>>(),
+                            "tags": tags(it),
                             "host_key_fingerprints": prints(it),
-                            "notes": tame(text(it, "notes"), 4096, true)}});
+                            "notes": tame(text(it, "notes"), shown::NOTES, true)}});
                 }
                 let jobs: Vec<Value> = jobs_of
                     .remove(&id)
@@ -156,12 +154,15 @@ where
                     "id": id, "state": "ready",
                     "v": flynnos_items::engine::version_token(it.version),
                     "host_key_fingerprints": prints(it),
-                    "name": text(it, "name"), "job": text(it, "job"),
-                    "system": text(it, "system"), "notes": mask(text(it, "notes")),
-                    "addresses": texts(it, "addresses"),
+                    "name": tame(text(it, "name"), shown::NAME, false),
+                    "job": tame(text(it, "job"), shown::JOB, false),
+                    "system": tame(text(it, "system"), shown::SYSTEM, false),
+                    "notes": tame(&mask(text(it, "notes")), shown::NOTES, true),
+                    "addresses": addresses(it),
                     "port": it.fields.get("port").and_then(Value::as_u64).unwrap_or(22),
-                    "login": match text(it, "login") { "" => "claude", l => l },
-                    "tags": texts(it, "tags"),
+                    "login": match tame(text(it, "login"), shown::LOGIN, false) {
+                        l if l.is_empty() => "claude".to_owned(), l => l },
+                    "tags": tags(it),
                     "up": fresh.map(|s| s.up),
                     "checked_ms": seen.as_ref().map(|s| s.at_ms),
                     "last_used_ms": jobs.first().map(|j| j["at_ms"].clone()),

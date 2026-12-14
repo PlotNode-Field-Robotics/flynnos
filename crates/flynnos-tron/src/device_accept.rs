@@ -29,10 +29,102 @@ pub fn looks_like_id(s: &str) -> bool {
         && s[3..].bytes().all(|c| c.is_ascii_digit())
 }
 
-/// The same name, in any case and with the edges trimmed: the one rule the
-/// Portal page and the server both use.
+/// What the Portal shows of a device's own words, and no more: the one list
+/// the view and the accept check both read, so they cannot drift.
+pub mod shown {
+    /// Longest name, job, system, login and address, in characters.
+    pub const NAME: usize = 120;
+    pub const JOB: usize = 200;
+    pub const SYSTEM: usize = 80;
+    pub const LOGIN: usize = 32;
+    pub const ADDRESS: usize = 253;
+    /// How many addresses, and tags, and how long a tag.
+    pub const ADDRESSES: usize = 8;
+    pub const TAGS: usize = 20;
+    pub const TAG: usize = 40;
+    pub const NOTES: usize = 4096;
+
+    /// Text made safe to show: no control or hidden direction characters (a
+    /// line break stays when `lines` is set), and cut to `max` characters.
+    pub fn tame(s: &str, max: usize, lines: bool) -> String {
+        s.chars()
+            .filter(|c| {
+                if *c == '\n' && lines {
+                    return true;
+                }
+                !c.is_control()
+                    && !matches!(*c,
+                        '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+                        | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+            })
+            .take(max)
+            .collect()
+    }
+}
+
+/// The same name, in any case, cleaned as the page shows it and with the
+/// edges trimmed: the one rule the Portal page and the server both use.
 pub fn same_name(a: &str, b: &str) -> bool {
-    !a.trim().is_empty() && a.trim().eq_ignore_ascii_case(b.trim())
+    let clean = |s: &str| shown::tame(s, usize::MAX, false).trim().to_owned();
+    let (a, b) = (clean(a), clean(b));
+    !a.is_empty() && a.eq_ignore_ascii_case(&b)
+}
+
+/// You can only approve what you were fully shown. `Err` says plainly what
+/// the page would have hidden or changed: a host key that is no key, text that
+/// is longer than the page shows, more addresses than it lists, or text that
+/// cleaning would alter.
+pub fn fully_shown(it: &ItemState) -> Result<(), String> {
+    let again = "run the setup line on the device again";
+    let one = |f: &str, max: usize| -> Result<(), String> {
+        let s = text(it, f);
+        (shown::tame(s, max, false) == s)
+            .then_some(())
+            .ok_or_else(|| format!("its {f} is more than the page shows; {again}"))
+    };
+    one("name", shown::NAME)?;
+    one("job", shown::JOB)?;
+    one("system", shown::SYSTEM)?;
+    one("login", shown::LOGIN)?;
+    let list = |f: &str| -> Vec<&str> {
+        it.fields
+            .get(f)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect()
+    };
+    let addrs = list("addresses");
+    let raw = it
+        .fields
+        .get("addresses")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    if raw > shown::ADDRESSES
+        || addrs.len() != raw
+        || addrs
+            .iter()
+            .any(|a| shown::tame(a, shown::ADDRESS, false) != *a)
+    {
+        return Err(format!(
+            "its addresses are more than the page shows; {again}"
+        ));
+    }
+    let keys = list("host_keys");
+    let raw = it
+        .fields
+        .get("host_keys")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    if keys.len() != raw
+        || keys
+            .iter()
+            .any(|k| flynnos_devices::fingerprint::of(k).is_none())
+    {
+        return Err(format!("a host key is not a key; {again}"));
+    }
+    Ok(())
 }
 
 /// The device name, trimmed.
@@ -97,6 +189,9 @@ pub fn accept_ops(
             ));
         }
     };
+    if let Err(m) = fully_shown(new) {
+        return Err(("conflict", m));
+    }
     let id = |it: &ItemState| display(it.id);
     let ver = |it: &ItemState| flynnos_items::engine::version_token(it.version);
     match replaces {
