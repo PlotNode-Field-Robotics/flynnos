@@ -85,3 +85,8 @@ upload	store this PDF manual as a file
 upload	add the scan in my downloads folder as an attachment
 upload	upload these three files
 plan	attach the uploaded file to FT-12
+device	run a command on my raspberry pi over ssh
+device	install updates on the linux server
+device	restart a service on the mac
+device	which of my devices are up or off
+device	stop the long job that runs on the pi

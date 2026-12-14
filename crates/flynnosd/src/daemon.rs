@@ -33,6 +33,8 @@ pub struct Runtime {
     pub devices: Option<Arc<flynnos_devices::Hub>>,
     /// The latest "Up" results (`get @health`, PORTAL's System panel).
     pub up: flynnos_devices::health::Board,
+    /// Reaches devices over SSH (the `device` tool, HydraP0id).
+    pub reach: Option<Arc<flynnos_devices::reach::Reach>>,
     /// The interim owner proof: local root on the owner socket.
     pub local_root: Arc<crate::owner::LocalRoot>,
     /// Orientation: the operational store and the anchor card, if the store
@@ -133,6 +135,25 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
             rt.shutdown.clone(),
         ));
         logging::info("up checker", &[("enabled_targets", &enabled.to_string())]);
+    }
+    // which devices of the list answer, for every new chat's brief
+    if let Some(reach) = rt.reach.clone() {
+        let (tron, stop) = (Arc::clone(&rt.tron), rt.shutdown.clone());
+        let h = std::thread::Builder::new()
+            .name("device-look".into())
+            .spawn(move || {
+                loop {
+                    let list = tron
+                        .reader()
+                        .read(|v, _| flynnos_mcp::reach::ready_machines(v));
+                    reach.look(&list, crate::up::now_ms());
+                    if stop.sleep(Duration::from_secs(120)) {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| format!("cannot start the device look: {e}"))?;
+        handles.push(h);
     }
     if rt.config.health_enabled {
         let addr = rt.config.health_listen;
@@ -280,10 +301,13 @@ fn serve_mcp_socket(
         }
         _ => core,
     };
-    let core = Arc::new(match &rt.devices {
-        Some(h) => core.with_devices(Arc::clone(h)).with_up(rt.up.clone()),
-        None => core.with_up(rt.up.clone()),
-    });
+    let core = Arc::new(
+        match &rt.devices {
+            Some(h) => core.with_devices(Arc::clone(h)).with_up(rt.up.clone()),
+            None => core.with_up(rt.up.clone()),
+        }
+        .with_reach(rt.reach.clone()),
+    );
 
     logging::info(
         "mcp socket up",
@@ -372,10 +396,13 @@ fn serve_remote(
             .with_brief_cfg(x.brief_cfg()),
         None => core,
     };
-    let core = Arc::new(match &rt.devices {
-        Some(h) => core.with_devices(Arc::clone(h)).with_up(rt.up.clone()),
-        None => core.with_up(rt.up.clone()),
-    });
+    let core = Arc::new(
+        match &rt.devices {
+            Some(h) => core.with_devices(Arc::clone(h)).with_up(rt.up.clone()),
+            None => core.with_up(rt.up.clone()),
+        }
+        .with_reach(rt.reach.clone()),
+    );
 
     let state = Arc::new(remote::Remote::new(
         engine,
@@ -688,6 +715,7 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
         config_file: ctx.config_file.clone(),
         devices,
         up: flynnos_devices::health::Board::new(),
+        reach: crate::devices::open_reach(data),
         local_root,
         sextant,
         portal_auth,

@@ -2,12 +2,12 @@
 id: device
 kind: item-kind
 summary: A record of a device the system talks to, linking it to its asset and its entry in the config file
-spec_hash: 0a7c56b3fec10f53
+spec_hash: e1b092ad557a4198
 ---
 
 # device
 
-A device (`DV-n`) is a record of a device the system talks to, such as an inverter or a sensor. It only describes the device: its settings stay in the config file. The record ties the thing in the config to the asset and the notes about it. Use an `asset` for the thing itself, with its meters and history, and a `service` for something outside your own network.
+A device (`DV-n`) is one of Flynn's machines: a Raspberry Pi, a Mac, a server, Home Assistant. Together these records are the device list that the [device](../mcp-tool/device.md) tool works from. Add, rename or change one like any other item. Nothing has to restart. When a machine is wiped for a new job, keep its record and change `job`: its notes and history stay.
 
 ## Fields
 
@@ -17,6 +17,13 @@ A device (`DV-n`) is a record of a device the system talks to, such as an invert
 | `asset` | The asset it is, like `AS-4` |
 | `plugin` | The device plugin that serves it: lower-case letters, digits and hyphens, up to 40 |
 | `config_id` | Its id in the config file, in the same form as `plugin` |
+| `job` | What it is for right now |
+| `system` | What it runs |
+| `state` | `waiting` until Flynn says yes, then `ready`. `retired` ends access. Starts as `waiting`. |
+| `addresses` | Up to 8 host names or IP addresses, tried in order. Put the network name first. |
+| `port` | Its SSH port, 22 when left out |
+| `login` | The login FlynnOS uses on it, `claude` when left out |
+| `notes` | Anything odd about it |
 | `tags` | Up to 20 short labels |
 
 A device name may not be blank. If you create one whose name is close to an existing one, FlynnOS warns you.
@@ -24,11 +31,13 @@ A device name may not be blank. If you create one whose name is close to an exis
 ## Example
 
 ```
-{"op":"create","kind":"device","fields":{"name":"Shed inverter","plugin":"inverter","config_id":"shed-inv"}}
+{"op":"create","kind":"device","fields":{"name":"bench","job":"test bench","system":"Raspberry Pi OS","addresses":["bench.local"]}}
+{"op":"update","id":"DV-3","expected_version":"v:1","set":{"state":"ready"}}
 ```
 
 ## See also
 
+- [device](../mcp-tool/device.md): run a command on one
 - [asset](../item-kind/asset.md): the thing the device is
 - [service](../item-kind/service.md): an outside service
 - [devices](../registry/devices.md): the devices the system knows

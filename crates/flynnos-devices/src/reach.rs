@@ -1,0 +1,881 @@
+//! Reaching a device over plain SSH (HydraP0id, F-084).
+//!
+//! One normal key, made and kept on this box, lets FlynnOS in on every device
+//! of the list. Every command becomes a **job on the device**: a small script
+//! starts it in its own session, so it can't hang on a question, outlives a
+//! dropped connection and the chat that asked, and can be checked or stopped
+//! later from anywhere. A quick command is a job whose answer is waited for.
+//!
+//! - The command itself travels on stdin, never on a command line: nothing to
+//!   quote, and it never shows in a process list.
+//! - The time limit is kept on the device, so it holds without this box.
+//! - `ssh` runs with nothing from a user's own setup and one known-hosts file
+//!   per device: the first contact is remembered, a changed identity is
+//!   refused in plain words.
+
+use crate::mask::Masker;
+use crate::plugin::{Credentials, NoCredentials};
+use crate::ssh::ExecOut;
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::ToSocketAddrs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// The longest one call waits for a command, in seconds (the connector ends
+/// any call at 60).
+pub const WAIT_MAX_S: u32 = 45;
+/// How long a call waits when it does not say.
+pub const WAIT_DEFAULT_S: u32 = 30;
+/// The time limit of a command that does not set one, in minutes.
+pub const LIMIT_DEFAULT_MIN: u32 = 60;
+/// The longest time limit, in minutes.
+pub const LIMIT_MAX_MIN: u32 = 24 * 60;
+/// The longest command text, in bytes.
+pub const MAX_COMMAND: usize = 64 * 1024;
+/// How much of each output stream one answer carries, from its end.
+pub const OUTPUT_DEFAULT: usize = 12_000;
+pub const OUTPUT_MAX: usize = 100_000;
+/// How many calls reach devices at once.
+const IN_FLIGHT_MAX: usize = 8;
+/// How long one address gets to answer.
+const CONNECT: Duration = Duration::from_secs(3);
+
+/// The device side. It holds no single quote, so it can sit inside one pair.
+/// `$1` verb, `$2` job, `$3` wait seconds, `$4` limit seconds, `$5` bytes.
+const SCRIPT: &str = r#"umask 077
+J="$HOME/.hydrap0id/jobs"; D="$J/$2"; W=$3; L=$4; M=$5
+boot() { cat /proc/sys/kernel/random/boot_id 2>/dev/null || sysctl -n kern.boottime 2>/dev/null; }
+alive() { P=$(cat "$D/pid" 2>/dev/null) && [ -n "$P" ] && [ "$(cat "$D/boot" 2>/dev/null)" = "$(boot)" ] && kill -0 "$P" 2>/dev/null; }
+hit() { kill -s "$1" -- "-$P" 2>/dev/null; sudo -n kill -s "$1" -- "-$P" 2>/dev/null; }
+hold() {
+  E=$(( $(date +%s) + $1 ))
+  while [ ! -f "$D/exit" ] && alive && [ "$(date +%s)" -lt "$E" ]; do sleep 0.2 2>/dev/null || sleep 1; done
+}
+size() { echo $(( $(wc -c < "$1") )); }
+report() {
+  C=-
+  if [ ! -f "$D/exit" ] && alive; then S=running
+  elif [ -f "$D/exit" ]; then S=done; C=$(cat "$D/exit")
+  elif [ -f "$D/why" ]; then S=$(cat "$D/why")
+  else S=lost; fi
+  tail -c "$M" "$D/out" > "$D/o.$$"; tail -c "$M" "$D/err" > "$D/e.$$"
+  echo "hydrap0id $S $C $(size "$D/out") $(size "$D/o.$$") $(size "$D/err") $(size "$D/e.$$")"
+  cat "$D/o.$$" "$D/e.$$"
+  rm -f "$D/o.$$" "$D/e.$$"
+}
+case "$1" in
+start)
+  mkdir -p "$D" || { echo "hydrap0id nohome"; exit 0; }
+  find "$J" -mindepth 1 -maxdepth 1 -type d -mtime +14 -exec rm -rf {} + 2>/dev/null
+  cat > "$D/cmd"; boot > "$D/boot"; : > "$D/out"; : > "$D/err"
+  cat > "$D/run" <<\HYDRAEND
+D=$1; L=$2
+cd "$HOME" 2>/dev/null
+PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/homebrew/bin:$HOME/.local/bin"
+DEBIAN_FRONTEND=noninteractive; GIT_TERMINAL_PROMPT=0; PAGER=cat; GIT_PAGER=cat; SYSTEMD_PAGER=
+export PATH DEBIAN_FRONTEND GIT_TERMINAL_PROMPT PAGER GIT_PAGER SYSTEMD_PAGER
+(
+  trap "" TERM
+  sleep "$L" & echo $! > "$D/wd.t"; mv "$D/wd.t" "$D/wd"
+  wait
+  [ -f "$D/exit" ] && exit 0
+  echo timeout > "$D/why"
+  kill -s TERM -- "-$$"; sudo -n kill -s TERM -- "-$$"
+  sleep 5
+  sudo -n kill -s KILL -- "-$$"; kill -s KILL -- "-$$"
+) >/dev/null 2>&1 &
+while [ ! -f "$D/wd" ]; do sleep 0.1 2>/dev/null || sleep 1; done
+X=$(command -v bash || echo sh)
+"$X" "$D/cmd"
+echo $? > "$D/exit.t"; mv "$D/exit.t" "$D/exit"
+kill -s KILL "$(cat "$D/wd")" 2>/dev/null
+HYDRAEND
+  if command -v setsid >/dev/null 2>&1; then
+    setsid sh "$D/run" "$D" "$L" </dev/null >"$D/out" 2>"$D/err" &
+  else
+    perl -e "use POSIX; POSIX::setsid(); exec @ARGV" sh "$D/run" "$D" "$L" </dev/null >"$D/out" 2>"$D/err" &
+  fi
+  echo $! > "$D/pid"
+  hold "$W"; report ;;
+check)
+  [ -d "$D" ] || { echo "hydrap0id gone"; exit 0; }
+  hold "$W"; report ;;
+stop)
+  [ -d "$D" ] || { echo "hydrap0id gone"; exit 0; }
+  if [ ! -f "$D/exit" ] && alive; then
+    echo stopped > "$D/why"; hit TERM; sleep 2; hit KILL; hold 2
+  fi
+  report ;;
+esac
+"#;
+
+/// A device as the list has it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Machine {
+    /// Its item id, `DV-3`: never reused, so it names the known-hosts file.
+    pub id: String,
+    pub name: String,
+    /// Names and addresses, tried in order.
+    pub addresses: Vec<String>,
+    pub port: u16,
+    pub login: String,
+}
+
+/// Is `s` a host name or address `ssh` can be given?
+pub fn valid_address(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 253
+        && s.starts_with(|c: char| c.is_ascii_alphanumeric() || c == ':')
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '_'))
+}
+
+/// Is `s` a login name?
+pub fn valid_login(s: &str) -> bool {
+    s.len() <= 32
+        && s.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-' | '.'))
+}
+
+/// How a job stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobState {
+    Running,
+    /// It ended by itself; the exit code says how.
+    Done,
+    /// It ran into its time limit and was ended.
+    Timeout,
+    /// Somebody stopped it.
+    Stopped,
+    /// It is gone without a result: the device restarted, or it was killed.
+    Lost,
+}
+
+impl JobState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            JobState::Running => "running",
+            JobState::Done => "done",
+            JobState::Timeout => "timeout",
+            JobState::Stopped => "stopped",
+            JobState::Lost => "lost",
+        }
+    }
+}
+
+/// What a device said about a job.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobReport {
+    pub state: JobState,
+    pub exit: Option<i32>,
+    /// The end of what it printed.
+    pub stdout: String,
+    pub stderr: String,
+    /// How much it printed in all, in bytes.
+    pub stdout_bytes: usize,
+    pub stderr_bytes: usize,
+    /// How much of that is in this report, in bytes.
+    pub stdout_shown: usize,
+    pub stderr_shown: usize,
+}
+
+/// Why a device could not be reached or would not do it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trouble {
+    /// No address answered.
+    Off,
+    /// It answered, and did not let FlynnOS in.
+    LoginRefused,
+    /// Another machine answered, or the device was set up anew.
+    NotTheSame,
+    /// The connection broke; a command already sent keeps running.
+    Broke,
+    /// The job is not on the device.
+    NoSuchJob,
+    /// Too many calls at once, or this box is not set up for it.
+    NotNow,
+}
+
+/// A failure in plain words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Failed {
+    pub trouble: Trouble,
+    pub message: String,
+}
+
+fn failed<T>(trouble: Trouble, message: impl Into<String>) -> Result<T, Failed> {
+    Err(Failed {
+        trouble,
+        message: message.into(),
+    })
+}
+
+/// The two things that touch the network; tests use a fake.
+pub trait Carry: Send + Sync {
+    /// Does something listen at `host`:`port`?
+    fn answers(&self, host: &str, port: u16) -> bool;
+    /// Run `ssh` with these arguments, feed it `stdin`, wait up to `timeout`.
+    fn ssh(&self, args: &[String], stdin: &[u8], timeout: Duration) -> Result<ExecOut, String>;
+}
+
+/// The real thing.
+pub struct SystemCarry;
+
+fn drain(
+    mut r: impl Read + Send + 'static,
+    max: usize,
+) -> std::thread::JoinHandle<(Vec<u8>, bool)> {
+    std::thread::spawn(move || {
+        let (mut out, mut cut, mut buf) = (Vec::new(), false, [0u8; 8192]);
+        while let Ok(n) = r.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            let take = n.min(max - out.len());
+            out.extend_from_slice(&buf[..take]);
+            cut |= take < n;
+        }
+        (out, cut)
+    })
+}
+
+impl Carry for SystemCarry {
+    fn answers(&self, host: &str, port: u16) -> bool {
+        (host, port)
+            .to_socket_addrs()
+            .is_ok_and(|mut l| l.any(|a| std::net::TcpStream::connect_timeout(&a, CONNECT).is_ok()))
+    }
+
+    fn ssh(&self, args: &[String], stdin: &[u8], timeout: Duration) -> Result<ExecOut, String> {
+        let ssh = crate::ca::tool_path("ssh").map_err(|e| e.to_string())?;
+        let mut child = Command::new(ssh)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("cannot run ssh: {e}"))?;
+        let mut to = child.stdin.take().ok_or("no stdin")?;
+        let bytes = stdin.to_vec();
+        // its own thread: a device that does not read must not block us
+        let feed = std::thread::spawn(move || {
+            let _ = to.write_all(&bytes);
+        });
+        let out = drain(child.stdout.take().ok_or("no stdout")?, 4 * OUTPUT_MAX);
+        let err = drain(child.stderr.take().ok_or("no stderr")?, 64 * 1024);
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait().map_err(|e| e.to_string())? {
+                Some(s) => break s,
+                None if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("the device stopped answering".into());
+                }
+                None => std::thread::sleep(Duration::from_millis(20)),
+            }
+        };
+        let _ = feed.join();
+        let (o, c1) = out.join().unwrap_or_default();
+        let (e, c2) = err.join().unwrap_or_default();
+        Ok(ExecOut {
+            status: status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&o).into_owned(),
+            stderr: String::from_utf8_lossy(&e).into_owned(),
+            truncated: c1 || c2,
+        })
+    }
+}
+
+/// What is known about a device without asking it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Seen {
+    pub up: bool,
+    pub at_ms: i64,
+    /// The address that answered.
+    pub address: Option<String>,
+}
+
+/// Reaches devices. One per service.
+pub struct Reach {
+    /// `<data>/secrets/ssh`: the key and the known hosts.
+    dir: PathBuf,
+    carry: Arc<dyn Carry>,
+    /// What the masker must hide from every result.
+    secrets: Arc<dyn Credentials>,
+    seen: Mutex<BTreeMap<String, Seen>>,
+    in_flight: Mutex<usize>,
+}
+
+struct Slot<'a>(&'a Mutex<usize>);
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+    }
+}
+
+impl Reach {
+    /// Open `dir`, making the key on the first start. The private key is
+    /// written by `ssh-keygen` and only ever read by `ssh`.
+    pub fn open(dir: &Path) -> Result<Reach, String> {
+        crate::ca::check_tools().map_err(|e| e.to_string())?;
+        private_dir(dir)?;
+        private_dir(&dir.join("known"))?;
+        let key = dir.join("id");
+        if !key.exists() {
+            let keygen = crate::ca::tool_path("ssh-keygen").map_err(|e| e.to_string())?;
+            let out = Command::new(keygen)
+                .args(["-q", "-t", "ed25519", "-N", "", "-C", "flynnos", "-f"])
+                .arg(&key)
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|e| format!("cannot run ssh-keygen: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "ssh-keygen: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+        }
+        Ok(Reach::with_carry(dir, Arc::new(SystemCarry)))
+    }
+
+    /// A reach over another carrier (tests).
+    pub fn with_carry(dir: &Path, carry: Arc<dyn Carry>) -> Reach {
+        Reach {
+            dir: dir.to_owned(),
+            carry,
+            secrets: Arc::new(NoCredentials),
+            seen: Mutex::default(),
+            in_flight: Mutex::new(0),
+        }
+    }
+
+    /// Hide these secret values from every result.
+    pub fn with_secrets(mut self, secrets: Arc<dyn Credentials>) -> Reach {
+        self.secrets = secrets;
+        self
+    }
+
+    /// The masker for what the store holds right now.
+    pub fn masker(&self) -> Masker {
+        Masker::new(self.secrets.secret_values())
+    }
+
+    /// The public half of the key: what a device is told to trust.
+    pub fn public_key(&self) -> Result<String, String> {
+        std::fs::read_to_string(self.dir.join("id.pub"))
+            .map(|s| s.trim().to_owned())
+            .map_err(|e| format!("cannot read the public key: {e}"))
+    }
+
+    fn known_hosts(&self, id: &str) -> PathBuf {
+        self.dir.join("known").join(id)
+    }
+
+    /// Forget the identity of a device: the next contact is remembered anew.
+    /// For a device that was wiped and that Flynn said yes to again.
+    pub fn forget(&self, id: &str) {
+        let _ = std::fs::remove_file(self.known_hosts(id));
+        self.lock_seen().remove(id);
+    }
+
+    fn lock_seen(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Seen>> {
+        self.seen.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// What the last contact or look said.
+    pub fn seen(&self, id: &str) -> Option<Seen> {
+        self.lock_seen().get(id).cloned()
+    }
+
+    /// Find the address the device answers on now: the one that worked last,
+    /// then its list in order.
+    pub fn find(&self, m: &Machine, now_ms: i64) -> Option<String> {
+        let last = self.seen(&m.id).and_then(|s| s.address);
+        let mut tries: Vec<&String> = m.addresses.iter().collect();
+        if let Some(l) = last
+            .as_ref()
+            .and_then(|l| m.addresses.iter().find(|a| *a == l))
+        {
+            tries.retain(|a| *a != l);
+            tries.insert(0, l);
+        }
+        let hit = tries
+            .into_iter()
+            .filter(|a| valid_address(a))
+            .find(|a| self.carry.answers(a, m.port))
+            .cloned();
+        self.lock_seen().insert(
+            m.id.clone(),
+            Seen {
+                up: hit.is_some(),
+                at_ms: now_ms,
+                address: hit.clone().or(last),
+            },
+        );
+        hit
+    }
+
+    /// Look which of these devices answer, all at once.
+    pub fn look(&self, list: &[Machine], now_ms: i64) {
+        std::thread::scope(|s| {
+            for m in list {
+                s.spawn(|| self.find(m, now_ms));
+            }
+        });
+    }
+
+    fn args(&self, m: &Machine, address: &str, verb: &[String]) -> Vec<String> {
+        let mut a: Vec<String> = ["-F", "/dev/null", "-T"].map(String::from).into();
+        for o in [
+            "BatchMode=yes".to_owned(),
+            "LogLevel=ERROR".into(),
+            "IdentitiesOnly=yes".into(),
+            "IdentityAgent=none".into(),
+            "PreferredAuthentications=publickey".into(),
+            "StrictHostKeyChecking=accept-new".into(),
+            "UpdateHostKeys=no".into(),
+            // the identity belongs to the device, whatever address it has now
+            format!("HostKeyAlias={}", m.id),
+            format!("UserKnownHostsFile={}", self.known_hosts(&m.id).display()),
+            "GlobalKnownHostsFile=/dev/null".into(),
+            "ConnectTimeout=5".into(),
+            "ServerAliveInterval=5".into(),
+            "ServerAliveCountMax=3".into(),
+            "ForwardAgent=no".into(),
+            "ForwardX11=no".into(),
+            "ClearAllForwardings=yes".into(),
+        ] {
+            a.extend(["-o".to_owned(), o]);
+        }
+        a.extend([
+            "-i".into(),
+            self.dir.join("id").display().to_string(),
+            "-p".into(),
+            m.port.to_string(),
+            "-l".into(),
+            m.login.clone(),
+            "--".into(),
+            address.to_owned(),
+            format!("sh -c '{SCRIPT}' hydrap0id {}", verb.join(" ")),
+        ]);
+        a
+    }
+
+    fn call(
+        &self,
+        m: &Machine,
+        now_ms: i64,
+        verb: &[String],
+        stdin: &[u8],
+        wait_s: u32,
+    ) -> Result<JobReport, Failed> {
+        let _slot = {
+            let mut n = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            if *n >= IN_FLIGHT_MAX {
+                return failed(
+                    Trouble::NotNow,
+                    format!(
+                        "{IN_FLIGHT_MAX} device calls are running already; try again in a moment"
+                    ),
+                );
+            }
+            *n += 1;
+            Slot(&self.in_flight)
+        };
+        if !valid_login(&m.login) {
+            return failed(
+                Trouble::NotNow,
+                format!("{} has no usable login name in the device list", m.name),
+            );
+        }
+        let Some(address) = self.find(m, now_ms) else {
+            return failed(
+                Trouble::Off,
+                format!(
+                    "{} is off or not on the network: nothing answered at {} (port {})",
+                    m.name,
+                    m.addresses.join(", "),
+                    m.port
+                ),
+            );
+        };
+        let out = self
+            .carry
+            .ssh(
+                &self.args(m, &address, verb),
+                stdin,
+                Duration::from_secs(u64::from(wait_s) + 8),
+            )
+            .map_err(|e| Failed {
+                trouble: Trouble::Broke,
+                message: format!("the connection to {} broke: {e}", m.name),
+            })?;
+        match parse(&out.stdout) {
+            Some(Ok(mut r)) => {
+                let hide = self.masker();
+                r.stdout = hide.text(&r.stdout);
+                r.stderr = hide.text(&r.stderr);
+                Ok(r)
+            }
+            Some(Err("gone")) => failed(
+                Trouble::NoSuchJob,
+                format!(
+                    "{} no longer has this job (they are kept 14 days, and a wipe removes them)",
+                    m.name
+                ),
+            ),
+            Some(Err(_)) => failed(
+                Trouble::Broke,
+                format!(
+                    "{} has no place to keep the job: its disk may be full or read-only",
+                    m.name
+                ),
+            ),
+            None => Err(explain(m, &out)),
+        }
+    }
+
+    /// Start `command` as job `job` and wait up to `wait_s` for it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start(
+        &self,
+        m: &Machine,
+        now_ms: i64,
+        job: &str,
+        command: &str,
+        wait_s: u32,
+        limit_s: u32,
+        bytes: usize,
+    ) -> Result<JobReport, Failed> {
+        let wait = wait_s.min(WAIT_MAX_S);
+        self.call(
+            m,
+            now_ms,
+            &verb("start", job, wait, limit_s, bytes),
+            command.as_bytes(),
+            wait,
+        )
+    }
+
+    /// How job `job` stands, after waiting up to `wait_s` for its end.
+    pub fn check(
+        &self,
+        m: &Machine,
+        now_ms: i64,
+        job: &str,
+        wait_s: u32,
+        bytes: usize,
+    ) -> Result<JobReport, Failed> {
+        let wait = wait_s.min(WAIT_MAX_S);
+        self.call(m, now_ms, &verb("check", job, wait, 0, bytes), b"", wait)
+    }
+
+    /// End job `job` and everything it started.
+    pub fn stop(
+        &self,
+        m: &Machine,
+        now_ms: i64,
+        job: &str,
+        bytes: usize,
+    ) -> Result<JobReport, Failed> {
+        self.call(m, now_ms, &verb("stop", job, 0, 0, bytes), b"", 10)
+    }
+}
+
+fn verb(v: &str, job: &str, wait: u32, limit: u32, bytes: usize) -> Vec<String> {
+    debug_assert!(job.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+    vec![
+        v.into(),
+        job.into(),
+        wait.to_string(),
+        limit.to_string(),
+        bytes.min(OUTPUT_MAX).to_string(),
+    ]
+}
+
+fn private_dir(p: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(p).map_err(|e| format!("cannot make {}: {e}", p.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("cannot protect {}: {e}", p.display()))?;
+    }
+    Ok(())
+}
+
+/// The answer of the script: the line it starts with, then both outputs. A
+/// login banner may come before it. `None`: the script never answered.
+fn parse(out: &str) -> Option<Result<JobReport, &str>> {
+    let at = if out.starts_with("hydrap0id ") {
+        0
+    } else {
+        out.find("\nhydrap0id ")? + 1
+    };
+    let (line, rest) = out[at..].split_once('\n')?;
+    let w: Vec<&str> = line.split(' ').collect();
+    let [_, state, exit, total_out, shown_out, total_err, shown_err] = w[..] else {
+        return Some(Err(w.get(1).copied().unwrap_or("")));
+    };
+    let state = match state {
+        "running" => JobState::Running,
+        "done" => JobState::Done,
+        "timeout" => JobState::Timeout,
+        "stopped" => JobState::Stopped,
+        _ => JobState::Lost,
+    };
+    let n = |s: &str| s.parse::<usize>().unwrap_or(0);
+    // the text was made valid UTF-8 on the way, so a byte count can land
+    // inside a replaced character: step to the next whole one
+    let mut cut = n(shown_out).min(rest.len());
+    while !rest.is_char_boundary(cut) {
+        cut += 1;
+    }
+    Some(Ok(JobReport {
+        state,
+        exit: exit.parse().ok(),
+        stdout: rest[..cut].to_owned(),
+        stderr: rest[cut..].to_owned(),
+        stdout_bytes: n(total_out),
+        stderr_bytes: n(total_err),
+        stdout_shown: n(shown_out),
+        stderr_shown: n(shown_err),
+    }))
+}
+
+/// What `ssh` said, in plain words.
+fn explain(m: &Machine, out: &ExecOut) -> Failed {
+    let e = &out.stderr;
+    let has = |l: &[&str]| l.iter().any(|s| e.contains(s));
+    let (trouble, message) = if has(&["Host key verification failed", "IDENTIFICATION HAS CHANGED"])
+    {
+        (
+            Trouble::NotTheSame,
+            format!(
+                "{} does not have the identity FlynnOS remembers: it was set up anew, or another machine has its address. If Flynn wiped it, run the setup line on it again",
+                m.name
+            ),
+        )
+    } else if has(&["Permission denied", "Too many authentication failures"]) {
+        (
+            Trouble::LoginRefused,
+            format!(
+                "{} is on but did not let FlynnOS in as {}: run the setup line on it",
+                m.name, m.login
+            ),
+        )
+    } else if has(&[
+        "timed out",
+        "refused",
+        "No route",
+        "Could not resolve",
+        "unreachable",
+    ]) {
+        (
+            Trouble::Off,
+            format!("{} is off or not on the network", m.name),
+        )
+    } else {
+        let last = e.lines().last().unwrap_or("").chars().take(200);
+        (
+            Trouble::Broke,
+            format!(
+                "{} did not answer as expected (ssh ended with {}): {}",
+                m.name,
+                out.status,
+                last.collect::<String>()
+            ),
+        )
+    };
+    Failed { trouble, message }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn machine() -> Machine {
+        Machine {
+            id: "DV-3".into(),
+            name: "bench".into(),
+            addresses: vec!["bench.example".into(), "bench-old.example".into()],
+            port: 22,
+            login: "claude".into(),
+        }
+    }
+
+    /// Runs the real script with the local `sh`, as a device would.
+    struct Here {
+        home: PathBuf,
+    }
+
+    impl Carry for Here {
+        fn answers(&self, host: &str, _: u16) -> bool {
+            host == "bench-old.example"
+        }
+        fn ssh(&self, args: &[String], stdin: &[u8], _: Duration) -> Result<ExecOut, String> {
+            let mut c = Command::new("sh")
+                .arg("-c")
+                .arg(args.last().unwrap())
+                .env("HOME", &self.home)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            c.stdin.take().unwrap().write_all(stdin).unwrap();
+            let o = c.wait_with_output().unwrap();
+            Ok(ExecOut {
+                status: o.status.code().unwrap_or(-1),
+                stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+                truncated: false,
+            })
+        }
+    }
+
+    fn here(name: &str) -> Reach {
+        let home = std::env::temp_dir().join(format!("hydrap0id-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        Reach::with_carry(&home, Arc::new(Here { home: home.clone() }))
+    }
+
+    #[test]
+    fn the_script_fits_in_one_pair_of_single_quotes() {
+        assert!(!SCRIPT.contains('\''));
+    }
+
+    #[test]
+    fn a_quick_command_answers_with_both_outputs_and_its_code() {
+        let r = here("quick");
+        let cmd = "echo \"it's $((40+2))\"; echo 'oh no' >&2; exit 3";
+        let o = r
+            .start(&machine(), 0, "J-1", cmd, 20, 60, OUTPUT_DEFAULT)
+            .unwrap();
+        assert_eq!((o.state, o.exit), (JobState::Done, Some(3)));
+        assert_eq!(
+            (o.stdout.as_str(), o.stderr.as_str()),
+            ("it's 42\n", "oh no\n")
+        );
+        // the second address answered, and that is remembered
+        let s = r.seen("DV-3").unwrap();
+        assert!(s.up && s.address.as_deref() == Some("bench-old.example"));
+    }
+
+    #[test]
+    fn a_command_that_asks_gets_no_answer_and_does_not_hang() {
+        let r = here("asks");
+        let o = r
+            .start(&machine(), 0, "J-1", "read x; echo \"[$x]\"", 20, 60, 1000)
+            .unwrap();
+        assert_eq!((o.state, o.stdout.as_str()), (JobState::Done, "[]\n"));
+    }
+
+    #[test]
+    fn long_output_keeps_its_end_and_says_how_much_there_was() {
+        let r = here("long");
+        let o = r
+            .start(&machine(), 0, "J-1", "seq 1 5000", 20, 60, 100)
+            .unwrap();
+        assert_eq!((o.stdout_shown, o.stdout.len()), (100, 100));
+        assert!(o.stdout_bytes > 20_000 && o.stdout.ends_with("5000\n"));
+    }
+
+    #[test]
+    fn a_slow_command_goes_on_and_can_be_checked_and_stopped() {
+        let r = here("slow");
+        let m = machine();
+        let o = r
+            .start(&m, 0, "J-1", "echo hi; sleep 100", 1, 600, 1000)
+            .unwrap();
+        assert_eq!((o.state, o.exit), (JobState::Running, None));
+        assert_eq!(o.stdout, "hi\n");
+        assert_eq!(
+            r.check(&m, 0, "J-1", 0, 1000).unwrap().state,
+            JobState::Running
+        );
+        assert_eq!(r.stop(&m, 0, "J-1", 1000).unwrap().state, JobState::Stopped);
+        assert_eq!(
+            r.check(&m, 0, "J-1", 0, 1000).unwrap().state,
+            JobState::Stopped
+        );
+        let e = r.check(&m, 0, "J-9", 0, 1000).unwrap_err();
+        assert_eq!(e.trouble, Trouble::NoSuchJob);
+    }
+
+    #[test]
+    fn the_time_limit_is_kept_on_the_device() {
+        let r = here("limit");
+        let o = r
+            .start(&machine(), 0, "J-1", "sleep 100", 20, 1, 1000)
+            .unwrap();
+        assert_eq!(o.state, JobState::Timeout);
+    }
+
+    struct Says(&'static str);
+
+    impl Carry for Says {
+        fn answers(&self, _: &str, _: u16) -> bool {
+            self.0 != "off"
+        }
+        fn ssh(&self, _: &[String], _: &[u8], _: Duration) -> Result<ExecOut, String> {
+            Ok(ExecOut {
+                status: 255,
+                stdout: String::new(),
+                stderr: self.0.into(),
+                truncated: false,
+            })
+        }
+    }
+
+    #[test]
+    fn trouble_is_told_apart() {
+        for (says, want) in [
+            ("off", Trouble::Off),
+            (
+                "claude@x: Permission denied (publickey).",
+                Trouble::LoginRefused,
+            ),
+            ("Host key verification failed.", Trouble::NotTheSame),
+            (
+                "ssh: connect to host x port 22: Connection refused",
+                Trouble::Off,
+            ),
+            ("something else", Trouble::Broke),
+        ] {
+            let r = Reach::with_carry(Path::new("/nowhere"), Arc::new(Says(says)));
+            let e = r.check(&machine(), 0, "J-1", 0, 10).unwrap_err();
+            assert_eq!(e.trouble, want, "{says}: {}", e.message);
+        }
+    }
+
+    #[test]
+    fn the_command_line_uses_only_our_key_and_pins_the_device() {
+        let r = Reach::with_carry(Path::new("/s"), Arc::new(Says("")));
+        let a = r.args(&machine(), "bench.example", &verb("check", "J-1", 0, 0, 10));
+        let s = a.join(" ");
+        for want in [
+            "-F /dev/null",
+            "BatchMode=yes",
+            "IdentitiesOnly=yes",
+            "StrictHostKeyChecking=accept-new",
+            "HostKeyAlias=DV-3",
+            "UserKnownHostsFile=/s/known/DV-3",
+            "-i /s/id",
+            "-l claude -- bench.example",
+        ] {
+            assert!(s.contains(want), "missing {want}");
+        }
+        assert!(!valid_address("-oProxyCommand=x") && !valid_address("a b") && !valid_address(""));
+        assert!(valid_address("bench.local") && valid_address("fd00::1"));
+        assert!(valid_login("claude") && !valid_login("-l") && !valid_login("a b"));
+    }
+}

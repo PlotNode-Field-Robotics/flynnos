@@ -39,6 +39,8 @@ pub const SERVICE: &str = "service";
 pub const SERVICE_PREFIX: &str = "SV";
 pub const DEVICE: &str = "device";
 pub const DEVICE_PREFIX: &str = "DV";
+/// A device is reached only while `ready` (HydraP0id, F-084).
+pub const DEVICE_STATES: &[&str] = &["waiting", "ready", "retired"];
 
 /// The id prefixes whose numbers display padded to three digits, so every
 /// doc, commit and chat that cites `F-058` still finds it.
@@ -753,6 +755,23 @@ fn device() -> KindSpec {
                 false,
                 "its id in the config file",
             ),
+            f("job", text(200), false, "what it is for right now"),
+            f("system", text(80), false, "what it runs"),
+            f(
+                "state",
+                one_of(DEVICE_STATES),
+                false,
+                "waiting for the owner's yes, ready to use, or retired; default waiting",
+            ),
+            f(
+                "addresses",
+                list(8, 253),
+                false,
+                "names and addresses it answers at, tried in order",
+            ),
+            f("port", int(1, 65535), false, "its SSH port; default 22"),
+            f("login", text(32), false, "the login FlynnOS uses on it"),
+            f("notes", md(4 * 1024), false, "anything odd about it"),
             tags(),
         ],
     }

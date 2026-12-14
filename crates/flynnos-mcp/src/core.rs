@@ -138,6 +138,9 @@ pub struct Core<S: disc::Store> {
     /// The "Up" results (docs/design/plugins.md): `get @health`, and the
     /// `up` field of `@system`. `None`: no checker runs here.
     pub up: Option<flynnos_devices::health::Board>,
+    /// Reaches devices over SSH for the `device` tool (HydraP0id, F-084).
+    /// `None` where no service holds the key.
+    pub reach: Option<Arc<flynnos_devices::reach::Reach>>,
     /// The blob store and upload roots (`upload`, WP-8a). `None`: this
     /// server has no blob store and `upload` is `not_supported`.
     pub uploads: Option<Arc<crate::blobs::Uploads>>,
@@ -278,6 +281,7 @@ where
             calls_in_flight: Default::default(),
             devices: None,
             up: None,
+            reach: None,
             uploads: None,
             viewer: None,
             previews: None,
@@ -309,6 +313,7 @@ where
             calls_in_flight: Arc::clone(&self.calls_in_flight),
             devices: self.devices.clone(),
             up: self.up.clone(),
+            reach: self.reach.clone(),
             uploads: self.uploads.clone(),
             viewer: self.viewer.clone(),
             previews: self.previews.clone(),
@@ -417,6 +422,12 @@ where
     /// Serve the "Up" results (`get @health`, `@system`'s `up`).
     pub fn with_up(mut self, board: flynnos_devices::health::Board) -> Self {
         self.up = Some(board);
+        self
+    }
+
+    /// Let the `device` tool reach devices.
+    pub fn with_reach(mut self, reach: Option<Arc<flynnos_devices::reach::Reach>>) -> Self {
+        self.reach = reach;
         self
     }
 
@@ -577,6 +588,7 @@ where
             "release" => self.release(&args, who),
             "comment" => self.comment(&args, who),
             "upload" => self.upload(&args, who),
+            "device" => self.device(&args, who),
             _ => error("internal_error", "tool has no handler", json!({}), &[]),
         };
         if let Some(a) = &self.door_allow {

@@ -37,8 +37,8 @@ use flynnos_items::ids::{MAX_NUM, make_id};
 use flynnos_items::model::{Event, ItemState, Meta, View};
 use flynnos_items::schema::{FieldMap, KindSpec, LinkType, Problem, Schema};
 use kinds::{
-    CHECKPOINT, DECISION, DECISION_STATUSES, DEVICE, GOES_LIVE, HANDOFF, HANDOFF_STATES,
-    INSTRUCTION, LEGACY_DECISION, LOOP_STATES, MARK, OPEN_LOOP, PERSON, PROCEDURE,
+    CHECKPOINT, DECISION, DECISION_STATUSES, DEVICE, DEVICE_STATES, GOES_LIVE, HANDOFF,
+    HANDOFF_STATES, INSTRUCTION, LEGACY_DECISION, LOOP_STATES, MARK, OPEN_LOOP, PERSON, PROCEDURE,
     PROCEDURE_STATES, RULE, RULE_STATES, SERVICE, STATUS_UPDATE, STATUS_UPDATE_PREFIX,
 };
 use serde_json::{Value, json};
@@ -222,6 +222,40 @@ fn validate_mark(fields: &FieldMap, path: &str) -> Vec<Problem> {
         .collect()
 }
 
+/// The addresses and the login of a device end up in an `ssh` call: only
+/// characters a host name, an IP address or a login name has.
+fn validate_device(fields: &FieldMap, path: &str) -> Vec<Problem> {
+    let mut out = Vec::new();
+    let ok = |s: &str, more: &str| {
+        s.starts_with(|c: char| c.is_ascii_alphanumeric() || c == ':' || c == '_')
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || more.contains(c))
+    };
+    for (i, a) in fields
+        .get("addresses")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        if !a.as_str().is_some_and(|s| ok(s, ".-:_")) {
+            out.push(bad(
+                format!("{path}/addresses/{i}"),
+                "an address is a host name or an IP address, with no port, login or spaces",
+            ));
+        }
+    }
+    if let Some(l) = fields.get("login").and_then(Value::as_str)
+        && !(ok(l, "._-") && l == l.to_ascii_lowercase())
+    {
+        out.push(bad(
+            format!("{path}/login"),
+            "a login is lower-case letters, digits, dots, hyphens and underscores",
+        ));
+    }
+    out
+}
+
 /// When to write a status update, as `@kinds` says it.
 const STATUS_UPDATE_USE: &str = "When Flynn says \"update status\", write one covering what was done since the newest (brief: status_updates)";
 
@@ -282,6 +316,12 @@ impl Schema for RecordSchema {
         if kind.name == MARK {
             return validate_mark(fields, path);
         }
+        if kind.name == DEVICE {
+            let p = validate_device(fields, path);
+            if !p.is_empty() {
+                return p;
+            }
+        }
         let key = title_field(&kind.name);
         let blank = fields
             .get(key)
@@ -326,6 +366,9 @@ impl Schema for RecordSchema {
             }
             OPEN_LOOP => {
                 m.insert("state".into(), json!(LOOP_STATES[0]));
+            }
+            DEVICE => {
+                m.insert("state".into(), json!(DEVICE_STATES[0]));
             }
             _ => {}
         }

@@ -801,6 +801,9 @@ where
         if let Some(s) = &g.status {
             o.push("status_updates", s.clone());
         }
+        if let Some(d) = self.store.read(|v, _| self.device_lines(v, who)) {
+            o.push("devices", d);
+        }
         o.push("you", json!(g.you));
         o.push("others", json!(g.others));
         for (k, x) in &g.needs {

@@ -1,0 +1,264 @@
+//! Commands on devices over SSH (HydraP0id, F-084): the record around each
+//! one.
+//!
+//! A command writes a `DeviceAction` *intent* before it is sent: what, where,
+//! when, who and why. If that can't be written, nothing is sent: no log, no
+//! door. Its number is the job's number (`J-41`), so any chat can find the
+//! job again. An *outcome* follows when the command ends, or says it is still
+//! running; the check that first sees it ended writes the last one. The
+//! output itself is never written down, only how it ended.
+
+use crate::Tron;
+use crate::principal::Principal;
+use flynnos_devices::reach::{Failed, JobReport, JobState, Machine, Reach, Trouble};
+use flynnos_items::canon::hash_value;
+use flynnos_items::model::DeviceActionRec;
+use serde_json::{Value, json};
+
+/// The action name of a command.
+const RUN: &str = "shell.run";
+/// The action name of ending one.
+const STOP: &str = "shell.stop";
+/// The longest command text kept in a record.
+const COMMAND_KEPT: usize = 4_000;
+
+/// A command to run.
+#[derive(Clone, Copy, Debug)]
+pub struct Command<'a> {
+    pub text: &'a str,
+    pub why: &'a str,
+    pub wait_s: u32,
+    pub limit_s: u32,
+    pub bytes: usize,
+}
+
+/// A job as the ledger knows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobOf {
+    /// The device, `DV-3`.
+    pub device: String,
+    pub command: String,
+    pub why: String,
+    pub started_ms: i64,
+    pub by: String,
+    /// How it stood at the last record: `running`, `done`, ...
+    pub state: String,
+}
+
+/// `J-41`.
+pub fn job_id(no: u64) -> String {
+    format!("J-{no}")
+}
+
+fn outcome_of(r: &Result<JobReport, Failed>) -> (Option<bool>, String, String) {
+    match r {
+        Ok(j) => {
+            let code = j.state.as_str().to_owned();
+            match (j.state, j.exit) {
+                (JobState::Running, _) => (None, code, "still running".into()),
+                (JobState::Done, Some(0)) => (Some(true), code, "finished".into()),
+                (JobState::Done, e) => (
+                    Some(false),
+                    code,
+                    format!("ended with code {}", e.unwrap_or(-1)),
+                ),
+                (JobState::Timeout, _) => (Some(false), code, "ran into its time limit".into()),
+                (JobState::Stopped, _) => (Some(false), code, "was stopped".into()),
+                (JobState::Lost, _) => (
+                    Some(false),
+                    code,
+                    "ended without a result (killed, or the device restarted)".into(),
+                ),
+            }
+        }
+        // the connection broke after the command was sent: it may be running
+        Err(f) if f.trouble == Trouble::Broke => (None, "running".into(), f.message.clone()),
+        Err(f) => (Some(false), "not_started".into(), f.message.clone()),
+    }
+}
+
+impl<S: disc::Store> Tron<S>
+where
+    S::Error: std::fmt::Debug,
+{
+    fn note_device(&self, who: &Principal, rec: DeviceActionRec) -> Result<u64, String> {
+        let phase = rec.phase.clone();
+        let role = who.role().as_str();
+        self.writer
+            .device_action(
+                &who.actor(),
+                &self.stamp(who),
+                rec,
+                |no| json!({"interim": 1, "op": "device", "phase": phase, "da": no, "role": role}),
+            )
+            .map(|(no, _)| no)
+            .map_err(|f| f.message.chars().take(200).collect())
+    }
+
+    /// Run a command on a device. `Err` is the record that could not be
+    /// written; the device was not contacted then.
+    pub fn device_run(
+        &self,
+        who: &Principal,
+        reach: &Reach,
+        m: &Machine,
+        c: Command<'_>,
+    ) -> Result<(u64, Result<JobReport, Failed>), String> {
+        let hide = reach.masker();
+        let shown: String = hide.text(c.text).chars().take(COMMAND_KEPT).collect();
+        let args = json!({"command": shown, "limit_s": c.limit_s});
+        let intent = DeviceActionRec {
+            phase: "intent".into(),
+            device: m.id.clone(),
+            action: RUN.into(),
+            version: 1,
+            risk: "SH".into(),
+            plan: String::new(),
+            args_hash: hash_value(&args),
+            args: Some(args),
+            why: hide.text(c.why),
+            hold: String::new(),
+            fence: 0,
+            intent: None,
+            ok: None,
+            code: None,
+            summary: None,
+            snapshot: None,
+            snapshot_hash: None,
+        };
+        let no = self.note_device(who, intent)?;
+        let r = reach.start(
+            m,
+            self.reader.now_ms(),
+            &job_id(no),
+            c.text,
+            c.wait_s,
+            c.limit_s,
+            c.bytes,
+        );
+        // the command ran: a lost outcome record must not hide its answer
+        let _ = self.note_outcome(who, reach, no, RUN, &r);
+        Ok((no, r))
+    }
+
+    /// Write how job `no` stands, as `action`.
+    fn note_outcome(
+        &self,
+        who: &Principal,
+        reach: &Reach,
+        no: u64,
+        action: &str,
+        r: &Result<JobReport, Failed>,
+    ) -> Result<u64, String> {
+        let Some(mut rec) = self
+            .reader
+            .read(|v, _| v.device_actions.get(&no).map(|d| d.rec.clone()))
+        else {
+            return Err("no such job".into());
+        };
+        let (ok, code, summary) = outcome_of(r);
+        rec.phase = "outcome".into();
+        rec.action = action.into();
+        // the intent holds the arguments; the hash ties the two together
+        rec.args = None;
+        rec.intent = Some(no);
+        rec.ok = ok;
+        rec.code = Some(code);
+        rec.summary = Some(reach.masker().text(&summary).chars().take(200).collect());
+        self.note_device(who, rec)
+    }
+
+    /// What the ledger knows about job `no`; `None` if it is none.
+    pub fn device_job(&self, no: u64) -> Option<JobOf> {
+        self.reader.read(|v, _| {
+            let d = v.device_actions.get(&no)?;
+            if d.rec.action != RUN || d.rec.phase != "intent" {
+                return None;
+            }
+            let state = v
+                .device_actions
+                .range(no + 1..)
+                .rev()
+                .find(|(_, o)| o.rec.intent == Some(no))
+                .and_then(|(_, o)| o.rec.code.clone())
+                .unwrap_or_else(|| JobState::Running.as_str().to_owned());
+            Some(JobOf {
+                device: d.rec.device.clone(),
+                command: d
+                    .rec
+                    .args
+                    .as_ref()
+                    .and_then(|a| a["command"].as_str())
+                    .unwrap_or("")
+                    .to_owned(),
+                why: d.rec.why.clone(),
+                started_ms: d.meta.t,
+                by: d.meta.agent.clone(),
+                state,
+            })
+        })
+    }
+
+    /// The jobs that were still running at their last record, newest first.
+    pub fn device_jobs_running(&self, max: usize) -> Vec<(u64, JobOf)> {
+        let nos: Vec<u64> = self.reader.read(|v, _| {
+            let mut ended = std::collections::BTreeSet::new();
+            let mut open = Vec::new();
+            for (no, d) in v.device_actions.iter().rev() {
+                match (d.rec.phase.as_str(), d.rec.intent) {
+                    ("outcome", Some(i)) if d.rec.code.as_deref() != Some("running") => {
+                        ended.insert(i);
+                    }
+                    ("intent", _) if d.rec.action == RUN && !ended.contains(no) => open.push(*no),
+                    _ => {}
+                }
+            }
+            open
+        });
+        nos.into_iter()
+            .take(max)
+            .filter_map(|n| Some((n, self.device_job(n)?)))
+            .collect()
+    }
+
+    /// Look at job `no` on its device; its end is recorded the first time it
+    /// is seen.
+    pub fn device_check(
+        &self,
+        who: &Principal,
+        reach: &Reach,
+        m: &Machine,
+        no: u64,
+        wait_s: u32,
+        bytes: usize,
+    ) -> Result<JobReport, Failed> {
+        let r = reach.check(m, self.reader.now_ms(), &job_id(no), wait_s, bytes);
+        let was_running = self.device_job(no).is_some_and(|j| j.state == "running");
+        if was_running && r.as_ref().is_ok_and(|j| j.state != JobState::Running) {
+            let _ = self.note_outcome(who, reach, no, RUN, &r);
+        }
+        r
+    }
+
+    /// End job `no` on its device, and write down who did.
+    pub fn device_stop(
+        &self,
+        who: &Principal,
+        reach: &Reach,
+        m: &Machine,
+        no: u64,
+        bytes: usize,
+    ) -> Result<JobReport, Failed> {
+        let r = reach.stop(m, self.reader.now_ms(), &job_id(no), bytes);
+        if r.is_ok() {
+            let _ = self.note_outcome(who, reach, no, STOP, &r);
+        }
+        r
+    }
+}
+
+/// `J-41` or `41` to its number.
+pub fn parse_job(v: &Value) -> Option<u64> {
+    let s = v.as_str()?;
+    s.strip_prefix("J-").unwrap_or(s).parse().ok()
+}
