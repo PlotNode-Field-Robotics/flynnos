@@ -55,6 +55,8 @@ pub const PEERS_ROWS: usize = 8;
 /// (`[sextant].peers_window_min`). A session is never awake past the sextant's
 /// own live limit (30 minutes), so the setting only narrows it.
 pub const PEERS_WINDOW_MIN: u32 = 30;
+/// How many tickets in `doing` the brief names.
+const WORKING_ROWS: usize = 5;
 /// Status updates in one brief (FT-677).
 pub const STATUS_ROWS: usize = 3;
 /// Characters of body an older status update keeps, and the fewest the newest
@@ -361,6 +363,7 @@ struct Gathered {
     changes: Value,
     next: Vec<Value>,
     counts: Value,
+    working_on: Option<Value>,
     in_progress: Vec<Value>,
     blocked: Vec<Value>,
     blocked_total: usize,
@@ -804,6 +807,9 @@ where
         if let Some(d) = self.store.read(|v, _| self.device_lines(v, who)) {
             o.push("devices", d);
         }
+        if let Some(w) = &g.working_on {
+            o.push("working_on", w.clone());
+        }
         o.push("you", json!(g.you));
         o.push("others", json!(g.others));
         for (k, x) in &g.needs {
@@ -1035,7 +1041,7 @@ where
     /// `since` gives what changed after it), and up to [`STATUS_ROWS`] rows
     /// with the newest body whole and the others clipped. Their text is what
     /// an agent or a person wrote, so every row carries its `prov`.
-    fn status_rows(&self, v: &View, now: i64) -> Option<Value> {
+    fn status_rows(&self, v: &View, now: i64, basis: Option<u64>) -> Option<Value> {
         let live: Vec<&ItemState> = flynnos_records::status_updates(v, None).collect();
         let newest = live.first()?;
         let rows: Vec<Value> = live
@@ -1059,12 +1065,41 @@ where
                 r
             })
             .collect();
-        Some(json!({
+        let mut out = json!({
             "newest_age_s": (now - newest.created.t).max(0) / 1000,
             "newest_marker": marker_text(newest.history.first().map_or(0, |h| h.seq)),
             "total": live.len(),
             "recent": rows,
-        }))
+        });
+        // how many were written since this caller last looked (FT-738)
+        if let Some(b) = basis {
+            let lo = first_unseen(b);
+            out["new"] = json!(
+                live.iter()
+                    .filter(|it| it.history.first().is_some_and(|h| h.seq >= lo))
+                    .count()
+            );
+        }
+        Some(out)
+    }
+
+    /// The tickets being worked on (status `doing`), the last touched first
+    /// (FT-738). `None` when there are none. Claims are another thing: a
+    /// short lock, listed under `in_progress`.
+    fn working_on(&self, v: &View) -> Option<Value> {
+        let schema = self.store.schema();
+        let mut l: Vec<&ItemState> = v
+            .items
+            .values()
+            .filter(|it| crate::overview::is_open_listed(&**schema, it))
+            .filter(|it| it.fields.get("status").and_then(Value::as_str) == Some("doing"))
+            .collect();
+        l.sort_by_key(|it| std::cmp::Reverse((it.updated.t, it.id)));
+        (!l.is_empty()).then(|| {
+            json!({"total": l.len(), "items": l.iter().take(WORKING_ROWS)
+                .map(|it| json!({"id": id_str(self, v, it.id), "title": title_of(it)}))
+                .collect::<Vec<_>>()})
+        })
     }
 
     /// The read-model part of a brief (one read, no side effects).
@@ -1448,7 +1483,8 @@ where
             rules,
             computed,
             proc_told,
-            status: self.status_rows(v, now),
+            status: self.status_rows(v, now, basis),
+            working_on: self.working_on(v),
             you,
             others,
             needs,
@@ -1553,6 +1589,7 @@ fn cut_to_budget(o: &mut Ordered, budget: usize, tail_keys: &[String]) -> Vec<St
     }
     order.extend([
         ("next", 0),
+        ("working_on.items", 0),
         ("changes.recent", 0),
         ("decisions_since", 0),
         ("focus_items", 0),
