@@ -96,7 +96,7 @@
         />
       </label>
       <button class="btn btn-primary" type="submit" disabled={busy}>
-        {busy ? 'Waiting for Face ID' : 'Make the passkey'}
+        {busy ? 'Waiting for your passkey' : 'Make the passkey'}
       </button>
     </form>
     {#if !supported}
@@ -106,7 +106,7 @@
       </p>
     {/if}
     <p class="hint">
-      This uses Face ID or Touch ID. The link works once. If the owner made it a recovery link,
+      This uses Face ID, Touch ID, a fingerprint or a security key. The link works once. If the owner made it a recovery link,
       finishing it signs out every other device and may remove the old passkeys.
     </p>
   {:else if found === 'checking'}
