@@ -2,7 +2,7 @@
 id: add a device
 kind: guide
 summary: Adding a device to FlynnOS, approving it in the Portal or in a chat, and taking it off again
-spec_hash: 91c4722505142395
+spec_hash: c8d021d53300d87f
 ---
 
 # add a device

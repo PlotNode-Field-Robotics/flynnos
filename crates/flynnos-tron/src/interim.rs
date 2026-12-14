@@ -1021,6 +1021,15 @@ where
             .then(|| crate::step_up::action_digest(who.session(), n, &p.ops, &p.planned.digest))
     }
 
+    /// The ops of plan `n`, when `who` made it and it is still held and
+    /// unexpired (FT-747: the Portal re-checks an accept's versions at apply).
+    pub fn step_up_ops(&self, who: &Principal, n: u64) -> Option<Value> {
+        let now = self.reader.now_ms();
+        let im = self.im();
+        let p = im.plans.get(&n).filter(|p| p.who == *who)?;
+        (p.expires_ms > now).then(|| p.ops.clone())
+    }
+
     /// Apply a batch in one call, with no plan first (F-012 #1, F-023: no
     /// new tool). Only merge-safe ops are taken, the ones that cannot
     /// conflict with any other writer:

@@ -347,6 +347,24 @@ where
         if !approved {
             return forbidden();
         }
+        // an accept applies only to the records as they were planned: a change
+        // to another field in between would not conflict by itself
+        let current = tron.step_up_ops(&me, n).is_none_or(|ops| {
+            flynnos_tron::step_up::accept_shape(&ops).is_none()
+                || tron.reader().read(|v, _| {
+                    flynnos_tron::device_accept::versions_current(
+                        &**tron.reader().schema(),
+                        v,
+                        &ops,
+                    )
+                })
+        });
+        if !current {
+            return CommandReply {
+                status: StatusCode::CONFLICT,
+                body: json!({"error": "conflict", "message": "a device changed since it was shown; look again"}),
+            };
+        }
         done(tron.apply(&me, n, key), &tron.reader())
     }
 

@@ -604,7 +604,7 @@ fn a_device_changed_after_the_plan_is_a_conflict_and_nothing_is_written() {
     );
     let proof = t.step_up(&planned.action);
     let r = t.apply(&proof, &plan_id, "k-dev-apply-1");
-    assert_ne!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
     assert_eq!(state_of(&t, "DV-1").0, "waiting");
 }
 

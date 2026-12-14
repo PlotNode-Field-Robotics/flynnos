@@ -157,11 +157,6 @@ const HOSTS: &[(&str, &str, &str)] = &[
     ("guide", "links", "Links between records"),
     (
         "guide",
-        "add a device",
-        "Adding a device, approving it in the Portal or in a chat, and taking it off",
-    ),
-    (
-        "guide",
         "agent resources",
         "What an agent can read without a tool",
     ),

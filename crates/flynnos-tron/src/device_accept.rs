@@ -134,3 +134,20 @@ pub fn accept_ops(
         }
     }
 }
+
+/// Is every record an accept's ops name still at the version the ops were
+/// planned against? A plan only conflicts on the fields it writes, so the
+/// Portal asks this again at apply: what Flynn's passkey approved is what is
+/// there, not that with something changed beside it.
+pub fn versions_current(schema: &dyn flynnos_items::schema::Schema, v: &View, ops: &Value) -> bool {
+    ops.as_array().is_some_and(|list| {
+        list.iter().all(|op| {
+            let now = op["id"]
+                .as_str()
+                .and_then(|id| flynnos_items::plan::parse_id(schema, id).ok())
+                .and_then(|id| v.items.get(&id))
+                .map(|it| flynnos_items::engine::version_token(it.version));
+            now.is_some() && now.as_deref() == op["expected_version"].as_str()
+        })
+    })
+}
