@@ -259,3 +259,48 @@ fn an_address_or_login_that_is_more_than_a_name_is_refused() {
         assert!(err, "{v}");
     }
 }
+
+#[test]
+fn a_yes_makes_a_device_ready_and_a_wiped_one_keeps_its_record() {
+    let r = rig();
+    r.bench();
+    let v = r.ok("device", json!({"do": "accept", "device": "bench"}));
+    assert_eq!(
+        (&v["device"], &v["state"]),
+        (&json!("DV-1"), &json!("ready"))
+    );
+
+    // set up again after a wipe: the same name, a new identity
+    r.write(
+        json!({"op": "create", "kind": "device", "fields": {"name": "bench",
+            "addresses": ["bench2.example"], "host_keys": ["ssh-ed25519 AAAAsynthetic2"]}}),
+        "k-create-again",
+    );
+    let desk = common::agent("desk-a");
+    let (v, err) = r.call(&desk, "device", json!({"do": "accept", "device": "DV-2"}));
+    assert!(err, "it must say which one it is: {v}");
+    assert!(v.to_string().contains("replaces DV-1"), "{v}");
+    let v = r.ok(
+        "device",
+        json!({"do": "accept", "device": "DV-2", "replaces": "DV-1"}),
+    );
+    assert_eq!(v["device"], "DV-1");
+    let l = r.ok("device", json!({"do": "list"}));
+    assert_eq!(l["count"], 1, "{l}");
+    let v = r.ok("get", json!({"ids": ["DV-1"], "view": "full"}));
+    let f = &v["items"][0]["fields"];
+    assert_eq!(f["addresses"], json!(["bench2.example"]));
+    assert_eq!(f["host_keys"], json!(["ssh-ed25519 AAAAsynthetic2"]));
+    assert_eq!(
+        (&f["job"], &f["state"]),
+        (&json!("test bench"), &json!("ready"))
+    );
+
+    // a permission to look is not a permission to say yes
+    let (v, err) = r.call(
+        &remote("flynnos:read flynnos:write devices:read"),
+        "device",
+        json!({"do": "accept", "device": "DV-1"}),
+    );
+    assert!(err && v["error"]["code"] == "not_permitted", "{v}");
+}

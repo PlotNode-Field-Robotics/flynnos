@@ -2,7 +2,7 @@
 id: device
 kind: mcp-tool
 summary: Work on Flynn's devices over SSH
-spec_hash: 03fde73086b29e93
+spec_hash: 0fcaf153615b5da5
 ---
 
 # device
@@ -13,12 +13,13 @@ Runs any command on one of Flynn's devices, from any chat. FlynnOS on ARCADE loo
 
 ## What it needs
 
-`do` (required) picks one of four:
+`do` (required) picks one of five:
 
-- `list`: every device with its job, its notes, its state and whether it answers right now, plus the jobs still running.
+- `list`: every device with its job, its notes, its state and whether it answers right now, the jobs still running, and how to add a device.
 - `run`: needs `device`, `command` and `why`.
 - `check`: how a job stands. Needs `job`.
 - `stop`: ends a job and everything it started. Needs `job`.
+- `accept`: makes a waiting device ready, after Flynn said yes. Needs `device`.
 
 The other arguments:
 
@@ -29,6 +30,7 @@ The other arguments:
 - `wait_s`: how long to wait for the end, 0 to 45 seconds. `run` waits 30 when you leave it out, `check` does not wait.
 - `limit_min`: the time limit, 1 to 1440 minutes, 60 when left out. The device keeps it by itself.
 - `max_bytes`: how much of each output comes back, from its end. 12000 when left out.
+- `replaces`: only with `accept`, when the waiting device is one from the list that was wiped and set up again. The old record takes over the new identity and address and keeps its name, notes and history.
 - `session`: your session handle, see [brief](../mcp-tool/brief.md).
 
 ## What comes back
@@ -41,10 +43,16 @@ Every command is recorded before it is sent: what, where, when, who and why. Its
 
 ## When it fails
 
-- `illegal_state`: the device is waiting for Flynn's yes. Ask him, then set its `state` to `ready`.
+- `illegal_state`: the device is waiting for Flynn's yes. Ask him, then do `accept`.
 - `unavailable` with `trouble`: `device_off` (nothing answered), `login_refused` (run the setup line on it), `not_the_same_device` (it was set up anew, or another machine has its address) or `connection_broke` (check the job before you send the command again).
 - `not_permitted`: this connection has no device permissions. Flynn connects FlynnOS again in Claude's settings and ticks them.
 - `not_found`: no such device or job. The answer names the devices.
+
+## Add a device
+
+`list` gives the setup line. Flynn runs it once on the device (Linux or macOS), and again after a wipe. It makes the login `claude` with admin rights, lets FlynnOS in with its key, turns SSH on and puts the device on the list as `waiting`. It holds no password or secret. A fresh Raspberry Pi gets the same thing from a file on its SD card: save the card file as `user-data` on the boot partition.
+
+A device with a name that is already on the list is not accepted until you say which it is: the same one set up again (`replaces`), or another one (rename it first).
 
 ## Example
 
@@ -52,6 +60,7 @@ Every command is recorded before it is sent: what, where, when, who and why. Its
 device {"do": "list"}
 device {"do": "run", "device": "bench", "command": "sudo apt-get update && sudo apt-get -y upgrade", "why": "monthly updates", "limit_min": 120}
 device {"do": "check", "job": "J-41", "wait_s": 30}
+device {"do": "accept", "device": "DV-7", "replaces": "bench"}
 ```
 
 ## See also

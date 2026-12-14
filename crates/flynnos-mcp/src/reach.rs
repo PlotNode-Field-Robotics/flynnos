@@ -436,9 +436,22 @@ where
                 &[],
             );
         };
-        let m = match self.find_device(&job.device) {
-            Ok(m) => m,
-            Err(r) => return r,
+        // a job that runs can be seen and stopped after its device left the list
+        let known = self.store.read(|v, _| {
+            v.items
+                .values()
+                .find(|it| {
+                    it.kind == flynnos_records::kinds::DEVICE
+                        && id_str(self, v, it.id) == job.device
+                })
+                .map(machine)
+        });
+        let m = match known {
+            Some(m) if !m.addresses.is_empty() => m,
+            _ => match self.find_device(&job.device) {
+                Ok(m) => m,
+                Err(r) => return r,
+            },
         };
         let reach = self.reach.as_ref().expect("checked by the caller");
         let p = self.principal(&actor);
