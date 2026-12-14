@@ -51,7 +51,7 @@ fn rig(tag: &str) -> (Arc<Core<MemStore>>, Arc<Tron<MemStore>>, Arc<Reach>) {
     // the runner keeps each device's identity in a file here
     let dir = std::env::temp_dir().join(format!("fddevices-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(dir.join("known")).unwrap();
     let reach = Arc::new(Reach::with_carry(&dir, Arc::new(Fake)));
     let core = Core::new(
         Arc::clone(&tron),
