@@ -13,10 +13,10 @@ Security lists everything that can get into the Portal. It shows names and dates
 
 ## What you can do
 
-- **See your Passkeys.** Each shows its name, when it was added and last used, and "synced" if it is backed up. Remove asks for a fresh Face ID check ("Remove with Face ID"). The last passkey cannot be removed, or you would be locked out.
-- **Add a passkey.** Name the new device (up to 40 characters) and press Add with Face ID. Face ID is asked twice: once to check it is you, once to make the new passkey.
+- **See your Passkeys.** Each shows its name, when it was added and last used, and "synced" if it is backed up. Remove asks for a fresh passkey check ("Remove with a passkey check"). The last passkey cannot be removed, or you would be locked out.
+- **Add a passkey.** Name the new device (up to 40 characters) and press Add the passkey. You are asked twice: first to check it is you, with a passkey you already have (a tablet or computer without one can use your phone), then to make the new passkey with Face ID, Touch ID, a fingerprint or a security key.
 - **See who is Signed in now.** Each row says "This device" or "Another device", the passkey it used, and when it started and was last seen. End signs another device out, with no extra check. The row's id is the one the owner command `flynnosd owner approval-device` takes.
-- **Check Agent tokens.** Each shows its label, the agent, what it may do, who approved it, and when it was last used. Revoke asks for a fresh Face ID check ("Revoke with Face ID").
+- **Check Agent tokens.** Each shows its label, the agent, what it may do, who approved it, and when it was last used. Revoke asks for a fresh passkey check ("Revoke with a passkey check").
 - **Check the Chrome extension.** Each live token shows its rights, when it was connected, and when it ends. End stops it now with no extra check. End all shows when there is more than one.
 - **Sign out.** Sign out ends this session. Sign out everywhere ends every session, including this one, after you confirm with "Yes, sign out everywhere". Passkeys stay.
 
@@ -30,7 +30,7 @@ Your phone is lost. The owner makes a recovery link on the server and you open i
 
 - **Offline or no answer:** the page says "Cannot load this page. Check the connection and open it again." A change that cannot reach the server shows the reason and changes nothing.
 - **The last passkey:** removing it is refused. Add another first.
-- **Face ID cancelled:** nothing changes. Press the button again.
+- **Passkey check cancelled:** nothing changes. Press the button again.
 
 ## See also
 

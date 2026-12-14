@@ -133,7 +133,7 @@ pub fn fields_fully_shown(fields: &flynnos_items::model::FieldMap) -> Result<(),
     if keys.len() != raw
         || keys
             .iter()
-            .any(|k| flynnos_devices::fingerprint::of(k).is_none())
+            .any(|k| !one_entry(k) || flynnos_devices::fingerprint::of(k).is_none())
     {
         return Err(format!("a host key is not a key; {again}"));
     }

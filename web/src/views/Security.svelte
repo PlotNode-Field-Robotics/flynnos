@@ -1,7 +1,7 @@
 <script lang="ts">
   // Security: the passkeys, the signed-in sessions, the agent tokens and the
   // Chrome extension's tokens, with what each last did. Removing a passkey or
-  // an agent token needs a fresh Face ID check (one check, used up by that one
+  // an agent token needs a fresh passkey check (one check, used up by that one
   // change). Signing out, ending a session and ending an extension token need
   // none (they only take access away). No secret is ever shown: the server sends labels and
   // short ids only.
@@ -188,10 +188,10 @@
           <span>Name the new device</span>
           <input type="text" bind:value={newLabel} maxlength="40" autocomplete="off" />
         </label>
-        <p class="hint">Face ID is asked twice: once to check it is you, once to make the new passkey.</p>
+        <p class="hint">You are asked twice. First to check it is you, with a passkey you already have (on a tablet or computer without one, use your phone). Then to make the new passkey: Face ID, Touch ID, a fingerprint or a security key.</p>
         <div class="toolbar">
           <button class="btn btn-primary" type="button" disabled={busy} onclick={runPending}>
-            Add with Face ID
+            Add the passkey
           </button>
           <button class="btn btn-quiet" type="button" disabled={busy} onclick={() => (pending = null)}>Cancel</button>
         </div>
@@ -236,7 +236,7 @@
             </div>
             {#if is('passkey', p.id)}
               <button class="btn btn-danger" type="button" disabled={busy} onclick={runPending}>
-                Remove with Face ID
+                Remove with a passkey check
               </button>
               <button class="btn btn-quiet" type="button" disabled={busy} onclick={() => (pending = null)}>Cancel</button>
             {:else}
@@ -298,7 +298,7 @@
             </div>
             {#if is('token', t.id)}
               <button class="btn btn-danger" type="button" disabled={busy} onclick={runPending}>
-                Revoke with Face ID
+                Revoke with a passkey check
               </button>
               <button class="btn btn-quiet" type="button" disabled={busy} onclick={() => (pending = null)}>Cancel</button>
             {:else}

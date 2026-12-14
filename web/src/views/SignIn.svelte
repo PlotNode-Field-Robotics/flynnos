@@ -42,7 +42,7 @@
   </p>
   <div class="actions">
     <button class="btn btn-primary" type="button" disabled={busy} onclick={go}>
-      {busy ? 'Waiting for Face ID' : 'Sign in with a passkey'}
+      {busy ? 'Waiting for your passkey' : 'Sign in with a passkey'}
     </button>
     {#if status.auth === 'unreachable'}
       <button class="btn" type="button" onclick={() => void checkSession()}>Try again</button>

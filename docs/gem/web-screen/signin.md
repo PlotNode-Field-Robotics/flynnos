@@ -13,7 +13,7 @@ Sign in is what you see when you are not signed in. Your phone or Mac holds a pa
 
 ## What you can do
 
-- **Sign in.** Press Sign in with a passkey. While the phone asks, the button reads "Waiting for Face ID". When it works, the Portal opens by itself.
+- **Sign in.** Press Sign in with a passkey. While the phone asks, the button reads "Waiting for your passkey". When it works, the Portal opens by itself.
 - **Read the line above the button.** It says "Checking the door", "Signed out", "Cannot reach the server" or "Signed in".
 - **Try again.** When the server cannot be reached, Try again asks once more.
 - **Get back in.** Open "Lost your device, or never signed in here?". It says the owner makes a one-time link on the server with `flynnosd owner portal-enrol-link`, and `--recovery` is the form to get back in. You open that link on the device you want to use. The link works once and lasts 15 minutes. A recovery link signs out every other device and, unless the owner asks to keep them, removes the old passkeys.
