@@ -2,7 +2,7 @@
 id: screen
 kind: mcp-tool
 summary: See and work a computer's screen through a PiKVM
-spec_hash: 1b5fc5a9474c73cb
+spec_hash: 40186ddb74ba0a4a
 ---
 
 # screen

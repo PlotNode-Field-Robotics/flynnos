@@ -1,6 +1,6 @@
 {
   "estimated": true,
-  "hash": "b9933e57f2c36042d8d7a88b153f3d8427eb748435671e52c216f4f31eed0f78",
+  "hash": "6d5e8f5b4cc2154dcd605f80030affbcf464d644cdec19beecf930e2c2b0aa54",
   "instructions_tokens": 232,
   "method": "estimate: characters / 1.96, rounded up (calibrated on the 2026-12-06 and 2026-12-09 count_tokens refreshes so the estimate is at least the exact count); refresh with `cargo run -p flynnos-mcp --features dev-tools --bin tool-budget -- refresh`",
   "tools": [
@@ -58,7 +58,7 @@
     },
     {
       "name": "screen",
-      "tokens": 648
+      "tokens": 650
     }
   ]
 }
