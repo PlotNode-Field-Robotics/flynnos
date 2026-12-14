@@ -37,6 +37,8 @@ pub const MAX_COMMAND: usize = 64 * 1024;
 /// How much of each output stream one answer carries, from its end.
 pub const OUTPUT_DEFAULT: usize = 12_000;
 pub const OUTPUT_MAX: usize = 100_000;
+/// The most one `ssh` may answer: a screen's pictures are the biggest.
+const ANSWER_MAX: usize = 2_000_000;
 /// How many calls reach devices at once.
 const IN_FLIGHT_MAX: usize = 8;
 /// How long one address gets to answer.
@@ -278,7 +280,7 @@ impl Carry for SystemCarry {
         let feed = std::thread::spawn(move || {
             let _ = to.write_all(&bytes);
         });
-        let out = drain(child.stdout.take().ok_or("no stdout")?, 4 * OUTPUT_MAX);
+        let out = drain(child.stdout.take().ok_or("no stdout")?, ANSWER_MAX);
         let err = drain(child.stderr.take().ok_or("no stderr")?, 64 * 1024);
         let deadline = Instant::now() + timeout;
         let status = loop {
@@ -321,6 +323,8 @@ pub struct Reach {
     secrets: Arc<dyn Credentials>,
     seen: Mutex<BTreeMap<String, Seen>>,
     in_flight: Mutex<usize>,
+    /// Who works which screen, and the pictures their points belong to.
+    pub screens: crate::screen::Screens,
 }
 
 struct Slot<'a>(&'a Mutex<usize>);
@@ -365,6 +369,7 @@ impl Reach {
             secrets: Arc::new(NoCredentials),
             seen: Mutex::default(),
             in_flight: Mutex::new(0),
+            screens: Default::default(),
         }
     }
 
@@ -539,14 +544,15 @@ impl Reach {
         a
     }
 
-    fn call(
+    /// Run `command` on the device and give back what came.
+    fn send(
         &self,
         m: &Machine,
         now_ms: i64,
-        verb: &[String],
+        command: String,
         stdin: &[u8],
-        wait_s: u32,
-    ) -> Result<JobReport, Failed> {
+        timeout: Duration,
+    ) -> Result<Raw, Failed> {
         let _slot = {
             let mut n = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
             if *n >= IN_FLIGHT_MAX {
@@ -580,21 +586,67 @@ impl Reach {
         if let Err(e) = self.pin(m) {
             return failed(Trouble::NotNow, e);
         }
-        let out = self
-            .carry
-            .ssh(
-                &self.args(
-                    m,
-                    &address,
-                    format!("sh -c '{SCRIPT}' hydrap0id {}", verb.join(" ")),
-                ),
-                stdin,
-                Duration::from_secs(u64::from(wait_s) + 8),
-            )
+        self.carry
+            .ssh(&self.args(m, &address, command), stdin, timeout)
             .map_err(|e| Failed {
                 trouble: Trouble::Broke,
                 message: format!("the connection to {} broke: {e}", m.name),
-            })?;
+            })
+    }
+
+    /// What `ssh` said when the answer is not there, with nothing secret.
+    fn said(&self, m: &Machine, out: &Raw) -> Failed {
+        let mut f = explain(m, out);
+        // ssh may name the key's path, the device may print anything
+        let dir = self.dir.display().to_string();
+        f.message = self.masker().text(&f.message.replace(&dir, "<key store>"));
+        f
+    }
+
+    /// Run a Python `program` as root on the device, with `input` on its
+    /// stdin, and give back the bytes it answers. It is no job: the program
+    /// travels with the call, and neither it nor its input or answer is
+    /// written down on the device. The answer is not masked.
+    pub fn ask(
+        &self,
+        m: &Machine,
+        now_ms: i64,
+        program: &str,
+        input: &[u8],
+        timeout: Duration,
+    ) -> Result<Vec<u8>, Failed> {
+        let out = self.send(
+            m,
+            now_ms,
+            format!(
+                "sudo -n python3 -I -c 'import sys; exec(sys.stdin.buffer.read(int(sys.argv[1])))' {}",
+                program.len()
+            ),
+            &[program.as_bytes(), input].concat(),
+            timeout,
+        )?;
+        if out.status == 0 {
+            Ok(out.stdout)
+        } else {
+            Err(self.said(m, &out))
+        }
+    }
+
+    fn call(
+        &self,
+        m: &Machine,
+        now_ms: i64,
+        verb: &[String],
+        stdin: &[u8],
+        wait_s: u32,
+    ) -> Result<JobReport, Failed> {
+        let out = self.send(
+            m,
+            now_ms,
+            format!("sh -c '{SCRIPT}' hydrap0id {}", verb.join(" ")),
+            stdin,
+            Duration::from_secs(u64::from(wait_s) + 8),
+        )?;
         match parse(&out.stdout) {
             Some(Ok(mut r)) => {
                 let hide = self.masker();
@@ -616,13 +668,7 @@ impl Reach {
                     m.name
                 ),
             ),
-            None => {
-                let mut f = explain(m, &out);
-                // ssh may name the key's path, the device may print anything
-                let dir = self.dir.display().to_string();
-                f.message = self.masker().text(&f.message.replace(&dir, "<key store>"));
-                Err(f)
-            }
+            None => Err(self.said(m, &out)),
         }
     }
 

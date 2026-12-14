@@ -21,7 +21,7 @@ const JOB_ROWS: usize = 20;
 /// The longest `why`.
 const MAX_WHY: usize = 200;
 
-fn text<'a>(it: &'a ItemState, f: &str) -> &'a str {
+pub(crate) fn text<'a>(it: &'a ItemState, f: &str) -> &'a str {
     it.fields.get(f).and_then(Value::as_str).unwrap_or("")
 }
 
@@ -36,7 +36,7 @@ fn texts(it: &ItemState, f: &str) -> Vec<String> {
 }
 
 /// A device item as something to reach.
-fn machine(it: &ItemState) -> Machine {
+pub(crate) fn machine(it: &ItemState) -> Machine {
     Machine {
         id: flynnos_items::ids::display(it.id),
         name: text(it, "name").to_owned(),
@@ -63,11 +63,16 @@ fn listed(it: &ItemState) -> bool {
         && text(it, "state") != "retired"
 }
 
-/// The devices FlynnOS may reach (the service looks at them now and then).
-pub fn ready_machines(v: &View) -> Vec<Machine> {
+/// The records of the devices Flynn said yes to.
+pub(crate) fn ready_items(v: &View) -> impl Iterator<Item = &ItemState> {
     v.items
         .values()
         .filter(|it| listed(it) && text(it, "state") == "ready")
+}
+
+/// The devices FlynnOS may reach (the service looks at them now and then).
+pub fn ready_machines(v: &View) -> Vec<Machine> {
+    ready_items(v)
         .map(machine)
         .filter(|m| !m.addresses.is_empty())
         .collect()

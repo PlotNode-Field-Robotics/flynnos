@@ -234,7 +234,10 @@ where
             "{what} {name} {}",
             for_record(Value::Object(sent.clone()))
         ));
-        let no = match self.tron.ha_intent(&p, &m.id, &label, &hide.text(why)) {
+        let no = match self
+            .tron
+            .sent_intent(&p, &m.id, "ha.change", &label, &hide.text(why))
+        {
             Ok(n) => n,
             Err(e) => {
                 return error(
@@ -248,7 +251,7 @@ where
         let old = before(&ha, &ask, &sent);
         match run() {
             Ok(v) => {
-                self.tron.ha_outcome(&p, no, Some(true), "done");
+                self.tron.sent_outcome(&p, no, Some(true), "done");
                 let mut o = json!({"device": m.id, "record": no, "output": give(v, only)});
                 if let Some(b) = old {
                     o["before"] = output(&hide.json(&tidy(b, None)), bytes);
@@ -258,7 +261,7 @@ where
             Err(f) => {
                 let f = hidden(&hide, f);
                 self.tron
-                    .ha_outcome(&p, no, (!f.sent).then_some(false), &f.message);
+                    .sent_outcome(&p, no, (!f.sent).then_some(false), &f.message);
                 self.ha_trouble(&m, Some(no), &f)
             }
         }
