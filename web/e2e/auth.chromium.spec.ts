@@ -58,7 +58,7 @@ test('enrol, sign out, discoverable sign-in, add and remove with a fresh check, 
   state.calls.length = 0;
   await page.getByRole('button', { name: 'Remove passkey Synthetic laptop' }).click();
   expect(state.calls).not.toContain('POST /auth/passkeys/revoke'); // it asked first
-  await page.getByRole('button', { name: 'Remove with Face ID' }).click();
+  await page.getByRole('button', { name: 'Remove with a passkey check' }).click();
   await expect(page.getByText('Synthetic laptop')).toHaveCount(0);
   const at = state.calls.indexOf('POST /auth/reauth/begin');
   expect(state.calls.slice(at, at + 3)).toEqual([
@@ -71,7 +71,7 @@ test('enrol, sign out, discoverable sign-in, add and remove with a fresh check, 
   state.calls.length = 0;
   await page.getByRole('button', { name: 'Add a passkey' }).click();
   await page.getByLabel('Name the new device').fill('Synthetic second device');
-  await page.getByRole('button', { name: 'Add with Face ID' }).click();
+  await page.getByRole('button', { name: 'Add the passkey' }).click();
   await expect(page.getByText('Synthetic second device')).toBeVisible();
   expect(state.calls.slice(0, 4)).toEqual([
     'POST /auth/reauth/begin',
@@ -83,7 +83,7 @@ test('enrol, sign out, discoverable sign-in, add and remove with a fresh check, 
   // 6. revoke an agent token: the same fresh check
   state.calls.length = 0;
   await page.getByRole('button', { name: 'Revoke token Synthetic agent' }).click();
-  await page.getByRole('button', { name: 'Revoke with Face ID' }).click();
+  await page.getByRole('button', { name: 'Revoke with a passkey check' }).click();
   await expect(page.getByText('Synthetic agent')).toHaveCount(0);
   expect(state.calls.slice(0, 3)).toEqual([
     'POST /auth/reauth/begin',
@@ -106,8 +106,8 @@ test('a removal with no fresh check is refused by the server and the page says s
     await route.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true,"fresh_for_s":120}' });
   });
   await page.getByRole('button', { name: 'Remove passkey Synthetic laptop' }).click();
-  await page.getByRole('button', { name: 'Remove with Face ID' }).click();
-  await expect(page.getByRole('alert')).toContainText('fresh Face ID check');
+  await page.getByRole('button', { name: 'Remove with a passkey check' }).click();
+  await expect(page.getByRole('alert')).toContainText('fresh passkey check');
   // still signed in, still listed
   await expect(page.getByText('Synthetic laptop').first()).toBeVisible();
 });
@@ -137,7 +137,7 @@ test('a device name of only spaces is refused in the Security add form too', asy
   await page.goto('/security');
   await page.getByRole('button', { name: 'Add a passkey' }).click();
   await page.getByLabel('Name the new device').fill('   ');
-  await page.getByRole('button', { name: 'Add with Face ID' }).click();
+  await page.getByRole('button', { name: 'Add the passkey' }).click();
   await expect(page.getByRole('alert')).toContainText('name');
   expect(state.calls).not.toContain('POST /auth/reauth/begin');
 });

@@ -14,7 +14,7 @@ Enrol makes the first passkey on a device, or a new one after you lost a device.
 ## What you can do
 
 - **Name the device.** The box "Name this device" starts as "This device" and takes up to 40 characters.
-- **Make the passkey.** Press Make the passkey and answer Face ID or Touch ID. While it waits, the button reads "Waiting for Face ID". When it works, you are signed in and sent on.
+- **Make the passkey.** Press Make the passkey and answer Face ID or Touch ID. While it waits, the button reads "Waiting for your passkey". When it works, you are signed in and sent on.
 - **Go back.** Back to sign in returns to the sign-in page.
 
 The link lives after the `#` in the address, which the browser never sends to a server. The page reads it once, removes it from the address bar, and keeps it in memory. Reloading needs the link again. A link works once and lasts 15 minutes. A recovery link signs out every other device and may remove the old passkeys, and the page says so before you press the button. A link never approves anything by itself.
