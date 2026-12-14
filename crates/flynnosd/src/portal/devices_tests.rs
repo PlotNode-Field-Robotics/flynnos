@@ -33,7 +33,10 @@ impl Carry for Fake {
     }
 }
 
-fn rig() -> (Arc<Core<MemStore>>, Arc<Tron<MemStore>>, Arc<Reach>) {
+// the file is a `#[cfg(test)]` module of portal.rs, but TRON's one-writer
+// scan reads each file alone, so the kernel boot is marked here too
+#[cfg(test)]
+fn rig(tag: &str) -> (Arc<Core<MemStore>>, Arc<Tron<MemStore>>, Arc<Reach>) {
     let zone = HomeZone::default();
     let tron = Arc::new(
         Tron::boot(
@@ -45,10 +48,11 @@ fn rig() -> (Arc<Core<MemStore>>, Arc<Tron<MemStore>>, Arc<Reach>) {
         )
         .unwrap(),
     );
-    let reach = Arc::new(Reach::with_carry(
-        std::path::Path::new("/nowhere"),
-        Arc::new(Fake),
-    ));
+    // the runner keeps each device's identity in a file here
+    let dir = std::env::temp_dir().join(format!("fddevices-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let reach = Arc::new(Reach::with_carry(&dir, Arc::new(Fake)));
     let core = Core::new(
         Arc::clone(&tron),
         Config {
@@ -99,7 +103,7 @@ fn ready(core: &Core<MemStore>, key: &str) {
 
 #[test]
 fn up_off_waiting_and_the_last_commands_without_a_secret() {
-    let (core, tron, reach) = rig();
+    let (core, tron, reach) = rig("up");
     write(
         &core,
         json!({"op": "create", "kind": "device", "fields": {"name": "bench",
@@ -174,7 +178,7 @@ fn up_off_waiting_and_the_last_commands_without_a_secret() {
 
 #[test]
 fn without_a_way_to_reach_devices_up_stays_unknown() {
-    let (core, tron, _) = rig();
+    let (core, tron, _) = rig("no-reach");
     write(
         &core,
         json!({"op": "create", "kind": "device", "fields": {"name": "bench"}}),
@@ -188,7 +192,7 @@ fn without_a_way_to_reach_devices_up_stays_unknown() {
 
 #[test]
 fn a_look_older_than_three_rounds_is_unknown_but_keeps_its_time() {
-    let (core, tron, reach) = rig();
+    let (core, tron, reach) = rig("old-look");
     write(
         &core,
         json!({"op": "create", "kind": "device", "fields": {"name": "bench",
