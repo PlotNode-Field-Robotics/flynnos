@@ -122,6 +122,9 @@ pub struct Machine {
     pub addresses: Vec<String>,
     pub port: u16,
     pub login: String,
+    /// Its public SSH identity as the setup line gave it. Empty: the first
+    /// contact is remembered instead.
+    pub host_keys: Vec<String>,
 }
 
 /// Is `s` a host name or address `ssh` can be given?
@@ -378,13 +381,6 @@ impl Reach {
         self.dir.join("known").join(id)
     }
 
-    /// Forget the identity of a device: the next contact is remembered anew.
-    /// For a device that was wiped and that Flynn said yes to again.
-    pub fn forget(&self, id: &str) {
-        let _ = std::fs::remove_file(self.known_hosts(id));
-        self.lock_seen().remove(id);
-    }
-
     fn lock_seen(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Seen>> {
         self.seen.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -439,7 +435,14 @@ impl Reach {
             "IdentitiesOnly=yes".into(),
             "IdentityAgent=none".into(),
             "PreferredAuthentications=publickey".into(),
-            "StrictHostKeyChecking=accept-new".into(),
+            format!(
+                "StrictHostKeyChecking={}",
+                if m.host_keys.is_empty() {
+                    "accept-new"
+                } else {
+                    "yes"
+                }
+            ),
             "UpdateHostKeys=no".into(),
             // the identity belongs to the device, whatever address it has now
             format!("HostKeyAlias={}", m.id),
@@ -506,6 +509,23 @@ impl Reach {
                 ),
             );
         };
+        if !m.host_keys.is_empty() {
+            let pins: String = m
+                .host_keys
+                .iter()
+                .map(|k| format!("{} {k}\n", m.id))
+                .collect();
+            let file = self.known_hosts(&m.id);
+            // written only when it changed: a wiped device has a new identity
+            if std::fs::read_to_string(&file).ok().as_deref() != Some(&pins)
+                && let Err(e) = std::fs::write(&file, pins)
+            {
+                return failed(
+                    Trouble::NotNow,
+                    format!("the identity of {} could not be kept: {e}", m.name),
+                );
+            }
+        }
         let out = self
             .carry
             .ssh(
@@ -708,6 +728,7 @@ mod tests {
             addresses: vec!["bench.example".into(), "bench-old.example".into()],
             port: 22,
             login: "claude".into(),
+            host_keys: vec![],
         }
     }
 

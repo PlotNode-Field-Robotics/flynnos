@@ -245,6 +245,31 @@ fn validate_device(fields: &FieldMap, path: &str) -> Vec<Problem> {
             ));
         }
     }
+    for (i, k) in fields
+        .get("host_keys")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        // two words, so it can never be more than one known-hosts entry
+        let good = k
+            .as_str()
+            .and_then(|s| s.split_once(' '))
+            .is_some_and(|(t, v)| {
+                (t.starts_with("ssh-") || t.starts_with("ecdsa-"))
+                    && ok(t, "-@.")
+                    && !v.is_empty()
+                    && v.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "+/=".contains(c))
+            });
+        if !good {
+            out.push(bad(
+                format!("{path}/host_keys/{i}"),
+                "a host key is its type and the key, as in ssh_host_ed25519_key.pub",
+            ));
+        }
+    }
     if let Some(l) = fields.get("login").and_then(Value::as_str)
         && !(ok(l, "._-") && l == l.to_ascii_lowercase())
     {

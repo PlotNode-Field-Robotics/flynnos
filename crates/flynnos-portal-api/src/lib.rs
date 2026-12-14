@@ -103,6 +103,9 @@ mod review;
 mod review_tests;
 mod routes;
 mod serve;
+mod setup;
+#[cfg(test)]
+mod setup_tests;
 pub mod show;
 #[cfg(test)]
 mod show_tests;
@@ -154,6 +157,7 @@ pub use review::{
 };
 pub use routes::{ApiState, BuildInfo, PeerAddr, router};
 pub use serve::{Limits, serve};
+pub use setup::SetupDesk;
 pub use show::ShowRequest;
 pub use smart::SmartSource;
 pub use status_updates::{StatusQuery, StatusSource};
