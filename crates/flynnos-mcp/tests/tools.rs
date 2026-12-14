@@ -183,7 +183,7 @@ fn catalog_is_strict_honest_and_deterministic() {
         assert_eq!(a["readOnlyHint"], json!(d.read_only));
         if d.write {
             assert_eq!(a["readOnlyHint"], json!(false));
-            if d.name.starts_with("device") {
+            if d.name.starts_with("device") || d.name == "home_assistant" {
                 // a command is a new job every time, on purpose: the same
                 // one twice is no retry. The hint says so, and no client
                 // repeats the call by itself.

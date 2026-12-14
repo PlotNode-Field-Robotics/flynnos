@@ -393,7 +393,9 @@ pub fn is_read_ws(kind: &str, args: &Map<String, Value>) -> bool {
 
 /// Does this REST request only read?
 pub fn is_read_rest(method: &str, path: &str) -> bool {
-    method == "GET" || matches!(path, "/api/template" | "/api/config/core/check_config")
+    // a webhook can start an automation with a GET
+    (method == "GET" && !path.starts_with("/api/webhook/"))
+        || matches!(path, "/api/template" | "/api/config/core/check_config")
 }
 
 /// An answer made ready to hand on: values under names like `password` are
