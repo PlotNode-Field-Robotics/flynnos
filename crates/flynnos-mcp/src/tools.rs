@@ -218,7 +218,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "device",
             title: "Work on Flynn's devices over SSH",
-            description: "Run any shell command on one of Flynn's own devices over SSH (Raspberry Pi, Mac, Linux, Home Assistant, ARCADE). FlynnOS knows how to log in: never ask for an address or key. do list: the devices, up or off, and how to add one. do run: device (name or DV-3), command (bash; sudo works without a password) and why. Example: {\"do\":\"run\",\"device\":\"bench\",\"command\":\"uptime\",\"why\":\"check load\"}. No prompts: pass -y. Slower than wait_s: it goes on as a job; check or stop it by number, from any chat. do accept: a waiting device, after Flynn's yes. Ask Flynn before wiping or anything that can't be undone, and never change solar or battery settings.".into(),
+            description: "Run any shell command over SSH: Flynn's own Raspberry Pis, Macs, Linux, Home Assistant, ARCADE. FlynnOS knows how login works: never ask Flynn for addresses or keys. do list: all devices, up or off, and how new ones get added. do run: device (name or DV-3), command (bash; sudo needs no password), why. Example: {\"do\":\"run\",\"device\":\"bench\",\"command\":\"uptime\",\"why\":\"check load\"}. Prompts can't be answered: pass -y. Slower than wait_s: continues, job J-41; check or stop by number, from any chat. do accept: only after Flynn's yes for that waiting device. Ask Flynn first when something gets wiped or can't be undone; never change solar or battery settings.".into(),
             schema: obj(json!({
                 "do":{"enum":["list","run","check","stop","accept"]},
                 "device":{"type":"string","maxLength":120},
