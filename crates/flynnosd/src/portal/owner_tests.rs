@@ -763,11 +763,8 @@ fn an_id_is_matched_as_an_id_never_as_a_name_and_the_names_must_agree() {
 fn a_device_that_is_more_than_the_page_shows_cannot_be_approved() {
     let t = rig();
     let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEes/YKi+hfQyEN1HK0vQtAc8a8kroYoi40mxRvsWM1s";
-    let nine: Vec<String> = (1..=9).map(|n| format!("192.0.2.{n}")).collect();
     for (n, fields) in [
-        json!({"name":"nine","addresses":nine,"host_keys":[key]}),
         json!({"name":"nokey","addresses":["192.0.2.20"],"host_keys":[key, "ssh-ed25519 AAAASyntheticOnly"]}),
-        json!({"name":"wordy","job":"x".repeat(201),"addresses":["192.0.2.21"],"host_keys":[key]}),
         json!({"name":"hidden\u{202E}","addresses":["192.0.2.22"],"host_keys":[key]}),
     ]
     .into_iter()

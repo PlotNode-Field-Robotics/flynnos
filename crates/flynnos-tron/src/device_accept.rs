@@ -75,9 +75,14 @@ pub fn same_name(a: &str, b: &str) -> bool {
 /// is longer than the page shows, more addresses than it lists, or text that
 /// cleaning would alter.
 pub fn fully_shown(it: &ItemState) -> Result<(), String> {
+    fields_fully_shown(&it.fields)
+}
+
+/// [`fully_shown`] on a record's fields.
+pub fn fields_fully_shown(fields: &flynnos_items::model::FieldMap) -> Result<(), String> {
     let again = "run the setup line on the device again";
     let one = |f: &str, max: usize| -> Result<(), String> {
-        let s = text(it, f);
+        let s = fields.get(f).and_then(Value::as_str).unwrap_or("");
         (shown::tame(s, max, false) == s)
             .then_some(())
             .ok_or_else(|| format!("its {f} is more than the page shows; {again}"))
@@ -87,7 +92,7 @@ pub fn fully_shown(it: &ItemState) -> Result<(), String> {
     one("system", shown::SYSTEM)?;
     one("login", shown::LOGIN)?;
     let list = |f: &str| -> Vec<&str> {
-        it.fields
+        fields
             .get(f)
             .and_then(Value::as_array)
             .into_iter()
@@ -96,8 +101,7 @@ pub fn fully_shown(it: &ItemState) -> Result<(), String> {
             .collect()
     };
     let addrs = list("addresses");
-    let raw = it
-        .fields
+    let raw = fields
         .get("addresses")
         .and_then(Value::as_array)
         .map_or(0, Vec::len);
@@ -112,8 +116,7 @@ pub fn fully_shown(it: &ItemState) -> Result<(), String> {
         ));
     }
     let keys = list("host_keys");
-    let raw = it
-        .fields
+    let raw = fields
         .get("host_keys")
         .and_then(Value::as_array)
         .map_or(0, Vec::len);
@@ -245,4 +248,39 @@ pub fn versions_current(schema: &dyn flynnos_items::schema::Schema, v: &View, op
             now.is_some() && now.as_deref() == op["expected_version"].as_str()
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fields_fully_shown;
+    use serde_json::{Value, json};
+
+    const KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEes/YKi+hfQyEN1HK0vQtAc8a8kroYoi40mxRvsWM1s";
+
+    fn ok(v: Value) -> Result<(), String> {
+        fields_fully_shown(&v.as_object().unwrap().clone().into_iter().collect())
+    }
+
+    #[test]
+    fn only_what_the_page_shows_in_full_can_be_approved() {
+        let nine: Vec<String> = (1..=9).map(|n| format!("192.0.2.{n}")).collect();
+        let eight = &nine[..8];
+        assert!(ok(json!({"name": "bench", "addresses": eight, "host_keys": [KEY]})).is_ok());
+        for bad in [
+            json!({"name": "bench", "addresses": nine}),
+            json!({"name": "bench", "addresses": [format!("{}.example", "a".repeat(250))]}),
+            json!({"name": "bench", "host_keys": [KEY, "ssh-ed25519 AAAASyntheticOnly"]}),
+            json!({"name": "bench", "host_keys": [KEY, "ssh-rsa AAAAC3NzaC1lZDI1NTE5AAAAIEes/YKi+hfQyEN1HK0vQtAc8a8kroYoi40mxRvsWM1s"]}),
+            json!({"name": "x".repeat(121)}),
+            json!({"name": "bench", "job": "x".repeat(201)}),
+            json!({"name": "bench", "system": "x".repeat(81)}),
+            json!({"name": "bench", "login": "x".repeat(33)}),
+            json!({"name": "ben\u{202E}ch"}),
+            json!({"name": "bench", "job": "a\u{7}b"}),
+        ] {
+            let m = ok(bad.clone()).unwrap_err();
+            assert!(m.contains("run the setup line"), "{bad}: {m}");
+        }
+    }
 }
