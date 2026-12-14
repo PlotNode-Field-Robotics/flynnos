@@ -439,6 +439,19 @@ impl Reach {
                 format!("{} has no usable login name in the device list", m.name),
             );
         }
+        // the job's ssh runs as root: a file root made, this service could
+        // not read, and the device's identity would be lost to it
+        let known = self.known_hosts(&m.id);
+        if let Err(e) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&known)
+        {
+            return failed(
+                Trouble::NotNow,
+                format!("the identity of {} could not be kept: {e}", m.name),
+            );
+        }
         let mut a = self.args(m, &address, String::new());
         a.pop();
         let words: Vec<String> = a.iter().map(|w| quoted(w)).collect();

@@ -22,38 +22,53 @@ const READ: &str = r#"P=$1
 H() { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi | cut -c 1-64; }
 T=$(mktemp -d) || exit 5
 trap 'rm -rf "$T"' EXIT
-mkfifo "$T/f"
+mkfifo "$T/f" || exit 5
+K=file
+# a link to a folder means the folder
+[ -d "$P" ] && { K=folder; P=$(cd "$P" && pwd -P) || exit 4; }
 H < "$T/f" > "$T/h" &
-K=file; [ -d "$P" ] && K=folder
 {
   if [ "$K" = folder ]; then
-    tar -czf - -C "$(dirname "$P")" "./$(basename "$P")"; echo $? > "$T/s"
+    tar -czf - -C "$(dirname "$P")" "./$(basename "$P")"; R=$?
+    # 1 is "a file changed while it was read" for GNU tar only; for any
+    # other tar it can be a file that is missing from the copy
+    [ "$R" = 1 ] && { tar --version 2>/dev/null | grep -q GNU || R=2; }
   else
-    cat "$P"; [ $? = 0 ] && echo 0 > "$T/s" || echo 2 > "$T/s"
+    cat "$P" || false; R=$?; [ "$R" = 0 ] || R=2
   fi
+  echo "$R" > "$T/s"
 } | tee "$T/f"
 wait
 echo "sha256 $(cat "$T/h") $(cat "$T/s") $K" >&2
 "#;
 
 /// Writes stdin to `$1` on the device and checks it against the hash `$2`.
-/// `$3` is the name when `$1` is a folder, `$4` a stamp for the old file.
+/// `$3` is the name when `$1` is a folder, `$4` a stamp for the old file,
+/// `$5` the rights of a new one.
 const WRITE: &str = r#"P=$1
 H() { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi | cut -c 1-64; }
-umask 022
+no() { echo "$1; nothing was changed" >&2; exit 6; }
+umask 077
 [ -d "$P" ] && P="${P%/}/$3"
-mkdir -p "$(dirname "$P")" || exit 5
-trap 'rm -f "$P.part"' EXIT
-cat > "$P.part"
-[ "$(H < "$P.part")" = "$2" ] || { echo "what arrived is not what was sent; nothing was changed" >&2; exit 6; }
+F=$(dirname "$P")
+[ -d "$F" ] || no "there is no folder $F on the device"
+[ -d "$P" ] && no "$P is a folder"
+[ -L "$P" ] && no "$P is a link: give the path of the file itself"
+N=$(mktemp "$F/.copy.XXXXXX") || no "no file could be made in $F"
+trap 'rm -f "$N" "$N.new"' EXIT
+cat > "$N"
+[ "$(H < "$N")" = "$2" ] || no "what arrived is not what was sent"
 if [ -e "$P" ]; then
-  cp -p "$P" "$P.before-$4" || exit 5
-  cat "$P.part" > "$P"
-  echo "the file that was there is kept as $P.before-$4"
+  # the new one gets the owner and the rights of the old one
+  B="$P.before-$4"
+  [ ! -e "$B" ] && cp -p "$P" "$B" || no "the old file could not be kept"
+  cp -p "$P" "$N.new" && cat "$N" > "$N.new" && [ "$(H < "$N.new")" = "$2" ] || { rm -f "$B"; no "no room for it"; }
+  mv -f "$N.new" "$P" || no "it could not be put in place"
+  echo "the file that was there is kept as $B"
 else
-  mv "$P.part" "$P"
+  # rights as on ARCADE, owner as the folder
+  chmod "$5" "$N" && chown "$(ls -ldn "$F" | awk '{ print $3 ":" $4 }')" "$N" && mv "$N" "$P" || no "it could not be put in place"
 fi
-[ "$(H < "$P")" = "$2" ] || { echo "the file on the device is not right" >&2; exit 6; }
 echo "copied and checked: $P on the device"
 "#;
 
@@ -62,20 +77,23 @@ echo "copied and checked: $P on the device"
 const FETCH: &str = r#"umask 077
 N=$(basename "$P"); [ "$N" = / ] && N=root
 W=${TO:-$HOME/files/$DEV/$N-$(date +%Y-%m-%d-%H%M%S)}
+there() { echo "there is something at $1 on ARCADE already; give another arcade_path" >&2; exit 3; }
+[ ! -e "$W" ] && [ ! -L "$W" ] || there "$W"
 mkdir -p "$(dirname "$W")" || exit 5
-trap 'rm -f "$W.part" "$W.log"' EXIT
-far > "$W.part" 2> "$W.log" < /dev/null
+X=$(mktemp -d "$(dirname "$W")/.copy.XXXXXX") || exit 5
+trap 'rm -rf "$X"' EXIT
+far > "$X/part" 2> "$X/log" < /dev/null
 RC=$?
 read -r _ WANT ST KIND <<X
-$(grep '^sha256 ' "$W.log" | tail -n 1)
+$(grep '^sha256 ' "$X/log" | tail -n 1)
 X
-grep -v '^sha256 ' "$W.log" | tail -n 20 >&2
-[ "$RC" = 0 ] && [ -n "$WANT" ] && [ "${ST:-9}" -le 1 ] || { echo "the copy failed; nothing was kept" >&2; exit 1; }
-sync "$W.part"
-[ "$(sha256sum < "$W.part" | cut -c 1-64)" = "$WANT" ] || { echo "what landed is not what was sent; nothing was kept" >&2; exit 6; }
+grep -v '^sha256 ' "$X/log" | tail -n 20 >&2
+[ "$RC" = 0 ] && [ -n "$WANT" ] && [ "${ST:-9}" -le 1 ] || { echo "the copy is not complete; nothing was kept" >&2; exit 1; }
+sync "$X/part"
+[ "$(sha256sum < "$X/part" | cut -c 1-64)" = "$WANT" ] || { echo "what landed is not what was sent; nothing was kept" >&2; exit 6; }
 T=$W; [ -z "$TO" ] && [ "$KIND" = folder ] && T=$W.tar.gz
-[ ! -e "$T" ] || { echo "there is something at $T on ARCADE already; give another arcade_path" >&2; exit 3; }
-mv "$W.part" "$T"
+# ln never writes over a file that is there
+ln -T "$X/part" "$T" || there "$T"
 [ "$ST" = 0 ] || echo "note: some files changed while they were read"
 echo "copied and checked: $T on ARCADE ($KIND, $(stat -c %s "$T") bytes, sha256 $WANT)"
 "#;
@@ -84,6 +102,7 @@ echo "copied and checked: $T on ARCADE ($KIND, $(stat -c %s "$T") bytes, sha256 
 const SEND: &str = r#"set -o pipefail
 sudo -n test -f "$FROM" || { echo "no such file on ARCADE: $FROM (pack a folder with tar first)" >&2; exit 4; }
 WANT=$(sudo -n cat "$FROM" | sha256sum | cut -c 1-64) || exit 5
+MODE=$(sudo -n stat -L -c %a "$FROM") || exit 5
 sudo -n cat "$FROM" | far
 "#;
 
@@ -109,7 +128,7 @@ fn script(ssh: &str, m: &Machine, path: &str, here: &str, to_arcade: bool) -> St
         let name = here.rsplit('/').next().unwrap_or("file");
         // the hash and the stamp are known only when the job runs
         format!(
-            "FROM={}\nfar() {{ sudo -n {ssh} {}\" $WANT \"{}\" $(date +%Y-%m-%d-%H%M%S)\"; }}\n{SEND}",
+            "FROM={}\nfar() {{ sudo -n {ssh} {}\" $WANT \"{}\" $(date +%Y-%m-%d-%H%M%S)-$$ $MODE\"; }}\n{SEND}",
             quoted(here),
             quoted(&there(WRITE)),
             quoted(&quoted(name)),
@@ -296,6 +315,35 @@ mod tests {
         // into a folder, under its own name
         let (c, says) = run(&d, &p("conf"), &p(odd), false);
         assert!(c == 0 && d.join("conf").join(odd).exists(), "{says}");
+        // a link to a folder is the folder; a neighbour's name is never used
+        std::os::unix::fs::symlink(d.join("conf"), d.join("lnk")).unwrap();
+        std::fs::write(d.join("l.tgz.log"), "mine").unwrap();
+        assert_eq!(run(&d, &p("lnk"), &p("l.tgz"), true).0, 0);
+        let t = Run::new("tar")
+            .arg("tzf")
+            .arg(d.join("l.tgz"))
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&t.stdout).contains("conf/sub/x"));
+        assert_eq!(std::fs::read(d.join("l.tgz.log")).unwrap(), b"mine");
+        // a new file keeps its rights, a link is not written through
+        let mode = |f: &str| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(d.join(f)).unwrap().permissions().mode() & 0o777
+        };
+        assert_eq!(mode("kept"), 0o600);
+        assert_eq!(run(&d, &p("new"), &p("kept"), false).0, 0);
+        assert_eq!(mode("new"), 0o600);
+        std::os::unix::fs::symlink(d.join("new"), d.join("l2")).unwrap();
+        assert_ne!(run(&d, &p("l2"), &p(odd), false).0, 0);
+        let left = std::fs::read_dir(&d)
+            .unwrap()
+            .filter(|e| {
+                let n = e.as_ref().unwrap().file_name();
+                n.to_string_lossy().starts_with(".copy")
+            })
+            .count();
+        assert_eq!(left, 0);
         // what is not there
         assert_ne!(run(&d, &p("nothing"), &p("k2"), true).0, 0);
         assert!(!d.join("k2").exists());

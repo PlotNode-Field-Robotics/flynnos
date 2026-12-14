@@ -15,7 +15,7 @@ Copies a file or a folder from one of Flynn's devices to ARCADE, or a file from 
 
 - `device` (required): its name or its id like `DV-3`.
 - `to` (required): `arcade` or `device`.
-- `path` (required): the full path on the device. To a device it may also be a folder that is there; the file keeps its name.
+- `path` (required): the full path on the device. To a device it may also be a folder; the file keeps its name then. The folder has to be there: make it with a `run` first.
 - `why` (required): up to 200 characters. It is recorded with the copy.
 - `arcade_path`: the full path on ARCADE. To a device it is required. To ARCADE it may be left out: the copy then goes to `files/DV-3/` in claude's home folder, with the date in its name.
 - `wait_s`: how long to wait for the end, 0 to 45 seconds, 30 when left out.
@@ -28,7 +28,9 @@ The same as `run` of the [device](../mcp-tool/device.md) tool, because a copy is
 
 A folder arrives as one `.tar.gz` file, with its owners and rights. To put a folder back, send that file and unpack it with a `run`.
 
-Nothing on ARCADE is ever overwritten. When a file on a device is replaced, the old one stays next to it, with `.before-` and the date behind its name.
+Nothing on ARCADE is ever overwritten. When a file on a device is replaced, the old one stays next to it, with `.before-` and the date behind its name, and the new one gets its owner and rights. A new file gets the rights it has on ARCADE and the owner of its folder.
+
+When a file in a folder could not be read, the whole copy fails, so a backup never misses one quietly. A login that may not see a folder on a Mac (Documents, Desktop) is such a case.
 
 ## When it fails
 
