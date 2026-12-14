@@ -90,3 +90,6 @@ device	install updates on the linux server
 device	restart a service on the mac
 device	which of my devices are up or off
 device	stop the long job that runs on the pi
+device_copy	back up a folder from the pi to arcade before a wipe
+device_copy	put a file from arcade on a device
+device_copy	copy files between a device and arcade

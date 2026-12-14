@@ -26,6 +26,8 @@ const COMMAND_KEPT: usize = 4_000;
 #[derive(Clone, Copy, Debug)]
 pub struct Command<'a> {
     pub text: &'a str,
+    /// What the record says instead of `text`, for a command FlynnOS wrote.
+    pub label: Option<&'a str>,
     pub why: &'a str,
     pub wait_s: u32,
     pub limit_s: u32,
@@ -105,7 +107,11 @@ where
         c: Command<'_>,
     ) -> Result<(u64, Result<JobReport, Failed>), String> {
         let hide = reach.masker();
-        let shown: String = hide.text(c.text).chars().take(COMMAND_KEPT).collect();
+        let shown: String = hide
+            .text(c.label.unwrap_or(c.text))
+            .chars()
+            .take(COMMAND_KEPT)
+            .collect();
         let args = json!({"command": shown, "limit_s": c.limit_s});
         let intent = DeviceActionRec {
             phase: "intent".into(),

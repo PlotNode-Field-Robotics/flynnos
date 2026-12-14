@@ -18,6 +18,7 @@ pub mod brief;
 pub mod brief_cfg;
 pub mod budget;
 pub mod cli;
+mod copy;
 pub mod core;
 pub mod devices;
 pub mod forms;
