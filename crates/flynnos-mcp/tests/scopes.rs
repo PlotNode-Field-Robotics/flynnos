@@ -88,12 +88,13 @@ fn a_read_only_grant_is_refused_on_every_write_tool_and_writes_nothing() {
         .filter(|t| t.write)
         .map(|t| t.name)
         .collect();
-    assert_eq!(writes.len(), 6, "{writes:?}");
+    assert_eq!(writes.len(), 7, "{writes:?}");
     for name in &writes {
         let args = match *name {
             "apply" => json!({"plan_id": p["plan_id"], "idempotency_key": "key-scope-0001"}),
             "upload" => json!({"files": [{"base64": "aGk=", "filename": "hi.txt"}],
                 "idempotency_key": "key-scope-0003"}),
+            "device_copy" => json!({"device": "x", "to": "arcade", "path": "/x", "why": "x"}),
             "device" => json!({"do": "run", "device": "x", "command": "true", "why": "x"}),
             _ => {
                 json!({"ids": ["FT-1"], "id": "FT-1", "text": "x", "idempotency_key": "key-scope-0002"})

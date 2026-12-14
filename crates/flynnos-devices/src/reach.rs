@@ -399,6 +399,52 @@ impl Reach {
         self.lock_seen().get(id).cloned()
     }
 
+    /// Write down the identity the setup line gave, when there is one. Only
+    /// when it changed: a wiped device has a new identity.
+    fn pin(&self, m: &Machine) -> Result<(), String> {
+        if m.host_keys.is_empty() {
+            return Ok(());
+        }
+        let pins: String = m
+            .host_keys
+            .iter()
+            .map(|k| format!("{} {k}\n", m.id))
+            .collect();
+        let file = self.known_hosts(&m.id);
+        if std::fs::read_to_string(&file).ok().as_deref() == Some(&pins) {
+            return Ok(());
+        }
+        std::fs::write(&file, pins)
+            .map_err(|e| format!("the identity of {} could not be kept: {e}", m.name))
+    }
+
+    /// The quoted `ssh` line that reaches a device, for a job on ARCADE
+    /// itself; the command for the device goes behind it.
+    pub fn line(&self, m: &Machine, now_ms: i64) -> Result<String, Failed> {
+        let Some(address) = self.find(m, now_ms) else {
+            return failed(
+                Trouble::Off,
+                format!(
+                    "{} does not answer: it is off or not on the network",
+                    m.name
+                ),
+            );
+        };
+        if let Err(e) = self.pin(m) {
+            return failed(Trouble::NotNow, e);
+        }
+        if !valid_login(&m.login) {
+            return failed(
+                Trouble::NotNow,
+                format!("{} has no usable login name in the device list", m.name),
+            );
+        }
+        let mut a = self.args(m, &address, String::new());
+        a.pop();
+        let words: Vec<String> = a.iter().map(|w| quoted(w)).collect();
+        Ok(format!("ssh {}", words.join(" ")))
+    }
+
     /// Find the address the device answers on now: the one that worked last,
     /// then its list in order.
     pub fn find(&self, m: &Machine, now_ms: i64) -> Option<String> {
@@ -436,7 +482,7 @@ impl Reach {
         });
     }
 
-    fn args(&self, m: &Machine, address: &str, verb: &[String]) -> Vec<String> {
+    fn args(&self, m: &Machine, address: &str, command: String) -> Vec<String> {
         let mut a: Vec<String> = ["-F", "/dev/null", "-T"].map(String::from).into();
         for o in [
             "BatchMode=yes".to_owned(),
@@ -475,7 +521,7 @@ impl Reach {
             m.login.clone(),
             "--".into(),
             address.to_owned(),
-            format!("sh -c '{SCRIPT}' hydrap0id {}", verb.join(" ")),
+            command,
         ]);
         a
     }
@@ -518,27 +564,17 @@ impl Reach {
                 ),
             );
         };
-        if !m.host_keys.is_empty() {
-            let pins: String = m
-                .host_keys
-                .iter()
-                .map(|k| format!("{} {k}\n", m.id))
-                .collect();
-            let file = self.known_hosts(&m.id);
-            // written only when it changed: a wiped device has a new identity
-            if std::fs::read_to_string(&file).ok().as_deref() != Some(&pins)
-                && let Err(e) = std::fs::write(&file, pins)
-            {
-                return failed(
-                    Trouble::NotNow,
-                    format!("the identity of {} could not be kept: {e}", m.name),
-                );
-            }
+        if let Err(e) = self.pin(m) {
+            return failed(Trouble::NotNow, e);
         }
         let out = self
             .carry
             .ssh(
-                &self.args(m, &address, verb),
+                &self.args(
+                    m,
+                    &address,
+                    format!("sh -c '{SCRIPT}' hydrap0id {}", verb.join(" ")),
+                ),
                 stdin,
                 Duration::from_secs(u64::from(wait_s) + 8),
             )
@@ -622,6 +658,11 @@ impl Reach {
     ) -> Result<JobReport, Failed> {
         self.call(m, now_ms, &verb("stop", job, 0, 0, bytes), b"", 10)
     }
+}
+
+/// One word for a shell, whatever is in it.
+pub fn quoted(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
 }
 
 fn verb(v: &str, job: &str, wait: u32, limit: u32, bytes: usize) -> Vec<String> {
@@ -915,7 +956,11 @@ mod tests {
     #[test]
     fn the_command_line_uses_only_our_key_and_pins_the_device() {
         let r = Reach::with_carry(Path::new("/s"), Arc::new(Says("")));
-        let a = r.args(&machine(), "bench.example", &verb("check", "J-1", 0, 0, 10));
+        let a = r.args(
+            &machine(),
+            "bench.example",
+            verb("check", "J-1", 0, 0, 10).join(" "),
+        );
         let s = a.join(" ");
         for want in [
             "-F /dev/null",

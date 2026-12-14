@@ -143,8 +143,18 @@ fn catalog_is_strict_honest_and_deterministic() {
     assert_eq!(
         names,
         [
-            "brief", "find", "get", "history", "plan", "apply", "claim", "release", "comment",
-            "upload", "device"
+            "brief",
+            "find",
+            "get",
+            "history",
+            "plan",
+            "apply",
+            "claim",
+            "release",
+            "comment",
+            "upload",
+            "device",
+            "device_copy"
         ]
     );
     for d in &t.core.catalog {

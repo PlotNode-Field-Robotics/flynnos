@@ -232,5 +232,20 @@ pub fn catalog() -> Vec<ToolDef> {
             }), vec!["do"]),
             read_only: false, destructive: true, idempotent: false, write: true, always_load: true,
         },
+        ToolDef {
+            name: "device_copy",
+            title: "Copy files between a device and ARCADE",
+            description: "Back up a file or a folder from one of Flynn's devices to ARCADE, or put a file from ARCADE on a device. Both ends are compared after it lands. A folder arrives as a .tar.gz. Without arcade_path a backup goes to ~/files/<device id>/ on ARCADE with the date in its name. Nothing on ARCADE is overwritten; a file replaced on a device is kept beside the new one. Example: {\"device\":\"bench\",\"to\":\"arcade\",\"path\":\"/etc\",\"why\":\"backup before the wipe\"}. A big one goes on as a job on ARCADE: follow it with device check.".into(),
+            schema: obj(json!({
+                "device":{"type":"string","maxLength":120},
+                "to":{"enum":["arcade","device"]},
+                "path":{"type":"string","maxLength":4096,"description":"Full path on the device."},
+                "arcade_path":{"type":"string","maxLength":4096,"description":"Full path on ARCADE."},
+                "why":{"type":"string","maxLength":200},
+                "wait_s":{"type":"integer","minimum":0,"maximum":45},
+                "limit_min":{"type":"integer","minimum":1,"maximum":1440,"description":"Time limit, default 240."}
+            }), vec!["device","to","path","why"]),
+            read_only: false, destructive: true, idempotent: false, write: true, always_load: false,
+        },
     ]
 }

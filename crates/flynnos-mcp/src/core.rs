@@ -589,6 +589,7 @@ where
             "comment" => self.comment(&args, who),
             "upload" => self.upload(&args, who),
             "device" => self.device(&args, who),
+            "device_copy" => self.device_copy(&args, who),
             _ => error("internal_error", "tool has no handler", json!({}), &[]),
         };
         if let Some(a) = &self.door_allow {

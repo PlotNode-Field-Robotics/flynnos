@@ -84,7 +84,7 @@ fn code_for(t: Trouble) -> (&'static str, &'static str) {
     }
 }
 
-fn job_json(device: &str, no: u64, j: &JobReport) -> Value {
+pub(crate) fn job_json(device: &str, no: u64, j: &JobReport) -> Value {
     let cut = |all: usize, shown: usize| {
         (all > shown).then(|| format!("{all} bytes in all, only the last {shown} are here"))
     };
@@ -131,6 +131,29 @@ impl<S: disc::Store> Core<S>
 where
     S::Error: std::fmt::Debug,
 {
+    /// Why this caller may not use devices at all; `None`: it may.
+    pub(crate) fn device_door(&self, who: &Ident, need: Scope) -> Option<CallToolResult> {
+        if !who.devices_grant().has(need) {
+            return Some(error(
+                "not_permitted",
+                format!(
+                    "this connection may not use devices yet ({} is missing). Flynn fixes it once: disconnect FlynnOS in Claude's connector settings, connect it again and tick the device permissions",
+                    need.as_str()
+                ),
+                json!({"needs_scope": need.as_str()}),
+                &[],
+            ));
+        }
+        self.reach.is_none().then(|| {
+            error(
+                "not_supported",
+                "this FlynnOS cannot reach devices: only the service on ARCADE holds the key",
+                json!({}),
+                &[],
+            )
+        })
+    }
+
     /// The `device` tool.
     pub(crate) fn device(&self, args: &Value, who: &Ident) -> CallToolResult {
         let what = args["do"].as_str().unwrap_or("");
@@ -139,24 +162,8 @@ where
         } else {
             Scope::Shell
         };
-        if !who.devices_grant().has(need) {
-            return error(
-                "not_permitted",
-                format!(
-                    "this connection may not use devices yet ({} is missing). Flynn fixes it once: disconnect FlynnOS in Claude's connector settings, connect it again and tick the device permissions",
-                    need.as_str()
-                ),
-                json!({"needs_scope": need.as_str()}),
-                &[],
-            );
-        }
-        if self.reach.is_none() {
-            return error(
-                "not_supported",
-                "this FlynnOS cannot reach devices: only the service on ARCADE holds the key",
-                json!({}),
-                &[],
-            );
+        if let Some(r) = self.device_door(who, need) {
+            return r;
         }
         match what {
             "list" => self.device_list(),
@@ -213,7 +220,7 @@ where
     }
 
     /// The device `name` means: its id, or its name in any case.
-    fn find_device(&self, name: &str) -> Result<Machine, CallToolResult> {
+    pub(crate) fn find_device(&self, name: &str) -> Result<Machine, CallToolResult> {
         let want = name.trim();
         let (hit, names) = self.store.read(|v, _| {
             let all: Vec<&ItemState> = v.items.values().filter(|it| listed(it)).collect();
@@ -348,7 +355,7 @@ where
         }
     }
 
-    fn trouble(&self, m: &Machine, no: Option<u64>, f: &Failed) -> CallToolResult {
+    pub(crate) fn trouble(&self, m: &Machine, no: Option<u64>, f: &Failed) -> CallToolResult {
         let (code, what) = code_for(f.trouble);
         let mut extra = json!({"device": m.id, "trouble": what});
         let mut msg = f.message.clone();
@@ -401,6 +408,7 @@ where
             &m,
             Command {
                 text: command,
+                label: None,
                 why,
                 wait_s: num(args, "wait_s", WAIT_DEFAULT_S).min(WAIT_MAX_S),
                 limit_s: limit * 60,
@@ -510,7 +518,7 @@ where
     }
 }
 
-fn num(args: &Value, k: &str, default: u32) -> u32 {
+pub(crate) fn num(args: &Value, k: &str, default: u32) -> u32 {
     args[k]
         .as_u64()
         .and_then(|n| u32::try_from(n).ok())
