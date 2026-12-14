@@ -414,7 +414,7 @@ impl Reach {
         if std::fs::read_to_string(&file).ok().as_deref() == Some(&pins) {
             return Ok(());
         }
-        std::fs::write(&file, pins)
+        write_whole(&file, &pins)
             .map_err(|e| format!("the identity of {} could not be kept: {e}", m.name))
     }
 
@@ -674,6 +674,13 @@ fn verb(v: &str, job: &str, wait: u32, limit: u32, bytes: usize) -> Vec<String> 
         limit.to_string(),
         bytes.min(OUTPUT_MAX).to_string(),
     ]
+}
+
+/// Never half there: another call may be reading it.
+fn write_whole(file: &Path, text: &str) -> std::io::Result<()> {
+    let new = file.with_extension("new");
+    std::fs::write(&new, text)?;
+    std::fs::rename(&new, file)
 }
 
 fn private_dir(p: &Path) -> Result<(), String> {

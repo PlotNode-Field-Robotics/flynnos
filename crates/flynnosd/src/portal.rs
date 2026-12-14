@@ -514,6 +514,7 @@ pub fn start(
         state = state.with_setup(Arc::new(crate::setup::Desk {
             tron: Arc::clone(&rt.tron),
             reach,
+            joining: std::sync::Mutex::new(()),
         }));
     }
     // sign-in, when a host names it; otherwise DenyAll stays the gate

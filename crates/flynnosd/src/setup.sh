@@ -25,8 +25,8 @@ OS=$(uname -s)
 add_key() { # home
   mkdir -p "$1/.ssh"
   touch "$1/.ssh/authorized_keys"
-  # an older FlynnOS key goes, anything else stays
-  grep -v ' flynnos$' "$1/.ssh/authorized_keys" > "$1/.ssh/authorized_keys.new" || true
+  # FlynnOS's key is in here once, anything else stays
+  grep -vF "$(echo "$KEY" | cut -d ' ' -f 2)" "$1/.ssh/authorized_keys" > "$1/.ssh/authorized_keys.new" || true
   echo "no-agent-forwarding,no-port-forwarding,no-X11-forwarding $KEY" >> "$1/.ssh/authorized_keys.new"
   mv "$1/.ssh/authorized_keys.new" "$1/.ssh/authorized_keys"
   chmod 700 "$1/.ssh"
@@ -64,9 +64,10 @@ setup_linux() {
   if ! has sshd && [ ! -x /usr/sbin/sshd ]; then
     say "installing the SSH server"
     if has apt-get; then
-      apt-get update -q >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -yq openssh-server >/dev/null
+      apt-get update -q </dev/null >/dev/null &&
+        DEBIAN_FRONTEND=noninteractive apt-get install -yq openssh-server </dev/null >/dev/null
     elif has dnf; then
-      dnf install -yq openssh-server
+      dnf install -yq openssh-server </dev/null
     else
       die "no SSH server here, and no known way to install one"
     fi
@@ -79,7 +80,7 @@ setup_linux() {
     firewall-cmd -q --permanent --add-service=ssh && firewall-cmd -q --reload || true
   fi
   # shellcheck disable=SC1091
-  SYSTEM=$(. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-Linux}" || echo Linux)
+  SYSTEM=$([ -r /etc/os-release ] && . /etc/os-release; echo "${PRETTY_NAME:-Linux}")
   HOST=$(hostname 2>/dev/null || cat /etc/hostname)
   HOST=${HOST%%.*}
   # the address this device uses to reach FlynnOS's network
@@ -89,7 +90,7 @@ setup_linux() {
 setup_mac() {
   if ! dscl . -read "/Users/$LOGIN" >/dev/null 2>&1; then
     # a random password nobody knows: the login is only ever used with the key
-    sysadminctl -addUser "$LOGIN" -fullName Claude -password "$(openssl rand -base64 30)" -admin >/dev/null 2>&1 ||
+    sysadminctl -addUser "$LOGIN" -fullName Claude -password "$(openssl rand -base64 30)" -admin </dev/null >/dev/null 2>&1 ||
       die "the login could not be made"
     dscl . -create "/Users/$LOGIN" IsHidden 1
   fi
@@ -106,30 +107,39 @@ setup_mac() {
     dseditgroup -o edit -a "$LOGIN" -t user com.apple.access_ssh
   fi
   SYSTEM="macOS $(sw_vers -productVersion)"
-  HOST=$(scutil --get LocalHostName)
+  HOST=$(scutil --get LocalHostName 2>/dev/null || hostname -s)
   IF=$(route -n get default 2>/dev/null | sed -n 's/.*interface: //p')
   ADDR=$(ipconfig getifaddr "${IF:-en0}" 2>/dev/null || true)
 }
 
-case "$OS" in
-  Linux) setup_linux ;;
-  Darwin) setup_mac ;;
-  *) die "$OS is not supported yet" ;;
-esac
+main() {
+  case "$OS" in
+    Linux) setup_linux ;;
+    Darwin) setup_mac ;;
+    *) die "$OS is not supported yet" ;;
+  esac
 
-[ -n "$NAME" ] || NAME=$HOST
-HOSTKEY=$(cut -d ' ' -f 1,2 /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null || true)
-if [ -z "$HOSTKEY" ]; then
-  ssh-keygen -A >/dev/null 2>&1 || true
-  HOSTKEY=$(cut -d ' ' -f 1,2 /etc/ssh/ssh_host_ed25519_key.pub) || die "this device has no SSH identity"
-fi
-# curl's own errors are useful here; FlynnOS's answer says what is next
-curl -sS --fail-with-body "$ORIGIN/api/v1/setup/join" \
-  --data-urlencode "name=$NAME" \
-  --data-urlencode "job=$JOB" \
-  --data-urlencode "system=$SYSTEM" \
-  --data-urlencode "login=$LOGIN" \
-  --data-urlencode "address=$HOST.local" \
-  --data-urlencode "address=$ADDR" \
-  --data-urlencode "host_key=$HOSTKEY" ||
-  { echo; die "the login is ready, but FlynnOS did not take this device on its list"; }
+  [ -n "$NAME" ] || NAME=$HOST
+  HOSTKEY=$(cut -d ' ' -f 1,2 /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null || true)
+  if [ -z "$HOSTKEY" ]; then
+    ssh-keygen -A >/dev/null 2>&1 || true
+    HOSTKEY=$(cut -d ' ' -f 1,2 /etc/ssh/ssh_host_ed25519_key.pub) || die "this device has no SSH identity"
+  fi
+  SYSTEM=$(echo "$SYSTEM" | tr -cd 'A-Za-z0-9 ._,()+/-' | cut -c 1-80)
+  # the answer, then its code on a line of its own (--fail-with-body is too new
+  # for some systems)
+  SAYS=$(curl -sS --max-time 60 -w '\n%{http_code}' "$ORIGIN/api/v1/setup/join" \
+    --data-urlencode "name=$NAME" \
+    --data-urlencode "job=$JOB" \
+    --data-urlencode "system=$SYSTEM" \
+    --data-urlencode "login=$LOGIN" \
+    --data-urlencode "address=$HOST.local" \
+    --data-urlencode "address=$ADDR" \
+    --data-urlencode "host_key=$HOSTKEY") || true
+  echo "$SAYS" | sed '$d'
+  [ "$(echo "$SAYS" | tail -n 1)" = 200 ] ||
+    die "the login is ready, but FlynnOS did not take this device on its list"
+}
+
+# all of it has arrived when this line runs
+main
