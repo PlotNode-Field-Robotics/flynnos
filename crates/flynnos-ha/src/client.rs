@@ -3,7 +3,7 @@
 use crate::http;
 use flynnos_ha_read::config::{Token, read_token};
 use serde_json::{Map, Value, json};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::time::{Duration, Instant};
 use tungstenite::protocol::WebSocketConfig;
@@ -45,7 +45,8 @@ pub struct Ha {
     host: String,
     port: u16,
     token: Token,
-    limit: Duration,
+    /// When the whole call has to be over, all its requests together.
+    until: Instant,
 }
 
 impl Ha {
@@ -69,7 +70,7 @@ impl Ha {
                         host: host.clone(),
                         port,
                         token,
-                        limit,
+                        until: Instant::now() + limit,
                     });
                 }
             }
@@ -82,6 +83,14 @@ impl Ha {
     /// The key, for the masker only.
     pub fn key(&self) -> &str {
         self.token.expose()
+    }
+
+    fn left(&self) -> Result<Duration, Failed> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(early("Home Assistant took too long"));
+        }
+        Ok(left)
     }
 
     fn at(&self) -> String {
@@ -103,7 +112,7 @@ impl Ha {
         let auth = format!("Bearer {}", self.token.expose());
         let mut headers = vec![("Authorization", auth.as_str())];
         headers.extend_from_slice(more);
-        http::send(s, &self.at(), method, path, &headers, body, self.limit).map_err(late)
+        http::send(s, &self.at(), method, path, &headers, body, self.left()?).map_err(late)
     }
 
     /// One REST request; `path` starts with `/api/`.
@@ -148,11 +157,11 @@ impl Ha {
     /// One WebSocket command: its result, or `{result, events}` for one that
     /// answers with events.
     pub fn ws(&self, kind: &str, args: &Map<String, Value>) -> Result<Value, Failed> {
-        let until = Instant::now() + self.limit;
+        let (until, left) = (self.until, self.left()?);
         let stream = connect(&self.host, self.port).map_err(early)?;
         stream
-            .set_write_timeout(Some(self.limit))
-            .and_then(|()| stream.set_read_timeout(Some(self.limit)))
+            .set_write_timeout(Some(left))
+            .and_then(|()| stream.set_read_timeout(Some(left)))
             .map_err(|e| early(format!("socket: {}", e.kind())))?;
         let cfg = WebSocketConfig::default()
             .max_message_size(Some(MAX_MESSAGE))
@@ -184,11 +193,15 @@ impl Ha {
                 if m["success"] == true {
                     break m["result"].clone();
                 }
-                return Err(early(format!(
-                    "Home Assistant said no: {} ({})",
-                    m["error"]["message"].as_str().unwrap_or("no reason given"),
-                    m["error"]["code"].as_str().unwrap_or("?"),
-                )));
+                let code = m["error"]["code"].as_str().unwrap_or("?");
+                return Err(Failed {
+                    message: format!(
+                        "Home Assistant said no: {} ({code})",
+                        m["error"]["message"].as_str().unwrap_or("no reason given"),
+                    ),
+                    // it broke while it was at it, not before
+                    sent: matches!(code, "home_assistant_error" | "unknown_error" | "timeout"),
+                });
             }
         };
         let mut out = result;
@@ -198,14 +211,18 @@ impl Ha {
             while events.len() < EVENTS_MAX {
                 match hear(&mut ws, stop) {
                     Ok(m) if m["type"] == "event" => events.push(m["event"].clone()),
-                    Ok(_) => {}
+                    Ok(_) => continue,
                     Err(_) => break,
                 }
                 if kind == "render_template" {
                     break;
                 }
             }
+            let full = events.len() == EVENTS_MAX;
             out = json!({"result": out, "events": events});
+            if full {
+                out["more"] = json!("there were more events; only the first are here");
+            }
         }
         let _ = ws.close(None);
         Ok(out)
@@ -252,10 +269,14 @@ fn rpc(a: &http::Answer, id: u64) -> Result<Value, Failed> {
         return Err(late("Home Assistant's MCP server gave no readable answer"));
     };
     if let Some(e) = m.get("error") {
-        return Err(early(format!(
-            "Home Assistant said no: {}",
-            e["message"].as_str().unwrap_or("no reason given")
-        )));
+        return Err(Failed {
+            message: format!(
+                "Home Assistant said no: {}",
+                e["message"].as_str().unwrap_or("no reason given")
+            ),
+            // no such method, or wrong arguments: it did not start
+            sent: !matches!(e["code"].as_i64(), Some(-32602..=-32600)),
+        });
     }
     Ok(m["result"].clone())
 }
@@ -266,12 +287,24 @@ fn connect(host: &str, port: u16) -> Result<TcpStream, String> {
         .map_err(|e| format!("no address for {host}: {}", e.kind()))?;
     let mut last = format!("no address for {host}");
     for a in all {
+        // the key goes to the home network only, whatever the list says
+        if !at_home(a.ip()) {
+            last = format!("{host} is not an address on the home network");
+            continue;
+        }
         match TcpStream::connect_timeout(&a, CONNECT) {
             Ok(s) => return Ok(s),
             Err(e) => last = format!("Home Assistant does not answer: {}", e.kind()),
         }
     }
     Err(last)
+}
+
+fn at_home(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => v.is_private() || v.is_loopback() || v.is_link_local(),
+        IpAddr::V6(v) => v.is_loopback() || v.is_unique_local() || v.is_unicast_link_local(),
+    }
 }
 
 fn why(e: &WsError) -> String {
@@ -340,7 +373,7 @@ pub fn is_read_ws(kind: &str, args: &Map<String, Value>) -> bool {
         return args
             .get("method")
             .and_then(Value::as_str)
-            .is_none_or(|m| m.eq_ignore_ascii_case("get"));
+            .is_some_and(|m| m.eq_ignore_ascii_case("get"));
     }
     matches!(
         kind,
@@ -364,13 +397,18 @@ pub fn is_read_rest(method: &str, path: &str) -> bool {
 }
 
 /// An answer made ready to hand on: values under names like `password` are
-/// hidden, and with `only`, lists keep the entries that hold that text.
+/// hidden, then with `only`, lists keep the entries that hold that text.
 pub fn tidy(v: Value, only: Option<&str>) -> Value {
-    let v = match only.map(str::to_lowercase) {
+    let v = hide(v, false);
+    match only.map(str::to_lowercase) {
         Some(o) if !o.is_empty() => pick(v, &o),
         _ => v,
-    };
-    hide(v)
+    }
+}
+
+/// What was sent, for the record: codes and pins are hidden too.
+pub fn for_record(v: Value) -> Value {
+    hide(v, true)
 }
 
 fn has(v: &Value, o: &str) -> bool {
@@ -402,22 +440,33 @@ fn pick(v: Value, o: &str) -> Value {
     }
 }
 
-fn hide(v: Value) -> Value {
+fn hide(v: Value, record: bool) -> Value {
     match v {
-        Value::Array(a) => Value::Array(a.into_iter().map(hide).collect()),
+        Value::Array(a) => Value::Array(a.into_iter().map(|x| hide(x, record)).collect()),
         Value::Object(m) => Value::Object(
             m.into_iter()
                 .map(|(k, x)| {
                     let low = k.to_ascii_lowercase();
-                    let secret = ["password", "passwd", "secret", "token", "api_key", "psk"]
-                        .iter()
-                        .any(|s| low.contains(s));
-                    match x {
-                        Value::String(s) if secret && !s.is_empty() => {
-                            (k, Value::String(HIDDEN.into()))
-                        }
-                        x => (k, hide(x)),
-                    }
+                    let secret = [
+                        "password",
+                        "passwd",
+                        "passphrase",
+                        "secret",
+                        "token",
+                        "api_key",
+                        "psk",
+                        "credential",
+                        "authorization",
+                    ]
+                    .iter()
+                    .any(|s| low.contains(s))
+                        || (record && matches!(low.as_str(), "code" | "pin"));
+                    let x = match x {
+                        Value::String(s) if secret && !s.is_empty() => json!(HIDDEN),
+                        Value::Number(_) if secret && record => json!(HIDDEN),
+                        x => hide(x, record),
+                    };
+                    (k, x)
                 })
                 .collect(),
         ),
@@ -598,6 +647,24 @@ mod tests {
     }
 
     #[test]
+    fn the_key_stays_on_the_home_network() {
+        for (ip, home) in [
+            ("192.168.1.2", true),
+            ("10.0.0.1", true),
+            ("fd00::1", true),
+            ("203.0.113.7", false),
+            ("2001:db8::1", false),
+        ] {
+            assert_eq!(at_home(ip.parse().unwrap()), home, "{ip}");
+        }
+        assert!(
+            connect("203.0.113.7", 80)
+                .unwrap_err()
+                .contains("home network")
+        );
+    }
+
+    #[test]
     fn reads_and_changes_are_told_apart() {
         let none = Map::new();
         for k in [
@@ -605,7 +672,6 @@ mod tests {
             "config/area_registry/list",
             "lovelace/config",
             "backup/info",
-            "supervisor/api",
             "search/related",
         ] {
             assert!(is_read_ws(k, &none), "{k}");
@@ -618,6 +684,10 @@ mod tests {
         ] {
             assert!(!is_read_ws(k, &none), "{k}");
         }
+        assert!(!is_read_ws("supervisor/api", &none));
+        assert!(!is_read_rest("GET", "/api/webhook/x"));
+        let get = json!({"method": "get"});
+        assert!(is_read_ws("supervisor/api", get.as_object().unwrap()));
         let post = json!({"method": "post"});
         assert!(!is_read_ws("supervisor/api", post.as_object().unwrap()));
         assert!(is_read_rest("GET", "/api/states") && !is_read_rest("DELETE", "/api/states/x"));
@@ -639,6 +709,14 @@ mod tests {
         assert_eq!(
             tidy(v, None),
             json!({"options": {"mqtt_password": "[masked]", "port": 1883, "token": ""}})
+        );
+        // a hidden value cannot be found by its text
+        assert_eq!(tidy(json!([{"password": "abc"}]), Some("abc")), json!([]));
+        let v = json!({"code": "1234", "pin": 5});
+        assert_eq!(tidy(v.clone(), None), v);
+        assert_eq!(
+            for_record(v),
+            json!({"code": "[masked]", "pin": "[masked]"})
         );
     }
 }

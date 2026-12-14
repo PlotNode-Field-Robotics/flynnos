@@ -13,4 +13,4 @@
 mod client;
 pub mod http;
 
-pub use client::{Failed, Ha, is_read_rest, is_read_tool, is_read_ws, tidy};
+pub use client::{Failed, Ha, for_record, is_read_rest, is_read_tool, is_read_ws, tidy};

@@ -8,13 +8,15 @@ use crate::result::{error, read_ok};
 use flynnos_devices::mask::{MASK, Masker};
 use flynnos_devices::plugin::Scope;
 use flynnos_devices::reach::Machine;
-use flynnos_ha::{Failed, Ha, is_read_rest, is_read_tool, is_read_ws, tidy};
+use flynnos_ha::{Failed, Ha, for_record, is_read_rest, is_read_tool, is_read_ws, tidy};
 use rmcp::model::CallToolResult;
 use serde_json::{Map, Value, json};
 use std::time::Duration;
 
-/// How long one answer may take.
-const LIMIT: Duration = Duration::from_secs(45);
+/// How long one call may take, all its requests together.
+const LIMIT: Duration = Duration::from_secs(60);
+/// How many pages of the tool list are read.
+const PAGES: usize = 20;
 const BYTES_DEFAULT: u32 = 12_000;
 const BYTES_MAX: u32 = 200_000;
 
@@ -45,6 +47,21 @@ fn before(ha: &Ha, ask: &Ask<'_>, args: &Map<String, Value>) -> Option<Value> {
         }
         _ => None,
     }
+}
+
+/// Home Assistant's own tools, every page of them.
+fn tool_list(ha: &Ha) -> Result<Vec<Value>, Failed> {
+    let mut all = Vec::new();
+    let mut ask = json!({});
+    for _ in 0..PAGES {
+        let r = ha.mcp("tools/list", ask)?;
+        all.extend(r["tools"].as_array().cloned().unwrap_or_default());
+        let Some(next) = r["nextCursor"].as_str() else {
+            break;
+        };
+        ask = json!({"cursor": next});
+    }
+    Ok(all)
 }
 
 /// The text of an MCP tool's answer, read as JSON where it is.
@@ -95,7 +112,15 @@ where
         };
         let what = args["do"].as_str().unwrap_or("");
         let name = args["name"].as_str().unwrap_or("").trim();
-        let sent = args["args"].as_object().cloned().unwrap_or_default();
+        // some clients send an object as its text
+        let sent = match &args["args"] {
+            Value::Null => Map::new(),
+            Value::Object(m) => m.clone(),
+            other => match other.as_str().map(serde_json::from_str) {
+                Some(Ok(Value::Object(m))) => m,
+                _ => return bad("args is an object"),
+            },
+        };
         let ask = match what {
             "tools" => None,
             _ if name.is_empty() => return bad("name says what to call; do tools lists the tools"),
@@ -104,6 +129,9 @@ where
             _ => match name.split_once(' ') {
                 Some((m @ ("GET" | "POST" | "PUT" | "DELETE"), p))
                     if p.starts_with("/api/")
+                        && !["..", "%2e", "%2f", "%25"]
+                            .iter()
+                            .any(|x| p.to_ascii_lowercase().contains(x))
                         && p.bytes().all(|b| b.is_ascii_graphic() && b != b'#') =>
                 {
                     Some(Ask::Rest(m, p))
@@ -136,9 +164,9 @@ where
 
         // the tool list is needed to list them, and to know what one does
         let tools = match &ask {
-            None | Some(Ask::Tool(_)) => match ha.mcp("tools/list", json!({})) {
-                Ok(r) => r["tools"].as_array().cloned().unwrap_or_default(),
-                Err(f) => return self.ha_trouble(&m, None, &f),
+            None | Some(Ask::Tool(_)) => match tool_list(&ha) {
+                Ok(l) => l,
+                Err(f) => return self.ha_trouble(&m, None, &hidden(&hide, f)),
             },
             _ => Vec::new(),
         };
@@ -166,7 +194,8 @@ where
                 .and_then(|r| match r["isError"] == true {
                     true => Err(Failed {
                         message: format!("Home Assistant said no: {}", unwrapped(r)),
-                        sent: false,
+                        // a tool can fail half way
+                        sent: true,
                     }),
                     false => Ok(unwrapped(r)),
                 }),
@@ -195,7 +224,7 @@ where
             return bad("this may change something: say why");
         };
         let text = Value::Object(sent.clone()).to_string();
-        if text.contains(&format!("\"{MASK}\"")) {
+        if text.contains(MASK) {
             return bad(
                 "args hold \"[masked]\": a password or key that FlynnOS hid when it was read. Sending that would overwrite the real one; leave the field out or ask Flynn",
             );
@@ -203,7 +232,7 @@ where
         let p = self.principal(&actor);
         let label = hide.text(&format!(
             "{what} {name} {}",
-            tidy(Value::Object(sent.clone()), None)
+            for_record(Value::Object(sent.clone()))
         ));
         let no = match self.tron.ha_intent(&p, &m.id, &label, &hide.text(why)) {
             Ok(n) => n,
