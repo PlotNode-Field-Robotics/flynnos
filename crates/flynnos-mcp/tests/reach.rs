@@ -3,8 +3,7 @@
 
 use disc_store_file::MemStore;
 use flynnos_auth::ScopeSet;
-use flynnos_devices::reach::{Carry, Reach};
-use flynnos_devices::ssh::ExecOut;
+use flynnos_devices::reach::{Carry, Raw, Reach};
 use flynnos_items::model::Actor;
 use flynnos_items::store::{CounterRng, ManualClock};
 use flynnos_mcp::{Config, Core, Ident};
@@ -28,17 +27,16 @@ impl Carry for Fake {
     fn answers(&self, _: &str, _: u16) -> bool {
         *self.up.lock().unwrap()
     }
-    fn ssh(&self, args: &[String], stdin: &[u8], _: Duration) -> Result<ExecOut, String> {
+    fn ssh(&self, args: &[String], stdin: &[u8], _: Duration) -> Result<Raw, String> {
         let verb = args.last().unwrap().rsplit("hydrap0id ").next().unwrap();
         self.got
             .lock()
             .unwrap()
             .push((verb.to_owned(), String::from_utf8_lossy(stdin).into_owned()));
-        Ok(ExecOut {
+        Ok(Raw {
             status: 0,
-            stdout: self.says.lock().unwrap().clone(),
+            stdout: self.says.lock().unwrap().clone().into_bytes(),
             stderr: String::new(),
-            truncated: false,
         })
     }
 }
