@@ -431,7 +431,7 @@ function newWork(): Record<string, unknown> {
 /** What GET /devices answers: one up, one off, one not looked at yet, one waiting for Flynn's yes (synthetic). */
 export function newDevices(): Record<string, unknown> {
   const now = Date.now();
-  const base = { port: 22, tags: [], addresses: [] as string[], jobs: [] as unknown[], up: null, checked_ms: null, last_used_ms: null };
+  const base = { v: 'v:2', host_key_fingerprints: ['SHA256:SyntheticBenchPrintAAAAAAAAAAAAAAAAAAAAAAAAA'], port: 22, tags: [], addresses: [] as string[], jobs: [] as unknown[], up: null, checked_ms: null, last_used_ms: null };
   return {
     at_ms: now,
     reach: true,
@@ -473,8 +473,9 @@ export function newDevices(): Record<string, unknown> {
       {
         id: 'DV-4',
         state: 'waiting',
+        v: 'v:1',
         asked_ms: now - 600_000,
-        says_about_itself: { name: 'newbie', job: 'Test <b>rig</b>', system: 'Synthetic Linux', addresses: ['192.0.2.30'], login: 'claude', port: 22, tags: [], notes: 'Plugged in today.' },
+        says_about_itself: { name: 'newbie', job: 'Test <b>rig</b>', system: 'Synthetic Linux', addresses: ['192.0.2.30'], login: 'claude', port: 22, tags: [], host_key_fingerprints: ['SHA256:SyntheticNewPrintBBBBBBBBBBBBBBBBBBBBBBBBBBBB'], notes: 'Plugged in today.' },
       },
     ],
   };
@@ -1848,9 +1849,11 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         if (op.op === 'accept_device') {
           // the plan of an accept: the waiting record, and the older one when it is set up again
           const devs = (state.devices as { devices: { id: string; state: string }[] }).devices;
-          const waiting = devs.find((d) => d.id === op.id && d.state === 'waiting');
+          const waiting = devs.find((d) => d.id === op.id && d.state === 'waiting') as { v: string } | undefined;
           const older = op.replaces === undefined ? undefined : devs.find((d) => d.id === op.replaces && d.state === 'ready');
           if (!waiting || (op.replaces !== undefined && !older)) return json(route, 404, { error: 'not_found' });
+          // only what was shown: another version is a conflict, nothing planned
+          if (op.expected_version !== waiting.v || (older && op.replaces_version !== (older as unknown as { v: string }).v)) return json(route, 409, { error: 'conflict' });
           const preview = older ? [{ op: 'update', id: older.id }, { op: 'void', id: waiting.id }] : [{ op: 'update', id: waiting.id }];
           const id = `pl-own-${state.ownerPlans.size + 1}`;
           state.ownerPlans.set(id, op);
@@ -1884,7 +1887,7 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
           const at = body.devices.findIndex((d) => d.id === op.id);
           const w = body.devices[at] as { says_about_itself: { name: string } };
           if (op.replaces === undefined) {
-            body.devices[at] = { id: op.id, state: 'ready', name: w.says_about_itself.name, job: '', system: '', notes: '', addresses: [], port: 22, login: 'claude', tags: [], up: null, checked_ms: null, last_used_ms: null, jobs: [] };
+            body.devices[at] = { id: op.id, v: 'v:2', host_key_fingerprints: [], state: 'ready', name: w.says_about_itself.name, job: '', system: '', notes: '', addresses: [], port: 22, login: 'claude', tags: [], up: null, checked_ms: null, last_used_ms: null, jobs: [] };
           } else {
             body.devices.splice(at, 1);
           }

@@ -48,6 +48,32 @@ where
     }
 }
 
+/// Text a device wrote about itself, made safe to show: no control or hidden
+/// direction characters (a line break stays when `lines` is set), and cut to
+/// `max` characters.
+fn tame(s: &str, max: usize, lines: bool) -> String {
+    s.chars()
+        .filter(|c| {
+            if *c == '\n' && lines {
+                return true;
+            }
+            !c.is_control()
+                && !matches!(*c,
+                    '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+        })
+        .take(max)
+        .collect()
+}
+
+/// The fingerprints of a record's host keys, as `ssh-keygen -l` prints them.
+fn prints(it: &ItemState) -> Vec<String> {
+    texts(it, "host_keys")
+        .iter()
+        .filter_map(|k| flynnos_devices::fingerprint::of(k))
+        .collect()
+}
+
 fn text<'a>(it: &'a ItemState, f: &str) -> &'a str {
     it.fields.get(f).and_then(Value::as_str).unwrap_or("")
 }
@@ -100,13 +126,18 @@ where
                     // not accepted: anybody on the home network can have written
                     // all of it, so it is only ever under says_about_itself
                     return json!({"id": id, "state": "waiting", "asked_ms": it.created.t,
-                        "says_about_itself": {"name": text(it, "name"),
-                            "job": text(it, "job"), "system": text(it, "system"),
-                            "addresses": texts(it, "addresses"),
-                            "login": text(it, "login"),
+                        "v": flynnos_items::engine::version_token(it.version),
+                        "says_about_itself": {"name": tame(text(it, "name"), 120, false),
+                            "job": tame(text(it, "job"), 200, false),
+                            "system": tame(text(it, "system"), 80, false),
+                            "addresses": texts(it, "addresses").iter().take(8)
+                                .map(|a| tame(a, 253, false)).collect::<Vec<_>>(),
+                            "login": tame(text(it, "login"), 32, false),
                             "port": it.fields.get("port").and_then(Value::as_u64),
-                            "tags": texts(it, "tags"),
-                            "notes": text(it, "notes")}});
+                            "tags": texts(it, "tags").iter().take(20)
+                                .map(|a| tame(a, 40, false)).collect::<Vec<_>>(),
+                            "host_key_fingerprints": prints(it),
+                            "notes": tame(text(it, "notes"), 4096, true)}});
                 }
                 let jobs: Vec<Value> = jobs_of
                     .remove(&id)
@@ -123,6 +154,8 @@ where
                 let fresh = seen.as_ref().filter(|s| now - s.at_ms <= stale_ms);
                 json!({
                     "id": id, "state": "ready",
+                    "v": flynnos_items::engine::version_token(it.version),
+                    "host_key_fingerprints": prints(it),
                     "name": text(it, "name"), "job": text(it, "job"),
                     "system": text(it, "system"), "notes": mask(text(it, "notes")),
                     "addresses": texts(it, "addresses"),
@@ -137,5 +170,18 @@ where
             })
             .collect();
         json!({"at_ms": now, "reach": self.reach.is_some(), "devices": devices})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tame;
+
+    #[test]
+    fn what_a_device_wrote_has_no_control_or_direction_characters_and_is_cut() {
+        assert_eq!(tame("ben\u{202E}ch\u{0007}\u{200B}", 10, false), "bench");
+        assert_eq!(tame("a\nb", 10, false), "ab");
+        assert_eq!(tame("a\nb", 10, true), "a\nb");
+        assert_eq!(tame("abcdef", 3, false), "abc");
     }
 }

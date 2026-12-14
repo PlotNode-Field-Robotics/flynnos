@@ -117,6 +117,7 @@
   });
 
   const sameName = (w: WaitingDevice): ReadyDevice | null => {
+    // the same rule as the server: any case, edges trimmed
     const n = w.says_about_itself.name.trim().toLowerCase();
     if (!n) return null;
     return (data?.devices.find((d) => d.state === 'ready' && d.name.trim().toLowerCase() === n) as ReadyDevice | undefined) ?? null;
@@ -130,19 +131,21 @@
     return sayError(e);
   }
 
-  async function approve(w: WaitingDevice, replaces?: string) {
+  async function approve(w: WaitingDevice, older?: ReadyDevice) {
     if (working) return;
     working = true;
     note = null;
     done = null;
     try {
-      await approveDevice(w.id, replaces);
+      await approveDevice(w, older);
       await load();
       // the older record stays when a device was set up again: show that one
-      if (replaces) navigateHref(href(replaces), 'devices');
+      if (older) navigateHref(href(older.id), 'devices');
       done = `Approved. Claude can now run commands on ${label(w) || w.id}.`;
     } catch (e) {
       note = { text: sayApprove(e) };
+      // it changed: show the new facts before anything is asked again
+      if (e instanceof PlanDiffers || (e instanceof ApiFailure && e.status !== 401 && e.status !== 429)) await load();
     } finally {
       working = false;
     }
@@ -226,6 +229,7 @@
                 <dt>System</dt><dd>{s.system || 'none given'}</dd>
                 <dt>Addresses</dt><dd>{s.addresses.join(', ') || 'none given'}</dd>
                 <dt>Login</dt><dd>{s.login || 'none given'}{s.port ? `, port ${s.port}` : ''}</dd>
+                <dt>SSH fingerprint</dt><dd class="mono" data-testid="new-print">{s.host_key_fingerprints.join(', ') || 'none given'}</dd>
                 {#if s.tags.length}<dt>Tags</dt><dd>{s.tags.join(', ')}</dd>{/if}
               </dl>
               {#if s.notes}<p class="plain">{s.notes}</p>{/if}
@@ -240,6 +244,24 @@
                     <label><input type="radio" name="same" value="same" bind:group={choice} /> It is {old.name}, set up again</label>
                     <label><input type="radio" name="same" value="other" bind:group={choice} /> It is another device</label>
                   </fieldset>
+                  {#if choice === 'same'}
+                    {@const differs = !s.host_key_fingerprints.some((f) => old.host_key_fingerprints.includes(f))}
+                    <table class="compare" data-testid="compare">
+                      <thead><tr><th></th><th>On the list ({old.id})</th><th>New ({open.id})</th></tr></thead>
+                      <tbody>
+                        <tr><th>Address</th><td>{old.addresses.join(', ') || 'none'}</td><td>{s.addresses.join(', ') || 'none'}</td></tr>
+                        <tr><th>Login</th><td>{old.login}</td><td>{s.login || 'none'}</td></tr>
+                        <tr><th>Port</th><td>{old.port}</td><td>{s.port ?? 'none'}</td></tr>
+                        <tr><th>System</th><td>{old.system || 'none'}</td><td>{s.system || 'none'}</td></tr>
+                        <tr><th>Fingerprint</th><td class="mono">{old.host_key_fingerprints.join(', ') || 'none'}</td><td class="mono">{s.host_key_fingerprints.join(', ') || 'none'}</td></tr>
+                      </tbody>
+                    </table>
+                    {#if differs}
+                      <p class="alert" role="note" data-testid="print-differs">
+                        The SSH fingerprint is different. That is normal after a wipe. If you did not wipe it, this may be another machine pretending to be this one.
+                      </p>
+                    {/if}
+                  {/if}
                   {#if choice === 'other'}
                     <p class="quiet" data-testid="rename">Give it another name first, then approve it. Ask Claude in a chat to rename it.</p>
                   {/if}
@@ -248,7 +270,7 @@
                   type="button"
                   class="go"
                   disabled={working || (old !== null && choice !== 'same')}
-                  onclick={() => approve(open, old && choice === 'same' ? old.id : undefined)}
+                  onclick={() => approve(open, old && choice === 'same' ? old : undefined)}
                 >
                   {working ? 'Waiting for your passkey' : 'Approve'}
                 </button>
@@ -502,6 +524,25 @@
     align-items: center;
     gap: var(--sp-2);
     min-height: 44px;
+  }
+
+  .compare {
+    border-collapse: collapse;
+    width: 100%;
+    font-size: var(--fs-s);
+  }
+
+  .compare th,
+  .compare td {
+    text-align: left;
+    vertical-align: top;
+    padding: var(--sp-1) var(--sp-2);
+    border-bottom: 1px solid var(--line);
+    overflow-wrap: anywhere;
+  }
+
+  .compare tbody th {
+    white-space: nowrap;
   }
 
   .go {

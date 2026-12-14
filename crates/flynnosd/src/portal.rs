@@ -238,73 +238,89 @@ where
         })
     }
 
-    /// `[{"op":"accept_device","id":"DV-4","replaces":"DV-1"}]` (`replaces`
-    /// optional) as the ops that do it, from the one shared builder the MCP
-    /// `device` tool uses (FT-746). Nothing else may be in the batch.
+    /// `[{"op":"accept_device","id":"DV-4","expected_version":"v:2"}]`, with
+    /// `replaces` and `replaces_version` for the same device set up again, as
+    /// the ops that do it, from the one shared builder the MCP `device` tool
+    /// uses (FT-747). Ids are matched exactly, never names, and the versions
+    /// are what the person was shown: a record that changed since is a
+    /// conflict and nothing is planned. Nothing else may be in the batch.
     fn accept_device_ops(&self, list: &[Value]) -> Result<Vec<Value>, CommandReply> {
-        let refuse = |status: StatusCode, code: &str, message: String| CommandReply {
+        let refuse = |status: StatusCode, code: &str, message: &str| CommandReply {
             status,
             body: json!({"error": code, "message": message}),
         };
-        let shaped = match list {
-            [o] => o.as_object().filter(|m| {
-                m.keys()
-                    .all(|k| matches!(k.as_str(), "op" | "id" | "replaces" | "reason"))
-            }),
-            _ => None,
+        let invalid = |m: &str| refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_argument", m);
+        let [one] = list else {
+            return Err(invalid("accept_device is the only op in its batch"));
         };
-        let (Some(o), id) = (shaped, shaped.and_then(|m| m.get("id")?.as_str())) else {
-            return Err(refuse(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "invalid_argument",
-                "accept_device is the only op in its batch, with an id and an optional replaces"
-                    .into(),
+        let Some(o) = one.as_object().filter(|m| {
+            m.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "op" | "id" | "expected_version" | "replaces" | "replaces_version" | "reason"
+                )
+            })
+        }) else {
+            return Err(invalid(
+                "accept_device takes an id, its version, and optionally replaces with its version",
             ));
         };
-        let replaces = match o.get("replaces") {
-            None | Some(Value::Null) => None,
-            Some(r) => match r.as_str() {
-                Some(r) => Some(r),
-                None => {
-                    return Err(refuse(
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        "invalid_argument",
-                        "replaces is a device id".into(),
-                    ));
-                }
-            },
+        let text = |k: &str| o.get(k).and_then(Value::as_str);
+        let exact = |s: &str| flynnos_tron::device_accept::looks_like_id(s);
+        let id = text("id")
+            .filter(|i| exact(i))
+            .ok_or_else(|| invalid("id is a device id like DV-4"))?;
+        let version = text("expected_version")
+            .ok_or_else(|| invalid("expected_version is the version the page showed, like v:2"))?;
+        let replaces = match (
+            text("replaces"),
+            text("replaces_version"),
+            o.contains_key("replaces"),
+        ) {
+            (None, None, false) if !o.contains_key("replaces_version") => None,
+            (Some(r), Some(rv), _) if exact(r) => Some((r, rv)),
+            _ => {
+                return Err(invalid(
+                    "replaces is a device id like DV-1, with replaces_version",
+                ));
+            }
         };
-        let id = id.filter(|i| i.starts_with("DV-")).ok_or_else(|| {
-            refuse(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "invalid_argument",
-                "id is a device id like DV-4".into(),
-            )
-        })?;
-        if replaces.is_some_and(|r| !r.starts_with("DV-")) {
-            return Err(refuse(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "invalid_argument",
-                "replaces is a device id like DV-1".into(),
-            ));
-        }
         let built = self
             .core
             .tron
             .reader()
-            .read(|v, _| flynnos_tron::device_accept::accept_ops(v, id, replaces));
-        match built {
-            Ok((_, ops)) => Ok(ops.as_array().cloned().unwrap_or_default()),
-            Err((code, message)) => Err(refuse(
-                if code == "not_found" {
-                    StatusCode::NOT_FOUND
-                } else {
-                    StatusCode::CONFLICT
-                },
-                code,
-                message,
-            )),
+            .read(|v, _| flynnos_tron::device_accept::accept_ops(v, id, replaces.map(|r| r.0)));
+        let ops = match built {
+            Ok((_, ops)) => ops.as_array().cloned().unwrap_or_default(),
+            Err((code, message)) => {
+                return Err(refuse(
+                    if code == "not_found" {
+                        StatusCode::NOT_FOUND
+                    } else {
+                        StatusCode::CONFLICT
+                    },
+                    code,
+                    &message,
+                ));
+            }
+        };
+        // the versions the plan would read must be the ones that were shown
+        let shown: Vec<&str> = match replaces {
+            None => vec![version],
+            Some((_, rv)) => vec![rv, version],
+        };
+        let now: Vec<&str> = ops
+            .iter()
+            .map(|op| op["expected_version"].as_str().unwrap_or(""))
+            .collect();
+        if shown != now {
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                "conflict",
+                "a device changed since it was shown; look again",
+            ));
         }
+        Ok(ops)
     }
 
     /// Step-up part 2: apply plan `plan_id` as the owner on the web, only

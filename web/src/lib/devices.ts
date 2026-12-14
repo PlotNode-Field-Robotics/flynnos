@@ -31,11 +31,15 @@ export interface DeviceSays {
   login: string;
   port: number | null;
   tags: string[];
+  /** As `ssh-keygen -l` prints them; the raw keys never come. */
+  host_key_fingerprints: string[];
   notes: string;
 }
 
 interface DeviceBase {
   id: string;
+  /** The record's version, sent back with an approval so it applies only to what was shown. */
+  v: string;
 }
 
 /** A device that waits for Flynn's yes: only what it wrote about itself, none of it checked. */
@@ -56,6 +60,7 @@ export interface ReadyDevice extends DeviceBase {
   port: number;
   login: string;
   tags: string[];
+  host_key_fingerprints: string[];
   /** True or false from a recent look; null when not looked at yet or the look is too old. */
   up: boolean | null;
   /** When the last look was, even when it is too old to say. */
@@ -82,9 +87,9 @@ export function getDevices(signal?: AbortSignal): Promise<DevicesResponse> {
  * one (the owner step-up). `replaces`: the same device set up again. Nothing
  * else about a device can be changed this way.
  */
-export function approveDevice(id: string, replaces?: string): Promise<void> {
-  const op: Record<string, unknown> = { op: 'accept_device', id };
-  if (replaces) op.replaces = replaces;
-  const shown = replaces ? [replaces, id] : [id];
+export function approveDevice(w: { id: string; v: string }, older?: { id: string; v: string }): Promise<void> {
+  const op: Record<string, unknown> = { op: 'accept_device', id: w.id, expected_version: w.v };
+  if (older) Object.assign(op, { replaces: older.id, replaces_version: older.v });
+  const shown = older ? [older.id, w.id] : [w.id];
   return asOwner(op, 'Flynn approved a new device in the Portal', shown);
 }

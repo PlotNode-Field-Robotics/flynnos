@@ -2,7 +2,7 @@ import { expect, test } from './fixtures';
 import { LINK, addVirtualAuthenticator, mockApi, newDevices, newState } from './mockapi';
 
 // Approving a waiting device asks for a passkey check (the owner step-up,
-// FT-746). Chromium's virtual authenticator answers it; the mock plans and
+// FT-747). Chromium's virtual authenticator answers it; the mock plans and
 // applies only the accept. Synthetic data only.
 test.use({ baseURL: 'http://localhost:4173' });
 
@@ -25,7 +25,7 @@ test('approving a waiting device asks for a passkey check and turns it ready wit
   await expect(page.getByTestId('approved')).toContainText('Approved');
   await expect(page.locator('[data-device="DV-4"] [data-how]')).not.toHaveText('Waiting for your yes');
   await expect(page.getByTestId('waiting')).toHaveCount(0);
-  expect(state.ownerApplied).toEqual([{ op: 'accept_device', id: 'DV-4' }]);
+  expect(state.ownerApplied).toEqual([{ op: 'accept_device', id: 'DV-4', expected_version: 'v:1' }]);
   expect(state.commands).toEqual([]);
 });
 
@@ -50,8 +50,23 @@ test('a device with a name already on the list asks which it is, and a replace n
   await expect(page.getByTestId('rename')).toContainText('another name first');
   await expect(go).toBeDisabled();
   await page.getByLabel('It is bench, set up again').check();
+  // old and new side by side, and a plain warning that the fingerprint differs
+  await expect(page.getByTestId('compare')).toContainText('192.0.2.10');
+  await expect(page.getByTestId('compare')).toContainText('192.0.2.30');
+  await expect(page.getByTestId('print-differs')).toContainText('normal after a wipe');
   await go.click();
   await expect(page.getByTestId('approved')).toContainText('Approved');
-  expect(state.ownerApplied).toEqual([{ op: 'accept_device', id: 'DV-4', replaces: 'DV-1' }]);
+  expect(state.ownerApplied).toEqual([{ op: 'accept_device', id: 'DV-4', expected_version: 'v:1', replaces: 'DV-1', replaces_version: 'v:2' }]);
   await expect(page.locator('[data-device="DV-4"]')).toHaveCount(0);
+});
+
+test('a device that changed since it was shown is not approved, and the page shows the new facts', async ({ page }) => {
+  const state = await enrolled(page);
+  // the device rewrites itself after the page was read
+  const w = (state.devices as { devices: { id: string; v: string }[] }).devices.find((d) => d.id === 'DV-4')!;
+  w.v = 'v:2';
+  await page.getByRole('button', { name: 'Approve' }).click();
+  await expect(page.getByTestId('approve-note')).toContainText('changed');
+  await expect(page.getByTestId('waiting')).toBeVisible();
+  expect(state.ownerApplied).toEqual([]);
 });

@@ -457,7 +457,7 @@ fn the_plan_to_hide_an_area_names_every_category_it_hides() {
     assert_eq!(got, want);
 }
 
-// ---- accepting a waiting device (FT-746) ----
+// ---- accepting a waiting device (FT-747) ----
 
 /// Run `ops` as an agent (a device writes itself in as waiting this way).
 fn as_agent(t: &Rig, ops: Value, key: &str) {
@@ -487,10 +487,21 @@ fn state_of(t: &Rig, id: &str) -> (String, bool) {
     })
 }
 
-fn accept(id: &str, replaces: Option<&str>) -> Value {
+fn version(t: &Rig, id: &str) -> String {
+    let n = flynnos_items::plan::parse_id(&**t.cmds.core.tron.reader().schema(), id).unwrap();
+    t.cmds
+        .core
+        .tron
+        .reader()
+        .read(|v, _| flynnos_items::engine::version_token(v.items[&n].version))
+}
+
+/// The accept as the page sends it: the ids and the versions it was shown.
+fn accept(t: &Rig, id: &str, replaces: Option<&str>) -> Value {
     match replaces {
-        None => json!([{"op":"accept_device","id":id}]),
-        Some(r) => json!([{"op":"accept_device","id":id,"replaces":r}]),
+        None => json!([{"op":"accept_device","id":id,"expected_version":version(t, id)}]),
+        Some(r) => json!([{"op":"accept_device","id":id,"expected_version":version(t, id),
+            "replaces":r,"replaces_version":version(t, r)}]),
     }
 }
 
@@ -501,7 +512,7 @@ fn a_fresh_passkey_accepts_a_waiting_device_as_flynn_on_the_web() {
     assert_eq!(state_of(&t, "DV-1").0, "waiting");
     let planned = t
         .cmds
-        .owner_plan(&t.stamp(), &t.cred(), t.env(accept("DV-1", None)))
+        .owner_plan(&t.stamp(), &t.cred(), t.env(accept(&t, "DV-1", None)))
         .unwrap_or_else(|r| panic!("{}", r.body));
     let plan_id = planned.reply.body["plan_id"].as_str().unwrap().to_string();
     assert_eq!(state_of(&t, "DV-1").0, "waiting", "a plan writes nothing");
@@ -549,8 +560,8 @@ fn only_a_waiting_device_is_accepted_and_nothing_else_about_a_device_changes() {
         assert!(r.status.is_client_error(), "{}", r.body);
     };
     // ready and retired devices
-    refused(accept("DV-2", None));
-    refused(accept("DV-1", None));
+    refused(accept(&t, "DV-2", None));
+    refused(json!([{"op":"accept_device","id":"DV-1","expected_version":"v:2"}]));
     // raw ops: other fields, other states, a batch of two, a void alone
     new_device(&t, "shed", "192.0.2.30", "k-dev-new-3");
     for set in [
@@ -563,10 +574,16 @@ fn only_a_waiting_device_is_accepted_and_nothing_else_about_a_device_changes() {
     }
     refused(json!([{"op":"void","id":"DV-3","expected_version":"v:1"}]));
     // an accept_device with anything extra, or beside another op
-    refused(json!([{"op":"accept_device","id":"DV-3","set":{"notes":"x"}}]));
-    refused(json!([{"op":"accept_device","id":"DV-3"},{"op":"accept_device","id":"DV-3"}]));
+    refused(
+        json!([{"op":"accept_device","id":"DV-3","expected_version":"v:1","set":{"notes":"x"}}]),
+    );
+    refused(
+        json!([{"op":"accept_device","id":"DV-3","expected_version":"v:1"},{"op":"accept_device","id":"DV-3","expected_version":"v:1"}]),
+    );
+    // no version, or the id only
+    refused(json!([{"op":"accept_device","id":"DV-3"}]));
     // a replaced device that is not ready
-    refused(accept("DV-3", Some("DV-1")));
+    refused(accept(&t, "DV-3", Some("DV-1")));
     assert_eq!(state_of(&t, "DV-3").0, "waiting");
 }
 
@@ -576,7 +593,7 @@ fn a_device_changed_after_the_plan_is_a_conflict_and_nothing_is_written() {
     new_device(&t, "bench", "192.0.2.10", "k-dev-new-1");
     let planned = t
         .cmds
-        .owner_plan(&t.stamp(), &t.cred(), t.env(accept("DV-1", None)))
+        .owner_plan(&t.stamp(), &t.cred(), t.env(accept(&t, "DV-1", None)))
         .unwrap_or_else(|r| panic!("{}", r.body));
     let plan_id = planned.reply.body["plan_id"].as_str().unwrap().to_string();
     // the device rewrites itself before Flynn touches the key
@@ -604,13 +621,31 @@ fn the_same_device_set_up_again_is_one_approved_action_over_both_records() {
     // without replaces the same name is a conflict
     let r = t
         .cmds
-        .owner_plan(&t.stamp(), &t.cred(), t.env(accept("DV-2", None)))
+        .owner_plan(&t.stamp(), &t.cred(), t.env(accept(&t, "DV-2", None)))
         .err()
         .expect("refused");
     assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+    // the names agree here, so only the set can be wrong: raw ops that hand over something else
+    let (v1, v2) = (version(&t, "DV-1"), version(&t, "DV-2"));
+    let r = t
+        .cmds
+        .owner_plan(
+            &t.stamp(),
+            &t.cred(),
+            t.env(json!([
+                {"op":"update","id":"DV-1","expected_version":v1,"set":{"state":"ready","addresses":["192.0.2.99"]}},
+                {"op":"void","id":"DV-2","expected_version":v2,"reason":"x"}])),
+        )
+        .err()
+        .expect("refused");
+    assert!(r.body.to_string().contains("own identity"), "{}", r.body);
     let planned = t
         .cmds
-        .owner_plan(&t.stamp(), &t.cred(), t.env(accept("DV-2", Some("DV-1"))))
+        .owner_plan(
+            &t.stamp(),
+            &t.cred(),
+            t.env(accept(&t, "DV-2", Some("DV-1"))),
+        )
         .unwrap_or_else(|r| panic!("{}", r.body));
     let plan_id = planned.reply.body["plan_id"].as_str().unwrap().to_string();
     let proof = t.step_up(&planned.action);
@@ -626,4 +661,100 @@ fn the_same_device_set_up_again_is_one_approved_action_over_both_records() {
         .reader()
         .read(|v, _| v.items[&n].fields["addresses"].clone());
     assert_eq!(addr, json!(["192.0.2.11"]));
+}
+
+#[test]
+fn a_device_that_changed_since_it_was_shown_is_refused_before_any_plan() {
+    let t = rig();
+    new_device(&t, "bench", "192.0.2.10", "k-dev-new-1");
+    as_agent(
+        &t,
+        json!([{"op":"update","id":"DV-1","expected_version":"v:1","set":{"state":"ready"}}]),
+        "k-dev-ready-1",
+    );
+    new_device(&t, "bench", "192.0.2.11", "k-dev-new-2");
+    let shown = accept(&t, "DV-2", Some("DV-1"));
+    for (id, set) in [
+        ("DV-2", json!({"addresses":["192.0.2.66"]})),
+        ("DV-1", json!({"notes":"changed"})),
+    ] {
+        let v = version(&t, id);
+        as_agent(
+            &t,
+            json!([{"op":"update","id":id,"expected_version":v,"set":set}]),
+            &format!("k-dev-change-{id}"),
+        );
+        let r = t
+            .cmds
+            .owner_plan(&t.stamp(), &t.cred(), t.env(shown.clone()))
+            .err()
+            .expect("refused");
+        assert_eq!(r.status, StatusCode::CONFLICT, "{id}: {}", r.body);
+    }
+    assert_eq!(state_of(&t, "DV-2").0, "waiting");
+    // a missing version is not guessed
+    let r = t
+        .cmds
+        .owner_plan(
+            &t.stamp(),
+            &t.cred(),
+            t.env(json!([{"op":"accept_device","id":"DV-2","replaces":"DV-1"}])),
+        )
+        .err()
+        .expect("refused");
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
+}
+
+#[test]
+fn an_id_is_matched_as_an_id_never_as_a_name_and_the_names_must_agree() {
+    let t = rig();
+    new_device(&t, "bench", "192.0.2.10", "k-dev-new-1");
+    as_agent(
+        &t,
+        json!([{"op":"update","id":"DV-1","expected_version":"v:1","set":{"state":"ready"}}]),
+        "k-dev-ready-1",
+    );
+    // a waiting device that is named like the ready one's id
+    new_device(&t, "DV-1", "192.0.2.50", "k-dev-new-2");
+    let r = t
+        .cmds
+        .owner_plan(&t.stamp(), &t.cred(), t.env(accept(&t, "DV-1", None)))
+        .err()
+        .expect("DV-1 is the ready device, not the one named like it");
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
+    // replacing DV-1 by the one named "DV-1": the names differ
+    let r = t
+        .cmds
+        .owner_plan(
+            &t.stamp(),
+            &t.cred(),
+            t.env(accept(&t, "DV-2", Some("DV-1"))),
+        )
+        .err()
+        .expect("refused");
+    assert!(r.status.is_client_error(), "{}", r.body);
+    // a raw two-op replace whose set is not the new record's own identity
+    let (v1, v2) = (version(&t, "DV-1"), version(&t, "DV-2"));
+    let r = t
+        .cmds
+        .owner_plan(
+            &t.stamp(),
+            &t.cred(),
+            t.env(json!([
+                {"op":"update","id":"DV-1","expected_version":v1,"set":{"state":"ready","addresses":["192.0.2.99"]}},
+                {"op":"void","id":"DV-2","expected_version":v2,"reason":"x"}])),
+        )
+        .err()
+        .expect("refused");
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
+    assert!(r.body.to_string().contains("not_permitted"), "{}", r.body);
+    // a plain accept of a device whose name another listed device has
+    new_device(&t, "bench", "192.0.2.12", "k-dev-new-3");
+    let raw = json!([{"op":"update","id":"DV-3","expected_version":version(&t, "DV-3"),"set":{"state":"ready"}}]);
+    let r = t
+        .cmds
+        .owner_plan(&t.stamp(), &t.cred(), t.env(raw))
+        .err()
+        .expect("same name, plain accept refused");
+    assert!(r.body.to_string().contains("same name"), "{}", r.body);
 }

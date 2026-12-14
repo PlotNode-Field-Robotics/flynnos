@@ -14,7 +14,7 @@
 //! | `undo` | `{"op":"undo","receipt":"rc-n"}` (+ `reason`) | undo a change an agent made (the receipt's stamped role is `agent`), inside the usual undo window |
 //! | `add_category` | `{"op":"add_category","code":"home","label":"Home"}` (+ `reason`) | add a top-level ticket category (an area); CLU TK-010 lets only the owner (FT-685) |
 //! | `archive_category` | `{"op":"archive_category","code":"home"}` (+ `reason`) | hide an area, and with it its live sub-categories (TK-014) |
-//! | `accept_device` | `[{"op":"update","id":"DV-n","expected_version":..,"set":{"state":"ready"}}]`, or with a re-set-up device the update of the older record plus a `void` of the new one (FT-746) | accept a device that is `waiting`; the two-record form is still one approved action, and it is the only batch of two a step-up takes |
+//! | `accept_device` | `[{"op":"update","id":"DV-n","expected_version":..,"set":{"state":"ready"}}]`, or with a re-set-up device the update of the older record plus a `void` of the new one (FT-747) | accept a device that is `waiting`; the two-record form is still one approved action, and it is the only batch of two a step-up takes |
 //! | `unarchive_category` | `{"op":"unarchive_category","code":"home"}` (+ `reason`) | show a hidden area again, the area alone (TK-014) |
 //!
 //! The category ops take a top-level code only: a code with a dot
@@ -91,7 +91,7 @@ fn op_target(op: &Value) -> Option<(&'static str, Vec<String>)> {
     Some((op, target))
 }
 
-/// A write that only accepts a waiting device (FT-746), by its shape alone:
+/// A write that only accepts a waiting device (FT-747), by its shape alone:
 /// the id that takes the `waiting` record's place in the ready list, never
 /// more than this. `[update new {state: ready}]` is a plain accept, and
 /// `[update old {state: ready, + the identity fields}, void new]` is the same
@@ -274,11 +274,29 @@ fn refuse_accept(
             "a passkey step-up accepts only a device that is waiting; {new} is not one"
         ));
     };
-    let old = old?;
-    if get(old).filter(|it| state(it) == "ready").is_none() {
+    let Some(old) = old else {
+        // a plain accept: no other device on the list has this name
+        return crate::device_accept::name_taken(view, n).map(|t| {
+            not_permitted(
+                "/ops/0".into(),
+                format!(
+                    "{} has the same name; say it is the same device set up again, or give this one another name first",
+                    flynnos_items::ids::display(t.id)
+                ),
+            )
+        });
+    };
+    let Some(o) = get(old).filter(|it| state(it) == "ready") else {
         return bad(format!(
             "a passkey step-up replaces only a device that is ready; {old} is not one"
         ));
+    };
+    // the same device set up again carries the same name
+    if !crate::device_accept::same_name(
+        o.fields.get("name").and_then(Value::as_str).unwrap_or(""),
+        n.fields.get("name").and_then(Value::as_str).unwrap_or(""),
+    ) {
+        return bad(format!("{old} and {new} do not have the same name"));
     }
     let set = ops[0]["set"].as_object()?;
     let want = crate::device_accept::replaces_set(n);

@@ -1,4 +1,4 @@
-//! Accepting a waiting device (HydraP0id, FT-746): the ops, in one place.
+//! Accepting a waiting device (HydraP0id, FT-747): the ops, in one place.
 //!
 //! A new device asks to join with the state `waiting`; Flynn's yes makes it
 //! `ready`. He says yes in a chat (the MCP `device` tool, `do accept`) or in
@@ -19,6 +19,32 @@ pub const COPIED: [&str; 6] = ["addresses", "host_keys", "login", "system", "por
 
 fn text<'a>(it: &'a ItemState, f: &str) -> &'a str {
     it.fields.get(f).and_then(Value::as_str).unwrap_or("")
+}
+
+/// Does this read as a device id (`DV-3`)? Then it names an id and never a name.
+pub fn looks_like_id(s: &str) -> bool {
+    let s = s.trim();
+    s.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("DV-"))
+        && s.len() > 3
+        && s[3..].bytes().all(|c| c.is_ascii_digit())
+}
+
+/// The same name, in any case and with the edges trimmed: the one rule the
+/// Portal page and the server both use.
+pub fn same_name(a: &str, b: &str) -> bool {
+    !a.trim().is_empty() && a.trim().eq_ignore_ascii_case(b.trim())
+}
+
+/// The device name, trimmed.
+pub fn name_of(it: &ItemState) -> &str {
+    text(it, "name").trim()
+}
+
+/// Is another listed device (any state but retired) called the same as `new`?
+pub fn name_taken<'a>(v: &'a View, new: &ItemState) -> Option<&'a ItemState> {
+    v.items
+        .values()
+        .find(|it| listed(it) && it.id != new.id && same_name(text(it, "name"), text(new, "name")))
 }
 
 /// On the list: not closed, not voided, not retired.
@@ -46,8 +72,13 @@ pub fn accept_ops(
     replaces: Option<&str>,
 ) -> Result<(String, Value), (&'static str, String)> {
     let all: Vec<&ItemState> = v.items.values().filter(|it| listed(it)).collect();
+    // something that reads as an id matches ids only, never a name
     let is = |it: &ItemState, w: &str| {
-        display(it.id).eq_ignore_ascii_case(w) || text(it, "name").eq_ignore_ascii_case(w)
+        if looks_like_id(w) {
+            display(it.id).eq_ignore_ascii_case(w.trim())
+        } else {
+            same_name(text(it, "name"), w)
+        }
     };
     let hits: Vec<&&ItemState> = all
         .iter()
@@ -70,10 +101,7 @@ pub fn accept_ops(
     let ver = |it: &ItemState| flynnos_items::engine::version_token(it.version);
     match replaces {
         None => {
-            if let Some(t) = all
-                .iter()
-                .find(|it| it.id != new.id && is(it, text(new, "name")))
-            {
+            if let Some(t) = name_taken(v, new) {
                 return Err((
                     "conflict",
                     format!(

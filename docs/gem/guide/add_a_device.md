@@ -42,7 +42,7 @@ A new device is `waiting`. Nobody has checked it, so what it says about itself i
 
 You can say yes in two places. Either way it is you who decides.
 
-- **In the Portal.** Open Devices from the side menu, then the waiting device. Check the name and addresses it gave, then press Approve. Your browser asks for your passkey: Touch ID on a Mac, Face ID on an iPhone, the fingerprint on a tablet. One passkey check approves exactly this one device and nothing else. If you cancel, nothing changes and you can try again.
+- **In the Portal.** Open Devices from the side menu, then the waiting device. Check the name, the addresses and the SSH fingerprint it gave (the short `SHA256:` text that `ssh-keygen -l` prints for its key), then press Approve. The page approves exactly the facts it showed: if the device changed in the meantime, nothing is approved, and the page shows the new facts. Your browser asks for your passkey: Touch ID on a Mac, Face ID on an iPhone, the fingerprint on a tablet. One passkey check approves exactly this one device and nothing else. If you cancel, nothing changes and you can try again.
 - **In a chat.** Tell Claude yes to that device. Claude then uses `do` set to `accept` of the `device` tool. Claude must not do this without your word.
 
 After yes, the device is `ready`, and Claude can run commands on it with full admin rights. The Devices page shows whether it is up or off; off is normal for a device that is asleep or switched off.
@@ -51,7 +51,7 @@ After yes, the device is `ready`, and Claude can run commands on it with full ad
 
 When a device is wiped and set up again, it comes back as a new waiting record with the same name. FlynnOS notes this on the new record and will not accept it until you say which it is:
 
-- **It is the device you know, set up again.** In the Portal choose "It is *name*, set up again". The older record keeps its name, notes and history and takes over the new identity and address; the new record is removed from the list. In a chat Claude does this with `replaces`.
+- **It is the device you know, set up again.** In the Portal choose "It is *name*, set up again". The page then shows the old and the new record side by side: address, login, port, system and SSH fingerprint. A different fingerprint is normal after a wipe, because a wiped device makes new keys; if you did not wipe it, it may be another machine pretending to be this one, so do not approve it. The older record keeps its name, notes and history and takes over the new identity and address; the new record is removed from the list. In a chat Claude does this with `replaces`.
 - **It is another device.** Give it another name first (ask Claude in a chat to rename it), then approve it.
 
 ## 6. Taking one off the list

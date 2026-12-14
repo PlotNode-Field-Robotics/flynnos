@@ -10,7 +10,7 @@
 //! the same-origin guard of every write. Only a few actions plan at
 //! all: confirming an asset, undoing an agent's change, adding, hiding or
 //! showing a top-level ticket category (TRON's `step_up::STEP_UP_OPS`), and
-//! accepting a device that waits for Flynn's yes (`accept_device`, FT-746: the
+//! accepting a device that waits for Flynn's yes (`accept_device`, FT-747: the
 //! daemon turns it into TRON's one shared write, and the digest names the new
 //! record and any older one it replaces);
 //! anything else is refused before any challenge is made.
