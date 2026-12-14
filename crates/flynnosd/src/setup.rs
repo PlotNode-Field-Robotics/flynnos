@@ -310,6 +310,27 @@ mod tests {
     }
 
     #[test]
+    fn what_the_setup_line_sends_is_all_the_page_can_show() {
+        // the shapes the script makes: two words from the host key file, a
+        // name up to its limit, the longest job, eight addresses
+        let d = desk("shown");
+        let key =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEes/YKi+hfQyEN1HK0vQtAc8a8kroYoi40mxRvsWM1s";
+        let mut f = form(&"b".repeat(NAME_MAX), key);
+        f.retain(|(k, _)| k != "address");
+        for n in 1..=9 {
+            f.push(("address".into(), format!("192.0.2.{n}")));
+        }
+        f.push(("address".into(), "bench.local".into()));
+        d.join(&f).unwrap();
+        d.tron.reader().read(|v, _| {
+            let it = v.items.values().find(|i| i.kind == DEVICE).unwrap();
+            assert_eq!(it.fields["addresses"].as_array().unwrap().len(), 8);
+            flynnos_tron::device_accept::fully_shown(it).unwrap();
+        });
+    }
+
+    #[test]
     fn strange_signs_are_refused() {
         let d = desk("strange");
         assert!(d.join(&form("a'; reboot; '", "ssh-ed25519 AAAA1")).is_err());

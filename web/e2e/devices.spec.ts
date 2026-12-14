@@ -43,7 +43,7 @@ test('a device that waits stands out, says what to do, and its own words are onl
   await openShell(page, '/devices?d=DV-4');
   const w = page.getByTestId('waiting');
   await expect(w).toContainText('waits for your yes');
-  await expect(w).toContainText('tell Claude yes');
+  await expect(w).toContainText('telling Claude yes in a chat');
   await expect(page.getByTestId('pane')).toContainText('Test <b>rig</b>');
   await expect(page.getByTestId('pane').locator('b')).toHaveCount(0);
 });

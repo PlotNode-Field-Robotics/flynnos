@@ -284,68 +284,9 @@ where
         let bad = |code, m: String| error(code, m, json!({}), &[]);
         let want = args["device"].as_str().unwrap_or("").trim();
         let old = args["replaces"].as_str().map(str::trim);
-        let pick = self.store.read(|v, _| {
-            let all: Vec<&ItemState> = v.items.values().filter(|it| listed(it)).collect();
-            let is = |it: &ItemState, w: &str| {
-                id_str(self, v, it.id).eq_ignore_ascii_case(w)
-                    || text(it, "name").eq_ignore_ascii_case(w)
-            };
-            let hits: Vec<&&ItemState> = all
-                .iter()
-                .filter(|it| is(it, want) && text(it, "state") == "waiting")
-                .collect();
-            let new = match hits[..] {
-                [one] => one,
-                [] => return Err(("not_found", format!("no waiting device {want:?}"))),
-                _ => {
-                    return Err((
-                        "conflict",
-                        format!("{} waiting devices are called that; give the id", hits.len()),
-                    ));
-                }
-            };
-            let id = |it: &ItemState| id_str(self, v, it.id);
-            let ver = |it: &ItemState| crate::core::vtok(it.version);
-            match old {
-                None => {
-                    if let Some(t) = all.iter().find(|it| {
-                        it.id != new.id && is(it, text(new, "name"))
-                    }) {
-                        return Err((
-                            "conflict",
-                            format!(
-                                "{} has the same name. The same device, set up again: accept {} with replaces {}. Another device: rename {} first",
-                                id(t), id(new), id(t), id(new)
-                            ),
-                        ));
-                    }
-                    Ok((
-                        id(new),
-                        json!([{"op": "update", "id": id(new), "expected_version": ver(new),
-                            "set": {"state": "ready"}}]),
-                    ))
-                }
-                Some(o) => {
-                    let Some(o) = all.iter().find(|it| it.id != new.id && is(it, o)) else {
-                        return Err(("not_found", format!("no device {o:?} to replace")));
-                    };
-                    let mut set = json!({"state": "ready"});
-                    for k in ["addresses", "host_keys", "login", "system", "port", "job"] {
-                        if let Some(x) = new.fields.get(k) {
-                            set[k] = x.clone();
-                        }
-                    }
-                    Ok((
-                        id(o),
-                        json!([
-                            {"op": "update", "id": id(o), "expected_version": ver(o), "set": set},
-                            {"op": "void", "id": id(new), "expected_version": ver(new),
-                                "reason": format!("the same device as {}, set up again", id(o))}
-                        ]),
-                    ))
-                }
-            }
-        });
+        let pick = self
+            .store
+            .read(|v, _| flynnos_tron::device_accept::accept_ops(v, want, old));
         let (id, ops) = match pick {
             Ok(p) => p,
             Err((c, m)) => return bad(c, m),

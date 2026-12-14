@@ -88,6 +88,7 @@ pub fn collect() -> Vec<Item> {
     cli(&mut v);
     config(&mut v);
     web_screens(&mut v);
+    guides(&mut v);
     v.sort_by_key(Item::key);
     let mut seen = std::collections::BTreeSet::new();
     for i in &v {
@@ -491,7 +492,7 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
     (
         "devices",
         "/devices",
-        "Devices: your own devices, up or off, how to reach them, notes and the last commands run on them (read only)",
+        "Devices: your own devices, up or off, how to reach them, notes and the last commands run on them; Approve a waiting device with a fresh passkey check",
     ),
     (
         "loops",
@@ -572,6 +573,24 @@ fn web_screens(v: &mut Vec<Item>) {
             *id,
             *what,
             format!("web-screen {id} path={path} what={what}"),
+        ));
+    }
+}
+
+/// Guides that stand alone, each one a page of its own (the owner's yes for
+/// each row is given with its page).
+const GUIDES: &[(&str, &str)] = &[(
+    "add a device",
+    "Adding a device: the setup line, saying yes in the Portal or a chat, setting up again, taking one off",
+)];
+
+fn guides(v: &mut Vec<Item>) {
+    for (id, what) in GUIDES {
+        v.push(Item::new(
+            "guide",
+            *id,
+            *what,
+            format!("guide {id}: {what}"),
         ));
     }
 }

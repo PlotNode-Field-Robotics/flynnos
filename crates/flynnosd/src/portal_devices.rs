@@ -48,6 +48,32 @@ where
     }
 }
 
+use flynnos_tron::device_accept::shown::{self, tame};
+
+/// The fingerprints of a record's host keys, as `ssh-keygen -l` prints them.
+fn prints(it: &ItemState) -> Vec<String> {
+    texts(it, "host_keys")
+        .iter()
+        .filter_map(|k| flynnos_devices::fingerprint::of(k))
+        .collect()
+}
+
+fn addresses(it: &ItemState) -> Vec<String> {
+    texts(it, "addresses")
+        .iter()
+        .take(shown::ADDRESSES)
+        .map(|a| tame(a, shown::ADDRESS, false))
+        .collect()
+}
+
+fn tags(it: &ItemState) -> Vec<String> {
+    texts(it, "tags")
+        .iter()
+        .take(shown::TAGS)
+        .map(|a| tame(a, shown::TAG, false))
+        .collect()
+}
+
 fn text<'a>(it: &'a ItemState, f: &str) -> &'a str {
     it.fields.get(f).and_then(Value::as_str).unwrap_or("")
 }
@@ -99,14 +125,17 @@ where
                 if text(it, "state") != "ready" {
                     // not accepted: anybody on the home network can have written
                     // all of it, so it is only ever under says_about_itself
-                    return json!({"id": id, "state": "waiting",
-                        "says_about_itself": {"name": text(it, "name"),
-                            "job": text(it, "job"), "system": text(it, "system"),
-                            "addresses": texts(it, "addresses"),
-                            "login": text(it, "login"),
+                    return json!({"id": id, "state": "waiting", "asked_ms": it.created.t,
+                        "v": flynnos_items::engine::version_token(it.version),
+                        "says_about_itself": {"name": tame(text(it, "name"), shown::NAME, false),
+                            "job": tame(text(it, "job"), shown::JOB, false),
+                            "system": tame(text(it, "system"), shown::SYSTEM, false),
+                            "addresses": addresses(it),
+                            "login": tame(text(it, "login"), shown::LOGIN, false),
                             "port": it.fields.get("port").and_then(Value::as_u64),
-                            "tags": texts(it, "tags"),
-                            "notes": text(it, "notes")}});
+                            "tags": tags(it),
+                            "host_key_fingerprints": prints(it),
+                            "notes": tame(text(it, "notes"), shown::NOTES, true)}});
                 }
                 let jobs: Vec<Value> = jobs_of
                     .remove(&id)
@@ -123,12 +152,17 @@ where
                 let fresh = seen.as_ref().filter(|s| now - s.at_ms <= stale_ms);
                 json!({
                     "id": id, "state": "ready",
-                    "name": text(it, "name"), "job": text(it, "job"),
-                    "system": text(it, "system"), "notes": mask(text(it, "notes")),
-                    "addresses": texts(it, "addresses"),
+                    "v": flynnos_items::engine::version_token(it.version),
+                    "host_key_fingerprints": prints(it),
+                    "name": tame(text(it, "name"), shown::NAME, false),
+                    "job": tame(text(it, "job"), shown::JOB, false),
+                    "system": tame(text(it, "system"), shown::SYSTEM, false),
+                    "notes": tame(&mask(text(it, "notes")), shown::NOTES, true),
+                    "addresses": addresses(it),
                     "port": it.fields.get("port").and_then(Value::as_u64).unwrap_or(22),
-                    "login": match text(it, "login") { "" => "claude", l => l },
-                    "tags": texts(it, "tags"),
+                    "login": match tame(text(it, "login"), shown::LOGIN, false) {
+                        l if l.is_empty() => "claude".to_owned(), l => l },
+                    "tags": tags(it),
                     "up": fresh.map(|s| s.up),
                     "checked_ms": seen.as_ref().map(|s| s.at_ms),
                     "last_used_ms": jobs.first().map(|j| j["at_ms"].clone()),
@@ -137,5 +171,18 @@ where
             })
             .collect();
         json!({"at_ms": now, "reach": self.reach.is_some(), "devices": devices})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tame;
+
+    #[test]
+    fn what_a_device_wrote_has_no_control_or_direction_characters_and_is_cut() {
+        assert_eq!(tame("ben\u{202E}ch\u{0007}\u{200B}", 10, false), "bench");
+        assert_eq!(tame("a\nb", 10, false), "ab");
+        assert_eq!(tame("a\nb", 10, true), "a\nb");
+        assert_eq!(tame("abcdef", 3, false), "abc");
     }
 }
