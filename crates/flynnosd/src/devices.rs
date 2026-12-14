@@ -273,6 +273,13 @@ pub fn open_reach(data: &Path) -> Option<Arc<flynnos_devices::reach::Reach>> {
         .ok()
 }
 
+/// Home Assistant's key for the `home_assistant` tool (FT-67): a file that
+/// holds only a long-lived token of an administrator there, owned by the
+/// service user and closed to everyone else. It is read at each call.
+pub fn ha_key(data: &Path) -> PathBuf {
+    secret_paths(data).root.join("ha-token")
+}
+
 /// [`build`], with the running service's health for `arcade.deploy.status`.
 pub fn build_with(
     config: &Config,

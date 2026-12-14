@@ -27,6 +27,7 @@ pub mod gem;
 pub mod gem_marks;
 pub mod gem_pages;
 pub mod gem_search;
+mod ha;
 pub mod hub;
 pub mod keyid;
 pub mod loads;

@@ -247,5 +247,19 @@ pub fn catalog() -> Vec<ToolDef> {
             }), vec!["device","to","path","why"]),
             read_only: false, destructive: true, idempotent: false, write: true, always_load: false,
         },
+        ToolDef {
+            name: "home_assistant",
+            title: "Home Assistant",
+            description: "Everything in Flynn's Home Assistant: lights, switches, sensors, history, automations, scripts, scenes, dashboards, areas, integrations, apps, backups, logs. FlynnOS logs in. do tools: its own tools, by name (one name: its arguments). do tool: run one. do ws: any WebSocket command, like lovelace/config/save, trace/list, supervisor/api. do rest: \"GET /api/states\", or save an automation: \"POST /api/config/automation/config/<id>\". Example: {\"do\":\"ws\",\"name\":\"call_service\",\"args\":{\"domain\":\"light\",\"service\":\"turn_on\",\"target\":{\"entity_id\":\"light.porch\"}},\"why\":\"Flynn asked\"}. Saving replaces the whole thing: read first. Ask Flynn before changing solar or battery settings, restarting or deleting.".into(),
+            schema: obj(json!({
+                "do":{"enum":["tools","tool","ws","rest"]},
+                "name":{"type":"string","maxLength":2000},
+                "args":{"type":"object"},
+                "why":{"type":"string","maxLength":200,"description":"Needed for changes."},
+                "match":{"type":"string","maxLength":120,"description":"Keep only list entries holding this text."},
+                "max_bytes":{"type":"integer"}
+            }), vec!["do"]),
+            read_only: false, destructive: true, idempotent: false, write: true, always_load: true,
+        },
     ]
 }

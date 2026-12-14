@@ -572,8 +572,8 @@ impl Token {
     pub fn new(s: impl Into<String>) -> Token {
         Token(s.into())
     }
-    /// The one place the value comes out: the auth message.
-    pub(crate) fn expose(&self) -> &str {
+    /// The one place the value comes out: the login of a connection.
+    pub fn expose(&self) -> &str {
         &self.0
     }
 }

@@ -87,7 +87,7 @@ impl<S: disc::Store> Tron<S>
 where
     S::Error: std::fmt::Debug,
 {
-    fn note_device(&self, who: &Principal, rec: DeviceActionRec) -> Result<u64, String> {
+    pub(super) fn note_device(&self, who: &Principal, rec: DeviceActionRec) -> Result<u64, String> {
         let phase = rec.phase.clone();
         let role = who.role().as_str();
         self.writer

@@ -73,6 +73,14 @@ pub fn ready_machines(v: &View) -> Vec<Machine> {
         .collect()
 }
 
+/// What device `id` (`DV-6`) runs, in its record's words.
+pub(crate) fn system_of<'a>(v: &'a View, id: &str) -> &'a str {
+    v.items
+        .values()
+        .find(|it| listed(it) && flynnos_items::ids::display(it.id) == id)
+        .map_or("", |it| text(it, "system"))
+}
+
 fn code_for(t: Trouble) -> (&'static str, &'static str) {
     match t {
         Trouble::Off => ("unavailable", "device_off"),

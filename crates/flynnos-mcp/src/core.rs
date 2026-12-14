@@ -141,6 +141,9 @@ pub struct Core<S: disc::Store> {
     /// Reaches devices over SSH for the `device` tool (HydraP0id, F-084).
     /// `None` where no service holds the key.
     pub reach: Option<Arc<flynnos_devices::reach::Reach>>,
+    /// The file with Home Assistant's key, for the `home_assistant` tool
+    /// (FT-67). `None` where no service holds it.
+    pub ha_key: Option<Arc<std::path::Path>>,
     /// The blob store and upload roots (`upload`, WP-8a). `None`: this
     /// server has no blob store and `upload` is `not_supported`.
     pub uploads: Option<Arc<crate::blobs::Uploads>>,
@@ -282,6 +285,7 @@ where
             devices: None,
             up: None,
             reach: None,
+            ha_key: None,
             uploads: None,
             viewer: None,
             previews: None,
@@ -314,6 +318,7 @@ where
             devices: self.devices.clone(),
             up: self.up.clone(),
             reach: self.reach.clone(),
+            ha_key: self.ha_key.clone(),
             uploads: self.uploads.clone(),
             viewer: self.viewer.clone(),
             previews: self.previews.clone(),
@@ -428,6 +433,13 @@ where
     /// Let the `device` tool reach devices.
     pub fn with_reach(mut self, reach: Option<Arc<flynnos_devices::reach::Reach>>) -> Self {
         self.reach = reach;
+        self
+    }
+
+    /// Let the `home_assistant` tool reach Home Assistant with the key in
+    /// this file.
+    pub fn with_ha_key(mut self, file: std::path::PathBuf) -> Self {
+        self.ha_key = Some(file.into());
         self
     }
 
@@ -590,6 +602,7 @@ where
             "upload" => self.upload(&args, who),
             "device" => self.device(&args, who),
             "device_copy" => self.device_copy(&args, who),
+            "home_assistant" => self.home_assistant(&args, who),
             _ => error("internal_error", "tool has no handler", json!({}), &[]),
         };
         if let Some(a) = &self.door_allow {

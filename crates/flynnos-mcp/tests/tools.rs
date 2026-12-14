@@ -154,7 +154,8 @@ fn catalog_is_strict_honest_and_deterministic() {
             "comment",
             "upload",
             "device",
-            "device_copy"
+            "device_copy",
+            "home_assistant"
         ]
     );
     for d in &t.core.catalog {

@@ -1,0 +1,644 @@
+//! The connection to Home Assistant, and what its answers look like.
+
+use crate::http;
+use flynnos_ha_read::config::{Token, read_token};
+use serde_json::{Map, Value, json};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::Path;
+use std::time::{Duration, Instant};
+use tungstenite::protocol::WebSocketConfig;
+use tungstenite::{Error as WsError, HandshakeError, Message, WebSocket};
+
+/// Home Assistant OS on a Yellow serves on 80, most others on 8123.
+const PORTS: [u16; 2] = [80, 8123];
+const CONNECT: Duration = Duration::from_secs(3);
+const MAX_MESSAGE: usize = 16 << 20;
+/// How long the events of a command that sends some are collected.
+const EVENTS_FOR: Duration = Duration::from_secs(3);
+const EVENTS_MAX: usize = 100;
+
+/// Why there is no answer. `sent`: the request had left, so a change may
+/// have been made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Failed {
+    pub message: String,
+    pub sent: bool,
+}
+
+fn early(m: impl Into<String>) -> Failed {
+    Failed {
+        message: m.into(),
+        sent: false,
+    }
+}
+
+fn late(m: impl Into<String>) -> Failed {
+    Failed {
+        message: m.into(),
+        sent: true,
+    }
+}
+
+/// Home Assistant at one address, with the key.
+#[derive(Debug)]
+pub struct Ha {
+    host: String,
+    port: u16,
+    token: Token,
+    limit: Duration,
+}
+
+impl Ha {
+    /// The first of `addresses` that answers. The key is read fresh from its
+    /// file, so a new one counts at once.
+    pub fn open(addresses: &[String], key: &Path, limit: Duration) -> Result<Ha, Failed> {
+        Ha::open_on(addresses, &PORTS, key, limit)
+    }
+
+    pub fn open_on(
+        addresses: &[String],
+        ports: &[u16],
+        key: &Path,
+        limit: Duration,
+    ) -> Result<Ha, Failed> {
+        let token = read_token(key).map_err(early)?;
+        for host in addresses {
+            for &port in ports {
+                if connect(host, port).is_ok() {
+                    return Ok(Ha {
+                        host: host.clone(),
+                        port,
+                        token,
+                        limit,
+                    });
+                }
+            }
+        }
+        Err(early(
+            "Home Assistant does not answer: it is off, restarting or has a new address",
+        ))
+    }
+
+    /// The key, for the masker only.
+    pub fn key(&self) -> &str {
+        self.token.expose()
+    }
+
+    fn at(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+
+    fn send(
+        &self,
+        method: &str,
+        path: &str,
+        more: &[(&str, &str)],
+        body: Option<&Value>,
+    ) -> Result<http::Answer, Failed> {
+        let s = connect(&self.host, self.port).map_err(early)?;
+        let auth = format!("Bearer {}", self.token.expose());
+        let mut headers = vec![("Authorization", auth.as_str())];
+        headers.extend_from_slice(more);
+        http::send(s, &self.at(), method, path, &headers, body, self.limit).map_err(late)
+    }
+
+    /// One REST request; `path` starts with `/api/`.
+    pub fn rest(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, Failed> {
+        let a = self.send(method, path, &[("Accept", "application/json")], body)?;
+        let text = String::from_utf8(a.body).map_err(|e| {
+            late(format!(
+                "the answer is not text ({} bytes)",
+                e.as_bytes().len()
+            ))
+        })?;
+        if !(200..300).contains(&a.status) {
+            return Err(refused(a.status, &text));
+        }
+        Ok(serde_json::from_str(&text).unwrap_or(Value::String(text)))
+    }
+
+    /// One request to Home Assistant's own MCP server: its `result`.
+    pub fn mcp(&self, method: &str, params: Value) -> Result<Value, Failed> {
+        let accept = ("Accept", "application/json, text/event-stream");
+        let hello = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "FlynnOS", "version": env!("CARGO_PKG_VERSION")}}});
+        // nothing was asked for yet, so nothing can have been changed
+        let no = |f: Failed| early(f.message);
+        let a = self
+            .send("POST", "/api/mcp", &[accept], Some(&hello))
+            .map_err(no)?;
+        rpc(&a, 1).map_err(no)?;
+        let mut headers = vec![accept, ("MCP-Protocol-Version", "2025-06-18")];
+        let session = a.header("mcp-session-id").map(str::to_owned);
+        if let Some(s) = &session {
+            headers.push(("Mcp-Session-Id", s));
+            let ready = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+            self.send("POST", "/api/mcp", &headers, Some(&ready))
+                .map_err(no)?;
+        }
+        let ask = json!({"jsonrpc": "2.0", "id": 2, "method": method, "params": params});
+        rpc(&self.send("POST", "/api/mcp", &headers, Some(&ask))?, 2)
+    }
+
+    /// One WebSocket command: its result, or `{result, events}` for one that
+    /// answers with events.
+    pub fn ws(&self, kind: &str, args: &Map<String, Value>) -> Result<Value, Failed> {
+        let until = Instant::now() + self.limit;
+        let stream = connect(&self.host, self.port).map_err(early)?;
+        stream
+            .set_write_timeout(Some(self.limit))
+            .and_then(|()| stream.set_read_timeout(Some(self.limit)))
+            .map_err(|e| early(format!("socket: {}", e.kind())))?;
+        let cfg = WebSocketConfig::default()
+            .max_message_size(Some(MAX_MESSAGE))
+            .max_frame_size(Some(MAX_MESSAGE));
+        let url = format!("ws://{}/api/websocket", self.at());
+        let (mut ws, _) = tungstenite::client::client_with_config(url.as_str(), stream, Some(cfg))
+            .map_err(|e| {
+                early(match e {
+                    HandshakeError::Interrupted(_) => "the connection took too long".into(),
+                    HandshakeError::Failure(e) => why(&e),
+                })
+            })?;
+        hear(&mut ws, until).map_err(early)?;
+        say(
+            &mut ws,
+            &json!({"type": "auth", "access_token": self.token.expose()}),
+        )
+        .map_err(early)?;
+        if hear(&mut ws, until).map_err(early)?["type"] != "auth_ok" {
+            return Err(early("Home Assistant refused the key"));
+        }
+        let mut ask = args.clone();
+        ask.insert("id".into(), json!(1));
+        ask.insert("type".into(), json!(kind));
+        say(&mut ws, &Value::Object(ask)).map_err(late)?;
+        let result = loop {
+            let m = hear(&mut ws, until).map_err(late)?;
+            if m["id"] == 1 && m["type"] == "result" {
+                if m["success"] == true {
+                    break m["result"].clone();
+                }
+                return Err(early(format!(
+                    "Home Assistant said no: {} ({})",
+                    m["error"]["message"].as_str().unwrap_or("no reason given"),
+                    m["error"]["code"].as_str().unwrap_or("?"),
+                )));
+            }
+        };
+        let mut out = result;
+        if sends_events(kind) {
+            let stop = until.min(Instant::now() + EVENTS_FOR);
+            let mut events = Vec::new();
+            while events.len() < EVENTS_MAX {
+                match hear(&mut ws, stop) {
+                    Ok(m) if m["type"] == "event" => events.push(m["event"].clone()),
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+                if kind == "render_template" {
+                    break;
+                }
+            }
+            out = json!({"result": out, "events": events});
+        }
+        let _ = ws.close(None);
+        Ok(out)
+    }
+}
+
+/// Commands whose answer comes as events after an empty result.
+fn sends_events(kind: &str) -> bool {
+    kind.contains("subscribe")
+        || kind.ends_with("stream")
+        || matches!(kind, "render_template" | "system_health/info")
+}
+
+fn refused(status: u16, text: &str) -> Failed {
+    let said = serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|v| v["message"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| text.to_owned());
+    let said: String = said.chars().take(500).collect();
+    let m = match status {
+        401 => "Home Assistant refused the key".to_owned(),
+        _ => format!("Home Assistant answered {status}: {said}"),
+    };
+    // 5xx: it broke half way, so something may have changed
+    Failed {
+        message: m,
+        sent: status >= 500,
+    }
+}
+
+/// The `result` of JSON-RPC answer `id`, plain or as an event stream.
+fn rpc(a: &http::Answer, id: u64) -> Result<Value, Failed> {
+    let text = String::from_utf8_lossy(&a.body);
+    if !(200..300).contains(&a.status) {
+        return Err(refused(a.status, &text));
+    }
+    let found = serde_json::from_str::<Value>(&text).ok().or_else(|| {
+        text.lines()
+            .filter_map(|l| l.strip_prefix("data:"))
+            .filter_map(|d| serde_json::from_str::<Value>(d.trim()).ok())
+            .find(|m| m["id"] == id)
+    });
+    let Some(m) = found else {
+        return Err(late("Home Assistant's MCP server gave no readable answer"));
+    };
+    if let Some(e) = m.get("error") {
+        return Err(early(format!(
+            "Home Assistant said no: {}",
+            e["message"].as_str().unwrap_or("no reason given")
+        )));
+    }
+    Ok(m["result"].clone())
+}
+
+fn connect(host: &str, port: u16) -> Result<TcpStream, String> {
+    let all = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("no address for {host}: {}", e.kind()))?;
+    let mut last = format!("no address for {host}");
+    for a in all {
+        match TcpStream::connect_timeout(&a, CONNECT) {
+            Ok(s) => return Ok(s),
+            Err(e) => last = format!("Home Assistant does not answer: {}", e.kind()),
+        }
+    }
+    Err(last)
+}
+
+fn why(e: &WsError) -> String {
+    match e {
+        WsError::Io(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            "no answer in time".into()
+        }
+        WsError::Io(e) => format!("the connection broke: {}", e.kind()),
+        WsError::Capacity(_) => "the answer is too big; ask for less".into(),
+        WsError::Http(r) => format!("Home Assistant answered {}", r.status().as_u16()),
+        _ => "the connection was closed".into(),
+    }
+}
+
+fn say(ws: &mut WebSocket<TcpStream>, v: &Value) -> Result<(), String> {
+    ws.send(Message::text(v.to_string())).map_err(|e| why(&e))
+}
+
+/// The next JSON message before `until`.
+fn hear(ws: &mut WebSocket<TcpStream>, until: Instant) -> Result<Value, String> {
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("no answer in time".into());
+        }
+        ws.get_ref()
+            .set_read_timeout(Some(left))
+            .map_err(|e| format!("socket: {}", e.kind()))?;
+        match ws.read() {
+            Ok(Message::Text(t)) => {
+                return serde_json::from_str(t.as_str())
+                    .map_err(|_| "the answer is not JSON".into());
+            }
+            Ok(Message::Close(_)) => return Err("Home Assistant closed the connection".into()),
+            Ok(_) => {}
+            Err(e) => return Err(why(&e)),
+        }
+    }
+}
+
+/// Does this MCP tool only read? Its own word for it, else its name.
+pub fn is_read_tool(tool: &Value) -> bool {
+    tool["annotations"]["readOnlyHint"]
+        .as_bool()
+        .unwrap_or_else(|| {
+            let name = tool["name"].as_str().unwrap_or("");
+            reading_word(name.rsplit("__").next().unwrap_or(name))
+        })
+}
+
+fn reading_word(w: &str) -> bool {
+    let w = w.to_ascii_lowercase();
+    ["get", "list", "search", "render", "subscribe", "info"]
+        .iter()
+        .any(|p| w.starts_with(p))
+}
+
+/// Does this WebSocket command only read? Unknown ones count as changes.
+pub fn is_read_ws(kind: &str, args: &Map<String, Value>) -> bool {
+    if kind == "supervisor/api" {
+        return args
+            .get("method")
+            .and_then(Value::as_str)
+            .is_none_or(|m| m.eq_ignore_ascii_case("get"));
+    }
+    matches!(
+        kind,
+        "ping"
+            | "validate_config"
+            | "extract_from_target"
+            | "search/related"
+            | "lovelace/config"
+            | "lovelace/resources"
+            | "entity/source"
+            | "recorder/statistics_during_period"
+            | "history/history_during_period"
+            | "history/stream"
+            | "logbook/event_stream"
+    ) || reading_word(kind.rsplit('/').next().unwrap_or(kind))
+}
+
+/// Does this REST request only read?
+pub fn is_read_rest(method: &str, path: &str) -> bool {
+    method == "GET" || matches!(path, "/api/template" | "/api/config/core/check_config")
+}
+
+/// An answer made ready to hand on: values under names like `password` are
+/// hidden, and with `only`, lists keep the entries that hold that text.
+pub fn tidy(v: Value, only: Option<&str>) -> Value {
+    let v = match only.map(str::to_lowercase) {
+        Some(o) if !o.is_empty() => pick(v, &o),
+        _ => v,
+    };
+    hide(v)
+}
+
+fn has(v: &Value, o: &str) -> bool {
+    match v {
+        Value::String(s) => s.to_lowercase().contains(o),
+        Value::Array(a) => a.iter().any(|x| has(x, o)),
+        Value::Object(m) => m
+            .iter()
+            .any(|(k, x)| k.to_lowercase().contains(o) || has(x, o)),
+        other => other.to_string().contains(o),
+    }
+}
+
+fn pick(v: Value, o: &str) -> Value {
+    match v {
+        Value::Array(a) => Value::Array(a.into_iter().filter(|x| has(x, o)).collect()),
+        // `{"result": [..]}`, or a table by name as get_services gives
+        Value::Object(m) => Value::Object(
+            m.into_iter()
+                .filter_map(|(k, x)| {
+                    if k.to_lowercase().contains(o) {
+                        return Some((k, x));
+                    }
+                    has(&x, o).then(|| (k, if x.is_array() { pick(x, o) } else { x }))
+                })
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+fn hide(v: Value) -> Value {
+    match v {
+        Value::Array(a) => Value::Array(a.into_iter().map(hide).collect()),
+        Value::Object(m) => Value::Object(
+            m.into_iter()
+                .map(|(k, x)| {
+                    let low = k.to_ascii_lowercase();
+                    let secret = ["password", "passwd", "secret", "token", "api_key", "psk"]
+                        .iter()
+                        .any(|s| low.contains(s));
+                    match x {
+                        Value::String(s) if secret && !s.is_empty() => {
+                            (k, Value::String(HIDDEN.into()))
+                        }
+                        x => (k, hide(x)),
+                    }
+                })
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// What a hidden value becomes (the masker's word too).
+const HIDDEN: &str = "[masked]";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    const KEY: &str = "synthetic-key-for-tests";
+
+    fn key_file(name: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = std::env::temp_dir().join(format!("ha-{name}-{}", std::process::id()));
+        std::fs::write(&p, KEY).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        p
+    }
+
+    /// A Home Assistant that gives each HTTP request the next answer and
+    /// sends back what it was asked.
+    fn fake(answers: Vec<&'static str>) -> (u16, std::thread::JoinHandle<Vec<String>>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let h = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            let mut answers = answers.into_iter();
+            let mut next = answers.next();
+            while let Some(a) = next {
+                let (mut s, _) = l.accept().unwrap();
+                let mut got = Vec::new();
+                let mut b = [0u8; 4096];
+                loop {
+                    let n = s.read(&mut b).unwrap();
+                    got.extend_from_slice(&b[..n]);
+                    let t = String::from_utf8_lossy(&got).into_owned();
+                    let whole = t.split_once("\r\n\r\n").is_some_and(|(h, body)| {
+                        h.lines()
+                            .find_map(|l| l.strip_prefix("Content-Length: "))
+                            .is_none_or(|n| body.len() >= n.parse().unwrap())
+                    });
+                    if n == 0 || whole {
+                        break;
+                    }
+                }
+                // `open` only looks whether somebody answers
+                if got.is_empty() {
+                    continue;
+                }
+                asked.push(String::from_utf8(got).unwrap());
+                s.write_all(a.as_bytes()).unwrap();
+                next = answers.next();
+            }
+            asked
+        });
+        (port, h)
+    }
+
+    fn open(port: u16, name: &str) -> Ha {
+        Ha::open_on(
+            &["127.0.0.1".into()],
+            &[port],
+            &key_file(name),
+            Duration::from_secs(5),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn rest_sends_the_key_and_reads_the_answer() {
+        let (port, h) = fake(vec![
+            "HTTP/1.1 200 OK\r\n\r\n{\"result\":\"ok\"}",
+            "HTTP/1.1 400 Bad Request\r\n\r\n{\"message\":\"no such action\"}",
+            "HTTP/1.1 500 Oops\r\n\r\nbroken",
+        ]);
+        let ha = open(port, "rest");
+        let body = json!({"alias": "test"});
+        let p = "/api/config/automation/config/1";
+        assert_eq!(ha.rest("POST", p, Some(&body)), Ok(json!({"result": "ok"})));
+        let f = ha.rest("GET", "/api/x", None).unwrap_err();
+        assert!(f.message.contains("no such action") && !f.sent, "{f:?}");
+        assert!(ha.rest("POST", p, Some(&body)).unwrap_err().sent);
+        let asked = h.join().unwrap();
+        assert!(asked[0].starts_with("POST /api/config/automation/config/1 HTTP/1.1"));
+        assert!(asked[0].contains(&format!("Authorization: Bearer {KEY}")));
+        assert!(asked[0].ends_with(r#"{"alias":"test"}"#));
+        assert!(!format!("{ha:?}").contains(KEY));
+    }
+
+    #[test]
+    fn mcp_says_hello_keeps_the_session_and_reads_both_answer_forms() {
+        let (port, h) = fake(vec![
+            "HTTP/1.1 200 OK\r\nMcp-Session-Id: s1\r\n\r\n{\"id\":1,\"result\":{}}",
+            "HTTP/1.1 202 Accepted\r\n\r\n",
+            "HTTP/1.1 200 OK\r\n\r\nevent: message\r\ndata: {\"id\":2,\"result\":{\"tools\":[]}}\r\n\r\n",
+            "HTTP/1.1 200 OK\r\n\r\n{\"id\":1,\"result\":{}}",
+            "HTTP/1.1 200 OK\r\n\r\n{\"id\":2,\"error\":{\"message\":\"unknown tool\"}}",
+        ]);
+        let ha = open(port, "mcp");
+        assert_eq!(ha.mcp("tools/list", json!({})), Ok(json!({"tools": []})));
+        let f = ha.mcp("tools/call", json!({"name": "x"})).unwrap_err();
+        assert!(f.message.contains("unknown tool"), "{f:?}");
+        let asked = h.join().unwrap();
+        assert!(asked[2].contains("Mcp-Session-Id: s1"));
+        assert!(asked[2].contains("tools/list"));
+    }
+
+    #[test]
+    fn ws_logs_in_asks_once_and_collects_events() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let h = std::thread::spawn(move || {
+            drop(l.accept().unwrap());
+            let mut asked = Vec::new();
+            for _ in 0..2 {
+                let mut ws = tungstenite::accept(l.accept().unwrap().0).unwrap();
+                let tell = |ws: &mut WebSocket<TcpStream>, v: Value| {
+                    ws.send(Message::text(v.to_string())).unwrap();
+                };
+                tell(&mut ws, json!({"type": "auth_required"}));
+                assert!(ws.read().unwrap().to_string().contains(KEY));
+                tell(&mut ws, json!({"type": "auth_ok"}));
+                let m: Value = serde_json::from_str(&ws.read().unwrap().to_string()).unwrap();
+                if m["type"] == "render_template" {
+                    tell(
+                        &mut ws,
+                        json!({"id": 1, "type": "result", "success": true, "result": null}),
+                    );
+                    tell(
+                        &mut ws,
+                        json!({"id": 1, "type": "event", "event": {"result": "on"}}),
+                    );
+                } else {
+                    tell(
+                        &mut ws,
+                        json!({"id": 1, "type": "result", "success": false,
+                        "error": {"code": "unknown_command", "message": "Unknown command."}}),
+                    );
+                }
+                asked.push(m);
+                let _ = ws.read();
+            }
+            asked
+        });
+        let ha = open(port, "ws");
+        let args = json!({"template": "{{ 1 }}", "id": 9});
+        let got = ha.ws("render_template", args.as_object().unwrap()).unwrap();
+        assert_eq!(got["events"][0]["result"], "on");
+        let f = ha.ws("nope", &Map::new()).unwrap_err();
+        assert!(f.message.contains("Unknown command") && !f.sent, "{f:?}");
+        let asked = h.join().unwrap();
+        assert_eq!(
+            asked[0],
+            json!({"id": 1, "type": "render_template", "template": "{{ 1 }}"})
+        );
+    }
+
+    #[test]
+    fn nobody_there_and_no_key_are_said_plainly() {
+        let p = key_file("none");
+        let free = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let to = ["127.0.0.1".to_owned()];
+        let f = Ha::open_on(&to, &[free], &p, CONNECT).unwrap_err();
+        assert!(f.message.contains("does not answer") && !f.sent);
+        let f = Ha::open_on(&to, &[free], Path::new("/no/such/key"), CONNECT).unwrap_err();
+        assert!(f.message.contains("/no/such/key"), "{f:?}");
+    }
+
+    #[test]
+    fn reads_and_changes_are_told_apart() {
+        let none = Map::new();
+        for k in [
+            "get_states",
+            "config/area_registry/list",
+            "lovelace/config",
+            "backup/info",
+            "supervisor/api",
+            "search/related",
+        ] {
+            assert!(is_read_ws(k, &none), "{k}");
+        }
+        for k in [
+            "call_service",
+            "lovelace/config/save",
+            "backup/generate",
+            "new/thing",
+        ] {
+            assert!(!is_read_ws(k, &none), "{k}");
+        }
+        let post = json!({"method": "post"});
+        assert!(!is_read_ws("supervisor/api", post.as_object().unwrap()));
+        assert!(is_read_rest("GET", "/api/states") && !is_read_rest("DELETE", "/api/states/x"));
+        assert!(is_read_tool(&json!({"name": "history__get_history"})));
+        assert!(!is_read_tool(&json!({"name": "config__create_area"})));
+        assert!(!is_read_tool(
+            &json!({"name": "a__get_x", "annotations": {"readOnlyHint": false}})
+        ));
+    }
+
+    #[test]
+    fn answers_are_filtered_and_secrets_hidden() {
+        let v = json!([{"entity_id": "light.porch"}, {"entity_id": "light.shed", "n": 1}]);
+        assert_eq!(
+            tidy(v, Some("SHED")),
+            json!([{"entity_id": "light.shed", "n": 1}])
+        );
+        let v = json!({"options": {"mqtt_password": "abc", "port": 1883, "token": ""}});
+        assert_eq!(
+            tidy(v, None),
+            json!({"options": {"mqtt_password": "[masked]", "port": 1883, "token": ""}})
+        );
+    }
+}
