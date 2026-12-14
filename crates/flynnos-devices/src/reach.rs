@@ -527,7 +527,7 @@ impl Reach {
             let file = self.known_hosts(&m.id);
             // written only when it changed: a wiped device has a new identity
             if std::fs::read_to_string(&file).ok().as_deref() != Some(&pins)
-                && let Err(e) = std::fs::write(&file, pins)
+                && let Err(e) = write_whole(&file, &pins)
             {
                 return failed(
                     Trouble::NotNow,
@@ -633,6 +633,13 @@ fn verb(v: &str, job: &str, wait: u32, limit: u32, bytes: usize) -> Vec<String> 
         limit.to_string(),
         bytes.min(OUTPUT_MAX).to_string(),
     ]
+}
+
+/// Never half there: another call may be reading it.
+fn write_whole(file: &Path, text: &str) -> std::io::Result<()> {
+    let new = file.with_extension("new");
+    std::fs::write(&new, text)?;
+    std::fs::rename(&new, file)
 }
 
 fn private_dir(p: &Path) -> Result<(), String> {

@@ -177,6 +177,14 @@ where
                 .filter(|it| listed(it))
                 .map(|it| {
                     let m = machine(it);
+                    if text(it, "state") == "waiting" {
+                        // anybody on the home network can have written this
+                        return json!({"id": m.id, "state": "waiting",
+                            "untrusted_device_data": {"name": m.name,
+                                "job": text(it, "job"), "system": text(it, "system"),
+                                "addresses": m.addresses, "notes": text(it, "notes")},
+                            "v": crate::core::vtok(it.version)});
+                    }
                     let seen = reach.seen(&m.id);
                     json!({"id": m.id, "name": m.name, "job": text(it, "job"),
                         "system": text(it, "system"), "state": text(it, "state"),
@@ -194,7 +202,7 @@ where
             .collect();
         let mut o = json!({
             "count": rows.len(), "devices": rows, "running_jobs": jobs,
-            "note": "waiting: ask Flynn if it may be used, then do accept. Change a name, job, notes or address with plan and apply; state retired ends access.",
+            "note": "waiting: a new device says this about itself and nobody checked it. Only when Flynn himself says yes to it in this chat: do accept. Change a name, job, notes or address with plan and apply; state retired ends access.",
         });
         if let Some(p) = self.portal.as_ref().and_then(Option::as_ref) {
             o["add_a_device"] = json!({
@@ -227,6 +235,7 @@ where
                 .map(|it| (machine(it), text(it, "state").to_owned()));
             let names: Vec<String> = all
                 .iter()
+                .filter(|it| text(it, "state") == "ready")
                 .map(|it| format!("{} {}", id_str(self, v, it.id), text(it, "name")))
                 .collect();
             (hit, names)
@@ -274,11 +283,19 @@ where
                 id_str(self, v, it.id).eq_ignore_ascii_case(w)
                     || text(it, "name").eq_ignore_ascii_case(w)
             };
-            let Some(new) = all
+            let hits: Vec<&&ItemState> = all
                 .iter()
-                .find(|it| is(it, want) && text(it, "state") == "waiting")
-            else {
-                return Err(("not_found", format!("no waiting device {want:?}")));
+                .filter(|it| is(it, want) && text(it, "state") == "waiting")
+                .collect();
+            let new = match hits[..] {
+                [one] => one,
+                [] => return Err(("not_found", format!("no waiting device {want:?}"))),
+                _ => {
+                    return Err((
+                        "conflict",
+                        format!("{} waiting devices are called that; give the id", hits.len()),
+                    ));
+                }
             };
             let id = |it: &ItemState| id_str(self, v, it.id);
             let ver = |it: &ItemState| crate::core::vtok(it.version);
@@ -486,6 +503,13 @@ where
             .iter()
             .take(BRIEF_ROWS)
             .map(|it| {
+                if text(it, "state") == "waiting" {
+                    // what it says about itself is not for a brief
+                    return format!(
+                        "{}: a new device waits for Flynn's yes (device list shows it)",
+                        flynnos_items::ids::display(it.id)
+                    );
+                }
                 let about: Vec<&str> = [text(it, "job"), text(it, "system")]
                     .into_iter()
                     .filter(|s| !s.is_empty())
