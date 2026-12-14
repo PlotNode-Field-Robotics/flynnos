@@ -4,7 +4,7 @@
 //! type and a tight CSP, and the page loads nothing from outside and never
 //! uses innerHTML. Synthetic data only.
 
-use flynnos_mcp::apps::cockpit_uri;
+use flynnos_mcp::apps::{cockpit_uri, is_cockpit};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -284,6 +284,11 @@ fn the_resource_is_listed_and_read_with_the_app_mime_and_a_tight_csp() {
         let c = &g["result"]["contents"][0];
         assert_eq!(c["uri"], json!(uri), "{g}");
         assert_eq!(c["text"].as_str(), Some(html), "{uri}");
+    }
+
+    for bad in ["", "x", "/", "/zz", "/0000000g", "/000000000"] {
+        let uri = format!("{URI}{bad}");
+        assert_eq!(is_cockpit(&uri), bad.is_empty(), "{uri}");
     }
 
     // an unknown view is not found

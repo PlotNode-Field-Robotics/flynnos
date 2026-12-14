@@ -39,11 +39,12 @@ pub const MIME: &str = "text/html;profile=mcp-app";
 pub const COCKPIT_URI: &str = "ui://flynnos/cockpit";
 
 /// The address handed out for the view: [`COCKPIT_URI`] plus a mark made from
-/// the page's own script and style. A host may keep a page it has read; a
-/// changed page has a new address, so the old copy is not shown (FT-738).
+/// the page itself, without the configured Portal origin. A host may keep a
+/// page it has read; a changed page has a new address, so the old copy is
+/// not shown (FT-738).
 pub fn cockpit_uri() -> &'static str {
     static URI: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-        let sum = disc_sha256::sha256([SCRIPT, STYLE].concat().as_bytes());
+        let sum = disc_sha256::sha256(cockpit_html(None).as_bytes());
         let mark: String = sum[..4].iter().map(|b| format!("{b:02x}")).collect();
         format!("{COCKPIT_URI}/{mark}")
     });
