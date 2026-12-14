@@ -1,6 +1,6 @@
 {
   "estimated": true,
-  "hash": "560170678eecf94a5c9f23378a7cb1721dbb33e364fb707a48bcb0a42bb9713c",
+  "hash": "eac6d23c2d5df1da689df23957222d9dafcfa93e65ae4da73323c00d827b9581",
   "instructions_tokens": 232,
   "method": "estimate: characters / 1.96, rounded up (calibrated on the 2026-12-06 and 2026-12-09 count_tokens refreshes so the estimate is at least the exact count); refresh with `cargo run -p flynnos-mcp --features dev-tools --bin tool-budget -- refresh`",
   "tools": [
@@ -43,6 +43,10 @@
     {
       "name": "upload",
       "tokens": 596
+    },
+    {
+      "name": "device",
+      "tokens": 572
     }
   ]
 }

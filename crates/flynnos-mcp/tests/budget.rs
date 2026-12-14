@@ -138,7 +138,7 @@ fn always_load_marks_and_deterministic_list() {
         })
         .map(|d| d.name)
         .collect();
-    assert_eq!(marked, ["brief", "find", "get", "plan", "apply"]);
+    assert_eq!(marked, ["brief", "find", "get", "plan", "apply", "device"]);
     assert_eq!(budget::surface_hash(&a, "i"), budget::surface_hash(&b, "i"));
 }
 

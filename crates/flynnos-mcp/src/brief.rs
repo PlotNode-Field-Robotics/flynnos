@@ -804,6 +804,9 @@ where
         if let Some(s) = &g.status {
             o.push("status_updates", s.clone());
         }
+        if let Some(d) = self.store.read(|v, _| self.device_lines(v, who)) {
+            o.push("devices", d);
+        }
         if let Some(w) = &g.working_on {
             o.push("working_on", w.clone());
         }
