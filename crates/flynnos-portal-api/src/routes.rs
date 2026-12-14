@@ -157,6 +157,8 @@ pub struct ApiState {
     pub(crate) work: Option<Arc<dyn crate::work::WorkSource>>,
     /// Checkpoints and open loops behind `GET /api/v1/loops` (`None`: 501 after the gate).
     pub(crate) loops: Option<Arc<dyn crate::loops::LoopsSource>>,
+    /// Flynn's devices behind `GET /api/v1/devices` (`None`: 501 after the gate).
+    pub(crate) devices: Option<Arc<dyn crate::devices::DeviceSource>>,
     /// The decision register behind `GET /api/v1/decisions` (`None`: 501 after the gate).
     pub(crate) decisions: Option<Arc<dyn crate::decisions::DecisionSource>>,
     /// GitHub status from PERISCOPE behind `GET /api/v1/github` (`None`: 501).
@@ -211,6 +213,7 @@ impl ApiState {
             categories: None,
             work: None,
             loops: None,
+            devices: None,
             decisions: None,
             github: None,
             gem: None,
@@ -327,6 +330,12 @@ impl ApiState {
     /// Where `GET /api/v1/work` reads the work overview from.
     pub fn with_work(mut self, work: Arc<dyn crate::work::WorkSource>) -> ApiState {
         self.work = Some(work);
+        self
+    }
+
+    /// Where `GET /api/v1/devices` reads Flynn's devices from.
+    pub fn with_devices(mut self, d: Arc<dyn crate::devices::DeviceSource>) -> ApiState {
+        self.devices = Some(d);
         self
     }
 
@@ -453,6 +462,8 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/work", any(crate::work::work))
         // checkpoints and open loops per project (stage 6): read only
         .route("/api/v1/loops", any(crate::loops::loops))
+        // Flynn's devices (FT-745): read only
+        .route("/api/v1/devices", any(crate::devices::devices))
         // the decision register (stage 6): read only
         .route("/api/v1/decisions", any(crate::decisions::list))
         .route("/api/v1/decisions/{id}", any(crate::decisions::detail))

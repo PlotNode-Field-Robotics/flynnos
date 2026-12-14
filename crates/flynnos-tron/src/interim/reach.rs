@@ -45,6 +45,10 @@ pub struct JobOf {
     pub by: String,
     /// How it stood at the last record: `running`, `done`, ...
     pub state: String,
+    /// Whether it worked, once it ended; `None` while it runs.
+    pub ok: Option<bool>,
+    /// The one line the last record gave (already masked when written).
+    pub summary: Option<String>,
 }
 
 /// `J-41`.
@@ -181,12 +185,14 @@ where
             if d.rec.action != RUN || d.rec.phase != "intent" {
                 return None;
             }
-            let state = v
+            let last = v
                 .device_actions
                 .range(no + 1..)
                 .rev()
                 .find(|(_, o)| o.rec.intent == Some(no))
-                .and_then(|(_, o)| o.rec.code.clone())
+                .map(|(_, o)| &o.rec);
+            let state = last
+                .and_then(|r| r.code.clone())
                 .unwrap_or_else(|| JobState::Running.as_str().to_owned());
             Some(JobOf {
                 device: d.rec.device.clone(),
@@ -201,8 +207,45 @@ where
                 started_ms: d.meta.t,
                 by: d.meta.agent.clone(),
                 state,
+                ok: last.and_then(|r| r.ok),
+                summary: last.and_then(|r| r.summary.clone()),
             })
         })
+    }
+
+    /// The newest `max` commands run on each of `devices` (`DV-3`), newest
+    /// first, found in one pass over the history that stops once every device
+    /// has enough.
+    pub fn device_jobs_of(
+        &self,
+        devices: &[String],
+        max: usize,
+    ) -> std::collections::BTreeMap<String, Vec<(u64, JobOf)>> {
+        let mut nos: std::collections::BTreeMap<&str, Vec<u64>> =
+            devices.iter().map(|d| (d.as_str(), Vec::new())).collect();
+        self.reader.read(|v, _| {
+            for (no, d) in v.device_actions.iter().rev() {
+                if d.rec.phase == "intent"
+                    && d.rec.action == RUN
+                    && let Some(l) = nos.get_mut(d.rec.device.as_str())
+                    && l.len() < max
+                {
+                    l.push(*no);
+                }
+                if nos.values().all(|l| l.len() >= max) {
+                    break;
+                }
+            }
+        });
+        nos.into_iter()
+            .map(|(d, l)| {
+                let jobs = l
+                    .into_iter()
+                    .filter_map(|n| Some((n, self.device_job(n)?)))
+                    .collect();
+                (d.to_owned(), jobs)
+            })
+            .collect()
     }
 
     /// The jobs that were still running at their last record, newest first.

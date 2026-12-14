@@ -533,6 +533,11 @@ pub fn start(
             .with_changes(Arc::new(StoreChanges::new(Arc::clone(&rt.tron))))
             // the status updates, newest first (FT-677)
             .with_status_updates(Arc::new(StoreStatus::new(rt.tron.reader())))
+            // Flynn's devices, read only (FT-745)
+            .with_devices(Arc::new(crate::portal_devices::StoreDevices::new(
+                Arc::clone(&rt.tron),
+                rt.reach.clone(),
+            )))
             // Flynn's marks on GEM pages (FT-715)
             .with_marks(Arc::new(StoreMarks::new(rt.tron.reader())))
             // the ticket categories with their open counts (FT-685)
@@ -700,6 +705,10 @@ mod owner_tests;
 /// Flynn's marks through the real runner and TRON (FT-715).
 #[cfg(test)]
 mod marks_tests;
+
+/// The Devices answer over a fake device (FT-745).
+#[cfg(test)]
+mod devices_tests;
 
 #[cfg(test)]
 mod tests {

@@ -489,6 +489,11 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
         "Work: who is working on what, what waits on Flynn, blocked, next, due and overdue, per project (read only)",
     ),
     (
+        "devices",
+        "/devices",
+        "Devices: your own devices, up or off, how to reach them, notes and the last commands run on them (read only)",
+    ),
+    (
         "loops",
         "/loops",
         "Checkpoints and open loops per project: the latest checkpoint and the open loops with their ages, read only",

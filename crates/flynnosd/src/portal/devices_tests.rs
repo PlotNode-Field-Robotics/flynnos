@@ -1,0 +1,219 @@
+//! FT-745: the Devices answer over the real runner, TRON and the `device`
+//! tool's own records, with a fake device. Synthetic data only.
+
+use crate::portal_devices::StoreDevices;
+use disc_store_file::MemStore;
+use flynnos_devices::reach::{Carry, Raw, Reach};
+use flynnos_items::model::Actor;
+use flynnos_items::store::{CounterRng, ManualClock};
+use flynnos_mcp::{Config, Core, Ident};
+use flynnos_platform::HomeZone;
+use flynnos_portal_api::DeviceSource;
+use flynnos_sextant::Door;
+use flynnos_tron::{Tron, TronConfig};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::time::Duration;
+
+const KEY: &str = "ssh-ed25519 AAAASyntheticHostKeyOnlyForTests";
+const TOKEN: &str = "Bearer syntheticTokenValue0123456789abcdefABCDEF";
+
+struct Fake;
+
+impl Carry for Fake {
+    fn answers(&self, _: &str, _: u16) -> bool {
+        true
+    }
+    fn ssh(&self, _: &[String], _: &[u8], _: Duration) -> Result<Raw, String> {
+        Ok(Raw {
+            status: 0,
+            stdout: b"hydrap0id done 0 3 3 0 0\nok\n".to_vec(),
+            stderr: String::new(),
+        })
+    }
+}
+
+// the file is a `#[cfg(test)]` module of portal.rs, but TRON's one-writer
+// scan reads each file alone, so the kernel boot is marked here too
+#[cfg(test)]
+fn rig(tag: &str) -> (Arc<Core<MemStore>>, Arc<Tron<MemStore>>, Arc<Reach>) {
+    let zone = HomeZone::default();
+    let tron = Arc::new(
+        Tron::boot(
+            MemStore::new(),
+            flynnos_mcp::default_plugins(&zone).unwrap(),
+            TronConfig::default(),
+            Arc::new(ManualClock::new(1_796_472_000_000)),
+            Arc::new(CounterRng::default()),
+        )
+        .unwrap(),
+    );
+    // the runner keeps each device's identity in a file here
+    let dir = std::env::temp_dir().join(format!("fddevices-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("known")).unwrap();
+    let reach = Arc::new(Reach::with_carry(&dir, Arc::new(Fake)));
+    let core = Core::new(
+        Arc::clone(&tron),
+        Config {
+            read_only: false,
+            human: false,
+            default_actor: None,
+            time_zone: zone,
+        },
+    )
+    .with_reach(Some(Arc::clone(&reach)));
+    (Arc::new(core), tron, reach)
+}
+
+fn who() -> Ident {
+    Ident {
+        actor: Some(Actor {
+            agent: "desk-a".into(),
+            session: "desk-a-conn".into(),
+        }),
+        door: Door::Local,
+        scopes: None,
+    }
+}
+
+fn call(core: &Core<MemStore>, name: &str, args: Value) -> Value {
+    let r = core.call(name, args.as_object().cloned(), &who());
+    assert_ne!(r.is_error, Some(true), "{name}: {r:?}");
+    r.structured_content.unwrap_or(Value::Null)
+}
+
+fn write(core: &Core<MemStore>, op: Value, key: &str) {
+    let p = call(core, "plan", json!({"ops": [op]}));
+    call(
+        core,
+        "apply",
+        json!({"plan_id": p["plan_id"], "idempotency_key": key}),
+    );
+}
+
+/// DV-1 says yes (Flynn's word in a real chat; here the test is that chat).
+fn ready(core: &Core<MemStore>, key: &str) {
+    write(
+        core,
+        json!({"op": "update", "id": "DV-1", "expected_version": "v:1", "set": {"state": "ready"}}),
+        key,
+    );
+}
+
+#[test]
+fn up_off_waiting_and_the_last_commands_without_a_secret() {
+    let (core, tron, reach) = rig("up");
+    write(
+        &core,
+        json!({"op": "create", "kind": "device", "fields": {"name": "bench",
+            "job": "test bench", "system": "Synthetic Linux",
+            "addresses": ["192.0.2.10"], "host_keys": [KEY], "notes": "On the shelf."}}),
+        "k-dev-bench-1",
+    );
+    ready(&core, "k-dev-bench-ready");
+    write(
+        &core,
+        json!({"op": "create", "kind": "device", "fields": {"name": "newbie",
+            "addresses": ["192.0.2.30"], "host_keys": [KEY], "login": "newlogin",
+            "port": 2222, "tags": ["rig"], "notes": "hello"}}),
+        "k-dev-newbie-1",
+    );
+    let src = StoreDevices::new(Arc::clone(&tron), Some(Arc::clone(&reach)));
+
+    // not looked at yet: unknown, never a made-up up or off
+    let v = src.view();
+    assert_eq!(v["reach"], true);
+    assert_eq!(v["devices"][0]["up"], Value::Null);
+
+    // a command, then a look
+    call(
+        &core,
+        "device",
+        json!({"do": "run", "device": "bench", "command": format!("curl -H 'Authorization: {TOKEN}' x"),
+            "why": "synthetic check"}),
+    );
+    reach.look(
+        &[flynnos_devices::reach::Machine {
+            id: "DV-1".into(),
+            name: "bench".into(),
+            addresses: vec!["192.0.2.10".into()],
+            port: 22,
+            login: "claude".into(),
+            host_keys: vec![],
+        }],
+        1_796_472_000_000,
+    );
+    let v = src.view();
+    let [bench, newbie] = &v["devices"].as_array().unwrap()[..] else {
+        panic!("{v}")
+    };
+    assert_eq!(
+        (bench["id"].as_str(), bench["up"].as_bool()),
+        (Some("DV-1"), Some(true))
+    );
+    assert_eq!(bench["jobs"][0]["why"], "synthetic check");
+    assert_eq!(bench["jobs"][0]["ok"], true);
+    assert!(bench["last_used_ms"].is_i64());
+    // a device that is waiting says things about itself; none of it is trusted
+    // and none of it sits outside says_about_itself
+    let mut keys: Vec<&String> = newbie.as_object().unwrap().keys().collect();
+    keys.sort();
+    assert_eq!(keys, ["id", "says_about_itself", "state"]);
+    assert_eq!(newbie["state"], "waiting");
+    assert_eq!(newbie["says_about_itself"]["name"], "newbie");
+    assert_eq!(newbie["says_about_itself"]["login"], "newlogin");
+    assert_eq!(newbie["says_about_itself"]["port"], 2222);
+    assert_eq!(newbie["says_about_itself"]["tags"], json!(["rig"]));
+    let outside = json!({"id": newbie["id"], "state": newbie["state"]}).to_string();
+    for w in ["192.0.2.30", "newbie", "newlogin", "2222", "rig"] {
+        assert!(!outside.contains(w), "{w}");
+    }
+    // no host key, no token, anywhere in the answer
+    let all = v.to_string();
+    assert!(!all.contains("AAAASynthetic"), "{all}");
+    assert!(!all.contains("syntheticTokenValue"), "{all}");
+    assert!(!all.contains("host_keys"), "{all}");
+}
+
+#[test]
+fn without_a_way_to_reach_devices_up_stays_unknown() {
+    let (core, tron, _) = rig("no-reach");
+    write(
+        &core,
+        json!({"op": "create", "kind": "device", "fields": {"name": "bench"}}),
+        "k-dev-bench-2",
+    );
+    ready(&core, "k-dev-bench-ready");
+    let v = StoreDevices::new(tron, None).view();
+    assert_eq!(v["reach"], false);
+    assert_eq!(v["devices"][0]["up"], Value::Null);
+}
+
+#[test]
+fn a_look_older_than_three_rounds_is_unknown_but_keeps_its_time() {
+    let (core, tron, reach) = rig("old-look");
+    write(
+        &core,
+        json!({"op": "create", "kind": "device", "fields": {"name": "bench",
+            "addresses": ["192.0.2.10"]}}),
+        "k-dev-bench-3",
+    );
+    ready(&core, "k-dev-bench-ready");
+    // looked at long before the ledger's clock now
+    let long_ago = 1_796_472_000_000 - 1000 * (3 * crate::devices::LOOK_EVERY_S as i64 + 1);
+    reach.look(
+        &[flynnos_devices::reach::Machine {
+            id: "DV-1".into(),
+            name: "bench".into(),
+            addresses: vec!["192.0.2.10".into()],
+            port: 22,
+            login: "claude".into(),
+            host_keys: vec![],
+        }],
+        long_ago,
+    );
+    let v = StoreDevices::new(tron, Some(reach)).view();
+    assert_eq!(v["devices"][0]["up"], Value::Null);
+    assert_eq!(v["devices"][0]["checked_ms"], long_ago);
+}

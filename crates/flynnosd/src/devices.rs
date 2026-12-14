@@ -257,6 +257,9 @@ pub fn build(config: &Config, data: &Path) -> Result<Option<Arc<Hub>>, String> {
     build_with(config, data, &no_health())
 }
 
+/// How often the service looks at which devices answer, in seconds.
+pub const LOOK_EVERY_S: u64 = 120;
+
 /// The key and the known hosts of the `device` tool, under
 /// `<data>/secrets/ssh`. The key is made here on the first start. Without it
 /// the service runs on and the tool says it can't reach devices.
