@@ -35,17 +35,23 @@ pub enum Ask {
     Text,
 }
 
-/// Parse `@view/sha256:<hex>[/page/N | /text]`.
+/// The form of an `@view` id, for an answer to one that does not parse.
+pub const FORM: &str = "an @view id is @view/sha256:<64 hex>, then nothing, /text or /page/N (N from 1); blob:sha256:<hex> and flynn://blob/sha256:<hex> work after @view/ too";
+
+/// Parse `@view/sha256:<hex>[/page/N | /text]`. The blob id as other
+/// answers name it (`blob:sha256:<hex>`, `flynn://blob/sha256:<hex>`) or the
+/// bare hex work after `@view/` too, in either case (FT-650).
 pub fn parse_id(id: &str) -> Option<(String, Ask)> {
-    let rest = id.strip_prefix("@view/sha256:")?;
+    let rest = id.strip_prefix("@view/")?;
+    let rest = ["flynn://blob/sha256:", "blob:sha256:", "sha256:"]
+        .iter()
+        .find_map(|p| rest.strip_prefix(p))
+        .unwrap_or(rest);
     let (hex, tail) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-    if hex.len() != 64
-        || !hex
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
+    let hex = hex.to_ascii_lowercase();
     let ask = match tail {
         "" => Ask::Info,
         "/text" => Ask::Text,
@@ -57,7 +63,7 @@ pub fn parse_id(id: &str) -> Option<(String, Ask)> {
             Ask::Page(n)
         }
     };
-    Some((hex.to_owned(), ask))
+    Some((hex, ask))
 }
 
 /// Parse `flynn://view/sha256:<hex>/page/N[?width=W]`.
@@ -196,7 +202,11 @@ where
     /// `get @view/...`: the registry item, or None for an id that is not a
     /// blob this ledger recorded.
     pub(crate) fn view_registry(&self, id: &str, max_bytes: usize) -> Option<Value> {
-        let (hex, ask) = parse_id(id)?;
+        let Some((hex, ask)) = parse_id(id) else {
+            // say what the form is, instead of a not_found that points at find
+            return Some(json!({"id": id, "kind": "registry",
+                "fields": {"view": {"kind": "error", "reason": FORM}}}));
+        };
         let (size, media, on) = self.view_record(&hex)?;
         let filename = on.iter().find_map(|a| a.filename.clone());
         let format = format_of(&media, filename.as_deref());
@@ -380,10 +390,24 @@ mod tests {
             parse_id(&format!("@view/sha256:{h}/text")),
             Some((h.clone(), Ask::Text))
         );
+        // FT-650: the blob id as other answers name it, bare or upper-case
+        for same in [
+            format!("@view/blob:sha256:{h}"),
+            format!("@view/flynn://blob/sha256:{h}"),
+            format!("@view/{h}"),
+            format!("@view/sha256:{}", "A".repeat(64)),
+        ] {
+            assert_eq!(parse_id(&same), Some((h.clone(), Ask::Info)), "{same}");
+        }
+        assert_eq!(
+            parse_id(&format!("@view/blob:sha256:{h}/page/2")),
+            Some((h.clone(), Ask::Page(2)))
+        );
         for bad in [
             format!("@view/sha256:{h}/page/0"),
             format!("@view/sha256:{h}/page/x"),
-            format!("@view/sha256:{}", "A".repeat(64)),
+            format!("@view/sha256:{}", "g".repeat(64)),
+            format!("@view/sha256:{}", &h[..12]),
             format!("@view/sha256:{h}/other"),
             "@view".into(),
         ] {

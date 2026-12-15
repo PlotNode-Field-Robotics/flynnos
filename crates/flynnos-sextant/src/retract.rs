@@ -378,6 +378,8 @@ pub enum CheckState {
         now_v: u32,
     },
     Unknown,
+    /// The reference does not have the `FT-12@v:3` shape (FT-643).
+    Invalid,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -393,6 +395,7 @@ impl CheckRow {
             CheckState::Current => "current",
             CheckState::Stale { .. } => "stale",
             CheckState::Unknown => "unknown",
+            CheckState::Invalid => "invalid",
         }
     }
 
@@ -414,15 +417,19 @@ fn parse_ref(s: &str) -> Option<(u64, u32)> {
 }
 
 /// `reconcile.check`: `FT-12@v:3` is `stale` when the item is past v:3,
-/// `current` otherwise, and `unknown` for an id the view does not hold or a
-/// reference that does not parse. No read log is involved.
+/// `current` otherwise, `unknown` for an id the view does not hold, and
+/// `invalid` for a reference that does not parse (FT-643). No read log is
+/// involved.
 pub fn check(view: &View, refs: &[String]) -> Vec<CheckRow> {
     refs.iter()
         .map(|r| {
-            let state = match parse_ref(r).and_then(|(id, v)| view.items.get(&id).map(|i| (i, v))) {
-                None => CheckState::Unknown,
-                Some((i, v)) if i.version > v => CheckState::Stale { now_v: i.version },
-                Some(_) => CheckState::Current,
+            let state = match parse_ref(r) {
+                None => CheckState::Invalid,
+                Some((id, v)) => match view.items.get(&id) {
+                    None => CheckState::Unknown,
+                    Some(i) if i.version > v => CheckState::Stale { now_v: i.version },
+                    Some(_) => CheckState::Current,
+                },
             };
             CheckRow {
                 reference: r.clone(),
@@ -1040,7 +1047,7 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                "stale", "current", "current", "unknown", "unknown", "unknown"
+                "stale", "current", "current", "unknown", "invalid", "invalid"
             ]
         );
         assert_eq!(rows[0].newer_than().as_deref(), Some(">v:2"));

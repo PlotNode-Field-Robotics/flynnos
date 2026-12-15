@@ -14,8 +14,8 @@ Stores files as blobs. Each file comes back as a blob id (`blob:sha256:<hex>`) w
 ## What it needs
 
 - `files` (required): 1 to 20 objects. Each is one of:
-  - `{"path": "/abs/file"}`: an absolute path under one of the server's upload roots. The file name is taken from the path, so `filename` is not allowed with it. A remote connection cannot use paths.
-  - `{"base64": "...", "filename": "pic.png"}`: the bytes inline, at most 1 MiB, with a name of 1 to 255 characters.
+  - `{"path": "/abs/file"}`: an absolute path under one of the server's upload roots. The file name is taken from the path, so `filename` is not allowed with it. A remote connection cannot use paths. Over SSH, an app whose `flynnos-bridge` runs with `--upload-root DIR` can still send `{"path": ...}` for a file under DIR on its own machine: the bridge reads the file and sends it as base64 itself, so the bytes never pass through the model (at most 1 MiB, the inline limit). See [flynnos bridge](../command/flynnos_bridge.md).
+  - `{"base64": "...", "filename": "pic.png"}`: the bytes inline, at most 1 MiB, with a name of 1 to 255 characters. The name is one plain name, not a path. An empty file (0 bytes) is refused.
 - `idempotency_key` (required): 8 to 128 characters, see [apply](../mcp-tool/apply.md).
 - `session`: your session handle, see [brief](../mcp-tool/brief.md). `upload` is not gated.
 
@@ -30,9 +30,9 @@ A client reads the bytes back with MCP `resources/read` on the link: only blobs 
 Nothing is recorded.
 
 - `not_supported`: the server has no blob store.
-- `not_permitted`: a path is outside the upload roots or cannot be uploaded, path uploads are off on this server, or the connection is remote. Send the file as `base64`.
+- `not_permitted`: a path is outside the upload roots or cannot be uploaded, path uploads are off on this server, or the connection is remote. Send the file as `base64`, or through the bridge's `--upload-root` as above.
 - `payload_too_large`: inline over 1 MiB, a file over the per-file limit (512 MiB unless the owner set another) or the store would pass its quota.
-- `invalid_argument`: a file that is neither a path nor base64 with a filename, a relative path, bad base64, or `filename` with a path.
+- `invalid_argument`: a file that is neither a path nor base64 with a filename, a relative path, bad base64, an empty file, a `filename` that is not one plain name (the message quotes it and suggests its last part), or `filename` with a path.
 - `unavailable`: the blob store is busy in another process. Try again.
 - `conflict`: the file changed while uploading. Send it again.
 

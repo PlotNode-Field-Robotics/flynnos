@@ -360,3 +360,29 @@ fn created_filters_shows_and_orders() {
     let r = find(&c, json!({"order": "-updated"}));
     assert_eq!(ids(&r), ["FT-1", "FT-2"], "{r}");
 }
+
+/// FT-652: len_gt and len_lt filter on the length of a text or a list.
+#[test]
+fn len_gt_and_len_lt_filter_on_text_length() {
+    let (c, _) = core();
+    plan_apply(
+        &c,
+        json!([
+            task("short", json!({})),
+            task(
+                "a subject that goes on and on and on for quite a while",
+                json!({})
+            ),
+            task("mid length one", json!({"tags": ["a", "b", "c"]})),
+        ]),
+        "k-ft652-0001",
+    );
+    let r = find(&c, json!({"filter": {"subject": {"len_gt": 20}}}));
+    assert_eq!(ids(&r), ["FT-2"], "{r}");
+    let r = find(&c, json!({"filter": {"subject": {"len_lt": 10}}}));
+    assert_eq!(ids(&r), ["FT-1"], "{r}");
+    let r = find(&c, json!({"filter": {"tags": {"len_gt": 2}}}));
+    assert_eq!(ids(&r), ["FT-3"], "{r}");
+    let r = query(&c, json!({"filter": {"subject": {"len_gt": "x"}}}));
+    assert!(r.get("error").is_some(), "{r}");
+}

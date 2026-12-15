@@ -84,9 +84,9 @@ flynnos bridge keyline runner ./runner.pub --worker --expires 2027-01-31 --read-
 ```
 
 ### flynnos-bridge
-<!-- gem: cli/flynnos-bridge | 1af2d86d6fa618a7 -->
+<!-- gem: cli/flynnos-bridge | 59e91125f95b0fa3 -->
 
-Use: `flynnos-bridge [--] COMMAND [ARGS...]`
+Use: `flynnos-bridge [--upload-root DIR]... [--] COMMAND [ARGS...]`
 
 Runs an app's SSH line for it and starts it again whenever it drops, so the app keeps FlynnOS after the Mac sleeps or the network changes.
 
@@ -105,6 +105,8 @@ When ssh ends, the bridge starts it again, waiting 1 second and then longer, up 
 - A call that was running when the line dropped gets an answer that says so: call it again. A write may or may not have landed, so read before you retry it.
 - While ARCADE cannot be reached, `brief` returns the last signed card it saw, marked `offline` and `snapshot` with its age, and warns you not to write. Every other call says FlynnOS is not reachable right now and to try again shortly.
 - A connection that stays open but stops answering is left to ssh. Keep `ServerAliveInterval` in the line.
+
+With `--upload-root DIR` (repeatable, before `--`), an app's [upload](../mcp-tool/upload.md) may name a local file as `{"path": "/abs/file"}`. The bridge reads it and sends it to FlynnOS as base64 with its file name, so the file's bytes never pass through the model. Only a regular file whose real path is under one of the roots is read, at most 1 MiB. Any other path is answered by the bridge itself with one plain refusal that says nothing about what is there, and nothing is sent. The bridge opens the file without following a link at its end and without waiting on a pipe, then checks that the open file is the same one it checked and is still under the root, so a file or folder swapped in the moment between gets the same refusal. Pick a narrow upload root, such as one folder kept for uploads, never your home folder: anything inside a root can be sent, and anyone who can write there can place a file for an app to send. Without `--upload-root` the bridge reads no files. A root must be an absolute directory and not `/`; a bad root stops the bridge with exit 2.
 
 With no command, or `-h` or `--help`, it prints its usage and exits 2.
 
