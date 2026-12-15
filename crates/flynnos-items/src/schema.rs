@@ -1213,6 +1213,22 @@ fn number_problem(v: &Value, min: f64, max: f64) -> Option<String> {
     (x < min || x > max).then(|| format!("must be between {min} and {max}"))
 }
 
+/// FT-551: a name people reach for that this kind spells another way.
+fn field_alias(kind_name: &str, given: &str, kind: &KindSpec) -> Option<String> {
+    let to = match given {
+        "supersedes" | "superseded" | "supersede" | "replaces" => "amends",
+        "name" | "heading" if kind.field("title").is_some() => "title",
+        "title" | "name" if kind.field("subject").is_some() => "subject",
+        "description" | "details" if kind.field("body").is_some() => "body",
+        _ => return None,
+    };
+    let f = kind.field(to)?;
+    Some(format!(
+        "{kind_name} has no {given}; the field is {to} ({})",
+        f.description
+    ))
+}
+
 /// Built-in checks of a whole field map: unknown fields, types, required
 /// fields (only when `require` is set, i.e. on create), then the hook.
 pub fn validate_fields(
@@ -1228,6 +1244,9 @@ pub fn validate_fields(
         match kind.field(k) {
             None => {
                 let known: Vec<&str> = kind.fields.iter().map(|f| f.name.as_str()).collect();
+                let lead = field_alias(&kind.name, k, kind)
+                    .map(|a| format!("{a}; "))
+                    .unwrap_or_default();
                 out.push(
                     Problem::new(
                         p,
@@ -1235,7 +1254,7 @@ pub fn validate_fields(
                         format!("unknown field {k} for kind {}", kind.name),
                     )
                     .fix(format!(
-                        "fields of {}: {}",
+                        "{lead}fields of {}: {}",
                         kind.name,
                         known.join(", ")
                     )),

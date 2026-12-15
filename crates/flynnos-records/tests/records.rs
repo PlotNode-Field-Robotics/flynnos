@@ -521,3 +521,17 @@ fn a_mark_is_written_in_one_call_by_flynn_and_checked() {
         "k-mark-upd-5"
     ));
 }
+
+/// FT-551: a decision says "supersedes"; the field is `amends`, and the
+/// error says so.
+#[test]
+fn a_decision_supersedes_points_at_amends() {
+    let schema = RecordSchema::default();
+    let d = schema.kind("decision").unwrap();
+    let m = json!({"supersedes": ["F-004"]});
+    let p = validate_fields(&schema, d, m.as_object().unwrap(), "/f", false);
+    assert_eq!(p.len(), 1, "{p:?}");
+    let fix = p[0].fix.clone().unwrap_or_default();
+    assert!(fix.contains("the field is amends"), "{fix}");
+    assert!(fix.contains("fields of decision"), "{fix}");
+}
