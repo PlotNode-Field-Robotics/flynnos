@@ -265,26 +265,7 @@ fn serve_mcp_socket(
             .with_brief_cfg(x.brief_cfg()),
         None => core,
     };
-    // the blob store beside the ledger; base64 uploads only (no path roots
-    // are configured on the service yet)
-    let core = match ledger.parent() {
-        Some(d) => match flynnos_mcp::blobs::Uploads::new(
-            d.join("blobs"),
-            &[],
-            Some(d),
-            flynnos_mcp::blobs::DEFAULT_QUOTA,
-        ) {
-            Ok(u) => core.with_uploads(u),
-            Err(e) => {
-                crate::logging::warn(
-                    "uploads are off: the blob store cannot be opened",
-                    &[("reason", &e)],
-                );
-                core
-            }
-        },
-        None => core,
-    };
+    let core = with_blob_store(core, &ledger);
     // previews come from the preview service, when this box runs one
     let core = match ledger.parent() {
         Some(d) if std::path::Path::new(flynnos_preview::client::DEFAULT_SOCKET).exists() => {
@@ -346,6 +327,34 @@ fn serve_mcp_socket(
         .map_err(|e| format!("cannot start the MCP socket thread: {e}"))
 }
 
+/// The blob store beside the ledger, for `upload` and every reader of
+/// stored files (`resources/read`, `get @view`, `tv` with a file); base64
+/// uploads only (no path roots are configured on the service yet). The
+/// local socket and the remote connector share it (FT-756).
+fn with_blob_store(
+    core: flynnos_mcp::Core<FileStore>,
+    ledger: &std::path::Path,
+) -> flynnos_mcp::Core<FileStore> {
+    let Some(d) = ledger.parent() else {
+        return core;
+    };
+    match flynnos_mcp::blobs::Uploads::new(
+        d.join("blobs"),
+        &[],
+        Some(d),
+        flynnos_mcp::blobs::DEFAULT_QUOTA,
+    ) {
+        Ok(u) => core.with_uploads(u),
+        Err(e) => {
+            logging::warn(
+                "uploads are off: the blob store cannot be opened",
+                &[("reason", &e)],
+            );
+            core
+        }
+    }
+}
+
 /// Remote MCP with OAuth (`[remote]`, docs/design/remote-mcp.md): the
 /// `flynnos_mcp::remote` router on a loopback address for the tunnel, over
 /// the same kernel, log feed and system monitor as the local socket. Every
@@ -397,6 +406,9 @@ fn serve_remote(
             .with_brief_cfg(x.brief_cfg()),
         None => core,
     };
+    // the same blob store as the local socket: upload and the readers of
+    // stored files (tv with a file, resources/read) work here too (FT-756)
+    let core = with_blob_store(core, &rt.dirs.data.join(crate::store::STORE_FILE));
     let core = Arc::new(
         match &rt.devices {
             Some(h) => core.with_devices(Arc::clone(h)).with_up(rt.up.clone()),
