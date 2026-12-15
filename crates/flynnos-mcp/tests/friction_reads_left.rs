@@ -185,3 +185,38 @@ fn the_cost_hint_names_a_field_the_rows_have() {
     );
     assert_eq!(f["results"][0]["rows"][0]["subject"], "a cheap row");
 }
+
+/// FT-556: an item whose body does not fit is sent with its body cut short
+/// (and says so) rather than left out, the second of two too.
+#[test]
+fn a_long_body_is_cut_rather_than_the_item_left_out() {
+    let c = core();
+    let d = RecordingDoor::new(&c, agent("desk"));
+    let a = cap(&d, "first", "k-rl-0556a");
+    let b = cap(&d, "second", "k-rl-0556b");
+    let long = "a fairly long line of synthetic text. ".repeat(100);
+    for (id, k) in [(&a, "k-rl-0556c"), (&b, "k-rl-0556d")] {
+        let g = d.ok("get", json!({"ids": [id]}));
+        let v = g["items"][0]["v"].clone();
+        d.ok(
+            "apply",
+            json!({"ops":[{"op":"update","id":id,"expected_version":v,"set":{"body":long}}],"idempotency_key":k}),
+        );
+    }
+    let r = d.ok(
+        "get",
+        json!({"ids": [a, b], "view": "full", "max_bytes": 3000}),
+    );
+    assert!(len(&r) <= 3000 + 400, "{} bytes", len(&r));
+    let items = r["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "both items come back: {r}");
+    for it in items {
+        let body = it["fields"]["body"].as_str().unwrap();
+        assert!(body.len() < long.len());
+        assert!(long.starts_with(body));
+        assert_eq!(it["cut"]["body"]["total_chars"], json!(long.len()));
+        assert_eq!(it["cut"]["body"]["shown_chars"], json!(body.len()));
+    }
+    assert_eq!(r["partial_ids"], json!([a, b]));
+    assert_eq!(r["omitted_ids"], json!([]));
+}

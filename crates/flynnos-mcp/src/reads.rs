@@ -146,10 +146,34 @@ fn cap_children(j: &mut Value, id: &str) {
         "why": format!("the work view lists {WORK_CHILDREN} of {total} children, open first")});
 }
 
-/// Cut one answer item down to `room` bytes, cheapest loss first: a
-/// registry's history, then the longest lists from their end. Each cut is
-/// named under the item's `cut` with what was shown and the total, so the
-/// item says what it lacks (FT-577). Returns whether anything was cut.
+/// The long texts of an answer item that may be shortened to fit a budget,
+/// as (path, key): its fields' strings and the last comment's body (FT-556).
+fn cut_texts(j: &Value) -> Vec<(Vec<&'static str>, String)> {
+    let mut out = Vec::new();
+    if let Some(f) = j["fields"].as_object() {
+        for (k, x) in f {
+            if x.as_str().is_some_and(|t| t.len() > MIN_TEXT) {
+                out.push((vec!["fields"], k.clone()));
+            }
+        }
+    }
+    if j["comments"]["last"]["body"]
+        .as_str()
+        .is_some_and(|t| t.len() > MIN_TEXT)
+    {
+        out.push((vec!["comments", "last"], "body".to_owned()));
+    }
+    out
+}
+
+/// A text is never cut shorter than this many bytes.
+const MIN_TEXT: usize = 40;
+
+/// Cut one answer item down to `room` bytes: a registry's history first,
+/// then whatever list (children, links, a registry's pages) or text (a
+/// body) is longest, lists from their end and texts to a shorter start.
+/// Each cut is named under the item's `cut`, by its key, with what was shown
+/// and the total (FT-577, FT-630, FT-556). Returns whether anything was cut.
 fn fit_item(j: &mut Value, room: usize) -> bool {
     let mut any = false;
     if size_of(j) > room
@@ -162,38 +186,71 @@ fn fit_item(j: &mut Value, room: usize) -> bool {
     }
     // the cut note itself costs bytes: keep some back for it
     const NOTE: usize = 60;
+    fn at<'a>(j: &'a Value, path: &[&str]) -> &'a Value {
+        path.iter().fold(j, |a, s| &a[*s])
+    }
     loop {
         let size = size_of(j);
         if size <= room {
             break;
         }
-        // the longest list left
-        let Some((path, name)) = cut_lists(j).into_iter().max_by_key(|(p, n)| {
-            let mut at = &*j;
-            for s in p {
-                at = &at[*s];
-            }
-            size_of(&at[n])
-        }) else {
+        // the longest list or text left
+        let lists = cut_lists(j).into_iter().map(|c| (true, c));
+        let texts = cut_texts(j).into_iter().map(|c| (false, c));
+        let Some((is_list, (path, name))) = lists
+            .chain(texts)
+            .max_by_key(|(_, (p, n))| size_of(&at(j, p)[n]))
+        else {
             break;
         };
-        let mut at = &mut *j;
+        let excess = (size + NOTE).saturating_sub(room);
+        let mut node = &mut *j;
         for s in &path {
-            at = &mut at[*s];
+            node = &mut node[*s];
         }
-        let Some(list) = at[&name].as_array_mut() else {
-            break;
+        let note = if is_list {
+            let Some(list) = node[&name].as_array_mut() else {
+                break;
+            };
+            let total = list.len();
+            let mut excess = excess as isize;
+            while excess > 0
+                && let Some(x) = list.pop()
+            {
+                excess -= (size_of(&x) + 1) as isize;
+            }
+            json!({"shown": list.len(), "total": total})
+        } else {
+            let Some(t) = node[&name].as_str() else {
+                break;
+            };
+            let total = t.chars().count();
+            let mut keep = t
+                .len()
+                .saturating_sub(excess)
+                .max(MIN_TEXT)
+                .min(t.len() - 1);
+            while !t.is_char_boundary(keep) {
+                keep -= 1;
+            }
+            let short = t[..keep].to_owned();
+            let shown = short.chars().count();
+            node[&name] = json!(short);
+            json!({"shown_chars": shown, "total_chars": total})
         };
-        let total = list.len();
-        let mut excess = (size + NOTE).saturating_sub(room) as isize;
-        while excess > 0
-            && let Some(x) = list.pop()
-        {
-            excess -= (size_of(&x) + 1) as isize;
+        // a second cut of the same key keeps the first total
+        let key = if path.first() == Some(&"comments") {
+            "comments.last.body".to_owned()
+        } else {
+            name
+        };
+        let mut note = note;
+        for t in ["total", "total_chars"] {
+            if let Some(n) = j["cut"][&key].get(t).cloned() {
+                note[t] = n;
+            }
         }
-        let shown = list.len();
-        let prior = j["cut"][&name]["total"].as_u64().map(|t| t as usize);
-        j["cut"][&name] = json!({"shown": shown, "total": prior.unwrap_or(total)});
+        j["cut"][&key] = note;
         any = true;
     }
     any
@@ -963,7 +1020,7 @@ where
             let mut cut = false;
             let mut sizes: BTreeMap<&str, usize> = BTreeMap::new();
             let mut scan: Option<Vec<crate::gem_marks::MarkRec>> = None;
-            for t in &targets {
+            for (k, t) in targets.iter().enumerate() {
                 let (label, j) = match t {
                     Target::Registry(r) => match registries.get(r.as_str()).cloned().flatten() {
                         None => {
@@ -1044,18 +1101,35 @@ where
                 };
                 let mut j = j;
                 if used + size_of(&j) + 1 > max_bytes {
-                    // over budget: the first item is cut down to fit, so one
-                    // call always makes progress (FT-577); a later one is
-                    // omitted, to be asked for alone
+                    // over budget: an item is cut down to what is left (its
+                    // body shortened, its lists trimmed) rather than left
+                    // out (FT-577, FT-556); the first always, so one call
+                    // makes progress. With too little left, a later one is
+                    // omitted, to be asked for alone.
                     let room = max_bytes.saturating_sub(used + 1);
-                    if !items.is_empty() {
+                    // a cut item gets its share of what is left, so the
+                    // ones after it are not starved (as find shares)
+                    let share = room / (targets.len() - k).max(1);
+                    if !items.is_empty() && room < MIN_FIT {
                         cut = true;
                         omitted.push(json!(label));
                         continue;
                     }
-                    if fit_item(&mut j, room.max(MIN_FIT)) {
+                    let mut small = j.clone();
+                    if fit_item(&mut small, share.max(MIN_FIT).min(room.max(MIN_FIT))) {
+                        if !items.is_empty() && size_of(&small) + 1 > room {
+                            // nothing more to cut and still too big
+                            cut = true;
+                            omitted.push(json!(label));
+                            continue;
+                        }
+                        j = small;
                         cut = true;
                         partial.push(json!(label));
+                    } else if !items.is_empty() {
+                        cut = true;
+                        omitted.push(json!(label));
+                        continue;
                     }
                 }
                 used += size_of(&j) + 1;
