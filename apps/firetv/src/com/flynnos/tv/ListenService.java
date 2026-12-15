@@ -1,8 +1,6 @@
 package com.flynnos.tv;
 
 import android.app.Notification;
-import android.app.NotificationChannel;
-import android.app.NotificationManager;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
@@ -26,12 +24,17 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.Semaphore;
 
 /**
@@ -50,12 +53,18 @@ public class ListenService extends Service {
     private static final int MAX_HEADERS = 32;
     private static final int MAX_HEADER_BYTES = 16 * 1024;
     private static final long REQUEST_DEADLINE_MS = 30_000;
+    /** A connection must have sent its request line (after the TLS handshake) by then. */
+    private static final long FIRST_LINE_MS = 10_000;
     private static final int KB = 1024;
     private static final int MB = 1024 * 1024;
     private static final String REFUSED = "{\"ok\":false,\"error\":\"pairing refused\"}";
 
     private final Semaphore slots = new Semaphore(MAX_CONNECTIONS);
     private final ExecutorService pool = Executors.newFixedThreadPool(MAX_CONNECTIONS);
+    /** Closes connections that are too slow, the TLS handshake included (see serve). */
+    private final ScheduledThreadPoolExecutor watchdog = quietWatchdog();
+    /** Pairing opens here, off the main thread: it may make the TLS key first. */
+    private final ExecutorService pairing = Executors.newSingleThreadExecutor();
     private volatile ServerSocket server;
     private volatile boolean stopping;
     private volatile byte[] key;
@@ -73,6 +82,13 @@ public class ListenService extends Service {
         }
     }
 
+    /** One thread; a cancelled close leaves the queue at once, so it holds no finished socket. */
+    private static ScheduledThreadPoolExecutor quietWatchdog() {
+        ScheduledThreadPoolExecutor w = new ScheduledThreadPoolExecutor(1);
+        w.setRemoveOnCancelPolicy(true);
+        return w;
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
@@ -86,7 +102,7 @@ public class ListenService extends Service {
     /** Starts the listener: Android 8 and later need a foreground start, Fire OS 6 (Android 7.1) has none. */
     static void start(Context ctx) {
         Intent i = new Intent(ctx, ListenService.class);
-        if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i);
+        if (Build.VERSION.SDK_INT >= 26) NewApi.startForegroundService(ctx, i);
         else ctx.startService(i);
     }
 
@@ -95,9 +111,7 @@ public class ListenService extends Service {
     private Notification notification() {
         Notification.Builder b;
         if (Build.VERSION.SDK_INT >= 26) {
-            getSystemService(NotificationManager.class).createNotificationChannel(
-                    new NotificationChannel("listen", "FlynnOS", NotificationManager.IMPORTANCE_MIN));
-            b = new Notification.Builder(this, "listen");
+            b = NewApi.quietBuilder(this, "listen", "FlynnOS");
         } else {
             b = new Notification.Builder(this).setPriority(Notification.PRIORITY_MIN);
         }
@@ -112,17 +126,29 @@ public class ListenService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         String code = intent == null ? null : intent.getStringExtra("pair");
         if (code != null) {
-            synchronized (this) {
-                if (code.matches("[0-9a-f]{32,64}")) {
-                    pairCode = code;
-                    pairUntil = SystemClock.elapsedRealtime() + PAIR_WINDOW_MS;
-                    Log.i(TAG, "pairing open for two minutes");
-                } else {
-                    Log.w(TAG, "pairing not opened: the code must be 32 to 64 hex characters");
-                }
+            try {
+                pairing.execute(() -> openPairing(code));
+            } catch (RuntimeException e) {
+                Log.w(TAG, "pairing not opened: the service is stopping");
             }
         }
         return START_STICKY;
+    }
+
+    /** Opens pairing for two minutes and logs the certificate's SHA-256 to pin (off the main thread). */
+    private void openPairing(String code) {
+        String tls = Tls.fingerprint();
+        synchronized (this) {
+            if (tls == null) {
+                Log.w(TAG, "pairing not opened: this screen has no TLS certificate to pin");
+            } else if (code.matches("[0-9a-f]{32,64}")) {
+                pairCode = code;
+                pairUntil = SystemClock.elapsedRealtime() + PAIR_WINDOW_MS;
+                Log.i(TAG, "pairing open for two minutes; tls sha256 " + tls);
+            } else {
+                Log.w(TAG, "pairing not opened: the code must be 32 to 64 hex characters");
+            }
+        }
     }
 
     @Override
@@ -138,17 +164,19 @@ public class ListenService extends Service {
         } catch (IOException ignored) {
         }
         pool.shutdownNow();
+        watchdog.shutdownNow();
+        pairing.shutdownNow();
         super.onDestroy();
     }
 
     private void listen() {
         while (!stopping) {
-            try (ServerSocket s = new ServerSocket()) {
+            try (ServerSocket s = Tls.serverSocket()) {
                 s.setReuseAddress(true);
                 s.bind(new InetSocketAddress(PORT));
                 server = s;
                 acceptLoop(s);
-            } catch (IOException e) {
+            } catch (IOException | GeneralSecurityException e) {
                 Log.w(TAG, "listener restarting: " + e.getClass().getSimpleName());
             }
             sleep(1000);
@@ -166,8 +194,14 @@ public class ListenService extends Service {
                 sleep(200);
                 continue;
             }
+            try {
+                c.setSoTimeout(10_000);
+            } catch (IOException e) {
+                drop(c);
+                continue;
+            }
             if (!slots.tryAcquire()) {
-                busy(c);
+                drop(c);
                 continue;
             }
             try {
@@ -180,27 +214,59 @@ public class ListenService extends Service {
                 });
             } catch (RuntimeException e) {
                 slots.release();
-                busy(c);
+                drop(c);
             }
         }
     }
 
-    private static void busy(Socket c) {
-        try (Socket sock = c) {
-            reply(sock.getOutputStream(), 503, "{\"ok\":false,\"error\":\"busy\"}");
+    /**
+     * Closes a connection unanswered: one too many (an answer would mean a TLS
+     * handshake on the accept thread, which a stranger could stall), or one the
+     * watchdog found too slow.
+     */
+    private static void drop(Socket c) {
+        try {
+            c.close();
         } catch (IOException ignored) {
         }
     }
 
+    /**
+     * One connection, with a watchdog: the socket is closed if its request line
+     * (and so the TLS handshake) has not come in {@link #FIRST_LINE_MS}, and in
+     * any case just after the request's deadline. Read timeouts alone would let
+     * a stranger with no key hold every slot by dripping one byte at a time.
+     */
     private void serve(Socket c) {
         long t0 = System.nanoTime();
         long deadline = SystemClock.elapsedRealtime() + REQUEST_DEADLINE_MS;
+        AtomicBoolean started = new AtomicBoolean();
+        ScheduledFuture<?> early;
+        ScheduledFuture<?> late;
+        try {
+            early = watchdog.schedule(() -> {
+                if (!started.get()) drop(c);
+            }, FIRST_LINE_MS, TimeUnit.MILLISECONDS);
+            late = watchdog.schedule(() -> drop(c), REQUEST_DEADLINE_MS + 2_000, TimeUnit.MILLISECONDS);
+        } catch (RuntimeException e) {
+            drop(c);
+            return;
+        }
+        try {
+            serve(c, t0, deadline, started);
+        } finally {
+            early.cancel(false);
+            late.cancel(false);
+        }
+    }
+
+    private void serve(Socket c, long t0, long deadline, AtomicBoolean started) {
         try (Socket sock = c) {
             sock.setSoTimeout(10_000);
             InputStream in = new BufferedInputStream(sock.getInputStream());
             OutputStream out = sock.getOutputStream();
             try {
-                handle(in, out, t0, deadline);
+                handle(in, out, t0, deadline, started);
             } catch (Refused r) {
                 reply(out, r.status, "{\"ok\":false,\"error\":" + quote(r.getMessage()) + "}");
             } catch (OutOfMemoryError e) {
@@ -215,11 +281,12 @@ public class ListenService extends Service {
         }
     }
 
-    private void handle(InputStream in, OutputStream out, long t0, long deadline)
+    private void handle(InputStream in, OutputStream out, long t0, long deadline, AtomicBoolean started)
             throws IOException, Refused, InterruptedException {
         int[] budget = {MAX_HEADER_BYTES};
         String line = readLine(in, budget, deadline);
         if (line == null) return;
+        started.set(true);
         String[] parts = line.split(" ");
         if (parts.length != 3 || !parts[1].startsWith("/") || parts[1].startsWith("//")) {
             throw new Refused(400, "bad request");
@@ -256,7 +323,9 @@ public class ListenService extends Service {
         }
         if ("GET".equals(method) && "/ping".equals(path)) {
             if (length != 0) throw new Refused(413, "too big");
-            reply(out, 200, "{\"ok\":true,\"front\":" + ScreenActivity.isFront() + "}");
+            String rest = RestDream.page(this);
+            reply(out, 200, "{\"ok\":true,\"front\":" + ScreenActivity.isFront() + ",\"resting\":" + RestDream.isResting()
+                    + ",\"rest\":" + (rest == null ? "null" : quote(rest)) + ",\"api\":" + Build.VERSION.SDK_INT + "}");
             return;
         }
         if (!"POST".equals(method)) throw new Refused(405, "use POST");
@@ -295,7 +364,10 @@ public class ListenService extends Service {
                 show(out, Command.text(new String(body, StandardCharsets.UTF_8)), t0, deadline);
                 return;
             case "/show/web":
-                show(out, Command.web(new String(body, StandardCharsets.UTF_8).trim()), t0, deadline);
+                show(out, Command.web(new String(body, StandardCharsets.UTF_8).trim(), width(uri), flag(uri, "bare"), flag(uri, "fit")), t0, deadline);
+                return;
+            case "/rest":
+                rest(out, new String(body, StandardCharsets.UTF_8).trim(), width(uri), flag(uri, "bare"), flag(uri, "fit"));
                 return;
             default:
                 throw new Refused(404, "unknown");
@@ -309,6 +381,7 @@ public class ListenService extends Service {
                 return 0;
             case "/show/youtube":
             case "/show/web":
+            case "/rest":
                 return 8 * KB;
             case "/show/text":
                 return MB;
@@ -332,7 +405,8 @@ public class ListenService extends Service {
             reply(out, 422, "{\"ok\":false,\"error\":" + quote(cmd.error()) + "}");
             return;
         }
-        String pages = cmd.pages() > 0 ? ",\"pages\":" + cmd.pages() : "";
+        String pages = (cmd.pages() > 0 ? ",\"pages\":" + cmd.pages() : "")
+                + (cmd.cssWidth() > 0 ? ",\"css_width\":" + cmd.cssWidth() : "");
         reply(out, 200, "{\"ok\":true,\"drawn_ms\":" + cmd.drawnMs() + pages + ",\"total_ms\":" + ms(t0) + "}");
     }
 
@@ -353,6 +427,30 @@ public class ListenService extends Service {
             throw new Refused(422, "YouTube app did not start");
         }
         reply(out, 200, "{\"ok\":true,\"total_ms\":" + ms(t0) + "}");
+    }
+
+    /** Sets the page the resting screen shows (an http or https address); empty clears it. */
+    private void rest(OutputStream out, String url, int width, boolean bare, boolean fit) throws IOException, Refused {
+        if (!url.isEmpty() && !Web.isWebAddress(url)) throw new Refused(400, "not a web address");
+        if (!RestDream.setPage(this, url, width, bare, fit)) throw new Refused(500, "could not save it");
+        reply(out, 200, "{\"ok\":true,\"rest\":" + (url.isEmpty() ? "null" : quote(url)) + "}");
+    }
+
+    /** {@code ?width=N}: lay the page out N CSS pixels wide, 320 to 3840; absent: the page's own. */
+    private static int width(Uri uri) throws Refused {
+        String w = uri.getQueryParameter("width");
+        if (w == null) return 0;
+        try {
+            int n = Integer.parseInt(w);
+            if (n > 0 && Web.widthOk(n)) return n;
+        } catch (NumberFormatException ignored) {
+        }
+        throw new Refused(400, "width is 320 to 3840 CSS pixels");
+    }
+
+    /** {@code ?bare=1}: hide the site's own menus (Home Assistant); {@code ?fit=1}: scale to the screen's height. */
+    private static boolean flag(Uri uri, String name) {
+        return "1".equals(uri.getQueryParameter(name));
     }
 
     /** Body: the one-time code, a new line, the new key (64 hex characters). */

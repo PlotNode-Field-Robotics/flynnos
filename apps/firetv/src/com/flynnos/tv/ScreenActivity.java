@@ -12,7 +12,6 @@ import android.view.Choreographer;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
-import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
@@ -70,7 +69,7 @@ public class ScreenActivity extends Activity {
     @Override
     protected void onCreate(Bundle saved) {
         super.onCreate(saved);
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        wakeScreen();
         root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
         image = new ImageView(this);
@@ -113,7 +112,10 @@ public class ScreenActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        if (web != null) web.destroy();
+        if (web != null) {
+            root.removeView(web);
+            web.destroy();
+        }
         Pdfs.close();
         super.onDestroy();
     }
@@ -147,32 +149,27 @@ public class ScreenActivity extends Activity {
         }
     }
 
-    /** The file-URL switches are deprecated but still matter on Android 9 to 11. */
-    @SuppressWarnings("deprecation")
     private void showWeb(Command cmd) {
         String url = cmd.text;
-        if (!(url.startsWith("http://") || url.startsWith("https://"))) {
+        if (!Web.isWebAddress(url)) {
             cmd.failed("not a web address");
             return;
         }
         if (web == null) {
-            web = new WebView(this);
-            WebSettings s = web.getSettings();
-            s.setJavaScriptEnabled(true);
-            s.setDomStorageEnabled(true);
-            s.setAllowFileAccess(false);
-            s.setAllowContentAccess(false);
-            s.setAllowFileAccessFromFileURLs(false);
-            s.setAllowUniversalAccessFromFileURLs(false);
-            s.setMediaPlaybackRequiresUserGesture(false);
-            if (Build.VERSION.SDK_INT >= 26) s.setSafeBrowsingEnabled(true);
-            web.setBackgroundColor(Color.BLACK);
+            web = Web.make(this);
             web.setWebViewClient(new WebViewClient() {
                 @Override
                 public void onPageFinished(WebView view, String loaded) {
                     Command w = webWaiting;
                     webWaiting = null;
-                    if (w != null) afterDraw(w);
+                    if (w == null) return;
+                    Web.settle(view, w.text, loaded, w.width, w.bare, w.fit, width -> {
+                        try {
+                            w.cssWidth(Integer.parseInt(width));
+                        } catch (NumberFormatException ignored) {
+                        }
+                        afterDraw(w);
+                    });
                 }
             });
             root.addView(web, full());
@@ -181,14 +178,14 @@ public class ScreenActivity extends Activity {
         if (old != null) old.failed("replaced by a newer request");
         webWaiting = cmd;
         only(web);
+        Web.prepare(web, cmd.width);
         web.loadUrl(url);
     }
 
     /** Answers the request once the new picture has really reached the screen. */
     private void afterDraw(Command cmd) {
         if (Build.VERSION.SDK_INT >= 29) {
-            root.getViewTreeObserver().registerFrameCommitCallback(cmd::drawn);
-            root.invalidate();
+            NewApi.afterFrameCommit(root, cmd::drawn);
         } else {
             Choreographer.getInstance().postFrameCallback(t ->
                     Choreographer.getInstance().postFrameCallback(t2 -> cmd.drawn()));
@@ -198,8 +195,29 @@ public class ScreenActivity extends Activity {
     private void only(View v) {
         image.setVisibility(v == image ? View.VISIBLE : View.GONE);
         textScroll.setVisibility(v == textScroll ? View.VISIBLE : View.GONE);
+        if (v != web && webWaiting != null) {
+            // a page that never got its turn on the screen is not answered as drawn
+            webWaiting.failed("replaced by a newer request");
+            webWaiting = null;
+        }
+        if (web != null && v != web && web.getVisibility() == View.VISIBLE) {
+            // a hidden page stops: no shaper, no video, nothing running behind
+            web.loadUrl("about:blank");
+        }
         if (web != null) web.setVisibility(v == web ? View.VISIBLE : View.GONE);
         if (v != image) image.setImageDrawable(null);
+    }
+
+    /**
+     * Something sent to the screen should be seen: the window wakes a dozing
+     * display (HDMI-CEC then turns the TV on) and keeps it awake while shown.
+     * The window flags, not setTurnScreenOn: Fire OS 6 is API 25.
+     */
+    @SuppressWarnings("deprecation")
+    private void wakeScreen() {
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+                | WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED);
     }
 
     /** The old calls on purpose: the Fire devices run Android 9 to 11. */

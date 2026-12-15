@@ -3,6 +3,9 @@
 # javac, d8, zipalign): no Gradle, no plugins, nothing downloaded.
 # Out: build/flynnos-tv-unsigned.apk, aligned, to be signed by apksigner on
 # the machine that keeps the signing key (ARCADE). Needs ANDROID_HOME and a JDK.
+# The API 25 check (below) also needs the API 25 platform: the workflow
+# downloads it and checks its android.jar against a pinned SHA-256. In CI the
+# check is required; on a laptop it runs when API_CHECK_JAR is set.
 set -euo pipefail
 cd "$(dirname "$0")"
 sdk="${ANDROID_HOME:?set ANDROID_HOME}"
@@ -22,6 +25,28 @@ rm -rf build; mkdir -p build/gen build/classes build/dex
   --version-code "$version_code" --version-name "0.1.$version_code"
 javac -Xlint:all -Werror -Xlint:-options -source 11 -target 11 -classpath "$jar" -d build/classes \
   $(find src build/gen -name '*.java')
+# The API check (API_CHECK_JAR: android.jar of API 25, Fire OS 6): NewApi.java,
+# the one file allowed newer calls, is built against the full platform; every
+# other file must then build against API 25 alone.
+if [ -n "${CI:-}" ] && [ -z "${API_CHECK_JAR:-}" ]; then
+  echo "API_CHECK_JAR is not set: CI builds always run the API 25 check" >&2; exit 1
+fi
+if [ -n "${API_CHECK_JAR:-}" ]; then
+  [ -f "$API_CHECK_JAR" ] || { echo "API_CHECK_JAR not found: $API_CHECK_JAR" >&2; exit 1; }
+  mkdir -p build/api/new build/api/old
+  javac -Xlint:none -source 11 -target 11 -classpath "$jar" -sourcepath src -implicit:none -d build/api/new \
+    src/com/flynnos/tv/NewApi.java
+  # The API 25 jar as the boot class path, so Java library calls newer than
+  # API 25 (String.isBlank, List.of) fail too, not only Android ones. API 25
+  # has no java.lang.invoke, which javac wants for lambdas (d8 rewrites them),
+  # so api-stubs/ stands in for just those classes, for this check only.
+  mkdir -p build/api/stubs
+  javac -Xlint:none -source 8 -target 8 -bootclasspath "$API_CHECK_JAR" -d build/api/stubs \
+    $(find api-stubs -name '*.java')
+  javac -Xlint:none -source 8 -target 8 -bootclasspath "$API_CHECK_JAR:build/api/stubs" -classpath build/api/new -d build/api/old \
+    $(find src build/gen -name '*.java' ! -path src/com/flynnos/tv/NewApi.java)
+  echo "API check: everything but NewApi.java builds against API 25"
+fi
 "$bt/d8" --release --min-api 25 --lib "$jar" --output build/dex $(find build/classes -name '*.class')
 (cd build/dex && zip -q -X ../app.apk classes.dex)
 "$bt/zipalign" -f -p 4 build/app.apk build/flynnos-tv-unsigned.apk
