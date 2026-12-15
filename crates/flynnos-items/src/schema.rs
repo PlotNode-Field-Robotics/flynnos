@@ -1281,7 +1281,25 @@ pub fn validate_fields(
                     )),
                 );
             }
-            Some(spec) => out.extend(check_value(spec, v, &p)),
+            Some(spec) => {
+                out.extend(check_value(spec, v, &p));
+                // FT-588: a one-line field takes no line break or tab. Only
+                // values being written are looked at, never stored ones.
+                if k == "subject"
+                    && matches!(spec.ty, FieldType::Text { .. })
+                    && let Some(s) = v.as_str()
+                    && s.contains(['\n', '\r', '\t'])
+                {
+                    out.push(
+                        Problem::new(
+                            p,
+                            "invalid_argument",
+                            "subject must be one line: no line break or tab",
+                        )
+                        .fix("put the detail in body and keep the subject a short single line"),
+                    );
+                }
+            }
         }
     }
     if require {
