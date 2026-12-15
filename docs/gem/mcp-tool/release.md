@@ -24,7 +24,7 @@ Send `claim`, or `claims`, not both.
 
 ## What comes back
 
-The write result and `receipt` as in [apply](../mcp-tool/apply.md). A batch also lists the claims under `released`. Each item's history shows the release with its reason as `reasons`, and `by` says who ended it (`owner` when the owner ended someone's claim).
+The write result and `receipt` as in [apply](../mcp-tool/apply.md). A batch also lists the claims under `released`. Each item's history shows the release with its reason as `reasons`, and `by` names the agent that held the claim. A claim the owner ends from the Portal is not shown as a release row.
 
 ## When it fails
 

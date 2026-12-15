@@ -95,6 +95,19 @@ where
     }
 
     pub(crate) fn reused(&self, op: &str, key: &str, rc: u64) -> CallToolResult {
+        // the first use changed nothing, so it has no receipt (FT-597)
+        if rc == flynnos_tron::NOTHING_RC {
+            return write_refused(
+                op,
+                "idempotency_key_reused",
+                format!(
+                    "idempotency_key {key:?} was already used for a different request (one that changed nothing); nothing was written. Use a new key for a new request."
+                ),
+                json!({"legal_next": [{"tool": op, "args": {"idempotency_key": "k-<8 to 128 characters, new for each call>"},
+                    "why": "if this is a new request, send it again with a new idempotency_key"}]}),
+                json!({"repeat": "no"}),
+            );
+        }
         // what the first use wrote: its ledger rows, and the items (FT-585)
         let (rows, ids) = self.store.read(|v, _| {
             let j = v.journal.get(&rc);
@@ -860,6 +873,18 @@ where
     /// The first answer again, rebuilt from the ledger. A claim token is
     /// never stored, so it is not repeated.
     pub(crate) fn replay(&self, op: &str, rc: u64, token: Option<String>) -> CallToolResult {
+        // the first call changed nothing and committed nothing (FT-597)
+        if rc == flynnos_tron::NOTHING_RC {
+            let mws = json!({"shape": "write-result/0.2", "outcome": "no_change", "repeat": "same_key",
+                "operation": op, "replayed": true, "items": []});
+            let data = json!({"note": "this call applied nothing; the first call with this key changed nothing either, so there is no receipt."});
+            return write_done(
+                mws,
+                data,
+                "Replayed: this key was already used for a call that changed nothing; nothing was written.",
+                false,
+            );
+        }
         // built before the read below: `receipt_of` takes the store lock
         // itself, and the lock is not re-entrant
         let receipt = self.receipt_of(rc);
@@ -1546,8 +1571,8 @@ where
                         .map(|r| link_written(r, c.first_seq, c.count))
                         .collect::<Vec<_>>()
                 });
-                // every op was a no-op (a tag already there): the batch holds
-                // only its journal record, which binds the key (FT-597)
+                // every op was a no-op (a tag already there): nothing was
+                // committed (count 0), or an older bare batch (FT-597)
                 let nothing = changed_nothing(
                     c.count,
                     c.touched.is_empty(),
@@ -1576,7 +1601,13 @@ where
                 }
                 // the touched items and their versions are `mws.items` only;
                 // empty lists are left out (write-result/0.2)
-                let mut data = json!({"ledger": Self::ledger(&c), "receipt": Self::receipt(&c)});
+                // a batch that changed nothing was never committed: no
+                // ledger rows, no receipt (FT-597)
+                let mut data = if c.count == 0 {
+                    json!({})
+                } else {
+                    json!({"ledger": Self::ledger(&c), "receipt": Self::receipt(&c)})
+                };
                 // empty on an update: omitted rather than sent as {} and []
                 // handle -> id only when the plan named handles (FT-584)
                 if !created.is_empty() {
@@ -1618,7 +1649,7 @@ where
                     data,
                     &if nothing {
                         format!(
-                            "No change: {} operation(s), each already true; no item was written.\nSend the call again only with the same idempotency_key {key:?}.",
+                            "No change: {} operation(s), each already true; nothing was committed, so there is no receipt and nothing to undo.\nSend the call again only with the same idempotency_key {key:?}.",
                             done.ops
                         )
                     } else {

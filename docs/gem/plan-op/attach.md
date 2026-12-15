@@ -13,7 +13,7 @@ Attaches an uploaded file to an item. It is an `attachment` link from the item t
 
 - `id`: the item, or a `$handle` made earlier in the same plan.
 - `blob`: the id `upload` returned, like `blob:sha256:` and 64 hex digits.
-- `filename`: one name, with no `/` or `\`, at most 255 characters.
+- `filename`: one name, with no `/` or `\`, at most 255 characters. Optional when `upload` named the file: it defaults to the name the blob was uploaded under (the newest one, if it was uploaded more than once).
 - `caption`: optional, at most 500 characters.
 
 Control, bidi and invisible characters are refused in the name and caption. The same file may be attached to many items: one blob, one link each. No version is needed.
@@ -25,7 +25,7 @@ A plan row for the new link. After `apply`, `get` with view `work` or `full` lis
 ## When it fails
 
 - `not_found`: the blob was never uploaded. Use `upload` first.
-- `invalid_argument`: a bad blob id, a missing or bad `filename`, or a caption that is too long.
+- `invalid_argument`: a bad blob id, a bad `filename` (or none, for a blob no upload named), or a caption that is too long.
 - `illegal_state`: the item is closed. `locked`: someone else claimed it.
 
 Undo removes the link.

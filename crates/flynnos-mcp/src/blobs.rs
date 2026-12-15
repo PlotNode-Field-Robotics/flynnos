@@ -797,6 +797,13 @@ where
         if let Some(d) = self.tron.upload_seen(who, &recs, key) {
             return Ok((recs, Ok(d)));
         }
+        // the name each file came with, kept with its record (FT-603)
+        let names: Vec<String> = srcs
+            .iter()
+            .map(|s| match s {
+                Src::File(_, n) | Src::Bytes(_, n) => n.clone(),
+            })
+            .collect();
         // then the bytes (content-addressed: a retry stores nothing new),
         // then one ledger batch for the hashes not yet recorded
         let store = up.open().map_err(StoreErr::Blob)?;
@@ -810,7 +817,7 @@ where
                 return Err(StoreErr::Changed);
             }
         }
-        let done = self.tron.record_blobs(who, &recs, key);
+        let done = self.tron.record_blobs_named(who, &recs, &names, key);
         // ingest: previews are made in the background, by the host
         if let (Ok(Done::Applied(_)), Some(p)) = (&done, &self.previews) {
             for r in &recs {

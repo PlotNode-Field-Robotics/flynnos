@@ -349,6 +349,12 @@ fn waiting_needs_waiting_on() {
     );
     assert_eq!(codes(&r), ["illegal_state"]);
     assert!(has_rule(&r, "TK-002"));
+    // FT-554: the fix names waiting_on with a pasteable example
+    let fix = r.problems[0].fix.as_deref().unwrap_or_default();
+    assert!(
+        fix.contains(r#""set":{"status":"waiting","waiting_on":"owner"}"#),
+        "{fix}"
+    );
     t.run(
         &a,
         json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"status":"waiting","waiting_on":"part"}}]),

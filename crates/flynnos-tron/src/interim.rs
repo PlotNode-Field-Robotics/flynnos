@@ -152,6 +152,41 @@ pub const MAX_INLINE_OPS: usize = flynnos_items::plan::MAX_OPS;
 /// The longest comment body in an inline batch.
 pub const MAX_INLINE_COMMENT_CHARS: usize = 4000;
 
+/// The receipt number a key is bound to when its call changed nothing
+/// (FT-597): no batch was committed, so there is no real receipt (journal
+/// numbers start at 1). Kept in memory only, so a retry with the same key
+/// answers `no_change` again until the server restarts.
+pub const NOTHING_RC: u64 = 0;
+
+/// Does a planned batch write nothing at all (FT-597): every op was already
+/// true (a tag already there, an untag of a tag that is not), with no
+/// comment, plugin op or undo riding in it.
+fn writes_nothing(planned: &Planned, comments: usize, plugin_ops: usize, undoes: usize) -> bool {
+    planned.effects.is_empty() && comments == 0 && plugin_ops == 0 && undoes == 0
+}
+
+/// The answer for a batch that was not committed because it changed
+/// nothing: no receipt, no records.
+fn nothing_committed(planned: &Planned, comments: usize, t: i64) -> ApplyOk {
+    ApplyOk {
+        committed: Committed {
+            no: NOTHING_RC,
+            created: Vec::new(),
+            handles: BTreeMap::new(),
+            touched: BTreeMap::new(),
+            links: Vec::new(),
+            first_seq: 0,
+            count: 0,
+            head: String::new(),
+            t,
+            replanned: Vec::new(),
+        },
+        ops: planned.ops.len() + comments,
+        warnings: planned.warnings.iter().map(|w| w.to_json()).collect(),
+        would_assign: Vec::new(),
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Interim {
     plans: BTreeMap<u64, PlanRec>,
@@ -421,6 +456,19 @@ where
         blobs: &[BlobIn],
         key: &str,
     ) -> Result<Done<(Vec<bool>, Committed)>, Failure> {
+        self.record_blobs_named(who, blobs, &[], key)
+    }
+
+    /// [`Tron::record_blobs`], keeping the file name each blob was uploaded
+    /// under (`names`, by blob index) in the batch's engine record, so an
+    /// `attach` with no `filename` can default to it (FT-603).
+    pub fn record_blobs_named(
+        &self,
+        who: &Principal,
+        blobs: &[BlobIn],
+        names: &[String],
+        key: &str,
+    ) -> Result<Done<(Vec<bool>, Committed)>, Failure> {
         if !self.plugins.schema().blobs() {
             return Err(Failure {
                 code: "not_supported",
@@ -434,8 +482,17 @@ where
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
             return Ok(d);
         }
-        let blob = json!({"interim": 1, "op": "upload", "key": key, "hash": hash,
+        let mut blob = json!({"interim": 1, "op": "upload", "key": key, "hash": hash,
             "blobs": blobs.iter().map(|b| format!("blob:sha256:{}", b.hash)).collect::<Vec<_>>()});
+        let named: Map<String, Value> = blobs
+            .iter()
+            .zip(names)
+            .filter(|(_, n)| !n.is_empty())
+            .map(|(b, n)| (format!("blob:sha256:{}", b.hash), json!(n)))
+            .collect();
+        if !named.is_empty() {
+            blob["names"] = Value::Object(named);
+        }
         let (existed, c) = self
             .writer
             .record_blobs(&actor, &self.stamp(who), blobs, blob)?;
@@ -973,6 +1030,22 @@ where
                 presented: rec.presented,
             });
         }
+        // every op already true: commit nothing, so there is no receipt and
+        // nothing to undo; the key is held in memory (FT-597)
+        if writes_nothing(
+            &rec.planned,
+            rec.comments.len(),
+            rec.plugin_ops.len(),
+            rec.undoes.len(),
+        ) {
+            im.bind(&actor.agent, key, &hash, NOTHING_RC);
+            im.note_applied(n, &rec.planned.digest);
+            return Ok(Done::Applied(nothing_committed(
+                &rec.planned,
+                rec.comments.len(),
+                now,
+            )));
+        }
         // the role is part of the record: a later batch reads it to tell a
         // field the owner set (CLU's KR-001)
         let mut blob = json!({"interim": 1, "op": "apply", "key": key, "hash": hash, "plan": format!("pl-{n}"), "digest": rec.planned.digest, "role": who.role().as_str(), "channel": who.channel().as_str()});
@@ -1313,6 +1386,15 @@ where
         self.judge_plan(who, &mut planned, &reasons)
             .map_err(ApplyErr::Refused)?;
         let now = self.reader.now_ms();
+        // every op already true: commit nothing (FT-597)
+        if writes_nothing(&planned, comments.len(), plugin_ops.len(), 0) {
+            im.bind(&actor.agent, key, &hash, NOTHING_RC);
+            return Ok(Done::Applied(nothing_committed(
+                &planned,
+                comments.len(),
+                now,
+            )));
+        }
         let mut blob = json!({"interim": 1, "op": "apply", "key": key, "hash": hash, "inline": true, "digest": planned.digest, "role": who.role().as_str(), "channel": who.channel().as_str()});
         crate::step_up::marks(&mut blob, who);
         if !planned.handles.is_empty() {
@@ -1724,6 +1806,11 @@ where
                         .fix("only the owner answers a question; comment on it instead"),
                     );
                 }
+                // an attach with no filename takes the name the blob was
+                // uploaded under (FT-603)
+                if name == "attach" {
+                    self.default_filename(&mut op);
+                }
                 out.push(op);
                 continue;
             }
@@ -1757,6 +1844,30 @@ where
                 conflicts,
                 lead,
             })
+        }
+    }
+
+    /// Fill an `attach` op's missing `filename` with the newest name its
+    /// blob was uploaded under (the upload batch's engine record keeps it);
+    /// left as it is when the op names one or no upload named the blob.
+    fn default_filename(&self, op: &mut Value) {
+        if op.get("filename").is_some_and(|f| !f.is_null()) {
+            return;
+        }
+        let Some(blob) = op.get("blob").and_then(Value::as_str).map(str::to_owned) else {
+            return;
+        };
+        let found = self.reader.read(|v, _| {
+            v.journal.values().rev().find_map(|j| {
+                j.blob
+                    .get("names")
+                    .and_then(|m| m.get(&blob))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+        });
+        if let (Some(n), Some(o)) = (found, op.as_object_mut()) {
+            o.insert("filename".into(), json!(n));
         }
     }
 
@@ -1971,7 +2082,7 @@ fn voided_comments(p: &Planned, comments: &[(u64, String)], at: &[String]) -> Re
                 format!("{name} is voided by {by} in this plan; a comment on it would sit on a hidden item"),
             )
             .fix(format!(
-                "drop the comment, or comment on {name} in its own call before the void"
+                "drop the comment; to record why {name} goes, give the void op a reason (\"reason\":\"...\")"
             )),
         );
     }

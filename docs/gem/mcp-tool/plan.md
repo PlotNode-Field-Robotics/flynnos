@@ -33,8 +33,6 @@ The plan belongs to you, is used once, and is held in memory: it is gone after i
 Nothing is written and no `plan_id` is returned. `error.problems` lists every problem with its `path` and a fix.
 
 - `invalid_argument`: a bad op or argument. A problem inside `for_each` points at `/ops/n/template/...`. An unknown op says which names exist. An `expected_version` the item has not reached yet is this code too, naming the item's `v`: nobody else wrote it.
-
-A problem a `where` or `targets` op hits on many items in the same words is listed once, with the other items under `same_for` and the total in `count`.
 - `conflict`: an `expected_version` is stale. `error.conflicts` says who changed what. Read the item again and plan again.
 - `version_required`: a version is missing. The fix names the version to send.
 - `locked`, `claim_not_found`, `stale_generation`: someone holds the item or your claim is old. See [claim](../mcp-tool/claim.md).
@@ -42,6 +40,8 @@ A problem a `where` or `targets` op hits on many items in the same words is list
 - `orient_required`: only in `enforce` mode, call `brief` and retry.
 - `not_found`: an id in an op does not exist.
 - `not_permitted`: the connection has no agent name, or a narrow door does not allow `plan`.
+
+A problem a `where` or `targets` op hits on many items in the same words is listed once, with the other items under `same_for` and the total in `count`.
 
 ## Example
 

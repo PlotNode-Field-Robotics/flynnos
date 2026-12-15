@@ -1845,13 +1845,21 @@ impl<'a> Parser<'a> {
                     }
                 };
                 let mut meta = serde_json::Map::new();
+                // the server fills a missing filename from the upload
+                // (FT-603); one still missing is one problem, not a second
+                // one about the whole meta
+                let named = matches!(o.get("filename"), Some(Value::String(_)));
                 match o.get("filename") {
                     Some(Value::String(f)) => {
                         meta.insert("filename".into(), json!(f));
                     }
-                    _ => self.bad(
-                        &format!("{path}/filename"),
-                        "filename is required (a string)",
+                    _ => self.problems.push(
+                        Problem::new(
+                            format!("{path}/filename"),
+                            "invalid_argument",
+                            "filename is required (a string): this blob was not uploaded with a name",
+                        )
+                        .fix("add \"filename\":\"wiring.jpg\" (one name, no / or \\)"),
                     ),
                 }
                 match o.get("caption") {
@@ -1866,6 +1874,12 @@ impl<'a> Parser<'a> {
                 let to = blob.map(LinkEnd::Ext);
                 let mut extra = self.link_extra(&m, path, to.as_ref());
                 // name the bad part as the attach op names it
+                if !named {
+                    let at = format!("{path}/meta");
+                    let tail = self.problems.split_off(n_meta);
+                    self.problems
+                        .extend(tail.into_iter().filter(|p| p.path != at));
+                }
                 for p in &mut self.problems[n_meta..] {
                     if p.path == format!("{path}/meta") {
                         p.path = format!("{path}/filename");
@@ -2278,17 +2292,10 @@ const PLACEHOLDERS: [&str; 3] = ["i", "value", "prev"];
 fn unknown_placeholders(v: &Value, path: &str, out: &mut Vec<(String, String)>) {
     match v {
         Value::String(s) => {
-            let mut rest = s.as_str();
-            while let Some(a) = rest.find('{') {
-                rest = &rest[a + 1..];
-                let Some(b) = rest.find('}') else { break };
-                let name = &rest[..b];
-                let ident = name
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-                if ident && !PLACEHOLDERS.contains(&name) {
+            for t in template_tokens(s) {
+                if let Tok::Name(name) = t
+                    && !PLACEHOLDERS.contains(&name)
+                {
                     out.push((path.to_owned(), name.to_owned()));
                 }
             }
@@ -2306,6 +2313,57 @@ fn unknown_placeholders(v: &Value, path: &str, out: &mut Vec<(String, String)>) 
         }
         _ => {}
     }
+}
+
+/// One piece of a template string.
+#[derive(Debug, PartialEq)]
+enum Tok<'a> {
+    /// plain text, kept as it is
+    Text(&'a str),
+    /// `{{word}}`: the literal text `{word}` (FT-781)
+    Escaped(&'a str),
+    /// `{word}`: a placeholder
+    Name(&'a str),
+}
+
+fn is_ident(name: &str) -> bool {
+    name.chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// A template string as text, escaped words and placeholders, left to
+/// right. Only a word in braces is a placeholder; other braces are text.
+fn template_tokens(s: &str) -> Vec<Tok<'_>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut lit = 0;
+    while let Some(off) = s[i..].find('{') {
+        let a = i + off;
+        if s[a..].starts_with("{{")
+            && let Some(end) = s[a + 2..].find("}}")
+            && is_ident(&s[a + 2..a + 2 + end])
+        {
+            out.push(Tok::Text(&s[lit..a]));
+            out.push(Tok::Escaped(&s[a + 2..a + 2 + end]));
+            i = a + 2 + end + 2;
+            lit = i;
+            continue;
+        }
+        if let Some(end) = s[a + 1..].find('}')
+            && is_ident(&s[a + 1..a + 1 + end])
+        {
+            out.push(Tok::Text(&s[lit..a]));
+            out.push(Tok::Name(&s[a + 1..a + 1 + end]));
+            i = a + 1 + end + 1;
+            lit = i;
+            continue;
+        }
+        i = a + 1;
+    }
+    out.push(Tok::Text(&s[lit..]));
+    out
 }
 
 /// A likely misspelling of `want`: the same letters in another order, one
@@ -2361,10 +2419,20 @@ fn near(got: &str, want: &str) -> bool {
 
 fn subst(v: &Value, i: usize, value: &str, prev: &str) -> Value {
     match v {
+        // one pass: a value holding "{prev}" stays as it is, and
+        // `{{word}}` is the literal `{word}` (FT-781)
         Value::String(s) => Value::String(
-            s.replace("{i}", &i.to_string())
-                .replace("{value}", value)
-                .replace("{prev}", prev),
+            template_tokens(s)
+                .into_iter()
+                .map(|t| match t {
+                    Tok::Text(x) => x.to_owned(),
+                    Tok::Escaped(w) => format!("{{{w}}}"),
+                    Tok::Name("i") => i.to_string(),
+                    Tok::Name("value") => value.to_owned(),
+                    Tok::Name("prev") => prev.to_owned(),
+                    Tok::Name(w) => format!("{{{w}}}"),
+                })
+                .collect(),
         ),
         Value::Array(a) => Value::Array(a.iter().map(|x| subst(x, i, value, prev)).collect()),
         Value::Object(m) => Value::Object(
@@ -2505,9 +2573,12 @@ pub fn parse_ops_partial(
                             "unknown placeholder {{{name}}}; the placeholders are {{i}}, {{value}} and {{prev}}"
                         ),
                     );
-                    if let Some(m) = PLACEHOLDERS.iter().find(|m| near(&name, m)) {
-                        pr = pr.fix(format!("did you mean {{{m}}}?"));
-                    }
+                    pr = pr.fix(match PLACEHOLDERS.iter().find(|m| near(&name, m)) {
+                        Some(m) => format!(
+                            "did you mean {{{m}}}? For the literal text {{{name}}}, write {{{{{name}}}}}"
+                        ),
+                        None => format!("for the literal text {{{name}}}, write {{{{{name}}}}}"),
+                    });
                     p.problems.push(pr);
                 }
                 continue;
@@ -6848,9 +6919,50 @@ mod tests {
         assert_eq!(e.len(), 2, "{e:?}");
         assert!(e.iter().all(|p| p.path == "/ops/0/template/fields/title"));
         assert!(e[0].message.contains("{valeu}") && e[0].message.contains("{prev}"));
-        assert_eq!(e[0].fix.as_deref(), Some("did you mean {value}?"));
-        assert_eq!(e[1].fix.as_deref(), Some("did you mean {i}?"));
+        assert_eq!(
+            e[0].fix.as_deref(),
+            Some("did you mean {value}? For the literal text {valeu}, write {{valeu}}")
+        );
+        assert!(
+            e[1].fix
+                .as_deref()
+                .unwrap()
+                .starts_with("did you mean {i}?")
+        );
         assert!(near("vlaue", "value") && near("prv", "prev") && !near("x", "i"));
+    }
+
+    #[test]
+    fn double_braces_keep_a_literal_word_in_for_each_text() {
+        // FT-781: {{word}} is the literal {word}, never a placeholder
+        let s = TestSchema::default();
+        let ops = parse_ops(&s, &json!([
+            {"op":"for_each","values":["a","b{prev}"],"template":{"op":"create","kind":"task","fields":{"title":"{i}: {value} uses {{name}} and {{value}}"}}}
+        ]))
+        .unwrap();
+        let titles: Vec<String> = ops
+            .iter()
+            .map(|o| match &o.op {
+                Op::Create { fields, .. } => fields["title"].as_str().unwrap().to_owned(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            titles,
+            [
+                "1: a uses {name} and {value}",
+                "2: b{prev} uses {name} and {value}"
+            ]
+        );
+        // an unknown word in single braces is still refused, with the escape
+        let e = parse_ops(&s, &json!([
+            {"op":"for_each","values":["a"],"template":{"op":"create","kind":"task","fields":{"title":"{zzz}"}}}
+        ]))
+        .unwrap_err();
+        assert_eq!(
+            e[0].fix.as_deref(),
+            Some("for the literal text {zzz}, write {{zzz}}")
+        );
     }
 
     #[test]
