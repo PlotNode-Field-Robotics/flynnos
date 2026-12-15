@@ -478,9 +478,11 @@ where
                     Map::new()
                 };
                 for (k, w) in &filter {
+                    // a name one plugin computes may be a stored field of
+                    // another kind (a stage's waiting_on, a ticket's): FT-560
                     let have = if PSEUDO.contains(&k.as_str()) {
                         Some(self.pseudo(v, it, k, now))
-                    } else if computed_names.contains(k) {
+                    } else if computed_names.contains(k) && schema.computes(&it.kind, k) {
                         c.get(k).cloned()
                     } else {
                         it.fields.get(k).cloned()
@@ -565,7 +567,7 @@ where
                 for f in names {
                     let val = if PSEUDO.contains(&f.as_str()) {
                         self.pseudo(v, it, &f, now)
-                    } else if computed_names.contains(&f) {
+                    } else if computed_names.contains(&f) && schema.computes(&it.kind, &f) {
                         comp.get(&it.id)
                             .and_then(|c| c.get(&f))
                             .cloned()

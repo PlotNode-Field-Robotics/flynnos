@@ -186,6 +186,40 @@ fn wrong_typed_values_are_refused_and_a_list_means_has_all() {
     assert!(msg.contains("none, low, normal, high, urgent"), "{msg}");
 }
 
+/// FT-560: waiting_on is a ticket's own field, though the projects plugin
+/// computes a field of that name for stages.
+#[test]
+fn waiting_on_filters_and_shows_on_tickets() {
+    let (c, _) = core();
+    plan_apply(
+        &c,
+        json!([
+            task(
+                "needs the owner",
+                json!({"status": "waiting", "waiting_on": "owner"})
+            ),
+            task("plain", json!({}))
+        ]),
+        "k-ft560-0001",
+    );
+    let r = find(
+        &c,
+        json!({"filter": {"waiting_on": "owner"}, "fields": ["waiting_on"]}),
+    );
+    assert_eq!(ids(&r), ["FT-1"], "{r}");
+    assert_eq!(r["rows"][0]["waiting_on"], json!("owner"), "{r}");
+    let r = find(&c, json!({"filter": {"waiting_on": {"exists": true}}}));
+    assert_eq!(ids(&r), ["FT-1"], "{r}");
+    // a plan where selects the same
+    plan_apply(
+        &c,
+        json!([{"op": "update", "where": {"filter": {"waiting_on": "owner"}}, "set": {"priority": "high"}}]),
+        "k-ft560-0002",
+    );
+    let r = find(&c, json!({"filter": {"priority": "high"}}));
+    assert_eq!(ids(&r), ["FT-1"], "{r}");
+}
+
 /// FT-572: contains on a list matches an element in any case.
 #[test]
 fn contains_on_a_list_ignores_case() {

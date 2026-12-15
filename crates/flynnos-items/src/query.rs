@@ -263,9 +263,11 @@ impl Where {
             return false;
         }
         for (k, w) in &self.filter {
+            // a name one plugin computes may be a stored field of another
+            // kind (a stage's computed waiting_on, a ticket's own): FT-560
             let have = if PSEUDO.contains(&k.as_str()) {
                 Some(self.pseudo(v, it, k, now))
-            } else if self.computed.contains(k) {
+            } else if self.computed.contains(k) && schema.is_some_and(|s| s.computes(&it.kind, k)) {
                 computed.get(k).cloned()
             } else {
                 it.fields.get(k).cloned()
