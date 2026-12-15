@@ -352,7 +352,12 @@ fn created_filters_shows_and_orders() {
         json!({"filter": {"created": "2026-12-05"}, "fields": ["created"]}),
     );
     assert_eq!(ids(&r), ["FT-1"], "{r}");
-    assert_eq!(r["rows"][0]["created"], json!(T0), "{r}");
+    // a row's time is the home-zone local time, not epoch ms (FT-605)
+    let t = r["rows"][0]["created"].as_str().expect("a local time");
+    assert!(t.starts_with("2026-12-05T"), "{r}");
+    // ... and goes back in as a filter unchanged
+    let again = find(&c, json!({"filter": {"created": {"lte": t}}}));
+    assert_eq!(ids(&again), ["FT-1"], "{again}");
     let r = find(&c, json!({"filter": {"created": {"gte": "2026-12-06"}}}));
     assert_eq!(ids(&r), ["FT-2"], "{r}");
     let r = find(&c, json!({"order": "-created"}));

@@ -67,6 +67,10 @@ impl McpCodex {
                 format!("{id} is not in the Codex"),
             ));
         }
+        // a Codex read that names no article says why (FT-608)
+        if let Some(why) = it["fields"]["error"].as_str() {
+            return Err(CodexError::new("not_found", why.to_owned()));
+        }
         Ok(it)
     }
 

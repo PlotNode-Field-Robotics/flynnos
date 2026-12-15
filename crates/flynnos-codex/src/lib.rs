@@ -158,8 +158,28 @@ fn usage(name: &str) -> Value {
         "@codex/search" => "get {\"ids\":[\"@codex/search/<words and filters>\"]}",
         "@codex/related" => "get {\"ids\":[\"@codex/related/CDX-3\"]}",
         "@codex/versions" => "get {\"ids\":[\"@codex/versions/CDX-3\"]}",
-        _ => "get {\"ids\":[\"@codex/diff/CDX-3/2/4\"]}",
+        "@codex/diff" => "get {\"ids\":[\"@codex/diff/CDX-3/2/4\"]}",
+        "@codex/tags" => "get {\"ids\":[\"@codex/tags\"]}",
+        _ => "get {\"ids\":[\"@codex\"]}",
     }})
+}
+
+/// The Codex reads, for the answer to a path that is not one (FT-608).
+const KNOWN: &str = "@codex, @codex/search/<words>, @codex/related/CDX-n, @codex/versions/CDX-n, @codex/diff/CDX-n/<from>/<to>, @codex/tags";
+
+/// What is wrong with an `@codex/...` read, with how to ask (FT-608): never
+/// the bare "none of those items exist".
+fn wrong(name: &str, why: String) -> Value {
+    json!({"error": why, "usage": usage(name)["usage"], "known": KNOWN})
+}
+
+/// Why `@codex/<what>/<arg>` names no article: not an id, or no such article.
+fn no_article(name: &str, arg: &str) -> Value {
+    let why = match parse_id(arg.split('/').next().unwrap_or("")) {
+        Some(_) => format!("{} is not an article", arg.split('/').next().unwrap_or("")),
+        None => format!("{arg:?} is not an article id like CDX-3"),
+    };
+    wrong(name, why)
 }
 
 /// The article an `@codex/<what>/CDX-n...` name points at.
@@ -325,6 +345,7 @@ impl Schema for CodexSchema {
         let rest = name.strip_prefix("@codex")?;
         let (what, arg) = match rest.strip_prefix('/') {
             None if rest.is_empty() => return Some(landing(view)),
+            // `@codexes` and the like belong to no one here
             None => return None,
             Some(r) => r.split_once('/').unwrap_or((r, "")),
         };
@@ -335,24 +356,43 @@ impl Schema for CodexSchema {
             "related" => match target(view, arg) {
                 Some(a) => Some(search::related(view, a.id, 8)),
                 None if arg.is_empty() => Some(usage("@codex/related")),
-                None => None,
+                None => Some(no_article("@codex/related", arg)),
             },
             "versions" => match target(view, arg) {
                 Some(a) => Some(versions::list(view, a)),
                 None if arg.is_empty() => Some(usage("@codex/versions")),
-                None => None,
+                None => Some(no_article("@codex/versions", arg)),
             },
             "diff" => {
                 if arg.is_empty() {
                     return Some(usage("@codex/diff"));
                 }
                 let mut p = arg.split('/');
-                let a = target(view, p.next()?)?;
-                let from = p.next()?.parse().ok()?;
-                let to = p.next()?.parse().ok()?;
-                versions::diff(a, from, to)
+                let Some(a) = target(view, p.next().unwrap_or("")) else {
+                    return Some(no_article("@codex/diff", arg));
+                };
+                let last = a.version;
+                let have = format!(
+                    "{} has versions 1 to {last}; diff takes two of them: @codex/diff/{}/<from>/<to>",
+                    display(a.id),
+                    display(a.id)
+                );
+                let (Some(from), Some(to)) = (
+                    p.next().and_then(|x| x.parse::<u32>().ok()),
+                    p.next().and_then(|x| x.parse::<u32>().ok()),
+                ) else {
+                    return Some(wrong("@codex/diff", have));
+                };
+                Some(versions::diff(a, from, to).unwrap_or_else(|| wrong("@codex/diff", have)))
             }
-            _ => None,
+            "tags" => Some(wrong(
+                "@codex/tags",
+                format!("@codex/tags takes nothing after it, not /{arg}"),
+            )),
+            _ => Some(wrong(
+                "@codex",
+                format!("@codex/{what} is not a Codex read"),
+            )),
         }
     }
     /// `codex`: the pinned articles, so an agent reads them first (Flynn's

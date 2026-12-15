@@ -13,7 +13,7 @@ Lists other articles that may be related to one article: they share tags, key wo
 
 Put the article after the name: `@codex/related/CDX-3`. The answer is `id`, `count` and `related`, best first, at most 8. Each row has `id`, `title`, `v`, `score` and `why`. `why` may hold `tags` (shared), `words` (at least three shared key words, up to six shown), `links` (shared assets and links) and `linked` (true when the two link to each other). Rows with a score under 2 are left out.
 
-An id that is not an article is listed under `not_found` by `get`. With nothing after the slash you get a usage line.
+An id that is not an article answers with `error` (what is wrong), `usage` and `known` (every Codex read) instead of an item. With nothing after the slash you get a usage line.
 
 ## Example
 
