@@ -144,9 +144,16 @@ def read_secret(path):
         return f.read().strip()
 
 
+# A page the TV could not load (FT-762): the app's phrase and the web view's
+# error name or the HTTP status, nothing else of what the page said.
+PAGE_FAILED = re.compile(
+    r"the TV could not load it: (net::ERR_[A-Z0-9_]{1,60}|HTTP [1-5][0-9][0-9]( [A-Za-z][A-Za-z '-]{0,40})?)"
+)
+
+
 def said_plainly(status, said):
     e = said.get("error")
-    if isinstance(e, str) and e in KNOWN:
+    if isinstance(e, str) and (e in KNOWN or PAGE_FAILED.fullmatch(e)):
         return e
     return BY_STATUS.get(status, "the screen said no (status %d)" % status)
 
