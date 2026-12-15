@@ -14,23 +14,26 @@ final class Command {
     /** Web pages: layout width in CSS pixels (0: the page's own), and whether to hide the site's own menus. */
     final int width;
     final boolean bare;
+    /** Web pages: scale the page down to fit the screen's height. */
+    final boolean fit;
     private volatile int cssWidth = -1;
     final long started = System.nanoTime();
     private final CountDownLatch done = new CountDownLatch(1);
     private volatile String error;
     private volatile long drawnMs = -1;
 
-    private Command(String kind, Bitmap bitmap, String text, int pages, int width, boolean bare) {
+    private Command(String kind, Bitmap bitmap, String text, int pages, int width, boolean bare, boolean fit) {
         this.kind = kind;
         this.bitmap = bitmap;
         this.text = text;
         this.pages = pages;
         this.width = width;
         this.bare = bare;
+        this.fit = fit;
     }
 
     private Command(String kind, Bitmap bitmap, String text, int pages) {
-        this(kind, bitmap, text, pages, 0, false);
+        this(kind, bitmap, text, pages, 0, false, false);
     }
 
     static Command picture(Bitmap b) {
@@ -45,8 +48,8 @@ final class Command {
         return new Command("text", null, t, -1);
     }
 
-    static Command web(String url, int width, boolean bare) {
-        return new Command("web", null, url, -1, width, bare);
+    static Command web(String url, int width, boolean bare, boolean fit) {
+        return new Command("web", null, url, -1, width, bare, fit);
     }
 
     /** The page's width in CSS pixels once it loaded; -1 if not known. */

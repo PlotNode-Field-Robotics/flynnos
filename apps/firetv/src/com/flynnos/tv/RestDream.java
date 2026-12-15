@@ -21,6 +21,7 @@ public class RestDream extends DreamService {
     private static final String PAGE = "page";
     private static final String WIDTH = "width";
     private static final String BARE = "bare";
+    private static final String FIT = "fit";
     private static volatile boolean resting;
 
     private WebView web;
@@ -33,11 +34,11 @@ public class RestDream extends DreamService {
         return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(PAGE, null);
     }
 
-    /** Saves the page to rest on, its width and bare choice; empty removes it. True once it is on disk. */
-    static boolean setPage(Context ctx, String url, int width, boolean bare) {
+    /** Saves the page to rest on, its width, bare and fit choices; empty removes it. True once it is on disk. */
+    static boolean setPage(Context ctx, String url, int width, boolean bare, boolean fit) {
         SharedPreferences.Editor e = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit();
-        if (url.isEmpty()) e.remove(PAGE).remove(WIDTH).remove(BARE);
-        else e.putString(PAGE, url).putInt(WIDTH, width).putBoolean(BARE, bare);
+        if (url.isEmpty()) e.remove(PAGE).remove(WIDTH).remove(BARE).remove(FIT);
+        else e.putString(PAGE, url).putInt(WIDTH, width).putBoolean(BARE, bare).putBoolean(FIT, fit);
         return e.commit();
     }
 
@@ -61,11 +62,12 @@ public class RestDream extends DreamService {
         SharedPreferences p = getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         int width = p.getInt(WIDTH, 0);
         boolean bare = p.getBoolean(BARE, false);
+        boolean fit = p.getBoolean(FIT, false);
         web = Web.make(this);
         web.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageFinished(WebView view, String loaded) {
-                Web.settle(view, Web.widthOk(width) ? width : 0, bare, null);
+                Web.settle(view, Web.widthOk(width) ? width : 0, bare, fit, null);
             }
         });
         setContentView(web);

@@ -160,7 +160,7 @@ public class ScreenActivity extends Activity {
                     Command w = webWaiting;
                     webWaiting = null;
                     if (w == null) return;
-                    Web.settle(view, w.width, w.bare, width -> {
+                    Web.settle(view, w.width, w.bare, w.fit, width -> {
                         try {
                             w.cssWidth(Integer.parseInt(width));
                         } catch (NumberFormatException ignored) {

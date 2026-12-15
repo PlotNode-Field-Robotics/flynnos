@@ -308,10 +308,10 @@ public class ListenService extends Service {
                 show(out, Command.text(new String(body, StandardCharsets.UTF_8)), t0, deadline);
                 return;
             case "/show/web":
-                show(out, Command.web(new String(body, StandardCharsets.UTF_8).trim(), width(uri), bare(uri)), t0, deadline);
+                show(out, Command.web(new String(body, StandardCharsets.UTF_8).trim(), width(uri), flag(uri, "bare"), flag(uri, "fit")), t0, deadline);
                 return;
             case "/rest":
-                rest(out, new String(body, StandardCharsets.UTF_8).trim(), width(uri), bare(uri));
+                rest(out, new String(body, StandardCharsets.UTF_8).trim(), width(uri), flag(uri, "bare"), flag(uri, "fit"));
                 return;
             default:
                 throw new Refused(404, "unknown");
@@ -374,9 +374,9 @@ public class ListenService extends Service {
     }
 
     /** Sets the page the resting screen shows (an http or https address); empty clears it. */
-    private void rest(OutputStream out, String url, int width, boolean bare) throws IOException, Refused {
+    private void rest(OutputStream out, String url, int width, boolean bare, boolean fit) throws IOException, Refused {
         if (!url.isEmpty() && !Web.isWebAddress(url)) throw new Refused(400, "not a web address");
-        if (!RestDream.setPage(this, url, width, bare)) throw new Refused(500, "could not save it");
+        if (!RestDream.setPage(this, url, width, bare, fit)) throw new Refused(500, "could not save it");
         reply(out, 200, "{\"ok\":true,\"rest\":" + (url.isEmpty() ? "null" : quote(url)) + "}");
     }
 
@@ -392,9 +392,9 @@ public class ListenService extends Service {
         throw new Refused(400, "width is 320 to 3840 CSS pixels");
     }
 
-    /** {@code ?bare=1}: hide the site's own menus where it can (Home Assistant's kiosk mode). */
-    private static boolean bare(Uri uri) {
-        return "1".equals(uri.getQueryParameter("bare"));
+    /** {@code ?bare=1}: hide the site's own menus (Home Assistant); {@code ?fit=1}: scale to the screen's height. */
+    private static boolean flag(Uri uri, String name) {
+        return "1".equals(uri.getQueryParameter(name));
     }
 
     /** Body: the one-time code, a new line, the new key (64 hex characters). */

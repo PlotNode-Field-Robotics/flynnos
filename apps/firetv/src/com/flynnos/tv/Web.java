@@ -30,26 +30,46 @@ final class Web {
      * After a page loads. With {@code width}, the page's viewport is set to that
      * many CSS pixels and the web view fits it to the screen: a 1920 TV at 2x
      * otherwise lays pages out 960 wide, and Home Assistant picks its narrow
-     * layout. With {@code bare}, asks a Home Assistant page for its own kiosk
-     * mode (the {@code hass-kiosk-mode} event its frontend listens for; other
-     * sites ignore it), a few times while it starts. Then reports the page's
-     * width in CSS pixels, once the new layout has settled.
+     * layout. With {@code bare} or {@code fit}, {@link #SHAPE} runs in the page.
+     * Then reports the page's width in CSS pixels, once the new layout settled.
      */
-    static void settle(WebView web, int width, boolean bare, ValueCallback<String> reported) {
+    static void settle(WebView web, int width, boolean bare, boolean fit, ValueCallback<String> reported) {
         StringBuilder js = new StringBuilder();
         if (width > 0) {
             js.append("(function(){var m=document.querySelector('meta[name=viewport]');")
                     .append("if(!m){m=document.createElement('meta');m.name='viewport';document.head.appendChild(m);}")
                     .append("m.setAttribute('content','width=").append(width).append("');})();");
         }
-        if (bare) js.append(KIOSK);
+        if (bare || fit) js.append(SHAPE).append("(").append(bare).append(",").append(fit).append(");");
         js.append("0");
         web.evaluateJavascript(js.toString(), null);
         web.postDelayed(() -> web.evaluateJavascript("window.innerWidth", reported), width > 0 ? 400 : 0);
     }
 
-    private static final String KIOSK = "(function(){var n=0;function k(){window.dispatchEvent("
-            + "new CustomEvent('hass-kiosk-mode',{detail:{enable:true}}));if(++n<20)setTimeout(k,500);}k();})();";
+    /**
+     * Shapes a page for a TV, rechecked every 1.5 s since Home Assistant
+     * draws late and its cards change. {@code bare}: Home Assistant's own
+     * kiosk mode (the {@code hass-kiosk-mode} event its frontend listens for,
+     * which hides the sidebar) and, inside its {@code hui-root}, its header
+     * with the view tabs hidden. {@code fit}: the view (or, on other sites,
+     * the body) scaled down, not laid out again, until it fits the screen's
+     * height. Other sites ignore what is Home Assistant's.
+     */
+    static final String SHAPE = "(function(bare,fit){if(window.__flynnosShape)return;window.__flynnosShape=1;"
+            + "function find(r,t,d){if(!r||d>12)return null;var e=r.querySelector(t);if(e)return e;"
+            + "var a=r.querySelectorAll('*');for(var i=0;i<a.length;i++){if(a[i].shadowRoot){"
+            + "var f=find(a[i].shadowRoot,t,d+1);if(f)return f;}}return null;}"
+            + "var hr=null,n=0;function tick(){"
+            + "if(bare&&n<20)window.dispatchEvent(new CustomEvent('hass-kiosk-mode',{detail:{enable:true}}));"
+            + "if(!hr||!hr.isConnected)hr=find(document,'hui-root',0);var s=hr&&hr.shadowRoot;"
+            + "if(bare&&s&&!s.getElementById('flynnos-bare')){var st=document.createElement('style');"
+            + "st.id='flynnos-bare';st.textContent='.header{display:none!important}"
+            + "hui-view-container,hui-view-container.has-tab-bar{padding-top:0!important;min-height:0!important}';"
+            + "s.appendChild(st);}"
+            + "if(fit){var v=(s&&s.querySelector('hui-view-container'))||document.body;"
+            + "var h=v.offsetHeight,H=window.innerHeight,k=h>H?H/h:1;v.style.transformOrigin='top center';"
+            + "v.style.transform=k<1?'scale('+k+')':'';document.documentElement.style.overflow='hidden';}"
+            + "n++;}tick();setInterval(tick,1500);})";
 
     /** The file-URL switches are deprecated but still matter on Android 9 to 11. */
     @SuppressWarnings("deprecation")

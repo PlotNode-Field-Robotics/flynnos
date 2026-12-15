@@ -29,8 +29,10 @@ has drawn it and says how long that took (`drawn_ms`, `total_ms`).
 
 `/show/web` and `/rest` take `?width=N` (lay the page out N CSS pixels wide,
 320 to 3840, fitted to the screen: a 1920 TV at 2x otherwise gives pages 960)
-and `?bare=1` (asks a Home Assistant page for its
-own kiosk mode, which hides its sidebar; other sites ignore it). `/show/web`
+`?bare=1` (Home Assistant: its own kiosk mode hides
+the sidebar, and the app hides the header with the view tabs) and `?fit=1`
+(the view is scaled down, not laid out again, until it fits the screen's
+height; rechecked as the page changes). `/show/web`
 answers with the page's width in CSS pixels (`css_width`).
 
 `/ping` also says whether the resting screen is up, its page and the
