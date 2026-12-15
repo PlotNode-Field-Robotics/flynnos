@@ -24,6 +24,13 @@ has drawn it and says how long that took (`drawn_ms`, `total_ms`).
 | `POST /show/youtube` | a YouTube link |
 | `POST /home` | none |
 
+## PDFs on Fire TV
+
+Fire OS ships no PDF engine: its `libpdfium.so` is a stub, so Android's
+`PdfRenderer` reports 0 pages for any PDF. On Fire TV the sender draws the
+page itself and sends it as a picture (`/show/picture`); `/show/pdf` is kept
+for Android devices that have the engine.
+
 ## Pairing
 
 The key is set once: `am start-foreground-service -n com.flynnos.tv/.ListenService --ez pair true`
