@@ -106,7 +106,7 @@ pub fn group_for(tool: &str) -> &str {
         "brief" => "system",
         "find" | "get" | "history" | "plan" | "apply" | "comment" | "upload" => "items",
         "claim" | "release" => "claims",
-        "device" | "device_copy" | "home_assistant" | "screen" => "devices",
+        "device" | "device_copy" | "home_assistant" | "screen" | "tv" => "devices",
         _ => "other",
     }
 }

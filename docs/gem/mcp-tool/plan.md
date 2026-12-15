@@ -2,7 +2,8 @@
 id: plan
 kind: mcp-tool
 summary: Plan a batch of changes (preview, nothing is written)
-spec_hash: 081b00bf12fbd3fc
+spec_hash: 3781726a4fbcb1c6
+text_unchanged: its one-line description says it checks a change before doing it, as the page already does
 ---
 
 # plan
