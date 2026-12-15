@@ -811,6 +811,7 @@ where
         let out = self.store.read(|v, now| {
             let mut items = Vec::new();
             let mut missing = Vec::new();
+            let mut voided = Vec::new();
             let mut omitted = Vec::new();
             let mut partial = Vec::new();
             let mut used = 200usize;
@@ -854,9 +855,14 @@ where
                             (r.clone(), j)
                         }
                     },
-                    Target::Item(id) => match v.items.get(id).filter(|i| !i.voided) {
+                    Target::Item(id) => match v.items.get(id) {
                         None => {
-                            missing.push(json!(format!("{}", id_label(self, v, *id))));
+                            missing.push(json!(id_label(self, v, *id)));
+                            continue;
+                        }
+                        // a voided item is not one that never was (FT-631)
+                        Some(it) if it.voided => {
+                            voided.push(self.voided_row(v, it));
                             continue;
                         }
                         Some(it) => {
@@ -894,6 +900,9 @@ where
             if !missing.is_empty() {
                 o["not_found"] = json!(missing);
             }
+            if !voided.is_empty() {
+                o["voided"] = json!(voided);
+            }
             if !invalid.is_empty() {
                 o["invalid_ids"] = json!(invalid);
             }
@@ -911,6 +920,35 @@ where
             }
             o
         });
+        if out["items"].as_array().is_some_and(Vec::is_empty)
+            && let Some(gone) = out["voided"].as_array().filter(|l| !l.is_empty())
+        {
+            // every item asked for was voided (or never was): say so, and
+            // point at its history and at what it duplicated (FT-631)
+            let first = &gone[0];
+            let id = first["id"].as_str().unwrap_or_default();
+            let mut why = format!("{id} was voided");
+            if let Some(r) = first["receipt"].as_str() {
+                why.push_str(&format!(" ({r})"));
+            }
+            if let Some(r) = first["reasons"][0].as_str() {
+                why.push_str(&format!(": {r}"));
+            }
+            if gone.len() > 1 {
+                why.push_str(&format!("; {} more voided", gone.len() - 1));
+            }
+            let mut next = vec![json!({"tool": "history", "arguments": {"id": id},
+                "why": "a voided item's history still reads: who voided it, when and why"})];
+            if let Some(d) = first["duplicate_of"].as_str() {
+                next.push(json!({"tool": "get", "arguments": {"ids": [d]},
+                    "why": format!("{id} was marked a duplicate of {d}")}));
+            }
+            let mut extra = json!({"voided": out["voided"], "legal_next": next});
+            if let Some(nf) = out.get("not_found") {
+                extra["not_found"] = nf.clone();
+            }
+            return error("not_found", why, extra, &[]);
+        }
         if out["items"].as_array().is_some_and(Vec::is_empty) && out.get("not_found").is_some() {
             let mut extra = json!({"not_found": out["not_found"]});
             if let Some(inv) = out.get("invalid_ids") {
@@ -1174,6 +1212,38 @@ where
             Ok(o) => read_ok(o),
             Err(()) => error("not_found", "that item does not exist", json!({}), &[]),
         }
+    }
+}
+
+impl<S: disc::Store> Core<S>
+where
+    S::Error: std::fmt::Debug,
+{
+    /// What `get` says about a voided item (FT-631): when, by whom, with
+    /// what receipt and reasons, and what it duplicated if a link says so.
+    fn voided_row(&self, v: &View, it: &ItemState) -> Value {
+        let mut o = json!({"id": id_str(self, v, it.id)});
+        if let Some(h) = it
+            .history
+            .iter()
+            .rev()
+            .find(|h| matches!(h.ev, flynnos_items::model::Event::Voided {}))
+        {
+            let j = self.hist_json_pub(v, it.id, h);
+            for k in ["receipt", "t_local", "agent", "reasons"] {
+                if let Some(x) = j.get(k) {
+                    o[k] = x.clone();
+                }
+            }
+        }
+        if let Some(l) = it
+            .links
+            .iter()
+            .find(|l| l.ty == "duplicates" && v.items.contains_key(&l.to))
+        {
+            o["duplicate_of"] = json!(id_str(self, v, l.to));
+        }
+        o
     }
 }
 

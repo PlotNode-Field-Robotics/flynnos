@@ -107,6 +107,44 @@ fn devices_without_a_hub_is_an_empty_list() {
     assert!(g.get("not_found").is_none(), "{g}");
 }
 
+/// FT-631: a voided item is named as voided, with its receipt, and the
+/// next step is its history, not a search by title.
+#[test]
+fn get_of_a_voided_item_says_it_was_voided() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    seed(&a, "k-b6-0301");
+    void(&a, "FT-3", "k-b6-0302");
+    let (r, err) = a.call("get", json!({"ids":["FT-3"]}));
+    assert!(err, "{r}");
+    assert_eq!(r["error"]["code"], "not_found", "{r}");
+    assert!(
+        r["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("FT-3 was voided"),
+        "{r}"
+    );
+    assert_eq!(r["error"]["voided"][0]["id"], "FT-3", "{r}");
+    assert!(
+        r["error"]["voided"][0]["receipt"]
+            .as_str()
+            .unwrap()
+            .starts_with("rc-"),
+        "{r}"
+    );
+    assert_eq!(r["error"]["legal_next"][0]["tool"], "history", "{r}");
+    assert_eq!(
+        r["error"]["legal_next"][0]["arguments"],
+        json!({"id":"FT-3"})
+    );
+    // beside a live item it is listed apart from ids that never were
+    let g = a.ok("get", json!({"ids":["FT-2","FT-3","FT-99"]}));
+    assert_eq!(g["items"][0]["id"], "FT-2");
+    assert_eq!(g["voided"][0]["id"], "FT-3", "{g}");
+    assert_eq!(g["not_found"], json!(["FT-99 (no such item)"]), "{g}");
+}
+
 /// FT-579: spaces and a lower-case prefix are read as the id; one id that
 /// is not understood is listed, and the rest are answered.
 #[test]
