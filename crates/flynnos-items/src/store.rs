@@ -120,6 +120,49 @@ impl Failure {
     }
 }
 
+/// What is wrong with a list of comments (item, body) against `view`: an
+/// item that does not exist (named with its prefix, FT-599) or a body of the
+/// wrong length, each at `/comments/<i>/...`.
+fn comment_problems(view: &View, comments: &[(u64, String)]) -> Vec<Problem> {
+    let mut problems = Vec::new();
+    for (i, (item, body)) in comments.iter().enumerate() {
+        if !view.items.get(item).is_some_and(|x| !x.voided) {
+            problems.push(Problem::new(
+                format!("/comments/{i}/id"),
+                "not_found",
+                format!("item {} does not exist", crate::ids::display(*item)),
+            ));
+        }
+        let n = body.chars().count();
+        if n == 0 || n > MAX_COMMENT_CHARS || body.trim().is_empty() {
+            problems.push(Problem::new(
+                format!("/comments/{i}/body"),
+                "invalid_argument",
+                format!("body must be 1 to {MAX_COMMENT_CHARS} characters and not blank"),
+            ));
+        }
+    }
+    problems
+}
+
+/// The records of `comments`, numbered from `first`.
+fn comment_events(first: u64, comments: &[(u64, String)]) -> Vec<(u64, Event)> {
+    comments
+        .iter()
+        .enumerate()
+        .map(|(i, (item, body))| {
+            (
+                COMMENT_BASE + item,
+                Event::Commented {
+                    item: *item,
+                    no: first + i as u64,
+                    body: body.clone(),
+                },
+            )
+        })
+        .collect()
+}
+
 /// One refusal for a whole batch: the first problem's code leads.
 fn batch_failure(problems: Vec<Problem>) -> Failure {
     Failure {
@@ -1079,24 +1122,7 @@ where
                 format!("comment on 1 to {MAX_BATCH} items per call"),
             ));
         }
-        let mut problems = Vec::new();
-        for (i, (item, body)) in comments.iter().enumerate() {
-            if !g.view.items.get(item).is_some_and(|x| !x.voided) {
-                problems.push(Problem::new(
-                    format!("/comments/{i}/id"),
-                    "not_found",
-                    format!("item {item} does not exist"),
-                ));
-            }
-            let n = body.chars().count();
-            if n == 0 || n > MAX_COMMENT_CHARS || body.trim().is_empty() {
-                problems.push(Problem::new(
-                    format!("/comments/{i}/body"),
-                    "invalid_argument",
-                    format!("body must be 1 to {MAX_COMMENT_CHARS} characters and not blank"),
-                ));
-            }
-        }
+        let problems = comment_problems(&g.view, comments);
         if !problems.is_empty() {
             return Err(batch_failure(problems));
         }
@@ -1111,20 +1137,7 @@ where
                     .into(),
             );
         }
-        let evs: Vec<(u64, Event)> = comments
-            .iter()
-            .enumerate()
-            .map(|(i, (item, body))| {
-                (
-                    COMMENT_BASE + item,
-                    Event::Commented {
-                        item: *item,
-                        no: first + i as u64,
-                        body: body.clone(),
-                    },
-                )
-            })
-            .collect();
+        let evs = comment_events(first, comments);
         self.write_streams(&mut g, actor, stamp, now, evs, journal)
     }
 
