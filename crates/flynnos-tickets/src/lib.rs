@@ -647,12 +647,17 @@ impl Schema for TicketSchema {
             answered: "answered".into(),
         })
     }
-    /// The kind's first status in the waiting group (`waiting_parts` for
-    /// maintenance, `ordered` for a purchase).
+    /// The kind's plain `waiting` status, used by `ask`. A kind whose only
+    /// waiting status means something more (`ordered` for a purchase,
+    /// `waiting_parts` for maintenance, `parked` for an idea) has none:
+    /// asking about it must not say the order is placed (FT-720), so `ask`
+    /// only links it.
     fn waiting_status(&self, kind: &KindSpec) -> Option<String> {
         kinds::def(&kind.name)?
-            .first_in(Group::Waiting)
-            .map(str::to_owned)
+            .statuses
+            .iter()
+            .find(|(s, g)| *s == "waiting" && *g == Group::Waiting)
+            .map(|(s, _)| (*s).to_owned())
     }
     /// A status in the kind's waiting group.
     fn is_waiting_status(&self, kind: &KindSpec, status: &str) -> bool {

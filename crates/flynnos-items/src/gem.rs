@@ -21,7 +21,7 @@ pub const OPS: &[(&str, u32)] = &[
     ("void", 1),
     ("tag", 2),
     ("untag", 2),
-    ("ask", 1),
+    ("ask", 2),
     ("answer", 1),
     ("for_each", 1),
     // Ops of `apply`, the comment tool and the server, not of the plan parser

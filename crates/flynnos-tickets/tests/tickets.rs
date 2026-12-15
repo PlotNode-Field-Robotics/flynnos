@@ -2061,3 +2061,33 @@ fn subject_cap_applies_when_set_not_to_old_long_subjects() {
     tron.plan(&a, &ok, None).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ft720_asking_about_a_purchase_does_not_mark_it_ordered() {
+    let t = boot();
+    let a = agent();
+    let buy = t.create(
+        &a,
+        "purchase",
+        json!({"subject":"roof screws","status":"researching"}),
+    );
+    let fix = t.create(&a, "maintenance", json!({"subject":"pump service"}));
+    let idea = t.create(&a, "idea", json!({"subject":"a shed light"}));
+    let job = t.create(
+        &a,
+        "task",
+        json!({"subject":"fit the screws","status":"todo"}),
+    );
+    t.run(
+        &a,
+        json!([{"op":"ask","on":[buy, fix, idea, job],"fields":{"subject":"which screws?"}}]),
+    );
+    // only a plain wait is set; the others keep their status and are blocked
+    assert_eq!(t.status(&buy), "researching");
+    assert_eq!(t.status(&fix), "todo");
+    assert_eq!(t.status(&idea), "new");
+    assert_eq!(t.status(&job), "waiting");
+    assert!(t.item(&buy).fields.get("waiting_on").is_none());
+    assert_eq!(t.item(&job).fields["waiting_on"], json!("owner"));
+    assert_eq!(t.computed(&buy)["lane"], json!("blocked_waiting"));
+}
