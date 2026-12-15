@@ -2,7 +2,7 @@
 id: plan
 kind: mcp-tool
 summary: Plan a batch of changes (preview, nothing is written)
-spec_hash: cdcfc9ac2aefd7e4
+spec_hash: 5cbc78a77bc5398f
 ---
 
 # plan
@@ -24,7 +24,7 @@ A device op, `{"op":"device",...}`, goes alone in its plan, see [device](../plan
 
 ## What comes back
 
-`plan_id` (like `pl-7`), `expires_in_s` (600), `digest`, `guarantee` (`all_or_nothing`), `counts`, `preview` (one row per change; a create row has `would_assign`, the id it would get, only advisory), `warnings`, `reads` (each item read with its `v`), `replanned` and `next_call`, the exact `apply` call to make. With more than 12 rows, rows that change nothing are dropped and `preview_omitted` says how many.
+`plan_id` (like `pl-7`), `expires_in_s` (600), `counts`, `preview` (one row per change; a create row has `would_assign`, the id it would get, only advisory) and `next_call`, the exact `apply` call to make. `warnings`, `reads` (each item read with its `v`) and `replanned` come only when they hold something. With more than 12 rows, rows that change nothing are dropped and `preview_omitted` says how many, and the rows of a `where` or `targets` op that differ only by item become one: the op's `bulk` row carries them as `each` (the row) and `ids` (the items).
 
 The plan belongs to you, is used once, and is held in memory: it is gone after it expires or the server restarts. Nothing is written.
 
@@ -32,7 +32,9 @@ The plan belongs to you, is used once, and is held in memory: it is gone after i
 
 Nothing is written and no `plan_id` is returned. `error.problems` lists every problem with its `path` and a fix.
 
-- `invalid_argument`: a bad op or argument. A problem inside `for_each` points at `/ops/n/template/...`. An unknown op says which names exist.
+- `invalid_argument`: a bad op or argument. A problem inside `for_each` points at `/ops/n/template/...`. An unknown op says which names exist. An `expected_version` the item has not reached yet is this code too, naming the item's `v`: nobody else wrote it.
+
+A problem a `where` or `targets` op hits on many items in the same words is listed once, with the other items under `same_for` and the total in `count`.
 - `conflict`: an `expected_version` is stale. `error.conflicts` says who changed what. Read the item again and plan again.
 - `version_required`: a version is missing. The fix names the version to send.
 - `locked`, `claim_not_found`, `stale_generation`: someone holds the item or your claim is old. See [claim](../mcp-tool/claim.md).
