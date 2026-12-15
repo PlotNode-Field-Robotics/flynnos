@@ -18,7 +18,7 @@ Searches and counts items by kind, state, filter or words, and returns short row
   - `kinds`: up to 10 kind names. An unknown kind is refused and the message lists the real ones. Without it, only the kinds that are listed in rows are searched. Records such as rules are found by naming their kind.
   - `state`: `open` (the default), `closed` or `any`.
   - `filter`: an object keyed by field names, such as `{"status":{"in":["doing","review"]}}`. The operators are `eq`, `ne`, `in`, `lt`, `lte`, `gt`, `gte`, `exists`, `contains`, `len_gt` and `len_lt`. `lt` and the others order ids by number (`FT-9` before `FT-564`) and closed lists by their rank (priority `none` < `low` < `normal` < `high` < `urgent`). `contains` is a substring in any case on text, and an element in any case on a list such as `tags`. `len_gt` and `len_lt` take a whole number and compare the length of a text (in characters) or of a list (`{"subject":{"len_gt":80}}`). A list value on a list field means it holds all of them (`{"tags":["a","b"]}`). A value of the wrong type (`"blocked":"yes"`, priority `3`) is refused with the type it needs. `updated` and `created` take a date in the home zone (`2026-12-01`, a bare date means the whole day, also with `eq` and `ne`) or milliseconds since 1970. Also usable: `kind`, `id`, `parent`, `closed`, `claimed`, `blocked`, `has_children` and the computed fields. A sensitive field cannot be filtered on.
-  - `fields`: up to 20 field names to put in each row (`updated` and `created` show milliseconds since 1970). Without it, the kind's main fields are used.
+  - `fields`: up to 20 field names to put in each row (`updated` and `created` show milliseconds since 1970). Without it, the kind's main fields are used. A name the rows cannot have is ignored, and the query's `warnings` says so and names the closest real field.
   - `order`: `id` (the default), `-id`, `updated`, `-updated`, `created`, `-created`, `urgency` or `-urgency`.
   - `limit`: 1 to 200, default 25.
   - `cursor`: the `next_cursor` of an earlier answer, with all other arguments unchanged. It resumes after the last row sent, so writes between pages neither repeat nor skip rows.
@@ -27,14 +27,14 @@ Searches and counts items by kind, state, filter or words, and returns short row
   - `label`: up to 80 characters, repeated in the result so you can tell the queries apart.
   - `view`: `logs` reads the log feed instead of items. It takes `filter` keys `source`, `level`, `since`, `unacked` and `text`, plus `limit` and `count_only`.
 - `max_bytes`: 500 to 200000, default 24000, shared by all queries.
-- `cost_hint`: true adds `cost`, the size of the answer and two cheaper ways to ask.
+- `cost_hint`: true adds `cost`, the size of the answer and two cheaper ways to ask (`fields` names the field that names those rows, such as `subject` for tickets).
 - `session`: your session handle, see [brief](../mcp-tool/brief.md).
 
 ## What comes back
 
 `results`, one entry per query in order, and `queries` (their number). A query entry has `counts` (`total` and `by_kind`), `state`, `rows`, `shown` and `query` (its index). A row is flat: `id`, `kind`, `v` and each field as its own key. Send `v` back as `expected_version`. A claimed item shows `held_by`. When items that would match are hidden until the filter names a field (unconfirmed asset imports), the entry has `hidden` with their `count` and the `show` filter that lists them.
 
-If a query is cut by the byte budget, it has `truncated`, a `narrow` hint and `next_cursor`. A query the budget could not fit at all is listed in `skipped_queries`. A log row shows `touched` when it differs from `seq` (a repeated or acknowledged line); `filter.since` follows `touched`. A log query returns `entries`, `cursor`, `more`, `floor` and, when it can continue, `next_since`: send it as `filter.since` for the next page.
+If a query is cut by the byte budget, it has `truncated`, a `narrow` hint and `next_cursor`. A query whose first row does not fit still sends its `counts`. A query the budget could not fit at all is listed in `skipped_queries`. A log row shows `touched` when it differs from `seq` (a repeated or acknowledged line); `filter.since` follows `touched`. A log query returns `entries`, `cursor`, `more`, `floor` and, when it can continue, `next_since`: send it as `filter.since` for the next page.
 
 ## When it fails
 
