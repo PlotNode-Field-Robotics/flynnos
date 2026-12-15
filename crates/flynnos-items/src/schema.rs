@@ -1063,8 +1063,26 @@ fn check_type(name: &str, ty: &FieldType, v: &Value, path: &str) -> Vec<Problem>
                 bad(format!("{} must have at most {max_items} entries", name))
             }
             Some(a) if a.iter().all(|x| x.as_str().is_some_and(is_slug)) => None,
-            Some(_) => bad(format!("{} must be a list of slugs", name)),
-            None => bad(format!("{} must be a list of slugs", name)),
+            Some(a) => {
+                let badt: Vec<String> = a
+                    .iter()
+                    .filter(|x| !x.as_str().is_some_and(is_slug))
+                    .map(|x| match x.as_str() {
+                        Some(s) => format!("{s:?}"),
+                        None => x.to_string(),
+                    })
+                    .take(3)
+                    .collect();
+                bad(format!(
+                    "{} must be a list of slugs; not a slug: {}. A slug is lower-case letters, digits and hyphens, at most 40, not starting with a hyphen",
+                    name,
+                    badt.join(", ")
+                ))
+            }
+            None => bad(format!(
+                "{} must be a list of slugs, like [\"home\", \"mcp-friction\"]",
+                name
+            )),
         }),
         FieldType::When => one(match v.as_str() {
             Some(s) if valid_when(s) => None,
@@ -1575,6 +1593,14 @@ mod tests {
         assert!(!ok(FieldType::SlugList { max_items: 1 }, json!(["a", "b"])));
         assert!(!ok(FieldType::SlugList { max_items: 2 }, json!(["a", "B"])));
         assert!(!ok(FieldType::SlugList { max_items: 2 }, json!("a")));
+        // FT-624: the message names the bad tag and what a slug is
+        let e = check_type(
+            "tags",
+            &FieldType::SlugList { max_items: 2 },
+            &json!(["a", "Bad Tag"]),
+            "/t",
+        );
+        assert!(e[0].message.contains("\"Bad Tag\"") && e[0].message.contains("lower-case"));
     }
 
     #[test]

@@ -36,6 +36,8 @@ const MIN_ITEM_BYTES: usize = 300;
 const MIN_RESULT_BYTES: usize = 150;
 const FIND_HINT: &str =
     "send cut or skipped queries again alone (cut ones with next_cursor), or raise max_bytes";
+const FIND_HINT_ONE: &str =
+    "raise max_bytes, select fewer fields, lower limit, or go on with next_cursor";
 /// How much of a comment's body the whole feed (`history` with `since` or
 /// nothing) shows; `history {id}` shows it in full (FT-580).
 const FEED_COMMENT_CHARS: usize = 300;
@@ -83,10 +85,180 @@ const QUERY_HINT: &str =
     "use next_cursor for the rest, select fewer fields, add a filter or text, or raise max_bytes";
 
 /// The batch cost: what the whole answer cost, and two cheaper ways to ask.
-fn cost_value(bytes: u64, shown_rows: u64) -> Value {
+/// `names` is the name field of the kinds in the answer (FT-574).
+fn cost_value(bytes: u64, shown_rows: u64, names: &[String]) -> Value {
     json!({"bytes": bytes, "approx_tokens": bytes / 4,
-        "cheaper": [{"argument": "fields", "value": ["title"], "approx_tokens": shown_rows * 15},
+        "cheaper": [{"argument": "fields", "value": names, "approx_tokens": shown_rows * 15},
                     {"argument": "count_only", "value": true, "approx_tokens": 40}]})
+}
+
+/// The least room worth cutting an item down to; below it a later item is
+/// omitted instead (the first is always sent).
+const MIN_FIT: usize = 300;
+
+/// The lists of an answer item that may be shortened to fit a budget, as
+/// (path, list): a registry's lists under `fields` (FT-577).
+fn cut_lists(j: &Value) -> Vec<(Vec<&'static str>, String)> {
+    let mut out = Vec::new();
+    if j["kind"] == "registry"
+        && let Some(f) = j["fields"].as_object()
+    {
+        for (k, x) in f {
+            if x.as_array().is_some_and(|a| !a.is_empty()) {
+                out.push((vec!["fields"], k.clone()));
+            }
+        }
+    }
+    // an item's children and links (FT-630)
+    for k in ["children", "linked_from", "links"] {
+        if j[k].as_array().is_some_and(|a| !a.is_empty()) {
+            out.push((vec![], k.to_owned()));
+        }
+    }
+    out
+}
+
+/// What only the work and full views show of an item (FT-590).
+const WORK_ONLY: &[&str] = &[
+    "links",
+    "linked_from",
+    "claim",
+    "children",
+    "blocked_by",
+    "comments",
+    "attachments",
+];
+
+/// The most children the work view lists (FT-630): open ones first.
+const WORK_CHILDREN: usize = 20;
+
+/// Cap an item's children in the work view at [`WORK_CHILDREN`], open
+/// ones first, with the total and the find that lists them all (FT-630).
+fn cap_children(j: &mut Value, id: &str) {
+    let Some(kids) = j["children"].as_array_mut() else {
+        return;
+    };
+    let total = kids.len();
+    if total <= WORK_CHILDREN {
+        return;
+    }
+    // open first, each group in id order as before
+    kids.sort_by_key(|c| c["state"] != "open");
+    kids.truncate(WORK_CHILDREN);
+    j["children_total"] = json!(total);
+    j["children_more"] = json!({"tool": "find",
+        "arguments": {"queries": [{"filter": {"parent": id}, "state": "any"}]},
+        "why": format!("the work view lists {WORK_CHILDREN} of {total} children, open first")});
+}
+
+/// The long texts of an answer item that may be shortened to fit a budget,
+/// as (path, key): its fields' strings and the last comment's body (FT-556).
+fn cut_texts(j: &Value) -> Vec<(Vec<&'static str>, String)> {
+    let mut out = Vec::new();
+    if let Some(f) = j["fields"].as_object() {
+        for (k, x) in f {
+            if x.as_str().is_some_and(|t| t.len() > MIN_TEXT) {
+                out.push((vec!["fields"], k.clone()));
+            }
+        }
+    }
+    if j["comments"]["last"]["body"]
+        .as_str()
+        .is_some_and(|t| t.len() > MIN_TEXT)
+    {
+        out.push((vec!["comments", "last"], "body".to_owned()));
+    }
+    out
+}
+
+/// A text is never cut shorter than this many bytes.
+const MIN_TEXT: usize = 40;
+
+/// Cut one answer item down to `room` bytes: a registry's history first,
+/// then whatever list (children, links, a registry's pages) or text (a
+/// body) is longest, lists from their end and texts to a shorter start.
+/// Each cut is named under the item's `cut`, by its key, with what was shown
+/// and the total (FT-577, FT-630, FT-556). Returns whether anything was cut.
+fn fit_item(j: &mut Value, room: usize) -> bool {
+    let mut any = false;
+    if size_of(j) > room
+        && j["kind"] == "registry"
+        && let Some(f) = j["fields"].as_object_mut()
+        && f.remove("history").is_some()
+    {
+        j["cut"]["history"] = json!({"shown": 0});
+        any = true;
+    }
+    // the cut note itself costs bytes: keep some back for it
+    const NOTE: usize = 60;
+    fn at<'a>(j: &'a Value, path: &[&str]) -> &'a Value {
+        path.iter().fold(j, |a, s| &a[*s])
+    }
+    loop {
+        let size = size_of(j);
+        if size <= room {
+            break;
+        }
+        // the longest list or text left
+        let lists = cut_lists(j).into_iter().map(|c| (true, c));
+        let texts = cut_texts(j).into_iter().map(|c| (false, c));
+        let Some((is_list, (path, name))) = lists
+            .chain(texts)
+            .max_by_key(|(_, (p, n))| size_of(&at(j, p)[n]))
+        else {
+            break;
+        };
+        let excess = (size + NOTE).saturating_sub(room);
+        let mut node = &mut *j;
+        for s in &path {
+            node = &mut node[*s];
+        }
+        let note = if is_list {
+            let Some(list) = node[&name].as_array_mut() else {
+                break;
+            };
+            let total = list.len();
+            let mut excess = excess as isize;
+            while excess > 0
+                && let Some(x) = list.pop()
+            {
+                excess -= (size_of(&x) + 1) as isize;
+            }
+            json!({"shown": list.len(), "total": total})
+        } else {
+            let Some(t) = node[&name].as_str() else {
+                break;
+            };
+            let total = t.chars().count();
+            let mut keep = t
+                .len()
+                .saturating_sub(excess)
+                .max(MIN_TEXT)
+                .min(t.len() - 1);
+            while !t.is_char_boundary(keep) {
+                keep -= 1;
+            }
+            let short = t[..keep].to_owned();
+            let shown = short.chars().count();
+            node[&name] = json!(short);
+            json!({"shown_chars": shown, "total_chars": total})
+        };
+        // a second cut of the same key keeps the first total
+        let key = if path.first() == Some(&"comments") {
+            "comments.last.body".to_owned()
+        } else {
+            name
+        };
+        let mut note = note;
+        for t in ["total", "total_chars"] {
+            if let Some(n) = j["cut"][&key].get(t).cloned() {
+                note[t] = n;
+            }
+        }
+        j["cut"][&key] = note;
+        any = true;
+    }
+    any
 }
 
 const PSEUDO: &[&str] = &[
@@ -178,6 +350,62 @@ where
         k
     }
 
+    /// The field that names an item of each of `kinds` (title, subject or
+    /// name, whichever the kind has), once each; every listed kind when
+    /// `None` or none (FT-574).
+    fn name_fields(&self, kinds: Option<&[String]>) -> Vec<String> {
+        let schema = self.store.schema();
+        let mut out: Vec<String> = Vec::new();
+        for kind in schema.kinds() {
+            let in_scope = match kinds {
+                Some(ks) if !ks.is_empty() => ks.contains(&kind.name),
+                _ => schema.listed(&kind.name),
+            };
+            if !in_scope {
+                continue;
+            }
+            if let Some(n) = ["title", "subject", "name"]
+                .into_iter()
+                .find(|n| kind.field(n).is_some())
+                && !out.iter().any(|o| o == n)
+            {
+                out.push(n.to_owned());
+            }
+        }
+        if out.is_empty() {
+            out.push("id".to_owned());
+        }
+        out
+    }
+
+    /// A warning for each name in `sel` that no item of `kinds` (every
+    /// listed kind when `None`) can return: the near or usual name when there
+    /// is one, else the names those kinds have. `extra` are names the
+    /// caller also returns (FT-571).
+    fn field_warnings(
+        &self,
+        sel: &[String],
+        kinds: Option<&[String]>,
+        extra: &[&str],
+    ) -> Vec<String> {
+        let mut known = self.scoped_filter_keys(kinds);
+        known.extend(extra.iter().map(|s| (*s).to_owned()));
+        let mut out = Vec::new();
+        for f in sel.iter().filter(|f| !known.contains(f)) {
+            out.push(match near_field(f, &known) {
+                Some(n) => format!("unknown field {f}: ignored; did you mean {n}?"),
+                None => {
+                    let of = match kinds {
+                        Some(k) if !k.is_empty() => format!("fields of {}", k.join(", ")),
+                        _ => "fields".to_owned(),
+                    };
+                    format!("unknown field {f}: ignored; {of}: {}", known.join(", "))
+                }
+            });
+        }
+        out
+    }
+
     fn known_filter_keys(&self) -> Vec<String> {
         let mut k: Vec<String> = PSEUDO.iter().map(|s| (*s).to_owned()).collect();
         k.extend(self.store.schema().computed_fields());
@@ -201,6 +429,22 @@ where
     /// each query gets an equal share of what is left, so a small query
     /// leaves its unused bytes to the ones after it.
     fn find_many(&self, args: &Value) -> CallToolResult {
+        // first as if nothing will be cut: the wrapper at its real size, so
+        // a small answer fits a small budget (FT-575); only if the answer is
+        // over the budget, again with room kept for every note of a cut
+        let total_budget = Self::max_bytes(args);
+        match self.find_pass(args, false) {
+            Ok(o) if size_of(&o) <= total_budget => read_ok(o),
+            _ => match self.find_pass(args, true) {
+                Ok(o) => read_ok(o),
+                Err(e) => e,
+            },
+        }
+    }
+
+    /// One pass of [`Self::find_many`]. `worst` keeps room for the
+    /// wrapper at its largest (every query skipped, the narrow hint).
+    fn find_pass(&self, args: &Value, worst: bool) -> Result<Value, CallToolResult> {
         let queries = args["queries"].as_array().cloned().unwrap_or_default();
         let cost = args
             .get("cost_hint")
@@ -211,16 +455,20 @@ where
         // Everything the wrapper can hold, at its largest: what is left is the
         // budget for the results themselves.
         let skeleton = {
-            let mut o = json!({"results": [], "queries": n, "failed": n,
+            let mut o = if worst {
+                json!({"results": [], "queries": n, "failed": n,
                 "skipped_queries": (0..n).collect::<Vec<_>>(), "truncated": true,
-                "narrow": {"argument": "max_bytes", "hint": FIND_HINT}});
+                "narrow": {"argument": "max_bytes", "hint": FIND_HINT}})
+            } else {
+                json!({"results": [], "queries": n})
+            };
             if cost {
-                o["cost"] = cost_value(99_999_999, 99_999_999);
+                o["cost"] = cost_value(99_999_999, 99_999_999, &self.name_fields(None));
             }
             size_of(&o)
         };
         if skeleton > total_budget {
-            return error(
+            return Err(error(
                 "invalid_argument",
                 format!(
                     "max_bytes {total_budget} is too small for {n} queries; the minimum is {skeleton}"
@@ -230,7 +478,7 @@ where
                     "/max_bytes",
                     format!("use at least {skeleton} for {n} queries, or send fewer queries"),
                 )],
-            );
+            ));
         }
         let mut remaining = total_budget - skeleton;
         let mut results = Vec::new();
@@ -273,6 +521,16 @@ where
                 let code = r["error"]["code"].clone();
                 r = json!({"error": {"code": code}, "query": i});
             }
+            if !failed_here && size_of(&r) + 1 > remaining {
+                // no row fits: still send the counts, so the query says
+                // how much there is (FT-575)
+                let mut c = json!({"counts": r["counts"], "state": r["state"], "rows": [],
+                    "shown": 0, "truncated": true, "query": i});
+                if let Some(l) = q.get("label") {
+                    c["label"] = l.clone();
+                }
+                r = c;
+            }
             if size_of(&r) + 1 > remaining {
                 any_cut = true;
                 skipped.push(json!(i));
@@ -294,14 +552,23 @@ where
         }
         if any_cut {
             o["truncated"] = json!(true);
-            o["narrow"] = json!({"argument": "max_bytes", "hint": FIND_HINT});
+            // one query cannot be sent again alone: say what helps (FT-575)
+            let hint = if n == 1 { FIND_HINT_ONE } else { FIND_HINT };
+            o["narrow"] = json!({"argument": "max_bytes", "hint": hint});
         }
         if cost {
             let shown: u64 = results.iter().filter_map(|r| r["shown"].as_u64()).sum();
-            let full = size_of(&o) + size_of(&cost_value(99_999_999, 99_999_999));
-            o["cost"] = cost_value(full as u64, shown);
+            // the name field of the kinds these rows are (FT-574)
+            let kinds: Vec<String> = results
+                .iter()
+                .filter_map(|r| r["counts"]["by_kind"].as_object())
+                .flat_map(|m| m.keys().cloned())
+                .collect();
+            let names = self.name_fields(Some(&kinds));
+            let full = size_of(&o) + size_of(&cost_value(99_999_999, 99_999_999, &names));
+            o["cost"] = cost_value(full as u64, shown, &names);
         }
-        read_ok(o)
+        Ok(o)
     }
 
     /// One query of a batch. `max_bytes` is its share of the budget;
@@ -688,7 +955,19 @@ where
             }
             Ok(o)
         });
-        out.map_err(|e| {
+        // names in fields that the rows cannot have are named, as get
+        // names them (FT-571)
+        let warnings = match &sel {
+            Some(l) if !count_only => self.field_warnings(l, kinds.as_deref(), &[]),
+            _ => Vec::new(),
+        };
+        out.map(|mut o| {
+            if !warnings.is_empty() {
+                o["warnings"] = json!(warnings);
+            }
+            o
+        })
+        .map_err(|e| {
             FindErr::new(
                 "invalid_argument",
                 format!("{} problem(s) with the filter", e.len()),
@@ -790,28 +1069,29 @@ where
             .collect();
         let mut warnings: Vec<String> = Vec::new();
         if let Some(l) = &sel
-            && targets.iter().any(|t| matches!(t, Target::Item(_)))
+            && view == "summary"
         {
-            let schema = self.store.schema();
-            let mut known: Vec<String> = schema.computed_fields();
-            for k in schema.kinds() {
-                known.extend(k.fields.iter().map(|f| f.name.clone()));
-            }
-            known.extend([
-                "state".to_owned(),
-                "parent".to_owned(),
-                "held_by".to_owned(),
-            ]);
-            known.sort();
-            known.dedup();
-            for f in l.iter().filter(|f| !known.contains(f)) {
-                warnings.push(match near_field(f, &known) {
-                    Some(n) => format!("unknown field {f}: ignored; did you mean {n}?"),
-                    None => format!("unknown field {f}: ignored; fields: {}", known.join(", ")),
-                });
+            for f in l.iter().filter(|f| WORK_ONLY.contains(&f.as_str())) {
+                warnings.push(format!("{f} comes with view work, not summary"));
             }
         }
         let out = self.store.read(|v, now| {
+            // unknown names, judged by the kinds of the items asked for (FT-571)
+            if let Some(l) = &sel {
+                let mut kinds: Vec<String> = Vec::new();
+                for t in &targets {
+                    if let Target::Item(id) = t
+                        && let Some(it) = v.items.get(id)
+                        && !kinds.contains(&it.kind)
+                    {
+                        kinds.push(it.kind.clone());
+                    }
+                }
+                if !kinds.is_empty() {
+                    let extra: Vec<&str> = ["state", "held_by"].iter().chain(WORK_ONLY).copied().collect();
+                    warnings.extend(self.field_warnings(l, Some(&kinds), &extra));
+                }
+            }
             let mut items = Vec::new();
             let mut missing = Vec::new();
             let mut voided = Vec::new();
@@ -821,7 +1101,7 @@ where
             let mut cut = false;
             let mut sizes: BTreeMap<&str, usize> = BTreeMap::new();
             let mut scan: Option<Vec<crate::gem_marks::MarkRec>> = None;
-            for t in &targets {
+            for (k, t) in targets.iter().enumerate() {
                 let (label, j) = match t {
                     Target::Registry(r) => match registries.get(r.as_str()).cloned().flatten() {
                         None => {
@@ -829,14 +1109,6 @@ where
                             continue;
                         }
                         Some(mut j) => {
-                            // Over budget, a registry drops its history first.
-                            if used + size_of(&j) + 1 > max_bytes
-                                && let Some(f) = j["fields"].as_object_mut()
-                                && f.remove("history").is_some()
-                            {
-                                cut = true;
-                                partial.push(json!(r));
-                            }
                             // the pages Flynn starred, only when asked for by name
                             if r == crate::gem_pages::INDEX
                                 && sel.as_ref().is_some_and(|l| l.iter().any(|f| f == "favourites"))
@@ -878,6 +1150,33 @@ where
                             // who wrote the item's text (FT-168): computed, never stored
                             j["prov"] = json!(self.item_prov(v, it));
                             let label = id_str(self, v, *id);
+                            if view == "work" {
+                                cap_children(&mut j, &label);
+                            }
+                            // computed names asked for by fields come back in
+                            // the summary view too, as in work (FT-590)
+                            if view == "summary"
+                                && let Some(l) = &sel
+                            {
+                                let schema = self.store.schema();
+                                let mut c = Map::new();
+                                let mut all: Option<Map<String, Value>> = None;
+                                for f in l {
+                                    if schema.computes(&it.kind, f) {
+                                        let m = all.get_or_insert_with(|| schema.computed(v, it, now));
+                                        if let Some(x) = m.get(f) {
+                                            c.insert(f.clone(), x.clone());
+                                        }
+                                    } else if PSEUDO.contains(&f.as_str())
+                                        && !["id", "kind", "parent"].contains(&f.as_str())
+                                    {
+                                        c.insert(f.clone(), self.pseudo(v, it, f, now));
+                                    }
+                                }
+                                if !c.is_empty() {
+                                    j["computed"] = Value::Object(c);
+                                }
+                            }
                             // permanent Portal address (FT-284), only when configured
                             if let Some(u) = self.portal_url(&label) {
                                 j["url"] = json!(u);
@@ -886,13 +1185,40 @@ where
                         }
                     },
                 };
-                let n = size_of(&j) + 1;
-                if used + n > max_bytes && !items.is_empty() {
-                    cut = true;
-                    omitted.push(json!(label));
-                    continue;
+                let mut j = j;
+                if used + size_of(&j) + 1 > max_bytes {
+                    // over budget: an item is cut down to what is left (its
+                    // body shortened, its lists trimmed) rather than left
+                    // out (FT-577, FT-556); the first always, so one call
+                    // makes progress. With too little left, a later one is
+                    // omitted, to be asked for alone.
+                    let room = max_bytes.saturating_sub(used + 1);
+                    // a cut item gets its share of what is left, so the
+                    // ones after it are not starved (as find shares)
+                    let share = room / (targets.len() - k).max(1);
+                    if !items.is_empty() && room < MIN_FIT {
+                        cut = true;
+                        omitted.push(json!(label));
+                        continue;
+                    }
+                    let mut small = j.clone();
+                    if fit_item(&mut small, share.max(MIN_FIT).min(room.max(MIN_FIT))) {
+                        if !items.is_empty() && size_of(&small) + 1 > room {
+                            // nothing more to cut and still too big
+                            cut = true;
+                            omitted.push(json!(label));
+                            continue;
+                        }
+                        j = small;
+                        cut = true;
+                        partial.push(json!(label));
+                    } else if !items.is_empty() {
+                        cut = true;
+                        omitted.push(json!(label));
+                        continue;
+                    }
                 }
-                used += n;
+                used += size_of(&j) + 1;
                 items.push(j);
             }
             cut |= used > max_bytes;
@@ -915,7 +1241,15 @@ where
                 if !partial.is_empty() {
                     o["partial_ids"] = json!(partial);
                 }
-                o["narrow"] = json!({"argument": "ids", "hint": format!("the byte budget ({max_bytes}) was reached; ask for the omitted_ids in a second call, use view summary, select fields, or raise max_bytes")});
+                let mut hint = format!("the byte budget ({max_bytes}) was reached;");
+                if !omitted.is_empty() {
+                    hint.push_str(" ask for the omitted_ids in a second call;");
+                }
+                if !partial.is_empty() {
+                    hint.push_str(" the partial_ids were cut to fit (each item's cut says what was left out): ask for one alone;");
+                }
+                hint.push_str(" select fields, use view summary, or raise max_bytes");
+                o["narrow"] = json!({"argument": if omitted.is_empty() { "max_bytes" } else { "ids" }, "hint": hint});
             }
             if cost {
                 o["cost"] = json!({"view": view, "bytes": size_of(&o), "approx_tokens": size_of(&o) / 4,
@@ -1456,6 +1790,17 @@ fn near_field(bad: &str, known: &[String]) -> Option<String> {
     let low = bad.to_lowercase();
     for (a, to) in ALIASES {
         if *a == low
+            && let Some(t) = to.iter().find(|t| known.iter().any(|k| k == *t))
+        {
+            return Some((*t).to_owned());
+        }
+    }
+    // a misspelt usual name the kinds do not have (titel on a ticket):
+    // its alias, before a far edit-distance guess (FT-571)
+    for (a, to) in ALIASES {
+        if low.chars().count() >= 4
+            && edit_distance(&low, a) <= 2
+            && !known.iter().any(|k| k == a)
             && let Some(t) = to.iter().find(|t| known.iter().any(|k| k == *t))
         {
             return Some((*t).to_owned());
