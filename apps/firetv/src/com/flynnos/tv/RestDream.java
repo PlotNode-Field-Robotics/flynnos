@@ -6,6 +6,7 @@ import android.graphics.Color;
 import android.service.dreams.DreamService;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.ViewGroup;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.TextView;
@@ -67,10 +68,11 @@ public class RestDream extends DreamService {
         web.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageFinished(WebView view, String loaded) {
-                Web.settle(view, Web.widthOk(width) ? width : 0, bare, fit, null);
+                Web.settle(view, url, loaded, Web.widthOk(width) ? width : 0, bare, fit, null);
             }
         });
         setContentView(web);
+        Web.prepare(web, Web.widthOk(width) ? width : 0);
         web.loadUrl(url);
     }
 
@@ -90,6 +92,7 @@ public class RestDream extends DreamService {
     public void onDetachedFromWindow() {
         resting = false;
         if (web != null) {
+            if (web.getParent() instanceof ViewGroup) ((ViewGroup) web.getParent()).removeView(web);
             web.destroy();
             web = null;
         }

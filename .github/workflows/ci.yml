@@ -505,6 +505,40 @@ jobs:
           echo "web changed: $web"
           echo "web=$web" >> "$GITHUB_OUTPUT"
 
+  # Did the TV app or its build change? Then `firetv` builds it with its API 25
+  # check. Pushes and manual runs say yes (a push to main skips the job: the
+  # firetv workflow's own push trigger builds main).
+  firetv-changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      firetv: ${{ steps.diff.outputs.firetv }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Which paths changed
+        id: diff
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || '' }}
+        run: |
+          firetv=true
+          if [ -n "$BASE" ]; then
+            git fetch --no-tags --depth=1 origin "$BASE"
+            changed=$(git diff --no-renames --name-only "$BASE" HEAD)
+            if ! grep -qE '^(apps/firetv/|\.github/workflows/(firetv|ci)\.yml$)' <<< "$changed"; then
+              firetv=false
+            fi
+          fi
+          echo "firetv changed: $firetv"
+          echo "firetv=$firetv" >> "$GITHUB_OUTPUT"
+
+  firetv:
+    needs: firetv-changes
+    if: ${{ needs.firetv-changes.outputs.firetv == 'true' && github.event_name != 'push' }}
+    uses: ./.github/workflows/firetv.yml
+
   # Pull requests run chromium-1440 and chromium-390 (no webkit); the merge queue
   # and manual runs run all four Playwright projects. Not on a push to main: the
   # merge queue ran all four on that commit. issues: write is the most the
@@ -527,13 +561,14 @@ jobs:
   # (same reason), the Linux test legs when rust-changes says only
   # documentation changed, the macOS test leg on a pull request or in the merge
   # queue (it runs on main, FT-479) or when rust-changes says only documentation
-  # changed, and warm-cache on anything but a push to main.
+  # changed, warm-cache on anything but a push to main, and firetv when
+  # firetv-changes says the TV app did not change or on a push to main.
   # A job cancelled with nothing failed (macOS runner queue timeout, FT-410, or
   # a job timeout-minutes) is reported as "rerun needed" (a notice and a step
   # summary line); the check stays red because that job's tests did not run.
   ci:
     if: always()
-    needs: [clippy, checks, test, test-macos, warm-cache, rust-changes, web-changes, web]
+    needs: [clippy, checks, test, test-macos, warm-cache, rust-changes, web-changes, web, firetv-changes, firetv]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -546,8 +581,9 @@ jobs:
           # a skipped job is fine only where its gate says so (jq text, single quotes on purpose)
           # shellcheck disable=SC2016
           ok_skip='
-            def ok_skip($k; $web; $rust; $ev):
+            def ok_skip($k; $web; $rust; $firetv; $ev):
               ($k == "web" and ($web == "false" or $ev == "push"))
+              or ($k == "firetv" and ($firetv == "false" or $ev == "push"))
               or (($k == "clippy" or $k == "checks") and $ev == "push")
               or ($k == "test" and $rust == "false")
               or ($k == "test-macos" and ($rust == "false" or $ev == "pull_request" or $ev == "merge_group"))
@@ -556,18 +592,20 @@ jobs:
           if echo "$NEEDS" | jq -e --arg ev "$EVENT" "$ok_skip"'
               .["web-changes"].outputs.web as $web
               | .["rust-changes"].outputs.rust as $rust
+              | .["firetv-changes"].outputs.firetv as $firetv
               | all(to_entries[];
                   .value.result == "success"
-                  or (.value.result == "skipped" and ok_skip(.key; $web; $rust; $ev)))
+                  or (.value.result == "skipped" and ok_skip(.key; $web; $rust; $firetv; $ev)))
             ' > /dev/null; then
             exit 0
           fi
           if echo "$NEEDS" | jq -e --arg ev "$EVENT" "$ok_skip"'
               .["web-changes"].outputs.web as $web
               | .["rust-changes"].outputs.rust as $rust
+              | .["firetv-changes"].outputs.firetv as $firetv
               | any(to_entries[];
                   .value.result == "failure"
-                  or (.value.result == "skipped" and (ok_skip(.key; $web; $rust; $ev) | not)))
+                  or (.value.result == "skipped" and (ok_skip(.key; $web; $rust; $firetv; $ev) | not)))
             ' > /dev/null; then
             echo "::error::a job failed or was skipped"
             exit 1

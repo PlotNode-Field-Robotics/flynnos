@@ -3,6 +3,9 @@
 # javac, d8, zipalign): no Gradle, no plugins, nothing downloaded.
 # Out: build/flynnos-tv-unsigned.apk, aligned, to be signed by apksigner on
 # the machine that keeps the signing key (ARCADE). Needs ANDROID_HOME and a JDK.
+# The API 25 check (below) also needs the API 25 platform: the workflow
+# downloads it and checks its android.jar against a pinned SHA-256. In CI the
+# check is required; on a laptop it runs when API_CHECK_JAR is set.
 set -euo pipefail
 cd "$(dirname "$0")"
 sdk="${ANDROID_HOME:?set ANDROID_HOME}"
@@ -25,6 +28,9 @@ javac -Xlint:all -Werror -Xlint:-options -source 11 -target 11 -classpath "$jar"
 # The API check (API_CHECK_JAR: android.jar of API 25, Fire OS 6): NewApi.java,
 # the one file allowed newer calls, is built against the full platform; every
 # other file must then build against API 25 alone.
+if [ -n "${CI:-}" ] && [ -z "${API_CHECK_JAR:-}" ]; then
+  echo "API_CHECK_JAR is not set: CI builds always run the API 25 check" >&2; exit 1
+fi
 if [ -n "${API_CHECK_JAR:-}" ]; then
   [ -f "$API_CHECK_JAR" ] || { echo "API_CHECK_JAR not found: $API_CHECK_JAR" >&2; exit 1; }
   mkdir -p build/api/new build/api/old
@@ -38,7 +44,7 @@ if [ -n "${API_CHECK_JAR:-}" ]; then
   javac -Xlint:none -source 8 -target 8 -bootclasspath "$API_CHECK_JAR" -d build/api/stubs \
     $(find api-stubs -name '*.java')
   javac -Xlint:none -source 8 -target 8 -bootclasspath "$API_CHECK_JAR:build/api/stubs" -classpath build/api/new -d build/api/old \
-    $(find src build/gen -name '*.java' ! -name NewApi.java)
+    $(find src build/gen -name '*.java' ! -path src/com/flynnos/tv/NewApi.java)
   echo "API check: everything but NewApi.java builds against API 25"
 fi
 "$bt/d8" --release --min-api 25 --lib "$jar" --output build/dex $(find build/classes -name '*.class')

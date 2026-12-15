@@ -2,6 +2,7 @@ package com.flynnos.tv;
 
 import android.content.Context;
 import android.graphics.Color;
+import android.net.Uri;
 import android.os.Build;
 import android.webkit.ValueCallback;
 import android.webkit.WebSettings;
@@ -21,6 +22,22 @@ final class Web {
         return url.startsWith("http://") || url.startsWith("https://");
     }
 
+    /** Before a load: a page given a layout width (see settle) is shrunk to fit the screen; others load as they are. */
+    static void prepare(WebView web, int width) {
+        WebSettings s = web.getSettings();
+        s.setUseWideViewPort(width > 0);
+        s.setLoadWithOverviewMode(width > 0);
+    }
+
+    /** {@code scheme://host:port} of an address, or "" when it has none. */
+    static String origin(String url) {
+        Uri u = Uri.parse(url == null ? "" : url);
+        if (u.getScheme() == null || u.getHost() == null) return "";
+        int port = u.getPort();
+        if (port == -1) port = "https".equals(u.getScheme()) ? 443 : 80;
+        return u.getScheme() + "://" + u.getHost() + ":" + port;
+    }
+
     /** True for a layout width the app takes: 0 (the page's own) or 320 to 3840 CSS pixels. */
     static boolean widthOk(int width) {
         return width == 0 || (width >= 320 && width <= 3840);
@@ -32,15 +49,28 @@ final class Web {
      * otherwise lays pages out 960 wide, and Home Assistant picks its narrow
      * layout. With {@code bare} or {@code fit}, {@link #SHAPE} runs in the page.
      * Then reports the page's width in CSS pixels, once the new layout settled.
+     * Nothing is changed in a page that is not at the origin that was asked
+     * for (a redirect elsewhere): {@code asked} and {@code loaded} are both
+     * addresses.
      */
-    static void settle(WebView web, int width, boolean bare, boolean fit, ValueCallback<String> reported) {
+    static void settle(WebView web, String asked, String loaded, int width, boolean bare, boolean fit,
+            ValueCallback<String> reported) {
+        String o = origin(asked);
         StringBuilder js = new StringBuilder();
+        if (o.isEmpty() || !o.equals(origin(loaded))) {
+            width = 0;
+            bare = false;
+            fit = false;
+        }
         if (width > 0) {
             js.append("(function(){var m=document.querySelector('meta[name=viewport]');")
                     .append("if(!m){m=document.createElement('meta');m.name='viewport';document.head.appendChild(m);}")
                     .append("m.setAttribute('content','width=").append(width).append("');})();");
         }
-        if (bare || fit) js.append(SHAPE).append("(").append(bare).append(",").append(fit).append(");");
+        if (bare || fit) {
+            js.append(SHAPE).append("(").append(bare).append(",").append(fit).append(",")
+                    .append(ListenService.quote(o.replaceFirst(":(80|443)$", ""))).append(");");
+        }
         js.append("0");
         web.evaluateJavascript(js.toString(), null);
         web.postDelayed(() -> web.evaluateJavascript("window.innerWidth", reported), width > 0 ? 400 : 0);
@@ -53,13 +83,15 @@ final class Web {
      * which hides the sidebar) and, inside its {@code hui-root}, its header
      * with the view tabs hidden. {@code fit}: the view (or, on other sites,
      * the body) scaled down, not laid out again, until it fits the screen's
-     * height. Other sites ignore what is Home Assistant's.
+     * height. Other sites ignore what is Home Assistant's. It stops for good
+     * once the page is hidden or has left the origin it was asked for.
      */
-    static final String SHAPE = "(function(bare,fit){if(window.__flynnosShape)return;window.__flynnosShape=1;"
+    static final String SHAPE = "(function(bare,fit,origin){if(window.__flynnosShape)return;window.__flynnosShape=1;"
             + "function find(r,t,d){if(!r||d>12)return null;var e=r.querySelector(t);if(e)return e;"
             + "var a=r.querySelectorAll('*');for(var i=0;i<a.length;i++){if(a[i].shadowRoot){"
             + "var f=find(a[i].shadowRoot,t,d+1);if(f)return f;}}return null;}"
-            + "var hr=null,n=0;function tick(){"
+            + "var hr=null,n=0,t=0;function tick(){"
+            + "if(document.hidden||location.origin!==origin){clearInterval(t);return;}"
             + "if(bare&&n<20)window.dispatchEvent(new CustomEvent('hass-kiosk-mode',{detail:{enable:true}}));"
             + "if(!hr||!hr.isConnected)hr=find(document,'hui-root',0);var s=hr&&hr.shadowRoot;"
             + "if(bare&&s&&!s.getElementById('flynnos-bare')){var st=document.createElement('style');"
@@ -69,7 +101,7 @@ final class Web {
             + "if(fit){var v=(s&&s.querySelector('hui-view-container'))||document.body;"
             + "var h=v.offsetHeight,H=window.innerHeight,k=h>H?H/h:1;v.style.transformOrigin='top center';"
             + "v.style.transform=k<1?'scale('+k+')':'';document.documentElement.style.overflow='hidden';}"
-            + "n++;}tick();setInterval(tick,1500);})";
+            + "n++;}t=setInterval(tick,1500);tick();})";
 
     /** The file-URL switches are deprecated but still matter on Android 9 to 11. */
     @SuppressWarnings("deprecation")
@@ -83,9 +115,6 @@ final class Web {
         s.setAllowFileAccessFromFileURLs(false);
         s.setAllowUniversalAccessFromFileURLs(false);
         s.setMediaPlaybackRequiresUserGesture(false);
-        // A page given a wider layout (see settle) is shrunk to fit the screen.
-        s.setUseWideViewPort(true);
-        s.setLoadWithOverviewMode(true);
         if (Build.VERSION.SDK_INT >= 26) NewApi.safeBrowsing(s);
         web.setBackgroundColor(Color.BLACK);
         return web;

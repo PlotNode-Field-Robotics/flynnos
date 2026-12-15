@@ -1,14 +1,14 @@
 # Builds the FlynnOS TV app (apps/firetv) on a free runner with the Android
 # SDK that the runner image already has. The APK is unsigned (aligned): it is
-# signed on ARCADE, which keeps the signing key. Not part of the required `ci`
-# check while the app is a trial (FT-755).
+# signed on ARCADE, which keeps the signing key.
+#
+# Pull requests and the merge queue run it through `ci` (the `firetv` job,
+# when apps/firetv or this file changed), so the required check covers it. A
+# push to main builds it here for the main APK; it can also be run by hand.
 name: firetv
 
 on:
-  pull_request:
-    paths:
-      - apps/firetv/**
-      - .github/workflows/firetv.yml
+  workflow_call:
   push:
     branches: [main]
     paths:
@@ -19,14 +19,14 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: firetv-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
   apk:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    env:
+      # android.jar of platforms;android-25 (revision 3, the only one Google
+      # serves), checked so a changed download cannot pass the API check.
+      PLATFORM_25_JAR_SHA256: "0000000000000000000000000000000000000000000000000000000000000000"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -36,8 +36,13 @@ jobs:
       # that is made outside NewApi.java, where every call is version-checked.
       - name: Get the API 25 platform for the API check
         run: |
+          set +o pipefail
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-25" > /dev/null
-          test -f "$ANDROID_HOME/platforms/android-25/android.jar"
+          set -o pipefail
+          jar="$ANDROID_HOME/platforms/android-25/android.jar"
+          got=$(sha256sum "$jar" | cut -d' ' -f1)
+          echo "android-25 android.jar sha256: $got"
+          [ "$got" = "$PLATFORM_25_JAR_SHA256" ] || { echo "::error::android-25 android.jar is not the pinned one"; exit 1; }
 
       - name: Build the APK
         env:

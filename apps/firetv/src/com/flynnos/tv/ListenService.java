@@ -31,6 +31,10 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.Semaphore;
 
 /**
@@ -49,12 +53,18 @@ public class ListenService extends Service {
     private static final int MAX_HEADERS = 32;
     private static final int MAX_HEADER_BYTES = 16 * 1024;
     private static final long REQUEST_DEADLINE_MS = 30_000;
+    /** A connection must have sent its request line (after the TLS handshake) by then. */
+    private static final long FIRST_LINE_MS = 10_000;
     private static final int KB = 1024;
     private static final int MB = 1024 * 1024;
     private static final String REFUSED = "{\"ok\":false,\"error\":\"pairing refused\"}";
 
     private final Semaphore slots = new Semaphore(MAX_CONNECTIONS);
     private final ExecutorService pool = Executors.newFixedThreadPool(MAX_CONNECTIONS);
+    /** Closes connections that are too slow, the TLS handshake included (see serve). */
+    private final ScheduledExecutorService watchdog = Executors.newSingleThreadScheduledExecutor();
+    /** Pairing opens here, off the main thread: it may make the TLS key first. */
+    private final ExecutorService pairing = Executors.newSingleThreadExecutor();
     private volatile ServerSocket server;
     private volatile boolean stopping;
     private volatile byte[] key;
@@ -109,20 +119,29 @@ public class ListenService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         String code = intent == null ? null : intent.getStringExtra("pair");
         if (code != null) {
-            String tls = Tls.fingerprint();
-            synchronized (this) {
-                if (tls == null) {
-                    Log.w(TAG, "pairing not opened: this screen has no TLS certificate to pin");
-                } else if (code.matches("[0-9a-f]{32,64}")) {
-                    pairCode = code;
-                    pairUntil = SystemClock.elapsedRealtime() + PAIR_WINDOW_MS;
-                    Log.i(TAG, "pairing open for two minutes; tls sha256 " + tls);
-                } else {
-                    Log.w(TAG, "pairing not opened: the code must be 32 to 64 hex characters");
-                }
+            try {
+                pairing.execute(() -> openPairing(code));
+            } catch (RuntimeException e) {
+                Log.w(TAG, "pairing not opened: the service is stopping");
             }
         }
         return START_STICKY;
+    }
+
+    /** Opens pairing for two minutes and logs the certificate's SHA-256 to pin (off the main thread). */
+    private void openPairing(String code) {
+        String tls = Tls.fingerprint();
+        synchronized (this) {
+            if (tls == null) {
+                Log.w(TAG, "pairing not opened: this screen has no TLS certificate to pin");
+            } else if (code.matches("[0-9a-f]{32,64}")) {
+                pairCode = code;
+                pairUntil = SystemClock.elapsedRealtime() + PAIR_WINDOW_MS;
+                Log.i(TAG, "pairing open for two minutes; tls sha256 " + tls);
+            } else {
+                Log.w(TAG, "pairing not opened: the code must be 32 to 64 hex characters");
+            }
+        }
     }
 
     @Override
@@ -138,6 +157,8 @@ public class ListenService extends Service {
         } catch (IOException ignored) {
         }
         pool.shutdownNow();
+        watchdog.shutdownNow();
+        pairing.shutdownNow();
         super.onDestroy();
     }
 
@@ -169,11 +190,11 @@ public class ListenService extends Service {
             try {
                 c.setSoTimeout(10_000);
             } catch (IOException e) {
-                busy(c);
+                drop(c);
                 continue;
             }
             if (!slots.tryAcquire()) {
-                busy(c);
+                drop(c);
                 continue;
             }
             try {
@@ -186,32 +207,59 @@ public class ListenService extends Service {
                 });
             } catch (RuntimeException e) {
                 slots.release();
-                busy(c);
+                drop(c);
             }
         }
     }
 
     /**
-     * Too many at once: the connection is dropped, unanswered. An answer would
-     * mean a TLS handshake here on the accept thread, which a stranger could
-     * stall to stop the listener.
+     * Closes a connection unanswered: one too many (an answer would mean a TLS
+     * handshake on the accept thread, which a stranger could stall), or one the
+     * watchdog found too slow.
      */
-    private static void busy(Socket c) {
+    private static void drop(Socket c) {
         try {
             c.close();
         } catch (IOException ignored) {
         }
     }
 
+    /**
+     * One connection, with a watchdog: the socket is closed if its request line
+     * (and so the TLS handshake) has not come in {@link #FIRST_LINE_MS}, and in
+     * any case just after the request's deadline. Read timeouts alone would let
+     * a stranger with no key hold every slot by dripping one byte at a time.
+     */
     private void serve(Socket c) {
         long t0 = System.nanoTime();
         long deadline = SystemClock.elapsedRealtime() + REQUEST_DEADLINE_MS;
+        AtomicBoolean started = new AtomicBoolean();
+        ScheduledFuture<?> early;
+        ScheduledFuture<?> late;
+        try {
+            early = watchdog.schedule(() -> {
+                if (!started.get()) drop(c);
+            }, FIRST_LINE_MS, TimeUnit.MILLISECONDS);
+            late = watchdog.schedule(() -> drop(c), REQUEST_DEADLINE_MS + 2_000, TimeUnit.MILLISECONDS);
+        } catch (RuntimeException e) {
+            drop(c);
+            return;
+        }
+        try {
+            serve(c, t0, deadline, started);
+        } finally {
+            early.cancel(false);
+            late.cancel(false);
+        }
+    }
+
+    private void serve(Socket c, long t0, long deadline, AtomicBoolean started) {
         try (Socket sock = c) {
             sock.setSoTimeout(10_000);
             InputStream in = new BufferedInputStream(sock.getInputStream());
             OutputStream out = sock.getOutputStream();
             try {
-                handle(in, out, t0, deadline);
+                handle(in, out, t0, deadline, started);
             } catch (Refused r) {
                 reply(out, r.status, "{\"ok\":false,\"error\":" + quote(r.getMessage()) + "}");
             } catch (OutOfMemoryError e) {
@@ -226,11 +274,12 @@ public class ListenService extends Service {
         }
     }
 
-    private void handle(InputStream in, OutputStream out, long t0, long deadline)
+    private void handle(InputStream in, OutputStream out, long t0, long deadline, AtomicBoolean started)
             throws IOException, Refused, InterruptedException {
         int[] budget = {MAX_HEADER_BYTES};
         String line = readLine(in, budget, deadline);
         if (line == null) return;
+        started.set(true);
         String[] parts = line.split(" ");
         if (parts.length != 3 || !parts[1].startsWith("/") || parts[1].startsWith("//")) {
             throw new Refused(400, "bad request");

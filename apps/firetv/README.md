@@ -33,9 +33,15 @@ has drawn it and says how long that took (`drawn_ms`, `total_ms`).
 the sidebar, and the app hides the header with the view tabs) and `?fit=1`
 (the view is scaled down, not laid out again, until it fits the screen's
 height; rechecked as the page changes). `/show/web`
-answers with the page's width in CSS pixels (`css_width`).
+answers with the page's width in CSS pixels (`css_width`). The page is
+changed only at the origin that was asked for, and the shaping stops once
+the page is hidden or leaves that origin.
 
-`/ping` also says whether the resting screen is up, its page and the
+Put no secret in a shown or resting address (no token in a query string):
+the resting address is stored in the app and `/ping` returns it. A page that
+needs a sign-in is signed in to once, by the owner, in the page itself.
+
+`/ping` (with the key) also says whether the resting screen is up, its page and the
 Android API level.
 
 ## TLS
@@ -46,6 +52,12 @@ pin the certificate's SHA-256 instead of trusting a name. The app writes it
 to the device log when pairing opens (`tls sha256 <hex>`), and the sender
 reads it there over ADB, so a stranger on the network cannot stand in for
 the screen, even while pairing.
+
+The key and the screen's key file live in the app's own storage. Clearing
+the app's data, or installing a build signed with another key (which
+Android allows only after an uninstall), loses both: the screen is then
+paired again, and FlynnOS pins its new certificate. An update signed with
+the same key (`install -r`) keeps them, and keeps the web view's sign-ins.
 
 ## Resting screen
 

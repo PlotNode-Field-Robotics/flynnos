@@ -160,7 +160,7 @@ public class ScreenActivity extends Activity {
                     Command w = webWaiting;
                     webWaiting = null;
                     if (w == null) return;
-                    Web.settle(view, w.width, w.bare, w.fit, width -> {
+                    Web.settle(view, w.text, loaded, w.width, w.bare, w.fit, width -> {
                         try {
                             w.cssWidth(Integer.parseInt(width));
                         } catch (NumberFormatException ignored) {
@@ -175,6 +175,7 @@ public class ScreenActivity extends Activity {
         if (old != null) old.failed("replaced by a newer request");
         webWaiting = cmd;
         only(web);
+        Web.prepare(web, cmd.width);
         web.loadUrl(url);
     }
 
@@ -191,6 +192,10 @@ public class ScreenActivity extends Activity {
     private void only(View v) {
         image.setVisibility(v == image ? View.VISIBLE : View.GONE);
         textScroll.setVisibility(v == textScroll ? View.VISIBLE : View.GONE);
+        if (web != null && v != web && web.getVisibility() == View.VISIBLE) {
+            // a hidden page stops: no shaper, no video, nothing running behind
+            web.loadUrl("about:blank");
+        }
         if (web != null) web.setVisibility(v == web ? View.VISIBLE : View.GONE);
         if (v != image) image.setImageDrawable(null);
     }
