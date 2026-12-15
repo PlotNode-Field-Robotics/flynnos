@@ -2143,10 +2143,15 @@ fn ft623_reopen_goes_back_to_the_status_before_the_close_or_a_named_one() {
         &a,
         json!([{"op":"reopen","id":id,"expected_version":t.v(&id),"resolution":"done"}]),
     );
-    assert_eq!(
-        r.problems[0].fix.as_deref(),
-        Some("allowed here: op, id, expected_version, status")
+    // FT-740: the refusal says reopen takes no resolution, and its fix
+    // never offers one
+    assert!(
+        r.problems[0].message.contains("reopen takes no resolution"),
+        "{:?}",
+        r.problems
     );
+    let fix = r.problems[0].fix.clone().unwrap_or_default();
+    assert!(!fix.contains("resolution"), "{fix}");
 }
 
 #[test]
