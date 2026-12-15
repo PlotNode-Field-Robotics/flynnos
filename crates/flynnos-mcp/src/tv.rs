@@ -32,8 +32,8 @@ const FIRST_TRY: Duration = Duration::from_secs(25);
 const WAKE_WAIT: Duration = Duration::from_secs(4);
 /// A picture or PDF page is carried to ARCADE and drawn there first: its
 /// first try, and the whole show.
-const FILE_FIRST_TRY: Duration = Duration::from_secs(60);
-const FILE_LIMIT: Duration = Duration::from_secs(90);
+const FILE_FIRST_TRY: Duration = Duration::from_secs(45);
+const FILE_LIMIT: Duration = Duration::from_secs(55);
 /// How long Home Assistant may take, all its requests together.
 const HA_LIMIT: Duration = Duration::from_secs(30);
 /// ... and to wake a screen in the middle of a show.
@@ -201,13 +201,12 @@ where
     fn tv_run(
         &self,
         home: &Machine,
-        req: &Value,
+        req: &mut Value,
         limit: Duration,
     ) -> Result<Value, CallToolResult> {
         let reach = self.reach.as_ref().expect("the door checked it");
         let now = self.tron.reader().now_ms();
-        // the program gives up on the screen a little before ARCADE is given up on
-        let mut req = req.clone();
+        // the program gives up a little before ARCADE is given up on
         req["limit_s"] = json!(limit.as_secs().saturating_sub(3).max(1));
         let raw = reach
             .ask(home, now, tv::PROGRAM, req.to_string().as_bytes(), limit)
@@ -264,7 +263,7 @@ where
                 {
                     return bad("show takes one of text, item, url, youtube or file");
                 }
-                match self.tv_file(get("file").unwrap_or(""), &args["page"]) {
+                match self.tv_file(get("file").unwrap_or(""), &args["page"], who) {
                     Ok(s) => s,
                     Err(r) => return r,
                 }
@@ -351,7 +350,7 @@ where
                 self.tron.sent_outcome(&p, no, ok, says);
             }
         };
-        let req = show.request(&s.host, s.port, &s.pin);
+        let mut req = show.request(&s.host, s.port, &s.pin);
         let mut woke = false;
         let start = std::time::Instant::now();
         let (first, whole) = if matches!(show, Show::Picture { .. } | Show::Pdf { .. }) {
@@ -359,7 +358,7 @@ where
         } else {
             (FIRST_TRY, SHOW_LIMIT)
         };
-        let mut a = match self.tv_run(&home, &req, first) {
+        let mut a = match self.tv_run(&home, &mut req, first) {
             Ok(a) => a,
             Err(r) => {
                 done(Some(false), "ARCADE could not run the sender");
@@ -383,7 +382,7 @@ where
             std::thread::sleep(WAKE_WAIT);
             let left = whole.saturating_sub(start.elapsed());
             if left >= Duration::from_secs(8)
-                && let Ok(b) = self.tv_run(&home, &req, left)
+                && let Ok(b) = self.tv_run(&home, &mut req, left)
             {
                 a = b;
             }
@@ -436,7 +435,15 @@ where
     }
 
     /// A stored file for the screen: `file` names its blob, `page` a PDF's page.
-    fn tv_file(&self, file: &str, page: &Value) -> Result<Show, CallToolResult> {
+    fn tv_file(&self, file: &str, page: &Value, who: &Ident) -> Result<Show, CallToolResult> {
+        if let Some(scope) = who.missing_scope(false) {
+            return Err(error(
+                "not_permitted",
+                format!("reading a stored file needs the {scope} scope"),
+                json!({"needs_scope": scope}),
+                &[],
+            ));
+        }
         let hex = file
             .strip_prefix("flynn://blob/")
             .or_else(|| file.strip_prefix("blob:"))
@@ -519,7 +526,7 @@ where
             Ok(h) => h,
             Err(r) => return r,
         };
-        let a = match self.tv_run(&home, &json!({"do": "pair_prepare"}), TIMEOUT) {
+        let a = match self.tv_run(&home, &mut json!({"do": "pair_prepare"}), TIMEOUT) {
             Ok(a) => a,
             Err(r) => return r,
         };
@@ -567,8 +574,9 @@ where
                 &[],
             );
         };
-        let req = json!({"do": "pair", "host": host, "port": tv::PORT, "pin": pin, "code": code});
-        let a = match self.tv_run(&home, &req, TIMEOUT) {
+        let mut req =
+            json!({"do": "pair", "host": host, "port": tv::PORT, "pin": pin, "code": code});
+        let a = match self.tv_run(&home, &mut req, TIMEOUT) {
             Ok(a) => a,
             Err(r) => return r,
         };

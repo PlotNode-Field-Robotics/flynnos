@@ -14,6 +14,7 @@ import json
 import os
 import pwd
 import re
+import resource
 import secrets
 import socket
 import ssl
@@ -37,14 +38,29 @@ PATHS = {
 TIMEOUT = 35
 # The screen a picture or page is drawn for; the app fits it to its own.
 SCREEN = (1920, 1080)
-DRAW_S = 30
+# Most one child may take, and the limits it runs under (user nobody).
+DRAW_S = 25
+LIMITS = (
+    (resource.RLIMIT_AS, 512 * 1024 * 1024),
+    (resource.RLIMIT_CPU, DRAW_S),
+    (resource.RLIMIT_NPROC, 64),
+    (resource.RLIMIT_FSIZE, 1024 * 1024),
+    (resource.RLIMIT_CORE, 0),
+)
+# UPRIGHT's exit when Pillow does not know the picture (HEIC, say): then the
+# app may still read it, so the bytes go as they came. Any other failure
+# (too big, too slow, broken) sends nothing.
+UNKNOWN = 3
 # Run by nobody: the picture on stdin, upright and at most SCREEN, out as
-# JPEG (PNG when it has see-through parts).
+# JPEG (PNG when it has see-through parts). An animation: its first frame.
 UPRIGHT = """
 import io, sys
-from PIL import Image, ImageOps
-Image.MAX_IMAGE_PIXELS = 100_000_000
-im = Image.open(io.BytesIO(sys.stdin.buffer.read()))
+from PIL import Image, ImageOps, UnidentifiedImageError
+Image.MAX_IMAGE_PIXELS = 50_000_000
+try:
+    im = Image.open(io.BytesIO(sys.stdin.buffer.read()), formats=["JPEG", "PNG", "GIF", "WEBP", "BMP"])
+except UnidentifiedImageError:
+    sys.exit(%d)
 im.draft("RGB", (%d, %d))
 im = ImageOps.exif_transpose(im)
 im.thumbnail((%d, %d))
@@ -54,7 +70,17 @@ if im.mode in ("RGBA", "LA", "P"):
 else:
     im.convert("RGB").save(o, "JPEG", quality=90)
 sys.stdout.buffer.write(o.getvalue())
-""" % (SCREEN * 2)
+""" % ((UNKNOWN,) + SCREEN * 2)
+# The whole call's end on the monotonic clock: set from the request.
+DEADLINE = [time.monotonic() + TIMEOUT]
+
+
+def left():
+    """Seconds left of the call; none left: nothing more is started."""
+    t = DEADLINE[0] - time.monotonic()
+    if t < 1:
+        raise No("ARCADE ran out of time before it could send it: nothing was shown")
+    return t
 # A pairing not finished in this long is over; its pending key is removed.
 PENDING_S = 600
 # What a screen said, passed on only when it is one of the app's own phrases;
@@ -163,9 +189,7 @@ class Pinned(http.client.HTTPConnection):
 
 
 def ask(req, method, path, body, key):
-    limit = req.get("limit_s")
-    limit = min(TIMEOUT, limit) if isinstance(limit, int) and limit > 0 else TIMEOUT
-    c = Pinned(req["host"], int(req["port"]), req["pin"], limit)
+    c = Pinned(req["host"], int(req["port"]), req["pin"], min(TIMEOUT, left()))
     headers = {"Content-Length": str(len(body))}
     if key:
         headers["X-FlynnOS-Key"] = key
@@ -185,43 +209,58 @@ def ask(req, method, path, body, key):
     return r.status, said
 
 
+def limited():
+    for what, most in LIMITS:
+        resource.setrlimit(what, (most, most))
+
+
 def nobody(cmd, data):
-    """cmd as user nobody, data on stdin; its stdout, or None when it failed."""
+    """cmd as user nobody, under LIMITS, data on stdin: (exit, stdout, stderr);
+    exit None when it ran too long or could not start."""
+    who = pwd.getpwnam("nobody")
     try:
-        r = subprocess.run(cmd, input=data, capture_output=True, timeout=DRAW_S,
-                           user="nobody", group="nogroup", cwd="/", env={"PATH": "/usr/bin:/bin"})
+        r = subprocess.run(cmd, input=data, capture_output=True, timeout=min(DRAW_S, left()),
+                           user=who.pw_uid, group=who.pw_gid, extra_groups=[],
+                           preexec_fn=limited, cwd="/", env={"PATH": "/usr/bin:/bin"})
     except (OSError, subprocess.SubprocessError):
-        return None
-    return r.stdout if r.returncode == 0 and r.stdout else None
+        return None, b"", b""
+    return r.returncode, r.stdout, r.stderr
 
 
 def upright(data):
-    """The picture upright and screen-sized; as it came when Pillow cannot read it."""
-    out = nobody([sys.executable, "-I", "-c", UPRIGHT], data)
-    return out or data
+    """The picture upright and screen-sized; as it came only when Pillow does
+    not know its kind."""
+    code, out, _ = nobody([sys.executable, "-I", "-c", UPRIGHT], data)
+    if code == 0 and out:
+        return out
+    if code == UNKNOWN:
+        return data
+    raise No("ARCADE could not prepare this picture (too big, too slow or broken): nothing was shown")
 
 
 def pdf_page(data, page):
     """Page `page` of the PDF in `data`, drawn to fit SCREEN, and the page count."""
-    info = nobody(["pdfinfo", "-"], data)
-    m = info and re.search(rb"^Pages:\s+(\d+)", info, re.M)
-    if not m:
-        raise No("ARCADE could not read this PDF (is poppler-utils installed, and is it a PDF?)")
+    code, info, err = nobody(["pdfinfo", "-f", str(page), "-l", str(page), "-"], data)
+    past = re.search(rb"after the last page \((\d+)\)", err)
+    if past:
+        raise No("no page %d: the PDF has %s" % (page, past.group(1).decode()))
+    m = re.search(rb"^Pages:\s+(\d+)", info, re.M)
+    if code != 0 or not m:
+        raise No("ARCADE could not read this PDF (is it a PDF, and is poppler-utils installed?)")
     pages = int(m.group(1))
-    if page > pages:
-        raise No("no page %d: the PDF has %d" % (page, pages))
-    info = nobody(["pdfinfo", "-f", str(page), "-l", str(page), "-"], data) or b""
     text = info.decode("utf-8", "replace")
     size = re.search(r"^Page\s+%d size:\s+([\d.]+) x ([\d.]+)" % page, text, re.M)
     rot = re.search(r"^Page\s+%d rot:\s+(\d+)" % page, text, re.M)
-    w, h = (float(size.group(1)), float(size.group(2))) if size else (612.0, 792.0)
+    w, h = (float(size.group(1)), float(size.group(2))) if size else (0.0, 0.0)
+    if w < 1 or h < 1:
+        raise No("page %d of this PDF has no size to draw" % page)
     if rot and int(rot.group(1)) % 180 == 90:
         w, h = h, w
     scale = min(SCREEN[0] / w, SCREEN[1] / h)
-    png = nobody(["pdftoppm", "-png", "-singlefile", "-f", str(page), "-l", str(page),
-                  "-scale-to-x", str(max(1, round(w * scale))),
-                  "-scale-to-y", str(max(1, round(h * scale))), "-"], data)
-    if png is None:
+    code, png, _ = nobody(["pdftoppm", "-png", "-singlefile", "-f", str(page), "-l", str(page),
+                           "-scale-to-x", str(max(1, round(w * scale))),
+                           "-scale-to-y", str(max(1, round(h * scale))), "-"], data)
+    if code != 0 or not png:
         raise No("ARCADE could not draw page %d of this PDF" % page)
     return png, pages
 
@@ -238,6 +277,9 @@ def options(req):
 
 
 def run(req):
+    limit = req.get("limit_s")
+    if isinstance(limit, int) and limit > 0:
+        DEADLINE[0] = time.monotonic() + limit
     what = req.get("do")
     if what == "pair_prepare":
         folder(KEYS)

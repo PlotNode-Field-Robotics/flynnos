@@ -10,7 +10,7 @@ Writes: yes
 
 Shows something on one of Flynn's TVs from any chat: a screen with the FlynnOS TV app, on the device list with `reach` `screen`. It also puts a new TV on the list.
 
-FlynnOS sends from ARCADE. It talks to the TV over TLS and trusts only the certificate that the screen's record names (`screen_pin`). It sends the key that was set when the TV was paired, which never leaves ARCADE: it is kept in claude's own folder there, readable by claude and by anyone with sudo on ARCADE. When the TV does not answer, Home Assistant (the screen's `ha_entity`) wakes it and FlynnOS tries once more. Every show is recorded first, with `why`: what kind of thing it was (for an item its id and size), for a page the host it came from, for a file its size (and a PDF's page). The text, the file and the whole address are not kept, and neither is what the TV says back: only fixed phrases. A show, a wake and a second try included, takes at most about 45 seconds; a picture or a PDF page, which ARCADE draws first, at most about 90.
+FlynnOS sends from ARCADE. It talks to the TV over TLS and trusts only the certificate that the screen's record names (`screen_pin`). It sends the key that was set when the TV was paired, which never leaves ARCADE: it is kept in claude's own folder there, readable by claude and by anyone with sudo on ARCADE. When the TV does not answer, Home Assistant (the screen's `ha_entity`) wakes it and FlynnOS tries once more. Every show is recorded first, with `why`: what kind of thing it was (for an item its id and size), for a page the host it came from, for a file its size (and a PDF's page). The text, the file and the whole address are not kept, and neither is what the TV says back: only fixed phrases. A show, a wake and a second try included, takes at most about 45 seconds; a picture or a PDF page, which ARCADE draws first, at most about 55.
 
 ## What it needs
 
@@ -26,7 +26,7 @@ FlynnOS sends from ARCADE. It talks to the TV over TLS and trusts only the certi
 - `item`: an item id (`FT-12`). The TV shows its id, title and body.
 - `url`: a whole `http` or `https` address, up to 8 KB. Never put a key or a password in it: the TV keeps it in its own history.
 - `youtube`: an `https` link on `youtube.com`, `www.youtube.com` or `youtu.be`. The TV plays it in its YouTube app.
-- `file`: a stored file, by its blob id (`blob:sha256:...`, which `upload` gives and `get` on an item lists): a picture (JPEG, PNG, GIF, WebP, BMP, HEIC) or a PDF, up to 20 MB. ARCADE turns a phone photo upright and shrinks it to the screen. The TV cannot draw PDFs, so ARCADE draws the page and sends it as a picture.
+- `file`: a stored file, by its blob id (`blob:sha256:...`, which `upload` gives and `get` on an item lists): a picture (JPEG, PNG, GIF, WebP, BMP, HEIC) or a PDF, up to 20 MB. ARCADE turns a phone photo upright and shrinks it to the screen; of an animated GIF or WebP, the screen shows the first frame. A HEIC goes as it is, and the TV decides whether it can read it. The TV cannot draw PDFs, so ARCADE draws the page and sends it as a picture. On ARCADE the picture and the page are drawn as user nobody, with limits on memory (512 MB), time (25 s each) and size (50 million pixels). Reading a file also needs the read scope.
 - `page`: for a PDF, the page to show, from 1. Left out: the first.
 - `width`: lays the page out this many CSS pixels wide (320 to 3840). Home Assistant pages need 1920 for their wide layout.
 - `bare`: hides Home Assistant's sidebar and its top bar with the view tabs. Home Assistant's own settings are not changed.
@@ -50,7 +50,7 @@ For `status`: `front` (the app is in front), `resting` (its screensaver runs) an
 - `invalid_argument`: more than one of `text`, `item`, `url`, `youtube` and `file`; an address that is not whole; a YouTube link the TV app would refuse; a `width` out of range; a file that is neither a picture nor a PDF, or over 20 MB; `page` for a picture; no `why`; for `pair`, an address off the home network.
 - `not_found` for `file`: no stored file has that id.
 - `illegal_state`: the screen has no address on the list (pair it again), or ARCADE itself is not on the list.
-- `unavailable`: ARCADE could not read the PDF or draw that page (it needs poppler-utils; the error says when a PDF has fewer pages), the TV did not answer even after Home Assistant woke it (it may be off at the wall), the certificate at that address is not the one on the list (pair it again, or look who answers there), or ARCADE holds no key for it (pair it again). After "stopped answering" it may have been shown: look before sending it again.
+- `unavailable`: ARCADE could not prepare the picture (too big, too slow or broken; then nothing is sent), could not read the PDF or draw that page (it needs poppler-utils; the error says when a PDF has fewer pages), ran out of time before sending, the TV did not answer even after Home Assistant woke it (it may be off at the wall), the certificate at that address is not the one on the list (pair it again, or look who answers there), or ARCADE holds no key for it (pair it again). After "stopped answering" it may have been shown: look before sending it again.
 - `not_permitted`: this connection lacks the `devices:write` scope (`devices:read` for `list`).
 
 ## Example
