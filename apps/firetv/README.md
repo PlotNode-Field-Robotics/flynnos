@@ -11,6 +11,19 @@ Plain Java and the Android SDK's own tools (`build.sh`): no Gradle and no
 third-party code. GitHub builds an unsigned APK (`firetv` workflow); ARCADE,
 which keeps the signing key, signs and installs it over ADB.
 
+## Version numbers
+
+The build gets its Android `versionCode` from `VERSION_CODE` (`build.sh`;
+default 1 for a laptop build) and names the version `0.1.<code>`. The
+workflow sets the code to the number of commits in the built commit's history
+(`git rev-list --count HEAD`, full checkout) plus 2000. One counter serves
+every build: the merge queue (`ci`) and the push to main (`firetv`) build the
+same squashed commit and get the same code, and a later commit always gets a
+higher one, so Android never refuses an update as a downgrade. The offset of
+2000 puts the first such build (475 commits on main, so 2475) above 1757, the
+highest per-workflow run number that was installed before this (FT-772).
+Never set the code by hand lower than the installed one.
+
 ## Requests
 
 Every request has the header `X-FlynnOS-Key`. The answer comes once the screen

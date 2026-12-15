@@ -31,6 +31,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # the full history: the version code counts the commits (FT-772)
+          fetch-depth: 0
 
       # Fire OS 6 is Android 7.1 (API 25): the build checks no call newer than
       # that is made outside NewApi.java, where every call is version-checked.
@@ -44,9 +46,23 @@ jobs:
           echo "android-25 android.jar sha256: $got"
           [ "$got" = "$PLATFORM_25_JAR_SHA256" ] || { echo "::error::android-25 android.jar is not the pinned one"; exit 1; }
 
+      # One rising number for every build, whichever workflow runs it: the
+      # commit count of the built commit plus 2000. Run numbers are per
+      # workflow, so main (firetv) and the merge queue (ci) counted apart and
+      # Android refused a main build as a downgrade (FT-772). The offset keeps
+      # the code above 1757, the highest run number already installed (2000 +
+      # 475 commits on main = 2475 when this was written). The merge-queue
+      # commit and the push to main squash to the same commit count.
+      - name: Work out the version code
+        id: version
+        run: |
+          code=$(( $(git rev-list --count HEAD) + 2000 ))
+          echo "version code: $code"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
       - name: Build the APK
         env:
-          VERSION_CODE: ${{ github.run_number }}
+          VERSION_CODE: ${{ steps.version.outputs.code }}
         run: API_CHECK_JAR="$ANDROID_HOME/platforms/android-25/android.jar" apps/firetv/build.sh
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
