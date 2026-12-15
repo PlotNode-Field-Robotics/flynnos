@@ -2,7 +2,7 @@
 id: find
 kind: mcp-tool
 summary: Find items: filters plus text, compact rows
-spec_hash: 2f538e8f876943cf
+spec_hash: 327ec62f08969152
 ---
 
 # find
@@ -14,7 +14,7 @@ Searches and counts items by kind, state, filter or words, and returns short row
 ## What it needs
 
 - `queries` (required): 1 to 10 query objects. Each one takes:
-  - `text`: words, at most 200 characters. Every word must appear (any case) in the id or a text field of the item. Sensitive fields are never searched.
+  - `text`: words, at most 200 characters. Every word must appear (any case, and as part of a longer word) in the id or a text field of the item, so `log` finds `login`. Quotes and `OR` are plain text, not syntax: there is no phrase or either-or search, so use `filter` for that. Sensitive fields are never searched.
   - `kinds`: up to 10 kind names. An unknown kind is refused and the message lists the real ones. Without it, only the kinds that are listed in rows are searched. Records such as rules are found by naming their kind.
   - `state`: `open` (the default), `closed` or `any`.
   - `filter`: an object keyed by field names, such as `{"status":{"in":["doing","review"]}}`. The operators are `eq`, `ne`, `in`, `lt`, `lte`, `gt`, `gte`, `exists`, `contains`, `len_gt` and `len_lt`. `lt` and the others order ids by number (`FT-9` before `FT-564`) and closed lists by their rank (priority `none` < `low` < `normal` < `high` < `urgent`). `contains` is a substring in any case on text, and an element in any case on a list such as `tags`. `len_gt` and `len_lt` take a whole number and compare the length of a text (in characters) or of a list (`{"subject":{"len_gt":80}}`). A list value on a list field means it holds all of them (`{"tags":["a","b"]}`). A value of the wrong type (`"blocked":"yes"`, priority `3`) is refused with the type it needs. `updated` and `created` take a date in the home zone (`2026-12-01`, a bare date means the whole day, also with `eq` and `ne`) or milliseconds since 1970. Also usable: `kind`, `id`, `parent`, `closed`, `claimed`, `blocked`, `has_children` and the computed fields. A sensitive field cannot be filtered on.
@@ -23,7 +23,7 @@ Searches and counts items by kind, state, filter or words, and returns short row
   - `limit`: 1 to 200, default 25.
   - `cursor`: the `next_cursor` of an earlier answer, with all other arguments unchanged. It resumes after the last row sent, so writes between pages neither repeat nor skip rows.
   - `count_only`: true returns only the counts.
-  - `seen`: true adds your seen marker to each row (needs an identity).
+  - `seen`: true adds `unseen` and your `seen` marker to each row (needs an identity). A row you have never seen has no `seen` key.
   - `label`: up to 80 characters, repeated in the result so you can tell the queries apart.
   - `view`: `logs` reads the log feed instead of items. It takes `filter` keys `source`, `level`, `since`, `unacked` and `text`, plus `limit` and `count_only`.
 - `max_bytes`: 500 to 200000, default 24000, shared by all queries.
