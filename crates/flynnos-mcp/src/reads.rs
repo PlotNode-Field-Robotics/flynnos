@@ -395,6 +395,21 @@ where
                 ));
             }
         }
+        if errs.is_empty() {
+            // a value that cannot match its field's type is refused (FT-645)
+            for p in flynnos_items::query::check_values(
+                &**self.store.schema(),
+                kinds.as_deref(),
+                &filter,
+                "",
+            ) {
+                let msg = match &p.fix {
+                    Some(f) => format!("{}; {f}", p.message),
+                    None => p.message.clone(),
+                };
+                errs.push(aerr(&p.path, msg));
+            }
+        }
         let offset = match args.get("cursor").and_then(Value::as_str) {
             None => 0usize,
             Some(c) => match c

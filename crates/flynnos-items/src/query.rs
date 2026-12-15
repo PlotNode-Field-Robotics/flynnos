@@ -170,6 +170,9 @@ impl Where {
                 }
             }
         }
+        if errs.is_empty() {
+            errs.extend(check_values(schema, kinds.as_deref(), &filter, path));
+        }
         let text = match o.get("text") {
             None => Vec::new(),
             Some(Value::String(t)) => t
@@ -374,13 +377,16 @@ fn elem_eq(x: &Value, w: &Value) -> bool {
     }
 }
 
-/// Does a list hold `w`?
+/// Does a list hold `w`? A list `w` means it holds every one of them (FT-645).
 fn list_has(a: &[Value], w: &Value) -> bool {
-    a.iter().any(|e| elem_eq(e, w))
+    match w {
+        Value::Array(ws) => ws.iter().all(|x| a.iter().any(|e| elem_eq(e, x))),
+        x => a.iter().any(|e| elem_eq(e, x)),
+    }
 }
 
-/// Equality as a filter means it: a list field equals a value it holds; a
-/// missing field equals null.
+/// Equality as a filter means it: a list field equals a value it holds (or
+/// every value of a list); a missing field equals null.
 pub fn value_eq(have: Option<&Value>, w: &Value) -> bool {
     match have {
         Some(Value::Array(a)) => list_has(a, w),
@@ -415,7 +421,7 @@ pub fn op_holds(
             .is_some_and(|l| l.iter().any(|x| value_eq(have, x))),
         "exists" => have.is_some_and(|x| !x.is_null()) == w.as_bool().unwrap_or(true),
         // text: a substring in any case; a list: holds the element in any
-        // case (FT-572)
+        // case, or every element of a list (FT-572)
         "contains" => match (have, w) {
             (Some(Value::String(h)), Value::String(x)) => {
                 h.to_lowercase().contains(&x.to_lowercase())
@@ -449,4 +455,139 @@ pub fn rank_of<'a>(schema: &'a dyn Schema, kind: &str, field: &str) -> Option<&'
         FieldType::Enum(v) => Some(v.as_slice()),
         _ => None,
     }
+}
+
+/// Pseudo fields that are true or false.
+const PSEUDO_BOOL: [&str; 4] = ["closed", "claimed", "blocked", "has_children"];
+
+/// What one value of a field of type `t` must look like, or `None` when `v`
+/// fits. `list_ok`: a list of values is allowed (a list field's has-all).
+fn value_fits(t: &FieldType, v: &Value) -> Option<String> {
+    let text = |v: &Value| v.is_string();
+    match t {
+        FieldType::Sensitive(inner) => value_fits(inner, v),
+        FieldType::Enum(vals) => match v.as_str() {
+            Some(s) if vals.iter().any(|x| x == s) => None,
+            _ => Some(format!("one of {}", vals.join(", "))),
+        },
+        FieldType::Bool => (!v.is_boolean()).then(|| "true or false".to_owned()),
+        FieldType::Int { .. } | FieldType::Number { .. } => {
+            (!v.is_number()).then(|| "a number".to_owned())
+        }
+        FieldType::Text { .. }
+        | FieldType::Markdown { .. }
+        | FieldType::Slug
+        | FieldType::When
+        | FieldType::Ref { .. } => (!text(v)).then(|| "text".to_owned()),
+        FieldType::TextList { .. } | FieldType::SlugList { .. } => {
+            let ok = text(v)
+                || v.as_array()
+                    .is_some_and(|a| !a.is_empty() && a.iter().all(text));
+            (!ok).then(|| "one text value, or a list of them (has all)".to_owned())
+        }
+        FieldType::List { item, .. } => match v.as_array() {
+            Some(a) if !a.is_empty() => a.iter().find_map(|x| value_fits(item, x)),
+            Some(_) => Some("a value, or a non-empty list of them".to_owned()),
+            None => value_fits(item, v),
+        },
+        _ => None,
+    }
+}
+
+/// Filter values that cannot match their field's type are refused with the
+/// type they need, instead of silently matching nothing (FT-645). `kinds`
+/// is the query's kinds (or every listed kind). Unknown, computed and
+/// sensitive keys, and `updated`/`created`, are checked elsewhere.
+pub fn check_values(
+    schema: &dyn Schema,
+    kinds: Option<&[String]>,
+    filter: &Map<String, Value>,
+    path: &str,
+) -> Vec<Problem> {
+    let mut errs = Vec::new();
+    let computed = schema.computed_fields();
+    for (k, want) in filter {
+        let p = format!("{path}/filter/{k}");
+        // the types this key has in the kinds in scope
+        let types: Vec<FieldType> = if PSEUDO_BOOL.contains(&k.as_str()) {
+            vec![FieldType::Bool]
+        } else if ["kind", "id", "parent"].contains(&k.as_str()) {
+            vec![FieldType::Text { max: 0 }]
+        } else if computed.contains(k) || PSEUDO.contains(&k.as_str()) {
+            continue;
+        } else {
+            schema
+                .kinds()
+                .iter()
+                .filter(|kd| match kinds {
+                    Some(ks) if !ks.is_empty() => ks.contains(&kd.name),
+                    _ => schema.listed(&kd.name),
+                })
+                .filter_map(|kd| kd.field(k).map(|f| f.ty.clone()))
+                .collect()
+        };
+        if types.is_empty() {
+            continue;
+        }
+        // one value against every type the key has: fits any, or the needs
+        let fits = |v: &Value| -> Option<String> {
+            if v.is_null() {
+                return None;
+            }
+            let mut needs: Vec<String> = Vec::new();
+            let mut enums: Vec<String> = Vec::new();
+            for t in &types {
+                match value_fits(t, v) {
+                    None => return None,
+                    Some(_) if matches!(t, FieldType::Enum(_)) => {
+                        if let FieldType::Enum(vals) = t {
+                            for x in vals {
+                                if !enums.contains(x) {
+                                    enums.push(x.clone());
+                                }
+                            }
+                        }
+                    }
+                    Some(n) => {
+                        if !needs.contains(&n) {
+                            needs.push(n);
+                        }
+                    }
+                }
+            }
+            if !enums.is_empty() {
+                needs.insert(0, format!("one of {}", enums.join(", ")));
+            }
+            Some(needs.join(" or "))
+        };
+        let check = |at: String, v: &Value| -> Option<Problem> {
+            fits(v)
+                .map(|n| bad(&at, format!("{k} takes {n}, not {v}")).fix(format!("give {k} {n}")))
+        };
+        match want.as_object() {
+            None => errs.extend(check(p.clone(), want)),
+            Some(ops) => {
+                for (op, w) in ops {
+                    let at = format!("{p}/{op}");
+                    match op.as_str() {
+                        "exists" if !w.is_boolean() => {
+                            errs.push(bad(&at, "exists takes true or false"));
+                        }
+                        "exists" => {}
+                        "in" => {
+                            if let Some(l) = w.as_array() {
+                                for (i, x) in l.iter().enumerate() {
+                                    errs.extend(check(format!("{at}/{i}"), x));
+                                }
+                            }
+                        }
+                        // text in any case; a list field also takes a list
+                        "contains" if w.is_string() => {}
+                        _ => errs.extend(check(at, w)),
+                    }
+                }
+            }
+        }
+    }
+    errs
 }

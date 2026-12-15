@@ -141,6 +141,51 @@ fn a_date_with_eq_or_ne_is_the_whole_day() {
     assert_eq!(r["error"]["code"], json!("invalid_argument"), "{r}");
 }
 
+/// FT-645: a value of the wrong type is refused; a list on a list field
+/// means has all.
+#[test]
+fn wrong_typed_values_are_refused_and_a_list_means_has_all() {
+    let (c, _) = core();
+    plan_apply(
+        &c,
+        json!([
+            task("both", json!({"tags": ["mcp-friction", "plan"]})),
+            task("one", json!({"tags": ["plan"]}))
+        ]),
+        "k-ft645-0001",
+    );
+    let r = find(&c, json!({"filter": {"tags": ["plan", "mcp-friction"]}}));
+    assert_eq!(ids(&r), ["FT-1"], "{r}");
+    let r = find(&c, json!({"filter": {"tags": {"contains": ["plan"]}}}));
+    assert_eq!(ids(&r), ["FT-1", "FT-2"], "{r}");
+    for (f, at) in [
+        (json!({"blocked": "yes"}), "/queries/0/filter/blocked"),
+        (
+            json!({"closed": {"eq": "true"}}),
+            "/queries/0/filter/closed/eq",
+        ),
+        (json!({"priority": 3}), "/queries/0/filter/priority"),
+        (
+            json!({"priority": {"in": ["high", 3]}}),
+            "/queries/0/filter/priority/in/1",
+        ),
+        (
+            json!({"subject": {"exists": "yes"}}),
+            "/queries/0/filter/subject/exists",
+        ),
+    ] {
+        let r = query(&c, json!({"filter": f.clone()}));
+        let e = &r["error"];
+        assert_eq!(e["code"], json!("invalid_argument"), "{f}: {r}");
+        assert_eq!(e["argument_errors"][0]["argument"], json!(at), "{f}: {r}");
+    }
+    let r = query(&c, json!({"filter": {"priority": "3"}}));
+    let msg = r["error"]["argument_errors"][0]["message"]
+        .as_str()
+        .unwrap();
+    assert!(msg.contains("none, low, normal, high, urgent"), "{msg}");
+}
+
 /// FT-572: contains on a list matches an element in any case.
 #[test]
 fn contains_on_a_list_ignores_case() {
