@@ -2082,7 +2082,7 @@ fn voided_comments(p: &Planned, comments: &[(u64, String)], at: &[String]) -> Re
                 format!("{name} is voided by {by} in this plan; a comment on it would sit on a hidden item"),
             )
             .fix(format!(
-                "drop the comment, or comment on {name} in its own call before the void"
+                "drop the comment; to record why {name} goes, give the void op a reason (\"reason\":\"...\")"
             )),
         );
     }

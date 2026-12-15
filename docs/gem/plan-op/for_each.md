@@ -14,7 +14,7 @@ Repeats a template op once for each value. Use it for a batch that differs only 
 - `values`: a non-empty list of strings or numbers. A string may be at most 200 characters.
 - `template`: one op, written like any other. In its strings, `{value}` becomes the value, `{i}` its place counting from 1, and `{prev}` the `as` handle the copy before it made (empty for the first).
 
-No other name in braces is a placeholder: a template string holding one, such as `{valeu}` or `{index}`, is refused at its place, with the likely name to use.
+No other name in braces is a placeholder: a template string holding one, such as `{valeu}` or `{index}`, is refused at its place, with the likely name to use. For a word in braces as plain text, double the braces: `{{name}}` becomes `{name}`, and `{{value}}` becomes `{value}`. Other braces, as in JSON text, stay as they are.
 
 Handles made with `{i}` start at 1: `"as":"$t{i}"` makes `$t1`, `$t2` and so on, so a later op names `$t1`, not `$t0`. A handle that is not defined says which ones are.
 

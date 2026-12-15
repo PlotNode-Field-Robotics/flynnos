@@ -146,9 +146,19 @@ fn a_comment_on_an_item_voided_in_the_same_plan_is_refused() {
         p["message"].as_str().unwrap().contains("voided by /ops/0"),
         "{sc}"
     );
-    // the void alone still plans
+    // FT-781: the fix points at what works, a reason on the void
+    let fix = p["fix"].as_str().unwrap_or_default();
+    assert!(
+        fix.contains("reason") && !fix.contains("before the void"),
+        "{sc}"
+    );
+    // the void alone still plans, and with a reason too
     a.ok(
         "plan",
         json!({"ops":[{"op":"void","id":id,"expected_version":v}]}),
+    );
+    a.ok(
+        "plan",
+        json!({"ops":[{"op":"void","id":id,"expected_version":v,"reason":"made twice"}]}),
     );
 }
