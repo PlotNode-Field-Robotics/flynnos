@@ -437,13 +437,54 @@ pub const CONNECTION_MAX: Duration = Duration::from_secs(10 * 60);
 /// At most this many connections at once; more wait in the backlog.
 pub const MAX_CONNECTIONS: usize = 256;
 
-/// Serve `app` on `listener` until `stop` is cancelled: HTTP/1.1 with a
-/// header-read timeout, a per-request timeout, a connection lifetime cap, a
-/// connection cap, and the peer address ([`PeerAddr`]) on every request.
+/// How long a caller is told to wait before sending a call again while the
+/// service restarts ([`restarting`]).
+pub const RESTART_RETRY_AFTER_S: u64 = 3;
+
+/// The answer to every new request once the service is stopping: 503 with
+/// `Retry-After` and a JSON-RPC error whose data says `{retry: true, why}`,
+/// so the caller sees a clear retryable answer instead of the tunnel's bare
+/// 502 for a closed port (FT-774). It closes the connection, so the next try
+/// opens a fresh one, to the new process once it is up.
+pub fn restarting() -> Response {
+    let why = "FlynnOS is restarting (a new build is going in); send the same call again in a few seconds";
+    let mut resp = json_resp(
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": {
+                "code": -32000,
+                "message": why,
+                "data": {"retry": true, "why": why, "retry_after_s": RESTART_RETRY_AFTER_S},
+            },
+        }),
+    );
+    let h = resp.headers_mut();
+    h.insert(
+        header::RETRY_AFTER,
+        HeaderValue::from(RESTART_RETRY_AFTER_S),
+    );
+    h.insert(header::CONNECTION, HeaderValue::from_static("close"));
+    resp
+}
+
+/// Serve `app` on `listener`: HTTP/1.1 with a header-read timeout, a
+/// per-request timeout, a connection lifetime cap, a connection cap, and the
+/// peer address ([`PeerAddr`]) on every request.
+///
+/// Stopping has two steps. Once `stop` is cancelled no new request reaches
+/// `app`: the port stays open and every new request is answered with
+/// [`restarting`], while requests already running finish. Once `closed` is
+/// cancelled (the caller does that after draining the calls in flight) the
+/// listener closes, open connections are shut down gracefully and this
+/// returns. Keeping the port open while draining is what turns a restart's
+/// "connection refused" (a 502 at the tunnel) into a retryable answer.
 pub async fn serve(
     listener: tokio::net::TcpListener,
     app: axum::Router,
     stop: tokio_util::sync::CancellationToken,
+    closed: tokio_util::sync::CancellationToken,
 ) -> std::io::Result<()> {
     use hyper::server::conn::http1;
     use hyper_util::rt::{TokioIo, TokioTimer};
@@ -452,11 +493,11 @@ pub async fn serve(
     let mut conns = tokio::task::JoinSet::new();
     loop {
         let permit = tokio::select! {
-            _ = stop.cancelled() => break,
+            _ = closed.cancelled() => break,
             p = slots.clone().acquire_owned() => p.expect("never closed"),
         };
         let (stream, peer) = tokio::select! {
-            _ = stop.cancelled() => break,
+            _ = closed.cancelled() => break,
             r = listener.accept() => match r {
                 Ok(x) => x,
                 // out of file descriptors and the like: back off, keep going
@@ -468,13 +509,18 @@ pub async fn serve(
         };
         let app = app.clone();
         let stop = stop.clone();
+        let closed = closed.clone();
         conns.spawn(async move {
             let _permit = permit;
             let svc = hyper::service::service_fn(
                 move |mut req: hyper::Request<hyper::body::Incoming>| {
                     req.extensions_mut().insert(PeerAddr(peer));
                     let app = app.clone();
+                    let stopping = stop.is_cancelled();
                     async move {
+                        if stopping {
+                            return Ok::<_, std::convert::Infallible>(restarting());
+                        }
                         let req = req.map(Body::new);
                         let resp =
                             match tokio::time::timeout(REQUEST_TIMEOUT, app.oneshot(req)).await {
@@ -494,7 +540,7 @@ pub async fn serve(
             tokio::pin!(conn);
             tokio::select! {
                 _ = conn.as_mut() => {}
-                _ = stop.cancelled() => {
+                _ = closed.cancelled() => {
                     conn.as_mut().graceful_shutdown();
                     let _ = tokio::time::timeout(Duration::from_secs(5), conn.as_mut()).await;
                 }

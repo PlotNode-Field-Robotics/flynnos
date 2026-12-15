@@ -494,12 +494,29 @@ fn serve_remote(
                 })
             };
             let reload = runtime.spawn_blocking(reloader);
-            if let Err(e) = runtime.block_on(remote::serve(listener, app, stop.clone())) {
+            // stopping keeps the port open while the calls in flight drain:
+            // new requests get a retryable "restarting" answer instead of the
+            // tunnel's 502 for a closed port (FT-774); the port closes after
+            let closed = tokio_util::sync::CancellationToken::new();
+            let drained = {
+                let (stop, closed, core) = (stop.clone(), closed.clone(), Arc::clone(&core));
+                async move {
+                    stop.cancelled().await;
+                    if !flynnos_mcp::hub::drain(&core, flynnos_mcp::hub::DRAIN_CAP).await {
+                        logging::warn("remote mcp calls still running after the drain time", &[]);
+                    }
+                    closed.cancel();
+                }
+            };
+            let served = runtime.block_on(async {
+                let (served, ()) = tokio::join!(
+                    remote::serve(listener, app, stop.clone(), closed.clone()),
+                    drained
+                );
+                served
+            });
+            if let Err(e) = served {
                 logging::error("remote mcp stopped", &[("error", &e.to_string())]);
-            }
-            stop.cancel();
-            if !runtime.block_on(flynnos_mcp::hub::drain(&core, flynnos_mcp::hub::DRAIN_CAP)) {
-                logging::warn("remote mcp calls still running after the drain time", &[]);
             }
             drop(watcher);
             drop(reload);
