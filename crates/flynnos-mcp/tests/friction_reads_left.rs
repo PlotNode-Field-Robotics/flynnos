@@ -71,3 +71,55 @@ fn the_gem_index_is_cut_to_the_budget() {
     assert!(r["items"][0].get("cut").is_none());
     assert!(r.get("truncated").is_none());
 }
+
+/// An epic with `n` child tasks, each with a longish subject; the epic's id.
+fn epic_with(d: &RecordingDoor<'_>, n: usize, key: &str) -> String {
+    let vals: Vec<String> = (0..n).map(|i| format!("{i:02}")).collect();
+    let p = d.ok(
+        "plan",
+        json!({"ops":[
+            {"op":"create","kind":"epic","as":"$e","fields":{"subject":"A big epic"}},
+            {"op":"for_each","values":vals,"template":{"op":"create","kind":"task","parent":"$e",
+                "fields":{"subject":"Child task number {value} with a subject long enough to count"}}}
+        ]}),
+    );
+    let r = d.ok(
+        "apply",
+        json!({"plan_id": p["plan_id"], "idempotency_key": key}),
+    );
+    first_created(&r)
+}
+
+/// FT-630: the work view lists at most 20 children, open first, with the
+/// total and a find that lists them all; under a small max_bytes the item
+/// is cut to fit rather than sent whole.
+#[test]
+fn the_work_view_caps_children_and_holds_max_bytes() {
+    let c = core();
+    let d = RecordingDoor::new(&c, agent("desk"));
+    let e = epic_with(&d, 25, "k-rl-0630");
+    let r = d.ok("get", json!({"ids": [e], "view": "work"}));
+    let it = &r["items"][0];
+    assert_eq!(it["children"].as_array().unwrap().len(), 20, "{it}");
+    assert_eq!(it["children_total"], 25);
+    let more = &it["children_more"];
+    assert_eq!(more["tool"], "find");
+    let f = d.ok("find", more["arguments"].clone());
+    assert_eq!(f["results"][0]["counts"]["total"], 25);
+    // a few children: no cap, no total
+    let small = epic_with(&d, 3, "k-rl-0631");
+    let r = d.ok("get", json!({"ids": [small], "view": "work"}));
+    assert_eq!(r["items"][0]["children"].as_array().unwrap().len(), 3);
+    assert!(r["items"][0].get("children_total").is_none());
+    // a budget smaller than the item: its children are cut to fit
+    let r = d.ok(
+        "get",
+        json!({"ids": [e], "view": "work", "max_bytes": 1500}),
+    );
+    assert!(len(&r) <= 1500 + 400, "{} bytes", len(&r));
+    let it = &r["items"][0];
+    let shown = it["children"].as_array().unwrap().len();
+    assert!(shown < 20, "{shown}");
+    assert_eq!(it["cut"]["children"]["shown"], json!(shown));
+    assert_eq!(r["partial_ids"], json!([e]));
+}

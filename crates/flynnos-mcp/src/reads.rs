@@ -103,7 +103,35 @@ fn cut_lists(j: &Value) -> Vec<(Vec<&'static str>, String)> {
             }
         }
     }
+    // an item's children and links (FT-630)
+    for k in ["children", "linked_from", "links"] {
+        if j[k].as_array().is_some_and(|a| !a.is_empty()) {
+            out.push((vec![], k.to_owned()));
+        }
+    }
     out
+}
+
+/// The most children the work view lists (FT-630): open ones first.
+const WORK_CHILDREN: usize = 20;
+
+/// Cap an item's children in the work view at [`WORK_CHILDREN`], open
+/// ones first, with the total and the find that lists them all (FT-630).
+fn cap_children(j: &mut Value, id: &str) {
+    let Some(kids) = j["children"].as_array_mut() else {
+        return;
+    };
+    let total = kids.len();
+    if total <= WORK_CHILDREN {
+        return;
+    }
+    // open first, each group in id order as before
+    kids.sort_by_key(|c| c["state"] != "open");
+    kids.truncate(WORK_CHILDREN);
+    j["children_total"] = json!(total);
+    j["children_more"] = json!({"tool": "find",
+        "arguments": {"queries": [{"filter": {"parent": id}, "state": "any"}]},
+        "why": format!("the work view lists {WORK_CHILDREN} of {total} children, open first")});
 }
 
 /// Cut one answer item down to `room` bytes, cheapest loss first: a
@@ -926,6 +954,9 @@ where
                             // who wrote the item's text (FT-168): computed, never stored
                             j["prov"] = json!(self.item_prov(v, it));
                             let label = id_str(self, v, *id);
+                            if view == "work" {
+                                cap_children(&mut j, &label);
+                            }
                             // permanent Portal address (FT-284), only when configured
                             if let Some(u) = self.portal_url(&label) {
                                 j["url"] = json!(u);
