@@ -1237,11 +1237,18 @@ impl<'a> Parser<'a> {
         if has_w && ["void", "close", "reopen"].contains(&name) {
             let mut key = base.clone();
             key.remove("reason");
-            let done = self
-                .bulk_done
-                .entry(Value::Object(key).to_string())
-                .or_default();
+            let key = Value::Object(key).to_string();
+            let done = self.bulk_done.entry(key.clone()).or_default();
             picked.retain(|(id, ..)| done.insert(*id));
+            // a reopen undoes an earlier close (and a close an earlier
+            // reopen): a repeat of the other op is new work again (FT-769)
+            for (k, ids) in self.bulk_done.iter_mut() {
+                if *k != key {
+                    for (id, ..) in &picked {
+                        ids.remove(id);
+                    }
+                }
+            }
         }
         let bound = bound_w.map(|(w, hits)| {
             std::sync::Arc::new(Bound {
@@ -2723,6 +2730,8 @@ struct Sim<'a> {
     owner: bool,
     /// new items (`Tgt::New` indexes) this batch has closed
     new_closed: BTreeSet<usize>,
+    /// items this batch closed, with the status each had just before
+    closed_from: BTreeMap<u64, Option<String>>,
 }
 
 /// An item created earlier in the batch (not in the view yet).
@@ -5492,6 +5501,15 @@ impl<'a> Sim<'a> {
                 }
             }
         }
+        // the status it had just before this close, for a reopen later in
+        // the plan (FT-769): a status set earlier in the plan counts
+        let had = self
+            .cur
+            .get(&id)
+            .and_then(|c| c.fields.get("status"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        self.closed_from.insert(id, had);
         if let Some((_, st)) = &status_set {
             let ks = self
                 .cur
@@ -5624,6 +5642,9 @@ impl<'a> Sim<'a> {
     /// change written with the close (none when the close kept the status).
     fn status_before_close(&self, id: u64) -> Option<String> {
         use crate::model::Event;
+        if let Some(had) = self.closed_from.get(&id) {
+            return had.clone();
+        }
         let it = self.view.items.get(&id)?;
         let status = |m: &FieldMap| m.get("status").and_then(Value::as_str).map(str::to_owned);
         if it.closed.is_none() {
@@ -6372,6 +6393,7 @@ fn plan_inner(
         replanned: Vec::new(),
         owner,
         new_closed: BTreeSet::new(),
+        closed_from: BTreeMap::new(),
     };
     s.run(&ops);
     if !s.r.problems.is_empty() {
