@@ -394,6 +394,12 @@ pub trait Schema: Send + Sync {
     fn reopen_status(&self, _kind: &KindSpec, _fields: &FieldMap) -> Option<String> {
         None
     }
+    /// The statuses a `reopen` may land on: the one the item had before it
+    /// was closed when it is one of these, or the one the caller names.
+    /// Default none (the kind keeps no status for reopen).
+    fn reopen_statuses(&self, _kind: &KindSpec) -> Vec<String> {
+        Vec::new()
+    }
     /// Warnings about tags a batch adds (`similar_tag`), judged against the
     /// tags already in `view`. `added` are the new tags; `path` points at
     /// the op.

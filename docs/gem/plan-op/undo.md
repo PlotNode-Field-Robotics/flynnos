@@ -2,7 +2,7 @@
 id: undo
 kind: plan-op
 summary: Reverse an earlier write by its receipt, within 15 minutes
-spec_hash: cc46e54ea6592b9e
+spec_hash: 1bc828e30431ef16
 ---
 
 # undo
@@ -16,7 +16,7 @@ Turns an earlier write into ordinary inverse ops, which are planned, previewed a
 
 It takes nothing else. Only the agent that made the write, with the same role, or the owner may undo it, and only for 15 minutes after the write. It goes in a plan, not in `apply` alone.
 
-It covers `update` (set and unset), `close`, `reopen`, `tag`, `untag`, `link` and `unlink`. Comments are kept. It cannot undo a `create`, `move`, `void`, a kind change, a claim or a settings write.
+It covers `update` (set and unset), `move` (back to the parent before), `create` (each item it made is voided, its links taken away first, unless the item changed since), `close`, `reopen`, `tag`, `untag`, `link` and `unlink`. Comments are kept. It cannot undo a `void`, a kind change, a claim or a settings write.
 
 ## What comes back
 
@@ -26,7 +26,7 @@ A plan row for the undo with the inverse ops and the comments it `kept`. Each in
 
 - `not_found`: no such receipt.
 - `not_permitted`: you are neither its writer nor the owner.
-- `illegal_state`: the write is more than 15 minutes old.
+- `illegal_state`: the write is more than 15 minutes old, or it was already undone (the answer names the undo's receipt; undo that one to bring the change back).
 - `not_supported`: the receipt holds something undo does not cover. Nothing is undone.
 - `conflict`: a field or tag changed after the write, so undo would revert someone else's change. It names the field and who changed it. Change it by hand.
 - `invalid_argument`: a bad receipt id, an unknown key, or the same receipt twice in one plan.

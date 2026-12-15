@@ -35,7 +35,7 @@ A thought you cannot save in one step is a thought you lose. Ideas also rank bel
 
 ## Statuses
 
-`new` has not been looked at. `exploring` is being worked out. `parked` has stopped. `promoted` and `dropped` are closed. FlynnOS does not insist on an order. An idea closes with `close`: resolution `done` (or none) makes it `promoted`, and `wont_do`, `duplicate` or `obsolete` make it `dropped`. A reopened idea comes back as `new`.
+`new` has not been looked at. `exploring` is being worked out. `parked` has stopped. `promoted` and `dropped` are closed. FlynnOS does not insist on an order. An idea closes with `close`: resolution `done` (or none) makes it `promoted`, and `wont_do`, `duplicate` or `obsolete` make it `dropped`. A reopened idea gets back the status it had before the close, or `new` when it was `parked`.
 
 ### new
 <!-- gem: status/idea.new | 62f270160b8dc5f6 -->

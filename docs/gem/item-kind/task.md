@@ -43,7 +43,7 @@ A task has only the fields every ticket has. Only `subject` is required.
 
 ## Statuses
 
-`backlog` and `todo` are not started. `doing` is work in progress. `waiting` has stopped. `done` and `canceled` are closed. FlynnOS does not insist on an order: a small task can go straight from `backlog` to `done`. Change an open status with `update`. Finish a task with `close`, and bring it back with `reopen`, which puts it at `todo`.
+`backlog` and `todo` are not started. `doing` is work in progress. `waiting` has stopped. `done` and `canceled` are closed. FlynnOS does not insist on an order: a small task can go straight from `backlog` to `done`. Change an open status with `update`. Finish a task with `close`, and bring it back with `reopen`, which puts it back at the status it had before the close (`todo` when it was `waiting`), or the open status you name.
 
 ### backlog
 <!-- gem: status/task.backlog | d40ae8cffba064df -->
@@ -53,7 +53,7 @@ Known, but not planned yet. A new task starts here. Next: decide if it is worth 
 ### todo
 <!-- gem: status/task.todo | d71b4dfb9f837dd6 -->
 
-Planned, and nobody has started it. A task is ready to pick up while it is `todo`, nothing blocks it, nobody holds it and its `start` day has come. A reopened task comes back here.
+Planned, and nobody has started it. A task is ready to pick up while it is `todo`, nothing blocks it, nobody holds it and its `start` day has come. A reopened task that was `waiting` before the close comes back here.
 
 ### doing
 <!-- gem: status/task.doing | 3354a58e657b9074 -->

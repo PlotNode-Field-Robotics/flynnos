@@ -266,6 +266,11 @@ impl Schema for Registry {
     fn reopen_status(&self, kind: &KindSpec, fields: &FieldMap) -> Option<String> {
         self.plugin_of(kind)?.reopen_status(kind, fields)
     }
+    fn reopen_statuses(&self, kind: &KindSpec) -> Vec<String> {
+        self.plugin_of(kind)
+            .map(|p| p.reopen_statuses(kind))
+            .unwrap_or_default()
+    }
     fn tag_warnings(&self, view: &View, added: &[String], path: &str) -> Vec<Warning> {
         self.plugins
             .iter()

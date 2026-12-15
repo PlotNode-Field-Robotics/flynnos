@@ -48,7 +48,7 @@ Closing an epic does not close what is under it. The plan warns that the tickets
 
 ## Statuses
 
-`backlog` and `todo` are not started. `active` is work in progress. `done` and `canceled` are closed. FlynnOS does not insist on an order. There is no `waiting` status: when an epic is stuck, link what blocks it with `blocks`. Finish an epic with `close`, and `reopen` brings it back to `todo`.
+`backlog` and `todo` are not started. `active` is work in progress. `done` and `canceled` are closed. FlynnOS does not insist on an order. There is no `waiting` status: when an epic is stuck, link what blocks it with `blocks`. Finish an epic with `close`, and `reopen` brings it back to the status it had before the close, or the open status you name.
 
 ### backlog
 <!-- gem: status/epic.backlog | cda6b7618b78c139 -->
@@ -58,7 +58,7 @@ A goal worth having, with no plan yet. A new epic starts here. Next: say what do
 ### todo
 <!-- gem: status/epic.todo | 017c10ef70deb86c -->
 
-Planned, and its tickets have not started. A reopened epic comes back here.
+Planned, and its tickets have not started.
 
 ### active
 <!-- gem: status/epic.active | 8c9579a12e788213 -->
