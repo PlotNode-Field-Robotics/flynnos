@@ -20,7 +20,7 @@ Control, bidi and invisible characters are refused in the name and caption. The 
 
 ## What comes back
 
-A plan row for the new link. After `apply`, `get` with view `work` or `full` lists it under `attachments` with a `resource_link`, and the history shows it.
+A plan row for the new link. After `apply`, `get` with view `work` or `full` lists it under `attachments` with a `resource_link` and its `view` id for [@view](../registry/view.md), and the history shows it.
 
 ## When it fails
 
