@@ -651,6 +651,19 @@ fn tag_and_untag_are_idempotent_checked_and_part_of_one_batch() {
         .unwrap();
     assert!(p.effects.is_empty());
     assert!(p.warnings.iter().any(|w| w.code == "no_change"));
+    // FT-625: an untag of a tag the item lacks says so
+    let p = s
+        .plan(
+            &a,
+            None,
+            &json!([{"op":"untag","id":"FT-1","tags":["zzz"]}]),
+        )
+        .unwrap();
+    assert!(
+        p.warnings
+            .iter()
+            .any(|w| w.message.contains("does not carry"))
+    );
     run(
         &s,
         "a",
