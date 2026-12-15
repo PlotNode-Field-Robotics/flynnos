@@ -30,5 +30,5 @@ pub const OPS: &[(&str, u32)] = &[
     ("confirm_words", 1),
     ("device", 1),
     ("mark_seen", 1),
-    ("undo", 1),
+    ("undo", 2),
 ];

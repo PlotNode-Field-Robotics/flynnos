@@ -270,10 +270,38 @@ fn may_undo<'a>(
 /// pass (the planner still judges the inverse ops: a field that moved is a
 /// `conflict`). The answer is `(code, plain message)`.
 pub fn undo_refusal(view: &View, now: i64, who: &Principal, rc: u64) -> Option<(String, String)> {
-    may_undo(view, now, who, rc, "/receipt")
-        .err()
-        .and_then(|r| r.problems.into_iter().next())
-        .map(|p| (p.code.to_string(), p.message))
+    if let Err(r) = may_undo(view, now, who, rc, "/receipt") {
+        return r
+            .problems
+            .into_iter()
+            .next()
+            .map(|p| (p.code.to_string(), p.message));
+    }
+    undone_by(view, rc).map(|(by, agent)| {
+        (
+            "illegal_state".to_owned(),
+            format!("rc-{rc} was already undone by rc-{by} ({agent}); nothing to do"),
+        )
+    })
+}
+
+/// The later write that undid receipt `rc` and still stands (no write after
+/// it undid that undo), as `(receipt, its agent)` (FT-612).
+fn undone_by(view: &View, rc: u64) -> Option<(u64, String)> {
+    let undoes = |j: &JournalRec, n: u64| {
+        j.blob
+            .get("undoes")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(&format!("rc-{n}"))))
+    };
+    let (u, j) = view
+        .journal
+        .range(rc + 1..)
+        .rev()
+        .find(|(_, j)| undoes(j, rc))?;
+    // an undo of that undo put the change back: it may be undone again
+    let redone = view.journal.range(u + 1..).any(|(_, j)| undoes(j, *u));
+    (!redone).then(|| (*u, j.meta.agent.clone()))
 }
 
 /// Build the inverse ops of `op` (`{"op":"undo","receipt":"rc-N"}`, its
@@ -315,6 +343,18 @@ pub(crate) fn expand(
         ));
     };
     let j = may_undo(view, now, who, rc, &at)?;
+    if let Some((by, agent)) = undone_by(view, rc) {
+        return Err(refused(
+            Problem::new(
+                &at,
+                "illegal_state",
+                format!("rc-{rc} was already undone by rc-{by} ({agent}); nothing to do"),
+            )
+            .fix(format!(
+                "to bring the change back, undo rc-{by}: {{\"op\":\"undo\",\"receipt\":\"rc-{by}\"}}"
+            )),
+        ));
+    }
     let age = now - j.meta.t;
 
     let first = j.first_seq;

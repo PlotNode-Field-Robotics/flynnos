@@ -1416,3 +1416,36 @@ fn inline_mark_all_seen_skips_voided_items() {
     assert_eq!(out.moved, 1);
     assert!(!t.seen("flynn").contains_key(&id(&t, "FT-2")));
 }
+
+#[test]
+fn ft612_undo_of_an_undone_receipt_says_so_once() {
+    let (t, _) = boot();
+    seed(&t);
+    let rc = run(
+        &t,
+        &agent(),
+        json!([{"op": "close", "id": "FT-2", "expected_version": ver(&t, "FT-2"), "resolution": "done"}]),
+    );
+    let un = undo(&t, &agent(), rc);
+    let r = refusal(&t, &agent(), rc);
+    assert_eq!(r.problems.len(), 1, "{r:?}");
+    assert_eq!(r.problems[0].code, "illegal_state", "{r:?}");
+    assert!(
+        r.problems[0]
+            .message
+            .contains(&format!("already undone by rc-{un}")),
+        "{r:?}"
+    );
+    assert!(r.conflicts.is_empty(), "{r:?}");
+    // the Portal's yes/no reads the same answer
+    let me = agent();
+    let why = t
+        .reader()
+        .read(|v, now| flynnos_tron::undo::undo_refusal(v, now, &me, rc));
+    assert_eq!(why.map(|w| w.0), Some("illegal_state".to_owned()));
+    // once the undo is undone (a redo), the receipt may be undone again
+    undo(&t, &agent(), un);
+    assert_eq!(closed(&t, "FT-2"), Some(Some("done".into())));
+    undo(&t, &agent(), rc);
+    assert_eq!(closed(&t, "FT-2"), None);
+}
