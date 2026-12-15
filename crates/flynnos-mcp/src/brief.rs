@@ -287,6 +287,9 @@ struct Req {
     handle: Option<String>,
     focus: Option<String>,
     budget: Option<usize>,
+    /// The `rules_v` whose full rules the caller says it still holds: when
+    /// it is current only the safety rules are sent (FT-565).
+    rules_v: Option<String>,
     reconcile: bool,
     ack: Vec<String>,
     check: Vec<String>,
@@ -307,6 +310,15 @@ fn strings(v: Option<&Value>) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The safety-strength rules, which every brief carries.
+fn safety_rules(rules: &[RuleRow]) -> Vec<RuleRow> {
+    rules
+        .iter()
+        .filter(|r| r.strength() == RuleStrength::Safety)
+        .cloned()
+        .collect()
 }
 
 fn tokens_of(text: &str) -> usize {
@@ -464,6 +476,10 @@ where
                 .get("budget")
                 .and_then(Value::as_u64)
                 .map(|b| (b as usize).clamp(BUDGET_MIN, BUDGET_MAX)),
+            rules_v: args
+                .get("rules_v")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_owned()),
             reconcile: rec.is_some(),
             ack: strings(rec.and_then(|r| r.get("ack"))),
             check: strings(rec.and_then(|r| r.get("check"))),
@@ -495,6 +511,7 @@ where
             handle: session.map(str::to_owned),
             focus: None,
             budget: Some(budget.clamp(BUDGET_MIN, BUDGET_MAX)),
+            rules_v: None,
             reconcile: false,
             ack: Vec::new(),
             check: Vec::new(),
@@ -781,9 +798,12 @@ where
         }
         // FT-442: the full rules go once per session while `rules_v` is
         // unchanged; a later brief (with `since`) lists only the safety-
-        // strength rules, which are never dropped. The card is unaffected.
+        // strength rules, which are never dropped. FT-565: a caller that
+        // names the current `rules_v` it holds gets the same, with or without
+        // `since`; a changed `rules_v` always sends the full rules. The card
+        // is unaffected.
         let rv = rules_v(&g.rules);
-        let rules_unchanged = match (&sid, req.since) {
+        let session_has = match (&sid, req.since) {
             (Some(sid), Some(_)) if !is_new => cfg
                 .rules_sent
                 .lock()
@@ -792,15 +812,10 @@ where
                 .is_some_and(|h| *h == rv),
             _ => false,
         };
+        let rules_unchanged = session_has || req.rules_v.as_deref() == Some(rv.as_str());
         o.push("rules_v", json!(rv));
         if rules_unchanged {
-            let safety: Vec<RuleRow> = g
-                .rules
-                .iter()
-                .filter(|r| r.strength() == RuleStrength::Safety)
-                .cloned()
-                .collect();
-            o.push("rules", rules_json(&safety));
+            o.push("rules", rules_json(&safety_rules(&g.rules)));
             o.push(
                 "rules_note",
                 json!(format!("rules unchanged, rules_v {rv}; safety rules only")),
@@ -903,7 +918,6 @@ where
             cut.insert(0, "model".to_owned());
         }
         o.push("cut", json!(cut));
-
         // ---- delivery side effects
         if let (Some(sx), Some(sid)) = (sx, sid.as_deref()) {
             let mut found = BTreeSet::new();

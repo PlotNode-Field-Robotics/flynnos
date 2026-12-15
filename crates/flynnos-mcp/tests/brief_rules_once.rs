@@ -101,16 +101,13 @@ fn ids(v: &Value) -> Vec<String> {
 #[test]
 fn later_briefs_send_only_safety_rules_and_the_card_keeps_all() {
     let c = core();
-    let first = brief(&c, json!({"budget": 500}));
+    let first = brief(&c, json!({}));
     assert_eq!(ids(&first["rules"]), ["RL-1", "RL-2"]);
     assert!(first.get("rules_note").is_none());
     let rv = first["rules_v"].as_str().unwrap().to_owned();
     let sess = first["session"].as_str().unwrap().to_owned();
 
-    let later = brief(
-        &c,
-        json!({"budget": 500, "since": first["marker"], "session": sess}),
-    );
+    let later = brief(&c, json!({"since": first["marker"], "session": sess}));
     assert_eq!(later["rules_v"], json!(rv));
     // safety is never dropped; the non-safety rule is not repeated
     assert_eq!(ids(&later["rules"]), ["RL-1"]);
@@ -124,7 +121,7 @@ fn later_briefs_send_only_safety_rules_and_the_card_keeps_all() {
     assert_eq!(first["card"]["rules_top"], later["card"]["rules_top"]);
 
     // a brief without `since` (orient) gets the full block again
-    let again = brief(&c, json!({"budget": 500, "session": sess}));
+    let again = brief(&c, json!({"session": sess}));
     assert_eq!(ids(&again["rules"]), ["RL-1", "RL-2"]);
 }
 
@@ -134,4 +131,26 @@ fn changes_more_is_a_bool_with_next_since() {
     let b = brief(&c, json!({"since": "m:none", "limit": 1}));
     assert_eq!(b["changes"]["more"], json!(false));
     assert!(b["changes"].get("next_since").is_none());
+}
+
+/// FT-565: a repeat brief without `since` that names the `rules_v` it holds
+/// gets only the safety rules; a stale `rules_v` gets them all again.
+#[test]
+fn a_held_rules_v_skips_the_rules_without_since() {
+    let c = core();
+    let first = brief(&c, json!({}));
+    let rv = first["rules_v"].as_str().unwrap().to_owned();
+    let sess = first["session"].as_str().unwrap().to_owned();
+
+    let held = brief(&c, json!({"session": sess, "rules_v": rv}));
+    assert_eq!(ids(&held["rules"]), ["RL-1"]);
+    assert!(held["rules_note"].as_str().unwrap().contains(&rv));
+
+    // a rules_v the caller holds from before a change: the full rules
+    let stale = brief(&c, json!({"session": sess, "rules_v": "r-00000000"}));
+    assert_eq!(ids(&stale["rules"]), ["RL-1", "RL-2"]);
+    assert!(stale.get("rules_note").is_none());
+    // no rules_v and no since (orient after a compaction): the full rules
+    let orient = brief(&c, json!({"session": sess}));
+    assert_eq!(ids(&orient["rules"]), ["RL-1", "RL-2"]);
 }
