@@ -30,9 +30,9 @@ Commits a plan from `plan`, or a short list of changes that need no plan. All of
 
 ## What comes back
 
-Result shape `write-result/0.2`. `mws` is the write result: `outcome` (`applied`, `replayed`, `no_change` or `unknown`), `operation`, `applied_count`, `items` (each item written with its new `version`), `changed`, `object` for one item and `read_with`, the `get` that reads it back. `data` adds only what `mws` does not: `created` and `created_ids`, `ledger` (`receipt`, `first_seq`, `records`, `head`), `receipt`, `warnings`, `replanned` and `undo`, the `undo` op you may send within 15 minutes when that write can be undone.
+Result shape `write-result/0.2`. `mws` is the write result: `outcome` (`applied`, `replayed`, `no_change` or `unknown`), `operation`, `applied_count`, `items` (each item written with its new `version`), `changed` for one item and `read_with`, the `get` that reads it back. `data` adds only what `mws` does not: `created` and `created_ids`, `comments` (the `cm-N` ids of comments in the batch), `ledger` (`receipt`, `first_seq`, `records`, `head`), `receipt`, `warnings`, `replanned` and `undo`, the `undo` op you may send within 15 minutes when that write can be undone.
 
-`data.receipt` says where the write sits on the chain: `seq_first`, `seq_last`, `record_hash` (full), `tree_size` and `checkpoint` (`null` until a signed checkpoint covers it). Every write tool returns one.
+`data.receipt` says where the write sits on the chain: `seq_first`, `seq_last`, `record_hash` (full), `tree_size` and `checkpoint` (left out until a signed checkpoint covers it). Every write tool returns one.
 
 If an id the plan showed in `would_assign` was taken first, `data.would_assign_moved` lists `{was, now}`. Use `now`.
 
