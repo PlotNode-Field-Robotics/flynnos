@@ -2148,3 +2148,25 @@ fn ft623_reopen_goes_back_to_the_status_before_the_close_or_a_named_one() {
         Some("allowed here: op, id, expected_version, status")
     );
 }
+
+#[test]
+fn ft611_a_duplicates_link_after_the_close_in_the_same_plan_works() {
+    let t = boot();
+    let a = agent();
+    let first = t.create(&a, "task", json!({"subject":"fence"}));
+    let again = t.create(&a, "task", json!({"subject":"fence again"}));
+    // the link after the close, as the TK-006 fix reads
+    t.run(
+        &a,
+        json!([{"op":"close","id":again,"expected_version":t.v(&again),"resolution":"duplicate"},
+               {"op":"link","from":again,"type":"duplicates","to":first}]),
+    );
+    assert_eq!(t.status(&again), "canceled");
+    // an item closed before this plan still takes no new link
+    let other = t.create(&a, "task", json!({"subject":"gate"}));
+    let r = t.refused(
+        &a,
+        json!([{"op":"link","from":again,"type":"relates","to":other}]),
+    );
+    assert_eq!(codes(&r), ["illegal_state"], "{:?}", r.problems);
+}

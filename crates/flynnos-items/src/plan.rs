@@ -4562,15 +4562,19 @@ impl<'a> Sim<'a> {
         let n0 = self.r.problems.len();
         let f = match from {
             Ref::Id(id) => {
+                // an item this same plan closes (open in the store) still
+                // takes links: a plan's order must not matter, and a close
+                // as duplicate wants its duplicates link (FT-611)
+                let open_in_store = self.view.items.get(id).is_some_and(|x| x.closed.is_none());
                 let ok = match expected {
                     Some(e) => self.target(
                         *id,
                         Some(e).filter(|e| *e != 0),
                         path,
                         vec!["/links".into()],
-                        false,
+                        open_in_store,
                     ),
-                    None => self.target_free(*id, path, false),
+                    None => self.target_free(*id, path, open_in_store),
                 };
                 if ok { Some(Tgt::Item(*id)) } else { None }
             }
