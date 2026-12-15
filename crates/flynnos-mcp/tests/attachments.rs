@@ -1009,3 +1009,31 @@ fn a_bad_base64_filename_is_explained_not_called_missing() {
     let m = p["message"].as_str().unwrap();
     assert!(!m.contains("required") && m.contains("not usable"), "{m}");
 }
+
+/// FT-601: an empty file (base64 "" or a 0-byte file by path) is refused,
+/// and nothing is recorded.
+#[test]
+fn an_empty_file_is_refused_not_stored() {
+    let t = t_with("empty", true);
+    let (sc, err, _) = t.call(
+        "upload",
+        json!({"files": [{"base64": "", "filename": "empty.txt"}], "idempotency_key": "key-up-000170"}),
+    );
+    assert!(err, "{sc}");
+    assert_eq!(sc["error"]["code"], "invalid_argument", "{sc}");
+    assert_eq!(sc["mws"]["argument"], "/files/0/base64", "{sc}");
+    assert!(
+        sc["error"]["message"].as_str().unwrap().contains("empty"),
+        "{sc}"
+    );
+    let zero = t.dir.join("root").join("zero.txt");
+    std::fs::write(&zero, b"").unwrap();
+    let (sc, err) = up_path(&t, &zero, "key-up-000171");
+    assert!(err, "{sc}");
+    assert_eq!(sc["mws"]["argument"], "/files/0/path", "{sc}");
+    assert!(
+        sc["error"]["message"].as_str().unwrap().contains("empty"),
+        "{sc}"
+    );
+    assert_eq!(t.core.store.read(|v, _| v.blobs.len()), 0);
+}

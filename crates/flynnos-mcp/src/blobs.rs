@@ -339,6 +339,10 @@ fn bad_filename(name: &str, rule: &str) -> String {
     }
 }
 
+/// The refusal for a 0-byte file (FT-601).
+const EMPTY: &str =
+    "the file is empty (0 bytes); nothing was stored. Check that it was read before it was sent";
+
 fn err(argument: String, code: &'static str, message: String) -> ArgError {
     ArgError {
         argument,
@@ -611,6 +615,9 @@ where
                         continue;
                     }
                     match up.open_path(p) {
+                        Ok((file, _)) if file.metadata().is_ok_and(|m| m.len() == 0) => {
+                            errs.push(err(format!("{at}/path"), "invalid_argument", EMPTY.into()));
+                        }
                         Ok((file, name)) => match flynnos_links::filename_ok(&name) {
                             Ok(()) => srcs.push(Src::File(file, name)),
                             Err(m) => errs.push(err(format!("{at}/path"), "invalid_argument", format!("the file's name cannot be shown: {m}"))),
@@ -642,6 +649,8 @@ where
                         continue;
                     }
                     match base64_decode(b) {
+                        // FT-601: an empty upload is almost always a failed read
+                        Some(d) if d.is_empty() => errs.push(err(format!("{at}/base64"), "invalid_argument", EMPTY.into())),
                         Some(d) if d.len() <= MAX_INLINE => srcs.push(Src::Bytes(d, name)),
                         Some(_) => errs.push(err(format!("{at}/base64"), "payload_too_large", format!("inline files are at most {MAX_INLINE} bytes"))),
                         None => errs.push(err(format!("{at}/base64"), "invalid_argument", "base64 does not decode (standard alphabet, + and /)".into())),
