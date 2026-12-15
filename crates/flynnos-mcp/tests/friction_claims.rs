@@ -250,3 +250,59 @@ fn a_bad_token_on_your_own_release_says_how_to_fix_it() {
         json!({"claim":cl,"token":c["data"]["token"],"idempotency_key":"k-fc-0407"}),
     );
 }
+
+/// The same agent as `agent(n)`, on another session.
+fn other_session(n: &str) -> flynnos_mcp::Ident {
+    let mut w = agent(n);
+    if let Some(a) = w.actor.as_mut() {
+        a.session = format!("{n}-other");
+    }
+    w
+}
+
+/// FT-628: a plan applied from another session of the same agent says the
+/// session does not match (and that the plan is still there), not "never
+/// made, already used, or the server restarted". Another agent is told
+/// nothing new.
+#[test]
+fn a_plan_from_another_session_names_the_mismatch() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    let a2 = RecordingDoor::new(&core, other_session("a"));
+    let b = RecordingDoor::new(&core, agent("b"));
+    let id = item_at_v3(&a, "k-fc-0501");
+    let p = a.ok(
+        "plan",
+        json!({"ops":[{"op":"update","id":id,"expected_version":"v:3","set":{"priority":1}}]}),
+    );
+    let (sc, err) = a2.call(
+        "apply",
+        json!({"plan_id":p["plan_id"],"idempotency_key":"k-fc-0502"}),
+    );
+    assert!(err);
+    assert_eq!(sc["error"]["code"], "plan_not_found");
+    assert_eq!(sc["error"]["cause"], "other_session", "{sc}");
+    let m = sc["error"]["message"].as_str().unwrap();
+    assert!(m.contains("another session"), "{m}");
+    assert!(!m.contains("restarted"), "{m}");
+    assert_eq!(sc["error"]["legal_next"][0]["tool"], "apply", "{sc}");
+    // another agent: the plain answer, nothing about the plan
+    let (sc, err) = b.call(
+        "apply",
+        json!({"plan_id":p["plan_id"],"idempotency_key":"k-fc-0503"}),
+    );
+    assert!(err);
+    assert_eq!(sc["error"]["code"], "plan_not_found");
+    assert!(sc["error"].get("cause").is_none(), "{sc}");
+    // the plan was alive the whole time: its own session applies it
+    a.ok(
+        "apply",
+        json!({"plan_id":p["plan_id"],"idempotency_key":"k-fc-0504"}),
+    );
+    // used up: the plain answer again, for its own agent too
+    let (sc, _) = a2.call(
+        "apply",
+        json!({"plan_id":p["plan_id"],"idempotency_key":"k-fc-0505"}),
+    );
+    assert!(sc["error"].get("cause").is_none(), "{sc}");
+}

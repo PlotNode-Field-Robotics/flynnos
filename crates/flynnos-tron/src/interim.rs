@@ -896,6 +896,20 @@ where
         })
     }
 
+    /// Does a live plan `n` exist that the same agent made as another
+    /// principal (another session, channel or role)? Asked after `apply`
+    /// answered NotFound, so the refusal can name the session mismatch
+    /// (FT-628). Another agent learns nothing: plan ids stay unguessable
+    /// and their existence is told only to the agent that made them.
+    pub fn plan_of_same_agent(&self, who: &Principal, n: u64) -> bool {
+        let agent = who.actor().agent;
+        let now = self.reader.now_ms();
+        self.im()
+            .plans
+            .get(&n)
+            .is_some_and(|p| p.who != *who && p.who.actor().agent == agent && p.expires_ms > now)
+    }
+
     /// Apply plan `n` once, under `key`: one DISC batch or nothing.
     pub fn apply(&self, who: &Principal, n: u64, key: &str) -> Result<Done<ApplyOk>, ApplyErr> {
         let actor = who.actor();

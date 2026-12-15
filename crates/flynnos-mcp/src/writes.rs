@@ -1299,6 +1299,25 @@ where
             Ok(Done::Replay { rc, token }) => return self.replay(op, rc, token),
             Ok(Done::Reused { rc }) => return self.reused(op, &key, rc),
             Ok(Done::Applied(a)) => a,
+            Err(ApplyErr::NotFound)
+                if inline.is_none() && self.tron.plan_of_same_agent(&self.principal(&actor), n) =>
+            {
+                // FT-628: the plan is alive, made in another session
+                return write_refused(
+                    op,
+                    "plan_not_found",
+                    format!(
+                        "{pid} was made in another session (or on another connection) of yours; a plan is applied only with the session it was planned with. It is still there; nothing was written"
+                    ),
+                    json!({"cause": "other_session", "legal_next": [
+                        {"tool": "apply", "args": {"plan_id": pid, "session": "<the session you sent to plan>", "idempotency_key": "k-<8 to 128 characters, new for each call>"},
+                            "why": "send apply again with the session you planned with"},
+                        {"tool": "plan", "args": {"ops": "<the same ops>", "session": "<your session>"},
+                            "why": "or plan again in this session"}
+                    ]}),
+                    json!({}),
+                );
+            }
             Err(ApplyErr::NotFound) => {
                 return write_refused(
                     op,
