@@ -207,7 +207,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "upload",
             title: "Upload files (store attachments)",
-            description: "Upload (store, add) files as blobs to attach to tickets or other items; returns blob id, size, type. Same bytes: stored once. Example, then attach with plan: {\"op\":\"attach\",\"id\":\"FT-12\",\"blob\":\"blob:sha256:...\",\"filename\":\"wiring.jpg\"}. A local file under the upload roots: {\"files\":[{\"path\":\"/home/me/scan.pdf\"}],\"idempotency_key\":\"k-up00001\"}. Inline, at most 1 MiB: {\"files\":[{\"base64\":\"iVBORw0...\",\"filename\":\"pic.png\"}],\"idempotency_key\":\"k-up00002\"}.".into(),
+            description: "Upload (store, add) files as blobs to attach to tickets or other items; returns blob id, size, type. Same bytes: stored once. Example, then attach with plan: {\"op\":\"attach\",\"id\":\"FT-12\",\"blob\":\"blob:sha256:...\"} (filename defaults to the uploaded name). A local file under the upload roots: {\"files\":[{\"path\":\"/home/me/scan.pdf\"}],\"idempotency_key\":\"k-up00001\"}. Inline, at most 1 MiB: {\"files\":[{\"base64\":\"iVBORw0...\",\"filename\":\"pic.png\"}],\"idempotency_key\":\"k-up00002\"}.".into(),
             schema: obj(json!({
                 "files":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"object","additionalProperties":false,"properties":{
                     "path":{"type":"string","maxLength":4096,"description":"Absolute path under an upload root."},

@@ -456,6 +456,19 @@ where
         blobs: &[BlobIn],
         key: &str,
     ) -> Result<Done<(Vec<bool>, Committed)>, Failure> {
+        self.record_blobs_named(who, blobs, &[], key)
+    }
+
+    /// [`Tron::record_blobs`], keeping the file name each blob was uploaded
+    /// under (`names`, by blob index) in the batch's engine record, so an
+    /// `attach` with no `filename` can default to it (FT-603).
+    pub fn record_blobs_named(
+        &self,
+        who: &Principal,
+        blobs: &[BlobIn],
+        names: &[String],
+        key: &str,
+    ) -> Result<Done<(Vec<bool>, Committed)>, Failure> {
         if !self.plugins.schema().blobs() {
             return Err(Failure {
                 code: "not_supported",
@@ -469,8 +482,17 @@ where
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
             return Ok(d);
         }
-        let blob = json!({"interim": 1, "op": "upload", "key": key, "hash": hash,
+        let mut blob = json!({"interim": 1, "op": "upload", "key": key, "hash": hash,
             "blobs": blobs.iter().map(|b| format!("blob:sha256:{}", b.hash)).collect::<Vec<_>>()});
+        let named: Map<String, Value> = blobs
+            .iter()
+            .zip(names)
+            .filter(|(_, n)| !n.is_empty())
+            .map(|(b, n)| (format!("blob:sha256:{}", b.hash), json!(n)))
+            .collect();
+        if !named.is_empty() {
+            blob["names"] = Value::Object(named);
+        }
         let (existed, c) = self
             .writer
             .record_blobs(&actor, &self.stamp(who), blobs, blob)?;
@@ -1784,6 +1806,11 @@ where
                         .fix("only the owner answers a question; comment on it instead"),
                     );
                 }
+                // an attach with no filename takes the name the blob was
+                // uploaded under (FT-603)
+                if name == "attach" {
+                    self.default_filename(&mut op);
+                }
                 out.push(op);
                 continue;
             }
@@ -1817,6 +1844,30 @@ where
                 conflicts,
                 lead,
             })
+        }
+    }
+
+    /// Fill an `attach` op's missing `filename` with the newest name its
+    /// blob was uploaded under (the upload batch's engine record keeps it);
+    /// left as it is when the op names one or no upload named the blob.
+    fn default_filename(&self, op: &mut Value) {
+        if op.get("filename").is_some_and(|f| !f.is_null()) {
+            return;
+        }
+        let Some(blob) = op.get("blob").and_then(Value::as_str).map(str::to_owned) else {
+            return;
+        };
+        let found = self.reader.read(|v, _| {
+            v.journal.values().rev().find_map(|j| {
+                j.blob
+                    .get("names")
+                    .and_then(|m| m.get(&blob))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+        });
+        if let (Some(n), Some(o)) = (found, op.as_object_mut()) {
+            o.insert("filename".into(), json!(n));
         }
     }
 

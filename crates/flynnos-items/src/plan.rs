@@ -1845,13 +1845,21 @@ impl<'a> Parser<'a> {
                     }
                 };
                 let mut meta = serde_json::Map::new();
+                // the server fills a missing filename from the upload
+                // (FT-603); one still missing is one problem, not a second
+                // one about the whole meta
+                let named = matches!(o.get("filename"), Some(Value::String(_)));
                 match o.get("filename") {
                     Some(Value::String(f)) => {
                         meta.insert("filename".into(), json!(f));
                     }
-                    _ => self.bad(
-                        &format!("{path}/filename"),
-                        "filename is required (a string)",
+                    _ => self.problems.push(
+                        Problem::new(
+                            format!("{path}/filename"),
+                            "invalid_argument",
+                            "filename is required (a string): this blob was not uploaded with a name",
+                        )
+                        .fix("add \"filename\":\"wiring.jpg\" (one name, no / or \\)"),
                     ),
                 }
                 match o.get("caption") {
@@ -1866,6 +1874,12 @@ impl<'a> Parser<'a> {
                 let to = blob.map(LinkEnd::Ext);
                 let mut extra = self.link_extra(&m, path, to.as_ref());
                 // name the bad part as the attach op names it
+                if !named {
+                    let at = format!("{path}/meta");
+                    let tail = self.problems.split_off(n_meta);
+                    self.problems
+                        .extend(tail.into_iter().filter(|p| p.path != at));
+                }
                 for p in &mut self.problems[n_meta..] {
                     if p.path == format!("{path}/meta") {
                         p.path = format!("{path}/filename");

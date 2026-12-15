@@ -2,7 +2,7 @@
 id: upload
 kind: mcp-tool
 summary: Upload files (store attachments)
-spec_hash: 4be030eebd929727
+spec_hash: d4e19540538ee4b9
 ---
 
 # upload
@@ -42,7 +42,7 @@ Nothing is recorded.
 upload {"files": [{"path": "/home/me/scans/manual.pdf"}, {"base64": "iVBORw0KGgo=", "filename": "panel.png"}], "idempotency_key": "k-up00001"}
 ```
 
-Then attach: `plan {"ops": [{"op": "attach", "id": "FT-12", "blob": "blob:sha256:<hex>", "filename": "panel.png"}]}` and `apply`.
+Then attach: `plan {"ops": [{"op": "attach", "id": "FT-12", "blob": "blob:sha256:<hex>"}]}` and `apply`. The attachment takes the name the file was uploaded under; send `filename` to name it otherwise.
 
 ## See also
 

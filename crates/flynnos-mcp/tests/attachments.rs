@@ -1084,3 +1084,44 @@ fn view_takes_the_blob_id_and_rows_carry_their_view_id() {
     let reason = g["items"][0]["fields"]["view"]["reason"].as_str().unwrap();
     assert!(reason.contains("@view/sha256:<64 hex>"), "{g}");
 }
+
+/// FT-603: attach with no filename takes the name the blob was uploaded
+/// under; a blob no upload named gets one problem at filename, not two.
+#[test]
+fn attach_defaults_the_filename_to_the_upload_name() {
+    let t = t_with("named", true);
+    t.seed();
+    let blob = upload_png(&t, "key-up-000603")["data"]["blobs"][0]["blob"].clone();
+    t.apply(
+        json!([{"op":"attach","id":"FT-1","blob":blob}]),
+        "key-att-000603",
+    );
+    let g = t.ok("get", json!({"ids": ["FT-1"], "view": "work"}));
+    assert_eq!(
+        g["items"][0]["attachments"][0]["filename"], "dot.jpg",
+        "{g}"
+    );
+    // a name given on the attach still wins
+    t.apply(
+        json!([{"op":"attach","id":"FT-2","blob":blob,"filename":"panel.jpg"}]),
+        "key-att-000604",
+    );
+    let g = t.ok("get", json!({"ids": ["FT-2"], "view": "work"}));
+    assert_eq!(
+        g["items"][0]["attachments"][0]["filename"], "panel.jpg",
+        "{g}"
+    );
+    // no upload named this blob: one problem, at filename
+    let (sc, err, _) = t.call(
+        "plan",
+        json!({"ops": [{"op":"attach","id":"FT-1","blob":format!("blob:sha256:{}", "0".repeat(64))}]}),
+    );
+    assert!(err, "{sc}");
+    let at: Vec<&Value> = sc["error"]["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["path"] == "/ops/0/filename")
+        .collect();
+    assert_eq!(at.len(), 1, "{sc}");
+}
