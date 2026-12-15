@@ -177,7 +177,7 @@ pub fn legal_next_for(tool: &str, ids: &[String], err: &Value) -> Vec<Value> {
             },
         ],
         "locked" => vec![
-            call("get", json!({"ids": ids, "view": "work"}), "read who holds it: held_by.t_local and seconds_left say when it frees".into()),
+            call("get", json!({"ids": ids, "view": "work"}), "read who holds it; the locked problem's t_local and seconds_left say when it frees".into()),
             call(
                 "comment",
                 json!({"id": first_id, "body": "...", "idempotency_key": key_hint()}),

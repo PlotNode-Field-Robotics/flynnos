@@ -8,6 +8,9 @@ import android.util.TypedValue;
 import android.view.ContextThemeWrapper;
 import android.view.Gravity;
 import android.view.ViewGroup;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.TextView;
@@ -52,13 +55,7 @@ public class RestDream extends DreamService {
         setScreenBright(true);
         String url = page(this);
         if (url == null || !Web.isWebAddress(url)) {
-            TextView t = new TextView(this);
-            t.setText("FlynnOS");
-            t.setTextColor(Color.rgb(120, 140, 160));
-            t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 32);
-            t.setGravity(Gravity.CENTER);
-            t.setBackgroundColor(Color.BLACK);
-            setContentView(t);
+            plain();
             return;
         }
         SharedPreferences p = getSharedPreferences(PREFS, Context.MODE_PRIVATE);
@@ -75,10 +72,42 @@ public class RestDream extends DreamService {
                         w -> view.evaluateJavascript("document.visibilityState+' '+innerWidth+'x'+innerHeight",
                                 s -> android.util.Log.i(ListenService.TAG, "resting page shaped: " + s)));
             }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest req, WebResourceError err) {
+                failed(Web.loadError(req, err));
+            }
+
+            @Override
+            public void onReceivedHttpError(WebView view, WebResourceRequest req, WebResourceResponse res) {
+                failed(Web.httpError(req, res));
+            }
         });
         setContentView(web);
         Web.prepare(web, Web.widthOk(width) ? width : 0);
         web.loadUrl(url);
+    }
+
+    /** The plain resting screen: the name on black. */
+    private void plain() {
+        TextView t = new TextView(this);
+        t.setText("FlynnOS");
+        t.setTextColor(Color.rgb(120, 140, 160));
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 32);
+        t.setGravity(Gravity.CENTER);
+        t.setBackgroundColor(Color.BLACK);
+        setContentView(t);
+    }
+
+    /** The resting page did not load: the plain screen, not the web view's error page. */
+    private void failed(String why) {
+        if (why == null || web == null) return;
+        android.util.Log.w(ListenService.TAG, "resting page: " + why);
+        WebView w = web;
+        web = null;
+        plain();
+        // not from inside its own callback
+        new android.os.Handler(android.os.Looper.getMainLooper()).post(w::destroy);
     }
 
     @Override

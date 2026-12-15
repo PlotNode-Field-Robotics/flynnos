@@ -111,10 +111,24 @@ where
         ops: Option<&Value>,
         presented: Option<&Presented>,
     ) -> CallToolResult {
+        self.failure_as(op, f, ops, presented, None)
+    }
+
+    /// [`Core::failure`] for a known caller: a lock the caller holds itself
+    /// gets the "pass your claim" advice (FT-596).
+    fn failure_as(
+        &self,
+        op: &str,
+        f: Failure,
+        ops: Option<&Value>,
+        presented: Option<&Presented>,
+        caller: Option<&Actor>,
+    ) -> CallToolResult {
         let code = code_of(f.code);
         let now = self.store.read(|_, now| now);
         let mut problems: Vec<Value> = f.problems.iter().map(|p| p.to_json()).collect();
         self.humanize_lock_times(&mut problems, now);
+        let own = self.own_lock_next(&mut problems, caller, false);
         if f.unknown {
             let mws = json!({"shape": "write-result/0.2", "outcome": "unknown", "repeat": "same_key", "operation": op, "code": code, "message": f.message,
                 "read_with": {"tool": "history", "arguments": {"limit": 20}}});
@@ -154,6 +168,9 @@ where
             if f.code == "locked" {
                 extra["held_by"] = held;
             }
+        }
+        if let Some(next) = own {
+            extra["legal_next"] = next;
         }
         // the problems are in `error.problems` once; `mws` repeats only the
         // argument errors its shape names
@@ -238,6 +255,7 @@ where
     ) -> CallToolResult {
         // current_state once per item, trimmed to what the stale ops wanted
         // plus id, kind, v and status; the whole item is one `get` away
+        let mut hints: Vec<Value> = Vec::new();
         let (list, ids, items) = self.store.read(|v, now| {
             let mut ids: Vec<String> = Vec::new();
             let mut items: Vec<Value> = Vec::new();
@@ -285,6 +303,17 @@ where
                 });
                 if let Some(st) = state {
                     row["current_state"] = st;
+                }
+                // FT-468: a claim generation sent as expected_version is the
+                // usual mix-up; say so, and name the version to send
+                if c.expected != c.current && v.item_gen.get(&c.id) == Some(&c.expected) {
+                    let msg = format!(
+                        "expected_version {} is this item's claim generation ({}), not its version: the item is at {}; send expected_version {} (claim generations are under data.generations)",
+                        vtok(c.expected), c.expected, vtok(c.current), vtok(c.current)
+                    );
+                    row["hint"] = json!(msg);
+                    hints.push(json!({"tool": "plan", "args": {"ops": format!("<the same ops with expected_version {} for {label}>", vtok(c.current))},
+                        "why": format!("{label} is at {}; the {} you sent is its claim generation", vtok(c.current), vtok(c.expected))}));
                 }
                 list.push(row);
                 if first {
@@ -358,8 +387,12 @@ where
             "items": items,
             "read_with": {"tool": "get", "arguments": {"ids": ids, "view": "full"}}, "version_argument": "expected_version"
         });
-        let extra =
+        let mut extra =
             json!({"conflicts": list, "problems": problems, "replan": replan, "replan_note": why});
+        if !hints.is_empty() {
+            hints.push(json!({"tool": "get", "args": {"ids": ids, "view": "full"}, "why": "read the item; its v is the expected_version to send"}));
+            extra["legal_next"] = json!(hints);
+        }
         write_refused(op, "conflict", msg.to_owned(), extra, mws_extra)
     }
 
@@ -582,16 +615,24 @@ where
             Ok(Done::Replay { rc, token }) => self.replay(op, rc, token),
             Ok(Done::Reused { rc }) => self.reused(op, &key, rc),
             Ok(Done::Applied(g)) => {
-                let gens = self.store.read(|v, _| {
-                    g.items
-                        .iter()
-                        .map(|(i, n)| (id_str(self, v, *i), json!(n)))
-                        .collect::<serde_json::Map<_, _>>()
+                // The claim generation is not the item's version (FT-629):
+                // `version` is the item's own current v, the one a later
+                // write sends as expected_version; `generation` stays apart.
+                let (gens, rows) = self.store.read(|v, _| {
+                    let mut gens = serde_json::Map::new();
+                    let mut rows = Vec::new();
+                    for (i, n) in &g.items {
+                        let label = id_str(self, v, *i);
+                        let ver = v.items.get(i).map(|it| vtok(it.version));
+                        rows.push(json!({"id": label, "version": ver, "generation": n, "outcome": "applied"}));
+                        gens.insert(label, json!(n));
+                    }
+                    (gens, rows)
                 });
                 let labels: Vec<&String> = gens.keys().collect();
                 let mws = json!({"shape": "write-result/0.2", "outcome": "applied", "repeat": "same_key", "operation": "claim",
                     "object": {"type": "claim", "id": format!("cl-{}", g.claim)},
-                    "items": gens.iter().map(|(k, n)| json!({"id": k, "version": n.as_u64().map(|g| vtok(g as u32)), "outcome": "applied"})).collect::<Vec<_>>(),
+                    "items": rows,
                     "read_with": {"tool": "get", "arguments": {"ids": labels, "view": "work"}}});
                 write_done(
                     mws,
@@ -662,8 +703,60 @@ where
                     false,
                 )
             }
+            Err(f) if f.code == "not_permitted" => {
+                self.release_refused(f, &[(n, "/token".to_owned())], &actor)
+            }
             Err(f) => self.failure(op, f, None, None),
         }
+    }
+
+    /// A release refused for its token (FT-594). One shape for one claim and
+    /// for many: each refusal is a problem with its path. When the caller
+    /// itself holds a claim named (same agent and session), legal_next is
+    /// what the holder can do: send the token again, get a lost token back
+    /// from the claim call, or let the lease run out; the owner is the last
+    /// resort, not the only one.
+    fn release_refused(&self, f: Failure, at: &[(u64, String)], caller: &Actor) -> CallToolResult {
+        let mut problems: Vec<Value> = f.problems.iter().map(|p| p.to_json()).collect();
+        if problems.is_empty() {
+            problems = at
+                .iter()
+                .map(|(_, path)| json!({"path": path, "code": f.code, "message": f.message}))
+                .collect();
+        }
+        // the claims the caller holds, with their items and seconds left
+        let mine: Vec<(String, Vec<String>, i64)> = self.store.read(|v, now| {
+            at.iter()
+                .filter_map(|(n, _)| v.claims.get(n))
+                .filter(|c| {
+                    !c.released
+                        && c.holder.agent == caller.agent
+                        && c.holder.session == caller.session
+                })
+                .map(|c| {
+                    let ids = c.items.keys().map(|i| id_str(self, v, *i)).collect();
+                    (
+                        format!("cl-{}", c.no),
+                        ids,
+                        ((c.expires_ms - now) / 1000).max(0),
+                    )
+                })
+                .collect()
+        });
+        let mut extra = json!({"problems": problems});
+        if let Some((cl, ids, left)) = mine.first() {
+            let mut held: Vec<&String> = mine.iter().map(|(c, _, _)| c).collect();
+            held.dedup();
+            extra["yours"] = json!(held);
+            extra["legal_next"] = json!([
+                {"tool": "release", "args": {"claim": cl, "token": "<the token claim returned>", "idempotency_key": "k-<8 to 128 characters, new for each call>"},
+                    "why": format!("you hold {cl}: send it again with the token your claim call returned")},
+                {"tool": "claim", "args": {"ids": ids, "idempotency_key": "<the key of your claim call>"},
+                    "why": format!("lost the token? your claim call sent again with the same ids, ttl_s and idempotency_key returns it while the lease is live and the server has not restarted; or let the lease run out ({left} s left)")},
+                {"owner_only": true, "why": "only if neither works: the owner can release it without the token"}
+            ]);
+        }
+        write_refused("release", code_of(f.code), f.message, extra, json!({}))
     }
 
     /// Many claims, one DISC batch, one key: all or nothing.
@@ -722,6 +815,14 @@ where
                     ),
                     false,
                 )
+            }
+            Err(f) if f.code == "not_permitted" => {
+                let at: Vec<(u64, String)> = ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| (*n, format!("/claims/{i}")))
+                    .collect();
+                self.release_refused(f, &at, actor)
             }
             Err(f) => self.failure(op, f, None, None),
         }
@@ -899,7 +1000,7 @@ where
             .tron
             .plan(&self.principal(&actor), &args["ops"], presented.clone())
         {
-            Err(r) => self.plan_refused(r, &args["ops"], presented.as_ref()),
+            Err(r) => self.plan_refused(r, &args["ops"], presented.as_ref(), Some(&actor)),
             Ok(out) => {
                 let (n, p) = (out.n, out.planned);
                 let targets = plan_targets(&p);
@@ -937,10 +1038,12 @@ where
         r: Refused,
         ops: &Value,
         presented: Option<&Presented>,
+        caller: Option<&Actor>,
     ) -> CallToolResult {
         let now = self.store.read(|_, now| now);
         let mut problems: Vec<Value> = r.problems.iter().map(|p| p.to_json()).collect();
         self.humanize_lock_times(&mut problems, now);
+        let own = self.own_lock_next(&mut problems, caller, false);
         let msg = format!(
             "{} problem(s); no plan was made, nothing was written",
             problems.len()
@@ -963,6 +1066,8 @@ where
         let mut extra = json!({"problems": problems});
         if let Some(next) = comment_hint(&r.problems, ops) {
             extra["legal_next"] = json!([next]);
+        } else if let Some(next) = own {
+            extra["legal_next"] = next;
         }
         error(code, msg, extra, &[])
     }
@@ -1146,7 +1251,15 @@ where
         };
         let done = match result {
             Err(ApplyErr::Refused(r)) => {
-                let problems: Vec<Value> = r.problems.iter().map(|p| p.to_json()).collect();
+                let mut problems: Vec<Value> = r.problems.iter().map(|p| p.to_json()).collect();
+                // a lock says when it ends, as plan says it (FT-595)
+                let now = self.store.read(|_, now| now);
+                self.humanize_lock_times(&mut problems, now);
+                let own = self.own_lock_next(
+                    &mut problems,
+                    Some(&actor),
+                    inline.is_some_and(|o| flynnos_tron::Tron::<S>::is_inline_update(o)),
+                );
                 // an inline update planned on a stale version: the same
                 // conflict answer as a stale plan
                 if !r.conflicts.is_empty() {
@@ -1172,6 +1285,8 @@ where
                     && let Some(next) = self.plan_instead(ops)
                 {
                     extra["legal_next"] = json!([next]);
+                } else if let Some(next) = own {
+                    extra["legal_next"] = next;
                 }
                 return write_refused(
                     op,
@@ -1184,6 +1299,25 @@ where
             Ok(Done::Replay { rc, token }) => return self.replay(op, rc, token),
             Ok(Done::Reused { rc }) => return self.reused(op, &key, rc),
             Ok(Done::Applied(a)) => a,
+            Err(ApplyErr::NotFound)
+                if inline.is_none() && self.tron.plan_of_same_agent(&self.principal(&actor), n) =>
+            {
+                // FT-628: the plan is alive, made in another session
+                return write_refused(
+                    op,
+                    "plan_not_found",
+                    format!(
+                        "{pid} was made in another session (or on another connection) of yours; a plan is applied only with the session it was planned with. It is still there; nothing was written"
+                    ),
+                    json!({"cause": "other_session", "legal_next": [
+                        {"tool": "apply", "args": {"plan_id": pid, "session": "<the session you sent to plan>", "idempotency_key": "k-<8 to 128 characters, new for each call>"},
+                            "why": "send apply again with the session you planned with"},
+                        {"tool": "plan", "args": {"ops": "<the same ops>", "session": "<your session>"},
+                            "why": "or plan again in this session"}
+                    ]}),
+                    json!({}),
+                );
+            }
             Err(ApplyErr::NotFound) => {
                 return write_refused(
                     op,
@@ -1208,7 +1342,9 @@ where
                 failure,
                 ops,
                 presented,
-            }) => return self.failure(op, failure, Some(&ops), presented.as_ref()),
+            }) => {
+                return self.failure_as(op, failure, Some(&ops), presented.as_ref(), Some(&actor));
+            }
         };
         {
             {
@@ -1306,6 +1442,55 @@ where
                 p["message"] = json!(n);
             }
         }
+    }
+
+    /// A lock the caller itself holds (same agent and session, FT-596):
+    /// rewrite each such problem's fix to "pass your claim", and return the
+    /// `legal_next` that says how, the call first. `apply_inline` is true for
+    /// one guarded inline update, which takes the claim on apply itself;
+    /// anything else passes it to plan. `None` when no lock is the caller's.
+    fn own_lock_next(
+        &self,
+        problems: &mut [Value],
+        caller: Option<&Actor>,
+        apply_inline: bool,
+    ) -> Option<Value> {
+        let a = caller?;
+        let mut claims: Vec<String> = Vec::new();
+        for p in problems.iter_mut() {
+            if p["code"] != "locked"
+                || p["holder"].as_str() != Some(a.agent.as_str())
+                || p["session"].as_str() != Some(a.session.as_str())
+            {
+                continue;
+            }
+            let Some(cl) = p["claim"].as_str().map(str::to_owned) else {
+                continue;
+            };
+            p["fix"] = json!(format!(
+                "you hold {cl} (this session): send the same call with claim {{\"id\":\"{cl}\",\"token\":\"<the token claim returned>\"}}; lost the token? send your claim call again with the same idempotency_key"
+            ));
+            p["yours"] = json!(true);
+            if !claims.contains(&cl) {
+                claims.push(cl);
+            }
+        }
+        let cl = claims.first()?;
+        let claim_arg = json!({"id": cl, "token": "<the token claim returned>"});
+        let first = if apply_inline {
+            json!({"tool": "apply", "args": {"ops": "<the same ops>", "claim": claim_arg, "idempotency_key": "k-<8 to 128 characters, new for each call>"},
+                "why": format!("you hold {cl}: send the same update with your claim")})
+        } else {
+            json!({"tool": "plan", "args": {"ops": "<the same ops>", "claim": claim_arg},
+                "why": format!("you hold {cl}: plan the same ops with your claim, then apply")})
+        };
+        Some(json!([
+            first,
+            {"tool": "claim", "args": {"ids": "<the ids of your claim call>", "idempotency_key": "<the key of your claim call>"},
+                "why": "lost the token? your claim call sent again with its idempotency_key returns it while the lease is live and the server has not restarted"},
+            {"tool": "release", "args": {"claim": cl, "token": "<the token claim returned>", "idempotency_key": "k-<8 to 128 characters, new for each call>"},
+                "why": "or release the claim when you no longer need it"}
+        ]))
     }
 
     pub(crate) fn def(&self, name: &str) -> &crate::tools::ToolDef {

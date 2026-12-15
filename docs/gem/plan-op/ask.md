@@ -2,12 +2,12 @@
 id: ask
 kind: plan-op
 summary: Put a question to the owner and make the tickets it blocks wait for the answer
-spec_hash: c5efbe7c38b06f9e
+spec_hash: 573f01b69d6980fe
 ---
 
 # ask
 
-Makes a `question` and says which tickets are waiting for it. Each of those tickets that is open and can wait moves to its waiting status with `waiting_on` set to `owner`, in the same step.
+Makes a `question` and says which tickets are waiting for it. Each of those tickets that is open and has a plain `waiting` status moves to it with `waiting_on` set to `owner`, in the same step. A purchase, a maintenance ticket or an idea keeps its status and is only blocked, since `ordered`, `waiting_parts` and `parked` mean something else.
 
 ## What it needs
 
@@ -19,7 +19,7 @@ Do not send `status`: `ask` sets it to `asked`. Only the owner can answer it lat
 
 ## What comes back
 
-A plan row for the new question and a row `waiting` for each ticket, with its status `from` and `to`, or `already_waiting` when it already waited on the owner. A ticket that is closed or cannot wait is only linked. After `apply`, `created_ids` holds the question's id.
+A plan row for the new question and a row `waiting` for each ticket, with its status `from` and `to`, or `already_waiting` when it already waited on the owner. A ticket that is closed or has no plain `waiting` status is only linked. After `apply`, `created_ids` holds the question's id.
 
 ## When it fails
 

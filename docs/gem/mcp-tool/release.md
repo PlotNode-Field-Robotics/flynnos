@@ -2,7 +2,7 @@
 id: release
 kind: mcp-tool
 summary: Release claims (one or many, all or nothing)
-spec_hash: 41cd89c373c50760
+spec_hash: 1a8a353cff0730ef
 ---
 
 # release
@@ -18,20 +18,20 @@ Send `claim`, or `claims`, not both.
 - `claim`: one claim id, like `cl-3`.
 - `token`: its token. Over MCP each claim needs its token.
 - `claims`: 1 to 50 objects `{"claim":"cl-3","token":"..."}`. All or nothing: one bad or repeated claim refuses the whole batch and names each problem.
-- `reason`: 1 to 500 characters, kept in history with the release.
+- `reason`: 1 to 500 characters, kept on the ledger with the release. Item history shows it only when the owner ends someone's claim.
 - `idempotency_key` (required): 8 to 128 characters, see [apply](../mcp-tool/apply.md).
 - `session`: your session handle, see [brief](../mcp-tool/brief.md). `release` is never gated.
 
 ## What comes back
 
-The write result and `receipt` as in [apply](../mcp-tool/apply.md). A batch also lists the claims under `released`. The reason shows in each item's history as `reasons`.
+The write result and `receipt` as in [apply](../mcp-tool/apply.md). A batch also lists the claims under `released`. When the owner ends a claim, each item's history shows the release with its reason as `reasons`; other releases are not in history.
 
 ## When it fails
 
 Nothing is written.
 
 - `claim_not_found`: no such claim.
-- `not_permitted`: the token is missing or wrong. Only the owner can release without it.
+- `not_permitted`: the token is missing or wrong (a problem at `/token`, or at `/claims/<i>` in a batch). If the claim is yours, `legal_next` says how to fix it: send the token again, get a lost token back by sending your claim call again with its key, or let the lease run out. Only the owner can release without it.
 - `illegal_state`: it is already released.
 - `invalid_argument`: neither `claim` nor `claims`, both, or a claim id that does not look like `cl-3`.
 - `idempotency_key_reused`: the key belongs to another request.

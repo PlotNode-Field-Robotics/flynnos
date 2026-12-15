@@ -57,10 +57,7 @@ pub enum Op {
     },
     /// An op on an item this same batch creates, named by its `$handle`:
     /// it needs no version, because the item has none yet.
-    OnNew {
-        handle: String,
-        act: NewAct,
-    },
+    OnNew { handle: String, act: NewAct },
     Update {
         id: u64,
         expected: Option<u32>,
@@ -92,14 +89,10 @@ pub enum Op {
     },
     /// Remove a link by its record, `LK-n`. No version: links are immutable,
     /// so the id is the version.
-    UnlinkLk {
-        link: u64,
-    },
+    UnlinkLk { link: u64 },
     /// Remove an attachment by its link record, `LK-n`: an unlink that
     /// refuses any link that is not an `attachment`.
-    Detach {
-        link: u64,
-    },
+    Detach { link: u64 },
     /// Replace an attached file with a new version (the viewer's save,
     /// F-024): the `attachment` link `link` must still hold the blob `from`
     /// (else `conflict`: the file changed since it was read); it is removed
@@ -121,12 +114,11 @@ pub enum Op {
     Reopen {
         id: u64,
         expected: Option<u32>,
+        /// The open status to go back to; `None`: the one before the close.
+        status: Option<String>,
     },
     /// Soft delete: the item is hidden, nothing is erased.
-    Void {
-        id: u64,
-        expected: Option<u32>,
-    },
+    Void { id: u64, expected: Option<u32> },
     /// Add (or remove) tags. Takes no version unless the caller sends one.
     Tag {
         id: u64,
@@ -616,6 +608,10 @@ struct Parser<'a> {
     touched: BTreeSet<u64>,
     /// source paths of the ops sent as `capture` (not a plain `create`)
     captures: BTreeSet<String>,
+    /// items a `where` of a void, close or reopen already picked, keyed by
+    /// the op without its selector: a later, overlapping `where` with the
+    /// same op skips them instead of failing on them (FT-548)
+    bulk_done: BTreeMap<String, BTreeSet<u64>>,
 }
 
 pub use crate::gem::OPS;
@@ -950,6 +946,65 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// A `where` with its `ids` list (FT-547) turned into the filter
+    /// `id in [...]` it means, and the ids in their shown form. `ids` and a
+    /// filter on `id` together are refused.
+    fn where_ids(&mut self, w: &Value, path: &str) -> Option<(Value, Vec<String>)> {
+        let Some(list) = w.get("ids") else {
+            return Some((w.clone(), Vec::new()));
+        };
+        let Some(a) = list.as_array().filter(|a| !a.is_empty()) else {
+            self.bad(
+                &format!("{path}/ids"),
+                "ids must be a list of item ids, like [\"FT-12\",\"FT-13\"]",
+            );
+            return None;
+        };
+        let mut ids: Vec<String> = Vec::new();
+        let n0 = self.problems.len();
+        for (k, x) in a.iter().enumerate() {
+            match x.as_str().map(|t| parse_id(self.schema, t)) {
+                Some(Ok(n)) => {
+                    let shown = crate::ids::display(n);
+                    if !ids.contains(&shown) {
+                        ids.push(shown);
+                    }
+                }
+                Some(Err(m)) => self.bad(&format!("{path}/ids/{k}"), m),
+                None => self.bad(&format!("{path}/ids/{k}"), "an id is a string like FT-12"),
+            }
+        }
+        if ids.len() > MAX_TARGETS {
+            self.bad(
+                &format!("{path}/ids"),
+                format!("{} ids; at most {MAX_TARGETS} per op", ids.len()),
+            );
+        }
+        let mut out = w.as_object().cloned().unwrap_or_default();
+        out.remove("ids");
+        let mut filter = match out.remove("filter") {
+            None => serde_json::Map::new(),
+            Some(Value::Object(f)) => f,
+            Some(other) => {
+                // left for the where parse to refuse
+                out.insert("filter".into(), other);
+                return (self.problems.len() == n0).then_some((Value::Object(out), ids));
+            }
+        };
+        if filter.contains_key("id") {
+            self.bad(
+                &format!("{path}/filter/id"),
+                "give ids or a filter on id, not both",
+            );
+        }
+        if self.problems.len() > n0 {
+            return None;
+        }
+        filter.insert("id".into(), json!({"in": ids}));
+        out.insert("filter".into(), Value::Object(filter));
+        Some((Value::Object(out), ids))
+    }
+
     /// Expand `targets` or `where` into one op per item, each carrying the
     /// id and the version it was read at. The expanded ops are what a plan
     /// stores, so apply checks exactly those versions.
@@ -1026,10 +1081,18 @@ impl<'a> Parser<'a> {
             } else {
                 State::Open
             };
-            let w = match Where::parse(self.schema, &o["where"], &format!("{path}/where"), default)
-            {
+            let (wv, ids) = self.where_ids(&o["where"], &format!("{path}/where"))?;
+            let w = match Where::parse(self.schema, &wv, &format!("{path}/where"), default) {
                 Ok(w) => w,
-                Err(ps) => {
+                Err(mut ps) => {
+                    // `ids` was taken out before the parse: name it too
+                    for p in &mut ps {
+                        if p.fix.as_deref() == Some("allowed in where: kinds, state, filter, text")
+                        {
+                            p.fix =
+                                Some("allowed in where: ids, kinds, state, filter, text".into());
+                        }
+                    }
                     self.problems.extend(ps);
                     return None;
                 }
@@ -1055,6 +1118,26 @@ impl<'a> Parser<'a> {
                 return None;
             }
             let hits = w.select_in(self.schema, view, now);
+            // every id named must be picked: a known list never shrinks quietly
+            let missed: Vec<&String> = ids
+                .iter()
+                .filter(|k| !hits.iter().any(|(h, _)| crate::ids::display(*h) == **k))
+                .collect();
+            if !missed.is_empty() {
+                let list: Vec<&str> = missed.iter().map(|k| k.as_str()).collect();
+                self.problems.push(
+                    Problem::new(
+                        format!("{path}/where/ids"),
+                        "not_found",
+                        format!(
+                            "where does not pick {}: voided, missing, in another state or filtered out",
+                            list.join(", ")
+                        ),
+                    )
+                    .fix("check them with get; add \"state\":\"any\" or drop them from ids"),
+                );
+                return None;
+            }
             if hits.is_empty() {
                 self.problems.push(
                     Problem::new(
@@ -1093,6 +1176,17 @@ impl<'a> Parser<'a> {
         let mut base = o.clone();
         for k in ["targets", "where", "all"] {
             base.remove(k);
+        }
+        // the same void, close or reopen over items an earlier where of this
+        // plan already picked: done once, not refused the second time
+        if has_w && ["void", "close", "reopen"].contains(&name) {
+            let mut key = base.clone();
+            key.remove("reason");
+            let done = self
+                .bulk_done
+                .entry(Value::Object(key).to_string())
+                .or_default();
+            picked.retain(|(id, ..)| done.insert(*id));
         }
         let bound = bound_w.map(|(w, hits)| {
             std::sync::Arc::new(Bound {
@@ -1750,7 +1844,7 @@ impl<'a> Parser<'a> {
                         path,
                     );
                 } else {
-                    self.only_keys(o, &["op", "id", "expected_version", "resolution"], path);
+                    self.only_keys(o, &["op", "id", "expected_version", "status"], path);
                 }
                 let status = match o.get("status") {
                     None => None,
@@ -1784,9 +1878,6 @@ impl<'a> Parser<'a> {
                         None
                     }
                 };
-                if name == "reopen" && o.contains_key("resolution") {
-                    self.bad(&format!("{path}/resolution"), "reopen takes no resolution");
-                }
                 if let Some(handle) = new {
                     return if self.problems.len() > n0 {
                         None
@@ -1804,7 +1895,11 @@ impl<'a> Parser<'a> {
                         resolution,
                         status,
                     },
-                    (Some(id), Some(expected)) => Op::Reopen { id, expected },
+                    (Some(id), Some(expected)) => Op::Reopen {
+                        id,
+                        expected,
+                        status,
+                    },
                     _ => return None,
                 }
             }
@@ -2115,6 +2210,7 @@ pub fn parse_ops_partial(
         problems: Vec::new(),
         touched: BTreeSet::new(),
         captures: BTreeSet::new(),
+        bulk_done: BTreeMap::new(),
     };
     let Some(arr) = ops.as_array() else {
         return (
@@ -3134,7 +3230,11 @@ impl<'a> Sim<'a> {
                     resolution,
                     status,
                 } => self.close(i, path, *id, *expected, resolution, status),
-                Op::Reopen { id, expected } => self.reopen(i, path, *id, *expected),
+                Op::Reopen {
+                    id,
+                    expected,
+                    status,
+                } => self.reopen(i, path, *id, *expected, status),
                 Op::Void { id, expected } => self.void(i, path, *id, *expected),
                 Op::Tag {
                     id,
@@ -4565,15 +4665,19 @@ impl<'a> Sim<'a> {
         let n0 = self.r.problems.len();
         let f = match from {
             Ref::Id(id) => {
+                // an item this same plan closes (open in the store) still
+                // takes links: a plan's order must not matter, and a close
+                // as duplicate wants its duplicates link (FT-611)
+                let open_in_store = self.view.items.get(id).is_some_and(|x| x.closed.is_none());
                 let ok = match expected {
                     Some(e) => self.target(
                         *id,
                         Some(e).filter(|e| *e != 0),
                         path,
                         vec!["/links".into()],
-                        false,
+                        open_in_store,
                     ),
-                    None => self.target_free(*id, path, false),
+                    None => self.target_free(*id, path, open_in_store),
                 };
                 if ok { Some(Tgt::Item(*id)) } else { None }
             }
@@ -4709,10 +4813,15 @@ impl<'a> Sim<'a> {
         self.preview.push(row);
     }
 
-    fn unlink(&mut self, i: usize, path: &str, id: u64, _expected: Option<u32>, ty: &str, to: u64) {
+    fn unlink(&mut self, i: usize, path: &str, id: u64, expected: Option<u32>, ty: &str, to: u64) {
         self.add_count("unlink");
-        // links are immutable records: there is no version to compare
-        if !self.target_free(id, path, false) {
+        // links are records with no version of their own; a version sent for
+        // the source item is checked, as for a link, never ignored (FT-610)
+        let ok = match expected.filter(|e| *e != 0) {
+            Some(e) => self.target(id, Some(e), path, vec!["/links".into()], false),
+            None => self.target_free(id, path, false),
+        };
+        if !ok {
             return;
         }
         let symmetric = self.table.get(ty).is_some_and(|r| r.symmetric);
@@ -5135,7 +5244,14 @@ impl<'a> Sim<'a> {
         self.preview.push(row);
     }
 
-    fn reopen(&mut self, i: usize, path: &str, id: u64, expected: Option<u32>) {
+    fn reopen(
+        &mut self,
+        i: usize,
+        path: &str,
+        id: u64,
+        expected: Option<u32>,
+        status: &Option<String>,
+    ) {
         self.add_count("reopen");
         if !self.exists(id, &format!("{path}/id"))
             || !self.conflict(id, expected, path, close_wants())
@@ -5150,17 +5266,52 @@ impl<'a> Sim<'a> {
             );
             return;
         }
+        let it = self.state(id).cloned();
+        let ks = it
+            .as_ref()
+            .and_then(|it| self.schema.kind(&it.kind))
+            .cloned();
+        let open = ks
+            .as_ref()
+            .map(|k| self.schema.reopen_statuses(k))
+            .unwrap_or_default();
+        // a status the caller names must be one reopen can land on (FT-623)
+        if let Some(st) = status
+            && !open.contains(st)
+        {
+            let kind = it.as_ref().map(|x| x.kind.as_str()).unwrap_or("item");
+            let p = Problem::new(
+                format!("{path}/status"),
+                "invalid_argument",
+                format!("{st:?} is not a status a {kind} can be reopened into"),
+            );
+            self.errp(if open.is_empty() {
+                p.fix(format!("a {kind} keeps no status: drop status"))
+            } else {
+                p.fix(format!(
+                    "status one of {}; to make it wait, add an update with status and waiting_on",
+                    open.join(", ")
+                ))
+            });
+            return;
+        }
         if !self.gate(id, &format!("{path}/id")) {
             return;
         }
-        let it = self.state(id).cloned();
         self.cur.get_mut(&id).unwrap().closed = None;
         self.effects.push(Effect::Reopen { id });
         let mut row = json!({"i": i, "op": "reopen", "at": path, "id": self.id_s(id)});
-        // the kind may put the item back into an open status
+        // back to the named status, else the open status it had before the
+        // close, else the kind's own reopen status
+        let target = status
+            .clone()
+            .or_else(|| self.status_before_close(id).filter(|s| open.contains(s)))
+            .or_else(|| {
+                let (it, ks) = (it.as_ref()?, ks.as_ref()?);
+                self.schema.reopen_status(ks, &it.fields)
+            });
         if let Some(it) = it
-            && let Some(ks) = self.schema.kind(&it.kind).cloned()
-            && let Some(st) = self.schema.reopen_status(&ks, &it.fields)
+            && let Some(st) = target
             && it.fields.get("status").and_then(Value::as_str) != Some(st.as_str())
         {
             let from = it.fields.get("status").cloned();
@@ -5179,6 +5330,31 @@ impl<'a> Sim<'a> {
             row["status"] = json!({"from": from, "to": st});
         }
         self.preview.push(row);
+    }
+
+    /// The status `id` had just before its last close: the stored status
+    /// when the close is only in this plan, else the `before` of the status
+    /// change written with the close (none when the close kept the status).
+    fn status_before_close(&self, id: u64) -> Option<String> {
+        use crate::model::Event;
+        let it = self.view.items.get(&id)?;
+        let status = |m: &FieldMap| m.get("status").and_then(Value::as_str).map(str::to_owned);
+        if it.closed.is_none() {
+            return status(&it.fields);
+        }
+        let rc = it
+            .history
+            .iter()
+            .rev()
+            .find(|h| matches!(h.ev, Event::Closed { .. }))?
+            .meta
+            .rc;
+        it.history.iter().rev().find_map(|h| match &h.ev {
+            Event::Patched { set, before, .. } if h.meta.rc == rc && set.contains_key("status") => {
+                status(before)
+            }
+            _ => None,
+        })
     }
 
     /// `ask` (tickets spec §8.2): a question that `blocks` each `on` ticket;
@@ -5636,7 +5812,17 @@ fn op_json(schema: &dyn Schema, o: &Op) -> Value {
             }
             j
         }
-        Op::Reopen { id, expected } => json!({"op":"reopen","id":id,"v":expected.unwrap_or(0)}),
+        Op::Reopen {
+            id,
+            expected,
+            status,
+        } => {
+            let mut j = json!({"op":"reopen","id":id,"v":expected.unwrap_or(0)});
+            if let Some(st) = status {
+                j["status"] = json!(st);
+            }
+            j
+        }
         Op::Void { id, expected } => json!({"op":"void","id":id,"v":expected.unwrap_or(0)}),
         Op::Tag {
             id,
@@ -5683,7 +5869,7 @@ fn bulk_rows(schema: &dyn Schema, ops: &[SrcOp]) -> Vec<Value> {
             | Op::Move { id, expected, .. }
             | Op::Unlink { id, expected, .. }
             | Op::Close { id, expected, .. }
-            | Op::Reopen { id, expected }
+            | Op::Reopen { id, expected, .. }
             | Op::Void { id, expected } => (*id, *expected),
             Op::Tag { id, expected, .. } => (*id, *expected),
             _ => continue,

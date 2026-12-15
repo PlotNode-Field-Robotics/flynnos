@@ -467,6 +467,19 @@ impl Schema for TicketSchema {
     fn reopen_status(&self, kind: &KindSpec, _fields: &FieldMap) -> Option<String> {
         kinds::def(&kind.name).map(|d| d.open_status().to_owned())
     }
+    /// Open statuses that need nothing else: not a waiting one (that needs
+    /// `waiting_on`, which reopen does not take).
+    fn reopen_statuses(&self, kind: &KindSpec) -> Vec<String> {
+        kinds::def(&kind.name)
+            .map(|d| {
+                d.statuses
+                    .iter()
+                    .filter(|(_, g)| matches!(g, Group::Backlog | Group::Todo | Group::Active))
+                    .map(|(s, _)| (*s).to_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
     fn tag_warnings(&self, view: &View, added: &[String], path: &str) -> Vec<Warning> {
         let mut have: BTreeMap<String, usize> = BTreeMap::new();
         for it in Self::tickets(view) {
@@ -647,12 +660,17 @@ impl Schema for TicketSchema {
             answered: "answered".into(),
         })
     }
-    /// The kind's first status in the waiting group (`waiting_parts` for
-    /// maintenance, `ordered` for a purchase).
+    /// The kind's plain `waiting` status, used by `ask`. A kind whose only
+    /// waiting status means something more (`ordered` for a purchase,
+    /// `waiting_parts` for maintenance, `parked` for an idea) has none:
+    /// asking about it must not say the order is placed (FT-720), so `ask`
+    /// only links it.
     fn waiting_status(&self, kind: &KindSpec) -> Option<String> {
         kinds::def(&kind.name)?
-            .first_in(Group::Waiting)
-            .map(str::to_owned)
+            .statuses
+            .iter()
+            .find(|(s, g)| *s == "waiting" && *g == Group::Waiting)
+            .map(|(s, _)| (*s).to_owned())
     }
     /// A status in the kind's waiting group.
     fn is_waiting_status(&self, kind: &KindSpec, status: &str) -> bool {
