@@ -142,7 +142,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "history",
             title: "Change history of one item, or the change feed",
-            description: "Change history (timeline, edits, changelog, audit trail): who changed what and when. With id: that item's changes, newest first (cut: send next_before as before). With ids (up to 50): each item's, newest first, one shared byte budget (limit per item; omitted_ids: items that did not fit). With since: the feed after a marker, oldest first (cut: send next_since). Claims and releases are not shown, except the owner ending a claim. Examples: {\"id\":\"FT-12\"}; {\"ids\":[\"FT-12\",\"FT-1\"],\"limit\":5}; {\"since\":\"m:120\",\"limit\":50}. Read-only.".into(),
+            description: "Change history (timeline, edits, changelog, audit trail): who changed what and when. With id: that item's changes, newest first (cut: send next_before as before). With ids (up to 50): each item's, newest first, one shared byte budget (limit per item; omitted_ids: items that did not fit). With since: the feed after a marker, oldest first (cut: send next_since). Claims and releases show with their notes and reasons. Examples: {\"id\":\"FT-12\"}; {\"ids\":[\"FT-12\",\"FT-1\"],\"limit\":5}; {\"since\":\"m:120\",\"limit\":50}. Read-only.".into(),
             schema: obj(json!({
                 "id":{"type":"string"},
                 "ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":50,"description":"Many items at once; instead of id and since."},
@@ -191,7 +191,7 @@ pub fn catalog() -> Vec<ToolDef> {
             schema: obj(json!({
                 "claim":{"type":"string"},"token":{"type":"string"},
                 "claims":{"type":"array","minItems":1,"maxItems":50,"description":"Many claims at once; instead of claim and token.","items":{"type":"object","additionalProperties":false,"required":["claim"],"properties":{"claim":{"type":"string"},"token":{"type":"string"}}}},
-                "reason":{"type":"string","minLength":1,"maxLength":500,"description":"Why. Kept on the ledger; item history shows it only when the owner ends a claim."},
+                "reason":{"type":"string","minLength":1,"maxLength":500,"description":"Why. Kept on the ledger and shown in each item's history."},
                 "idempotency_key": key_prop()}), vec!["idempotency_key"]),
             read_only: false, destructive: false, idempotent: true, write: true, always_load: false,
         },

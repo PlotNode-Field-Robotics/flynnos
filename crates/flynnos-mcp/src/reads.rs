@@ -1477,6 +1477,8 @@ where
                 let mut all: Vec<(u64, Value)> = it.history.iter().map(|h| (h.seq, self.hist_json_pub(v, it.id, h))).collect();
                 // its comments are part of its timeline (FT-580)
                 all.extend(v.comments.get(id).into_iter().flatten().map(|c| (c.seq, self.comment_row(v, c, None))));
+                // and so are its claims and releases (FT-767)
+                all.extend(self.claim_rows(v, Some(*id)).into_iter().map(|(s, _, j)| (s, j)));
                 // older than a cursor from an earlier answer (FT-581)
                 all.retain(|(s, _)| before.is_none_or(|b| *s < b));
                 all.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
@@ -1641,6 +1643,12 @@ where
                     .filter(|c| v.items.get(&c.item).is_none_or(|it| !schema.quiet(&it.kind)))
                     .collect(),
             };
+            // claims and releases are entries too (FT-767)
+            for (seq, item, j) in self.claim_rows(v, id) {
+                if in_range(seq) && v.items.get(&item).is_some_and(|it| id.is_some() || !schema.quiet(&it.kind)) {
+                    all.push((seq, j));
+                }
+            }
             let cut_to = id.is_none().then_some(FEED_COMMENT_CHARS);
             for c in comments {
                 if in_range(c.seq) {
@@ -1715,6 +1723,46 @@ where
             o["body_cut"] = json!(true);
         }
         o
+    }
+
+    /// Claims and their releases as history entries (FT-767): a row per
+    /// item a claim held, with its note, and one for a holder's release,
+    /// with its reason. Engine holds are internal and left out; the owner
+    /// ending a claim is already in each item's own history.
+    fn claim_rows(&self, v: &View, only: Option<u64>) -> Vec<(u64, u64, Value)> {
+        let mut out = Vec::new();
+        for c in v.claims.values() {
+            if flynnos_items::store::is_engine_hold(c) {
+                continue;
+            }
+            for &item in c.items.keys() {
+                if only.is_some_and(|o| o != item) || !v.items.contains_key(&item) {
+                    continue;
+                }
+                let claim = format!("cl-{}", c.no);
+                let mut o = json!({"seq": c.seq, "op": "claim", "t": c.acquired_ms,
+                    "t_local": self.local(c.acquired_ms), "agent": c.holder.agent,
+                    "session": c.holder.session, "receipt": format!("rc-{}", c.rc),
+                    "id": id_str(self, v, item), "claim": claim});
+                if let Some(n) = &c.note {
+                    o["note"] = json!(n);
+                }
+                out.push((c.seq, item, o));
+                if let Some(e) = &c.ended
+                    && !e.owner
+                {
+                    let mut r = json!({"seq": e.seq, "op": "release", "t": e.meta.t,
+                        "t_local": self.local(e.meta.t), "agent": e.meta.agent,
+                        "session": e.meta.session, "receipt": format!("rc-{}", e.meta.rc),
+                        "id": id_str(self, v, item), "claim": claim, "by": e.meta.agent});
+                    if let Some(x) = &e.reason {
+                        r["reasons"] = json!([x]);
+                    }
+                    out.push((e.seq, item, r));
+                }
+            }
+        }
+        out
     }
 
     /// What `get` says about a voided item (FT-631): when, by whom, with

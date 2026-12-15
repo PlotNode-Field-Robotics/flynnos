@@ -2,7 +2,7 @@
 id: history
 kind: mcp-tool
 summary: Change history of one item, or the change feed
-spec_hash: e60422a37c15abf4
+spec_hash: 4572de6cf6fadc64
 ---
 
 # history
@@ -25,7 +25,7 @@ All arguments are optional. Use one of the three ways.
 
 ## What comes back
 
-For `id` or `since`: `total`, `shown`, `entries` and `marker` (the ledger head now). Each entry has `seq`, `v`, `t` and `t_local`, `agent`, `session`, `op`, `changed` (field names), `receipt` and `id`. `reasons` is a list of strings and is left out when empty. A row written by an undo names what it undid. Claims, renewals and releases are not shown; the one exception is the owner ending someone's claim, which shows in each item's history with the holder and the reason. Comments are entries too, with `op` `"comment"`, their `no` and `body`: whole for one item or `ids`, cut to 300 characters in the feed (marked `body_cut`).
+For `id` or `since`: `total`, `shown`, `entries` and `marker` (the ledger head now). Each entry has `seq`, `v`, `t` and `t_local`, `agent`, `session`, `op`, `changed` (field names), `receipt` and `id`. `reasons` is a list of strings and is left out when empty. A row written by an undo names what it undid. Claims and releases are entries too, on each item the claim held: `op` `"claim"` with `claim` (its `cl-` id) and the claim's `note`, and `op` `"release"` with `claim`, `by` and the reason as `reasons`. The owner ending someone's claim also names the `holder`. Renewals are not shown, and neither are the short holds the server takes for itself. Comments are entries too, with `op` `"comment"`, their `no` and `body`: whole for one item or `ids`, cut to 300 characters in the feed (marked `body_cut`).
 
 An answer that was cut says `truncated` and gives its cursor. Oldest first (the feed, or `id` with `since`) gives `next_since`: send it as `since` next. One item newest first gives `next_before`: send it as `before` for older entries. For `ids` you get `items`, each with `id`, `total`, `shown`, `entries` and, when cut, `truncated` and `next_before`, and `voided` true for a voided item (its history still reads), plus `not_found` for ids that never existed and `omitted_ids` for items the budget could not fit: ask for those alone.
 

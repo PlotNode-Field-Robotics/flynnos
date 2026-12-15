@@ -477,6 +477,18 @@ pub struct ClaimRec {
     pub expires_ms: i64,
     pub released: bool,
     pub note: Option<String>,
+    /// How it was given back, once it was: the release's ledger seq and
+    /// write, whether the owner ended it, and its reason (FT-767).
+    pub ended: Option<ClaimEnd>,
+}
+
+/// The release of a claim, kept so history can show it with its reason.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClaimEnd {
+    pub seq: u64,
+    pub meta: Meta,
+    pub owner: bool,
+    pub reason: Option<String>,
 }
 
 impl ClaimRec {
@@ -1099,6 +1111,7 @@ impl Projection for ItemsProjection {
                         expires_ms: *expires_ms,
                         released: false,
                         note: note.clone(),
+                        ended: None,
                     },
                 );
                 v.next_claim = v.next_claim.max(claim + 1);
@@ -1110,12 +1123,22 @@ impl Projection for ItemsProjection {
                     v.bad.push(e.seq);
                 }
             }
-            Event::ClaimReleased { claim, owner, .. } => {
+            Event::ClaimReleased {
+                claim,
+                owner,
+                reason,
+            } => {
                 let Some(c) = v.claims.get_mut(claim) else {
                     v.bad.push(e.seq);
                     return;
                 };
                 c.released = true;
+                c.ended = Some(ClaimEnd {
+                    seq: e.seq,
+                    meta: m.clone(),
+                    owner: *owner,
+                    reason: reason.clone(),
+                });
                 if *owner {
                     // the owner ended it: every item it still held moves to
                     // a new generation, so the holder's next write with

@@ -2,7 +2,7 @@
 id: release
 kind: mcp-tool
 summary: Release claims (one or many, all or nothing)
-spec_hash: 1a8a353cff0730ef
+spec_hash: ce236dbdafc55bbb
 ---
 
 # release
@@ -18,13 +18,13 @@ Send `claim`, or `claims`, not both.
 - `claim`: one claim id, like `cl-3`.
 - `token`: its token. Over MCP each claim needs its token.
 - `claims`: 1 to 50 objects `{"claim":"cl-3","token":"..."}`. All or nothing: one bad or repeated claim refuses the whole batch and names each problem.
-- `reason`: 1 to 500 characters, kept on the ledger with the release. Item history shows it only when the owner ends someone's claim.
+- `reason`: 1 to 500 characters, kept on the ledger with the release and shown with it in each item's [history](../mcp-tool/history.md).
 - `idempotency_key` (required): 8 to 128 characters, see [apply](../mcp-tool/apply.md).
 - `session`: your session handle, see [brief](../mcp-tool/brief.md). `release` is never gated.
 
 ## What comes back
 
-The write result and `receipt` as in [apply](../mcp-tool/apply.md). A batch also lists the claims under `released`. When the owner ends a claim, each item's history shows the release with its reason as `reasons`; other releases are not in history.
+The write result and `receipt` as in [apply](../mcp-tool/apply.md). A batch also lists the claims under `released`. Each item's history shows the release with its reason as `reasons`, and `by` says who ended it (`owner` when the owner ended someone's claim).
 
 ## When it fails
 

@@ -307,9 +307,8 @@ fn a_plan_from_another_session_names_the_mismatch() {
     assert!(sc["error"].get("cause").is_none(), "{sc}");
 }
 
-/// FT-598: history shows no claims and no holder's own releases, so the
-/// tool text says so and does not promise a release reason in history;
-/// the owner ending a claim is the one release history shows.
+/// FT-598, then FT-767: history shows claims and releases, and a holder's
+/// release reason is read back there; the tool text says so.
 #[test]
 fn history_and_release_say_what_history_shows() {
     let defs = flynnos_mcp::tools::catalog();
@@ -318,21 +317,17 @@ fn history_and_release_say_what_history_shows() {
         .as_str()
         .unwrap()
         .to_owned();
-    assert!(
-        !reason.contains("kept with the release in history"),
-        "{reason}"
-    );
-    assert!(reason.contains("owner"), "{reason}");
+    assert!(reason.contains("history"), "{reason}");
     assert!(
         def("history")
             .description
-            .contains("Claims and releases are not shown"),
+            .contains("Claims and releases show with their notes and reasons"),
     );
-    // and it is so: a claim and a release with a reason add no history row
+    // and it is so: a claim and a release with a reason add two rows
     let core = core_of(rich_schema());
     let a = RecordingDoor::new(&core, agent("a"));
     let id = item_at_v3(&a, "k-fc-0601");
-    let before = a.ok("history", json!({"id":id}))["total"].clone();
+    let before = a.ok("history", json!({"id":id}))["total"].as_u64().unwrap();
     let c = a.ok(
         "claim",
         json!({"ids":[id],"ttl_s":60,"idempotency_key":"k-fc-0602"}),
@@ -341,5 +336,9 @@ fn history_and_release_say_what_history_shows() {
         "release",
         json!({"claim":c["data"]["claim"],"token":c["data"]["token"],"reason":"done","idempotency_key":"k-fc-0603"}),
     );
-    assert_eq!(a.ok("history", json!({"id":id}))["total"], before);
+    let h = a.ok("history", json!({"id":id}));
+    assert_eq!(h["total"].as_u64().unwrap(), before + 2, "{h}");
+    assert_eq!(h["entries"][0]["op"], "release", "{h}");
+    assert_eq!(h["entries"][0]["reasons"], json!(["done"]), "{h}");
+    assert_eq!(h["entries"][1]["op"], "claim", "{h}");
 }

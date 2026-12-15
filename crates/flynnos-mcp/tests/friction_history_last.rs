@@ -104,3 +104,54 @@ fn a_cut_item_history_pages_back_with_next_before() {
         "{sc}"
     );
 }
+
+/// FT-767: a claim and a holder's release show in each held item's
+/// history (by id, by ids and in the feed), with the note and the reason.
+#[test]
+fn history_shows_claims_and_releases_with_their_reasons() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    let x = item_with_updates(&a, 0, "k-hl-0101");
+    let y = item_with_updates(&a, 0, "k-hl-0102");
+    let m0 = a.ok("history", json!({"limit":1}))["marker"].clone();
+    let c = a.ok(
+        "claim",
+        json!({"ids":[x, y],"ttl_s":60,"note":"wiring the shed","idempotency_key":"k-hl-0103"}),
+    );
+    let cl = c["data"]["claim"].as_str().unwrap().to_owned();
+    a.ok(
+        "release",
+        json!({"claim":cl,"token":c["data"]["token"],"reason":"wired and tested","idempotency_key":"k-hl-0104"}),
+    );
+    for id in [&x, &y] {
+        let h = a.ok("history", json!({"id":id}));
+        let e = h["entries"].as_array().unwrap();
+        assert_eq!(e[0]["op"], "release", "{h}");
+        assert_eq!(e[0]["claim"], json!(cl), "{h}");
+        assert_eq!(e[0]["by"], "a", "{h}");
+        assert_eq!(e[0]["reasons"], json!(["wired and tested"]), "{h}");
+        assert_eq!(e[1]["op"], "claim", "{h}");
+        assert_eq!(e[1]["note"], "wiring the shed", "{h}");
+        assert_eq!(e[1]["id"], json!(id), "{h}");
+        assert!(e[1]["receipt"].as_str().unwrap().starts_with("rc-"), "{h}");
+        assert!(e[0]["seq"].as_u64() > e[1]["seq"].as_u64(), "{h}");
+    }
+    let h = a.ok("history", json!({"ids":[x]}));
+    let ops: Vec<&str> = h["items"][0]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["op"].as_str().unwrap())
+        .collect();
+    assert_eq!(ops, ["release", "claim", "create"], "{h}");
+    // the feed after the marker: oldest first, one claim row and one
+    // release row per item
+    let f = a.ok("history", json!({"since":m0}));
+    let ops: Vec<&str> = f["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["op"].as_str().unwrap())
+        .collect();
+    assert_eq!(ops, ["claim", "claim", "release", "release"], "{f}");
+}
