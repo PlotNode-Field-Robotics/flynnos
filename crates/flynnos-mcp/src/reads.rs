@@ -781,6 +781,16 @@ where
                 .is_some_and(|l| l.iter().any(|f| computed_names.contains(f)))
             || order.ends_with("urgency");
         let out = self.store.read(|v, now| {
+            // a link counts only when find could show its far end (FT-780):
+            // not an item hidden until the query names its field (an
+            // unconfirmed import), nor a quiet kind (a mark) kinds leaves out
+            let seen = |far: u64| {
+                v.items.get(&far).is_none_or(|f| {
+                    schema.hidden_unless(f).is_none_or(|h| filter.contains_key(&h))
+                        && (!schema.quiet(&f.kind)
+                            || kinds.as_ref().is_some_and(|k| k.contains(&f.kind)))
+                })
+            };
             let mut hits: Vec<&ItemState> = Vec::new();
             let mut ferrs = Vec::new();
             let mut comp: BTreeMap<u64, Map<String, Value>> = BTreeMap::new();
@@ -806,7 +816,7 @@ where
                     continue;
                 }
                 // links out, links in, a pull request (FT-646, FT-661)
-                let mut ok = links.iter().all(|l| l.holds(v, it.id));
+                let mut ok = links.iter().all(|l| l.holds_seen(v, it.id, &seen));
                 let c = if needs_computed {
                     schema.computed(v, it, now)
                 } else {
@@ -1851,7 +1861,12 @@ fn time_ms(
             Err(bad())
         };
     };
-    let num = |t: &str| t.parse::<i64>().ok();
+    // digits only: no sign, so `--5:00` or `+2026` is refused (FT-780)
+    let num = |t: &str| {
+        (!t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| t.parse::<i64>().ok())
+            .flatten()
+    };
     let (date, time) = match s.split_once(['T', ' ']) {
         Some((d, t)) => (d, Some(t)),
         None => (s, None),
@@ -1889,10 +1904,18 @@ fn time_ms(
                 Some("Z" | "z") => Some(0),
                 Some(o) => {
                     let sign = if o.starts_with('-') { -1 } else { 1 };
-                    let (oh, om) = o[1..].split_once(':').unwrap_or((&o[1..], "0"));
+                    let (oh, om) = o[1..].split_once(':').unwrap_or((&o[1..], "00"));
                     match (num(oh), num(om)) {
-                        (Some(h), Some(mi)) if h <= 18 && mi <= 59 => Some(sign * (h * 60 + mi)),
-                        _ => return Err(bad()),
+                        (Some(h), Some(mi))
+                            if oh.len() <= 2 && om.len() == 2 && h <= 18 && mi <= 59 =>
+                        {
+                            Some(sign * (h * 60 + mi))
+                        }
+                        _ => {
+                            return Err(format!(
+                                "{key}: the offset {o:?} in {s:?} is not one like -07:00, +05:30 or Z"
+                            ));
+                        }
                     }
                 }
             };

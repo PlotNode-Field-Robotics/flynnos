@@ -346,3 +346,75 @@ fn child_totals_agree_and_hints_are_true() {
     let hint = r["narrow"]["hint"].as_str().unwrap();
     assert!(!hint.contains("next_cursor"), "{hint}");
 }
+
+/// FT-780: a link filter does not count a link to an item find hides (an
+/// unconfirmed import), so it cannot tell that such a link exists; once
+/// the item shows, the link counts.
+#[test]
+fn link_filters_do_not_see_hidden_items() {
+    let c = core();
+    plan_apply(
+        &c,
+        json!([
+            {"op":"import_asset","source":"ha","external_id":"dev-0780",
+             "fields":{"name":"Test pump","type":"appliance"}},
+            task("one")
+        ]),
+        "k-ff15-0001",
+    );
+    plan_apply(
+        &c,
+        json!([{"op":"link","from":"FT-1","type":"references","to":"AS-1"}]),
+        "k-ff15-0002",
+    );
+    for q in [
+        json!({"filter": {"link": "AS-1"}}),
+        json!({"filter": {"link": {"type": "references"}}}),
+        json!({"filter": {"link": {"exists": true}}}),
+    ] {
+        let r = find(&c, q.clone());
+        assert!(ids(&r).is_empty(), "{q}: {r}");
+    }
+    let r = find(&c, json!({"filter": {"link": {"exists": false}}}));
+    assert_eq!(ids(&r), ["FT-1"], "{r}");
+    plan_apply(
+        &c,
+        json!([
+            {"op":"assess","id":"AS-1","confidence":0.95,"reason":"synthetic test match"},
+            {"op":"confirm","id":"AS-1"}
+        ]),
+        "k-ff15-0003",
+    );
+    let r = find(&c, json!({"filter": {"link": "AS-1"}}));
+    assert_eq!(ids(&r), ["FT-1"], "{r}");
+    let r = find(
+        &c,
+        json!({"kinds": ["asset"], "filter": {"linked_from": "FT-1"}}),
+    );
+    assert_eq!(ids(&r), ["AS-1"], "{r}");
+}
+
+/// FT-780: a time filter refuses an offset with a stray sign or the wrong
+/// number of digits, and says what an offset looks like.
+#[test]
+fn time_filters_refuse_odd_offsets() {
+    let c = core();
+    plan_apply(&c, json!([task("one")]), "k-ff15-0101");
+    for bad in [
+        "2026-12-01T09:30--5:00",
+        "2026-12-01T09:30+-05:00",
+        "2026-12-01T09:30-05:0",
+        "2026-12-01T09:30-005:00",
+    ] {
+        let m = refusal(&c, json!({"filter": {"updated": {"gte": bad}}}));
+        assert!(m.contains("offset") && m.contains("-07:00"), "{bad}: {m}");
+    }
+    for good in [
+        "2026-12-01T09:30-07:00",
+        "2026-12-01T09:30+05:30",
+        "2026-12-01T09:30Z",
+        "2026-12-01T09:30-7",
+    ] {
+        find(&c, json!({"filter": {"updated": {"gte": good}}}));
+    }
+}
