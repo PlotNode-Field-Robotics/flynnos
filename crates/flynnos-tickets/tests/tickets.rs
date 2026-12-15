@@ -2170,3 +2170,36 @@ fn ft611_a_duplicates_link_after_the_close_in_the_same_plan_works() {
     );
     assert_eq!(codes(&r), ["illegal_state"], "{:?}", r.problems);
 }
+
+#[test]
+fn ft547_where_takes_a_list_of_ids() {
+    let t = boot();
+    let a = agent();
+    let ids: Vec<String> = (0..3)
+        .map(|n| t.create(&a, "task", json!({"subject": format!("scratch {n}")})))
+        .collect();
+    let keep = t.create(&a, "task", json!({"subject":"keep"}));
+    t.run(&a, json!([{"op":"close","where":{"ids":[ids[0], ids[1]]}}]));
+    assert!(t.item(&ids[0]).closed.is_some() && t.item(&ids[1]).closed.is_some());
+    assert!(t.item(&ids[2]).closed.is_none() && t.item(&keep).closed.is_none());
+    // an id the where does not pick is named, not skipped quietly
+    let r = t.refused(&a, json!([{"op":"close","where":{"ids":[ids[0], ids[2]]}}]));
+    assert_eq!(codes(&r), ["not_found"], "{:?}", r.problems);
+    assert!(r.problems[0].message.contains(&ids[0]), "{:?}", r.problems);
+    // ids with a filter on id is refused; an unknown key names ids
+    let r = t.refused(
+        &a,
+        json!([{"op":"close","where":{"ids":[ids[2]],"filter":{"id":ids[2]}}}]),
+    );
+    assert_eq!(codes(&r), ["invalid_argument"], "{:?}", r.problems);
+    let r = t.refused(&a, json!([{"op":"close","where":{"idz":[ids[2]]}}]));
+    assert!(
+        r.problems[0]
+            .fix
+            .as_deref()
+            .unwrap_or("")
+            .contains("ids, kinds"),
+        "{:?}",
+        r.problems
+    );
+}

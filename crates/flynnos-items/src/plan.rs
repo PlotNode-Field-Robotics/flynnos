@@ -942,6 +942,65 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// A `where` with its `ids` list (FT-547) turned into the filter
+    /// `id in [...]` it means, and the ids in their shown form. `ids` and a
+    /// filter on `id` together are refused.
+    fn where_ids(&mut self, w: &Value, path: &str) -> Option<(Value, Vec<String>)> {
+        let Some(list) = w.get("ids") else {
+            return Some((w.clone(), Vec::new()));
+        };
+        let Some(a) = list.as_array().filter(|a| !a.is_empty()) else {
+            self.bad(
+                &format!("{path}/ids"),
+                "ids must be a list of item ids, like [\"FT-12\",\"FT-13\"]",
+            );
+            return None;
+        };
+        let mut ids: Vec<String> = Vec::new();
+        let n0 = self.problems.len();
+        for (k, x) in a.iter().enumerate() {
+            match x.as_str().map(|t| parse_id(self.schema, t)) {
+                Some(Ok(n)) => {
+                    let shown = crate::ids::display(n);
+                    if !ids.contains(&shown) {
+                        ids.push(shown);
+                    }
+                }
+                Some(Err(m)) => self.bad(&format!("{path}/ids/{k}"), m),
+                None => self.bad(&format!("{path}/ids/{k}"), "an id is a string like FT-12"),
+            }
+        }
+        if ids.len() > MAX_TARGETS {
+            self.bad(
+                &format!("{path}/ids"),
+                format!("{} ids; at most {MAX_TARGETS} per op", ids.len()),
+            );
+        }
+        let mut out = w.as_object().cloned().unwrap_or_default();
+        out.remove("ids");
+        let mut filter = match out.remove("filter") {
+            None => serde_json::Map::new(),
+            Some(Value::Object(f)) => f,
+            Some(other) => {
+                // left for the where parse to refuse
+                out.insert("filter".into(), other);
+                return (self.problems.len() == n0).then_some((Value::Object(out), ids));
+            }
+        };
+        if filter.contains_key("id") {
+            self.bad(
+                &format!("{path}/filter/id"),
+                "give ids or a filter on id, not both",
+            );
+        }
+        if self.problems.len() > n0 {
+            return None;
+        }
+        filter.insert("id".into(), json!({"in": ids}));
+        out.insert("filter".into(), Value::Object(filter));
+        Some((Value::Object(out), ids))
+    }
+
     /// Expand `targets` or `where` into one op per item, each carrying the
     /// id and the version it was read at. The expanded ops are what a plan
     /// stores, so apply checks exactly those versions.
@@ -1018,10 +1077,18 @@ impl<'a> Parser<'a> {
             } else {
                 State::Open
             };
-            let w = match Where::parse(self.schema, &o["where"], &format!("{path}/where"), default)
-            {
+            let (wv, ids) = self.where_ids(&o["where"], &format!("{path}/where"))?;
+            let w = match Where::parse(self.schema, &wv, &format!("{path}/where"), default) {
                 Ok(w) => w,
-                Err(ps) => {
+                Err(mut ps) => {
+                    // `ids` was taken out before the parse: name it too
+                    for p in &mut ps {
+                        if p.fix.as_deref() == Some("allowed in where: kinds, state, filter, text")
+                        {
+                            p.fix =
+                                Some("allowed in where: ids, kinds, state, filter, text".into());
+                        }
+                    }
                     self.problems.extend(ps);
                     return None;
                 }
@@ -1047,6 +1114,26 @@ impl<'a> Parser<'a> {
                 return None;
             }
             let hits = w.select_in(self.schema, view, now);
+            // every id named must be picked: a known list never shrinks quietly
+            let missed: Vec<&String> = ids
+                .iter()
+                .filter(|k| !hits.iter().any(|(h, _)| crate::ids::display(*h) == **k))
+                .collect();
+            if !missed.is_empty() {
+                let list: Vec<&str> = missed.iter().map(|k| k.as_str()).collect();
+                self.problems.push(
+                    Problem::new(
+                        format!("{path}/where/ids"),
+                        "not_found",
+                        format!(
+                            "where does not pick {}: voided, missing, in another state or filtered out",
+                            list.join(", ")
+                        ),
+                    )
+                    .fix("check them with get; add \"state\":\"any\" or drop them from ids"),
+                );
+                return None;
+            }
             if hits.is_empty() {
                 self.problems.push(
                     Problem::new(
