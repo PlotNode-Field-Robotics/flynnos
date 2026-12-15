@@ -42,8 +42,7 @@ jobs:
       - name: Build the APK
         env:
           VERSION_CODE: ${{ github.run_number }}
-          API_CHECK_JAR: ${{ env.ANDROID_HOME }}/platforms/android-25/android.jar
-        run: apps/firetv/build.sh
+        run: API_CHECK_JAR="$ANDROID_HOME/platforms/android-25/android.jar" apps/firetv/build.sh
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
