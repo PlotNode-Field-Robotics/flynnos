@@ -703,8 +703,60 @@ where
                     false,
                 )
             }
+            Err(f) if f.code == "not_permitted" => {
+                self.release_refused(f, &[(n, "/token".to_owned())], &actor)
+            }
             Err(f) => self.failure(op, f, None, None),
         }
+    }
+
+    /// A release refused for its token (FT-594). One shape for one claim and
+    /// for many: each refusal is a problem with its path. When the caller
+    /// itself holds a claim named (same agent and session), legal_next is
+    /// what the holder can do: send the token again, get a lost token back
+    /// from the claim call, or let the lease run out; the owner is the last
+    /// resort, not the only one.
+    fn release_refused(&self, f: Failure, at: &[(u64, String)], caller: &Actor) -> CallToolResult {
+        let mut problems: Vec<Value> = f.problems.iter().map(|p| p.to_json()).collect();
+        if problems.is_empty() {
+            problems = at
+                .iter()
+                .map(|(_, path)| json!({"path": path, "code": f.code, "message": f.message}))
+                .collect();
+        }
+        // the claims the caller holds, with their items and seconds left
+        let mine: Vec<(String, Vec<String>, i64)> = self.store.read(|v, now| {
+            at.iter()
+                .filter_map(|(n, _)| v.claims.get(n))
+                .filter(|c| {
+                    !c.released
+                        && c.holder.agent == caller.agent
+                        && c.holder.session == caller.session
+                })
+                .map(|c| {
+                    let ids = c.items.keys().map(|i| id_str(self, v, *i)).collect();
+                    (
+                        format!("cl-{}", c.no),
+                        ids,
+                        ((c.expires_ms - now) / 1000).max(0),
+                    )
+                })
+                .collect()
+        });
+        let mut extra = json!({"problems": problems});
+        if let Some((cl, ids, left)) = mine.first() {
+            let mut held: Vec<&String> = mine.iter().map(|(c, _, _)| c).collect();
+            held.dedup();
+            extra["yours"] = json!(held);
+            extra["legal_next"] = json!([
+                {"tool": "release", "args": {"claim": cl, "token": "<the token claim returned>", "idempotency_key": "k-<8 to 128 characters, new for each call>"},
+                    "why": format!("you hold {cl}: send it again with the token your claim call returned")},
+                {"tool": "claim", "args": {"ids": ids, "idempotency_key": "<the key of your claim call>"},
+                    "why": format!("lost the token? your claim call sent again with the same ids, ttl_s and idempotency_key returns it while the lease is live and the server has not restarted; or let the lease run out ({left} s left)")},
+                {"owner_only": true, "why": "only if neither works: the owner can release it without the token"}
+            ]);
+        }
+        write_refused("release", code_of(f.code), f.message, extra, json!({}))
     }
 
     /// Many claims, one DISC batch, one key: all or nothing.
@@ -763,6 +815,14 @@ where
                     ),
                     false,
                 )
+            }
+            Err(f) if f.code == "not_permitted" => {
+                let at: Vec<(u64, String)> = ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| (*n, format!("/claims/{i}")))
+                    .collect();
+                self.release_refused(f, &at, actor)
             }
             Err(f) => self.failure(op, f, None, None),
         }

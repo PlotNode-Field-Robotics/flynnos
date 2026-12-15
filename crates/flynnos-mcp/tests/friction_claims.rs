@@ -195,3 +195,58 @@ fn your_own_lock_says_pass_your_claim() {
     assert!(sc["error"]["problems"][0].get("yours").is_none(), "{sc}");
     assert_eq!(sc["error"]["legal_next"][0]["tool"], "get", "{sc}");
 }
+
+/// FT-594: a release of your own claim with a wrong or missing token says
+/// how the holder fixes it itself, owner last; one problem shape for one
+/// claim and for many.
+#[test]
+fn a_bad_token_on_your_own_release_says_how_to_fix_it() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    let b = RecordingDoor::new(&core, agent("b"));
+    let id = item_at_v3(&a, "k-fc-0401");
+    let claim_args = json!({"ids":[id],"ttl_s":600,"idempotency_key":"k-fc-0402"});
+    let c = a.ok("claim", claim_args.clone());
+    let cl = c["data"]["claim"].as_str().unwrap().to_owned();
+    for (args, path) in [
+        (
+            json!({"claim":cl,"token":"deadbeef","idempotency_key":"k-fc-0403"}),
+            "/token",
+        ),
+        (json!({"claim":cl,"idempotency_key":"k-fc-0404"}), "/token"),
+        (
+            json!({"claims":[{"claim":cl,"token":""}],"idempotency_key":"k-fc-0405"}),
+            "/claims/0",
+        ),
+    ] {
+        let (sc, err) = a.call("release", args);
+        assert!(err, "{sc}");
+        assert_eq!(sc["error"]["code"], "not_permitted", "{sc}");
+        let p = &sc["error"]["problems"][0];
+        assert!(
+            p["path"].as_str().unwrap().starts_with(path),
+            "{path}: {sc}"
+        );
+        let next = sc["error"]["legal_next"].as_array().unwrap();
+        assert_eq!(next[0]["tool"], "release", "{sc}");
+        assert_eq!(next[0]["args"]["claim"], json!(cl), "{sc}");
+        assert_eq!(next[1]["tool"], "claim", "{sc}");
+        assert_eq!(next[1]["args"]["ids"], json!([id]), "{sc}");
+        assert_eq!(next.last().unwrap()["owner_only"], true, "{sc}");
+    }
+    // the advice works: the claim call again returns the token
+    let again = a.ok("claim", claim_args);
+    assert_eq!(again["data"]["token"], c["data"]["token"], "{again}");
+    // someone else's claim: only the owner can help
+    let (sc, err) = b.call(
+        "release",
+        json!({"claim":cl,"token":"deadbeef","idempotency_key":"k-fc-0406"}),
+    );
+    assert!(err);
+    assert!(sc["error"].get("yours").is_none(), "{sc}");
+    assert_eq!(sc["error"]["legal_next"][0]["owner_only"], true, "{sc}");
+    a.ok(
+        "release",
+        json!({"claim":cl,"token":c["data"]["token"],"idempotency_key":"k-fc-0407"}),
+    );
+}
