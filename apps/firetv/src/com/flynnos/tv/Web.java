@@ -97,7 +97,7 @@ final class Web {
      * kiosk mode (the {@code hass-kiosk-mode} event its frontend listens for,
      * which hides the sidebar) and, inside its {@code hui-root}, its header
      * with the view tabs hidden. {@code fit}: the view (or, on other sites,
-     * the body) scaled down, not laid out again, until it fits the screen's
+     * the body) scaled down, not laid out again, on black, until it fits the screen's
      * height. Other sites ignore what is Home Assistant's. It stops for good
      * once the page is hidden (when {@code watch}) or has left the origin it
      * was asked for.
@@ -116,7 +116,8 @@ final class Web {
             + "s.appendChild(st);}"
             + "if(fit){var v=(s&&s.querySelector('hui-view-container'))||document.body;"
             + "var h=v.offsetHeight,H=window.innerHeight,k=h>H?H/h:1;v.style.transformOrigin='top center';"
-            + "v.style.transform=k<1?'scale('+k+')':'';document.documentElement.style.overflow='hidden';}"
+            + "v.style.transform=k<1?'scale('+k+')':'';var de=document.documentElement;de.style.overflow='hidden';"
+            + "de.style.background='#000';if(document.body)document.body.style.background='#000';}"
             + "n++;}t=setInterval(tick,1500);tick();})";
 
     /** The file-URL switches are deprecated but still matter on Android 9 to 11. */
