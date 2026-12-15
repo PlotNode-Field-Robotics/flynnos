@@ -95,8 +95,8 @@ pub fn catalog() -> Vec<ToolDef> {
                 "budget":{"type":"integer","minimum":500,"maximum":50000},
                 "reconcile":{"type":"object","additionalProperties":false,"properties":{
                     "ack":{"type":"array","items":{"type":"string"}},
-                    "check":{"type":"array","items":{"type":"string"}},
-                    "wake":{"type":"string"}}}
+                    "check":{"type":"array","items":{"type":"string","description":"An id at the version you read, like \"FT-12@v:3\"."},"description":"Items to compare with what you read: stale, current, unknown (no such id) or invalid (wrong shape)."},
+                    "wake":{"type":"string","description":"The wake-contract version you hold, like \"wake-1\"."}}}
             }), vec![]),
             read_only: true, destructive: false, idempotent: true, write: false, always_load: true,
         },
