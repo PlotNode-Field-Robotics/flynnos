@@ -17,7 +17,8 @@ How it matches:
 
 - Every word must match. The last word also matches as a start from three letters (`inver` finds inverter). Singular and plural match.
 - Words in the title and tags count most, then file names, body, notes and claims, then text taken from files.
-- Filters: `tag:solar`, `area:solar.eg4`, `type:how-to`, `claim:tested`, `has:file`, `asset:AS-12`, `pinned:yes`. `-word` leaves out articles with that word. `CDX-12` finds that article.
+- Filters: `tag:solar`, `area:solar.eg4`, `type:how-to`, `claim:tested`, `has:file` (or `has:files`), `asset:AS-12`, `pinned:yes` or `pinned:no` (`true` and `false` work too). `-word` leaves out articles with that word. `CDX-12` finds that article.
+- A filter value it does not understand (`pinned:maybe`, `has:pdf`, an unknown claim mark) is left out and named under `ignored`; a `key:value` of no known key (`tga:solar`) is searched as words and named under `searched_as_words`. Either one adds `filters`, the list of filters it takes.
 - At most 12 words are used, in the first 300 characters.
 
 It is a word search built in memory. Search by meaning is not built. With nothing after the slash you get a usage line.

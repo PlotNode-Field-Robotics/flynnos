@@ -142,7 +142,8 @@ fn a_bad_filter_operator_is_reported_once() {
 }
 
 /// FT-353: the unknown-key error lists the fields of the queried kinds, or
-/// the ticket fields without a kind, not every model's.
+/// the ticket fields without a kind, not every model's (a key near none:
+/// a near one is named alone, FT-573).
 #[test]
 fn unknown_filter_key_lists_only_the_queried_fields() {
     let c = core();
@@ -153,7 +154,7 @@ fn unknown_filter_key_lists_only_the_queried_fields() {
             .as_str()
             .unwrap()
             .to_owned();
-        assert!(m.contains("unknown filter key nope"), "{sc}");
+        assert!(m.contains("unknown filter key qqqqqqq"), "{sc}");
         m.split("keys: ")
             .nth(1)
             .unwrap()
@@ -161,11 +162,11 @@ fn unknown_filter_key_lists_only_the_queried_fields() {
             .map(str::to_owned)
             .collect()
     };
-    let bug = keys_of(json!({"kinds":["bug"],"filter":{"nope":1}}));
+    let bug = keys_of(json!({"kinds":["bug"],"filter":{"qqqqqqq":1}}));
     assert!(bug.contains(&"severity".to_owned()), "{bug:?}");
     assert!(bug.contains(&"status".to_owned()), "{bug:?}");
     assert!(!bug.contains(&"vendor".to_owned()), "{bug:?}");
-    let any = keys_of(json!({"filter":{"nope":1}}));
+    let any = keys_of(json!({"filter":{"qqqqqqq":1}}));
     assert!(any.contains(&"vendor".to_owned()), "{any:?}");
     assert!(!any.contains(&"label".to_owned()), "{any:?}");
     assert!(any.len() > bug.len(), "{} vs {}", any.len(), bug.len());

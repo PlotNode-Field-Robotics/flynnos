@@ -13,7 +13,7 @@ Shows what changed in one article between two of its versions. Read it before yo
 
 Put the article and two version numbers after the name: `@codex/diff/CDX-3/2/4`. The answer is `id`, `from`, `to` and `changes`. Each change has `field` and either `diff`, for text, or `from` and `to`, for other values. A text `diff` is a line diff: `-` removed, `+` added, and two unchanged lines around each change. Two texts too large to compare line by line get a note saying so.
 
-An id that is not an article, or a version that does not exist (0 or past the current one), is listed under `not_found` by `get`. With nothing after the slash you get a usage line.
+An id that is not an article, or a missing or unknown version (0 or past the current one), answers with `error` (what is wrong; for a version, the versions the article has), `usage` and `known` (every Codex read) instead of a diff. With nothing after the slash you get a usage line.
 
 ## Example
 

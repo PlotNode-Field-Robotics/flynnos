@@ -7,6 +7,7 @@ use crate::core::{
 use crate::result::{error, read_ok};
 use crate::validate::ArgError;
 use flynnos_items::model::{Comment, ItemState, View};
+use flynnos_items::query::{LINK_KEYS, LinkWant};
 use rmcp::model::CallToolResult;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -38,6 +39,8 @@ const FIND_HINT: &str =
     "send cut or skipped queries again alone (cut ones with next_cursor), or raise max_bytes";
 const FIND_HINT_ONE: &str =
     "raise max_bytes, select fewer fields, lower limit, or go on with next_cursor";
+/// [`FIND_HINT_ONE`] for a cut query with no next page (FT-778).
+const FIND_HINT_ONE_LAST: &str = "raise max_bytes, select fewer fields or lower limit";
 /// How much of a comment's body the whole feed (`history` with `since` or
 /// nothing) shows; `history {id}` shows it in full (FT-580).
 const FEED_COMMENT_CHARS: usize = 300;
@@ -62,7 +65,12 @@ impl FindErr {
     fn to_value(&self) -> Value {
         let mut err = json!({"code": self.code, "message": self.message,
             "argument_errors": self.errs.iter().map(|a| json!({"argument": a.argument, "code": a.code, "message": a.message})).collect::<Vec<_>>()});
-        err["legal_next"] = json!(crate::result::legal_next_for("find", &[], &err));
+        err["legal_next"] = if self.code == "invalid_argument" {
+            // the argument errors say what to fix: not again here (FT-573)
+            json!([{"tool": "find", "why": "fix what argument_errors names and send the query again"}])
+        } else {
+            json!(crate::result::legal_next_for("find", &[], &err))
+        };
         json!({"error": err})
     }
 }
@@ -134,7 +142,7 @@ const WORK_CHILDREN: usize = 20;
 
 /// Cap an item's children in the work view at [`WORK_CHILDREN`], open
 /// ones first, with the total and the find that lists them all (FT-630).
-fn cap_children(j: &mut Value, id: &str) {
+fn cap_children(j: &mut Value, id: &str, kinds: &[&str]) {
     let Some(kids) = j["children"].as_array_mut() else {
         return;
     };
@@ -147,7 +155,9 @@ fn cap_children(j: &mut Value, id: &str) {
     kids.truncate(WORK_CHILDREN);
     j["children_total"] = json!(total);
     j["children_more"] = json!({"tool": "find",
-        "arguments": {"queries": [{"filter": {"parent": id}, "state": "any"}]},
+        // the children's kinds, so a child of a kind find leaves out by
+        // default is listed too (FT-778)
+        "arguments": {"queries": [{"filter": {"parent": id}, "state": "any", "kinds": kinds}]},
         "why": format!("the work view lists {WORK_CHILDREN} of {total} children, open first")});
 }
 
@@ -209,6 +219,7 @@ fn fit_item(j: &mut Value, room: usize) -> bool {
             break;
         };
         let excess = (size + NOTE).saturating_sub(room);
+        let j_total = j["children_total"].as_u64();
         let mut node = &mut *j;
         for s in &path {
             node = &mut node[*s];
@@ -224,6 +235,12 @@ fn fit_item(j: &mut Value, room: usize) -> bool {
             {
                 excess -= (size_of(&x) + 1) as isize;
             }
+            // the children list was capped before: its total is the real
+            // count, as children_total says (FT-778)
+            let total = match (path.is_empty() && name == "children", j_total) {
+                (true, Some(t)) => t,
+                _ => total as u64,
+            };
             json!({"shown": list.len(), "total": total})
         } else {
             let Some(t) = node[&name].as_str() else {
@@ -331,6 +348,7 @@ where
     /// kind when no kind is given. Used for the "keys:" hint of an error.
     fn scoped_filter_keys(&self, kinds: Option<&[String]>) -> Vec<String> {
         let mut k: Vec<String> = PSEUDO.iter().map(|s| (*s).to_owned()).collect();
+        k.extend(LINK_KEYS.iter().map(|s| (*s).to_owned()));
         k.extend(self.store.schema().computed_fields());
         let schema = self.store.schema();
         for kind in schema.kinds() {
@@ -408,6 +426,7 @@ where
 
     fn known_filter_keys(&self) -> Vec<String> {
         let mut k: Vec<String> = PSEUDO.iter().map(|s| (*s).to_owned()).collect();
+        k.extend(LINK_KEYS.iter().map(|s| (*s).to_owned()));
         k.extend(self.store.schema().computed_fields());
         for kind in self.store.schema().kinds() {
             for f in &kind.fields {
@@ -553,7 +572,12 @@ where
         if any_cut {
             o["truncated"] = json!(true);
             // one query cannot be sent again alone: say what helps (FT-575)
-            let hint = if n == 1 { FIND_HINT_ONE } else { FIND_HINT };
+            // ... and never points at a next_cursor there is not (FT-778)
+            let hint = match results.first() {
+                _ if n > 1 => FIND_HINT,
+                Some(r) if r.get("next_cursor").is_some() => FIND_HINT_ONE,
+                _ => FIND_HINT_ONE_LAST,
+            };
             o["narrow"] = json!({"argument": "max_bytes", "hint": hint});
         }
         if cost {
@@ -661,6 +685,9 @@ where
         }
         let known = self.known_filter_keys();
         let scoped = self.scoped_filter_keys(kinds.as_deref());
+        let link_table = self.store.schema().link_table();
+        let link_types = link_table.names();
+        let mut links: Vec<LinkWant> = Vec::new();
         for k in filter.keys() {
             if self.is_sensitive_name(k) {
                 return Err(FindErr::new(
@@ -672,19 +699,39 @@ where
                     )],
                 ));
             }
+            if LINK_KEYS.contains(&k.as_str()) {
+                match LinkWant::parse(k, &filter[k], &link_types) {
+                    Ok(l) => links.push(l),
+                    Err(m) => errs.push(aerr(&format!("/filter/{k}"), m)),
+                }
+                continue;
+            }
             if !known.contains(k) {
-                errs.push(aerr(
-                    &format!("/filter/{k}"),
-                    format!("unknown filter key {k}; keys: {}", scoped.join(", ")),
-                ));
+                // a link type is a link filter (FT-646); a near name is
+                // named alone, without the whole key list (FT-573)
+                let msg = if link_types.contains(&k.as_str()) {
+                    format!(
+                        "unknown filter key {k}; {k} is a link type: filter {{\"link\":{{\"type\":\"{k}\"}}}} (links out) or {{\"linked_from\":{{\"type\":\"{k}\"}}}} (links in)"
+                    )
+                } else if let Some(n) = near_field(k, &scoped).or_else(|| near_field(k, &known)) {
+                    format!("unknown filter key {k}; did you mean {n}?")
+                } else {
+                    format!("unknown filter key {k}; keys: {}", scoped.join(", "))
+                };
+                errs.push(aerr(&format!("/filter/{k}"), msg));
             }
         }
         if errs.is_empty() {
             // a value that cannot match its field's type is refused (FT-645)
+            let fields: Map<String, Value> = filter
+                .iter()
+                .filter(|(k, _)| !LINK_KEYS.contains(&k.as_str()))
+                .map(|(k, w)| (k.clone(), w.clone()))
+                .collect();
             for p in flynnos_items::query::check_values(
                 &**self.store.schema(),
                 kinds.as_deref(),
-                &filter,
+                &fields,
                 "",
             ) {
                 let msg = match &p.fix {
@@ -758,13 +805,17 @@ where
                 if kinds.as_ref().is_some_and(|k| !k.contains(&it.kind)) {
                     continue;
                 }
-                let mut ok = true;
+                // links out, links in, a pull request (FT-646, FT-661)
+                let mut ok = links.iter().all(|l| l.holds(v, it.id));
                 let c = if needs_computed {
                     schema.computed(v, it, now)
                 } else {
                     Map::new()
                 };
                 for (k, w) in &filter {
+                    if LINK_KEYS.contains(&k.as_str()) {
+                        continue;
+                    }
                     // a name one plugin computes may be a stored field of
                     // another kind (a stage's waiting_on, a ticket's): FT-560
                     let have = if PSEUDO.contains(&k.as_str()) {
@@ -888,7 +939,12 @@ where
                     None => self.store.schema().summary_fields_of(&it.kind),
                 };
                 for f in names {
-                    let val = if PSEUDO.contains(&f.as_str()) {
+                    let val = if f == "updated" || f == "created" {
+                        // a time a reader can read and send back as a filter,
+                        // as every other tool gives it (FT-605)
+                        let t = if f == "updated" { it.updated.t } else { it.created.t };
+                        json!(self.local(t))
+                    } else if PSEUDO.contains(&f.as_str()) {
                         self.pseudo(v, it, &f, now)
                     } else if computed_names.contains(&f) && schema.computes(&it.kind, &f) {
                         comp.get(&it.id)
@@ -1151,7 +1207,18 @@ where
                             j["prov"] = json!(self.item_prov(v, it));
                             let label = id_str(self, v, *id);
                             if view == "work" {
-                                cap_children(&mut j, &label);
+                                // the kinds its children are, so the find
+                                // that lists them misses none (FT-778)
+                                let kinds: std::collections::BTreeSet<&str> = v
+                                    .children
+                                    .get(&it.id)
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(|c| v.items.get(c))
+                                    .filter(|c| !c.voided)
+                                    .map(|c| c.kind.as_str())
+                                    .collect();
+                                cap_children(&mut j, &label, &kinds.into_iter().collect::<Vec<_>>());
                             }
                             // computed names asked for by fields come back in
                             // the summary view too, as in work (FT-590)
@@ -1657,7 +1724,8 @@ fn zoned_ms(
 }
 
 /// One `updated` or `created` bound as ms: a number (ms since 1970 UTC), a home-zone date
-/// (`2026-12-01`, the whole day) or a home-zone `2026-12-01T09:30[:00]`.
+/// (`2026-12-01`, the whole day), a home-zone `2026-12-01T09:30[:00]`, or a
+/// time with its offset as find rows give it (`2026-12-01T09:30:00.250-07:00`).
 /// `end` makes a bare date mean the last ms of that day (for lte and gt).
 fn time_ms(
     key: &str,
@@ -1667,7 +1735,7 @@ fn time_ms(
 ) -> Result<Value, String> {
     let bad = || {
         format!(
-            "{key} takes ms since 1970 or a date like 2026-12-01 (home zone {}), got {w}",
+            "{key} takes ms since 1970, a date like 2026-12-01 or a time like 2026-12-01T09:30-07:00 (home zone {}), got {w}",
             zone.name()
         )
     };
@@ -1705,15 +1773,55 @@ fn time_ms(
             }
         }
         Some(t) => {
+            // an offset (`Z`, `-07:00`) as find rows and t_local give it
+            // (FT-605); without one the time is the home zone's
+            let (t, off) = match t.find(['Z', 'z', '+', '-']) {
+                Some(i) => (&t[..i], Some(&t[i..])),
+                None => (t, None),
+            };
+            let off_min = match off {
+                None => None,
+                Some("Z" | "z") => Some(0),
+                Some(o) => {
+                    let sign = if o.starts_with('-') { -1 } else { 1 };
+                    let (oh, om) = o[1..].split_once(':').unwrap_or((&o[1..], "0"));
+                    match (num(oh), num(om)) {
+                        (Some(h), Some(mi)) if h <= 18 && mi <= 59 => Some(sign * (h * 60 + mi)),
+                        _ => return Err(bad()),
+                    }
+                }
+            };
             let mut tp = t.split(':');
             let (Some(h), Some(mi)) = (tp.next().and_then(num), tp.next().and_then(num)) else {
                 return Err(bad());
             };
-            let sec = tp.next().map_or(Some(0), num).ok_or_else(bad)?;
-            if h > 23 || mi > 59 || sec > 59 {
+            // seconds may carry a fraction: milliseconds
+            let (sec, frac) = match tp.next() {
+                None => (Some(0), 0),
+                Some(x) => match x.split_once('.') {
+                    None => (num(x), 0),
+                    Some((s, f))
+                        if !f.is_empty()
+                            && f.len() <= 9
+                            && f.bytes().all(|b| b.is_ascii_digit()) =>
+                    {
+                        let ms = format!("{f:0<3}")[..3].parse::<i64>().unwrap_or(0);
+                        (num(s), ms)
+                    }
+                    Some(_) => return Err(bad()),
+                },
+            };
+            let sec = sec.ok_or_else(bad)?;
+            if tp.next().is_some() || h > 23 || mi > 59 || sec > 59 {
                 return Err(bad());
             }
-            zoned_ms(zone, (y, m, d), (h, mi, sec))
+            let base = match off_min {
+                Some(o) => {
+                    (days_from_civil(y, m, d) * 86_400 + h * 3600 + mi * 60 + sec - o * 60) * 1000
+                }
+                None => zoned_ms(zone, (y, m, d), (h, mi, sec)),
+            };
+            base + frac
         }
     };
     Ok(json!(ms))
@@ -1760,22 +1868,6 @@ fn norm_time(key: &str, f: &Value, zone: &flynnos_platform::HomeZone) -> Result<
     Ok(Value::Object(o))
 }
 
-/// Edit distance, capped use only for short field names.
-fn edit_distance(a: &str, b: &str) -> usize {
-    let b: Vec<char> = b.chars().collect();
-    let mut row: Vec<usize> = (0..=b.len()).collect();
-    for (i, ca) in a.chars().enumerate() {
-        let mut prev = row[0];
-        row[0] = i + 1;
-        for (j, cb) in b.iter().enumerate() {
-            let cur = row[j + 1];
-            row[j + 1] = (prev + usize::from(ca != *cb)).min(row[j] + 1).min(cur + 1);
-            prev = cur;
-        }
-    }
-    row[b.len()]
-}
-
 /// The field name closest to an unknown one: a common alias first, then a
 /// name within two edits.
 fn near_field(bad: &str, known: &[String]) -> Option<String> {
@@ -1799,7 +1891,7 @@ fn near_field(bad: &str, known: &[String]) -> Option<String> {
     // its alias, before a far edit-distance guess (FT-571)
     for (a, to) in ALIASES {
         if low.chars().count() >= 4
-            && edit_distance(&low, a) <= 2
+            && flynnos_items::query::edit_distance(&low, a) <= 2
             && !known.iter().any(|k| k == a)
             && let Some(t) = to.iter().find(|t| known.iter().any(|k| k == *t))
         {
@@ -1808,7 +1900,12 @@ fn near_field(bad: &str, known: &[String]) -> Option<String> {
     }
     known
         .iter()
-        .map(|k| (edit_distance(&low, &k.to_lowercase()), k))
+        .map(|k| {
+            (
+                flynnos_items::query::edit_distance(&low, &k.to_lowercase()),
+                k,
+            )
+        })
         .filter(|(d, _)| *d <= 2 && *d < low.chars().count().max(3))
         .min_by_key(|(d, k)| (*d, (*k).clone()))
         .map(|(_, k)| k.clone())

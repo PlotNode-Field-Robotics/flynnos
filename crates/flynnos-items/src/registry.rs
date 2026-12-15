@@ -323,13 +323,33 @@ impl Schema for Registry {
                 .plugins
                 .iter()
                 .filter_map(|p| p.registry(view, now, name));
-            let mut base = answers.next()?;
+            let mut base = answers
+                .next()
+                .unwrap_or_else(|| serde_json::json!({"kinds": []}));
             for more in answers {
                 let rows = more.get("kinds").and_then(|k| k.as_array()).cloned();
                 if let (Some(rows), Some(mine)) =
                     (rows, base.get_mut("kinds").and_then(|k| k.as_array_mut()))
                 {
                     mine.extend(rows);
+                }
+            }
+            // a kind no plugin wrote a row for (an asset, a stage, an
+            // article) gets one from its spec, so every kind find takes is
+            // here (FT-627)
+            if let Some(mine) = base.get_mut("kinds").and_then(|k| k.as_array_mut()) {
+                let mut have: Vec<String> = mine
+                    .iter()
+                    .filter_map(|r| r.get("kind").and_then(|k| k.as_str()))
+                    .map(str::to_owned)
+                    .collect();
+                for p in &self.plugins {
+                    for k in p.kinds() {
+                        if !have.contains(&k.name) {
+                            have.push(k.name.clone());
+                            mine.push(spec_row(p.name(), k));
+                        }
+                    }
                 }
             }
             return Some(base);
@@ -365,4 +385,23 @@ impl Schema for Registry {
             .collect::<Vec<_>>()
             .join(" ")
     }
+}
+
+/// The `@kinds` row of a kind from its spec alone: its model, id prefix,
+/// fields (`*` = required), statuses and the kinds it may sit under.
+fn spec_row(model: &str, k: &KindSpec) -> serde_json::Value {
+    use crate::schema::FieldType;
+    let mut row = serde_json::json!({
+        "kind": k.name,
+        "prefix": k.prefix,
+        "model": model,
+        "fields": k.fields.iter().map(|f| if f.required { format!("{}*", f.name) } else { f.name.clone() }).collect::<Vec<_>>(),
+    });
+    if let Some(FieldType::Enum(v)) = k.field("status").map(|f| &f.ty) {
+        row["statuses"] = serde_json::json!(v);
+    }
+    if !k.parent_kinds.is_empty() {
+        row["parents"] = serde_json::json!(k.parent_kinds);
+    }
+    row
 }

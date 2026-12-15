@@ -557,11 +557,63 @@ fn registry_names_answer_or_say_how() {
     for n in ["@codex/related", "@codex/versions", "@codex/diff"] {
         assert!(t.reg(n)["usage"].is_string(), "{n}");
     }
+    // a read that names no article, or no such read, says what is wrong
+    // instead of "none of those items exist" (FT-608)
+    let e = t.reg("@codex/versions/CDX-99");
+    assert_eq!(e["error"], json!("CDX-99 is not an article"), "{e}");
+    assert!(e["known"].as_str().unwrap().contains("@codex/diff"), "{e}");
+    assert!(
+        t.reg("@codex/related/nope")["error"]
+            .as_str()
+            .unwrap()
+            .contains("not an article id")
+    );
+    let id = t.article(json!({"title":"a"}));
+    for bad in [
+        format!("@codex/diff/{id}"),
+        format!("@codex/diff/{id}/1/99"),
+    ] {
+        let e = t.reg(&bad);
+        assert!(
+            e["error"].as_str().unwrap().contains("has versions 1 to"),
+            "{bad}: {e}"
+        );
+    }
+    let e = t.reg("@codex/bogus");
+    assert_eq!(e["error"], json!("@codex/bogus is not a Codex read"), "{e}");
     let schema = t.tron.reader().schema().clone();
     assert!(
         t.tron
             .reader()
-            .read(|v, now| schema.registry(v, now, "@codex/versions/CDX-99"))
+            .read(|v, now| schema.registry(v, now, "@codexes"))
             .is_none()
     );
+}
+
+/// FT-607: pinned takes yes/no/true/false, has takes file or files, and a
+/// filter not understood is named in the answer.
+#[test]
+fn search_filters_are_checked() {
+    let t = boot();
+    t.article(json!({"title":"solar wiring guide"}));
+    assert_eq!(t.reg("@codex/search/pinned:false")["count"], 1);
+    assert_eq!(t.reg("@codex/search/pinned:no")["count"], 1);
+    assert_eq!(t.reg("@codex/search/pinned:yes")["count"], 0);
+    assert_eq!(t.reg("@codex/search/pinned:true")["count"], 0);
+    let r = t.reg("@codex/search/has:files");
+    assert_eq!(r["count"], 0, "{r}");
+    assert!(r.get("ignored").is_none(), "{r}");
+    let r = t.reg("@codex/search/has:pdf pinned:maybe claim:sure");
+    assert_eq!(
+        r["ignored"],
+        json!(["has:pdf", "pinned:maybe", "claim:sure"]),
+        "{r}"
+    );
+    assert!(
+        r["filters"].as_str().unwrap().contains("pinned:yes|no"),
+        "{r}"
+    );
+    let r = t.reg("@codex/search/tga:solar");
+    assert_eq!(r["searched_as_words"], json!(["tga:solar"]), "{r}");
+    assert_eq!(r["count"], 1, "{r}");
 }

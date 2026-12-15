@@ -22,6 +22,8 @@ The list of every kind of record, with the fields each takes and, for tickets, t
 - `append_only`: true when records of the kind are only added;
 - `use`, on `status_update` only: when to write one.
 
+Every other kind (an asset, place, reading, article, project, stage, step or category) has a row made from its spec: `kind`, `prefix`, `model` (the part of the store it belongs to), `fields` (a trailing `*` marks a required one), `statuses` when it has a status field, and `parents`, the kinds it may sit under.
+
 Only Flynn writes a `mark`; its row is there so an agent can read them.
 
 ## Example
