@@ -166,10 +166,77 @@ fn a_no_op_tag_says_no_change() {
     );
     assert_eq!(r["mws"]["outcome"], "no_change", "{r}");
     assert!(r["data"].get("undo").is_none(), "{r}");
-    assert!(
-        r["mws"]["read_with"]["arguments"]["ids"]
-            .as_array()
-            .is_none_or(|a| !a.is_empty()),
-        "{r}"
+    // nothing was written, so there is nothing to read
+    assert!(r["mws"].get("read_with").is_none(), "{r}");
+    assert_eq!(r["data"]["ledger"]["records"], 2, "{r}");
+}
+
+/// FT-597 with a replay: the same key answers `no_change` again.
+#[test]
+fn a_no_change_replay_still_says_no_change() {
+    let core = core_of(rich_schema());
+    let d = RecordingDoor::new(&core, agent("a"));
+    let id = task(&d, "tagged", "k-rp-0501");
+    d.ok(
+        "apply",
+        json!({"ops":[{"op":"tag","id":id,"tags":["x"]}],"idempotency_key":"k-rp-0502"}),
     );
+    let args = json!({"ops":[{"op":"tag","id":id,"tags":["x"]}],"idempotency_key":"k-rp-0503"});
+    let first = d.ok("apply", args.clone());
+    let again = d.ok("apply", args);
+    assert_eq!(first["mws"]["outcome"], "no_change", "{first}");
+    assert_eq!(again["mws"]["replayed"], true, "{again}");
+    assert_eq!(again["mws"]["outcome"], "no_change", "{again}");
+    assert!(again["mws"].get("read_with").is_none(), "{again}");
+    assert!(again["data"].get("links").is_none(), "{again}");
+}
+
+/// FT-602 with a replay: the same key answers the link, its ends and
+/// `/links` as the first call did.
+#[test]
+fn a_link_replay_names_the_link_and_its_ends() {
+    let core = core_of(rich_schema());
+    let d = RecordingDoor::new(&core, agent("a"));
+    let a = task(&d, "from end", "k-rp-0601");
+    let b = task(&d, "to end", "k-rp-0602");
+    let p = d.ok(
+        "plan",
+        json!({"ops":[{"op":"link","from":a,"type":"blocks","to":b}]}),
+    );
+    let args = json!({"plan_id": p["plan_id"], "idempotency_key": "k-rp-0603"});
+    let first = d.ok("apply", args.clone());
+    let again = d.ok("apply", args);
+    assert_eq!(again["mws"]["replayed"], true, "{again}");
+    assert_eq!(again["mws"]["outcome"], "applied", "{again}");
+    for k in ["object", "changed", "read_with"] {
+        assert_eq!(again["mws"][k], first["mws"][k], "{k}: {again}");
+    }
+    assert_eq!(again["data"]["links"], first["data"]["links"], "{again}");
+    assert_eq!(again["mws"]["read_with"]["arguments"]["ids"], json!([a, b]));
+}
+
+/// FT-584: a journal entry with no stored handles (a plan that named none,
+/// as every entry written before this change) replays `created_ids` and
+/// no `created` map.
+#[test]
+fn a_replay_without_stored_handles_gives_ids_only() {
+    let core = core_of(rich_schema());
+    let d = RecordingDoor::new(&core, agent("a"));
+    let p = d.ok(
+        "plan",
+        json!({"ops":[
+            {"op":"create","kind":"task","fields":{"title":"one","status":"todo"}},
+            {"op":"create","kind":"task","fields":{"title":"two","status":"todo"}}
+        ]}),
+    );
+    let args = json!({"plan_id": p["plan_id"], "idempotency_key": "k-rp-0701"});
+    let first = d.ok("apply", args.clone());
+    let again = d.ok("apply", args);
+    assert_eq!(again["mws"]["replayed"], true, "{again}");
+    assert!(again["data"].get("created").is_none(), "{again}");
+    assert_eq!(
+        again["data"]["created_ids"], first["data"]["created_ids"],
+        "{again}"
+    );
+    assert_eq!(again["data"]["created_ids"].as_array().unwrap().len(), 2);
 }

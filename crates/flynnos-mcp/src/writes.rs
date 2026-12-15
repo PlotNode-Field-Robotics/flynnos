@@ -912,6 +912,15 @@ where
             if let Some((label, _)) = &one_comment {
                 read_ids = vec![label.clone()];
             }
+            // an apply: its links and outcome, as the first answer gave them
+            let (linked, nothing) = match j.filter(|_| op == "apply") {
+                Some(j) => {
+                    let linked = links_in(v, j.first_seq, j.count);
+                    let nothing = changed_nothing(j.count, j.touched.is_empty(), linked.is_empty(), created_ids.is_empty());
+                    (linked, nothing)
+                }
+                None => (Vec::new(), false),
+            };
             let live_claim = v.claims.values().any(|c| c.rc == rc && c.live(now));
             let claim = v.claims.values().find(|c| c.rc == rc).map(|c| format!("cl-{}", c.no)).or_else(|| j.and_then(|j| j.blob.get("claim")).and_then(Value::as_u64).map(|n| format!("cl-{n}")));
             let object = match (&one_comment, &claim) {
@@ -919,14 +928,15 @@ where
                 (None, Some(c)) => json!({"type": "claim", "id": c}),
                 (None, None) => Value::Null,
             };
-            let mut mws = json!({"shape": "write-result/0.2", "outcome": "applied", "repeat": "same_key", "operation": op, "replayed": true, "items": items,
+            let mut mws = json!({"shape": "write-result/0.2", "outcome": if nothing { "no_change" } else { "applied" }, "repeat": "same_key", "operation": op, "replayed": true, "items": items,
                 "object": object});
             if one_comment.is_some() {
                 mws["changed"] = json!(["/comments"]);
             }
-            if !read_ids.is_empty() {
-                mws["read_with"] = json!({"tool": "get", "arguments": {"ids": read_ids, "view": "work"}});
+            if op == "apply" {
+                read_ids = items.iter().filter_map(|i| i["id"].as_str().map(str::to_owned)).collect();
             }
+            link_answer(&mut mws, read_ids, &linked);
             let mut data = json!({"ledger": ledger, "receipt": receipt, "note": "this call applied nothing; the answer describes the first call with this key."});
             // claim fields only where a claim was written (FT-593)
             if let Some(c) = &claim {
@@ -940,6 +950,9 @@ where
             }
             if !created_ids.is_empty() {
                 data["created_ids"] = json!(created_ids);
+            }
+            if !linked.is_empty() {
+                data["links"] = json!(linked.iter().map(|l| l.label.as_str()).collect::<Vec<_>>());
             }
             let data = {
                 let mut d = data;
@@ -1429,35 +1442,29 @@ where
                 // the link records it added or removed (a link or attach
                 // moves no item's version, FT-602): `LK-n`, the item ends,
                 // and the words for the answer
-                let linked = self.store.read(|v, _| links_written(v, &c));
+                let linked = self.store.read(|v, _| {
+                    c.links
+                        .iter()
+                        .filter_map(|s| flynnos_items::ids::split_id(*s))
+                        .filter_map(|(_, n)| v.links.get(n))
+                        .map(|r| link_written(r, c.first_seq, c.count))
+                        .collect::<Vec<_>>()
+                });
                 // every op was a no-op (a tag already there): the batch holds
                 // only its journal record, which binds the key (FT-597)
-                let nothing = c.touched.is_empty() && linked.is_empty() && ids_created.is_empty();
+                let nothing = changed_nothing(
+                    c.count,
+                    c.touched.is_empty(),
+                    linked.is_empty(),
+                    ids_created.is_empty(),
+                );
                 // offer undo only where it can work: a receipt that created,
                 // moved, voided or re-kinded an item is refused by undo
                 let undo_hint = (!nothing && self.store.read(|v, _| receipt_undoable(v, &c)))
                     .then(|| json!({"op": "undo", "receipt": format!("rc-{}", c.no), "within_s": flynnos_tron::UNDO_WINDOW_MS / 1000}));
-                let mut read_ids = labels;
-                for l in &linked {
-                    for e in &l.ends {
-                        if !read_ids.contains(e) {
-                            read_ids.push(e.clone());
-                        }
-                    }
-                }
                 let mut mws = json!({"shape": "write-result/0.2", "outcome": if nothing { "no_change" } else { "applied" }, "repeat": "same_key", "operation": "apply", "items": items,
                     "applied_count": done.ops, "version_argument": "expected_version"});
-                // never a read of no ids
-                if !read_ids.is_empty() {
-                    mws["read_with"] =
-                        json!({"tool": "get", "arguments": {"ids": read_ids, "view": "work"}});
-                }
-                if items.is_empty() && !linked.is_empty() {
-                    mws["changed"] = json!(["/links"]);
-                    if let [one] = &linked[..] {
-                        mws["object"] = json!({"type": "link", "id": one.label});
-                    }
-                }
+                link_answer(&mut mws, labels, &linked);
                 if items.len() == 1 {
                     mws["object"] = json!({"type": "item", "id": items[0]["id"], "version": items[0]["version"]});
                     mws["changed"] = json!(self.store.read(|v, _| {
@@ -1749,28 +1756,77 @@ struct LinkWritten {
     words: String,
 }
 
-/// The link records `c` added or removed, in order (FT-602).
-fn links_written(v: &flynnos_items::model::View, c: &Committed) -> Vec<LinkWritten> {
-    c.links
-        .iter()
-        .filter_map(|s| {
-            let (_, n) = flynnos_items::ids::split_id(*s)?;
-            let r = v.links.get(n)?;
-            let label = format!("LK-{n}");
-            let gone = r.removed.as_ref().is_some_and(|x| x.seq >= c.first_seq);
-            let ends = [&r.from, &r.to]
-                .into_iter()
-                .filter(|e| matches!(e, flynnos_links::Ref::Item { .. }))
-                .map(ToString::to_string)
-                .collect();
-            let words = format!(
-                "{} {} -> {} ({label})",
-                if gone { "unlinked" } else { "linked" },
-                r.from,
-                r.to
-            );
-            Some(LinkWritten { label, ends, words })
+/// Records in a batch that wrote nothing but itself: its journal record and
+/// its seal (`Store::commit` counts `drafts + 2`).
+const BARE_BATCH: u32 = 2;
+
+/// True only when a batch provably changed nothing (FT-597): no record past
+/// its journal record and seal, so a plugin op, a comment or any other write
+/// that adds a record can never read as `no_change`.
+fn changed_nothing(count: u32, no_items: bool, no_links: bool, no_created: bool) -> bool {
+    count <= BARE_BATCH && no_items && no_links && no_created
+}
+
+/// The answer's read and link fields: a read of the items and the links'
+/// item ends (never a read of no ids), and for a write that moved no item
+/// but links, `changed: /links` and the link as the object (FT-602).
+fn link_answer(mws: &mut Value, mut read_ids: Vec<String>, linked: &[LinkWritten]) {
+    let items_empty = mws["items"].as_array().is_none_or(Vec::is_empty);
+    for l in linked {
+        for e in &l.ends {
+            if !read_ids.contains(e) {
+                read_ids.push(e.clone());
+            }
+        }
+    }
+    if !read_ids.is_empty() {
+        mws["read_with"] = json!({"tool": "get", "arguments": {"ids": read_ids, "view": "work"}});
+    }
+    if items_empty && !linked.is_empty() {
+        mws["changed"] = json!(["/links"]);
+        if let [one] = linked {
+            mws["object"] = json!({"type": "link", "id": one.label});
+        }
+    }
+}
+
+/// One link record as a batch that starts at `first` and holds `count`
+/// records wrote it: added, or removed when its removal is in the batch.
+fn link_written(r: &flynnos_links::LinkRecord, first: u64, count: u32) -> LinkWritten {
+    let label = format!("LK-{}", r.no);
+    let inside = |seq: u64| seq >= first && seq < first + u64::from(count);
+    let gone = r.removed.as_ref().is_some_and(|x| inside(x.seq));
+    let ends = [&r.from, &r.to]
+        .into_iter()
+        .filter(|e| matches!(e, flynnos_links::Ref::Item { .. }))
+        .map(ToString::to_string)
+        .collect();
+    let words = format!(
+        "{} {} -> {} ({label})",
+        if gone { "unlinked" } else { "linked" },
+        r.from,
+        r.to
+    );
+    LinkWritten { label, ends, words }
+}
+
+/// The link records a batch added or removed, in ledger order: a replay
+/// has no `Committed`, so they are found by the batch's seq range.
+fn links_in(v: &flynnos_items::model::View, first: u64, count: u32) -> Vec<LinkWritten> {
+    let end = first + u64::from(count);
+    let mut hit: Vec<(u64, &flynnos_links::LinkRecord)> = v
+        .links
+        .records()
+        .filter_map(|r| {
+            let seqs = std::iter::once(r.seq).chain(r.removed.as_ref().map(|x| x.seq));
+            seqs.filter(|s| *s >= first && *s < end)
+                .min()
+                .map(|s| (s, r))
         })
+        .collect();
+    hit.sort_by_key(|(s, _)| *s);
+    hit.into_iter()
+        .map(|(_, r)| link_written(r, first, count))
         .collect()
 }
 
