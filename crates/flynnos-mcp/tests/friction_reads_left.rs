@@ -42,6 +42,15 @@ fn cap(d: &RecordingDoor<'_>, subject: &str, key: &str) -> String {
     ))
 }
 
+fn set_body(d: &RecordingDoor<'_>, id: &str, body: &str, key: &str) {
+    let g = d.ok("get", json!({"ids": [id]}));
+    let v = g["items"][0]["v"].clone();
+    d.ok(
+        "apply",
+        json!({"ops":[{"op":"update","id":id,"expected_version":v,"set":{"body":body}}],"idempotency_key":key}),
+    );
+}
+
 fn len(v: &Value) -> usize {
     v.to_string().len()
 }
@@ -195,14 +204,8 @@ fn a_long_body_is_cut_rather_than_the_item_left_out() {
     let a = cap(&d, "first", "k-rl-0556a");
     let b = cap(&d, "second", "k-rl-0556b");
     let long = "a fairly long line of synthetic text. ".repeat(100);
-    for (id, k) in [(&a, "k-rl-0556c"), (&b, "k-rl-0556d")] {
-        let g = d.ok("get", json!({"ids": [id]}));
-        let v = g["items"][0]["v"].clone();
-        d.ok(
-            "apply",
-            json!({"ops":[{"op":"update","id":id,"expected_version":v,"set":{"body":long}}],"idempotency_key":k}),
-        );
-    }
+    set_body(&d, &a, &long, "k-rl-0556c");
+    set_body(&d, &b, &long, "k-rl-0556d");
     let r = d.ok(
         "get",
         json!({"ids": [a, b], "view": "full", "max_bytes": 3000}),
@@ -219,4 +222,35 @@ fn a_long_body_is_cut_rather_than_the_item_left_out() {
     }
     assert_eq!(r["partial_ids"], json!([a, b]));
     assert_eq!(r["omitted_ids"], json!([]));
+}
+
+/// FT-575: a small answer fits the smallest budget; when a row does not
+/// fit, the query still sends its counts, and one query's hint does not
+/// say to send it again alone.
+#[test]
+fn the_smallest_budget_answers_a_small_find() {
+    let c = core();
+    let d = RecordingDoor::new(&c, agent("desk"));
+    cap(&d, "tiny", "k-rl-0575a");
+    let q = json!({"queries": [{"limit": 1, "state": "any"}]});
+    let whole = d.ok("find", q.clone());
+    assert!(len(&whole) < 500, "{} bytes", len(&whole));
+    let mut small = q.clone();
+    small["max_bytes"] = json!(500);
+    let r = d.ok("find", small);
+    assert_eq!(r, whole, "the whole answer fits 500 bytes");
+    // a row too big for the budget: the counts still come back
+    let big = cap(&d, "big", "k-rl-0575b");
+    set_body(&d, &big, &"long body words ".repeat(40), "k-rl-0575c");
+    let r = d.ok(
+        "find",
+        json!({"queries": [{"state": "any", "order": "-id", "limit": 1, "fields": ["body"]}], "max_bytes": 500}),
+    );
+    assert!(len(&r) <= 500, "{} bytes: {r}", len(&r));
+    let q0 = &r["results"][0];
+    assert_eq!(q0["counts"]["total"], 2, "{r}");
+    assert_eq!(q0["truncated"], true);
+    assert!(r.get("skipped_queries").is_none(), "{r}");
+    let hint = r["narrow"]["hint"].as_str().unwrap();
+    assert!(!hint.contains("alone"), "{hint}");
 }

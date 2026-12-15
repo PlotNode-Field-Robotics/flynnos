@@ -36,6 +36,8 @@ const MIN_ITEM_BYTES: usize = 300;
 const MIN_RESULT_BYTES: usize = 150;
 const FIND_HINT: &str =
     "send cut or skipped queries again alone (cut ones with next_cursor), or raise max_bytes";
+const FIND_HINT_ONE: &str =
+    "raise max_bytes, select fewer fields, lower limit, or go on with next_cursor";
 const HISTORY_HINT: &str =
     "ask for omitted or truncated ids again alone, lower limit, or raise max_bytes";
 
@@ -396,6 +398,22 @@ where
     /// each query gets an equal share of what is left, so a small query
     /// leaves its unused bytes to the ones after it.
     fn find_many(&self, args: &Value) -> CallToolResult {
+        // first as if nothing will be cut: the wrapper at its real size, so
+        // a small answer fits a small budget (FT-575); only if the answer is
+        // over the budget, again with room kept for every note of a cut
+        let total_budget = Self::max_bytes(args);
+        match self.find_pass(args, false) {
+            Ok(o) if size_of(&o) <= total_budget => read_ok(o),
+            _ => match self.find_pass(args, true) {
+                Ok(o) => read_ok(o),
+                Err(e) => e,
+            },
+        }
+    }
+
+    /// One pass of [`Self::find_many`]. `worst` keeps room for the
+    /// wrapper at its largest (every query skipped, the narrow hint).
+    fn find_pass(&self, args: &Value, worst: bool) -> Result<Value, CallToolResult> {
         let queries = args["queries"].as_array().cloned().unwrap_or_default();
         let cost = args
             .get("cost_hint")
@@ -406,16 +424,20 @@ where
         // Everything the wrapper can hold, at its largest: what is left is the
         // budget for the results themselves.
         let skeleton = {
-            let mut o = json!({"results": [], "queries": n, "failed": n,
+            let mut o = if worst {
+                json!({"results": [], "queries": n, "failed": n,
                 "skipped_queries": (0..n).collect::<Vec<_>>(), "truncated": true,
-                "narrow": {"argument": "max_bytes", "hint": FIND_HINT}});
+                "narrow": {"argument": "max_bytes", "hint": FIND_HINT}})
+            } else {
+                json!({"results": [], "queries": n})
+            };
             if cost {
                 o["cost"] = cost_value(99_999_999, 99_999_999, &self.name_fields(None));
             }
             size_of(&o)
         };
         if skeleton > total_budget {
-            return error(
+            return Err(error(
                 "invalid_argument",
                 format!(
                     "max_bytes {total_budget} is too small for {n} queries; the minimum is {skeleton}"
@@ -425,7 +447,7 @@ where
                     "/max_bytes",
                     format!("use at least {skeleton} for {n} queries, or send fewer queries"),
                 )],
-            );
+            ));
         }
         let mut remaining = total_budget - skeleton;
         let mut results = Vec::new();
@@ -468,6 +490,16 @@ where
                 let code = r["error"]["code"].clone();
                 r = json!({"error": {"code": code}, "query": i});
             }
+            if !failed_here && size_of(&r) + 1 > remaining {
+                // no row fits: still send the counts, so the query says
+                // how much there is (FT-575)
+                let mut c = json!({"counts": r["counts"], "state": r["state"], "rows": [],
+                    "shown": 0, "truncated": true, "query": i});
+                if let Some(l) = q.get("label") {
+                    c["label"] = l.clone();
+                }
+                r = c;
+            }
             if size_of(&r) + 1 > remaining {
                 any_cut = true;
                 skipped.push(json!(i));
@@ -489,7 +521,9 @@ where
         }
         if any_cut {
             o["truncated"] = json!(true);
-            o["narrow"] = json!({"argument": "max_bytes", "hint": FIND_HINT});
+            // one query cannot be sent again alone: say what helps (FT-575)
+            let hint = if n == 1 { FIND_HINT_ONE } else { FIND_HINT };
+            o["narrow"] = json!({"argument": "max_bytes", "hint": hint});
         }
         if cost {
             let shown: u64 = results.iter().filter_map(|r| r["shown"].as_u64()).sum();
@@ -503,7 +537,7 @@ where
             let full = size_of(&o) + size_of(&cost_value(99_999_999, 99_999_999, &names));
             o["cost"] = cost_value(full as u64, shown, &names);
         }
-        read_ok(o)
+        Ok(o)
     }
 
     /// One query of a batch. `max_bytes` is its share of the budget;
