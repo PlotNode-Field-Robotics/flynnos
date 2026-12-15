@@ -431,7 +431,7 @@ function newWork(): Record<string, unknown> {
 /** What GET /devices answers: one up, one off, one not looked at yet, one waiting for Flynn's yes (synthetic). */
 export function newDevices(): Record<string, unknown> {
   const now = Date.now();
-  const base = { v: 'v:2', host_key_fingerprints: ['SHA256:SyntheticBenchPrintAAAAAAAAAAAAAAAAAAAAAAAAA'], port: 22, tags: [], addresses: [] as string[], jobs: [] as unknown[], up: null, checked_ms: null, last_used_ms: null };
+  const base = { v: 'v:2', host_key_fingerprints: ['SHA256:SyntheticBenchPrintAAAAAAAAAAAAAAAAAAAAAAAAA'], port: 22, tags: [], addresses: [] as string[], jobs: [] as unknown[], up: null, checked_ms: null, last_used_ms: null, reach: 'ssh', screen_pin: '', ha_entity: '' };
   return {
     at_ms: now,
     reach: true,
@@ -475,7 +475,7 @@ export function newDevices(): Record<string, unknown> {
         state: 'waiting',
         v: 'v:1',
         asked_ms: now - 600_000,
-        says_about_itself: { name: 'newbie', job: 'Test <b>rig</b>', system: 'Synthetic Linux', addresses: ['192.0.2.30'], login: 'claude', port: 22, tags: [], host_key_fingerprints: ['SHA256:SyntheticNewPrintBBBBBBBBBBBBBBBBBBBBBBBBBBBB'], notes: 'Plugged in today.' },
+        says_about_itself: { name: 'newbie', job: 'Test <b>rig</b>', system: 'Synthetic Linux', addresses: ['192.0.2.30'], login: 'claude', port: 22, tags: [], host_key_fingerprints: ['SHA256:SyntheticNewPrintBBBBBBBBBBBBBBBBBBBBBBBBBBBB'], reach: 'ssh', screen_pin: '', ha_entity: '', notes: 'Plugged in today.' },
       },
     ],
   };
@@ -1885,9 +1885,9 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         if (op.op === 'accept_device') {
           const body = state.devices as { devices: Record<string, unknown>[] };
           const at = body.devices.findIndex((d) => d.id === op.id);
-          const w = body.devices[at] as { says_about_itself: { name: string } };
+          const w = body.devices[at] as { says_about_itself: { name: string; reach: string; screen_pin: string; ha_entity: string; addresses: string[] } };
           if (op.replaces === undefined) {
-            body.devices[at] = { id: op.id, v: 'v:2', host_key_fingerprints: [], state: 'ready', name: w.says_about_itself.name, job: '', system: '', notes: '', addresses: [], port: 22, login: 'claude', tags: [], up: null, checked_ms: null, last_used_ms: null, jobs: [] };
+            body.devices[at] = { id: op.id, v: 'v:2', host_key_fingerprints: [], state: 'ready', name: w.says_about_itself.name, job: '', system: '', notes: '', addresses: [...w.says_about_itself.addresses], port: 22, login: 'claude', tags: [], up: null, checked_ms: null, last_used_ms: null, jobs: [], reach: w.says_about_itself.reach, screen_pin: w.says_about_itself.screen_pin, ha_entity: w.says_about_itself.ha_entity };
           } else {
             body.devices.splice(at, 1);
           }

@@ -37,11 +37,13 @@
 //! | RC-034 | `proposed_by` is the creating writer's agent and never changes; `confirmed_by` is the owner's |
 //! | RC-035 | a non-owner's procedure version is at most one past the highest of its name |
 //! | RC-036 | a live or retired procedure changes only by the owner, and he only retires a live one |
+//! | RC-040 | only the owner makes a screen `ready`; a non-owner never changes a ready screen's identity while it stays `ready` (open, closed or voided), and never flips a ready device into or out of being a screen |
+//! | RC-041 | a device's fields fit its reach: pin and player only on a screen, no login or host keys on one, a ready screen has both |
 //!
 //! A procedure (Stage 4) is Class 2 like a rule: RC-001..008 hold for it,
 //! its `confirmed_hash` being the full manifest digest ([`content_hash`]).
 
-use crate::kinds::{CHECKPOINT, DECISION, INSTRUCTION, LEGACY_DECISION, PROCEDURE, RULE};
+use crate::kinds::{CHECKPOINT, DECISION, DEVICE, INSTRUCTION, LEGACY_DECISION, PROCEDURE, RULE};
 use flynnos_items::canon;
 use flynnos_items::model::ItemState;
 use flynnos_items::schema::FieldMap;
@@ -969,6 +971,116 @@ fn confirmed_procedure_is_the_owners(l: &Look<'_>, id: ItemId) -> Option<Witness
         .map(|k| Witness::at(k.as_str()))
 }
 
+// ---------------------------------------------------------------- devices
+
+/// What Flynn approved when he said yes to a screen: how it is reached and
+/// what it is known by (FT-756).
+const SCREEN_IDENTITY: &[&str] = &["reach", "screen_pin", "ha_entity", "addresses", "port"];
+
+/// RC-040: a screen is made ready only by the owner (his passkey on the
+/// Portal). Anyone else's write that leaves a screen `ready` (a create, an
+/// update, a kind change, a close, reopen, void or undo; open, closed or
+/// voided alike) is refused, unless it was a ready screen before and none
+/// of its reach, pin, Home Assistant player, addresses or port changed.
+/// A non-owner's kind change of a ready screen is refused too. Voiding a
+/// ready screen is anyone's: it leaves the list, and an undo brings back
+/// the same screen. `plugin` and `config_id` are labels: the device hub reaches what the
+/// config file names, never a record, so they are not part of it. A ready device turned
+/// into a screen, or a ready screen turned into anything else, by anyone
+/// else, is refused too. Taking a screen out of `ready` (to `waiting` or
+/// `retired`) is anyone's, with or without other changes.
+pub const RC_040: Rule = Rule {
+    id: "RC-040",
+    rev: 4,
+    says: "Only Flynn makes a screen ready: anyone else's write that leaves a screen ready (open, closed or voided) is refused unless it was a ready screen before and its reach, pin, Home Assistant player, addresses and port do not change while it stays ready; nor may anyone else turn a ready device into a screen or a ready screen into anything else",
+    fix: "leave state out of ready (waiting) and ask Flynn to approve it on the Portal's Devices page",
+    gem: "item-kind/device",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    // any change at all, the item's own state too (closed, voided, kind)
+    watch: watch(&[DEVICE], &[], &[]),
+    check: Check::State(screen_ready_is_flynns),
+};
+
+fn screen_ready_is_flynns(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    if l.role() == Role::Owner {
+        return None;
+    }
+    // closed or voided count too: a reopen or an undo brings them back
+    let a = l.item(id)?;
+    let screen = |it: &ItemState| text(it, "reach") == Some("screen");
+    if a.kind != DEVICE {
+        // a ready screen turned into another kind is no longer what Flynn approved
+        let was = l
+            .before(id)
+            .filter(|b| b.kind == DEVICE && screen(b) && text(b, "state") == Some("ready"));
+        return was.map(|_| Witness::at("kind"));
+    }
+    if text(a, "state") != Some("ready") {
+        return None;
+    }
+    let Some(b) = l.before(id).filter(|b| b.kind == DEVICE) else {
+        // made in this batch, or turned into a device: a ready screen is Flynn's
+        return screen(a).then(|| Witness::at("state"));
+    };
+    let was_ready = text(b, "state") == Some("ready");
+    match (screen(b), screen(a)) {
+        (false, false) => None,
+        (true, false) if was_ready => Some(Witness::at("reach")),
+        (true, false) => None,
+        (false, true) => Some(Witness::at(if was_ready { "reach" } else { "state" })),
+        (true, true) if !was_ready => Some(Witness::at("state")),
+        (true, true) => SCREEN_IDENTITY
+            .iter()
+            .find(|f| b.fields.get(**f) != a.fields.get(**f))
+            .map(|f| Witness::at(*f)),
+    }
+}
+
+/// RC-041: a device's fields fit how it is reached. A pin and a Home
+/// Assistant player only on a screen; no SSH login or host keys on one; a
+/// ready screen has both its pin and its player. Checked on the whole
+/// record after the write (an update's own fields are checked alone).
+pub const RC_041: Rule = Rule {
+    id: "RC-041",
+    rev: 1,
+    says: "A screen pin and a Home Assistant player only on a screen (reach screen), no SSH login or host keys on a screen, and a ready screen has both its pin and its player",
+    fix: "set reach screen with them, or leave them out; pair a screen again for a missing pin or player",
+    gem: "item-kind/device",
+    code: RuleCode::IllegalState,
+    mode: Mode::Enforce,
+    watch: watch(&[DEVICE], &[], &[]),
+    check: Check::State(device_fields_fit),
+};
+
+fn device_fields_fit(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    let a = l.item(id)?;
+    if a.kind != DEVICE || a.voided {
+        return None;
+    }
+    let given = |f: &str| match a.fields.get(f) {
+        None | Some(Value::Null) => false,
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(x)) => !x.is_empty(),
+        Some(_) => true,
+    };
+    let screen = text(a, "reach") == Some("screen");
+    let ready = text(a, "state") == Some("ready");
+    let bad = if screen {
+        ["login", "host_keys"]
+            .into_iter()
+            .find(|f| given(f))
+            .or_else(|| {
+                ["screen_pin", "ha_entity"]
+                    .into_iter()
+                    .find(|f| ready && !given(f))
+            })
+    } else {
+        ["screen_pin", "ha_entity"].into_iter().find(|f| given(f))
+    };
+    bad.map(Witness::at)
+}
+
 /// The records plugin's rule pack.
 pub fn pack() -> RulePack {
     RulePack {
@@ -976,7 +1088,7 @@ pub fn pack() -> RulePack {
         rules: vec![
             RC_001, RC_002, RC_003, RC_004, RC_005, RC_006, RC_007, RC_008, RC_009, RC_010, RC_011,
             RC_012, RC_013, RC_014, RC_015, RC_020, RC_021, RC_022, RC_023, RC_030, RC_031, RC_032,
-            RC_033, RC_034, RC_035, RC_036,
+            RC_033, RC_034, RC_035, RC_036, RC_040, RC_041,
         ],
     }
 }
@@ -1020,6 +1132,6 @@ mod tests {
         // RuleSet::add checks ids, says, fix and gem
         let mut set = flynnos_tron::clu::RuleSet::default();
         set.add(pack()).unwrap();
-        assert_eq!(set.rules().len(), 26);
+        assert_eq!(set.rules().len(), 28);
     }
 }

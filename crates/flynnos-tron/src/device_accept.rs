@@ -15,7 +15,17 @@ use serde_json::{Value, json};
 const DEVICE: &str = "device";
 
 /// What a re-set-up device hands to the record that stays.
-pub const COPIED: [&str; 6] = ["addresses", "host_keys", "login", "system", "port", "job"];
+pub const COPIED: [&str; 9] = [
+    "addresses",
+    "host_keys",
+    "login",
+    "system",
+    "port",
+    "job",
+    "reach",
+    "screen_pin",
+    "ha_entity",
+];
 
 fn text<'a>(it: &'a ItemState, f: &str) -> &'a str {
     it.fields.get(f).and_then(Value::as_str).unwrap_or("")
@@ -37,6 +47,9 @@ pub mod shown {
     pub const JOB: usize = 200;
     pub const SYSTEM: usize = 80;
     pub const LOGIN: usize = 32;
+    /// A screen's pin (SHA-256 hex) and its Home Assistant media player.
+    pub const PIN: usize = 64;
+    pub const ENTITY: usize = 120;
     pub const ADDRESS: usize = 253;
     /// How many addresses, and tags, and how long a tag.
     pub const ADDRESSES: usize = 8;
@@ -101,6 +114,17 @@ pub fn fields_fully_shown(fields: &flynnos_items::model::FieldMap) -> Result<(),
     one("job", shown::JOB)?;
     one("system", shown::SYSTEM)?;
     one("login", shown::LOGIN)?;
+    one("screen_pin", shown::PIN)?;
+    one("ha_entity", shown::ENTITY)?;
+    let field = |f: &str| fields.get(f).and_then(Value::as_str).unwrap_or("");
+    if field("reach") == "screen" && field("screen_pin").is_empty() {
+        return Err("it is a screen with no TLS pin to check it by; pair it again".to_owned());
+    }
+    if field("reach") == "screen" && field("ha_entity").is_empty() {
+        return Err(
+            "it is a screen with no Home Assistant player to wake it by; pair it again".to_owned(),
+        );
+    }
     let list = |f: &str| -> Vec<&str> {
         fields
             .get(f)
@@ -138,6 +162,14 @@ pub fn fields_fully_shown(fields: &flynnos_items::model::FieldMap) -> Result<(),
         return Err(format!("a host key is not a key; {again}"));
     }
     Ok(())
+}
+
+/// `ssh` or `screen`; a device that names no reach is reached over SSH.
+pub fn reach_of(it: &ItemState) -> &str {
+    match text(it, "reach") {
+        "" => "ssh",
+        r => r,
+    }
 }
 
 /// The device name, trimmed.
@@ -231,6 +263,19 @@ pub fn accept_ops(
             let Some(o) = all.iter().find(|it| it.id != new.id && is(it, o)) else {
                 return Err(("not_found", format!("no device {o:?} to replace")));
             };
+            if reach_of(o) != reach_of(new) {
+                return Err((
+                    "conflict",
+                    format!(
+                        "{} is reached by {} and {} by {}: not the same device set up again. Rename {} and accept it on its own",
+                        id(o),
+                        reach_of(o),
+                        id(new),
+                        reach_of(new),
+                        id(new)
+                    ),
+                ));
+            }
             Ok((
                 id(o),
                 json!([
@@ -280,6 +325,12 @@ mod tests {
         let nine: Vec<String> = (1..=9).map(|n| format!("192.0.2.{n}")).collect();
         let eight = &nine[..8];
         assert!(ok(json!({"name": "bench", "addresses": eight, "host_keys": [KEY]})).is_ok());
+        let pin = "0123456789abcdef".repeat(4);
+        assert!(
+            ok(json!({"name": "TV", "reach": "screen", "screen_pin": pin,
+            "ha_entity": "media_player.fire_tv_1", "addresses": ["192.0.2.7"]}))
+            .is_ok()
+        );
         for bad in [
             json!({"name": "bench", "addresses": nine}),
             json!({"name": "bench", "addresses": [format!("{}.example", "a".repeat(250))]}),
@@ -294,10 +345,15 @@ mod tests {
             json!({"name": "bench", "system": "x".repeat(81)}),
             json!({"name": "bench", "login": "x".repeat(33)}),
             json!({"name": "ben\u{202E}ch"}),
+            json!({"name": "TV", "reach": "screen"}),
+            json!({"name": "TV", "reach": "screen", "screen_pin": "0123456789abcdef".repeat(4)}),
             json!({"name": "bench", "job": "a\u{7}b"}),
         ] {
             let m = ok(bad.clone()).unwrap_err();
-            assert!(m.contains("run the setup line"), "{bad}: {m}");
+            assert!(
+                m.contains("run the setup line") || m.contains("pair it again"),
+                "{bad}: {m}"
+            );
         }
     }
 }

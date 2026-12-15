@@ -278,7 +278,42 @@ fn validate_device(fields: &FieldMap, path: &str) -> Vec<Problem> {
             "a login is lower-case letters, digits, dots, hyphens and underscores",
         ));
     }
+    // what goes with what (a pin only on a screen, ...) is rule RC-041: an
+    // update's own fields come here alone, without the record's
+    if let Some(p) = fields.get("screen_pin").and_then(Value::as_str)
+        && !is_screen_pin(p)
+    {
+        out.push(bad(
+            format!("{path}/screen_pin"),
+            "a screen pin is the certificate's SHA-256: 64 lower-case hex characters",
+        ));
+    }
+    if let Some(e) = fields.get("ha_entity").and_then(Value::as_str)
+        && !is_media_player(e)
+    {
+        out.push(bad(
+            format!("{path}/ha_entity"),
+            "a screen's Home Assistant entity is media_player. and lower-case letters, digits and underscores",
+        ));
+    }
     out
+}
+
+/// A TLS certificate's SHA-256 as the TV app logs it: 64 lower-case hex.
+pub fn is_screen_pin(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+/// A Home Assistant media player id, the only kind of entity a screen names.
+pub fn is_media_player(s: &str) -> bool {
+    s.strip_prefix("media_player.").is_some_and(|o| {
+        !o.is_empty()
+            && o.len() <= 100
+            && o.bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+    })
 }
 
 /// When to write a status update, as `@kinds` says it.
@@ -476,5 +511,40 @@ mod tests {
         }
         assert!(s.registry(&View::default(), 0, "@tags").is_none());
         assert!(s.registries().is_empty());
+    }
+
+    #[test]
+    fn a_screen_pin_and_entity_are_checked() {
+        let pin = "0123456789abcdef".repeat(4);
+        let fields = |extra: Value| -> FieldMap {
+            let mut m: FieldMap = json!({"name": "TV"})
+                .as_object()
+                .unwrap()
+                .clone()
+                .into_iter()
+                .collect();
+            m.extend(extra.as_object().unwrap().clone());
+            m
+        };
+        let ok = fields(
+            json!({"reach": "screen", "screen_pin": pin, "ha_entity": "media_player.fire_tv_1"}),
+        );
+        assert!(validate_device(&ok, "/f").is_empty());
+        for bad in [
+            json!({"screen_pin": "0123456789ABCDEF".repeat(4)}),
+            json!({"screen_pin": "abc"}),
+            json!({"screen_pin": format!("{pin}0")}),
+            json!({"ha_entity": "light.kitchen"}),
+            json!({"ha_entity": "media_player."}),
+            json!({"ha_entity": "media_player.TV"}),
+            json!({"ha_entity": "media_player.tv;rm"}),
+        ] {
+            let k = bad.as_object().unwrap().keys().next().unwrap().clone();
+            let mut b = bad.clone();
+            b["reach"] = json!("screen");
+            let p = validate_device(&fields(b), "/f");
+            assert_eq!(p.len(), 1, "{bad}");
+            assert_eq!(p[0].path, format!("/f/{k}"), "{bad}");
+        }
     }
 }

@@ -169,6 +169,9 @@ where
             Ok(m) => m,
             Err(r) => return r,
         };
+        if let Some(r) = self.not_a_shell(&m) {
+            return r;
+        }
         let home = self.store.read(|v, _| {
             ready_machines(v)
                 .into_iter()

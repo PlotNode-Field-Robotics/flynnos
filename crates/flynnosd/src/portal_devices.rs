@@ -74,6 +74,15 @@ fn tags(it: &ItemState) -> Vec<String> {
         .collect()
 }
 
+/// `ssh` or `screen` (a TV with the FlynnOS app, FT-756).
+fn reach_of(it: &ItemState) -> &'static str {
+    if text(it, "reach") == "screen" {
+        "screen"
+    } else {
+        "ssh"
+    }
+}
+
 fn text<'a>(it: &'a ItemState, f: &str) -> &'a str {
     it.fields.get(f).and_then(Value::as_str).unwrap_or("")
 }
@@ -135,6 +144,9 @@ where
                             "port": it.fields.get("port").and_then(Value::as_u64),
                             "tags": tags(it),
                             "host_key_fingerprints": prints(it),
+                            "reach": reach_of(it),
+                            "screen_pin": tame(text(it, "screen_pin"), shown::PIN, false),
+                            "ha_entity": tame(text(it, "ha_entity"), shown::ENTITY, false),
                             "notes": tame(text(it, "notes"), shown::NOTES, true)}});
                 }
                 let jobs: Vec<Value> = jobs_of
@@ -154,6 +166,9 @@ where
                     "id": id, "state": "ready",
                     "v": flynnos_items::engine::version_token(it.version),
                     "host_key_fingerprints": prints(it),
+                    "reach": reach_of(it),
+                    "screen_pin": tame(text(it, "screen_pin"), shown::PIN, false),
+                    "ha_entity": tame(text(it, "ha_entity"), shown::ENTITY, false),
                     "name": tame(text(it, "name"), shown::NAME, false),
                     "job": tame(text(it, "job"), shown::JOB, false),
                     "system": tame(text(it, "system"), shown::SYSTEM, false),
