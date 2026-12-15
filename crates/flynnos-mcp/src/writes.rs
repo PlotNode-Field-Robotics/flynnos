@@ -896,17 +896,45 @@ where
             for l in &released {
                 items.push(json!({"id": l, "outcome": "applied"}));
             }
+            let mut read_ids: Vec<String> = Vec::new();
             if !comments.is_empty() {
                 let mut labels: Vec<String> = blob.and_then(|b| b.get("items")).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(|i| id_str(self, v, i)).collect()).unwrap_or_default();
                 labels.sort();
                 labels.dedup();
                 items.extend(labels.iter().map(|l| json!({"id": l, "outcome": "applied"})));
+                read_ids = labels;
+            }
+            // one comment: its id and item, as the first answer gave them (FT-593)
+            let one_comment = blob.and_then(|b| b.get("item")).and_then(Value::as_u64).filter(|_| op == "comment").map(|item| {
+                let no = v.comments.get(&item).and_then(|l| l.iter().find(|x| x.meta.rc == rc)).map(|x| format!("cm-{}", x.no));
+                (id_str(self, v, item), no)
+            });
+            if let Some((label, _)) = &one_comment {
+                read_ids = vec![label.clone()];
             }
             let live_claim = v.claims.values().any(|c| c.rc == rc && c.live(now));
             let claim = v.claims.values().find(|c| c.rc == rc).map(|c| format!("cl-{}", c.no)).or_else(|| j.and_then(|j| j.blob.get("claim")).and_then(Value::as_u64).map(|n| format!("cl-{n}")));
-            let mws = json!({"shape": "write-result/0.2", "outcome": "applied", "repeat": "same_key", "operation": op, "replayed": true, "items": items,
-                "object": claim.as_ref().map(|c| json!({"type": "claim", "id": c}))});
-            let mut data = json!({"claim": claim, "ledger": ledger, "receipt": receipt, "note": "this call applied nothing; the answer describes the first call with this key. A claim token is repeated only while the lease is live and the server has not restarted."});
+            let object = match (&one_comment, &claim) {
+                (Some((label, no)), _) => json!({"type": "comment", "id": no, "parent": {"type": "item", "id": label}}),
+                (None, Some(c)) => json!({"type": "claim", "id": c}),
+                (None, None) => Value::Null,
+            };
+            let mut mws = json!({"shape": "write-result/0.2", "outcome": "applied", "repeat": "same_key", "operation": op, "replayed": true, "items": items,
+                "object": object});
+            if one_comment.is_some() {
+                mws["changed"] = json!(["/comments"]);
+            }
+            if !read_ids.is_empty() {
+                mws["read_with"] = json!({"tool": "get", "arguments": {"ids": read_ids, "view": "work"}});
+            }
+            let mut data = json!({"ledger": ledger, "receipt": receipt, "note": "this call applied nothing; the answer describes the first call with this key."});
+            // claim fields only where a claim was written (FT-593)
+            if let Some(c) = &claim {
+                data["claim"] = json!(c);
+            }
+            if op == "claim" {
+                data["note"] = json!("this call applied nothing; the answer describes the first call with this key. A claim token is repeated only while the lease is live and the server has not restarted.");
+            }
             if !created.is_empty() {
                 data["created"] = json!(created);
             }
