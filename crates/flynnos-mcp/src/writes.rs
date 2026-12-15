@@ -582,16 +582,24 @@ where
             Ok(Done::Replay { rc, token }) => self.replay(op, rc, token),
             Ok(Done::Reused { rc }) => self.reused(op, &key, rc),
             Ok(Done::Applied(g)) => {
-                let gens = self.store.read(|v, _| {
-                    g.items
-                        .iter()
-                        .map(|(i, n)| (id_str(self, v, *i), json!(n)))
-                        .collect::<serde_json::Map<_, _>>()
+                // The claim generation is not the item's version (FT-629):
+                // `version` is the item's own current v, the one a later
+                // write sends as expected_version; `generation` stays apart.
+                let (gens, rows) = self.store.read(|v, _| {
+                    let mut gens = serde_json::Map::new();
+                    let mut rows = Vec::new();
+                    for (i, n) in &g.items {
+                        let label = id_str(self, v, *i);
+                        let ver = v.items.get(i).map(|it| vtok(it.version));
+                        rows.push(json!({"id": label, "version": ver, "generation": n, "outcome": "applied"}));
+                        gens.insert(label, json!(n));
+                    }
+                    (gens, rows)
                 });
                 let labels: Vec<&String> = gens.keys().collect();
                 let mws = json!({"shape": "write-result/0.2", "outcome": "applied", "repeat": "same_key", "operation": "claim",
                     "object": {"type": "claim", "id": format!("cl-{}", g.claim)},
-                    "items": gens.iter().map(|(k, n)| json!({"id": k, "version": n.as_u64().map(|g| vtok(g as u32)), "outcome": "applied"})).collect::<Vec<_>>(),
+                    "items": rows,
                     "read_with": {"tool": "get", "arguments": {"ids": labels, "view": "work"}}});
                 write_done(
                     mws,
