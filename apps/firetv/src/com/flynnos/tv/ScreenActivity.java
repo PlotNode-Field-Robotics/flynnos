@@ -147,6 +147,8 @@ public class ScreenActivity extends Activity {
         }
     }
 
+    /** The file-URL switches are deprecated but still matter on Android 9 to 11. */
+    @SuppressWarnings("deprecation")
     private void showWeb(Command cmd) {
         String url = cmd.text;
         if (!(url.startsWith("http://") || url.startsWith("https://"))) {

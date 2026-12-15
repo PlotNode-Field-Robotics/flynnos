@@ -62,6 +62,7 @@ public class ListenService extends Service {
 
     /** One request that went over a limit; answered with its status. */
     private static final class Refused extends Exception {
+        private static final long serialVersionUID = 1L;
         final int status;
 
         Refused(int status, String why) {
@@ -224,7 +225,7 @@ public class ListenService extends Service {
         if (length < 0) throw new Refused(400, "bad length");
 
         if ("POST".equals(method) && "/pair".equals(path)) {
-            if (length > 256) {
+            if (length > 128) {
                 reply(out, 403, REFUSED);
                 return;
             }
