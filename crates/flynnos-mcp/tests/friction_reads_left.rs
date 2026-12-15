@@ -123,3 +123,44 @@ fn the_work_view_caps_children_and_holds_max_bytes() {
     assert_eq!(it["cut"]["children"]["shown"], json!(shown));
     assert_eq!(r["partial_ids"], json!([e]));
 }
+
+/// FT-590: computed names in get's fields come back in the summary view
+/// (under computed, as in work), and names only the work view has say so.
+#[test]
+fn get_returns_computed_fields_in_the_summary_view() {
+    let c = core();
+    let d = RecordingDoor::new(&c, agent("desk"));
+    let id = cap(&d, "a scratch item", "k-rl-0590");
+    let r = d.ok(
+        "get",
+        json!({"ids": [id], "fields": ["ready", "urgency", "lane", "blocked", "links", "claim"]}),
+    );
+    let it = &r["items"][0];
+    let comp = it["computed"].as_object().expect("computed");
+    for k in ["urgency", "lane", "blocked"] {
+        assert!(comp.contains_key(k), "{k} in {it}");
+    }
+    assert_eq!(comp["blocked"], false);
+    // the same names as the work view gives
+    let w = d.ok(
+        "get",
+        json!({"ids": [id], "view": "work", "fields": ["urgency"]}),
+    );
+    assert_eq!(w["items"][0]["computed"]["urgency"], comp["urgency"]);
+    let warns = r["warnings"].as_array().expect("warnings");
+    for k in ["links", "claim"] {
+        assert!(
+            warns.iter().any(|x| x
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("{k} comes with view work"))),
+            "{warns:?}"
+        );
+    }
+    assert!(
+        !warns
+            .iter()
+            .any(|x| x.as_str().unwrap().contains("unknown")),
+        "{warns:?}"
+    );
+}

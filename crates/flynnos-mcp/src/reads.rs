@@ -112,6 +112,17 @@ fn cut_lists(j: &Value) -> Vec<(Vec<&'static str>, String)> {
     out
 }
 
+/// What only the work and full views show of an item (FT-590).
+const WORK_ONLY: &[&str] = &[
+    "links",
+    "linked_from",
+    "claim",
+    "children",
+    "blocked_by",
+    "comments",
+    "attachments",
+];
+
 /// The most children the work view lists (FT-630): open ones first.
 const WORK_CHILDREN: usize = 20;
 
@@ -892,8 +903,14 @@ where
                 "parent".to_owned(),
                 "held_by".to_owned(),
             ]);
+            known.extend(PSEUDO.iter().chain(WORK_ONLY).map(|s| (*s).to_owned()));
             known.sort();
             known.dedup();
+            if view == "summary" {
+                for f in l.iter().filter(|f| WORK_ONLY.contains(&f.as_str())) {
+                    warnings.push(format!("{f} comes with view work, not summary"));
+                }
+            }
             for f in l.iter().filter(|f| !known.contains(f)) {
                 warnings.push(match near_field(f, &known) {
                     Some(n) => format!("unknown field {f}: ignored; did you mean {n}?"),
@@ -956,6 +973,30 @@ where
                             let label = id_str(self, v, *id);
                             if view == "work" {
                                 cap_children(&mut j, &label);
+                            }
+                            // computed names asked for by fields come back in
+                            // the summary view too, as in work (FT-590)
+                            if view == "summary"
+                                && let Some(l) = &sel
+                            {
+                                let schema = self.store.schema();
+                                let mut c = Map::new();
+                                let mut all: Option<Map<String, Value>> = None;
+                                for f in l {
+                                    if schema.computes(&it.kind, f) {
+                                        let m = all.get_or_insert_with(|| schema.computed(v, it, now));
+                                        if let Some(x) = m.get(f) {
+                                            c.insert(f.clone(), x.clone());
+                                        }
+                                    } else if PSEUDO.contains(&f.as_str())
+                                        && !["id", "kind", "parent"].contains(&f.as_str())
+                                    {
+                                        c.insert(f.clone(), self.pseudo(v, it, f, now));
+                                    }
+                                }
+                                if !c.is_empty() {
+                                    j["computed"] = Value::Object(c);
+                                }
                             }
                             // permanent Portal address (FT-284), only when configured
                             if let Some(u) = self.portal_url(&label) {
