@@ -968,14 +968,19 @@ fn upload_asks_for_previews_and_get_shows_them() {
         "pending"
     );
     assert_eq!(fake.asked.lock().unwrap().len(), 2);
-    // ready: the summary, the thumbnail only in view full
+    // ready: the summary, never the base64 thumbnail, not even in view full
+    // (FT-649); the row names the file and its viewer instead
     fake.ready.lock().unwrap().insert(hash);
     let g = t.ok("get", json!({"ids": ["FT-1"], "view": "work"}));
     let p = &g["items"][0]["attachments"][0]["preview"];
     assert_eq!(p["state"], "ready");
     assert!(p.get("png").is_none());
     let g = t.ok("get", json!({"ids": ["FT-1"], "view": "full"}));
-    assert!(g["items"][0]["attachments"][0]["preview"]["png"].is_string());
+    let a = &g["items"][0]["attachments"][0];
+    assert_eq!(a["preview"]["state"], "ready");
+    assert!(a["preview"].get("png").is_none(), "{a}");
+    assert!(!g.to_string().contains("iVBOR"));
+    assert!(a["resource_link"].is_string() && a["view"].is_string());
     // without a source there is no preview field
     let t2 = t_with("nopreviews", true);
     t2.seed();

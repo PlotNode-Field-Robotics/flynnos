@@ -363,7 +363,8 @@ fn err(argument: String, code: &'static str, message: String) -> ArgError {
 /// for missing ones in the background.
 pub trait PreviewSource: Send + Sync {
     /// The ready preview of blob `hash` (64 hex) as shown on an attachment
-    /// row, if one is cached; `full` adds the thumbnail. Never waits for a
+    /// row, if one is cached; `full` adds more detail. A thumbnail (`png`)
+    /// in it is dropped from `get` answers (FT-649). Never waits for a
     /// worker.
     fn cached(&self, hash: &str, mime: &str, full: bool) -> Option<Value>;
     /// Ask for a preview to be made in the background (deduplicated by the
@@ -402,10 +403,17 @@ pub fn attachment_rows(
                 j["caption"] = c.clone();
             }
             if let (Some(p), Some(b)) = (previews, b) {
-                j["preview"] = p.cached(h, &b.mime, full).unwrap_or_else(|| {
+                let mut pv = p.cached(h, &b.mime, full).unwrap_or_else(|| {
                     p.request(h, &b.mime);
                     json!({"state": "pending"})
                 });
+                // FT-649: a base64 thumbnail inside JSON text is no picture
+                // to a model and only fills its context; the row already
+                // names the file (resource_link) and its viewer (view)
+                if let Some(o) = pv.as_object_mut() {
+                    o.remove("png");
+                }
+                j["preview"] = pv;
             }
             Some(j)
         })
