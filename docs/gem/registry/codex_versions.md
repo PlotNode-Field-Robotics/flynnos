@@ -13,7 +13,7 @@ Lists the versions of one article, oldest first, so you can pick one to compare 
 
 Put the article after the name: `@codex/versions/CDX-3`. The answer is `id`, `current` (the current version number) and `versions`. Each version has `v`, `at`, `by`, `what` (the kind of change), `fields` (what it touched) and `reasons`, a list, left out when there is none.
 
-An id that is not an article is listed under `not_found` by `get`. With nothing after the slash you get a usage line.
+An id that is not an article answers with `error` (what is wrong), `usage` and `known` (every Codex read) instead of an item. With nothing after the slash you get a usage line.
 
 ## Example
 
