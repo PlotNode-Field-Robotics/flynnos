@@ -92,6 +92,55 @@ fn void_with_unlink_drops_the_links_in_the_same_write() {
     assert!(err, "{r}");
 }
 
+/// FT-580: comments are history entries: in full for one item and for
+/// `ids`, cut short in the feed.
+#[test]
+fn history_shows_every_comment() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    seed(&a, "k-b6-0101");
+    for i in 0..3 {
+        a.ok(
+            "comment",
+            json!({"id":"FT-2","body":format!("note {i}"),"idempotency_key":format!("k-b6-01c{i}")}),
+        );
+    }
+    let long = "x".repeat(400);
+    a.ok(
+        "comment",
+        json!({"id":"FT-2","body":long,"idempotency_key":"k-b6-0103"}),
+    );
+    let h = a.ok("history", json!({"id":"FT-2","limit":50}));
+    let comments: Vec<&Value> = h["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["op"] == "comment")
+        .collect();
+    assert_eq!(comments.len(), 4, "{h}");
+    assert_eq!(comments[0]["body"].as_str().unwrap().len(), 400);
+    assert!(comments.iter().any(|c| c["body"] == "note 0"), "{h}");
+    let h = a.ok("history", json!({"ids":["FT-2"],"limit":50}));
+    let n = h["items"][0]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["op"] == "comment")
+        .count();
+    assert_eq!(n, 4, "{h}");
+    // the feed carries them too, a long one cut
+    let h = a.ok("history", json!({"since":"m:1","limit":100}));
+    let feed: Vec<&Value> = h["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["op"] == "comment")
+        .collect();
+    assert_eq!(feed.len(), 4, "{h}");
+    let cut = feed.iter().find(|c| c["body_cut"] == true).unwrap();
+    assert_eq!(cut["body"].as_str().unwrap().len(), 300);
+}
+
 /// FT-606: `@devices` on a box with no device hub is an empty list that
 /// says why, not not_found.
 #[test]

@@ -6,7 +6,7 @@ use crate::core::{
 };
 use crate::result::{error, read_ok};
 use crate::validate::ArgError;
-use flynnos_items::model::{ItemState, View};
+use flynnos_items::model::{Comment, ItemState, View};
 use rmcp::model::CallToolResult;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -36,6 +36,9 @@ const MIN_ITEM_BYTES: usize = 300;
 const MIN_RESULT_BYTES: usize = 150;
 const FIND_HINT: &str =
     "send cut or skipped queries again alone (cut ones with next_cursor), or raise max_bytes";
+/// How much of a comment's body the whole feed (`history` with `since` or
+/// nothing) shows; `history {id}` shows it in full (FT-580).
+const FEED_COMMENT_CHARS: usize = 300;
 const HISTORY_HINT: &str =
     "ask for omitted or truncated ids again alone, lower limit, or raise max_bytes";
 
@@ -1047,6 +1050,8 @@ where
                 let it = &v.items[id];
                 // newest first, as for one item
                 let mut all: Vec<(u64, Value)> = it.history.iter().map(|h| (h.seq, self.hist_json_pub(v, it.id, h))).collect();
+                // its comments are part of its timeline (FT-580)
+                all.extend(v.comments.get(id).into_iter().flatten().map(|c| (c.seq, self.comment_row(v, c, None))));
                 all.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
                 let total = all.len();
                 // an item with no entries at all, at its largest
@@ -1179,6 +1184,23 @@ where
                     .filter(|it| !schema.quiet(&it.kind))
                     .for_each(&mut consider),
             }
+            // comments are entries too, as brief shows them (FT-580): in full
+            // for one item, cut short in the whole feed
+            let comments: Vec<&Comment> = match id {
+                Some(i) => v.comments.get(&i).into_iter().flatten().collect(),
+                None => v
+                    .comments
+                    .values()
+                    .flatten()
+                    .filter(|c| v.items.get(&c.item).is_none_or(|it| !schema.quiet(&it.kind)))
+                    .collect(),
+            };
+            let cut_to = id.is_none().then_some(FEED_COMMENT_CHARS);
+            for c in comments {
+                if since.is_none_or(|s| c.seq >= first_unseen(s)) {
+                    all.push((c.seq, self.comment_row(v, c, cut_to)));
+                }
+            }
             // one item without since: newest first; a feed (from the start or since): oldest first
             if id.is_some() && since.is_none() {
                 all.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
@@ -1222,6 +1244,21 @@ impl<S: disc::Store> Core<S>
 where
     S::Error: std::fmt::Debug,
 {
+    /// A comment as a history entry (FT-580): the same shape brief's
+    /// changes show, with its number and receipt; `cut` shortens the body.
+    fn comment_row(&self, v: &View, c: &Comment, cut: Option<usize>) -> Value {
+        let mut o = json!({"seq": c.seq, "op": "comment", "no": c.no, "t": c.meta.t,
+            "t_local": self.local(c.meta.t), "agent": c.meta.agent, "session": c.meta.session,
+            "receipt": format!("rc-{}", c.meta.rc), "id": id_str(self, v, c.item), "body": c.body});
+        if let Some(n) = cut
+            && c.body.chars().count() > n
+        {
+            o["body"] = json!(c.body.chars().take(n).collect::<String>());
+            o["body_cut"] = json!(true);
+        }
+        o
+    }
+
     /// What `get` says about a voided item (FT-631): when, by whom, with
     /// what receipt and reasons, and what it duplicated if a link says so.
     fn voided_row(&self, v: &View, it: &ItemState) -> Value {
