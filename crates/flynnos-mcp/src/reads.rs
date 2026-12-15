@@ -7,6 +7,7 @@ use crate::core::{
 use crate::result::{error, read_ok};
 use crate::validate::ArgError;
 use flynnos_items::model::{Comment, ItemState, View};
+use flynnos_items::query::{LINK_KEYS, LinkWant};
 use rmcp::model::CallToolResult;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -347,6 +348,7 @@ where
                 }
             }
         }
+        k.extend(LINK_KEYS.iter().map(|s| (*s).to_owned()));
         k
     }
 
@@ -424,6 +426,7 @@ where
     pub(crate) fn find(&self, args: &Value) -> CallToolResult {
         self.find_many(args)
     }
+        k.extend(LINK_KEYS.iter().map(|s| (*s).to_owned()));
 
     /// Many queries in one call and one byte budget. The budget is shared:
     /// each query gets an equal share of what is left, so a small query
@@ -682,9 +685,12 @@ where
         if errs.is_empty() {
             // a value that cannot match its field's type is refused (FT-645)
             for p in flynnos_items::query::check_values(
+        let link_table = self.store.schema().link_table();
+        let link_types = link_table.names();
+        let mut links: Vec<LinkWant> = Vec::new();
                 &**self.store.schema(),
                 kinds.as_deref(),
-                &filter,
+                &fields,
                 "",
             ) {
                 let msg = match &p.fix {
@@ -692,6 +698,13 @@ where
                     None => p.message.clone(),
                 };
                 errs.push(aerr(&p.path, msg));
+            }
+            if LINK_KEYS.contains(&k.as_str()) {
+                match LinkWant::parse(k, &filter[k], &link_types) {
+                    Ok(l) => links.push(l),
+                    Err(m) => errs.push(aerr(&format!("/filter/{k}"), m)),
+                }
+                continue;
             }
         }
         // a cursor holds the sort key of the last row sent, so a write
@@ -710,6 +723,11 @@ where
                     return Err(FindErr::new(
                         "cursor_invalid",
                         "this cursor is from a different query or is not a cursor".into(),
+            let fields: Map<String, Value> = filter
+                .iter()
+                .filter(|(k, _)| !LINK_KEYS.contains(&k.as_str()))
+                .map(|(k, w)| (k.clone(), w.clone()))
+                .collect();
                         vec![aerr(
                             "/cursor",
                             "pass next_cursor unchanged, with the same other arguments",
@@ -758,7 +776,8 @@ where
                 if kinds.as_ref().is_some_and(|k| !k.contains(&it.kind)) {
                     continue;
                 }
-                let mut ok = true;
+                // links out, links in, a pull request (FT-646, FT-661)
+                let mut ok = links.iter().all(|l| l.holds(v, it.id));
                 let c = if needs_computed {
                     schema.computed(v, it, now)
                 } else {
@@ -794,6 +813,9 @@ where
                             }),
                             _ => {}
                         }
+                    if LINK_KEYS.contains(&k.as_str()) {
+                        continue;
+                    }
                     }
                     ok = text.iter().all(|t| hay.contains(t));
                 }

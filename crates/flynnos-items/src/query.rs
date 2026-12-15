@@ -38,6 +38,8 @@ pub struct Where {
     pub sensitive: Vec<String>,
     /// the schema's computed fields named in the filter (worked out per item)
     pub computed: Vec<String>,
+    /// the link filters (`link`, `linked_from`, `pr`), checked
+    pub links: Vec<(String, LinkWant)>,
 }
 
 fn bad(path: &str, msg: impl Into<String>) -> Problem {
@@ -121,6 +123,7 @@ impl Where {
             }
         };
         let mut known: Vec<String> = PSEUDO.iter().map(|s| (*s).to_owned()).collect();
+        known.extend(LINK_KEYS.iter().map(|s| (*s).to_owned()));
         let computed_all = schema.computed_fields();
         known.extend(computed_all.iter().cloned());
         for kind in schema.kinds() {
@@ -137,8 +140,18 @@ impl Where {
             .filter(|f| crate::schema::is_sensitive(&f.ty))
             .map(|f| f.name.clone())
             .collect();
+        let table = schema.link_table();
+        let types = table.names();
+        let mut links = Vec::new();
         for (k, w) in &filter {
             let p = format!("{path}/filter/{k}");
+            if LINK_KEYS.contains(&k.as_str()) {
+                match LinkWant::parse(k, w, &types) {
+                    Ok(l) => links.push((k.clone(), l)),
+                    Err(m) => errs.push(bad(&p, m)),
+                }
+                continue;
+            }
             if sensitive.contains(k) {
                 errs.push(
                     Problem::new(
@@ -151,10 +164,12 @@ impl Where {
                 continue;
             }
             if !known.contains(k) {
-                errs.push(
-                    bad(&p, format!("unknown filter key {k}"))
+                errs.push(match near_key(k, &known) {
+                    Some(n) => bad(&p, format!("unknown filter key {k}; did you mean {n}?"))
+                        .fix(format!("use {n}")),
+                    None => bad(&p, format!("unknown filter key {k}"))
                         .fix(format!("keys: {}", known.join(", "))),
-                );
+                });
             }
             if let Some(ops) = w.as_object() {
                 for (op, arg) in ops {
@@ -172,7 +187,12 @@ impl Where {
             }
         }
         if errs.is_empty() {
-            errs.extend(check_values(schema, kinds.as_deref(), &filter, path));
+            let fields: Map<String, Value> = filter
+                .iter()
+                .filter(|(k, _)| !LINK_KEYS.contains(&k.as_str()))
+                .map(|(k, w)| (k.clone(), w.clone()))
+                .collect();
+            errs.extend(check_values(schema, kinds.as_deref(), &fields, path));
         }
         let text = match o.get("text") {
             None => Vec::new(),
@@ -199,6 +219,7 @@ impl Where {
                 text,
                 sensitive,
                 computed,
+                links,
             })
         } else {
             Err(errs)
@@ -263,7 +284,13 @@ impl Where {
         if self.kinds.as_ref().is_some_and(|k| !k.contains(&it.kind)) {
             return false;
         }
+        if !self.links.iter().all(|(_, l)| l.holds(v, it.id)) {
+            return false;
+        }
         for (k, w) in &self.filter {
+            if LINK_KEYS.contains(&k.as_str()) {
+                continue;
+            }
             // a name one plugin computes may be a stored field of another
             // kind (a stage's computed waiting_on, a ticket's own): FT-560
             let have = if PSEUDO.contains(&k.as_str()) {
@@ -610,4 +637,187 @@ pub fn check_values(
         }
     }
     errs
+}
+
+/// The known key nearest a misspelt one (`stauts` -> `status`), when one is
+/// close enough to suggest (FT-573).
+pub fn near_key(bad: &str, known: &[String]) -> Option<String> {
+    let b = bad.to_lowercase();
+    let limit = match b.chars().count() {
+        0..=3 => 1,
+        4..=7 => 2,
+        _ => 3,
+    };
+    known
+        .iter()
+        .map(|k| (edit_distance(&b, &k.to_lowercase()), k))
+        .filter(|(d, _)| *d <= limit)
+        .min_by_key(|(d, _)| *d)
+        .map(|(_, k)| k.clone())
+}
+
+/// Levenshtein distance with adjacent swaps counted as one edit, so
+/// `stauts` is one edit from `status`.
+pub fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut d = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for (j, x) in d[0].iter_mut().enumerate() {
+        *x = j;
+    }
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            let c = usize::from(a[i - 1] != b[j - 1]);
+            d[i][j] = (d[i - 1][j] + 1)
+                .min(d[i][j - 1] + 1)
+                .min(d[i - 1][j - 1] + c);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
+            }
+        }
+    }
+    d[a.len()][b.len()]
+}
+
+/// Filter keys over an item's links rather than its fields (FT-646,
+/// FT-661): `link` (links out of the item), `linked_from` (links into it)
+/// and `pr` (a link to a GitHub pull request, `gh:owner/repo#N`).
+pub const LINK_KEYS: [&str; 3] = ["link", "linked_from", "pr"];
+
+/// A checked link filter: which way, which type, which far end.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinkWant {
+    /// links out of the item (`link`, `pr`), or into it (`linked_from`)
+    out: bool,
+    ty: Option<String>,
+    end: Option<flynnos_links::Ref>,
+    /// `pr`: the pull request number, and its repo when given
+    pr: Option<(Option<String>, u64)>,
+    /// `pr` with no number: any `gh:` end
+    gh_only: bool,
+    /// match when some link fits (true) or none does (false)
+    exists: bool,
+}
+
+impl LinkWant {
+    /// Check one link filter key's value. `types` are the link types the
+    /// schema knows. The forms: `"FT-5"` (a link of any type to it),
+    /// `{"type":"duplicates","to":"FT-5"}` (`from` for `linked_from`), and
+    /// `{"exists":true}` (with or without a type); `pr` takes `572`, `"#572"`
+    /// or `"gh:owner/repo#572"`.
+    pub fn parse(key: &str, w: &Value, types: &[&str]) -> Result<LinkWant, String> {
+        let out = key != "linked_from";
+        let far = if out { "to" } else { "from" };
+        let mut want = LinkWant {
+            out,
+            ty: None,
+            end: None,
+            pr: None,
+            gh_only: false,
+            exists: true,
+        };
+        let end_of = |s: &str| -> Result<flynnos_links::Ref, String> {
+            flynnos_links::Ref::parse(s.trim()).map_err(|e| e.to_string())
+        };
+        if key == "pr" {
+            let pr = |s: &str| -> Result<(Option<String>, u64), String> {
+                let s = s.trim();
+                if let Some(n) = s.strip_prefix('#').and_then(|n| n.parse().ok()) {
+                    return Ok((None, n));
+                }
+                if let Ok(n) = s.parse() {
+                    return Ok((None, n));
+                }
+                match end_of(s) {
+                    Ok(flynnos_links::Ref::Gh { repo, n }) => Ok((Some(repo), n)),
+                    _ => Err(format!(
+                        "pr takes a pull request number (572, \"#572\" or \"gh:owner/repo#572\"), not {s:?}"
+                    )),
+                }
+            };
+            match w {
+                Value::Number(n) => match n.as_u64() {
+                    Some(n) => want.pr = Some((None, n)),
+                    None => return Err("pr takes a whole number such as 572".into()),
+                },
+                Value::String(s) => want.pr = Some(pr(s)?),
+                Value::Object(o) => {
+                    for (k, x) in o {
+                        match (k.as_str(), x) {
+                            ("exists", Value::Bool(b)) => want.exists = *b,
+                            ("exists", _) => return Err("exists takes true or false".into()),
+                            ("eq", Value::Number(_) | Value::String(_)) => {
+                                want.pr = Self::parse(key, x, types)?.pr;
+                            }
+                            _ => {
+                                return Err(format!(
+                                    "pr takes a number, or {{\"exists\":true}}; not {k}"
+                                ));
+                            }
+                        }
+                    }
+                    want.gh_only = want.pr.is_none();
+                }
+                _ => return Err("pr takes a pull request number such as 572".into()),
+            }
+            return Ok(want);
+        }
+        match w {
+            Value::String(s) => want.end = Some(end_of(s)?),
+            Value::Object(o) => {
+                for (k, x) in o {
+                    match (k.as_str(), x) {
+                        ("exists", Value::Bool(b)) => want.exists = *b,
+                        ("exists", _) => return Err("exists takes true or false".into()),
+                        ("type", Value::String(t)) => {
+                            if !types.contains(&t.as_str()) {
+                                return Err(format!(
+                                    "unknown link type {t}; types: {}",
+                                    types.join(", ")
+                                ));
+                            }
+                            want.ty = Some(t.clone());
+                        }
+                        (f, Value::String(s)) if f == far => want.end = Some(end_of(s)?),
+                        _ => {
+                            return Err(format!(
+                                "{key} takes an id such as \"FT-5\", or {{\"type\":\"blocks\",\"{far}\":\"FT-5\"}} (either part), or {{\"exists\":true}}; not {k}"
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "{key} takes an id such as \"FT-5\", or {{\"type\":\"blocks\",\"{far}\":\"FT-5\"}}"
+                ));
+            }
+        }
+        Ok(want)
+    }
+
+    /// Does item `id` have (or, with `exists:false`, lack) a live link that fits?
+    pub fn holds(&self, v: &View, id: u64) -> bool {
+        let links = if self.out {
+            v.links_out(id)
+        } else {
+            v.backlinks(id)
+        };
+        let fits = links.iter().filter(|l| l.live()).any(|l| {
+            let far = if self.out { &l.to } else { &l.from };
+            self.ty.as_ref().is_none_or(|t| *t == l.ty)
+                && self.end.as_ref().is_none_or(|e| e == far)
+                && match (far, &self.pr) {
+                    (flynnos_links::Ref::Gh { repo, n }, Some((r, want))) => {
+                        n == want && r.as_ref().is_none_or(|r| r.eq_ignore_ascii_case(repo))
+                    }
+                    (_, Some(_)) => false,
+                    (f, None) => !self.gh_only || matches!(f, flynnos_links::Ref::Gh { .. }),
+                }
+        });
+        fits == self.exists
+    }
 }
