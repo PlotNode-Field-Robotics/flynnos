@@ -5,6 +5,7 @@ import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.service.dreams.DreamService;
 import android.util.TypedValue;
+import android.view.ContextThemeWrapper;
 import android.view.Gravity;
 import android.view.ViewGroup;
 import android.webkit.WebView;
@@ -64,11 +65,15 @@ public class RestDream extends DreamService {
         int width = p.getInt(WIDTH, 0);
         boolean bare = p.getBoolean(BARE, false);
         boolean fit = p.getBoolean(FIT, false);
-        web = Web.make(this);
+        // a dream has no activity theme: the screen's own dark one, so pages
+        // that follow prefers-color-scheme (Home Assistant) draw dark, as shown
+        web = Web.make(new ContextThemeWrapper(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen));
         web.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageFinished(WebView view, String loaded) {
-                Web.settle(view, url, loaded, Web.widthOk(width) ? width : 0, bare, fit, null);
+                Web.settle(view, url, loaded, Web.widthOk(width) ? width : 0, bare, fit, false,
+                        w -> view.evaluateJavascript("document.visibilityState+' '+innerWidth+'x'+innerHeight",
+                                s -> android.util.Log.i(ListenService.TAG, "resting page shaped: " + s)));
             }
         });
         setContentView(web);
