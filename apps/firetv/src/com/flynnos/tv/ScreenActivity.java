@@ -69,7 +69,7 @@ public class ScreenActivity extends Activity {
     @Override
     protected void onCreate(Bundle saved) {
         super.onCreate(saved);
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        wakeScreen();
         root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
         image = new ImageView(this);
@@ -186,6 +186,18 @@ public class ScreenActivity extends Activity {
         textScroll.setVisibility(v == textScroll ? View.VISIBLE : View.GONE);
         if (web != null) web.setVisibility(v == web ? View.VISIBLE : View.GONE);
         if (v != image) image.setImageDrawable(null);
+    }
+
+    /**
+     * Something sent to the screen should be seen: the window wakes a dozing
+     * display (HDMI-CEC then turns the TV on) and keeps it awake while shown.
+     * The window flags, not setTurnScreenOn: Fire OS 6 is API 25.
+     */
+    @SuppressWarnings("deprecation")
+    private void wakeScreen() {
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+                | WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED);
     }
 
     /** The old calls on purpose: the Fire devices run Android 9 to 11. */
