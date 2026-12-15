@@ -109,11 +109,14 @@ public class ListenService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         String code = intent == null ? null : intent.getStringExtra("pair");
         if (code != null) {
+            String tls = Tls.fingerprint();
             synchronized (this) {
-                if (code.matches("[0-9a-f]{32,64}")) {
+                if (tls == null) {
+                    Log.w(TAG, "pairing not opened: this screen has no TLS certificate to pin");
+                } else if (code.matches("[0-9a-f]{32,64}")) {
                     pairCode = code;
                     pairUntil = SystemClock.elapsedRealtime() + PAIR_WINDOW_MS;
-                    Log.i(TAG, "pairing open for two minutes; tls sha256 " + Tls.fingerprint());
+                    Log.i(TAG, "pairing open for two minutes; tls sha256 " + tls);
                 } else {
                     Log.w(TAG, "pairing not opened: the code must be 32 to 64 hex characters");
                 }
@@ -163,6 +166,12 @@ public class ListenService extends Service {
                 sleep(200);
                 continue;
             }
+            try {
+                c.setSoTimeout(10_000);
+            } catch (IOException e) {
+                busy(c);
+                continue;
+            }
             if (!slots.tryAcquire()) {
                 busy(c);
                 continue;
@@ -182,9 +191,14 @@ public class ListenService extends Service {
         }
     }
 
+    /**
+     * Too many at once: the connection is dropped, unanswered. An answer would
+     * mean a TLS handshake here on the accept thread, which a stranger could
+     * stall to stop the listener.
+     */
     private static void busy(Socket c) {
-        try (Socket sock = c) {
-            reply(sock.getOutputStream(), 503, "{\"ok\":false,\"error\":\"busy\"}");
+        try {
+            c.close();
         } catch (IOException ignored) {
         }
     }

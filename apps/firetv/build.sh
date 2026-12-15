@@ -30,7 +30,9 @@ if [ -n "${API_CHECK_JAR:-}" ]; then
   mkdir -p build/api/new build/api/old
   javac -Xlint:none -source 11 -target 11 -classpath "$jar" -sourcepath src -implicit:none -d build/api/new \
     src/com/flynnos/tv/NewApi.java
-  javac -Xlint:none -source 11 -target 11 -classpath "$API_CHECK_JAR:build/api/new" -d build/api/old \
+  # The API 25 jar as the boot class path, so Java library calls newer than
+  # API 25 (String.isBlank, List.of) fail too, not only Android ones.
+  javac -Xlint:none -source 8 -target 8 -bootclasspath "$API_CHECK_JAR" -classpath build/api/new -d build/api/old \
     $(find src build/gen -name '*.java' ! -name NewApi.java)
   echo "API check: everything but NewApi.java builds against API 25"
 fi
