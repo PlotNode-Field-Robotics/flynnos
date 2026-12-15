@@ -120,6 +120,11 @@ pub fn fields_fully_shown(fields: &flynnos_items::model::FieldMap) -> Result<(),
     if field("reach") == "screen" && field("screen_pin").is_empty() {
         return Err("it is a screen with no TLS pin to check it by; pair it again".to_owned());
     }
+    if field("reach") == "screen" && field("ha_entity").is_empty() {
+        return Err(
+            "it is a screen with no Home Assistant player to wake it by; pair it again".to_owned(),
+        );
+    }
     let list = |f: &str| -> Vec<&str> {
         fields
             .get(f)
@@ -157,6 +162,14 @@ pub fn fields_fully_shown(fields: &flynnos_items::model::FieldMap) -> Result<(),
         return Err(format!("a host key is not a key; {again}"));
     }
     Ok(())
+}
+
+/// `ssh` or `screen`; a device that names no reach is reached over SSH.
+pub fn reach_of(it: &ItemState) -> &str {
+    match text(it, "reach") {
+        "" => "ssh",
+        r => r,
+    }
 }
 
 /// The device name, trimmed.
@@ -250,6 +263,19 @@ pub fn accept_ops(
             let Some(o) = all.iter().find(|it| it.id != new.id && is(it, o)) else {
                 return Err(("not_found", format!("no device {o:?} to replace")));
             };
+            if reach_of(o) != reach_of(new) {
+                return Err((
+                    "conflict",
+                    format!(
+                        "{} is reached by {} and {} by {}: not the same device set up again. Rename {} and accept it on its own",
+                        id(o),
+                        reach_of(o),
+                        id(new),
+                        reach_of(new),
+                        id(new)
+                    ),
+                ));
+            }
             Ok((
                 id(o),
                 json!([
@@ -320,6 +346,7 @@ mod tests {
             json!({"name": "bench", "login": "x".repeat(33)}),
             json!({"name": "ben\u{202E}ch"}),
             json!({"name": "TV", "reach": "screen"}),
+            json!({"name": "TV", "reach": "screen", "screen_pin": "0123456789abcdef".repeat(4)}),
             json!({"name": "bench", "job": "a\u{7}b"}),
         ] {
             let m = ok(bad.clone()).unwrap_err();

@@ -205,11 +205,16 @@ where
                     let m = machine(it);
                     if text(it, "state") == "waiting" {
                         // anybody on the home network can have written this
-                        return json!({"id": m.id, "state": "waiting",
+                        let mut w = json!({"id": m.id, "state": "waiting",
+                            "reach": if is_screen(it) { "screen" } else { "ssh" },
                             "untrusted_device_data": {"name": m.name,
                                 "job": text(it, "job"), "system": text(it, "system"),
                                 "addresses": m.addresses, "notes": text(it, "notes")},
                             "v": crate::core::vtok(it.version)});
+                        if is_screen(it) {
+                            w["untrusted_device_data"]["ha_entity"] = json!(text(it, "ha_entity"));
+                        }
+                        return w;
                     }
                     if is_screen(it) {
                         return json!({"id": m.id, "name": m.name, "reach": "screen",
@@ -219,7 +224,7 @@ where
                             "v": crate::core::vtok(it.version)});
                     }
                     let seen = reach.seen(&m.id);
-                    json!({"id": m.id, "name": m.name, "job": text(it, "job"),
+                    json!({"id": m.id, "name": m.name, "reach": "ssh", "job": text(it, "job"),
                         "system": text(it, "system"), "state": text(it, "state"),
                         "up": seen.as_ref().map(|s| s.up), "addresses": m.addresses,
                         "login": m.login, "notes": text(it, "notes"),
@@ -337,6 +342,11 @@ where
             Ok(p) => p,
             Err((c, m)) => return bad(c, m),
         };
+        let screen = self.store.read(|v, _| {
+            v.items
+                .values()
+                .any(|it| listed(it) && flynnos_items::ids::display(it.id) == id && is_screen(it))
+        });
         let p = self.principal(&actor);
         let done = self
             .tron
@@ -352,6 +362,8 @@ where
                     .map_err(|_| "it changed at the same moment; try again".to_owned())
             });
         match done {
+            Ok(_) if screen => read_ok(json!({"device": id, "state": "ready", "reach": "screen",
+                "hint": "a screen shows things and runs no commands"})),
             Ok(_) => read_ok(json!({"device": id, "state": "ready",
                 "next_call": {"tool": "device", "arguments": {"do": "run", "device": id,
                     "command": "uptime", "why": "first contact"}}})),

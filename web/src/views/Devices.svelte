@@ -37,7 +37,7 @@
   }
 
   // a device not looked at yet: ask again soon, a few times, to fill it in
-  const unlooked = $derived(!!data?.reach && data.devices.some((d) => d.state === 'ready' && d.up === null && d.checked_ms === null));
+  const unlooked = $derived(!!data?.reach && data.devices.some((d) => d.state === 'ready' && d.reach !== 'screen' && d.up === null && d.checked_ms === null));
   $effect(() => {
     if (!unlooked || fills >= 6) return;
     const t = setTimeout(() => {
@@ -124,6 +124,8 @@
     if (!n) return null;
     return (data?.devices.find((d) => d.state === 'ready' && key(d.name) === n) as ReadyDevice | undefined) ?? null;
   };
+  /** The server takes "set up again" only when both are reached the same way. */
+  const sameReach = (w: WaitingDevice, d: ReadyDevice) => (w.says_about_itself.reach ?? 'ssh') === (d.reach ?? 'ssh');
   /** Other waiting devices called the same: the server will not take either until one is renamed. */
   const twins = (w: WaitingDevice): WaitingDevice[] => {
     const n = key(w.says_about_itself.name);
@@ -151,7 +153,10 @@
       await load();
       // the older record stays when a device was set up again: show that one
       if (older) navigateHref(href(older.id), 'devices');
-      done = `Approved. Claude can now run commands on ${label(w) || w.id}.`;
+      done =
+        w.says_about_itself.reach === 'screen'
+          ? `Approved. Claude can now show things on ${label(w) || w.id}.`
+          : `Approved. Claude can now run commands on ${label(w) || w.id}.`;
     } catch (e) {
       note = { text: sayApprove(e) };
       // it changed: show the new facts before anything is asked again
@@ -169,6 +174,8 @@
 {#snippet chip(d: Device)}
   {#if d.state === 'waiting'}
     <span class="chip waiting" data-how="waiting">Waiting for your yes</span>
+  {:else if d.reach === 'screen'}
+    <span class="chip screen" data-how="screen">Screen</span>
   {:else}
     {@const h = how(d)}
     <span class="chip {h.key}" data-how={h.key}>{h.word}</span>
@@ -263,24 +270,42 @@
                     {twins(open).map((t) => t.id).join(', ')} is also waiting with the same name. FlynnOS will not approve either until one has another name. Ask Claude in a chat to rename one.
                   </p>
                 {/if}
-                {#if old}
+                {#if old && !sameReach(open, old)}
+                  <p class="alert" role="note" data-testid="reach-differs">
+                    {old.name} ({old.id}) is already on the list, reached another way ({old.reach === 'screen' ? 'a screen' : 'over SSH'}), so this is not it set up again. Ask Claude in a chat to rename one first.
+                  </p>
+                {:else if old}
                   <fieldset class="same">
                     <legend>A device called {old.name} ({old.id}) is already on the list.</legend>
                     <label><input type="radio" name="same" value="same" bind:group={choice} /> It is {old.name}, set up again</label>
                     <label><input type="radio" name="same" value="other" bind:group={choice} /> It is another device</label>
                   </fieldset>
                   {#if choice === 'same'}
-                    {@const differs = printsDiffer(s.host_key_fingerprints, old.host_key_fingerprints)}
+                    {@const screen = s.reach === 'screen'}
+                    {@const differs = !screen && printsDiffer(s.host_key_fingerprints, old.host_key_fingerprints)}
+                    {@const pinDiffers = screen && (s.screen_pin ?? '') !== (old.screen_pin ?? '')}
                     <table class="compare" data-testid="compare">
                       <thead><tr><th></th><th>On the list ({old.id})</th><th>New ({open.id})</th></tr></thead>
                       <tbody>
                         <tr><th>Address</th><td>{old.addresses.join(', ') || 'none'}</td><td>{s.addresses.join(', ') || 'none'}</td></tr>
-                        <tr><th>Login</th><td>{old.login}</td><td>{s.login || 'none'}</td></tr>
-                        <tr><th>Port</th><td>{old.port}</td><td>{s.port ?? 'none'}</td></tr>
-                        <tr><th>System</th><td>{old.system || 'none'}</td><td>{s.system || 'none'}</td></tr>
-                        <tr><th>Fingerprint</th><td class="mono">{old.host_key_fingerprints.join(', ') || 'none'}</td><td class="mono">{s.host_key_fingerprints.join(', ') || 'none'}</td></tr>
+                        {#if screen}
+                          <tr><th>Kind</th><td>Screen</td><td>Screen</td></tr>
+                          <tr><th>Home Assistant</th><td class="mono">{old.ha_entity || 'none'}</td><td class="mono">{s.ha_entity || 'none'}</td></tr>
+                          <tr><th>System</th><td>{old.system || 'none'}</td><td>{s.system || 'none'}</td></tr>
+                          <tr><th>TLS fingerprint</th><td class="mono">{old.screen_pin || 'none'}</td><td class="mono">{s.screen_pin || 'none'}</td></tr>
+                        {:else}
+                          <tr><th>Login</th><td>{old.login}</td><td>{s.login || 'none'}</td></tr>
+                          <tr><th>Port</th><td>{old.port}</td><td>{s.port ?? 'none'}</td></tr>
+                          <tr><th>System</th><td>{old.system || 'none'}</td><td>{s.system || 'none'}</td></tr>
+                          <tr><th>Fingerprint</th><td class="mono">{old.host_key_fingerprints.join(', ') || 'none'}</td><td class="mono">{s.host_key_fingerprints.join(', ') || 'none'}</td></tr>
+                        {/if}
                       </tbody>
                     </table>
+                    {#if pinDiffers}
+                      <p class="alert" role="note" data-testid="pin-differs">
+                        The TLS fingerprints are not the same. That is normal after the TV app was reinstalled or its data cleared. If not, this may be another screen pretending to be this one.
+                      </p>
+                    {/if}
                     {#if differs}
                       <p class="alert" role="note" data-testid="print-differs">
                         The SSH fingerprints are not the same set. That is normal after a wipe. If you did not wipe it, this may be another machine pretending to be this one.
@@ -294,7 +319,7 @@
                 <button
                   type="button"
                   class="go"
-                  disabled={working || (old !== null && choice !== 'same')}
+                  disabled={working || (old !== null && (!sameReach(open, old) || choice !== 'same'))}
                   onclick={() => approve(open, old && choice === 'same' ? old : undefined)}
                 >
                   {working ? 'Waiting for your passkey' : 'Approve'}
@@ -314,17 +339,19 @@
               </dl>
 
               <h3>Ways in</h3>
-              {#if open.addresses.length === 0}
-                <p class="quiet">No address written down.</p>
-              {:else if open.reach === 'screen'}
+              {#if open.reach === 'screen'}
                 <p class="quiet" data-testid="screen">A screen with the FlynnOS TV app: Claude shows things on it, and it runs no commands.</p>
                 <ul class="ways" data-testid="ways">
                   {#each open.addresses as a (a)}
                     <li class="mono">{a}</li>
+                  {:else}
+                    <li class="quiet">No address written down.</li>
                   {/each}
                   {#if open.ha_entity}<li class="mono">Home Assistant {open.ha_entity}</li>{/if}
                   {#if open.screen_pin}<li class="mono">TLS {open.screen_pin}</li>{/if}
                 </ul>
+              {:else if open.addresses.length === 0}
+                <p class="quiet">No address written down.</p>
               {:else}
                 <ul class="ways" data-testid="ways">
                   {#each open.addresses as a (a)}
@@ -496,6 +523,9 @@
     color: var(--text-dim);
   }
 
+  .chip.screen {
+    color: var(--ink-2, inherit);
+  }
   .chip.waiting {
     color: var(--needs);
     border-color: var(--needs);

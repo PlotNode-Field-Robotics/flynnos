@@ -782,7 +782,7 @@ fn device() -> KindSpec {
                 "port",
                 int(1, 65535),
                 false,
-                "its SSH port, default 22; a screen's app port, default 8765",
+                "its SSH port, default 22; for a screen, the TV app's port",
             ),
             f("login", text(32), false, "the login FlynnOS uses on it"),
             f(

@@ -1885,9 +1885,9 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         if (op.op === 'accept_device') {
           const body = state.devices as { devices: Record<string, unknown>[] };
           const at = body.devices.findIndex((d) => d.id === op.id);
-          const w = body.devices[at] as { says_about_itself: { name: string; reach: string; screen_pin: string; ha_entity: string } };
+          const w = body.devices[at] as { says_about_itself: { name: string; reach: string; screen_pin: string; ha_entity: string; addresses: string[] } };
           if (op.replaces === undefined) {
-            body.devices[at] = { id: op.id, v: 'v:2', host_key_fingerprints: [], state: 'ready', name: w.says_about_itself.name, job: '', system: '', notes: '', addresses: [], port: 22, login: 'claude', tags: [], up: null, checked_ms: null, last_used_ms: null, jobs: [], reach: w.says_about_itself.reach, screen_pin: w.says_about_itself.screen_pin, ha_entity: w.says_about_itself.ha_entity };
+            body.devices[at] = { id: op.id, v: 'v:2', host_key_fingerprints: [], state: 'ready', name: w.says_about_itself.name, job: '', system: '', notes: '', addresses: [...w.says_about_itself.addresses], port: 22, login: 'claude', tags: [], up: null, checked_ms: null, last_used_ms: null, jobs: [], reach: w.says_about_itself.reach, screen_pin: w.says_about_itself.screen_pin, ha_entity: w.says_about_itself.ha_entity };
           } else {
             body.devices.splice(at, 1);
           }

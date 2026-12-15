@@ -2,7 +2,7 @@
 id: device
 kind: item-kind
 summary: A record of a device the system talks to, linking it to its asset and its entry in the config file
-spec_hash: 312b9e99c9f8fba7
+spec_hash: de613e6ea04aa170
 ---
 
 # device
@@ -22,13 +22,15 @@ A device (`DV-n`) is one of Flynn's machines: a Raspberry Pi, a Mac, a server, H
 | `state` | `waiting` until Flynn says yes (in the Portal behind a passkey check, or in a chat), then `ready`. `retired` ends access. Starts as `waiting`. |
 | `addresses` | Up to 8 host names or IP addresses, tried in order. Put the network name first. |
 | `reach` | `ssh` (the default) or `screen`: a TV with the FlynnOS TV app. A screen only shows things; it runs no commands and takes no files, and FlynnOS does not reach it over SSH. |
-| `port` | Its SSH port, 22 when left out; for a screen, its app port (8765) |
-| `login` | The login FlynnOS uses on it, `claude` when left out |
-| `host_keys` | Its public SSH identity, up to 4, written by the setup line. FlynnOS then talks only to the machine that has it. Left out: the first contact is remembered. |
-| `screen_pin` | A screen's TLS certificate SHA-256, 64 lower-case hex characters. The TV app writes it to the device log when pairing opens and FlynnOS reads it over ADB; it then talks only to the screen with that certificate. A screen without one cannot be approved. |
-| `ha_entity` | A screen's Home Assistant media player (`media_player.` and lower-case letters, digits and underscores), used to wake it and reach it over ADB |
+| `port` | Its SSH port, 22 when left out; for a screen, the TV app's port |
+| `login` | The login FlynnOS uses on it, `claude` when left out. Not on a screen. |
+| `host_keys` | Its public SSH identity, up to 4, written by the setup line. FlynnOS then talks only to the machine that has it. Left out: the first contact is remembered. Not on a screen. |
+| `screen_pin` | Only on a screen: its TLS certificate SHA-256, 64 lower-case hex characters, so FlynnOS can tell it from any other. A screen without one cannot be approved. |
+| `ha_entity` | Only on a screen: its Home Assistant media player (`media_player.` and lower-case letters, digits and underscores). A screen without one cannot be approved. |
 | `notes` | Anything odd about it |
 | `tags` | Up to 20 short labels |
+
+A ready screen's `screen_pin`, `ha_entity`, `addresses` or `port`, and any ready device's `reach`, change only by Flynn: anyone else's edit must set `state` back to `waiting` in the same update, so he approves it again (rule `RC-040`). A waiting device is approved with the `device` tool's `accept` after his yes. Setting `state` to `ready` with plan and apply skips accept's checks on names and set-ups, but a screen is never `ready` without its `screen_pin` and `ha_entity`.
 
 A device name may not be blank. If you create one whose name is close to an existing one, FlynnOS warns you.
 

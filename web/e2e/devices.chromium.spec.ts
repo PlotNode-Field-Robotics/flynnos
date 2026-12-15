@@ -44,8 +44,24 @@ test('a waiting screen shows its TLS fingerprint and that it runs no commands', 
   await page.getByRole('button', { name: 'Approve' }).click();
   await expect(page.getByTestId('approved')).toContainText('Approved');
   await expect(page.getByTestId('screen')).toContainText('runs no commands');
+  await expect(page.getByTestId('approved')).toContainText('show things');
   await expect(page.getByTestId('ways')).toContainText(pin);
+  await expect(page.getByTestId('ways')).toContainText('192.0.2.30');
+  await expect(page.getByTestId('ways')).not.toContainText('claude@');
+  await expect(page.locator('[data-device="DV-4"] [data-how]')).toHaveText('Screen');
   expect(state.ownerApplied).toEqual([{ op: 'accept_device', id: 'DV-4', expected_version: 'v:1' }]);
+});
+
+test('a screen with the name of an SSH device is not offered as that device set up again', async ({ page }) => {
+  const devices = newDevices() as { devices: { says_about_itself?: Record<string, unknown> }[] };
+  Object.assign(devices.devices.find((d) => d.says_about_itself)!.says_about_itself!, {
+    name: 'Bench', reach: 'screen', screen_pin: 'ab'.repeat(32), ha_entity: 'media_player.synthetic_tv', host_key_fingerprints: [], login: '',
+  });
+  const state = await enrolled(page, devices as unknown as Record<string, unknown>);
+  await expect(page.getByTestId('reach-differs')).toContainText('over SSH');
+  await expect(page.getByLabel('It is bench, set up again')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Approve' })).toBeDisabled();
+  expect(state.ownerApplied).toEqual([]);
 });
 
 test('a cancelled passkey check says so calmly and changes nothing', async ({ page }) => {

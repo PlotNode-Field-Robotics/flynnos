@@ -103,6 +103,16 @@ impl Rig {
         );
         *self.fake.up.lock().unwrap() = true;
     }
+    /// A waiting screen called `name`, its pin made of `pin` repeated.
+    fn screen(&self, name: &str, pin: &str, key: &str) {
+        self.write(
+            json!({"op": "create", "kind": "device", "fields": {"name": name,
+                "reach": "screen", "job": "a TV", "system": "Synthetic Fire OS",
+                "addresses": ["192.0.2.60"], "port": 8000, "screen_pin": pin.repeat(64 / pin.len()),
+                "ha_entity": "media_player.synthetic_tv"}}),
+            key,
+        );
+    }
     fn ready(&self) {
         self.bench();
         self.write(
@@ -352,4 +362,114 @@ fn a_screen_is_on_the_list_but_runs_no_commands_and_takes_no_files() {
             "set": {"screen_pin": "not-a-pin"}}]}),
     );
     assert!(p.1, "{}", p.0);
+}
+
+#[test]
+fn a_screen_takes_no_copy_and_its_yes_offers_no_command() {
+    let r = rig();
+    r.screen("hall tv", "ab", "k-tv");
+    let v = r.ok("device", json!({"do": "accept", "device": "hall tv"}));
+    assert_eq!(
+        (&v["reach"], &v["state"]),
+        (&json!("screen"), &json!("ready")),
+        "{v}"
+    );
+    assert!(v.get("next_call").is_none(), "no uptime for a screen: {v}");
+    let desk = common::agent("desk-a");
+    let (v, err) = r.call(
+        &desk,
+        "device_copy",
+        json!({"device": "hall tv", "to": "arcade", "path": "/x", "why": "synthetic"}),
+    );
+    assert!(err && v["error"]["code"] == "illegal_state", "{v}");
+    assert_eq!(v["error"]["reach"], "screen", "{v}");
+    assert!(r.fake.got.lock().unwrap().is_empty(), "nothing was sent");
+}
+
+#[test]
+fn a_screen_set_up_again_replaces_a_screen_but_never_an_ssh_device() {
+    let r = rig();
+    r.screen("hall tv", "ab", "k-tv");
+    r.ok("device", json!({"do": "accept", "device": "DV-1"}));
+    r.screen("hall tv", "cd", "k-tv-again");
+    let v = r.ok(
+        "device",
+        json!({"do": "accept", "device": "DV-2", "replaces": "DV-1"}),
+    );
+    assert_eq!(v["device"], "DV-1");
+    let v = r.ok("get", json!({"ids": ["DV-1"], "view": "full"}));
+    assert_eq!(v["items"][0]["fields"]["screen_pin"], "cd".repeat(32));
+
+    // a screen called like an SSH device is not that device set up again
+    r.write(
+        json!({"op": "create", "kind": "device", "fields": {"name": "bench",
+            "addresses": ["bench.example"]}}),
+        "k-bench",
+    );
+    r.ok("device", json!({"do": "accept", "device": "bench"}));
+    r.screen("bench", "ef", "k-bench-tv");
+    let desk = common::agent("desk-a");
+    // bench is DV-3 and the screen called bench DV-4
+    let (v, err) = r.call(
+        &desk,
+        "device",
+        json!({"do": "accept", "device": "DV-4", "replaces": "DV-3"}),
+    );
+    assert!(err && v["error"]["code"] == "conflict", "{v}");
+    assert!(v.to_string().contains("not the same device"), "{v}");
+}
+
+#[test]
+fn a_ready_screen_changed_by_an_agent_waits_for_a_new_yes() {
+    let r = rig();
+    r.screen("hall tv", "ab", "k-tv");
+    r.ok("device", json!({"do": "accept", "device": "DV-1"}));
+    let desk = common::agent("desk-a");
+    let v = r.ok("get", json!({"ids": ["DV-1"]}));
+    let ver = v["items"][0]["v"].clone();
+    for set in [
+        json!({"screen_pin": "cd".repeat(32)}),
+        json!({"ha_entity": "media_player.other_tv"}),
+        json!({"addresses": ["192.0.2.61"]}),
+        json!({"port": 8001}),
+        json!({"reach": "ssh", "screen_pin": null, "ha_entity": null}),
+    ] {
+        let (v, err) = r.call(
+            &desk,
+            "plan",
+            json!({"ops": [{"op": "update", "id": "DV-1", "expected_version": ver, "set": set}]}),
+        );
+        assert!(err && v.to_string().contains("RC-040"), "{set}: {v}");
+    }
+    // the same edit that also sets it waiting goes through
+    r.write(
+        json!({"op": "update", "id": "DV-1", "expected_version": ver,
+            "set": {"screen_pin": "cd".repeat(32), "state": "waiting"}}),
+        "k-pin-waits",
+    );
+    // a name or a note is not what Flynn approved
+    r.ok("device", json!({"do": "accept", "device": "DV-1"}));
+    let v = r.ok("get", json!({"ids": ["DV-1"]}));
+    r.write(
+        json!({"op": "update", "id": "DV-1", "expected_version": v["items"][0]["v"],
+            "set": {"notes": "on the wall"}}),
+        "k-note",
+    );
+
+    // an SSH device does not quietly become a screen
+    r.write(
+        json!({"op": "create", "kind": "device", "fields": {"name": "bench",
+            "addresses": ["bench.example"]}}),
+        "k-bench",
+    );
+    r.ok("device", json!({"do": "accept", "device": "bench"}));
+    let v = r.ok("get", json!({"ids": ["DV-2"]}));
+    let (v, err) = r.call(
+        &desk,
+        "plan",
+        json!({"ops": [{"op": "update", "id": "DV-2", "expected_version": v["items"][0]["v"],
+            "set": {"reach": "screen", "screen_pin": "ab".repeat(32),
+                "ha_entity": "media_player.synthetic_tv"}}]}),
+    );
+    assert!(err && v.to_string().contains("RC-040"), "{v}");
 }

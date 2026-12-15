@@ -278,6 +278,39 @@ fn validate_device(fields: &FieldMap, path: &str) -> Vec<Problem> {
             "a login is lower-case letters, digits, dots, hyphens and underscores",
         ));
     }
+    let screen = fields.get("reach").and_then(Value::as_str) == Some("screen");
+    let given = |f: &str| match fields.get(f) {
+        None | Some(Value::Null) => false,
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(_) => true,
+    };
+    for f in ["screen_pin", "ha_entity"] {
+        if !screen && given(f) {
+            out.push(bad(
+                format!("{path}/{f}"),
+                "only a screen (reach screen) has a screen pin or a Home Assistant player",
+            ));
+        }
+    }
+    if screen && fields.get("state").and_then(Value::as_str) == Some("ready") {
+        for f in ["screen_pin", "ha_entity"] {
+            if !given(f) {
+                out.push(bad(
+                    format!("{path}/{f}"),
+                    "a ready screen needs its screen pin and its Home Assistant player; pair it again",
+                ));
+            }
+        }
+    }
+    for f in ["login", "host_keys"] {
+        if screen && given(f) {
+            out.push(bad(
+                format!("{path}/{f}"),
+                "a screen has no SSH login or host keys: it runs no commands",
+            ));
+        }
+    }
     if let Some(p) = fields.get("screen_pin").and_then(Value::as_str)
         && !is_screen_pin(p)
     {
@@ -536,11 +569,30 @@ mod tests {
             json!({"ha_entity": "media_player."}),
             json!({"ha_entity": "media_player.TV"}),
             json!({"ha_entity": "media_player.tv;rm"}),
+            json!({"login": "claude"}),
+            json!({"host_keys": ["ssh-ed25519 AAAASynthetic"]}),
         ] {
             let k = bad.as_object().unwrap().keys().next().unwrap().clone();
-            let p = validate_device(&fields(bad.clone()), "/f");
+            let mut b = bad.clone();
+            b["reach"] = json!("screen");
+            let p = validate_device(&fields(b), "/f");
             assert_eq!(p.len(), 1, "{bad}");
             assert_eq!(p[0].path, format!("/f/{k}"), "{bad}");
+        }
+        // a ready screen has both
+        let p = validate_device(
+            &fields(json!({"reach": "screen", "state": "ready", "screen_pin": pin})),
+            "/f",
+        );
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert_eq!(p[0].path, "/f/ha_entity");
+        // a pin or a player on a device that is not a screen
+        for f in [
+            json!({"screen_pin": pin}),
+            json!({"ha_entity": "media_player.tv"}),
+        ] {
+            let p = validate_device(&fields(f.clone()), "/f");
+            assert_eq!(p.len(), 1, "{f}");
         }
     }
 }

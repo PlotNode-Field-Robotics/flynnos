@@ -37,11 +37,12 @@
 //! | RC-034 | `proposed_by` is the creating writer's agent and never changes; `confirmed_by` is the owner's |
 //! | RC-035 | a non-owner's procedure version is at most one past the highest of its name |
 //! | RC-036 | a live or retired procedure changes only by the owner, and he only retires a live one |
+//! | RC-040 | a ready device's `reach`, and a ready screen's pin, Home Assistant player, addresses or port, change only by the owner, or go back to `waiting` with the edit |
 //!
 //! A procedure (Stage 4) is Class 2 like a rule: RC-001..008 hold for it,
 //! its `confirmed_hash` being the full manifest digest ([`content_hash`]).
 
-use crate::kinds::{CHECKPOINT, DECISION, INSTRUCTION, LEGACY_DECISION, PROCEDURE, RULE};
+use crate::kinds::{CHECKPOINT, DECISION, DEVICE, INSTRUCTION, LEGACY_DECISION, PROCEDURE, RULE};
 use flynnos_items::canon;
 use flynnos_items::model::ItemState;
 use flynnos_items::schema::FieldMap;
@@ -969,6 +970,73 @@ fn confirmed_procedure_is_the_owners(l: &Look<'_>, id: ItemId) -> Option<Witness
         .map(|k| Witness::at(k.as_str()))
 }
 
+// ---------------------------------------------------------------- devices
+
+/// What Flynn approved when he said yes to a screen: how it is reached and
+/// what it is known by (FT-756).
+const SCREEN_IDENTITY: &[&str] = &["reach", "screen_pin", "ha_entity", "addresses", "port"];
+
+/// RC-040: a ready device does not quietly become a screen or stop being
+/// one, and a ready screen does not quietly change what it is known by: such
+/// an edit by anyone but the owner sets it back to `waiting` in the same
+/// update, so Flynn says yes again.
+pub const RC_040: Rule = Rule {
+    id: "RC-040",
+    rev: 1,
+    says: "A ready screen's pin, Home Assistant player, addresses or port, and any ready device's reach, change only by the owner, or go back to waiting with the edit",
+    fix: "set state to waiting in the same update; Flynn approves it again",
+    gem: "item-kind/device",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: watch(
+        &[DEVICE],
+        &[
+            "state",
+            "reach",
+            "screen_pin",
+            "ha_entity",
+            "addresses",
+            "port",
+        ],
+        &[],
+    ),
+    check: Check::State(screen_edit_waits_again),
+};
+
+fn screen_edit_waits_again(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    if l.role() == Role::Owner {
+        return None;
+    }
+    let (b, a) = (l.before(id)?, l.item(id)?);
+    if b.kind != DEVICE || text(b, "state") != Some("ready") || text(a, "state") != Some("ready") {
+        return None;
+    }
+    let reach = |it| text(it, "reach").unwrap_or("ssh").to_owned();
+    if reach(b) != reach(a) {
+        return Some(Witness::at("reach"));
+    }
+    if reach(b) != "screen" {
+        return None;
+    }
+    let changed = SCREEN_IDENTITY
+        .iter()
+        .find(|f| b.fields.get(**f) != a.fields.get(**f))?;
+    // an accept of the same screen set up again: the waiting record this
+    // batch voids hands over exactly what it said about itself. That is the
+    // device tool's accept, which needs the same yes as any waiting device.
+    let handed_over = l.prev().items.values().any(|w| {
+        w.kind == DEVICE
+            && w.id != id
+            && text(w, "state") == Some("waiting")
+            && !w.voided
+            && l.item(w.id).is_some_and(|now| now.voided)
+            && SCREEN_IDENTITY
+                .iter()
+                .all(|f| w.fields.get(*f).is_none_or(|x| a.fields.get(*f) == Some(x)))
+    });
+    (!handed_over).then(|| Witness::at(*changed))
+}
+
 /// The records plugin's rule pack.
 pub fn pack() -> RulePack {
     RulePack {
@@ -976,7 +1044,7 @@ pub fn pack() -> RulePack {
         rules: vec![
             RC_001, RC_002, RC_003, RC_004, RC_005, RC_006, RC_007, RC_008, RC_009, RC_010, RC_011,
             RC_012, RC_013, RC_014, RC_015, RC_020, RC_021, RC_022, RC_023, RC_030, RC_031, RC_032,
-            RC_033, RC_034, RC_035, RC_036,
+            RC_033, RC_034, RC_035, RC_036, RC_040,
         ],
     }
 }
