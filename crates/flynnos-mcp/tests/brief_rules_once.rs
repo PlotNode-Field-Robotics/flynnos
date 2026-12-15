@@ -154,3 +154,32 @@ fn a_held_rules_v_skips_the_rules_without_since() {
     let orient = brief(&c, json!({"session": sess}));
     assert_eq!(ids(&orient["rules"]), ["RL-1", "RL-2"]);
 }
+
+/// FT-567: a budget the caller sets caps the rules too. When they do not
+/// fit, only the safety rules come, the note says how to get them all, and
+/// they are not counted as sent: the next brief sends them in full.
+#[test]
+fn a_set_budget_caps_the_rules() {
+    let c = core();
+    let small = brief(&c, json!({"budget": 500}));
+    assert_eq!(ids(&small["rules"]), ["RL-1"]);
+    let note = small["rules_note"].as_str().unwrap();
+    assert!(
+        note.contains("rules cut to fit budget 500") && note.contains("budget >="),
+        "{note}"
+    );
+    let cut = small["cut"].as_array().unwrap();
+    assert!(cut.contains(&json!("rules")), "{cut:?}");
+    // the never-cut part is still over 500 here, and the answer says so
+    let over = &small["over_budget"];
+    assert!(over["tokens_est"].as_u64().unwrap() > 500, "{over}");
+    // the next brief in the session gets them all
+    let sess = small["session"].as_str().unwrap().to_owned();
+    let next = brief(&c, json!({"session": sess, "since": small["marker"]}));
+    assert_eq!(ids(&next["rules"]), ["RL-1", "RL-2"]);
+    // a budget with room sends them all and says nothing about cutting
+    let big = brief(&c, json!({"budget": 50000}));
+    assert_eq!(ids(&big["rules"]), ["RL-1", "RL-2"]);
+    assert!(big.get("rules_note").is_none());
+    assert!(big.get("over_budget").is_none());
+}
