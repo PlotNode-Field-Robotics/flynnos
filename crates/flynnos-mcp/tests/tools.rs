@@ -1593,6 +1593,8 @@ fn seen_markers_through_get_find_and_mark_seen() {
     let ft1 = flynnos_items::plan::parse_id(&**t.core.store.schema(), "FT-1").unwrap();
     let g = t.ok("get", json!({"ids": ["FT-1"], "seen": true}), &f);
     assert_eq!(g["items"][0]["seen"], Value::Null);
+    // never seen: no `seen` key at all, not a null (FT-647)
+    assert!(g["items"][0].as_object().unwrap().get("seen").is_none());
     assert_eq!(g["items"][0]["unseen"], json!(true));
     // marking is a merge-safe op applied inline: no plan, no new tool
     let m = t.ok(
@@ -1802,4 +1804,15 @@ fn get_warns_on_unknown_fields_and_names_the_near_match() {
     // known names give no warnings
     let r = t.ok("get", json!({"ids": ["FT-1"], "fields": ["title"]}), &a);
     assert!(r.get("warnings").is_none());
+}
+
+#[test]
+fn text_arg_says_how_words_match() {
+    // FT-644: the schema itself says every word matches, as part of a word
+    let def = flynnos_mcp::tools::catalog()
+        .into_iter()
+        .find(|d| d.name == "find")
+        .unwrap();
+    let schema = format!("{:?}", def.schema);
+    assert!(schema.contains("Every word must match, as part of a word."));
 }

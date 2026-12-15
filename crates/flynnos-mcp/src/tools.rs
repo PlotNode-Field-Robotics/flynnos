@@ -60,7 +60,7 @@ fn find_query_props() -> Value {
         "kinds":{"type":"array","items":{"type":"string"},"maxItems":10},
         "state":{"enum":["open","closed","any"]},
         "filter":{"type":"object"},
-        "text":{"type":"string","maxLength":200},
+        "text":{"type":"string","maxLength":200,"description":"Every word must match, as part of a word."},
         "fields":{"type":"array","items":{"type":"string"},"maxItems":20},
         "order":{"enum":["id","-id","updated","-updated","created","-created","urgency","-urgency"]},
         "limit":{"type":"integer","minimum":1,"maximum":200},
@@ -104,7 +104,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "find",
             title: "Find items: filters plus text, compact rows",
-            description: "Search, list, count items (tasks, epics, tickets) by kind, status, tag, text, blocked or closed. Rows: v = expected_version. Example: {\"queries\":[{\"filter\":{\"updated\":{\"gte\":\"2026-12-01\"}}}]}. Filter ops: eq ne in lt lte gt gte exists contains len_gt len_lt (text or list length). view:logs: logs.".into(),
+            description: "Search, list, count items (tasks, epics, tickets) by kind, status, tag, text, blocked or closed. Rows: v = expected_version. Example: {\"queries\":[{\"filter\":{\"updated\":{\"gte\":\"2026-12-01\"}}}]}. Filter ops: eq ne in lt lte gt gte exists contains len_gt len_lt (length). view:logs: logs.".into(),
             schema: {
                 // Everything is a batch: one query is a one-item list. The
                 // Query schema is inline (it is used once; no $ref needed).
