@@ -1426,14 +1426,38 @@ where
                 let ids_created: Vec<String> = self
                     .store
                     .read(|v, _| c.created.iter().map(|(i, _)| id_str(self, v, *i)).collect());
+                // the link records it added or removed (a link or attach
+                // moves no item's version, FT-602): `LK-n`, the item ends,
+                // and the words for the answer
+                let linked = self.store.read(|v, _| links_written(v, &c));
+                // every op was a no-op (a tag already there): the batch holds
+                // only its journal record, which binds the key (FT-597)
+                let nothing = c.touched.is_empty() && linked.is_empty() && ids_created.is_empty();
                 // offer undo only where it can work: a receipt that created,
                 // moved, voided or re-kinded an item is refused by undo
-                let undo_hint = self
-                    .store
-                    .read(|v, _| receipt_undoable(v, &c))
+                let undo_hint = (!nothing && self.store.read(|v, _| receipt_undoable(v, &c)))
                     .then(|| json!({"op": "undo", "receipt": format!("rc-{}", c.no), "within_s": flynnos_tron::UNDO_WINDOW_MS / 1000}));
-                let mut mws = json!({"shape": "write-result/0.2", "outcome": "applied", "repeat": "same_key", "operation": "apply", "items": items,
-                    "applied_count": done.ops, "read_with": {"tool": "get", "arguments": {"ids": labels, "view": "work"}}, "version_argument": "expected_version"});
+                let mut read_ids = labels;
+                for l in &linked {
+                    for e in &l.ends {
+                        if !read_ids.contains(e) {
+                            read_ids.push(e.clone());
+                        }
+                    }
+                }
+                let mut mws = json!({"shape": "write-result/0.2", "outcome": if nothing { "no_change" } else { "applied" }, "repeat": "same_key", "operation": "apply", "items": items,
+                    "applied_count": done.ops, "version_argument": "expected_version"});
+                // never a read of no ids
+                if !read_ids.is_empty() {
+                    mws["read_with"] =
+                        json!({"tool": "get", "arguments": {"ids": read_ids, "view": "work"}});
+                }
+                if items.is_empty() && !linked.is_empty() {
+                    mws["changed"] = json!(["/links"]);
+                    if let [one] = &linked[..] {
+                        mws["object"] = json!({"type": "link", "id": one.label});
+                    }
+                }
                 if items.len() == 1 {
                     mws["object"] = json!({"type": "item", "id": items[0]["id"], "version": items[0]["version"]});
                     mws["changed"] = json!(self.store.read(|v, _| {
@@ -1467,6 +1491,10 @@ where
                 if let Some(h) = undo_hint {
                     data["undo"] = h;
                 }
+                if !linked.is_empty() {
+                    data["links"] =
+                        json!(linked.iter().map(|l| l.label.as_str()).collect::<Vec<_>>());
+                }
                 // the plan's would_assign ids were advisory: say which moved
                 let moved: Vec<Value> = done
                     .would_assign
@@ -1481,16 +1509,27 @@ where
                 write_done(
                     mws,
                     data,
-                    &format!(
-                        "Applied: {} operation(s), {} item(s) written{}.\nSend the call again only with the same idempotency_key {key:?}.",
-                        done.ops,
-                        items.len(),
-                        if ids_created.is_empty() {
-                            String::new()
-                        } else {
-                            format!(", created {}", ids_created.join(", "))
-                        }
-                    ),
+                    &if nothing {
+                        format!(
+                            "No change: {} operation(s), each already true; no item was written.\nSend the call again only with the same idempotency_key {key:?}.",
+                            done.ops
+                        )
+                    } else {
+                        format!(
+                            "Applied: {} operation(s), {} item(s) written{}{}.\nSend the call again only with the same idempotency_key {key:?}.",
+                            done.ops,
+                            items.len(),
+                            if ids_created.is_empty() {
+                                String::new()
+                            } else {
+                                format!(", created {}", ids_created.join(", "))
+                            },
+                            linked
+                                .iter()
+                                .map(|l| format!(", {}", l.words))
+                                .collect::<String>()
+                        )
+                    },
                     false,
                 )
             }
@@ -1698,6 +1737,41 @@ fn compact_change(c: &Value) -> Option<Value> {
         o["after"] = json!(txt(&to[a..bt]));
     }
     Some(o)
+}
+
+/// A link record one write added or removed.
+struct LinkWritten {
+    /// `LK-n`
+    label: String,
+    /// the item ends, as ids (`FT-7`); a blob or outside end is left out
+    ends: Vec<String>,
+    /// "linked FT-1 -> FT-2 (LK-3)" or "unlinked ..."
+    words: String,
+}
+
+/// The link records `c` added or removed, in order (FT-602).
+fn links_written(v: &flynnos_items::model::View, c: &Committed) -> Vec<LinkWritten> {
+    c.links
+        .iter()
+        .filter_map(|s| {
+            let (_, n) = flynnos_items::ids::split_id(*s)?;
+            let r = v.links.get(n)?;
+            let label = format!("LK-{n}");
+            let gone = r.removed.as_ref().is_some_and(|x| x.seq >= c.first_seq);
+            let ends = [&r.from, &r.to]
+                .into_iter()
+                .filter(|e| matches!(e, flynnos_links::Ref::Item { .. }))
+                .map(ToString::to_string)
+                .collect();
+            let words = format!(
+                "{} {} -> {} ({label})",
+                if gone { "unlinked" } else { "linked" },
+                r.from,
+                r.to
+            );
+            Some(LinkWritten { label, ends, words })
+        })
+        .collect()
 }
 
 fn plan_targets(p: &flynnos_items::plan::Planned) -> Vec<u64> {

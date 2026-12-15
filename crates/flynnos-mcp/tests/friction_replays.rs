@@ -1,0 +1,175 @@
+//! Replays and write-result shapes (MCP friction batch 5: FT-584, FT-593,
+//! FT-585, FT-602, FT-597) through the MCP surface, on the test schema.
+//! Synthetic data only.
+
+mod common;
+
+use common::{RecordingDoor, agent, core_of, rich_schema};
+use serde_json::json;
+
+fn task(d: &RecordingDoor<'_>, title: &str, key: &str) -> String {
+    d.make_item(
+        "task",
+        json!({"title": title, "status": "todo", "priority": 2}),
+        key,
+    )
+}
+
+/// FT-584: a same-key replay answers `created` as the first call did,
+/// handle -> id, not id -> version.
+#[test]
+fn a_replay_keeps_the_handle_map() {
+    let core = core_of(rich_schema());
+    let d = RecordingDoor::new(&core, agent("a"));
+    let p = d.ok(
+        "plan",
+        json!({"ops":[
+            {"op":"create","kind":"task","as":"$a","fields":{"title":"one","status":"todo"}},
+            {"op":"create","kind":"task","as":"$b","fields":{"title":"two","status":"todo"}},
+            {"op":"link","from":"$a","type":"relates","to":"$b"}
+        ]}),
+    );
+    let args = json!({"plan_id": p["plan_id"], "idempotency_key": "k-rp-0001"});
+    let first = d.ok("apply", args.clone());
+    let again = d.ok("apply", args);
+    assert_eq!(again["mws"]["replayed"], true, "{again}");
+    let created = &first["data"]["created"];
+    assert!(created["$a"].is_string(), "{first}");
+    assert_eq!(again["data"]["created"], *created, "{again}");
+    assert_eq!(
+        again["data"]["created_ids"], first["data"]["created_ids"],
+        "{again}"
+    );
+    // a create with no handle answers no empty map
+    let p = d.ok(
+        "plan",
+        json!({"ops":[{"op":"create","kind":"task","fields":{"title":"three","status":"todo"}}]}),
+    );
+    let r = d.ok(
+        "apply",
+        json!({"plan_id": p["plan_id"], "idempotency_key": "k-rp-0002"}),
+    );
+    assert!(r["data"].get("created").is_none(), "{r}");
+    assert_eq!(r["data"]["created_ids"].as_array().unwrap().len(), 1);
+}
+
+/// FT-593: a same-key replay of one comment gives its id and item back,
+/// and no claim fields.
+#[test]
+fn a_comment_replay_names_the_comment_and_its_item() {
+    let core = core_of(rich_schema());
+    let d = RecordingDoor::new(&core, agent("a"));
+    let id = task(&d, "talked about", "k-rp-0101");
+    let args = json!({"id": id, "body": "a note", "idempotency_key": "k-rp-0102"});
+    let first = d.ok("comment", args.clone());
+    let again = d.ok("comment", args);
+    assert_eq!(again["mws"]["replayed"], true, "{again}");
+    assert_eq!(again["mws"]["object"], first["mws"]["object"], "{again}");
+    assert_eq!(again["mws"]["object"]["type"], "comment");
+    assert_eq!(again["mws"]["read_with"]["arguments"]["ids"], json!([id]));
+    assert!(again["data"].get("claim").is_none(), "{again}");
+    assert!(
+        !again["data"]["note"]
+            .as_str()
+            .unwrap()
+            .contains("claim token"),
+        "{again}"
+    );
+}
+
+/// FT-585: a reused key's history hint shows what the first use wrote,
+/// not the start of the feed.
+#[test]
+fn a_reused_key_points_at_the_first_use() {
+    let core = core_of(rich_schema());
+    let d = RecordingDoor::new(&core, agent("a"));
+    // some history first, so the start of the feed is not the answer
+    task(&d, "older", "k-rp-0201");
+    task(&d, "older too", "k-rp-0202");
+    let id = task(&d, "the first use", "k-rp-0203");
+    let p = d.ok(
+        "plan",
+        json!({"ops":[{"op":"create","kind":"task","fields":{"title":"other","status":"todo"}}]}),
+    );
+    let (sc, err) = d.call(
+        "apply",
+        json!({"plan_id": p["plan_id"], "idempotency_key": "k-rp-0203"}),
+    );
+    assert!(err, "{sc}");
+    assert_eq!(sc["error"]["code"], "idempotency_key_reused");
+    let next = sc["error"]["legal_next"].as_array().unwrap();
+    let hist = next.iter().find(|n| n["tool"] == "history").unwrap();
+    let since = hist["args"]["since"].as_str().expect("a since marker");
+    assert_ne!(since, "m:0", "{sc}");
+    assert!(hist["args"]["limit"].as_u64().unwrap() >= 1);
+    // following it shows the first use's item
+    let h = d.ok("history", hist["args"].clone());
+    assert_eq!(h["entries"][0]["id"], json!(id), "{h}");
+    let get = next.iter().find(|n| n["tool"] == "get").unwrap();
+    assert_eq!(get["args"]["ids"], json!([id]));
+}
+
+/// FT-602: a link that wrote says so: the LK id, the ends to read, and
+/// `/links` changed.
+#[test]
+fn a_link_apply_names_the_link_and_its_ends() {
+    let core = core_of(rich_schema());
+    let d = RecordingDoor::new(&core, agent("a"));
+    let a = task(&d, "from end", "k-rp-0301");
+    let b = task(&d, "to end", "k-rp-0302");
+    let p = d.ok(
+        "plan",
+        json!({"ops":[{"op":"link","from":a,"type":"blocks","to":b}]}),
+    );
+    let r = core.call(
+        "apply",
+        json!({"plan_id": p["plan_id"], "idempotency_key": "k-rp-0303"})
+            .as_object()
+            .cloned(),
+        &d.who,
+    );
+    assert_ne!(r.is_error, Some(true));
+    let sc = r.structured_content.clone().unwrap();
+    let lk = sc["data"]["links"][0].as_str().expect("a link id");
+    assert!(lk.starts_with("LK-"), "{sc}");
+    assert_eq!(sc["mws"]["object"], json!({"type":"link","id":lk}));
+    assert_eq!(sc["mws"]["changed"], json!(["/links"]));
+    assert_eq!(
+        sc["mws"]["read_with"]["arguments"]["ids"],
+        json!([a, b]),
+        "{sc}"
+    );
+    let text = r.content[0]
+        .as_text()
+        .map(|t| t.text.clone())
+        .unwrap_or_default();
+    assert!(
+        text.contains(&format!("linked {a} -> {b} ({lk})")),
+        "{text}"
+    );
+}
+
+/// FT-597: a batch where every op is a no-op says `no_change`, offers no
+/// undo and never a read of no ids.
+#[test]
+fn a_no_op_tag_says_no_change() {
+    let core = core_of(rich_schema());
+    let d = RecordingDoor::new(&core, agent("a"));
+    let id = task(&d, "tagged", "k-rp-0401");
+    d.ok(
+        "apply",
+        json!({"ops":[{"op":"tag","id":id,"tags":["x"]}],"idempotency_key":"k-rp-0402"}),
+    );
+    let r = d.ok(
+        "apply",
+        json!({"ops":[{"op":"tag","id":id,"tags":["x"]}],"idempotency_key":"k-rp-0403"}),
+    );
+    assert_eq!(r["mws"]["outcome"], "no_change", "{r}");
+    assert!(r["data"].get("undo").is_none(), "{r}");
+    assert!(
+        r["mws"]["read_with"]["arguments"]["ids"]
+            .as_array()
+            .is_none_or(|a| !a.is_empty()),
+        "{r}"
+    );
+}
