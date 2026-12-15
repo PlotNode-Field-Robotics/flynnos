@@ -278,12 +278,15 @@ public class ScreenActivity extends Activity {
         pdfFd = null;
     }
 
+    /** The old calls on purpose: the Fire devices run Android 9 to 11. */
+    @SuppressWarnings("deprecation")
     private void immersive() {
         getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN
                 | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
                 | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
     }
 
+    @SuppressWarnings("deprecation")
     private DisplayMetrics metrics() {
         DisplayMetrics m = new DisplayMetrics();
         getWindowManager().getDefaultDisplay().getRealMetrics(m);
