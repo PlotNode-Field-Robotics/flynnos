@@ -389,6 +389,8 @@ pub fn attachment_rows(
                 "mime": b.map(|b| b.mime.clone()),
                 "size": b.map(|b| b.size),
                 "resource_link": blob_uri(h),
+                // FT-650: the ready-made viewer id, so nobody builds it
+                "view": format!("@view/sha256:{h}"),
             });
             if let Some(c) = meta.and_then(|m| m.get("caption")) {
                 j["caption"] = c.clone();

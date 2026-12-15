@@ -1037,3 +1037,36 @@ fn an_empty_file_is_refused_not_stored() {
     );
     assert_eq!(t.core.store.read(|v, _| v.blobs.len()), 0);
 }
+
+/// FT-650: `@view/` takes the blob id as upload and attachments name it,
+/// every attachment row carries its ready-made `view` id, and a malformed
+/// `@view` id says what the form is instead of pointing at find.
+#[test]
+fn view_takes_the_blob_id_and_rows_carry_their_view_id() {
+    let t = t_with("viewid", true);
+    t.seed();
+    let (blob, _) = attach_text(&t, "FT-1", "notes.md", "# Hello\n", 20);
+    let hex = blob.trim_start_matches("blob:sha256:").to_owned();
+    let g = t.ok("get", json!({"ids": ["FT-1"], "view": "work"}));
+    let row_view = g["items"][0]["attachments"][0]["view"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(row_view, format!("@view/sha256:{hex}"));
+    for id in [
+        row_view.clone(),
+        format!("@view/{blob}"),
+        format!("@view/flynn://blob/sha256:{hex}"),
+        format!("@view/sha256:{}", hex.to_ascii_uppercase()),
+    ] {
+        let f = view(&t, &id);
+        assert_eq!(f["blob"], blob.as_str(), "{id}");
+        assert_eq!(f["text"], "# Hello\n", "{id}");
+    }
+    let g = t.ok(
+        "get",
+        json!({"ids": [format!("@view/sha256:{}", &hex[..12])]}),
+    );
+    let reason = g["items"][0]["fields"]["view"]["reason"].as_str().unwrap();
+    assert!(reason.contains("@view/sha256:<64 hex>"), "{g}");
+}
