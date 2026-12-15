@@ -3048,6 +3048,36 @@ impl<'a> Sim<'a> {
             self.r.lead = Some("conflict");
             return false;
         }
+        // FT-622: a version the item never reached is the caller's mistake
+        // (a typo, or a claim generation sent as the version), not another
+        // writer: no conflict, no changed_by, no re-plan that hides it
+        if expected > it.version {
+            let gen_hint = if self.view.item_gen.get(&id) == Some(&expected) {
+                format!(
+                    "; v:{expected} is its claim generation, not its version (claim generations are under data.generations)"
+                )
+            } else {
+                String::new()
+            };
+            self.r.problems.push(
+                Problem::new(
+                    format!("{path}/expected_version"),
+                    "invalid_argument",
+                    format!(
+                        "{} is at v:{} but you sent v:{expected}, a version it has not reached{gen_hint}; nothing was written",
+                        self.id_s(id),
+                        it.version
+                    ),
+                )
+                .fix(format!(
+                    "read {} again (get) and send expected_version v:{}",
+                    self.id_s(id),
+                    it.version
+                ))
+                .extra(json!({"have": it.version, "expected": expected})),
+            );
+            return false;
+        }
         let newer: Vec<_> = it
             .history
             .iter()
@@ -3062,8 +3092,8 @@ impl<'a> Sim<'a> {
         }
         changed.sort();
         changed.dedup();
-        // a version from the future, or one we cannot see the changes since
-        let readable = expected < it.version && !newer.is_empty();
+        // one we cannot see the changes since
+        let readable = !newer.is_empty();
         if !self.strict && readable && !overlaps(&changed, &wanted) {
             self.reads.insert(id, it.version);
             if inherited {
@@ -3082,27 +3112,19 @@ impl<'a> Sim<'a> {
         let mut changed_by = json!({
             "agent": last.agent, "session": last.session, "t": last.t, "receipt": format!("rc-{}", last.rc)
         });
-        // a range only when the item is ahead of the version sent; a version
-        // from the future has no changes since (never a backwards range)
-        if expected < it.version {
-            changed_by["versions"] = json!(if expected + 1 == it.version {
-                format!("v:{}", it.version)
-            } else {
-                format!("v:{}..v:{}", expected + 1, it.version)
-            });
-        }
+        // the item is ahead of the version sent (a version from the future
+        // was refused above): the range of changes since
+        changed_by["versions"] = json!(if expected + 1 == it.version {
+            format!("v:{}", it.version)
+        } else {
+            format!("v:{}..v:{}", expected + 1, it.version)
+        });
         let overlap = self.overlap_of(it, &newer, &changed, &wanted);
         let both: Vec<String> = overlap
             .iter()
             .filter_map(|o| o["field"].as_str().map(str::to_owned))
             .collect();
-        let msg = if expected > it.version {
-            format!(
-                "{} is at v:{} but you sent v:{expected}, a version it has not reached; nothing was written",
-                self.id_s(id),
-                it.version
-            )
-        } else if both.is_empty() || self.strict {
+        let msg = if both.is_empty() || self.strict {
             format!(
                 "{} is at v:{} but you sent v:{expected}; it changed since you read it (by {}); nothing was written",
                 self.id_s(id),

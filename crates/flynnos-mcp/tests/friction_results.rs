@@ -345,18 +345,21 @@ fn an_in_plan_conflict_does_not_blame_another_writer() {
     let c = &sc["error"]["conflicts"][0];
     assert_eq!(c["changed_by"]["agent"], "a");
     assert_eq!(c["changed_by"]["versions"], "v:2..v:3");
-    // and a version from the future gets no range at all
+    // and a version from the future is the caller's mistake, not a
+    // conflict: no changed_by, no re-plan, the current v named (FT-622)
     let (sc, err) = b.call(
         "plan",
         json!({"ops":[{"op":"update","id":id,"expected_version":"v:9","set":{"status":"todo"}}]}),
     );
     assert!(err, "{sc}");
-    assert!(
-        sc["error"]["conflicts"][0]["changed_by"]
-            .get("versions")
-            .is_none(),
+    assert_eq!(sc["error"]["code"], "invalid_argument", "{sc}");
+    assert!(sc["error"].get("conflicts").is_none(), "{sc}");
+    assert!(sc["error"]["replan"].is_null(), "{sc}");
+    assert_eq!(
+        sc["error"]["problems"][0]["path"], "/ops/0/expected_version",
         "{sc}"
     );
+    assert!(sc.to_string().contains("v:3"), "{sc}");
     assert!(
         sc.to_string().contains("a version it has not reached"),
         "{sc}"
