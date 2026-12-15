@@ -32,9 +32,17 @@ jobs:
         with:
           persist-credentials: false
 
+      # Fire OS 6 is Android 7.1 (API 25): the build checks no call newer than
+      # that is made outside NewApi.java, where every call is version-checked.
+      - name: Get the API 25 platform for the API check
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-25" > /dev/null
+          test -f "$ANDROID_HOME/platforms/android-25/android.jar"
+
       - name: Build the APK
         env:
           VERSION_CODE: ${{ github.run_number }}
+          API_CHECK_JAR: ${{ env.ANDROID_HOME }}/platforms/android-25/android.jar
         run: apps/firetv/build.sh
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

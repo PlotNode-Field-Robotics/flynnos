@@ -12,7 +12,6 @@ import android.view.Choreographer;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
-import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
@@ -147,26 +146,14 @@ public class ScreenActivity extends Activity {
         }
     }
 
-    /** The file-URL switches are deprecated but still matter on Android 9 to 11. */
-    @SuppressWarnings("deprecation")
     private void showWeb(Command cmd) {
         String url = cmd.text;
-        if (!(url.startsWith("http://") || url.startsWith("https://"))) {
+        if (!Web.isWebAddress(url)) {
             cmd.failed("not a web address");
             return;
         }
         if (web == null) {
-            web = new WebView(this);
-            WebSettings s = web.getSettings();
-            s.setJavaScriptEnabled(true);
-            s.setDomStorageEnabled(true);
-            s.setAllowFileAccess(false);
-            s.setAllowContentAccess(false);
-            s.setAllowFileAccessFromFileURLs(false);
-            s.setAllowUniversalAccessFromFileURLs(false);
-            s.setMediaPlaybackRequiresUserGesture(false);
-            if (Build.VERSION.SDK_INT >= 26) s.setSafeBrowsingEnabled(true);
-            web.setBackgroundColor(Color.BLACK);
+            web = Web.make(this);
             web.setWebViewClient(new WebViewClient() {
                 @Override
                 public void onPageFinished(WebView view, String loaded) {
@@ -187,8 +174,7 @@ public class ScreenActivity extends Activity {
     /** Answers the request once the new picture has really reached the screen. */
     private void afterDraw(Command cmd) {
         if (Build.VERSION.SDK_INT >= 29) {
-            root.getViewTreeObserver().registerFrameCommitCallback(cmd::drawn);
-            root.invalidate();
+            NewApi.afterFrameCommit(root, cmd::drawn);
         } else {
             Choreographer.getInstance().postFrameCallback(t ->
                     Choreographer.getInstance().postFrameCallback(t2 -> cmd.drawn()));

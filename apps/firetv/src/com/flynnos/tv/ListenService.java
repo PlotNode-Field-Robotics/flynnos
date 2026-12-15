@@ -1,8 +1,6 @@
 package com.flynnos.tv;
 
 import android.app.Notification;
-import android.app.NotificationChannel;
-import android.app.NotificationManager;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
@@ -26,6 +24,7 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.util.HashMap;
 import java.util.Locale;
@@ -86,7 +85,7 @@ public class ListenService extends Service {
     /** Starts the listener: Android 8 and later need a foreground start, Fire OS 6 (Android 7.1) has none. */
     static void start(Context ctx) {
         Intent i = new Intent(ctx, ListenService.class);
-        if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i);
+        if (Build.VERSION.SDK_INT >= 26) NewApi.startForegroundService(ctx, i);
         else ctx.startService(i);
     }
 
@@ -95,9 +94,7 @@ public class ListenService extends Service {
     private Notification notification() {
         Notification.Builder b;
         if (Build.VERSION.SDK_INT >= 26) {
-            getSystemService(NotificationManager.class).createNotificationChannel(
-                    new NotificationChannel("listen", "FlynnOS", NotificationManager.IMPORTANCE_MIN));
-            b = new Notification.Builder(this, "listen");
+            b = NewApi.quietBuilder(this, "listen", "FlynnOS");
         } else {
             b = new Notification.Builder(this).setPriority(Notification.PRIORITY_MIN);
         }
@@ -116,7 +113,7 @@ public class ListenService extends Service {
                 if (code.matches("[0-9a-f]{32,64}")) {
                     pairCode = code;
                     pairUntil = SystemClock.elapsedRealtime() + PAIR_WINDOW_MS;
-                    Log.i(TAG, "pairing open for two minutes");
+                    Log.i(TAG, "pairing open for two minutes; tls sha256 " + Tls.fingerprint());
                 } else {
                     Log.w(TAG, "pairing not opened: the code must be 32 to 64 hex characters");
                 }
@@ -143,12 +140,12 @@ public class ListenService extends Service {
 
     private void listen() {
         while (!stopping) {
-            try (ServerSocket s = new ServerSocket()) {
+            try (ServerSocket s = Tls.serverSocket()) {
                 s.setReuseAddress(true);
                 s.bind(new InetSocketAddress(PORT));
                 server = s;
                 acceptLoop(s);
-            } catch (IOException e) {
+            } catch (IOException | GeneralSecurityException e) {
                 Log.w(TAG, "listener restarting: " + e.getClass().getSimpleName());
             }
             sleep(1000);
@@ -256,7 +253,9 @@ public class ListenService extends Service {
         }
         if ("GET".equals(method) && "/ping".equals(path)) {
             if (length != 0) throw new Refused(413, "too big");
-            reply(out, 200, "{\"ok\":true,\"front\":" + ScreenActivity.isFront() + "}");
+            String rest = RestDream.page(this);
+            reply(out, 200, "{\"ok\":true,\"front\":" + ScreenActivity.isFront() + ",\"resting\":" + RestDream.isResting()
+                    + ",\"rest\":" + (rest == null ? "null" : quote(rest)) + ",\"api\":" + Build.VERSION.SDK_INT + "}");
             return;
         }
         if (!"POST".equals(method)) throw new Refused(405, "use POST");
@@ -297,6 +296,9 @@ public class ListenService extends Service {
             case "/show/web":
                 show(out, Command.web(new String(body, StandardCharsets.UTF_8).trim()), t0, deadline);
                 return;
+            case "/rest":
+                rest(out, new String(body, StandardCharsets.UTF_8).trim());
+                return;
             default:
                 throw new Refused(404, "unknown");
         }
@@ -309,6 +311,7 @@ public class ListenService extends Service {
                 return 0;
             case "/show/youtube":
             case "/show/web":
+            case "/rest":
                 return 8 * KB;
             case "/show/text":
                 return MB;
@@ -353,6 +356,13 @@ public class ListenService extends Service {
             throw new Refused(422, "YouTube app did not start");
         }
         reply(out, 200, "{\"ok\":true,\"total_ms\":" + ms(t0) + "}");
+    }
+
+    /** Sets the page the resting screen shows (an http or https address); empty clears it. */
+    private void rest(OutputStream out, String url) throws IOException, Refused {
+        if (!url.isEmpty() && !Web.isWebAddress(url)) throw new Refused(400, "not a web address");
+        if (!RestDream.setPage(this, url)) throw new Refused(500, "could not save it");
+        reply(out, 200, "{\"ok\":true,\"rest\":" + (url.isEmpty() ? "null" : quote(url)) + "}");
     }
 
     /** Body: the one-time code, a new line, the new key (64 hex characters). */

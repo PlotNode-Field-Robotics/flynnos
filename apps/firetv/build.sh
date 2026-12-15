@@ -22,6 +22,18 @@ rm -rf build; mkdir -p build/gen build/classes build/dex
   --version-code "$version_code" --version-name "0.1.$version_code"
 javac -Xlint:all -Werror -Xlint:-options -source 11 -target 11 -classpath "$jar" -d build/classes \
   $(find src build/gen -name '*.java')
+# The API check (API_CHECK_JAR: android.jar of API 25, Fire OS 6): NewApi.java,
+# the one file allowed newer calls, is built against the full platform; every
+# other file must then build against API 25 alone.
+if [ -n "${API_CHECK_JAR:-}" ]; then
+  [ -f "$API_CHECK_JAR" ] || { echo "API_CHECK_JAR not found: $API_CHECK_JAR" >&2; exit 1; }
+  mkdir -p build/api/new build/api/old
+  javac -Xlint:none -source 11 -target 11 -classpath "$jar" -sourcepath src -implicit:none -d build/api/new \
+    src/com/flynnos/tv/NewApi.java
+  javac -Xlint:none -source 11 -target 11 -classpath "$API_CHECK_JAR:build/api/new" -d build/api/old \
+    $(find src build/gen -name '*.java' ! -name NewApi.java)
+  echo "API check: everything but NewApi.java builds against API 25"
+fi
 "$bt/d8" --release --min-api 25 --lib "$jar" --output build/dex $(find build/classes -name '*.class')
 (cd build/dex && zip -q -X ../app.apk classes.dex)
 "$bt/zipalign" -f -p 4 build/app.apk build/flynnos-tv-unsigned.apk

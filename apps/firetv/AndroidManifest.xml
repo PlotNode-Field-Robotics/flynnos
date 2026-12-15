@@ -38,6 +38,18 @@
             android:exported="true"
             android:permission="android.permission.DUMP" />
 
+        <!-- The resting screen. Only the system may bind it (BIND_DREAM_SERVICE). -->
+        <service
+            android:name=".RestDream"
+            android:exported="true"
+            android:label="FlynnOS"
+            android:permission="android.permission.BIND_DREAM_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.dreams.DreamService" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </service>
+
         <receiver android:name=".BootReceiver" android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
