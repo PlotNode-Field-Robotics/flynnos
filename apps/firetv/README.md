@@ -44,7 +44,8 @@ The key is set once. Over ADB, with a fresh one-time code (32 hex characters):
 
     am start-foreground-service -n com.flynnos.tv/.ListenService --es pair <code>
 
-opens pairing for two minutes. Then `POST /pair` with the code and a new
+opens pairing for two minutes. Fire OS 6 (Android 7.1) has no
+`start-foreground-service`: there use `am startservice` with the same rest. Then `POST /pair` with the code and a new
 64-character hex key on two lines. A wrong code, a closed window and a
 malformed body all get the same answer. The key itself never passes through
 ADB. The listener is exported only behind the `DUMP` permission, which the
