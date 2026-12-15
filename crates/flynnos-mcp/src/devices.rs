@@ -19,7 +19,7 @@ where
         principal: &Principal,
     ) -> rmcp::model::CallToolResult {
         match self.tron.plan_devices(principal, &who.devices_grant(), ops) {
-            Err(r) => self.plan_refused(r, ops, None),
+            Err(r) => self.plan_refused(r, ops, None, None),
             Ok(out) => {
                 let n = out.n;
                 read_ok(json!({

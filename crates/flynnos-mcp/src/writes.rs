@@ -111,10 +111,24 @@ where
         ops: Option<&Value>,
         presented: Option<&Presented>,
     ) -> CallToolResult {
+        self.failure_as(op, f, ops, presented, None)
+    }
+
+    /// [`Core::failure`] for a known caller: a lock the caller holds itself
+    /// gets the "pass your claim" advice (FT-596).
+    fn failure_as(
+        &self,
+        op: &str,
+        f: Failure,
+        ops: Option<&Value>,
+        presented: Option<&Presented>,
+        caller: Option<&Actor>,
+    ) -> CallToolResult {
         let code = code_of(f.code);
         let now = self.store.read(|_, now| now);
         let mut problems: Vec<Value> = f.problems.iter().map(|p| p.to_json()).collect();
         self.humanize_lock_times(&mut problems, now);
+        let own = self.own_lock_next(&mut problems, caller, false);
         if f.unknown {
             let mws = json!({"shape": "write-result/0.2", "outcome": "unknown", "repeat": "same_key", "operation": op, "code": code, "message": f.message,
                 "read_with": {"tool": "history", "arguments": {"limit": 20}}});
@@ -154,6 +168,9 @@ where
             if f.code == "locked" {
                 extra["held_by"] = held;
             }
+        }
+        if let Some(next) = own {
+            extra["legal_next"] = next;
         }
         // the problems are in `error.problems` once; `mws` repeats only the
         // argument errors its shape names
@@ -923,7 +940,7 @@ where
             .tron
             .plan(&self.principal(&actor), &args["ops"], presented.clone())
         {
-            Err(r) => self.plan_refused(r, &args["ops"], presented.as_ref()),
+            Err(r) => self.plan_refused(r, &args["ops"], presented.as_ref(), Some(&actor)),
             Ok(out) => {
                 let (n, p) = (out.n, out.planned);
                 let targets = plan_targets(&p);
@@ -961,10 +978,12 @@ where
         r: Refused,
         ops: &Value,
         presented: Option<&Presented>,
+        caller: Option<&Actor>,
     ) -> CallToolResult {
         let now = self.store.read(|_, now| now);
         let mut problems: Vec<Value> = r.problems.iter().map(|p| p.to_json()).collect();
         self.humanize_lock_times(&mut problems, now);
+        let own = self.own_lock_next(&mut problems, caller, false);
         let msg = format!(
             "{} problem(s); no plan was made, nothing was written",
             problems.len()
@@ -987,6 +1006,8 @@ where
         let mut extra = json!({"problems": problems});
         if let Some(next) = comment_hint(&r.problems, ops) {
             extra["legal_next"] = json!([next]);
+        } else if let Some(next) = own {
+            extra["legal_next"] = next;
         }
         error(code, msg, extra, &[])
     }
@@ -1174,6 +1195,11 @@ where
                 // a lock says when it ends, as plan says it (FT-595)
                 let now = self.store.read(|_, now| now);
                 self.humanize_lock_times(&mut problems, now);
+                let own = self.own_lock_next(
+                    &mut problems,
+                    Some(&actor),
+                    inline.is_some_and(|o| flynnos_tron::Tron::<S>::is_inline_update(o)),
+                );
                 // an inline update planned on a stale version: the same
                 // conflict answer as a stale plan
                 if !r.conflicts.is_empty() {
@@ -1199,6 +1225,8 @@ where
                     && let Some(next) = self.plan_instead(ops)
                 {
                     extra["legal_next"] = json!([next]);
+                } else if let Some(next) = own {
+                    extra["legal_next"] = next;
                 }
                 return write_refused(
                     op,
@@ -1235,7 +1263,9 @@ where
                 failure,
                 ops,
                 presented,
-            }) => return self.failure(op, failure, Some(&ops), presented.as_ref()),
+            }) => {
+                return self.failure_as(op, failure, Some(&ops), presented.as_ref(), Some(&actor));
+            }
         };
         {
             {
@@ -1333,6 +1363,55 @@ where
                 p["message"] = json!(n);
             }
         }
+    }
+
+    /// A lock the caller itself holds (same agent and session, FT-596):
+    /// rewrite each such problem's fix to "pass your claim", and return the
+    /// `legal_next` that says how, the call first. `apply_inline` is true for
+    /// one guarded inline update, which takes the claim on apply itself;
+    /// anything else passes it to plan. `None` when no lock is the caller's.
+    fn own_lock_next(
+        &self,
+        problems: &mut [Value],
+        caller: Option<&Actor>,
+        apply_inline: bool,
+    ) -> Option<Value> {
+        let a = caller?;
+        let mut claims: Vec<String> = Vec::new();
+        for p in problems.iter_mut() {
+            if p["code"] != "locked"
+                || p["holder"].as_str() != Some(a.agent.as_str())
+                || p["session"].as_str() != Some(a.session.as_str())
+            {
+                continue;
+            }
+            let Some(cl) = p["claim"].as_str().map(str::to_owned) else {
+                continue;
+            };
+            p["fix"] = json!(format!(
+                "you hold {cl} (this session): send the same call with claim {{\"id\":\"{cl}\",\"token\":\"<the token claim returned>\"}}; lost the token? send your claim call again with the same idempotency_key"
+            ));
+            p["yours"] = json!(true);
+            if !claims.contains(&cl) {
+                claims.push(cl);
+            }
+        }
+        let cl = claims.first()?;
+        let claim_arg = json!({"id": cl, "token": "<the token claim returned>"});
+        let first = if apply_inline {
+            json!({"tool": "apply", "args": {"ops": "<the same ops>", "claim": claim_arg, "idempotency_key": "k-<8 to 128 characters, new for each call>"},
+                "why": format!("you hold {cl}: send the same update with your claim")})
+        } else {
+            json!({"tool": "plan", "args": {"ops": "<the same ops>", "claim": claim_arg},
+                "why": format!("you hold {cl}: plan the same ops with your claim, then apply")})
+        };
+        Some(json!([
+            first,
+            {"tool": "claim", "args": {"ids": "<the ids of your claim call>", "idempotency_key": "<the key of your claim call>"},
+                "why": "lost the token? your claim call sent again with its idempotency_key returns it while the lease is live and the server has not restarted"},
+            {"tool": "release", "args": {"claim": cl, "token": "<the token claim returned>", "idempotency_key": "k-<8 to 128 characters, new for each call>"},
+                "why": "or release the claim when you no longer need it"}
+        ]))
     }
 
     pub(crate) fn def(&self, name: &str) -> &crate::tools::ToolDef {

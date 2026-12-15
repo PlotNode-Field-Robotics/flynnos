@@ -139,3 +139,59 @@ fn an_inline_apply_lock_says_t_local_and_seconds_left() {
     // the same words as plan
     assert_eq!(pl["error"]["problems"][0]["message"], p["message"]);
 }
+
+/// FT-596: writing to an item your own session holds, without the claim,
+/// says "pass your claim", not "wait or ask the holder". Someone else's
+/// lock keeps the old advice.
+#[test]
+fn your_own_lock_says_pass_your_claim() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    let b = RecordingDoor::new(&core, agent("b"));
+    let id = item_at_v3(&a, "k-fc-0301");
+    let c = a.ok(
+        "claim",
+        json!({"ids":[id],"ttl_s":600,"idempotency_key":"k-fc-0302"}),
+    );
+    let cl = c["data"]["claim"].as_str().unwrap().to_owned();
+    let op = json!([{"op":"update","id":id,"expected_version":"v:3","set":{"priority":1}}]);
+    // plan without the claim
+    let (sc, err) = a.call("plan", json!({"ops":op}));
+    assert!(err);
+    assert_eq!(sc["error"]["code"], "locked");
+    let p = &sc["error"]["problems"][0];
+    assert_eq!(p["yours"], true, "{sc}");
+    assert!(p["fix"].as_str().unwrap().contains(&cl), "{sc}");
+    let next = &sc["error"]["legal_next"][0];
+    assert_eq!(next["tool"], "plan", "{sc}");
+    assert_eq!(next["args"]["claim"]["id"], json!(cl), "{sc}");
+    assert!(
+        !sc["error"]["legal_next"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["owner_only"] == true),
+        "{sc}"
+    );
+    // one inline update takes the claim on apply itself
+    let (sc, err) = a.call("apply", json!({"ops":op,"idempotency_key":"k-fc-0303"}));
+    assert!(err);
+    assert_eq!(sc["error"]["legal_next"][0]["tool"], "apply", "{sc}");
+    assert_eq!(
+        sc["error"]["legal_next"][0]["args"]["claim"]["id"],
+        json!(cl),
+        "{sc}"
+    );
+    // the advice works: the same update with the claim goes through
+    a.ok(
+        "apply",
+        json!({"ops":op,"claim":{"id":cl,"token":c["data"]["token"]},"idempotency_key":"k-fc-0304"}),
+    );
+    // someone else's lock: no "yours", the wait-or-ask advice stays
+    let op = json!([{"op":"update","id":id,"expected_version":"v:4","set":{"priority":2}}]);
+    let (sc, err) = b.call("plan", json!({"ops":op}));
+    assert!(err);
+    assert_eq!(sc["error"]["code"], "locked");
+    assert!(sc["error"]["problems"][0].get("yours").is_none(), "{sc}");
+    assert_eq!(sc["error"]["legal_next"][0]["tool"], "get", "{sc}");
+}
