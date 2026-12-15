@@ -771,7 +771,22 @@ where
             }
             // the device hub's registries (devices.md §5.1)
             _ if id == "@devices" || id.starts_with("@device/") => {
-                let mut f = self.devices.as_ref()?.read(id)?;
+                let mut f = match &self.devices {
+                    Some(h) => h.read(id)?,
+                    // no device hub on this box: an empty list that says why,
+                    // never "not found" (FT-606)
+                    None if id == "@devices" => {
+                        let mut f = json!({"count": 0, "devices": [], "configured": false,
+                            "why": "this box has no [[device]] section in flynnos.toml, so it has no plugin devices"});
+                        if self.reach.is_some() {
+                            f["next"] = json!(
+                                "device {\"do\":\"list\"} lists the devices reached over SSH"
+                            );
+                        }
+                        f
+                    }
+                    None => return None,
+                };
                 if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
                     m.retain(|k, _| l.iter().any(|x| x == k));
                 }
