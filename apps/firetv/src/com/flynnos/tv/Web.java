@@ -8,6 +8,8 @@ import android.webkit.ValueCallback;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 
+import java.util.Locale;
+
 /**
  * One way to make a web view, for the screen and the resting screen alike.
  * Both live in this app, so they share its cookies and site storage: a page
@@ -34,8 +36,9 @@ final class Web {
         Uri u = Uri.parse(url == null ? "" : url);
         if (u.getScheme() == null || u.getHost() == null) return "";
         int port = u.getPort();
-        if (port == -1) port = "https".equals(u.getScheme()) ? 443 : 80;
-        return u.getScheme() + "://" + u.getHost() + ":" + port;
+        String scheme = u.getScheme().toLowerCase(Locale.ROOT);
+        if (port == -1) port = "https".equals(scheme) ? 443 : 80;
+        return scheme + "://" + u.getHost().toLowerCase(Locale.ROOT) + ":" + port;
     }
 
     /** True for a layout width the app takes: 0 (the page's own) or 320 to 3840 CSS pixels. */

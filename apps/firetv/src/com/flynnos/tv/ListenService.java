@@ -31,7 +31,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -62,7 +62,7 @@ public class ListenService extends Service {
     private final Semaphore slots = new Semaphore(MAX_CONNECTIONS);
     private final ExecutorService pool = Executors.newFixedThreadPool(MAX_CONNECTIONS);
     /** Closes connections that are too slow, the TLS handshake included (see serve). */
-    private final ScheduledExecutorService watchdog = Executors.newSingleThreadScheduledExecutor();
+    private final ScheduledThreadPoolExecutor watchdog = quietWatchdog();
     /** Pairing opens here, off the main thread: it may make the TLS key first. */
     private final ExecutorService pairing = Executors.newSingleThreadExecutor();
     private volatile ServerSocket server;
@@ -80,6 +80,13 @@ public class ListenService extends Service {
             super(why);
             this.status = status;
         }
+    }
+
+    /** One thread; a cancelled close leaves the queue at once, so it holds no finished socket. */
+    private static ScheduledThreadPoolExecutor quietWatchdog() {
+        ScheduledThreadPoolExecutor w = new ScheduledThreadPoolExecutor(1);
+        w.setRemoveOnCancelPolicy(true);
+        return w;
     }
 
     @Override

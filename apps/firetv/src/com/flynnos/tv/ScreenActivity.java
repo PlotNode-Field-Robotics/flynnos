@@ -112,7 +112,10 @@ public class ScreenActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        if (web != null) web.destroy();
+        if (web != null) {
+            root.removeView(web);
+            web.destroy();
+        }
         Pdfs.close();
         super.onDestroy();
     }
@@ -192,6 +195,11 @@ public class ScreenActivity extends Activity {
     private void only(View v) {
         image.setVisibility(v == image ? View.VISIBLE : View.GONE);
         textScroll.setVisibility(v == textScroll ? View.VISIBLE : View.GONE);
+        if (v != web && webWaiting != null) {
+            // a page that never got its turn on the screen is not answered as drawn
+            webWaiting.failed("replaced by a newer request");
+            webWaiting = null;
+        }
         if (web != null && v != web && web.getVisibility() == View.VISIBLE) {
             // a hidden page stops: no shaper, no video, nothing running behind
             web.loadUrl("about:blank");
