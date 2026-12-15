@@ -1170,7 +1170,10 @@ where
         };
         let done = match result {
             Err(ApplyErr::Refused(r)) => {
-                let problems: Vec<Value> = r.problems.iter().map(|p| p.to_json()).collect();
+                let mut problems: Vec<Value> = r.problems.iter().map(|p| p.to_json()).collect();
+                // a lock says when it ends, as plan says it (FT-595)
+                let now = self.store.read(|_, now| now);
+                self.humanize_lock_times(&mut problems, now);
                 // an inline update planned on a stale version: the same
                 // conflict answer as a stale plan
                 if !r.conflicts.is_empty() {

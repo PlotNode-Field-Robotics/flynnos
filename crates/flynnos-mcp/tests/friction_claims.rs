@@ -111,3 +111,31 @@ fn a_generation_sent_as_a_version_is_named_in_the_conflict() {
     assert_eq!(sc["error"]["code"], "conflict");
     assert!(sc["error"]["conflicts"][0].get("hint").is_none(), "{sc}");
 }
+
+/// FT-595: an inline apply to a claimed item says when the lock ends in the
+/// home zone and in seconds, as plan does, not in epoch milliseconds.
+#[test]
+fn an_inline_apply_lock_says_t_local_and_seconds_left() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    let b = RecordingDoor::new(&core, agent("b"));
+    let id = item_at_v3(&a, "k-fc-0201");
+    a.ok(
+        "claim",
+        json!({"ids":[id],"ttl_s":600,"idempotency_key":"k-fc-0202"}),
+    );
+    let op = json!([{"op":"update","id":id,"expected_version":"v:3","set":{"priority":1}}]);
+    let (pl, err) = b.call("plan", json!({"ops":op}));
+    assert!(err);
+    let (ap, err) = b.call("apply", json!({"ops":op,"idempotency_key":"k-fc-0203"}));
+    assert!(err, "{ap}");
+    assert_eq!(ap["error"]["code"], "locked", "{ap}");
+    let p = &ap["error"]["problems"][0];
+    assert!(p["t_local"].is_string(), "{ap}");
+    assert_eq!(p["seconds_left"], 600, "{ap}");
+    let m = p["message"].as_str().unwrap();
+    assert!(!m.contains(" ms "), "{m}");
+    assert!(m.contains("600 s left"), "{m}");
+    // the same words as plan
+    assert_eq!(pl["error"]["problems"][0]["message"], p["message"]);
+}
