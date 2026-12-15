@@ -982,14 +982,16 @@ const SCREEN_IDENTITY: &[&str] = &["reach", "screen_pin", "ha_entity", "addresse
 /// update, a kind change, a close, reopen, void or undo; open, closed or
 /// voided alike) is refused, unless it was a ready screen before and none
 /// of its reach, pin, Home Assistant player, addresses or port changed.
-/// `plugin` and `config_id` are labels: the device hub reaches what the
+/// A non-owner's kind change of a ready screen is refused too. Voiding a
+/// ready screen is anyone's: it leaves the list, and an undo brings back
+/// the same screen. `plugin` and `config_id` are labels: the device hub reaches what the
 /// config file names, never a record, so they are not part of it. A ready device turned
 /// into a screen, or a ready screen turned into anything else, by anyone
 /// else, is refused too. Taking a screen out of `ready` (to `waiting` or
 /// `retired`) is anyone's, with or without other changes.
 pub const RC_040: Rule = Rule {
     id: "RC-040",
-    rev: 3,
+    rev: 4,
     says: "Only Flynn makes a screen ready: anyone else's write that leaves a screen ready (open, closed or voided) is refused unless it was a ready screen before and its reach, pin, Home Assistant player, addresses and port do not change while it stays ready; nor may anyone else turn a ready device into a screen or a ready screen into anything else",
     fix: "leave state out of ready (waiting) and ask Flynn to approve it on the Portal's Devices page",
     gem: "item-kind/device",
@@ -1006,10 +1008,17 @@ fn screen_ready_is_flynns(l: &Look<'_>, id: ItemId) -> Option<Witness> {
     }
     // closed or voided count too: a reopen or an undo brings them back
     let a = l.item(id)?;
-    if a.kind != DEVICE || text(a, "state") != Some("ready") {
+    let screen = |it: &ItemState| text(it, "reach") == Some("screen");
+    if a.kind != DEVICE {
+        // a ready screen turned into another kind is no longer what Flynn approved
+        let was = l
+            .before(id)
+            .filter(|b| b.kind == DEVICE && screen(b) && text(b, "state") == Some("ready"));
+        return was.map(|_| Witness::at("kind"));
+    }
+    if text(a, "state") != Some("ready") {
         return None;
     }
-    let screen = |it: &ItemState| text(it, "reach") == Some("screen");
     let Some(b) = l.before(id).filter(|b| b.kind == DEVICE) else {
         // made in this batch, or turned into a device: a ready screen is Flynn's
         return screen(a).then(|| Witness::at("state"));
