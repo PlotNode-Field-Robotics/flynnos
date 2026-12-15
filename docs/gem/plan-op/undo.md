@@ -16,7 +16,7 @@ Turns an earlier write into ordinary inverse ops, which are planned, previewed a
 
 It takes nothing else. Only the agent that made the write, with the same role, or the owner may undo it, and only for 15 minutes after the write. It goes in a plan, not in `apply` alone.
 
-It covers `update` (set and unset), `close`, `reopen`, `tag`, `untag`, `link` and `unlink`. Comments are kept. It cannot undo a `create`, `move`, `void`, a kind change, a claim or a settings write.
+It covers `update` (set and unset), `move` (back to the parent before), `create` (each item it made is voided, its links taken away first, unless the item changed since), `close`, `reopen`, `tag`, `untag`, `link` and `unlink`. Comments are kept. It cannot undo a `void`, a kind change, a claim or a settings write.
 
 ## What comes back
 

@@ -15,6 +15,8 @@
 //! | `tag` / `untag` | `untag` / `tag` of the tags it really changed | that tag was changed again since |
 //! | `link` | `unlink` of the very `LK-n` it made | the link is gone already |
 //! | `unlink` | a new link with the same type, ends, note, anchor and meta (a new `LK-n`) | the same link is live again, or re-adding it breaks a link rule |
+//! | `move` | `move` back to the parent before | the item's parent changed since |
+//! | `create` | `void` of each item it made (its links unlinked first) | the item changed since |
 //! | `comment` | none: kept, and listed in the preview under `kept` | — |
 //! | anything else | — | `not_supported`, naming the op |
 //!
@@ -113,6 +115,10 @@ struct Net {
     closed: Option<(ClosedState, ClosedState)>,
     tags_added: BTreeSet<String>,
     tags_removed: BTreeSet<String>,
+    /// parent: (before the receipt, after it)
+    moved: Option<(Option<u64>, Option<u64>)>,
+    /// the receipt created the item
+    created: bool,
 }
 
 /// The conflicts an undo found, collected so every one is reported at once.
@@ -258,7 +264,7 @@ fn may_undo<'a>(
             at,
             "not_supported",
             format!(
-                "rc-{rc} is {what}; undo covers update, close, reopen, tag, untag, link and unlink"
+                "rc-{rc} is {what}; undo covers create, update, move, close, reopen, tag, untag, link and unlink"
             ),
         )));
     }
@@ -402,10 +408,11 @@ pub(crate) fn expand(
                     unsupported.insert("update that set kind");
                 }
                 Event::Created { .. } => {
-                    unsupported.insert("create");
+                    net.created = true;
                 }
-                Event::Moved { .. } => {
-                    unsupported.insert("move");
+                Event::Moved { from, to } => {
+                    let m = net.moved.get_or_insert((*from, *to));
+                    m.1 = *to;
                 }
                 Event::Voided {} => {
                     unsupported.insert("void");
@@ -442,7 +449,7 @@ pub(crate) fn expand(
                 &at,
                 "not_supported",
                 format!(
-                    "rc-{rc} has {}, which cannot be undone yet; undo covers update, close, reopen, tag, untag, link and unlink, and nothing was undone",
+                    "rc-{rc} has {}, which cannot be undone yet; undo covers create, update, move, close, reopen, tag, untag, link and unlink, and nothing was undone",
                     list.join(", ")
                 ),
             )
@@ -459,6 +466,7 @@ pub(crate) fn expand(
     };
     let (mut reopen, mut update, mut tags, mut links, mut close) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut moves, mut voids) = (Vec::new(), Vec::new());
     let mut restored: Vec<(u64, String)> = Vec::new();
     let mut relinked: Vec<(String, String, String)> = Vec::new();
     for (id, net) in &nets {
@@ -478,6 +486,50 @@ pub(crate) fn expand(
         }
         let ver = format!("v:{}", it.version);
         let name = display(*id);
+        // an item the receipt made is voided whole, if nobody changed it
+        // since (its other changes in the receipt go with it)
+        if net.created {
+            match it.history.iter().rev().find(|h| h.seq > last_seq) {
+                Some(h) => {
+                    let ptr = h.ev.changed().first().cloned().unwrap_or_default();
+                    moved.add(
+                        view,
+                        *id,
+                        j,
+                        &ptr,
+                        last_seq,
+                        format!("{name} changed after rc-{rc} made it"),
+                    );
+                }
+                None => {
+                    voids.push(json!({"op": "void", "id": name, "expected_version": ver}));
+                }
+            }
+            continue;
+        }
+        // parent
+        if let Some((before, after)) = net.moved
+            && before != after
+        {
+            if it.parent != after {
+                moved.add(
+                    view,
+                    *id,
+                    j,
+                    "/parent",
+                    last_seq,
+                    format!(
+                        "{name} is under {} now, not {} as rc-{rc} left it",
+                        it.parent.map_or("no parent".into(), display),
+                        after.map_or("no parent".into(), display)
+                    ),
+                );
+            } else {
+                restored.push((*id, "/parent".to_owned()));
+                moves.push(json!({"op": "move", "id": name, "expected_version": ver,
+                    "parent": before.map(display)}));
+            }
+        }
         // open / closed
         if let Some((before, after)) = &net.closed
             && before != after
@@ -705,12 +757,17 @@ pub(crate) fn expand(
             lead: Some("conflict"),
         });
     }
-    // reopen first (fields of a closed item cannot change), close last
+    // reopen first (fields of a closed item cannot change), close and void
+    // last (a created item's links go before it does)
     let mut ops = reopen;
     ops.extend(update);
+    ops.extend(moves);
     ops.extend(tags);
     ops.extend(links);
     ops.extend(close);
+    // newest first: a child made with its parent goes before the parent
+    voids.reverse();
+    ops.extend(voids);
     if ops.is_empty() {
         let p = if kept.is_empty() {
             Problem::new(
