@@ -4706,10 +4706,15 @@ impl<'a> Sim<'a> {
         self.preview.push(row);
     }
 
-    fn unlink(&mut self, i: usize, path: &str, id: u64, _expected: Option<u32>, ty: &str, to: u64) {
+    fn unlink(&mut self, i: usize, path: &str, id: u64, expected: Option<u32>, ty: &str, to: u64) {
         self.add_count("unlink");
-        // links are immutable records: there is no version to compare
-        if !self.target_free(id, path, false) {
+        // links are records with no version of their own; a version sent for
+        // the source item is checked, as for a link, never ignored (FT-610)
+        let ok = match expected.filter(|e| *e != 0) {
+            Some(e) => self.target(id, Some(e), path, vec!["/links".into()], false),
+            None => self.target_free(id, path, false),
+        };
+        if !ok {
             return;
         }
         let symmetric = self.table.get(ty).is_some_and(|r| r.symmetric);

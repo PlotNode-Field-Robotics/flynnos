@@ -2,7 +2,7 @@
 id: unlink
 kind: plan-op
 summary: Take a link away, by its LK number or by its ends
-spec_hash: 99ac161ed38b4c69
+spec_hash: 98953f71babf8cc3
 ---
 
 # unlink
@@ -21,7 +21,7 @@ Or the ends:
 - `type`: the link type.
 - `to`: the other end.
 
-No version is needed, because a link is never changed, only added or removed. The ends form takes `targets` and `where` like [update](../plan-op/update.md).
+No version is needed, because a link is never changed, only added or removed. The ends form may still send `expected_version` for `id`: it is checked as for a `link`, and a stale one is a `conflict`, never ignored. The `link` form takes none. The ends form takes `targets` and `where` like [update](../plan-op/update.md).
 
 ## What comes back
 
@@ -30,7 +30,7 @@ A plan row with the `link` (or `id`, `type`, `to`) removed. After `apply`, the l
 ## When it fails
 
 - `not_found`: no such link, or the item has no link of that type to `to`.
-- `conflict`: someone else removed the link first.
+- `conflict`: someone else removed the link first, or the `expected_version` sent with the ends form is stale.
 - `illegal_state`: the item is closed (the ends form).
 - `locked`: someone else claimed the item.
 - A rule may need the link to stay (a maintenance ticket keeps one `about` link to an asset); the refusal says so.
