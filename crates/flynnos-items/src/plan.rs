@@ -117,8 +117,14 @@ pub enum Op {
         /// The open status to go back to; `None`: the one before the close.
         status: Option<String>,
     },
-    /// Soft delete: the item is hidden, nothing is erased.
-    Void { id: u64, expected: Option<u32> },
+    /// Soft delete: the item is hidden, nothing is erased. With `unlink`,
+    /// its links to and from other items are removed in the same write, each
+    /// one recorded (FT-559); attachments stay.
+    Void {
+        id: u64,
+        expected: Option<u32>,
+        unlink: bool,
+    },
     /// Add (or remove) tags. Takes no version unless the caller sends one.
     Tag {
         id: u64,
@@ -1956,11 +1962,26 @@ impl<'a> Parser<'a> {
                 }
             }
             "void" => {
-                self.only_keys(o, &["op", "id", "expected_version"], path);
+                self.only_keys(o, &["op", "id", "expected_version", "unlink"], path);
                 let id = self.id_of(o, "id", path);
                 let expected = self.expected_of(o, path, true);
+                let unlink = match o.get("unlink") {
+                    None => false,
+                    Some(Value::Bool(b)) => *b,
+                    Some(_) => {
+                        self.bad(
+                            &format!("{path}/unlink"),
+                            "unlink is true (also remove the item's links) or false",
+                        );
+                        return None;
+                    }
+                };
                 match (id, expected) {
-                    (Some(id), Some(expected)) => Op::Void { id, expected },
+                    (Some(id), Some(expected)) => Op::Void {
+                        id,
+                        expected,
+                        unlink,
+                    },
                     _ => return None,
                 }
             }
@@ -3287,7 +3308,11 @@ impl<'a> Sim<'a> {
                     expected,
                     status,
                 } => self.reopen(i, path, *id, *expected, status),
-                Op::Void { id, expected } => self.void(i, path, *id, *expected),
+                Op::Void {
+                    id,
+                    expected,
+                    unlink,
+                } => self.void(i, path, *id, *expected, *unlink),
                 Op::Tag {
                     id,
                     expected,
@@ -4272,6 +4297,13 @@ impl<'a> Sim<'a> {
             .get(&it.id)
             .map(|c| c.iter().copied().collect())
             .unwrap_or_default();
+        // a voided child is hidden everywhere and cannot be moved, so it
+        // never holds a kind change back (FT-642)
+        let kids = kids.into_iter().filter(|c| {
+            !(self.view.items.get(c).is_some_and(|x| x.voided)
+                || self.cur.get(c).is_some_and(|x| x.voided))
+        });
+        let kids: Vec<u64> = kids.collect();
         for c in kids {
             let ck = self.kind_of(Tgt::Item(c));
             let ok = self
@@ -4283,8 +4315,10 @@ impl<'a> Sim<'a> {
                     at.clone(),
                     "invalid_argument",
                     format!(
-                        "child {} is a {ck}, which cannot sit under a {}; move it first",
+                        "child {} is {} {ck}, which cannot sit under {} {}; move it first",
                         self.id_s(c),
+                        a_or_an(&ck),
+                        a_or_an(&new.name),
                         new.name
                     ),
                 );
@@ -4397,7 +4431,7 @@ impl<'a> Sim<'a> {
         })
     }
 
-    fn void(&mut self, i: usize, path: &str, id: u64, expected: Option<u32>) {
+    fn void(&mut self, i: usize, path: &str, id: u64, expected: Option<u32>, unlink: bool) {
         self.add_count("void");
         if !self.target(id, expected, path, all_fields(), true) {
             return;
@@ -4438,15 +4472,49 @@ impl<'a> Sim<'a> {
         self.cur.get_mut(&id).unwrap().voided = true;
         self.effects.push(Effect::Void { id });
         // links stay stored and are listed as dangling until unlinked
-        let dangling: Vec<String> = self
+        let live: Vec<(u64, bool, String)> = self
             .view
             .links_out(id)
             .into_iter()
             .chain(self.view.backlinks(id))
             .filter(|r| !self.unlinked.contains(&r.no))
-            .map(|r| format!("LK-{} {} {} {}", r.no, r.from, r.ty, r.to))
+            .map(|r| {
+                // only a link between two items is removed by unlink: an
+                // attachment stays with the voided item
+                let items = id_of_ref(&r.from).is_some() && id_of_ref(&r.to).is_some();
+                (
+                    r.no,
+                    items,
+                    format!("LK-{} {} {} {}", r.no, r.from, r.ty, r.to),
+                )
+            })
             .collect();
-        self.preview.push(json!({"i": i, "op": "void", "at": path, "id": self.id_s(id), "open_children": open_children, "dangling": dangling, "note": "hidden, not erased; its links stay stored and are listed as dangling until unlinked"}));
+        let at = self.preview.len();
+        self.preview.push(json!({"i": i, "op": "void", "at": path, "id": self.id_s(id), "open_children": open_children}));
+        let mut unlinked = Vec::new();
+        let mut dangling = Vec::new();
+        for (no, items, row) in live {
+            if unlink && items {
+                // the same recorded unlink as {"op":"unlink","link":"LK-n"},
+                // shown as its own preview row (FT-559)
+                self.unlink_lk(i, path, no);
+                unlinked.push(row);
+            } else {
+                dangling.push(row);
+            }
+        }
+        let row = &mut self.preview[at];
+        row["dangling"] = json!(dangling);
+        if unlink {
+            row["unlinked"] = json!(unlinked);
+            row["note"] = json!(
+                "hidden, not erased; its links to other items are removed in this write, each one recorded in history; attachments stay"
+            );
+        } else {
+            row["note"] = json!(
+                "hidden, not erased; its links stay stored and are listed as dangling until unlinked; void with unlink:true removes them in the same write"
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5888,7 +5956,17 @@ fn op_json(schema: &dyn Schema, o: &Op) -> Value {
             }
             j
         }
-        Op::Void { id, expected } => json!({"op":"void","id":id,"v":expected.unwrap_or(0)}),
+        Op::Void {
+            id,
+            expected,
+            unlink,
+        } => {
+            let mut j = json!({"op":"void","id":id,"v":expected.unwrap_or(0)});
+            if *unlink {
+                j["unlink"] = json!(true);
+            }
+            j
+        }
         Op::Tag {
             id,
             expected,
@@ -5935,7 +6013,7 @@ fn bulk_rows(schema: &dyn Schema, ops: &[SrcOp]) -> Vec<Value> {
             | Op::Unlink { id, expected, .. }
             | Op::Close { id, expected, .. }
             | Op::Reopen { id, expected, .. }
-            | Op::Void { id, expected } => (*id, *expected),
+            | Op::Void { id, expected, .. } => (*id, *expected),
             Op::Tag { id, expected, .. } => (*id, *expected),
             _ => continue,
         };
@@ -6175,6 +6253,15 @@ fn plan_inner(
         new: s.new,
         cur: s.cur,
     })
+}
+
+/// "a" or "an" before a kind name ("an idea", "a task").
+fn a_or_an(word: &str) -> &'static str {
+    if word.starts_with(['a', 'e', 'i', 'o', 'u']) {
+        "an"
+    } else {
+        "a"
+    }
 }
 
 #[cfg(test)]

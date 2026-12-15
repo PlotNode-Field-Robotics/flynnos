@@ -13,10 +13,11 @@ Voids an item that should never have been made. It is hidden, not erased, and th
 
 - `id`: the item. A closed item may be voided.
 - `expected_version`: the `v` you read (see [update](../plan-op/update.md); `targets` and `where` work too).
+- `unlink` (optional): `true` also removes the item's links to and from other items in the same write, each one recorded like an `unlink`. Attachments stay.
 
 ## What comes back
 
-A plan row with `open_children` (items under it that stay, with a hidden parent) and `dangling`, the links that stay stored until someone runs `unlink`. A warning `open_children` appears when there are open items under it.
+A plan row with `open_children` (items under it that stay, with a hidden parent) and `dangling`, the links that stay stored until someone runs `unlink`. With `unlink`, the row lists the removed links under `unlinked` and an `unlink` row follows for each. A warning `open_children` appears when there are open items under it.
 
 ## When it fails
 
@@ -29,6 +30,12 @@ A plan row with `open_children` (items under it that stay, with a hidden parent)
 
 ```
 {"op":"void","id":"FT-31","expected_version":"v:1","reason":"made twice by mistake"}
+```
+
+Void and drop its links in one write:
+
+```
+{"op":"void","id":"FT-31","expected_version":"v:1","unlink":true}
 ```
 
 ## See also
