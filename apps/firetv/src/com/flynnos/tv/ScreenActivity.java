@@ -12,6 +12,9 @@ import android.view.Choreographer;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
@@ -171,6 +174,16 @@ public class ScreenActivity extends Activity {
                         afterDraw(w);
                     });
                 }
+
+                @Override
+                public void onReceivedError(WebView view, WebResourceRequest req, WebResourceError err) {
+                    loadFailed(Web.loadError(req, err));
+                }
+
+                @Override
+                public void onReceivedHttpError(WebView view, WebResourceRequest req, WebResourceResponse res) {
+                    loadFailed(Web.httpError(req, res));
+                }
             });
             root.addView(web, full());
         }
@@ -180,6 +193,20 @@ public class ScreenActivity extends Activity {
         only(web);
         Web.prepare(web, cmd.width);
         web.loadUrl(url);
+    }
+
+    /**
+     * The page asked for did not load (no such name, connection refused, an
+     * HTTP error): the request fails with why, and the web view's own error
+     * page is not left on the screen, which goes black instead. {@code why}
+     * null: not an error of the page itself.
+     */
+    private void loadFailed(String why) {
+        Command w = webWaiting;
+        if (why == null || w == null) return;
+        webWaiting = null;
+        w.failed(why);
+        only(image);
     }
 
     /** Answers the request once the new picture has really reached the screen. */

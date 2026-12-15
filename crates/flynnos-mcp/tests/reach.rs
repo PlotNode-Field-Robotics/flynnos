@@ -348,6 +348,14 @@ fn a_yes_makes_a_device_ready_and_a_wiped_one_keeps_its_record() {
     let (v, err) = r.call(&desk, "device", json!({"do": "accept", "device": "DV-2"}));
     assert!(err, "it must say which one it is: {v}");
     assert!(v.to_string().contains("replaces DV-1"), "{v}");
+    // the next call is the accept with replaces, never a new idempotency_key (FT-739)
+    let next = &v["error"]["legal_next"];
+    assert_eq!(
+        next[0]["args"],
+        json!({"do": "accept", "device": "DV-2", "replaces": "DV-1"}),
+        "{v}"
+    );
+    assert!(!next.to_string().contains("idempotency_key\":"), "{v}");
     let v = r.ok(
         "device",
         json!({"do": "accept", "device": "DV-2", "replaces": "DV-1"}),

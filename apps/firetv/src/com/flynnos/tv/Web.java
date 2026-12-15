@@ -5,6 +5,9 @@ import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
 import android.webkit.ValueCallback;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 
@@ -119,6 +122,28 @@ final class Web {
             + "v.style.transform=k<1?'scale('+k+')':'';var de=document.documentElement;de.style.overflow='hidden';"
             + "de.style.background='#000';if(document.body)document.body.style.background='#000';}"
             + "n++;}t=setInterval(tick,1500);tick();})";
+
+    /**
+     * Why the page itself could not load ("net::ERR_NAME_NOT_RESOLVED"), or
+     * null when the error was a part of the page (a picture, a script) or a
+     * load the app cut short with a newer one. These overloads are API 23,
+     * so Fire OS 6 (API 25) has them.
+     */
+    static String loadError(WebResourceRequest req, WebResourceError err) {
+        if (req == null || !req.isForMainFrame() || err == null) return null;
+        CharSequence d = err.getDescription();
+        String why = d == null || d.length() == 0 ? "error " + err.getErrorCode() : d.toString();
+        if (why.contains("ERR_ABORTED")) return null;
+        return "the TV could not load it: " + why;
+    }
+
+    /** As {@link #loadError}, for an HTTP error status on the page itself; null otherwise. */
+    static String httpError(WebResourceRequest req, WebResourceResponse res) {
+        if (req == null || !req.isForMainFrame() || res == null || res.getStatusCode() < 400) return null;
+        String phrase = res.getReasonPhrase();
+        return "the TV could not load it: HTTP " + res.getStatusCode()
+                + (phrase == null || phrase.isEmpty() ? "" : " " + phrase);
+    }
 
     /** The file-URL switches are deprecated but still matter on Android 9 to 11. */
     @SuppressWarnings("deprecation")
