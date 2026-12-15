@@ -14,10 +14,11 @@ use std::time::Duration;
 
 mod common;
 
-/// ARCADE: says the next answer, keeps the requests and the hosts it got.
+/// ARCADE: says its answers in turn (the last one again and again), keeps
+/// the requests and the hosts it got.
 #[derive(Default)]
 struct Fake {
-    says: Mutex<String>,
+    says: Mutex<Vec<String>>,
     got: Mutex<Vec<(String, Value)>>,
 }
 
@@ -40,7 +41,15 @@ impl Carry for Fake {
             .push((args.join(" "), serde_json::from_slice(&stdin[n..]).unwrap()));
         Ok(Raw {
             status: 0,
-            stdout: format!("{}\n", self.says.lock().unwrap()).into_bytes(),
+            stdout: {
+                let mut says = self.says.lock().unwrap();
+                let next = if says.len() > 1 {
+                    says.remove(0)
+                } else {
+                    says.first().cloned().unwrap_or_default()
+                };
+                format!("{next}\n").into_bytes()
+            },
             stderr: String::new(),
         })
     }
@@ -54,6 +63,11 @@ struct Rig {
 const PIN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 fn rig() -> Rig {
+    rig_with(None)
+}
+
+/// With `ha`, a made-up Home Assistant on this port, on the list and ready.
+fn rig_with(ha: Option<u16>) -> Rig {
     let zone = HomeZone::default();
     let tron = Tron::boot(
         MemStore::new(),
@@ -75,6 +89,10 @@ fn rig() -> Rig {
         },
     )
     .with_reach(Some(Arc::new(reach)));
+    let core = match ha {
+        Some(port) => core.with_ha_on(ha_key_file(), &[port]),
+        None => core,
+    };
     let r = Rig { core, fake };
     // ARCADE itself, ready
     r.write(
@@ -83,7 +101,79 @@ fn rig() -> Rig {
         "k-create-arcade",
     );
     r.ok("device", json!({"do": "accept", "device": "arcade"}));
+    if ha.is_some() {
+        r.write(
+            json!({"op": "create", "kind": "device", "fields": {"name": "hass",
+                "system": "Home Assistant OS (synthetic)", "addresses": ["127.0.0.1"]}}),
+            "k-create-hass",
+        );
+        r.ok("device", json!({"do": "accept", "device": "hass"}));
+    }
     r
+}
+
+const HA_KEY: &str = "synthetic-home-assistant-key";
+
+fn ha_key_file() -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let p = std::env::temp_dir().join(format!("fmtv-ha-{}", std::process::id()));
+    std::fs::write(&p, HA_KEY).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+    p
+}
+
+/// A Home Assistant that gives each HTTP request the next answer and hands
+/// back what it was asked.
+fn fake_ha(answers: Vec<String>) -> (u16, std::thread::JoinHandle<Vec<String>>) {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let h = std::thread::spawn(move || {
+        let mut asked = Vec::new();
+        let mut answers = answers.into_iter();
+        let mut next = answers.next();
+        while let Some(a) = next.take() {
+            let (mut s, _) = l.accept().unwrap();
+            let mut got = Vec::new();
+            let mut b = [0u8; 4096];
+            loop {
+                let n = s.read(&mut b).unwrap_or(0);
+                got.extend_from_slice(&b[..n]);
+                let t = String::from_utf8_lossy(&got).into_owned();
+                let whole = t.split_once("\r\n\r\n").is_some_and(|(h, body)| {
+                    h.lines()
+                        .find_map(|l| l.strip_prefix("Content-Length: "))
+                        .is_none_or(|n| body.len() >= n.parse().unwrap())
+                });
+                if n == 0 || whole {
+                    break;
+                }
+            }
+            // opening only looks whether somebody answers
+            if got.is_empty() {
+                next = Some(a);
+                continue;
+            }
+            asked.push(String::from_utf8(got).unwrap());
+            s.write_all(a.as_bytes()).unwrap();
+            next = answers.next();
+        }
+        asked
+    });
+    (port, h)
+}
+
+/// One pairing's answers from Home Assistant: the ADB command, its state,
+/// the log read, its state with `log`.
+fn ha_pairing(log: &str) -> Vec<String> {
+    let ok = "HTTP/1.1 200 OK\r\n\r\n[]".to_owned();
+    let state = |r: &str| {
+        format!(
+            "HTTP/1.1 200 OK\r\n\r\n{}",
+            json!({"state": "on", "attributes": {"adb_response": r}})
+        )
+    };
+    vec![ok.clone(), state(""), ok, state(log)]
 }
 
 impl Rig {
@@ -140,7 +230,10 @@ impl Rig {
         id
     }
     fn says(&self, s: Value) {
-        *self.fake.says.lock().unwrap() = s.to_string();
+        *self.fake.says.lock().unwrap() = vec![s.to_string()];
+    }
+    fn says_in_turn(&self, all: &[Value]) {
+        *self.fake.says.lock().unwrap() = all.iter().map(Value::to_string).collect();
     }
     fn sent(&self) -> Vec<Value> {
         self.fake
@@ -292,4 +385,167 @@ fn a_screen_that_does_not_answer_is_said_in_plain_words() {
         rec.contains("did not answer"),
         "the outcome is recorded: {rec}"
     );
+}
+
+#[test]
+fn list_shows_the_ready_and_the_waiting_screens() {
+    let r = rig();
+    let ready = r.screen("hall tv", true);
+    let waiting = r.screen("den tv", false);
+    let l = r.ok("tv", json!({"do": "list"}));
+    assert_eq!(
+        l["screens"],
+        json!([{"id": ready, "name": "hall tv"}]),
+        "{l}"
+    );
+    assert_eq!(l["waiting"], json!([format!("{waiting} den tv")]), "{l}");
+}
+
+#[test]
+fn text_and_an_item_together_and_a_youtube_link_the_app_refuses_are_refused() {
+    let r = rig();
+    r.screen("hall tv", true);
+    for bad in [
+        json!({"do": "show", "text": "hi", "item": "FT-1", "why": "x"}),
+        json!({"do": "show", "youtube": "http://www.youtube.com/watch?v=x", "why": "x"}),
+        json!({"do": "show", "youtube": "https://m.youtube.com/watch?v=x", "why": "x"}),
+    ] {
+        let (v, err) = r.call("tv", bad.clone());
+        // FT-1 does not exist: not_found would also do, as long as nothing is sent
+        assert!(err, "{bad}: {v}");
+    }
+    assert!(r.sent().is_empty());
+}
+
+#[test]
+fn an_item_is_recorded_by_its_id_and_size_never_its_words() {
+    let r = rig();
+    r.screen("hall tv", true);
+    let p = r.ok(
+        "plan",
+        json!({"ops": [{"op": "create", "kind": "task", "fields": {"subject": "Private subject"}}]}),
+    );
+    let made = r.ok(
+        "apply",
+        json!({"plan_id": p["plan_id"], "idempotency_key": "k-create-task-2"}),
+    );
+    let task = made["data"]["created_ids"][0].as_str().unwrap().to_owned();
+    r.says(json!({"ok": true, "status": 200}));
+    r.ok(
+        "tv",
+        json!({"do": "show", "item": task, "why": "synthetic"}),
+    );
+    let (v, err) = r.call(
+        "tv",
+        json!({"do": "show", "item": task, "text": "x", "why": "synthetic"}),
+    );
+    assert!(err && v["error"]["code"] == "invalid_argument", "{v}");
+    let rec = r.records();
+    assert!(rec.contains(&format!("item {task}, ")), "{rec}");
+    assert!(!rec.contains("Private subject"), "{rec}");
+}
+
+#[test]
+fn pairing_reads_the_pin_through_home_assistant_and_lists_the_tv_as_waiting_once() {
+    const PIN2: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    let code = "00112233445566778899aabbccddeeff";
+    let line = format!("I FlynnOS: pairing open for two minutes; tls sha256 {PIN2}");
+    let mut answers = ha_pairing(&line);
+    answers.extend(ha_pairing(&line));
+    answers.extend(ha_pairing("nothing here"));
+    let (port, ha) = fake_ha(answers);
+    let r = rig_with(Some(port));
+    let prepared = json!({"ok": true, "code": code});
+    r.says_in_turn(&[
+        prepared.clone(),
+        json!({"ok": true}),
+        prepared.clone(),
+        json!({"ok": true}),
+        prepared,
+    ]);
+    let pair = json!({"do": "pair", "name": "bedroom tv",
+        "entity": "media_player.synthetic_bedroom", "address": "10.255.0.9"});
+
+    // not on the home network, or no media player: nothing is asked
+    for bad in [
+        json!({"do": "pair", "name": "x", "entity": "media_player.synthetic", "address": "192.0.2.9"}),
+        json!({"do": "pair", "name": "x", "entity": "light.synthetic", "address": "10.255.0.9"}),
+    ] {
+        let (v, err) = r.call("tv", bad.clone());
+        assert!(
+            err && v["error"]["code"] == "invalid_argument",
+            "{bad}: {v}"
+        );
+    }
+    assert!(r.sent().is_empty());
+
+    let v = r.ok("tv", pair.clone());
+    assert_eq!(
+        (&v["paired"], &v["state"], &v["screen_pin"]),
+        (&json!("bedroom tv"), &json!("waiting"), &json!(PIN2)),
+        "{v}"
+    );
+    let shown = v.to_string();
+    assert!(!shown.contains(code) && !shown.contains(HA_KEY), "{shown}");
+    let sent = r.sent();
+    assert_eq!(
+        (
+            &sent[0]["do"],
+            &sent[1]["do"],
+            &sent[1]["pin"],
+            &sent[1]["host"],
+            &sent[1]["code"]
+        ),
+        (
+            &json!("pair_prepare"),
+            &json!("pair"),
+            &json!(PIN2),
+            &json!("10.255.0.9"),
+            &json!(code)
+        )
+    );
+    let listed = |r: &Rig| {
+        r.core.store.read(|v, _| {
+            v.items
+                .values()
+                .filter(|it| it.fields.get("screen_pin") == Some(&json!(PIN2)))
+                .map(|it| {
+                    (
+                        it.fields["state"].clone(),
+                        it.fields["reach"].clone(),
+                        it.fields["ha_entity"].clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(
+        listed(&r),
+        vec![(
+            json!("waiting"),
+            json!("screen"),
+            json!("media_player.synthetic_bedroom")
+        )]
+    );
+
+    // the same TV again: a new key on ARCADE, no second record
+    let v = r.ok("tv", pair.clone());
+    assert!(v["again"].is_string(), "{v}");
+    assert_eq!(listed(&r).len(), 1);
+
+    // the app did not open pairing: said plainly, nothing listed
+    let (v, err) = r.call("tv", pair);
+    assert!(err && v["error"]["code"] == "unavailable", "{v}");
+    assert!(v.to_string().contains("did not open pairing"), "{v}");
+    assert_eq!(r.sent().len(), 5, "no pair request without a pin");
+
+    let asked = ha.join().unwrap();
+    assert!(asked[0].starts_with("POST /api/services/androidtv/adb_command"));
+    assert!(
+        asked[0].contains(code),
+        "the code opens the window: {}",
+        asked[0]
+    );
+    assert!(asked[1].starts_with("GET /api/states/media_player.synthetic_bedroom"));
+    assert!(asked[2].contains("tls sha256"), "{}", asked[2]);
 }

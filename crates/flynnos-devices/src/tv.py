@@ -14,6 +14,7 @@ import secrets
 import socket
 import ssl
 import sys
+import time
 
 KEYS = "/home/claude/.flynnos-tv"
 PENDING = KEYS + "/pending"
@@ -27,6 +28,30 @@ PATHS = {
     "rest": ("POST", "/rest"),
 }
 TIMEOUT = 35
+# A pairing not finished in this long is over; its pending key is removed.
+PENDING_S = 600
+# What a screen said, passed on only when it is one of the app's own phrases;
+# anything else becomes a fixed phrase for its status.
+KNOWN = {
+    "replaced by a newer request",
+    "not a web address",
+    "not a YouTube link",
+    "YouTube app did not start",
+    "not a picture this screen can read",
+    "too big for this screen's memory",
+    "the screen did not draw in time",
+    "width is 320 to 3840 CSS pixels",
+}
+BY_STATUS = {
+    400: "the screen refused it as a bad request",
+    403: "the screen refused ARCADE",
+    404: "the TV app does not know this request: it may need an update",
+    408: "it reached the screen too slowly",
+    413: "it is too big for the screen",
+    422: "the screen could not show it",
+    500: "the TV app failed",
+    504: "the screen did not draw in time",
+}
 
 
 class No(Exception):
@@ -66,11 +91,30 @@ def read_secret(path):
         return f.read().strip()
 
 
+def said_plainly(status, said):
+    e = said.get("error")
+    if isinstance(e, str) and e in KNOWN:
+        return e
+    return BY_STATUS.get(status, "the screen said no (status %d)" % status)
+
+
+def clean_pending():
+    """Pairings started long ago and never finished: their keys go."""
+    now = time.time()
+    for name in os.listdir(PENDING):
+        p = os.path.join(PENDING, name)
+        try:
+            if now - os.lstat(p).st_mtime > PENDING_S:
+                os.unlink(p)
+        except OSError:
+            pass
+
+
 class Pinned(http.client.HTTPConnection):
     """TLS 1.2 or newer; the only trust is the pinned certificate."""
 
-    def __init__(self, host, port, pin):
-        super().__init__(host, port, timeout=TIMEOUT)
+    def __init__(self, host, port, pin, timeout=TIMEOUT):
+        super().__init__(host, port, timeout=timeout)
         self.pin = pin
 
     def connect(self):
@@ -87,12 +131,14 @@ class Pinned(http.client.HTTPConnection):
         if got != self.pin:
             s.close()
             raise No("the screen at that address has another certificate than its record names: pair it again, or look who answers there")
-        s.settimeout(TIMEOUT)
+        s.settimeout(self.timeout)
         self.sock = s
 
 
 def ask(req, method, path, body, key):
-    c = Pinned(req["host"], int(req["port"]), req["pin"])
+    limit = req.get("limit_s")
+    limit = min(TIMEOUT, limit) if isinstance(limit, int) and limit > 0 else TIMEOUT
+    c = Pinned(req["host"], int(req["port"]), req["pin"], limit)
     headers = {"Content-Length": str(len(body))}
     if key:
         headers["X-FlynnOS-Key"] = key
@@ -128,6 +174,7 @@ def run(req):
     if what == "pair_prepare":
         folder(KEYS)
         folder(PENDING)
+        clean_pending()
         code, key = secrets.token_hex(16), secrets.token_hex(32)
         write_secret(os.path.join(PENDING, code), key)
         return {"ok": True, "code": code}
@@ -163,9 +210,11 @@ def run(req):
     if status == 403 and said.get("error") == "wrong key":
         raise No("the screen does not know ARCADE's key any more: pair it again")
     out = {"ok": status == 200 and said.get("ok") is True, "status": status}
-    for k in ("drawn_ms", "total_ms", "front", "resting", "api", "css_width", "error"):
+    for k in ("drawn_ms", "total_ms", "front", "resting", "api", "css_width"):
         if k in said:
             out[k] = said[k]
+    if not out["ok"]:
+        out["error"] = said_plainly(status, said)
     return out
 
 

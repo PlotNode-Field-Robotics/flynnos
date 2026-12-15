@@ -144,6 +144,9 @@ pub struct Core<S: disc::Store> {
     /// The file with Home Assistant's key, for the `home_assistant` tool
     /// (FT-67). `None` where no service holds it.
     pub ha_key: Option<Arc<std::path::Path>>,
+    /// The ports the `tv` tool tries Home Assistant on; `None`: its own two.
+    /// Tests set one, for a made-up Home Assistant.
+    pub ha_ports: Option<Arc<[u16]>>,
     /// The blob store and upload roots (`upload`, WP-8a). `None`: this
     /// server has no blob store and `upload` is `not_supported`.
     pub uploads: Option<Arc<crate::blobs::Uploads>>,
@@ -286,6 +289,7 @@ where
             up: None,
             reach: None,
             ha_key: None,
+            ha_ports: None,
             uploads: None,
             viewer: None,
             previews: None,
@@ -319,6 +323,7 @@ where
             up: self.up.clone(),
             reach: self.reach.clone(),
             ha_key: self.ha_key.clone(),
+            ha_ports: self.ha_ports.clone(),
             uploads: self.uploads.clone(),
             viewer: self.viewer.clone(),
             previews: self.previews.clone(),
@@ -441,6 +446,12 @@ where
     pub fn with_ha_key(mut self, file: std::path::PathBuf) -> Self {
         self.ha_key = Some(file.into());
         self
+    }
+
+    /// Home Assistant's key, and the ports the `tv` tool tries it on.
+    pub fn with_ha_on(mut self, file: std::path::PathBuf, ports: &[u16]) -> Self {
+        self.ha_ports = Some(ports.into());
+        self.with_ha_key(file)
     }
 
     pub fn instructions(&self) -> String {

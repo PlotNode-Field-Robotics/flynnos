@@ -19,6 +19,11 @@ pub const READ_PIN: &str = "logcat -d -s 'FlynnOS:I' | grep 'tls sha256' | tail 
 pub enum Show {
     Ping,
     Text(String),
+    /// An item, as text: its id and the text the screen shows.
+    Item {
+        id: String,
+        text: String,
+    },
     Web {
         url: String,
         width: u64,
@@ -40,7 +45,7 @@ impl Show {
     pub fn kind(&self) -> &'static str {
         match self {
             Show::Ping => "ping",
-            Show::Text(_) => "text",
+            Show::Text(_) | Show::Item { .. } => "text",
             Show::Web { .. } => "web",
             Show::Youtube(_) => "youtube",
             Show::Home => "home",
@@ -54,6 +59,7 @@ impl Show {
         match self {
             Show::Ping => "look".into(),
             Show::Text(t) => format!("text, {} characters", t.chars().count()),
+            Show::Item { id, text } => format!("item {id}, {} characters", text.chars().count()),
             Show::Web { url, .. } => format!("a page from {}", host_of(url).unwrap_or("?")),
             Show::Youtube(_) => "a YouTube video".into(),
             Show::Home => "the home screen".into(),
@@ -67,7 +73,7 @@ impl Show {
     pub fn request(&self, host: &str, port: u16, pin: &str) -> Value {
         let mut r = json!({"do": self.kind(), "host": host, "port": port, "pin": pin});
         match self {
-            Show::Text(t) | Show::Youtube(t) => r["body"] = json!(t),
+            Show::Text(t) | Show::Youtube(t) | Show::Item { text: t, .. } => r["body"] = json!(t),
             Show::Web {
                 url,
                 width,
@@ -151,16 +157,12 @@ pub fn show(
             fit,
         }),
         (None, None, Some(y)) => {
+            // what the app takes: https, and these three hosts
             let u = web_url(y)?;
-            let h = host_of(&u).unwrap_or("");
-            let yt = [
-                "youtube.com",
-                "www.youtube.com",
-                "m.youtube.com",
-                "youtu.be",
-            ];
-            if !yt.contains(&h.to_ascii_lowercase().as_str()) {
-                return Err("youtube is a YouTube link".into());
+            let h = host_of(&u).unwrap_or("").to_ascii_lowercase();
+            let yt = ["youtube.com", "www.youtube.com", "youtu.be"];
+            if !u.starts_with("https://") || !yt.contains(&h.as_str()) {
+                return Err("youtube is an https link on youtube.com or youtu.be".into());
             }
             Ok(Show::Youtube(u))
         }
@@ -176,6 +178,16 @@ pub fn rest(url: &str, width: Option<u64>, bare: bool, fit: bool) -> Result<Show
         bare,
         fit,
     })
+}
+
+/// An address on the home network: a private IPv4 address (10/8,
+/// 172.16/12, 192.168/16) or an IPv6 unique local one (fc00::/7).
+pub fn is_private_address(a: &str) -> bool {
+    match a.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v)) => v.is_private(),
+        Ok(std::net::IpAddr::V6(v)) => v.segments()[0] & 0xfe00 == 0xfc00,
+        Err(_) => false,
+    }
 }
 
 /// An item as the screen shows it.
@@ -338,6 +350,74 @@ mod tests {
         let code = "0123456789abcdef".repeat(2);
         assert!(is_code(&code) && !is_code("0123") && !is_code(&code.to_uppercase()));
         assert!(open_pairing(&code).contains("startservice"));
+    }
+
+    #[test]
+    fn a_pairing_address_is_on_the_home_network() {
+        for a in ["10.1.2.3", "172.16.0.9", "192.168.0.9", "fd12::9"] {
+            assert!(is_private_address(a), "{a}");
+        }
+        for a in [
+            "192.0.2.9",
+            "8.8.8.8",
+            "127.0.0.1",
+            "tv.example",
+            "::1",
+            "172.32.0.1",
+        ] {
+            assert!(!is_private_address(a), "{a}");
+        }
+    }
+
+    #[test]
+    fn youtube_is_what_the_app_takes() {
+        let yt = |u: &str| show(None, None, Some(u), None, false, false);
+        assert!(yt("https://www.youtube.com/watch?v=x").is_ok());
+        assert!(yt("https://youtu.be/x").is_ok());
+        assert!(yt("http://www.youtube.com/watch?v=x").is_err());
+        assert!(yt("https://m.youtube.com/watch?v=x").is_err());
+    }
+
+    #[test]
+    fn an_item_is_recorded_by_its_id_and_size() {
+        let s = Show::Item {
+            id: "FT-1".into(),
+            text: "FT-1  private".into(),
+        };
+        assert_eq!(
+            (s.kind(), s.label().as_str()),
+            ("text", "item FT-1, 13 characters")
+        );
+        assert_eq!(s.request("h", 1, "x")["body"], "FT-1  private");
+    }
+
+    /// Every path the sender asks for is one the TV app answers.
+    #[test]
+    fn the_senders_requests_are_the_apps() {
+        let app = include_str!("../../../apps/firetv/src/com/flynnos/tv/ListenService.java");
+        // each request is written ("GET" or "POST", "/path")
+        let paths: Vec<&str> = ["\"GET\", \"", "\"POST\", \""]
+            .iter()
+            .flat_map(|m| PROGRAM.split(m).skip(1))
+            .filter_map(|rest| rest.split('"').next())
+            .collect();
+        for p in [
+            "/ping",
+            "/show/text",
+            "/show/web",
+            "/show/youtube",
+            "/home",
+            "/rest",
+            "/pair",
+        ] {
+            assert!(paths.contains(&p), "the sender asks for {p}: {paths:?}");
+        }
+        for p in &paths {
+            assert!(
+                app.contains(&format!("\"{p}\"")),
+                "the app does not answer {p}"
+            );
+        }
     }
 
     #[test]

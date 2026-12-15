@@ -154,7 +154,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "plan",
             title: "Plan a batch of changes (preview, nothing is written)",
-            description: "Preview (dry run) up to 200 ops; nothing is written, all or nothing. ops: create, capture, update (set kind changes kind), move, link, unlink, close, reopen, void, tag, untag, for_each, undo, device ({\"op\":\"device\",\"device\",\"action\",\"args\",\"why\"}; alone, see @devices). Examples: {\"op\":\"create\",\"kind\":\"task\",\"fields\":{...}}; {\"op\":\"update\",\"id\":\"FT-5\",\"expected_version\":\"v:2\",\"set\":{...}}; {\"op\":\"close\",\"where\":{\"filter\":{...}}} (where selects items instead of id). Returns plan_id (single use, expires) and the exact apply call. Updates, moves, closes, unlinks need expected_version from a read; tag, untag, link do not. for_each {values, template} repeats a template per value ({i}, {value}).".into(),
+            description: "Preview (dry run) up to 200 ops, to check before doing; nothing is written, all or nothing. ops: create, capture, update (set kind changes kind), move, link, unlink, close, reopen, void, tag, untag, for_each, undo, device ({\"op\":\"device\",\"device\",\"action\",\"args\",\"why\"}; alone, see @devices). Examples: {\"op\":\"create\",\"kind\":\"task\",\"fields\":{...}}; {\"op\":\"update\",\"id\":\"FT-5\",\"expected_version\":\"v:2\",\"set\":{...}}; {\"op\":\"close\",\"where\":{\"filter\":{...}}} (where selects items instead of id). Returns plan_id (single use, expires) and the exact apply call. Updates, moves, closes, unlinks need expected_version from a read; tag, untag, link do not. for_each {values, template} repeats a template per value ({i}, {value}).".into(),
             schema: obj(json!({
                 "ops":{"type":"array","items":{"type":"object"},"minItems":1,"maxItems":200},
                 "claim":{"type":"object","additionalProperties":false,"required":["id","token"],"properties":{"id":{"type":"string"},"token":{"type":"string"}},"description":"Claim you hold, if the items are claimed."},
@@ -285,7 +285,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "tv",
             title: "Show on a TV",
-            description: "Put text, an item (its title and body), a web page (url) or a YouTube video on one of Flynn's TVs, which run the FlynnOS TV app. Needs why; screen is a name or DV-n, left out when there is one. width, bare and fit shape Home Assistant pages. Also home, rest (a page while resting), list, and whether it answers. Home Assistant wakes a sleeping TV. pair adds a new TV as waiting: name, entity (its Home Assistant media_player), address; only Flynn approves it, on the Portal.".into(),
+            description: "Put text, an item (its title and body), a web page (url) or a YouTube video on one of Flynn's TVs, which run the FlynnOS TV app. Needs why; screen is a name or DV-n, left out when there is one. Example: {\"do\":\"show\",\"text\":\"Dinner at six\",\"why\":\"asked\"}. width, bare and fit shape Home Assistant pages. Also home, rest (a page while resting), list, and whether it answers. Home Assistant wakes a sleeping TV. pair adds a new TV as waiting: name, entity (its Home Assistant media_player), address; only Flynn approves it, on the Portal.".into(),
             schema: obj(json!({
                 "do":{"enum":["list","show","status","home","rest","pair"]},
                 "screen":{"type":"string"},

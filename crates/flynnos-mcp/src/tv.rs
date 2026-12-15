@@ -21,10 +21,18 @@ use rmcp::model::CallToolResult;
 use serde_json::{Value, json};
 use std::time::Duration;
 
-/// How long the program on ARCADE may take for one call.
+/// How long the program on ARCADE may take for one call (pairing).
 const TIMEOUT: Duration = Duration::from_secs(50);
+/// A whole show, a wake and a second try included, stays under this.
+const SHOW_LIMIT: Duration = Duration::from_secs(45);
+/// The first try of a show; a screen that is asleep fails in about 8 s.
+const FIRST_TRY: Duration = Duration::from_secs(25);
+/// After Home Assistant was asked to wake a screen.
+const WAKE_WAIT: Duration = Duration::from_secs(4);
 /// How long Home Assistant may take, all its requests together.
 const HA_LIMIT: Duration = Duration::from_secs(30);
+/// ... and to wake a screen in the middle of a show.
+const HA_WAKE_LIMIT: Duration = Duration::from_secs(6);
 
 fn bad(m: impl Into<String>) -> CallToolResult {
     error("invalid_argument", m, json!({}), &[])
@@ -80,7 +88,7 @@ where
     }
 
     /// Home Assistant, when this FlynnOS holds its key.
-    fn home_assistant_open(&self) -> Result<(Machine, Ha), CallToolResult> {
+    fn home_assistant_open(&self, limit: Duration) -> Result<(Machine, Ha), CallToolResult> {
         let Some(key) = &self.ha_key else {
             return Err(error(
                 "not_supported",
@@ -103,7 +111,11 @@ where
                 &[],
             ));
         };
-        match Ha::open(&m.addresses, key, HA_LIMIT) {
+        let open = match &self.ha_ports {
+            Some(ports) => Ha::open_on(&m.addresses, ports, key, limit),
+            None => Ha::open(&m.addresses, key, limit),
+        };
+        match open {
             Ok(h) => Ok((m, h)),
             Err(f) => Err(error(
                 "unavailable",
@@ -114,9 +126,9 @@ where
         }
     }
 
-    /// The ready screens, and the one `name` means (the only one, without a name).
-    fn find_screen(&self, name: Option<&str>) -> Result<Screen, CallToolResult> {
-        let (all, waiting) = self.store.read(|v, _| {
+    /// The ready screens, and the waiting ones as "DV-n name".
+    fn screens(&self) -> (Vec<Screen>, Vec<String>) {
+        self.store.read(|v, _| {
             let listed = |it: &&ItemState| {
                 it.kind == flynnos_records::kinds::DEVICE
                     && it.closed.is_none()
@@ -138,7 +150,12 @@ where
                 .map(|it| format!("{} {}", machine(it).id, text(it, "name")))
                 .collect();
             (all, waiting)
-        });
+        })
+    }
+
+    /// The ready screen `name` means (the only one, without a name).
+    fn find_screen(&self, name: Option<&str>) -> Result<Screen, CallToolResult> {
+        let (all, waiting) = self.screens();
         let list: Vec<String> = all.iter().map(|s| format!("{} {}", s.id, s.name)).collect();
         let mut hits: Vec<Screen> = match name {
             None => all,
@@ -148,7 +165,16 @@ where
                 .collect(),
         };
         if hits.len() == 1 {
-            return Ok(hits.remove(0));
+            let s = hits.remove(0);
+            if s.host.is_empty() {
+                return Err(error(
+                    "illegal_state",
+                    format!("{} has no address on the device list: pair it again", s.id),
+                    json!({"screen": s.id}),
+                    &[],
+                ));
+            }
+            return Ok(s);
         }
         let why = match (list.is_empty(), hits.is_empty()) {
             (true, _) if !waiting.is_empty() => {
@@ -167,11 +193,19 @@ where
     }
 
     /// Run the program on ARCADE with `req`, and read its one line.
-    fn tv_run(&self, home: &Machine, req: &Value) -> Result<Value, CallToolResult> {
+    fn tv_run(
+        &self,
+        home: &Machine,
+        req: &Value,
+        limit: Duration,
+    ) -> Result<Value, CallToolResult> {
         let reach = self.reach.as_ref().expect("the door checked it");
         let now = self.tron.reader().now_ms();
+        // the program gives up on the screen a little before ARCADE is given up on
+        let mut req = req.clone();
+        req["limit_s"] = json!(limit.as_secs().saturating_sub(3).max(1));
         let raw = reach
-            .ask(home, now, tv::PROGRAM, req.to_string().as_bytes(), TIMEOUT)
+            .ask(home, now, tv::PROGRAM, req.to_string().as_bytes(), limit)
             .map_err(|f| self.trouble(home, None, &f))?;
         tv::read(&raw).ok_or_else(|| {
             error(
@@ -185,23 +219,29 @@ where
 
     /// The `tv` tool.
     pub(crate) fn tv(&self, args: &Value, who: &Ident) -> CallToolResult {
-        if let Some(r) = self.device_door(who, Scope::Write) {
+        let what = args["do"].as_str().unwrap_or("");
+        let scope = if what == "list" {
+            Scope::Read
+        } else {
+            Scope::Write
+        };
+        if let Some(r) = self.device_door(who, scope) {
             return r;
         }
-        let what = args["do"].as_str().unwrap_or("");
         let get = |k: &str| args[k].as_str().map(str::trim).filter(|s| !s.is_empty());
         if what == "list" {
-            return match self.find_screen(None) {
-                Ok(s) => read_ok(json!({"screens": [{"id": s.id, "name": s.name}]})),
-                Err(r) => match r.structured_content.as_ref().map(|c| &c["error"]) {
-                    Some(e) if e["screens"].as_array().is_some_and(|l| !l.is_empty()) => {
-                        read_ok(json!({"screens": e["screens"], "waiting": e["waiting"]}))
-                    }
-                    Some(e) => read_ok(json!({"screens": [], "waiting": e["waiting"],
-                        "note": "pair a screen with do pair: it needs the TV's Home Assistant player and its address"})),
-                    None => r,
-                },
-            };
+            let (ready, waiting) = self.screens();
+            let screens: Vec<Value> = ready
+                .iter()
+                .map(|s| json!({"id": s.id, "name": s.name}))
+                .collect();
+            let mut o = json!({"screens": screens, "waiting": waiting});
+            if ready.is_empty() && waiting.is_empty() {
+                o["note"] = json!(
+                    "pair a screen with do pair: it needs the TV's Home Assistant player and its address"
+                );
+            }
+            return read_ok(o);
         }
         let actor = match self.writer("tv", who, true) {
             Ok(a) => a,
@@ -215,19 +255,26 @@ where
             "show" => {
                 let item = match get("item") {
                     Some(id) => match self.item_text(id) {
-                        Ok(t) => Some(t),
+                        Ok(t) => Some((id.to_uppercase(), t)),
                         Err(r) => return r,
                     },
                     None => None,
                 };
+                if item.is_some() && get("text").is_some() {
+                    return bad("show takes one of text, item, url or youtube");
+                }
                 match tv::show(
-                    get("text").or(item.as_deref()),
+                    get("text").or(item.as_ref().map(|(_, t)| t.as_str())),
                     get("url"),
                     get("youtube"),
                     args["width"].as_u64(),
                     args["bare"] == true,
                     args["fit"] == true,
                 ) {
+                    Ok(Show::Text(text)) if item.is_some() => Show::Item {
+                        id: item.map(|(id, _)| id).unwrap_or_default(),
+                        text,
+                    },
                     Ok(s) => s,
                     Err(e) => return bad(e),
                 }
@@ -289,7 +336,8 @@ where
         };
         let req = show.request(&s.host, s.port, &s.pin);
         let mut woke = false;
-        let mut a = match self.tv_run(&home, &req) {
+        let start = std::time::Instant::now();
+        let mut a = match self.tv_run(&home, &req, FIRST_TRY) {
             Ok(a) => a,
             Err(r) => {
                 done(Some(false), "ARCADE could not run the sender");
@@ -300,7 +348,7 @@ where
         if a["ok"] != true
             && a["unreachable"] == true
             && !s.entity.is_empty()
-            && let Ok((_, ha)) = self.home_assistant_open()
+            && let Ok((_, ha)) = self.home_assistant_open(HA_WAKE_LIMIT)
             && ha
                 .rest(
                     "POST",
@@ -310,8 +358,11 @@ where
                 .is_ok()
         {
             woke = true;
-            std::thread::sleep(Duration::from_secs(4));
-            if let Ok(b) = self.tv_run(&home, &req) {
+            std::thread::sleep(WAKE_WAIT);
+            let left = SHOW_LIMIT.saturating_sub(start.elapsed());
+            if left >= Duration::from_secs(8)
+                && let Ok(b) = self.tv_run(&home, &req, left)
+            {
                 a = b;
             }
         }
@@ -400,18 +451,20 @@ where
                 "entity is a Home Assistant media player, like media_player.fire_tv_living_room",
             );
         }
-        if !tv::is_host(host) {
-            return bad("address is a host name or an IP address");
+        if !tv::is_private_address(host) {
+            return bad(
+                "address is the TV's IP address on the home network (10.x, 172.16 to 172.31, 192.168.x, or IPv6 fc00::/7)",
+            );
         }
         let home = match self.arcade() {
             Ok(h) => h,
             Err(r) => return r,
         };
-        let (_, ha) = match self.home_assistant_open() {
+        let (_, ha) = match self.home_assistant_open(HA_LIMIT) {
             Ok(h) => h,
             Err(r) => return r,
         };
-        let a = match self.tv_run(&home, &json!({"do": "pair_prepare"})) {
+        let a = match self.tv_run(&home, &json!({"do": "pair_prepare"}), TIMEOUT) {
             Ok(a) => a,
             Err(r) => return r,
         };
@@ -460,7 +513,7 @@ where
             );
         };
         let req = json!({"do": "pair", "host": host, "port": tv::PORT, "pin": pin, "code": code});
-        let a = match self.tv_run(&home, &req) {
+        let a = match self.tv_run(&home, &req, TIMEOUT) {
             Ok(a) => a,
             Err(r) => return r,
         };
@@ -471,6 +524,22 @@ where
                 json!({}),
                 &[],
             );
+        }
+        // the same TV paired again: ARCADE holds its new key, its record stays
+        let listed = self.store.read(|v, _| {
+            v.items
+                .values()
+                .find(|it| {
+                    it.kind == flynnos_records::kinds::DEVICE
+                        && it.closed.is_none()
+                        && !it.voided
+                        && text(it, "screen_pin") == pin
+                })
+                .map(|it| (machine(it).id, text(it, "state").to_owned()))
+        });
+        if let Some((id, state)) = listed {
+            return read_ok(json!({"paired": name, "again": id, "state": state,
+                "next": "it was on the list already: ARCADE now holds its new key, and its record is unchanged"}));
         }
         let op = json!({"op": "create", "kind": "device", "fields": {
             "name": name, "reach": "screen", "job": "a screen for the tv tool",
@@ -486,7 +555,7 @@ where
             })
             .and_then(|plan| {
                 self.tron
-                    .apply(&p, plan.n, &format!("tv-pair-{}", &pin[..16]))
+                    .apply(&p, plan.n, &format!("tv-pair-{}-{}", &pin[..16], plan.n))
                     .map(|_| ())
                     .map_err(|_| "it changed at the same moment; try again".to_owned())
             });
@@ -500,7 +569,7 @@ where
         }
         read_ok(
             json!({"paired": name, "state": "waiting", "screen_pin": pin,
-            "next": "Flynn approves it on the Portal's Devices page (or says yes here, then device accept); until then nothing is shown on it"}),
+            "next": "Flynn approves it on the Portal's Devices page; until then nothing is shown on it"}),
         )
     }
 }
