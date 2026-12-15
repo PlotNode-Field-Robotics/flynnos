@@ -88,12 +88,12 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "brief",
             title: "Orient: what changed, who holds what, what is blocked",
-            description: "Start here: orient with state, changes since your last brief, who holds what, blocked work, open retractions (ack them) and suggested next work, as ids and short rows. The first call mints your session; pass it as session on every call (writes without it are warned or refused). Example: {} first; then {\"session\":\"s-1-ab12\",\"reconcile\":{\"ack\":[\"r:12:FT-3\"]}}. focus names a project or item id; budget caps tokens, rules included (when they do not fit, only safety rules come). Once you hold the rules, send their rules_v: if current, only safety rules come back. Read-only.".into(),
+            description: "Start here: status overview: changes since your last brief, who holds what, blocked work, retractions (ack them in reconcile) and next work. The first call mints your session; send that with every call (writes without one are warned). Example: {} first; then {\"session\":\"s-1-ab12\",\"rules_v\":\"r-1a2b3c4d\"}. rules_v: the full rules you still hold; if current, only safety rules come. budget caps tokens, rules too. Read-only.".into(),
             schema: obj(json!({
-                "since":{"type":"string","description":"A marker from an earlier brief, like \"m:120\". Omit for what changed since your last brief."},
+                "since":{"type":"string","description":"A marker like \"m:120\" from an earlier brief; omit for changes since your last one."},
                 "focus":{"type":"string"},
                 "budget":{"type":"integer","minimum":500,"maximum":50000},
-                "rules_v":{"type":"string","description":"The rules_v of full rules you still hold. A changed one sends them all again."},
+                "rules_v":{"type":"string"},
                 "reconcile":{"type":"object","additionalProperties":false,"properties":{
                     "ack":{"type":"array","items":{"type":"string"}},
                     "check":{"type":"array","items":{"type":"string","description":"An id at the version you read, like \"FT-12@v:3\"."},"description":"Items to compare with what you read: stale, current, unknown (no such id) or invalid (wrong shape)."},
