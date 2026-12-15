@@ -159,7 +159,14 @@ public class ScreenActivity extends Activity {
                 public void onPageFinished(WebView view, String loaded) {
                     Command w = webWaiting;
                     webWaiting = null;
-                    if (w != null) afterDraw(w);
+                    if (w == null) return;
+                    Web.settle(view, w.bare, width -> {
+                        try {
+                            w.cssWidth(Integer.parseInt(width));
+                        } catch (NumberFormatException ignored) {
+                        }
+                        afterDraw(w);
+                    });
                 }
             });
             root.addView(web, full());
@@ -168,6 +175,7 @@ public class ScreenActivity extends Activity {
         if (old != null) old.failed("replaced by a newer request");
         webWaiting = cmd;
         only(web);
+        Web.zoom(web, cmd.zoom);
         web.loadUrl(url);
     }
 

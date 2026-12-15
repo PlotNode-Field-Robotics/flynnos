@@ -27,6 +27,11 @@ has drawn it and says how long that took (`drawn_ms`, `total_ms`).
 | `POST /home` | none |
 | `POST /rest` | the resting screen's web address; empty to clear it |
 
+`/show/web` and `/rest` take `?zoom=N` (percent, 25 to 400: the page lays out
+at the width that gives) and `?bare=1` (asks a Home Assistant page for its
+own kiosk mode, which hides its sidebar; other sites ignore it). `/show/web`
+answers with the page's width in CSS pixels (`css_width`).
+
 `/ping` also says whether the resting screen is up, its page and the
 Android API level.
 

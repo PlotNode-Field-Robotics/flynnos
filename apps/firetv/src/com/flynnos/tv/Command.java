@@ -11,16 +11,26 @@ final class Command {
     final Bitmap bitmap;
     final String text;
     final int pages;
+    /** Web pages: zoom in percent (0: the web view's own), and whether to hide the site's own menus. */
+    final int zoom;
+    final boolean bare;
+    private volatile int cssWidth = -1;
     final long started = System.nanoTime();
     private final CountDownLatch done = new CountDownLatch(1);
     private volatile String error;
     private volatile long drawnMs = -1;
 
-    private Command(String kind, Bitmap bitmap, String text, int pages) {
+    private Command(String kind, Bitmap bitmap, String text, int pages, int zoom, boolean bare) {
         this.kind = kind;
         this.bitmap = bitmap;
         this.text = text;
         this.pages = pages;
+        this.zoom = zoom;
+        this.bare = bare;
+    }
+
+    private Command(String kind, Bitmap bitmap, String text, int pages) {
+        this(kind, bitmap, text, pages, 0, false);
     }
 
     static Command picture(Bitmap b) {
@@ -35,8 +45,17 @@ final class Command {
         return new Command("text", null, t, -1);
     }
 
-    static Command web(String url) {
-        return new Command("web", null, url, -1);
+    static Command web(String url, int zoom, boolean bare) {
+        return new Command("web", null, url, -1, zoom, bare);
+    }
+
+    /** The page's width in CSS pixels once it loaded; -1 if not known. */
+    void cssWidth(int w) {
+        cssWidth = w;
+    }
+
+    int cssWidth() {
+        return cssWidth;
     }
 
     void drawn() {
