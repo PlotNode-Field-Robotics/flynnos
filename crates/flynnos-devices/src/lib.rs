@@ -35,6 +35,7 @@ pub mod schema;
 pub mod screen;
 pub mod secrets;
 pub mod ssh;
+pub mod tv;
 pub mod untrusted;
 
 pub use config::{ConfigError, DeviceConfig, NativeDoor, SshDoor, parse_devices};

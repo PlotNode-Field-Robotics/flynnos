@@ -604,6 +604,7 @@ where
             "device_copy" => self.device_copy(&args, who),
             "home_assistant" => self.home_assistant(&args, who),
             "screen" => self.screen(&args, who, ctx.session.as_deref()),
+            "tv" => self.tv(&args, who),
             _ => error("internal_error", "tool has no handler", json!({}), &[]),
         };
         if let Some(a) = &self.door_allow {

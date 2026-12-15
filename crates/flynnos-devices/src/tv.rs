@@ -1,0 +1,348 @@
+//! A screen with the FlynnOS TV app (FT-756): what the `tv` tool checks
+//! before anything is sent. `tv.py` does the sending on ARCADE; it is sent
+//! with every call.
+
+use serde_json::{Value, json};
+
+/// What runs on ARCADE.
+pub const PROGRAM: &str = include_str!("tv.py");
+/// The TV app's port, when the screen's record names none.
+pub const PORT: u16 = 8765;
+/// The longest text the app takes (1 MB), and the longest address (8 KB).
+pub const MAX_TEXT: usize = 1_000_000;
+pub const MAX_URL: usize = 8_000;
+/// ADB, read through Home Assistant: the app's last pairing line.
+pub const READ_PIN: &str = "logcat -d -s 'FlynnOS:I' | grep 'tls sha256' | tail -n 1";
+
+/// One thing for a screen.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Show {
+    Ping,
+    Text(String),
+    Web {
+        url: String,
+        width: u64,
+        bare: bool,
+        fit: bool,
+    },
+    Youtube(String),
+    Home,
+    Rest {
+        url: String,
+        width: u64,
+        bare: bool,
+        fit: bool,
+    },
+}
+
+impl Show {
+    /// The program's `do`, and the record's action after `tv.`.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Show::Ping => "ping",
+            Show::Text(_) => "text",
+            Show::Web { .. } => "web",
+            Show::Youtube(_) => "youtube",
+            Show::Home => "home",
+            Show::Rest { .. } => "rest",
+        }
+    }
+
+    /// What the record keeps: the kind of thing and where a page is from,
+    /// never the text or the whole address.
+    pub fn label(&self) -> String {
+        match self {
+            Show::Ping => "look".into(),
+            Show::Text(t) => format!("text, {} characters", t.chars().count()),
+            Show::Web { url, .. } => format!("a page from {}", host_of(url).unwrap_or("?")),
+            Show::Youtube(_) => "a YouTube video".into(),
+            Show::Home => "the home screen".into(),
+            Show::Rest { url, .. } => {
+                format!("resting page from {}", host_of(url).unwrap_or("?"))
+            }
+        }
+    }
+
+    /// The program's request.
+    pub fn request(&self, host: &str, port: u16, pin: &str) -> Value {
+        let mut r = json!({"do": self.kind(), "host": host, "port": port, "pin": pin});
+        match self {
+            Show::Text(t) | Show::Youtube(t) => r["body"] = json!(t),
+            Show::Web {
+                url,
+                width,
+                bare,
+                fit,
+            }
+            | Show::Rest {
+                url,
+                width,
+                bare,
+                fit,
+            } => {
+                r["body"] = json!(url);
+                r["width"] = json!(width);
+                r["bare"] = json!(bare);
+                r["fit"] = json!(fit);
+            }
+            Show::Ping | Show::Home => {}
+        }
+        r
+    }
+}
+
+/// The host of an `http` or `https` address, or `None` when it is not one.
+fn host_of(url: &str) -> Option<&str> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let host = rest.split(['/', '?', '#']).next()?;
+    let host = host.rsplit('@').next()?;
+    let host = match host.rsplit_once(':') {
+        Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => h,
+        _ => host,
+    };
+    is_host(host).then_some(host)
+}
+
+/// A host name or an IP address: letters, digits, dots and hyphens.
+pub fn is_host(h: &str) -> bool {
+    !h.is_empty()
+        && h.len() <= 253
+        && h.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        && !h.starts_with(['.', '-'])
+}
+
+fn web_url(url: &str) -> Result<String, String> {
+    if url.len() > MAX_URL || url.chars().any(char::is_control) || host_of(url).is_none() {
+        return Err("url is a whole http or https address, up to 8 KB".into());
+    }
+    Ok(url.to_owned())
+}
+
+fn width_ok(width: Option<u64>) -> Result<u64, String> {
+    match width.unwrap_or(0) {
+        w @ (0 | 320..=3840) => Ok(w),
+        _ => Err("width is the page's layout width in CSS pixels, 320 to 3840".into()),
+    }
+}
+
+/// One of text, url and youtube, checked.
+pub fn show(
+    text: Option<&str>,
+    url: Option<&str>,
+    youtube: Option<&str>,
+    width: Option<u64>,
+    bare: bool,
+    fit: bool,
+) -> Result<Show, String> {
+    match (text, url, youtube) {
+        (Some(t), None, None) => {
+            if t.len() > MAX_TEXT {
+                return Err("text is up to 1 MB".into());
+            }
+            Ok(Show::Text(t.to_owned()))
+        }
+        (None, Some(u), None) => Ok(Show::Web {
+            url: web_url(u)?,
+            width: width_ok(width)?,
+            bare,
+            fit,
+        }),
+        (None, None, Some(y)) => {
+            let u = web_url(y)?;
+            let h = host_of(&u).unwrap_or("");
+            let yt = [
+                "youtube.com",
+                "www.youtube.com",
+                "m.youtube.com",
+                "youtu.be",
+            ];
+            if !yt.contains(&h.to_ascii_lowercase().as_str()) {
+                return Err("youtube is a YouTube link".into());
+            }
+            Ok(Show::Youtube(u))
+        }
+        _ => Err("show takes one of text, item, url or youtube".into()),
+    }
+}
+
+/// The page a screen shows while it rests.
+pub fn rest(url: &str, width: Option<u64>, bare: bool, fit: bool) -> Result<Show, String> {
+    Ok(Show::Rest {
+        url: web_url(url)?,
+        width: width_ok(width)?,
+        bare,
+        fit,
+    })
+}
+
+/// An item as the screen shows it.
+pub fn item_text(id: &str, title: &str, body: &str) -> String {
+    let mut t = format!("{id}  {title}");
+    if !body.is_empty() {
+        t.push_str("\n\n");
+        t.push_str(body);
+    }
+    t.chars().take(MAX_TEXT / 4).collect()
+}
+
+/// A pairing code: 32 lower-case hex characters.
+pub fn is_code(c: &str) -> bool {
+    c.len() == 32 && c.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The ADB command that opens the app's pairing window with `code`. Fire OS 6
+/// (Android 7.1, API 25) has no `start-foreground-service`, and its `am`
+/// answers an unknown one with its usage and success, so the API decides.
+pub fn open_pairing(code: &str) -> String {
+    debug_assert!(is_code(code));
+    let svc = "-n com.flynnos.tv/.ListenService --es pair";
+    format!(
+        "if [ \"$(getprop ro.build.version.sdk)\" -ge 26 ]; then am start-foreground-service {svc} {code}; else am startservice {svc} {code}; fi"
+    )
+}
+
+/// The certificate's SHA-256 from the app's log line, if it is there.
+pub fn pin_from_log(log: &str) -> Option<String> {
+    let at = log.rfind("tls sha256 ")? + "tls sha256 ".len();
+    let pin: String = log[at..].chars().take(64).collect();
+    (pin.len() == 64 && pin.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))).then_some(pin)
+}
+
+/// The program's one line.
+pub fn read(raw: &[u8]) -> Option<Value> {
+    let line = std::str::from_utf8(raw)
+        .ok()?
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())?;
+    serde_json::from_str::<Value>(line)
+        .ok()
+        .filter(Value::is_object)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_thing_at_a_time_and_only_whole_addresses() {
+        assert_eq!(
+            show(Some("hi"), None, None, None, false, false),
+            Ok(Show::Text("hi".into()))
+        );
+        assert!(
+            show(
+                Some("hi"),
+                Some("https://a.example/"),
+                None,
+                None,
+                false,
+                false
+            )
+            .is_err()
+        );
+        assert!(show(None, None, None, None, false, false).is_err());
+        for bad in [
+            "a.example/x",
+            "ftp://a.example/",
+            "https:///x",
+            "https://a b/",
+            "https://a.example/\n",
+            "javascript:alert(1)",
+        ] {
+            assert!(
+                show(None, Some(bad), None, None, false, false).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(
+            show(
+                None,
+                Some("http://192.0.2.5:8123/power"),
+                None,
+                Some(1920),
+                true,
+                true
+            )
+            .is_ok()
+        );
+        assert!(
+            show(
+                None,
+                Some("https://a.example/"),
+                None,
+                Some(100),
+                false,
+                false
+            )
+            .is_err()
+        );
+        assert!(show(None, None, Some("https://youtu.be/abc"), None, false, false).is_ok());
+        assert!(
+            show(
+                None,
+                None,
+                Some("https://evil.example/youtube.com"),
+                None,
+                false,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            show(
+                Some(&"x".repeat(MAX_TEXT + 1)),
+                None,
+                None,
+                None,
+                false,
+                false
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn the_record_keeps_the_kind_and_the_host_never_the_text_or_path() {
+        let s = show(
+            None,
+            Some("https://user:secret@a.example:8443/p?token=1"),
+            None,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(s.label(), "a page from a.example");
+        assert_eq!(
+            Show::Text("private words".into()).label(),
+            "text, 13 characters"
+        );
+        let r = s.request("192.0.2.9", PORT, &"ab".repeat(32));
+        assert_eq!(
+            (r["do"].as_str(), r["port"].as_u64()),
+            (Some("web"), Some(8765))
+        );
+    }
+
+    #[test]
+    fn pairing_reads_only_a_whole_pin() {
+        let pin = "0123456789abcdef".repeat(4);
+        let log = format!("I FlynnOS : pairing open for two minutes; tls sha256 {pin}\n");
+        assert_eq!(pin_from_log(&log), Some(pin.clone()));
+        assert_eq!(pin_from_log("tls sha256 null"), None);
+        assert_eq!(pin_from_log(&format!("tls sha256 {}", &pin[..60])), None);
+        let code = "0123456789abcdef".repeat(2);
+        assert!(is_code(&code) && !is_code("0123") && !is_code(&code.to_uppercase()));
+        assert!(open_pairing(&code).contains("startservice"));
+    }
+
+    #[test]
+    fn the_answer_is_its_last_json_line() {
+        assert_eq!(read(b"banner\n{\"ok\":true}\n").unwrap()["ok"], true);
+        assert!(read(b"not json").is_none());
+    }
+}

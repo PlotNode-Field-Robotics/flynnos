@@ -46,6 +46,7 @@ pub mod shortcut;
 pub mod show;
 pub mod skills;
 pub mod tools;
+mod tv;
 pub mod validate;
 pub mod view;
 pub mod wake;

@@ -282,5 +282,26 @@ pub fn catalog() -> Vec<ToolDef> {
             }), vec!["do"]),
             read_only: false, destructive: true, idempotent: false, write: true, always_load: false,
         },
+        ToolDef {
+            name: "tv",
+            title: "Show on a TV",
+            description: "Show something on one of Flynn's TVs (a screen with the FlynnOS TV app), from any chat. do show: text, item (FT-12: its title and body), url (a web page; width, bare and fit shape Home Assistant pages), or youtube; with screen (name or DV-n; the only one when left out) and why. Example: {\"do\":\"show\",\"screen\":\"living room\",\"item\":\"FT-12\",\"why\":\"asked\"}. Also home, rest (the page it shows while resting), status, list. A sleeping TV is woken through Home Assistant. pair puts a new TV on the list as waiting: name, entity (its Home Assistant media_player), address; only Flynn approves it, on the Portal.".into(),
+            schema: obj(json!({
+                "do":{"enum":["list","show","status","home","rest","pair"]},
+                "screen":{"type":"string"},
+                "text":{"type":"string"},
+                "item":{"type":"string"},
+                "url":{"type":"string"},
+                "youtube":{"type":"string"},
+                "width":{"type":"integer","minimum":320,"maximum":3840},
+                "bare":{"type":"boolean"},
+                "fit":{"type":"boolean"},
+                "name":{"type":"string","maxLength":120},
+                "entity":{"type":"string","maxLength":120},
+                "address":{"type":"string","maxLength":253},
+                "why":{"type":"string","maxLength":200}
+            }), vec!["do"]),
+            read_only: false, destructive: false, idempotent: false, write: true, always_load: false,
+        },
     ]
 }
