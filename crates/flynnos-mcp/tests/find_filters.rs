@@ -94,6 +94,10 @@ fn task(subject: &str, extra: Value) -> Value {
     json!({"op": "create", "kind": "task", "fields": f})
 }
 
+fn version(c: &Core<MemStore>, id: &str) -> Value {
+    ok(c, "get", json!({"ids": [id]}))["items"][0]["v"].clone()
+}
+
 /// FT-569: ids compare by number within a prefix, priority by its rank.
 #[test]
 fn lt_and_gt_order_ids_by_number_and_priority_by_rank() {
@@ -271,4 +275,59 @@ fn hidden_imports_are_counted() {
     // a filter that would not match it anyway counts nothing
     let r = find(&c, json!({"kinds": ["asset"], "text": "nothing-like-it"}));
     assert!(r.get("hidden").is_none(), "{r}");
+}
+
+/// FT-620: a cursor resumes after the last row sent, so writes between
+/// pages neither repeat nor skip rows.
+#[test]
+fn the_cursor_survives_writes_between_pages() {
+    let (c, clock) = core();
+    for i in 1..=5 {
+        clock.advance(1000);
+        plan_apply(
+            &c,
+            json!([task(&format!("t{i}"), json!({}))]),
+            &format!("k-ft620-000{i}"),
+        );
+    }
+    let q = json!({"order": "-updated", "limit": 2});
+    let p1 = find(&c, q.clone());
+    assert_eq!(ids(&p1), ["FT-5", "FT-4"], "{p1}");
+    // newer items arrive between pages
+    clock.advance(1000);
+    plan_apply(
+        &c,
+        json!([task("t6", json!({})), task("t7", json!({}))]),
+        "k-ft620-0006",
+    );
+    let mut q2 = q.clone();
+    q2["cursor"] = p1["next_cursor"].clone();
+    let p2 = find(&c, q2);
+    assert_eq!(ids(&p2), ["FT-3", "FT-2"], "{p2}");
+
+    // order id, state open: closing a row of page one skips nothing
+    let q = json!({"limit": 2});
+    let p1 = find(&c, q.clone());
+    assert_eq!(ids(&p1), ["FT-1", "FT-2"], "{p1}");
+    let v = version(&c, "FT-1");
+    plan_apply(
+        &c,
+        json!([{"op":"close","id":"FT-1","expected_version":v}]),
+        "k-ft620-0007",
+    );
+    let mut q2 = q.clone();
+    q2["cursor"] = p1["next_cursor"].clone();
+    let p2 = find(&c, q2);
+    assert_eq!(ids(&p2), ["FT-3", "FT-4"], "{p2}");
+    // an old offset cursor is refused, not misread
+    let mut q3 = q.clone();
+    let h = p1["next_cursor"]
+        .as_str()
+        .unwrap()
+        .rsplit(':')
+        .next()
+        .unwrap()
+        .to_owned();
+    q3["cursor"] = json!(format!("cur:2:{h}"));
+    assert_eq!(query(&c, q3)["error"]["code"], json!("cursor_invalid"));
 }

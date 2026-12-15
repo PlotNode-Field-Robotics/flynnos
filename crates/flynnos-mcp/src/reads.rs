@@ -62,6 +62,19 @@ impl FindErr {
     }
 }
 
+/// The longest cursor (`cur:<sort key>_<tie key>:<hash>`), for the budget.
+const CURSOR_MAX: &str =
+    "cur:-170141183460469231731687303715884105728_-18446744073709551615:xxxxxxxx";
+
+/// A row's place in a find order: ascending in the order the rows go.
+type SortKey = (i128, i128);
+
+/// An f64 as an integer of the same total order (as `f64::total_cmp`).
+fn f64_key(x: f64) -> i128 {
+    let b = x.to_bits() as i64;
+    i128::from(if b < 0 { b ^ i64::MAX } else { b })
+}
+
 /// The per-query hint when the byte budget cut a page.
 const QUERY_HINT: &str =
     "use next_cursor for the rest, select fewer fields, add a filter or text, or raise max_bytes";
@@ -230,8 +243,7 @@ where
                 .max(MIN_QUERY_BYTES.min(remaining))
                 .min(remaining);
             // what the batch adds to this query's result after it is built
-            let mut extra =
-                json!({"next_cursor": "cur:99999999:xxxxxxxx", "truncated": true, "query": 99});
+            let mut extra = json!({"next_cursor": CURSOR_MAX, "truncated": true, "query": 99});
             if let Some(l) = q.get("label") {
                 extra["label"] = l.clone();
             }
@@ -410,15 +422,18 @@ where
                 errs.push(aerr(&p.path, msg));
             }
         }
-        let offset = match args.get("cursor").and_then(Value::as_str) {
-            None => 0usize,
+        // a cursor holds the sort key of the last row sent, so a write
+        // between pages neither repeats nor skips rows (FT-620)
+        let after: Option<SortKey> = match args.get("cursor").and_then(Value::as_str) {
+            None => None,
             Some(c) => match c
                 .strip_prefix("cur:")
                 .and_then(|r| r.split_once(':'))
                 .filter(|(_, h)| *h == qh)
-                .and_then(|(o, _)| o.parse().ok())
+                .and_then(|(k, _)| k.split_once('_'))
+                .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))
             {
-                Some(o) => o,
+                Some(k) => Some(k),
                 None => {
                     return Err(FindErr::new(
                         "cursor_invalid",
@@ -550,6 +565,25 @@ where
                 }
                 _ => {}
             }
+            // every row's place in this order, ascending as the rows are
+            let urg = |i: &ItemState| {
+                comp.get(&i.id)
+                    .and_then(|c| c.get("urgency"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0)
+            };
+            let key = |i: &ItemState| -> SortKey {
+                let id = i128::from(i.id);
+                match order {
+                    "-id" => (0, -id),
+                    "updated" => (i128::from(i.updated.t), id),
+                    "-updated" => (-i128::from(i.updated.t), -id),
+                    "urgency" => (f64_key(urg(i)), id),
+                    "-urgency" => (-f64_key(urg(i)), id),
+                    _ => (0, id),
+                }
+            };
+            let offset = after.map_or(0, |a| hits.partition_point(|h| key(h) <= a));
             let total = hits.len();
             let mut by_kind: BTreeMap<&str, usize> = BTreeMap::new();
             for h in &hits {
@@ -630,8 +664,11 @@ where
             let end = offset + taken;
             o["rows"] = json!(rows);
             o["shown"] = json!(taken);
-            if end < total {
-                o["next_cursor"] = json!(format!("cur:{end}:{qh}"));
+            if end < total
+                && let Some(last) = end.checked_sub(1).and_then(|i| hits.get(i))
+            {
+                let (a, b) = key(last);
+                o["next_cursor"] = json!(format!("cur:{a}_{b}:{qh}"));
             }
             if cut {
                 o["truncated"] = json!(true);
