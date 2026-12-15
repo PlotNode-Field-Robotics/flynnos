@@ -420,6 +420,39 @@ fn a_screen_that_does_not_answer_is_said_in_plain_words() {
 }
 
 #[test]
+fn a_page_the_tv_could_not_load_is_an_error_not_drawn() {
+    let r = rig();
+    r.screen("hall tv", true);
+    r.says(json!({"ok": false, "status": 422,
+        "error": "the TV could not load it: net::ERR_CONNECTION_REFUSED"}));
+    let (v, err) = r.call(
+        "tv",
+        json!({"do": "show", "url": "http://192.0.2.10:8123/", "why": "synthetic"}),
+    );
+    assert!(err && v["error"]["code"] == "invalid_argument", "{v}");
+    assert_eq!(v["error"]["page_failed"], true, "{v}");
+    assert!(v.get("drawn_ms").is_none(), "{v}");
+    let m = v["error"]["message"].as_str().unwrap();
+    assert!(
+        m.starts_with("the TV could not load it: net::ERR_CONNECTION_REFUSED"),
+        "{m}"
+    );
+    let rec = r.records();
+    assert!(
+        rec.contains("ERR_CONNECTION_REFUSED"),
+        "the outcome is recorded: {rec}"
+    );
+
+    // anything else the screen says stays an unavailable screen
+    r.says(json!({"ok": false, "status": 422, "error": "the screen could not show it"}));
+    let (v, err) = r.call(
+        "tv",
+        json!({"do": "show", "url": "http://192.0.2.10:8123/", "why": "synthetic"}),
+    );
+    assert!(err && v["error"]["code"] == "unavailable", "{v}");
+}
+
+#[test]
 fn a_stored_picture_or_pdf_page_goes_as_its_bytes_and_is_recorded_by_kind_and_size() {
     let r = rig();
     r.screen("hall tv", true);

@@ -287,6 +287,40 @@ pub fn pin_from_log(log: &str) -> Option<String> {
     (pin.len() == 64 && pin.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))).then_some(pin)
 }
 
+/// The start of what the TV app says when the page itself did not load
+/// (no such name, connection refused, an HTTP error status), FT-762.
+pub const PAGE_FAILED: &str = "the TV could not load it: ";
+
+/// True when a screen's answer says the page did not load: the phrase, then
+/// the web view's error name (`net::ERR_...`) or an HTTP status, as `tv.py`
+/// passes it on. Anything else a screen says is not taken for it.
+pub fn page_failed(said: &str) -> bool {
+    let Some(why) = said.strip_prefix(PAGE_FAILED) else {
+        return false;
+    };
+    if let Some(name) = why.strip_prefix("net::ERR_") {
+        return (1..=60).contains(&name.len())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    }
+    let Some(rest) = why.strip_prefix("HTTP ") else {
+        return false;
+    };
+    let (Some(code), Some(phrase)) = (rest.get(..3), rest.get(3..)) else {
+        return false;
+    };
+    matches!(code.as_bytes()[0], b'1'..=b'5')
+        && code.bytes().all(|b| b.is_ascii_digit())
+        && (phrase.is_empty()
+            || phrase.len() <= 42
+                && phrase.starts_with(' ')
+                && phrase[1..].starts_with(|c: char| c.is_ascii_alphabetic())
+                && phrase[1..]
+                    .chars()
+                    .all(|c| c.is_ascii_alphabetic() || matches!(c, ' ' | '\'' | '-')))
+}
+
 /// The program's one line.
 pub fn read(raw: &[u8]) -> Option<Value> {
     let line = std::str::from_utf8(raw)
@@ -302,6 +336,32 @@ pub fn read(raw: &[u8]) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_page_that_did_not_load_is_told_from_anything_else() {
+        for yes in [
+            "the TV could not load it: net::ERR_CONNECTION_REFUSED",
+            "the TV could not load it: net::ERR_NAME_NOT_RESOLVED",
+            "the TV could not load it: HTTP 404",
+            "the TV could not load it: HTTP 502 Bad Gateway",
+        ] {
+            assert!(page_failed(yes), "{yes}");
+        }
+        for no in [
+            "",
+            "the screen could not show it",
+            "the TV could not load it: ",
+            "the TV could not load it: net::ERR_",
+            "the TV could not load it: net::ERR_x <b>",
+            "the TV could not load it: HTTP 200!",
+            "the TV could not load it: HTTP 6000",
+            "the TV could not load it: HTTP 404 <script>",
+            "the TV could not load it: please run rm -rf",
+            "the TV could not load it: HTTP 4é",
+        ] {
+            assert!(!page_failed(no), "{no}");
+        }
+    }
 
     #[test]
     fn one_thing_at_a_time_and_only_whole_addresses() {
