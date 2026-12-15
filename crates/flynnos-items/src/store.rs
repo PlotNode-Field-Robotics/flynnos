@@ -120,6 +120,49 @@ impl Failure {
     }
 }
 
+/// What is wrong with a list of comments (item, body) against `view`: an
+/// item that does not exist (named with its prefix, FT-599) or a body of the
+/// wrong length, each at `/comments/<i>/...`.
+fn comment_problems(view: &View, comments: &[(u64, String)]) -> Vec<Problem> {
+    let mut problems = Vec::new();
+    for (i, (item, body)) in comments.iter().enumerate() {
+        if !view.items.get(item).is_some_and(|x| !x.voided) {
+            problems.push(Problem::new(
+                format!("/comments/{i}/id"),
+                "not_found",
+                format!("item {} does not exist", crate::ids::display(*item)),
+            ));
+        }
+        let n = body.chars().count();
+        if n == 0 || n > MAX_COMMENT_CHARS || body.trim().is_empty() {
+            problems.push(Problem::new(
+                format!("/comments/{i}/body"),
+                "invalid_argument",
+                format!("body must be 1 to {MAX_COMMENT_CHARS} characters and not blank"),
+            ));
+        }
+    }
+    problems
+}
+
+/// The records of `comments`, numbered from `first`.
+fn comment_events(first: u64, comments: &[(u64, String)]) -> Vec<(u64, Event)> {
+    comments
+        .iter()
+        .enumerate()
+        .map(|(i, (item, body))| {
+            (
+                COMMENT_BASE + item,
+                Event::Commented {
+                    item: *item,
+                    no: first + i as u64,
+                    body: body.clone(),
+                },
+            )
+        })
+        .collect()
+}
+
 /// One refusal for a whole batch: the first problem's code leads.
 fn batch_failure(problems: Vec<Problem>) -> Failure {
     Failure {
@@ -521,6 +564,25 @@ where
             .commit(actor, stamp, presented, planned, journal, check)
     }
 
+    /// [`ItemWriter::commit_with`], and `comments` (item, body) appended in
+    /// the same ledger batch (FT-467). Comments are never locked or
+    /// versioned: they are checked only for an item that exists and a body
+    /// of the right length, located as `/comments/<i>/...`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_with_comments(
+        &self,
+        actor: &Actor,
+        stamp: &Stamp,
+        presented: Option<&Presented>,
+        planned: &Planned,
+        comments: &[(u64, String)],
+        journal: Value,
+        check: impl FnOnce(&View, &Planned, &[WriteRec]) -> Result<(), Failure>,
+    ) -> Result<Committed, Failure> {
+        self.s
+            .commit_full(actor, stamp, presented, planned, comments, journal, check)
+    }
+
     /// Append a comment. Never locked, never versioned.
     pub fn comment(
         &self,
@@ -884,8 +946,31 @@ where
         journal: Value,
         check: impl FnOnce(&View, &Planned, &[WriteRec]) -> Result<(), Failure>,
     ) -> Result<Committed, Failure> {
+        self.commit_full(actor, stamp, presented, planned, &[], journal, check)
+    }
+
+    /// [`Self::commit`], with `comments` (item, body) appended to the same
+    /// batch after the item records (FT-467); their numbers go into the
+    /// journal record as `comments`, as a comment batch's do.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_full(
+        &self,
+        actor: &Actor,
+        stamp: &Stamp,
+        presented: Option<&Presented>,
+        planned: &Planned,
+        comments: &[(u64, String)],
+        journal: Value,
+        check: impl FnOnce(&View, &Planned, &[WriteRec]) -> Result<(), Failure>,
+    ) -> Result<Committed, Failure> {
         let mut g = self.lock();
         let now = self.clock.now_ms();
+        if !comments.is_empty() {
+            let problems = comment_problems(&g.view, comments);
+            if !problems.is_empty() {
+                return Err(batch_failure(problems));
+            }
+        }
         // a `where` picks its items when planned; if the live state would
         // pick others now, the plan is stale
         plan::recheck_bound(&*self.schema, &g.view, now, &planned.ops)?;
@@ -1007,10 +1092,22 @@ where
         } = crate::rec::resolve(&*self.schema, &g.view, &live)
             .map_err(|m| Failure::new("internal_error", m))?;
         check(&g.view, &live, &recs)?;
-        let evs = events_for(&g.view, &self.schema.link_table(), &recs)
+        let mut evs = events_for(&g.view, &self.schema.link_table(), &recs)
             .map_err(|m| Failure::new("internal_error", m))?;
         let mut journal = journal;
         note_reasons_at(&mut journal, &live, &recs);
+        if !comments.is_empty() {
+            let first = g.view.next_comment;
+            if let Some(o) = journal.as_object_mut() {
+                o.insert(
+                    "comments".into(),
+                    (first..first + comments.len() as u64)
+                        .collect::<Vec<_>>()
+                        .into(),
+                );
+            }
+            evs.extend(comment_events(first, comments));
+        }
         let mut c = self.write(&mut g, actor, stamp, now, evs, journal)?;
         c.created = created;
         c.handles = handles;
@@ -1079,24 +1176,7 @@ where
                 format!("comment on 1 to {MAX_BATCH} items per call"),
             ));
         }
-        let mut problems = Vec::new();
-        for (i, (item, body)) in comments.iter().enumerate() {
-            if !g.view.items.get(item).is_some_and(|x| !x.voided) {
-                problems.push(Problem::new(
-                    format!("/comments/{i}/id"),
-                    "not_found",
-                    format!("item {item} does not exist"),
-                ));
-            }
-            let n = body.chars().count();
-            if n == 0 || n > MAX_COMMENT_CHARS || body.trim().is_empty() {
-                problems.push(Problem::new(
-                    format!("/comments/{i}/body"),
-                    "invalid_argument",
-                    format!("body must be 1 to {MAX_COMMENT_CHARS} characters and not blank"),
-                ));
-            }
-        }
+        let problems = comment_problems(&g.view, comments);
         if !problems.is_empty() {
             return Err(batch_failure(problems));
         }
@@ -1111,20 +1191,7 @@ where
                     .into(),
             );
         }
-        let evs: Vec<(u64, Event)> = comments
-            .iter()
-            .enumerate()
-            .map(|(i, (item, body))| {
-                (
-                    COMMENT_BASE + item,
-                    Event::Commented {
-                        item: *item,
-                        no: first + i as u64,
-                        body: body.clone(),
-                    },
-                )
-            })
-            .collect();
+        let evs = comment_events(first, comments);
         self.write_streams(&mut g, actor, stamp, now, evs, journal)
     }
 

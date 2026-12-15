@@ -1690,6 +1690,40 @@ fn an_op_that_inherits_a_stale_read_still_conflicts_on_fields_changed_since() {
     assert_eq!(fields(&s, "FT-1")["subject"], json!("b again"));
 }
 
+/// FT-564: a closed item takes an append_body note and stays closed; any
+/// other change still asks for a reopen.
+#[test]
+fn a_closed_item_takes_an_append_body_note_and_stays_closed() {
+    let s = mem();
+    run(
+        &s,
+        "a",
+        json!([{"op":"create","kind":"task","fields":{"subject":"x","body":"first"}}]),
+    );
+    run(
+        &s,
+        "a",
+        json!([{"op":"close","id":"FT-1","expected_version":"v:1"}]),
+    );
+    let v = format!("v:{}", version(&s, "FT-1"));
+    run(
+        &s,
+        "a",
+        json!([{"op":"update","id":"FT-1","expected_version":v,"append_body":"later finding"}]),
+    );
+    assert_eq!(fields(&s, "FT-1")["body"], json!("first\nlater finding"));
+    assert!(s.read(|v, _| v.items.values().all(|i| i.closed.is_some())));
+    let v = format!("v:{}", version(&s, "FT-1"));
+    let e = s
+        .plan(
+            &actor("a"),
+            None,
+            &json!([{"op":"update","id":"FT-1","expected_version":v,"set":{"subject":"y"},"append_body":"z"}]),
+        )
+        .unwrap_err();
+    assert_eq!(e.problems[0].code, "illegal_state", "{:?}", e.problems);
+}
+
 #[test]
 fn update_append_body_adds_text_and_set_body_that_drops_most_warns() {
     let s = mem();

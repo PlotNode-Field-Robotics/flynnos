@@ -17,6 +17,7 @@ Changes fields of one item you have read. It needs the version you read, so it c
 - `unset`: a list of field names to clear. A required field cannot be cleared, and a name may not be in both `set` and `unset`.
 - `append_body`: text added to the end of the body after a newline. Not with `set.body` or an unset body, and not for a `$handle`.
 - `reason`: optional, up to 500 characters, kept with the change in history. Any op takes it.
+- `note`: optional, 1 to 4000 characters, for an update of one item by `id`. It is added as a comment on the item in the same batch.
 
 Give at least one of `set`, `unset` or `append_body`.
 
@@ -33,7 +34,7 @@ Moving a ticket off a waiting status also clears `waiting_on`, unless the same u
 - `version_required`: no `expected_version`. Read the item with `get` and send its `v`.
 - `conflict`: the item changed since you read it, in a field this op also touches. The refusal names who changed what; read it again. If only other fields changed, the plan goes ahead and lists the item under `replanned`.
 - `not_found`: no such item, or it was voided.
-- `illegal_state`: the item is closed. Use `reopen` first.
+- `illegal_state`: the item is closed. Use `reopen` first. An update with only `append_body` needs no reopen: the note is added and the item stays closed.
 - `locked`: another session claimed the item. Wait, or `comment`. `stale_generation` means your own claim was superseded: claim again.
 - `invalid_argument`: an unknown field, a wrong type, an empty update, or a required field cleared.
 - A rule can refuse a change as well, and the refusal lists its ids in `rules`.

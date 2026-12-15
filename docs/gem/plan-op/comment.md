@@ -14,10 +14,13 @@ Adds a note to an item. Comments only append: they take no version, are never lo
 - `id`: the item, a listed record such as a ticket. Registry records like categories take no comments.
 - `body`: the note, 1 to 4000 characters, not blank.
 
-A comment is not a plan op: `plan` refuses it and says how to comment. Send it one of two ways:
+Send it one of three ways:
 
 - the `comment` tool, with `id` and `body`, or `comments` (a list of up to 50 of `{id, body}`), and an `idempotency_key`;
-- `apply` with `ops` holding only `comment` ops (up to 200) and an `idempotency_key`. Comments may not be mixed with other ops in one call.
+- `apply` with `ops` holding `comment` ops (up to 200) and an `idempotency_key`, alone or beside merge-safe ops such as `tag` or one guarded `update`;
+- beside other ops in `plan`: the comments are written in the same ledger batch as the plan when it is applied. They are still never locked: a claim on the item does not stop them.
+
+A plan of only comments is refused: send those to the `comment` tool. A comment goes on an item that already exists, not on a `$handle`. It takes no `reason`: the body says it. A `close` or `update` of one item may carry `note` instead, a comment on that item in the same batch.
 
 A batch is all or nothing under one key.
 
@@ -29,8 +32,8 @@ Each comment gets an id like `cm-7` and the call a receipt. Read the comments wi
 
 - `invalid_argument`: an unknown key (a comment is `op`, `id`, `body`), an id that is not an item, a blank or too long body, or an item that takes no comments. One bad comment refuses the whole batch and names each.
 - `not_found`: no such item.
-- `invalid_argument` from `plan`: a comment is not a plan op. The fix shows the `comment` call.
-- `not_supported`: comments mixed with other ops in `apply`.
+- `invalid_argument` from `plan`: a plan of only comments. The fix shows the `comment` call.
+- `not_supported`: comments beside an op that needs a plan in `apply`; plan them together.
 
 ## Example
 
