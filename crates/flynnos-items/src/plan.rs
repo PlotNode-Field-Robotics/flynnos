@@ -407,6 +407,21 @@ impl Refused {
     }
 }
 
+/// `https://github.com/owner/repo/pull/12` (or `/issues/12`) as `gh:owner/repo#12`.
+fn github_ref(u: &str) -> Option<String> {
+    let rest = u
+        .strip_prefix("https://github.com/")
+        .or_else(|| u.strip_prefix("http://github.com/"))?;
+    let mut it = rest.split('/');
+    let (owner, repo, kind, n) = (it.next()?, it.next()?, it.next()?, it.next()?);
+    if !matches!(kind, "pull" | "issues") || it.next().is_some_and(|x| !x.is_empty()) {
+        return None;
+    }
+    let n = n.split(['#', '?']).next()?;
+    (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| format!("gh:{owner}/{repo}#{n}"))
+}
+
 /// The display id of an item (`FT-21`). The id carries its own prefix, so
 /// neither the schema nor the view is needed; they stay in the signature so
 /// callers do not change.
@@ -641,6 +656,17 @@ impl<'a> Parser<'a> {
                         "the batch handle is named as, e.g. \"as\": \"$e1\"; allowed here: {}",
                         allowed.join(", ")
                     )
+                } else if k == "fields" && allowed.contains(&"set") {
+                    // FT-589: create takes fields, update takes set
+                    format!(
+                        "on update use set (fields is for create); allowed here: {}",
+                        allowed.join(", ")
+                    )
+                } else if k == "set" && allowed.contains(&"fields") {
+                    format!(
+                        "on create use fields (set is for update); allowed here: {}",
+                        allowed.join(", ")
+                    )
                 } else {
                     format!("allowed here: {}", allowed.join(", "))
                 };
@@ -826,6 +852,20 @@ impl<'a> Parser<'a> {
     /// (`url:`, `gh:`, `blob:`). A namespace no plugin registered is
     /// `not_supported`, not a typo.
     fn link_end_of(&mut self, v: &Value, path: &str) -> Option<LinkEnd> {
+        // FT-639: a bare web address is an outside link; a GitHub issue or PR
+        // address is the gh: form
+        if let Value::String(s) = v
+            && (s.starts_with("https://") || s.starts_with("http://"))
+        {
+            let canon = github_ref(s).unwrap_or_else(|| format!("url:{s}"));
+            return match LRef::parse(&canon) {
+                Ok(r) => Some(LinkEnd::Ext(r.to_string())),
+                Err(m) => {
+                    self.bad(path, m.to_string());
+                    None
+                }
+            };
+        }
         if let Value::String(s) = v
             && !s.starts_with('$')
             && let Ok(r) = LRef::parse(s)
@@ -4615,8 +4655,21 @@ impl<'a> Sim<'a> {
 
     fn link_problems(&mut self, probs: Vec<flynnos_links::LinkProblem>) {
         for p in probs {
-            let mut pr = Problem::new(p.at, p.code, p.message);
-            if let Some(f) = p.fix {
+            // a new item has a placeholder id: name its handle instead (FT-701)
+            let mut message = p.message;
+            let mut fix = p.fix;
+            for i in 0..self.new.len() {
+                if let Some(k) = self.schema.kind(&self.new[i].kind) {
+                    let ph = format!("{}-{}", k.prefix, NEW_BASE + i as u64);
+                    if message.contains(&ph) || fix.as_deref().is_some_and(|f| f.contains(&ph)) {
+                        let name = self.name_t(Tgt::New(i));
+                        message = message.replace(&ph, &name);
+                        fix = fix.map(|f| f.replace(&ph, &name));
+                    }
+                }
+            }
+            let mut pr = Problem::new(p.at, p.code, message);
+            if let Some(f) = fix {
                 pr = pr.fix(f);
             }
             self.errp(pr);

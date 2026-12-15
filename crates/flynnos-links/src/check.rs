@@ -10,7 +10,7 @@
 //! adds an edge of the loop.
 
 use crate::refs::{Namespaces, Ref};
-use crate::rules::{LinkTable, SetBy};
+use crate::rules::{End, LinkRule, LinkTable, SetBy};
 use crate::{MAX_FILENAME, MAX_NOTE};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -103,6 +103,37 @@ pub fn check_type(table: &LinkTable, at: &str, ty: &str) -> Vec<LinkProblem> {
     }
 }
 
+/// What fits a refused end (FT-701): where this type may start or end, and
+/// the types that do fit these two ends.
+fn ends_fix(
+    table: &LinkTable,
+    ty: &str,
+    rule: &LinkRule,
+    from: &Ref,
+    to: &Ref,
+    from_end: bool,
+) -> String {
+    let ends = if from_end { &rule.from } else { &rule.to };
+    let words: Vec<String> = ends.iter().map(End::words).collect();
+    let fits: Vec<&str> = table
+        .rules()
+        .iter()
+        .filter(|r| r.set_by == SetBy::Link && r.accepts_from(from) && r.accepts_to(to, from))
+        .map(|r| r.name.as_str())
+        .collect();
+    let side = if from_end { "starts at" } else { "ends at" };
+    let mut s = format!("a {ty} link {side}: {}", words.join(", "));
+    if fits.is_empty() {
+        s.push_str("; no link type fits these two ends");
+    } else {
+        s.push_str(&format!(
+            "; types that fit these two ends: {}",
+            fits.join(", ")
+        ));
+    }
+    s
+}
+
 /// Check one link on its own: the type, who may write it, the namespaces and
 /// ends it points between, a self link, and its optional parts. `at` is the
 /// pointer of the op (or of the create's `links/i`).
@@ -135,18 +166,24 @@ pub fn check_shape(
         return out;
     }
     if !rule.accepts_from(from) {
-        out.push(LinkProblem::new(
-            format!("{at}/from"),
-            "invalid_argument",
-            format!("a {ty} link cannot start at {from}"),
-        ));
+        out.push(
+            LinkProblem::new(
+                format!("{at}/from"),
+                "invalid_argument",
+                format!("a {ty} link cannot start at {from}"),
+            )
+            .fix(ends_fix(table, ty, rule, from, to, true)),
+        );
     }
     if !rule.accepts_to(to, from) {
-        out.push(LinkProblem::new(
-            format!("{at}/to"),
-            "invalid_argument",
-            format!("a {ty} link cannot end at {to}"),
-        ));
+        out.push(
+            LinkProblem::new(
+                format!("{at}/to"),
+                "invalid_argument",
+                format!("a {ty} link cannot end at {to}"),
+            )
+            .fix(ends_fix(table, ty, rule, from, to, false)),
+        );
     }
     if from == to {
         out.push(LinkProblem::new(

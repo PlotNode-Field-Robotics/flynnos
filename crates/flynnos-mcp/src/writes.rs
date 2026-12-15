@@ -1144,13 +1144,80 @@ where
                 .or_else(|| r.problems.first().map(|p| p.code))
                 .unwrap_or("invalid_argument"),
         );
+        let version_next = self.version_required_next(&mut problems, ops);
         let mut extra = json!({"problems": problems});
         if let Some(next) = comment_hint(&r.problems, ops) {
             extra["legal_next"] = json!([next]);
         } else if let Some(next) = own {
             extra["legal_next"] = next;
+        } else if let Some(next) = too_many_hint(&r.problems, ops) {
+            extra["legal_next"] = json!([next]);
+        } else if let Some(next) = version_next {
+            extra["legal_next"] = json!([next]);
         }
         error(code, msg, extra, &[])
+    }
+
+    /// FT-621: an op sent without `expected_version` says the item's current
+    /// version (`have`, and `current_state`), and the plan again with those
+    /// versions filled in is the next step. The guard holds: the caller still
+    /// sends the plan again itself, with the version in it.
+    fn version_required_next(&self, problems: &mut [Value], ops: &Value) -> Option<Value> {
+        let mut again = ops.clone();
+        let mut filled = 0;
+        let mut others = false;
+        for p in problems.iter_mut() {
+            if p["code"] != "version_required" {
+                others = true;
+                continue;
+            }
+            let Some(n) = p["path"]
+                .as_str()
+                .and_then(|a| a.strip_prefix("/ops/"))
+                .and_then(|a| a.strip_suffix("/expected_version"))
+                .and_then(|n| n.parse::<usize>().ok())
+            else {
+                others = true;
+                continue;
+            };
+            let Some(id) = ops
+                .get(n)
+                .and_then(|o| o.get("id"))
+                .and_then(|i| self.id_arg(i, "/id").ok())
+            else {
+                others = true;
+                continue;
+            };
+            let found = self.store.read(|v, now| {
+                v.items.get(&id).map(|it| {
+                    let mut st =
+                        self.item_json(v, it, "summary", &Some(vec!["status".to_owned()]), now);
+                    if let Some(o) = st.as_object_mut() {
+                        for k in ["state", "parent", "held_by"] {
+                            o.remove(k);
+                        }
+                    }
+                    (vtok(it.version), st)
+                })
+            });
+            let Some((have, state)) = found else {
+                others = true;
+                continue;
+            };
+            p["have"] = json!(have);
+            p["current_state"] = state;
+            again[n]["expected_version"] = json!(have);
+            filled += 1;
+        }
+        if filled == 0 || others {
+            return None;
+        }
+        let (_, leaky) = self.mask_sensitive_sets(&mut again);
+        if leaky {
+            return None;
+        }
+        Some(json!({"tool": "plan", "args": {"ops": again},
+            "why": "the same ops with each item's current v filled in; look at current_state first, you still send the version yourself"}))
     }
 
     /// The exact `plan` call for ops `apply` refused to take without a plan
@@ -1616,6 +1683,27 @@ where
             .find(|t| t.name == name)
             .expect("known tool")
     }
+}
+
+/// FT-615: a `where` that picks too many items is counted with that same
+/// `where` (it reads as a find query), not with an empty query.
+fn too_many_hint(problems: &[flynnos_items::schema::Problem], ops: &Value) -> Option<Value> {
+    let p = problems.iter().find(|p| p.code == "too_many")?;
+    let at = p.path.strip_prefix("/ops/")?;
+    let n: usize = at.split('/').next()?.parse().ok()?;
+    let w = ops.get(n)?.get("where")?.as_object()?;
+    let mut q = serde_json::Map::new();
+    for k in ["kinds", "state", "filter", "text"] {
+        if let Some(v) = w.get(k) {
+            q.insert(k.to_owned(), v.clone());
+        }
+    }
+    q.insert("count_only".to_owned(), json!(true));
+    Some(json!({
+        "tool": "find",
+        "args": {"queries": [Value::Object(q)]},
+        "why": "count what this where picks, then narrow it (add a filter) or split it into several plans of at most 200"
+    }))
 }
 
 /// A `comment` op sent to plan is not a plan op (comments are never locked
