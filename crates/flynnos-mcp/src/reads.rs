@@ -354,12 +354,25 @@ where
             .cloned()
             .unwrap_or_default();
         let mut filter = filter;
-        if let Some(u) = filter.get("updated").cloned() {
-            match norm_updated(&u, &self.cfg.time_zone) {
-                Ok(n) => {
-                    filter.insert("updated".into(), n);
+        // `_within` and `_outside` are the reader's own (a whole day)
+        for (k, w) in &filter {
+            for op in w.as_object().into_iter().flat_map(|o| o.keys()) {
+                if op.starts_with('_') {
+                    errs.push(aerr(
+                        &format!("/filter/{k}/{op}"),
+                        format!("unknown operator {op}; use eq, ne, in, lt, lte, gt, gte, exists, contains"),
+                    ));
                 }
-                Err(m) => errs.push(aerr("/filter/updated", m)),
+            }
+        }
+        for key in ["updated"] {
+            if let Some(u) = filter.get(key).cloned() {
+                match norm_time(key, &u, &self.cfg.time_zone) {
+                    Ok(n) => {
+                        filter.insert(key.into(), n);
+                    }
+                    Err(m) => errs.push(aerr(&format!("/filter/{key}"), m)),
+                }
             }
         }
         let known = self.known_filter_keys();
@@ -1116,13 +1129,18 @@ fn zoned_ms(
     wall - i64::from(zone.offset_seconds(first)) * 1000
 }
 
-/// One `updated` bound as ms: a number (ms since 1970 UTC), a home-zone date
+/// One `updated` or `created` bound as ms: a number (ms since 1970 UTC), a home-zone date
 /// (`2026-12-01`, the whole day) or a home-zone `2026-12-01T09:30[:00]`.
 /// `end` makes a bare date mean the last ms of that day (for lte and gt).
-fn updated_ms(w: &Value, zone: &flynnos_platform::HomeZone, end: bool) -> Result<Value, String> {
+fn time_ms(
+    key: &str,
+    w: &Value,
+    zone: &flynnos_platform::HomeZone,
+    end: bool,
+) -> Result<Value, String> {
     let bad = || {
         format!(
-            "updated takes ms since 1970 or a date like 2026-12-01 (home zone {}), got {w}",
+            "{key} takes ms since 1970 or a date like 2026-12-01 (home zone {}), got {w}",
             zone.name()
         )
     };
@@ -1174,24 +1192,43 @@ fn updated_ms(w: &Value, zone: &flynnos_platform::HomeZone, end: bool) -> Result
     Ok(json!(ms))
 }
 
-/// Rewrite an `updated` filter so every bound is ms.
-fn norm_updated(f: &Value, zone: &flynnos_platform::HomeZone) -> Result<Value, String> {
+/// Is `w` a bare date (`2026-12-01`, no time): a whole day?
+fn is_day(w: &Value) -> bool {
+    w.as_str().is_some_and(|s| !s.contains(['T', ' ']))
+}
+
+/// Rewrite an `updated` or `created` filter so every bound is ms. A bare
+/// date with eq (or alone) means that whole home-zone day, ne any other day
+/// (FT-570): they become the reader's own `_within` / `_outside`.
+fn norm_time(key: &str, f: &Value, zone: &flynnos_platform::HomeZone) -> Result<Value, String> {
+    let day = |w: &Value| -> Result<Value, String> {
+        Ok(json!([
+            time_ms(key, w, zone, false)?,
+            time_ms(key, w, zone, true)?
+        ]))
+    };
     let Some(ops) = f.as_object() else {
-        return updated_ms(f, zone, false);
+        return if is_day(f) {
+            Ok(json!({"_within": day(f)?}))
+        } else {
+            time_ms(key, f, zone, false)
+        };
     };
     let mut o = Map::new();
     for (op, w) in ops {
-        let v = match op.as_str() {
-            "gt" | "lte" => updated_ms(w, zone, true)?,
-            "gte" | "lt" | "eq" | "ne" => updated_ms(w, zone, false)?,
-            "exists" => w.clone(),
+        let (op, v) = match op.as_str() {
+            "eq" if is_day(w) => ("_within", day(w)?),
+            "ne" if is_day(w) => ("_outside", day(w)?),
+            "gt" | "lte" => (op.as_str(), time_ms(key, w, zone, true)?),
+            "gte" | "lt" | "eq" | "ne" => (op.as_str(), time_ms(key, w, zone, false)?),
+            "exists" => (op.as_str(), w.clone()),
             other => {
                 return Err(format!(
-                    "updated takes gt, gte, lt, lte, eq, ne or exists, not {other}"
+                    "{key} takes gt, gte, lt, lte, eq, ne or exists, not {other}"
                 ));
             }
         };
-        o.insert(op.clone(), v);
+        o.insert(op.to_owned(), v);
     }
     Ok(Value::Object(o))
 }

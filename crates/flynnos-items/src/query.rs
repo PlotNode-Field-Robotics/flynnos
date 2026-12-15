@@ -377,6 +377,9 @@ pub fn value_eq(have: Option<&Value>, w: &Value) -> bool {
 }
 
 /// Does one operator hold? `None` for an operator the language has not.
+/// `_within` and `_outside` (`[from, to]`, both included) are written by the
+/// reader for a whole day of `updated` or `created` (FT-570), never by a
+/// caller.
 pub fn op_holds(
     op: &str,
     have: Option<&Value>,
@@ -384,6 +387,13 @@ pub fn op_holds(
     rank: Option<&[String]>,
 ) -> Option<bool> {
     use Ordering::*;
+    let within = |h: Option<&Value>| {
+        let (Some(h), Some([lo, hi])) = (h, w.as_array().map(Vec::as_slice)) else {
+            return false;
+        };
+        compare(h, lo, None).is_some_and(|o| o != Less)
+            && compare(h, hi, None).is_some_and(|o| o != Greater)
+    };
     Some(match op {
         "eq" => value_eq(have, w),
         "ne" => !value_eq(have, w),
@@ -407,6 +417,8 @@ pub fn op_holds(
             },
             None => false,
         },
+        "_within" => within(have),
+        "_outside" => !within(have),
         _ => return None,
     })
 }

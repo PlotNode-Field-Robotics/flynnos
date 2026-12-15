@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 /// 2026-12-05, mid-morning or later in any US zone.
 const T0: i64 = 1_796_472_000_000;
+const DAY: i64 = 86_400_000;
 
 fn core() -> (Core<MemStore>, Arc<ManualClock>) {
     let zone = HomeZone::default();
@@ -120,4 +121,22 @@ fn lt_and_gt_order_ids_by_number_and_priority_by_rank() {
         json!({"filter": {"priority": {"lt": "normal"}}, "count_only": true}),
     );
     assert_eq!(r["counts"]["total"], json!(6), "{r}");
+}
+
+/// FT-570: a bare date with eq, ne or alone means that whole home-zone day.
+#[test]
+fn a_date_with_eq_or_ne_is_the_whole_day() {
+    let (c, clock) = core();
+    plan_apply(&c, json!([task("day one", json!({}))]), "k-ft570-0001");
+    clock.advance(DAY);
+    plan_apply(&c, json!([task("day two", json!({}))]), "k-ft570-0002");
+    let r = find(&c, json!({"filter": {"updated": {"eq": "2026-12-05"}}}));
+    assert_eq!(ids(&r), ["FT-1"], "{r}");
+    let r = find(&c, json!({"filter": {"updated": "2026-12-06"}}));
+    assert_eq!(ids(&r), ["FT-2"], "{r}");
+    let r = find(&c, json!({"filter": {"updated": {"ne": "2026-12-05"}}}));
+    assert_eq!(ids(&r), ["FT-2"], "{r}");
+    // the reader's own day operators are not for callers
+    let r = query(&c, json!({"filter": {"subject": {"_within": [0, 1]}}}));
+    assert_eq!(r["error"]["code"], json!("invalid_argument"), "{r}");
 }
