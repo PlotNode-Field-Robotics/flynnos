@@ -85,7 +85,7 @@ impl Rig {
         v
     }
     fn write(&self, op: Value, key: &str) {
-        let p = self.ok("plan", json!({"ops": [op]}));
+        let p = self.ok("plan", json!({"ops": [reasoned(op)]}));
         self.ok(
             "apply",
             json!({"plan_id": p["plan_id"], "idempotency_key": key}),
@@ -138,13 +138,27 @@ impl Rig {
     }
     /// An agent's plan of `ops`: refused by RC-040.
     fn refused_by_rc040(&self, ops: Value) {
+        let ops: Vec<Value> = ops
+            .as_array()
+            .unwrap()
+            .iter()
+            .cloned()
+            .map(reasoned)
+            .collect();
         let (v, err) = self.call(&common::agent("desk-a"), "plan", json!({"ops": ops}));
-        assert!(err && v.to_string().contains("RC-040"), "{ops}: {v}");
+        assert!(err && v.to_string().contains("RC-040"), "{ops:?}: {v}");
     }
     /// An agent's plan of `ops`: refused, naming `rule`.
     fn refused_by(&self, rule: &str, ops: Value) {
+        let ops: Vec<Value> = ops
+            .as_array()
+            .unwrap()
+            .iter()
+            .cloned()
+            .map(reasoned)
+            .collect();
         let (v, err) = self.call(&common::agent("desk-a"), "plan", json!({"ops": ops}));
-        assert!(err && v.to_string().contains(rule), "{ops}: {v}");
+        assert!(err && v.to_string().contains(rule), "{ops:?}: {v}");
     }
     fn ready(&self) {
         self.bench();
@@ -153,6 +167,17 @@ impl Rig {
             "k-ready-bench",
         );
     }
+}
+
+/// An agent's change of something Flynn set needs a reason (KR-001): every
+/// update, close, reopen and void of these tests gives one.
+fn reasoned(mut op: Value) -> Value {
+    let kind = op["op"].as_str().unwrap_or("").to_owned();
+    if ["update", "close", "reopen", "void"].contains(&kind.as_str()) && op.get("reason").is_none()
+    {
+        op["reason"] = json!("synthetic check");
+    }
+    op
 }
 
 fn remote(scopes: &str) -> Ident {
@@ -544,7 +569,9 @@ fn a_closed_voided_or_retyped_record_is_no_way_around_flynns_yes() {
         json!({"op": "close", "id": "DV-1", "expected_version": r.v("DV-1"), "resolution": "done"}),
         "k-close-waiting-tv",
     );
-    r.refused_by_rc040(
+    // a closed record cannot be changed at all: reopen it first
+    r.refused_by(
+        "is closed",
         json!([{"op": "update", "id": "DV-1", "expected_version": r.v("DV-1"),
         "set": {"state": "ready"}}]),
     );
@@ -577,14 +604,15 @@ fn a_closed_voided_or_retyped_record_is_no_way_around_flynns_yes() {
     let p = r.ok(
         "plan",
         json!({"ops": [{"op": "update", "id": "DV-1", "expected_version": r.v("DV-1"),
-            "set": {"state": "waiting", "screen_pin": "cd".repeat(32)}}]}),
+            "set": {"state": "waiting", "screen_pin": "cd".repeat(32)}, "reason": "synthetic check"}]}),
     );
     let done = r.ok(
         "apply",
         json!({"plan_id": p["plan_id"], "idempotency_key": "k-waits-new-pin"}),
     );
-    let undo = done["data"]["undo"].clone();
+    let mut undo = done["data"]["undo"].clone();
     assert!(undo.is_object(), "{done}");
+    undo["reason"] = json!("synthetic check");
     r.refused_by_rc040(json!([undo]));
     let v = r.ok("get", json!({"ids": ["DV-1"], "view": "full"}));
     assert_eq!(v["items"][0]["fields"]["state"], "waiting");
@@ -640,9 +668,9 @@ fn closing_reopening_voiding_and_undoing_leave_flynns_screen_as_it_was() {
         json!({"op": "close", "id": "DV-1", "expected_version": r.v("DV-1"), "resolution": "done"}),
         "k-close-ready-tv",
     );
-    // but not changed while closed
+    // but not changed while closed (nothing closed is)
     r.refused_by(
-        "RC-040",
+        "is closed",
         json!([{"op": "update", "id": "DV-1", "expected_version": r.v("DV-1"),
         "set": {"screen_pin": "cd".repeat(32)}}]),
     );
@@ -653,14 +681,15 @@ fn closing_reopening_voiding_and_undoing_leave_flynns_screen_as_it_was() {
     // a close undone
     let p = r.ok(
         "plan",
-        json!({"ops": [{"op": "close", "id": "DV-1", "expected_version": r.v("DV-1"), "resolution": "done"}]}),
+        json!({"ops": [{"op": "close", "id": "DV-1", "expected_version": r.v("DV-1"), "resolution": "done", "reason": "synthetic check"}]}),
     );
     let done = r.ok(
         "apply",
         json!({"plan_id": p["plan_id"], "idempotency_key": "k-close-again-tv"}),
     );
-    let undo = done["data"]["undo"].clone();
+    let mut undo = done["data"]["undo"].clone();
     assert!(undo.is_object(), "{done}");
+    undo["reason"] = json!("synthetic check");
     let p = r.ok("plan", json!({"ops": [undo]}));
     r.ok(
         "apply",
