@@ -2203,3 +2203,29 @@ fn ft547_where_takes_a_list_of_ids() {
         r.problems
     );
 }
+
+#[test]
+fn ft548_overlapping_where_ops_do_each_item_once() {
+    let t = boot();
+    let a = agent();
+    let one = t.create(&a, "task", json!({"subject":"scratch one","tags":["junk"]}));
+    let two = t.create(
+        &a,
+        "task",
+        json!({"subject":"scratch two","tags":["junk", "old"]}),
+    );
+    let three = t.create(
+        &a,
+        "task",
+        json!({"subject":"scratch three","tags":["old"]}),
+    );
+    // `two` is picked by both; it is closed once, not refused the second time
+    t.run(
+        &a,
+        json!([{"op":"close","where":{"filter":{"tags":{"contains":"junk"}}},"resolution":"obsolete"},
+               {"op":"close","where":{"filter":{"tags":{"contains":"old"}}},"resolution":"obsolete"}]),
+    );
+    for id in [&one, &two, &three] {
+        assert_eq!(t.status(id), "canceled", "{id}");
+    }
+}

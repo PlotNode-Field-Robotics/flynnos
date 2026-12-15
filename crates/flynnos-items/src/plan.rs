@@ -608,6 +608,10 @@ struct Parser<'a> {
     touched: BTreeSet<u64>,
     /// source paths of the ops sent as `capture` (not a plain `create`)
     captures: BTreeSet<String>,
+    /// items a `where` of a void, close or reopen already picked, keyed by
+    /// the op without its selector: a later, overlapping `where` with the
+    /// same op skips them instead of failing on them (FT-548)
+    bulk_done: BTreeMap<String, BTreeSet<u64>>,
 }
 
 pub use crate::gem::OPS;
@@ -1172,6 +1176,17 @@ impl<'a> Parser<'a> {
         let mut base = o.clone();
         for k in ["targets", "where", "all"] {
             base.remove(k);
+        }
+        // the same void, close or reopen over items an earlier where of this
+        // plan already picked: done once, not refused the second time
+        if has_w && ["void", "close", "reopen"].contains(&name) {
+            let mut key = base.clone();
+            key.remove("reason");
+            let done = self
+                .bulk_done
+                .entry(Value::Object(key).to_string())
+                .or_default();
+            picked.retain(|(id, ..)| done.insert(*id));
         }
         let bound = bound_w.map(|(w, hits)| {
             std::sync::Arc::new(Bound {
@@ -2195,6 +2210,7 @@ pub fn parse_ops_partial(
         problems: Vec::new(),
         touched: BTreeSet::new(),
         captures: BTreeSet::new(),
+        bulk_done: BTreeMap::new(),
     };
     let Some(arr) = ops.as_array() else {
         return (
