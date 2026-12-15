@@ -236,9 +236,15 @@
               {@const s = open.says_about_itself}
               <div class="alert" role="note" data-testid="waiting">
                 <p><strong>This device is new and waits for your yes.</strong></p>
-                <p>
-                  Nothing can run on it until you say yes: here, or by telling Claude yes in a chat. Everything below is what the device wrote about itself; nobody has checked it.
-                </p>
+                {#if s.reach === 'screen'}
+                  <p>
+                    Nothing is shown on it until you say yes here: Claude cannot approve a screen for you. Everything below is what the screen wrote about itself; nobody has checked it.
+                  </p>
+                {:else}
+                  <p>
+                    Nothing can run on it until you say yes: here, or by telling Claude yes in a chat. Everything below is what the device wrote about itself; nobody has checked it.
+                  </p>
+                {/if}
               </div>
               <dl class="facts">
                 <dt>Name</dt><dd>{s.name || 'none given'}</dd>

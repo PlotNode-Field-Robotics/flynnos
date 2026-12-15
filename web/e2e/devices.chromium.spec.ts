@@ -37,6 +37,8 @@ test('a waiting screen shows its TLS fingerprint and that it runs no commands', 
   });
   const state = await enrolled(page, devices as unknown as Record<string, unknown>);
   await expect(page.getByTestId('new-screen')).toBeVisible();
+  await expect(page.getByTestId('waiting')).toContainText('Claude cannot approve a screen');
+  await expect(page.getByTestId('waiting')).not.toContainText('telling Claude yes');
   await expect(page.getByTestId('new-pin')).toHaveText(pin);
   await expect(page.getByTestId('new-print')).toHaveCount(0);
   await expect(page.getByTestId('approve')).toContainText('runs no commands');
