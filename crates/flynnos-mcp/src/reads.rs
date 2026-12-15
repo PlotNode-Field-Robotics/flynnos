@@ -80,9 +80,10 @@ const QUERY_HINT: &str =
     "use next_cursor for the rest, select fewer fields, add a filter or text, or raise max_bytes";
 
 /// The batch cost: what the whole answer cost, and two cheaper ways to ask.
-fn cost_value(bytes: u64, shown_rows: u64) -> Value {
+/// `names` is the name field of the kinds in the answer (FT-574).
+fn cost_value(bytes: u64, shown_rows: u64, names: &[String]) -> Value {
     json!({"bytes": bytes, "approx_tokens": bytes / 4,
-        "cheaper": [{"argument": "fields", "value": ["title"], "approx_tokens": shown_rows * 15},
+        "cheaper": [{"argument": "fields", "value": names, "approx_tokens": shown_rows * 15},
                     {"argument": "count_only", "value": true, "approx_tokens": 40}]})
 }
 
@@ -287,6 +288,34 @@ where
         k
     }
 
+    /// The field that names an item of each of `kinds` (title, subject or
+    /// name, whichever the kind has), once each; every listed kind when
+    /// `None` or none (FT-574).
+    fn name_fields(&self, kinds: Option<&[String]>) -> Vec<String> {
+        let schema = self.store.schema();
+        let mut out: Vec<String> = Vec::new();
+        for kind in schema.kinds() {
+            let in_scope = match kinds {
+                Some(ks) if !ks.is_empty() => ks.contains(&kind.name),
+                _ => schema.listed(&kind.name),
+            };
+            if !in_scope {
+                continue;
+            }
+            if let Some(n) = ["title", "subject", "name"]
+                .into_iter()
+                .find(|n| kind.field(n).is_some())
+                && !out.iter().any(|o| o == n)
+            {
+                out.push(n.to_owned());
+            }
+        }
+        if out.is_empty() {
+            out.push("id".to_owned());
+        }
+        out
+    }
+
     fn known_filter_keys(&self) -> Vec<String> {
         let mut k: Vec<String> = PSEUDO.iter().map(|s| (*s).to_owned()).collect();
         k.extend(self.store.schema().computed_fields());
@@ -324,7 +353,7 @@ where
                 "skipped_queries": (0..n).collect::<Vec<_>>(), "truncated": true,
                 "narrow": {"argument": "max_bytes", "hint": FIND_HINT}});
             if cost {
-                o["cost"] = cost_value(99_999_999, 99_999_999);
+                o["cost"] = cost_value(99_999_999, 99_999_999, &self.name_fields(None));
             }
             size_of(&o)
         };
@@ -407,8 +436,15 @@ where
         }
         if cost {
             let shown: u64 = results.iter().filter_map(|r| r["shown"].as_u64()).sum();
-            let full = size_of(&o) + size_of(&cost_value(99_999_999, 99_999_999));
-            o["cost"] = cost_value(full as u64, shown);
+            // the name field of the kinds these rows are (FT-574)
+            let kinds: Vec<String> = results
+                .iter()
+                .filter_map(|r| r["counts"]["by_kind"].as_object())
+                .flat_map(|m| m.keys().cloned())
+                .collect();
+            let names = self.name_fields(Some(&kinds));
+            let full = size_of(&o) + size_of(&cost_value(99_999_999, 99_999_999, &names));
+            o["cost"] = cost_value(full as u64, shown, &names);
         }
         read_ok(o)
     }

@@ -164,3 +164,24 @@ fn get_returns_computed_fields_in_the_summary_view() {
         "{warns:?}"
     );
 }
+
+/// FT-574: find's cost hint names the field that names the rows' kind
+/// (subject for tickets), and following it returns that field.
+#[test]
+fn the_cost_hint_names_a_field_the_rows_have() {
+    let c = core();
+    let d = RecordingDoor::new(&c, agent("desk"));
+    cap(&d, "a cheap row", "k-rl-0574");
+    let r = d.ok(
+        "find",
+        json!({"queries": [{"state": "any"}], "cost_hint": true}),
+    );
+    let cheaper = r["cost"]["cheaper"].as_array().unwrap();
+    let fields = cheaper.iter().find(|x| x["argument"] == "fields").unwrap()["value"].clone();
+    assert_eq!(fields, json!(["subject"]), "{cheaper:?}");
+    let f = d.ok(
+        "find",
+        json!({"queries": [{"state": "any", "fields": fields}]}),
+    );
+    assert_eq!(f["results"][0]["rows"][0]["subject"], "a cheap row");
+}
