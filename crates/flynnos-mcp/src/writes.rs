@@ -78,14 +78,16 @@ where
     /// The write receipt block (FT-204) of a fresh write: seqs, full record
     /// hash, tree size, checkpoint reference.
     fn receipt(c: &Committed) -> Value {
-        flynnos_items::receipt::WriteReceipt::new(c.first_seq, c.count, &c.head).to_json()
+        lean_receipt(
+            flynnos_items::receipt::WriteReceipt::new(c.first_seq, c.count, &c.head).to_json(),
+        )
     }
 
     /// The same block for a replayed write, rebuilt from the ledger.
     fn receipt_of(&self, rc: u64) -> Value {
         self.store
             .receipt_for(rc)
-            .map_or(Value::Null, |r| r.to_json())
+            .map_or(Value::Null, |r| lean_receipt(r.to_json()))
     }
 
     fn key_of(args: &Value) -> String {
@@ -333,12 +335,12 @@ where
                 // usual mix-up; say so, and name the version to send
                 if c.expected != c.current && v.item_gen.get(&c.id) == Some(&c.expected) {
                     let msg = format!(
-                        "expected_version {} is this item's claim generation ({}), not its version: the item is at {}; send expected_version {} (claim generations are under data.generations)",
-                        vtok(c.expected), c.expected, vtok(c.current), vtok(c.current)
+                        "expected_version {} is out of date: the item is now at {}; send expected_version {}. (The number {} is also this item's claim generation, so if you copied it from data.generations, take the version from get instead.)",
+                        vtok(c.expected), vtok(c.current), vtok(c.current), c.expected
                     );
                     row["hint"] = json!(msg);
                     hints.push(json!({"tool": "plan", "args": {"ops": format!("<the same ops with expected_version {} for {label}>", vtok(c.current))},
-                        "why": format!("{label} is at {}; the {} you sent is its claim generation", vtok(c.current), vtok(c.expected))}));
+                        "why": format!("{label} is at {}; the {} you sent is out of date (it also equals the claim generation)", vtok(c.current), vtok(c.expected))}));
                 }
                 list.push(row);
                 if first {
@@ -1518,6 +1520,21 @@ where
                 let ids_created: Vec<String> = self
                     .store
                     .read(|v, _| c.created.iter().map(|(i, _)| id_str(self, v, *i)).collect());
+                // comments that rode in the batch (FT-467): their ids, as a
+                // comment batch answers them
+                let comment_ids: Vec<String> = self.store.read(|v, _| {
+                    v.journal
+                        .get(&c.no)
+                        .and_then(|j| j.blob.get("comments"))
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_u64)
+                                .map(|n| format!("cm-{n}"))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                });
                 // the link records it added or removed (a link or attach
                 // moves no item's version, FT-602): `LK-n`, the item ends,
                 // and the words for the answer
@@ -1541,11 +1558,12 @@ where
                 // moved, voided or re-kinded an item is refused by undo
                 let undo_hint = (!nothing && self.store.read(|v, _| receipt_undoable(v, &c)))
                     .then(|| json!({"op": "undo", "receipt": format!("rc-{}", c.no), "within_s": flynnos_tron::UNDO_WINDOW_MS / 1000}));
+                // the touched items are `items` only: no `object` repeating
+                // a lone item, no constant keys (FT-640)
                 let mut mws = json!({"shape": "write-result/0.2", "outcome": if nothing { "no_change" } else { "applied" }, "repeat": "same_key", "operation": "apply", "items": items,
-                    "applied_count": done.ops, "version_argument": "expected_version"});
+                    "applied_count": done.ops});
                 link_answer(&mut mws, labels, &linked);
                 if items.len() == 1 {
-                    mws["object"] = json!({"type": "item", "id": items[0]["id"], "version": items[0]["version"]});
                     mws["changed"] = json!(self.store.read(|v, _| {
                         c.touched
                             .keys()
@@ -1566,6 +1584,9 @@ where
                 }
                 if !ids_created.is_empty() {
                     data["created_ids"] = json!(ids_created);
+                }
+                if !comment_ids.is_empty() {
+                    data["comments"] = json!(comment_ids);
                 }
                 if !done.warnings.is_empty() {
                     data["warnings"] = json!(done.warnings);
@@ -1602,13 +1623,18 @@ where
                         )
                     } else {
                         format!(
-                            "Applied: {} operation(s), {} item(s) written{}{}.\nSend the call again only with the same idempotency_key {key:?}.",
+                            "Applied: {} operation(s), {} item(s) written{}{}{}.\nSend the call again only with the same idempotency_key {key:?}.",
                             done.ops,
                             items.len(),
                             if ids_created.is_empty() {
                                 String::new()
                             } else {
                                 format!(", created {}", ids_created.join(", "))
+                            },
+                            if comment_ids.is_empty() {
+                                String::new()
+                            } else {
+                                format!(", {} comment(s) added", comment_ids.len())
                             },
                             linked
                                 .iter()
@@ -1716,6 +1742,17 @@ fn too_many_hint(problems: &[flynnos_items::schema::Problem], ops: &Value) -> Op
         "args": {"queries": [Value::Object(q)]},
         "why": "count what this where picks, then narrow it (add a filter) or split it into several plans of at most 200"
     }))
+}
+
+/// The receipt block (FT-204) without a `checkpoint` that is null: no
+/// checkpoint index exists yet, so the key says nothing (FT-640).
+fn lean_receipt(mut r: Value) -> Value {
+    if r.get("checkpoint").is_some_and(Value::is_null)
+        && let Some(o) = r.as_object_mut()
+    {
+        o.remove("checkpoint");
+    }
+    r
 }
 
 /// A `comment` op sent to plan is not a plan op (comments are never locked
