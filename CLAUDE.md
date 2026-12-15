@@ -8,12 +8,7 @@
 - If FlynnOS is unreachable, say so in one line, only read and think, and list what you could not record.
 
 
-FlynnOS is a normal Rust workspace with normal CI. The code map below says what
-each part is and where to start, and it is kept up to date in the same pull
-request as the code. The built-in Explore and Plan agents do not load this file:
-tell them to read `CODEMAP.md` first.
-
-@CODEMAP.md
+FlynnOS is a normal Rust workspace with normal CI.
 
 ## Rules that survive from before
 

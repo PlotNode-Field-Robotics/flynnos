@@ -37,12 +37,12 @@ The link to the asset is not a field. Add an `about` link to an `AS-n` asset whe
 
 ## Statuses
 
-`todo` and `scheduled` are not started. `doing` is work in progress. `waiting_parts` has stopped. `done` and `skipped` are closed. Move between open statuses with `update`. Finish with `close`, and bring it back with `reopen`, which puts it at `todo`.
+`todo` and `scheduled` are not started. `doing` is work in progress. `waiting_parts` has stopped. `done` and `skipped` are closed. Move between open statuses with `update`. Finish with `close`, and bring it back with `reopen`, which puts it back at the status it had before the close (`todo` when it was `waiting_parts`), or the one you name.
 
 ### todo
 <!-- gem: status/maintenance.todo | 7383521b8abd1325 -->
 
-Known and wanted, with no date yet. A new maintenance ticket starts here, and a reopened one comes back here. It is ready to pick up while nothing blocks it, nobody holds it and its `start` day has come.
+Known and wanted, with no date yet. A new maintenance ticket starts here, and a reopened one that was `waiting_parts` comes back here. It is ready to pick up while nothing blocks it, nobody holds it and its `start` day has come.
 
 ### scheduled
 <!-- gem: status/maintenance.scheduled | cb99ea727ef05c04 -->

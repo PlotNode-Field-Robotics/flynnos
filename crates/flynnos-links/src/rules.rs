@@ -17,6 +17,18 @@ pub enum End {
 }
 
 impl End {
+    /// The end in words, for an error that says what fits.
+    pub fn words(&self) -> String {
+        match self {
+            End::Any => "any item".to_owned(),
+            End::Prefix(p) => format!("a {p} item"),
+            End::SameAsFrom => "an item of the same kind as the other end".to_owned(),
+            End::Url => "url:https://... (an outside page)".to_owned(),
+            End::Gh => "gh:owner/repo#N (a GitHub issue or PR)".to_owned(),
+            End::Blob => "blob:sha256:<hex> (an uploaded file)".to_owned(),
+        }
+    }
+
     fn accepts(&self, r: &Ref, from: Option<&Ref>) -> bool {
         match (self, r) {
             (End::Any, Ref::Item { .. }) => true,

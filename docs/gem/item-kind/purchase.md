@@ -36,12 +36,12 @@ All ticket kinds share the fields `subject`* (one line, at most 80 characters; p
 
 ## Statuses
 
-`wanted` is not started. `researching` is work in progress. `ordered` has stopped, waiting for delivery. `received` and `canceled` are closed. A purchase has no `todo` status. Move between open statuses with `update`. Finish it with `close`, and bring it back with `reopen`, which puts it at `wanted`.
+`wanted` is not started. `researching` is work in progress. `ordered` has stopped, waiting for delivery. `received` and `canceled` are closed. A purchase has no `todo` status. Move between open statuses with `update`. Finish it with `close`, and bring it back with `reopen`, which puts it back at the status it had before the close (`wanted` when it was `ordered`), or the one you name.
 
 ### wanted
 <!-- gem: status/purchase.wanted | 9f643a7de20e181f -->
 
-You want it, and nothing has been looked into yet. A new purchase starts here, and a reopened one comes back here.
+You want it, and nothing has been looked into yet. A new purchase starts here, and a reopened one that was `ordered` comes back here.
 
 ### researching
 <!-- gem: status/purchase.researching | cf1207c90b348c7c -->

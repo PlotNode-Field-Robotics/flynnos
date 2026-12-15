@@ -25,7 +25,7 @@ All ticket kinds share the fields `subject`* (one line, at most 80 characters; p
 
 ## Example
 
-The usual way to ask is the `ask` change. It makes the question with status `asked` and links it to the tickets it is about, with a `blocks` link from the question to each. Each of those tickets that is still open and has a waiting status is set to it, with `waiting_on` set to `owner`. One `ask` may name up to 20 tickets in `on`.
+The usual way to ask is the `ask` change. It makes the question with status `asked` and links it to the tickets it is about, with a `blocks` link from the question to each. Each of those tickets that is still open and has a plain `waiting` status is set to it, with `waiting_on` set to `owner`; a purchase, maintenance ticket or idea keeps its status and is only blocked. One `ask` may name up to 20 tickets in `on`.
 
 ```
 {"op":"ask","as":"$q","subject":"Which charger?","choices":["Model A","Model B"],"recommendation":"Model A: it fits the shed panel","on":["FT-12"]}

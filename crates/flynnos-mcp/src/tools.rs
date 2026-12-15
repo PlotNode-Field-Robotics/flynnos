@@ -62,7 +62,7 @@ fn find_query_props() -> Value {
         "filter":{"type":"object"},
         "text":{"type":"string","maxLength":200},
         "fields":{"type":"array","items":{"type":"string"},"maxItems":20},
-        "order":{"enum":["id","-id","updated","-updated","urgency","-urgency"]},
+        "order":{"enum":["id","-id","updated","-updated","created","-created","urgency","-urgency"]},
         "limit":{"type":"integer","minimum":1,"maximum":200},
         "cursor":{"type":"string"},
         "count_only":{"type":"boolean"},
@@ -141,7 +141,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "history",
             title: "Change history of one item, or the change feed",
-            description: "Change history (timeline, edits, changelog, audit trail): who changed what and when. With id: that item's changes, newest first. With ids (up to 50): each item's changes, newest first, in one response with one shared byte budget (limit applies per item; a cut item says truncated; items the budget cannot afford are listed in omitted_ids). With since: every change after a marker, oldest first (a feed you can follow). Examples: {\"id\":\"FT-12\"}; {\"ids\":[\"FT-12\",\"FT-13\",\"FT-1\"],\"limit\":5}; {\"since\":\"m:120\",\"limit\":50}. Read-only.".into(),
+            description: "Change history (timeline, edits, changelog, audit trail): who changed what and when. With id: that item's changes, newest first. With ids (up to 50): each item's changes, newest first, in one response with one shared byte budget (limit applies per item; a cut item says truncated; items the budget cannot afford are listed in omitted_ids). With since: every change after a marker, oldest first (a feed you can follow). Claims and releases are not shown, except the owner ending a claim. Examples: {\"id\":\"FT-12\"}; {\"ids\":[\"FT-12\",\"FT-13\",\"FT-1\"],\"limit\":5}; {\"since\":\"m:120\",\"limit\":50}. Read-only.".into(),
             schema: obj(json!({
                 "id":{"type":"string"},
                 "ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":50,"description":"Many items at once; instead of id and since."},
@@ -189,7 +189,7 @@ pub fn catalog() -> Vec<ToolDef> {
             schema: obj(json!({
                 "claim":{"type":"string"},"token":{"type":"string"},
                 "claims":{"type":"array","minItems":1,"maxItems":50,"description":"Many claims at once; instead of claim and token.","items":{"type":"object","additionalProperties":false,"required":["claim"],"properties":{"claim":{"type":"string"},"token":{"type":"string"}}}},
-                "reason":{"type":"string","minLength":1,"maxLength":500,"description":"Why, kept with the release in history."},
+                "reason":{"type":"string","minLength":1,"maxLength":500,"description":"Why. Kept on the ledger; item history shows it only when the owner ends a claim."},
                 "idempotency_key": key_prop()}), vec!["idempotency_key"]),
             read_only: false, destructive: false, idempotent: true, write: true, always_load: false,
         },

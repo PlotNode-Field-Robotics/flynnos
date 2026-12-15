@@ -35,6 +35,39 @@ fn texts(it: &ItemState, f: &str) -> Vec<String> {
         .collect()
 }
 
+/// What to call after a refused `accept`. It takes no idempotency_key, so
+/// the generic "send it again under a new key" never helps (FT-739): a
+/// name taken by a listed device names the accept with `replaces` the
+/// message gives; anything else points at the list and the same accept.
+pub(crate) fn accept_next(message: &str, want: &str, replaces: Option<&str>) -> Value {
+    let list = json!({"tool": "device", "args": {"do": "list"},
+        "why": "see the waiting and listed devices and their ids"});
+    // "... accept DV-2 with replaces DV-1 ..."
+    let named = message.split_once("accept ").and_then(|(_, rest)| {
+        let (new, rest) = rest.split_once(" with replaces ")?;
+        let old = rest.split(|c: char| c == '.' || c.is_whitespace()).next()?;
+        let ok = |s: &str| !s.is_empty() && !s.contains(char::is_whitespace);
+        (ok(new) && ok(old)).then(|| (new.to_owned(), old.to_owned()))
+    });
+    if let Some((new, old)) = named {
+        return json!([
+            {"tool": "device", "args": {"do": "accept", "device": new, "replaces": old},
+             "why": "the same device set up again: accept it with replaces (accept takes no idempotency_key)"},
+            {"tool": "device", "args": {"do": "list"},
+             "why": "another device with the same name: it needs a new name first; the list shows both"},
+        ]);
+    }
+    let mut again = json!({"do": "accept", "device": if want.is_empty() { "<waiting device id>" } else { want }});
+    if let Some(r) = replaces {
+        again["replaces"] = json!(r);
+    }
+    json!([
+        list,
+        {"tool": "device", "args": again,
+         "why": "fix what the message says, then send accept again (it takes no idempotency_key)"},
+    ])
+}
+
 /// A device item as something to reach.
 pub(crate) fn machine(it: &ItemState) -> Machine {
     Machine {
@@ -332,9 +365,13 @@ where
             Ok(a) => a,
             Err(r) => return r,
         };
-        let bad = |code, m: String| error(code, m, json!({}), &[]);
         let want = args["device"].as_str().unwrap_or("").trim();
         let old = args["replaces"].as_str().map(str::trim);
+        // accept takes no idempotency_key: say what to send instead (FT-739)
+        let bad = |code, m: String| {
+            let next = accept_next(&m, want, old);
+            error(code, m, json!({"legal_next": next}), &[])
+        };
         let pick = self
             .store
             .read(|v, _| flynnos_tron::device_accept::accept_ops(v, want, old));

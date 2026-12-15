@@ -24,7 +24,7 @@ Send exactly one of `ids` or `renew`.
 
 ## What comes back
 
-For a new lease: `claim` (like `cl-3`), `token`, `generations` (one number per item), `ttl_s` and `expires_in_s`, plus `ledger` and `receipt` as in [apply](../mcp-tool/apply.md). Keep the token: you need it to write, renew and release. The same call with the same key returns the same token while the lease is live and the server has not restarted. A lost token cannot release: wait for the lease to end, or ask the owner.
+For a new lease: `claim` (like `cl-3`), `token`, `generations` (one number per item), `ttl_s` and `expires_in_s`, plus `ledger` and `receipt` as in [apply](../mcp-tool/apply.md). In `mws.items`, `version` is each item's own `v`, the one to send as `expected_version`, and `generation` is the claim generation: never send a generation as a version. Keep the token: you need it to write, renew and release. The same call with the same key returns the same token while the lease is live and the server has not restarted. A lost token cannot release: wait for the lease to end, or ask the owner.
 
 For a renew: `claim` and the new `expires_in_s`.
 
@@ -34,7 +34,7 @@ To change a claimed item, give the claim to `plan` (or to an inline `update` in 
 
 Nothing is written. Each problem names its item.
 
-- `locked`: someone else holds it. The problem carries `holder`, `session`, `claim`, `expires_ms`, `t_local` and `seconds_left`. Wait, or comment meanwhile.
+- `locked`: someone else holds it. The problem carries `holder`, `session`, `claim`, `expires_ms`, `t_local` and `seconds_left`. Wait, or comment meanwhile. If the lock is your own (same session), the problem says `yours: true` and `legal_next` says to send the same call with your `claim`.
 - `not_found`: the item does not exist or was undone.
 - `illegal_state`: the item is closed.
 - `claim_not_found`: no such claim. `get` the item with `view: work` to see its live claim.

@@ -521,3 +521,30 @@ fn a_mark_is_written_in_one_call_by_flynn_and_checked() {
         "k-mark-upd-5"
     ));
 }
+
+/// FT-551: a decision says "supersedes"; the field is `amends`, and the
+/// error says so.
+#[test]
+fn a_decision_supersedes_points_at_amends() {
+    let schema = RecordSchema::default();
+    let d = schema.kind("decision").unwrap();
+    let m = json!({"supersedes": ["F-004"]});
+    let p = validate_fields(&schema, d, m.as_object().unwrap(), "/f", false);
+    assert_eq!(p.len(), 1, "{p:?}");
+    let fix = p[0].fix.clone().unwrap_or_default();
+    assert!(fix.contains("the field is amends"), "{fix}");
+    assert!(fix.contains("fields of decision"), "{fix}");
+}
+
+/// FT-553: a rule's text is at most 300 characters, and the error says how
+/// long it was; a bool field names the JSON value it wants.
+#[test]
+fn a_long_rule_text_says_how_long() {
+    let schema = RecordSchema::default();
+    let r = schema.kind("rule").unwrap();
+    let m = json!({"text": "x".repeat(350)});
+    let p = validate_fields(&schema, r, m.as_object().unwrap(), "/f", false);
+    assert_eq!(p.len(), 1, "{p:?}");
+    let fix = p[0].fix.clone().unwrap_or_default();
+    assert!(fix.contains("350 characters, 50 over"), "{fix}");
+}

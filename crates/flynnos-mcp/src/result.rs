@@ -71,6 +71,26 @@ pub fn legal_next(code: &str) -> Vec<Value> {
     }
 }
 
+/// Item ids (`FT-12`) and receipts (`rc-4`) a problem's text names, in order.
+pub fn named_in(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for w in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')) {
+        let Some((p, n)) = w.rsplit_once('-') else {
+            continue;
+        };
+        let item = (1..=3).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_uppercase());
+        let receipt = p == "rc";
+        if (item || receipt)
+            && !n.is_empty()
+            && n.bytes().all(|b| b.is_ascii_digit())
+            && !out.iter().any(|x| x == w)
+        {
+            out.push(w.to_owned());
+        }
+    }
+    out
+}
+
 /// Item ids a call named, in the order given (at most `n`): `id`, `ids`,
 /// comment and plan-op ids, and a plan's `targets` keys.
 pub fn named_ids(args: &serde_json::Map<String, Value>, n: usize) -> Vec<String> {
@@ -152,14 +172,30 @@ pub fn legal_next_for(tool: &str, ids: &[String], err: &Value) -> Vec<Value> {
         }
         "not_found" => {
             if is_write {
-                vec![
-                    call(
+                // FT-613: name what the problem names (an item or a receipt),
+                // never a made-up example id
+                let said = problem
+                    .as_ref()
+                    .and_then(|p| p["message"].as_str())
+                    .map(named_in)
+                    .unwrap_or_default();
+                if let Some(rc) = said.iter().find(|n| n.starts_with("rc-")) {
+                    vec![call(
+                        "history",
+                        json!({"since": "m:<recent marker>", "limit": 20}),
+                        format!("{rc} is not a write here; history entries carry their receipt"),
+                    )]
+                } else {
+                    let mut v = vec![call(
                         "find",
                         json!({"queries": [{"text": "<words of its title>"}]}),
                         "look the item up by its title".into(),
-                    ),
-                    call("get", json!({"ids": [first_id], "view": "summary"}), "check the id exists".into()),
-                ]
+                    )];
+                    if let Some(id) = said.first() {
+                        v.push(call("get", json!({"ids": [id], "view": "summary"}), format!("check that {id} exists")));
+                    }
+                    v
+                }
             } else {
                 vec![call(
                     "find",
@@ -177,7 +213,7 @@ pub fn legal_next_for(tool: &str, ids: &[String], err: &Value) -> Vec<Value> {
             },
         ],
         "locked" => vec![
-            call("get", json!({"ids": ids, "view": "work"}), "read who holds it: held_by.t_local and seconds_left say when it frees".into()),
+            call("get", json!({"ids": ids, "view": "work"}), "read who holds it; the locked problem's t_local and seconds_left say when it frees".into()),
             call(
                 "comment",
                 json!({"id": first_id, "body": "...", "idempotency_key": key_hint()}),
@@ -236,7 +272,11 @@ pub fn legal_next_for(tool: &str, ids: &[String], err: &Value) -> Vec<Value> {
             if let Some(f) = &fix {
                 v.push(json!({"tool": if is_write {tool} else {"get"}, "why": f}));
             }
-            v.push(call("get", json!({"ids": ids, "view": "full"}), "read the current state first".into()));
+            // FT-586: nothing to read when the call names no existing item
+            // (a create); an empty ids list is not a valid get
+            if !ids.is_empty() {
+                v.push(call("get", json!({"ids": ids, "view": "full"}), "read the current state first".into()));
+            }
             v
         }
         "too_many" => vec![call(
@@ -496,6 +536,26 @@ mod tests {
             assert!(!why.contains("grants list"), "{why}");
             assert!(!why.contains("flynnos:read flynnos:read"), "{why}");
         }
+    }
+
+    /// FT-586: a refusal that names no existing item (a create) has no `get`
+    /// hint, and never one with an empty ids list.
+    #[test]
+    fn illegal_state_without_ids_has_no_get_hint() {
+        let err = json!({"code": "illegal_state", "problems": [{"path": "/ops/0/fields", "message": "x", "fix": "set waiting_on"}]});
+        let next = legal_next_for("plan", &[], &err);
+        assert!(next.iter().all(|n| n["tool"] != "get"), "{next:?}");
+        assert_eq!(next.len(), 1);
+        let next = legal_next_for("plan", &["FT-3".to_owned()], &err);
+        assert!(next.iter().any(|n| n["tool"] == "get"), "{next:?}");
+    }
+
+    #[test]
+    fn named_in_reads_items_and_receipts() {
+        assert_eq!(
+            named_in("rc-99999 and FT-12, then CDX-3 (not ft-4 or $e1)"),
+            ["rc-99999", "FT-12", "CDX-3"]
+        );
     }
 
     #[test]

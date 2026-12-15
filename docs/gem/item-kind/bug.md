@@ -49,7 +49,7 @@ Reported, and nobody has checked it yet. A new bug starts here unless you say ot
 ### confirmed
 <!-- gem: status/bug.confirmed | 5e63e116b1ffe1de -->
 
-Someone has seen it happen, and the steps are good. Nobody is fixing it yet. A closed bug that is reopened comes back here.
+Someone has seen it happen, and the steps are good. Nobody is fixing it yet. A closed bug that is reopened comes back here when it was waiting before the close; otherwise it gets back the status it had.
 
 ### fixing
 <!-- gem: status/bug.fixing | 122a83e8f3724659 -->

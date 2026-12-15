@@ -896,6 +896,20 @@ where
         })
     }
 
+    /// Does a live plan `n` exist that the same agent made as another
+    /// principal (another session, channel or role)? Asked after `apply`
+    /// answered NotFound, so the refusal can name the session mismatch
+    /// (FT-628). Another agent learns nothing: plan ids stay unguessable
+    /// and their existence is told only to the agent that made them.
+    pub fn plan_of_same_agent(&self, who: &Principal, n: u64) -> bool {
+        let agent = who.actor().agent;
+        let now = self.reader.now_ms();
+        self.im()
+            .plans
+            .get(&n)
+            .is_some_and(|p| p.who != *who && p.who.actor().agent == agent && p.expires_ms > now)
+    }
+
     /// Apply plan `n` once, under `key`: one DISC batch or nothing.
     pub fn apply(&self, who: &Principal, n: u64, key: &str) -> Result<Done<ApplyOk>, ApplyErr> {
         let actor = who.actor();
@@ -943,6 +957,11 @@ where
         // field the owner set (CLU's KR-001)
         let mut blob = json!({"interim": 1, "op": "apply", "key": key, "hash": hash, "plan": format!("pl-{n}"), "digest": rec.planned.digest, "role": who.role().as_str(), "channel": who.channel().as_str()});
         crate::step_up::marks(&mut blob, who);
+        // handle -> index of the created item: a same-key replay answers the
+        // handle map the first call answered (FT-584)
+        if !rec.planned.handles.is_empty() {
+            blob["handles"] = json!(rec.planned.handles);
+        }
         if !rec.plugin_ops.is_empty() {
             blob["plugin_ops"] = Value::Object(
                 rec.plugin_ops
@@ -1246,6 +1265,9 @@ where
         let now = self.reader.now_ms();
         let mut blob = json!({"interim": 1, "op": "apply", "key": key, "hash": hash, "inline": true, "digest": planned.digest, "role": who.role().as_str(), "channel": who.channel().as_str()});
         crate::step_up::marks(&mut blob, who);
+        if !planned.handles.is_empty() {
+            blob["handles"] = json!(planned.handles);
+        }
         if !plugin_ops.is_empty() {
             blob["plugin_ops"] = Value::Object(
                 plugin_ops

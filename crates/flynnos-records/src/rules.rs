@@ -636,7 +636,7 @@ pub const RC_020: Rule = Rule {
     id: "RC-020",
     rev: 2,
     says: "A rule's code is unique (an instruction's code is unique within its file)",
-    fix: "use the next free code, or change the existing record",
+    fix: "the code is taken (the witness names its holder): list the rules with find {kinds:[\"rule\"],order:\"-id\"} and use the next number after the highest code in the group, or change the existing record",
     gem: "rules/RC-020",
     code: RuleCode::IllegalState,
     mode: Mode::Enforce,

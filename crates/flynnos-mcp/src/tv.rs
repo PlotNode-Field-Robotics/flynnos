@@ -403,6 +403,17 @@ where
                     ". It could not be woken through Home Assistant"
                 });
             }
+            // the TV is fine, the page is not: not drawn, and sending it again will not help (FT-762)
+            if flynnos_devices::tv::page_failed(&m) {
+                m.push_str(". Nothing was drawn. Check the address loads from the TV's network: .local names do not resolve on a Fire TV; use the box's address and the port it really listens on");
+                return error(
+                    "invalid_argument",
+                    m,
+                    json!({"screen": s.id, "record": record, "page_failed": true,
+                        "untrusted_device_data": true}),
+                    &[],
+                );
+            }
             return error(
                 "unavailable",
                 m,

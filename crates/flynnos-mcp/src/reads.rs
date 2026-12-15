@@ -62,6 +62,19 @@ impl FindErr {
     }
 }
 
+/// The longest cursor (`cur:<sort key>_<tie key>:<hash>`), for the budget.
+const CURSOR_MAX: &str =
+    "cur:-170141183460469231731687303715884105728_-18446744073709551615:xxxxxxxx";
+
+/// A row's place in a find order: ascending in the order the rows go.
+type SortKey = (i128, i128);
+
+/// An f64 as an integer of the same total order (as `f64::total_cmp`).
+fn f64_key(x: f64) -> i128 {
+    let b = x.to_bits() as i64;
+    i128::from(if b < 0 { b ^ i64::MAX } else { b })
+}
+
 /// The per-query hint when the byte budget cut a page.
 const QUERY_HINT: &str =
     "use next_cursor for the rest, select fewer fields, add a filter or text, or raise max_bytes";
@@ -82,6 +95,7 @@ const PSEUDO: &[&str] = &[
     "blocked",
     "has_children",
     "updated",
+    "created",
 ];
 
 impl<S: disc::Store> Core<S>
@@ -101,62 +115,38 @@ where
             "blocked" => json!(!v.open_blockers(it.id).is_empty()),
             "has_children" => json!(v.children.get(&it.id).is_some_and(|c| !c.is_empty())),
             "updated" => json!(it.updated.t),
+            "created" => json!(it.created.t),
             _ => Value::Null,
         }
     }
 
-    fn cond(have: Option<&Value>, want: &Value, path: &str, errs: &mut Vec<ArgError>) -> bool {
-        use std::cmp::Ordering::*;
-        let cmp = |a: &Value, b: &Value| -> Option<std::cmp::Ordering> {
-            match (a, b) {
-                (Value::Number(x), Value::Number(y)) => x.as_f64()?.partial_cmp(&y.as_f64()?),
-                (Value::String(x), Value::String(y)) => Some(x.cmp(y)),
-                _ => None,
-            }
-        };
-        let eq = |h: Option<&Value>, w: &Value| match h {
-            Some(Value::Array(a)) => a.contains(w),
-            Some(x) => x == w,
-            None => w.is_null(),
-        };
+    /// One filter key against one item; the language is shared with a
+    /// plan's `where` ([`flynnos_items::query::op_holds`]).
+    fn cond(
+        have: Option<&Value>,
+        want: &Value,
+        rank: Option<&[String]>,
+        path: &str,
+        errs: &mut Vec<ArgError>,
+    ) -> bool {
+        use flynnos_items::query::{op_holds, value_eq};
         let Some(ops) = want.as_object() else {
-            return eq(have, want);
+            return value_eq(have, want);
         };
         let mut ok = true;
         for (op, w) in ops {
-            let r = match op.as_str() {
-                "eq" => eq(have, w),
-                "ne" => !eq(have, w),
-                "in" => match w.as_array() {
-                    Some(l) => l.iter().any(|x| eq(have, x)),
-                    None => {
-                        errs.push(aerr(path, "in needs a list"));
-                        false
-                    }
-                },
-                "exists" => have.is_some_and(|x| !x.is_null()) == w.as_bool().unwrap_or(true),
-                "contains" => match (have, w) {
-                    (Some(Value::String(h)), Value::String(x)) => {
-                        h.to_lowercase().contains(&x.to_lowercase())
-                    }
-                    (Some(Value::Array(a)), x) => a.contains(x),
-                    _ => false,
-                },
-                "lt" | "lte" | "gt" | "gte" => match have.and_then(|h| cmp(h, w)) {
-                    Some(o) => match op.as_str() {
-                        "lt" => o == Less,
-                        "lte" => o != Greater,
-                        "gt" => o == Greater,
-                        _ => o != Less,
-                    },
-                    None => false,
-                },
-                other => {
-                    errs.push(aerr(&format!("{path}/{other}"), format!("unknown operator {other}; use eq, ne, in, lt, lte, gt, gte, exists, contains")));
-                    false
+            if op == "in" && !w.is_array() {
+                errs.push(aerr(path, "in needs a list"));
+                ok = false;
+                continue;
+            }
+            match op_holds(op, have, w, rank) {
+                Some(r) => ok &= r,
+                None => {
+                    errs.push(aerr(&format!("{path}/{op}"), format!("unknown operator {op}; use eq, ne, in, lt, lte, gt, gte, exists, contains")));
+                    ok = false;
                 }
-            };
-            ok &= r;
+            }
         }
         ok
     }
@@ -255,8 +245,7 @@ where
                 .max(MIN_QUERY_BYTES.min(remaining))
                 .min(remaining);
             // what the batch adds to this query's result after it is built
-            let mut extra =
-                json!({"next_cursor": "cur:99999999:xxxxxxxx", "truncated": true, "query": 99});
+            let mut extra = json!({"next_cursor": CURSOR_MAX, "truncated": true, "query": 99});
             if let Some(l) = q.get("label") {
                 extra["label"] = l.clone();
             }
@@ -379,12 +368,25 @@ where
             .cloned()
             .unwrap_or_default();
         let mut filter = filter;
-        if let Some(u) = filter.get("updated").cloned() {
-            match norm_updated(&u, &self.cfg.time_zone) {
-                Ok(n) => {
-                    filter.insert("updated".into(), n);
+        // `_within` and `_outside` are the reader's own (a whole day)
+        for (k, w) in &filter {
+            for op in w.as_object().into_iter().flat_map(|o| o.keys()) {
+                if op.starts_with('_') {
+                    errs.push(aerr(
+                        &format!("/filter/{k}/{op}"),
+                        format!("unknown operator {op}; use eq, ne, in, lt, lte, gt, gte, exists, contains"),
+                    ));
                 }
-                Err(m) => errs.push(aerr("/filter/updated", m)),
+            }
+        }
+        for key in ["updated", "created"] {
+            if let Some(u) = filter.get(key).cloned() {
+                match norm_time(key, &u, &self.cfg.time_zone) {
+                    Ok(n) => {
+                        filter.insert(key.into(), n);
+                    }
+                    Err(m) => errs.push(aerr(&format!("/filter/{key}"), m)),
+                }
             }
         }
         let known = self.known_filter_keys();
@@ -407,15 +409,33 @@ where
                 ));
             }
         }
-        let offset = match args.get("cursor").and_then(Value::as_str) {
-            None => 0usize,
+        if errs.is_empty() {
+            // a value that cannot match its field's type is refused (FT-645)
+            for p in flynnos_items::query::check_values(
+                &**self.store.schema(),
+                kinds.as_deref(),
+                &filter,
+                "",
+            ) {
+                let msg = match &p.fix {
+                    Some(f) => format!("{}; {f}", p.message),
+                    None => p.message.clone(),
+                };
+                errs.push(aerr(&p.path, msg));
+            }
+        }
+        // a cursor holds the sort key of the last row sent, so a write
+        // between pages neither repeats nor skips rows (FT-620)
+        let after: Option<SortKey> = match args.get("cursor").and_then(Value::as_str) {
+            None => None,
             Some(c) => match c
                 .strip_prefix("cur:")
                 .and_then(|r| r.split_once(':'))
                 .filter(|(_, h)| *h == qh)
-                .and_then(|(o, _)| o.parse().ok())
+                .and_then(|(k, _)| k.split_once('_'))
+                .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))
             {
-                Some(o) => o,
+                Some(k) => Some(k),
                 None => {
                     return Err(FindErr::new(
                         "cursor_invalid",
@@ -447,19 +467,19 @@ where
             let mut hits: Vec<&ItemState> = Vec::new();
             let mut ferrs = Vec::new();
             let mut comp: BTreeMap<u64, Map<String, Value>> = BTreeMap::new();
+            // items the query would show but hides until it names the
+            // field that hides them (an unconfirmed import): FT-576
+            let mut hidden: BTreeMap<String, usize> = BTreeMap::new();
             for it in v.items.values().filter(|i| !i.voided) {
                 // registry kinds (categories) are read through get @categories
                 if kinds.is_none() && !schema.listed(&it.kind) {
                     continue;
                 }
                 // hidden until the query filters on the field that hides it
-                // (an unconfirmed import: filter confirm)
-                if schema
+                // (an unconfirmed import: filter confirm); counted below
+                let hidden_by = schema
                     .hidden_unless(it)
-                    .is_some_and(|f| !filter.contains_key(&f))
-                {
-                    continue;
-                }
+                    .filter(|f| !filter.contains_key(f));
                 match state {
                     "open" if it.closed.is_some() => continue,
                     "closed" if it.closed.is_none() => continue,
@@ -475,14 +495,17 @@ where
                     Map::new()
                 };
                 for (k, w) in &filter {
+                    // a name one plugin computes may be a stored field of
+                    // another kind (a stage's waiting_on, a ticket's): FT-560
                     let have = if PSEUDO.contains(&k.as_str()) {
                         Some(self.pseudo(v, it, k, now))
-                    } else if computed_names.contains(k) {
+                    } else if computed_names.contains(k) && schema.computes(&it.kind, k) {
                         c.get(k).cloned()
                     } else {
                         it.fields.get(k).cloned()
                     };
-                    ok &= Self::cond(have.as_ref(), w, &format!("/filter/{k}"), &mut ferrs);
+                    let rank = flynnos_items::query::rank_of(&*schema, &it.kind, k);
+                    ok &= Self::cond(have.as_ref(), w, rank, &format!("/filter/{k}"), &mut ferrs);
                 }
                 if ok && !text.is_empty() {
                     let mut hay = id_str(self, v, it.id).to_lowercase();
@@ -503,6 +526,10 @@ where
                         }
                     }
                     ok = text.iter().all(|t| hay.contains(t));
+                }
+                if ok && let Some(f) = hidden_by {
+                    *hidden.entry(f).or_default() += 1;
+                    continue;
                 }
                 if ok {
                     if needs_computed {
@@ -525,6 +552,8 @@ where
                 "-id" => hits.reverse(),
                 "updated" => hits.sort_by_key(|i| (i.updated.t, i.id)),
                 "-updated" => hits.sort_by_key(|i| std::cmp::Reverse((i.updated.t, i.id))),
+                "created" => hits.sort_by_key(|i| (i.created.t, i.id)),
+                "-created" => hits.sort_by_key(|i| std::cmp::Reverse((i.created.t, i.id))),
                 "urgency" | "-urgency" => {
                     let u = |i: &ItemState| {
                         comp.get(&i.id)
@@ -540,12 +569,42 @@ where
                 }
                 _ => {}
             }
+            // every row's place in this order, ascending as the rows are
+            let urg = |i: &ItemState| {
+                comp.get(&i.id)
+                    .and_then(|c| c.get("urgency"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0)
+            };
+            let key = |i: &ItemState| -> SortKey {
+                let id = i128::from(i.id);
+                match order {
+                    "-id" => (0, -id),
+                    "updated" => (i128::from(i.updated.t), id),
+                    "-updated" => (-i128::from(i.updated.t), -id),
+                    "created" => (i128::from(i.created.t), id),
+                    "-created" => (-i128::from(i.created.t), -id),
+                    "urgency" => (f64_key(urg(i)), id),
+                    "-urgency" => (-f64_key(urg(i)), id),
+                    _ => (0, id),
+                }
+            };
+            let offset = after.map_or(0, |a| hits.partition_point(|h| key(h) <= a));
             let total = hits.len();
             let mut by_kind: BTreeMap<&str, usize> = BTreeMap::new();
             for h in &hits {
                 *by_kind.entry(h.kind.as_str()).or_default() += 1;
             }
             let mut o = json!({"counts": {"total": total, "by_kind": by_kind}, "state": state});
+            if !hidden.is_empty() {
+                let n: usize = hidden.values().sum();
+                let show: Map<String, Value> = hidden
+                    .keys()
+                    .map(|f| (f.clone(), json!({"exists": true})))
+                    .collect();
+                o["hidden"] = json!({"count": n, "why": "unconfirmed imports, hidden until the filter names the field",
+                    "show": {"filter": show}});
+            }
             if count_only {
                 return Ok(o);
             }
@@ -561,7 +620,7 @@ where
                 for f in names {
                     let val = if PSEUDO.contains(&f.as_str()) {
                         self.pseudo(v, it, &f, now)
-                    } else if computed_names.contains(&f) {
+                    } else if computed_names.contains(&f) && schema.computes(&it.kind, &f) {
                         comp.get(&it.id)
                             .and_then(|c| c.get(&f))
                             .cloned()
@@ -611,8 +670,11 @@ where
             let end = offset + taken;
             o["rows"] = json!(rows);
             o["shown"] = json!(taken);
-            if end < total {
-                o["next_cursor"] = json!(format!("cur:{end}:{qh}"));
+            if end < total
+                && let Some(last) = end.checked_sub(1).and_then(|i| hits.get(i))
+            {
+                let (a, b) = key(last);
+                o["next_cursor"] = json!(format!("cur:{a}_{b}:{qh}"));
             }
             if cut {
                 o["truncated"] = json!(true);
@@ -1140,13 +1202,18 @@ fn zoned_ms(
     wall - i64::from(zone.offset_seconds(first)) * 1000
 }
 
-/// One `updated` bound as ms: a number (ms since 1970 UTC), a home-zone date
+/// One `updated` or `created` bound as ms: a number (ms since 1970 UTC), a home-zone date
 /// (`2026-12-01`, the whole day) or a home-zone `2026-12-01T09:30[:00]`.
 /// `end` makes a bare date mean the last ms of that day (for lte and gt).
-fn updated_ms(w: &Value, zone: &flynnos_platform::HomeZone, end: bool) -> Result<Value, String> {
+fn time_ms(
+    key: &str,
+    w: &Value,
+    zone: &flynnos_platform::HomeZone,
+    end: bool,
+) -> Result<Value, String> {
     let bad = || {
         format!(
-            "updated takes ms since 1970 or a date like 2026-12-01 (home zone {}), got {w}",
+            "{key} takes ms since 1970 or a date like 2026-12-01 (home zone {}), got {w}",
             zone.name()
         )
     };
@@ -1198,24 +1265,43 @@ fn updated_ms(w: &Value, zone: &flynnos_platform::HomeZone, end: bool) -> Result
     Ok(json!(ms))
 }
 
-/// Rewrite an `updated` filter so every bound is ms.
-fn norm_updated(f: &Value, zone: &flynnos_platform::HomeZone) -> Result<Value, String> {
+/// Is `w` a bare date (`2026-12-01`, no time): a whole day?
+fn is_day(w: &Value) -> bool {
+    w.as_str().is_some_and(|s| !s.contains(['T', ' ']))
+}
+
+/// Rewrite an `updated` or `created` filter so every bound is ms. A bare
+/// date with eq (or alone) means that whole home-zone day, ne any other day
+/// (FT-570): they become the reader's own `_within` / `_outside`.
+fn norm_time(key: &str, f: &Value, zone: &flynnos_platform::HomeZone) -> Result<Value, String> {
+    let day = |w: &Value| -> Result<Value, String> {
+        Ok(json!([
+            time_ms(key, w, zone, false)?,
+            time_ms(key, w, zone, true)?
+        ]))
+    };
     let Some(ops) = f.as_object() else {
-        return updated_ms(f, zone, false);
+        return if is_day(f) {
+            Ok(json!({"_within": day(f)?}))
+        } else {
+            time_ms(key, f, zone, false)
+        };
     };
     let mut o = Map::new();
     for (op, w) in ops {
-        let v = match op.as_str() {
-            "gt" | "lte" => updated_ms(w, zone, true)?,
-            "gte" | "lt" | "eq" | "ne" => updated_ms(w, zone, false)?,
-            "exists" => w.clone(),
+        let (op, v) = match op.as_str() {
+            "eq" if is_day(w) => ("_within", day(w)?),
+            "ne" if is_day(w) => ("_outside", day(w)?),
+            "gt" | "lte" => (op.as_str(), time_ms(key, w, zone, true)?),
+            "gte" | "lt" | "eq" | "ne" => (op.as_str(), time_ms(key, w, zone, false)?),
+            "exists" => (op.as_str(), w.clone()),
             other => {
                 return Err(format!(
-                    "updated takes gt, gte, lt, lte, eq, ne or exists, not {other}"
+                    "{key} takes gt, gte, lt, lte, eq, ne or exists, not {other}"
                 ));
             }
         };
-        o.insert(op.clone(), v);
+        o.insert(op.to_owned(), v);
     }
     Ok(Value::Object(o))
 }

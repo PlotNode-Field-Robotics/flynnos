@@ -600,19 +600,16 @@ fn other_ops_are_not_supported_and_name_the_op() {
     let rc = run(
         &t,
         &agent(),
-        json!([{"op": "create", "kind": "task", "fields": {"title": "x"}}]),
-    );
-    let r = refusal(&t, &agent(), rc);
-    assert_eq!(r.problems[0].code, "not_supported");
-    assert!(r.problems[0].message.contains("create"), "{r:?}");
-    let rc = run(
-        &t,
-        &agent(),
         json!([{"op": "update", "id": "FT-2", "expected_version": ver(&t, "FT-2"), "set": {"kind": "epic"}}]),
     );
     let r = refusal(&t, &agent(), rc);
     assert_eq!(r.problems[0].code, "not_supported");
     assert!(r.problems[0].message.contains("kind"), "{r:?}");
+    run(
+        &t,
+        &agent(),
+        json!([{"op": "create", "kind": "task", "fields": {"title": "x"}}]),
+    );
     let rc = run(
         &t,
         &agent(),
@@ -1415,4 +1412,95 @@ fn inline_mark_all_seen_skips_voided_items() {
     };
     assert_eq!(out.moved, 1);
     assert!(!t.seen("flynn").contains_key(&id(&t, "FT-2")));
+}
+
+#[test]
+fn ft612_undo_of_an_undone_receipt_says_so_once() {
+    let (t, _) = boot();
+    seed(&t);
+    let rc = run(
+        &t,
+        &agent(),
+        json!([{"op": "close", "id": "FT-2", "expected_version": ver(&t, "FT-2"), "resolution": "done"}]),
+    );
+    let un = undo(&t, &agent(), rc);
+    let r = refusal(&t, &agent(), rc);
+    assert_eq!(r.problems.len(), 1, "{r:?}");
+    assert_eq!(r.problems[0].code, "illegal_state", "{r:?}");
+    assert!(
+        r.problems[0]
+            .message
+            .contains(&format!("already undone by rc-{un}")),
+        "{r:?}"
+    );
+    assert!(r.conflicts.is_empty(), "{r:?}");
+    // the Portal's yes/no reads the same answer
+    let me = agent();
+    let why = t
+        .reader()
+        .read(|v, now| flynnos_tron::undo::undo_refusal(v, now, &me, rc));
+    assert_eq!(why.map(|w| w.0), Some("illegal_state".to_owned()));
+    // once the undo is undone (a redo), the receipt may be undone again
+    undo(&t, &agent(), un);
+    assert_eq!(closed(&t, "FT-2"), Some(Some("done".into())));
+    undo(&t, &agent(), rc);
+    assert_eq!(closed(&t, "FT-2"), None);
+}
+
+#[test]
+fn ft637_undo_of_a_move_moves_back_and_of_a_create_voids() {
+    let (t, _) = boot();
+    seed(&t);
+    let n = |s: &str| id(&t, s);
+    let parent = |s: &str| {
+        let k = n(s);
+        t.reader().read(|v, _| v.items[&k].parent)
+    };
+    let voided = |s: &str| {
+        let k = n(s);
+        t.reader().read(|v, _| v.items[&k].voided)
+    };
+    run(
+        &t,
+        &agent(),
+        json!([{"op": "create", "kind": "epic", "fields": {"title": "E"}}]),
+    );
+    // a move under FT-3, undone: back to no parent
+    let rc = run(
+        &t,
+        &agent(),
+        json!([{"op": "move", "id": "FT-2", "expected_version": ver(&t, "FT-2"), "parent": "FT-3"}]),
+    );
+    assert_eq!(parent("FT-2"), Some(n("FT-3")));
+    undo(&t, &agent(), rc);
+    assert_eq!(parent("FT-2"), None);
+    // a create of two (one under the other, linked), undone: both voided
+    let rc = run(
+        &t,
+        &agent(),
+        json!([
+            {"op": "create", "kind": "epic", "fields": {"title": "P"}, "as": "$p"},
+            {"op": "create", "kind": "task", "fields": {"title": "C"}, "parent": "$p"},
+            {"op": "link", "from": "FT-1", "type": "relates", "to": "$p"}
+        ]),
+    );
+    undo(&t, &agent(), rc);
+    assert!(voided("FT-4") && voided("FT-5"));
+    assert!(!voided("FT-1"));
+    t.reader()
+        .read(|v, _| assert_eq!(v.links.live().count(), 0));
+    // a made item changed since is not voided by undo
+    let rc = run(
+        &t,
+        &agent(),
+        json!([{"op": "create", "kind": "task", "fields": {"title": "Q"}}]),
+    );
+    run(
+        &t,
+        &other(),
+        json!([{"op": "update", "id": "FT-6", "expected_version": ver(&t, "FT-6"), "set": {"title": "Q2"}}]),
+    );
+    let r = refusal(&t, &agent(), rc);
+    assert_eq!(r.problems[0].code, "conflict", "{r:?}");
+    assert!(!voided("FT-6"));
 }

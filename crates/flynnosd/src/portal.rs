@@ -565,6 +565,9 @@ pub fn start(
     let listener = runtime
         .block_on(tokio::net::TcpListener::bind(cfg.listen))
         .map_err(|e| format!("cannot listen on {}: {e}", cfg.listen))?;
+    // the address really bound (port 0 in the config: the system picks one);
+    // the same-origin check and the log line name this one
+    let bound = listener.local_addr().unwrap_or(cfg.listen);
     let reader = rt.tron.reader();
     let start_seq = reader.head().map_or(0, |(seq, _)| seq);
     let hub = Arc::new(Hub::new(start_seq));
@@ -579,7 +582,7 @@ pub fn start(
         build.clone(),
         stop.clone(),
     )
-    .with_hosts(&cfg.hosts, cfg.listen.port());
+    .with_hosts(&cfg.hosts, bound.port());
     // the Home tiles (stage 3), read from the Home Assistant reader's snapshot
     state = state.with_tiles(Arc::new(crate::ha_read::TileView(Arc::clone(&rt.tiles))));
     // the registry (stage 5): kinds, fields and views as data. A data fault
@@ -684,7 +687,7 @@ pub fn start(
     logging::info(
         "portal api up",
         &[
-            ("listen", &cfg.listen.to_string()),
+            ("listen", &bound.to_string()),
             (
                 "sign_in",
                 if rt.portal_auth.is_some() {
