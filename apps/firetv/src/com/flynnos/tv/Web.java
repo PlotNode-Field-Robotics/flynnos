@@ -21,25 +21,31 @@ final class Web {
         return url.startsWith("http://") || url.startsWith("https://");
     }
 
-    /** Zoom in percent for the next load: 25 to 400, or 0 for the web view's own. */
-    static void zoom(WebView web, int zoom) {
-        web.setInitialScale(zoom);
-    }
-
-    /** True for a zoom the web view takes. */
-    static boolean zoomOk(int zoom) {
-        return zoom == 0 || (zoom >= 25 && zoom <= 400);
+    /** True for a layout width the app takes: 0 (the page's own) or 320 to 3840 CSS pixels. */
+    static boolean widthOk(int width) {
+        return width == 0 || (width >= 320 && width <= 3840);
     }
 
     /**
-     * After a page loads: with {@code bare}, asks a Home Assistant page for its
-     * own kiosk mode (the {@code hass-kiosk-mode} event its frontend listens
-     * for; other sites ignore it), a few times while the app starts; then
-     * reports the page's width in CSS pixels.
+     * After a page loads. With {@code width}, the page's viewport is set to that
+     * many CSS pixels and the web view fits it to the screen: a 1920 TV at 2x
+     * otherwise lays pages out 960 wide, and Home Assistant picks its narrow
+     * layout. With {@code bare}, asks a Home Assistant page for its own kiosk
+     * mode (the {@code hass-kiosk-mode} event its frontend listens for; other
+     * sites ignore it), a few times while it starts. Then reports the page's
+     * width in CSS pixels, once the new layout has settled.
      */
-    static void settle(WebView web, boolean bare, ValueCallback<String> width) {
-        String js = (bare ? KIOSK : "") + "window.innerWidth";
-        web.evaluateJavascript(js, width);
+    static void settle(WebView web, int width, boolean bare, ValueCallback<String> reported) {
+        StringBuilder js = new StringBuilder();
+        if (width > 0) {
+            js.append("(function(){var m=document.querySelector('meta[name=viewport]');")
+                    .append("if(!m){m=document.createElement('meta');m.name='viewport';document.head.appendChild(m);}")
+                    .append("m.setAttribute('content','width=").append(width).append("');})();");
+        }
+        if (bare) js.append(KIOSK);
+        js.append("0");
+        web.evaluateJavascript(js.toString(), null);
+        web.postDelayed(() -> web.evaluateJavascript("window.innerWidth", reported), width > 0 ? 400 : 0);
     }
 
     private static final String KIOSK = "(function(){var n=0;function k(){window.dispatchEvent("
@@ -57,8 +63,7 @@ final class Web {
         s.setAllowFileAccessFromFileURLs(false);
         s.setAllowUniversalAccessFromFileURLs(false);
         s.setMediaPlaybackRequiresUserGesture(false);
-        // Pages lay out at the width the zoom gives them, not at the phone-like
-        // width of a 2x screen (960 CSS pixels on a 1920 TV).
+        // A page given a wider layout (see settle) is shrunk to fit the screen.
         s.setUseWideViewPort(true);
         s.setLoadWithOverviewMode(true);
         if (Build.VERSION.SDK_INT >= 26) NewApi.safeBrowsing(s);

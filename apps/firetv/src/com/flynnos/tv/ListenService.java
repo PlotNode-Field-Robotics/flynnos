@@ -308,10 +308,10 @@ public class ListenService extends Service {
                 show(out, Command.text(new String(body, StandardCharsets.UTF_8)), t0, deadline);
                 return;
             case "/show/web":
-                show(out, Command.web(new String(body, StandardCharsets.UTF_8).trim(), zoom(uri), bare(uri)), t0, deadline);
+                show(out, Command.web(new String(body, StandardCharsets.UTF_8).trim(), width(uri), bare(uri)), t0, deadline);
                 return;
             case "/rest":
-                rest(out, new String(body, StandardCharsets.UTF_8).trim(), zoom(uri), bare(uri));
+                rest(out, new String(body, StandardCharsets.UTF_8).trim(), width(uri), bare(uri));
                 return;
             default:
                 throw new Refused(404, "unknown");
@@ -374,22 +374,22 @@ public class ListenService extends Service {
     }
 
     /** Sets the page the resting screen shows (an http or https address); empty clears it. */
-    private void rest(OutputStream out, String url, int zoom, boolean bare) throws IOException, Refused {
+    private void rest(OutputStream out, String url, int width, boolean bare) throws IOException, Refused {
         if (!url.isEmpty() && !Web.isWebAddress(url)) throw new Refused(400, "not a web address");
-        if (!RestDream.setPage(this, url, zoom, bare)) throw new Refused(500, "could not save it");
+        if (!RestDream.setPage(this, url, width, bare)) throw new Refused(500, "could not save it");
         reply(out, 200, "{\"ok\":true,\"rest\":" + (url.isEmpty() ? "null" : quote(url)) + "}");
     }
 
-    /** {@code ?zoom=N}: percent, 25 to 400; absent: the web view's own. */
-    private static int zoom(Uri uri) throws Refused {
-        String z = uri.getQueryParameter("zoom");
-        if (z == null) return 0;
+    /** {@code ?width=N}: lay the page out N CSS pixels wide, 320 to 3840; absent: the page's own. */
+    private static int width(Uri uri) throws Refused {
+        String w = uri.getQueryParameter("width");
+        if (w == null) return 0;
         try {
-            int n = Integer.parseInt(z);
-            if (Web.zoomOk(n)) return n;
+            int n = Integer.parseInt(w);
+            if (n > 0 && Web.widthOk(n)) return n;
         } catch (NumberFormatException ignored) {
         }
-        throw new Refused(400, "zoom is a percent from 25 to 400");
+        throw new Refused(400, "width is 320 to 3840 CSS pixels");
     }
 
     /** {@code ?bare=1}: hide the site's own menus where it can (Home Assistant's kiosk mode). */

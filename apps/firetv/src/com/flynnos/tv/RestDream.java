@@ -19,7 +19,7 @@ import android.widget.TextView;
 public class RestDream extends DreamService {
     private static final String PREFS = "rest";
     private static final String PAGE = "page";
-    private static final String ZOOM = "zoom";
+    private static final String WIDTH = "width";
     private static final String BARE = "bare";
     private static volatile boolean resting;
 
@@ -33,11 +33,11 @@ public class RestDream extends DreamService {
         return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(PAGE, null);
     }
 
-    /** Saves the page to rest on, its zoom and bare choice; empty removes it. True once it is on disk. */
-    static boolean setPage(Context ctx, String url, int zoom, boolean bare) {
+    /** Saves the page to rest on, its width and bare choice; empty removes it. True once it is on disk. */
+    static boolean setPage(Context ctx, String url, int width, boolean bare) {
         SharedPreferences.Editor e = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit();
-        if (url.isEmpty()) e.remove(PAGE).remove(ZOOM).remove(BARE);
-        else e.putString(PAGE, url).putInt(ZOOM, zoom).putBoolean(BARE, bare);
+        if (url.isEmpty()) e.remove(PAGE).remove(WIDTH).remove(BARE);
+        else e.putString(PAGE, url).putInt(WIDTH, width).putBoolean(BARE, bare);
         return e.commit();
     }
 
@@ -59,17 +59,16 @@ public class RestDream extends DreamService {
             return;
         }
         SharedPreferences p = getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        int zoom = p.getInt(ZOOM, 0);
+        int width = p.getInt(WIDTH, 0);
         boolean bare = p.getBoolean(BARE, false);
         web = Web.make(this);
         web.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageFinished(WebView view, String loaded) {
-                Web.settle(view, bare, null);
+                Web.settle(view, Web.widthOk(width) ? width : 0, bare, null);
             }
         });
         setContentView(web);
-        Web.zoom(web, Web.zoomOk(zoom) ? zoom : 0);
         web.loadUrl(url);
     }
 

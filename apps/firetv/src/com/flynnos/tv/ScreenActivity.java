@@ -160,7 +160,7 @@ public class ScreenActivity extends Activity {
                     Command w = webWaiting;
                     webWaiting = null;
                     if (w == null) return;
-                    Web.settle(view, w.bare, width -> {
+                    Web.settle(view, w.width, w.bare, width -> {
                         try {
                             w.cssWidth(Integer.parseInt(width));
                         } catch (NumberFormatException ignored) {
@@ -175,7 +175,6 @@ public class ScreenActivity extends Activity {
         if (old != null) old.failed("replaced by a newer request");
         webWaiting = cmd;
         only(web);
-        Web.zoom(web, cmd.zoom);
         web.loadUrl(url);
     }
 

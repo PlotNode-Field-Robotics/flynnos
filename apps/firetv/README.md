@@ -27,8 +27,9 @@ has drawn it and says how long that took (`drawn_ms`, `total_ms`).
 | `POST /home` | none |
 | `POST /rest` | the resting screen's web address; empty to clear it |
 
-`/show/web` and `/rest` take `?zoom=N` (percent, 25 to 400: the page lays out
-at the width that gives) and `?bare=1` (asks a Home Assistant page for its
+`/show/web` and `/rest` take `?width=N` (lay the page out N CSS pixels wide,
+320 to 3840, fitted to the screen: a 1920 TV at 2x otherwise gives pages 960)
+and `?bare=1` (asks a Home Assistant page for its
 own kiosk mode, which hides its sidebar; other sites ignore it). `/show/web`
 answers with the page's width in CSS pixels (`css_width`).
 
