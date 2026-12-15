@@ -957,6 +957,11 @@ where
         // field the owner set (CLU's KR-001)
         let mut blob = json!({"interim": 1, "op": "apply", "key": key, "hash": hash, "plan": format!("pl-{n}"), "digest": rec.planned.digest, "role": who.role().as_str(), "channel": who.channel().as_str()});
         crate::step_up::marks(&mut blob, who);
+        // handle -> index of the created item: a same-key replay answers the
+        // handle map the first call answered (FT-584)
+        if !rec.planned.handles.is_empty() {
+            blob["handles"] = json!(rec.planned.handles);
+        }
         if !rec.plugin_ops.is_empty() {
             blob["plugin_ops"] = Value::Object(
                 rec.plugin_ops
@@ -1260,6 +1265,9 @@ where
         let now = self.reader.now_ms();
         let mut blob = json!({"interim": 1, "op": "apply", "key": key, "hash": hash, "inline": true, "digest": planned.digest, "role": who.role().as_str(), "channel": who.channel().as_str()});
         crate::step_up::marks(&mut blob, who);
+        if !planned.handles.is_empty() {
+            blob["handles"] = json!(planned.handles);
+        }
         if !plugin_ops.is_empty() {
             blob["plugin_ops"] = Value::Object(
                 plugin_ops
