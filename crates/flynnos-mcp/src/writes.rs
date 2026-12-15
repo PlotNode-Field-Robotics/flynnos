@@ -333,12 +333,12 @@ where
                 // usual mix-up; say so, and name the version to send
                 if c.expected != c.current && v.item_gen.get(&c.id) == Some(&c.expected) {
                     let msg = format!(
-                        "expected_version {} is this item's claim generation ({}), not its version: the item is at {}; send expected_version {} (claim generations are under data.generations)",
-                        vtok(c.expected), c.expected, vtok(c.current), vtok(c.current)
+                        "expected_version {} is out of date: the item is now at {}; send expected_version {}. (The number {} is also this item's claim generation, so if you copied it from data.generations, take the version from get instead.)",
+                        vtok(c.expected), vtok(c.current), vtok(c.current), c.expected
                     );
                     row["hint"] = json!(msg);
                     hints.push(json!({"tool": "plan", "args": {"ops": format!("<the same ops with expected_version {} for {label}>", vtok(c.current))},
-                        "why": format!("{label} is at {}; the {} you sent is its claim generation", vtok(c.current), vtok(c.expected))}));
+                        "why": format!("{label} is at {}; the {} you sent is out of date (it also equals the claim generation)", vtok(c.current), vtok(c.expected))}));
                 }
                 list.push(row);
                 if first {
