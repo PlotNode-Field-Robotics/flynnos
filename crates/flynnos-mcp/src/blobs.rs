@@ -124,7 +124,9 @@ impl Uploads {
         if self.roots.is_empty() {
             return Err((
                 "not_permitted",
-                "path uploads are off on this server; send the file as base64 instead".into(),
+                format!(
+                    "path uploads are off on this server; send the file as base64, or {BRIDGE_HINT}"
+                ),
             ));
         }
         let deny = || ("not_permitted", NOT_UPLOADABLE.to_owned());
@@ -338,6 +340,10 @@ fn bad_filename(name: &str, rule: &str) -> String {
         None => format!("filename {shown:?} is not usable: {rule}"),
     }
 }
+
+/// How to send a local file without its bytes passing through the model
+/// (FT-485): the app's bridge reads it and sends it as base64 itself.
+pub const BRIDGE_HINT: &str = "to send a local file without passing its bytes through the model, start the app's flynnos-bridge with --upload-root DIR and upload {\"path\":\"/abs/file\"} again";
 
 /// The refusal for a 0-byte file (FT-601).
 const EMPTY: &str =
@@ -609,7 +615,7 @@ where
                 (Some(Value::String(_)), None) if !paths_ok => errs.push(err(
                     format!("{at}/path"),
                     "not_permitted",
-                    "a remote connection cannot upload by path; send the file as base64".into(),
+                    format!("a remote connection cannot upload by path; send the file as base64, or {BRIDGE_HINT}"),
                 )),
                 (Some(Value::String(p)), None) => {
                     if f.get("filename").is_some() {
