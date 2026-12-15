@@ -2,7 +2,7 @@
 id: history
 kind: mcp-tool
 summary: Change history of one item, or the change feed
-spec_hash: 3f16111078588e37
+spec_hash: e60422a37c15abf4
 ---
 
 # history
@@ -18,6 +18,7 @@ All arguments are optional. Use one of the three ways.
 - `id`: one item. Its changes come newest first.
 - `ids`: 1 to 50 items in one answer with one shared byte budget. Newest first for each. Do not send it with `id` or `since`.
 - `since`: a marker such as `"m:120"` from `brief` or from the `marker` or `next_since` of an earlier answer. Every change after it comes oldest first, so you can follow the feed. With `id` it limits that item to changes after the marker. With none of the three you get the whole feed from the start.
+- `before`: with `id` or `ids` (not with `since`), only entries older than this marker. Send the `next_before` of a cut answer to read further back.
 - `limit`: 1 to 100, default 20. With `ids` it applies per item.
 - `max_bytes`: 500 to 200000, default 24000.
 - `session`: your session handle, see [brief](../mcp-tool/brief.md).
@@ -26,18 +27,20 @@ All arguments are optional. Use one of the three ways.
 
 For `id` or `since`: `total`, `shown`, `entries` and `marker` (the ledger head now). Each entry has `seq`, `v`, `t` and `t_local`, `agent`, `session`, `op`, `changed` (field names), `receipt` and `id`. `reasons` is a list of strings and is left out when empty. A row written by an undo names what it undid. Claims, renewals and releases are not shown; the one exception is the owner ending someone's claim, which shows in each item's history with the holder and the reason. Comments are entries too, with `op` `"comment"`, their `no` and `body`: whole for one item or `ids`, cut to 300 characters in the feed (marked `body_cut`).
 
-A feed that was cut says `truncated` and, for the feed, `next_since`: send it as `since` next. For `ids` you get `items`, each with `id`, `total`, `shown`, `entries` and `truncated` when cut, and `voided` true for a voided item (its history still reads), plus `not_found` for ids that never existed and `omitted_ids` for items the budget could not fit: ask for those alone.
+An answer that was cut says `truncated` and gives its cursor. Oldest first (the feed, or `id` with `since`) gives `next_since`: send it as `since` next. One item newest first gives `next_before`: send it as `before` for older entries. For `ids` you get `items`, each with `id`, `total`, `shown`, `entries` and, when cut, `truncated` and `next_before`, and `voided` true for a voided item (its history still reads), plus `not_found` for ids that never existed and `omitted_ids` for items the budget could not fit: ask for those alone.
 
 ## When it fails
 
 - `not_found`: the item does not exist, or with `ids`, none of them do. Find the id with [find](../mcp-tool/find.md).
-- `invalid_argument` on `/since`: it is not a marker. Markers look like `"m:120"`.
-- `invalid_argument`: `ids` together with `id` or `since`, or a `max_bytes` too small for that many ids (the message gives the minimum).
+- `invalid_argument` on `/since` or `/before`: it is not a marker. Markers look like `"m:120"`.
+- `invalid_argument` on `/before`: sent without `id` or `ids`, or with `since`.
+- `invalid_argument`: `ids` combined with `id` or `since`, or a `max_bytes` too small for that many ids (the message gives the minimum).
 
 ## Example
 
 ```
 history {"id": "FT-12", "limit": 5}
+history {"id": "FT-12", "limit": 5, "before": "m:5733"}
 history {"since": "m:120", "limit": 50}
 history {"ids": ["FT-12", "FT-13"], "limit": 3}
 ```

@@ -1390,16 +1390,40 @@ where
         r
     }
 
+    /// `before`: a marker from an earlier answer's `next_before` (FT-581);
+    /// entries older than it are read.
+    fn before_arg(args: &Value) -> Result<Option<u64>, CallToolResult> {
+        match args.get("before") {
+            None => Ok(None),
+            Some(b) => match b.as_str().and_then(parse_marker) {
+                Some(n) => Ok(Some(n)),
+                None => Err(error(
+                    "invalid_argument",
+                    format!("{b} is not a marker"),
+                    json!({}),
+                    &[aerr(
+                        "/before",
+                        "markers look like \"m:120\"; use next_before from the last answer",
+                    )],
+                )),
+            },
+        }
+    }
+
     /// The history of many items in one call and one shared byte budget.
     fn history_many(&self, args: &Value) -> CallToolResult {
         if args.get("id").is_some() || args.get("since").is_some() {
             return error(
                 "invalid_argument",
-                "pass ids (many items), or id, or since; not together",
+                "ids cannot be combined with id or since",
                 json!({}),
-                &[aerr("", "give ids alone")],
+                &[aerr("", "give ids alone, or one id with since")],
             );
         }
+        let before = match Self::before_arg(args) {
+            Ok(b) => b,
+            Err(e) => return e,
+        };
         let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
         let max_bytes = Self::max_bytes(args);
         let mut ids = Vec::new();
@@ -1453,10 +1477,12 @@ where
                 let mut all: Vec<(u64, Value)> = it.history.iter().map(|h| (h.seq, self.hist_json_pub(v, it.id, h))).collect();
                 // its comments are part of its timeline (FT-580)
                 all.extend(v.comments.get(id).into_iter().flatten().map(|c| (c.seq, self.comment_row(v, c, None))));
+                // older than a cursor from an earlier answer (FT-581)
+                all.retain(|(s, _)| before.is_none_or(|b| *s < b));
                 all.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
                 let total = all.len();
                 // an item with no entries at all, at its largest
-                let base = size_of(&json!({"id": labels[k], "total": 99_999, "shown": 99_999, "entries": [], "truncated": true, "voided": true})) + 1;
+                let base = size_of(&json!({"id": labels[k], "total": 99_999, "shown": 99_999, "entries": [], "truncated": true, "voided": true, "next_before": "m:18446744073709551615"})) + 1;
                 if remaining < base {
                     // the budget cannot afford this item: name it, ask for it alone
                     cut = true;
@@ -1479,12 +1505,17 @@ where
                     rows.push(j);
                 }
                 item_cut |= total > rows.len();
+                let oldest = rows.iter().filter_map(|r| r["seq"].as_u64()).min();
                 let mut o = json!({"id": labels[k], "total": total, "shown": rows.len(), "entries": rows});
                 if it.voided {
                     o["voided"] = json!(true);
                 }
                 if item_cut {
                     o["truncated"] = json!(true);
+                    // the cursor to the older entries of this item (FT-581)
+                    if let Some(s) = oldest {
+                        o["next_before"] = json!(format!("m:{s}"));
+                    }
                     cut = true;
                 }
                 remaining = remaining.saturating_sub(size_of(&o) + 1);
@@ -1562,12 +1593,26 @@ where
                 }
             },
         };
+        let before = match Self::before_arg(args) {
+            Ok(b) => b,
+            Err(e) => return e,
+        };
+        if before.is_some() && (id.is_none() || since.is_some()) {
+            return error(
+                "invalid_argument",
+                "before pages back through one item (id or ids); since walks forward: pass one",
+                json!({}),
+                &[aerr("/before", "send before with id or ids, without since")],
+            );
+        }
+        let in_range =
+            |s: u64| since.is_none_or(|m| s >= first_unseen(m)) && before.is_none_or(|b| s < b);
         let schema = self.store.schema().clone();
         let out = self.store.read(|v, _| {
             let mut all: Vec<(u64, Value)> = Vec::new();
             let mut consider = |it: &ItemState| {
                 for h in &it.history {
-                    if since.is_none_or(|s| h.seq >= first_unseen(s)) {
+                    if in_range(h.seq) {
                         all.push((h.seq, self.hist_json_pub(v, it.id, h)));
                     }
                 }
@@ -1598,12 +1643,13 @@ where
             };
             let cut_to = id.is_none().then_some(FEED_COMMENT_CHARS);
             for c in comments {
-                if since.is_none_or(|s| c.seq >= first_unseen(s)) {
+                if in_range(c.seq) {
                     all.push((c.seq, self.comment_row(v, c, cut_to)));
                 }
             }
             // one item without since: newest first; a feed (from the start or since): oldest first
-            if id.is_some() && since.is_none() {
+            let newest_first = id.is_some() && since.is_none();
+            if newest_first {
                 all.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
             } else {
                 all.sort_by_key(|(s, _)| *s);
@@ -1623,14 +1669,25 @@ where
             }
             cut |= used > max_bytes;
             let last = rows.iter().filter_map(|r| r["seq"].as_u64()).max();
+            let first = rows.iter().filter_map(|r| r["seq"].as_u64()).min();
             let mut o = json!({"total": total, "shown": rows.len(), "entries": rows, "marker": marker_text(head_marker(v))});
-            if id.is_none()
-                && let Some(l) = last {
-                    o["next_since"] = json!(format!("m:{l}"));
-                }
+            // the cursor follows the order (FT-581): oldest first walks on
+            // with next_since, one item newest first walks back with next_before
+            if !newest_first && let Some(l) = last {
+                o["next_since"] = json!(format!("m:{l}"));
+            }
             if cut || total > limit {
                 o["truncated"] = json!(true);
-                o["narrow"] = json!({"argument": "limit", "hint": "ask with since set to next_since for the following entries, or pass id for one item"});
+                o["narrow"] = if newest_first {
+                    if let Some(f) = first {
+                        o["next_before"] = json!(format!("m:{f}"));
+                    }
+                    json!({"argument": "before", "hint": "ask with before set to next_before for older entries, or raise limit"})
+                } else if id.is_some() {
+                    json!({"argument": "since", "hint": "ask with since set to next_since for the following entries, or raise limit"})
+                } else {
+                    json!({"argument": "since", "hint": "ask with since set to next_since for the following entries, or pass id for one item"})
+                };
             }
             Ok(o)
         });
