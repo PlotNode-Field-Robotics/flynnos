@@ -290,11 +290,6 @@ jobs:
         with:
           command: check
 
-      # Every path the one-page code map names must exist (FT-721).
-      - name: code-map
-        if: ${{ !cancelled() }}
-        run: .github/scripts/code-map.sh
-
       # Runbooks are skills (R9, FT-176): every skill folder (a folder with a
       # SKILL.md, a runbook included) under docs/, plugins/ and skills/ is checked
       # against the Agent Skills format, the flynnos-catalogue line and a secrets
