@@ -1101,13 +1101,24 @@ where
                     compact_preview(&mut pv);
                     (pv, omitted) = slim_preview(pv, &warnings);
                 }
+                // FT-641: no fixed text on every answer (the digest stays on
+                // the server, all-or-nothing is in the tool text, a lost plan
+                // says so when applied) and no empty lists
                 let mut out = json!({
-                    "plan_id": format!("pl-{n}"), "expires_in_s": out.ttl_ms / 1000, "digest": p.digest, "guarantee": "all_or_nothing",
-                    "interim": "plan ids are held in memory and void at restart; replaced when the shared write engine lands",
-                    "counts": counts, "preview": pv, "warnings": warnings, "reads": reads,
-                    "replanned": p.replanned.iter().map(|r| r.to_json()).collect::<Vec<_>>(),
+                    "plan_id": format!("pl-{n}"), "expires_in_s": out.ttl_ms / 1000,
+                    "counts": counts, "preview": pv,
                     "next_call": {"tool": "apply", "arguments": {"plan_id": format!("pl-{n}"), "idempotency_key": format!("k-pl{n}-{}", &p.digest[..8])}}
                 });
+                let replanned: Vec<Value> = p.replanned.iter().map(|r| r.to_json()).collect();
+                for (k, list) in [
+                    ("warnings", warnings),
+                    ("reads", reads),
+                    ("replanned", replanned),
+                ] {
+                    if !list.is_empty() {
+                        out[k] = json!(list);
+                    }
+                }
                 if omitted > 0 {
                     out["preview_omitted"] = json!({"no_change_rows": omitted, "send": "preview:\"full\" lists every row"});
                 }
@@ -1131,6 +1142,7 @@ where
             "{} problem(s); no plan was made, nothing was written",
             problems.len()
         );
+        let mut problems = group_problems(problems);
         if !r.conflicts.is_empty() {
             return self.conflict_result(
                 "plan",
@@ -1825,7 +1837,157 @@ fn slim_preview(rows: Vec<Value>, warnings: &[Value]) -> (Vec<Value>, usize) {
         }
         kept.push(row);
     }
-    (kept, dropped)
+    (collapse_bulk(kept, &warned), dropped)
+}
+
+/// The first item id (`FT-12`, `CP-3`) in a text.
+fn first_id(s: &str) -> Option<&str> {
+    let b = s.as_bytes();
+    let mut k = 0;
+    while k < b.len() {
+        let start = k;
+        while k < b.len() && b[k].is_ascii_uppercase() {
+            k += 1;
+        }
+        let letters = k - start;
+        if (1..=4).contains(&letters)
+            && (start == 0 || !b[start - 1].is_ascii_alphanumeric())
+            && k + 1 < b.len()
+            && b[k] == b'-'
+            && b[k + 1].is_ascii_digit()
+        {
+            let mut e = k + 1;
+            while e < b.len() && b[e].is_ascii_digit() {
+                e += 1;
+            }
+            if e == b.len() || !b[e].is_ascii_alphanumeric() {
+                return Some(&s[start..e]);
+            }
+            k = e;
+            continue;
+        }
+        k = start + 1;
+    }
+    None
+}
+
+/// FT-549: one problem a bulk op hits on every item (the same code, words
+/// and fix but for the item's id) is reported once, with the other ids
+/// under `same_for`, not once per item.
+fn group_problems(problems: Vec<Value>) -> Vec<Value> {
+    if problems.len() < 3 {
+        return problems;
+    }
+    let key = |p: &Value| -> Option<(String, String)> {
+        let path = p["path"].as_str()?;
+        // only the rows a bulk op made (targets or where) are grouped
+        let (op, _) = path
+            .split_once("/where/")
+            .or_else(|| path.split_once("/targets/"))?;
+        let msg = p["message"].as_str()?;
+        let id = first_id(msg)?;
+        let mut q = p.clone();
+        let o = q.as_object_mut()?;
+        o.remove("path");
+        o.insert("message".into(), json!(msg.replace(id, "\u{0}")));
+        if let Some(f) = p["fix"].as_str() {
+            o.insert("fix".into(), json!(f.replace(id, "\u{0}")));
+        }
+        Some((op.to_owned(), q.to_string()))
+    };
+    let mut out: Vec<Value> = Vec::with_capacity(problems.len());
+    let mut groups: Vec<(String, String, usize)> = Vec::new();
+    for p in problems {
+        if let Some((op, k)) = key(&p)
+            && let Some(g) = groups.iter().find(|g| g.0 == op && g.1 == k)
+        {
+            let id = first_id(p["message"].as_str().unwrap_or(""))
+                .unwrap_or("")
+                .to_owned();
+            let first = &mut out[g.2];
+            match first.get_mut("same_for").and_then(Value::as_array_mut) {
+                Some(a) => a.push(json!(id)),
+                None => first["same_for"] = json!([id]),
+            }
+            continue;
+        }
+        if let Some((op, k)) = key(&p) {
+            groups.push((op, k, out.len()));
+        }
+        out.push(p);
+    }
+    for p in &mut out {
+        if let Some(n) = p.get("same_for").and_then(Value::as_array).map(Vec::len) {
+            p["count"] = json!(n + 1);
+        }
+    }
+    out
+}
+
+/// FT-614: the rows a bulk op made that differ only by item (`id`, `at`,
+/// `i`) are one row on the bulk header (`each`) and the list of their ids
+/// (`ids`); a row that warns or differs stays as it is.
+fn collapse_bulk(rows: Vec<Value>, warned: &dyn Fn(&str) -> bool) -> Vec<Value> {
+    let headers: Vec<String> = rows
+        .iter()
+        .filter(|r| r["op"] == json!("bulk"))
+        .filter_map(|r| r["at"].as_str().map(str::to_owned))
+        .collect();
+    let mut rows = rows;
+    for at in headers {
+        let pre = [format!("{at}/where/"), format!("{at}/targets/")];
+        let of_bulk = |r: &Value| {
+            r["at"]
+                .as_str()
+                .is_some_and(|a| pre.iter().any(|p| a.starts_with(p.as_str())))
+        };
+        let bare = |r: &Value| {
+            let mut b = r.clone();
+            if let Some(o) = b.as_object_mut() {
+                for k in ["id", "at", "i"] {
+                    o.remove(k);
+                }
+            }
+            b
+        };
+        // the most common shape among the bulk's rows that do not warn
+        let mut shapes: Vec<(Value, usize)> = Vec::new();
+        for r in rows.iter().filter(|r| of_bulk(r)) {
+            if warned(r["at"].as_str().unwrap_or("")) {
+                continue;
+            }
+            let b = bare(r);
+            match shapes.iter_mut().find(|(s, _)| *s == b) {
+                Some(s) => s.1 += 1,
+                None => shapes.push((b, 1)),
+            }
+        }
+        let Some((each, n)) = shapes.into_iter().max_by_key(|s| s.1) else {
+            continue;
+        };
+        if n < 2 {
+            continue;
+        }
+        let mut ids = Vec::with_capacity(n);
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            if of_bulk(&r) && !warned(r["at"].as_str().unwrap_or("")) && bare(&r) == each {
+                ids.push(r["id"].clone());
+            } else {
+                out.push(r);
+            }
+        }
+        rows = out;
+        if let Some(h) = rows
+            .iter_mut()
+            .find(|r| r["op"] == json!("bulk") && r["at"] == json!(at))
+            && let Some(o) = h.as_object_mut()
+        {
+            o.insert("each".into(), each);
+            o.insert("ids".into(), Value::Array(ids));
+        }
+    }
+    rows
 }
 
 /// One `{field, from, to}` change as `{field, from_len, to_len, ...}` when
@@ -2280,6 +2442,44 @@ mod compact_tests {
         // a small plan is shown whole
         let (small, d) = slim_preview(rows[..5].to_vec(), &[]);
         assert_eq!((small.len(), d), (5, 0));
+    }
+
+    #[test]
+    fn bulk_rows_that_differ_only_by_item_are_one_row() {
+        let mut rows: Vec<Value> = (0..30)
+            .map(|i| json!({"i": i, "op": "tag", "at": format!("/ops/0/where/{i}"), "id": format!("FT-{i}"), "add": ["x"], "remove": []}))
+            .collect();
+        rows[7]["add"] = json!(["x", "y"]);
+        rows.insert(
+            0,
+            json!({"op": "bulk", "at": "/ops/0", "via": "where", "count": 30, "targets": {"FT-1": ""}}),
+        );
+        let warns = vec![json!({"path": "/ops/0/where/3", "code": "w", "message": "m"})];
+        let (kept, dropped) = slim_preview(rows, &warns);
+        assert_eq!(dropped, 0);
+        // the header, the row that differs and the row that warns
+        assert_eq!(kept.len(), 3, "{kept:?}");
+        let h = &kept[0];
+        assert_eq!(h["each"], json!({"op": "tag", "add": ["x"], "remove": []}));
+        assert_eq!(h["ids"].as_array().unwrap().len(), 28);
+        assert!(h.get("targets").is_none());
+        assert!(kept.iter().any(|r| r["at"] == "/ops/0/where/7"));
+        assert!(kept.iter().any(|r| r["at"] == "/ops/0/where/3"));
+    }
+
+    #[test]
+    fn one_problem_on_every_bulk_item_is_reported_once() {
+        let mut ps: Vec<Value> = (1..=40)
+            .map(|i| json!({"path": format!("/ops/0/where/{i}"), "code": "illegal_state", "message": format!("CP-{i} is append-only and cannot be voided"), "fix": "leave it"}))
+            .collect();
+        ps.push(json!({"path": "/ops/1", "code": "invalid_argument", "message": "other"}));
+        let g = group_problems(ps);
+        assert_eq!(g.len(), 2, "{g:?}");
+        assert_eq!(g[0]["count"], 40);
+        assert_eq!(g[0]["same_for"].as_array().unwrap().len(), 39);
+        assert_eq!(g[0]["same_for"][0], "CP-2");
+        assert_eq!(first_id("x FT-12, y"), Some("FT-12"));
+        assert_eq!(first_id("no ids, v:3 or ABCDE-1"), None);
     }
 
     #[test]

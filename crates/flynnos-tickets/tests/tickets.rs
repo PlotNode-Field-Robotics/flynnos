@@ -169,6 +169,38 @@ fn codes(r: &Refused) -> Vec<&'static str> {
     r.problems.iter().map(|p| p.code).collect()
 }
 
+/// FT-769: a reopen in the plan goes back to the status set earlier in the
+/// same plan, and a close where after a reopen where is done again.
+#[test]
+fn ft769_reopen_and_where_dedupe_follow_the_plan() {
+    let t = boot();
+    let a = agent();
+    let id = t.create(&a, "task", json!({"subject":"ft769 one","status":"todo"}));
+    t.run(
+        &a,
+        json!([
+            {"op":"update","id":id,"expected_version":t.v(&id),"set":{"status":"doing"}},
+            {"op":"close","id":id},
+            {"op":"reopen","id":id}
+        ]),
+    );
+    assert_eq!(t.status(&id), "doing");
+    assert!(t.item(&id).closed.is_none());
+    let w = json!({"filter":{"subject":"ft769 one"}});
+    t.run(
+        &a,
+        json!([
+            {"op":"close","where":w},
+            {"op":"reopen","where":{"filter":{"subject":"ft769 one"},"state":"any"}},
+            {"op":"close","where":w}
+        ]),
+    );
+    assert!(
+        t.item(&id).closed.is_some(),
+        "the last close is not dropped"
+    );
+}
+
 fn has_rule(r: &Refused, rule: &str) -> bool {
     r.problems
         .iter()

@@ -489,6 +489,59 @@ pub(crate) fn expand(
         // an item the receipt made is voided whole, if nobody changed it
         // since (its other changes in the receipt go with it)
         if net.created {
+            // FT-769: a child made under it since, or a comment on it since,
+            // would sit under (or on) a hidden item
+            let child = view
+                .items
+                .values()
+                .find(|c| {
+                    c.parent == Some(*id)
+                        && !c.voided
+                        && !nets.get(&c.id).is_some_and(|n| n.created)
+                })
+                .map(|c| c.id);
+            let said = view
+                .comments
+                .get(id)
+                .and_then(|cs| cs.iter().find(|c| c.seq > last_seq))
+                .map(|c| (c.no, c.meta.agent.clone()));
+            if child.is_some() || said.is_some() {
+                let (what, by) = match (child, &said) {
+                    (Some(c), _) => (
+                        format!("{} sits under it now", display(c)),
+                        view.items[&c].created.agent.clone(),
+                    ),
+                    (None, Some((no, agent))) => {
+                        (format!("cm-{no} was added on it"), agent.clone())
+                    }
+                    (None, None) => unreachable!(),
+                };
+                moved.problems.push(
+                    Problem::new(
+                        &moved.path,
+                        "conflict",
+                        format!(
+                            "{name} changed after rc-{rc} made it: {what} (by {by}); undo would void it, so nothing was undone"
+                        ),
+                    )
+                    .fix(format!("read {name} again and void or move what depends on it by hand")),
+                );
+                moved.conflicts.push(Conflict {
+                    id: *id,
+                    path: moved.path.clone(),
+                    expected: j.touched.get(id).copied().unwrap_or(it.version),
+                    current: it.version,
+                    changed_by: json!({"agent": by}),
+                    changed: vec![if child.is_some() {
+                        "/children".into()
+                    } else {
+                        "/comments".into()
+                    }],
+                    wanted: vec!["/voided".into()],
+                    overlap: vec![],
+                });
+                continue;
+            }
             match it.history.iter().rev().find(|h| h.seq > last_seq) {
                 Some(h) => {
                     let ptr = h.ev.changed().first().cloned().unwrap_or_default();

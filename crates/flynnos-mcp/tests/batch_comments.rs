@@ -123,3 +123,32 @@ fn an_inline_update_takes_a_comment_in_one_call() {
     assert_eq!(sc["error"]["problems"][0]["path"], "/ops/1/id", "{sc}");
     assert_eq!(work(&a, &id)["comments"]["count"], 2);
 }
+
+/// FT-779: a comment on an item the same plan voids is refused where it
+/// sits, naming the op that voids it.
+#[test]
+fn a_comment_on_an_item_voided_in_the_same_plan_is_refused() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    let id = item(&a, "k-bc-0779");
+    let v = v_of(&a, &id);
+    let (sc, err) = a.call(
+        "plan",
+        json!({"ops":[
+            {"op":"void","id":id,"expected_version":v},
+            {"op":"comment","id":id,"body":"gone now"}]}),
+    );
+    assert!(err, "{sc}");
+    assert_eq!(sc["error"]["code"], "illegal_state", "{sc}");
+    let p = &sc["error"]["problems"][0];
+    assert_eq!(p["path"], "/ops/1", "{sc}");
+    assert!(
+        p["message"].as_str().unwrap().contains("voided by /ops/0"),
+        "{sc}"
+    );
+    // the void alone still plans
+    a.ok(
+        "plan",
+        json!({"ops":[{"op":"void","id":id,"expected_version":v}]}),
+    );
+}

@@ -866,6 +866,7 @@ where
             crate::undo::remap_planned(&mut planned, m, &undos);
         }
         self.judge_plan(who, &mut planned, &reasons)?;
+        voided_comments(&planned, &comments, &comment_paths)?;
         comment_preview(&mut planned, &comments, &comment_paths);
         // a `new_tag` warning asks for a reason: an op that gave one has answered it
         planned.warnings.retain(|w| {
@@ -1945,6 +1946,46 @@ fn comment_failure_at(mut f: Failure, at: &[String]) -> Failure {
 }
 
 /// One preview row per comment that rides in the plan.
+/// FT-779: a comment on an item the same plan voids would sit on a hidden
+/// item; it is refused where it sits, naming the op that voids it.
+fn voided_comments(p: &Planned, comments: &[(u64, String)], at: &[String]) -> Result<(), Refused> {
+    let mut problems = Vec::new();
+    for ((id, _), a) in comments.iter().zip(at) {
+        let Some(k) = p
+            .effects
+            .iter()
+            .position(|e| matches!(e, flynnos_items::plan::Effect::Void { id: v } if v == id))
+        else {
+            continue;
+        };
+        let by = p
+            .effect_op
+            .get(k)
+            .and_then(|o| p.ops.get(*o))
+            .map_or_else(|| "this plan".to_owned(), |o| o.src.clone());
+        let name = flynnos_items::ids::display(*id);
+        problems.push(
+            Problem::new(
+                a.clone(),
+                "illegal_state",
+                format!("{name} is voided by {by} in this plan; a comment on it would sit on a hidden item"),
+            )
+            .fix(format!(
+                "drop the comment, or comment on {name} in its own call before the void"
+            )),
+        );
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(Refused {
+            problems,
+            lead: Some("illegal_state"),
+            ..Default::default()
+        })
+    }
+}
+
 fn comment_preview(p: &mut Planned, comments: &[(u64, String)], at: &[String]) {
     if !comments.is_empty() {
         *p.counts.entry("comment").or_default() += comments.len();

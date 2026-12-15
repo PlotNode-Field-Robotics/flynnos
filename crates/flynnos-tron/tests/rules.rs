@@ -487,7 +487,9 @@ fn an_old_violation_does_not_block_an_unrelated_edit() {
         .unwrap_err();
     assert!(
         r.problems[0].rule.as_deref() == Some("TK-002")
-            && r.problems[0].message.starts_with("FT-3"),
+            && r.problems[0]
+                .message
+                .starts_with("the new task at /ops/0: "),
         "{r:?}"
     );
     let fp = t.rules().fingerprint();

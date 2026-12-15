@@ -1242,11 +1242,18 @@ impl<'a> Parser<'a> {
         if has_w && ["void", "close", "reopen"].contains(&name) {
             let mut key = base.clone();
             key.remove("reason");
-            let done = self
-                .bulk_done
-                .entry(Value::Object(key).to_string())
-                .or_default();
+            let key = Value::Object(key).to_string();
+            let done = self.bulk_done.entry(key.clone()).or_default();
             picked.retain(|(id, ..)| done.insert(*id));
+            // a reopen undoes an earlier close (and a close an earlier
+            // reopen): a repeat of the other op is new work again (FT-769)
+            for (k, ids) in self.bulk_done.iter_mut() {
+                if *k != key {
+                    for (id, ..) in &picked {
+                        ids.remove(id);
+                    }
+                }
+            }
         }
         let bound = bound_w.map(|(w, hits)| {
             std::sync::Arc::new(Bound {
@@ -2262,6 +2269,96 @@ impl<'a> Parser<'a> {
 }
 
 /// Replace `{i}`, `{value}`, `{prev}` in every string of `v`.
+/// The names a for_each template may use in braces.
+const PLACEHOLDERS: [&str; 3] = ["i", "value", "prev"];
+
+/// Every `{name}` in the template's strings that is not a placeholder, with
+/// the pointer of the string it sits in. A name is a letter or `_` and then
+/// letters, digits or `_`, so JSON or other braces in a text stay allowed.
+fn unknown_placeholders(v: &Value, path: &str, out: &mut Vec<(String, String)>) {
+    match v {
+        Value::String(s) => {
+            let mut rest = s.as_str();
+            while let Some(a) = rest.find('{') {
+                rest = &rest[a + 1..];
+                let Some(b) = rest.find('}') else { break };
+                let name = &rest[..b];
+                let ident = name
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+                if ident && !PLACEHOLDERS.contains(&name) {
+                    out.push((path.to_owned(), name.to_owned()));
+                }
+            }
+        }
+        Value::Array(a) => {
+            for (k, x) in a.iter().enumerate() {
+                unknown_placeholders(x, &format!("{path}/{k}"), out);
+            }
+        }
+        Value::Object(m) => {
+            for (k, x) in m {
+                let k2 = k.replace('~', "~0").replace('/', "~1");
+                unknown_placeholders(x, &format!("{path}/{k2}"), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A likely misspelling of `want`: the same letters in another order, one
+/// letter more, less or different, or a common synonym.
+fn near(got: &str, want: &str) -> bool {
+    let g = got.to_ascii_lowercase();
+    if g == want {
+        return true;
+    }
+    if matches!(
+        (g.as_str(), want),
+        ("index" | "n" | "num" | "idx" | "count", "i")
+            | ("val" | "v" | "item" | "name", "value")
+            | ("previous" | "last", "prev")
+    ) {
+        return true;
+    }
+    let (a, b): (Vec<char>, Vec<char>) = (g.chars().collect(), want.chars().collect());
+    let mut sa = a.clone();
+    let mut sb = b.clone();
+    sa.sort_unstable();
+    sb.sort_unstable();
+    if sa == sb {
+        return true;
+    }
+    // edit distance of at most one
+    let (s, l) = if a.len() <= b.len() {
+        (&a, &b)
+    } else {
+        (&b, &a)
+    };
+    if l.len() - s.len() > 1 {
+        return false;
+    }
+    let (mut x, mut y, mut edits) = (0, 0, 0);
+    while x < s.len() && y < l.len() {
+        if s[x] == l[y] {
+            x += 1;
+            y += 1;
+            continue;
+        }
+        edits += 1;
+        if edits > 1 {
+            return false;
+        }
+        if s.len() == l.len() {
+            x += 1;
+        }
+        y += 1;
+    }
+    edits + (l.len() - y) + (s.len() - x) <= 1 && want.len() > 1
+}
+
 fn subst(v: &Value, i: usize, value: &str, prev: &str) -> Value {
     match v {
         Value::String(s) => Value::String(
@@ -2393,6 +2490,26 @@ pub fn parse_ops_partial(
             }
             if tmpl.get("op").and_then(Value::as_str) == Some("for_each") {
                 p.bad(&format!("{path}/template"), "templates do not nest");
+                continue;
+            }
+            // FT-617: a misspelt placeholder would stay as literal text in
+            // every copy; refuse it where it sits
+            let mut unknown = Vec::new();
+            unknown_placeholders(tmpl, &format!("{path}/template"), &mut unknown);
+            if !unknown.is_empty() {
+                for (at, name) in unknown {
+                    let mut pr = Problem::new(
+                        at,
+                        "invalid_argument",
+                        format!(
+                            "unknown placeholder {{{name}}}; the placeholders are {{i}}, {{value}} and {{prev}}"
+                        ),
+                    );
+                    if let Some(m) = PLACEHOLDERS.iter().find(|m| near(&name, m)) {
+                        pr = pr.fix(format!("did you mean {{{m}}}?"));
+                    }
+                    p.problems.push(pr);
+                }
                 continue;
             }
             let mut prev = String::new();
@@ -2652,6 +2769,8 @@ struct Sim<'a> {
     owner: bool,
     /// new items (`Tgt::New` indexes) this batch has closed
     new_closed: BTreeSet<usize>,
+    /// items this batch closed, with the status each had just before
+    closed_from: BTreeMap<u64, Option<String>>,
 }
 
 /// An item created earlier in the batch (not in the view yet).
@@ -2797,7 +2916,8 @@ impl<'a> Sim<'a> {
                         format!("handle {h} is not defined in this batch")
                     } else {
                         format!(
-                            "handle {h} is not defined before this operation; define it with \"as\" in an earlier create"
+                            "handle {h} is not defined before this operation; define it with \"as\" in an earlier create{}",
+                            self.handles_so_far()
                         )
                     };
                     self.err(path, "invalid_argument", msg);
@@ -2805,6 +2925,26 @@ impl<'a> Sim<'a> {
                 }
             },
         }
+    }
+
+    /// The handles defined so far, for a "not defined" message (FT-616):
+    /// a for_each `$t{i}` makes `$t1`, `$t2`, ... as `{i}` counts from 1.
+    fn handles_so_far(&self) -> String {
+        if self.handles.is_empty() {
+            return String::new();
+        }
+        let mut names: Vec<&str> = self.handles.keys().map(String::as_str).collect();
+        let more = names.len().saturating_sub(10);
+        names.truncate(10);
+        format!(
+            "; defined so far: {}{} (a for_each {{i}} counts from 1)",
+            names.join(", "),
+            if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            }
+        )
     }
 
     fn kind_of(&self, t: Tgt) -> String {
@@ -3087,6 +3227,36 @@ impl<'a> Sim<'a> {
             self.r.lead = Some("conflict");
             return false;
         }
+        // FT-622: a version the item never reached is the caller's mistake
+        // (a typo, or a claim generation sent as the version), not another
+        // writer: no conflict, no changed_by, no re-plan that hides it
+        if expected > it.version {
+            let gen_hint = if self.view.item_gen.get(&id) == Some(&expected) {
+                format!(
+                    "; v:{expected} is its claim generation, not its version (claim generations are under data.generations)"
+                )
+            } else {
+                String::new()
+            };
+            self.r.problems.push(
+                Problem::new(
+                    format!("{path}/expected_version"),
+                    "invalid_argument",
+                    format!(
+                        "{} is at v:{} but you sent v:{expected}, a version it has not reached{gen_hint}; nothing was written",
+                        self.id_s(id),
+                        it.version
+                    ),
+                )
+                .fix(format!(
+                    "read {} again (get) and send expected_version v:{}",
+                    self.id_s(id),
+                    it.version
+                ))
+                .extra(json!({"have": it.version, "expected": expected})),
+            );
+            return false;
+        }
         let newer: Vec<_> = it
             .history
             .iter()
@@ -3101,8 +3271,8 @@ impl<'a> Sim<'a> {
         }
         changed.sort();
         changed.dedup();
-        // a version from the future, or one we cannot see the changes since
-        let readable = expected < it.version && !newer.is_empty();
+        // one we cannot see the changes since
+        let readable = !newer.is_empty();
         if !self.strict && readable && !overlaps(&changed, &wanted) {
             self.reads.insert(id, it.version);
             if inherited {
@@ -3121,27 +3291,19 @@ impl<'a> Sim<'a> {
         let mut changed_by = json!({
             "agent": last.agent, "session": last.session, "t": last.t, "receipt": format!("rc-{}", last.rc)
         });
-        // a range only when the item is ahead of the version sent; a version
-        // from the future has no changes since (never a backwards range)
-        if expected < it.version {
-            changed_by["versions"] = json!(if expected + 1 == it.version {
-                format!("v:{}", it.version)
-            } else {
-                format!("v:{}..v:{}", expected + 1, it.version)
-            });
-        }
+        // the item is ahead of the version sent (a version from the future
+        // was refused above): the range of changes since
+        changed_by["versions"] = json!(if expected + 1 == it.version {
+            format!("v:{}", it.version)
+        } else {
+            format!("v:{}..v:{}", expected + 1, it.version)
+        });
         let overlap = self.overlap_of(it, &newer, &changed, &wanted);
         let both: Vec<String> = overlap
             .iter()
             .filter_map(|o| o["field"].as_str().map(str::to_owned))
             .collect();
-        let msg = if expected > it.version {
-            format!(
-                "{} is at v:{} but you sent v:{expected}, a version it has not reached; nothing was written",
-                self.id_s(id),
-                it.version
-            )
-        } else if both.is_empty() || self.strict {
+        let msg = if both.is_empty() || self.strict {
             format!(
                 "{} is at v:{} but you sent v:{expected}; it changed since you read it (by {}); nothing was written",
                 self.id_s(id),
@@ -3830,7 +3992,8 @@ impl<'a> Sim<'a> {
                 format!("{path}/id"),
                 "invalid_argument",
                 format!(
-                    "handle {handle} is not defined before this operation; define it with \"as\" in an earlier create"
+                    "handle {handle} is not defined before this operation; define it with \"as\" in an earlier create{}",
+                    self.handles_so_far()
                 ),
             );
             return;
@@ -5392,6 +5555,15 @@ impl<'a> Sim<'a> {
                 }
             }
         }
+        // the status it had just before this close, for a reopen later in
+        // the plan (FT-769): a status set earlier in the plan counts
+        let had = self
+            .cur
+            .get(&id)
+            .and_then(|c| c.fields.get("status"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        self.closed_from.insert(id, had);
         if let Some((_, st)) = &status_set {
             let ks = self
                 .cur
@@ -5524,6 +5696,9 @@ impl<'a> Sim<'a> {
     /// change written with the close (none when the close kept the status).
     fn status_before_close(&self, id: u64) -> Option<String> {
         use crate::model::Event;
+        if let Some(had) = self.closed_from.get(&id) {
+            return had.clone();
+        }
         let it = self.view.items.get(&id)?;
         let status = |m: &FieldMap| m.get("status").and_then(Value::as_str).map(str::to_owned);
         if it.closed.is_none() {
@@ -6272,6 +6447,7 @@ fn plan_inner(
         replanned: Vec::new(),
         owner,
         new_closed: BTreeSet::new(),
+        closed_from: BTreeMap::new(),
     };
     s.run(&ops);
     if !s.r.problems.is_empty() {
@@ -6636,6 +6812,45 @@ mod tests {
         assert_eq!(p.effects.len(), 3);
         assert_eq!(p.handles.len(), 3);
         assert!(p.reads.is_empty());
+    }
+
+    #[test]
+    fn an_undefined_handle_lists_the_ones_defined_so_far() {
+        // FT-616: {i} counts from 1, so $t0 is not one of them
+        let s = TestSchema::default();
+        let v = ItemsProjection::empty();
+        let e = plan(&s, &v, 0, &actor(), None, &json!([
+            {"op":"for_each","values":["a","b"],"template":{"op":"create","kind":"epic","as":"$t{i}","fields":{"title":"Do {value}"}}},
+            {"op":"create","kind":"task","parent":"$t0","fields":{"title":"x"}}
+        ]))
+        .unwrap_err();
+        let p = e
+            .problems
+            .iter()
+            .find(|p| p.path == "/ops/1/parent")
+            .unwrap();
+        assert!(
+            p.message.contains("defined so far: $t1, $t2"),
+            "{}",
+            p.message
+        );
+        assert!(p.message.contains("counts from 1"), "{}", p.message);
+    }
+
+    #[test]
+    fn a_misspelt_placeholder_is_refused_where_it_sits() {
+        // FT-617
+        let s = TestSchema::default();
+        let e = parse_ops(&s, &json!([
+            {"op":"for_each","values":["a","b"],"template":{"op":"create","kind":"task","fields":{"title":"fe {valeu} {index}","description":"JSON {\"a\":1} and {} stay"}}}
+        ]))
+        .unwrap_err();
+        assert_eq!(e.len(), 2, "{e:?}");
+        assert!(e.iter().all(|p| p.path == "/ops/0/template/fields/title"));
+        assert!(e[0].message.contains("{valeu}") && e[0].message.contains("{prev}"));
+        assert_eq!(e[0].fix.as_deref(), Some("did you mean {value}?"));
+        assert_eq!(e[1].fix.as_deref(), Some("did you mean {i}?"));
+        assert!(near("vlaue", "value") && near("prv", "prev") && !near("x", "i"));
     }
 
     #[test]
