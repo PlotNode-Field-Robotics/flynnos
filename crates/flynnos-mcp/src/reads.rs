@@ -39,6 +39,8 @@ const FIND_HINT: &str =
     "send cut or skipped queries again alone (cut ones with next_cursor), or raise max_bytes";
 const FIND_HINT_ONE: &str =
     "raise max_bytes, select fewer fields, lower limit, or go on with next_cursor";
+/// [`FIND_HINT_ONE`] for a cut query with no next page (FT-778).
+const FIND_HINT_ONE_LAST: &str = "raise max_bytes, select fewer fields or lower limit";
 /// How much of a comment's body the whole feed (`history` with `since` or
 /// nothing) shows; `history {id}` shows it in full (FT-580).
 const FEED_COMMENT_CHARS: usize = 300;
@@ -140,7 +142,7 @@ const WORK_CHILDREN: usize = 20;
 
 /// Cap an item's children in the work view at [`WORK_CHILDREN`], open
 /// ones first, with the total and the find that lists them all (FT-630).
-fn cap_children(j: &mut Value, id: &str) {
+fn cap_children(j: &mut Value, id: &str, kinds: &[&str]) {
     let Some(kids) = j["children"].as_array_mut() else {
         return;
     };
@@ -153,7 +155,9 @@ fn cap_children(j: &mut Value, id: &str) {
     kids.truncate(WORK_CHILDREN);
     j["children_total"] = json!(total);
     j["children_more"] = json!({"tool": "find",
-        "arguments": {"queries": [{"filter": {"parent": id}, "state": "any"}]},
+        // the children's kinds, so a child of a kind find leaves out by
+        // default is listed too (FT-778)
+        "arguments": {"queries": [{"filter": {"parent": id}, "state": "any", "kinds": kinds}]},
         "why": format!("the work view lists {WORK_CHILDREN} of {total} children, open first")});
 }
 
@@ -215,6 +219,7 @@ fn fit_item(j: &mut Value, room: usize) -> bool {
             break;
         };
         let excess = (size + NOTE).saturating_sub(room);
+        let j_total = j["children_total"].as_u64();
         let mut node = &mut *j;
         for s in &path {
             node = &mut node[*s];
@@ -230,6 +235,12 @@ fn fit_item(j: &mut Value, room: usize) -> bool {
             {
                 excess -= (size_of(&x) + 1) as isize;
             }
+            // the children list was capped before: its total is the real
+            // count, as children_total says (FT-778)
+            let total = match (path.is_empty() && name == "children", j_total) {
+                (true, Some(t)) => t,
+                _ => total as u64,
+            };
             json!({"shown": list.len(), "total": total})
         } else {
             let Some(t) = node[&name].as_str() else {
@@ -337,6 +348,7 @@ where
     /// kind when no kind is given. Used for the "keys:" hint of an error.
     fn scoped_filter_keys(&self, kinds: Option<&[String]>) -> Vec<String> {
         let mut k: Vec<String> = PSEUDO.iter().map(|s| (*s).to_owned()).collect();
+        k.extend(LINK_KEYS.iter().map(|s| (*s).to_owned()));
         k.extend(self.store.schema().computed_fields());
         let schema = self.store.schema();
         for kind in schema.kinds() {
@@ -353,7 +365,6 @@ where
                 }
             }
         }
-        k.extend(LINK_KEYS.iter().map(|s| (*s).to_owned()));
         k
     }
 
@@ -415,6 +426,7 @@ where
 
     fn known_filter_keys(&self) -> Vec<String> {
         let mut k: Vec<String> = PSEUDO.iter().map(|s| (*s).to_owned()).collect();
+        k.extend(LINK_KEYS.iter().map(|s| (*s).to_owned()));
         k.extend(self.store.schema().computed_fields());
         for kind in self.store.schema().kinds() {
             for f in &kind.fields {
@@ -431,7 +443,6 @@ where
     pub(crate) fn find(&self, args: &Value) -> CallToolResult {
         self.find_many(args)
     }
-        k.extend(LINK_KEYS.iter().map(|s| (*s).to_owned()));
 
     /// Many queries in one call and one byte budget. The budget is shared:
     /// each query gets an equal share of what is left, so a small query
@@ -561,7 +572,12 @@ where
         if any_cut {
             o["truncated"] = json!(true);
             // one query cannot be sent again alone: say what helps (FT-575)
-            let hint = if n == 1 { FIND_HINT_ONE } else { FIND_HINT };
+            // ... and never points at a next_cursor there is not (FT-778)
+            let hint = match results.first() {
+                _ if n > 1 => FIND_HINT,
+                Some(r) if r.get("next_cursor").is_some() => FIND_HINT_ONE,
+                _ => FIND_HINT_ONE_LAST,
+            };
             o["narrow"] = json!({"argument": "max_bytes", "hint": hint});
         }
         if cost {
@@ -669,6 +685,9 @@ where
         }
         let known = self.known_filter_keys();
         let scoped = self.scoped_filter_keys(kinds.as_deref());
+        let link_table = self.store.schema().link_table();
+        let link_types = link_table.names();
+        let mut links: Vec<LinkWant> = Vec::new();
         for k in filter.keys() {
             if self.is_sensitive_name(k) {
                 return Err(FindErr::new(
@@ -679,6 +698,13 @@ where
                         "filter on a field that is not sensitive",
                     )],
                 ));
+            }
+            if LINK_KEYS.contains(&k.as_str()) {
+                match LinkWant::parse(k, &filter[k], &link_types) {
+                    Ok(l) => links.push(l),
+                    Err(m) => errs.push(aerr(&format!("/filter/{k}"), m)),
+                }
+                continue;
             }
             if !known.contains(k) {
                 // a link type is a link filter (FT-646); a near name is
@@ -697,10 +723,12 @@ where
         }
         if errs.is_empty() {
             // a value that cannot match its field's type is refused (FT-645)
+            let fields: Map<String, Value> = filter
+                .iter()
+                .filter(|(k, _)| !LINK_KEYS.contains(&k.as_str()))
+                .map(|(k, w)| (k.clone(), w.clone()))
+                .collect();
             for p in flynnos_items::query::check_values(
-        let link_table = self.store.schema().link_table();
-        let link_types = link_table.names();
-        let mut links: Vec<LinkWant> = Vec::new();
                 &**self.store.schema(),
                 kinds.as_deref(),
                 &fields,
@@ -711,13 +739,6 @@ where
                     None => p.message.clone(),
                 };
                 errs.push(aerr(&p.path, msg));
-            }
-            if LINK_KEYS.contains(&k.as_str()) {
-                match LinkWant::parse(k, &filter[k], &link_types) {
-                    Ok(l) => links.push(l),
-                    Err(m) => errs.push(aerr(&format!("/filter/{k}"), m)),
-                }
-                continue;
             }
         }
         // a cursor holds the sort key of the last row sent, so a write
@@ -736,11 +757,6 @@ where
                     return Err(FindErr::new(
                         "cursor_invalid",
                         "this cursor is from a different query or is not a cursor".into(),
-            let fields: Map<String, Value> = filter
-                .iter()
-                .filter(|(k, _)| !LINK_KEYS.contains(&k.as_str()))
-                .map(|(k, w)| (k.clone(), w.clone()))
-                .collect();
                         vec![aerr(
                             "/cursor",
                             "pass next_cursor unchanged, with the same other arguments",
@@ -797,6 +813,9 @@ where
                     Map::new()
                 };
                 for (k, w) in &filter {
+                    if LINK_KEYS.contains(&k.as_str()) {
+                        continue;
+                    }
                     // a name one plugin computes may be a stored field of
                     // another kind (a stage's waiting_on, a ticket's): FT-560
                     let have = if PSEUDO.contains(&k.as_str()) {
@@ -826,9 +845,6 @@ where
                             }),
                             _ => {}
                         }
-                    if LINK_KEYS.contains(&k.as_str()) {
-                        continue;
-                    }
                     }
                     ok = text.iter().all(|t| hay.contains(t));
                 }
@@ -1191,7 +1207,18 @@ where
                             j["prov"] = json!(self.item_prov(v, it));
                             let label = id_str(self, v, *id);
                             if view == "work" {
-                                cap_children(&mut j, &label);
+                                // the kinds its children are, so the find
+                                // that lists them misses none (FT-778)
+                                let kinds: std::collections::BTreeSet<&str> = v
+                                    .children
+                                    .get(&it.id)
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(|c| v.items.get(c))
+                                    .filter(|c| !c.voided)
+                                    .map(|c| c.kind.as_str())
+                                    .collect();
+                                cap_children(&mut j, &label, &kinds.into_iter().collect::<Vec<_>>());
                             }
                             // computed names asked for by fields come back in
                             // the summary view too, as in work (FT-590)
@@ -1746,6 +1773,24 @@ fn time_ms(
             }
         }
         Some(t) => {
+            // an offset (`Z`, `-07:00`) as find rows and t_local give it
+            // (FT-605); without one the time is the home zone's
+            let (t, off) = match t.find(['Z', 'z', '+', '-']) {
+                Some(i) => (&t[..i], Some(&t[i..])),
+                None => (t, None),
+            };
+            let off_min = match off {
+                None => None,
+                Some("Z" | "z") => Some(0),
+                Some(o) => {
+                    let sign = if o.starts_with('-') { -1 } else { 1 };
+                    let (oh, om) = o[1..].split_once(':').unwrap_or((&o[1..], "0"));
+                    match (num(oh), num(om)) {
+                        (Some(h), Some(mi)) if h <= 18 && mi <= 59 => Some(sign * (h * 60 + mi)),
+                        _ => return Err(bad()),
+                    }
+                }
+            };
             let mut tp = t.split(':');
             let (Some(h), Some(mi)) = (tp.next().and_then(num), tp.next().and_then(num)) else {
                 return Err(bad());
@@ -1795,24 +1840,6 @@ fn norm_time(key: &str, f: &Value, zone: &flynnos_platform::HomeZone) -> Result<
         Ok(json!([
             time_ms(key, w, zone, false)?,
             time_ms(key, w, zone, true)?
-            // an offset (`Z`, `-07:00`) as find rows and t_local give it
-            // (FT-605); without one the time is the home zone's
-            let (t, off) = match t.find(['Z', 'z', '+', '-']) {
-                Some(i) => (&t[..i], Some(&t[i..])),
-                None => (t, None),
-            };
-            let off_min = match off {
-                None => None,
-                Some("Z" | "z") => Some(0),
-                Some(o) => {
-                    let sign = if o.starts_with('-') { -1 } else { 1 };
-                    let (oh, om) = o[1..].split_once(':').unwrap_or((&o[1..], "0"));
-                    match (num(oh), num(om)) {
-                        (Some(h), Some(mi)) if h <= 18 && mi <= 59 => Some(sign * (h * 60 + mi)),
-                        _ => return Err(bad()),
-                    }
-                }
-            };
         ]))
     };
     let Some(ops) = f.as_object() else {
