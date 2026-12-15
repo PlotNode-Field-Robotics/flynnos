@@ -6,8 +6,9 @@
 //! same `find` would show.
 
 use crate::model::{ItemState, View};
-use crate::schema::{Problem, Schema};
+use crate::schema::{FieldType, Problem, Schema};
 use serde_json::{Map, Value, json};
+use std::cmp::Ordering;
 
 /// Fields every item has besides its own: usable in a filter.
 pub const PSEUDO: [&str; 7] = [
@@ -266,7 +267,8 @@ impl Where {
             } else {
                 it.fields.get(k).cloned()
             };
-            if !cond(have.as_ref(), w) {
+            let rank = schema.and_then(|s| rank_of(s, &it.kind, k));
+            if !cond(have.as_ref(), w, rank) {
                 return false;
             }
         }
@@ -314,27 +316,80 @@ impl Where {
     }
 }
 
-fn cond(have: Option<&Value>, want: &Value) -> bool {
-    use std::cmp::Ordering::*;
-    let cmp = |a: &Value, b: &Value| -> Option<std::cmp::Ordering> {
-        match (a, b) {
-            (Value::Number(x), Value::Number(y)) => x.as_f64()?.partial_cmp(&y.as_f64()?),
-            (Value::String(x), Value::String(y)) => Some(x.cmp(y)),
-            _ => None,
-        }
+fn cond(have: Option<&Value>, want: &Value, rank: Option<&[String]>) -> bool {
+    let Some(ops) = want.as_object() else {
+        return value_eq(have, want);
     };
-    let eq = |h: Option<&Value>, w: &Value| match h {
+    ops.iter()
+        .all(|(op, w)| op_holds(op, have, w, rank).unwrap_or(false))
+}
+
+/// The prefix and number parts of an item id (`FT-12`, `F-051.4`), so ids
+/// compare by number within one prefix (FT-569).
+fn id_parts(s: &str) -> Option<(&str, Vec<u64>)> {
+    let (p, n) = s.split_once('-')?;
+    if p.is_empty() || !p.bytes().all(|b| b.is_ascii_uppercase()) {
+        return None;
+    }
+    let nums: Option<Vec<u64>> = n
+        .split('.')
+        .map(|x| {
+            if x.is_empty() || !x.bytes().all(|b| b.is_ascii_digit()) {
+                None
+            } else {
+                x.parse().ok()
+            }
+        })
+        .collect();
+    Some((p, nums?))
+}
+
+/// The order of two filter values: numbers by value, a closed list's values
+/// (`rank`, e.g. priority none < low < normal < high < urgent) by their place
+/// in it, item ids by number within one prefix, other text as text (FT-569).
+pub fn compare(a: &Value, b: &Value, rank: Option<&[String]>) -> Option<Ordering> {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => x.as_f64()?.partial_cmp(&y.as_f64()?),
+        (Value::String(x), Value::String(y)) => {
+            if let Some(r) = rank {
+                let at = |s: &str| r.iter().position(|v| v == s);
+                if let (Some(i), Some(j)) = (at(x), at(y)) {
+                    return Some(i.cmp(&j));
+                }
+            }
+            match (id_parts(x), id_parts(y)) {
+                (Some((p, n)), Some((q, m))) if p == q => Some(n.cmp(&m)),
+                _ => Some(x.cmp(y)),
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Equality as a filter means it: a list field equals a value it holds; a
+/// missing field equals null.
+pub fn value_eq(have: Option<&Value>, w: &Value) -> bool {
+    match have {
         Some(Value::Array(a)) => a.contains(w),
         Some(x) => x == w,
         None => w.is_null(),
-    };
-    let Some(ops) = want.as_object() else {
-        return eq(have, want);
-    };
-    ops.iter().all(|(op, w)| match op.as_str() {
-        "eq" => eq(have, w),
-        "ne" => !eq(have, w),
-        "in" => w.as_array().is_some_and(|l| l.iter().any(|x| eq(have, x))),
+    }
+}
+
+/// Does one operator hold? `None` for an operator the language has not.
+pub fn op_holds(
+    op: &str,
+    have: Option<&Value>,
+    w: &Value,
+    rank: Option<&[String]>,
+) -> Option<bool> {
+    use Ordering::*;
+    Some(match op {
+        "eq" => value_eq(have, w),
+        "ne" => !value_eq(have, w),
+        "in" => w
+            .as_array()
+            .is_some_and(|l| l.iter().any(|x| value_eq(have, x))),
         "exists" => have.is_some_and(|x| !x.is_null()) == w.as_bool().unwrap_or(true),
         "contains" => match (have, w) {
             (Some(Value::String(h)), Value::String(x)) => {
@@ -343,8 +398,8 @@ fn cond(have: Option<&Value>, want: &Value) -> bool {
             (Some(Value::Array(a)), x) => a.contains(x),
             _ => false,
         },
-        "lt" | "lte" | "gt" | "gte" => match have.and_then(|h| cmp(h, w)) {
-            Some(o) => match op.as_str() {
+        "lt" | "lte" | "gt" | "gte" => match have.and_then(|h| compare(h, w, rank)) {
+            Some(o) => match op {
                 "lt" => o == Less,
                 "lte" => o != Greater,
                 "gt" => o == Greater,
@@ -352,6 +407,19 @@ fn cond(have: Option<&Value>, want: &Value) -> bool {
             },
             None => false,
         },
-        _ => false,
+        _ => return None,
     })
+}
+
+/// The values of a closed list field (an enum) of `kind`, in their order.
+pub fn rank_of<'a>(schema: &'a dyn Schema, kind: &str, field: &str) -> Option<&'a [String]> {
+    let f = schema.kind(kind)?.field(field)?;
+    let mut t = &f.ty;
+    while let FieldType::Sensitive(inner) = t {
+        t = inner;
+    }
+    match t {
+        FieldType::Enum(v) => Some(v.as_slice()),
+        _ => None,
+    }
 }

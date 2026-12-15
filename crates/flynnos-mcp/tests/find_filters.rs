@@ -1,0 +1,123 @@
+//! The find filter and paging batch (MCP friction batch 1): FT-569, FT-570,
+//! FT-645, FT-560, FT-572, FT-576, FT-620, FT-604. Through the MCP surface
+//! with the default plugins. Synthetic data only.
+
+use disc_store_file::MemStore;
+use flynnos_items::model::Actor;
+use flynnos_items::store::{CounterRng, ManualClock};
+use flynnos_mcp::{Config, Core, Ident};
+use flynnos_platform::HomeZone;
+use flynnos_tron::{Tron, TronConfig};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+/// 2026-12-05, mid-morning or later in any US zone.
+const T0: i64 = 1_796_472_000_000;
+
+fn core() -> (Core<MemStore>, Arc<ManualClock>) {
+    let zone = HomeZone::default();
+    let plugins = flynnos_mcp::default_plugins(&zone).unwrap();
+    let clock = Arc::new(ManualClock::new(T0));
+    let tron = Tron::boot(
+        MemStore::new(),
+        plugins,
+        TronConfig::default(),
+        clock.clone(),
+        Arc::new(CounterRng::default()),
+    )
+    .unwrap();
+    let c = Core::new(
+        Arc::new(tron),
+        Config {
+            read_only: false,
+            human: false,
+            default_actor: None,
+            time_zone: zone,
+        },
+    );
+    (c, clock)
+}
+
+fn who() -> Ident {
+    Ident {
+        actor: Some(Actor {
+            agent: "claude".into(),
+            session: "s1".into(),
+        }),
+        door: flynnos_sextant::Door::Local,
+        scopes: None,
+    }
+}
+
+fn ok(c: &Core<MemStore>, name: &str, args: Value) -> Value {
+    let r = c.call(name, args.as_object().cloned(), &who());
+    let sc = r.structured_content.clone().unwrap_or(Value::Null);
+    assert!(!r.is_error.unwrap_or(false), "{name} {args} failed: {sc}");
+    sc
+}
+
+/// One query's result (it may hold `error`).
+fn query(c: &Core<MemStore>, q: Value) -> Value {
+    ok(c, "find", json!({"queries": [q]}))["results"][0].clone()
+}
+
+fn find(c: &Core<MemStore>, q: Value) -> Value {
+    let one = query(c, q.clone());
+    assert!(one.get("error").is_none(), "{q}: {one}");
+    one
+}
+
+fn ids(r: &Value) -> Vec<String> {
+    r["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn plan_apply(c: &Core<MemStore>, ops: Value, key: &str) -> Value {
+    let p = ok(c, "plan", json!({"ops": ops}));
+    ok(
+        c,
+        "apply",
+        json!({"plan_id": p["plan_id"], "idempotency_key": key}),
+    )
+}
+
+fn task(subject: &str, extra: Value) -> Value {
+    let mut f = json!({"subject": subject, "status": "todo"});
+    for (k, v) in extra.as_object().unwrap() {
+        f[k] = v.clone();
+    }
+    json!({"op": "create", "kind": "task", "fields": f})
+}
+
+/// FT-569: ids compare by number within a prefix, priority by its rank.
+#[test]
+fn lt_and_gt_order_ids_by_number_and_priority_by_rank() {
+    let (c, _) = core();
+    let p = ["none", "low", "normal", "high", "urgent"];
+    let ops: Vec<Value> = (0..12)
+        .map(|i| task(&format!("t{i}"), json!({"priority": p[i % 5]})))
+        .collect();
+    plan_apply(&c, json!(ops), "k-ft569-0001");
+    let r = find(
+        &c,
+        json!({"filter": {"id": {"gt": "FT-9"}}, "state": "any"}),
+    );
+    assert_eq!(ids(&r), ["FT-10", "FT-11", "FT-12"], "{r}");
+    let r = find(&c, json!({"filter": {"id": {"lte": "FT-2"}}}));
+    assert_eq!(ids(&r), ["FT-1", "FT-2"], "{r}");
+    // high (i 3, 8) and urgent (i 4, 9)
+    let r = find(
+        &c,
+        json!({"filter": {"priority": {"gte": "high"}}, "fields": ["priority"]}),
+    );
+    assert_eq!(ids(&r), ["FT-4", "FT-5", "FT-9", "FT-10"], "{r}");
+    let r = find(
+        &c,
+        json!({"filter": {"priority": {"lt": "normal"}}, "count_only": true}),
+    );
+    assert_eq!(r["counts"]["total"], json!(6), "{r}");
+}

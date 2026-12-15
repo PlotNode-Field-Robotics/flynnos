@@ -105,58 +105,33 @@ where
         }
     }
 
-    fn cond(have: Option<&Value>, want: &Value, path: &str, errs: &mut Vec<ArgError>) -> bool {
-        use std::cmp::Ordering::*;
-        let cmp = |a: &Value, b: &Value| -> Option<std::cmp::Ordering> {
-            match (a, b) {
-                (Value::Number(x), Value::Number(y)) => x.as_f64()?.partial_cmp(&y.as_f64()?),
-                (Value::String(x), Value::String(y)) => Some(x.cmp(y)),
-                _ => None,
-            }
-        };
-        let eq = |h: Option<&Value>, w: &Value| match h {
-            Some(Value::Array(a)) => a.contains(w),
-            Some(x) => x == w,
-            None => w.is_null(),
-        };
+    /// One filter key against one item; the language is shared with a
+    /// plan's `where` ([`flynnos_items::query::op_holds`]).
+    fn cond(
+        have: Option<&Value>,
+        want: &Value,
+        rank: Option<&[String]>,
+        path: &str,
+        errs: &mut Vec<ArgError>,
+    ) -> bool {
+        use flynnos_items::query::{op_holds, value_eq};
         let Some(ops) = want.as_object() else {
-            return eq(have, want);
+            return value_eq(have, want);
         };
         let mut ok = true;
         for (op, w) in ops {
-            let r = match op.as_str() {
-                "eq" => eq(have, w),
-                "ne" => !eq(have, w),
-                "in" => match w.as_array() {
-                    Some(l) => l.iter().any(|x| eq(have, x)),
-                    None => {
-                        errs.push(aerr(path, "in needs a list"));
-                        false
-                    }
-                },
-                "exists" => have.is_some_and(|x| !x.is_null()) == w.as_bool().unwrap_or(true),
-                "contains" => match (have, w) {
-                    (Some(Value::String(h)), Value::String(x)) => {
-                        h.to_lowercase().contains(&x.to_lowercase())
-                    }
-                    (Some(Value::Array(a)), x) => a.contains(x),
-                    _ => false,
-                },
-                "lt" | "lte" | "gt" | "gte" => match have.and_then(|h| cmp(h, w)) {
-                    Some(o) => match op.as_str() {
-                        "lt" => o == Less,
-                        "lte" => o != Greater,
-                        "gt" => o == Greater,
-                        _ => o != Less,
-                    },
-                    None => false,
-                },
-                other => {
-                    errs.push(aerr(&format!("{path}/{other}"), format!("unknown operator {other}; use eq, ne, in, lt, lte, gt, gte, exists, contains")));
-                    false
+            if op == "in" && !w.is_array() {
+                errs.push(aerr(path, "in needs a list"));
+                ok = false;
+                continue;
+            }
+            match op_holds(op, have, w, rank) {
+                Some(r) => ok &= r,
+                None => {
+                    errs.push(aerr(&format!("{path}/{op}"), format!("unknown operator {op}; use eq, ne, in, lt, lte, gt, gte, exists, contains")));
+                    ok = false;
                 }
-            };
-            ok &= r;
+            }
         }
         ok
     }
@@ -482,7 +457,8 @@ where
                     } else {
                         it.fields.get(k).cloned()
                     };
-                    ok &= Self::cond(have.as_ref(), w, &format!("/filter/{k}"), &mut ferrs);
+                    let rank = flynnos_items::query::rank_of(&*schema, &it.kind, k);
+                    ok &= Self::cond(have.as_ref(), w, rank, &format!("/filter/{k}"), &mut ferrs);
                 }
                 if ok && !text.is_empty() {
                     let mut hay = id_str(self, v, it.id).to_lowercase();
