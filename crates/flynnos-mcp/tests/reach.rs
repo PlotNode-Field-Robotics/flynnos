@@ -130,7 +130,7 @@ impl Rig {
             .expect("Flynn's plan");
         self.core
             .tron
-            .apply(&me, plan.n, &format!("k-flynn-accepts-{id}"))
+            .apply(&me, plan.n, &format!("k-flynn-accepts-{id}-{}", plan.n))
             .expect("Flynn's apply");
     }
     fn v(&self, id: &str) -> Value {
@@ -592,9 +592,11 @@ fn a_closed_voided_or_retyped_record_is_no_way_around_flynns_yes() {
         .as_str()
         .expect("an id")
         .to_owned();
+    // a kind change stays within one id prefix, so no service becomes a device
     let mut set = tv(json!({}));
     set["kind"] = json!("device");
-    r.refused_by_rc040(
+    r.refused_by(
+        "id prefix",
         json!([{"op": "update", "id": id, "expected_version": r.v(&id), "set": set}]),
     );
 
@@ -610,9 +612,9 @@ fn a_closed_voided_or_retyped_record_is_no_way_around_flynns_yes() {
         "apply",
         json!({"plan_id": p["plan_id"], "idempotency_key": "k-waits-new-pin"}),
     );
-    let mut undo = done["data"]["undo"].clone();
-    assert!(undo.is_object(), "{done}");
-    undo["reason"] = json!("synthetic check");
+    let receipt = done["data"]["undo"]["receipt"].clone();
+    assert!(receipt.is_string(), "{done}");
+    let undo = json!({"op": "undo", "receipt": receipt, "reason": "synthetic check"});
     r.refused_by_rc040(json!([undo]));
     let v = r.ok("get", json!({"ids": ["DV-1"], "view": "full"}));
     assert_eq!(v["items"][0]["fields"]["state"], "waiting");
@@ -687,9 +689,9 @@ fn closing_reopening_voiding_and_undoing_leave_flynns_screen_as_it_was() {
         "apply",
         json!({"plan_id": p["plan_id"], "idempotency_key": "k-close-again-tv"}),
     );
-    let mut undo = done["data"]["undo"].clone();
-    assert!(undo.is_object(), "{done}");
-    undo["reason"] = json!("synthetic check");
+    let receipt = done["data"]["undo"]["receipt"].clone();
+    assert!(receipt.is_string(), "{done}");
+    let undo = json!({"op": "undo", "receipt": receipt, "reason": "synthetic check"});
     let p = r.ok("plan", json!({"ops": [undo]}));
     r.ok(
         "apply",
@@ -701,11 +703,11 @@ fn closing_reopening_voiding_and_undoing_leave_flynns_screen_as_it_was() {
         (&json!(1), &json!("ready")),
         "open and ready again: {l}"
     );
-    // turned into another kind: refused
+    // turned into another kind: refused (a kind change stays within one id prefix)
     r.refused_by(
-        "RC-040",
+        "id prefix",
         json!([{"op": "update", "id": "DV-1", "expected_version": r.v("DV-1"),
-        "set": {"kind": "service"}}]),
+            "set": {"kind": "service"}}]),
     );
     // voided: allowed, it leaves the list
     r.write(
