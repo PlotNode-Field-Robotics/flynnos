@@ -239,3 +239,36 @@ fn contains_on_a_list_ignores_case() {
     let r = find(&c, json!({"filter": {"subject": {"contains": "A"}}}));
     assert_eq!(ids(&r), ["FT-1"], "{r}");
 }
+
+/// FT-576: a find that hides unconfirmed imports says how many and how to
+/// see them.
+#[test]
+fn hidden_imports_are_counted() {
+    let (c, _) = core();
+    plan_apply(
+        &c,
+        json!([
+            {"op":"import_asset","source":"ha","external_id":"dev-0001",
+             "fields":{"name":"Test freezer","type":"appliance"}}
+        ]),
+        "k-ft576-0001",
+    );
+    let r = find(&c, json!({"kinds": ["asset"], "state": "any"}));
+    assert_eq!(r["counts"]["total"], json!(0), "{r}");
+    assert_eq!(r["hidden"]["count"], json!(1), "{r}");
+    let show = r["hidden"]["show"].clone();
+    assert_eq!(
+        show,
+        json!({"filter": {"confirm": {"exists": true}}}),
+        "{r}"
+    );
+    let r = find(
+        &c,
+        json!({"kinds": ["asset"], "state": "any", "filter": show["filter"]}),
+    );
+    assert_eq!(r["counts"]["total"], json!(1), "{r}");
+    assert!(r.get("hidden").is_none(), "{r}");
+    // a filter that would not match it anyway counts nothing
+    let r = find(&c, json!({"kinds": ["asset"], "text": "nothing-like-it"}));
+    assert!(r.get("hidden").is_none(), "{r}");
+}

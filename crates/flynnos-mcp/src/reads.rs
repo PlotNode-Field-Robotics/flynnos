@@ -450,19 +450,19 @@ where
             let mut hits: Vec<&ItemState> = Vec::new();
             let mut ferrs = Vec::new();
             let mut comp: BTreeMap<u64, Map<String, Value>> = BTreeMap::new();
+            // items the query would show but hides until it names the
+            // field that hides them (an unconfirmed import): FT-576
+            let mut hidden: BTreeMap<String, usize> = BTreeMap::new();
             for it in v.items.values().filter(|i| !i.voided) {
                 // registry kinds (categories) are read through get @categories
                 if kinds.is_none() && !schema.listed(&it.kind) {
                     continue;
                 }
                 // hidden until the query filters on the field that hides it
-                // (an unconfirmed import: filter confirm)
-                if schema
+                // (an unconfirmed import: filter confirm); counted below
+                let hidden_by = schema
                     .hidden_unless(it)
-                    .is_some_and(|f| !filter.contains_key(&f))
-                {
-                    continue;
-                }
+                    .filter(|f| !filter.contains_key(f));
                 match state {
                     "open" if it.closed.is_some() => continue,
                     "closed" if it.closed.is_none() => continue,
@@ -510,6 +510,10 @@ where
                     }
                     ok = text.iter().all(|t| hay.contains(t));
                 }
+                if ok && let Some(f) = hidden_by {
+                    *hidden.entry(f).or_default() += 1;
+                    continue;
+                }
                 if ok {
                     if needs_computed {
                         comp.insert(it.id, c);
@@ -552,6 +556,15 @@ where
                 *by_kind.entry(h.kind.as_str()).or_default() += 1;
             }
             let mut o = json!({"counts": {"total": total, "by_kind": by_kind}, "state": state});
+            if !hidden.is_empty() {
+                let n: usize = hidden.values().sum();
+                let show: Map<String, Value> = hidden
+                    .keys()
+                    .map(|f| (f.clone(), json!({"exists": true})))
+                    .collect();
+                o["hidden"] = json!({"count": n, "why": "unconfirmed imports, hidden until the filter names the field",
+                    "show": {"filter": show}});
+            }
             if count_only {
                 return Ok(o);
             }
