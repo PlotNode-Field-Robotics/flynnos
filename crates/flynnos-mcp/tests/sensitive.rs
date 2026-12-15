@@ -222,24 +222,17 @@ fn a_conflict_replan_masks_sensitive_values_in_the_json_and_the_text_mirror() {
         !sc.to_string().contains("SECRET") && !text.contains("SECRET"),
         "{text}"
     );
-    // a version the item never had is still a conflict, with a safe re-plan
+    // a version the item never had is the caller's mistake, not a conflict
+    // (FT-622): no re-plan that rebases it, and no secret in the refusal
     let (sc, err, text) = call(
         &c,
         "plan",
         json!({"ops":[{"op":"update","id":"AS-1","expected_version":"v:9","set":{"serial":"SECRET-7"}}]}),
     );
     assert!(err);
-    assert_eq!(sc["mws"]["code"], "conflict");
-    let replan = &sc["error"]["replan"];
-    assert_eq!(
-        replan["tool"], "plan",
-        "a safe re-plan is still offered: {sc}"
-    );
-    assert_eq!(replan["arguments"]["ops"][0]["expected_version"], "v:3");
-    assert_eq!(
-        replan["arguments"]["ops"][0]["set"]["serial"],
-        "<sensitive>"
-    );
+    assert_eq!(sc["error"]["code"], "invalid_argument", "{sc}");
+    assert!(sc["error"]["replan"].is_null(), "{sc}");
+    assert!(sc.to_string().contains("v:3"), "{sc}");
     assert!(
         !sc.to_string().contains("SECRET") && !text.contains("SECRET"),
         "{text}"
@@ -306,65 +299,37 @@ fn seed(c: &Core<MemStore>) {
     );
 }
 
-/// b plans `ops`, which name a version the item never had (v:9): a
-/// conflict at plan time. (A stale version whose fields nobody touched is
-/// planned again, not refused, F-021 #3.)
-fn lose_to_rename(c: &Core<MemStore>, ops: Value) -> (Value, String) {
+/// b plans `ops`, which name a version the item never had (v:9): refused
+/// as the caller's mistake (FT-622), with no re-plan and no secret echoed,
+/// whatever the rest of the plan holds.
+fn refused_ahead(c: &Core<MemStore>, ops: Value) {
     let (sc, err, text) = call(c, "plan", json!({"ops": ops}));
     assert!(err, "{text}");
-    assert_eq!(sc["error"]["code"], "conflict", "{sc}");
-    (sc, text)
-}
-
-#[test]
-fn a_for_each_template_in_a_conflict_replan_is_masked_and_listed() {
-    let c = core();
-    seed(&c);
-    let (sc, text) = lose_to_rename(
-        &c,
-        json!([
-            {"op":"update","id":"AS-1","expected_version":"v:9","set":{"serial":"SECRET-9"}},
-            {"op":"for_each","values":["a"],"template":{"op":"create","kind":"asset","fields":{"name":"n-{value}","serial":"SECRET-T"}}}
-        ]),
-    );
-    assert!(
-        !sc.to_string().contains("SECRET") && !text.contains("SECRET"),
-        "{text}"
-    );
-    let replan = &sc["error"]["replan"];
-    assert_eq!(replan["tool"], "plan", "{sc}");
-    assert_eq!(
-        replan["needs_input"],
-        json!(["/ops/0/set/serial", "/ops/1/template/fields/serial"])
-    );
-    assert_eq!(
-        replan["arguments"]["ops"][1]["template"]["fields"]["serial"],
-        "<sensitive>"
-    );
-}
-
-#[test]
-fn a_template_that_builds_a_sensitive_value_from_the_values_gets_no_replan() {
-    let c = core();
-    seed(&c);
-    let (sc, text) = lose_to_rename(
-        &c,
-        json!([
-            {"op":"update","id":"AS-1","expected_version":"v:9","set":{"serial":"SECRET-9"}},
-            {"op":"for_each","values":["VSECRET"],"template":{"op":"create","kind":"asset","fields":{"name":"n","serial":"{value}"}}}
-        ]),
-    );
-    assert!(
-        !sc.to_string().contains("SECRET") && !text.contains("SECRET"),
-        "{text}"
-    );
+    assert_eq!(sc["error"]["code"], "invalid_argument", "{sc}");
     assert!(sc["error"]["replan"].is_null(), "{sc}");
     assert!(
-        sc["error"]["replan_note"]
-            .as_str()
-            .unwrap()
-            .contains("{value}")
+        !sc.to_string().contains("SECRET") && !text.contains("SECRET"),
+        "{text}"
     );
+}
+
+#[test]
+fn a_version_ahead_with_sensitive_templates_is_refused_without_echo() {
+    let c = core();
+    seed(&c);
+    for tmpl in [
+        json!({"op":"create","kind":"asset","fields":{"name":"n-{value}","serial":"SECRET-T"}}),
+        json!({"op":"create","kind":"asset","fields":{"name":"n","serial":"{value}"}}),
+        json!({"op":"create","kind":"asset","fields":{"name":"n","keys":[{"text":"{value}","done":false}]}}),
+    ] {
+        refused_ahead(
+            &c,
+            json!([
+                {"op":"update","id":"AS-1","expected_version":"v:9","set":{"serial":"SECRET-9"}},
+                {"op":"for_each","values":["VSECRET"],"template":tmpl}
+            ]),
+        );
+    }
 }
 
 #[test]
@@ -424,24 +389,6 @@ fn brief_more_then_history_returns_the_whole_young_ledger() {
         "{h}"
     );
     assert_eq!(h["entries"][0]["seq"], 0);
-}
-
-#[test]
-fn a_substitution_inside_a_sensitive_compound_gets_no_replan() {
-    let c = core();
-    seed(&c);
-    let (sc, text) = lose_to_rename(
-        &c,
-        json!([
-            {"op":"update","id":"AS-1","expected_version":"v:9","set":{"serial":"SECRET-9"}},
-            {"op":"for_each","values":["VSECRET"],"template":{"op":"create","kind":"asset","fields":{"name":"n","keys":[{"text":"{value}","done":false}]}}}
-        ]),
-    );
-    assert!(
-        !sc.to_string().contains("SECRET") && !text.contains("SECRET"),
-        "{text}"
-    );
-    assert!(sc["error"]["replan"].is_null(), "{sc}");
 }
 
 #[test]

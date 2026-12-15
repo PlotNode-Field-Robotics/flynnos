@@ -1503,4 +1503,35 @@ fn ft637_undo_of_a_move_moves_back_and_of_a_create_voids() {
     let r = refusal(&t, &agent(), rc);
     assert_eq!(r.problems[0].code, "conflict", "{r:?}");
     assert!(!voided("FT-6"));
+    // FT-769: a made item with a child made under it since, or a comment on
+    // it since, is not voided either
+    let rc = run(
+        &t,
+        &agent(),
+        json!([{"op": "create", "kind": "epic", "fields": {"title": "R"}}]),
+    );
+    run(
+        &t,
+        &other(),
+        json!([{"op": "create", "kind": "task", "fields": {"title": "kid"}, "parent": "FT-7"}]),
+    );
+    let r = refusal(&t, &agent(), rc);
+    assert_eq!(r.problems[0].code, "conflict", "{r:?}");
+    assert!(
+        r.problems[0].message.contains("FT-8 sits under it"),
+        "{r:?}"
+    );
+    let rc = run(
+        &t,
+        &agent(),
+        json!([{"op": "create", "kind": "task", "fields": {"title": "S"}}]),
+    );
+    match t.comment(&other(), n("FT-9"), "a note", "k-ft769").unwrap() {
+        Done::Applied(_) => {}
+        other => panic!("{other:?}"),
+    }
+    let r = refusal(&t, &agent(), rc);
+    assert_eq!(r.problems[0].code, "conflict", "{r:?}");
+    assert!(r.problems[0].message.contains("was added on it"), "{r:?}");
+    assert!(!voided("FT-7") && !voided("FT-9"));
 }
