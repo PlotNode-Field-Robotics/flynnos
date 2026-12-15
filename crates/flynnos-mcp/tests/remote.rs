@@ -1288,3 +1288,59 @@ async fn the_scoped_profile_leaves_read_only_grants_read_only() {
     let b = h.call(at, &sid, "brief", json!({}), &[]).await;
     assert_eq!(b["isError"], json!(false), "{b}");
 }
+
+/// One raw HTTP/1.1 request to `addr`; the whole answer as text.
+async fn raw_get(addr: std::net::SocketAddr) -> std::io::Result<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = tokio::net::TcpStream::connect(addr).await?;
+    s.write_all(b"POST /mcp HTTP/1.1\r\nhost: mcp.example\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}")
+        .await?;
+    let mut out = String::new();
+    s.read_to_string(&mut out).await?;
+    Ok(out)
+}
+
+/// FT-774: a restart keeps the port open while calls drain and answers new
+/// requests with a retryable 503 (never a closed port, which the tunnel turns
+/// into a bare 502); the port closes only once `closed` is cancelled.
+#[tokio::test]
+async fn a_stopping_service_answers_retry_until_closed() {
+    use tokio_util::sync::CancellationToken;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = axum::Router::new().route("/mcp", axum::routing::post(|| async { "served" }));
+    let (stop, closed) = (CancellationToken::new(), CancellationToken::new());
+    let server = tokio::spawn(flynnos_mcp::remote::serve(
+        listener,
+        app,
+        stop.clone(),
+        closed.clone(),
+    ));
+
+    let up = raw_get(addr).await.unwrap();
+    assert!(up.starts_with("HTTP/1.1 200"), "{up}");
+    assert!(up.ends_with("served"), "{up}");
+
+    stop.cancel();
+    let stopping = raw_get(addr).await.unwrap();
+    assert!(stopping.starts_with("HTTP/1.1 503"), "{stopping}");
+    let head = stopping.to_ascii_lowercase();
+    assert!(head.contains("retry-after: 3"), "{stopping}");
+    assert!(head.contains("connection: close"), "{stopping}");
+    let body: Value = serde_json::from_str(stopping.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(body["error"]["data"]["retry"], true, "{body}");
+    assert!(
+        body["error"]["data"]["why"]
+            .as_str()
+            .unwrap()
+            .contains("restarting"),
+        "{body}"
+    );
+
+    closed.cancel();
+    server.await.unwrap().unwrap();
+    assert!(
+        raw_get(addr).await.is_err(),
+        "the port closes after `closed`"
+    );
+}
