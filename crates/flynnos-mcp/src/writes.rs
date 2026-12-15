@@ -238,6 +238,7 @@ where
     ) -> CallToolResult {
         // current_state once per item, trimmed to what the stale ops wanted
         // plus id, kind, v and status; the whole item is one `get` away
+        let mut hints: Vec<Value> = Vec::new();
         let (list, ids, items) = self.store.read(|v, now| {
             let mut ids: Vec<String> = Vec::new();
             let mut items: Vec<Value> = Vec::new();
@@ -285,6 +286,17 @@ where
                 });
                 if let Some(st) = state {
                     row["current_state"] = st;
+                }
+                // FT-468: a claim generation sent as expected_version is the
+                // usual mix-up; say so, and name the version to send
+                if c.expected != c.current && v.item_gen.get(&c.id) == Some(&c.expected) {
+                    let msg = format!(
+                        "expected_version {} is this item's claim generation ({}), not its version: the item is at {}; send expected_version {} (claim generations are under data.generations)",
+                        vtok(c.expected), c.expected, vtok(c.current), vtok(c.current)
+                    );
+                    row["hint"] = json!(msg);
+                    hints.push(json!({"tool": "plan", "args": {"ops": format!("<the same ops with expected_version {} for {label}>", vtok(c.current))},
+                        "why": format!("{label} is at {}; the {} you sent is its claim generation", vtok(c.current), vtok(c.expected))}));
                 }
                 list.push(row);
                 if first {
@@ -358,8 +370,12 @@ where
             "items": items,
             "read_with": {"tool": "get", "arguments": {"ids": ids, "view": "full"}}, "version_argument": "expected_version"
         });
-        let extra =
+        let mut extra =
             json!({"conflicts": list, "problems": problems, "replan": replan, "replan_note": why});
+        if !hints.is_empty() {
+            hints.push(json!({"tool": "get", "args": {"ids": ids, "view": "full"}, "why": "read the item; its v is the expected_version to send"}));
+            extra["legal_next"] = json!(hints);
+        }
         write_refused(op, "conflict", msg.to_owned(), extra, mws_extra)
     }
 

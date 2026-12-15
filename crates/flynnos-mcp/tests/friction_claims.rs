@@ -67,3 +67,47 @@ fn a_claim_result_shows_the_item_version_not_the_generation() {
             "idempotency_key":"k-fc-0005"}),
     );
 }
+
+/// FT-468: a write that sends the claim generation as expected_version is
+/// told so, and pointed at the item's own version.
+#[test]
+fn a_generation_sent_as_a_version_is_named_in_the_conflict() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    let id = item_at_v3(&a, "k-fc-0101");
+    let c1 = a.ok(
+        "claim",
+        json!({"ids":[id],"ttl_s":60,"idempotency_key":"k-fc-0102"}),
+    );
+    a.ok(
+        "release",
+        json!({"claim":c1["data"]["claim"],"token":c1["data"]["token"],"idempotency_key":"k-fc-0103"}),
+    );
+    let c2 = a.ok(
+        "claim",
+        json!({"ids":[id],"ttl_s":60,"idempotency_key":"k-fc-0104"}),
+    );
+    assert_eq!(c2["data"]["generations"][&id], 2);
+    // the mix-up: generation 2 sent as v:2 while the item is at v:3
+    let (sc, err) = a.call(
+        "plan",
+        json!({"ops":[{"op":"update","id":id,"expected_version":"v:2","set":{"priority":1}}],
+            "claim":{"id":c2["data"]["claim"],"token":c2["data"]["token"]}}),
+    );
+    assert!(err, "{sc}");
+    assert_eq!(sc["error"]["code"], "conflict");
+    let hint = sc["error"]["conflicts"][0]["hint"].as_str().unwrap_or("");
+    assert!(hint.contains("claim generation"), "{sc}");
+    assert!(hint.contains("v:3"), "{sc}");
+    let next = &sc["error"]["legal_next"][0];
+    assert_eq!(next["tool"], "plan", "{sc}");
+    assert!(next["why"].as_str().unwrap().contains("v:3"), "{sc}");
+    // an ordinary stale version (not the generation) gets no such hint
+    let (sc, _) = a.call(
+        "plan",
+        json!({"ops":[{"op":"update","id":id,"expected_version":"v:1","set":{"priority":1}}],
+            "claim":{"id":c2["data"]["claim"],"token":c2["data"]["token"]}}),
+    );
+    assert_eq!(sc["error"]["code"], "conflict");
+    assert!(sc["error"]["conflicts"][0].get("hint").is_none(), "{sc}");
+}
