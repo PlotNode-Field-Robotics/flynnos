@@ -923,7 +923,12 @@ where
                     None => self.store.schema().summary_fields_of(&it.kind),
                 };
                 for f in names {
-                    let val = if PSEUDO.contains(&f.as_str()) {
+                    let val = if f == "updated" || f == "created" {
+                        // a time a reader can read and send back as a filter,
+                        // as every other tool gives it (FT-605)
+                        let t = if f == "updated" { it.updated.t } else { it.created.t };
+                        json!(self.local(t))
+                    } else if PSEUDO.contains(&f.as_str()) {
                         self.pseudo(v, it, &f, now)
                     } else if computed_names.contains(&f) && schema.computes(&it.kind, &f) {
                         comp.get(&it.id)
@@ -1692,7 +1697,8 @@ fn zoned_ms(
 }
 
 /// One `updated` or `created` bound as ms: a number (ms since 1970 UTC), a home-zone date
-/// (`2026-12-01`, the whole day) or a home-zone `2026-12-01T09:30[:00]`.
+/// (`2026-12-01`, the whole day), a home-zone `2026-12-01T09:30[:00]`, or a
+/// time with its offset as find rows give it (`2026-12-01T09:30:00.250-07:00`).
 /// `end` makes a bare date mean the last ms of that day (for lte and gt).
 fn time_ms(
     key: &str,
@@ -1702,7 +1708,7 @@ fn time_ms(
 ) -> Result<Value, String> {
     let bad = || {
         format!(
-            "{key} takes ms since 1970 or a date like 2026-12-01 (home zone {}), got {w}",
+            "{key} takes ms since 1970, a date like 2026-12-01 or a time like 2026-12-01T09:30-07:00 (home zone {}), got {w}",
             zone.name()
         )
     };
@@ -1744,11 +1750,33 @@ fn time_ms(
             let (Some(h), Some(mi)) = (tp.next().and_then(num), tp.next().and_then(num)) else {
                 return Err(bad());
             };
-            let sec = tp.next().map_or(Some(0), num).ok_or_else(bad)?;
-            if h > 23 || mi > 59 || sec > 59 {
+            // seconds may carry a fraction: milliseconds
+            let (sec, frac) = match tp.next() {
+                None => (Some(0), 0),
+                Some(x) => match x.split_once('.') {
+                    None => (num(x), 0),
+                    Some((s, f))
+                        if !f.is_empty()
+                            && f.len() <= 9
+                            && f.bytes().all(|b| b.is_ascii_digit()) =>
+                    {
+                        let ms = format!("{f:0<3}")[..3].parse::<i64>().unwrap_or(0);
+                        (num(s), ms)
+                    }
+                    Some(_) => return Err(bad()),
+                },
+            };
+            let sec = sec.ok_or_else(bad)?;
+            if tp.next().is_some() || h > 23 || mi > 59 || sec > 59 {
                 return Err(bad());
             }
-            zoned_ms(zone, (y, m, d), (h, mi, sec))
+            let base = match off_min {
+                Some(o) => {
+                    (days_from_civil(y, m, d) * 86_400 + h * 3600 + mi * 60 + sec - o * 60) * 1000
+                }
+                None => zoned_ms(zone, (y, m, d), (h, mi, sec)),
+            };
+            base + frac
         }
     };
     Ok(json!(ms))
@@ -1767,6 +1795,24 @@ fn norm_time(key: &str, f: &Value, zone: &flynnos_platform::HomeZone) -> Result<
         Ok(json!([
             time_ms(key, w, zone, false)?,
             time_ms(key, w, zone, true)?
+            // an offset (`Z`, `-07:00`) as find rows and t_local give it
+            // (FT-605); without one the time is the home zone's
+            let (t, off) = match t.find(['Z', 'z', '+', '-']) {
+                Some(i) => (&t[..i], Some(&t[i..])),
+                None => (t, None),
+            };
+            let off_min = match off {
+                None => None,
+                Some("Z" | "z") => Some(0),
+                Some(o) => {
+                    let sign = if o.starts_with('-') { -1 } else { 1 };
+                    let (oh, om) = o[1..].split_once(':').unwrap_or((&o[1..], "0"));
+                    match (num(oh), num(om)) {
+                        (Some(h), Some(mi)) if h <= 18 && mi <= 59 => Some(sign * (h * 60 + mi)),
+                        _ => return Err(bad()),
+                    }
+                }
+            };
         ]))
     };
     let Some(ops) = f.as_object() else {
