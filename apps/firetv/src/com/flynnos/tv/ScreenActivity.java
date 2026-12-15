@@ -3,20 +3,16 @@ package com.flynnos.tv;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
-import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
 import android.graphics.Color;
-import android.graphics.pdf.PdfRenderer;
 import android.os.Build;
 import android.os.Bundle;
-import android.os.ParcelFileDescriptor;
 import android.util.DisplayMetrics;
 import android.util.TypedValue;
 import android.view.Choreographer;
-import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
+import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
@@ -24,13 +20,12 @@ import android.widget.ImageView;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
-import java.io.File;
-import java.io.FileOutputStream;
-import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.util.concurrent.atomic.AtomicReference;
 
-/** The full screen: shows one picture, PDF page, text or web page at a time. */
+/**
+ * The full screen: one picture, PDF page, text or web page at a time. Pictures
+ * and pages arrive already decoded, so the screen's thread only puts them up.
+ */
 public class ScreenActivity extends Activity {
     private static final AtomicReference<Command> PENDING = new AtomicReference<>();
     private static volatile ScreenActivity front;
@@ -40,9 +35,6 @@ public class ScreenActivity extends Activity {
     private ScrollView textScroll;
     private TextView text;
     private WebView web;
-    private PdfRenderer pdf;
-    private ParcelFileDescriptor pdfFd;
-    private int pdfPage;
     private Command webWaiting;
 
     static boolean isFront() {
@@ -60,6 +52,19 @@ public class ScreenActivity extends Activity {
             ctx.startActivity(new Intent(ctx, ScreenActivity.class)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT));
         }
+    }
+
+    /** A request that timed out is not shown later. */
+    static void cancel(Command cmd) {
+        PENDING.compareAndSet(cmd, null);
+    }
+
+    /** Width and height of the screen in pixels. */
+    @SuppressWarnings("deprecation")
+    static int[] screenSize(Context ctx) {
+        DisplayMetrics m = new DisplayMetrics();
+        ((WindowManager) ctx.getSystemService(Context.WINDOW_SERVICE)).getDefaultDisplay().getRealMetrics(m);
+        return new int[] {Math.max(1, m.widthPixels), Math.max(1, m.heightPixels)};
     }
 
     @Override
@@ -108,24 +113,9 @@ public class ScreenActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        closePdf();
         if (web != null) web.destroy();
+        Pdfs.close();
         super.onDestroy();
-    }
-
-    @Override
-    public boolean onKeyDown(int keyCode, KeyEvent event) {
-        if (pdf != null && image.getVisibility() == View.VISIBLE) {
-            if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT && pdfPage + 1 < pdf.getPageCount()) {
-                renderPage(pdfPage + 1);
-                return true;
-            }
-            if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT && pdfPage > 0) {
-                renderPage(pdfPage - 1);
-                return true;
-            }
-        }
-        return super.onKeyDown(keyCode, event);
     }
 
     private void takePending() {
@@ -134,13 +124,17 @@ public class ScreenActivity extends Activity {
         try {
             switch (cmd.kind) {
                 case "picture":
-                    showPicture(cmd);
-                    break;
                 case "pdf":
-                    showPdf(cmd);
+                    only(image);
+                    image.setBackgroundColor("pdf".equals(cmd.kind) ? Color.rgb(40, 40, 40) : Color.BLACK);
+                    image.setImageBitmap(cmd.bitmap);
+                    afterDraw(cmd);
                     break;
                 case "text":
-                    showText(cmd);
+                    text.setText(cmd.text);
+                    only(textScroll);
+                    textScroll.scrollTo(0, 0);
+                    afterDraw(cmd);
                     break;
                 case "web":
                     showWeb(cmd);
@@ -148,97 +142,35 @@ public class ScreenActivity extends Activity {
                 default:
                     cmd.failed("unknown kind");
             }
-        } catch (IOException | RuntimeException e) {
+        } catch (RuntimeException | OutOfMemoryError e) {
             cmd.failed("could not show it: " + e.getClass().getSimpleName());
         }
     }
 
-    private void showPicture(Command cmd) {
-        BitmapFactory.Options o = new BitmapFactory.Options();
-        o.inJustDecodeBounds = true;
-        BitmapFactory.decodeByteArray(cmd.body, 0, cmd.body.length, o);
-        if (o.outWidth <= 0) {
-            cmd.failed("not a picture this screen can read");
-            return;
-        }
-        DisplayMetrics m = metrics();
-        int sample = 1;
-        while (o.outWidth / (sample * 2) >= m.widthPixels && o.outHeight / (sample * 2) >= m.heightPixels) sample *= 2;
-        o = new BitmapFactory.Options();
-        o.inSampleSize = sample;
-        Bitmap b = BitmapFactory.decodeByteArray(cmd.body, 0, cmd.body.length, o);
-        closePdf();
-        only(image);
-        image.setBackgroundColor(Color.BLACK);
-        image.setImageBitmap(b);
-        afterDraw(cmd, -1);
-    }
-
-    private void showPdf(Command cmd) throws IOException {
-        if (cmd.body.length > 0) {
-            closePdf();
-            File f = new File(getCacheDir(), "shown.pdf");
-            try (FileOutputStream o = new FileOutputStream(f)) {
-                o.write(cmd.body);
-            }
-            pdfFd = ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY);
-            pdf = new PdfRenderer(pdfFd);
-        } else if (pdf == null) {
-            cmd.failed("no PDF is open: send one");
-            return;
-        }
-        int page = cmd.page - 1;
-        if (page < 0 || page >= pdf.getPageCount()) {
-            cmd.failed("no page " + cmd.page + ": the PDF has " + pdf.getPageCount());
-            return;
-        }
-        only(image);
-        image.setBackgroundColor(Color.rgb(40, 40, 40));
-        renderPage(page);
-        afterDraw(cmd, pdf.getPageCount());
-    }
-
-    private void renderPage(int index) {
-        DisplayMetrics m = metrics();
-        PdfRenderer.Page p = pdf.openPage(index);
-        float scale = Math.min((float) m.widthPixels / p.getWidth(), (float) m.heightPixels / p.getHeight());
-        int w = Math.max(1, Math.round(p.getWidth() * scale));
-        int h = Math.max(1, Math.round(p.getHeight() * scale));
-        Bitmap b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-        b.eraseColor(Color.WHITE);
-        p.render(b, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
-        p.close();
-        pdfPage = index;
-        image.setImageBitmap(b);
-    }
-
-    private void showText(Command cmd) {
-        closePdf();
-        text.setText(new String(cmd.body, StandardCharsets.UTF_8));
-        only(textScroll);
-        textScroll.scrollTo(0, 0);
-        afterDraw(cmd, -1);
-    }
-
     private void showWeb(Command cmd) {
-        String url = new String(cmd.body, StandardCharsets.UTF_8).trim();
+        String url = cmd.text;
         if (!(url.startsWith("http://") || url.startsWith("https://"))) {
             cmd.failed("not a web address");
             return;
         }
-        closePdf();
         if (web == null) {
             web = new WebView(this);
-            web.getSettings().setJavaScriptEnabled(true);
-            web.getSettings().setDomStorageEnabled(true);
-            web.getSettings().setMediaPlaybackRequiresUserGesture(false);
+            WebSettings s = web.getSettings();
+            s.setJavaScriptEnabled(true);
+            s.setDomStorageEnabled(true);
+            s.setAllowFileAccess(false);
+            s.setAllowContentAccess(false);
+            s.setAllowFileAccessFromFileURLs(false);
+            s.setAllowUniversalAccessFromFileURLs(false);
+            s.setMediaPlaybackRequiresUserGesture(false);
+            if (Build.VERSION.SDK_INT >= 26) s.setSafeBrowsingEnabled(true);
             web.setBackgroundColor(Color.BLACK);
             web.setWebViewClient(new WebViewClient() {
                 @Override
                 public void onPageFinished(WebView view, String loaded) {
                     Command w = webWaiting;
                     webWaiting = null;
-                    if (w != null) afterDraw(w, -1);
+                    if (w != null) afterDraw(w);
                 }
             });
             root.addView(web, full());
@@ -251,13 +183,13 @@ public class ScreenActivity extends Activity {
     }
 
     /** Answers the request once the new picture has really reached the screen. */
-    private void afterDraw(Command cmd, int pages) {
+    private void afterDraw(Command cmd) {
         if (Build.VERSION.SDK_INT >= 29) {
-            root.getViewTreeObserver().registerFrameCommitCallback(() -> cmd.drawn(pages));
+            root.getViewTreeObserver().registerFrameCommitCallback(cmd::drawn);
             root.invalidate();
         } else {
             Choreographer.getInstance().postFrameCallback(t ->
-                    Choreographer.getInstance().postFrameCallback(t2 -> cmd.drawn(pages)));
+                    Choreographer.getInstance().postFrameCallback(t2 -> cmd.drawn()));
         }
     }
 
@@ -268,29 +200,12 @@ public class ScreenActivity extends Activity {
         if (v != image) image.setImageDrawable(null);
     }
 
-    private void closePdf() {
-        try {
-            if (pdf != null) pdf.close();
-            if (pdfFd != null) pdfFd.close();
-        } catch (IOException ignored) {
-        }
-        pdf = null;
-        pdfFd = null;
-    }
-
     /** The old calls on purpose: the Fire devices run Android 9 to 11. */
     @SuppressWarnings("deprecation")
     private void immersive() {
         getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN
                 | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
                 | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
-    }
-
-    @SuppressWarnings("deprecation")
-    private DisplayMetrics metrics() {
-        DisplayMetrics m = new DisplayMetrics();
-        getWindowManager().getDefaultDisplay().getRealMetrics(m);
-        return m;
     }
 
     private int dp(int v) {

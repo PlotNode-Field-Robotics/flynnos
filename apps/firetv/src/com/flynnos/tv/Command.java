@@ -1,28 +1,46 @@
 package com.flynnos.tv;
 
+import android.graphics.Bitmap;
+
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
-/** One thing to show, handed from the listener to the screen. */
+/** One thing to show, handed from the listener to the screen, ready to draw. */
 final class Command {
     final String kind;
-    final byte[] body;
-    final int page;
+    final Bitmap bitmap;
+    final String text;
+    final int pages;
     final long started = System.nanoTime();
     private final CountDownLatch done = new CountDownLatch(1);
     private volatile String error;
     private volatile long drawnMs = -1;
-    private volatile int pages = -1;
 
-    Command(String kind, byte[] body, int page) {
+    private Command(String kind, Bitmap bitmap, String text, int pages) {
         this.kind = kind;
-        this.body = body;
-        this.page = page;
+        this.bitmap = bitmap;
+        this.text = text;
+        this.pages = pages;
     }
 
-    void drawn(int pageCount) {
+    static Command picture(Bitmap b) {
+        return new Command("picture", b, null, -1);
+    }
+
+    static Command pdf(Bitmap b, int pages) {
+        return new Command("pdf", b, null, pages);
+    }
+
+    static Command text(String t) {
+        return new Command("text", null, t, -1);
+    }
+
+    static Command web(String url) {
+        return new Command("web", null, url, -1);
+    }
+
+    void drawn() {
         drawnMs = (System.nanoTime() - started) / 1_000_000;
-        pages = pageCount;
         done.countDown();
     }
 
@@ -31,8 +49,8 @@ final class Command {
         done.countDown();
     }
 
-    boolean await(long seconds) throws InterruptedException {
-        return done.await(seconds, TimeUnit.SECONDS);
+    boolean await(long millis) throws InterruptedException {
+        return done.await(millis, TimeUnit.MILLISECONDS);
     }
 
     String error() {

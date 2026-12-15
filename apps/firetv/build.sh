@@ -6,8 +6,11 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 sdk="${ANDROID_HOME:?set ANDROID_HOME}"
-bt="$sdk/build-tools/$(ls "$sdk/build-tools" | sort -V | tail -1)"
-platform="$(ls -d "$sdk"/platforms/android-* | grep -E '/android-[0-9]+$' | sort -V | tail -1)"
+# Pinned so a new runner image cannot change the app quietly; bump on purpose.
+bt="$sdk/build-tools/37.0.0"
+platform="$sdk/platforms/android-36"
+[ -x "$bt/aapt2" ] || { echo "build-tools 37.0.0 missing: install it or bump the pin" >&2; exit 1; }
+[ -f "$platform/android.jar" ] || { echo "platform android-36 missing: install it or bump the pin" >&2; exit 1; }
 jar="$platform/android.jar"
 version_code="${VERSION_CODE:-1}"
 echo "build-tools: $bt"; echo "platform: $platform"

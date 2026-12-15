@@ -5,6 +5,7 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.Service;
 import android.content.Intent;
+import android.graphics.Bitmap;
 import android.net.Uri;
 import android.os.IBinder;
 import android.os.SystemClock;
@@ -17,28 +18,57 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.security.MessageDigest;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
 
 /**
  * Listens on the home network for what FlynnOS wants on the screen.
- * Every request carries the screen's key; the key is set once while
- * pairing is open (opened over ADB, for two minutes).
+ *
+ * <p>Order of a request: request line and headers (capped), the key, then the
+ * body (capped per kind). Only a few requests run at once; each has one
+ * deadline. The key is set while pairing is open: ADB opens it for two
+ * minutes with a one-time code, and {@code POST /pair} must carry that code.
  */
 public class ListenService extends Service {
     static final int PORT = 8765;
     static final String TAG = "FlynnOS";
-    private static final int MAX_BODY = 64 * 1024 * 1024;
     private static final long PAIR_WINDOW_MS = 120_000;
+    private static final int MAX_CONNECTIONS = 4;
+    private static final int MAX_HEADERS = 32;
+    private static final int MAX_HEADER_BYTES = 16 * 1024;
+    private static final long REQUEST_DEADLINE_MS = 30_000;
+    private static final int KB = 1024;
+    private static final int MB = 1024 * 1024;
+    private static final String REFUSED = "{\"ok\":false,\"error\":\"pairing refused\"}";
 
+    private final Semaphore slots = new Semaphore(MAX_CONNECTIONS);
+    private final ExecutorService pool = Executors.newFixedThreadPool(MAX_CONNECTIONS);
     private volatile ServerSocket server;
-    private volatile long pairUntil;
+    private volatile boolean stopping;
+    private volatile byte[] key;
+    private String pairCode;
+    private long pairUntil;
+
+    /** One request that went over a limit; answered with its status. */
+    private static final class Refused extends Exception {
+        final int status;
+
+        Refused(int status, String why) {
+            super(why);
+            this.status = status;
+        }
+    }
 
     @Override
     public void onCreate() {
@@ -52,6 +82,7 @@ public class ListenService extends Service {
                 .setOngoing(true)
                 .build();
         startForeground(1, n);
+        key = loadKey();
         Thread t = new Thread(this::listen, "flynnos-listen");
         t.setDaemon(true);
         t.start();
@@ -59,9 +90,17 @@ public class ListenService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent != null && intent.getBooleanExtra("pair", false)) {
-            pairUntil = SystemClock.elapsedRealtime() + PAIR_WINDOW_MS;
-            Log.i(TAG, "pairing open for two minutes");
+        String code = intent == null ? null : intent.getStringExtra("pair");
+        if (code != null) {
+            synchronized (this) {
+                if (code.matches("[0-9a-f]{32,64}")) {
+                    pairCode = code;
+                    pairUntil = SystemClock.elapsedRealtime() + PAIR_WINDOW_MS;
+                    Log.i(TAG, "pairing open for two minutes");
+                } else {
+                    Log.w(TAG, "pairing not opened: the code must be 32 to 64 hex characters");
+                }
+            }
         }
         return START_STICKY;
     }
@@ -73,112 +112,199 @@ public class ListenService extends Service {
 
     @Override
     public void onDestroy() {
+        stopping = true;
         try {
             if (server != null) server.close();
         } catch (IOException ignored) {
         }
+        pool.shutdownNow();
         super.onDestroy();
     }
 
     private void listen() {
-        try (ServerSocket s = new ServerSocket(PORT)) {
-            server = s;
-            while (!s.isClosed()) {
-                Socket c = s.accept();
-                Thread t = new Thread(() -> serve(c), "flynnos-request");
-                t.setDaemon(true);
-                t.start();
+        while (!stopping) {
+            try (ServerSocket s = new ServerSocket()) {
+                s.setReuseAddress(true);
+                s.bind(new InetSocketAddress(PORT));
+                server = s;
+                acceptLoop(s);
+            } catch (IOException e) {
+                Log.w(TAG, "listener restarting: " + e.getClass().getSimpleName());
             }
-        } catch (IOException e) {
-            Log.w(TAG, "listener stopped: " + e.getClass().getSimpleName());
+            sleep(1000);
+        }
+    }
+
+    private void acceptLoop(ServerSocket s) {
+        while (!stopping && !s.isClosed()) {
+            Socket c;
+            try {
+                c = s.accept();
+            } catch (IOException e) {
+                if (s.isClosed()) return;
+                Log.w(TAG, "accept failed: " + e.getClass().getSimpleName());
+                sleep(200);
+                continue;
+            }
+            if (!slots.tryAcquire()) {
+                busy(c);
+                continue;
+            }
+            try {
+                pool.execute(() -> {
+                    try {
+                        serve(c);
+                    } finally {
+                        slots.release();
+                    }
+                });
+            } catch (RuntimeException e) {
+                slots.release();
+                busy(c);
+            }
+        }
+    }
+
+    private static void busy(Socket c) {
+        try (Socket sock = c) {
+            reply(sock.getOutputStream(), 503, "{\"ok\":false,\"error\":\"busy\"}");
+        } catch (IOException ignored) {
         }
     }
 
     private void serve(Socket c) {
         long t0 = System.nanoTime();
+        long deadline = SystemClock.elapsedRealtime() + REQUEST_DEADLINE_MS;
         try (Socket sock = c) {
-            sock.setSoTimeout(30_000);
+            sock.setSoTimeout(10_000);
             InputStream in = new BufferedInputStream(sock.getInputStream());
             OutputStream out = sock.getOutputStream();
-            String line = readLine(in);
-            if (line == null) return;
-            String[] parts = line.split(" ");
-            if (parts.length < 2) {
-                reply(out, 400, "{\"ok\":false,\"error\":\"bad request\"}");
-                return;
-            }
-            String method = parts[0];
-            Uri uri = Uri.parse("http://x" + parts[1]);
-            Map<String, String> headers = new HashMap<>();
-            for (String h; (h = readLine(in)) != null && !h.isEmpty(); ) {
-                int i = h.indexOf(':');
-                if (i > 0) headers.put(h.substring(0, i).trim().toLowerCase(Locale.ROOT), h.substring(i + 1).trim());
-            }
-            int length = 0;
             try {
-                length = Integer.parseInt(headers.getOrDefault("content-length", "0"));
-            } catch (NumberFormatException e) {
-                reply(out, 400, "{\"ok\":false,\"error\":\"bad length\"}");
-                return;
+                handle(in, out, t0, deadline);
+            } catch (Refused r) {
+                reply(out, r.status, "{\"ok\":false,\"error\":" + quote(r.getMessage()) + "}");
+            } catch (OutOfMemoryError e) {
+                reply(out, 422, "{\"ok\":false,\"error\":\"too big for this screen's memory\"}");
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
             }
-            if (length < 0 || length > MAX_BODY) {
-                reply(out, 413, "{\"ok\":false,\"error\":\"too big\"}");
-                return;
-            }
-            byte[] body = readBody(in, length);
-            String path = uri.getPath() == null ? "" : uri.getPath();
-            String key = headers.getOrDefault("x-flynnos-key", "");
-
-            if ("POST".equals(method) && "/pair".equals(path)) {
-                pair(out, body);
-                return;
-            }
-            if (!keyMatches(key)) {
-                reply(out, 403, "{\"ok\":false,\"error\":\"wrong key\"}");
-                return;
-            }
-            if ("GET".equals(method) && "/ping".equals(path)) {
-                reply(out, 200, "{\"ok\":true,\"front\":" + ScreenActivity.isFront() + "}");
-                return;
-            }
-            if (!"POST".equals(method)) {
-                reply(out, 405, "{\"ok\":false,\"error\":\"use POST\"}");
-                return;
-            }
-            switch (path) {
-                case "/home":
-                    startActivity(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
-                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-                    reply(out, 200, "{\"ok\":true,\"total_ms\":" + ms(t0) + "}");
-                    return;
-                case "/show/youtube":
-                    youtube(out, new String(body, StandardCharsets.UTF_8).trim(), t0);
-                    return;
-                case "/show/picture":
-                case "/show/pdf":
-                case "/show/text":
-                case "/show/web":
-                    int page = 1;
-                    try {
-                        String p = uri.getQueryParameter("page");
-                        if (p != null) page = Integer.parseInt(p);
-                    } catch (NumberFormatException e) {
-                        reply(out, 400, "{\"ok\":false,\"error\":\"bad page\"}");
-                        return;
-                    }
-                    show(out, new Command(path.substring(6), body, page), t0);
-                    return;
-                default:
-                    reply(out, 404, "{\"ok\":false,\"error\":\"unknown\"}");
-            }
-        } catch (IOException | InterruptedException e) {
+        } catch (IOException e) {
             Log.w(TAG, "request failed: " + e.getClass().getSimpleName());
+        } catch (OutOfMemoryError e) {
+            Log.w(TAG, "out of memory in a request");
         }
     }
 
-    private void show(OutputStream out, Command cmd, long t0) throws IOException, InterruptedException {
+    private void handle(InputStream in, OutputStream out, long t0, long deadline)
+            throws IOException, Refused, InterruptedException {
+        int[] budget = {MAX_HEADER_BYTES};
+        String line = readLine(in, budget, deadline);
+        if (line == null) return;
+        String[] parts = line.split(" ");
+        if (parts.length != 3 || !parts[1].startsWith("/") || parts[1].startsWith("//")) {
+            throw new Refused(400, "bad request");
+        }
+        String method = parts[0];
+        Uri uri = Uri.parse("http://x" + parts[1]);
+        String path = uri.getPath() == null ? "" : uri.getPath();
+        Map<String, String> headers = new HashMap<>();
+        for (int count = 0; ; count++) {
+            String h = readLine(in, budget, deadline);
+            if (h == null || h.isEmpty()) break;
+            if (count >= MAX_HEADERS) throw new Refused(431, "too many headers");
+            int i = h.indexOf(':');
+            if (i > 0) headers.put(h.substring(0, i).trim().toLowerCase(Locale.ROOT), h.substring(i + 1).trim());
+        }
+        long length;
+        try {
+            length = Long.parseLong(headers.getOrDefault("content-length", "0"));
+        } catch (NumberFormatException e) {
+            throw new Refused(400, "bad length");
+        }
+        if (length < 0) throw new Refused(400, "bad length");
+
+        if ("POST".equals(method) && "/pair".equals(path)) {
+            if (length > 256) {
+                reply(out, 403, REFUSED);
+                return;
+            }
+            pair(out, readBody(in, (int) length, deadline));
+            return;
+        }
+        if (!keyMatches(headers.getOrDefault("x-flynnos-key", ""))) {
+            throw new Refused(403, "wrong key");
+        }
+        if ("GET".equals(method) && "/ping".equals(path)) {
+            if (length != 0) throw new Refused(413, "too big");
+            reply(out, 200, "{\"ok\":true,\"front\":" + ScreenActivity.isFront() + "}");
+            return;
+        }
+        if (!"POST".equals(method)) throw new Refused(405, "use POST");
+        long cap = cap(path);
+        if (cap < 0) throw new Refused(404, "unknown");
+        if (length > cap) throw new Refused(413, "too big: at most " + cap + " bytes here");
+        byte[] body = readBody(in, (int) length, deadline);
+
+        switch (path) {
+            case "/home":
+                startActivity(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                reply(out, 200, "{\"ok\":true,\"total_ms\":" + ms(t0) + "}");
+                return;
+            case "/show/youtube":
+                youtube(out, new String(body, StandardCharsets.UTF_8).trim(), t0);
+                return;
+            case "/show/picture":
+                Bitmap b = Pictures.decode(body, ScreenActivity.screenSize(this));
+                if (b == null) throw new Refused(422, "not a picture this screen can read");
+                show(out, Command.picture(b), t0, deadline);
+                return;
+            case "/show/pdf":
+                int page;
+                try {
+                    String p = uri.getQueryParameter("page");
+                    page = p == null ? 1 : Integer.parseInt(p);
+                } catch (NumberFormatException e) {
+                    throw new Refused(400, "bad page");
+                }
+                Pdfs.Page pg = Pdfs.render(this, body, page, ScreenActivity.screenSize(this));
+                if (pg.error != null) throw new Refused(422, pg.error);
+                show(out, Command.pdf(pg.bitmap, pg.pages), t0, deadline);
+                return;
+            case "/show/text":
+                show(out, Command.text(new String(body, StandardCharsets.UTF_8)), t0, deadline);
+                return;
+            case "/show/web":
+                show(out, Command.web(new String(body, StandardCharsets.UTF_8).trim()), t0, deadline);
+                return;
+            default:
+                throw new Refused(404, "unknown");
+        }
+    }
+
+    /** The most body bytes each request may carry; -1: no such request. */
+    private static long cap(String path) {
+        switch (path) {
+            case "/home":
+                return 0;
+            case "/show/youtube":
+            case "/show/web":
+                return 8 * KB;
+            case "/show/text":
+                return MB;
+            case "/show/picture":
+            case "/show/pdf":
+                return 20 * MB;
+            default:
+                return -1;
+        }
+    }
+
+    private void show(OutputStream out, Command cmd, long t0, long deadline) throws IOException, InterruptedException {
         ScreenActivity.submit(this, cmd);
-        if (!cmd.await(20)) {
+        long wait = Math.max(1, deadline - SystemClock.elapsedRealtime());
+        if (!cmd.await(wait)) {
+            ScreenActivity.cancel(cmd);
             reply(out, 504, "{\"ok\":false,\"error\":\"the screen did not draw in time\"}");
             return;
         }
@@ -190,12 +316,13 @@ public class ListenService extends Service {
         reply(out, 200, "{\"ok\":true,\"drawn_ms\":" + cmd.drawnMs() + pages + ",\"total_ms\":" + ms(t0) + "}");
     }
 
-    private void youtube(OutputStream out, String url, long t0) throws IOException {
+    private void youtube(OutputStream out, String url, long t0) throws IOException, Refused {
         Uri u = Uri.parse(url);
         String host = u.getHost() == null ? "" : u.getHost();
-        if (!"https".equals(u.getScheme()) || !(host.equals("www.youtube.com") || host.equals("youtube.com") || host.equals("youtu.be"))) {
-            reply(out, 400, "{\"ok\":false,\"error\":\"not a YouTube link\"}");
-            return;
+        boolean youtube = host.equals("www.youtube.com") || host.equals("youtube.com") || host.equals("youtu.be");
+        if (!"https".equals(u.getScheme()) || !youtube || u.getUserInfo() != null || url.indexOf('\\') >= 0
+                || u.getPort() != -1) {
+            throw new Refused(400, "not a YouTube link");
         }
         Intent i = new Intent(Intent.ACTION_VIEW, u)
                 .setClassName("com.amazon.firetv.youtube", "dev.cobalt.app.MainActivity")
@@ -203,44 +330,65 @@ public class ListenService extends Service {
         try {
             startActivity(i);
         } catch (RuntimeException e) {
-            reply(out, 422, "{\"ok\":false,\"error\":\"YouTube app did not start\"}");
-            return;
+            throw new Refused(422, "YouTube app did not start");
         }
         reply(out, 200, "{\"ok\":true,\"total_ms\":" + ms(t0) + "}");
     }
 
-    private void pair(OutputStream out, byte[] body) throws IOException {
-        if (SystemClock.elapsedRealtime() > pairUntil) {
-            reply(out, 403, "{\"ok\":false,\"error\":\"pairing is closed\"}");
+    /** Body: the one-time code, a new line, the new key (64 hex characters). */
+    private synchronized void pair(OutputStream out, byte[] body) throws IOException {
+        String[] lines = new String(body, StandardCharsets.UTF_8).trim().split("\n");
+        boolean open = pairCode != null && SystemClock.elapsedRealtime() <= pairUntil;
+        boolean ok = open && lines.length == 2
+                && MessageDigest.isEqual(pairCode.getBytes(StandardCharsets.UTF_8),
+                        lines[0].trim().getBytes(StandardCharsets.UTF_8))
+                && lines[1].trim().matches("[0-9a-f]{64}");
+        if (!ok) {
+            reply(out, 403, REFUSED);
             return;
         }
-        String key = new String(body, StandardCharsets.UTF_8).trim();
-        if (!key.matches("[0-9a-f]{64}")) {
-            reply(out, 400, "{\"ok\":false,\"error\":\"a key is 64 hex characters\"}");
+        byte[] k = lines[1].trim().getBytes(StandardCharsets.UTF_8);
+        File tmp = new File(getFilesDir(), "key.new");
+        try (FileOutputStream o = new FileOutputStream(tmp)) {
+            o.write(k);
+            o.getFD().sync();
+        }
+        if (!tmp.renameTo(new File(getFilesDir(), "key"))) {
+            reply(out, 500, "{\"ok\":false,\"error\":\"could not save the key\"}");
             return;
         }
-        File f = new File(getFilesDir(), "key");
-        try (FileOutputStream o = new FileOutputStream(f)) {
-            o.write(key.getBytes(StandardCharsets.UTF_8));
-        }
+        key = k;
+        pairCode = null;
         pairUntil = 0;
         Log.i(TAG, "paired");
         reply(out, 200, "{\"ok\":true}");
     }
 
-    private boolean keyMatches(String given) {
-        File f = new File(getFilesDir(), "key");
-        if (!f.exists() || given.isEmpty()) return false;
+    private byte[] loadKey() {
         try {
-            byte[] want = Files.readAllBytes(f.toPath());
-            return MessageDigest.isEqual(want, given.getBytes(StandardCharsets.UTF_8));
+            File f = new File(getFilesDir(), "key");
+            return f.exists() ? Files.readAllBytes(f.toPath()) : null;
         } catch (IOException e) {
-            return false;
+            return null;
         }
+    }
+
+    private boolean keyMatches(String given) {
+        byte[] want = key;
+        return want != null && !given.isEmpty()
+                && MessageDigest.isEqual(want, given.getBytes(StandardCharsets.UTF_8));
     }
 
     private static long ms(long t0) {
         return (System.nanoTime() - t0) / 1_000_000;
+    }
+
+    private static void sleep(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     static String quote(String s) {
@@ -253,28 +401,40 @@ public class ListenService extends Service {
         return b.append('"').toString();
     }
 
-    private static String readLine(InputStream in) throws IOException {
+    private static String readLine(InputStream in, int[] budget, long deadline) throws IOException, Refused {
         ByteArrayOutputStream b = new ByteArrayOutputStream();
-        for (int ch; (ch = in.read()) != -1; ) {
+        for (int ch; ; ) {
+            if (SystemClock.elapsedRealtime() > deadline) throw new Refused(408, "too slow");
+            try {
+                ch = in.read();
+            } catch (SocketTimeoutException e) {
+                throw new Refused(408, "too slow");
+            }
+            if (ch == -1) return b.size() == 0 ? null : b.toString("UTF-8");
+            if (--budget[0] < 0) throw new Refused(431, "headers too big");
             if (ch == '\n') return b.toString("UTF-8").replace("\r", "");
-            if (b.size() > 8192) throw new IOException("line too long");
             b.write(ch);
         }
-        return b.size() == 0 ? null : b.toString("UTF-8");
     }
 
-    private static byte[] readBody(InputStream in, int length) throws IOException {
+    private static byte[] readBody(InputStream in, int length, long deadline) throws IOException, Refused {
         byte[] body = new byte[length];
         int off = 0;
         while (off < length) {
-            int n = in.read(body, off, length - off);
+            if (SystemClock.elapsedRealtime() > deadline) throw new Refused(408, "too slow");
+            int n;
+            try {
+                n = in.read(body, off, length - off);
+            } catch (SocketTimeoutException e) {
+                throw new Refused(408, "too slow");
+            }
             if (n < 0) throw new IOException("short body");
             off += n;
         }
         return body;
     }
 
-    private static void reply(OutputStream out, int status, String json) throws IOException {
+    static void reply(OutputStream out, int status, String json) throws IOException {
         byte[] b = json.getBytes(StandardCharsets.UTF_8);
         String head = "HTTP/1.1 " + status + " X\r\nContent-Type: application/json\r\nContent-Length: " + b.length
                 + "\r\nConnection: close\r\n\r\n";

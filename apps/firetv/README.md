@@ -31,11 +31,32 @@ Fire OS ships no PDF engine: its `libpdfium.so` is a stub, so Android's
 page itself and sends it as a picture (`/show/picture`); `/show/pdf` is kept
 for Android devices that have the engine.
 
+## Limits
+
+The key is checked before any body is read. Bodies are capped per request:
+128 bytes for pairing, 8 KB for a web or YouTube address, 1 MB of text, 20 MB
+for a picture or PDF. At most 32 headers (16 KB), four requests at once, and
+30 seconds per request; more gets an error, and the app keeps answering.
+
 ## Pairing
 
-The key is set once: `am start-foreground-service -n com.flynnos.tv/.ListenService --ez pair true`
-over ADB opens pairing for two minutes, then `POST /pair` with a new
-64-character hex key as the body. The key never passes through ADB.
+The key is set once. Over ADB, with a fresh one-time code (32 hex characters):
+
+    am start-foreground-service -n com.flynnos.tv/.ListenService --es pair <code>
+
+opens pairing for two minutes. Then `POST /pair` with the code and a new
+64-character hex key on two lines. A wrong code, a closed window and a
+malformed body all get the same answer. The key itself never passes through
+ADB; the listener only starts from the app itself or from ADB.
 
 On Fire OS the app may start itself from the background only with
 `appops set com.flynnos.tv SYSTEM_ALERT_WINDOW allow`, given over ADB.
+
+## Trial limits
+
+- Requests travel as plain HTTP on the home network, so anyone on that network
+  who can watch the traffic could read the key and what is shown. The real tool
+  needs encryption before it carries private documents.
+- Signing: ARCADE signs only an APK whose workflow run built `main` or the head
+  of this pull request's own branch, checked by commit sha, never one from a
+  fork.
