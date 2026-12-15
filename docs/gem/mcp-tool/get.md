@@ -2,29 +2,29 @@
 id: get
 kind: mcp-tool
 summary: Get items by id (several at once)
-spec_hash: 19f3af6bd024a7a9
+spec_hash: 08fc8d7bfb298dcc
 ---
 
 # get
 
 Writes: nothing, it only reads
 
-Reads up to 50 items or lookup lists by id in one call. Items are ids like `FT-12`. Lookup lists start with `@`, like `@kinds`.
+Reads up to 50 items or lookup lists by id in one call. Items are ids like `FT-12`. Lookup lists start with `@`, like `@kinds`; `@gem` is the list of manual pages.
 
 ## What it needs
 
 - `ids` (required): 1 to 50 item ids or `@` names. Each `@` name has its own page under [registry](../registry/kinds.md). Several `@view` ids per call are limited to three; the others answer `busy`, ask again.
-- `view`: `summary` (the default: the kind's main `fields` and `tags`, `state`, `parent`, `held_by`), `work` (the same fields plus `links`, `linked_from`, `blocked_by`, `children`, `claim`, `attachments`, `comments` with the count and the last one, and computed fields), `full` (work with every field, and who created and last changed it) or `history` (the last 20 changes; older ones are counted in `history_omitted`).
-- `fields`: up to 20 field names to keep. A name no kind has is ignored and a `warnings` line says so and names the closest real field. On a lookup list it picks top-level keys.
+- `view`: `summary` (the default: the kind's main `fields` and `tags`, `state`, `parent`, `held_by`), `work` (the same fields plus `links`, `linked_from`, `blocked_by`, `children`, `claim`, `attachments`, `comments` with the count and the last one, and computed fields; at most 20 `children`, open first, with `children_total` and `children_more`, the find that lists them all), `full` (work with every field, and who created and last changed it) or `history` (the last 20 changes; older ones are counted in `history_omitted`).
+- `fields`: up to 20 field names to keep. Computed names such as `urgency` or `blocked` come back under `computed` in every view. A name the item's kind does not have is ignored and a `warnings` line says so and names the closest real field. On a lookup list it picks top-level keys.
 - `seen`: true adds your seen marker and what changed since to each item. It needs an identity on the connection.
 - `show`: true with exactly one item id also puts that item's page on Flynn's open Portal screen. The answer adds `show` with `sent` true or false. A false is not an error: it carries a `note` saying why nothing was sent.
-- `max_bytes`: 500 to 200000, default 24000. The answer is cut at this size.
+- `max_bytes`: 500 to 200000, default 24000. The answer is cut at this size: an item that does not fit has its longest texts and lists cut short, and its `cut` says what was shown of how much.
 - `cost_hint`: true adds `cost`, what this read cost and what a cheaper one would cost.
 - `session`: your session handle, see [brief](../mcp-tool/brief.md).
 
 ## What comes back
 
-`view`, `items` and, when needed, `not_found` (ids that never existed), `voided` (ids that were voided, each with its `receipt`, `t_local`, `agent`, `reasons` and `duplicate_of` when a link names one), `invalid_ids` (ids not understood, each with a message), `warnings`, `truncated` with `omitted_ids` and a `narrow` hint. Each item has `id`, `kind`, `v`, `fields` and `prov`, who wrote its text. Send `v` back as `expected_version` when you write. `url` is the item's permanent Portal address, only when the owner set a Portal origin. Link records (`LK-n`) never change either end's version. `relates` is stored once, with the lower id first, so read it from either side.
+`view`, `items` and, when needed, `not_found` (ids that never existed), `voided` (ids that were voided, each with its `receipt`, `t_local`, `agent`, `reasons` and `duplicate_of` when a link names one), `invalid_ids` (ids not understood, each with a message), `warnings`, `truncated` with `omitted_ids`, `partial_ids` (items cut to fit) and a `narrow` hint. Each item has `id`, `kind`, `v`, `fields` and `prov`, who wrote its text. Send `v` back as `expected_version` when you write. `url` is the item's permanent Portal address, only when the owner set a Portal origin. Link records (`LK-n`) never change either end's version. `relates` is stored once, with the lower id first, so read it from either side.
 
 A lookup list comes as an item with `kind: "registry"` and its data under `fields`.
 
@@ -33,7 +33,7 @@ A lookup list comes as an item with `kind: "registry"` and its data under `field
 - `invalid_argument`: no id understood at all (one bad id among good ones is listed under `invalid_ids` instead; spaces and a lower-case prefix are fine), `ids` empty or over 50, an argument the tool does not know, or `show` with a list or an `@` name. The message names the argument.
 - `not_found`: none of the ids exist. The error lists them. When they were voided the message says so, `voided` gives the details and `legal_next` points at `history` for the id. Look one up with [find](../mcp-tool/find.md). If only some are missing, the call works and `not_found` lists those.
 - `not_permitted` with `needs_scope`: `@devices`, `@device/...` and `@health` need the `devices:read` scope on top of read. Only the owner can add it.
-- An answer over `max_bytes` is not a failure. `truncated` and `omitted_ids` say what to ask for again alone.
+- An answer over `max_bytes` is not a failure. `truncated`, `omitted_ids` and `partial_ids` say what to ask for again alone.
 
 ## Example
 
