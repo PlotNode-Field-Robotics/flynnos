@@ -26,7 +26,7 @@ jobs:
     env:
       # android.jar of platforms;android-25 (revision 3, the only one Google
       # serves), checked so a changed download cannot pass the API check.
-      PLATFORM_25_JAR_SHA256: "0000000000000000000000000000000000000000000000000000000000000000"
+      PLATFORM_25_JAR_SHA256: "74edee3a14e30ceafae591bf1e45c22bec76ebe3b3e8c556203d4cbe0fa1863d"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
