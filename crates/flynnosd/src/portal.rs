@@ -1521,11 +1521,12 @@ mod tests {
         assert_eq!(r.status, StatusCode::OK, "{}", r.body);
         assert!(card_of(&t, &a).is_some(), "it is back in the stack");
 
-        // a stale version is a conflict, nothing written
+        // a stale (older) version is a conflict, nothing written; FT-622: a
+        // version the item has not reached is a plain refusal instead
         let before = t.head();
         let r = decide(
             &t,
-            json!([{"op": "ignore", "id": a, "expected_version": "v:99"}]),
+            json!([{"op": "ignore", "id": a, "expected_version": "v:1"}]),
             "x",
             "key-rvw-0006",
         );
