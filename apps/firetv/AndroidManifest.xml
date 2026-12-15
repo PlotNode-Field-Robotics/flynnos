@@ -30,7 +30,13 @@
             </intent-filter>
         </activity>
 
-        <service android:name=".ListenService" android:exported="false" />
+        <!-- Exported only so ADB can open pairing: Fire OS refuses ADB for a
+             service that is not exported. DUMP is held by the system and by
+             ADB's shell, never by an app from a store. -->
+        <service
+            android:name=".ListenService"
+            android:exported="true"
+            android:permission="android.permission.DUMP" />
 
         <receiver android:name=".BootReceiver" android:exported="false">
             <intent-filter>

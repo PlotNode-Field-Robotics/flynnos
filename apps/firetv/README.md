@@ -47,7 +47,9 @@ The key is set once. Over ADB, with a fresh one-time code (32 hex characters):
 opens pairing for two minutes. Then `POST /pair` with the code and a new
 64-character hex key on two lines. A wrong code, a closed window and a
 malformed body all get the same answer. The key itself never passes through
-ADB; the listener only starts from the app itself or from ADB.
+ADB. The listener is exported only behind the `DUMP` permission, which the
+system and ADB's shell hold and store apps cannot get: Fire OS refuses ADB
+for a service that is not exported at all.
 
 On Fire OS the app may start itself from the background only with
 `appops set com.flynnos.tv SYSTEM_ALERT_WINDOW allow`, given over ADB.
