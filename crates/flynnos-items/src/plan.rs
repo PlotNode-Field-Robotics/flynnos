@@ -635,13 +635,22 @@ impl<'a> Parser<'a> {
     fn only_keys(&mut self, o: &serde_json::Map<String, Value>, allowed: &[&str], path: &str) {
         for k in o.keys() {
             if !allowed.contains(&k.as_str()) {
+                // FT-550: a create names its batch handle `as`
+                let fix = if k == "handle" && allowed.contains(&"as") {
+                    format!(
+                        "the batch handle is named as, e.g. \"as\": \"$e1\"; allowed here: {}",
+                        allowed.join(", ")
+                    )
+                } else {
+                    format!("allowed here: {}", allowed.join(", "))
+                };
                 self.problems.push(
                     Problem::new(
                         format!("{path}/{k}"),
                         "invalid_argument",
                         format!("unknown property {k}"),
                     )
-                    .fix(format!("allowed here: {}", allowed.join(", "))),
+                    .fix(fix),
                 );
             }
         }
@@ -1451,7 +1460,10 @@ impl<'a> Parser<'a> {
                     None => None,
                     Some(Value::String(h)) if valid_handle(h) => Some(h.clone()),
                     Some(_) => {
-                        self.bad(&format!("{path}/as"), "as must be a handle like \"$e1\"");
+                        self.bad(
+                            &format!("{path}/as"),
+                            "as (the handle of the item this op creates) must be a string like \"$e1\": $ then a letter then letters, digits or _",
+                        );
                         None
                     }
                 };

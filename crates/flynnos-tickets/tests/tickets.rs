@@ -2229,3 +2229,32 @@ fn ft548_overlapping_where_ops_do_each_item_once() {
         assert_eq!(t.status(id), "canceled", "{id}");
     }
 }
+
+// ------------------------------------------------------- create-field hints
+
+/// FT-550: a create's batch handle is the key `as`; a create that says
+/// `handle` is told so.
+#[test]
+fn create_handle_key_is_named_as() {
+    let t = boot();
+    let a = agent();
+    let r = t.refused(
+        &a,
+        json!([{"op":"create","kind":"task","handle":"$a","fields":{"subject":"x"}}]),
+    );
+    let fix = r.problems[0].fix.clone().unwrap_or_default();
+    assert!(fix.contains("handle is named as"), "{fix}");
+    let r = t.refused(
+        &a,
+        json!([{"op":"create","kind":"task","as":"a","fields":{"subject":"x"}}]),
+    );
+    assert!(
+        r.problems[0].message.contains("as (the handle"),
+        "{:?}",
+        r.problems
+    );
+    t.run(
+        &a,
+        json!([{"op":"create","kind":"task","as":"$a","fields":{"subject":"x"}}]),
+    );
+}
