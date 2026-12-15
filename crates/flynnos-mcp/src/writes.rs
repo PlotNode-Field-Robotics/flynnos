@@ -1099,13 +1099,24 @@ where
                     compact_preview(&mut pv);
                     (pv, omitted) = slim_preview(pv, &warnings);
                 }
+                // FT-641: no fixed text on every answer (the digest stays on
+                // the server, all-or-nothing is in the tool text, a lost plan
+                // says so when applied) and no empty lists
                 let mut out = json!({
-                    "plan_id": format!("pl-{n}"), "expires_in_s": out.ttl_ms / 1000, "digest": p.digest, "guarantee": "all_or_nothing",
-                    "interim": "plan ids are held in memory and void at restart; replaced when the shared write engine lands",
-                    "counts": counts, "preview": pv, "warnings": warnings, "reads": reads,
-                    "replanned": p.replanned.iter().map(|r| r.to_json()).collect::<Vec<_>>(),
+                    "plan_id": format!("pl-{n}"), "expires_in_s": out.ttl_ms / 1000,
+                    "counts": counts, "preview": pv,
                     "next_call": {"tool": "apply", "arguments": {"plan_id": format!("pl-{n}"), "idempotency_key": format!("k-pl{n}-{}", &p.digest[..8])}}
                 });
+                let replanned: Vec<Value> = p.replanned.iter().map(|r| r.to_json()).collect();
+                for (k, list) in [
+                    ("warnings", warnings),
+                    ("reads", reads),
+                    ("replanned", replanned),
+                ] {
+                    if !list.is_empty() {
+                        out[k] = json!(list);
+                    }
+                }
                 if omitted > 0 {
                     out["preview_omitted"] = json!({"no_change_rows": omitted, "send": "preview:\"full\" lists every row"});
                 }

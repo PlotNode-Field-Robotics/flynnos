@@ -240,7 +240,12 @@ fn epic_with_children_is_one_plan_and_one_apply() {
     let p = t.ok("plan", json!({"ops": epic()}), &a);
     assert!(p["plan_id"].as_str().unwrap().starts_with("pl-"));
     assert_eq!(p["next_call"]["tool"], "apply");
-    assert_eq!(p["warnings"].as_array().unwrap().len(), 0);
+    // FT-641: no empty lists and no fixed text
+    assert!(p.get("warnings").is_none(), "{p}");
+    assert!(
+        p.get("digest").is_none() && p.get("interim").is_none(),
+        "{p}"
+    );
     assert_eq!(
         t.ok("find", json!({"count_only": true}), &a)["counts"]["total"],
         0,

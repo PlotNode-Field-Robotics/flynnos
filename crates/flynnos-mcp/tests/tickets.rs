@@ -263,5 +263,15 @@ fn plan_preview_is_compact_for_long_text_and_full_on_request() {
         .unwrap();
     assert_eq!(b["from"].as_str().unwrap().len(), 900);
     assert_eq!(b["to"].as_str().unwrap().len(), 918);
-    assert_eq!(compact["digest"], full["digest"]);
+    // the same plan either way: the suggested key carries its digest
+    let key = |p: &Value| {
+        p["next_call"]["arguments"]["idempotency_key"]
+            .as_str()
+            .unwrap()
+            .rsplit('-')
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(key(&compact), key(&full));
 }
