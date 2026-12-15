@@ -31,8 +31,13 @@ if [ -n "${API_CHECK_JAR:-}" ]; then
   javac -Xlint:none -source 11 -target 11 -classpath "$jar" -sourcepath src -implicit:none -d build/api/new \
     src/com/flynnos/tv/NewApi.java
   # The API 25 jar as the boot class path, so Java library calls newer than
-  # API 25 (String.isBlank, List.of) fail too, not only Android ones.
-  javac -Xlint:none -source 8 -target 8 -bootclasspath "$API_CHECK_JAR" -classpath build/api/new -d build/api/old \
+  # API 25 (String.isBlank, List.of) fail too, not only Android ones. API 25
+  # has no java.lang.invoke, which javac wants for lambdas (d8 rewrites them),
+  # so api-stubs/ stands in for just those classes, for this check only.
+  mkdir -p build/api/stubs
+  javac -Xlint:none -source 8 -target 8 -bootclasspath "$API_CHECK_JAR" -d build/api/stubs \
+    $(find api-stubs -name '*.java')
+  javac -Xlint:none -source 8 -target 8 -bootclasspath "$API_CHECK_JAR:build/api/stubs" -classpath build/api/new -d build/api/old \
     $(find src build/gen -name '*.java' ! -name NewApi.java)
   echo "API check: everything but NewApi.java builds against API 25"
 fi
