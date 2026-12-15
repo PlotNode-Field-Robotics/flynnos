@@ -6,7 +6,7 @@ use crate::core::{
 };
 use crate::result::{error, read_ok};
 use crate::validate::ArgError;
-use flynnos_items::model::{ItemState, View};
+use flynnos_items::model::{Comment, ItemState, View};
 use rmcp::model::CallToolResult;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -38,6 +38,9 @@ const FIND_HINT: &str =
     "send cut or skipped queries again alone (cut ones with next_cursor), or raise max_bytes";
 const FIND_HINT_ONE: &str =
     "raise max_bytes, select fewer fields, lower limit, or go on with next_cursor";
+/// How much of a comment's body the whole feed (`history` with `since` or
+/// nothing) shows; `history {id}` shows it in full (FT-580).
+const FEED_COMMENT_CHARS: usize = 300;
 const HISTORY_HINT: &str =
     "ask for omitted or truncated ids again alone, lower limit, or raise max_bytes";
 
@@ -1014,15 +1017,19 @@ where
             .iter()
             .enumerate()
         {
-            match x.as_str() {
+            match x.as_str().map(str::trim) {
                 Some(r) if r.starts_with('@') => targets.push(Target::Registry(r.to_owned())),
                 _ => match self.id_arg(x, &format!("/ids/{i}")) {
                     Ok(n) => targets.push(Target::Item(n)),
-                    Err(e) => errs.push(e),
+                    Err(e) => errs.push((x.clone(), e)),
                 },
             }
         }
-        if !errs.is_empty() {
+        // one id that is not understood no longer refuses the whole batch
+        // (FT-579): the others are answered and it is listed under
+        // invalid_ids; only a call with nothing understood is refused
+        if !errs.is_empty() && targets.is_empty() {
+            let errs: Vec<ArgError> = errs.into_iter().map(|(_, e)| e).collect();
             return error(
                 "invalid_argument",
                 format!("{} id(s) not understood", errs.len()),
@@ -1030,6 +1037,10 @@ where
                 &errs,
             );
         }
+        let invalid: Vec<Value> = errs
+            .iter()
+            .map(|(x, e)| json!({"id": x, "argument": e.argument, "message": e.message}))
+            .collect();
         // Registries are read before the store, so a slow collector never
         // holds the store's read side.
         // The viewer's reads can start a worker each: at most
@@ -1083,6 +1094,7 @@ where
             }
             let mut items = Vec::new();
             let mut missing = Vec::new();
+            let mut voided = Vec::new();
             let mut omitted = Vec::new();
             let mut partial = Vec::new();
             let mut used = 200usize;
@@ -1118,9 +1130,14 @@ where
                             (r.clone(), j)
                         }
                     },
-                    Target::Item(id) => match v.items.get(id).filter(|i| !i.voided) {
+                    Target::Item(id) => match v.items.get(id) {
                         None => {
-                            missing.push(json!(format!("{}", id_label(self, v, *id))));
+                            missing.push(json!(id_label(self, v, *id)));
+                            continue;
+                        }
+                        // a voided item is not one that never was (FT-631)
+                        Some(it) if it.voided => {
+                            voided.push(self.voided_row(v, it));
                             continue;
                         }
                         Some(it) => {
@@ -1212,6 +1229,12 @@ where
             if !missing.is_empty() {
                 o["not_found"] = json!(missing);
             }
+            if !voided.is_empty() {
+                o["voided"] = json!(voided);
+            }
+            if !invalid.is_empty() {
+                o["invalid_ids"] = json!(invalid);
+            }
             if cut {
                 o["truncated"] = json!(true);
                 o["omitted_ids"] = json!(omitted);
@@ -1234,13 +1257,41 @@ where
             }
             o
         });
+        if out["items"].as_array().is_some_and(Vec::is_empty)
+            && let Some(gone) = out["voided"].as_array().filter(|l| !l.is_empty())
+        {
+            // every item asked for was voided (or never was): say so, and
+            // point at its history and at what it duplicated (FT-631)
+            let first = &gone[0];
+            let id = first["id"].as_str().unwrap_or_default();
+            let mut why = format!("{id} was voided");
+            if let Some(r) = first["receipt"].as_str() {
+                why.push_str(&format!(" ({r})"));
+            }
+            if let Some(r) = first["reasons"][0].as_str() {
+                why.push_str(&format!(": {r}"));
+            }
+            if gone.len() > 1 {
+                why.push_str(&format!("; {} more voided", gone.len() - 1));
+            }
+            let mut next = vec![json!({"tool": "history", "arguments": {"id": id},
+                "why": "a voided item's history still reads: who voided it, when and why"})];
+            if let Some(d) = first["duplicate_of"].as_str() {
+                next.push(json!({"tool": "get", "arguments": {"ids": [d]},
+                    "why": format!("{id} was marked a duplicate of {d}")}));
+            }
+            let mut extra = json!({"voided": out["voided"], "legal_next": next});
+            if let Some(nf) = out.get("not_found") {
+                extra["not_found"] = nf.clone();
+            }
+            return error("not_found", why, extra, &[]);
+        }
         if out["items"].as_array().is_some_and(Vec::is_empty) && out.get("not_found").is_some() {
-            return error(
-                "not_found",
-                "none of those items exist",
-                json!({"not_found": out["not_found"]}),
-                &[],
-            );
+            let mut extra = json!({"not_found": out["not_found"]});
+            if let Some(inv) = out.get("invalid_ids") {
+                extra["invalid_ids"] = inv.clone();
+            }
+            return error("not_found", "none of those items exist", extra, &[]);
         }
         let mut out = out;
         if show && let Some(it) = out["items"].as_array().and_then(|l| l.first()) {
@@ -1308,9 +1359,9 @@ where
             );
         }
         let out = self.store.read(|v, _| {
-            let (known, missing): (Vec<u64>, Vec<u64>) = ids
-                .iter()
-                .partition(|i| v.items.get(i).is_some_and(|x| !x.voided));
+            // a voided item's history reads here as it does by id (FT-632)
+            let (known, missing): (Vec<u64>, Vec<u64>) =
+                ids.iter().partition(|i| v.items.contains_key(i));
             let missing: Vec<Value> = missing.iter().map(|i| json!(id_label(self, v, *i))).collect();
             if known.is_empty() {
                 return Ok(json!({"items": [], "not_found": missing}));
@@ -1333,10 +1384,12 @@ where
                 let it = &v.items[id];
                 // newest first, as for one item
                 let mut all: Vec<(u64, Value)> = it.history.iter().map(|h| (h.seq, self.hist_json_pub(v, it.id, h))).collect();
+                // its comments are part of its timeline (FT-580)
+                all.extend(v.comments.get(id).into_iter().flatten().map(|c| (c.seq, self.comment_row(v, c, None))));
                 all.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
                 let total = all.len();
                 // an item with no entries at all, at its largest
-                let base = size_of(&json!({"id": labels[k], "total": 99_999, "shown": 99_999, "entries": [], "truncated": true})) + 1;
+                let base = size_of(&json!({"id": labels[k], "total": 99_999, "shown": 99_999, "entries": [], "truncated": true, "voided": true})) + 1;
                 if remaining < base {
                     // the budget cannot afford this item: name it, ask for it alone
                     cut = true;
@@ -1360,6 +1413,9 @@ where
                 }
                 item_cut |= total > rows.len();
                 let mut o = json!({"id": labels[k], "total": total, "shown": rows.len(), "entries": rows});
+                if it.voided {
+                    o["voided"] = json!(true);
+                }
                 if item_cut {
                     o["truncated"] = json!(true);
                     cut = true;
@@ -1462,6 +1518,23 @@ where
                     .filter(|it| !schema.quiet(&it.kind))
                     .for_each(&mut consider),
             }
+            // comments are entries too, as brief shows them (FT-580): in full
+            // for one item, cut short in the whole feed
+            let comments: Vec<&Comment> = match id {
+                Some(i) => v.comments.get(&i).into_iter().flatten().collect(),
+                None => v
+                    .comments
+                    .values()
+                    .flatten()
+                    .filter(|c| v.items.get(&c.item).is_none_or(|it| !schema.quiet(&it.kind)))
+                    .collect(),
+            };
+            let cut_to = id.is_none().then_some(FEED_COMMENT_CHARS);
+            for c in comments {
+                if since.is_none_or(|s| c.seq >= first_unseen(s)) {
+                    all.push((c.seq, self.comment_row(v, c, cut_to)));
+                }
+            }
             // one item without since: newest first; a feed (from the start or since): oldest first
             if id.is_some() && since.is_none() {
                 all.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
@@ -1498,6 +1571,53 @@ where
             Ok(o) => read_ok(o),
             Err(()) => error("not_found", "that item does not exist", json!({}), &[]),
         }
+    }
+}
+
+impl<S: disc::Store> Core<S>
+where
+    S::Error: std::fmt::Debug,
+{
+    /// A comment as a history entry (FT-580): the same shape brief's
+    /// changes show, with its number and receipt; `cut` shortens the body.
+    fn comment_row(&self, v: &View, c: &Comment, cut: Option<usize>) -> Value {
+        let mut o = json!({"seq": c.seq, "op": "comment", "no": c.no, "t": c.meta.t,
+            "t_local": self.local(c.meta.t), "agent": c.meta.agent, "session": c.meta.session,
+            "receipt": format!("rc-{}", c.meta.rc), "id": id_str(self, v, c.item), "body": c.body});
+        if let Some(n) = cut
+            && c.body.chars().count() > n
+        {
+            o["body"] = json!(c.body.chars().take(n).collect::<String>());
+            o["body_cut"] = json!(true);
+        }
+        o
+    }
+
+    /// What `get` says about a voided item (FT-631): when, by whom, with
+    /// what receipt and reasons, and what it duplicated if a link says so.
+    fn voided_row(&self, v: &View, it: &ItemState) -> Value {
+        let mut o = json!({"id": id_str(self, v, it.id)});
+        if let Some(h) = it
+            .history
+            .iter()
+            .rev()
+            .find(|h| matches!(h.ev, flynnos_items::model::Event::Voided {}))
+        {
+            let j = self.hist_json_pub(v, it.id, h);
+            for k in ["receipt", "t_local", "agent", "reasons"] {
+                if let Some(x) = j.get(k) {
+                    o[k] = x.clone();
+                }
+            }
+        }
+        if let Some(l) = it
+            .links
+            .iter()
+            .find(|l| l.ty == "duplicates" && v.items.contains_key(&l.to))
+        {
+            o["duplicate_of"] = json!(id_str(self, v, l.to));
+        }
+        o
     }
 }
 

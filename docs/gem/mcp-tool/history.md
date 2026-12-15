@@ -24,9 +24,9 @@ All arguments are optional. Use one of the three ways.
 
 ## What comes back
 
-For `id` or `since`: `total`, `shown`, `entries` and `marker` (the ledger head now). Each entry has `seq`, `v`, `t` and `t_local`, `agent`, `session`, `op`, `changed` (field names), `receipt` and `id`. `reasons` is a list of strings and is left out when empty. A row written by an undo names what it undid. Claims, renewals and releases are not shown; the one exception is the owner ending someone's claim, which shows in each item's history with the holder and the reason. Comments are not shown either: `get` view `work` gives their count and the latest one.
+For `id` or `since`: `total`, `shown`, `entries` and `marker` (the ledger head now). Each entry has `seq`, `v`, `t` and `t_local`, `agent`, `session`, `op`, `changed` (field names), `receipt` and `id`. `reasons` is a list of strings and is left out when empty. A row written by an undo names what it undid. Claims, renewals and releases are not shown; the one exception is the owner ending someone's claim, which shows in each item's history with the holder and the reason. Comments are entries too, with `op` `"comment"`, their `no` and `body`: whole for one item or `ids`, cut to 300 characters in the feed (marked `body_cut`).
 
-A feed that was cut says `truncated` and, for the feed, `next_since`: send it as `since` next. For `ids` you get `items`, each with `id`, `total`, `shown`, `entries` and `truncated` when cut, plus `not_found` for unknown ids and `omitted_ids` for items the budget could not fit: ask for those alone.
+A feed that was cut says `truncated` and, for the feed, `next_since`: send it as `since` next. For `ids` you get `items`, each with `id`, `total`, `shown`, `entries` and `truncated` when cut, and `voided` true for a voided item (its history still reads), plus `not_found` for ids that never existed and `omitted_ids` for items the budget could not fit: ask for those alone.
 
 ## When it fails
 

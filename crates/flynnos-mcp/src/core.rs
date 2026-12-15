@@ -200,6 +200,18 @@ impl Drop for InFlight {
     }
 }
 
+/// An item id as an agent may type it, made regular (FT-579): surrounding
+/// spaces dropped and a letters-only prefix upper-cased (` ft-1` is `FT-1`).
+pub(crate) fn norm_id(s: &str) -> String {
+    let t = s.trim();
+    match t.split_once('-') {
+        Some((p, n)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_alphabetic()) => {
+            format!("{}-{n}", p.to_ascii_uppercase())
+        }
+        _ => t.to_owned(),
+    }
+}
+
 pub(crate) fn id_str<S: disc::Store>(core: &Core<S>, v: &View, id: u64) -> String
 where
     S::Error: std::fmt::Debug,
@@ -771,7 +783,22 @@ where
             }
             // the device hub's registries (devices.md §5.1)
             _ if id == "@devices" || id.starts_with("@device/") => {
-                let mut f = self.devices.as_ref()?.read(id)?;
+                let mut f = match &self.devices {
+                    Some(h) => h.read(id)?,
+                    // no device hub on this box: an empty list that says why,
+                    // never "not found" (FT-606)
+                    None if id == "@devices" => {
+                        let mut f = json!({"count": 0, "devices": [], "configured": false,
+                            "why": "this box has no [[device]] section in flynnos.toml, so it has no plugin devices"});
+                        if self.reach.is_some() {
+                            f["next"] = json!(
+                                "device {\"do\":\"list\"} lists the devices reached over SSH"
+                            );
+                        }
+                        f
+                    }
+                    None => return None,
+                };
                 if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
                     m.retain(|k, _| l.iter().any(|x| x == k));
                 }
@@ -816,8 +843,8 @@ where
 
     /// Parse an id argument, reporting its pointer.
     pub(crate) fn id_arg(&self, v: &Value, path: &str) -> Result<u64, ArgError> {
-        let s = v.as_str().unwrap_or("");
-        parse_id(&**self.store.schema(), s).map_err(|m| ArgError {
+        let s = norm_id(v.as_str().unwrap_or(""));
+        parse_id(&**self.store.schema(), &s).map_err(|m| ArgError {
             argument: path.into(),
             code: "invalid_argument",
             message: m,

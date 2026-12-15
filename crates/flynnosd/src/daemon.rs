@@ -508,16 +508,24 @@ fn serve_remote(
                     closed.cancel();
                 }
             };
-            let served = runtime.block_on(async {
-                let (served, ()) = tokio::join!(
-                    remote::serve(listener, app, stop.clone(), closed.clone()),
-                    drained
-                );
-                served
+            // the server ending for any reason (an error included) cancels
+            // `stop` too, so the drain above always starts, stays bounded by
+            // DRAIN_CAP and the join below cannot wait forever (FT-775)
+            let serving = {
+                let stop = stop.clone();
+                let closed = closed.clone();
+                async move {
+                    let served = remote::serve(listener, app, stop.clone(), closed).await;
+                    if let Err(e) = &served {
+                        logging::error("remote mcp stopped", &[("error", &e.to_string())]);
+                    }
+                    stop.cancel();
+                    served
+                }
+            };
+            runtime.block_on(async {
+                let (_served, ()) = tokio::join!(serving, drained);
             });
-            if let Err(e) = served {
-                logging::error("remote mcp stopped", &[("error", &e.to_string())]);
-            }
             drop(watcher);
             drop(reload);
             runtime.shutdown_timeout(Duration::from_secs(2));
