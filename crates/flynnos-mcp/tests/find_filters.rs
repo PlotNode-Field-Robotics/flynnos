@@ -331,3 +331,32 @@ fn the_cursor_survives_writes_between_pages() {
     q3["cursor"] = json!(format!("cur:2:{h}"));
     assert_eq!(query(&c, q3)["error"]["code"], json!("cursor_invalid"));
 }
+
+/// FT-604: created filters, shows and orders like updated.
+#[test]
+fn created_filters_shows_and_orders() {
+    let (c, clock) = core();
+    plan_apply(&c, json!([task("old", json!({}))]), "k-ft604-0001");
+    clock.advance(DAY);
+    plan_apply(&c, json!([task("new", json!({}))]), "k-ft604-0002");
+    // the old one changes today, so updated no longer tells them apart
+    clock.advance(1000);
+    let v = version(&c, "FT-1");
+    plan_apply(
+        &c,
+        json!([{"op":"update","id":"FT-1","expected_version":v,"set":{"subject":"old, edited"}}]),
+        "k-ft604-0003",
+    );
+    let r = find(
+        &c,
+        json!({"filter": {"created": "2026-12-05"}, "fields": ["created"]}),
+    );
+    assert_eq!(ids(&r), ["FT-1"], "{r}");
+    assert_eq!(r["rows"][0]["created"], json!(T0), "{r}");
+    let r = find(&c, json!({"filter": {"created": {"gte": "2026-12-06"}}}));
+    assert_eq!(ids(&r), ["FT-2"], "{r}");
+    let r = find(&c, json!({"order": "-created"}));
+    assert_eq!(ids(&r), ["FT-2", "FT-1"], "{r}");
+    let r = find(&c, json!({"order": "-updated"}));
+    assert_eq!(ids(&r), ["FT-1", "FT-2"], "{r}");
+}

@@ -95,6 +95,7 @@ const PSEUDO: &[&str] = &[
     "blocked",
     "has_children",
     "updated",
+    "created",
 ];
 
 impl<S: disc::Store> Core<S>
@@ -114,6 +115,7 @@ where
             "blocked" => json!(!v.open_blockers(it.id).is_empty()),
             "has_children" => json!(v.children.get(&it.id).is_some_and(|c| !c.is_empty())),
             "updated" => json!(it.updated.t),
+            "created" => json!(it.created.t),
             _ => Value::Null,
         }
     }
@@ -377,7 +379,7 @@ where
                 }
             }
         }
-        for key in ["updated"] {
+        for key in ["updated", "created"] {
             if let Some(u) = filter.get(key).cloned() {
                 match norm_time(key, &u, &self.cfg.time_zone) {
                     Ok(n) => {
@@ -550,6 +552,8 @@ where
                 "-id" => hits.reverse(),
                 "updated" => hits.sort_by_key(|i| (i.updated.t, i.id)),
                 "-updated" => hits.sort_by_key(|i| std::cmp::Reverse((i.updated.t, i.id))),
+                "created" => hits.sort_by_key(|i| (i.created.t, i.id)),
+                "-created" => hits.sort_by_key(|i| std::cmp::Reverse((i.created.t, i.id))),
                 "urgency" | "-urgency" => {
                     let u = |i: &ItemState| {
                         comp.get(&i.id)
@@ -578,6 +582,8 @@ where
                     "-id" => (0, -id),
                     "updated" => (i128::from(i.updated.t), id),
                     "-updated" => (-i128::from(i.updated.t), -id),
+                    "created" => (i128::from(i.created.t), id),
+                    "-created" => (-i128::from(i.created.t), -id),
                     "urgency" => (f64_key(urg(i)), id),
                     "-urgency" => (-f64_key(urg(i)), id),
                     _ => (0, id),
