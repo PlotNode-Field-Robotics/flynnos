@@ -343,7 +343,17 @@ fn limit_is_accepted_and_the_schema_does_not_advertise_it() {
         .map(String::as_str)
         .collect();
     props.sort();
-    assert_eq!(props, ["budget", "focus", "reconcile", "session", "since"]);
+    assert_eq!(
+        props,
+        [
+            "budget",
+            "focus",
+            "reconcile",
+            "rules_v",
+            "session",
+            "since"
+        ]
+    );
 }
 
 #[test]

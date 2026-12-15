@@ -287,6 +287,12 @@ struct Req {
     handle: Option<String>,
     focus: Option<String>,
     budget: Option<usize>,
+    /// The caller asked for `budget` itself: then the rules count against it
+    /// (FT-567). A default or gate budget leaves them outside (C-27).
+    budget_given: bool,
+    /// The `rules_v` whose full rules the caller says it still holds: when
+    /// it is current only the safety rules are sent (FT-565).
+    rules_v: Option<String>,
     reconcile: bool,
     ack: Vec<String>,
     check: Vec<String>,
@@ -307,6 +313,38 @@ fn strings(v: Option<&Value>) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The safety-strength rules, which every brief carries.
+fn safety_rules(rules: &[RuleRow]) -> Vec<RuleRow> {
+    rules
+        .iter()
+        .filter(|r| r.strength() == RuleStrength::Safety)
+        .cloned()
+        .collect()
+}
+
+/// Put `key` right after `after` (or at the end when `after` is missing).
+fn insert_after(o: &mut Ordered, after: &str, key: &str, value: Value) {
+    let mut n = Ordered::new();
+    let mut put = false;
+    let keys: Vec<String> = o.keys().map(str::to_owned).collect();
+    for k in keys {
+        if k == key {
+            continue;
+        }
+        if let Some(x) = o.get(&k) {
+            n.push(k.clone(), x.clone());
+        }
+        if k == after {
+            n.push(key, value.clone());
+            put = true;
+        }
+    }
+    if !put {
+        n.push(key, value);
+    }
+    *o = n;
 }
 
 fn tokens_of(text: &str) -> usize {
@@ -464,6 +502,11 @@ where
                 .get("budget")
                 .and_then(Value::as_u64)
                 .map(|b| (b as usize).clamp(BUDGET_MIN, BUDGET_MAX)),
+            budget_given: args.get("budget").and_then(Value::as_u64).is_some(),
+            rules_v: args
+                .get("rules_v")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_owned()),
             reconcile: rec.is_some(),
             ack: strings(rec.and_then(|r| r.get("ack"))),
             check: strings(rec.and_then(|r| r.get("check"))),
@@ -495,6 +538,8 @@ where
             handle: session.map(str::to_owned),
             focus: None,
             budget: Some(budget.clamp(BUDGET_MIN, BUDGET_MAX)),
+            budget_given: false,
+            rules_v: None,
             reconcile: false,
             ack: Vec::new(),
             check: Vec::new(),
@@ -781,9 +826,12 @@ where
         }
         // FT-442: the full rules go once per session while `rules_v` is
         // unchanged; a later brief (with `since`) lists only the safety-
-        // strength rules, which are never dropped. The card is unaffected.
+        // strength rules, which are never dropped. FT-565: a caller that
+        // names the current `rules_v` it holds gets the same, with or without
+        // `since`; a changed `rules_v` always sends the full rules. The card
+        // is unaffected.
         let rv = rules_v(&g.rules);
-        let rules_unchanged = match (&sid, req.since) {
+        let session_has = match (&sid, req.since) {
             (Some(sid), Some(_)) if !is_new => cfg
                 .rules_sent
                 .lock()
@@ -792,26 +840,15 @@ where
                 .is_some_and(|h| *h == rv),
             _ => false,
         };
+        let rules_unchanged = session_has || req.rules_v.as_deref() == Some(rv.as_str());
         o.push("rules_v", json!(rv));
         if rules_unchanged {
-            let safety: Vec<RuleRow> = g
-                .rules
-                .iter()
-                .filter(|r| r.strength() == RuleStrength::Safety)
-                .cloned()
-                .collect();
-            o.push("rules", rules_json(&safety));
+            o.push("rules", rules_json(&safety_rules(&g.rules)));
             o.push(
                 "rules_note",
                 json!(format!("rules unchanged, rules_v {rv}; safety rules only")),
             );
         } else {
-            if let Some(sid) = &sid {
-                cfg.rules_sent
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(sid.clone(), rv.clone());
-            }
             o.push("rules", rules_json(&g.rules));
         }
         o.push("goal", json!(cfg.goal));
@@ -898,11 +935,52 @@ where
         o.push("cut", json!([]));
 
         // ---- the budget cutter
-        let mut cut = cut_to_budget(&mut o, budget, &tail_keys);
+        // FT-567: a budget the caller set caps the rules too. The lists go
+        // first; only if the answer still does not fit are the rules cut to
+        // the safety ones, which are never dropped, and the note says how to
+        // get them all. Rules that were cut are not recorded as sent.
+        let count_rules = req.budget_given;
+        let mut cut = cut_to_budget(&mut o, budget, &tail_keys, count_rules);
+        let mut rules_cut = false;
+        if count_rules && !rules_unchanged && tokens_of(&o.to_text()) > budget {
+            // the answer as it stands, full rules in, is what they need
+            let need = tokens_of(&o.to_text());
+            let safety = rules_json(&safety_rules(&g.rules));
+            if g.rules.len() > safety.as_array().map_or(0, Vec::len) {
+                o.push("rules", safety);
+                insert_after(
+                    &mut o,
+                    "rules",
+                    "rules_note",
+                    json!(format!(
+                        "rules cut to fit budget {budget}: safety rules only, you do not hold the rest; brief again with budget >= {need} and no rules_v for all of them"
+                    )),
+                );
+                cut.insert(0, "rules".to_owned());
+                rules_cut = true;
+            }
+        }
         if model_cut {
             cut.insert(0, "model".to_owned());
         }
         o.push("cut", json!(cut));
+        if count_rules {
+            let used = tokens_of(&o.to_text());
+            if used > budget {
+                // what is never cut (the header, the safety rules, the card)
+                // is bigger than the budget: say so instead of hiding it
+                o.push(
+                    "over_budget",
+                    json!({"tokens_est": used, "why": "the parts never cut (header, safety rules, card) need more than the budget"}),
+                );
+            }
+        }
+        if let (Some(sid), false, false) = (&sid, rules_unchanged, rules_cut) {
+            cfg.rules_sent
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(sid.clone(), rv.clone());
+        }
 
         // ---- delivery side effects
         if let (Some(sx), Some(sid)) = (sx, sid.as_deref()) {
@@ -1617,13 +1695,22 @@ fn cut_status_body(o: &mut Ordered, over: &dyn Fn(&Ordered) -> bool) -> bool {
 
 /// Trim rows from the bottom of lists until the text fits `budget` tokens,
 /// in the order the spec fixes. The first 14 keys and the card are never cut,
-/// and the `rules` block is not counted (C-27).
+/// and the `rules` block is not counted (C-27) unless `count_rules`.
 /// Returns the names of the lists that lost rows.
-fn cut_to_budget(o: &mut Ordered, budget: usize, tail_keys: &[String]) -> Vec<String> {
+fn cut_to_budget(
+    o: &mut Ordered,
+    budget: usize,
+    tail_keys: &[String],
+    count_rules: bool,
+) -> Vec<String> {
     let mut cut: Vec<String> = Vec::new();
-    // C-27: the `rules` block is part of the cached prefix and never cut, so
-    // it is not counted against the budget either.
-    let rules_tokens = o.get("rules").map_or(0, |r| tokens_of(&r.to_string()));
+    // C-27: under the default budget the `rules` block is part of the cached
+    // prefix and not counted. A budget the caller set counts it (FT-567).
+    let rules_tokens = if count_rules {
+        0
+    } else {
+        o.get("rules").map_or(0, |r| tokens_of(&r.to_string()))
+    };
     let over = |o: &Ordered| tokens_of(&o.to_text()).saturating_sub(rules_tokens) > budget;
     if !over(o) {
         return cut;
@@ -1724,7 +1811,7 @@ mod tests {
         o.push("next", list(20));
         o.push("working_on", json!({"total": 9, "items": list(5)}));
         o.push("others", list(400));
-        let cut = cut_to_budget(&mut o, BUDGET_MIN, &[]);
+        let cut = cut_to_budget(&mut o, BUDGET_MIN, &[], false);
         assert!(cut.iter().any(|c| c == "working_on.items"), "{cut:?}");
         let w = o.get("working_on").expect("it stays");
         assert_eq!(w["total"], 9);
@@ -1750,7 +1837,7 @@ mod tests {
         let tokens_all = tokens_of(&o.to_text());
         let budget = BUDGET_MIN;
         assert!(tokens_all > 4 * budget, "the rules alone are over budget");
-        let cut = cut_to_budget(&mut o, budget, &[]);
+        let cut = cut_to_budget(&mut o, budget, &[], false);
         assert!(cut.is_empty(), "nothing is cut for the rules: {cut:?}");
         assert_eq!(o.get("rules"), Some(&big));
         // a list that is itself too long still loses rows
@@ -1758,7 +1845,7 @@ mod tests {
         o.push("rules", big);
         o.push("next", list(400));
         o.push("cut", json!([]));
-        let cut = cut_to_budget(&mut o, budget, &[]);
+        let cut = cut_to_budget(&mut o, budget, &[], false);
         assert_eq!(cut, vec!["next".to_owned()]);
     }
 

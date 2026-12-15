@@ -2,7 +2,7 @@
 id: brief
 kind: mcp-tool
 summary: Orient: what changed, who holds what, what is blocked
-spec_hash: 83d272bdb176c223
+spec_hash: 1a61a88a46941368
 ---
 
 # brief
@@ -18,14 +18,15 @@ Every argument is optional. `brief {}` is a good first call.
 - `since`: a marker such as `"m:120"` from an earlier answer. It wins over the other ways the start of "what changed" is chosen. Without it, changes count from your session's last brief, else from your newest brief of any session, else from the last 40 events.
 - `session`: the handle a `brief` gave you. Pass it on every call of every tool. Writes made with a good handle are stamped with it in the item history. A handle that is unknown or not yours is ignored. A caller with none is served, but the freshness gate (below) notices. `get {"ids":["@sessions"]}` lists live sessions.
 - `focus`: an item id, or a project name (case does not matter). The answer adds `focus` and `focus_items`. A focus that does not resolve is not recorded for the session.
-- `budget`: about how many tokens you want, 500 to 50000. Lists are trimmed from the bottom and `cut` names what was dropped. A budget too small for the `model` text turns it into a one-line pointer.
+- `budget`: about how many tokens you want, 500 to 50000. Lists are trimmed from the bottom and `cut` names what was dropped. A budget too small for the `model` text turns it into a one-line pointer. A budget you send counts the rules too: if the answer still does not fit once the lists are cut, only the safety rules come, `cut` names `rules`, and `rules_note` says which budget brings them all. Those rules are not counted as sent, so your next brief has them in full. When even the parts never cut are bigger than the budget, `over_budget` gives `tokens_est`. Without `budget` the rules are not counted.
+- `rules_v`: the `rules_v` of the full rules you still hold. If it is the current one, only the safety rules and a `rules_note` come back. If the rules changed, they all come again. Leave it out when you no longer have the rules, for example after your context was summarized.
 - `reconcile`: an object with `ack` (retraction ids to acknowledge, such as `"r:12:FT-3"`), `check` (beliefs written `FT-3@v:2`, to find out if they are still current) and `wake` (the bootstrap version you were given, `wake-1`).
 
 ## What comes back
 
 One JSON object, always in the same order so the start repeats between calls. First `v` (`brief/2`), `home_zone`, `model_v`, `model`, `rules_v`, `rules` and `goal`. Then `marker`, `session`, `actor`, `health`, `drift`, `retractions` and `retractions_total`, then `reconcile` when you sent one. After those come `status_updates`, `working_on`, `you`, `others`, `projects`, `changes`, `next`, `counts`, `in_progress`, `blocked`, `dangling`, the signed `card` and `cut`.
 
-- `model` and `rules`: sent on a call without `since`, on your first call and when `model_v` or `rules_v` changed. A later call with `since` sends only the safety rules and a `rules_note`. Safety rules are always there.
+- `model` and `rules`: sent on a call without `since`, on your first call and when `model_v` or `rules_v` changed. A later call with `since`, or one that sends the current `rules_v`, gets only the safety rules and a `rules_note`. Safety rules are always there.
 - `session`: new on a first call. The owner's own app and read-only connections get `null` and need none.
 - `retractions`: corrections you must read. Pass their ids in `reconcile.ack` to acknowledge.
 - `changes`: what others did. If cut it says `more: true` and `next_since`; send that as `since`.
@@ -51,6 +52,7 @@ The freshness gate guards `plan`, `apply`, `comment` and `claim`. In `warn` mode
 ```
 brief {}
 brief {"session": "s-1-ab12", "focus": "FT-12", "budget": 4000}
+brief {"session": "s-1-ab12", "rules_v": "r-1a2b3c4d"}
 brief {"session": "s-1-ab12", "reconcile": {"ack": ["r:12:FT-3"], "check": ["FT-3@v:2"], "wake": "wake-1"}}
 ```
 
