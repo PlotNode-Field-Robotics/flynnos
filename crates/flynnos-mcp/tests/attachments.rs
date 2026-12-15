@@ -719,13 +719,22 @@ fn a_markdown_attachment_is_viewed_and_revised_through_plan_apply() {
     assert_eq!(f["editable"], true);
     assert_eq!(f["attached"][0]["id"], "FT-1");
     assert_eq!(f["attached"][0]["lk"], lk);
-    // a blob nobody recorded, or a bad id: not found
+    // a blob nobody recorded: not found
     let (g, err, _) = t.call(
         "get",
-        json!({"ids": [format!("@view/sha256:{}", "0".repeat(64)), "@view/x"]}),
+        json!({"ids": [format!("@view/sha256:{}", "0".repeat(64))]}),
     );
     assert!(err);
-    assert_eq!(g["error"]["not_found"].as_array().unwrap().len(), 2, "{g}");
+    assert_eq!(g["error"]["not_found"].as_array().unwrap().len(), 1, "{g}");
+    // a bad id answers with the form of an @view id (FT-650), not not_found
+    let f = view(&t, "@view/x");
+    assert_eq!(f["view"]["kind"], "error");
+    assert!(
+        f["view"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("@view/sha256:")
+    );
     // a text file has no pages
     let f = view(&t, &format!("@view/sha256:{hex}/page/1"));
     assert_eq!(f["view"]["kind"], "error");
