@@ -801,6 +801,13 @@ impl LinkWant {
 
     /// Does item `id` have (or, with `exists:false`, lack) a live link that fits?
     pub fn holds(&self, v: &View, id: u64) -> bool {
+        self.holds_seen(v, id, &|_| true)
+    }
+
+    /// [`Self::holds`], counting only links whose far end, when it is an
+    /// item, `seen` lets the reader see: a link to an item a read hides
+    /// says nothing about that item (FT-780).
+    pub fn holds_seen(&self, v: &View, id: u64, seen: &dyn Fn(u64) -> bool) -> bool {
         let links = if self.out {
             v.links_out(id)
         } else {
@@ -808,7 +815,8 @@ impl LinkWant {
         };
         let fits = links.iter().filter(|l| l.live()).any(|l| {
             let far = if self.out { &l.to } else { &l.from };
-            self.ty.as_ref().is_none_or(|t| *t == l.ty)
+            crate::model::id_of_ref(far).is_none_or(seen)
+                && self.ty.as_ref().is_none_or(|t| *t == l.ty)
                 && self.end.as_ref().is_none_or(|e| e == far)
                 && match (far, &self.pr) {
                     (flynnos_links::Ref::Gh { repo, n }, Some((r, want))) => {

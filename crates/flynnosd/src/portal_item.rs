@@ -2642,6 +2642,7 @@ mod tests {
             expires_ms: expires,
             released,
             note: Some("synthetic claim note".into()),
+            ended: None,
         }
     }
 

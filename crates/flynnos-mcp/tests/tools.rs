@@ -691,8 +691,11 @@ fn brief_history_and_the_change_feed() {
     assert!(ops.contains(&"create") && ops.contains(&"link"));
     assert!(h["next_since"].as_str().unwrap().starts_with("m:"));
     let h = t.ok("history", json!({"id": "FT-2"}), &a);
-    assert_eq!(h["entries"][0]["op"], "link");
-    assert_eq!(h["entries"][0]["agent"], "a");
+    // b's claim is the newest entry (FT-767), then a's link
+    assert_eq!(h["entries"][0]["op"], "claim");
+    assert_eq!(h["entries"][0]["agent"], "b");
+    assert_eq!(h["entries"][1]["op"], "link");
+    assert_eq!(h["entries"][1]["agent"], "a");
     let g = t.ok("get", json!({"ids": ["FT-2"], "view": "history"}), &a);
     assert_eq!(g["items"][0]["history"].as_array().unwrap().len(), 2);
 }

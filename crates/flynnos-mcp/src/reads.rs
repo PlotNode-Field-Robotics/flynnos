@@ -781,6 +781,16 @@ where
                 .is_some_and(|l| l.iter().any(|f| computed_names.contains(f)))
             || order.ends_with("urgency");
         let out = self.store.read(|v, now| {
+            // a link counts only when find could show its far end (FT-780):
+            // not an item hidden until the query names its field (an
+            // unconfirmed import), nor a quiet kind (a mark) kinds leaves out
+            let seen = |far: u64| {
+                v.items.get(&far).is_none_or(|f| {
+                    schema.hidden_unless(f).is_none_or(|h| filter.contains_key(&h))
+                        && (!schema.quiet(&f.kind)
+                            || kinds.as_ref().is_some_and(|k| k.contains(&f.kind)))
+                })
+            };
             let mut hits: Vec<&ItemState> = Vec::new();
             let mut ferrs = Vec::new();
             let mut comp: BTreeMap<u64, Map<String, Value>> = BTreeMap::new();
@@ -806,7 +816,7 @@ where
                     continue;
                 }
                 // links out, links in, a pull request (FT-646, FT-661)
-                let mut ok = links.iter().all(|l| l.holds(v, it.id));
+                let mut ok = links.iter().all(|l| l.holds_seen(v, it.id, &seen));
                 let c = if needs_computed {
                     schema.computed(v, it, now)
                 } else {
@@ -1390,16 +1400,40 @@ where
         r
     }
 
+    /// `before`: a marker from an earlier answer's `next_before` (FT-581);
+    /// entries older than it are read.
+    fn before_arg(args: &Value) -> Result<Option<u64>, CallToolResult> {
+        match args.get("before") {
+            None => Ok(None),
+            Some(b) => match b.as_str().and_then(parse_marker) {
+                Some(n) => Ok(Some(n)),
+                None => Err(error(
+                    "invalid_argument",
+                    format!("{b} is not a marker"),
+                    json!({}),
+                    &[aerr(
+                        "/before",
+                        "markers look like \"m:120\"; use next_before from the last answer",
+                    )],
+                )),
+            },
+        }
+    }
+
     /// The history of many items in one call and one shared byte budget.
     fn history_many(&self, args: &Value) -> CallToolResult {
         if args.get("id").is_some() || args.get("since").is_some() {
             return error(
                 "invalid_argument",
-                "pass ids (many items), or id, or since; not together",
+                "ids cannot be combined with id or since",
                 json!({}),
-                &[aerr("", "give ids alone")],
+                &[aerr("", "give ids alone, or one id with since")],
             );
         }
+        let before = match Self::before_arg(args) {
+            Ok(b) => b,
+            Err(e) => return e,
+        };
         let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
         let max_bytes = Self::max_bytes(args);
         let mut ids = Vec::new();
@@ -1453,10 +1487,14 @@ where
                 let mut all: Vec<(u64, Value)> = it.history.iter().map(|h| (h.seq, self.hist_json_pub(v, it.id, h))).collect();
                 // its comments are part of its timeline (FT-580)
                 all.extend(v.comments.get(id).into_iter().flatten().map(|c| (c.seq, self.comment_row(v, c, None))));
+                // and so are its claims and releases (FT-767)
+                all.extend(self.claim_rows(v, Some(*id)).into_iter().map(|(s, _, j)| (s, j)));
+                // older than a cursor from an earlier answer (FT-581)
+                all.retain(|(s, _)| before.is_none_or(|b| *s < b));
                 all.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
                 let total = all.len();
                 // an item with no entries at all, at its largest
-                let base = size_of(&json!({"id": labels[k], "total": 99_999, "shown": 99_999, "entries": [], "truncated": true, "voided": true})) + 1;
+                let base = size_of(&json!({"id": labels[k], "total": 99_999, "shown": 99_999, "entries": [], "truncated": true, "voided": true, "next_before": "m:18446744073709551615"})) + 1;
                 if remaining < base {
                     // the budget cannot afford this item: name it, ask for it alone
                     cut = true;
@@ -1479,12 +1517,17 @@ where
                     rows.push(j);
                 }
                 item_cut |= total > rows.len();
+                let oldest = rows.iter().filter_map(|r| r["seq"].as_u64()).min();
                 let mut o = json!({"id": labels[k], "total": total, "shown": rows.len(), "entries": rows});
                 if it.voided {
                     o["voided"] = json!(true);
                 }
                 if item_cut {
                     o["truncated"] = json!(true);
+                    // the cursor to the older entries of this item (FT-581)
+                    if let Some(s) = oldest {
+                        o["next_before"] = json!(format!("m:{s}"));
+                    }
                     cut = true;
                 }
                 remaining = remaining.saturating_sub(size_of(&o) + 1);
@@ -1562,12 +1605,26 @@ where
                 }
             },
         };
+        let before = match Self::before_arg(args) {
+            Ok(b) => b,
+            Err(e) => return e,
+        };
+        if before.is_some() && (id.is_none() || since.is_some()) {
+            return error(
+                "invalid_argument",
+                "before pages back through one item (id or ids); since walks forward: pass one",
+                json!({}),
+                &[aerr("/before", "send before with id or ids, without since")],
+            );
+        }
+        let in_range =
+            |s: u64| since.is_none_or(|m| s >= first_unseen(m)) && before.is_none_or(|b| s < b);
         let schema = self.store.schema().clone();
         let out = self.store.read(|v, _| {
             let mut all: Vec<(u64, Value)> = Vec::new();
             let mut consider = |it: &ItemState| {
                 for h in &it.history {
-                    if since.is_none_or(|s| h.seq >= first_unseen(s)) {
+                    if in_range(h.seq) {
                         all.push((h.seq, self.hist_json_pub(v, it.id, h)));
                     }
                 }
@@ -1596,14 +1653,21 @@ where
                     .filter(|c| v.items.get(&c.item).is_none_or(|it| !schema.quiet(&it.kind)))
                     .collect(),
             };
+            // claims and releases are entries too (FT-767)
+            for (seq, item, j) in self.claim_rows(v, id) {
+                if in_range(seq) && v.items.get(&item).is_some_and(|it| id.is_some() || !schema.quiet(&it.kind)) {
+                    all.push((seq, j));
+                }
+            }
             let cut_to = id.is_none().then_some(FEED_COMMENT_CHARS);
             for c in comments {
-                if since.is_none_or(|s| c.seq >= first_unseen(s)) {
+                if in_range(c.seq) {
                     all.push((c.seq, self.comment_row(v, c, cut_to)));
                 }
             }
             // one item without since: newest first; a feed (from the start or since): oldest first
-            if id.is_some() && since.is_none() {
+            let newest_first = id.is_some() && since.is_none();
+            if newest_first {
                 all.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
             } else {
                 all.sort_by_key(|(s, _)| *s);
@@ -1623,14 +1687,25 @@ where
             }
             cut |= used > max_bytes;
             let last = rows.iter().filter_map(|r| r["seq"].as_u64()).max();
+            let first = rows.iter().filter_map(|r| r["seq"].as_u64()).min();
             let mut o = json!({"total": total, "shown": rows.len(), "entries": rows, "marker": marker_text(head_marker(v))});
-            if id.is_none()
-                && let Some(l) = last {
-                    o["next_since"] = json!(format!("m:{l}"));
-                }
+            // the cursor follows the order (FT-581): oldest first walks on
+            // with next_since, one item newest first walks back with next_before
+            if !newest_first && let Some(l) = last {
+                o["next_since"] = json!(format!("m:{l}"));
+            }
             if cut || total > limit {
                 o["truncated"] = json!(true);
-                o["narrow"] = json!({"argument": "limit", "hint": "ask with since set to next_since for the following entries, or pass id for one item"});
+                o["narrow"] = if newest_first {
+                    if let Some(f) = first {
+                        o["next_before"] = json!(format!("m:{f}"));
+                    }
+                    json!({"argument": "before", "hint": "ask with before set to next_before for older entries, or raise limit"})
+                } else if id.is_some() {
+                    json!({"argument": "since", "hint": "ask with since set to next_since for the following entries, or raise limit"})
+                } else {
+                    json!({"argument": "since", "hint": "ask with since set to next_since for the following entries, or pass id for one item"})
+                };
             }
             Ok(o)
         });
@@ -1658,6 +1733,46 @@ where
             o["body_cut"] = json!(true);
         }
         o
+    }
+
+    /// Claims and their releases as history entries (FT-767): a row per
+    /// item a claim held, with its note, and one for a holder's release,
+    /// with its reason. Engine holds are internal and left out; the owner
+    /// ending a claim is already in each item's own history.
+    fn claim_rows(&self, v: &View, only: Option<u64>) -> Vec<(u64, u64, Value)> {
+        let mut out = Vec::new();
+        for c in v.claims.values() {
+            if flynnos_items::store::is_engine_hold(c) {
+                continue;
+            }
+            for &item in c.items.keys() {
+                if only.is_some_and(|o| o != item) || !v.items.contains_key(&item) {
+                    continue;
+                }
+                let claim = format!("cl-{}", c.no);
+                let mut o = json!({"seq": c.seq, "op": "claim", "t": c.acquired_ms,
+                    "t_local": self.local(c.acquired_ms), "agent": c.holder.agent,
+                    "session": c.holder.session, "receipt": format!("rc-{}", c.rc),
+                    "id": id_str(self, v, item), "claim": claim});
+                if let Some(n) = &c.note {
+                    o["note"] = json!(n);
+                }
+                out.push((c.seq, item, o));
+                if let Some(e) = &c.ended
+                    && !e.owner
+                {
+                    let mut r = json!({"seq": e.seq, "op": "release", "t": e.meta.t,
+                        "t_local": self.local(e.meta.t), "agent": e.meta.agent,
+                        "session": e.meta.session, "receipt": format!("rc-{}", e.meta.rc),
+                        "id": id_str(self, v, item), "claim": claim, "by": e.meta.agent});
+                    if let Some(x) = &e.reason {
+                        r["reasons"] = json!([x]);
+                    }
+                    out.push((e.seq, item, r));
+                }
+            }
+        }
+        out
     }
 
     /// What `get` says about a voided item (FT-631): when, by whom, with
@@ -1746,7 +1861,12 @@ fn time_ms(
             Err(bad())
         };
     };
-    let num = |t: &str| t.parse::<i64>().ok();
+    // digits only: no sign, so `--5:00` or `+2026` is refused (FT-780)
+    let num = |t: &str| {
+        (!t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| t.parse::<i64>().ok())
+            .flatten()
+    };
     let (date, time) = match s.split_once(['T', ' ']) {
         Some((d, t)) => (d, Some(t)),
         None => (s, None),
@@ -1784,10 +1904,18 @@ fn time_ms(
                 Some("Z" | "z") => Some(0),
                 Some(o) => {
                     let sign = if o.starts_with('-') { -1 } else { 1 };
-                    let (oh, om) = o[1..].split_once(':').unwrap_or((&o[1..], "0"));
+                    let (oh, om) = o[1..].split_once(':').unwrap_or((&o[1..], "00"));
                     match (num(oh), num(om)) {
-                        (Some(h), Some(mi)) if h <= 18 && mi <= 59 => Some(sign * (h * 60 + mi)),
-                        _ => return Err(bad()),
+                        (Some(h), Some(mi))
+                            if oh.len() <= 2 && om.len() == 2 && h <= 18 && mi <= 59 =>
+                        {
+                            Some(sign * (h * 60 + mi))
+                        }
+                        _ => {
+                            return Err(format!(
+                                "{key}: the offset {o:?} in {s:?} is not one like -07:00, +05:30 or Z"
+                            ));
+                        }
                     }
                 }
             };
