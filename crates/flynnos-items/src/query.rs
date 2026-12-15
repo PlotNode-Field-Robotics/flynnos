@@ -159,12 +159,13 @@ impl Where {
             if let Some(ops) = w.as_object() {
                 for (op, arg) in ops {
                     match op.as_str() {
-                        "eq" | "ne" | "contains" | "lt" | "lte" | "gt" | "gte" | "exists" => {}
+                        "eq" | "ne" | "contains" | "lt" | "lte" | "gt" | "gte" | "exists" | "len_gt"
+                        | "len_lt" => {}
                         "in" if arg.is_array() => {}
                         "in" => errs.push(bad(&format!("{p}/in"), "in needs a list")),
                         other => errs.push(bad(
                             &format!("{p}/{other}"),
-                            format!("unknown operator {other}; use eq, ne, in, lt, lte, gt, gte, exists, contains"),
+                            format!("unknown operator {other}; use eq, ne, in, lt, lte, gt, gte, exists, contains, len_gt, len_lt"),
                         )),
                     }
                 }
@@ -440,6 +441,19 @@ pub fn op_holds(
             },
             None => false,
         },
+        // the length of a text (in characters) or a list (FT-652)
+        "len_gt" | "len_lt" => {
+            let n = match have {
+                Some(Value::String(h)) => h.chars().count() as u64,
+                Some(Value::Array(a)) => a.len() as u64,
+                _ => return Some(false),
+            };
+            match w.as_u64() {
+                Some(m) if op == "len_gt" => n > m,
+                Some(m) => n < m,
+                None => false,
+            }
+        }
         "_within" => within(have),
         "_outside" => !within(have),
         _ => return None,
@@ -585,6 +599,10 @@ pub fn check_values(
                         }
                         // text in any case; a list field also takes a list
                         "contains" if w.is_string() => {}
+                        "len_gt" | "len_lt" if w.as_u64().is_some() => {}
+                        "len_gt" | "len_lt" => {
+                            errs.push(bad(&at, format!("{op} takes a whole number of characters")));
+                        }
                         _ => errs.extend(check(at, w)),
                     }
                 }
