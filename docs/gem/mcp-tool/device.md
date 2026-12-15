@@ -19,7 +19,7 @@ Runs any command on one of Flynn's devices, from any chat. FlynnOS on ARCADE loo
 - `run`: needs `device`, `command` and `why`.
 - `check`: how a job stands. Needs `job`.
 - `stop`: ends a job and everything it started. Needs `job`.
-- `accept`: makes a waiting device ready, after Flynn said yes in this chat. Needs `device`. For an SSH device the answer suggests a first `uptime`; a screen gets no command. Flynn can also say yes himself in the Portal, behind a passkey check; either way the same write is made.
+- `accept`: makes a waiting device ready, after Flynn said yes in this chat. Needs `device`. The answer suggests a first `uptime`. A screen is not accepted here: only Flynn approves one, on the Portal's Devices page (`not_permitted`). Flynn can also say yes himself in the Portal, behind a passkey check; either way the same write is made.
 
 The other arguments:
 
@@ -30,7 +30,7 @@ The other arguments:
 - `wait_s`: how long to wait for the end, 0 to 45 seconds. `run` waits 30 when you leave it out, `check` does not wait.
 - `limit_min`: the time limit, 1 to 1440 minutes, 60 when left out. The device keeps it by itself.
 - `max_bytes`: how much of each output comes back, from its end. 12000 when left out.
-- `replaces`: only with `accept`, when the waiting device is one from the list that was wiped and set up again. The old record takes over the new identity and address and keeps its name, notes and history. Both must be reached the same way: a screen never replaces an SSH device, nor the other way round.
+- `replaces`: only with `accept`, when the waiting device is one from the list that was wiped and set up again. The old record takes over the new identity and address and keeps its name, notes and history. Both must be reached the same way: a screen never replaces an SSH device, nor the other way round. A screen set up again is also approved by Flynn on the Portal.
 - `session`: your session handle, see [brief](../mcp-tool/brief.md).
 
 ## What comes back

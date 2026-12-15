@@ -37,7 +37,7 @@
 //! | RC-034 | `proposed_by` is the creating writer's agent and never changes; `confirmed_by` is the owner's |
 //! | RC-035 | a non-owner's procedure version is at most one past the highest of its name |
 //! | RC-036 | a live or retired procedure changes only by the owner, and he only retires a live one |
-//! | RC-040 | a ready device's `reach`, and a ready screen's pin, Home Assistant player, addresses or port, change only by the owner, or go back to `waiting` with the edit |
+//! | RC-040 | only the owner makes a screen `ready`; a non-owner changes a ready screen's identity only while taking it out of `ready`, and never flips a ready device into or out of being a screen |
 //!
 //! A procedure (Stage 4) is Class 2 like a rule: RC-001..008 hold for it,
 //! its `confirmed_hash` being the full manifest digest ([`content_hash`]).
@@ -976,15 +976,18 @@ fn confirmed_procedure_is_the_owners(l: &Look<'_>, id: ItemId) -> Option<Witness
 /// what it is known by (FT-756).
 const SCREEN_IDENTITY: &[&str] = &["reach", "screen_pin", "ha_entity", "addresses", "port"];
 
-/// RC-040: a ready device does not quietly become a screen or stop being
-/// one, and a ready screen does not quietly change what it is known by: such
-/// an edit by anyone but the owner sets it back to `waiting` in the same
-/// update, so Flynn says yes again.
+/// RC-040: a screen is made ready only by the owner (his passkey on the
+/// Portal). Anyone else's create or update that leaves a screen `ready` is
+/// refused, unless it was a ready screen before and none of its reach, pin,
+/// Home Assistant player, addresses or port changed. A ready device turned
+/// into a screen, or a ready screen turned into anything else, by anyone
+/// else, is refused too. Taking a screen out of `ready` (to `waiting` or
+/// `retired`) is anyone's, with or without other changes.
 pub const RC_040: Rule = Rule {
     id: "RC-040",
-    rev: 1,
-    says: "A ready screen's pin, Home Assistant player, addresses or port, and any ready device's reach, change only by the owner, or go back to waiting with the edit",
-    fix: "set state to waiting in the same update; Flynn approves it again",
+    rev: 2,
+    says: "Only Flynn makes a screen ready: anyone else may change a ready screen's reach, pin, Home Assistant player, addresses or port only in an update that takes it out of ready, and may not turn a ready device into a screen or a ready screen into anything else",
+    fix: "leave state out of ready (waiting) and ask Flynn to approve it on the Portal's Devices page",
     gem: "item-kind/device",
     code: RuleCode::NotPermitted,
     mode: Mode::Enforce,
@@ -1000,41 +1003,34 @@ pub const RC_040: Rule = Rule {
         ],
         &[],
     ),
-    check: Check::State(screen_edit_waits_again),
+    check: Check::State(screen_ready_is_flynns),
 };
 
-fn screen_edit_waits_again(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+fn screen_ready_is_flynns(l: &Look<'_>, id: ItemId) -> Option<Witness> {
     if l.role() == Role::Owner {
         return None;
     }
-    let (b, a) = (l.before(id)?, l.item(id)?);
-    if b.kind != DEVICE || text(b, "state") != Some("ready") || text(a, "state") != Some("ready") {
+    let a = l.item(id)?;
+    if a.kind != DEVICE || a.voided || a.closed.is_some() || text(a, "state") != Some("ready") {
         return None;
     }
-    let reach = |it| text(it, "reach").unwrap_or("ssh").to_owned();
-    if reach(b) != reach(a) {
-        return Some(Witness::at("reach"));
+    let screen = |it: &ItemState| text(it, "reach") == Some("screen");
+    let Some(b) = l.before(id).filter(|b| !b.voided && b.closed.is_none()) else {
+        // made in this batch, or brought back: a ready screen is Flynn's
+        return screen(a).then(|| Witness::at("state"));
+    };
+    let was_ready = text(b, "state") == Some("ready");
+    match (screen(b), screen(a)) {
+        (false, false) => None,
+        (true, false) if was_ready => Some(Witness::at("reach")),
+        (true, false) => None,
+        (false, true) => Some(Witness::at(if was_ready { "reach" } else { "state" })),
+        (true, true) if !was_ready => Some(Witness::at("state")),
+        (true, true) => SCREEN_IDENTITY
+            .iter()
+            .find(|f| b.fields.get(**f) != a.fields.get(**f))
+            .map(|f| Witness::at(*f)),
     }
-    if reach(b) != "screen" {
-        return None;
-    }
-    let changed = SCREEN_IDENTITY
-        .iter()
-        .find(|f| b.fields.get(**f) != a.fields.get(**f))?;
-    // an accept of the same screen set up again: the waiting record this
-    // batch voids hands over exactly what it said about itself. That is the
-    // device tool's accept, which needs the same yes as any waiting device.
-    let handed_over = l.prev().items.values().any(|w| {
-        w.kind == DEVICE
-            && w.id != id
-            && text(w, "state") == Some("waiting")
-            && !w.voided
-            && l.item(w.id).is_some_and(|now| now.voided)
-            && SCREEN_IDENTITY
-                .iter()
-                .all(|f| w.fields.get(*f).is_none_or(|x| a.fields.get(*f) == Some(x)))
-    });
-    (!handed_over).then(|| Witness::at(*changed))
 }
 
 /// The records plugin's rule pack.

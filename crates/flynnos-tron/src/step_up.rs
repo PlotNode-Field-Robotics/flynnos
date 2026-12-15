@@ -294,6 +294,11 @@ fn refuse_accept(
             "a passkey step-up replaces only a device that is ready; {old} is not one"
         ));
     };
+    if crate::device_accept::reach_of(o) != crate::device_accept::reach_of(n) {
+        return bad(format!(
+            "{old} and {new} are not reached the same way (ssh and screen): not the same device set up again"
+        ));
+    }
     // the same device set up again carries the same name
     if !crate::device_accept::same_name(
         o.fields.get("name").and_then(Value::as_str).unwrap_or(""),

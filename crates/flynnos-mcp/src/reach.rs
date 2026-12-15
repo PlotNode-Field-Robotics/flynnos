@@ -335,6 +335,22 @@ where
         let bad = |code, m: String| error(code, m, json!({}), &[]);
         let want = args["device"].as_str().unwrap_or("").trim();
         let old = args["replaces"].as_str().map(str::trim);
+        let screen = self.store.read(|v, _| {
+            v.items.values().any(|it| {
+                listed(it)
+                    && is_screen(it)
+                    && (id_str(self, v, it.id).eq_ignore_ascii_case(want)
+                        || text(it, "name").eq_ignore_ascii_case(want))
+            })
+        });
+        if screen {
+            return error(
+                "not_permitted",
+                "only Flynn approves a screen: on the Portal's Devices page, behind his passkey. Ask him to open it there",
+                json!({"reach": "screen", "portal": "/devices"}),
+                &[],
+            );
+        }
         let pick = self
             .store
             .read(|v, _| flynnos_tron::device_accept::accept_ops(v, want, old));
@@ -342,11 +358,6 @@ where
             Ok(p) => p,
             Err((c, m)) => return bad(c, m),
         };
-        let screen = self.store.read(|v, _| {
-            v.items
-                .values()
-                .any(|it| listed(it) && flynnos_items::ids::display(it.id) == id && is_screen(it))
-        });
         let p = self.principal(&actor);
         let done = self
             .tron
@@ -362,8 +373,6 @@ where
                     .map_err(|_| "it changed at the same moment; try again".to_owned())
             });
         match done {
-            Ok(_) if screen => read_ok(json!({"device": id, "state": "ready", "reach": "screen",
-                "hint": "a screen shows things and runs no commands"})),
             Ok(_) => read_ok(json!({"device": id, "state": "ready",
                 "next_call": {"tool": "device", "arguments": {"do": "run", "device": id,
                     "command": "uptime", "why": "first contact"}}})),

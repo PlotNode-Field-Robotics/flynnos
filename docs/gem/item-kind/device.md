@@ -30,7 +30,7 @@ A device (`DV-n`) is one of Flynn's machines: a Raspberry Pi, a Mac, a server, H
 | `notes` | Anything odd about it |
 | `tags` | Up to 20 short labels |
 
-A ready screen's `screen_pin`, `ha_entity`, `addresses` or `port`, and any ready device's `reach`, change only by Flynn: anyone else's edit must set `state` back to `waiting` in the same update, so he approves it again (rule `RC-040`). A waiting device is approved with the `device` tool's `accept` after his yes. Setting `state` to `ready` with plan and apply skips accept's checks on names and set-ups, but a screen is never `ready` without its `screen_pin` and `ha_entity`.
+Only Flynn makes a screen `ready`: on the Portal's Devices page, behind his passkey, for a new screen and for the same screen set up again. Anyone else's create or update that leaves a screen `ready` is refused, unless it was a ready screen before and its `reach`, `screen_pin`, `ha_entity`, `addresses` and `port` stay as they were. Anyone may change those in an update that also takes the screen out of `ready` (`state` `waiting` or `retired`); it then waits for Flynn again. Nobody but Flynn turns a ready device into a screen or a ready screen into anything else (rule `RC-040`). A ready screen always has its `screen_pin` and `ha_entity`.
 
 A device name may not be blank. If you create one whose name is close to an existing one, FlynnOS warns you.
 

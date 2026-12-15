@@ -330,10 +330,12 @@
               <dl class="facts">
                 <dt>For</dt><dd>{open.job || 'not written down'}</dd>
                 <dt>System</dt><dd>{open.system || 'not written down'}</dd>
-                <dt>Seen</dt>
-                <dd>
-                  {#if open.up !== null && open.checked_ms !== null}{open.up ? 'Answered' : 'Did not answer'} {age(open.checked_ms)}{:else if open.checked_ms !== null}Last seen {age(open.checked_ms)}, too long ago to say if it is up{:else}Not looked at yet{/if}
-                </dd>
+                {#if open.reach !== 'screen'}
+                  <dt>Seen</dt>
+                  <dd>
+                    {#if open.up !== null && open.checked_ms !== null}{open.up ? 'Answered' : 'Did not answer'} {age(open.checked_ms)}{:else if open.checked_ms !== null}Last seen {age(open.checked_ms)}, too long ago to say if it is up{:else}Not looked at yet{/if}
+                  </dd>
+                {/if}
                 <dt>Last used</dt>
                 <dd data-testid="last-used">{open.last_used_ms !== null ? age(open.last_used_ms) : 'Nothing has been run on it'}</dd>
               </dl>
