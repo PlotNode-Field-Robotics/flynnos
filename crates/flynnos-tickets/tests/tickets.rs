@@ -1509,9 +1509,19 @@ fn owner_set_fields_need_a_reason_and_answers_are_the_owners() {
 fn registries_and_model_text() {
     let t = boot();
     let k = t.registry("@kinds");
-    let kinds = k["kinds"].as_array().unwrap();
+    // the ticket rows; kinds of other plugins follow, from their spec (FT-627)
+    let all = k["kinds"].as_array().unwrap();
+    let kinds: Vec<&Value> = all
+        .iter()
+        .filter(|x| x["type"] == json!("ticket"))
+        .collect();
     assert_eq!(kinds.len(), 10);
-    assert!(kinds.iter().all(|x| x["type"] == json!("ticket")));
+    assert!(all[..10].iter().all(|x| x["type"] == json!("ticket")));
+    assert!(
+        all[10..]
+            .iter()
+            .all(|x| x["prefix"].is_string() && x["fields"].is_array())
+    );
     assert!(kinds.iter().all(|x| x["kind"] != json!("decision")));
     let bug = kinds.iter().find(|x| x["kind"] == json!("bug")).unwrap();
     assert_eq!(bug["statuses"][5], json!(["fixed", "done"]));
