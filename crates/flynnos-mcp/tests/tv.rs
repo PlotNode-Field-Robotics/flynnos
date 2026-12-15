@@ -9,6 +9,7 @@ use flynnos_mcp::{Config, Core};
 use flynnos_platform::HomeZone;
 use flynnos_tron::{Tron, TronConfig};
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -62,6 +63,27 @@ struct Rig {
 
 const PIN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
+/// A blob store of its own for each rig.
+fn uploads() -> flynnos_mcp::blobs::Uploads {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "fmtv-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("root")).unwrap();
+    flynnos_mcp::blobs::Uploads::new(
+        dir.join("blobs"),
+        &[dir.join("root")],
+        None,
+        flynnos_mcp::blobs::DEFAULT_QUOTA,
+    )
+    .unwrap()
+}
+
+const PNG_1X1: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
 fn rig() -> Rig {
     rig_with(None)
 }
@@ -88,7 +110,8 @@ fn rig_with(ha: Option<u16>) -> Rig {
             time_zone: zone,
         },
     )
-    .with_reach(Some(Arc::new(reach)));
+    .with_reach(Some(Arc::new(reach)))
+    .with_uploads(uploads());
     let core = match ha {
         Some(port) => core.with_ha_on(ha_key_file(), &[port]),
         None => core,
@@ -228,6 +251,15 @@ impl Rig {
                 .unwrap();
         }
         id
+    }
+    /// Store `base64` as a file; its blob id.
+    fn upload(&self, base64: &str, filename: &str) -> String {
+        let v = self.ok(
+            "upload",
+            json!({"files": [{"base64": base64, "filename": filename}],
+                "idempotency_key": format!("k-upload-{filename}")}),
+        );
+        v["data"]["blobs"][0]["blob"].as_str().unwrap().to_owned()
     }
     fn says(&self, s: Value) {
         *self.fake.says.lock().unwrap() = vec![s.to_string()];
@@ -385,6 +417,72 @@ fn a_screen_that_does_not_answer_is_said_in_plain_words() {
         rec.contains("did not answer"),
         "the outcome is recorded: {rec}"
     );
+}
+
+#[test]
+fn a_stored_picture_or_pdf_page_goes_as_its_bytes_and_is_recorded_by_kind_and_size() {
+    let r = rig();
+    r.screen("hall tv", true);
+    let png = r.upload(PNG_1X1, "dot.png");
+    r.says(json!({"ok": true, "status": 200, "drawn_ms": 30}));
+    r.ok(
+        "tv",
+        json!({"do": "show", "file": png, "why": "synthetic photo"}),
+    );
+    let s = &r.sent()[0];
+    assert_eq!(
+        (&s["do"], &s["data"], &s["page"]),
+        (&json!("picture"), &json!(PNG_1X1), &Value::Null)
+    );
+    // %PDF-1.4, a made-up three-page PDF as far as this test is concerned
+    let pdf = r.upload("JVBERi0xLjQKJSVFT0YK", "manual.pdf");
+    r.says(json!({"ok": true, "status": 200, "page": 2, "pages": 3}));
+    let v = r.ok(
+        "tv",
+        json!({"do": "show", "file": pdf.trim_start_matches("blob:"), "page": 2, "why": "synthetic manual"}),
+    );
+    assert_eq!((&v["page"], &v["pages"]), (&json!(2), &json!(3)), "{v}");
+    let s = &r.sent()[1];
+    assert_eq!((&s["do"], &s["page"]), (&json!("pdf"), &json!(2)));
+    let rec = r.records();
+    assert!(
+        rec.contains("tv.picture") && rec.contains("a picture, 1 KB"),
+        "{rec}"
+    );
+    assert!(rec.contains("page 2 of a PDF"), "{rec}");
+    assert!(!rec.contains(PNG_1X1), "the bytes are not kept: {rec}");
+
+    let words = r.upload("aGVsbG8gdGhlcmUK", "note.txt");
+    for (bad, code) in [
+        (
+            json!({"do": "show", "file": png, "page": 2, "why": "x"}),
+            "invalid_argument",
+        ),
+        (
+            json!({"do": "show", "file": png, "text": "hi", "why": "x"}),
+            "invalid_argument",
+        ),
+        (
+            json!({"do": "show", "file": "blob:sha256:nothex", "why": "x"}),
+            "invalid_argument",
+        ),
+        (
+            json!({"do": "show", "file": pdf, "page": 0, "why": "x"}),
+            "invalid_argument",
+        ),
+        (
+            json!({"do": "show", "file": words, "why": "x"}),
+            "invalid_argument",
+        ),
+        (
+            json!({"do": "show", "file": format!("sha256:{}", "0".repeat(64)), "why": "x"}),
+            "not_found",
+        ),
+    ] {
+        let (v, err) = r.call("tv", bad.clone());
+        assert!(err && v["error"]["code"] == code, "{bad}: {v}");
+    }
+    assert_eq!(r.sent().len(), 2, "nothing more went to ARCADE");
 }
 
 #[test]
