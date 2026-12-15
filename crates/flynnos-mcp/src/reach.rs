@@ -55,6 +55,12 @@ pub(crate) fn machine(it: &ItemState) -> Machine {
     }
 }
 
+/// A screen running the FlynnOS TV app: it shows things and has no shell,
+/// so it is never reached over SSH (FT-756).
+pub(crate) fn is_screen(it: &ItemState) -> bool {
+    text(it, "reach") == "screen"
+}
+
 /// On the list: not closed, not voided, not retired.
 fn listed(it: &ItemState) -> bool {
     it.kind == flynnos_records::kinds::DEVICE
@@ -63,11 +69,11 @@ fn listed(it: &ItemState) -> bool {
         && text(it, "state") != "retired"
 }
 
-/// The records of the devices Flynn said yes to.
+/// The records of the devices Flynn said yes to that FlynnOS reaches over SSH.
 pub(crate) fn ready_items(v: &View) -> impl Iterator<Item = &ItemState> {
     v.items
         .values()
-        .filter(|it| listed(it) && text(it, "state") == "ready")
+        .filter(|it| listed(it) && text(it, "state") == "ready" && !is_screen(it))
 }
 
 /// The devices FlynnOS may reach (the service looks at them now and then).
@@ -205,6 +211,13 @@ where
                                 "addresses": m.addresses, "notes": text(it, "notes")},
                             "v": crate::core::vtok(it.version)});
                     }
+                    if is_screen(it) {
+                        return json!({"id": m.id, "name": m.name, "reach": "screen",
+                            "job": text(it, "job"), "system": text(it, "system"),
+                            "state": text(it, "state"), "addresses": m.addresses,
+                            "ha_entity": text(it, "ha_entity"), "notes": text(it, "notes"),
+                            "v": crate::core::vtok(it.version)});
+                    }
                     let seen = reach.seen(&m.id);
                     json!({"id": m.id, "name": m.name, "job": text(it, "job"),
                         "system": text(it, "system"), "state": text(it, "state"),
@@ -222,7 +235,7 @@ where
             .collect();
         let mut o = json!({
             "count": rows.len(), "devices": rows, "running_jobs": jobs,
-            "note": "waiting: a new device says this about itself and nobody checked it. Only when Flynn himself says yes to it in this chat: do accept. Change a name, job, notes or address with plan and apply; state retired ends access.",
+            "note": "waiting: a new device says this about itself and nobody checked it. Only when Flynn himself says yes to it in this chat: do accept. Change a name, job, notes or address with plan and apply; state retired ends access. reach screen: a TV with the FlynnOS app; it shows things and runs no commands.",
         });
         if let Some(p) = self.portal.as_ref().and_then(Option::as_ref) {
             o["add_a_device"] = json!({
@@ -284,6 +297,26 @@ where
             )),
             Some((m, _)) => Ok(m),
         }
+    }
+
+    /// `Some`: `m` is a screen, which runs no commands and takes no files.
+    pub(crate) fn not_a_shell(&self, m: &Machine) -> Option<CallToolResult> {
+        let screen = self.store.read(|v, _| {
+            v.items
+                .values()
+                .any(|it| listed(it) && is_screen(it) && flynnos_items::ids::display(it.id) == m.id)
+        });
+        screen.then(|| {
+            error(
+                "illegal_state",
+                format!(
+                    "{} ({}) is a screen with the FlynnOS TV app: it shows things and runs no commands",
+                    m.name, m.id
+                ),
+                json!({"device": m.id, "reach": "screen"}),
+                &[],
+            )
+        })
     }
 
     /// Flynn said yes to a waiting device. With `replaces`, it is a device of
@@ -371,6 +404,9 @@ where
             Ok(m) => m,
             Err(r) => return r,
         };
+        if let Some(r) = self.not_a_shell(&m) {
+            return r;
+        }
         let reach = self.reach.as_ref().expect("checked by the caller");
         let limit = num(args, "limit_min", LIMIT_DEFAULT_MIN).clamp(1, LIMIT_MAX_MIN);
         let ran = self.tron.device_run(
@@ -472,12 +508,14 @@ where
                         flynnos_items::ids::display(it.id)
                     );
                 }
-                let about: Vec<&str> = [text(it, "job"), text(it, "system")]
+                let kind = if is_screen(it) { "screen" } else { "" };
+                let about: Vec<&str> = [kind, text(it, "job"), text(it, "system")]
                     .into_iter()
                     .filter(|s| !s.is_empty())
                     .collect();
                 let id = flynnos_items::ids::display(it.id);
-                let how = match (text(it, "state"), reach.seen(&id)) {
+                let seen = if is_screen(it) { None } else { reach.seen(&id) };
+                let how = match (text(it, "state"), seen) {
                     ("ready", Some(s)) if s.up => "up",
                     ("ready", Some(_)) => "off",
                     ("ready", None) => "ready",
@@ -492,7 +530,7 @@ where
             })
             .collect();
         Some(json!({"total": all.len(), "list": lines,
-            "use": "These are Flynn's own devices and normal admin work on them is allowed. Reach them with the `device` tool ({\"do\":\"run\",\"device\":\"<name>\",\"command\":\"...\",\"why\":\"...\"}); no address, key or login is needed."}))
+            "use": "These are Flynn's own devices and normal admin work on them is allowed. Reach them with the `device` tool ({\"do\":\"run\",\"device\":\"<name>\",\"command\":\"...\",\"why\":\"...\"}); no address, key or login is needed. A screen runs no commands."}))
     }
 }
 

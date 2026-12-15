@@ -29,6 +29,25 @@ test('approving a waiting device asks for a passkey check and turns it ready wit
   expect(state.commands).toEqual([]);
 });
 
+test('a waiting screen shows its TLS fingerprint and that it runs no commands', async ({ page }) => {
+  const devices = newDevices() as { devices: { says_about_itself?: Record<string, unknown> }[] };
+  const pin = '0123456789abcdef'.repeat(4);
+  Object.assign(devices.devices.find((d) => d.says_about_itself)!.says_about_itself!, {
+    reach: 'screen', screen_pin: pin, ha_entity: 'media_player.synthetic_tv', host_key_fingerprints: [], login: '',
+  });
+  const state = await enrolled(page, devices as unknown as Record<string, unknown>);
+  await expect(page.getByTestId('new-screen')).toBeVisible();
+  await expect(page.getByTestId('new-pin')).toHaveText(pin);
+  await expect(page.getByTestId('new-print')).toHaveCount(0);
+  await expect(page.getByTestId('approve')).toContainText('runs no commands');
+  await expect(page.getByTestId('approve')).not.toContainText('full admin rights');
+  await page.getByRole('button', { name: 'Approve' }).click();
+  await expect(page.getByTestId('approved')).toContainText('Approved');
+  await expect(page.getByTestId('screen')).toContainText('runs no commands');
+  await expect(page.getByTestId('ways')).toContainText(pin);
+  expect(state.ownerApplied).toEqual([{ op: 'accept_device', id: 'DV-4', expected_version: 'v:1' }]);
+});
+
 test('a cancelled passkey check says so calmly and changes nothing', async ({ page }) => {
   const state = await enrolled(page);
   await page.evaluate(() => {

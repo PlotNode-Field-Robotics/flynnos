@@ -33,8 +33,16 @@ export interface DeviceSays {
   tags: string[];
   /** As `ssh-keygen -l` prints them; the raw keys never come. */
   host_key_fingerprints: string[];
+  /** `screen`: a TV with the FlynnOS app, which shows things and runs no commands. */
+  reach: Reach;
+  /** A screen's TLS certificate SHA-256; empty for others. */
+  screen_pin: string;
+  /** A screen's Home Assistant media player; empty for others. */
+  ha_entity: string;
   notes: string;
 }
+
+export type Reach = 'ssh' | 'screen';
 
 interface DeviceBase {
   id: string;
@@ -61,6 +69,9 @@ export interface ReadyDevice extends DeviceBase {
   login: string;
   tags: string[];
   host_key_fingerprints: string[];
+  reach: Reach;
+  screen_pin: string;
+  ha_entity: string;
   /** True or false from a recent look; null when not looked at yet or the look is too old. */
   up: boolean | null;
   /** When the last look was, even when it is too old to say. */

@@ -41,6 +41,9 @@ pub const DEVICE: &str = "device";
 pub const DEVICE_PREFIX: &str = "DV";
 /// A device is reached only while `ready` (HydraP0id, F-084).
 pub const DEVICE_STATES: &[&str] = &["waiting", "ready", "retired"];
+/// How FlynnOS reaches a device: over SSH (the default), or as a screen
+/// running the FlynnOS TV app, which only shows things and has no shell (FT-756).
+pub const DEVICE_REACH: &[&str] = &["ssh", "screen"];
 
 /// The id prefixes whose numbers display padded to three digits, so every
 /// doc, commit and chat that cites `F-058` still finds it.
@@ -769,13 +772,36 @@ fn device() -> KindSpec {
                 false,
                 "names and addresses it answers at, tried in order",
             ),
-            f("port", int(1, 65535), false, "its SSH port; default 22"),
+            f(
+                "reach",
+                one_of(DEVICE_REACH),
+                false,
+                "ssh (default), or screen: a TV with the FlynnOS app, shown things with the tv tool, no shell",
+            ),
+            f(
+                "port",
+                int(1, 65535),
+                false,
+                "its SSH port, default 22; a screen's app port, default 8765",
+            ),
             f("login", text(32), false, "the login FlynnOS uses on it"),
             f(
                 "host_keys",
                 list(4, 1000),
                 false,
                 "its public SSH identity, from the setup line",
+            ),
+            f(
+                "screen_pin",
+                text(64),
+                false,
+                "a screen's TLS certificate SHA-256 (64 hex), read from it over ADB",
+            ),
+            f(
+                "ha_entity",
+                text(120),
+                false,
+                "a screen's Home Assistant media player, to wake it and reach it over ADB",
             ),
             f("notes", md(4 * 1024), false, "anything odd about it"),
             tags(),

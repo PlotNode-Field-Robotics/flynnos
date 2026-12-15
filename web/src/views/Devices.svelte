@@ -238,8 +238,14 @@
                 <dt>For</dt><dd>{s.job || 'none given'}</dd>
                 <dt>System</dt><dd>{s.system || 'none given'}</dd>
                 <dt>Addresses</dt><dd>{s.addresses.join(', ') || 'none given'}</dd>
-                <dt>Login</dt><dd>{s.login || 'none given'}{s.port ? `, port ${s.port}` : ''}</dd>
-                <dt>SSH fingerprint</dt><dd class="mono" data-testid="new-print">{s.host_key_fingerprints.join(', ') || 'none given'}</dd>
+                {#if s.reach === 'screen'}
+                  <dt>Kind</dt><dd data-testid="new-screen">A screen with the FlynnOS TV app</dd>
+                  <dt>Home Assistant</dt><dd class="mono">{s.ha_entity || 'none given'}</dd>
+                  <dt>TLS fingerprint</dt><dd class="mono" data-testid="new-pin">{s.screen_pin || 'none given'}</dd>
+                {:else}
+                  <dt>Login</dt><dd>{s.login || 'none given'}{s.port ? `, port ${s.port}` : ''}</dd>
+                  <dt>SSH fingerprint</dt><dd class="mono" data-testid="new-print">{s.host_key_fingerprints.join(', ') || 'none given'}</dd>
+                {/if}
                 {#if s.tags.length}<dt>Tags</dt><dd>{s.tags.join(', ')}</dd>{/if}
               </dl>
               {#if s.notes}<p class="plain">{s.notes}</p>{/if}
@@ -247,7 +253,11 @@
               <p class="hint">Asked to join {age(open.asked_ms)}, {when.format(new Date(open.asked_ms))}.</p>
               {@const old = sameName(open)}
               <div class="approve" data-testid="approve">
-                <p>Approving lets Claude run commands on it with full admin rights.</p>
+                {#if s.reach === 'screen'}
+                  <p>Approving lets Claude show pictures, documents, pages and videos on it. It runs no commands.</p>
+                {:else}
+                  <p>Approving lets Claude run commands on it with full admin rights.</p>
+                {/if}
                 {#if twins(open).length}
                   <p class="alert" role="note" data-testid="twins">
                     {twins(open).map((t) => t.id).join(', ')} is also waiting with the same name. FlynnOS will not approve either until one has another name. Ask Claude in a chat to rename one.
@@ -306,6 +316,15 @@
               <h3>Ways in</h3>
               {#if open.addresses.length === 0}
                 <p class="quiet">No address written down.</p>
+              {:else if open.reach === 'screen'}
+                <p class="quiet" data-testid="screen">A screen with the FlynnOS TV app: Claude shows things on it, and it runs no commands.</p>
+                <ul class="ways" data-testid="ways">
+                  {#each open.addresses as a (a)}
+                    <li class="mono">{a}</li>
+                  {/each}
+                  {#if open.ha_entity}<li class="mono">Home Assistant {open.ha_entity}</li>{/if}
+                  {#if open.screen_pin}<li class="mono">TLS {open.screen_pin}</li>{/if}
+                </ul>
               {:else}
                 <ul class="ways" data-testid="ways">
                   {#each open.addresses as a (a)}

@@ -307,3 +307,49 @@ fn a_yes_makes_a_device_ready_and_a_wiped_one_keeps_its_record() {
     );
     assert!(err && v["error"]["code"] == "not_permitted", "{v}");
 }
+
+#[test]
+fn a_screen_is_on_the_list_but_runs_no_commands_and_takes_no_files() {
+    let r = rig();
+    let pin = "0123456789abcdef".repeat(4);
+    r.write(
+        json!({"op": "create", "kind": "device", "fields": {"name": "hall tv",
+            "reach": "screen", "job": "TV in the hall", "system": "Synthetic Fire OS",
+            "addresses": ["192.0.2.60"], "port": 8765, "screen_pin": pin,
+            "ha_entity": "media_player.synthetic_tv"}}),
+        "k-create-tv",
+    );
+    r.write(
+        json!({"op": "update", "id": "DV-1", "expected_version": "v:1", "set": {"state": "ready"}}),
+        "k-ready-tv",
+    );
+    *r.fake.up.lock().unwrap() = true;
+    let l = r.ok("device", json!({"do": "list"}));
+    let row = &l["devices"][0];
+    assert_eq!(
+        (&row["reach"], &row["ha_entity"], &row["state"]),
+        (
+            &json!("screen"),
+            &json!("media_player.synthetic_tv"),
+            &json!("ready")
+        ),
+        "{l}"
+    );
+    assert!(row.get("login").is_none(), "a screen has no login: {row}");
+
+    let desk = common::agent("desk-a");
+    let (v, err) = r.call(&desk, "device", run("hall tv"));
+    assert!(err && v["error"]["code"] == "illegal_state", "{v}");
+    assert_eq!(v["error"]["reach"], "screen", "{v}");
+    assert!(r.fake.got.lock().unwrap().is_empty(), "nothing was sent");
+    assert!(r.core.tron.device_job(1).is_none(), "no job was recorded");
+
+    // a malformed pin or entity never reaches the record
+    let p = r.call(
+        &desk,
+        "plan",
+        json!({"ops": [{"op": "update", "id": "DV-1", "expected_version": "v:2",
+            "set": {"screen_pin": "not-a-pin"}}]}),
+    );
+    assert!(p.1, "{}", p.0);
+}
