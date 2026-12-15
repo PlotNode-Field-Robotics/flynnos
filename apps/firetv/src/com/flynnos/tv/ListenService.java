@@ -4,9 +4,11 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.Service;
+import android.content.Context;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.net.Uri;
+import android.os.Build;
 import android.os.IBinder;
 import android.os.SystemClock;
 import android.util.Log;
@@ -14,6 +16,7 @@ import android.util.Log;
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -23,7 +26,6 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.security.MessageDigest;
 import java.util.HashMap;
 import java.util.Locale;
@@ -74,19 +76,36 @@ public class ListenService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
-        NotificationManager nm = getSystemService(NotificationManager.class);
-        nm.createNotificationChannel(new NotificationChannel("listen", "FlynnOS", NotificationManager.IMPORTANCE_MIN));
-        Notification n = new Notification.Builder(this, "listen")
-                .setContentTitle("FlynnOS")
-                .setContentText("Ready to show things")
-                .setSmallIcon(android.R.drawable.ic_dialog_info)
-                .setOngoing(true)
-                .build();
-        startForeground(1, n);
+        startForeground(1, notification());
         key = loadKey();
         Thread t = new Thread(this::listen, "flynnos-listen");
         t.setDaemon(true);
         t.start();
+    }
+
+    /** Starts the listener: Android 8 and later need a foreground start, Fire OS 6 (Android 7.1) has none. */
+    static void start(Context ctx) {
+        Intent i = new Intent(ctx, ListenService.class);
+        if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i);
+        else ctx.startService(i);
+    }
+
+    /** Notification channels came with Android 8; Fire OS 6 uses the older builder. */
+    @SuppressWarnings("deprecation")
+    private Notification notification() {
+        Notification.Builder b;
+        if (Build.VERSION.SDK_INT >= 26) {
+            getSystemService(NotificationManager.class).createNotificationChannel(
+                    new NotificationChannel("listen", "FlynnOS", NotificationManager.IMPORTANCE_MIN));
+            b = new Notification.Builder(this, "listen");
+        } else {
+            b = new Notification.Builder(this).setPriority(Notification.PRIORITY_MIN);
+        }
+        return b.setContentTitle("FlynnOS")
+                .setContentText("Ready to show things")
+                .setSmallIcon(android.R.drawable.ic_dialog_info)
+                .setOngoing(true)
+                .build();
     }
 
     @Override
@@ -368,7 +387,17 @@ public class ListenService extends Service {
     private byte[] loadKey() {
         try {
             File f = new File(getFilesDir(), "key");
-            return f.exists() ? Files.readAllBytes(f.toPath()) : null;
+            if (!f.exists() || f.length() > 256) return null;
+            byte[] b = new byte[(int) f.length()];
+            try (FileInputStream in = new FileInputStream(f)) {
+                int off = 0;
+                while (off < b.length) {
+                    int n = in.read(b, off, b.length - off);
+                    if (n < 0) return null;
+                    off += n;
+                }
+            }
+            return b;
         } catch (IOException e) {
             return null;
         }

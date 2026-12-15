@@ -88,7 +88,7 @@ public class ScreenActivity extends Activity {
         root.addView(textScroll, full());
         textScroll.setVisibility(View.GONE);
         setContentView(root);
-        startForegroundService(new Intent(this, ListenService.class));
+        ListenService.start(this);
     }
 
     @Override
