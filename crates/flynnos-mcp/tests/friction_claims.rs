@@ -306,3 +306,40 @@ fn a_plan_from_another_session_names_the_mismatch() {
     );
     assert!(sc["error"].get("cause").is_none(), "{sc}");
 }
+
+/// FT-598: history shows no claims and no holder's own releases, so the
+/// tool text says so and does not promise a release reason in history;
+/// the owner ending a claim is the one release history shows.
+#[test]
+fn history_and_release_say_what_history_shows() {
+    let defs = flynnos_mcp::tools::catalog();
+    let def = |n: &str| defs.iter().find(|d| d.name == n).unwrap();
+    let reason = def("release").schema["properties"]["reason"]["description"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        !reason.contains("kept with the release in history"),
+        "{reason}"
+    );
+    assert!(reason.contains("owner"), "{reason}");
+    assert!(
+        def("history")
+            .description
+            .contains("Claims and releases are not shown"),
+    );
+    // and it is so: a claim and a release with a reason add no history row
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    let id = item_at_v3(&a, "k-fc-0601");
+    let before = a.ok("history", json!({"id":id}))["total"].clone();
+    let c = a.ok(
+        "claim",
+        json!({"ids":[id],"ttl_s":60,"idempotency_key":"k-fc-0602"}),
+    );
+    a.ok(
+        "release",
+        json!({"claim":c["data"]["claim"],"token":c["data"]["token"],"reason":"done","idempotency_key":"k-fc-0603"}),
+    );
+    assert_eq!(a.ok("history", json!({"id":id}))["total"], before);
+}
