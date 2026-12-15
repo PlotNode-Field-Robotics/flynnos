@@ -641,6 +641,11 @@ pub use crate::gem::OPS;
 /// (`apply` inline ops, `plan` for a device, the owner's words, undo).
 #[cfg(test)]
 const OUTSIDE_THE_PARSER: [&str; 5] = ["comment", "confirm_words", "device", "mark_seen", "undo"];
+/// Ops the plan parser does not take but the tools do (FT-638): named in the
+/// unknown-op hint so the list is whole.
+/// FT-759: a resolution is one of a few words; the reason goes in a comment.
+const RESOLUTION_HINT: &str = "resolution is one word: done, wont_do, duplicate or obsolete (at most 200 characters); put the reason in a comment, not here";
+const OP_NAMES_ELSEWHERE: &str = "comment (its own call), undo, confirm_words and mark_seen (apply, alone), device (plan, alone)";
 const OP_NAMES: &str = "create, capture, update, move, link, unlink, attach, detach, revise, close, reopen, void, tag, untag, ask, answer, for_each, add_category";
 /// Ops that act on one existing item by `id` and so also take `targets` or `where`.
 const BULK_OPS: [&str; 8] = [
@@ -1278,8 +1283,11 @@ impl<'a> Parser<'a> {
         };
         let Some(name) = o.get("op").and_then(Value::as_str) else {
             self.problems.push(
-                Problem::new(format!("{path}/op"), "invalid_argument", "op is required")
-                    .fix(format!("one of: {OP_NAMES}")),
+                Problem::new(format!("{path}/op"), "invalid_argument", "op is required").fix(
+                    format!(
+                        "one of: {OP_NAMES}; also, outside the plan parser: {OP_NAMES_ELSEWHERE}"
+                    ),
+                ),
             );
             return None;
         };
@@ -1474,9 +1482,7 @@ impl<'a> Parser<'a> {
                     Some((Value::String(s), _)) if s.chars().count() <= 200 => {
                         resolution = Some(s);
                     }
-                    Some((_, at)) => {
-                        self.bad(&at, "resolution must be a string of at most 200 characters")
-                    }
+                    Some((_, at)) => self.bad(&at, RESOLUTION_HINT),
                 }
                 let parent = match o.get("parent") {
                     Some(Value::Null) | None => None,
@@ -1549,6 +1555,17 @@ impl<'a> Parser<'a> {
                     (self.id_of(o, "id", path), self.expected_of(o, path, true))
                 };
                 let mut set = self.fields_of(o.get("set"), &format!("{path}/set"));
+                // FT-660: append_body sits beside set, not inside it
+                if set.remove("append_body").is_some() {
+                    self.problems.push(
+                        Problem::new(
+                            format!("{path}/set/append_body"),
+                            "invalid_argument",
+                            "append_body is not a field: it goes beside set, not inside it",
+                        )
+                        .fix("{\"op\":\"update\",\"id\":\"FT-1\",\"expected_version\":\"v:1\",\"append_body\":\"text to add\"}"),
+                    );
+                }
                 let mut unset = Vec::new();
                 match o.get("unset") {
                     None => {}
@@ -1707,7 +1724,14 @@ impl<'a> Parser<'a> {
                     };
                     if name == "link" {
                         if o.contains_key("id") {
-                            self.bad(&format!("{path}/id"), "a link names its source with from");
+                            self.problems.push(
+                                Problem::new(
+                                    format!("{path}/id"),
+                                    "invalid_argument",
+                                    "a link names its source with from, not id (only unlink uses id)",
+                                )
+                                .fix("{\"op\":\"link\",\"from\":\"FT-1\",\"type\":\"blocks\",\"to\":\"FT-2\"}"),
+                            );
                         }
                         if o.contains_key("link") {
                             self.bad(
@@ -1759,9 +1783,13 @@ impl<'a> Parser<'a> {
                         }
                     } else {
                         if o.contains_key("from") {
-                            self.bad(
-                                &format!("{path}/from"),
-                                "an unlink names its source with id",
+                            self.problems.push(
+                                Problem::new(
+                                    format!("{path}/from"),
+                                    "invalid_argument",
+                                    "an unlink names its source with id, not from (only link uses from)",
+                                )
+                                .fix("{\"op\":\"unlink\",\"id\":\"FT-1\",\"expected_version\":\"v:1\",\"type\":\"blocks\",\"to\":\"FT-2\"} or by record {\"op\":\"unlink\",\"link\":\"LK-4\"}"),
                             );
                         }
                         for k in ["note", "anchor", "meta"] {
@@ -1909,7 +1937,19 @@ impl<'a> Parser<'a> {
                         path,
                     );
                 } else {
-                    self.only_keys(o, &["op", "id", "expected_version", "status"], path);
+                    if o.contains_key("resolution") {
+                        self.problems.push(
+                            Problem::new(
+                                format!("{path}/resolution"),
+                                "invalid_argument",
+                                "reopen takes no resolution (that is for close); it clears the old one",
+                            )
+                            .fix("name the open status to go back to with status, or omit it: {\"op\":\"reopen\",\"id\":\"FT-1\",\"expected_version\":\"v:1\"}"),
+                        );
+                    }
+                    let mut o2 = o.clone();
+                    o2.remove("resolution");
+                    self.only_keys(&o2, &["op", "id", "expected_version", "status"], path);
                 }
                 let status = match o.get("status") {
                     None => None,
@@ -1936,10 +1976,7 @@ impl<'a> Parser<'a> {
                     None => None,
                     Some(Value::String(s)) if s.chars().count() <= 200 => Some(s.clone()),
                     Some(_) => {
-                        self.bad(
-                            &format!("{path}/resolution"),
-                            "resolution must be a string of at most 200 characters",
-                        );
+                        self.bad(&format!("{path}/resolution"), RESOLUTION_HINT);
                         None
                     }
                 };
@@ -2216,7 +2253,9 @@ impl<'a> Parser<'a> {
                         "invalid_argument",
                         format!("unknown op {other:?}"),
                     )
-                    .fix(format!("one of: {OP_NAMES}")),
+                    .fix(format!(
+                        "one of: {OP_NAMES}; also, outside the plan parser: {OP_NAMES_ELSEWHERE}"
+                    )),
                 );
                 return None;
             }
@@ -4739,7 +4778,19 @@ impl<'a> Sim<'a> {
             self.warnings.push(Warning {
                 path: path.to_owned(),
                 code: "no_change",
-                message: format!("{} already has this tag set", self.id_s(id)),
+                message: if remove && untag.is_empty() {
+                    format!(
+                        "{} does not carry {}: nothing to take off",
+                        self.id_s(id),
+                        if tags.len() == 1 {
+                            "that tag"
+                        } else {
+                            "those tags"
+                        }
+                    )
+                } else {
+                    format!("{} already has this tag set", self.id_s(id))
+                },
                 score: None,
                 rule: None,
                 gem: None,
@@ -6487,6 +6538,35 @@ mod tests {
             agent: "a".into(),
             session: "s".into(),
         }
+    }
+
+    #[test]
+    fn friction_batch_9_hints() {
+        let s = TestSchema::default();
+        let one = |op: Value| parse_ops(&s, &json!([op])).unwrap_err().remove(0);
+        // FT-609: say which end each op names
+        let p = one(json!({"op":"link","id":"FT-1","type":"blocks","to":"FT-2"}));
+        assert!(p.message.contains("not id") && p.fix.is_some());
+        let p = one(
+            json!({"op":"unlink","from":"FT-1","expected_version":"v:1","type":"blocks","to":"FT-2"}),
+        );
+        assert!(p.message.contains("not from") && p.fix.is_some());
+        // FT-638: the unknown-op hint names the ops outside the parser too
+        let p = one(json!({"op":"no_such_op"}));
+        let fix = p.fix.unwrap();
+        assert!(fix.contains("undo") && fix.contains("comment") && fix.contains("device"));
+        // FT-660: append_body goes beside set
+        let p = one(
+            json!({"op":"update","id":"FT-1","expected_version":"v:1","set":{"append_body":"x"}}),
+        );
+        assert!(p.message.contains("beside set"));
+        // FT-740: reopen takes no resolution, and says so
+        let p =
+            one(json!({"op":"reopen","id":"FT-1","expected_version":"v:1","resolution":"done"}));
+        assert!(p.message.contains("reopen takes no resolution"));
+        // FT-759: a bad resolution names the words
+        let p = one(json!({"op":"close","id":"FT-1","expected_version":"v:1","resolution":7}));
+        assert!(p.message.contains("wont_do") && p.message.contains("comment"));
     }
 
     #[test]

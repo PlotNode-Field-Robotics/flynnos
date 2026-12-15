@@ -2,8 +2,7 @@
 id: plan
 kind: mcp-tool
 summary: Plan a batch of changes (preview, nothing is written)
-spec_hash: 3781726a4fbcb1c6
-text_unchanged: its one-line description says it checks a change before doing it, as the page already does
+spec_hash: cdcfc9ac2aefd7e4
 ---
 
 # plan
@@ -19,7 +18,7 @@ Checks a batch of changes without making any and shows what they would do. If th
 - `preview`: `"full"` shows every `from` and `to` in full. Without it, a changed text longer than 120 characters is shown as lengths and the changed span.
 - `session`: your session handle, see [brief](../mcp-tool/brief.md). `plan` is gated by the freshness gate once its planner has run.
 
-Versions: `update`, `move`, `close` and `unlink` need `expected_version`, the `v` from a read. `tag`, `untag` and `link` do not. A later op on an item an earlier op of the same plan wrote may leave it out. A plan holds at most 50 creates and 100 links; `capture` ops count only against the 200.
+Versions: `update`, `move`, `close`, `reopen`, `void` and `unlink` need `expected_version`, the `v` from a read. `tag`, `untag` and `link` do not. A later op on an item an earlier op of the same plan wrote may leave it out. A plan holds at most 50 creates and 100 links; `capture` ops count only against the 200.
 
 A device op, `{"op":"device",...}`, goes alone in its plan, see [device](../plan-op/device.md).
 
