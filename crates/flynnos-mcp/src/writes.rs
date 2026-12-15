@@ -865,16 +865,30 @@ where
             let j = v.journal.get(&rc);
             let ledger = j.map(|j| json!({"receipt": format!("rc-{rc}"), "first_seq": j.first_seq, "records": j.count})).unwrap_or(Value::Null);
             let mut items = Vec::new();
-            let mut created = serde_json::Map::new();
+            // the items this write created, in creation order (ledger order)
+            let mut made: Vec<(u64, String)> = Vec::new();
             if let Some(j) = j {
                 for (id, ver) in &j.touched {
                     let label = id_str(self, v, *id);
                     items.push(json!({"id": label, "version": vtok(*ver), "outcome": "applied"}));
-                    if v.items.get(id).is_some_and(|i| i.history.iter().any(|h| h.meta.rc == rc && matches!(h.ev, Event::Created { .. }))) {
-                        created.insert(label.clone(), json!(vtok(*ver)));
+                    if let Some(h) = v.items.get(id).and_then(|i| i.history.iter().find(|h| h.meta.rc == rc && matches!(h.ev, Event::Created { .. }))) {
+                        made.push((h.seq, label.clone()));
                     }
                 }
             }
+            made.sort();
+            let created_ids: Vec<String> = made.into_iter().map(|(_, l)| l).collect();
+            // handle -> id, as the first call answered it (FT-584): the
+            // journal keeps each handle's creation index
+            let created: serde_json::Map<String, Value> = j
+                .and_then(|j| j.blob.get("handles"))
+                .and_then(Value::as_object)
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(h, i)| Some((h.clone(), json!(created_ids.get(usize::try_from(i.as_u64()?).ok()?)?))))
+                        .collect()
+                })
+                .unwrap_or_default();
             // batch forms: what the first call named is in its journal blob
             let blob = j.map(|j| &j.blob);
             let released: Vec<String> = blob.and_then(|b| b.get("claims")).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(|n| format!("cl-{n}")).collect()).unwrap_or_default();
@@ -892,10 +906,11 @@ where
             let claim = v.claims.values().find(|c| c.rc == rc).map(|c| format!("cl-{}", c.no)).or_else(|| j.and_then(|j| j.blob.get("claim")).and_then(Value::as_u64).map(|n| format!("cl-{n}")));
             let mws = json!({"shape": "write-result/0.2", "outcome": "applied", "repeat": "same_key", "operation": op, "replayed": true, "items": items,
                 "object": claim.as_ref().map(|c| json!({"type": "claim", "id": c}))});
-            let created_ids: Vec<&String> = created.keys().collect();
             let mut data = json!({"claim": claim, "ledger": ledger, "receipt": receipt, "note": "this call applied nothing; the answer describes the first call with this key. A claim token is repeated only while the lease is live and the server has not restarted."});
-            if !created_ids.is_empty() {
+            if !created.is_empty() {
                 data["created"] = json!(created);
+            }
+            if !created_ids.is_empty() {
                 data["created_ids"] = json!(created_ids);
             }
             let data = {
@@ -1407,8 +1422,11 @@ where
                 // empty lists are left out (write-result/0.2)
                 let mut data = json!({"ledger": Self::ledger(&c), "receipt": Self::receipt(&c)});
                 // empty on an update: omitted rather than sent as {} and []
-                if !ids_created.is_empty() {
+                // handle -> id only when the plan named handles (FT-584)
+                if !created.is_empty() {
                     data["created"] = json!(created);
+                }
+                if !ids_created.is_empty() {
                     data["created_ids"] = json!(ids_created);
                 }
                 if !done.warnings.is_empty() {
