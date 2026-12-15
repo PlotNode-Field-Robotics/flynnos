@@ -2223,6 +2223,96 @@ impl<'a> Parser<'a> {
 }
 
 /// Replace `{i}`, `{value}`, `{prev}` in every string of `v`.
+/// The names a for_each template may use in braces.
+const PLACEHOLDERS: [&str; 3] = ["i", "value", "prev"];
+
+/// Every `{name}` in the template's strings that is not a placeholder, with
+/// the pointer of the string it sits in. A name is a letter or `_` and then
+/// letters, digits or `_`, so JSON or other braces in a text stay allowed.
+fn unknown_placeholders(v: &Value, path: &str, out: &mut Vec<(String, String)>) {
+    match v {
+        Value::String(s) => {
+            let mut rest = s.as_str();
+            while let Some(a) = rest.find('{') {
+                rest = &rest[a + 1..];
+                let Some(b) = rest.find('}') else { break };
+                let name = &rest[..b];
+                let ident = name
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+                if ident && !PLACEHOLDERS.contains(&name) {
+                    out.push((path.to_owned(), name.to_owned()));
+                }
+            }
+        }
+        Value::Array(a) => {
+            for (k, x) in a.iter().enumerate() {
+                unknown_placeholders(x, &format!("{path}/{k}"), out);
+            }
+        }
+        Value::Object(m) => {
+            for (k, x) in m {
+                let k2 = k.replace('~', "~0").replace('/', "~1");
+                unknown_placeholders(x, &format!("{path}/{k2}"), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A likely misspelling of `want`: the same letters in another order, one
+/// letter more, less or different, or a common synonym.
+fn near(got: &str, want: &str) -> bool {
+    let g = got.to_ascii_lowercase();
+    if g == want {
+        return true;
+    }
+    if matches!(
+        (g.as_str(), want),
+        ("index" | "n" | "num" | "idx" | "count", "i")
+            | ("val" | "v" | "item" | "name", "value")
+            | ("previous" | "last", "prev")
+    ) {
+        return true;
+    }
+    let (a, b): (Vec<char>, Vec<char>) = (g.chars().collect(), want.chars().collect());
+    let mut sa = a.clone();
+    let mut sb = b.clone();
+    sa.sort_unstable();
+    sb.sort_unstable();
+    if sa == sb {
+        return true;
+    }
+    // edit distance of at most one
+    let (s, l) = if a.len() <= b.len() {
+        (&a, &b)
+    } else {
+        (&b, &a)
+    };
+    if l.len() - s.len() > 1 {
+        return false;
+    }
+    let (mut x, mut y, mut edits) = (0, 0, 0);
+    while x < s.len() && y < l.len() {
+        if s[x] == l[y] {
+            x += 1;
+            y += 1;
+            continue;
+        }
+        edits += 1;
+        if edits > 1 {
+            return false;
+        }
+        if s.len() == l.len() {
+            x += 1;
+        }
+        y += 1;
+    }
+    edits + (l.len() - y) + (s.len() - x) <= 1 && want.len() > 1
+}
+
 fn subst(v: &Value, i: usize, value: &str, prev: &str) -> Value {
     match v {
         Value::String(s) => Value::String(
@@ -2354,6 +2444,26 @@ pub fn parse_ops_partial(
             }
             if tmpl.get("op").and_then(Value::as_str) == Some("for_each") {
                 p.bad(&format!("{path}/template"), "templates do not nest");
+                continue;
+            }
+            // FT-617: a misspelt placeholder would stay as literal text in
+            // every copy; refuse it where it sits
+            let mut unknown = Vec::new();
+            unknown_placeholders(tmpl, &format!("{path}/template"), &mut unknown);
+            if !unknown.is_empty() {
+                for (at, name) in unknown {
+                    let mut pr = Problem::new(
+                        at,
+                        "invalid_argument",
+                        format!(
+                            "unknown placeholder {{{name}}}; the placeholders are {{i}}, {{value}} and {{prev}}"
+                        ),
+                    );
+                    if let Some(m) = PLACEHOLDERS.iter().find(|m| near(&name, m)) {
+                        pr = pr.fix(format!("did you mean {{{m}}}?"));
+                    }
+                    p.problems.push(pr);
+                }
                 continue;
             }
             let mut prev = String::new();
@@ -2758,7 +2868,8 @@ impl<'a> Sim<'a> {
                         format!("handle {h} is not defined in this batch")
                     } else {
                         format!(
-                            "handle {h} is not defined before this operation; define it with \"as\" in an earlier create"
+                            "handle {h} is not defined before this operation; define it with \"as\" in an earlier create{}",
+                            self.handles_so_far()
                         )
                     };
                     self.err(path, "invalid_argument", msg);
@@ -2766,6 +2877,26 @@ impl<'a> Sim<'a> {
                 }
             },
         }
+    }
+
+    /// The handles defined so far, for a "not defined" message (FT-616):
+    /// a for_each `$t{i}` makes `$t1`, `$t2`, ... as `{i}` counts from 1.
+    fn handles_so_far(&self) -> String {
+        if self.handles.is_empty() {
+            return String::new();
+        }
+        let mut names: Vec<&str> = self.handles.keys().map(String::as_str).collect();
+        let more = names.len().saturating_sub(10);
+        names.truncate(10);
+        format!(
+            "; defined so far: {}{} (a for_each {{i}} counts from 1)",
+            names.join(", "),
+            if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            }
+        )
     }
 
     fn kind_of(&self, t: Tgt) -> String {
@@ -3813,7 +3944,8 @@ impl<'a> Sim<'a> {
                 format!("{path}/id"),
                 "invalid_argument",
                 format!(
-                    "handle {handle} is not defined before this operation; define it with \"as\" in an earlier create"
+                    "handle {handle} is not defined before this operation; define it with \"as\" in an earlier create{}",
+                    self.handles_so_far()
                 ),
             );
             return;
@@ -6575,6 +6707,45 @@ mod tests {
         assert_eq!(p.effects.len(), 3);
         assert_eq!(p.handles.len(), 3);
         assert!(p.reads.is_empty());
+    }
+
+    #[test]
+    fn an_undefined_handle_lists_the_ones_defined_so_far() {
+        // FT-616: {i} counts from 1, so $t0 is not one of them
+        let s = TestSchema::default();
+        let v = ItemsProjection::empty();
+        let e = plan(&s, &v, 0, &actor(), None, &json!([
+            {"op":"for_each","values":["a","b"],"template":{"op":"create","kind":"epic","as":"$t{i}","fields":{"title":"Do {value}"}}},
+            {"op":"create","kind":"task","parent":"$t0","fields":{"title":"x"}}
+        ]))
+        .unwrap_err();
+        let p = e
+            .problems
+            .iter()
+            .find(|p| p.path == "/ops/1/parent")
+            .unwrap();
+        assert!(
+            p.message.contains("defined so far: $t1, $t2"),
+            "{}",
+            p.message
+        );
+        assert!(p.message.contains("counts from 1"), "{}", p.message);
+    }
+
+    #[test]
+    fn a_misspelt_placeholder_is_refused_where_it_sits() {
+        // FT-617
+        let s = TestSchema::default();
+        let e = parse_ops(&s, &json!([
+            {"op":"for_each","values":["a","b"],"template":{"op":"create","kind":"task","fields":{"title":"fe {valeu} {index}","description":"JSON {\"a\":1} and {} stay"}}}
+        ]))
+        .unwrap_err();
+        assert_eq!(e.len(), 2, "{e:?}");
+        assert!(e.iter().all(|p| p.path == "/ops/0/template/fields/title"));
+        assert!(e[0].message.contains("{valeu}") && e[0].message.contains("{prev}"));
+        assert_eq!(e[0].fix.as_deref(), Some("did you mean {value}?"));
+        assert_eq!(e[1].fix.as_deref(), Some("did you mean {i}?"));
+        assert!(near("vlaue", "value") && near("prv", "prev") && !near("x", "i"));
     }
 
     #[test]
