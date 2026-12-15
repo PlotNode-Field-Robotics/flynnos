@@ -56,3 +56,26 @@ fn devices_without_a_hub_is_an_empty_list() {
     assert!(f["why"].as_str().unwrap().contains("[[device]]"), "{g}");
     assert!(g.get("not_found").is_none(), "{g}");
 }
+
+/// FT-642: a voided child never holds back a kind change of its parent.
+#[test]
+fn a_voided_child_does_not_block_a_kind_change() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    seed(&a, "k-b6-0601");
+    let v = v_of(&a, "FT-1");
+    // with live task children an epic cannot become a task
+    let (r, err) = a.call(
+        "plan",
+        json!({"ops":[{"op":"update","id":"FT-1","expected_version":v,"set":{"kind":"task"}}]}),
+    );
+    assert!(err, "{r}");
+    assert!(r.to_string().contains("cannot sit under a task"), "{r}");
+    void(&a, "FT-2", "k-b6-0602");
+    void(&a, "FT-3", "k-b6-0603");
+    let v = v_of(&a, "FT-1");
+    a.ok(
+        "plan",
+        json!({"ops":[{"op":"update","id":"FT-1","expected_version":v,"set":{"kind":"task","status":"todo"}}]}),
+    );
+}

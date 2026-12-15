@@ -4272,6 +4272,13 @@ impl<'a> Sim<'a> {
             .get(&it.id)
             .map(|c| c.iter().copied().collect())
             .unwrap_or_default();
+        // a voided child is hidden everywhere and cannot be moved, so it
+        // never holds a kind change back (FT-642)
+        let kids = kids.into_iter().filter(|c| {
+            !(self.view.items.get(c).is_some_and(|x| x.voided)
+                || self.cur.get(c).is_some_and(|x| x.voided))
+        });
+        let kids: Vec<u64> = kids.collect();
         for c in kids {
             let ck = self.kind_of(Tgt::Item(c));
             let ok = self
@@ -4283,8 +4290,10 @@ impl<'a> Sim<'a> {
                     at.clone(),
                     "invalid_argument",
                     format!(
-                        "child {} is a {ck}, which cannot sit under a {}; move it first",
+                        "child {} is {} {ck}, which cannot sit under {} {}; move it first",
                         self.id_s(c),
+                        a_or_an(&ck),
+                        a_or_an(&new.name),
                         new.name
                     ),
                 );
@@ -6175,6 +6184,15 @@ fn plan_inner(
         new: s.new,
         cur: s.cur,
     })
+}
+
+/// "a" or "an" before a kind name ("an idea", "a task").
+fn a_or_an(word: &str) -> &'static str {
+    if word.starts_with(['a', 'e', 'i', 'o', 'u']) {
+        "an"
+    } else {
+        "a"
+    }
 }
 
 #[cfg(test)]
