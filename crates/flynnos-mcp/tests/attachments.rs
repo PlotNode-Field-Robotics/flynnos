@@ -978,3 +978,34 @@ fn upload_asks_for_previews_and_get_shows_them() {
     let g = t2.ok("get", json!({"ids": ["FT-1"], "view": "work"}));
     assert!(g["items"][0]["attachments"][0].get("preview").is_none());
 }
+
+/// FT-600: a filename that was sent but is not a plain name is named and
+/// explained, with its last part suggested; only a missing one is "required".
+#[test]
+fn a_bad_base64_filename_is_explained_not_called_missing() {
+    let t = t_with("badname", true);
+    let up = |files: Value, key: &str| {
+        let (sc, err, _) = t.call("upload", json!({"files": files, "idempotency_key": key}));
+        assert!(err, "{sc}");
+        assert_eq!(sc["error"]["code"], "invalid_argument", "{sc}");
+        json!({"path": sc["mws"]["argument"], "message": sc["error"]["message"]})
+    };
+    let p = up(
+        json!([{"base64": PNG_1X1, "filename": "../dir/qa-note.txt"}]),
+        "key-up-000160",
+    );
+    assert_eq!(p["path"], "/files/0/filename");
+    let m = p["message"].as_str().unwrap();
+    assert!(!m.contains("required"), "{m}");
+    assert!(m.contains("\"../dir/qa-note.txt\""), "{m}");
+    assert!(m.contains("send just \"qa-note.txt\""), "{m}");
+    let p = up(json!([{"base64": PNG_1X1}]), "key-up-000161");
+    assert_eq!(p["path"], "/files/0/filename");
+    assert!(p["message"].as_str().unwrap().contains("required"), "{p}");
+    let p = up(
+        json!([{"base64": PNG_1X1, "filename": ".."}]),
+        "key-up-000162",
+    );
+    let m = p["message"].as_str().unwrap();
+    assert!(!m.contains("required") && m.contains("not usable"), "{m}");
+}

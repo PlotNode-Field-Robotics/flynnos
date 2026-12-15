@@ -325,6 +325,20 @@ pub enum StoreErr {
     Changed,
 }
 
+/// Why a given filename cannot be used (FT-600): it names the filename sent,
+/// says the rule it broke and, for a path, suggests its last part.
+fn bad_filename(name: &str, rule: &str) -> String {
+    let shown: String = name.chars().take(80).collect();
+    let last = name
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|l| *l != name && flynnos_links::filename_ok(l).is_ok());
+    match last {
+        Some(l) => format!("filename {shown:?} is not a plain name: {rule} (send just {l:?})"),
+        None => format!("filename {shown:?} is not usable: {rule}"),
+    }
+}
+
 fn err(argument: String, code: &'static str, message: String) -> ArgError {
     ArgError {
         argument,
@@ -605,12 +619,20 @@ where
                     }
                 }
                 (None, Some(Value::String(b))) => {
-                    let name = f["filename"].as_str().unwrap_or("").to_owned();
+                    let Some(name) = f.get("filename").and_then(Value::as_str) else {
+                        errs.push(err(
+                            format!("{at}/filename"),
+                            "invalid_argument",
+                            "filename is required with base64 (a string): the name the file is shown under, like notes.md".into(),
+                        ));
+                        continue;
+                    };
+                    let name = name.to_owned();
                     if let Err(m) = flynnos_links::filename_ok(&name) {
                         errs.push(err(
                             format!("{at}/filename"),
                             "invalid_argument",
-                            format!("filename is required with base64: {m}"),
+                            bad_filename(&name, &m),
                         ));
                         continue;
                     }
