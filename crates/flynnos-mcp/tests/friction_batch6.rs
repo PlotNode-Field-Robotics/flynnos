@@ -42,6 +42,56 @@ fn void(d: &RecordingDoor<'_>, id: &str, key: &str) {
     plan_apply(d, json!([{"op":"void","id":id,"expected_version":v}]), key);
 }
 
+/// FT-559: void with unlink removes the item's links in the same write,
+/// each recorded; without it the links stay and are listed as dangling.
+#[test]
+fn void_with_unlink_drops_the_links_in_the_same_write() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    seed(&a, "k-b6-0001");
+    assert_eq!(a.ok("brief", json!({}))["dangling_total"], 0);
+    let v = v_of(&a, "FT-3");
+    let p = plan_apply(
+        &a,
+        json!([{"op":"void","id":"FT-3","expected_version":v,"unlink":true}]),
+        "k-b6-0002",
+    );
+    let rows = p["preview"].as_array().unwrap();
+    let void_row = rows.iter().find(|r| r["op"] == "void").unwrap();
+    assert_eq!(void_row["unlinked"].as_array().unwrap().len(), 1, "{p}");
+    assert_eq!(void_row["dangling"], json!([]), "{p}");
+    assert!(rows.iter().any(|r| r["op"] == "unlink"), "{p}");
+    // nothing left dangling, and the unlink is recorded in history
+    assert_eq!(a.ok("brief", json!({}))["dangling_total"], 0);
+    let h = a.ok("history", json!({"id":"FT-2"}));
+    assert!(
+        h["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["op"] == "unlink"),
+        "{h}"
+    );
+    // a plain void keeps the links, and its row says how to drop them
+    seed(&a, "k-b6-0003"); // FT-4 .. FT-6
+    let v = v_of(&a, "FT-6");
+    let p = plan_apply(
+        &a,
+        json!([{"op":"void","id":"FT-6","expected_version":v}]),
+        "k-b6-0004",
+    );
+    let void_row = &p["preview"][0];
+    assert_eq!(void_row["dangling"].as_array().unwrap().len(), 1, "{p}");
+    assert!(void_row["note"].as_str().unwrap().contains("unlink:true"));
+    assert_eq!(a.ok("brief", json!({}))["dangling_total"], 1);
+    // a bad unlink value is refused
+    let (r, err) = a.call(
+        "plan",
+        json!({"ops":[{"op":"void","id":"FT-5","expected_version":"v:1","unlink":"yes"}]}),
+    );
+    assert!(err, "{r}");
+}
+
 /// FT-606: `@devices` on a box with no device hub is an empty list that
 /// says why, not not_found.
 #[test]
