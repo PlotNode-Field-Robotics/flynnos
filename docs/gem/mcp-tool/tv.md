@@ -2,7 +2,7 @@
 id: tv
 kind: mcp-tool
 summary: Show text, an item, a web page or a YouTube video on one of Flynn's TVs
-spec_hash: d057a054b01446a3
+spec_hash: 2fdc13b24b4aabe2
 ---
 # tv
 

@@ -285,7 +285,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "tv",
             title: "Show on a TV",
-            description: "Show something on one of Flynn's TVs (a screen with the FlynnOS TV app), from any chat. do show: text, item (FT-12: its title and body), url (a web page; width, bare and fit shape Home Assistant pages), or youtube; with screen (name or DV-n; the only one when left out) and why. Example: {\"do\":\"show\",\"screen\":\"living room\",\"item\":\"FT-12\",\"why\":\"asked\"}. Also home, rest (the page it shows while resting), status, list. A sleeping TV is woken through Home Assistant. pair puts a new TV on the list as waiting: name, entity (its Home Assistant media_player), address; only Flynn approves it, on the Portal.".into(),
+            description: "Put text, an item (its title and body), a web page (url) or a YouTube video on one of Flynn's TVs, which run the FlynnOS TV app. Needs why; screen is a name or DV-n, left out when there is one. width, bare and fit shape Home Assistant pages. Also home, rest (a page while resting), list, and whether it answers. Home Assistant wakes a sleeping TV. pair adds a new TV as waiting: name, entity (its Home Assistant media_player), address; only Flynn approves it, on the Portal.".into(),
             schema: obj(json!({
                 "do":{"enum":["list","show","status","home","rest","pair"]},
                 "screen":{"type":"string"},
