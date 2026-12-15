@@ -86,6 +86,79 @@ fn cost_value(bytes: u64, shown_rows: u64) -> Value {
                     {"argument": "count_only", "value": true, "approx_tokens": 40}]})
 }
 
+/// The least room worth cutting an item down to; below it a later item is
+/// omitted instead (the first is always sent).
+const MIN_FIT: usize = 300;
+
+/// The lists of an answer item that may be shortened to fit a budget, as
+/// (path, list): a registry's lists under `fields` (FT-577).
+fn cut_lists(j: &Value) -> Vec<(Vec<&'static str>, String)> {
+    let mut out = Vec::new();
+    if j["kind"] == "registry"
+        && let Some(f) = j["fields"].as_object()
+    {
+        for (k, x) in f {
+            if x.as_array().is_some_and(|a| !a.is_empty()) {
+                out.push((vec!["fields"], k.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// Cut one answer item down to `room` bytes, cheapest loss first: a
+/// registry's history, then the longest lists from their end. Each cut is
+/// named under the item's `cut` with what was shown and the total, so the
+/// item says what it lacks (FT-577). Returns whether anything was cut.
+fn fit_item(j: &mut Value, room: usize) -> bool {
+    let mut any = false;
+    if size_of(j) > room
+        && j["kind"] == "registry"
+        && let Some(f) = j["fields"].as_object_mut()
+        && f.remove("history").is_some()
+    {
+        j["cut"]["history"] = json!({"shown": 0});
+        any = true;
+    }
+    // the cut note itself costs bytes: keep some back for it
+    const NOTE: usize = 60;
+    loop {
+        let size = size_of(j);
+        if size <= room {
+            break;
+        }
+        // the longest list left
+        let Some((path, name)) = cut_lists(j).into_iter().max_by_key(|(p, n)| {
+            let mut at = &*j;
+            for s in p {
+                at = &at[*s];
+            }
+            size_of(&at[n])
+        }) else {
+            break;
+        };
+        let mut at = &mut *j;
+        for s in &path {
+            at = &mut at[*s];
+        }
+        let Some(list) = at[&name].as_array_mut() else {
+            break;
+        };
+        let total = list.len();
+        let mut excess = (size + NOTE).saturating_sub(room) as isize;
+        while excess > 0
+            && let Some(x) = list.pop()
+        {
+            excess -= (size_of(&x) + 1) as isize;
+        }
+        let shown = list.len();
+        let prior = j["cut"][&name]["total"].as_u64().map(|t| t as usize);
+        j["cut"][&name] = json!({"shown": shown, "total": prior.unwrap_or(total)});
+        any = true;
+    }
+    any
+}
+
 const PSEUDO: &[&str] = &[
     "kind",
     "id",
@@ -817,14 +890,6 @@ where
                             continue;
                         }
                         Some(mut j) => {
-                            // Over budget, a registry drops its history first.
-                            if used + size_of(&j) + 1 > max_bytes
-                                && let Some(f) = j["fields"].as_object_mut()
-                                && f.remove("history").is_some()
-                            {
-                                cut = true;
-                                partial.push(json!(r));
-                            }
                             // the pages Flynn starred, only when asked for by name
                             if r == crate::gem_pages::INDEX
                                 && sel.as_ref().is_some_and(|l| l.iter().any(|f| f == "favourites"))
@@ -869,13 +934,23 @@ where
                         }
                     },
                 };
-                let n = size_of(&j) + 1;
-                if used + n > max_bytes && !items.is_empty() {
-                    cut = true;
-                    omitted.push(json!(label));
-                    continue;
+                let mut j = j;
+                if used + size_of(&j) + 1 > max_bytes {
+                    // over budget: the first item is cut down to fit, so one
+                    // call always makes progress (FT-577); a later one is
+                    // omitted, to be asked for alone
+                    let room = max_bytes.saturating_sub(used + 1);
+                    if !items.is_empty() {
+                        cut = true;
+                        omitted.push(json!(label));
+                        continue;
+                    }
+                    if fit_item(&mut j, room.max(MIN_FIT)) {
+                        cut = true;
+                        partial.push(json!(label));
+                    }
                 }
-                used += n;
+                used += size_of(&j) + 1;
                 items.push(j);
             }
             cut |= used > max_bytes;
@@ -892,7 +967,15 @@ where
                 if !partial.is_empty() {
                     o["partial_ids"] = json!(partial);
                 }
-                o["narrow"] = json!({"argument": "ids", "hint": format!("the byte budget ({max_bytes}) was reached; ask for the omitted_ids in a second call, use view summary, select fields, or raise max_bytes")});
+                let mut hint = format!("the byte budget ({max_bytes}) was reached;");
+                if !omitted.is_empty() {
+                    hint.push_str(" ask for the omitted_ids in a second call;");
+                }
+                if !partial.is_empty() {
+                    hint.push_str(" the partial_ids were cut to fit (each item's cut says what was left out): ask for one alone;");
+                }
+                hint.push_str(" select fields, use view summary, or raise max_bytes");
+                o["narrow"] = json!({"argument": if omitted.is_empty() { "max_bytes" } else { "ids" }, "hint": hint});
             }
             if cost {
                 o["cost"] = json!({"view": view, "bytes": size_of(&o), "approx_tokens": size_of(&o) / 4,
