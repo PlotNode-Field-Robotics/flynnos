@@ -735,15 +735,19 @@ where
             .iter()
             .enumerate()
         {
-            match x.as_str() {
+            match x.as_str().map(str::trim) {
                 Some(r) if r.starts_with('@') => targets.push(Target::Registry(r.to_owned())),
                 _ => match self.id_arg(x, &format!("/ids/{i}")) {
                     Ok(n) => targets.push(Target::Item(n)),
-                    Err(e) => errs.push(e),
+                    Err(e) => errs.push((x.clone(), e)),
                 },
             }
         }
-        if !errs.is_empty() {
+        // one id that is not understood no longer refuses the whole batch
+        // (FT-579): the others are answered and it is listed under
+        // invalid_ids; only a call with nothing understood is refused
+        if !errs.is_empty() && targets.is_empty() {
+            let errs: Vec<ArgError> = errs.into_iter().map(|(_, e)| e).collect();
             return error(
                 "invalid_argument",
                 format!("{} id(s) not understood", errs.len()),
@@ -751,6 +755,10 @@ where
                 &errs,
             );
         }
+        let invalid: Vec<Value> = errs
+            .iter()
+            .map(|(x, e)| json!({"id": x, "argument": e.argument, "message": e.message}))
+            .collect();
         // Registries are read before the store, so a slow collector never
         // holds the store's read side.
         // The viewer's reads can start a worker each: at most
@@ -886,6 +894,9 @@ where
             if !missing.is_empty() {
                 o["not_found"] = json!(missing);
             }
+            if !invalid.is_empty() {
+                o["invalid_ids"] = json!(invalid);
+            }
             if cut {
                 o["truncated"] = json!(true);
                 o["omitted_ids"] = json!(omitted);
@@ -901,12 +912,11 @@ where
             o
         });
         if out["items"].as_array().is_some_and(Vec::is_empty) && out.get("not_found").is_some() {
-            return error(
-                "not_found",
-                "none of those items exist",
-                json!({"not_found": out["not_found"]}),
-                &[],
-            );
+            let mut extra = json!({"not_found": out["not_found"]});
+            if let Some(inv) = out.get("invalid_ids") {
+                extra["invalid_ids"] = inv.clone();
+            }
+            return error("not_found", "none of those items exist", extra, &[]);
         }
         let mut out = out;
         if show && let Some(it) = out["items"].as_array().and_then(|l| l.first()) {

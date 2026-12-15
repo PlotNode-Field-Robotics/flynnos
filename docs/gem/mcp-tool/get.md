@@ -24,13 +24,13 @@ Reads up to 50 items or lookup lists by id in one call. Items are ids like `FT-1
 
 ## What comes back
 
-`view`, `items` and, when needed, `not_found` (ids that do not exist), `warnings`, `truncated` with `omitted_ids` and a `narrow` hint. Each item has `id`, `kind`, `v`, `fields` and `prov`, who wrote its text. Send `v` back as `expected_version` when you write. `url` is the item's permanent Portal address, only when the owner set a Portal origin. Link records (`LK-n`) never change either end's version. `relates` is stored once, with the lower id first, so read it from either side.
+`view`, `items` and, when needed, `not_found` (ids that do not exist), `invalid_ids` (ids not understood, each with a message), `warnings`, `truncated` with `omitted_ids` and a `narrow` hint. Each item has `id`, `kind`, `v`, `fields` and `prov`, who wrote its text. Send `v` back as `expected_version` when you write. `url` is the item's permanent Portal address, only when the owner set a Portal origin. Link records (`LK-n`) never change either end's version. `relates` is stored once, with the lower id first, so read it from either side.
 
 A lookup list comes as an item with `kind: "registry"` and its data under `fields`.
 
 ## When it fails
 
-- `invalid_argument`: an id that is not an id, `ids` empty or over 50, an argument the tool does not know, or `show` with a list or an `@` name. The message names the argument.
+- `invalid_argument`: no id understood at all (one bad id among good ones is listed under `invalid_ids` instead; spaces and a lower-case prefix are fine), `ids` empty or over 50, an argument the tool does not know, or `show` with a list or an `@` name. The message names the argument.
 - `not_found`: none of the ids exist. The error lists them. Look one up with [find](../mcp-tool/find.md). If only some are missing, the call works and `not_found` lists those.
 - `not_permitted` with `needs_scope`: `@devices`, `@device/...` and `@health` need the `devices:read` scope on top of read. Only the owner can add it.
 - An answer over `max_bytes` is not a failure. `truncated` and `omitted_ids` say what to ask for again alone.

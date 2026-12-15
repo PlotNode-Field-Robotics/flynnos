@@ -200,6 +200,18 @@ impl Drop for InFlight {
     }
 }
 
+/// An item id as an agent may type it, made regular (FT-579): surrounding
+/// spaces dropped and a letters-only prefix upper-cased (` ft-1` is `FT-1`).
+pub(crate) fn norm_id(s: &str) -> String {
+    let t = s.trim();
+    match t.split_once('-') {
+        Some((p, n)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_alphabetic()) => {
+            format!("{}-{n}", p.to_ascii_uppercase())
+        }
+        _ => t.to_owned(),
+    }
+}
+
 pub(crate) fn id_str<S: disc::Store>(core: &Core<S>, v: &View, id: u64) -> String
 where
     S::Error: std::fmt::Debug,
@@ -831,8 +843,8 @@ where
 
     /// Parse an id argument, reporting its pointer.
     pub(crate) fn id_arg(&self, v: &Value, path: &str) -> Result<u64, ArgError> {
-        let s = v.as_str().unwrap_or("");
-        parse_id(&**self.store.schema(), s).map_err(|m| ArgError {
+        let s = norm_id(v.as_str().unwrap_or(""));
+        parse_id(&**self.store.schema(), &s).map_err(|m| ArgError {
             argument: path.into(),
             code: "invalid_argument",
             message: m,

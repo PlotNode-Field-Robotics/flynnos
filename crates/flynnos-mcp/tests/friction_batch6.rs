@@ -107,6 +107,29 @@ fn devices_without_a_hub_is_an_empty_list() {
     assert!(g.get("not_found").is_none(), "{g}");
 }
 
+/// FT-579: spaces and a lower-case prefix are read as the id; one id that
+/// is not understood is listed, and the rest are answered.
+#[test]
+fn one_bad_id_does_not_refuse_the_batch() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    seed(&a, "k-b6-0401");
+    let g = a.ok("get", json!({"ids":["ft-1"," FT-2 ","FT-#"]}));
+    let ids: Vec<&str> = g["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["FT-1", "FT-2"], "{g}");
+    assert_eq!(g["invalid_ids"][0]["id"], "FT-#", "{g}");
+    assert_eq!(g["invalid_ids"][0]["argument"], "/ids/2", "{g}");
+    // nothing understood at all is still refused
+    let (r, err) = a.call("get", json!({"ids":["FT-#"]}));
+    assert!(err, "{r}");
+    assert_eq!(r["error"]["code"], "invalid_argument", "{r}");
+}
+
 /// FT-642: a voided child never holds back a kind change of its parent.
 #[test]
 fn a_voided_child_does_not_block_a_kind_change() {
