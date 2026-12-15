@@ -4080,7 +4080,10 @@ impl<'a> Sim<'a> {
             // setting kind wants every field
             wanted.extend(all_fields());
         }
-        if !self.target(id, expected, path, wanted, false) {
+        // a note added to a closed item (append_body alone) leaves it closed
+        // and changes nothing else, so it needs no reopen (FT-564)
+        let note_only = append_body.is_some() && set_in.is_empty() && unset.is_empty();
+        if !self.target(id, expected, path, wanted, note_only) {
             return;
         }
         let it = self.state(id).cloned().unwrap();

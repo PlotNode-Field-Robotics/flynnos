@@ -979,6 +979,28 @@ fn comment_batch_failing_in_the_middle_writes_nothing() {
     assert_eq!(marker(&t), m0);
 }
 
+/// FT-599: a batch with one missing id names that id, with its prefix, and
+/// the next step checks it, not the first (existing) id of the request.
+#[test]
+fn comment_batch_with_a_missing_id_names_that_id() {
+    let (t, a) = seeded();
+    let (sc, err, _) = t.call(
+        "comment",
+        json!({"comments": [{"id": "FT-2", "body": "ok"}, {"id": "FT-99", "body": "x"}],
+            "idempotency_key": "key-cbatch-599"}),
+        &a,
+    );
+    assert!(err);
+    assert_eq!(sc["error"]["code"], "not_found");
+    assert_eq!(
+        sc["error"]["problems"][0]["message"],
+        "item FT-99 does not exist"
+    );
+    let next = sc["error"]["legal_next"].to_string();
+    assert!(next.contains("FT-99"), "{next}");
+    assert!(!next.contains("FT-2\""), "{next}");
+}
+
 #[test]
 fn comment_batch_replay_and_key_reuse() {
     let (t, a) = seeded();

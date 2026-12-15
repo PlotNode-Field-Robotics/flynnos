@@ -139,6 +139,12 @@ fn an_apply_result_has_no_second_copy_and_a_short_head() {
     // nothing empty is sent
     assert!(r["data"].get("warnings").is_none(), "{r}");
     assert!(r["data"].get("replanned").is_none(), "{r}");
+    // FT-640: no second copy of the lone item, no constant keys, no null
+    // checkpoint
+    assert!(r["mws"].get("object").is_none(), "{r}");
+    assert!(r["mws"].get("version_argument").is_none(), "{r}");
+    assert!(r["data"]["receipt"].get("checkpoint").is_none(), "{r}");
+    assert!(r["data"]["receipt"]["record_hash"].is_string(), "{r}");
     let short = r["data"]["ledger"]["head"].as_str().unwrap();
     assert_eq!(short.len(), 12, "{r}");
     assert!(short.chars().all(|c| c.is_ascii_hexdigit()));
@@ -172,7 +178,7 @@ fn one_guarded_update_is_one_call_with_every_guard() {
     let r = a.ok("apply", json!({"ops":[op],"idempotency_key":"k-fr-0041"}));
     assert_eq!(a.tools()[before..], ["apply"], "one call, no plan");
     assert_eq!(r["mws"]["outcome"], "applied");
-    assert_eq!(r["mws"]["object"]["version"], "v:2");
+    assert_eq!(r["mws"]["items"][0]["version"], "v:2");
     assert_eq!(
         a.ok("get", json!({"ids":[id]}))["items"][0]["fields"]["status"],
         "doing"

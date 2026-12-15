@@ -656,9 +656,27 @@ fn apply_without_a_plan_takes_only_merge_safe_ops() {
         )
         .unwrap();
     assert!(matches!(done, Done::Applied(_)));
-    // comments are their own batch
-    let r = refused(json!([{"op":"capture","subject":"x"},{"op":"comment","id":task,"body":"hi"}]));
-    assert_eq!(codes(&r), ["not_supported"]);
+    // a comment beside a merge-safe op rides in its batch (FT-467)
+    let done = t
+        .tron
+        .apply_inline(
+            &a,
+            &json!([{"op":"capture","subject":"x"},{"op":"comment","id":task,"body":"hi"}]),
+            &t.key(),
+        )
+        .unwrap();
+    let Done::Applied(ok) = done else {
+        panic!("not applied")
+    };
+    assert_eq!(ok.ops, 2);
+    assert_eq!(ok.committed.created.len(), 1);
+    // a capture record, a comment, the journal record and the seal
+    assert_eq!(ok.committed.count, 4);
+    // a comment on an item that does not exist names it, at its op
+    let r =
+        refused(json!([{"op":"capture","subject":"x"},{"op":"comment","id":"FT-999","body":"hi"}]));
+    assert_eq!(codes(&r), ["not_found"]);
+    assert_eq!(r.problems[0].path, "/ops/1/id");
     let done = t
         .tron
         .apply_inline(
@@ -672,7 +690,8 @@ fn apply_without_a_plan_takes_only_merge_safe_ops() {
         let id = flynnos_items::plan::parse_id(&*t.tron.reader().schema().clone(), &task).unwrap();
         v.comments.get(&id).map_or(0, Vec::len)
     });
-    assert_eq!(n, 2);
+    // the one that rode with the capture, and these two
+    assert_eq!(n, 3);
 }
 
 /// FT-343: one guarded field update is planned and committed in one call,

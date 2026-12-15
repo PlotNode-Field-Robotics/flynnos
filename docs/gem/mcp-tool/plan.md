@@ -2,7 +2,7 @@
 id: plan
 kind: mcp-tool
 summary: Plan a batch of changes (preview, nothing is written)
-spec_hash: cdcfc9ac2aefd7e4
+spec_hash: ddead8dfcc16ab23
 ---
 
 # plan
@@ -13,7 +13,7 @@ Checks a batch of changes without making any and shows what they would do. If th
 
 ## What it needs
 
-- `ops` (required): 1 to 200 operation objects. Each has an `op` and its own arguments, see the page of each op, for example [create](../plan-op/create.md), [update](../plan-op/update.md), [link](../plan-op/link.md), [close](../plan-op/close.md) and [for_each](../plan-op/for_each.md). An op that acts on existing items may take `where` with a `filter` instead of `id`. Any op may carry `reason`, 1 to 500 characters, kept in the item's history.
+- `ops` (required): 1 to 200 operation objects. Each has an `op` and its own arguments, see the page of each op, for example [create](../plan-op/create.md), [update](../plan-op/update.md), [link](../plan-op/link.md), [close](../plan-op/close.md) and [for_each](../plan-op/for_each.md). An op that acts on existing items may take `where` with a `filter` instead of `id`. Any op may carry `reason`, 1 to 500 characters, kept in the item's history. `comment` ops may ride beside the others and are written in the same batch; a `close` or `update` of one item may carry `note`, a comment on it.
 - `claim`: `{"id":"cl-3","token":"..."}`, the claim you hold on the items. Needed only when they are claimed.
 - `preview`: `"full"` shows every `from` and `to` in full. Without it, a changed text longer than 120 characters is shown as lengths and the changed span.
 - `session`: your session handle, see [brief](../mcp-tool/brief.md). `plan` is gated by the freshness gate once its planner has run.
