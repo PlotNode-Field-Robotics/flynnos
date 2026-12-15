@@ -62,7 +62,7 @@ fn find_query_props() -> Value {
         "filter":{"type":"object"},
         "text":{"type":"string","maxLength":200},
         "fields":{"type":"array","items":{"type":"string"},"maxItems":20},
-        "order":{"enum":["id","-id","updated","-updated","urgency","-urgency"]},
+        "order":{"enum":["id","-id","updated","-updated","created","-created","urgency","-urgency"]},
         "limit":{"type":"integer","minimum":1,"maximum":200},
         "cursor":{"type":"string"},
         "count_only":{"type":"boolean"},

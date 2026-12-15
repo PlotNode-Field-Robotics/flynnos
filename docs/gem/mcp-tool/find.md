@@ -2,7 +2,7 @@
 id: find
 kind: mcp-tool
 summary: Find items: filters plus text, compact rows
-spec_hash: 628629fe53db3d67
+spec_hash: b3a749142d0c765e
 ---
 
 # find
@@ -17,11 +17,11 @@ Searches and counts items by kind, state, filter or words, and returns short row
   - `text`: words, at most 200 characters. Every word must appear (any case) in the id or a text field of the item. Sensitive fields are never searched.
   - `kinds`: up to 10 kind names. An unknown kind is refused and the message lists the real ones. Without it, only the kinds that are listed in rows are searched. Records such as rules are found by naming their kind.
   - `state`: `open` (the default), `closed` or `any`.
-  - `filter`: an object keyed by field names, such as `{"status":{"in":["doing","review"]}}`. The operators are `eq`, `ne`, `in`, `lt`, `lte`, `gt`, `gte`, `exists` and `contains`. `updated` takes a date in the home zone (`2026-12-01`, a bare date means the whole day) or milliseconds since 1970. Also usable: `kind`, `id`, `parent`, `closed`, `claimed`, `blocked`, `has_children` and the computed fields. A sensitive field cannot be filtered on.
-  - `fields`: up to 20 field names to put in each row. Without it, the kind's main fields are used.
-  - `order`: `id` (the default), `-id`, `updated`, `-updated`, `urgency` or `-urgency`.
+  - `filter`: an object keyed by field names, such as `{"status":{"in":["doing","review"]}}`. The operators are `eq`, `ne`, `in`, `lt`, `lte`, `gt`, `gte`, `exists` and `contains`. `lt` and the others order ids by number (`FT-9` before `FT-564`) and closed lists by their rank (priority `none` < `low` < `normal` < `high` < `urgent`). `contains` is a substring in any case on text, and an element in any case on a list such as `tags`. A list value on a list field means it holds all of them (`{"tags":["a","b"]}`). A value of the wrong type (`"blocked":"yes"`, priority `3`) is refused with the type it needs. `updated` and `created` take a date in the home zone (`2026-12-01`, a bare date means the whole day, also with `eq` and `ne`) or milliseconds since 1970. Also usable: `kind`, `id`, `parent`, `closed`, `claimed`, `blocked`, `has_children` and the computed fields. A sensitive field cannot be filtered on.
+  - `fields`: up to 20 field names to put in each row (`updated` and `created` show milliseconds since 1970). Without it, the kind's main fields are used.
+  - `order`: `id` (the default), `-id`, `updated`, `-updated`, `created`, `-created`, `urgency` or `-urgency`.
   - `limit`: 1 to 200, default 25.
-  - `cursor`: the `next_cursor` of an earlier answer, with all other arguments unchanged.
+  - `cursor`: the `next_cursor` of an earlier answer, with all other arguments unchanged. It resumes after the last row sent, so writes between pages neither repeat nor skip rows.
   - `count_only`: true returns only the counts.
   - `seen`: true adds your seen marker to each row (needs an identity).
   - `label`: up to 80 characters, repeated in the result so you can tell the queries apart.
@@ -32,7 +32,7 @@ Searches and counts items by kind, state, filter or words, and returns short row
 
 ## What comes back
 
-`results`, one entry per query in order, and `queries` (their number). A query entry has `counts` (`total` and `by_kind`), `state`, `rows`, `shown` and `query` (its index). A row is flat: `id`, `kind`, `v` and each field as its own key. Send `v` back as `expected_version`. A claimed item shows `held_by`.
+`results`, one entry per query in order, and `queries` (their number). A query entry has `counts` (`total` and `by_kind`), `state`, `rows`, `shown` and `query` (its index). A row is flat: `id`, `kind`, `v` and each field as its own key. Send `v` back as `expected_version`. A claimed item shows `held_by`. When items that would match are hidden until the filter names a field (unconfirmed asset imports), the entry has `hidden` with their `count` and the `show` filter that lists them.
 
 If a query is cut by the byte budget, it has `truncated`, a `narrow` hint and `next_cursor`. A query the budget could not fit at all is listed in `skipped_queries`. A log query returns `entries`, `cursor`, `more`, `floor` and, when it can continue, `next_since`: send it as `filter.since` for the next page.
 
@@ -40,7 +40,7 @@ If a query is cut by the byte budget, it has `truncated`, a `narrow` hint and `n
 
 A bad query fails alone. Its entry holds `error` with `code` and `argument_errors`, and the other queries still answer. `failed` counts them.
 
-- `invalid_argument`: an unknown kind or filter key (the message lists the real keys), a bad operator, or a bad `updated` date. Fix the named argument.
+- `invalid_argument`: an unknown kind or filter key (the message lists the real keys), a bad operator, a value of the wrong type for its field, or a bad `updated` or `created` date. Fix the named argument.
 - `not_permitted`: you filtered on a sensitive field. Filter on another field.
 - `cursor_invalid`: the cursor is from a different query. Send `next_cursor` unchanged, with the same other arguments.
 - `invalid_argument` on `/max_bytes`: too small for that many queries. The message gives the minimum.

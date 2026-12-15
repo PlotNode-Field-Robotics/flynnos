@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 struct Box_ {
     root: PathBuf,
     daemon: Option<Child>,
+    /// The Portal listener's port, read from the service's log once it is up.
+    portal_port: Option<u16>,
 }
 
 fn text(o: &Output) -> String {
@@ -38,17 +40,21 @@ impl Box_ {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("data")).unwrap();
         fs::create_dir_all(root.join("config")).unwrap();
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        // Port 0: the service binds a free port itself and logs which one.
+        // Picking a "free" port here and handing it over raced: the port is
+        // free again between this test closing it and the service binding
+        // it, and on Linux the next pick (the Portal's) or another test can
+        // take it, so the service could not listen and exited.
         fs::write(
             root.join("config/flynnosd.toml"),
-            format!("[log]\nformat = \"json\"\n[health]\nlisten = \"127.0.0.1:{port}\"\n"),
+            "[log]\nformat = \"json\"\n[health]\nlisten = \"127.0.0.1:0\"\n",
         )
         .unwrap();
-        Box_ { root, daemon: None }
+        Box_ {
+            root,
+            daemon: None,
+            portal_port: None,
+        }
     }
     fn cmd(&self, args: &[&str], owner_uid: Option<&str>) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_flynnosd"));
@@ -66,24 +72,37 @@ impl Box_ {
         c
     }
     // keep the names short: a unix socket path may be at most 103 bytes on macOS
+    /// Start the service and wait for its `ready` log line (written once
+    /// every listener is bound). A service that exits, or is not ready in
+    /// time, fails the test with its log.
     fn start(&mut self, owner_uid: Option<&str>) {
-        self.daemon = Some(
+        let log = self.root.join("daemon.log");
+        let daemon = self.daemon.insert(
             self.cmd(&["run"], owner_uid)
-                .stderr(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(fs::File::create(&log).unwrap())
                 .spawn()
                 .unwrap(),
         );
         let end = Instant::now() + Duration::from_secs(30);
-        while Instant::now() < end {
-            if self.sock().exists()
-                && text(&self.cmd(&["status"], None).output().unwrap())
-                    .contains("\"status\":\"ok\"")
-            {
+        loop {
+            let lines = fs::read_to_string(&log).unwrap_or_default();
+            if lines.lines().any(|l| l.contains("\"msg\":\"ready\"")) {
+                self.portal_port = lines
+                    .lines()
+                    .find(|l| l.contains("\"msg\":\"portal api up\""))
+                    .map(port_of);
+                assert!(self.sock().exists(), "ready without the owner socket");
                 return;
             }
-            std::thread::sleep(Duration::from_millis(50));
+            if let Some(st) = daemon.try_wait().unwrap() {
+                panic!("the service exited ({st}) before it was ready:\n{lines}");
+            }
+            if Instant::now() > end {
+                panic!("the service did not come up:\n{lines}");
+            }
+            std::thread::sleep(Duration::from_millis(20));
         }
-        panic!("the service did not come up");
     }
     fn sock(&self) -> PathBuf {
         self.root.join("data/disc.seg.mcp/owner.sock")
@@ -93,6 +112,13 @@ impl Box_ {
         a.extend_from_slice(args);
         self.cmd(&a, u).output().unwrap()
     }
+}
+
+/// The port in a JSON log line's `"listen":"127.0.0.1:PORT"`.
+fn port_of(line: &str) -> u16 {
+    let at = line.find("\"listen\":\"").expect("a listen field") + "\"listen\":\"".len();
+    let addr = &line[at..at + line[at..].find('"').unwrap()];
+    addr.rsplit(':').next().unwrap().parse().unwrap()
 }
 
 impl Drop for Box_ {
@@ -210,39 +236,23 @@ fn a_faked_answer_cannot_put_control_codes_on_the_screen() {
 
 // ------------------------------------------------ portal-enrol-link (FT-253)
 
-/// A box whose config has a Portal listener and a sign-in host.
-fn portal_box(name: &str) -> (Box_, u16) {
+/// A box whose config has a Portal listener (on a port the service picks,
+/// read back after `start`) and a sign-in host.
+fn portal_box(name: &str) -> Box_ {
     let b = Box_::new(name);
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
     let path = b.root.join("config/flynnosd.toml");
     let mut cfg = fs::read_to_string(&path).unwrap();
-    cfg.push_str(&format!(
-        "[portal]\nlisten = \"127.0.0.1:{port}\"\nhosts = [\"portal.example.test\"]\n"
-    ));
+    cfg.push_str("[portal]\nlisten = \"127.0.0.1:0\"\nhosts = [\"portal.example.test\"]\n");
     fs::write(&path, cfg).unwrap();
-    (b, port)
+    b
 }
 
 /// One HTTP/1.1 request to the Portal listener, the whole answer as text.
 fn http(port: u16, req: &str) -> String {
     use std::io::{Read, Write};
-    // the daemon opens the Portal listener just after its socket: wait for
-    // it (a slow runner can be a moment behind), then fail as before
-    let until = std::time::Instant::now() + Duration::from_secs(10);
-    let mut s = loop {
-        match std::net::TcpStream::connect(("127.0.0.1", port)) {
-            Ok(s) => break s,
-            Err(e) if std::time::Instant::now() < until => {
-                let _ = e;
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(e) => panic!("the Portal listener never came up: {e}"),
-        }
-    };
+    // the service is ready (see `start`), so the listener is bound
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port))
+        .unwrap_or_else(|e| panic!("the Portal listener is not there: {e}"));
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     s.write_all(req.as_bytes()).unwrap();
     let mut out = String::new();
@@ -262,9 +272,12 @@ fn portal_enrol_link_says_when_sign_in_is_off() {
 
 #[test]
 fn portal_enrol_link_prints_a_link_only_for_root_and_the_listener_signs_in() {
-    let (mut b, port) = portal_box("plnk1");
+    let mut b = portal_box("plnk1");
     let u = uid();
     b.start(Some(&u));
+    let port = b
+        .portal_port
+        .expect("the Portal listener's port in the log");
 
     // the first-passkey link, once on the terminal
     let o = b.owner(&["portal-enrol-link"], Some(&u));
@@ -333,7 +346,7 @@ fn portal_enrol_link_is_refused_to_a_peer_that_is_not_root() {
     if running_as_root() {
         return;
     }
-    let (mut b, _) = portal_box("plnk2");
+    let mut b = portal_box("plnk2");
     b.start(None);
     let o = b.owner(&["portal-enrol-link"], Some(&uid()));
     assert_eq!(o.status.code(), Some(1));

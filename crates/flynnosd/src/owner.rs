@@ -785,12 +785,21 @@ pub fn send_request(socket: &Path, req: &Value) -> Result<Value, String> {
     })?;
     s.set_read_timeout(Some(IO_TIMEOUT)).ok();
     s.set_write_timeout(Some(IO_TIMEOUT)).ok();
-    writeln!(s, "{req}").map_err(|e| format!("send failed: {e}"))?;
+    // The service may answer and close before the request is written: a peer
+    // that is not root is turned away before anything is read. The write
+    // then fails (broken pipe) but the refusal is already waiting to be
+    // read, so read it before giving up on the write's error.
+    let sent = writeln!(s, "{req}");
     let mut line = String::new();
-    BufReader::new((&s).take(MAX_REPLY))
-        .read_line(&mut line)
-        .map_err(|e| format!("no answer: {e}"))?;
-    serde_json::from_str(line.trim()).map_err(|e| format!("bad answer: {e}"))
+    let read = BufReader::new((&s).take(MAX_REPLY)).read_line(&mut line);
+    match (sent, read) {
+        (_, Ok(n)) if n > 0 => {
+            serde_json::from_str(line.trim()).map_err(|e| format!("bad answer: {e}"))
+        }
+        (Err(e), _) => Err(format!("send failed: {e}")),
+        (Ok(()), Err(e)) => Err(format!("no answer: {e}")),
+        (Ok(()), Ok(_)) => Err("no answer: the service closed the socket".into()),
+    }
 }
 
 #[cfg(test)]

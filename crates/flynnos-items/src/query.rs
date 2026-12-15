@@ -6,8 +6,9 @@
 //! same `find` would show.
 
 use crate::model::{ItemState, View};
-use crate::schema::{Problem, Schema};
+use crate::schema::{FieldType, Problem, Schema};
 use serde_json::{Map, Value, json};
+use std::cmp::Ordering;
 
 /// Fields every item has besides its own: usable in a filter.
 pub const PSEUDO: [&str; 7] = [
@@ -169,6 +170,9 @@ impl Where {
                 }
             }
         }
+        if errs.is_empty() {
+            errs.extend(check_values(schema, kinds.as_deref(), &filter, path));
+        }
         let text = match o.get("text") {
             None => Vec::new(),
             Some(Value::String(t)) => t
@@ -259,14 +263,17 @@ impl Where {
             return false;
         }
         for (k, w) in &self.filter {
+            // a name one plugin computes may be a stored field of another
+            // kind (a stage's computed waiting_on, a ticket's own): FT-560
             let have = if PSEUDO.contains(&k.as_str()) {
                 Some(self.pseudo(v, it, k, now))
-            } else if self.computed.contains(k) {
+            } else if self.computed.contains(k) && schema.is_some_and(|s| s.computes(&it.kind, k)) {
                 computed.get(k).cloned()
             } else {
                 it.fields.get(k).cloned()
             };
-            if !cond(have.as_ref(), w) {
+            let rank = schema.and_then(|s| rank_of(s, &it.kind, k));
+            if !cond(have.as_ref(), w, rank) {
                 return false;
             }
         }
@@ -314,37 +321,118 @@ impl Where {
     }
 }
 
-fn cond(have: Option<&Value>, want: &Value) -> bool {
-    use std::cmp::Ordering::*;
-    let cmp = |a: &Value, b: &Value| -> Option<std::cmp::Ordering> {
-        match (a, b) {
-            (Value::Number(x), Value::Number(y)) => x.as_f64()?.partial_cmp(&y.as_f64()?),
-            (Value::String(x), Value::String(y)) => Some(x.cmp(y)),
-            _ => None,
-        }
+fn cond(have: Option<&Value>, want: &Value, rank: Option<&[String]>) -> bool {
+    let Some(ops) = want.as_object() else {
+        return value_eq(have, want);
     };
-    let eq = |h: Option<&Value>, w: &Value| match h {
-        Some(Value::Array(a)) => a.contains(w),
+    ops.iter()
+        .all(|(op, w)| op_holds(op, have, w, rank).unwrap_or(false))
+}
+
+/// The prefix and number parts of an item id (`FT-12`, `F-051.4`), so ids
+/// compare by number within one prefix (FT-569).
+fn id_parts(s: &str) -> Option<(&str, Vec<u64>)> {
+    let (p, n) = s.split_once('-')?;
+    if p.is_empty() || !p.bytes().all(|b| b.is_ascii_uppercase()) {
+        return None;
+    }
+    let nums: Option<Vec<u64>> = n
+        .split('.')
+        .map(|x| {
+            if x.is_empty() || !x.bytes().all(|b| b.is_ascii_digit()) {
+                None
+            } else {
+                x.parse().ok()
+            }
+        })
+        .collect();
+    Some((p, nums?))
+}
+
+/// The order of two filter values: numbers by value, a closed list's values
+/// (`rank`, e.g. priority none < low < normal < high < urgent) by their place
+/// in it, item ids by number within one prefix, other text as text (FT-569).
+pub fn compare(a: &Value, b: &Value, rank: Option<&[String]>) -> Option<Ordering> {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => x.as_f64()?.partial_cmp(&y.as_f64()?),
+        (Value::String(x), Value::String(y)) => {
+            if let Some(r) = rank {
+                let at = |s: &str| r.iter().position(|v| v == s);
+                if let (Some(i), Some(j)) = (at(x), at(y)) {
+                    return Some(i.cmp(&j));
+                }
+            }
+            match (id_parts(x), id_parts(y)) {
+                (Some((p, n)), Some((q, m))) if p == q => Some(n.cmp(&m)),
+                _ => Some(x.cmp(y)),
+            }
+        }
+        _ => None,
+    }
+}
+
+/// One list element against a wanted value: text in any case (FT-572).
+fn elem_eq(x: &Value, w: &Value) -> bool {
+    match (x, w) {
+        (Value::String(a), Value::String(b)) => a.eq_ignore_ascii_case(b),
+        _ => x == w,
+    }
+}
+
+/// Does a list hold `w`? A list `w` means it holds every one of them (FT-645).
+fn list_has(a: &[Value], w: &Value) -> bool {
+    match w {
+        Value::Array(ws) => ws.iter().all(|x| a.iter().any(|e| elem_eq(e, x))),
+        x => a.iter().any(|e| elem_eq(e, x)),
+    }
+}
+
+/// Equality as a filter means it: a list field equals a value it holds (or
+/// every value of a list); a missing field equals null.
+pub fn value_eq(have: Option<&Value>, w: &Value) -> bool {
+    match have {
+        Some(Value::Array(a)) => list_has(a, w),
         Some(x) => x == w,
         None => w.is_null(),
+    }
+}
+
+/// Does one operator hold? `None` for an operator the language has not.
+/// `_within` and `_outside` (`[from, to]`, both included) are written by the
+/// reader for a whole day of `updated` or `created` (FT-570), never by a
+/// caller.
+pub fn op_holds(
+    op: &str,
+    have: Option<&Value>,
+    w: &Value,
+    rank: Option<&[String]>,
+) -> Option<bool> {
+    use Ordering::*;
+    let within = |h: Option<&Value>| {
+        let (Some(h), Some([lo, hi])) = (h, w.as_array().map(Vec::as_slice)) else {
+            return false;
+        };
+        compare(h, lo, None).is_some_and(|o| o != Less)
+            && compare(h, hi, None).is_some_and(|o| o != Greater)
     };
-    let Some(ops) = want.as_object() else {
-        return eq(have, want);
-    };
-    ops.iter().all(|(op, w)| match op.as_str() {
-        "eq" => eq(have, w),
-        "ne" => !eq(have, w),
-        "in" => w.as_array().is_some_and(|l| l.iter().any(|x| eq(have, x))),
+    Some(match op {
+        "eq" => value_eq(have, w),
+        "ne" => !value_eq(have, w),
+        "in" => w
+            .as_array()
+            .is_some_and(|l| l.iter().any(|x| value_eq(have, x))),
         "exists" => have.is_some_and(|x| !x.is_null()) == w.as_bool().unwrap_or(true),
+        // text: a substring in any case; a list: holds the element in any
+        // case, or every element of a list (FT-572)
         "contains" => match (have, w) {
             (Some(Value::String(h)), Value::String(x)) => {
                 h.to_lowercase().contains(&x.to_lowercase())
             }
-            (Some(Value::Array(a)), x) => a.contains(x),
+            (Some(Value::Array(a)), x) => list_has(a, x),
             _ => false,
         },
-        "lt" | "lte" | "gt" | "gte" => match have.and_then(|h| cmp(h, w)) {
-            Some(o) => match op.as_str() {
+        "lt" | "lte" | "gt" | "gte" => match have.and_then(|h| compare(h, w, rank)) {
+            Some(o) => match op {
                 "lt" => o == Less,
                 "lte" => o != Greater,
                 "gt" => o == Greater,
@@ -352,6 +440,156 @@ fn cond(have: Option<&Value>, want: &Value) -> bool {
             },
             None => false,
         },
-        _ => false,
+        "_within" => within(have),
+        "_outside" => !within(have),
+        _ => return None,
     })
+}
+
+/// The values of a closed list field (an enum) of `kind`, in their order.
+pub fn rank_of<'a>(schema: &'a dyn Schema, kind: &str, field: &str) -> Option<&'a [String]> {
+    let f = schema.kind(kind)?.field(field)?;
+    let mut t = &f.ty;
+    while let FieldType::Sensitive(inner) = t {
+        t = inner;
+    }
+    match t {
+        FieldType::Enum(v) => Some(v.as_slice()),
+        _ => None,
+    }
+}
+
+/// Pseudo fields that are true or false.
+const PSEUDO_BOOL: [&str; 4] = ["closed", "claimed", "blocked", "has_children"];
+
+/// What one value of a field of type `t` must look like, or `None` when `v`
+/// fits. `list_ok`: a list of values is allowed (a list field's has-all).
+fn value_fits(t: &FieldType, v: &Value) -> Option<String> {
+    let text = |v: &Value| v.is_string();
+    match t {
+        FieldType::Sensitive(inner) => value_fits(inner, v),
+        FieldType::Enum(vals) => match v.as_str() {
+            Some(s) if vals.iter().any(|x| x == s) => None,
+            _ => Some(format!("one of {}", vals.join(", "))),
+        },
+        FieldType::Bool => (!v.is_boolean()).then(|| "true or false".to_owned()),
+        FieldType::Int { .. } | FieldType::Number { .. } => {
+            (!v.is_number()).then(|| "a number".to_owned())
+        }
+        FieldType::Text { .. }
+        | FieldType::Markdown { .. }
+        | FieldType::Slug
+        | FieldType::When
+        | FieldType::Ref { .. } => (!text(v)).then(|| "text".to_owned()),
+        FieldType::TextList { .. } | FieldType::SlugList { .. } => {
+            let ok = text(v)
+                || v.as_array()
+                    .is_some_and(|a| !a.is_empty() && a.iter().all(text));
+            (!ok).then(|| "one text value, or a list of them (has all)".to_owned())
+        }
+        FieldType::List { item, .. } => match v.as_array() {
+            Some(a) if !a.is_empty() => a.iter().find_map(|x| value_fits(item, x)),
+            Some(_) => Some("a value, or a non-empty list of them".to_owned()),
+            None => value_fits(item, v),
+        },
+        _ => None,
+    }
+}
+
+/// Filter values that cannot match their field's type are refused with the
+/// type they need, instead of silently matching nothing (FT-645). `kinds`
+/// is the query's kinds (or every listed kind). Unknown, computed and
+/// sensitive keys, and `updated`/`created`, are checked elsewhere.
+pub fn check_values(
+    schema: &dyn Schema,
+    kinds: Option<&[String]>,
+    filter: &Map<String, Value>,
+    path: &str,
+) -> Vec<Problem> {
+    let mut errs = Vec::new();
+    let computed = schema.computed_fields();
+    for (k, want) in filter {
+        let p = format!("{path}/filter/{k}");
+        // the types this key has in the kinds in scope
+        let types: Vec<FieldType> = if PSEUDO_BOOL.contains(&k.as_str()) {
+            vec![FieldType::Bool]
+        } else if ["kind", "id", "parent"].contains(&k.as_str()) {
+            vec![FieldType::Text { max: 0 }]
+        } else if computed.contains(k) || PSEUDO.contains(&k.as_str()) {
+            continue;
+        } else {
+            schema
+                .kinds()
+                .iter()
+                .filter(|kd| match kinds {
+                    Some(ks) if !ks.is_empty() => ks.contains(&kd.name),
+                    _ => schema.listed(&kd.name),
+                })
+                .filter_map(|kd| kd.field(k).map(|f| f.ty.clone()))
+                .collect()
+        };
+        if types.is_empty() {
+            continue;
+        }
+        // one value against every type the key has: fits any, or the needs
+        let fits = |v: &Value| -> Option<String> {
+            if v.is_null() {
+                return None;
+            }
+            let mut needs: Vec<String> = Vec::new();
+            let mut enums: Vec<String> = Vec::new();
+            for t in &types {
+                match value_fits(t, v) {
+                    None => return None,
+                    Some(_) if matches!(t, FieldType::Enum(_)) => {
+                        if let FieldType::Enum(vals) = t {
+                            for x in vals {
+                                if !enums.contains(x) {
+                                    enums.push(x.clone());
+                                }
+                            }
+                        }
+                    }
+                    Some(n) => {
+                        if !needs.contains(&n) {
+                            needs.push(n);
+                        }
+                    }
+                }
+            }
+            if !enums.is_empty() {
+                needs.insert(0, format!("one of {}", enums.join(", ")));
+            }
+            Some(needs.join(" or "))
+        };
+        let check = |at: String, v: &Value| -> Option<Problem> {
+            fits(v)
+                .map(|n| bad(&at, format!("{k} takes {n}, not {v}")).fix(format!("give {k} {n}")))
+        };
+        match want.as_object() {
+            None => errs.extend(check(p.clone(), want)),
+            Some(ops) => {
+                for (op, w) in ops {
+                    let at = format!("{p}/{op}");
+                    match op.as_str() {
+                        "exists" if !w.is_boolean() => {
+                            errs.push(bad(&at, "exists takes true or false"));
+                        }
+                        "exists" => {}
+                        "in" => {
+                            if let Some(l) = w.as_array() {
+                                for (i, x) in l.iter().enumerate() {
+                                    errs.extend(check(format!("{at}/{i}"), x));
+                                }
+                            }
+                        }
+                        // text in any case; a list field also takes a list
+                        "contains" if w.is_string() => {}
+                        _ => errs.extend(check(at, w)),
+                    }
+                }
+            }
+        }
+    }
+    errs
 }

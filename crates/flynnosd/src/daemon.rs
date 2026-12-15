@@ -164,7 +164,10 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
                 &[("listen", &addr.to_string())],
             );
         }
-        logging::info("health endpoint up", &[("listen", &addr.to_string())]);
+        // the address really bound: with port 0 in the config the system
+        // picks one, and this line is how a caller (the tests) learns it
+        let bound = listener.local_addr().unwrap_or(addr);
+        logging::info("health endpoint up", &[("listen", &bound.to_string())]);
         handles.push(health::serve(
             listener,
             Arc::clone(&rt.status),
