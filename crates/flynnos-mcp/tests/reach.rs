@@ -367,7 +367,7 @@ fn a_screen_is_on_the_list_but_runs_no_commands_and_takes_no_files() {
 #[test]
 fn a_screen_takes_no_copy_and_its_yes_offers_no_command() {
     let r = rig();
-    r.screen("hall tv", "ab", "k-tv");
+    r.screen("hall tv", "ab", "k-create-tv-a");
     let v = r.ok("device", json!({"do": "accept", "device": "hall tv"}));
     assert_eq!(
         (&v["reach"], &v["state"]),
@@ -389,7 +389,7 @@ fn a_screen_takes_no_copy_and_its_yes_offers_no_command() {
 #[test]
 fn a_screen_set_up_again_replaces_a_screen_but_never_an_ssh_device() {
     let r = rig();
-    r.screen("hall tv", "ab", "k-tv");
+    r.screen("hall tv", "ab", "k-create-tv-a");
     r.ok("device", json!({"do": "accept", "device": "DV-1"}));
     r.screen("hall tv", "cd", "k-tv-again");
     let v = r.ok(
@@ -404,7 +404,7 @@ fn a_screen_set_up_again_replaces_a_screen_but_never_an_ssh_device() {
     r.write(
         json!({"op": "create", "kind": "device", "fields": {"name": "bench",
             "addresses": ["bench.example"]}}),
-        "k-bench",
+        "k-create-bench-b",
     );
     r.ok("device", json!({"do": "accept", "device": "bench"}));
     r.screen("bench", "ef", "k-bench-tv");
@@ -422,7 +422,7 @@ fn a_screen_set_up_again_replaces_a_screen_but_never_an_ssh_device() {
 #[test]
 fn a_ready_screen_changed_by_an_agent_waits_for_a_new_yes() {
     let r = rig();
-    r.screen("hall tv", "ab", "k-tv");
+    r.screen("hall tv", "ab", "k-create-tv-a");
     r.ok("device", json!({"do": "accept", "device": "DV-1"}));
     let desk = common::agent("desk-a");
     let v = r.ok("get", json!({"ids": ["DV-1"]}));
@@ -453,14 +453,14 @@ fn a_ready_screen_changed_by_an_agent_waits_for_a_new_yes() {
     r.write(
         json!({"op": "update", "id": "DV-1", "expected_version": v["items"][0]["v"],
             "set": {"notes": "on the wall"}}),
-        "k-note",
+        "k-note-on-wall",
     );
 
     // an SSH device does not quietly become a screen
     r.write(
         json!({"op": "create", "kind": "device", "fields": {"name": "bench",
             "addresses": ["bench.example"]}}),
-        "k-bench",
+        "k-create-bench-b",
     );
     r.ok("device", json!({"do": "accept", "device": "bench"}));
     let v = r.ok("get", json!({"ids": ["DV-2"]}));
