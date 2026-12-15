@@ -689,13 +689,20 @@ where
             .iter()
             .zip(&item_names)
             .map(|(r, name)| {
-                json!({
+                let mut row = json!({
                     "id": r.id, "class": r.class.as_str(), "item": name,
                     "seen_v": vtok(r.seen_v), "seen_at": format!("m:{}", r.seen_m),
                     "now_v": vtok(r.now_v), "changed": r.changed,
                     "was": r.was, "is": r.is, "by": r.by, "seq": r.seq,
                     "ack": r.class.ack_required(), "state": r.state.as_str()
-                })
+                });
+                // FT-558: this chat's own writes never retract, but a helper it
+                // started (same agent, other session) still does: say so
+                if agent.as_deref() == Some(r.by.as_str()) {
+                    row["by_helper"] = json!(true);
+                    row["by_note"] = json!("by your helper: the same agent in another session");
+                }
+                row
             })
             .collect();
         // informational rows are told once, then closed

@@ -625,3 +625,44 @@ fn reconcile_separates_invalid_from_unknown_and_outdated() {
     let why = r["health"]["why"].to_string();
     assert!(!why.contains("wake_outdated"), "{why}");
 }
+
+/// FT-558: a write by the same agent in another session still shows, marked
+/// as made by the caller's helper; one by another agent carries no mark.
+#[test]
+fn a_change_by_your_own_helper_is_shown_and_labelled() {
+    let t = t(true, false);
+    let a = who("desk-a");
+    let b = who("desk-b");
+    t.create("one", "key-brief-0101", &a);
+    t.create("two", "key-brief-0102", &a);
+    let first = t.ok("brief", json!({}), &a);
+    let s = first["session"].clone();
+    // FT-1 is changed by desk-a's other session, FT-2 by desk-b
+    for (id, who, key) in [
+        ("FT-1", &a, "key-brief-0103"),
+        ("FT-2", &b, "key-brief-0104"),
+    ] {
+        let v = t.ok("get", json!({"ids": [id]}), who)["items"][0]["v"].clone();
+        let plan = t.ok(
+            "plan",
+            json!({"ops":[{"op":"update","id":id,"expected_version":v,"set":{"title":"changed"}}]}),
+            who,
+        );
+        t.ok(
+            "apply",
+            json!({"plan_id":plan["plan_id"],"idempotency_key":key}),
+            who,
+        );
+    }
+    let second = t.ok("brief", json!({"session": s}), &a);
+    let rows = second["retractions"].as_array().unwrap();
+    let row = |item: &str| {
+        rows.iter()
+            .find(|r| r["item"] == item)
+            .unwrap_or_else(|| panic!("{second}"))
+    };
+    assert_eq!(row("FT-1")["by"], "desk-a");
+    assert_eq!(row("FT-1")["by_helper"], true, "{second}");
+    assert!(row("FT-1")["by_note"].as_str().unwrap().contains("helper"));
+    assert!(row("FT-2").get("by_helper").is_none(), "{second}");
+}
