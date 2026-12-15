@@ -979,13 +979,27 @@ pub fn enum_fix(name: &str, bad: &str, values: &[String]) -> String {
     format!("use \"{}\"", closest_enum(bad, values))
 }
 
+/// FT-553: a string over its limit says how long it was and what to do.
+fn too_long(name: &str, s: &str, max: usize, path: &str) -> Problem {
+    let n = s.chars().count();
+    Problem::new(
+        path,
+        "invalid_argument",
+        format!("{name} must be at most {max} characters"),
+    )
+    .fix(format!(
+        "{name} is {n} characters, {} over; shorten it, or move the detail to a longer field such as body",
+        n - max
+    ))
+}
+
 fn check_type(name: &str, ty: &FieldType, v: &Value, path: &str) -> Vec<Problem> {
     let bad = |msg: String| Some(Problem::new(path, "invalid_argument", msg));
     let one = |p: Option<Problem>| p.into_iter().collect::<Vec<_>>();
     match ty {
         FieldType::Text { max } => one(match v {
             Value::String(s) if s.chars().count() <= *max => None,
-            Value::String(_) => bad(format!("{} must be at most {max} characters", name)),
+            Value::String(s) => Some(too_long(name, s, *max, path)),
             _ => bad(format!("{} must be a string", name)),
         }),
         FieldType::Int { min, max } => one(match v.as_i64() {
@@ -996,7 +1010,14 @@ fn check_type(name: &str, ty: &FieldType, v: &Value, path: &str) -> Vec<Problem>
         FieldType::Bool => one(if v.is_boolean() {
             None
         } else {
-            bad(format!("{} must be true or false", name))
+            Some(
+                Problem::new(
+                    path,
+                    "invalid_argument",
+                    format!("{} must be true or false", name),
+                )
+                .fix("send the JSON value true or false, not the text \"true\" or \"false\" and not 0 or 1"),
+            )
         }),
         FieldType::Enum(values) => one(match v.as_str() {
             Some(s) if values.iter().any(|x| x == s) => None,
@@ -1027,7 +1048,7 @@ fn check_type(name: &str, ty: &FieldType, v: &Value, path: &str) -> Vec<Problem>
         }),
         FieldType::Markdown { max } => one(match v {
             Value::String(s) if s.chars().count() <= *max => None,
-            Value::String(_) => bad(format!("{} must be at most {max} characters", name)),
+            Value::String(s) => Some(too_long(name, s, *max, path)),
             _ => bad(format!("{} must be a string", name)),
         }),
         FieldType::Slug => one(match v.as_str() {
@@ -1213,6 +1234,22 @@ fn number_problem(v: &Value, min: f64, max: f64) -> Option<String> {
     (x < min || x > max).then(|| format!("must be between {min} and {max}"))
 }
 
+/// FT-551: a name people reach for that this kind spells another way.
+fn field_alias(kind_name: &str, given: &str, kind: &KindSpec) -> Option<String> {
+    let to = match given {
+        "supersedes" | "superseded" | "supersede" | "replaces" => "amends",
+        "name" | "heading" if kind.field("title").is_some() => "title",
+        "title" | "name" if kind.field("subject").is_some() => "subject",
+        "description" | "details" if kind.field("body").is_some() => "body",
+        _ => return None,
+    };
+    let f = kind.field(to)?;
+    Some(format!(
+        "{kind_name} has no {given}; the field is {to} ({})",
+        f.description
+    ))
+}
+
 /// Built-in checks of a whole field map: unknown fields, types, required
 /// fields (only when `require` is set, i.e. on create), then the hook.
 pub fn validate_fields(
@@ -1228,6 +1265,9 @@ pub fn validate_fields(
         match kind.field(k) {
             None => {
                 let known: Vec<&str> = kind.fields.iter().map(|f| f.name.as_str()).collect();
+                let lead = field_alias(&kind.name, k, kind)
+                    .map(|a| format!("{a}; "))
+                    .unwrap_or_default();
                 out.push(
                     Problem::new(
                         p,
@@ -1235,13 +1275,31 @@ pub fn validate_fields(
                         format!("unknown field {k} for kind {}", kind.name),
                     )
                     .fix(format!(
-                        "fields of {}: {}",
+                        "{lead}fields of {}: {}",
                         kind.name,
                         known.join(", ")
                     )),
                 );
             }
-            Some(spec) => out.extend(check_value(spec, v, &p)),
+            Some(spec) => {
+                out.extend(check_value(spec, v, &p));
+                // FT-588: a one-line field takes no line break or tab. Only
+                // values being written are looked at, never stored ones.
+                if k == "subject"
+                    && matches!(spec.ty, FieldType::Text { .. })
+                    && let Some(s) = v.as_str()
+                    && s.contains(['\n', '\r', '\t'])
+                {
+                    out.push(
+                        Problem::new(
+                            p,
+                            "invalid_argument",
+                            "subject must be one line: no line break or tab",
+                        )
+                        .fix("put the detail in body and keep the subject a short single line"),
+                    );
+                }
+            }
         }
     }
     if require {
@@ -1642,6 +1700,21 @@ mod tests {
             "/c",
         );
         assert_eq!(p[0].path, "/c/1");
+    }
+
+    /// FT-553: a bool wants the JSON value, and says so.
+    #[test]
+    fn a_bool_field_names_the_json_value() {
+        let spec = FieldSpec::new("flag", FieldType::Bool, false, "a flag");
+        let p = check_value(&spec, &json!("true"), "/f/flag");
+        assert_eq!(p.len(), 1);
+        assert!(
+            p[0].fix
+                .as_deref()
+                .unwrap_or("")
+                .contains("JSON value true or false")
+        );
+        assert!(check_value(&spec, &json!(true), "/f/flag").is_empty());
     }
 
     #[test]

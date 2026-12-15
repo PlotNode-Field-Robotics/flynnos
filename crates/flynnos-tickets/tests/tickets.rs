@@ -2229,3 +2229,58 @@ fn ft548_overlapping_where_ops_do_each_item_once() {
         assert_eq!(t.status(id), "canceled", "{id}");
     }
 }
+
+// ------------------------------------------------------- create-field hints
+
+/// FT-588: a subject is one line. A write that sets one with a line break
+/// or tab is refused with a fix; a one-line subject and the other fields
+/// (a body with line breaks) are untouched.
+#[test]
+fn a_subject_is_one_line() {
+    let t = boot();
+    let a = agent();
+    for bad in ["two\nlines", "tab\there", "cr\rhere"] {
+        let r = t.refused(
+            &a,
+            json!([{"op":"create","kind":"task","fields":{"subject":bad}}]),
+        );
+        assert_eq!(codes(&r)[0], "invalid_argument", "{bad:?}");
+    }
+    let x = t.create(
+        &a,
+        "task",
+        json!({"subject":"fine","body":"line one\nline two\tend"}),
+    );
+    let v = t.v(&x);
+    t.run(
+        &a,
+        json!([{"op":"update","id":x,"expected_version":v,"set":{"priority":"high"}}]),
+    );
+}
+
+/// FT-550: a create's batch handle is the key `as`; a create that says
+/// `handle` is told so.
+#[test]
+fn create_handle_key_is_named_as() {
+    let t = boot();
+    let a = agent();
+    let r = t.refused(
+        &a,
+        json!([{"op":"create","kind":"task","handle":"$a","fields":{"subject":"x"}}]),
+    );
+    let fix = r.problems[0].fix.clone().unwrap_or_default();
+    assert!(fix.contains("handle is named as"), "{fix}");
+    let r = t.refused(
+        &a,
+        json!([{"op":"create","kind":"task","as":"a","fields":{"subject":"x"}}]),
+    );
+    assert!(
+        r.problems[0].message.contains("as (the handle"),
+        "{:?}",
+        r.problems
+    );
+    t.run(
+        &a,
+        json!([{"op":"create","kind":"task","as":"$a","fields":{"subject":"x"}}]),
+    );
+}
