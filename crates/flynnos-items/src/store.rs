@@ -564,6 +564,25 @@ where
             .commit(actor, stamp, presented, planned, journal, check)
     }
 
+    /// [`ItemWriter::commit_with`], and `comments` (item, body) appended in
+    /// the same ledger batch (FT-467). Comments are never locked or
+    /// versioned: they are checked only for an item that exists and a body
+    /// of the right length, located as `/comments/<i>/...`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_with_comments(
+        &self,
+        actor: &Actor,
+        stamp: &Stamp,
+        presented: Option<&Presented>,
+        planned: &Planned,
+        comments: &[(u64, String)],
+        journal: Value,
+        check: impl FnOnce(&View, &Planned, &[WriteRec]) -> Result<(), Failure>,
+    ) -> Result<Committed, Failure> {
+        self.s
+            .commit_full(actor, stamp, presented, planned, comments, journal, check)
+    }
+
     /// Append a comment. Never locked, never versioned.
     pub fn comment(
         &self,
@@ -927,8 +946,31 @@ where
         journal: Value,
         check: impl FnOnce(&View, &Planned, &[WriteRec]) -> Result<(), Failure>,
     ) -> Result<Committed, Failure> {
+        self.commit_full(actor, stamp, presented, planned, &[], journal, check)
+    }
+
+    /// [`Self::commit`], with `comments` (item, body) appended to the same
+    /// batch after the item records (FT-467); their numbers go into the
+    /// journal record as `comments`, as a comment batch's do.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_full(
+        &self,
+        actor: &Actor,
+        stamp: &Stamp,
+        presented: Option<&Presented>,
+        planned: &Planned,
+        comments: &[(u64, String)],
+        journal: Value,
+        check: impl FnOnce(&View, &Planned, &[WriteRec]) -> Result<(), Failure>,
+    ) -> Result<Committed, Failure> {
         let mut g = self.lock();
         let now = self.clock.now_ms();
+        if !comments.is_empty() {
+            let problems = comment_problems(&g.view, comments);
+            if !problems.is_empty() {
+                return Err(batch_failure(problems));
+            }
+        }
         // a `where` picks its items when planned; if the live state would
         // pick others now, the plan is stale
         plan::recheck_bound(&*self.schema, &g.view, now, &planned.ops)?;
@@ -1050,10 +1092,22 @@ where
         } = crate::rec::resolve(&*self.schema, &g.view, &live)
             .map_err(|m| Failure::new("internal_error", m))?;
         check(&g.view, &live, &recs)?;
-        let evs = events_for(&g.view, &self.schema.link_table(), &recs)
+        let mut evs = events_for(&g.view, &self.schema.link_table(), &recs)
             .map_err(|m| Failure::new("internal_error", m))?;
         let mut journal = journal;
         note_reasons_at(&mut journal, &live, &recs);
+        if !comments.is_empty() {
+            let first = g.view.next_comment;
+            if let Some(o) = journal.as_object_mut() {
+                o.insert(
+                    "comments".into(),
+                    (first..first + comments.len() as u64)
+                        .collect::<Vec<_>>()
+                        .into(),
+                );
+            }
+            evs.extend(comment_events(first, comments));
+        }
         let mut c = self.write(&mut g, actor, stamp, now, evs, journal)?;
         c.created = created;
         c.handles = handles;

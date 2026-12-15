@@ -1506,6 +1506,21 @@ where
                 let ids_created: Vec<String> = self
                     .store
                     .read(|v, _| c.created.iter().map(|(i, _)| id_str(self, v, *i)).collect());
+                // comments that rode in the batch (FT-467): their ids, as a
+                // comment batch answers them
+                let comment_ids: Vec<String> = self.store.read(|v, _| {
+                    v.journal
+                        .get(&c.no)
+                        .and_then(|j| j.blob.get("comments"))
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_u64)
+                                .map(|n| format!("cm-{n}"))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                });
                 // the link records it added or removed (a link or attach
                 // moves no item's version, FT-602): `LK-n`, the item ends,
                 // and the words for the answer
@@ -1555,6 +1570,9 @@ where
                 if !ids_created.is_empty() {
                     data["created_ids"] = json!(ids_created);
                 }
+                if !comment_ids.is_empty() {
+                    data["comments"] = json!(comment_ids);
+                }
                 if !done.warnings.is_empty() {
                     data["warnings"] = json!(done.warnings);
                 }
@@ -1590,13 +1608,18 @@ where
                         )
                     } else {
                         format!(
-                            "Applied: {} operation(s), {} item(s) written{}{}.\nSend the call again only with the same idempotency_key {key:?}.",
+                            "Applied: {} operation(s), {} item(s) written{}{}{}.\nSend the call again only with the same idempotency_key {key:?}.",
                             done.ops,
                             items.len(),
                             if ids_created.is_empty() {
                                 String::new()
                             } else {
                                 format!(", created {}", ids_created.join(", "))
+                            },
+                            if comment_ids.is_empty() {
+                                String::new()
+                            } else {
+                                format!(", {} comment(s) added", comment_ids.len())
                             },
                             linked
                                 .iter()

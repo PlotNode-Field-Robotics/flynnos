@@ -64,6 +64,9 @@ pub(crate) struct PlanRec {
     restored: Vec<(u64, String, u64)>,
     /// the links the undos make again (from, type, to, receipt undone)
     relinked: Vec<(String, String, String, u64)>,
+    /// comments written in the same batch (FT-467), and where each sat
+    comments: Vec<(u64, String)>,
+    comment_paths: Vec<String>,
     expires_ms: i64,
 }
 
@@ -77,6 +80,12 @@ struct Expanded {
     /// in the request
     paths: Option<Vec<String>>,
     undos: Vec<crate::undo::Expansion>,
+    /// comments that ride in the batch (FT-467): `comment` ops beside other
+    /// ops, and the `note` of a close or update (FT-561); never planned,
+    /// never locked, appended in the same ledger batch
+    comments: Vec<(u64, String)>,
+    /// where each comment sat in the request (its op, or its op's `note`)
+    comment_paths: Vec<String>,
 }
 
 pub(crate) enum KeyState {
@@ -833,7 +842,14 @@ where
             plugin_ops,
             paths,
             undos,
+            comments,
+            comment_paths,
         } = self.expand(who, ops)?;
+        self.refuse_comment_marks(who, &comments, &comment_paths)
+            .map_err(|f| Refused {
+                problems: f.problems,
+                ..Default::default()
+            })?;
         let mut planned = self
             .reader
             .plan_as(
@@ -850,6 +866,7 @@ where
             crate::undo::remap_planned(&mut planned, m, &undos);
         }
         self.judge_plan(who, &mut planned, &reasons)?;
+        comment_preview(&mut planned, &comments, &comment_paths);
         // a `new_tag` warning asks for a reason: an op that gave one has answered it
         planned.warnings.retain(|w| {
             !(w.code == "new_tag"
@@ -886,6 +903,8 @@ where
                             .map(|(f, t, to)| (f.clone(), t.clone(), to.clone(), u.rc))
                     })
                     .collect(),
+                comments,
+                comment_paths,
                 expires_ms: now + PLAN_TTL_MS,
             },
         );
@@ -1002,18 +1021,19 @@ where
         let rules = self.plugins.rules();
         let schema = &**self.plugins.schema();
         let reasons = &rec.reasons;
-        match self.writer.commit_with(
+        match self.writer.commit_with_comments(
             &actor,
             &self.stamp(who),
             rec.presented.as_ref(),
             &rec.planned,
+            &rec.comments,
             blob,
             |view, live, recs| {
                 crate::rules::under_lock(rules, schema, view, live, recs, reasons, who, now)
             },
         ) {
             Err(failure) => Err(ApplyErr::Failed {
-                failure,
+                failure: comment_failure_at(failure, &rec.comment_paths),
                 ops: rec.ops,
                 presented: rec.presented,
             }),
@@ -1022,7 +1042,7 @@ where
                 im.note_applied(n, &rec.planned.digest);
                 Ok(Done::Applied(ApplyOk {
                     committed: c,
-                    ops: rec.planned.ops.len(),
+                    ops: rec.planned.ops.len() + rec.comments.len(),
                     warnings: rec.planned.warnings.iter().map(|w| w.to_json()).collect(),
                     would_assign: rec.planned.would_assign.clone(),
                 }))
@@ -1060,9 +1080,9 @@ where
     /// - such a `create` of a kind that stands alone
     ///   ([`flynnos_items::Schema::stands_alone`]: a reading, a status update);
     /// - `tag` / `untag` of one item by `id`, with no version;
-    /// - `comment` (`{"op":"comment","id":"FT-3","body":"..."}`); comments
-    ///   are their own append-only batch, so a list of comments may not mix
-    ///   with other ops.
+    /// - `comment` (`{"op":"comment","id":"FT-3","body":"..."}`); a list of
+    ///   only comments is their own append-only batch, and comments beside
+    ///   other ops are appended in those ops' batch (FT-467).
     ///
     /// `reason` is taken on any op (recorded, as plan does; KR-001 asks for
     /// one on a tag of an owner-set list). Anything else is refused `not_supported` at its op, with the fix
@@ -1080,11 +1100,18 @@ where
 
     /// Is `ops` one `update` of one item that apply may plan and commit in
     /// one call (FT-343): `id`, `expected_version` and `set`, and at most a
-    /// `reason`. No `unset`, `where`, `targets` or template, and no `kind` in
+    /// `reason` and a `note`, with any comment ops beside it. No `unset`, `where`, `targets` or template, and no `kind` in
     /// `set`: a kind change moves fields and cannot be undone, so it keeps
     /// its preview (plan, then apply).
     pub fn is_inline_update(ops: &Value) -> bool {
-        let Some([o]) = ops.as_array().map(Vec::as_slice) else {
+        // comments beside it ride in its batch (FT-467)
+        let Some(list) = ops.as_array() else {
+            return false;
+        };
+        let mut core = list
+            .iter()
+            .filter(|o| o.get("op").and_then(Value::as_str) != Some("comment"));
+        let (Some(o), None) = (core.next(), core.next()) else {
             return false;
         };
         o.get("op").and_then(Value::as_str) == Some("update")
@@ -1097,7 +1124,7 @@ where
                 m.keys().all(|k| {
                     matches!(
                         k.as_str(),
-                        "op" | "id" | "expected_version" | "set" | "reason"
+                        "op" | "id" | "expected_version" | "set" | "reason" | "note"
                     )
                 })
             })
@@ -1147,7 +1174,9 @@ where
             ));
         }
         let is_comment = |o: &Value| o.get("op").and_then(Value::as_str) == Some("comment");
-        if list.iter().any(is_comment) {
+        // only comments: their own append-only batch, as before; comments
+        // beside merge-safe ops ride in the ops' batch (FT-467)
+        if list.iter().all(is_comment) {
             return self.inline_comments(who, list, key);
         }
         let schema = &**self.plugins.schema();
@@ -1163,7 +1192,7 @@ where
             let name = o.get("op").and_then(Value::as_str).unwrap_or("");
             let has = |k: &str| o.get(k).is_some();
             let ok = match name {
-                "capture" | "create" => true,
+                "capture" | "create" | "comment" => true,
                 "tag" | "untag" => !has("expected_version") && !has("targets") && !has("where"),
                 // one guarded field update (FT-343)
                 "update" => Self::is_inline_update(ops),
@@ -1194,18 +1223,33 @@ where
         }
         // inline ops are capture, create, tag, untag and plugin ops on
         // append-only kinds, each one create (checked above and again once
-        // parsed), so nothing expands into several ops and paths stay as sent
+        // parsed), so nothing expands into several ops; comments are taken
+        // out, and `paths` points what is left back into the request
         let Expanded {
             ops: expanded,
             reasons,
             plugin_ops,
+            paths,
+            comments,
+            comment_paths,
             ..
         } = self.expand(who, ops).map_err(ApplyErr::Refused)?;
+        self.refuse_comment_marks(who, &comments, &comment_paths)
+            .map_err(|f| {
+                ApplyErr::Refused(Refused {
+                    problems: f.problems,
+                    ..Default::default()
+                })
+            })?;
+        let back = |r: Refused| match &paths {
+            Some(m) => crate::undo::remap_refused(r, m),
+            None => r,
+        };
         let parsed = flynnos_items::plan::parse_ops(schema, &expanded).map_err(|problems| {
-            ApplyErr::Refused(Refused {
+            ApplyErr::Refused(back(Refused {
                 problems,
                 ..Default::default()
-            })
+            }))
         })?;
         for so in &parsed {
             let safe = match &so.op {
@@ -1232,7 +1276,9 @@ where
             if !safe {
                 problems.push(
                     Problem::new(
-                        so.src.clone(),
+                        paths
+                            .as_ref()
+                            .map_or(so.src.clone(), |m| crate::undo::remap(&so.src, m)),
                         "not_supported",
                         "apply without a plan takes a create only as a quick capture (op capture: the capture kind, its required fields, and optionally body, tags and parent) or of a kind that stands alone (a reading, a status_update), with no parent, links or handle",
                     )
@@ -1259,7 +1305,10 @@ where
                 presented.as_ref(),
                 &expanded,
             )
-            .map_err(ApplyErr::Refused)?;
+            .map_err(|r| ApplyErr::Refused(back(r)))?;
+        if let Some(m) = &paths {
+            crate::undo::remap_planned(&mut planned, m, &[]);
+        }
         self.judge_plan(who, &mut planned, &reasons)
             .map_err(ApplyErr::Refused)?;
         let now = self.reader.now_ms();
@@ -1285,18 +1334,19 @@ where
             );
         }
         let rules = self.plugins.rules();
-        match self.writer.commit_with(
+        match self.writer.commit_with_comments(
             &actor,
             &self.stamp(who),
             presented.as_ref(),
             &planned,
+            &comments,
             blob,
             |view, live, recs| {
                 crate::rules::under_lock(rules, schema, view, live, recs, &reasons, who, now)
             },
         ) {
             Err(failure) => Err(ApplyErr::Failed {
-                failure,
+                failure: comment_failure_at(failure, &comment_paths),
                 ops: ops.clone(),
                 presented,
             }),
@@ -1304,7 +1354,7 @@ where
                 im.bind(&actor.agent, key, &hash, c.no);
                 Ok(Done::Applied(ApplyOk {
                     committed: c,
-                    ops: planned.ops.len(),
+                    ops: planned.ops.len() + comments.len(),
                     warnings: planned.warnings.iter().map(|w| w.to_json()).collect(),
                     would_assign: Vec::new(),
                 }))
@@ -1320,71 +1370,12 @@ where
         list: &[Value],
         key: &str,
     ) -> Result<Done<ApplyOk>, ApplyErr> {
-        let schema = &**self.plugins.schema();
         let mut problems = Vec::new();
         let mut out: Vec<(u64, String)> = Vec::new();
         for (i, o) in list.iter().enumerate() {
-            let path = format!("/ops/{i}");
-            if o.get("op").and_then(Value::as_str) != Some("comment") {
-                problems.push(
-                    Problem::new(
-                        format!("{path}/op"),
-                        "not_supported",
-                        "comments are their own append-only batch; send them without other ops",
-                    )
-                    .fix("send the comments in one apply and the other ops in another"),
-                );
-                continue;
-            }
-            if let Some(k) = o.as_object().and_then(|m| {
-                m.keys()
-                    .find(|k| !["op", "id", "body"].contains(&k.as_str()))
-            }) {
-                problems.push(Problem::new(
-                    format!("{path}/{k}"),
-                    "invalid_argument",
-                    format!("unknown property {k}; a comment is {{op, id, body}}"),
-                ));
-                continue;
-            }
-            let id = o.get("id").and_then(Value::as_str).unwrap_or("");
-            let id = match flynnos_items::plan::parse_id(schema, id) {
-                Ok(n) => n,
-                Err(m) => {
-                    problems.push(Problem::new(format!("{path}/id"), "invalid_argument", m));
-                    continue;
-                }
-            };
-            // comments go on listed items (tickets), not on registry
-            // records such as categories; a missing id is the writer's
-            // not_found
-            let kind = self
-                .reader
-                .read(|v, _| v.items.get(&id).map(|i| i.kind.clone()));
-            if let Some(k) = kind
-                && !schema.listed(&k)
-            {
-                problems.push(
-                    Problem::new(
-                        format!("{path}/id"),
-                        "invalid_argument",
-                        format!("a {k} is a registry record and takes no comments"),
-                    )
-                    .fix("comment on a ticket"),
-                );
-                continue;
-            }
-            match o.get("body").and_then(Value::as_str) {
-                Some(b)
-                    if !b.trim().is_empty() && b.chars().count() <= MAX_INLINE_COMMENT_CHARS =>
-                {
-                    out.push((id, b.to_owned()))
-                }
-                _ => problems.push(Problem::new(
-                    format!("{path}/body"),
-                    "invalid_argument",
-                    format!("body must be 1 to {MAX_INLINE_COMMENT_CHARS} characters"),
-                )),
+            match self.comment_op(o, &format!("/ops/{i}")) {
+                Ok(c) => out.push(c),
+                Err(p) => problems.push(p),
             }
         }
         if !problems.is_empty() {
@@ -1408,6 +1399,94 @@ where
                 presented: None,
             }),
         }
+    }
+
+    /// One `comment` op (`{op, id, body}`) at `path`: the item it names and
+    /// its body, or the first thing wrong with it. The writer checks the
+    /// item again under its lock.
+    fn comment_op(&self, o: &Value, path: &str) -> Result<(u64, String), Problem> {
+        let schema = &**self.plugins.schema();
+        if let Some(k) = o.as_object().and_then(|m| {
+            m.keys()
+                .find(|k| !["op", "id", "body"].contains(&k.as_str()))
+        }) {
+            return Err(Problem::new(
+                format!("{path}/{k}"),
+                "invalid_argument",
+                format!("unknown property {k}; a comment is {{op, id, body}}"),
+            ));
+        }
+        let id = o.get("id").and_then(Value::as_str).unwrap_or("");
+        if id.starts_with('$') {
+            return Err(Problem::new(
+                format!("{path}/id"),
+                "invalid_argument",
+                "a comment goes on an item that exists; a handle made in this batch has no id yet",
+            )
+            .fix("set the new item's body instead, or comment after the apply"));
+        }
+        let id = flynnos_items::plan::parse_id(schema, id)
+            .map_err(|m| Problem::new(format!("{path}/id"), "invalid_argument", m))?;
+        // comments go on listed items (tickets), not on registry records
+        // such as categories
+        let kind = self.reader.read(|v, _| {
+            v.items
+                .get(&id)
+                .filter(|i| !i.voided)
+                .map(|i| i.kind.clone())
+        });
+        let Some(k) = kind else {
+            return Err(Problem::new(
+                format!("{path}/id"),
+                "not_found",
+                format!("item {} does not exist", flynnos_items::ids::display(id)),
+            ));
+        };
+        if !schema.listed(&k) {
+            return Err(Problem::new(
+                format!("{path}/id"),
+                "invalid_argument",
+                format!("a {k} is a registry record and takes no comments"),
+            )
+            .fix("comment on a ticket"));
+        }
+        match o.get("body").and_then(Value::as_str) {
+            Some(b) if !b.trim().is_empty() && b.chars().count() <= MAX_INLINE_COMMENT_CHARS => {
+                Ok((id, b.to_owned()))
+            }
+            _ => Err(Problem::new(
+                format!("{path}/body"),
+                "invalid_argument",
+                format!("body must be 1 to {MAX_INLINE_COMMENT_CHARS} characters"),
+            )),
+        }
+    }
+
+    /// [`Self::refuse_marks`] for the comments that ride in a batch, each
+    /// problem at its comment's place in the request.
+    fn refuse_comment_marks(
+        &self,
+        who: &Principal,
+        comments: &[(u64, String)],
+        at: &[String],
+    ) -> Result<(), Failure> {
+        if comments.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<u64> = comments.iter().map(|(i, _)| *i).collect();
+        self.refuse_marks(who, &ids).map_err(|mut f| {
+            for p in &mut f.problems {
+                if let Some(n) = p
+                    .path
+                    .strip_prefix("/ids/")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    && let Some(a) = at.get(n)
+                {
+                    p.path = a.clone();
+                }
+            }
+            f
+        })
     }
 
     /// Judge a fresh plan with CLU over the live state: new violations of
@@ -1492,8 +1571,18 @@ where
                 plugin_ops,
                 paths: None,
                 undos: Vec::new(),
+                comments: Vec::new(),
+                comment_paths: Vec::new(),
             });
         };
+        // a batch of only comments is not taken apart: apply sends it to the
+        // comment writer, and plan says where it goes
+        let only_comments = list
+            .iter()
+            .all(|o| o.get("op").and_then(Value::as_str) == Some("comment"));
+        let mut comments = Vec::new();
+        let mut comment_paths = Vec::new();
+        let mut taken_out = false;
         let schema = &**self.plugins.schema();
         let mut problems = Vec::new();
         let mut conflicts = Vec::new();
@@ -1533,6 +1622,60 @@ where
                     .fix("{\"ops\":[{\"op\":\"mark_seen\",\"ids\":[\"FT-3\"]}],\"idempotency_key\":\"k-...\"}"),
                 );
                 continue;
+            }
+            if name == "comment" && !only_comments {
+                taken_out = true;
+                if reasons.remove(&i).is_some() {
+                    problems.push(
+                        Problem::new(
+                            format!("{path}/reason"),
+                            "invalid_argument",
+                            "a comment takes no reason: its body says it",
+                        )
+                        .fix("drop reason, or put it in the body"),
+                    );
+                    continue;
+                }
+                match self.comment_op(&op, &path) {
+                    Ok(c) => {
+                        comments.push(c);
+                        comment_paths.push(path.clone());
+                    }
+                    Err(p) => problems.push(p),
+                }
+                continue;
+            }
+            // a close or update may carry a note: a comment on its item in
+            // the same batch (FT-561)
+            if matches!(name.as_str(), "close" | "update")
+                && let Some(note) = op.as_object_mut().and_then(|o| o.remove("note"))
+            {
+                match op.get("id").filter(|v| v.is_string()) {
+                    None => problems.push(
+                        Problem::new(
+                            format!("{path}/note"),
+                            "invalid_argument",
+                            "note goes on a close or update of one item by id",
+                        )
+                        .fix("send one comment op per item beside the ops instead"),
+                    ),
+                    Some(id) => {
+                        let c = json!({"op": "comment", "id": id, "body": note});
+                        match self.comment_op(&c, &path) {
+                            Ok(c) => {
+                                comments.push(c);
+                                comment_paths.push(format!("{path}/note"));
+                            }
+                            Err(mut p) => {
+                                if p.path.ends_with("/body") {
+                                    p.path = format!("{path}/note");
+                                    p.message = p.message.replacen("body", "note", 1);
+                                }
+                                problems.push(p);
+                            }
+                        }
+                    }
+                }
             }
             if name == "undo" {
                 // the receipt's inverse ops, read under the store's lock
@@ -1600,8 +1743,10 @@ where
                 ops: Value::Array(out),
                 reasons,
                 plugin_ops,
-                paths: (!undos.is_empty()).then_some(paths),
+                paths: (!undos.is_empty() || taken_out).then_some(paths),
                 undos,
+                comments,
+                comment_paths,
             })
         } else {
             let lead = (!conflicts.is_empty() && problems.iter().all(|p| p.code == "conflict"))
@@ -1778,6 +1923,40 @@ fn is_format(c: char) -> bool {
         | 0x1D173..=0x1D17A
         | 0xE0001
         | 0xE0020..=0xE007F)
+}
+
+/// A failure of a batch with comments: the writer locates a comment problem
+/// at `/comments/<i>/...`; point it at that comment's place in the request.
+fn comment_failure_at(mut f: Failure, at: &[String]) -> Failure {
+    for p in &mut f.problems {
+        let Some(rest) = p.path.strip_prefix("/comments/") else {
+            continue;
+        };
+        let (n, tail) = rest.split_once('/').unwrap_or((rest, ""));
+        if let Some(a) = n.parse::<usize>().ok().and_then(|n| at.get(n)) {
+            p.path = if a.ends_with("/note") || tail.is_empty() {
+                a.clone()
+            } else {
+                format!("{a}/{tail}")
+            };
+        }
+    }
+    f
+}
+
+/// One preview row per comment that rides in the plan.
+fn comment_preview(p: &mut Planned, comments: &[(u64, String)], at: &[String]) {
+    if !comments.is_empty() {
+        *p.counts.entry("comment").or_default() += comments.len();
+    }
+    for ((id, body), a) in comments.iter().zip(at) {
+        p.preview.push(json!({
+            "at": a,
+            "op": "comment",
+            "id": flynnos_items::ids::display(*id),
+            "body_chars": body.chars().count(),
+        }));
+    }
 }
 
 #[cfg(test)]
