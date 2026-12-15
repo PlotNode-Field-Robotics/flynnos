@@ -552,3 +552,66 @@ fn peers_are_capped_and_the_newest_are_kept() {
     assert_eq!(rows.len(), cap);
     assert_eq!(rows[0]["agent"], format!("peer-{}", cap + 2));
 }
+
+// FT-578: a focus that does not resolve is not recorded as the session focus.
+#[test]
+fn an_unresolved_focus_is_not_stored_as_the_session_focus() {
+    let t = t(true, false);
+    let a = who("desk-a");
+    let b = who("desk-b");
+    t.create("one", "key-focus-0578", &a);
+    let r = t.ok("brief", json!({"focus": "FT-99999"}), &a);
+    assert_eq!(r["focus"]["found"], false);
+    let sa = r["session"].clone();
+    t.clock.advance(1_000);
+    let seen = t.ok("brief", json!({}), &b);
+    let row = peer_rows(&seen)
+        .into_iter()
+        .find(|o| o["session"] == sa)
+        .expect("desk-a is a peer");
+    assert!(row.get("focus").is_none(), "{row}");
+}
+
+// FT-568: a marker past the head is refused, not read as "nothing changed".
+#[test]
+fn a_since_marker_ahead_of_the_head_is_refused() {
+    let t = t(true, false);
+    let a = who("desk-a");
+    t.create("one", "key-since-0568", &a);
+    let head = t.ok("brief", json!({}), &a)["marker"].clone();
+    let (sc, _, err) = t.raw("brief", json!({"since": "m:99999999"}), &a);
+    assert!(err, "{sc}");
+    assert_eq!(sc["error"]["code"], "invalid_argument");
+    assert_eq!(sc["error"]["head"], head);
+    assert!(
+        sc["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("ahead of the head")
+    );
+    // the head itself is fine
+    t.ok("brief", json!({"since": head}), &a);
+}
+
+// FT-643: a malformed check ref or wake value is "invalid", not "unknown" or
+// "outdated", and does not downgrade health.
+#[test]
+fn reconcile_separates_invalid_from_unknown_and_outdated() {
+    let t = t(true, false);
+    let a = who("desk-a");
+    t.create("one", "key-recon-0643", &a);
+    let s = t.ok("brief", json!({}), &a)["session"].clone();
+    let r = t.ok(
+        "brief",
+        json!({"session": s, "reconcile": {"check": ["FT-1", "FT-1@v:1", "FT-77@v:1"], "wake": "garbage"}}),
+        &a,
+    );
+    let rec = &r["reconcile"];
+    assert_eq!(rec["invalid"], json!(["FT-1"]), "{rec}");
+    assert_eq!(rec["unknown"], json!(["FT-77@v:1"]), "{rec}");
+    assert_eq!(rec["current"], json!(["FT-1@v:1"]), "{rec}");
+    assert_eq!(rec["wake"], "invalid");
+    assert!(rec["wake_expected"].is_string());
+    let why = r["health"]["why"].to_string();
+    assert!(!why.contains("wake_outdated"), "{why}");
+}

@@ -46,6 +46,22 @@ pub const MODEL_HEADROOM: usize = 300;
 /// Retraction rows in one brief, and rows of any other new list.
 pub const RETRACTION_ROWS: usize = 20;
 pub const LIST_ROWS: usize = 20;
+/// How a `reconcile.wake` value compares with [`WAKE_VERSION`]: `ok`,
+/// `outdated` (a well-formed older or newer version) or `invalid` (not a
+/// `wake-<number>` at all, which is a typo and does not downgrade health).
+fn wake_state_of(w: &str) -> &'static str {
+    if w == WAKE_VERSION {
+        "ok"
+    } else if w
+        .strip_prefix("wake-")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    {
+        "outdated"
+    } else {
+        "invalid"
+    }
+}
+
 /// A focus older than this is not shown in `others` (FT-436).
 const FOCUS_STALE_MS: i64 = 2 * 3600 * 1000;
 /// Peer rows (`others`) in one brief: the most recently heard, capped so the
@@ -409,6 +425,32 @@ where
                 }
             },
         };
+        // a marker past the head is a typo or from another store: "nothing
+        // changed" would hide every change (FT-568)
+        if let Some(n) = since {
+            let head = self.store.read(|v, _| head_marker(v));
+            let ahead = if head == BEFORE_FIRST {
+                n > 0
+            } else {
+                n > head
+            };
+            if n != BEFORE_FIRST && ahead {
+                let head_text = marker_text(head);
+                return error(
+                    "invalid_argument",
+                    format!(
+                        "marker {} is ahead of the head {head_text}; use a marker a brief returned",
+                        marker_text(n)
+                    ),
+                    json!({"head": head_text}),
+                    &[ArgError {
+                        argument: "/since".into(),
+                        code: "invalid_argument",
+                        message: "use a marker a brief returned".into(),
+                    }],
+                );
+            }
+        }
         let rec = args.get("reconcile");
         let req = Req {
             since,
@@ -619,10 +661,7 @@ where
         }
 
         // ---- wake and reconcile
-        let wake_state: Option<&str> = req
-            .wake
-            .as_deref()
-            .map(|w| if w == WAKE_VERSION { "ok" } else { "outdated" });
+        let wake_state: Option<&str> = req.wake.as_deref().map(wake_state_of);
         if wake_state == Some("outdated") {
             why.insert("wake_outdated");
         }
@@ -631,6 +670,7 @@ where
             let mut stale = Vec::new();
             let mut current = Vec::new();
             let mut unknown = ack_unknown.clone();
+            let mut invalid = Vec::new();
             for r in rows {
                 match r.state {
                     CheckState::Current => current.push(r.reference.clone()),
@@ -640,10 +680,19 @@ where
                         r.newer_than().unwrap_or_default()
                     )),
                     CheckState::Unknown => unknown.push(r.reference.clone()),
+                    CheckState::Invalid => invalid.push(r.reference.clone()),
                 }
             }
-            json!({"acked": acked, "unknown": unknown, "stale": stale, "current": current,
-                   "wake": wake_state})
+            let mut out = json!({"acked": acked, "unknown": unknown, "stale": stale,
+                   "current": current, "wake": wake_state});
+            if !invalid.is_empty() {
+                out["invalid"] = json!(invalid);
+                out["invalid_expected"] = json!("check items look like \"FT-12@v:3\"");
+            }
+            if wake_state == Some("invalid") {
+                out["wake_expected"] = json!(format!("a wake version like {WAKE_VERSION:?}"));
+            }
+            out
         });
 
         // ---- health
@@ -868,11 +917,8 @@ where
                 .filter_map(|i| g.versions.get(i).map(|v| (*i, *v)))
                 .collect();
             sx.record_shown(sid, &items, g.marker.unwrap_or(0));
-            let focus_rec = g
-                .focus
-                .as_ref()
-                .and_then(|f| f.2.clone())
-                .or_else(|| req.focus.clone());
+            // only a focus that resolved is recorded (FT-578)
+            let focus_rec = g.focus.as_ref().and_then(|f| f.2.clone());
             sx.record_brief_caused(
                 sid,
                 g.marker,
