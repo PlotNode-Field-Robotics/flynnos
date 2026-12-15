@@ -467,6 +467,19 @@ impl Schema for TicketSchema {
     fn reopen_status(&self, kind: &KindSpec, _fields: &FieldMap) -> Option<String> {
         kinds::def(&kind.name).map(|d| d.open_status().to_owned())
     }
+    /// Open statuses that need nothing else: not a waiting one (that needs
+    /// `waiting_on`, which reopen does not take).
+    fn reopen_statuses(&self, kind: &KindSpec) -> Vec<String> {
+        kinds::def(&kind.name)
+            .map(|d| {
+                d.statuses
+                    .iter()
+                    .filter(|(_, g)| matches!(g, Group::Backlog | Group::Todo | Group::Active))
+                    .map(|(s, _)| (*s).to_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
     fn tag_warnings(&self, view: &View, added: &[String], path: &str) -> Vec<Warning> {
         let mut have: BTreeMap<String, usize> = BTreeMap::new();
         for it in Self::tickets(view) {

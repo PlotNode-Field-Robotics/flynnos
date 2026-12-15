@@ -57,10 +57,7 @@ pub enum Op {
     },
     /// An op on an item this same batch creates, named by its `$handle`:
     /// it needs no version, because the item has none yet.
-    OnNew {
-        handle: String,
-        act: NewAct,
-    },
+    OnNew { handle: String, act: NewAct },
     Update {
         id: u64,
         expected: Option<u32>,
@@ -92,14 +89,10 @@ pub enum Op {
     },
     /// Remove a link by its record, `LK-n`. No version: links are immutable,
     /// so the id is the version.
-    UnlinkLk {
-        link: u64,
-    },
+    UnlinkLk { link: u64 },
     /// Remove an attachment by its link record, `LK-n`: an unlink that
     /// refuses any link that is not an `attachment`.
-    Detach {
-        link: u64,
-    },
+    Detach { link: u64 },
     /// Replace an attached file with a new version (the viewer's save,
     /// F-024): the `attachment` link `link` must still hold the blob `from`
     /// (else `conflict`: the file changed since it was read); it is removed
@@ -121,12 +114,11 @@ pub enum Op {
     Reopen {
         id: u64,
         expected: Option<u32>,
+        /// The open status to go back to; `None`: the one before the close.
+        status: Option<String>,
     },
     /// Soft delete: the item is hidden, nothing is erased.
-    Void {
-        id: u64,
-        expected: Option<u32>,
-    },
+    Void { id: u64, expected: Option<u32> },
     /// Add (or remove) tags. Takes no version unless the caller sends one.
     Tag {
         id: u64,
@@ -1750,7 +1742,7 @@ impl<'a> Parser<'a> {
                         path,
                     );
                 } else {
-                    self.only_keys(o, &["op", "id", "expected_version", "resolution"], path);
+                    self.only_keys(o, &["op", "id", "expected_version", "status"], path);
                 }
                 let status = match o.get("status") {
                     None => None,
@@ -1784,9 +1776,6 @@ impl<'a> Parser<'a> {
                         None
                     }
                 };
-                if name == "reopen" && o.contains_key("resolution") {
-                    self.bad(&format!("{path}/resolution"), "reopen takes no resolution");
-                }
                 if let Some(handle) = new {
                     return if self.problems.len() > n0 {
                         None
@@ -1804,7 +1793,11 @@ impl<'a> Parser<'a> {
                         resolution,
                         status,
                     },
-                    (Some(id), Some(expected)) => Op::Reopen { id, expected },
+                    (Some(id), Some(expected)) => Op::Reopen {
+                        id,
+                        expected,
+                        status,
+                    },
                     _ => return None,
                 }
             }
@@ -3134,7 +3127,11 @@ impl<'a> Sim<'a> {
                     resolution,
                     status,
                 } => self.close(i, path, *id, *expected, resolution, status),
-                Op::Reopen { id, expected } => self.reopen(i, path, *id, *expected),
+                Op::Reopen {
+                    id,
+                    expected,
+                    status,
+                } => self.reopen(i, path, *id, *expected, status),
                 Op::Void { id, expected } => self.void(i, path, *id, *expected),
                 Op::Tag {
                     id,
@@ -5135,7 +5132,14 @@ impl<'a> Sim<'a> {
         self.preview.push(row);
     }
 
-    fn reopen(&mut self, i: usize, path: &str, id: u64, expected: Option<u32>) {
+    fn reopen(
+        &mut self,
+        i: usize,
+        path: &str,
+        id: u64,
+        expected: Option<u32>,
+        status: &Option<String>,
+    ) {
         self.add_count("reopen");
         if !self.exists(id, &format!("{path}/id"))
             || !self.conflict(id, expected, path, close_wants())
@@ -5150,17 +5154,52 @@ impl<'a> Sim<'a> {
             );
             return;
         }
+        let it = self.state(id).cloned();
+        let ks = it
+            .as_ref()
+            .and_then(|it| self.schema.kind(&it.kind))
+            .cloned();
+        let open = ks
+            .as_ref()
+            .map(|k| self.schema.reopen_statuses(k))
+            .unwrap_or_default();
+        // a status the caller names must be one reopen can land on (FT-623)
+        if let Some(st) = status
+            && !open.contains(st)
+        {
+            let kind = it.as_ref().map(|x| x.kind.as_str()).unwrap_or("item");
+            let p = Problem::new(
+                format!("{path}/status"),
+                "invalid_argument",
+                format!("{st:?} is not a status a {kind} can be reopened into"),
+            );
+            self.errp(if open.is_empty() {
+                p.fix(format!("a {kind} keeps no status: drop status"))
+            } else {
+                p.fix(format!(
+                    "status one of {}; to make it wait, add an update with status and waiting_on",
+                    open.join(", ")
+                ))
+            });
+            return;
+        }
         if !self.gate(id, &format!("{path}/id")) {
             return;
         }
-        let it = self.state(id).cloned();
         self.cur.get_mut(&id).unwrap().closed = None;
         self.effects.push(Effect::Reopen { id });
         let mut row = json!({"i": i, "op": "reopen", "at": path, "id": self.id_s(id)});
-        // the kind may put the item back into an open status
+        // back to the named status, else the open status it had before the
+        // close, else the kind's own reopen status
+        let target = status
+            .clone()
+            .or_else(|| self.status_before_close(id).filter(|s| open.contains(s)))
+            .or_else(|| {
+                let (it, ks) = (it.as_ref()?, ks.as_ref()?);
+                self.schema.reopen_status(ks, &it.fields)
+            });
         if let Some(it) = it
-            && let Some(ks) = self.schema.kind(&it.kind).cloned()
-            && let Some(st) = self.schema.reopen_status(&ks, &it.fields)
+            && let Some(st) = target
             && it.fields.get("status").and_then(Value::as_str) != Some(st.as_str())
         {
             let from = it.fields.get("status").cloned();
@@ -5179,6 +5218,31 @@ impl<'a> Sim<'a> {
             row["status"] = json!({"from": from, "to": st});
         }
         self.preview.push(row);
+    }
+
+    /// The status `id` had just before its last close: the stored status
+    /// when the close is only in this plan, else the `before` of the status
+    /// change written with the close (none when the close kept the status).
+    fn status_before_close(&self, id: u64) -> Option<String> {
+        use crate::model::Event;
+        let it = self.view.items.get(&id)?;
+        let status = |m: &FieldMap| m.get("status").and_then(Value::as_str).map(str::to_owned);
+        if it.closed.is_none() {
+            return status(&it.fields);
+        }
+        let rc = it
+            .history
+            .iter()
+            .rev()
+            .find(|h| matches!(h.ev, Event::Closed { .. }))?
+            .meta
+            .rc;
+        it.history.iter().rev().find_map(|h| match &h.ev {
+            Event::Patched { set, before, .. } if h.meta.rc == rc && set.contains_key("status") => {
+                status(before)
+            }
+            _ => None,
+        })
     }
 
     /// `ask` (tickets spec §8.2): a question that `blocks` each `on` ticket;
@@ -5636,7 +5700,17 @@ fn op_json(schema: &dyn Schema, o: &Op) -> Value {
             }
             j
         }
-        Op::Reopen { id, expected } => json!({"op":"reopen","id":id,"v":expected.unwrap_or(0)}),
+        Op::Reopen {
+            id,
+            expected,
+            status,
+        } => {
+            let mut j = json!({"op":"reopen","id":id,"v":expected.unwrap_or(0)});
+            if let Some(st) = status {
+                j["status"] = json!(st);
+            }
+            j
+        }
         Op::Void { id, expected } => json!({"op":"void","id":id,"v":expected.unwrap_or(0)}),
         Op::Tag {
             id,
@@ -5683,7 +5757,7 @@ fn bulk_rows(schema: &dyn Schema, ops: &[SrcOp]) -> Vec<Value> {
             | Op::Move { id, expected, .. }
             | Op::Unlink { id, expected, .. }
             | Op::Close { id, expected, .. }
-            | Op::Reopen { id, expected }
+            | Op::Reopen { id, expected, .. }
             | Op::Void { id, expected } => (*id, *expected),
             Op::Tag { id, expected, .. } => (*id, *expected),
             _ => continue,

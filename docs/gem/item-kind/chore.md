@@ -31,7 +31,7 @@ You can also make one with a quick capture, which needs only a subject and goes 
 
 ## Statuses
 
-`todo` is not started. `doing` is work in progress. `done` and `skipped` are closed. Move between the two open statuses with `update`. Finish a chore with `close`, and bring it back with `reopen`, which puts it at `todo`. A closed chore cannot be changed until it is reopened.
+`todo` is not started. `doing` is work in progress. `done` and `skipped` are closed. Move between the two open statuses with `update`. Finish a chore with `close`, and bring it back with `reopen`, which puts it back at the status it had before the close, or the one you name. A closed chore cannot be changed until it is reopened.
 
 ### todo
 <!-- gem: status/chore.todo | cbcec413ae5b929a -->

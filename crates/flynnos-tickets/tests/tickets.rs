@@ -227,6 +227,7 @@ fn every_kind_walks_its_status_flow() {
         );
         assert!(has_rule(&r, "TK-001"), "{}: {:?}", d.name, r.problems);
         // close picks the first done status and resolution done
+        let before = t.status(&id);
         t.run(
             a,
             json!([{"op":"close","id":id,"expected_version":t.v(&id)}]),
@@ -237,12 +238,18 @@ fn every_kind_walks_its_status_flow() {
             it.closed.as_ref().unwrap().resolution.as_deref(),
             Some("done")
         );
-        // reopen goes back to an open status
+        // reopen goes back to the status before the close, or to the open
+        // status when that one was a wait (FT-623)
         t.run(
             a,
             json!([{"op":"reopen","id":id,"expected_version":t.v(&id)}]),
         );
-        assert_eq!(t.status(&id), d.open_status(), "{}", d.name);
+        let back = if d.group_of(&before) == Some(Group::Waiting) {
+            d.open_status()
+        } else {
+            before.as_str()
+        };
+        assert_eq!(t.status(&id), back, "{}", d.name);
         assert!(t.item(&id).closed.is_none());
         // every finished status by name, with its resolution
         for (st, g) in d.statuses.iter().filter(|(_, g)| g.finished()) {
@@ -2090,4 +2097,54 @@ fn ft720_asking_about_a_purchase_does_not_mark_it_ordered() {
     assert!(t.item(&buy).fields.get("waiting_on").is_none());
     assert_eq!(t.item(&job).fields["waiting_on"], json!("owner"));
     assert_eq!(t.computed(&buy)["lane"], json!("blocked_waiting"));
+}
+
+#[test]
+fn ft623_reopen_goes_back_to_the_status_before_the_close_or_a_named_one() {
+    let t = boot();
+    let a = agent();
+    let id = t.create(&a, "task", json!({"subject":"later"}));
+    assert_eq!(t.status(&id), "backlog");
+    t.run(
+        &a,
+        json!([{"op":"close","id":id,"expected_version":t.v(&id)}]),
+    );
+    t.run(
+        &a,
+        json!([{"op":"reopen","id":id,"expected_version":t.v(&id)}]),
+    );
+    assert_eq!(t.status(&id), "backlog");
+    // a named open status wins
+    t.run(
+        &a,
+        json!([{"op":"close","id":id,"expected_version":t.v(&id)}]),
+    );
+    t.run(
+        &a,
+        json!([{"op":"reopen","id":id,"expected_version":t.v(&id),"status":"doing"}]),
+    );
+    assert_eq!(t.status(&id), "doing");
+    // a finished or waiting status is refused, naming the ones it takes
+    t.run(
+        &a,
+        json!([{"op":"close","id":id,"expected_version":t.v(&id)}]),
+    );
+    for bad in ["done", "waiting"] {
+        let r = t.refused(
+            &a,
+            json!([{"op":"reopen","id":id,"expected_version":t.v(&id),"status":bad}]),
+        );
+        assert_eq!(codes(&r), ["invalid_argument"], "{:?}", r.problems);
+        let fix = r.problems[0].fix.clone().unwrap_or_default();
+        assert!(fix.contains("backlog, todo, doing"), "{fix}");
+    }
+    // resolution is not offered, and its refusal does not list it
+    let r = t.refused(
+        &a,
+        json!([{"op":"reopen","id":id,"expected_version":t.v(&id),"resolution":"done"}]),
+    );
+    assert_eq!(
+        r.problems[0].fix.as_deref(),
+        Some("allowed here: op, id, expected_version, status")
+    );
 }

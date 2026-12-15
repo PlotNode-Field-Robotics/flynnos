@@ -40,7 +40,7 @@ A build is finished when its checks are, not when someone says so. Write the che
 
 ## Statuses
 
-`backlog` and `todo` are not started. `doing` and `review` are work in progress. `waiting` has stopped. `done` and `canceled` are closed. FlynnOS does not insist on an order: a small build can go straight from `todo` to `done`. Finish a build with `close`, and `reopen` brings it back to `todo`.
+`backlog` and `todo` are not started. `doing` and `review` are work in progress. `waiting` has stopped. `done` and `canceled` are closed. FlynnOS does not insist on an order: a small build can go straight from `todo` to `done`. Finish a build with `close`, and `reopen` brings it back to the status it had before the close (`todo` when that was `waiting`), or to the open status you name.
 
 ### backlog
 <!-- gem: status/build.backlog | 84d9cc8e2e8a02d2 -->
@@ -50,7 +50,7 @@ Wanted, but not planned yet. A new build starts here. Next: write the `acceptanc
 ### todo
 <!-- gem: status/build.todo | ae8225c52c7fc358 -->
 
-Planned, and nobody has started it. A reopened build comes back here.
+Planned, and nobody has started it. A reopened build that was waiting before the close comes back here.
 
 ### doing
 <!-- gem: status/build.doing | 13551bf6fdec0606 -->
