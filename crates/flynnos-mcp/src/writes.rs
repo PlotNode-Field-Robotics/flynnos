@@ -93,13 +93,38 @@ where
     }
 
     pub(crate) fn reused(&self, op: &str, key: &str, rc: u64) -> CallToolResult {
+        // what the first use wrote: its ledger rows, and the items (FT-585)
+        let (rows, ids) = self.store.read(|v, _| {
+            let j = v.journal.get(&rc);
+            let rows = j.map(|j| (j.first_seq, j.count));
+            let ids: Vec<String> = j
+                .map(|j| j.touched.keys().map(|i| id_str(self, v, *i)).collect())
+                .unwrap_or_default();
+            (rows, ids)
+        });
+        let mut next = Vec::new();
+        if let Some((first, count)) = rows {
+            // `since` is exclusive: the marker just before the first row
+            let since = match first.checked_sub(1) {
+                Some(m) => json!({"since": format!("m:{m}"), "limit": count}),
+                None => json!({"limit": count}),
+            };
+            next.push(json!({"tool": "history", "args": since,
+                "why": format!("see what the first use of that key (rc-{rc}) did")}));
+        }
+        if !ids.is_empty() {
+            next.push(json!({"tool": "get", "args": {"ids": ids.iter().take(50).collect::<Vec<_>>(), "view": "work"},
+                "why": "read the items the first use of that key wrote"}));
+        }
+        next.push(json!({"tool": op, "args": {"idempotency_key": "k-<8 to 128 characters, new for each call>"},
+            "why": "if this is a new request, send it again with a new idempotency_key"}));
         write_refused(
             op,
             "idempotency_key_reused",
             format!(
                 "idempotency_key {key:?} was already used for a different request (receipt rc-{rc}); nothing was written. Use a new key for a new request."
             ),
-            json!({"first_receipt": format!("rc-{rc}")}),
+            json!({"first_receipt": format!("rc-{rc}"), "legal_next": next}),
             json!({"repeat": "no"}),
         )
     }
