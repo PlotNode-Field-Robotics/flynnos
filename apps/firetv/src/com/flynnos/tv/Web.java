@@ -58,6 +58,17 @@ final class Web {
      */
     static void settle(WebView web, String asked, String loaded, int width, boolean bare, boolean fit,
             ValueCallback<String> reported) {
+        settle(web, asked, loaded, width, bare, fit, true, reported);
+    }
+
+    /**
+     * As above. {@code stopWhenHidden} false: the shaping goes on while the
+     * page says it is hidden, as it does in a screensaver's window (a
+     * DreamService is no activity, so the web view is never resumed); the
+     * caller ends it by destroying the web view.
+     */
+    static void settle(WebView web, String asked, String loaded, int width, boolean bare, boolean fit,
+            boolean stopWhenHidden, ValueCallback<String> reported) {
         String o = origin(asked);
         StringBuilder js = new StringBuilder();
         if (o.isEmpty() || !o.equals(origin(loaded))) {
@@ -72,7 +83,8 @@ final class Web {
         }
         if (bare || fit) {
             js.append(SHAPE).append("(").append(bare).append(",").append(fit).append(",")
-                    .append(ListenService.quote(o.replaceFirst(":(80|443)$", ""))).append(");");
+                    .append(ListenService.quote(o.replaceFirst(":(80|443)$", ""))).append(",")
+                    .append(stopWhenHidden).append(");");
         }
         js.append("0");
         web.evaluateJavascript(js.toString(), null);
@@ -87,14 +99,15 @@ final class Web {
      * with the view tabs hidden. {@code fit}: the view (or, on other sites,
      * the body) scaled down, not laid out again, until it fits the screen's
      * height. Other sites ignore what is Home Assistant's. It stops for good
-     * once the page is hidden or has left the origin it was asked for.
+     * once the page is hidden (when {@code watch}) or has left the origin it
+     * was asked for.
      */
-    static final String SHAPE = "(function(bare,fit,origin){if(window.__flynnosShape)return;window.__flynnosShape=1;"
+    static final String SHAPE = "(function(bare,fit,origin,watch){if(window.__flynnosShape)return;window.__flynnosShape=1;"
             + "function find(r,t,d){if(!r||d>12)return null;var e=r.querySelector(t);if(e)return e;"
             + "var a=r.querySelectorAll('*');for(var i=0;i<a.length;i++){if(a[i].shadowRoot){"
             + "var f=find(a[i].shadowRoot,t,d+1);if(f)return f;}}return null;}"
             + "var hr=null,n=0,t=0;function tick(){"
-            + "if(document.hidden||location.origin!==origin){clearInterval(t);return;}"
+            + "if((watch&&document.hidden)||location.origin!==origin){clearInterval(t);return;}"
             + "if(bare&&n<20)window.dispatchEvent(new CustomEvent('hass-kiosk-mode',{detail:{enable:true}}));"
             + "if(!hr||!hr.isConnected)hr=find(document,'hui-root',0);var s=hr&&hr.shadowRoot;"
             + "if(bare&&s&&!s.getElementById('flynnos-bare')){var st=document.createElement('style');"

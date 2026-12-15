@@ -68,7 +68,9 @@ public class RestDream extends DreamService {
         web.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageFinished(WebView view, String loaded) {
-                Web.settle(view, url, loaded, Web.widthOk(width) ? width : 0, bare, fit, null);
+                Web.settle(view, url, loaded, Web.widthOk(width) ? width : 0, bare, fit, false,
+                        w -> view.evaluateJavascript("document.visibilityState+' '+innerWidth+'x'+innerHeight",
+                                s -> android.util.Log.i(ListenService.TAG, "resting page shaped: " + s)));
             }
         });
         setContentView(web);
