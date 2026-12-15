@@ -168,6 +168,23 @@ fn one_bad_id_does_not_refuse_the_batch() {
     assert_eq!(r["error"]["code"], "invalid_argument", "{r}");
 }
 
+/// FT-632: history with ids reads a voided item as history with id does.
+#[test]
+fn history_ids_reads_a_voided_item() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    seed(&a, "k-b6-0501");
+    void(&a, "FT-3", "k-b6-0502");
+    let one = a.ok("history", json!({"id":"FT-3"}));
+    let many = a.ok("history", json!({"ids":["FT-3","FT-99"]}));
+    let it = &many["items"][0];
+    assert_eq!(it["id"], "FT-3", "{many}");
+    assert_eq!(it["voided"], true, "{many}");
+    assert_eq!(it["total"], one["total"], "{many} {one}");
+    assert_eq!(it["entries"][0]["op"], "void", "{many}");
+    assert_eq!(many["not_found"], json!(["FT-99 (no such item)"]));
+}
+
 /// FT-642: a voided child never holds back a kind change of its parent.
 #[test]
 fn a_voided_child_does_not_block_a_kind_change() {

@@ -1022,9 +1022,9 @@ where
             );
         }
         let out = self.store.read(|v, _| {
-            let (known, missing): (Vec<u64>, Vec<u64>) = ids
-                .iter()
-                .partition(|i| v.items.get(i).is_some_and(|x| !x.voided));
+            // a voided item's history reads here as it does by id (FT-632)
+            let (known, missing): (Vec<u64>, Vec<u64>) =
+                ids.iter().partition(|i| v.items.contains_key(i));
             let missing: Vec<Value> = missing.iter().map(|i| json!(id_label(self, v, *i))).collect();
             if known.is_empty() {
                 return Ok(json!({"items": [], "not_found": missing}));
@@ -1050,7 +1050,7 @@ where
                 all.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
                 let total = all.len();
                 // an item with no entries at all, at its largest
-                let base = size_of(&json!({"id": labels[k], "total": 99_999, "shown": 99_999, "entries": [], "truncated": true})) + 1;
+                let base = size_of(&json!({"id": labels[k], "total": 99_999, "shown": 99_999, "entries": [], "truncated": true, "voided": true})) + 1;
                 if remaining < base {
                     // the budget cannot afford this item: name it, ask for it alone
                     cut = true;
@@ -1074,6 +1074,9 @@ where
                 }
                 item_cut |= total > rows.len();
                 let mut o = json!({"id": labels[k], "total": total, "shown": rows.len(), "entries": rows});
+                if it.voided {
+                    o["voided"] = json!(true);
+                }
                 if item_cut {
                     o["truncated"] = json!(true);
                     cut = true;
