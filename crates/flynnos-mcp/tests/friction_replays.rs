@@ -168,7 +168,49 @@ fn a_no_op_tag_says_no_change() {
     assert!(r["data"].get("undo").is_none(), "{r}");
     // nothing was written, so there is nothing to read
     assert!(r["mws"].get("read_with").is_none(), "{r}");
-    assert_eq!(r["data"]["ledger"]["records"], 2, "{r}");
+    // nothing was committed: no ledger rows, no receipt (FT-597)
+    assert!(r["data"].get("ledger").is_none(), "{r}");
+    assert!(r["data"].get("receipt").is_none(), "{r}");
+}
+
+/// FT-597: an untag of a tag the item does not carry, through a plan,
+/// commits nothing either, and the history gains no batch.
+#[test]
+fn a_no_op_untag_plan_commits_nothing() {
+    let core = core_of(rich_schema());
+    let d = RecordingDoor::new(&core, agent("a"));
+    let id = task(&d, "untagged", "k-rp-0701");
+    let rc = |r: &serde_json::Value| {
+        r["data"]["ledger"]["receipt"]
+            .as_str()
+            .and_then(|s| s.strip_prefix("rc-"))
+            .and_then(|n| n.parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("no receipt: {r}"))
+    };
+    let first = d.ok(
+        "apply",
+        json!({"ops":[{"op":"tag","id":id,"tags":["one"]}],"idempotency_key":"k-rp-0703"}),
+    );
+    let p = d.ok(
+        "plan",
+        json!({"ops":[{"op":"untag","id":id,"tags":["absent"]}]}),
+    );
+    let args = json!({"plan_id": p["plan_id"], "idempotency_key": "k-rp-0702"});
+    let r = d.ok("apply", args.clone());
+    assert_eq!(r["mws"]["outcome"], "no_change", "{r}");
+    assert!(r["data"].get("receipt").is_none(), "{r}");
+    assert!(r["data"].get("undo").is_none(), "{r}");
+    // the same key again answers no_change, with no receipt
+    let again = d.ok("apply", args);
+    assert_eq!(again["mws"]["replayed"], true, "{again}");
+    assert_eq!(again["mws"]["outcome"], "no_change", "{again}");
+    assert!(again["data"].get("receipt").is_none(), "{again}");
+    // no batch was written: the next real write takes the next receipt
+    let next = d.ok(
+        "apply",
+        json!({"ops":[{"op":"tag","id":id,"tags":["two"]}],"idempotency_key":"k-rp-0704"}),
+    );
+    assert_eq!(rc(&next), rc(&first) + 1, "{next}");
 }
 
 /// FT-597 with a replay: the same key answers `no_change` again.
