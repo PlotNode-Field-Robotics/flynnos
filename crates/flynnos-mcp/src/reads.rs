@@ -63,7 +63,12 @@ impl FindErr {
     fn to_value(&self) -> Value {
         let mut err = json!({"code": self.code, "message": self.message,
             "argument_errors": self.errs.iter().map(|a| json!({"argument": a.argument, "code": a.code, "message": a.message})).collect::<Vec<_>>()});
-        err["legal_next"] = json!(crate::result::legal_next_for("find", &[], &err));
+        err["legal_next"] = if self.code == "invalid_argument" {
+            // the argument errors say what to fix: not again here (FT-573)
+            json!([{"tool": "find", "why": "fix what argument_errors names and send the query again"}])
+        } else {
+            json!(crate::result::legal_next_for("find", &[], &err))
+        };
         json!({"error": err})
     }
 }
@@ -676,10 +681,18 @@ where
                 ));
             }
             if !known.contains(k) {
-                errs.push(aerr(
-                    &format!("/filter/{k}"),
-                    format!("unknown filter key {k}; keys: {}", scoped.join(", ")),
-                ));
+                // a link type is a link filter (FT-646); a near name is
+                // named alone, without the whole key list (FT-573)
+                let msg = if link_types.contains(&k.as_str()) {
+                    format!(
+                        "unknown filter key {k}; {k} is a link type: filter {{\"link\":{{\"type\":\"{k}\"}}}} (links out) or {{\"linked_from\":{{\"type\":\"{k}\"}}}} (links in)"
+                    )
+                } else if let Some(n) = near_field(k, &scoped).or_else(|| near_field(k, &known)) {
+                    format!("unknown filter key {k}; did you mean {n}?")
+                } else {
+                    format!("unknown filter key {k}; keys: {}", scoped.join(", "))
+                };
+                errs.push(aerr(&format!("/filter/{k}"), msg));
             }
         }
         if errs.is_empty() {
@@ -1782,22 +1795,6 @@ fn norm_time(key: &str, f: &Value, zone: &flynnos_platform::HomeZone) -> Result<
     Ok(Value::Object(o))
 }
 
-/// Edit distance, capped use only for short field names.
-fn edit_distance(a: &str, b: &str) -> usize {
-    let b: Vec<char> = b.chars().collect();
-    let mut row: Vec<usize> = (0..=b.len()).collect();
-    for (i, ca) in a.chars().enumerate() {
-        let mut prev = row[0];
-        row[0] = i + 1;
-        for (j, cb) in b.iter().enumerate() {
-            let cur = row[j + 1];
-            row[j + 1] = (prev + usize::from(ca != *cb)).min(row[j] + 1).min(cur + 1);
-            prev = cur;
-        }
-    }
-    row[b.len()]
-}
-
 /// The field name closest to an unknown one: a common alias first, then a
 /// name within two edits.
 fn near_field(bad: &str, known: &[String]) -> Option<String> {
@@ -1821,7 +1818,7 @@ fn near_field(bad: &str, known: &[String]) -> Option<String> {
     // its alias, before a far edit-distance guess (FT-571)
     for (a, to) in ALIASES {
         if low.chars().count() >= 4
-            && edit_distance(&low, a) <= 2
+            && flynnos_items::query::edit_distance(&low, a) <= 2
             && !known.iter().any(|k| k == a)
             && let Some(t) = to.iter().find(|t| known.iter().any(|k| k == *t))
         {
@@ -1830,7 +1827,12 @@ fn near_field(bad: &str, known: &[String]) -> Option<String> {
     }
     known
         .iter()
-        .map(|k| (edit_distance(&low, &k.to_lowercase()), k))
+        .map(|k| {
+            (
+                flynnos_items::query::edit_distance(&low, &k.to_lowercase()),
+                k,
+            )
+        })
         .filter(|(d, _)| *d <= 2 && *d < low.chars().count().max(3))
         .min_by_key(|(d, k)| (*d, (*k).clone()))
         .map(|(_, k)| k.clone())
