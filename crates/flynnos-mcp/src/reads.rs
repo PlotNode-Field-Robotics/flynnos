@@ -375,6 +375,34 @@ where
         out
     }
 
+    /// A warning for each name in `sel` that no item of `kinds` (every
+    /// listed kind when `None`) can return: the near or usual name when there
+    /// is one, else the names those kinds have. `extra` are names the
+    /// caller also returns (FT-571).
+    fn field_warnings(
+        &self,
+        sel: &[String],
+        kinds: Option<&[String]>,
+        extra: &[&str],
+    ) -> Vec<String> {
+        let mut known = self.scoped_filter_keys(kinds);
+        known.extend(extra.iter().map(|s| (*s).to_owned()));
+        let mut out = Vec::new();
+        for f in sel.iter().filter(|f| !known.contains(f)) {
+            out.push(match near_field(f, &known) {
+                Some(n) => format!("unknown field {f}: ignored; did you mean {n}?"),
+                None => {
+                    let of = match kinds {
+                        Some(k) if !k.is_empty() => format!("fields of {}", k.join(", ")),
+                        _ => "fields".to_owned(),
+                    };
+                    format!("unknown field {f}: ignored; {of}: {}", known.join(", "))
+                }
+            });
+        }
+        out
+    }
+
     fn known_filter_keys(&self) -> Vec<String> {
         let mut k: Vec<String> = PSEUDO.iter().map(|s| (*s).to_owned()).collect();
         k.extend(self.store.schema().computed_fields());
@@ -924,7 +952,19 @@ where
             }
             Ok(o)
         });
-        out.map_err(|e| {
+        // names in fields that the rows cannot have are named, as get
+        // names them (FT-571)
+        let warnings = match &sel {
+            Some(l) if !count_only => self.field_warnings(l, kinds.as_deref(), &[]),
+            _ => Vec::new(),
+        };
+        out.map(|mut o| {
+            if !warnings.is_empty() {
+                o["warnings"] = json!(warnings);
+            }
+            o
+        })
+        .map_err(|e| {
             FindErr::new(
                 "invalid_argument",
                 format!("{} problem(s) with the filter", e.len()),
@@ -1018,34 +1058,29 @@ where
             .collect();
         let mut warnings: Vec<String> = Vec::new();
         if let Some(l) = &sel
-            && targets.iter().any(|t| matches!(t, Target::Item(_)))
+            && view == "summary"
         {
-            let schema = self.store.schema();
-            let mut known: Vec<String> = schema.computed_fields();
-            for k in schema.kinds() {
-                known.extend(k.fields.iter().map(|f| f.name.clone()));
-            }
-            known.extend([
-                "state".to_owned(),
-                "parent".to_owned(),
-                "held_by".to_owned(),
-            ]);
-            known.extend(PSEUDO.iter().chain(WORK_ONLY).map(|s| (*s).to_owned()));
-            known.sort();
-            known.dedup();
-            if view == "summary" {
-                for f in l.iter().filter(|f| WORK_ONLY.contains(&f.as_str())) {
-                    warnings.push(format!("{f} comes with view work, not summary"));
-                }
-            }
-            for f in l.iter().filter(|f| !known.contains(f)) {
-                warnings.push(match near_field(f, &known) {
-                    Some(n) => format!("unknown field {f}: ignored; did you mean {n}?"),
-                    None => format!("unknown field {f}: ignored; fields: {}", known.join(", ")),
-                });
+            for f in l.iter().filter(|f| WORK_ONLY.contains(&f.as_str())) {
+                warnings.push(format!("{f} comes with view work, not summary"));
             }
         }
         let out = self.store.read(|v, now| {
+            // unknown names, judged by the kinds of the items asked for (FT-571)
+            if let Some(l) = &sel {
+                let mut kinds: Vec<String> = Vec::new();
+                for t in &targets {
+                    if let Target::Item(id) = t
+                        && let Some(it) = v.items.get(id)
+                        && !kinds.contains(&it.kind)
+                    {
+                        kinds.push(it.kind.clone());
+                    }
+                }
+                if !kinds.is_empty() {
+                    let extra: Vec<&str> = ["state", "held_by"].iter().chain(WORK_ONLY).copied().collect();
+                    warnings.extend(self.field_warnings(l, Some(&kinds), &extra));
+                }
+            }
             let mut items = Vec::new();
             let mut missing = Vec::new();
             let mut omitted = Vec::new();
@@ -1635,6 +1670,17 @@ fn near_field(bad: &str, known: &[String]) -> Option<String> {
     let low = bad.to_lowercase();
     for (a, to) in ALIASES {
         if *a == low
+            && let Some(t) = to.iter().find(|t| known.iter().any(|k| k == *t))
+        {
+            return Some((*t).to_owned());
+        }
+    }
+    // a misspelt usual name the kinds do not have (titel on a ticket):
+    // its alias, before a far edit-distance guess (FT-571)
+    for (a, to) in ALIASES {
+        if low.chars().count() >= 4
+            && edit_distance(&low, a) <= 2
+            && !known.iter().any(|k| k == a)
             && let Some(t) = to.iter().find(|t| known.iter().any(|k| k == *t))
         {
             return Some((*t).to_owned());

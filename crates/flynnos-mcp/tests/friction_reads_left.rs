@@ -254,3 +254,60 @@ fn the_smallest_budget_answers_a_small_find() {
     let hint = r["narrow"]["hint"].as_str().unwrap();
     assert!(!hint.contains("alone"), "{hint}");
 }
+
+/// FT-571: find warns about names in fields the rows cannot have, as get
+/// does; get's warning lists the fields of the item's kind only, and a
+/// misspelt title on a ticket points at subject.
+#[test]
+fn unknown_fields_are_named_by_find_and_get_alike() {
+    let c = core();
+    let d = RecordingDoor::new(&c, agent("desk"));
+    let id = cap(&d, "fields check", "k-rl-0571");
+    let f = d.ok(
+        "find",
+        json!({"queries": [{"state": "any", "limit": 1, "fields": ["updated", "nonexistent", "titel"]}]}),
+    );
+    let w: Vec<&str> = f["results"][0]["warnings"]
+        .as_array()
+        .expect("find warns")
+        .iter()
+        .map(|x| x.as_str().unwrap())
+        .collect();
+    assert_eq!(w.len(), 2, "{w:?}");
+    assert!(
+        w.iter().any(|m| m.starts_with("unknown field nonexistent")),
+        "{w:?}"
+    );
+    assert!(
+        w.iter()
+            .any(|m| m.contains("titel") && m.contains("did you mean subject")),
+        "{w:?}"
+    );
+    let g = d.ok(
+        "get",
+        json!({"ids": [id], "fields": ["subject", "nonexistent", "titel"]}),
+    );
+    let w: Vec<&str> = g["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap())
+        .collect();
+    assert_eq!(w.len(), 2, "{w:?}");
+    let long = w.iter().find(|m| m.contains("nonexistent")).unwrap();
+    let kind = g["items"][0]["kind"].as_str().unwrap();
+    assert!(long.contains(&format!("fields of {kind}:")), "{long}");
+    // only that kind's fields: an asset's serial is not among them
+    assert!(!long.contains("serial"), "{long}");
+    assert!(long.len() < 1000, "{} chars: {long}", long.len());
+    assert!(
+        w.iter()
+            .any(|m| m.contains("titel") && m.contains("did you mean subject"))
+    );
+    // known names: no warnings in either
+    let f = d.ok(
+        "find",
+        json!({"queries": [{"fields": ["subject", "urgency"]}]}),
+    );
+    assert!(f["results"][0].get("warnings").is_none());
+}
