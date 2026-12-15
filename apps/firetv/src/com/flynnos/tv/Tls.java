@@ -34,9 +34,12 @@ final class Tls {
     private Tls() {
     }
 
-    private static KeyStore store() throws GeneralSecurityException, IOException {
+    /** Made once; synchronized so the listener and pairing never both make the key at the same time. */
+    private static synchronized KeyStore store() throws GeneralSecurityException, IOException {
         KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
         ks.load(null);
+        // A key without its certificate (an interrupted first start) is made again.
+        if (ks.containsAlias(ALIAS) && ks.getCertificate(ALIAS) == null) ks.deleteEntry(ALIAS);
         if (!ks.containsAlias(ALIAS)) {
             KeyPairGenerator g = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, "AndroidKeyStore");
             long now = System.currentTimeMillis();
