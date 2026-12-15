@@ -825,13 +825,27 @@ impl Finding {
                 format!(" ({})", ids.join(", "))
             })
             .unwrap_or_default();
-        let message = if panicked {
-            format!(
-                "{}: the rule could not be judged (its check failed); refused to be safe.",
-                flynnos_items::ids::display(item)
-            )
+        // FT-586: an item the batch creates has no id yet (the number is
+        // only a guess another writer may take): name its create op instead
+        let name = if b.before.items.contains_key(&item) {
+            flynnos_items::ids::display(item)
         } else {
-            format!("{}: {says}{others}.", flynnos_items::ids::display(item))
+            b.recs
+                .iter()
+                .enumerate()
+                .find_map(|(k, r)| match r {
+                    WriteRec::Create { id, kind, .. } if *id == item => {
+                        let at = b.steps.get(k).map(|s| s.at.as_str()).unwrap_or("");
+                        Some(format!("the new {kind} at {at}"))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| flynnos_items::ids::display(item))
+        };
+        let message = if panicked {
+            format!("{name}: the rule could not be judged (its check failed); refused to be safe.")
+        } else {
+            format!("{name}: {says}{others}.")
         };
         Finding {
             rule: rule.id,
