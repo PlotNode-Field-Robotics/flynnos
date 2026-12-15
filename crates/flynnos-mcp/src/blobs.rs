@@ -519,11 +519,18 @@ where
                         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             })
             .ok_or(ReadErr::NotFound)?;
+        self.stored_bytes(hex, MAX_READ)
+    }
+
+    /// The stored bytes of blob `hex` (64 lower-case hex) and its sniffed
+    /// type, checked against the hash; at most `cap` bytes. The caller has
+    /// checked the reader's scope.
+    pub(crate) fn stored_bytes(&self, hex: &str, cap: u64) -> Result<(String, Vec<u8>), ReadErr> {
         let rec = self
             .store
             .read(|v, _| v.blobs.get(hex).map(|b| (b.size, b.mime.clone())));
         let (size, mime) = rec.ok_or(ReadErr::NotFound)?;
-        if size > MAX_READ {
+        if size > cap {
             return Err(ReadErr::TooLarge(size));
         }
         let up = self
@@ -543,7 +550,7 @@ where
             return Err(ReadErr::Unavailable("the stored bytes are missing".into()));
         }
         let mut bytes = Vec::with_capacity(size as usize);
-        f.take(MAX_READ + 1)
+        f.take(cap + 1)
             .read_to_end(&mut bytes)
             .map_err(|e| ReadErr::Unavailable(format!("read failed: {e}")))?;
         if bytes.len() as u64 != size || flynnos_blobs::BlobId::of(&bytes) != id {

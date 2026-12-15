@@ -11,6 +11,19 @@ pub const PORT: u16 = 8765;
 /// The longest text the app takes (1 MB), and the longest address (8 KB).
 pub const MAX_TEXT: usize = 1_000_000;
 pub const MAX_URL: usize = 8_000;
+/// The largest picture or PDF the tool sends (the app takes 20 MB a picture).
+pub const MAX_FILE: u64 = 20 * 1024 * 1024;
+/// The stored types a screen can show: pictures the app (or ARCADE) reads,
+/// and PDFs, whose pages ARCADE draws.
+pub const PICTURES: [&str; 6] = [
+    "image/jpeg",
+    "image/png",
+    "image/gif",
+    "image/webp",
+    "image/bmp",
+    "image/heic",
+];
+pub const PDF: &str = "application/pdf";
 /// ADB, read through Home Assistant: the app's last pairing line.
 pub const READ_PIN: &str = "logcat -d -s 'FlynnOS:I' | grep 'tls sha256' | tail -n 1";
 
@@ -31,6 +44,17 @@ pub enum Show {
         fit: bool,
     },
     Youtube(String),
+    /// A picture: its bytes in base64, and how many bytes.
+    Picture {
+        data: String,
+        bytes: usize,
+    },
+    /// One page (from 1) of a PDF: its bytes in base64, and how many bytes.
+    Pdf {
+        data: String,
+        bytes: usize,
+        page: u64,
+    },
     Home,
     Rest {
         url: String,
@@ -48,6 +72,8 @@ impl Show {
             Show::Text(_) | Show::Item { .. } => "text",
             Show::Web { .. } => "web",
             Show::Youtube(_) => "youtube",
+            Show::Picture { .. } => "picture",
+            Show::Pdf { .. } => "pdf",
             Show::Home => "home",
             Show::Rest { .. } => "rest",
         }
@@ -62,6 +88,8 @@ impl Show {
             Show::Item { id, text } => format!("item {id}, {} characters", text.chars().count()),
             Show::Web { url, .. } => format!("a page from {}", host_of(url).unwrap_or("?")),
             Show::Youtube(_) => "a YouTube video".into(),
+            Show::Picture { bytes, .. } => format!("a picture, {}", size(*bytes)),
+            Show::Pdf { bytes, page, .. } => format!("page {page} of a PDF, {}", size(*bytes)),
             Show::Home => "the home screen".into(),
             Show::Rest { url, .. } => {
                 format!("resting page from {}", host_of(url).unwrap_or("?"))
@@ -91,10 +119,46 @@ impl Show {
                 r["bare"] = json!(bare);
                 r["fit"] = json!(fit);
             }
+            Show::Picture { data, .. } => r["data"] = json!(data),
+            Show::Pdf { data, page, .. } => {
+                r["data"] = json!(data);
+                r["page"] = json!(page);
+            }
             Show::Ping | Show::Home => {}
         }
         r
     }
+}
+
+fn size(bytes: usize) -> String {
+    if bytes < 1024 * 1024 {
+        format!("{} KB", bytes.div_ceil(1024))
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+/// A stored file for a screen, by its sniffed type: a picture, or a page of
+/// a PDF (`page` from 1, the first when left out). `data` is its base64.
+pub fn file(mime: &str, data: String, bytes: usize, page: Option<u64>) -> Result<Show, String> {
+    if bytes as u64 > MAX_FILE {
+        return Err("file is up to 20 MB".into());
+    }
+    if mime == PDF {
+        return match page.unwrap_or(1) {
+            0 => Err("page counts from 1".into()),
+            page => Ok(Show::Pdf { data, bytes, page }),
+        };
+    }
+    if !PICTURES.contains(&mime) {
+        return Err(format!(
+            "a screen shows pictures (JPEG, PNG, GIF, WebP, BMP, HEIC) and PDFs; this file is {mime}"
+        ));
+    }
+    if page.is_some() {
+        return Err("page is for a PDF; this file is a picture".into());
+    }
+    Ok(Show::Picture { data, bytes })
 }
 
 /// The host of an `http` or `https` address, or `None` when it is not one.
@@ -166,7 +230,7 @@ pub fn show(
             }
             Ok(Show::Youtube(u))
         }
-        _ => Err("show takes one of text, item, url or youtube".into()),
+        _ => Err("show takes one of text, item, url, youtube or file".into()),
     }
 }
 
@@ -424,5 +488,36 @@ mod tests {
     fn the_answer_is_its_last_json_line() {
         assert_eq!(read(b"banner\n{\"ok\":true}\n").unwrap()["ok"], true);
         assert!(read(b"not json").is_none());
+    }
+
+    #[test]
+    fn a_file_is_a_picture_or_a_pdf_page_and_its_record_says_only_that() {
+        let p = file("image/jpeg", "AAAA".into(), 3, None).unwrap();
+        assert_eq!(
+            (p.kind(), p.label().as_str()),
+            ("picture", "a picture, 1 KB")
+        );
+        assert_eq!(p.request("192.0.2.9", PORT, "x")["data"], "AAAA");
+        let d = file(PDF, "AAAA".into(), 3 * 1024 * 1024, Some(4)).unwrap();
+        assert_eq!(d.label(), "page 4 of a PDF, 3.0 MB");
+        let r = d.request("192.0.2.9", PORT, "x");
+        assert_eq!(
+            (r["do"].as_str(), r["page"].as_u64()),
+            (Some("pdf"), Some(4))
+        );
+        assert_eq!(
+            file(PDF, String::new(), 1, None)
+                .unwrap()
+                .request("h", 1, "x")["page"],
+            1
+        );
+        assert!(file(PDF, String::new(), 1, Some(0)).is_err());
+        assert!(file("image/png", String::new(), 1, Some(2)).is_err());
+        assert!(
+            file("text/html", String::new(), 1, None)
+                .unwrap_err()
+                .contains("text/html")
+        );
+        assert!(file("image/png", String::new(), MAX_FILE as usize + 1, None).is_err());
     }
 }

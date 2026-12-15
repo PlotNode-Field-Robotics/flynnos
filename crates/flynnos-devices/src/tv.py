@@ -3,7 +3,11 @@
 # the certificate whose SHA-256 the screen's record names, and sends the key
 # that was set when it was paired. Keys stay in KEYS, readable by claude only,
 # named by the pin they belong to; nothing else stays.
+# Pictures and PDF pages are drawn here, by a child as user nobody: a PDF
+# page with poppler's pdftoppm (Fire OS has no PDF engine), a picture turned
+# upright and shrunk to the screen with Pillow when it can read it.
 # In: one JSON request. Out: one line of JSON.
+import base64
 import hashlib
 import http.client
 import json
@@ -13,6 +17,7 @@ import re
 import secrets
 import socket
 import ssl
+import subprocess
 import sys
 import time
 
@@ -26,8 +31,30 @@ PATHS = {
     "youtube": ("POST", "/show/youtube"),
     "home": ("POST", "/home"),
     "rest": ("POST", "/rest"),
+    "picture": ("POST", "/show/picture"),
+    "pdf": ("POST", "/show/picture"),
 }
 TIMEOUT = 35
+# The screen a picture or page is drawn for; the app fits it to its own.
+SCREEN = (1920, 1080)
+DRAW_S = 30
+# Run by nobody: the picture on stdin, upright and at most SCREEN, out as
+# JPEG (PNG when it has see-through parts).
+UPRIGHT = """
+import io, sys
+from PIL import Image, ImageOps
+Image.MAX_IMAGE_PIXELS = 100_000_000
+im = Image.open(io.BytesIO(sys.stdin.buffer.read()))
+im.draft("RGB", (%d, %d))
+im = ImageOps.exif_transpose(im)
+im.thumbnail((%d, %d))
+o = io.BytesIO()
+if im.mode in ("RGBA", "LA", "P"):
+    im.save(o, "PNG")
+else:
+    im.convert("RGB").save(o, "JPEG", quality=90)
+sys.stdout.buffer.write(o.getvalue())
+""" % (SCREEN * 2)
 # A pairing not finished in this long is over; its pending key is removed.
 PENDING_S = 600
 # What a screen said, passed on only when it is one of the app's own phrases;
@@ -158,6 +185,47 @@ def ask(req, method, path, body, key):
     return r.status, said
 
 
+def nobody(cmd, data):
+    """cmd as user nobody, data on stdin; its stdout, or None when it failed."""
+    try:
+        r = subprocess.run(cmd, input=data, capture_output=True, timeout=DRAW_S,
+                           user="nobody", group="nogroup", cwd="/", env={"PATH": "/usr/bin:/bin"})
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout if r.returncode == 0 and r.stdout else None
+
+
+def upright(data):
+    """The picture upright and screen-sized; as it came when Pillow cannot read it."""
+    out = nobody([sys.executable, "-I", "-c", UPRIGHT], data)
+    return out or data
+
+
+def pdf_page(data, page):
+    """Page `page` of the PDF in `data`, drawn to fit SCREEN, and the page count."""
+    info = nobody(["pdfinfo", "-"], data)
+    m = info and re.search(rb"^Pages:\s+(\d+)", info, re.M)
+    if not m:
+        raise No("ARCADE could not read this PDF (is poppler-utils installed, and is it a PDF?)")
+    pages = int(m.group(1))
+    if page > pages:
+        raise No("no page %d: the PDF has %d" % (page, pages))
+    info = nobody(["pdfinfo", "-f", str(page), "-l", str(page), "-"], data) or b""
+    text = info.decode("utf-8", "replace")
+    size = re.search(r"^Page\s+%d size:\s+([\d.]+) x ([\d.]+)" % page, text, re.M)
+    rot = re.search(r"^Page\s+%d rot:\s+(\d+)" % page, text, re.M)
+    w, h = (float(size.group(1)), float(size.group(2))) if size else (612.0, 792.0)
+    if rot and int(rot.group(1)) % 180 == 90:
+        w, h = h, w
+    scale = min(SCREEN[0] / w, SCREEN[1] / h)
+    png = nobody(["pdftoppm", "-png", "-singlefile", "-f", str(page), "-l", str(page),
+                  "-scale-to-x", str(max(1, round(w * scale))),
+                  "-scale-to-y", str(max(1, round(h * scale))), "-"], data)
+    if png is None:
+        raise No("ARCADE could not draw page %d of this PDF" % page)
+    return png, pages
+
+
 def options(req):
     q = []
     w = req.get("width")
@@ -205,11 +273,27 @@ def run(req):
     method, path = PATHS[what]
     if what in ("web", "rest"):
         path += options(req)
-    body = req.get("body", "").encode("utf-8")
+    extra = {}
+    if what in ("picture", "pdf"):
+        try:
+            data = base64.b64decode(req.get("data", ""), validate=True)
+        except ValueError:
+            raise No("the file did not arrive whole")
+        if what == "pdf":
+            page = req.get("page")
+            if not isinstance(page, int) or page < 1:
+                raise No("page is a number from 1")
+            body, extra["pages"] = pdf_page(data, page)
+            extra["page"] = page
+        else:
+            body = upright(data)
+    else:
+        body = req.get("body", "").encode("utf-8")
     status, said = ask(req, method, path, body, key)
     if status == 403 and said.get("error") == "wrong key":
         raise No("the screen does not know ARCADE's key any more: pair it again")
     out = {"ok": status == 200 and said.get("ok") is True, "status": status}
+    out.update(extra)
     for k in ("drawn_ms", "total_ms", "front", "resting", "api", "css_width"):
         if k in said:
             out[k] = said[k]
