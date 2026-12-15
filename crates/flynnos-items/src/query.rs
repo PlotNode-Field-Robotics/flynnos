@@ -366,11 +366,24 @@ pub fn compare(a: &Value, b: &Value, rank: Option<&[String]>) -> Option<Ordering
     }
 }
 
+/// One list element against a wanted value: text in any case (FT-572).
+fn elem_eq(x: &Value, w: &Value) -> bool {
+    match (x, w) {
+        (Value::String(a), Value::String(b)) => a.eq_ignore_ascii_case(b),
+        _ => x == w,
+    }
+}
+
+/// Does a list hold `w`?
+fn list_has(a: &[Value], w: &Value) -> bool {
+    a.iter().any(|e| elem_eq(e, w))
+}
+
 /// Equality as a filter means it: a list field equals a value it holds; a
 /// missing field equals null.
 pub fn value_eq(have: Option<&Value>, w: &Value) -> bool {
     match have {
-        Some(Value::Array(a)) => a.contains(w),
+        Some(Value::Array(a)) => list_has(a, w),
         Some(x) => x == w,
         None => w.is_null(),
     }
@@ -401,11 +414,13 @@ pub fn op_holds(
             .as_array()
             .is_some_and(|l| l.iter().any(|x| value_eq(have, x))),
         "exists" => have.is_some_and(|x| !x.is_null()) == w.as_bool().unwrap_or(true),
+        // text: a substring in any case; a list: holds the element in any
+        // case (FT-572)
         "contains" => match (have, w) {
             (Some(Value::String(h)), Value::String(x)) => {
                 h.to_lowercase().contains(&x.to_lowercase())
             }
-            (Some(Value::Array(a)), x) => a.contains(x),
+            (Some(Value::Array(a)), x) => list_has(a, x),
             _ => false,
         },
         "lt" | "lte" | "gt" | "gte" => match have.and_then(|h| compare(h, w, rank)) {

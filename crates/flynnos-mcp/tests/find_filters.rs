@@ -140,3 +140,23 @@ fn a_date_with_eq_or_ne_is_the_whole_day() {
     let r = query(&c, json!({"filter": {"subject": {"_within": [0, 1]}}}));
     assert_eq!(r["error"]["code"], json!("invalid_argument"), "{r}");
 }
+
+/// FT-572: contains on a list matches an element in any case.
+#[test]
+fn contains_on_a_list_ignores_case() {
+    let (c, _) = core();
+    plan_apply(
+        &c,
+        json!([task("a", json!({"tags": ["mcp-friction"]}))]),
+        "k-ft572-0001",
+    );
+    let r = find(
+        &c,
+        json!({"filter": {"tags": {"contains": "MCP-Friction"}}}),
+    );
+    assert_eq!(ids(&r), ["FT-1"], "{r}");
+    let r = find(&c, json!({"filter": {"tags": "MCP-FRICTION"}}));
+    assert_eq!(ids(&r), ["FT-1"], "{r}");
+    let r = find(&c, json!({"filter": {"subject": {"contains": "A"}}}));
+    assert_eq!(ids(&r), ["FT-1"], "{r}");
+}
