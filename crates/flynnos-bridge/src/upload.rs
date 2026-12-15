@@ -53,24 +53,119 @@ pub fn roots(given: &[String]) -> Result<Vec<PathBuf>, String> {
 const NOT_READABLE: &str =
     "that path is not a regular file under one of the bridge's --upload-root directories";
 
+/// A path that passed the checks: its real path under a root, and the
+/// device and inode that were there when it was checked.
+#[derive(Debug)]
+struct Checked {
+    real: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+/// Resolve `path`, and check that it is a regular file under a root.
+#[cfg(unix)]
+fn check(path: &Path, roots: &[PathBuf]) -> Result<Checked, String> {
+    use std::os::unix::fs::MetadataExt;
+    let real = std::fs::canonicalize(path).map_err(|_| NOT_READABLE.to_owned())?;
+    if !roots.iter().any(|r| real.starts_with(r)) {
+        return Err(NOT_READABLE.into());
+    }
+    // checked before opening, so a FIFO or device is never opened at all
+    let m = std::fs::symlink_metadata(&real).map_err(|_| NOT_READABLE.to_owned())?;
+    if !m.is_file() {
+        return Err(NOT_READABLE.into());
+    }
+    Ok(Checked {
+        real,
+        dev: m.dev(),
+        ino: m.ino(),
+    })
+}
+
+#[cfg(not(unix))]
+fn check(_: &Path, _: &[PathBuf]) -> Result<Checked, String> {
+    Err(NOT_READABLE.into())
+}
+
+/// `O_NOFOLLOW | O_NONBLOCK` for this system. The bridge has no `libc`, so
+/// the values are spelled out; `std` already adds `O_CLOEXEC`.
+#[cfg(target_os = "macos")]
+const NOFOLLOW_NONBLOCK: i32 = 0x0100 | 0x0004;
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+const NOFOLLOW_NONBLOCK: i32 = 0o100000 | 0o4000;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
+))]
+const NOFOLLOW_NONBLOCK: i32 = 0o400000 | 0o4000;
+
+/// Open a checked path without following a link at its end and without
+/// waiting on a FIFO, then make sure the open file is the one that was
+/// checked and is still under a root. Any mismatch is the same refusal.
+#[cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64"
+        )
+    )
+))]
+fn open_checked(c: &Checked, roots: &[PathBuf]) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let deny = || NOT_READABLE.to_owned();
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(NOFOLLOW_NONBLOCK)
+        .open(&c.real)
+        .map_err(|_| deny())?;
+    let m = f.metadata().map_err(|_| deny())?;
+    if !m.is_file() || m.dev() != c.dev || m.ino() != c.ino {
+        return Err(deny());
+    }
+    // A parent swapped for a link between the check and the open would have
+    // led somewhere else: resolve again and make sure the same file is
+    // still at the same place under a root.
+    let again = std::fs::canonicalize(&c.real).map_err(|_| deny())?;
+    if again != c.real || !roots.iter().any(|r| again.starts_with(r)) {
+        return Err(deny());
+    }
+    let now = std::fs::symlink_metadata(&again).map_err(|_| deny())?;
+    if now.dev() != m.dev() || now.ino() != m.ino() {
+        return Err(deny());
+    }
+    Ok(f)
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64"
+        )
+    )
+)))]
+fn open_checked(_: &Checked, _: &[PathBuf]) -> Result<std::fs::File, String> {
+    Err(NOT_READABLE.into())
+}
+
 /// Read one local file for upload: (its own name, its bytes).
 fn read_local(p: &str, roots: &[PathBuf]) -> Result<(String, Vec<u8>), String> {
     let path = Path::new(p);
     if !path.is_absolute() {
         return Err("path must be absolute".into());
     }
-    let real = std::fs::canonicalize(path).map_err(|_| NOT_READABLE.to_owned())?;
-    if !roots.iter().any(|r| real.starts_with(r)) {
-        return Err(NOT_READABLE.into());
-    }
-    // checked before opening, so a FIFO or device never blocks the bridge
-    if !std::fs::metadata(&real).is_ok_and(|m| m.is_file()) {
-        return Err(NOT_READABLE.into());
-    }
-    let f = std::fs::File::open(&real).map_err(|_| NOT_READABLE.to_owned())?;
-    if !f.metadata().is_ok_and(|m| m.is_file()) {
-        return Err(NOT_READABLE.into());
-    }
+    let checked = check(path, roots)?;
+    let f = open_checked(&checked, roots)?;
     let mut bytes = Vec::new();
     f.take(MAX_INLINE + 1)
         .read_to_end(&mut bytes)
@@ -269,6 +364,92 @@ mod tests {
             panic!("big file not refused");
         };
         assert!(a.contains("over 1048576 bytes"), "{a}");
+    }
+
+    #[cfg(unix)]
+    fn mkfifo(p: &Path) -> bool {
+        std::process::Command::new("mkfifo")
+            .arg(p)
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_swapped_for_a_link_after_the_check_is_refused() {
+        let d = dir("swap-file");
+        let secret = d.0.join("outside").join("secret.txt");
+        std::fs::write(&secret, b"no").unwrap();
+        let f = d.0.join("root").join("a.txt");
+        std::fs::write(&f, b"yes").unwrap();
+        let roots = roots(&[d.0.join("root").to_string_lossy().into_owned()]).unwrap();
+        let c = check(&f, &roots).unwrap();
+        std::fs::remove_file(&f).unwrap();
+        std::os::unix::fs::symlink(&secret, &f).unwrap();
+        assert_eq!(open_checked(&c, &roots).unwrap_err(), NOT_READABLE);
+        // and a different regular file put in its place is refused too
+        std::fs::remove_file(&f).unwrap();
+        std::fs::write(&f, b"other").unwrap();
+        let c2 = check(&f, &roots).unwrap();
+        // keep the old file so its inode cannot be reused for the new one
+        std::fs::rename(&f, d.0.join("root").join("a.old")).unwrap();
+        std::fs::write(&f, b"x").unwrap();
+        assert_eq!(open_checked(&c2, &roots).unwrap_err(), NOT_READABLE);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_parent_swapped_for_a_link_after_the_check_is_refused() {
+        let d = dir("swap-parent");
+        let sub = d.0.join("root").join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("a.txt"), b"yes").unwrap();
+        std::fs::write(d.0.join("outside").join("a.txt"), b"secret").unwrap();
+        let roots = roots(&[d.0.join("root").to_string_lossy().into_owned()]).unwrap();
+        let c = check(&sub.join("a.txt"), &roots).unwrap();
+        std::fs::rename(&sub, d.0.join("root").join("sub-old")).unwrap();
+        std::os::unix::fs::symlink(d.0.join("outside"), &sub).unwrap();
+        assert_eq!(open_checked(&c, &roots).unwrap_err(), NOT_READABLE);
+        // the same path, given fresh, is refused as outside the root
+        let p = sub.join("a.txt").to_string_lossy().into_owned();
+        assert_eq!(read_local(&p, &roots).unwrap_err(), NOT_READABLE);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_swapped_in_after_the_check_is_refused_without_hanging() {
+        let d = dir("swap-fifo");
+        let f = d.0.join("root").join("a.txt");
+        std::fs::write(&f, b"yes").unwrap();
+        let roots = roots(&[d.0.join("root").to_string_lossy().into_owned()]).unwrap();
+        let c = check(&f, &roots).unwrap();
+        std::fs::remove_file(&f).unwrap();
+        if !mkfifo(&f) {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(open_checked(&c, &roots).map(|_| ()));
+        });
+        let r = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("opening a FIFO hung");
+        assert_eq!(r.unwrap_err(), NOT_READABLE);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_normal_file_still_opens_after_the_checks() {
+        let d = dir("normal");
+        let sub = d.0.join("root").join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("n.txt"), b"hello").unwrap();
+        let roots = roots(&[d.0.join("root").to_string_lossy().into_owned()]).unwrap();
+        let p = sub.join("n.txt").to_string_lossy().into_owned();
+        assert_eq!(
+            read_local(&p, &roots).unwrap(),
+            ("n.txt".to_owned(), b"hello".to_vec())
+        );
     }
 
     #[test]
