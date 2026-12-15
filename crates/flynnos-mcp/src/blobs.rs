@@ -124,7 +124,9 @@ impl Uploads {
         if self.roots.is_empty() {
             return Err((
                 "not_permitted",
-                "path uploads are off on this server; send the file as base64 instead".into(),
+                format!(
+                    "path uploads are off on this server; send the file as base64, or {BRIDGE_HINT}"
+                ),
             ));
         }
         let deny = || ("not_permitted", NOT_UPLOADABLE.to_owned());
@@ -325,6 +327,28 @@ pub enum StoreErr {
     Changed,
 }
 
+/// Why a given filename cannot be used (FT-600): it names the filename sent,
+/// says the rule it broke and, for a path, suggests its last part.
+fn bad_filename(name: &str, rule: &str) -> String {
+    let shown: String = name.chars().take(80).collect();
+    let last = name
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|l| *l != name && flynnos_links::filename_ok(l).is_ok());
+    match last {
+        Some(l) => format!("filename {shown:?} is not a plain name: {rule} (send just {l:?})"),
+        None => format!("filename {shown:?} is not usable: {rule}"),
+    }
+}
+
+/// How to send a local file without its bytes passing through the model
+/// (FT-485): the app's bridge reads it and sends it as base64 itself.
+pub const BRIDGE_HINT: &str = "to send a local file without passing its bytes through the model, start the app's flynnos-bridge with --upload-root DIR and upload {\"path\":\"/abs/file\"} again";
+
+/// The refusal for a 0-byte file (FT-601).
+const EMPTY: &str =
+    "the file is empty (0 bytes); nothing was stored. Check that it was read before it was sent";
+
 fn err(argument: String, code: &'static str, message: String) -> ArgError {
     ArgError {
         argument,
@@ -371,6 +395,8 @@ pub fn attachment_rows(
                 "mime": b.map(|b| b.mime.clone()),
                 "size": b.map(|b| b.size),
                 "resource_link": blob_uri(h),
+                // FT-650: the ready-made viewer id, so nobody builds it
+                "view": format!("@view/sha256:{h}"),
             });
             if let Some(c) = meta.and_then(|m| m.get("caption")) {
                 j["caption"] = c.clone();
@@ -589,7 +615,7 @@ where
                 (Some(Value::String(_)), None) if !paths_ok => errs.push(err(
                     format!("{at}/path"),
                     "not_permitted",
-                    "a remote connection cannot upload by path; send the file as base64".into(),
+                    format!("a remote connection cannot upload by path; send the file as base64, or {BRIDGE_HINT}"),
                 )),
                 (Some(Value::String(p)), None) => {
                     if f.get("filename").is_some() {
@@ -597,6 +623,9 @@ where
                         continue;
                     }
                     match up.open_path(p) {
+                        Ok((file, _)) if file.metadata().is_ok_and(|m| m.len() == 0) => {
+                            errs.push(err(format!("{at}/path"), "invalid_argument", EMPTY.into()));
+                        }
                         Ok((file, name)) => match flynnos_links::filename_ok(&name) {
                             Ok(()) => srcs.push(Src::File(file, name)),
                             Err(m) => errs.push(err(format!("{at}/path"), "invalid_argument", format!("the file's name cannot be shown: {m}"))),
@@ -605,12 +634,20 @@ where
                     }
                 }
                 (None, Some(Value::String(b))) => {
-                    let name = f["filename"].as_str().unwrap_or("").to_owned();
+                    let Some(name) = f.get("filename").and_then(Value::as_str) else {
+                        errs.push(err(
+                            format!("{at}/filename"),
+                            "invalid_argument",
+                            "filename is required with base64 (a string): the name the file is shown under, like notes.md".into(),
+                        ));
+                        continue;
+                    };
+                    let name = name.to_owned();
                     if let Err(m) = flynnos_links::filename_ok(&name) {
                         errs.push(err(
                             format!("{at}/filename"),
                             "invalid_argument",
-                            format!("filename is required with base64: {m}"),
+                            bad_filename(&name, &m),
                         ));
                         continue;
                     }
@@ -620,6 +657,8 @@ where
                         continue;
                     }
                     match base64_decode(b) {
+                        // FT-601: an empty upload is almost always a failed read
+                        Some(d) if d.is_empty() => errs.push(err(format!("{at}/base64"), "invalid_argument", EMPTY.into())),
                         Some(d) if d.len() <= MAX_INLINE => srcs.push(Src::Bytes(d, name)),
                         Some(_) => errs.push(err(format!("{at}/base64"), "payload_too_large", format!("inline files are at most {MAX_INLINE} bytes"))),
                         None => errs.push(err(format!("{at}/base64"), "invalid_argument", "base64 does not decode (standard alphabet, + and /)".into())),

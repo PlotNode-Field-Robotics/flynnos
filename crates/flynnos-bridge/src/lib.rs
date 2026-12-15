@@ -21,11 +21,13 @@
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
+pub mod upload;
+
 /// The command's GEM entry: name, synopsis, help.
 pub const COMMANDS: &[(&str, &str, &str)] = &[(
     "flynnos-bridge",
-    "flynnos-bridge [--] COMMAND [ARGS...]",
-    "run the app's ssh line and keep it running: reconnect after sleep or a network change, replay the MCP handshake, answer dropped calls with a retry message, and serve the last signed card as an offline snapshot",
+    "flynnos-bridge [--upload-root DIR]... [--] COMMAND [ARGS...]",
+    "run the app's ssh line and keep it running: reconnect after sleep or a network change, replay the MCP handshake, answer dropped calls with a retry message, and serve the last signed card as an offline snapshot; with --upload-root, send an upload's local {path} files as base64 itself",
 )];
 
 /// Backoff bounds between ssh starts, in milliseconds.
