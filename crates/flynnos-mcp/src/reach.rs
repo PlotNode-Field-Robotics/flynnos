@@ -335,13 +335,24 @@ where
         let bad = |code, m: String| error(code, m, json!({}), &[]);
         let want = args["device"].as_str().unwrap_or("").trim();
         let old = args["replaces"].as_str().map(str::trim);
+        let pick = self
+            .store
+            .read(|v, _| flynnos_tron::device_accept::accept_ops(v, want, old));
+        let (id, ops) = match pick {
+            Ok(p) => p,
+            Err((c, m)) => return bad(c, m),
+        };
+        // the waiting device accept_ops matched: the update's target, or the void's
+        let waiting = ops
+            .as_array()
+            .and_then(|l| l.last())
+            .and_then(|o| o["id"].as_str())
+            .unwrap_or("")
+            .to_owned();
         let screen = self.store.read(|v, _| {
-            v.items.values().any(|it| {
-                listed(it)
-                    && is_screen(it)
-                    && (id_str(self, v, it.id).eq_ignore_ascii_case(want)
-                        || text(it, "name").eq_ignore_ascii_case(want))
-            })
+            v.items
+                .values()
+                .any(|it| listed(it) && is_screen(it) && id_str(self, v, it.id) == waiting)
         });
         if screen {
             return error(
@@ -351,13 +362,6 @@ where
                 &[],
             );
         }
-        let pick = self
-            .store
-            .read(|v, _| flynnos_tron::device_accept::accept_ops(v, want, old));
-        let (id, ops) = match pick {
-            Ok(p) => p,
-            Err((c, m)) => return bad(c, m),
-        };
         let p = self.principal(&actor);
         let done = self
             .tron

@@ -512,3 +512,75 @@ fn a_screen_set_up_again_replaces_a_screen_by_flynn_and_never_an_ssh_device() {
     assert_eq!(e.0, "conflict");
     assert!(e.1.contains("not the same device"), "{e:?}");
 }
+
+#[test]
+fn a_closed_voided_or_retyped_record_is_no_way_around_flynns_yes() {
+    let r = rig();
+    let tv = |extra: Value| {
+        let mut f = json!({"name": "tv", "reach": "screen", "state": "ready",
+            "addresses": ["192.0.2.60"], "screen_pin": "ab".repeat(32),
+            "ha_entity": "media_player.synthetic_tv"});
+        for (k, v) in extra.as_object().unwrap() {
+            f[k] = v.clone();
+        }
+        f
+    };
+    // created ready and closed in one batch
+    r.refused_by_rc040(json!([
+        {"op": "create", "kind": "device", "as": "$s", "fields": tv(json!({}))},
+        {"op": "close", "id": "$s", "resolution": "done"}
+    ]));
+    // many at once
+    r.refused_by_rc040(json!([{"op": "for_each", "values": ["a", "b"],
+        "template": {"op": "create", "kind": "device", "fields": tv(json!({"name": "tv {value}"}))}}]));
+    // closed first, then set ready while closed (a reopen would bring it back)
+    r.screen("hall tv", "ab", "k-create-tv-a");
+    r.write(
+        json!({"op": "close", "id": "DV-1", "expected_version": r.v("DV-1"), "resolution": "done"}),
+        "k-close-waiting-tv",
+    );
+    r.refused_by_rc040(
+        json!([{"op": "update", "id": "DV-1", "expected_version": r.v("DV-1"),
+        "set": {"state": "ready"}}]),
+    );
+    r.write(
+        json!({"op": "reopen", "id": "DV-1", "expected_version": r.v("DV-1")}),
+        "k-reopen-waiting-tv",
+    );
+    // another kind turned into a ready screen
+    let p = r.ok(
+        "plan",
+        json!({"ops": [{"op": "create", "kind": "service", "fields": {"name": "not a tv"}}]}),
+    );
+    let made = r.ok(
+        "apply",
+        json!({"plan_id": p["plan_id"], "idempotency_key": "k-create-service"}),
+    );
+    let id = made["data"]["created_ids"][0]
+        .as_str()
+        .expect("an id")
+        .to_owned();
+    let mut set = tv(json!({}));
+    set["kind"] = json!("device");
+    r.refused_by_rc040(
+        json!([{"op": "update", "id": id, "expected_version": r.v(&id), "set": set}]),
+    );
+
+    // Flynn's yes, then an agent takes it out of ready with a new pin;
+    // undoing that would bring back a ready screen, so it is Flynn's too
+    r.flynn_accepts("DV-1", None);
+    let p = r.ok(
+        "plan",
+        json!({"ops": [{"op": "update", "id": "DV-1", "expected_version": r.v("DV-1"),
+            "set": {"state": "waiting", "screen_pin": "cd".repeat(32)}}]}),
+    );
+    let done = r.ok(
+        "apply",
+        json!({"plan_id": p["plan_id"], "idempotency_key": "k-waits-new-pin"}),
+    );
+    let undo = done["data"]["undo"].clone();
+    assert!(undo.is_object(), "{done}");
+    r.refused_by_rc040(json!([undo]));
+    let v = r.ok("get", json!({"ids": ["DV-1"], "view": "full"}));
+    assert_eq!(v["items"][0]["fields"]["state"], "waiting");
+}
