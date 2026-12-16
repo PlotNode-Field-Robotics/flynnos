@@ -47,7 +47,13 @@ fn main() {
         match a.as_str() {
             "--dry-run" => dry_run = true,
             "--help" | "-h" => {
-                println!("usage: tentacle-act [--dry-run] < order.json");
+                println!(
+                    "usage: tentacle-act [--dry-run] < order.json\n       tentacle-act --version"
+                );
+                return;
+            }
+            "--version" | "-V" => {
+                println!("tentacle-act {}", env!("CARGO_PKG_VERSION"));
                 return;
             }
             _ => refuse("unknown argument", dry_run),

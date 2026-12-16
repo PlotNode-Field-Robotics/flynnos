@@ -14,7 +14,7 @@ checksum. Nothing is built on the device.
   `aarch64-unknown-linux-musl`. One file runs on Debian, Ubuntu, Arch ARM and
   NixOS alike.
 - Each build is checked: no ELF interpreter and no shared libraries,
-  `tentacle --version` matches, and `tentacle check-config` passes on every
+  `tentacle --version` and `tentacle-act --version` match, and `tentacle check-config` passes on every
   example config in `dist/`.
 - A tag `tentacle-v<version>` (equal to this crate's version, on `main`) makes a
   release with one tarball per target, `SHA256SUMS` and a build provenance
@@ -32,27 +32,60 @@ never installs or enables `tentacle-act` on its own.
 
 ## Install from a release
 
-Pick the version and the target (`x86_64` or `aarch64`):
+Run this as a script (save it, then `bash install-tentacle.sh`), never as pasted
+lines: with `set -euo pipefail` any failed check stops it before anything is
+unpacked or installed. It needs `curl`, `sha256sum`, and `gh` signed in (the
+attestation check is required). Set the version and the target first
+(`x86_64-unknown-linux-musl` or `aarch64-unknown-linux-musl`).
 
 ```sh
+#!/usr/bin/env bash
+set -euo pipefail
 v=0.1.0
 t=aarch64-unknown-linux-musl
-base=https://github.com/PlotNode-Field-Robotics/flynnos/releases/download/tentacle-v$v
-curl -fsSLO "$base/tentacle-$v-$t.tar.gz"
-curl -fsSLO "$base/SHA256SUMS"
-sha256sum -c --ignore-missing SHA256SUMS   # must print: OK
-# Optional, where gh is installed: proves the file was built by this repo's workflow.
-gh attestation verify "tentacle-$v-$t.tar.gz" --repo PlotNode-Field-Robotics/flynnos
+repo=PlotNode-Field-Robotics/flynnos
+f="tentacle-$v-$t.tar.gz"
+base="https://github.com/$repo/releases/download/tentacle-v$v"
 
-tar -xzf "tentacle-$v-$t.tar.gz"
+work=$(mktemp -d)
+cd "$work"
+curl -fsSLO "$base/$f"
+curl -fsSLO "$base/SHA256SUMS"
+
+# 1. Both files were built by this repo's release workflow.
+for x in "$f" SHA256SUMS; do
+  gh attestation verify "$x" -R "$repo" \
+    --signer-workflow "$repo/.github/workflows/tentacle-release.yml"
+done
+
+# 2. The tarball's own line is in SHA256SUMS, and it matches.
+grep -E "^[0-9a-f]{64}  $f\$" SHA256SUMS > one.sum
+[ "$(wc -l < one.sum)" -eq 1 ]
+sha256sum -c --strict one.sum
+
+# 3. Only now unpack and install.
+tar -xzf "$f"
 cd "tentacle-$v-$t"
-sudo useradd --system --no-create-home --shell /usr/sbin/nologin tentacle
+./tentacle --version
+id tentacle > /dev/null 2>&1 \
+  || sudo useradd --system --no-create-home --shell /usr/sbin/nologin tentacle
 sudo install -m 0755 tentacle /usr/local/bin/tentacle
 sudo install -m 0644 dist/tentacle.service /etc/systemd/system/tentacle.service
 sudo install -d -m 0755 /etc/tentacle
-sudo install -m 0640 -g tentacle dist/tentacle.example.toml /etc/tentacle/tentacle.toml   # then edit it
-sudo -u tentacle tentacle check-config --config /etc/tentacle/tentacle.toml
+if [ ! -e /etc/tentacle/tentacle.toml ]; then
+  sudo install -m 0640 -g tentacle dist/tentacle.example.toml /etc/tentacle/tentacle.toml
+fi
+echo "Installed in /usr/local/bin. Edit /etc/tentacle/tentacle.toml, then run:"
+echo "  sudo -u tentacle tentacle check-config --config /etc/tentacle/tentacle.toml"
 ```
 
-Stop if `sha256sum -c` does not say `OK`. Enable the unit as the rollout ticket
-for the device says (the unit's own header lists its groups).
+An existing `/etc/tentacle/tentacle.toml` is kept. Enable the unit as the
+rollout ticket for the device says (the unit's own header lists its groups).
+`tentacle-act` is never installed by this script.
+
+On NixOS, don't run this script: declare the user, the unit and the config in
+a NixOS module in the system config instead, fetching the same release tarball
+pinned by its `SHA256SUMS` hash (after the same attestation check).
+
+The tag and `tentacle --version` must agree, and `tentacle-act --version` must
+too, so bump both crates' `version` together.
