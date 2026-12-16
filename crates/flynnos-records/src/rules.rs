@@ -25,7 +25,7 @@
 //! | RC-012 | only the owner writes or lowers an `owner` / `owner_confirmed` label |
 //! | RC-013 | `words` come with their `words_label` |
 //! | RC-015 | `words_label` becomes `relayed_form_yes` only by the server's form write (role `agent_form`) |
-//! | RC-014 | a legacy decision or a checkpoint is never changed after it is written |
+//! | RC-014 | a legacy decision comes only from an importer (or the owner) and is never changed after; a checkpoint is never changed, but the owner, or its writer within the undo window, may void it |
 //! | RC-020 | a rule's `code` is unique (an instruction's, within its file) |
 //! | RC-021 | a rule's `scope` is `all`, `code`, `pm` or a live project id |
 //! | RC-022 | a safety rule never expires (no `review_on`) |
@@ -607,9 +607,9 @@ fn words_have_a_label(l: &Look<'_>, id: ItemId) -> Option<Witness> {
 /// against hand edits, not against a determined agent.
 pub const RC_014: Rule = Rule {
     id: "RC-014",
-    rev: 1,
-    says: "A checkpoint is never changed after it is written, and a legacy decision changes only by a new import of its section by an importer",
-    fix: "write a new record; a correction to a decision is a new decision that supersedes it",
+    rev: 2,
+    says: "A legacy decision is written only by an importer (or the owner) and changes only by a new import of its section; a checkpoint is never changed, and only the owner, or its writer within the undo window, voids it",
+    fix: "write a new record; a correction to a decision is a new decision that supersedes it; a wrong checkpoint of yours is voided within 15 minutes, later by the owner",
     gem: "rules/RC-014",
     code: RuleCode::NotPermitted,
     mode: Mode::Enforce,
@@ -618,7 +618,13 @@ pub const RC_014: Rule = Rule {
 };
 
 fn never_changed(l: &Look<'_>, id: ItemId) -> Option<Witness> {
-    let (b, a) = (l.before(id)?, l.item(id)?);
+    let a = l.item(id)?;
+    let Some(b) = l.before(id) else {
+        // FT-970: a legacy decision is history brought in by an import; an
+        // agent cannot add one (nothing could take it away again)
+        let ok = a.kind != LEGACY_DECISION || l.role() == Role::Owner || by_importer(l);
+        return (!ok).then(|| Witness::at("kind"));
+    };
     let same = b.fields == a.fields
         && b.voided == a.voided
         && b.closed.is_some() == a.closed.is_some()
@@ -632,7 +638,47 @@ fn never_changed(l: &Look<'_>, id: ItemId) -> Option<Witness> {
         && present(b, "import_key")
         && text(b, "import_hash") != text(a, "import_hash")
         && by_importer(l);
-    (!reimport).then(|| Witness::at("md"))
+    if reimport {
+        return None;
+    }
+    // FT-970: a void that changes nothing else takes a junk record away: a
+    // checkpoint by the owner, or by its own writer within the undo window;
+    // a legacy decision that never came from an import, by the owner
+    let only_void = a.voided
+        && !b.voided
+        && b.fields == a.fields
+        && b.kind == a.kind
+        && b.closed.is_some() == a.closed.is_some();
+    if only_void {
+        let owner = l.role() == Role::Owner;
+        let own_fresh = !l.agent().is_empty()
+            && b.created.agent == l.agent()
+            && l.now() - b.created.t <= flynnos_tron::UNDO_WINDOW_MS;
+        let may = match b.kind.as_str() {
+            CHECKPOINT => owner || own_fresh,
+            LEGACY_DECISION => owner && !present(b, "import_key"),
+            _ => false,
+        };
+        if may {
+            return None;
+        }
+    }
+    // name what changed, so the refusal points at a real field
+    let at = if a.kind != b.kind {
+        "kind".to_owned()
+    } else if a.voided != b.voided {
+        "voided".to_owned()
+    } else if a.closed.is_some() != b.closed.is_some() {
+        "status".to_owned()
+    } else {
+        a.fields
+            .keys()
+            .chain(b.fields.keys())
+            .find(|k| a.fields.get(*k) != b.fields.get(*k))
+            .cloned()
+            .unwrap_or_else(|| "kind".to_owned())
+    };
+    Some(Witness::at(at))
 }
 
 // ------------------------------------------------------------- rule fields
