@@ -801,6 +801,8 @@ where
             .cloned()
             .unwrap_or_default();
         let mut filter = filter;
+        // ids and codes in any case, as get takes them (FT-940)
+        flynnos_items::query::normalize_filter(&**self.store.schema(), &mut filter);
         // FT-803: touched is the reader's own key, read from the history
         let touched = match filter.remove("touched") {
             None => None,
