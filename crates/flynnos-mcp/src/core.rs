@@ -17,6 +17,12 @@ use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
 pub const DEFAULT_MAX_BYTES: usize = 24_000;
+
+/// The fields the `get` work view adds to the summary's (FT-889).
+const WORK_FIELDS: &[&str] = &["priority", "category", "due", "waiting_on", "body"];
+
+/// How much of a body the `get` work view shows before it cuts (FT-889).
+pub const WORK_BODY_CHARS: usize = 1_500;
 pub use flynnos_tron::PLAN_TTL_MS;
 
 #[derive(Clone, Debug)]
@@ -1029,16 +1035,15 @@ where
         }
         if view == "history" {
             let n = 20;
-            let h: Vec<Value> = it
-                .history
-                .iter()
-                .rev()
-                .take(n)
-                .map(|h| self.hist_json_pub(v, it.id, h))
-                .collect();
+            // the same entries as the history tool: comments, claims and
+            // releases too (FT-896), newest first
+            let mut all = self.item_entries(v, it);
+            all.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
+            let total = all.len();
+            let h: Vec<Value> = all.into_iter().take(n).map(|(_, j)| j).collect();
             o.insert("history".into(), json!(h));
-            if it.history.len() > n {
-                o.insert("history_omitted".into(), json!(it.history.len() - n));
+            if total > n {
+                o.insert("history_omitted".into(), json!(total - n));
                 o.insert(
                     "history_more".into(),
                     json!({"tool": "history", "arguments": {"id": id}}),
@@ -1047,6 +1052,9 @@ where
             return Value::Object(o);
         }
         o.insert("fields".into(), self.field_obj(it, sel, view == "full"));
+        if view == "work" && sel.is_none() {
+            self.work_fields(it, &id, &mut o);
+        }
         if view == "summary" {
             if Self::want(sel, "state") || sel.is_none() {
                 o.insert(
@@ -1176,6 +1184,40 @@ where
             o.insert("updated".into(), self.who_json(&it.updated));
         }
         Value::Object(o)
+    }
+
+    /// The work view's extra fields (FT-889): what acting on an item needs
+    /// besides the summary (priority, category, due, waiting_on and the
+    /// body), so one read is enough. A long body is cut to
+    /// [`WORK_BODY_CHARS`] with `body_cut` and the call that reads it whole.
+    fn work_fields(&self, it: &ItemState, id: &str, o: &mut Map<String, Value>) {
+        let mut cut = false;
+        if let Some(Value::Object(f)) = o.get_mut("fields") {
+            for name in WORK_FIELDS {
+                if f.contains_key(*name) {
+                    continue;
+                }
+                let Some(v) = it.fields.get(*name) else {
+                    continue;
+                };
+                let mut v = self.shown(name, v.clone());
+                if *name == "body"
+                    && let Some(s) = v.as_str()
+                    && s.chars().count() > WORK_BODY_CHARS
+                {
+                    v = json!(s.chars().take(WORK_BODY_CHARS).collect::<String>());
+                    cut = true;
+                }
+                f.insert((*name).into(), v);
+            }
+        }
+        if cut {
+            o.insert("body_cut".into(), json!(true));
+            o.insert(
+                "body_more".into(),
+                json!({"tool": "get", "arguments": {"ids": [id], "fields": ["body"]}}),
+            );
+        }
     }
 
     pub(crate) fn hist_json_pub(&self, v: &View, id: u64, h: &HistEntry) -> Value {
