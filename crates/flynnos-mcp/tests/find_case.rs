@@ -118,6 +118,11 @@ fn ids_and_categories_filter_in_any_case() {
         ["FT-1", "FT-3"]
     );
     assert_eq!(got(json!({"parent": "ft-1"})), ["FT-2"]);
+    // contains is a part of an id, never rewritten as a whole one
+    assert_eq!(
+        got(json!({"id": {"contains": "t-"}})),
+        ["FT-1", "FT-2", "FT-3"]
+    );
     assert_eq!(
         got(json!({"category": "UNSORTED", "id": {"lte": "ft-2"}})),
         ["FT-1", "FT-2"]

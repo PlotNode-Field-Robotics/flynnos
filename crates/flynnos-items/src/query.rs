@@ -499,8 +499,9 @@ pub fn normalize_filter(schema: &dyn Schema, filter: &mut Map<String, Value>) {
             Value::Array(a) => a.iter_mut().for_each(|x| each(x, f)),
             Value::Object(o) => {
                 for (op, x) in o.iter_mut() {
-                    // exists and the length operators take no text
-                    if !["exists", "len_gt", "len_lt"].contains(&op.as_str()) {
+                    // exists and the length operators take no text;
+                    // contains is a part of an id, in any case already
+                    if !["exists", "len_gt", "len_lt", "contains"].contains(&op.as_str()) {
                         each(x, f);
                     }
                 }
