@@ -1805,3 +1805,49 @@ fn pikvm_example_keeps_packages_off() {
     let c = Config::load(&dist("pikvm/tentacle.pikvm.toml")).unwrap();
     assert!(!c.collectors.packages.enabled);
 }
+
+#[test]
+fn pikvm_example_map_gives_the_pikvm_role_and_kvmd_down_matches() {
+    use kora_core::Planner;
+    use kora_core::incident::DependencyMap;
+    use kora_core::planner::PlanContext;
+
+    let text = std::fs::read_to_string(dist("pikvm/map.toml")).unwrap();
+    let map = DependencyMap::parse(&text).unwrap();
+    assert!(map.downstream("kvmd_otg").contains("kvmd"));
+    assert!(map.downstream("kvmd_otg").contains("kvmd_nginx"));
+    assert!(map.downstream("kvmd").contains("kvmd_janus"));
+
+    let failed = Event::new(
+        "DV-0",
+        Source::Systemd,
+        1,
+        Severity::Error,
+        "Failed with result 'exit-code'.",
+    )
+    .with_unit("kvmd-nginx.service");
+    let roles = map.roles_for(&failed);
+    assert!(roles.contains("pikvm"));
+    let p = Planner::starter().unwrap();
+    let ctx = PlanContext {
+        now_ms: 1,
+        roles,
+        ..PlanContext::default()
+    };
+    assert!(p.matching(&failed, &ctx).contains(&"kvmd_down"));
+
+    let full = Event::new(
+        "DV-0",
+        Source::Metrics,
+        1,
+        Severity::Warning,
+        "disk /var/lib/kvmd/msd is 92% full",
+    )
+    .with_field("mount", "/var/lib/kvmd/msd");
+    let ctx = PlanContext {
+        now_ms: 1,
+        roles: map.roles_for(&full),
+        ..PlanContext::default()
+    };
+    assert!(p.matching(&full, &ctx).contains(&"msd_filling"));
+}
