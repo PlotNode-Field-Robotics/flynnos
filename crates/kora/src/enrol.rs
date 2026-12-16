@@ -250,8 +250,12 @@ impl Enrolments {
     /// is more than [`WRITE_EVERY_MS`] old; every write on this path takes a
     /// token from a global bucket ([`WRITES_PER_MIN`]) first, and without
     /// one nothing is written and a new key is refused unrecorded. A key
-    /// already in the file for another device (enrolled or decided) is
-    /// refused unrecorded: one key speaks for one device.
+    /// already in the file for another device (waiting, enrolled or
+    /// decided) is refused unrecorded: one key speaks for one device, so a
+    /// key holds at most one waiting slot. A device waits on one key at a
+    /// time: a new key for a device already waiting on another key that is
+    /// still knocking (within [`WAITING_FRESH_MS`]) is refused unrecorded;
+    /// one gone quiet is replaced by the new key.
     pub fn standing(&mut self, device: &str, key: &[u8; 32], now_ms: i64) -> Seen {
         let quiet = |standing| Seen {
             standing,
@@ -285,20 +289,30 @@ impl Enrolments {
             };
         }
         // one key speaks for one device: a key known for another device
-        // (enrolled there, or decided) is not recorded again here
-        if self
-            .entries
-            .iter()
-            .any(|e| e.key == k && e.state != EnrolState::Waiting)
-        {
+        // (waiting there, enrolled there, or decided) is not recorded again
+        // here, so one key holds at most one waiting slot
+        if self.entries.iter().any(|e| e.key == k) {
             return quiet(Standing::Refused);
+        }
+        // one device waits on one key: first come wins while it still
+        // knocks; one gone quiet makes way for the new key
+        let mut same_device = None;
+        for (i, e) in self.entries.iter().enumerate() {
+            if e.device == device && e.state == EnrolState::Waiting {
+                if now_ms.saturating_sub(e.last_seen_ms) <= WAITING_FRESH_MS {
+                    return quiet(Standing::Refused);
+                }
+                same_device.get_or_insert(i);
+            }
         }
         let waiting = self
             .entries
             .iter()
             .filter(|e| e.state == EnrolState::Waiting)
             .count();
-        let evict = if waiting >= MAX_WAITING {
+        let evict = if same_device.is_some() {
+            same_device
+        } else if waiting >= MAX_WAITING {
             // the waiting key first seen longest ago, unless it is fresh
             let Some(i) = self
                 .entries

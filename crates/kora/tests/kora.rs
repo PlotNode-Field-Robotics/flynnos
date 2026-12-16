@@ -1321,7 +1321,7 @@ fn new_keys_share_one_write_budget() {
     let mut e = Enrolments::load(t.path()).unwrap();
     let mut waiting = 0;
     for n in 0..(WRITES_PER_MIN + 10) {
-        if e.standing("DV-13", &ekey(n), T0).standing == Standing::Waiting {
+        if e.standing(&format!("D-{n}"), &ekey(n), T0).standing == Standing::Waiting {
             waiting += 1;
         }
     }
@@ -1329,11 +1329,11 @@ fn new_keys_share_one_write_budget() {
     assert_eq!(on_disk(t.path()).len(), WRITES_PER_MIN as usize);
     // the bucket refills over the minute: one more after two seconds
     assert_eq!(
-        e.standing("DV-13", &ekey(900), T0 + 2_000).standing,
+        e.standing("D-900", &ekey(900), T0 + 2_000).standing,
         Standing::Waiting
     );
     assert_eq!(
-        e.standing("DV-13", &ekey(901), T0 + 2_000).standing,
+        e.standing("D-901", &ekey(901), T0 + 2_000).standing,
         Standing::Refused
     );
 }
@@ -1353,7 +1353,7 @@ fn a_flood_of_new_keys_never_pushes_out_a_real_waiting_key() {
     while now < T0 + 3_600_000 {
         now += 2_000;
         n += 1;
-        e.standing("DV-13", &ekey(n), now);
+        e.standing(&format!("D-{n}"), &ekey(n), now);
         if now % 300_000 < 2_000 {
             e.standing("DV-13", &real, now);
         }
@@ -1386,18 +1386,18 @@ fn when_every_waiting_key_is_fresh_a_new_one_is_refused_unrecorded() {
     let mut e = Enrolments::load(t.path()).unwrap();
     // fill the waiting list slowly enough for the bucket
     for n in 0..MAX_WAITING as u32 {
-        let s = e.standing("DV-13", &ekey(n), T0 + i64::from(n) * 2_000);
+        let s = e.standing(&format!("D-{n}"), &ekey(n), T0 + i64::from(n) * 2_000);
         assert_eq!(s.standing, Standing::Waiting);
     }
     let now = T0 + 5 * 60_000;
-    let s = e.standing("DV-13", &ekey(10_000), now);
+    let s = e.standing("D-10000", &ekey(10_000), now);
     assert_eq!(s.standing, Standing::Refused);
     assert!(!s.noteworthy);
     assert_eq!(e.all().len(), MAX_WAITING);
     // once the first ones have been quiet for ten minutes, the oldest
     // goes to make room
     let later = T0 + 11 * 60_000;
-    let s = e.standing("DV-13", &ekey(10_001), later);
+    let s = e.standing("D-10001", &ekey(10_001), later);
     assert_eq!(s.standing, Standing::Waiting);
     assert!(!e.all().iter().any(|x| x.key == batch::hex(&ekey(0))));
     assert!(e.all().iter().any(|x| x.key == batch::hex(&ekey(1))));
@@ -1416,6 +1416,80 @@ fn a_key_enrolled_for_one_device_is_refused_for_another_unrecorded() {
     let s = e.standing("DV-13", &ekey(1), T0 + 1000);
     assert_eq!(s.standing, Standing::Refused);
     assert_eq!(e.all().len(), 1);
+}
+
+#[test]
+fn one_key_holds_at_most_one_waiting_slot() {
+    let t = Tmp::new("onekey");
+    let mut e = Enrolments::load(t.path()).unwrap();
+    let stranger = ekey(66);
+    // one key posting for 32 devices, slowly enough for the bucket
+    let mut waiting = 0;
+    for n in 0..MAX_WAITING as u32 {
+        let s = e.standing(&format!("D-{n}"), &stranger, T0 + i64::from(n) * 2_000);
+        if s.standing == Standing::Waiting {
+            waiting += 1;
+        } else {
+            assert!(!s.noteworthy, "refused unrecorded");
+        }
+    }
+    assert_eq!(waiting, 1);
+    assert_eq!(e.all().len(), 1);
+    assert_eq!(on_disk(t.path()).len(), 1);
+    // the same key knocking again for its own device is fine
+    let now = T0 + 3 * 60_000;
+    assert_eq!(
+        e.standing("D-0", &stranger, now).standing,
+        Standing::Waiting
+    );
+    // and still refused for another, even once its slot has gone quiet
+    let quiet = now + 11 * 60_000;
+    assert_eq!(
+        e.standing("D-5", &stranger, quiet).standing,
+        Standing::Refused
+    );
+    assert_eq!(e.all().len(), 1);
+    // a genuinely new key is still recorded after the stranger
+    let s = e.standing("D-7", &ekey(77), quiet);
+    assert_eq!(s.standing, Standing::Waiting);
+    assert!(s.noteworthy);
+    assert!(
+        on_disk(t.path())
+            .iter()
+            .any(|x| x.key == batch::hex(&ekey(77)) && x.device == "D-7")
+    );
+}
+
+#[test]
+fn a_second_key_for_a_waiting_device_is_refused_until_the_first_goes_quiet() {
+    let t = Tmp::new("onedev");
+    let mut e = Enrolments::load(t.path()).unwrap();
+    assert_eq!(
+        e.standing("DV-13", &ekey(1), T0).standing,
+        Standing::Waiting
+    );
+    // first come wins: a later key for the same device is refused unrecorded
+    let s = e.standing("DV-13", &ekey(2), T0 + 1_000);
+    assert_eq!(s.standing, Standing::Refused);
+    assert!(!s.noteworthy);
+    assert_eq!(e.all().len(), 1);
+    assert_eq!(on_disk(t.path()).len(), 1);
+    // the first key keeps knocking for its device: still waiting, still
+    // holding it
+    let s = e.standing("DV-13", &ekey(1), T0 + 5 * 60_000);
+    assert_eq!(s.standing, Standing::Waiting);
+    assert_eq!(
+        e.standing("DV-13", &ekey(2), T0 + 10 * 60_000).standing,
+        Standing::Refused
+    );
+    // once it has been quiet for ten minutes, a new key takes its place
+    let later = T0 + 16 * 60_000;
+    let s = e.standing("DV-13", &ekey(3), later);
+    assert_eq!(s.standing, Standing::Waiting);
+    assert!(s.noteworthy);
+    let disk = on_disk(t.path());
+    assert_eq!(disk.len(), 1);
+    assert_eq!(disk[0].key, batch::hex(&ekey(3)));
 }
 
 // ---- files: torn lines, rewrites, private files (kora::files) ----
