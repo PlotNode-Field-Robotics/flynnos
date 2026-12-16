@@ -89,6 +89,30 @@ pub const PLAYBOOK_FILES: &[(&str, &str)] = &[
         "login_new_network.toml",
         include_str!("../playbooks/login_new_network.toml"),
     ),
+    (
+        "mac_battery_service.toml",
+        include_str!("../playbooks/mac_battery_service.toml"),
+    ),
+    (
+        "mac_kernel_panic.toml",
+        include_str!("../playbooks/mac_kernel_panic.toml"),
+    ),
+    (
+        "mac_launchd_crash_loop.toml",
+        include_str!("../playbooks/mac_launchd_crash_loop.toml"),
+    ),
+    (
+        "mac_posture_off.toml",
+        include_str!("../playbooks/mac_posture_off.toml"),
+    ),
+    (
+        "mac_smart_failing.toml",
+        include_str!("../playbooks/mac_smart_failing.toml"),
+    ),
+    (
+        "mac_updates_waiting.toml",
+        include_str!("../playbooks/mac_updates_waiting.toml"),
+    ),
     ("mce_edac.toml", include_str!("../playbooks/mce_edac.toml")),
     (
         "mce_hardware_error.toml",

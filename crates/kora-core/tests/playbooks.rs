@@ -474,6 +474,112 @@ case!(
     .to_event(DEV, T0)
 );
 
+// macOS (FT-821 M8). The events are the shapes the Mac collectors emit
+// (oslog in M3; power in M4; updates, posture, disk and launchd in M5).
+fn mac(src: Source, msg: &str) -> Event {
+    ev(src, msg).with_field("os", "macos")
+}
+
+fn mac_kernel_panic_event() -> Event {
+    mac(
+        Source::Journal,
+        "panic(cpu 0 caller 0xfffffe0000000000): example watchdog timeout",
+    )
+    .with_field("identifier", "kernel")
+}
+
+fn mac_battery_service_event() -> Event {
+    let mut e = mac(
+        Source::Metrics,
+        "battery needs service: 71% of design capacity, 1043 cycles",
+    )
+    .with_field("check", "battery")
+    .with_field("service", "yes");
+    e.severity = Severity::Warning;
+    e
+}
+
+fn mac_posture_off_event() -> Event {
+    let mut e = mac(Source::Packages, "FileVault is off")
+        .with_field("check", "posture")
+        .with_field("state", "off")
+        .with_field("setting", "filevault");
+    e.severity = Severity::Warning;
+    e
+}
+
+fn mac_updates_waiting_event() -> Event {
+    let mut e = mac(
+        Source::Packages,
+        "3 macOS updates waiting, 1 needs a restart",
+    )
+    .with_field("check", "softwareupdate")
+    .with_field("state", "waiting");
+    e.severity = Severity::Notice;
+    e
+}
+
+fn mac_smart_failing_event() -> Event {
+    mac(Source::Smart, "disk0 SMART status: Failing")
+        .with_field("check", "diskutil")
+        .with_field("smart", "Failing")
+}
+
+fn mac_launchd_crash_loop_event() -> Event {
+    mac(
+        Source::Systemd,
+        "launchd job crash loop: 6 runs in 10m, last exit 1",
+    )
+    .with_unit("com.example.helper")
+    .with_field("check", "launchd")
+    .with_field("state", "crash_loop")
+}
+
+case!(mac_kernel_panic, mac_kernel_panic_event());
+case!(mac_battery_service, mac_battery_service_event());
+case!(mac_posture_off, mac_posture_off_event());
+case!(mac_updates_waiting, mac_updates_waiting_event());
+case!(mac_smart_failing, mac_smart_failing_event());
+case!(mac_launchd_crash_loop, mac_launchd_crash_loop_event());
+
+/// Each Mac event matches its own playbook and nothing else (no Linux
+/// playbook with a fix in it, such as apt or restart_unit, plans for a
+/// Mac); and every Mac playbook only records, alerts and opens tickets.
+#[test]
+fn mac_events_match_only_their_mac_playbook_and_only_record() {
+    let p = planner();
+    let ctx = ctx_at(T0, &[]);
+    for (id, e) in [
+        ("mac_kernel_panic", mac_kernel_panic_event()),
+        ("mac_battery_service", mac_battery_service_event()),
+        ("mac_posture_off", mac_posture_off_event()),
+        ("mac_updates_waiting", mac_updates_waiting_event()),
+        ("mac_smart_failing", mac_smart_failing_event()),
+        ("mac_launchd_crash_loop", mac_launchd_crash_loop_event()),
+    ] {
+        assert_eq!(p.matching(&e, &ctx), [id], "{:?}", e.message);
+    }
+    for pb in p.playbooks().iter().filter(|pb| pb.id.starts_with("mac_")) {
+        assert_eq!(pb.mode, Mode::Warn, "{}", pb.id);
+        for s in pb.remedy.iter().chain(&pb.escalate) {
+            assert!(
+                ["record", "alert", "ticket"].contains(&s.verb.as_str()),
+                "{}: {s}",
+                pb.id
+            );
+        }
+        assert!(pb.pause.is_empty(), "{}", pb.id);
+    }
+    // The same lines from a Linux box (no os = macos) match no Mac playbook.
+    let mut linux = mac_kernel_panic_event();
+    linux.fields.remove("os");
+    assert!(
+        !p.matching(&linux, &ctx)
+            .iter()
+            .any(|id| id.starts_with("mac_"))
+    );
+}
+
 /// Every playbook in the pack has a case above.
 const CASES: &[&str] = &[
     "usb_drive_dropped",
@@ -522,6 +628,12 @@ const CASES: &[&str] = &[
     "pi_throttled",
     "mmc_errors",
     "new_template",
+    "mac_kernel_panic",
+    "mac_battery_service",
+    "mac_posture_off",
+    "mac_updates_waiting",
+    "mac_smart_failing",
+    "mac_launchd_crash_loop",
 ];
 
 #[test]

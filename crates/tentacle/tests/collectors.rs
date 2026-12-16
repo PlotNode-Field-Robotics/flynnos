@@ -837,6 +837,12 @@ fn unified_log_times_and_the_root_job_argv() {
         oslog::parse_time("2000-03-01 00:00:00.25-0000"),
         Some(951_868_800_250)
     );
+    assert_eq!(
+        oslog::parse_time("2024-02-29 23:59:60.999+0000"),
+        Some(1_709_251_200_999),
+        "a leap day and a leap second"
+    );
+    assert!(oslog::parse_time("9999-12-31 23:59:59-2359").is_some());
     for bad in [
         "",
         "2026-12-16",
@@ -845,6 +851,18 @@ fn unified_log_times_and_the_root_job_argv() {
         "2026-12-16 00:00:00",
         "2026-12-16 00:00:00.x+0000",
         "2026-12-16 00:00:00*0000",
+        // A huge, negative or out-of-range part is refused, never a panic.
+        "99999999999999999999-01-01 00:00:00+0000",
+        "9223372036854775807-01-01 00:00:00+0000",
+        "-2026-12-16 00:00:00+0000",
+        "2026-12-16 -1:00:00+0000",
+        "2026-12-16 +1:00:00+0000",
+        "2026-12-16 00:-1:00+0000",
+        "2026-12-16 00:00:61+0000",
+        "2026-02-30 00:00:00+0000",
+        "2026-12-16 00:00:00+9999",
+        "2026-12-16 00:00:00.1234567890+0000",
+        "2026-12-16 00:00:00.000-+0000",
     ] {
         assert_eq!(oslog::parse_time(bad), None, "{bad}");
     }
@@ -884,10 +902,11 @@ fn append(p: &std::path::Path, b: &[u8]) {
 }
 
 #[test]
-fn the_unified_log_tailer_truncates_and_never_rereads() {
-    let d = tail_dir("trunc");
+fn the_unified_log_tailer_reads_by_offset_and_never_rereads() {
+    let d = tail_dir("offset");
     let f = d.join("oslog.ndjson");
-    let mut t = oslog::Tailer::new(f.clone(), 1 << 20);
+    let cur = d.join("oslog.cursor");
+    let mut t = oslog::Tailer::new(f.clone(), 1 << 20, Some(cur.clone()));
     // No file yet: missing, nothing read.
     assert!(t.pass().unwrap().missing);
 
@@ -895,11 +914,9 @@ fn the_unified_log_tailer_truncates_and_never_rereads() {
     let p = t.pass().unwrap();
     assert_eq!(p.lines, [b"one".to_vec(), b"two".to_vec()]);
     assert_eq!(p.skipped, 0);
-    assert_eq!(std::fs::metadata(&f).unwrap().len(), 0, "truncated");
+    assert_eq!(std::fs::metadata(&f).unwrap().len(), 8, "never truncated");
     // Nothing new: nothing read again.
     assert!(t.pass().unwrap().lines.is_empty());
-
-    // The writer appends at the new end; only the new line comes.
     append(&f, b"three\n");
     assert_eq!(t.pass().unwrap().lines, [b"three".to_vec()]);
 
@@ -911,39 +928,160 @@ fn the_unified_log_tailer_truncates_and_never_rereads() {
         t.pass().unwrap().lines,
         [b"four".to_vec(), b"five".to_vec()]
     );
+
+    // A restart resumes at the saved offset: nothing again, only what is new.
+    drop(t);
+    append(&f, b"six\n");
+    let mut t = oslog::Tailer::new(f.clone(), 1 << 20, Some(cur.clone()));
+    assert_eq!(t.pass().unwrap().lines, [b"six".to_vec()]);
     let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
-fn the_unified_log_tailer_keeps_the_newest_cap_bytes() {
-    let d = tail_dir("cap");
+fn the_unified_log_tailer_reads_in_chunks() {
+    let d = tail_dir("chunk");
     let f = d.join("oslog.ndjson");
-    let mut t = oslog::Tailer::new(f.clone(), 64);
-    // 20 lines of 10 bytes each: 200 bytes, over the 64-byte cap.
-    for i in 0..20 {
-        append(&f, format!("line-{i:04}\n").as_bytes());
+    let mut t = oslog::Tailer::new(f.clone(), u64::MAX, None);
+    // Three chunks' worth of 100-byte lines.
+    let line = [b'x'; 99];
+    let n = 3 * oslog::CHUNK / 100;
+    let mut all = Vec::with_capacity(n * 100);
+    for _ in 0..n {
+        all.extend_from_slice(&line);
+        all.push(b'\n');
     }
-    let p = t.pass().unwrap();
-    // The last 64 bytes start mid-line: that cut line is skipped too, so
-    // the whole lines are the newest six and nothing older.
-    let want: Vec<Vec<u8>> = (14..20)
-        .map(|i| format!("line-{i:04}").into_bytes())
-        .collect();
-    assert_eq!(p.lines, want);
-    assert_eq!(p.skipped, 140, "everything before the newest six lines");
-    assert_eq!(std::fs::metadata(&f).unwrap().len(), 0);
-    assert!(t.pass().unwrap().lines.is_empty(), "never re-read");
-
-    // A carried partial line is dropped when the next read starts mid-file.
-    append(&f, b"half");
-    assert!(t.pass().unwrap().lines.is_empty());
-    for i in 0..10 {
-        append(&f, format!("next-{i:04}\n").as_bytes());
+    append(&f, &all);
+    let mut got = 0;
+    let mut passes = 0;
+    loop {
+        let p = t.pass().unwrap();
+        passes += 1;
+        assert!(
+            p.lines.len() * 100 <= oslog::CHUNK + 100,
+            "a pass holds at most a chunk"
+        );
+        got += p.lines.len();
+        if !p.more {
+            break;
+        }
     }
-    let p = t.pass().unwrap();
-    assert!(p.lines.iter().all(|l| l.starts_with(b"next-")));
-    assert!(p.skipped >= 4);
+    assert_eq!(got, n);
+    assert!(passes >= 3);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A writer appends with O_APPEND while the tailer reads and rotates; each
+/// writer "life" ends as `log` does at the size limit, and the next one
+/// opens a fresh file at the path (as launchd does). Every line arrives
+/// exactly once, in order.
+#[test]
+fn the_unified_log_tailer_loses_nothing_from_a_concurrent_writer() {
+    use std::io::Write;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let d = tail_dir("concurrent");
+    let f = d.join("oslog.ndjson");
+    let lives = 6;
+    let per_life = 3000;
+    let done = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let f = f.clone();
+        let done = Arc::clone(&done);
+        std::thread::spawn(move || {
+            let mut n = 0u64;
+            for _ in 0..lives {
+                let mut w = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&f)
+                    .unwrap();
+                for _ in 0..per_life {
+                    // Lines written in two parts, so the tailer sees cut lines.
+                    let s = format!("{{\"n\":{n:08}}}\n");
+                    let (a, b) = s.as_bytes().split_at(5);
+                    w.write_all(a).unwrap();
+                    w.write_all(b).unwrap();
+                    n += 1;
+                }
+            }
+            done.store(true, Ordering::SeqCst);
+        })
+    };
+    // Rotate often: every 4 KiB read.
+    let mut t = oslog::Tailer::new(f.clone(), 4096, None);
+    let mut got: Vec<u64> = Vec::new();
+    let mut idle = 0;
+    while idle < 50 {
+        let finished = done.load(Ordering::SeqCst);
+        let p = t.pass().unwrap();
+        assert_eq!(p.skipped, 0, "nothing skipped");
+        let empty = p.lines.is_empty() && !p.more;
+        for l in p.lines {
+            let s = std::str::from_utf8(&l).unwrap();
+            got.push(s[5..13].parse().unwrap());
+        }
+        if finished && empty {
+            idle += 1;
+        } else {
+            idle = 0;
+        }
+        std::thread::yield_now();
+    }
+    writer.join().unwrap();
+    let want: Vec<u64> = (0..lives * per_life).collect();
+    assert_eq!(got.len(), want.len(), "every line exactly once");
+    assert_eq!(got, want, "in order");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_unified_log_tailer_refuses_unsafe_paths() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let d = tail_dir("unsafe");
+    // A symlink is never followed.
+    let target = d.join("target.ndjson");
+    append(&target, b"x\n");
+    let link = d.join("link.ndjson");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    assert!(oslog::open_checked(&link).is_err());
+    assert!(oslog::Tailer::new(link, 1 << 20, None).pass().is_err());
+    // A directory is not a regular file.
+    let dir = d.join("dir.ndjson");
+    std::fs::create_dir(&dir).unwrap();
+    assert!(oslog::open_checked(&dir).is_err());
+    // Writable by others or by the group: refused.
+    for mode in [0o666, 0o620] {
+        let w = d.join(format!("w{mode:o}.ndjson"));
+        append(&w, b"x\n");
+        std::fs::set_permissions(&w, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert!(oslog::open_checked(&w).is_err(), "{mode:o}");
+    }
+    // Our own 0600 file is fine; a missing one is None.
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(oslog::open_checked(&target).unwrap().is_some());
+    assert!(oslog::open_checked(&d.join("absent")).unwrap().is_none());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_mac_with_no_config_keeps_the_unified_log_on() {
+    use tentacle::config::{Config, Platform};
+
+    let mac = Config::defaults_for("DV-0", Platform::Macos);
+    assert_eq!(mac.platform, Platform::Macos);
+    assert!(mac.collectors.oslog.enabled, "the Mac's own collector");
+    assert!(!mac.collectors.journal.enabled && !mac.collectors.kmsg.enabled);
+    mac.check().unwrap();
+    let linux = Config::defaults_for("DV-0", Platform::Linux);
+    assert!(!linux.collectors.oslog.enabled);
+    assert!(linux.collectors.journal.enabled);
+    // The no-config default is this system's platform.
+    let native = Config::defaults("DV-0");
+    assert_eq!(native.platform, Platform::native());
+    assert_eq!(native.collectors.oslog.enabled, cfg!(target_os = "macos"));
 }
 
 /// On a Mac: Apple's `log` accepts the fixed predicate (a syntax error

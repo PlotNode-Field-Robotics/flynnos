@@ -155,6 +155,7 @@ fn read_cursors(dir: &Path) -> (Option<String>, Option<(String, u64)>) {
 
 fn build_collectors(
     cfg: &Config,
+    state_dir: &Path,
     journal_cursor: Option<String>,
     kmsg_resume: Option<(String, u64)>,
 ) -> Vec<(Box<dyn Collector>, u32)> {
@@ -304,6 +305,7 @@ fn build_collectors(
                 c.oslog.path.clone(),
                 c.oslog.max_bytes,
                 secs(c.oslog.interval_s, 2),
+                Some(state_dir.join("oslog.cursor")),
             )),
             c.oslog.max_events_per_min,
         ));
@@ -591,7 +593,7 @@ pub fn run(opts: Options) -> Result<(), String> {
     };
     let (tx, rx) = sync_channel::<Raw>(4096);
     let queue_full = Arc::new(AtomicU64::new(0));
-    let list = build_collectors(&cfg, journal_cursor, kmsg_resume);
+    let list = build_collectors(&cfg, &state_dir, journal_cursor, kmsg_resume);
     let mut names = Vec::new();
     for (c, budget) in list {
         let name = c.name();

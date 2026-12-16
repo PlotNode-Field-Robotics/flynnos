@@ -154,10 +154,11 @@ backup_max_age_days = 7
 [collectors.oslog]
 # The macOS unified log (platform = "macos" only; off on Linux whatever
 # this says). A root launchd job runs only Apple's /usr/bin/log and
-# appends to this file; the Tentacle reads and truncates it.
+# appends to this file; the Tentacle reads it by offset.
 interval_s = 2
 path = "/var/db/tentacle/oslog.ndjson"
-# The most read in one pass; matches the launchd job's file size cap.
+# The launchd job's file size cap; the Tentacle renames the file to
+# oslog.ndjson.old once it has read half of this, never truncating it.
 max_bytes = 67108864
 
 # tentacle-act's own settings (read only by the root helper).
