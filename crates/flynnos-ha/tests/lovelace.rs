@@ -95,6 +95,11 @@ fn a_card_is_replaced_or_removed_by_path_or_title() {
     )
     .unwrap();
     assert_eq!(d.before.unwrap()["entity"], "sensor.synthetic_temp");
+    // the whole old card comes back, to put it back with add
+    assert_eq!(
+        d.old.unwrap(),
+        json!({"type": "tile", "entity": "sensor.synthetic_temp"})
+    );
     assert_eq!(b["views"][1]["sections"][0]["cards"], json!([]));
 }
 

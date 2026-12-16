@@ -20,8 +20,6 @@ const BRIEF_ROWS: usize = 20;
 const JOB_ROWS: usize = 20;
 /// How many of the caller's own jobs the brief names (FT-802).
 const MY_JOB_ROWS: usize = 6;
-/// How far back the brief names the caller's ended jobs.
-const MY_JOBS_SINCE_MS: i64 = 24 * 3600 * 1000;
 /// The longest `why`.
 const MAX_WHY: usize = 200;
 
@@ -601,7 +599,7 @@ where
         // FT-802: this caller's own jobs, so a long one is not forgotten
         if let Some(a) = &who.actor {
             let now = self.tron.reader().now_ms();
-            let mine: Vec<Value> = jobs_by(v, &a.agent, now - MY_JOBS_SINCE_MS, MY_JOB_ROWS)
+            let mine: Vec<Value> = jobs_by(v, &a.agent, now, MY_JOB_ROWS)
                 .into_iter()
                 .map(|(no, j)| {
                     json!({"job": job_id(no), "device": j.device, "state": j.state,

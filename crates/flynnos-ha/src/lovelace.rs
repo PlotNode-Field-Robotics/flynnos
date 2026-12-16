@@ -39,6 +39,8 @@ pub struct Done {
     pub path: String,
     pub before: Option<Value>,
     pub after: Option<Value>,
+    /// The whole card that was replaced or removed, to put it back.
+    pub old: Option<Value>,
     /// How many cards the list it is in held before and after.
     pub count_before: usize,
     pub count_after: usize,
@@ -311,6 +313,7 @@ pub fn apply(config: &mut Value, change: &Change) -> Result<Done, String> {
                 path: format!("{path}.cards[{n}]"),
                 before: None,
                 after: Some(short(card)),
+                old: None,
                 count_before: before,
                 count_after: before + 1,
             })
@@ -335,7 +338,8 @@ pub fn apply(config: &mut Value, change: &Change) -> Result<Done, String> {
                 ));
             }
             let at = format!("{path}.cards[{n}]");
-            let old = short(&list[n]);
+            let whole = list[n].clone();
+            let old = short(&whole);
             Ok(match change {
                 Change::Replace { card, .. } => {
                     list[n] = card.clone();
@@ -344,6 +348,7 @@ pub fn apply(config: &mut Value, change: &Change) -> Result<Done, String> {
                         path: at,
                         before: Some(old),
                         after: Some(short(card)),
+                        old: Some(whole),
                         count_before: count,
                         count_after: count,
                     }
@@ -355,6 +360,7 @@ pub fn apply(config: &mut Value, change: &Change) -> Result<Done, String> {
                         path: at,
                         before: Some(old),
                         after: None,
+                        old: Some(whole),
                         count_before: count,
                         count_after: count - 1,
                     }

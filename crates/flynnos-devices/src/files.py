@@ -10,10 +10,11 @@
 # answer for it never depends on what is there).
 #
 # Only a regular file under <home of login>/<dir> is read. The folder itself
-# and every part of the path below it are opened relative to the one before,
-# never following a link (the folder may not be a link either), so a link anywhere below the folder, `.` or `..`, a
-# FIFO, a device or a folder is refused, and so is a file with a second hard
-# link (it may be a file from elsewhere).
+# and every part of the path below it are opened relative to the one
+# before, never following a link (the folder may not be a link either), so
+# a link anywhere below the folder, `.` or `..`, a FIFO, a device or a
+# folder is refused, and so is a file with a second hard link (it may be a
+# file from elsewhere).
 import errno
 import json
 import os

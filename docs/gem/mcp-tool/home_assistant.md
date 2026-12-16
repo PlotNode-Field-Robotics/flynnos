@@ -50,7 +50,7 @@ Every change is recorded before it is sent: what, when, who and why. `record` is
 
 A view can be named by its `path` or `title` too: `views[media].cards[2]`. Cards inside a stack are `views[0].cards[1].cards[0]`. A title finds the one card with that `title` (or that `heading`) anywhere in the dashboard; when two have it, the answer lists both paths. A card is an object with a `type`. A dashboard without a views list (a strategy dashboard, or one kept in YAML) is not changed this way.
 
-The answer is short: `done` (`added`, `replaced` or `removed`), `path` with numbers only, `before` and `after` (each card's type and title), `cards_there` (how many cards that list held before and after) and `config_hash` of what was read and what was saved. Like any change it needs `why` and is recorded first.
+The answer is short: `done` (`added`, `replaced` or `removed`), `path` with numbers only, `before` and `after` (each card's type and title), `old_card` (the whole card that was replaced or removed, so `add` can put it back), `cards_there` (how many cards that list held before and after) and `config_hash` of what was read and what was saved. Like any change it needs `why` and is recorded first.
 
 ## Save an automation
 

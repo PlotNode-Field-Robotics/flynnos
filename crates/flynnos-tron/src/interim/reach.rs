@@ -325,10 +325,16 @@ pub fn job_in(v: &View, no: u64) -> Option<JobOf> {
     })
 }
 
-/// The jobs `agent` started (FT-802): every one still running at its last
-/// record, and the ones that ended and were started since `since_ms`; newest
-/// first, at most `max`.
-pub fn jobs_by(v: &View, agent: &str, since_ms: i64, max: usize) -> Vec<(u64, JobOf)> {
+/// How long a device keeps a job (its jobs folder is pruned after 14 days).
+pub const JOB_KEPT_MS: i64 = 14 * 24 * 3600 * 1000;
+/// How far back ended jobs, and jobs with no outcome at all, are named.
+pub const RECENT_MS: i64 = 24 * 3600 * 1000;
+
+/// The jobs `agent` started (FT-802), newest first, at most `max`: those
+/// still running at their last record and started within [`JOB_KEPT_MS`],
+/// and the others (ended, or with no outcome at all) started within
+/// [`RECENT_MS`], so old orphans never fill the list.
+pub fn jobs_by(v: &View, agent: &str, now_ms: i64, max: usize) -> Vec<(u64, JobOf)> {
     // newest first, so the first outcome seen for a job is its last one
     let mut last: std::collections::BTreeMap<u64, bool> = std::collections::BTreeMap::new();
     let mut nos = Vec::new();
@@ -342,8 +348,14 @@ pub fn jobs_by(v: &View, agent: &str, since_ms: i64, max: usize) -> Vec<(u64, Jo
                 last.entry(i).or_insert(running);
             }
             ("intent", _) if d.rec.action == RUN && d.meta.agent == agent => {
-                let running = last.get(no).copied().unwrap_or(true);
-                if running || d.meta.t >= since_ms {
+                // a job whose last record says running counts while the
+                // device keeps it (14 days); one with no outcome at all (an
+                // orphan) only within `since_ms`, like an ended one
+                let keep = match last.get(no) {
+                    Some(true) => d.meta.t >= now_ms - JOB_KEPT_MS,
+                    _ => d.meta.t >= now_ms - RECENT_MS,
+                };
+                if keep {
                     nos.push(*no);
                 }
             }

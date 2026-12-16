@@ -44,15 +44,17 @@ impl Carry for Fake {
 struct Rig {
     core: Core<MemStore>,
     fake: Arc<Fake>,
+    clock: Arc<ManualClock>,
 }
 
 fn rig() -> Rig {
     let zone = HomeZone::default();
+    let clock = Arc::new(ManualClock::new(1_796_472_000_000));
     let tron = Tron::boot(
         MemStore::new(),
         flynnos_mcp::default_plugins(&zone).expect("the plugins load"),
         TronConfig::default(),
-        Arc::new(ManualClock::new(1_796_472_000_000)),
+        clock.clone(),
         Arc::new(CounterRng::default()),
     )
     .unwrap();
@@ -68,7 +70,7 @@ fn rig() -> Rig {
         },
     )
     .with_reach(Some(Arc::new(reach)));
-    Rig { core, fake }
+    Rig { core, fake, clock }
 }
 
 impl Rig {
@@ -777,4 +779,15 @@ fn a_check_waits_and_the_brief_names_your_own_jobs() {
             .unwrap()
             .contains("wait_s")
     );
+    // a day on, the ended job is gone and the running one stays; after the
+    // device dropped it (14 days), that one is gone too
+    r.clock.advance(25 * 3600 * 1000);
+    let (b, _) = r.call(&common::agent("desk-a"), "brief", json!({}));
+    let mine = &b["devices"]["your_jobs"];
+    assert_eq!(mine.as_array().map(Vec::len), Some(1), "{b}");
+    assert_eq!(mine[0]["state"], "running", "{mine}");
+    assert!(mine[0]["age"].as_str().unwrap().ends_with('d'), "{mine}");
+    r.clock.advance(14 * 24 * 3600 * 1000);
+    let (b, _) = r.call(&common::agent("desk-a"), "brief", json!({}));
+    assert!(b["devices"].get("your_jobs").is_none(), "{b}");
 }

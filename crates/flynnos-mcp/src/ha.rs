@@ -384,6 +384,8 @@ where
                     "done": done.what, "path": done.path,
                     "before": done.before.map(|b| hide.json(&b)),
                     "after": done.after.map(|a| hide.json(&a)),
+                    // the whole card that was there, to put it back with add
+                    "old_card": done.old.map(|c| hide.json(&c)),
                     "cards_there": {"before": done.count_before, "after": done.count_after},
                     "config_hash": {"read": was, "saved": hash(&new)},
                     "untrusted_device_data": true}))
