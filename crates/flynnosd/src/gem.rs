@@ -132,8 +132,8 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "owner kora",
-        "owner kora [keys | accept DEVICE FP | refuse DEVICE FP | revoke DEVICE]",
-        "list Kora's Tentacle keys, accept a waiting one for a ready device record, refuse one, or revoke a device's key (local root only)",
+        "owner kora [keys | accept DEVICE FP | refuse DEVICE FP | revoke DEVICE | grants | grant accept WATCHER FP | grant refuse WATCHER FP | grant revoke WATCHER]",
+        "list Kora's Tentacle keys, accept a waiting one for a ready device record, refuse one, or revoke a device's key; list watcher grants, accept or refuse a waiting one by its whole fingerprint, or end a watcher's grant (local root only)",
     ),
     (
         "owner apply",
