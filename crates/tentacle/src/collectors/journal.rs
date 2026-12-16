@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex};
 use kora_core::{Event, Severity, Source};
 use serde_json::Value;
 
+use super::quiet::Quiet;
 use super::{Collector, Cursor, Sink, cut};
 use crate::util::now_ms;
 
@@ -152,6 +153,8 @@ pub struct Journal {
     cursor: Option<String>,
     /// True while the kernel log collector reads /dev/kmsg itself.
     kmsg_live: Arc<AtomicBool>,
+    /// Routine lines dropped before the pipeline (FT-838).
+    quiet: Quiet,
 }
 
 impl Journal {
@@ -168,7 +171,14 @@ impl Journal {
             directory,
             cursor,
             kmsg_live,
+            quiet: Quiet::default(),
         }
+    }
+
+    /// Drop the routine lines `quiet` names.
+    pub fn with_quiet(mut self, quiet: Quiet) -> Journal {
+        self.quiet = quiet;
+        self
     }
 }
 
@@ -211,6 +221,9 @@ impl Collector for Journal {
                 self.cursor = Some(c.clone());
             }
             if entry.kernel && self.kmsg_live.load(Ordering::Relaxed) {
+                continue;
+            }
+            if self.quiet.drops(&entry.event) {
                 continue;
             }
             sink.emit_raw(entry.event, entry.cursor.map(Cursor::Journal));

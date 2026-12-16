@@ -74,6 +74,12 @@ max_events_per_min = 1200
 # of this system's own journal, for example the host journal mounted into
 # an HA app. Unset: the system journal.
 # directory = "/var/log/journal"
+# Routine lines dropped before anything is sent (FT-838): the start and
+# finish lines of chatty units, and SSH, logind and D-Bus session lines.
+# Warnings, errors and failures are always kept. The defaults cover
+# systemd-timedated and friends; name this box's own timers here.
+# extra_quiet_units = ["my-every-minute-job.service"]
+# extra_quiet_lines = [{ identifier = "my-script", message = "checked * drives" }]
 
 [collectors.kmsg]
 enabled = true
@@ -106,6 +112,8 @@ devices = []
 [collectors.metrics]
 enabled = true
 interval_s = 60
+# Disk fill samples every 5 minutes (the fill warning is checked every poll).
+disk_sample_s = 300
 disk_warn_pct = 90.0
 temp_warn_c = 85.0
 

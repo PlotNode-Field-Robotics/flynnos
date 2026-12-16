@@ -176,12 +176,28 @@ fn build_collectors(
     }
     if c.journal.enabled {
         v.push((
-            Box::new(collectors::journal::Journal::new(
-                c.journal.journalctl.clone(),
-                c.journal.directory.clone(),
-                journal_cursor,
-                Arc::clone(&kmsg_live),
-            )),
+            Box::new(
+                collectors::journal::Journal::new(
+                    c.journal.journalctl.clone(),
+                    c.journal.directory.clone(),
+                    journal_cursor,
+                    Arc::clone(&kmsg_live),
+                )
+                .with_quiet(collectors::quiet::Quiet::new(
+                    c.journal
+                        .quiet_units
+                        .iter()
+                        .chain(&c.journal.extra_quiet_units)
+                        .cloned()
+                        .collect(),
+                    c.journal
+                        .quiet_lines
+                        .iter()
+                        .chain(&c.journal.extra_quiet_lines)
+                        .cloned()
+                        .collect(),
+                )),
+            ),
             c.journal.max_events_per_min,
         ));
     }
@@ -224,6 +240,7 @@ fn build_collectors(
                 cfg.proc_root.clone(),
                 cfg.sys_root.clone(),
                 secs(c.metrics.interval_s, 60),
+                Duration::from_secs(c.metrics.disk_sample_s),
                 c.metrics.disk_warn_pct,
                 c.metrics.temp_warn_c,
             ))),
@@ -386,9 +403,11 @@ fn spawn_pusher(
     std::thread::Builder::new()
         .name("tentacle-push".into())
         .spawn(move || {
+            let mut plog = push::PushLog::default();
             while !stop.load(Ordering::Relaxed) {
                 let mut events = Vec::new();
-                let step = ctx.pusher.step(&spool, now_ms(), &mut events);
+                let now = now_ms();
+                let step = ctx.pusher.step(&spool, now, &mut events);
                 for e in &events {
                     spool_event(&spool, e);
                 }
@@ -396,15 +415,25 @@ fn spawn_pusher(
                     push::Step::Idle => std::thread::sleep(Duration::from_millis(500)),
                     push::Step::Waiting => std::thread::sleep(Duration::from_millis(200)),
                     push::Step::Delivered { orders, .. } => {
+                        if let Some(line) = plog.delivered(now) {
+                            log(&line);
+                        }
                         set_push_state(&states, true, None);
                         for order in orders.iter().take(16) {
                             handle_order(&ctx, order, &spool);
                         }
                     }
                     push::Step::Retry(why) | push::Step::Dropped(why) => {
+                        if let Some(line) = plog.failed(now, &why) {
+                            log(&line);
+                        }
                         set_push_state(&states, false, Some(why));
                     }
                     push::Step::Refused(state) => {
+                        let why = format!("Kora does not take this device yet ({state})");
+                        if let Some(line) = plog.failed(now, &why) {
+                            log(&line);
+                        }
                         set_push_state(&states, false, Some(format!("Kora: {state}")));
                     }
                 }

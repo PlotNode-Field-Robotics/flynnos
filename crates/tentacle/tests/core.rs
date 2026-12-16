@@ -640,7 +640,8 @@ fn the_batch_id_survives_a_restart() {
 
 #[test]
 fn replies_403_400_429_and_413() {
-    // 403: keep everything, wait long, say so once.
+    // 403: keep everything, back off (never more than a minute, FT-839),
+    // say so once.
     let (mut p, _) = pusher(vec![
         (403, r#"{"state":"waiting"}"#, None),
         (403, r#"{"state":"waiting"}"#, None),
@@ -652,7 +653,8 @@ fn replies_403_400_429_and_413() {
         push::Step::Refused("waiting".into())
     );
     assert!(p.step(&sp, 2000, &mut ev) == push::Step::Waiting);
-    assert!(p.backoff.until_ms >= 1000 + push::REFUSED_WAIT_MS);
+    assert!(p.backoff.until_ms > 2000);
+    assert!(p.backoff.until_ms <= 1000 + push::REFUSED_MAX_WAIT_MS);
     p.backoff.until_ms = 0;
     assert!(matches!(p.step(&sp, 3000, &mut ev), push::Step::Refused(_)));
     assert_eq!(ev.len(), 1, "one self-event, not one per try");
@@ -2048,4 +2050,56 @@ fn a_mac_pipeline_stamps_os_on_every_event_and_its_plans_never_act() {
         1,
     );
     assert_eq!(events(&out)[0].field("os"), None);
+}
+
+#[test]
+fn refused_backoff_never_waits_more_than_a_minute() {
+    // FT-839: after a 403 the wait grows like any backoff but stays under
+    // a minute, so a newly accepted key sends within one.
+    let mut b = push::Backoff::new(std::time::Duration::from_secs(300));
+    let mut now = 10_000;
+    let mut last = 0;
+    for _ in 0..12 {
+        b.fail_capped(now, push::REFUSED_MAX_WAIT_MS);
+        let wait = b.until_ms - now;
+        assert!(wait > 0 && wait <= push::REFUSED_MAX_WAIT_MS, "{wait}");
+        last = wait;
+        now = b.until_ms + 999;
+    }
+    assert!(last >= 30_000, "it does grow: {last}");
+    b.ok();
+    assert!(b.ready(now));
+}
+
+#[test]
+fn push_failures_are_logged_once_then_rate_limited() {
+    let mut l = push::PushLog::default();
+    assert_eq!(l.delivered(0), None, "no line for a normal success");
+    let first = l.failed(1_000, "Kora answered HTTP 502").unwrap();
+    assert!(first.contains("HTTP 502"), "{first}");
+    // The same reason every few seconds: quiet until ten minutes passed.
+    let mut lines = 0;
+    for i in 1..300 {
+        if l.failed(1_000 + i * 2_000, "Kora answered HTTP 502")
+            .is_some()
+        {
+            lines += 1;
+        }
+    }
+    assert_eq!(lines, 0, "under ten minutes of the same failure");
+    assert!(
+        l.failed(1_000 + push::PUSH_LOG_REPEAT_MS, "Kora answered HTTP 502")
+            .is_some()
+    );
+    // A new reason is written, but not more than once a minute.
+    let t = 1_000 + push::PUSH_LOG_REPEAT_MS;
+    assert!(l.failed(t + 1_000, "connect: refused").is_none());
+    let changed = l
+        .failed(t + push::PUSH_LOG_MIN_GAP_MS, "connect: refused")
+        .unwrap();
+    assert!(changed.contains("still failing") && changed.contains("refused"));
+    let back = l.delivered(t + 120_000).unwrap();
+    assert!(back.contains("works again"), "{back}");
+    assert_eq!(l.delivered(t + 130_000), None, "only the first success");
+    assert!(l.failed(t + 140_000, "x").unwrap().contains("failed: x"));
 }

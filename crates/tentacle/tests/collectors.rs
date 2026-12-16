@@ -513,16 +513,37 @@ fn proc_and_sys_metrics() {
     assert_eq!(hw.len(), 2);
     assert!(hw.values().any(|v| (*v - 91.0).abs() < 0.01));
 
-    let m = metrics::Metrics::new(
+    let mut m = metrics::Metrics::new(
         root,
         fixture("sys"),
         std::time::Duration::from_secs(60),
+        std::time::Duration::from_secs(300),
         90.0,
         85.0,
     );
     let e = m.system_sample("DV-0", 1);
     assert_eq!(e.fields.get("sample").map(String::as_str), Some("metrics"));
     assert_eq!(e.fields.get("mem_used_pct").map(String::as_str), Some("75"));
+
+    // Disk samples every 5 minutes, not every poll (FT-838). The fixture's
+    // "/" is statted on the machine running the test, so it always exists.
+    use tentacle::collectors::Poll;
+    let disk_samples = |m: &mut metrics::Metrics, t: i64| {
+        let mut out = Vec::new();
+        m.poll("DV-0", t, &mut out).unwrap();
+        assert!(
+            out.iter()
+                .any(|e| e.fields.get("sample").map(String::as_str) == Some("metrics")),
+            "the system sample goes out on every poll"
+        );
+        out.iter()
+            .filter(|e| e.fields.get("sample").map(String::as_str) == Some("disk"))
+            .count()
+    };
+    assert_eq!(disk_samples(&mut m, 1_000), 1, "the first poll samples");
+    assert_eq!(disk_samples(&mut m, 61_000), 0);
+    assert_eq!(disk_samples(&mut m, 241_000), 0);
+    assert_eq!(disk_samples(&mut m, 301_000), 1, "five minutes later");
 }
 
 #[test]
@@ -550,6 +571,31 @@ fn network_route_and_chrony() {
     let chrony = "A1B2C3D4,203.0.113.7,3,1800000000.0,0.001234567,-0.000001,0.000010,1.0,0.0,0.0,0.1,0.01,0.001,1.0,Normal\n";
     let off = network::parse_chrony(chrony).unwrap();
     assert!((off - 0.001_234_567).abs() < 1e-9, "{off}");
+}
+
+#[test]
+fn clock_sync_needs_no_timedatectl_when_the_kernel_or_timesyncd_answers() {
+    let dir = std::env::temp_dir().join(format!("tentacle-timesync-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let flag = dir.join("synchronized");
+    let _ = std::fs::remove_file(&flag);
+    let mut n = network::Network::new(
+        fixture("proc"),
+        std::time::Duration::from_secs(120),
+        vec![],
+        vec![],
+        1000,
+    )
+    .with_timesync_flag(flag.clone());
+    assert_eq!(
+        n.clock_synced(1, Some(false)),
+        Some(false),
+        "the kernel wins"
+    );
+    assert_eq!(n.clock_synced(1, Some(true)), Some(true));
+    std::fs::write(&flag, b"").unwrap();
+    assert_eq!(n.clock_synced(1, None), Some(true), "timesyncd's flag file");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

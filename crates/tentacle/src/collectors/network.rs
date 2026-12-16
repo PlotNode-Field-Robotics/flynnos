@@ -1,6 +1,11 @@
 //! Network: is the default gateway answering, does DNS resolve, and is the
-//! clock in sync (chrony's offset, or timedatectl's "synchronized" when
-//! chrony is absent).
+//! clock in sync (chrony's offset; when chrony is absent, the kernel's own
+//! sync flag through a read-only `adjtimex`, then systemd-timesyncd's
+//! flag file, and only then `timedatectl`, at most every 30 minutes).
+//!
+//! `timedatectl` asks systemd-timedated over D-Bus, which starts the
+//! service for each call and stops it again seconds later: five journal
+//! lines a poll on every box (FT-838). So it is the last resort.
 //!
 //! The gateway is probed with a TCP connect to a few ports: an answer of
 //! any kind, a refusal included, means it is up. No raw sockets, so no
@@ -63,7 +68,15 @@ pub struct Network {
     gw_edge: Edge,
     dns_edges: Vec<Edge>,
     clock_edge: Edge,
+    timesync_flag: PathBuf,
+    timedatectl: Option<(i64, Option<bool>)>,
 }
+
+/// systemd-timesyncd touches this file once the clock is synchronized.
+pub const TIMESYNC_FLAG: &str = "/run/systemd/timesync/synchronized";
+
+/// `timedatectl` (which starts systemd-timedated) at most this often.
+pub const TIMEDATECTL_EVERY_MS: i64 = 30 * 60 * 1000;
 
 impl Network {
     /// A poller.
@@ -84,7 +97,50 @@ impl Network {
             gw_edge: Edge::default(),
             dns_edges: vec![Edge::default(); n],
             clock_edge: Edge::default(),
+            timesync_flag: PathBuf::from(TIMESYNC_FLAG),
+            timedatectl: None,
         }
+    }
+
+    /// Use another timesyncd flag file (tests).
+    pub fn with_timesync_flag(mut self, path: PathBuf) -> Network {
+        self.timesync_flag = path;
+        self
+    }
+
+    /// Is the clock synchronized? The kernel's flag, else timesyncd's flag
+    /// file, else `timedatectl` (cached for [`TIMEDATECTL_EVERY_MS`]).
+    /// None when nothing could say.
+    pub fn clock_synced(&mut self, now_ms: i64, kernel: Option<bool>) -> Option<bool> {
+        if let Some(k) = kernel {
+            return Some(k);
+        }
+        if self.timesync_flag.exists() {
+            return Some(true);
+        }
+        if let Some((at, v)) = self.timedatectl
+            && now_ms >= at
+            && now_ms - at < TIMEDATECTL_EVERY_MS
+        {
+            return v;
+        }
+        let v = run_cmd(
+            &[
+                "timedatectl".into(),
+                "show".into(),
+                "--property=NTPSynchronized".into(),
+                "--value".into(),
+            ],
+            Duration::from_secs(10),
+        )
+        .ok()
+        .and_then(|o| match String::from_utf8_lossy(&o.stdout).trim() {
+            "yes" => Some(true),
+            "no" => Some(false),
+            _ => None,
+        });
+        self.timedatectl = Some((now_ms, v));
+        v
     }
 }
 
@@ -202,20 +258,9 @@ impl Poll for Network {
                 }
             }
             None => {
-                let synced = run_cmd(
-                    &[
-                        "timedatectl".into(),
-                        "show".into(),
-                        "--property=NTPSynchronized".into(),
-                        "--value".into(),
-                    ],
-                    t,
-                )
-                .ok()
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
-                if let Some(s) = synced.filter(|s| s == "yes" || s == "no") {
-                    sample = sample.with_field("ntp_synced", (s == "yes").to_string());
-                    if s == "no" {
+                if let Some(synced) = self.clock_synced(now_ms, crate::sys::kernel_clock_synced()) {
+                    sample = sample.with_field("ntp_synced", synced.to_string());
+                    if !synced {
                         if self.clock_edge.bad(now_ms, REMIND_MS) {
                             out.push(Event::new(
                                 device,

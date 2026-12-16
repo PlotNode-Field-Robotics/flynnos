@@ -1,4 +1,5 @@
-//! The only `unsafe` in the Tentacle: `statvfs` for disk fill and the
+//! The only `unsafe` in the Tentacle: `statvfs` for disk fill, `adjtimex`
+//! (read only) for clock sync, and the
 //! kernel's uevent netlink socket for udev. Each call is a plain libc
 //! binding with its buffers owned here.
 
@@ -159,4 +160,26 @@ impl Uevents {
 pub fn euid() -> u32 {
     // SAFETY: geteuid(2) takes no arguments and always succeeds.
     unsafe { libc::geteuid() }
+}
+
+/// Is the kernel clock synchronized (`adjtimex(2)` read only, `modes` 0:
+/// no `STA_UNSYNC`)? The same answer `timedatectl`'s NTPSynchronized gives,
+/// without a D-Bus call that starts systemd-timedated (FT-838). None when
+/// the call is refused (a seccomp clock filter) or off Linux.
+#[cfg(target_os = "linux")]
+pub fn kernel_clock_synced() -> Option<bool> {
+    // SAFETY: `tx` is a plain C struct the kernel fills in; zeroed is valid
+    // for it, and modes = 0 asks only to read, never to change the clock.
+    let mut tx: libc::timex = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::adjtimex(&raw mut tx) };
+    if rc < 0 {
+        return None;
+    }
+    Some(rc != libc::TIME_ERROR && tx.status & libc::STA_UNSYNC == 0)
+}
+
+/// Not available off Linux.
+#[cfg(not(target_os = "linux"))]
+pub fn kernel_clock_synced() -> Option<bool> {
+    None
 }

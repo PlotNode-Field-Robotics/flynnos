@@ -305,6 +305,17 @@ collector_cfg!(
         /// --directory`) instead of the local system journal: the host
         /// journal mounted into an HA app (`/var/log/journal`). Absolute.
         directory: Option<PathBuf> = None,
+        /// Units (globs) whose routine start and finish lines from systemd
+        /// are dropped (`collectors::quiet`). Warnings, errors and
+        /// failures are always kept. Set to `[]` to keep them all.
+        quiet_units: Vec<String> = crate::collectors::quiet::default_units(),
+        /// More units for this device, added to `quiet_units`.
+        extra_quiet_units: Vec<String> = Vec::new(),
+        /// Routine session lines dropped: `{ identifier, message }` globs.
+        quiet_lines: Vec<crate::collectors::quiet::QuietLine> =
+            crate::collectors::quiet::default_lines(),
+        /// More lines for this device, added to `quiet_lines`.
+        extra_quiet_lines: Vec<crate::collectors::quiet::QuietLine> = Vec::new(),
     }
 );
 collector_cfg!(
@@ -355,6 +366,10 @@ collector_cfg!(
 collector_cfg!(
     /// /proc and /sys: PSI, memory, load, disk fill, hwmon temperatures.
     MetricsCfg (on: true) {
+        /// Seconds between disk fill samples (FT-838: every disk every
+        /// minute was most of a busy box's events). The fill warning is
+        /// still checked on every poll.
+        disk_sample_s: u64 = 300,
         /// Disk fill that is reported as a warning, percent.
         disk_warn_pct: f64 = 90.0,
         /// Temperature that is reported as a warning, Celsius.
