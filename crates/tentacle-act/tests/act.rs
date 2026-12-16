@@ -9,7 +9,6 @@ use kora_core::wire::{Mode, ORDER_V};
 use kora_core::{Order, Step};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use tentacle_act::allow::{self, Action};
-use tentacle_act::verify::Payload;
 use tentacle_act::{
     ActConfig, ActResult, Ctx, ExecOutcome, NonceStore, Runner, config, handle, hex,
 };
@@ -71,7 +70,7 @@ fn order(actions: Vec<Step>) -> Order {
 
 fn sign(mut o: Order, key: &Ed25519KeyPair) -> Order {
     o.signature = Vec::new();
-    let payload = Payload::bytes(o.signed_payload()).unwrap();
+    let payload = o.signed_payload().unwrap();
     o.signature = key.sign(&payload).as_ref().to_vec();
     o
 }

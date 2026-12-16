@@ -34,7 +34,6 @@ use kora_core::{DependencyMap, Drain, Event, PlanContext, Planner, Scrubber, Sou
 use serde::{Deserialize, Serialize};
 
 use crate::config::RunMode;
-use crate::util::Fallible;
 
 /// What comes out of the pipeline. Short-lived (handed straight to the
 /// spool), so the size difference between the variants does not matter.
@@ -245,7 +244,7 @@ impl Pipeline {
         Ok(PipelineState {
             v: STATE_V,
             started_ms: self.started_ms,
-            drain: self.drain.to_json().value()?,
+            drain: self.drain.to_json().map_err(|e| e.to_string())?,
             rarity: self.rarity.clone(),
             planner: self.planner.state().clone(),
         })

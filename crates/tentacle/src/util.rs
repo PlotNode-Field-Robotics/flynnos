@@ -64,37 +64,6 @@ pub fn unhex(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-/// kora-core's `Drain::to_json` and `Order::signed_payload` return plain
-/// values today and `Result`s in the hardened version; this reads either.
-pub trait Fallible<T> {
-    /// The value, or why there is none.
-    fn value(self) -> Result<T, String>;
-}
-
-impl Fallible<String> for String {
-    fn value(self) -> Result<String, String> {
-        Ok(self)
-    }
-}
-
-impl<E: std::fmt::Display> Fallible<String> for Result<String, E> {
-    fn value(self) -> Result<String, String> {
-        self.map_err(|e| e.to_string())
-    }
-}
-
-impl Fallible<Vec<u8>> for Vec<u8> {
-    fn value(self) -> Result<Vec<u8>, String> {
-        Ok(self)
-    }
-}
-
-impl<E: std::fmt::Display> Fallible<Vec<u8>> for Result<Vec<u8>, E> {
-    fn value(self) -> Result<Vec<u8>, String> {
-        self.map_err(|e| e.to_string())
-    }
-}
-
 /// What a program gave.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CmdOutput {

@@ -417,7 +417,60 @@ fn keys_of(v: &serde_json::Value) -> Vec<String> {
     k
 }
 
-/// The body matches Kora's `kora::batch::Batch` (PR #593) field for field.
+/// What this crate sends is what Kora's real ingest types accept: the
+/// constants agree, the body parses as `kora::batch::Batch` (which refuses
+/// unknown fields), passes Kora's shape check, and the signature checks with
+/// Kora's own verifier.
+#[test]
+fn batches_pass_koras_real_ingest_checks() {
+    assert_eq!(push::BATCH_DOMAIN, kora::batch::BATCH_DOMAIN);
+    assert_eq!(push::BATCH_V, kora::batch::BATCH_V);
+    assert_eq!(push::MAX_BODY, kora::batch::MAX_BODY);
+    assert_eq!(push::MAX_EVENTS, kora::batch::MAX_EVENTS);
+    assert_eq!(push::MAX_HEARTBEATS, kora::batch::MAX_HEARTBEATS);
+    assert_eq!(push::MAX_WOULD_HAVES, kora::batch::MAX_WOULD_HAVES);
+
+    let (mut p, sent) = pusher(vec![(
+        200,
+        r#"{"accepted":3,"plans":[],"mode":"warn"}"#,
+        None,
+    )]);
+    p.heartbeat(kora_core::Heartbeat {
+        v: kora_core::wire::HEARTBEAT_V,
+        device: "DV-13".into(),
+        time_ms: 1000,
+        seq: 1,
+        tentacle_version: tentacle::VERSION.into(),
+        interval_ms: 60_000,
+        uptime_s: 5,
+        spool_depth: 0,
+        spool_dropped: 0,
+        collectors: Default::default(),
+    });
+    let sp = spool_with(2);
+    let mut ev = Vec::new();
+    let now = 1_800_000_000_000;
+    assert!(matches!(
+        p.step(&sp, now, &mut ev),
+        push::Step::Delivered { .. }
+    ));
+    let sent = sent.lock().unwrap();
+    let (_, body, headers) = &sent[0];
+    let b: kora::batch::Batch = serde_json::from_slice(body).unwrap();
+    b.check(now).unwrap();
+    assert_eq!(b.events.len(), 2);
+    assert_eq!(b.would_haves.len(), 1);
+    assert_eq!(b.heartbeats.len(), 1);
+    assert!(kora::batch::valid_batch_id(&b.batch_id));
+    let key = kora::batch::parse_key(&headers[0].1).unwrap();
+    let sig = kora::batch::unhex(&headers[1].1).unwrap();
+    assert!(kora::batch::verify(&key, body, &sig));
+    // Kora's own batch serialises as ours parses.
+    let back: push::Batch = serde_json::from_value(serde_json::to_value(&b).unwrap()).unwrap();
+    assert_eq!(back.batch_id, b.batch_id);
+}
+
+/// The body matches Kora's shape field for field (a copy of Kora's JSON).
 #[test]
 fn batches_match_koras_ingest_shape() {
     let kora: serde_json::Value =

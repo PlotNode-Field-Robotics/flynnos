@@ -19,27 +19,10 @@ pub fn verify_order(order: &Order, kora_public_key: &[u8; 32]) -> Result<(), Str
     if order.signature.len() != SIGNATURE_LEN {
         return Err("signature has the wrong length".into());
     }
-    let payload = Payload::bytes(order.signed_payload())?;
+    let payload = order
+        .signed_payload()
+        .map_err(|e| format!("cannot build the signed payload: {e}"))?;
     verify_bytes(&payload, &order.signature, kora_public_key)
-}
-
-/// `Order::signed_payload` returns the bytes, or (in the hardened
-/// kora-core) a `Result` of them; this reads either.
-pub trait Payload {
-    /// The bytes, or why there are none.
-    fn bytes(self) -> Result<Vec<u8>, String>;
-}
-
-impl Payload for Vec<u8> {
-    fn bytes(self) -> Result<Vec<u8>, String> {
-        Ok(self)
-    }
-}
-
-impl<E: std::fmt::Display> Payload for Result<Vec<u8>, E> {
-    fn bytes(self) -> Result<Vec<u8>, String> {
-        self.map_err(|e| format!("cannot build the signed payload: {e}"))
-    }
 }
 
 /// Check an ed25519 signature over any bytes.
