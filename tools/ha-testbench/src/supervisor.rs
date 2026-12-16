@@ -135,7 +135,8 @@ fn now_ms() -> i64 {
 
 fn handle(mut s: TcpStream, token: &str, options: &str, log: &Mutex<std::fs::File>) {
     let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
-    let Some(req) = kora::http::read_request(&mut s, 0) else {
+    // bashio sends a small body even on a GET (`-d`), so allow one.
+    let Some(req) = kora::http::read_request(&mut s, 64 * 1024) else {
         if let Ok(mut f) = log.lock() {
             let _ = writeln!(
                 f,
