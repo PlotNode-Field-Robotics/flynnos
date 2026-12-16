@@ -30,6 +30,8 @@ pub const EVIDENCE_LINES: usize = 12;
 /// The message of a silence event. Stable, so the fingerprint (and the
 /// planner's cooldown key) is the same every time a device goes quiet.
 pub const SILENCE_MESSAGE: &str = "heartbeat missing: the Tentacle stopped sending heartbeats";
+/// The device name on Kora's own incidents ([`Engine::open_self`]).
+pub const SELF_DEVICE: &str = "kora";
 /// The playbook a silence event plans with.
 pub const SILENCE_PLAYBOOK: &str = "heartbeat_missing";
 
@@ -78,6 +80,8 @@ pub struct Engine {
     would_haves: VecDeque<StoredWouldHave>,
     marks: BTreeMap<String, Mark>,
     dirty: BTreeSet<String>,
+    /// Would-haves not written to disk (file at its cap, or an error).
+    pub unwritten_would_haves: u64,
 }
 
 fn sev_urgency(s: Severity) -> Urgency {
@@ -160,6 +164,7 @@ impl Engine {
             would_haves,
             marks,
             dirty: BTreeSet::new(),
+            unwritten_would_haves: 0,
         }
     }
 
@@ -203,9 +208,10 @@ impl Engine {
     }
 
     fn keep_would_have(&mut self, w: StoredWouldHave) {
-        if let Err(e) = self.store.append_would_have(&w) {
-            // the in-memory copy still serves; the log has the reason
-            let _ = e;
+        // past the file's cap, or on a write error, the in-memory copy
+        // still serves; the count shows in the health view
+        if !matches!(self.store.append_would_have(&w), Ok(true)) {
+            self.unwritten_would_haves = self.unwritten_would_haves.saturating_add(1);
         }
         self.would_haves.push_back(w);
         while self.would_haves.len() > RECENT_WOULD_HAVES {
@@ -442,7 +448,7 @@ impl Engine {
         }) {
             return None;
         }
-        let quiet_s = ((now_ms - last_ms).max(0) / 1000).to_string();
+        let quiet_s = (now_ms.saturating_sub(last_ms).max(0) / 1000).to_string();
         let e = Event::new(
             device,
             Source::App,
@@ -460,7 +466,7 @@ impl Engine {
         let id = hash::id("sinc-", &[device, &now_ms.to_string()]);
         let title = format!(
             "{device}: Tentacle silent, no heartbeat for {}m",
-            (now_ms - last_ms).max(0) / 60_000
+            now_ms.saturating_sub(last_ms).max(0) / 60_000
         );
         let mut rec = IncidentRecord {
             id: id.clone(),
@@ -508,6 +514,51 @@ impl Engine {
         Some(id)
     }
 
+    /// Kora's own trouble (for example the raw store over its daily cap):
+    /// one incident under the fingerprint `kora:<what>`, opened unless one
+    /// is open already. It is critical (so it gets a ticket) and not urgent
+    /// (no phone alert), and closes once quiet for a window like any events
+    /// incident. Returns the id when one was opened now.
+    pub fn open_self(&mut self, what: &str, title: &str, now_ms: i64) -> Option<String> {
+        let fingerprint = format!("kora:{what}");
+        if self
+            .incidents
+            .values()
+            .any(|r| r.fingerprint == fingerprint && r.is_open())
+        {
+            return None;
+        }
+        let id = hash::id("kinc-", &[&fingerprint, &now_ms.to_string()]);
+        let rec = IncidentRecord {
+            id: id.clone(),
+            fingerprint: fingerprint.clone(),
+            kind: IncidentKind::Events,
+            devices: vec![SELF_DEVICE.to_string()],
+            title: title.to_string(),
+            urgency: Urgency::High,
+            severity: Severity::Critical,
+            opened_ms: now_ms,
+            last_ms: now_ms,
+            closed_ms: None,
+            count: 1,
+            cause: Cause {
+                fingerprint,
+                node: None,
+                message: title.to_string(),
+                suspect: Some("Kora on ARCADE".into()),
+            },
+            events: Vec::new(),
+            playbooks: Vec::new(),
+            would_haves: Vec::new(),
+            cross: None,
+            ticket: None,
+            alerted_ms: None,
+        };
+        self.incidents.insert(id.clone(), rec);
+        self.dirty.insert(id.clone());
+        Some(id)
+    }
+
     /// The device sent a heartbeat again: close its silence incident.
     pub fn close_silence(&mut self, device: &str, now_ms: i64) -> Option<String> {
         let id = self
@@ -545,12 +596,18 @@ impl Engine {
         }
         let window = self.cfg.window_ms;
         for r in self.incidents.values_mut() {
-            if r.kind == IncidentKind::Cross && r.is_open() && now_ms - r.last_ms > window {
+            if r.kind == IncidentKind::Cross
+                && r.is_open()
+                && now_ms.saturating_sub(r.last_ms) > window
+            {
                 r.closed_ms = Some(now_ms);
                 closed.push(r.id.clone());
             }
             // an events incident no grouper holds (after a restart) closes too
-            if r.kind == IncidentKind::Events && r.is_open() && now_ms - r.last_ms > window {
+            if r.kind == IncidentKind::Events
+                && r.is_open()
+                && now_ms.saturating_sub(r.last_ms) > window
+            {
                 r.closed_ms = Some(now_ms);
                 closed.push(r.id.clone());
             }

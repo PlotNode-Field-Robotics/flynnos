@@ -28,7 +28,9 @@
 //! an action (kora-core's planner only uses playbooks' fixed lists), and no
 //! code path here runs anything on a device.
 
-#![forbid(unsafe_code)]
+// One unsafe call only: `libc::geteuid` in `files::effective_uid` (the
+// owner check on Kora's key and the lab token file; std has no binding).
+#![deny(unsafe_code)]
 
 pub mod batch;
 pub mod config;
@@ -140,6 +142,11 @@ pub struct HbState {
 pub struct TicketRef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    /// When an incident of this fingerprint last changed (0: before this
+    /// was kept). Kept for pruning: a fingerprint whose incidents closed
+    /// more than [`OUTPUT_KEEP_DAYS`] ago is forgotten.
+    #[serde(default)]
+    pub last_ms: i64,
     /// Incident id to its event count (the newest 200 incidents).
     #[serde(default)]
     pub incidents: BTreeMap<String, u64>,
@@ -161,13 +168,55 @@ struct Saved {
     tickets: BTreeMap<String, TicketRef>,
     #[serde(default)]
     lab_seen: BTreeSet<u64>,
+    #[serde(default)]
+    rate: BTreeMap<String, RateWin>,
+    #[serde(default)]
+    ticket_hour: TicketHour,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rollup_id: Option<String>,
+    #[serde(default)]
+    raw_dropped: DayCount,
+    #[serde(default)]
+    raw_cap_day: Option<i64>,
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+/// One device's rate window. Kept across a restart, so a device that was
+/// rate-limited before it starts limited.
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
 struct RateWin {
     minute: i64,
     batches: u32,
     events: u32,
+    /// Answered 429 in this window.
+    #[serde(default)]
+    limited: bool,
+}
+
+/// New tickets this hour, and the incident kinds rolled up past the cap.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+struct TicketHour {
+    /// Hours since 1970 (UTC).
+    hour: i64,
+    created: u32,
+    /// Fingerprint to ticket subject, for the rollup ticket (at most
+    /// [`ROLLUP_LISTED`]).
+    rolled: BTreeMap<String, String>,
+    /// Rolled up past the listed ones.
+    #[serde(default)]
+    extra: u64,
+}
+
+impl TicketHour {
+    fn rolled_total(&self) -> u64 {
+        (self.rolled.len() as u64).saturating_add(self.extra)
+    }
+}
+
+/// A count for one UTC day.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DayCount {
+    pub day: i64,
+    pub n: u64,
 }
 
 struct Inner {
@@ -186,6 +235,14 @@ struct Inner {
     lab_results: Vec<lab::LabResult>,
     /// device to (UTC day, events that day), for the health view.
     events_today: BTreeMap<String, (i64, u64)>,
+    ticket_hour: TicketHour,
+    rollup_id: Option<String>,
+    /// The rollup ticket needs writing (its count changed, or a write failed).
+    rollup_dirty: bool,
+    /// Raw events dropped today over the daily cap.
+    raw_dropped: DayCount,
+    /// The day the over-cap incident was last raised.
+    raw_cap_day: Option<i64>,
 }
 
 /// Kora.
@@ -197,6 +254,9 @@ pub struct Kora {
     log: Log,
     day: DayFn,
     directory: Arc<dyn DeviceDirectory>,
+    /// Lab chunks replayed (each under one hold of the lock), for tests and
+    /// the health view.
+    lab_chunks: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for Kora {
@@ -214,6 +274,25 @@ const TICKET_INCIDENTS: usize = 200;
 /// The default heartbeat interval for an enrolled device that has never
 /// sent one.
 const DEFAULT_INTERVAL_MS: i64 = 60_000;
+/// Milliseconds in an hour.
+const HOUR_MS: i64 = 3_600_000;
+/// The fingerprint the rollup ticket is kept under.
+pub const ROLLUP_FINGERPRINT: &str = "kora:rollup";
+/// Incident kinds listed by name on the rollup ticket; more are counted.
+pub const ROLLUP_LISTED: usize = 200;
+/// Days the alert times and ticket links of a fingerprint are kept after
+/// its last incident closed.
+pub const OUTPUT_KEEP_DAYS: i64 = 30;
+/// What Kora's own over-the-cap incident is called (`kora:raw_cap`).
+pub const RAW_CAP_WHAT: &str = "raw_cap";
+
+/// The one answer to a signed post Kora will not take: an unknown device,
+/// a waiting, refused or replaced key, a key for another device, and
+/// (before the key is known to be enrolled) a bad shape all look the same,
+/// so a stranger learns nothing about which device ids or keys exist.
+pub fn forbidden() -> Reply {
+    Reply::new(403, json!({"error": "forbidden"}))
+}
 
 fn lock(m: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -268,11 +347,12 @@ impl Kora {
         files::ensure_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let key = orders::KoraKey::load_or_create(dir)?;
         let enrol = Enrolments::load(dir)?;
-        let window_ms = i64::from(cfg.incident_window_min) * 60_000;
+        let window_ms = i64::from(cfg.incident_window_min).saturating_mul(60_000);
+        let raw_cap = u64::from(cfg.raw_mb_per_day) << 20;
         let cross = cfg.cross_min_devices as usize;
         let planner = || Planner::starter().map_err(|e| format!("kora playbooks: {e}"));
-        let real_store = Store::open(&dir.join(REAL))?;
-        let lab_store = Store::open(&dir.join(LAB))?;
+        let real_store = Store::open(&dir.join(REAL))?.with_raw_cap(raw_cap);
+        let lab_store = Store::open(&dir.join(LAB))?.with_raw_cap(raw_cap);
         let seen_batches = real_store.load_batch_ids(now_ms, BATCH_ID_DAYS);
         let mut real = Engine::open(
             EngineCfg {
@@ -308,6 +388,28 @@ impl Kora {
             h.last_ms = h.last_ms.max(now_ms);
         }
         let lab_results = lab::load_results(&dir.join(LAB));
+        // a device rate-limited just before the restart starts limited for
+        // the rest of this minute; any other window of this minute carries on
+        let now_min = now_ms.div_euclid(60_000);
+        let rate: BTreeMap<String, RateWin> = saved
+            .rate
+            .into_iter()
+            .filter_map(|(d, w)| {
+                if w.limited && w.minute >= now_min.saturating_sub(1) {
+                    Some((
+                        d,
+                        RateWin {
+                            minute: now_min,
+                            batches: cfg.batches_per_min,
+                            events: cfg.events_per_min,
+                            limited: true,
+                        },
+                    ))
+                } else {
+                    (w.minute == now_min).then_some((d, w))
+                }
+            })
+            .collect();
         let kora = Kora {
             cfg,
             dir: dir.to_path_buf(),
@@ -321,7 +423,7 @@ impl Kora {
                 lab,
                 hb,
                 seen_batches,
-                rate: BTreeMap::new(),
+                rate,
                 pending_alerts: 0,
                 alert_last: saved.alert_last,
                 tickets: saved.tickets,
@@ -330,7 +432,13 @@ impl Kora {
                 lab_seen: saved.lab_seen,
                 lab_results,
                 events_today: BTreeMap::new(),
+                ticket_hour: saved.ticket_hour,
+                rollup_id: saved.rollup_id,
+                rollup_dirty: false,
+                raw_dropped: saved.raw_dropped,
+                raw_cap_day: saved.raw_cap_day,
             }),
+            lab_chunks: std::sync::atomic::AtomicU64::new(0),
         };
         Ok(kora)
     }
@@ -359,6 +467,11 @@ impl Kora {
             alert_last: g.alert_last.clone(),
             tickets: g.tickets.clone(),
             lab_seen: g.lab_seen.clone(),
+            rate: g.rate.clone(),
+            ticket_hour: g.ticket_hour.clone(),
+            rollup_id: g.rollup_id.clone(),
+            raw_dropped: g.raw_dropped,
+            raw_cap_day: g.raw_cap_day,
         };
         if let Ok(bytes) = serde_json::to_vec(&saved)
             && let Err(e) = files::write_atomic(&self.dir.join("kora.json"), &bytes)
@@ -371,8 +484,13 @@ impl Kora {
     /// and `sig_hex` are the `Kora-Key` and `Kora-Signature` headers.
     ///
     /// A post without a valid signature gets a bare 404, so a stranger
-    /// learns nothing. A signed post from a key that is not enrolled is
-    /// recorded as waiting and refused (403).
+    /// learns nothing. A signed post that Kora will not take gets the one
+    /// generic 403 ([`forbidden`]) whatever the reason: unknown or not
+    /// ready device, a waiting, refused or replaced key, a key enrolled for
+    /// another device, or a bad shape from a key not enrolled. A new key is
+    /// recorded as waiting (within the waiting path's limits, see
+    /// [`enrol::Enrolments::standing`]). Only an enrolled key hears 400 for
+    /// a bad shape.
     pub fn ingest(&self, key_hex: &str, sig_hex: &str, body: &[u8], now_ms: i64) -> Reply {
         if body.len() > batch::MAX_BODY {
             return Reply::new(413, json!({"error": "too_large"}));
@@ -387,46 +505,43 @@ impl Kora {
         let b: batch::Batch = match serde_json::from_slice(body) {
             Ok(b) => b,
             Err(_) => {
-                return Reply::new(
-                    400,
-                    json!({"error": "bad_batch", "message": "the body is not a kora-batch/1 document"}),
-                );
+                if lock(&self.inner).enrol.key_enrolled_anywhere(&key) {
+                    return Reply::new(
+                        400,
+                        json!({"error": "bad_batch", "message": "the body is not a kora-batch/1 document"}),
+                    );
+                }
+                return forbidden();
             }
         };
         if let Err(m) = b.check(now_ms) {
-            return Reply::new(400, json!({"error": "bad_batch", "message": m}));
-        }
-        match self.directory.device(&b.device) {
-            Some(d) if d.ready => {}
-            _ => {
-                return Reply::new(
-                    403,
-                    json!({"error": "unknown_device", "message": "no ready FlynnOS device record has that id"}),
-                );
+            if lock(&self.inner).enrol.is_enrolled(&b.device, &key) {
+                return Reply::new(400, json!({"error": "bad_batch", "message": m}));
             }
+            return forbidden();
+        }
+        if !self.directory.device(&b.device).is_some_and(|d| d.ready) {
+            return forbidden();
         }
         let mut g = lock(&self.inner);
-        match g.enrol.standing(&b.device, &key, now_ms) {
+        let seen = g.enrol.standing(&b.device, &key, now_ms);
+        match seen.standing {
             Standing::Enrolled => {}
             Standing::Waiting => {
                 drop(g);
-                self.log(
-                    Level::Info,
-                    &format!(
-                        "kora: a Tentacle key for {} is waiting for Flynn (fingerprint {})",
-                        b.device,
-                        batch::key_fingerprint(&key)
-                    ),
-                );
-                return Reply::new(
-                    403,
-                    json!({"state": "waiting", "fingerprint": batch::key_fingerprint(&key),
-                           "message": "this Tentacle key waits for Flynn's accept"}),
-                );
+                if seen.noteworthy {
+                    self.log(
+                        Level::Info,
+                        &format!(
+                            "kora: a Tentacle key for {} is waiting for Flynn (fingerprint {})",
+                            b.device,
+                            batch::key_fingerprint(&key)
+                        ),
+                    );
+                }
+                return forbidden();
             }
-            Standing::Refused => {
-                return Reply::new(403, json!({"state": "refused"}));
-            }
+            Standing::Refused => return forbidden(),
         }
         let seen_key = format!("{}/{}", b.device, b.batch_id);
         if g.seen_batches.contains(&seen_key) {
@@ -441,17 +556,22 @@ impl Kora {
                 ..RateWin::default()
             };
         }
-        let n_events = b.events.len() as u32;
-        if w.batches + 1 > self.cfg.batches_per_min
+        let n_events = u32::try_from(b.events.len()).unwrap_or(u32::MAX);
+        if w.batches.saturating_add(1) > self.cfg.batches_per_min
             || w.events.saturating_add(n_events) > self.cfg.events_per_min
         {
             let wait = 60 - (now_ms.rem_euclid(60_000) / 1000);
+            if !w.limited {
+                // kept across a restart: saved once per window, when it starts
+                w.limited = true;
+                self.save(&g);
+            }
             return Reply::new(
                 429,
                 json!({"error": "rate_limited", "retry_after_s": wait.max(1)}),
             );
         }
-        w.batches += 1;
+        w.batches = w.batches.saturating_add(1);
         w.events = w.events.saturating_add(n_events);
 
         // store the raw lines first: the event store is the record
@@ -470,11 +590,18 @@ impl Kora {
                 e: e.clone(),
             });
         }
-        if let Err(e) = g.real.store.append_raw(now_ms, &raw) {
-            drop(g);
-            self.log(Level::Error, &e);
-            return Reply::new(503, json!({"error": "store_unavailable"}));
-        }
+        let raw_dropped = match g.real.store.append_raw(now_ms, &raw) {
+            Ok(store::Appended::Written) => 0,
+            Ok(store::Appended::OverCap(n)) => {
+                self.raw_over_cap(&mut g, n, now_ms);
+                n
+            }
+            Err(e) => {
+                drop(g);
+                self.log(Level::Error, &e);
+                return Reply::new(503, json!({"error": "store_unavailable"}));
+            }
+        };
         let _ = g.real.store.record_batch(now_ms, &seen_key);
         if g.seen_batches.len() >= MAX_SEEN_BATCHES {
             g.seen_batches.clear();
@@ -486,7 +613,8 @@ impl Kora {
         if t.0 != day {
             *t = (day, 0);
         }
-        t.1 += b.events.iter().map(|e| e.count).sum::<u64>();
+        t.1 =
+            t.1.saturating_add(b.events.iter().fold(0u64, |a, e| a.saturating_add(e.count)));
 
         for h in &b.heartbeats {
             let failing = h
@@ -543,9 +671,36 @@ impl Kora {
                 "accepted": {"events": b.events.len(), "heartbeats": b.heartbeats.len(),
                              "would_haves": b.would_haves.len()},
                 "plans": plans,
+                "raw_dropped": raw_dropped,
                 "mode": "warn",
             }),
         )
+    }
+
+    /// The raw day file is at its cap: count the drop, and once a day open
+    /// Kora's own incident about it (a ticket, no phone alert).
+    fn raw_over_cap(&self, g: &mut Inner, lines: usize, now_ms: i64) {
+        let day = now_ms.div_euclid(store::DAY_MS);
+        if g.raw_dropped.day != day {
+            g.raw_dropped = DayCount { day, n: 0 };
+        }
+        g.raw_dropped.n = g.raw_dropped.n.saturating_add(lines as u64);
+        if g.raw_cap_day == Some(day) {
+            return;
+        }
+        g.raw_cap_day = Some(day);
+        let title = format!(
+            "raw event store over its daily cap ({} MiB): events dropped today",
+            self.cfg.raw_mb_per_day
+        );
+        self.log(
+            Level::Warn,
+            &format!("kora: {title} (raw_mb_per_day; the rest of today's raw lines are counted, not stored)"),
+        );
+        if let Some(id) = g.real.open_self(RAW_CAP_WHAT, &title, now_ms) {
+            self.consider(g, &id, now_ms);
+        }
+        self.save(g);
     }
 
     /// Decide the outputs of a changed incident: a ticket (one per
@@ -585,6 +740,7 @@ impl Kora {
         }
         if self.cfg.tickets {
             let t = g.tickets.entry(rec.fingerprint.clone()).or_default();
+            t.last_ms = t.last_ms.max(now_ms);
             t.incidents.insert(rec.id.clone(), rec.count);
             while t.incidents.len() > TICKET_INCIDENTS {
                 let Some(k) = t.incidents.keys().next().cloned() else {
@@ -599,11 +755,11 @@ impl Kora {
         let urgent = rec.urgency == Urgency::Urgent
             || matches!(rec.kind, IncidentKind::Silence | IncidentKind::Cross);
         if self.cfg.alerts && urgent && rec.is_open() {
-            let cooldown = i64::from(self.cfg.alert_cooldown_min) * 60_000;
+            let cooldown = i64::from(self.cfg.alert_cooldown_min).saturating_mul(60_000);
             let due = g
                 .alert_last
                 .get(&rec.fingerprint)
-                .is_none_or(|last| now_ms - *last >= cooldown);
+                .is_none_or(|last| now_ms.saturating_sub(*last) >= cooldown);
             if due {
                 g.pending_alerts = g.pending_alerts.saturating_add(1);
                 g.alert_last.insert(rec.fingerprint.clone(), now_ms);
@@ -760,25 +916,15 @@ impl Kora {
             let today = now_ms.div_euclid(store::DAY_MS);
             if g.last_prune_day != today {
                 g.last_prune_day = today;
-                let n = g.real.store.prune(now_ms, self.cfg.retention_days)
-                    + g.lab.store.prune(now_ms, self.cfg.retention_days);
-                if n > 0 {
-                    self.log(Level::Info, &format!("kora: pruned {n} raw day files"));
-                }
+                self.daily(&mut g, now_ms);
             }
-            self.save(&g);
-            if tickets.is_some() {
-                let outbox = std::mem::take(&mut g.outbox);
-                outbox
-                    .into_values()
-                    .map(|j| {
-                        let id = g.tickets.get(&j.fingerprint).and_then(|t| t.id.clone());
-                        (id, j)
-                    })
-                    .collect()
+            let jobs = if tickets.is_some() {
+                self.ticket_jobs(&mut g, now_ms)
             } else {
                 Vec::new()
-            }
+            };
+            self.save(&g);
+            jobs
         };
         let Some(sink) = tickets else {
             return;
@@ -793,6 +939,19 @@ impl Kora {
         }
         let mut g = lock(&self.inner);
         for (fp, r, job) in done {
+            if fp == ROLLUP_FINGERPRINT {
+                match r {
+                    Ok(id) => g.rollup_id = Some(id),
+                    Err(e) => {
+                        self.log(
+                            Level::Warn,
+                            &format!("kora: the rollup ticket not written: {e}"),
+                        );
+                        g.rollup_dirty = true;
+                    }
+                }
+                continue;
+            }
             match r {
                 Ok(id) => {
                     g.tickets.entry(fp.clone()).or_default().id = Some(id.clone());
@@ -820,6 +979,120 @@ impl Kora {
         }
         let _ = g.real.flush();
         self.save(&g);
+    }
+
+    /// Once a day: prune raw day files, would-haves past
+    /// [`store::WOULD_HAVE_DAYS`] and old alert times and ticket links;
+    /// compact `incidents.jsonl` to the newest snapshot per id.
+    fn daily(&self, g: &mut Inner, now_ms: i64) {
+        let n = g.real.store.prune(now_ms, self.cfg.retention_days)
+            + g.lab.store.prune(now_ms, self.cfg.retention_days);
+        if n > 0 {
+            self.log(Level::Info, &format!("kora: pruned {n} raw day files"));
+        }
+        for (ns, eng) in [(REAL, &g.real), (LAB, &g.lab)] {
+            match eng.store.prune_would_haves(now_ms) {
+                Ok(0) => {}
+                Ok(n) => self.log(
+                    Level::Info,
+                    &format!("kora: pruned {n} old would-haves ({ns})"),
+                ),
+                Err(e) => self.log(Level::Warn, &e),
+            }
+            if let Err(e) = eng.store.compact_incidents() {
+                self.log(Level::Warn, &e);
+            }
+        }
+        let n = prune_outputs(g, now_ms);
+        if n > 0 {
+            self.log(
+                Level::Info,
+                &format!("kora: forgot {n} alert times and ticket links of incidents closed over {OUTPUT_KEEP_DAYS} days ago"),
+            );
+        }
+    }
+
+    /// The ticket writes due now. New tickets are capped at
+    /// `tickets_per_hour` across all devices; past the cap an incident kind
+    /// gets no ticket of its own and one rollup ticket ("Kora: N more
+    /// incidents this hour") is written or updated instead. Updates of an
+    /// existing ticket (repeats) are never capped.
+    fn ticket_jobs(&self, g: &mut Inner, now_ms: i64) -> Vec<(Option<String>, TicketJob)> {
+        let hour = now_ms.div_euclid(HOUR_MS);
+        if g.ticket_hour.hour != hour {
+            g.ticket_hour = TicketHour {
+                hour,
+                ..TicketHour::default()
+            };
+        }
+        let outbox = std::mem::take(&mut g.outbox);
+        let mut jobs = Vec::with_capacity(outbox.len());
+        for j in outbox.into_values() {
+            let id = g.tickets.get(&j.fingerprint).and_then(|t| t.id.clone());
+            if id.is_none() {
+                let th = &mut g.ticket_hour;
+                if th.created >= self.cfg.tickets_per_hour {
+                    if !th.rolled.contains_key(&j.fingerprint) {
+                        if th.rolled.len() < ROLLUP_LISTED {
+                            th.rolled.insert(j.fingerprint.clone(), j.subject.clone());
+                        } else {
+                            th.extra = th.extra.saturating_add(1);
+                        }
+                        g.rollup_dirty = true;
+                    }
+                    continue;
+                }
+                th.created += 1;
+            }
+            jobs.push((id, j));
+        }
+        if g.rollup_dirty && g.ticket_hour.rolled_total() > 0 {
+            g.rollup_dirty = false;
+            jobs.push((g.rollup_id.clone(), self.rollup_job(&g.ticket_hour)));
+        }
+        jobs
+    }
+
+    fn rollup_job(&self, th: &TicketHour) -> TicketJob {
+        let n = th.rolled_total();
+        let mut body = String::new();
+        body.push_str(&format!(
+            "Kora made its {} new tickets for the hour from {} UTC; these {n} incident kinds got none of their own. Warn mode: nothing was changed on any device.\n\n",
+            self.cfg.tickets_per_hour,
+            utc_time(th.hour.saturating_mul(HOUR_MS)),
+        ));
+        for (fp, subject) in &th.rolled {
+            body.push_str(&format!(
+                "- {} (fingerprint {fp})\n",
+                enrol_safe(subject, 150)
+            ));
+        }
+        if th.extra > 0 {
+            body.push_str(&format!("- and {} more\n", th.extra));
+        }
+        body.push_str("\nEach gets its own ticket when it comes back in an hour under the cap.\n");
+        TicketJob {
+            fingerprint: ROLLUP_FINGERPRINT.to_string(),
+            subject: format!("Kora: {n} more incidents this hour"),
+            body,
+            priority: "normal",
+        }
+    }
+
+    /// Store counters for the health view: drops and skips.
+    pub fn store_health(&self, now_ms: i64) -> Value {
+        let g = lock(&self.inner);
+        let today = now_ms.div_euclid(store::DAY_MS);
+        json!({
+            "raw_dropped_today": if g.raw_dropped.day == today { g.raw_dropped.n } else { 0 },
+            "raw_mb_per_day": self.cfg.raw_mb_per_day,
+            "would_haves_unwritten": g.real.unwritten_would_haves.saturating_add(g.lab.unwritten_would_haves),
+            "damaged_lines_skipped": files::skipped_lines(),
+            "tickets_this_hour": if g.ticket_hour.hour == now_ms.div_euclid(HOUR_MS) { g.ticket_hour.created } else { 0 },
+            "tickets_rolled_up_this_hour": if g.ticket_hour.hour == now_ms.div_euclid(HOUR_MS) { g.ticket_hour.rolled_total() } else { 0 },
+            "rollup_ticket": g.rollup_id,
+            "lab_chunks": self.lab_chunks.load(std::sync::atomic::Ordering::Relaxed),
+        })
     }
 
     /// Flynn accepts a waiting Tentacle key for a device (the owner path
@@ -881,6 +1154,28 @@ impl Kora {
     pub fn with_lab<T>(&self, f: impl FnOnce(&Engine) -> T) -> T {
         f(&lock(&self.inner).lab)
     }
+}
+
+/// Forget the alert times and ticket links of fingerprints with no open
+/// incident whose last activity (incident closed, ticket touched, alert)
+/// is more than [`OUTPUT_KEEP_DAYS`] old. Returns how many entries went.
+fn prune_outputs(g: &mut Inner, now_ms: i64) -> usize {
+    let cutoff = now_ms.saturating_sub(OUTPUT_KEEP_DAYS.saturating_mul(store::DAY_MS));
+    let mut live: std::collections::HashMap<String, i64> = Default::default();
+    for r in g.real.incidents() {
+        let at = if r.is_open() {
+            i64::MAX
+        } else {
+            r.closed_ms.unwrap_or(r.last_ms)
+        };
+        let e = live.entry(r.fingerprint.clone()).or_insert(i64::MIN);
+        *e = (*e).max(at);
+    }
+    let keep = |fp: &str, at: i64| live.get(fp).copied().unwrap_or(i64::MIN).max(at) >= cutoff;
+    let before = g.alert_last.len() + g.tickets.len();
+    g.alert_last.retain(|fp, at| keep(fp, *at));
+    g.tickets.retain(|fp, t| keep(fp, t.last_ms));
+    before - g.alert_last.len() - g.tickets.len()
 }
 
 /// Text from a device made safe to put in a ticket line: no control or

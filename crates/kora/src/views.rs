@@ -28,7 +28,7 @@ fn incident_json(r: &IncidentRecord, now_ms: i64) -> Value {
         "opened_ms": r.opened_ms,
         "last_ms": r.last_ms,
         "closed_ms": r.closed_ms,
-        "age_s": (now_ms - r.opened_ms).max(0) / 1000,
+        "age_s": now_ms.saturating_sub(r.opened_ms).max(0) / 1000,
         "count": r.count,
         "cause": r.cause,
         "events": r.events.iter().take(20).collect::<Vec<_>>(),
@@ -101,6 +101,7 @@ impl Kora {
     /// heartbeat), with its heartbeat age, Tentacle version, spool and
     /// collectors, and open incidents.
     pub fn health_view(&self, now_ms: i64) -> Value {
+        let store = self.store_health(now_ms);
         let g = lock(&self.inner);
         let mut ids: Vec<String> = g.enrol.all().iter().map(|e| e.device.clone()).collect();
         ids.extend(g.hb.keys().cloned());
@@ -147,7 +148,7 @@ impl Kora {
                     "key_fingerprint": enrolled.map(|e| e.fingerprint.clone()),
                     "keys_waiting": waiting,
                     "last_heartbeat_ms": hb.map(|h| h.last_ms),
-                    "heartbeat_age_s": hb.map(|h| (now_ms - h.last_ms).max(0) / 1000),
+                    "heartbeat_age_s": hb.map(|h| now_ms.saturating_sub(h.last_ms).max(0) / 1000),
                     "interval_s": hb.map(|h| h.interval_ms / 1000),
                     "tentacle_version": hb.map(|h| h.tentacle_version.clone()),
                     "uptime_s": hb.map(|h| h.uptime_s),
@@ -176,6 +177,7 @@ impl Kora {
             "now_ms": now_ms,
             "devices": devices,
             "waiting": waiting,
+            "store": store,
             "kora_key": self.public_key(),
             "provenance": PROVENANCE,
         })

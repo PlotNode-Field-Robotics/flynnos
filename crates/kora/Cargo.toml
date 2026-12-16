@@ -35,7 +35,9 @@ ring = "0.17"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 # O_NOFOLLOW and O_NONBLOCK (the values differ by platform and architecture)
 # when a token file or a dependency map is opened: a link is never followed
-# and a FIFO never blocks. Constants only, no unsafe calls. Already in the tree.
+# and a FIFO never blocks. One unsafe call: geteuid, for the owner check on
+# Kora's key and the lab token file (std has no binding), as in
+# flynnos-ha-export. Already in the tree.
 libc = "0.2"
 # HTTPS to api.github.com for the lab pull, as in flynnos-periscope and
 # eero-reader: ureq with rustls on the ring provider and webpki roots, no

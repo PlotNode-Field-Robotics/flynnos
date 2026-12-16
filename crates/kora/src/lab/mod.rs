@@ -31,8 +31,62 @@ use crate::{Kora, Level, files, lock};
 pub const NOVEL_PLAYBOOK: &str = "new_template";
 /// How long after the repair a plan still counts as a detection.
 pub const GRACE_MS: i64 = 120_000;
+/// Lines replayed under one hold of Kora's lock; the lock is let go
+/// between chunks so ingest is never stalled by a whole bundle.
+pub const LAB_CHUNK: usize = 5000;
 /// The largest artifact downloaded.
 pub const MAX_ARTIFACT: u64 = 64 << 20;
+
+/// The hosts an artifact download may be redirected to, as host-name
+/// suffixes. `api.github.com` answers an artifact download with a redirect
+/// to a signed storage link; GitHub serves those from its Actions hosts
+/// (`*.actions.githubusercontent.com`) and from its Azure storage accounts
+/// (`productionresultssa<n>.blob.core.windows.net`). A redirect anywhere
+/// else is refused before any request goes out. The token is never sent on
+/// the redirected request either way.
+pub const REDIRECT_HOST_SUFFIXES: &[&str] =
+    &[".actions.githubusercontent.com", ".blob.core.windows.net"];
+/// Of the `*.blob.core.windows.net` hosts, only GitHub's own storage
+/// accounts, whose names start with this.
+pub const GITHUB_BLOB_ACCOUNT_PREFIX: &str = "productionresultssa";
+
+/// May an artifact download follow this redirect? An `https://` link on
+/// the default port, no user part, to a host on
+/// [`REDIRECT_HOST_SUFFIXES`] (and for Azure storage, a GitHub account).
+pub fn redirect_allowed(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    if authority.contains('@') || authority.is_empty() {
+        return false;
+    }
+    let host = match authority.split_once(':') {
+        Some((h, "443")) => h,
+        Some(_) => return false,
+        None => authority,
+    };
+    let host = host.to_ascii_lowercase();
+    if !host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        || host.contains("..")
+    {
+        return false;
+    }
+    REDIRECT_HOST_SUFFIXES.iter().any(|suf| {
+        host.strip_suffix(suf).is_some_and(|label| {
+            !label.is_empty()
+                && !label.ends_with('.')
+                && (*suf != ".blob.core.windows.net"
+                    || (!label.contains('.')
+                        && label
+                            .strip_prefix(GITHUB_BLOB_ACCOUNT_PREFIX)
+                            .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))))
+        })
+    })
+}
 
 /// One artifact in the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,51 +220,60 @@ impl Kora {
         let mut drain = Drain::new(DrainConfig::default());
         let mut rarity = Rarity::default();
         let mut plans: Vec<(String, i64)> = Vec::new();
-        let mut g = lock(&self.inner);
-        for l in &b.lines {
-            let clean = streams
-                .entry(format!("{:?}", l.source))
-                .or_default()
-                .scrub(&l.message)
-                .text;
-            if clean.trim().is_empty() {
-                continue;
-            }
-            let m = drain.add(&clean);
-            let mut e = Event::new(&device, l.source, l.time_ms, l.severity, clean.clone())
-                .with_template(m.id.clone());
-            if let Some(u) = &l.unit {
-                e = e.with_unit(names.scrub(u).text);
-            } else if let Some(c) = &l.container {
-                e = e.with_container(names.scrub(c).text);
-            }
-            let mut events = vec![e];
-            // a never-seen template after the baseline is a signal of its own
-            if rarity.observe(&m.id) == RarityVerdict::New && l.time_ms >= t.inject_start_ms {
-                events.push(
-                    Finding::NewTemplate {
-                        template: m.id.clone(),
-                        text: m.template.clone(),
-                    }
-                    .to_event(&device, l.time_ms),
-                );
-            }
-            for e in events {
-                if e.check().is_err() {
+        // A bundle may hold many lines: scrub and template a chunk outside
+        // Kora's lock, then replay it under the lock, and let go between
+        // chunks so Tentacle ingest never waits on a whole bundle.
+        for chunk in b.lines.chunks(LAB_CHUNK) {
+            let mut events: Vec<Event> = Vec::with_capacity(chunk.len());
+            for l in chunk {
+                let clean = streams
+                    .entry(format!("{:?}", l.source))
+                    .or_default()
+                    .scrub(&l.message)
+                    .text;
+                if clean.trim().is_empty() {
                     continue;
                 }
-                let out = g.lab.process(&e, e.time_ms);
+                let m = drain.add(&clean);
+                let mut e = Event::new(&device, l.source, l.time_ms, l.severity, clean.clone())
+                    .with_template(m.id.clone());
+                if let Some(u) = &l.unit {
+                    e = e.with_unit(names.scrub(u).text);
+                } else if let Some(c) = &l.container {
+                    e = e.with_container(names.scrub(c).text);
+                }
+                events.push(e);
+                // a never-seen template after the baseline is a signal of its own
+                if rarity.observe(&m.id) == RarityVerdict::New && l.time_ms >= t.inject_start_ms {
+                    events.push(
+                        Finding::NewTemplate {
+                            template: m.id.clone(),
+                            text: m.template.clone(),
+                        }
+                        .to_event(&device, l.time_ms),
+                    );
+                }
+            }
+            events.retain(|e| e.check().is_ok());
+            let mut g = lock(&self.inner);
+            for e in &events {
+                let out = g.lab.process(e, e.time_ms);
                 for id in out.plans {
                     if let Some(w) = g.lab.would_have(&id) {
                         plans.push((w.plan.playbook.clone(), w.plan.trigger.time_ms));
                     }
                 }
             }
+            drop(g);
+            self.lab_chunks
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        let mut g = lock(&self.inner);
         let _ = g.lab.flush();
         let expected = norm(&t.expected_playbook);
         let none = expected.is_empty() || expected == "none";
-        let window = |at: i64| at >= t.inject_start_ms && at <= t.repair_end_ms + GRACE_MS;
+        let window =
+            |at: i64| at >= t.inject_start_ms && at <= t.repair_end_ms.saturating_add(GRACE_MS);
         let real: Vec<&(String, i64)> = plans.iter().filter(|(p, _)| p != NOVEL_PLAYBOOK).collect();
         let detected = real.iter().any(|(_, at)| window(*at));
         let right = if none {
@@ -252,7 +315,7 @@ impl Kora {
             lines: b.lines.len() as u64,
             detected,
             right_playbook: right,
-            time_to_detect_ms: first.map(|f| (f - t.inject_start_ms).max(0)),
+            time_to_detect_ms: first.map(|f| f.saturating_sub(t.inject_start_ms).max(0)),
             false_alarms,
             novel: plans
                 .iter()

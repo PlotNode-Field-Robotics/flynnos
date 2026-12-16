@@ -81,6 +81,10 @@ pub fn parse_iso(s: &str) -> Option<i64> {
             .unwrap_or((o.get(..2)?, o.get(2..).unwrap_or("0")));
         let h: i64 = h.parse().ok()?;
         let m: i64 = if m.is_empty() { 0 } else { m.parse().ok()? };
+        // a real offset is at most a day; anything else is not a time
+        if !(0..=24).contains(&h) || !(0..=59).contains(&m) {
+            return None;
+        }
         (t, sign * (h * 3600 + m * 60))
     } else {
         (rest, 0)
@@ -105,7 +109,10 @@ pub fn parse_iso(s: &str) -> Option<i64> {
         }
         format!("{f:0<3}").parse().ok()?
     };
-    Some(day * 86_400_000 + (h * 3600 + mi * 60 + se - off_s) * 1000 + ms)
+    let secs = h * 3600 + mi * 60 + se - off_s;
+    day.checked_mul(86_400_000)?
+        .checked_add(secs.checked_mul(1000)?)?
+        .checked_add(ms)
 }
 
 fn text(v: &Value, k: &str) -> String {
@@ -252,7 +259,7 @@ pub fn parse_docker(b: &[u8], out: &mut Vec<LogLine>) {
         let ns = v.get("timeNano").and_then(Value::as_i64).or_else(|| {
             v.get("time")
                 .and_then(Value::as_i64)
-                .map(|s| s * 1_000_000_000)
+                .and_then(|s| s.checked_mul(1_000_000_000))
         });
         let Some(ns) = ns else { continue };
         let action = text(&v, "Action");
@@ -324,5 +331,12 @@ mod tests {
         assert_eq!(parse_iso("2026-12-16T03:00:10Z"), Some(a - 123));
         assert!(parse_iso("nope").is_none());
         assert!(parse_iso("2026-12-16T25:00:00Z").is_none());
+        // offsets that would overflow (a panic in a debug build before) or
+        // are not offsets at all are refused, not wrapped
+        assert!(parse_iso("2026-12-16T03:00:10+9223372036854775807:00").is_none());
+        assert!(parse_iso("2026-12-16T03:00:10-999999999999:59").is_none());
+        assert!(parse_iso("2026-12-16T03:00:10+25:00").is_none());
+        assert!(parse_iso("2026-12-16T03:00:10+01:99").is_none());
+        assert!(parse_iso("9999-12-31T23:59:59.999Z").is_some());
     }
 }

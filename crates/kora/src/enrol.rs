@@ -20,13 +20,24 @@ use serde::{Deserialize, Serialize};
 use crate::batch::{hex, key_fingerprint, parse_key};
 use crate::files;
 
-/// Most waiting keys kept; the oldest waiting one is forgotten past this, so
-/// a stranger with a valid signature cannot grow the file.
+/// Most waiting keys kept. When full, the waiting key first seen longest
+/// ago is forgotten, but never one seen in the last [`WAITING_FRESH_MS`]; if
+/// none can go, the new key is refused unrecorded. So a flood of new keys
+/// cannot push out a real Tentacle that is still knocking.
 pub const MAX_WAITING: usize = 32;
+/// A waiting key seen this recently is never forgotten to make room.
+pub const WAITING_FRESH_MS: i64 = 10 * 60_000;
 /// Most entries of any state.
 pub const MAX_ENTRIES: usize = 512;
 /// The shortest fingerprint prefix an accept may name.
 pub const MIN_PREFIX: usize = 8;
+/// A waiting key's `last_seen_ms` is written (and logged) at most this
+/// often; in between it is kept in memory only.
+pub const WRITE_EVERY_MS: i64 = 60_000;
+/// The waiting/unknown path's budget across all keys: writes of the
+/// enrolment file per minute (a token bucket of this size, refilled
+/// evenly over the minute). Past it, nothing is written.
+pub const WRITES_PER_MIN: u32 = 30;
 
 /// Where a key stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,11 +104,62 @@ pub enum Standing {
     Refused,
 }
 
-/// The registry, kept in memory and written through on every change.
+/// What [`Enrolments::standing`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Seen {
+    pub standing: Standing,
+    /// Worth a log line: a key recorded now, or a waiting key whose last
+    /// write was more than [`WRITE_EVERY_MS`] ago (and was written now).
+    pub noteworthy: bool,
+}
+
+/// A token bucket: `cap` tokens, refilled at `cap` per minute.
+#[derive(Debug, Clone, Copy)]
+struct Bucket {
+    tokens_milli: i64,
+    at_ms: i64,
+}
+
+impl Bucket {
+    const UNIT: i64 = 1000;
+
+    fn full(now_ms: i64) -> Bucket {
+        Bucket {
+            tokens_milli: i64::from(WRITES_PER_MIN) * Self::UNIT,
+            at_ms: now_ms,
+        }
+    }
+
+    /// Take one token if there is one.
+    fn take(&mut self, now_ms: i64) -> bool {
+        let cap = i64::from(WRITES_PER_MIN) * Self::UNIT;
+        let dt = now_ms.saturating_sub(self.at_ms).max(0);
+        // cap tokens per 60 000 ms: cap * UNIT / 60 000 milli-tokens per ms
+        let refill = dt
+            .saturating_mul(i64::from(WRITES_PER_MIN))
+            .saturating_mul(Self::UNIT)
+            / 60_000;
+        self.tokens_milli = self.tokens_milli.saturating_add(refill).min(cap);
+        self.at_ms = self.at_ms.max(now_ms);
+        if self.tokens_milli >= Self::UNIT {
+            self.tokens_milli -= Self::UNIT;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// The registry, kept in memory and written through on every decision.
 #[derive(Debug)]
 pub struct Enrolments {
     path: PathBuf,
     entries: Vec<Enrolment>,
+    /// The waiting/unknown path's write budget.
+    bucket: Option<Bucket>,
+    /// When each waiting key was last written, by `device/key`; the file's
+    /// `last_seen_ms` may lag behind memory by up to [`WRITE_EVERY_MS`].
+    written_ms: std::collections::HashMap<String, i64>,
 }
 
 impl Enrolments {
@@ -113,7 +175,17 @@ impl Enrolments {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
-        Ok(Enrolments { path, entries })
+        let written_ms = entries
+            .iter()
+            .filter(|e| e.state == EnrolState::Waiting)
+            .map(|e| (format!("{}/{}", e.device, e.key), e.last_seen_ms))
+            .collect();
+        Ok(Enrolments {
+            path,
+            entries,
+            bucket: None,
+            written_ms,
+        })
     }
 
     fn save(&self) -> Result<(), String> {
@@ -147,52 +219,120 @@ impl Enrolments {
             .collect()
     }
 
-    /// A post signed by `key` (already verified) for `device`: what it is.
-    /// An unknown key is recorded as waiting.
-    pub fn standing(&mut self, device: &str, key: &[u8; 32], now_ms: i64) -> Standing {
+    /// Is `key` the enrolled key of `device`? Read only: nothing is
+    /// recorded.
+    pub fn is_enrolled(&self, device: &str, key: &[u8; 32]) -> bool {
         let k = hex(key);
-        if let Some(e) = self
-            .entries
-            .iter_mut()
-            .find(|e| e.device == device && e.key == k)
-        {
-            let s = match e.state {
-                EnrolState::Enrolled => Standing::Enrolled,
-                EnrolState::Waiting => {
-                    e.attempts = e.attempts.saturating_add(1);
-                    Standing::Waiting
-                }
-                _ => Standing::Refused,
-            };
-            // last seen is kept for every state; written for waiting only
-            // (an enrolled device's liveness is its heartbeats)
-            e.last_seen_ms = now_ms;
-            if s == Standing::Waiting {
-                let _ = self.save();
-            }
-            return s;
-        }
-        let waiting: Vec<usize> = self
+        self.entries
+            .iter()
+            .any(|e| e.device == device && e.key == k && e.state == EnrolState::Enrolled)
+    }
+
+    /// Is `key` enrolled for any device? Read only.
+    pub fn key_enrolled_anywhere(&self, key: &[u8; 32]) -> bool {
+        let k = hex(key);
+        self.entries
+            .iter()
+            .any(|e| e.key == k && e.state == EnrolState::Enrolled)
+    }
+
+    fn take_token(&mut self, now_ms: i64) -> bool {
+        self.bucket
+            .get_or_insert_with(|| Bucket::full(now_ms))
+            .take(now_ms)
+    }
+
+    /// A post signed by `key` (already verified) for `device`: what it is.
+    ///
+    /// An unknown key is recorded as waiting. The waiting/unknown path does
+    /// as little as it can, since anyone with a key pair reaches it: a known
+    /// waiting key is written (fsync and rename) only when its last write
+    /// is more than [`WRITE_EVERY_MS`] old; every write on this path takes a
+    /// token from a global bucket ([`WRITES_PER_MIN`]) first, and without
+    /// one nothing is written and a new key is refused unrecorded. A key
+    /// already in the file for another device (enrolled or decided) is
+    /// refused unrecorded: one key speaks for one device.
+    pub fn standing(&mut self, device: &str, key: &[u8; 32], now_ms: i64) -> Seen {
+        let quiet = |standing| Seen {
+            standing,
+            noteworthy: false,
+        };
+        let k = hex(key);
+        if let Some(i) = self
             .entries
             .iter()
-            .enumerate()
-            .filter(|(_, e)| e.state == EnrolState::Waiting)
-            .map(|(i, _)| i)
-            .collect();
-        if waiting.len() >= MAX_WAITING
-            && let Some(&oldest) = waiting
-                .iter()
-                .min_by_key(|i| self.entries[**i].last_seen_ms)
+            .position(|e| e.device == device && e.key == k)
         {
-            self.entries.remove(oldest);
+            let e = &mut self.entries[i];
+            // last seen is kept in memory for every state
+            e.last_seen_ms = e.last_seen_ms.max(now_ms);
+            match e.state {
+                EnrolState::Enrolled => return quiet(Standing::Enrolled),
+                EnrolState::Waiting => {}
+                _ => return quiet(Standing::Refused),
+            }
+            e.attempts = e.attempts.saturating_add(1);
+            let wk = format!("{device}/{k}");
+            let last_write = self.written_ms.get(&wk).copied().unwrap_or(i64::MIN);
+            if now_ms.saturating_sub(last_write) <= WRITE_EVERY_MS || !self.take_token(now_ms) {
+                return quiet(Standing::Waiting);
+            }
+            self.written_ms.insert(wk, now_ms);
+            let _ = self.save();
+            return Seen {
+                standing: Standing::Waiting,
+                noteworthy: true,
+            };
         }
-        if self.entries.len() >= MAX_ENTRIES {
+        // one key speaks for one device: a key known for another device
+        // (enrolled there, or decided) is not recorded again here
+        if self
+            .entries
+            .iter()
+            .any(|e| e.key == k && e.state != EnrolState::Waiting)
+        {
+            return quiet(Standing::Refused);
+        }
+        let waiting = self
+            .entries
+            .iter()
+            .filter(|e| e.state == EnrolState::Waiting)
+            .count();
+        let evict = if waiting >= MAX_WAITING {
+            // the waiting key first seen longest ago, unless it is fresh
+            let Some(i) = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| {
+                    e.state == EnrolState::Waiting
+                        && now_ms.saturating_sub(e.last_seen_ms) > WAITING_FRESH_MS
+                })
+                .min_by_key(|(_, e)| (e.first_seen_ms, e.last_seen_ms))
+                .map(|(i, _)| i)
+            else {
+                // full of keys still knocking: refused, unrecorded
+                return quiet(Standing::Refused);
+            };
+            Some(i)
+        } else {
+            None
+        };
+        if evict.is_none() && self.entries.len() >= MAX_ENTRIES {
             // past the cap a new key is refused unrecorded
-            return Standing::Refused;
+            return quiet(Standing::Refused);
+        }
+        if !self.take_token(now_ms) {
+            return quiet(Standing::Refused);
+        }
+        if let Some(i) = evict {
+            let gone = self.entries.remove(i);
+            self.written_ms
+                .remove(&format!("{}/{}", gone.device, gone.key));
         }
         self.entries.push(Enrolment {
             device: device.to_string(),
-            key: k,
+            key: k.clone(),
             fingerprint: key_fingerprint(key),
             state: EnrolState::Waiting,
             first_seen_ms: now_ms,
@@ -200,8 +340,12 @@ impl Enrolments {
             attempts: 1,
             decided_ms: None,
         });
+        self.written_ms.insert(format!("{device}/{k}"), now_ms);
         let _ = self.save();
-        Standing::Waiting
+        Seen {
+            standing: Standing::Waiting,
+            noteworthy: true,
+        }
     }
 
     fn pick(&self, device: &str, prefix: &str, want: EnrolState) -> Result<usize, String> {

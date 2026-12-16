@@ -297,3 +297,74 @@ fn a_bundle_without_truth_or_with_another_schema_is_refused() {
             .is_err()
     );
 }
+
+#[test]
+fn a_big_bundle_is_replayed_in_chunks_and_still_scored() {
+    let t = Tmp::new("chunks");
+    let kora = open(t.path());
+    let at = T0 + 65_000;
+    let mut lines: Vec<(&str, String)> = (0..12_000)
+        .map(|i| {
+            (
+                "journal",
+                journal(
+                    T0 + 40_000 + i,
+                    "web.service",
+                    6,
+                    &format!("request {i} served"),
+                ),
+            )
+        })
+        .collect();
+    lines.push((
+        "kmsg",
+        format!(
+            "{} Out of memory: Killed process 4242 (stress) total-vm:4194304kB",
+            iso(at).replace('Z', "+00:00")
+        ),
+    ));
+    let files = zip::unpack(&bundle("mem-oom-kill-big", "oom-kill", &lines)).unwrap();
+    let r = kora
+        .lab_score(9, "bundle-mem-oom-kill-big", &files, T0)
+        .unwrap();
+    assert_eq!(r.lines, 12_021);
+    assert!(r.detected && r.right_playbook, "{r:?}");
+    let chunks = kora.health_view(T0)["store"]["lab_chunks"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(
+        chunks,
+        12_021u64.div_ceil(kora::lab::LAB_CHUNK as u64),
+        "the lock is let go between chunks"
+    );
+}
+
+#[test]
+fn artifact_downloads_follow_only_githubs_hosts() {
+    use kora::lab::redirect_allowed;
+    for ok in [
+        "https://pipelines.actions.githubusercontent.com/abc/_apis/artifact?sig=x",
+        "https://productionresultssa3.blob.core.windows.net/actions-results/a.zip?sv=1&sig=x",
+        "https://productionresultssa12.blob.core.windows.net:443/x",
+        "https://PIPELINES.Actions.GithubUserContent.com/x",
+    ] {
+        assert!(redirect_allowed(ok), "{ok}");
+    }
+    for bad in [
+        "http://pipelines.actions.githubusercontent.com/x",
+        "https://example.com/x",
+        "https://actions.githubusercontent.com.example.com/x",
+        "https://evil.example/x?h=.actions.githubusercontent.com",
+        "https://attacker.blob.core.windows.net/x",
+        "https://productionresultssa1.evil.blob.core.windows.net/x",
+        "https://productionresultssa1x.blob.core.windows.net/x",
+        "https://user@pipelines.actions.githubusercontent.com/x",
+        "https://pipelines.actions.githubusercontent.com:8443/x",
+        "https://.actions.githubusercontent.com/x",
+        "https://a..actions.githubusercontent.com/x",
+        "https://192.0.2.1/x",
+        "",
+    ] {
+        assert!(!redirect_allowed(bad), "{bad}");
+    }
+}

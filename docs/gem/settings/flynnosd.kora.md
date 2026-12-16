@@ -45,7 +45,7 @@ enabled = true
 
 Value: loopback address and port, default 127.0.0.1:7841; where the ingest listener takes signed Tentacle batches (Caddy proxies /kora/v1/ingest here over HTTPS)
 
-Where the ingest listener takes signed batches. It must be a loopback address: Caddy serves HTTPS on the Portal host and passes only the path `/kora/v1/ingest` through to it. Anything else, or a post without a valid signature from an enrolled key, gets a bare 404.
+Where the ingest listener takes signed batches. It must be a loopback address: Caddy serves HTTPS on the Portal host and passes only the path `/kora/v1/ingest` through to it. Anything else, or a post without a valid signature, gets a bare 404. A signed post Kora will not take (an unknown device, a key that waits or was refused, a key for another device) always gets the same plain refusal, so a stranger cannot learn which devices exist. New keys can only be recorded about 30 times a minute in all, and a flood of them never pushes out a real Tentacle that is still waiting.
 
 ```toml
 [kora]
@@ -53,15 +53,27 @@ listen = "127.0.0.1:7841"
 ```
 
 ### kora.retention_days
-<!-- gem: config-key/flynnosd.kora.retention_days | 20320c855fc6d2ad -->
+<!-- gem: config-key/flynnosd.kora.retention_days | 09541aa58136ebbc -->
 
-Value: integer 1 to 365, default 30; days raw events and heartbeats are kept (incidents, would-haves and scores are kept for good)
+Value: integer 1 to 365, default 30; days raw events and heartbeats are kept (would-haves are kept 90 days; incidents and scores for good)
 
-How long raw events and heartbeats are kept, in days. Pruning runs once a day. Incidents, would-haves and your scorecard marks are kept for good.
+How long raw events and heartbeats are kept, in days. Pruning runs once a day. What Kora would have done (would-haves) is kept 90 days, and that file also stops growing at 256 MiB. Incidents and your scorecard marks are kept for good; the incident file is tidied once a day to keep only the newest copy of each incident.
 
 ```toml
 [kora]
 retention_days = 30
+```
+
+### kora.raw_mb_per_day
+<!-- gem: config-key/flynnosd.kora.raw_mb_per_day | b8355e67d3ea2c69 -->
+
+Value: integer 1 to 65536, default 256; MiB of raw events and heartbeats stored per UTC day (past it events are dropped, counted, and Kora opens one incident about it that day)
+
+The most raw events and heartbeats stored in one day, in MiB, so a chatty or broken device cannot fill the disk. Past it, new raw lines are not stored (Kora still reads them for incidents) and the drops are counted on the Kora health page. The first time it happens in a day, Kora opens one incident about itself, which gets a ticket but no phone alert.
+
+```toml
+[kora]
+raw_mb_per_day = 256
 ```
 
 ### kora.heartbeat_misses
@@ -81,7 +93,7 @@ heartbeat_misses = 3
 
 Value: integer 1 to 600, default 30; signed batches one device may send per minute (more are answered 429)
 
-The most signed batches one device may send in a minute. More are answered 429 with a wait time, so a broken Tentacle cannot flood the box.
+The most signed batches one device may send in a minute. More are answered 429 with a wait time, so a broken Tentacle cannot flood the box. A device that was held back just before the service restarts stays held back for the rest of that minute.
 
 ```toml
 [kora]
@@ -160,6 +172,18 @@ Keeps one bug ticket, tagged `kora`, per incident fingerprint. When the same pro
 tickets = true
 ```
 
+### kora.tickets_per_hour
+<!-- gem: config-key/flynnosd.kora.tickets_per_hour | 2ca6285d26889e38 -->
+
+Value: integer 1 to 1000, default 10; most new tickets Kora makes in one hour across all devices (past it one rollup ticket counts the rest)
+
+The most new tickets Kora makes in one hour, across all devices, so a storm of new problems cannot bury the ticket list. Past it, each new kind of problem gets no ticket of its own that hour; one rollup ticket, "Kora: N more incidents this hour", lists them instead, and is updated as more arrive. A problem that already has a ticket always updates it, whatever the count.
+
+```toml
+[kora]
+tickets_per_hour = 10
+```
+
 ### kora.maps_dir
 <!-- gem: config-key/flynnosd.kora.maps_dir | 7294654ec4b76971 -->
 
@@ -190,7 +214,7 @@ lab_token_file = "/etc/flynnos/secrets/kora-lab-token"
 
 Value: absolute path, required with lab_repo; a file holding only a read-only GitHub token (artifact downloads need one), not readable by group or others
 
-The file holding a read-only GitHub token; GitHub needs one even to download a public repository's artifacts. Only the path is written here. The file is read at each pull, must be a plain file closed to group and others, and the token is never logged or kept. It is sent only to api.github.com, never to the storage link the download is redirected to.
+The file holding a read-only GitHub token; GitHub needs one even to download a public repository's artifacts. Only the path is written here. The file is read at each pull, must be a plain file owned by the user the service runs as and closed to group and others, and the token is never logged or kept. It is sent only to api.github.com, never to the storage link the download is redirected to, and that link is followed only to GitHub's own artifact hosts (`*.actions.githubusercontent.com` and GitHub's `productionresultssa*.blob.core.windows.net` storage).
 
 ```toml
 [kora]
