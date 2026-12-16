@@ -175,7 +175,7 @@ fn devices_are_counted_for_callers_who_may_read_them() {
     // no hub: none configured
     let c = core(false, now.clone());
     let (_, f, _) = get(&c, json!({}));
-    assert_eq!(f["devices"], json!({"configured": 0}));
+    assert_eq!(f["devices"], json!({"configured": 0, "listed": 0}));
 
     let hub = Arc::new(
         Hub::new(
@@ -188,7 +188,7 @@ fn devices_are_counted_for_callers_who_may_read_them() {
     );
     let c = core(false, now).with_devices(hub);
     let (_, f, _) = get(&c, json!({}));
-    assert_eq!(f["devices"], json!({"configured": 1}));
+    assert_eq!(f["devices"], json!({"configured": 1, "listed": 0}));
 
     // a remote caller without devices:read gets null, never a count
     let who = Ident {
