@@ -556,7 +556,8 @@ fn scrub_high_entropy_detects_random_tokens() {
         caught as f64 / toks.len() as f64
     };
     let r = rate(random_tokens(b64url, 20..64, 2000));
-    assert!(r >= 0.97, "base64url 20-63: {r}");
+    // Measured at 2 of 2000 missed (FT-823); was 0.97 before.
+    assert!(r >= 0.995, "base64url 20-63: {r}");
     let r = rate(random_tokens(hex, 32..65, 500));
     assert!(r >= 0.99, "hex 32-64: {r}");
     let r = rate(random_tokens(hex, 20..32, 1000));
@@ -721,6 +722,273 @@ fn scrub_high_entropy_lower_hex() {
     // A secret inside a path loses only the segment.
     let t = s.clean(&format!("/var/lib/app/{hex32}/state"));
     assert_eq!(t, "/var/lib/app/<secret>/state");
+}
+
+// ------------------------------------- scrubber leaks found by Forge (FT-823)
+
+/// Does any run of `min` characters of `secret` survive in `out`?
+fn leaks(out: &str, secret: &str, min: usize) -> bool {
+    let b = secret.as_bytes();
+    b.len() >= min && (0..=b.len() - min).any(|i| out.contains(&secret[i..i + min]))
+}
+
+/// Standard base64 with padding (a test helper; kora-core has no encoder).
+fn b64(raw: &[u8]) -> String {
+    const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in raw.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |acc, (i, b)| acc | (u32::from(*b) << (16 - 8 * i)));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(A[((n >> (18 - 6 * i)) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn scrub_base64_right_after_the_scheme() {
+    let mut s = Scrubber::new();
+    // Base64 with a `/` in it, straight after `scheme://`: the short piece
+    // after the slash used to survive as a "path".
+    let tok = ["Zq8Xv2Lm9Np4Rt6Yw1Ks", "/", "3Jd5Hf7Gb0CaUe2"].concat();
+    for line in [
+        format!("redis://{tok}"),
+        format!("connect redis://{tok} failed"),
+        format!("url=amqp://{tok}/vhost"),
+        format!("redis:///{tok}"),
+        format!("redis://{tok}=="),
+    ] {
+        let out = s.scrub(&line);
+        assert!(!leaks(&out.text, &tok, 6), "{line} -> {}", out.text);
+        assert!(out.redactions.total() > 0, "{line}");
+    }
+    let t = s.clean(&format!("connect redis://{tok} failed"));
+    assert!(t.starts_with("connect redis://<secret>"), "{t}");
+    assert!(t.ends_with(" failed"), "{t}");
+    // A short first piece before the slash.
+    let tok2 = ["Ab", "/", "Zq8Xv2Lm9Np4Rt6Yw1Ks3Jd5Hf7Gb"].concat();
+    let t = s.clean(&format!("redis://{tok2}"));
+    assert!(!leaks(&t, &tok2, 6), "{t}");
+    // A `+` never appears in a host name.
+    let tok3 = ["Zq8Xv2Lm", "+", "Np4Rt6"].concat();
+    let t = s.clean(&format!("redis://{tok3}"));
+    assert_eq!(t, "redis://<secret>");
+    // A token as the user part, and an empty user with a password.
+    let user = ["Zq8Xv2Lm9Np4", "Rt6Yw1Ks"].concat();
+    let t = s.clean(&format!(
+        "git clone https://{user}@git.example.org/team/repo.git"
+    ));
+    assert_eq!(
+        t,
+        "git clone https://<secret>@git.example.org/team/repo.git"
+    );
+    let pw = ["hun", "ter", "2x"].concat();
+    let t = s.clean(&format!("redis://:{pw}@cache.example.org:6379/0"));
+    assert_eq!(t, "redis://<cred>@cache.example.org:6379/0");
+    // URLs without credentials stay as they are.
+    for url in [
+        "https://example.org/api/v1/items?limit=50&offset=100",
+        "redis://cache.example.org:6379/0",
+        "redis://localhost/0",
+        "postgres://db.example.org:5432/appdb",
+        "file:///var/lib/app/state.db",
+        "http://nas-01:8096/Items/PlaybackInfo",
+        "redis://DESKTOP-4F7G2HJ:6379",
+        "https://example.org/Library/Caches/ExampleApp/index.html",
+        "mqtt://homeassistant/devices/livingroom_sensor",
+    ] {
+        assert_eq!(s.clean(url), url);
+    }
+}
+
+#[test]
+fn scrub_random_base64_with_word_runs() {
+    let mut s = Scrubber::new();
+    // 44 characters of base64 where two word-like runs (`plover`,
+    // `lanterns`) cover about 0.32 of it: it used to pass as an identifier.
+    let tok = [
+        "Q7xZ",
+        "plover",
+        "4Kq9Vt2Jw8R",
+        "lanterns",
+        "3Hm6Xc1Bz5Nf0Dy",
+    ]
+    .concat();
+    assert_eq!(tok.len(), 44);
+    assert!(looks_secret(&tok), "{tok}");
+    let t = s.clean(&format!("value {tok} end"));
+    assert_eq!(t, "value <secret> end");
+    // Bearer-style base64url with a word in it, and bare (issue 10 shape).
+    let bearer = ["kT9", "garden", "Qw3_Zp7Xr2", "harbor", "Lm5Yv8Nc4Bj1"].concat();
+    assert_eq!(s.clean(&bearer), "<secret>");
+    // Identifiers stay.
+    for id in [
+        "ExampleServiceConfigurationLoader2026",
+        "LibraryMonitorRefreshTask2",
+        "HttpProtocol2ProcessRequests",
+        "getHTTPResponseCode2",
+        "XMLHttpRequestEventTarget2",
+        "NSURLSessionDataTask2Delegate",
+        "AbstractSingletonProxyFactoryBean",
+        "org_freedesktop_hostname1",
+        "CONFIG_DEBUG_INFO_BTF_MODULES",
+        "TemperatureSensorV2Controller",
+        "MyApp_v2_3_1_release",
+        "aarch64-unknown-linux-musl",
+        "HomeAssistantCoreV2026",
+        "getUserByIdAsync2",
+        "WiFiManagerClientImpl2",
+        "kIOPMAssertionTypeNoIdleSleep2",
+        "TxQueue0BytesSent123",
+        "QEMU_GUEST_AGENT_V7_2",
+        "BackupJob_2026_12_15_Nightly",
+        "eth0RxDropped4567Bytes",
+        "VideoCoreHdmi0Status1080p",
+    ] {
+        assert!(!looks_secret(id), "{id}");
+        assert_eq!(
+            s.clean(&format!("loaded {id} ok")),
+            format!("loaded {id} ok")
+        );
+    }
+}
+
+#[test]
+fn scrub_standard_base64_with_slashes_and_padding() {
+    let b64std = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = Scrubber::new();
+    let toks = random_tokens(b64std, 32..57, 2000);
+    let mut missed = 0;
+    for (i, t) in toks.iter().enumerate() {
+        let tok = format!("{t}{}", "=".repeat(i % 3));
+        let out = s.clean(&format!("value {tok} end"));
+        if leaks(&out, t, 8) {
+            missed += 1;
+        }
+    }
+    eprintln!("standard base64: missed {missed} of {}", toks.len());
+    assert!(missed <= 10, "standard base64 32-56: missed {missed}");
+    // Issue 9 shape: starts with `/`, ends in padding.
+    let tok = ["/Zq8Xv2Lm9Np4Rt6Yw1Ks3Jd", "/", "5Hf7Gb0CaUe2Wq", "="].concat();
+    let t = s.clean(&tok);
+    assert!(!leaks(&t, &tok, 6), "{t}");
+    // Paths keep their plain parts; a secret takes only its segment.
+    let hex32 = ["0f3a9c", "7e21b4", "d58a6c", "13f0e9", "b2c47d", "18"].concat();
+    let t = s.clean(&format!("/var/lib/app/{hex32}/state"));
+    assert_eq!(t, "/var/lib/app/<secret>/state");
+    let rnd = fake_entropy();
+    let t = s.clean(&format!("/srv/cache/{rnd}/MacOS/v2"));
+    assert!(!t.contains(&rnd) && !t.contains("MacOS"), "{t}");
+    assert!(t.starts_with("/srv/cache/") && t.ends_with("/v2"), "{t}");
+    for path in [
+        "/usr/lib/x86_64-linux-gnu/libc",
+        "/Library/Caches/ExampleApp/ABCDEF12",
+        "/var/lib/docker/overlay2/l/ABCDEFGH12345678",
+        "/mnt/media/Movies/Example (2020)/Example.mkv",
+    ] {
+        assert_eq!(s.clean(path), path);
+    }
+}
+
+#[test]
+fn scrub_base64_of_known_token_shapes() {
+    let mut s = Scrubber::new();
+    // Issue 8 shape: base64 of an AWS key id, bare. Too little entropy for
+    // rule 11 on its own.
+    for secret in [fake_aws(), fake_github(), fake_slack()] {
+        let tok = b64(secret.as_bytes());
+        let t = s.clean(&tok);
+        assert_eq!(t, "<secret>", "{secret}");
+        let t = s.clean(&format!("cfg blob {tok} loaded"));
+        assert_eq!(t, "cfg blob <secret> loaded");
+    }
+}
+
+#[test]
+fn scrub_tokens_glued_to_short_options() {
+    let mut s = Scrubber::new();
+    let aws = fake_aws();
+    // AWS key ids, and the other prefixed shapes, glued to `-p` or after
+    // `=` / `:` / `_`.
+    assert_eq!(
+        s.clean(&format!("mysql -p{aws} -h db")),
+        "mysql -p<aws-key> -h db"
+    );
+    assert_eq!(s.clean(&format!("run -k{aws}")), "run -k<aws-key>");
+    assert_eq!(s.clean(&format!("key={aws}")), "key=<aws-key>");
+    assert_eq!(s.clean(&format!("key:{aws}")), "key:<aws-key>");
+    assert_eq!(s.clean(&format!("AWS_KEY_{aws}")), "AWS_KEY_<aws-key>");
+    let asia = ["AS", "IA", "Q7XW2M4K9T3R8P6N"].concat();
+    assert_eq!(s.clean(&format!("tool -p{asia}")), "tool -p<aws-key>");
+    let t = s.clean(&format!("git -p{}", fake_github()));
+    assert_eq!(t, "git -p<github-token>");
+    let t = s.clean(&format!("bot -t{}", fake_slack()));
+    assert_eq!(t, "bot -t<slack-token>");
+    let sk = ["s", "k-", "proj-Zq8Xv2Lm9Np4Rt6Yw1Ks3Jd5"].concat();
+    let t = s.clean(&format!("client -k{sk}"));
+    assert_eq!(t, "client -k<api-key>");
+    // The value of `-p<value>` after a password-taking command, and of
+    // `--password=<value>`.
+    let pw = ["hun", "ter", "2x"].concat();
+    for (line, want) in [
+        (
+            format!("mysql -uroot -p{pw} appdb"),
+            "mysql -uroot -p<secret> appdb",
+        ),
+        (
+            format!("mysqldump -p'{pw} two' appdb"),
+            "mysqldump -p'<secret>' appdb",
+        ),
+        (
+            format!("/usr/bin/mariadb -h db -p{pw}"),
+            "/usr/bin/mariadb -h db -p<secret>",
+        ),
+        (
+            format!("sshpass -p{pw} ssh host"),
+            "sshpass -p<secret> ssh host",
+        ),
+        (
+            format!("mysql --password={pw} appdb"),
+            "mysql --password=<secret> appdb",
+        ),
+        (format!("tool -pXq7{pw}Vn2"), "tool -p<secret>"),
+    ] {
+        assert_eq!(s.clean(&line), want);
+    }
+    // `-p` that is not a password stays.
+    for line in [
+        "cc -pthread -O2 -o app main.c",
+        "gcc -pedantic -pipe main.c",
+        "ssh -p2222 host",
+        "docker run -p8080:80 nginx",
+        "cargo build -pkora-core",
+        "mkdir -p /srv/app",
+        "tar -pxf backup.tar",
+    ] {
+        assert_eq!(s.clean(line), line);
+    }
+}
+
+#[test]
+fn scrub_common_values_unchanged() {
+    let mut s = Scrubber::new();
+    for line in [
+        "uuid 123e4567-e89b-12d3-a456-426614174000",
+        "mounted filesystem 7c1a0d2e-4b8f-4e2a-9c3d-5f6a7b8c9d0e",
+        "pulled sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+        "git: HEAD is now at bf395ff Docs reach tickets",
+        "git: Updating 89408bc1..bf395fff Fast-forward",
+        "GET https://example.org/api/v1/items?limit=50 200",
+    ] {
+        assert_eq!(s.clean(line), line);
+    }
 }
 
 #[test]
