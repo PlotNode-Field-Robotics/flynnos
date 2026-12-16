@@ -104,7 +104,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "find",
             title: "Find items: filters plus text, compact rows",
-            description: "Search, list, count items (tasks, epics, tickets) by kind, status, tag, text, links (link, linked_from, pr), blocked or closed. Row v = expected_version. Example: {\"queries\":[{\"filter\":{\"updated\":{\"gte\":\"2026-12-01\"}}}]}. Ops: eq ne in lt lte gt gte exists contains len_gt len_lt; view:logs.".into(),
+            description: "Search, list, count items (tasks, epics, tickets) by kind, status, tag, text, links (link, linked_from, pr), blocked, closed, touched by me. Row v = expected_version. Example: {\"queries\":[{\"filter\":{\"touched\":\"me\"}}]}. Ops: eq ne in lt lte gt gte exists contains len_gt len_lt; view:logs.".into(),
             schema: {
                 // Everything is a batch: one query is a one-item list. The
                 // Query schema is inline (it is used once; no $ref needed).
@@ -156,7 +156,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "plan",
             title: "Plan a batch of changes (preview, nothing is written)",
-            description: "Preview (dry run) up to 200 ops, to check before doing; nothing is written, all or nothing. ops: create, capture, update (set kind changes kind), move, link, unlink, close, reopen, void, tag, untag, for_each, undo, comment (or note on close/update), device (alone, see @devices). Examples: {\"op\":\"create\",\"kind\":\"task\",\"fields\":{...}}; {\"op\":\"update\",\"id\":\"FT-5\",\"expected_version\":\"v:2\",\"set\":{...}}; {\"op\":\"close\",\"where\":{\"filter\":{...}}} (where selects items instead of id). Returns plan_id (single use, expires) and the exact apply call. Updates, moves, closes, reopens, voids, unlinks need expected_version from a read; tag, untag, link do not. for_each {values, template} repeats a template per value ({i} from 1, {value} up to 200 chars).".into(),
+            description: "Preview (dry run) up to 200 ops, to check before doing; nothing is written, all or nothing. ops: create, capture, update (set kind changes kind), move, link, unlink, close, reopen, void, tag, untag, for_each, undo, comment (or note on close/update), device (alone, see @devices). Examples: {\"op\":\"create\",\"kind\":\"bug\",\"subject\":\"...\",\"status\":\"doing\"} (fields top level or in fields); {\"op\":\"update\",\"id\":\"FT-5\",\"expected_version\":\"v:2\",\"set\":{...}}; {\"op\":\"close\",\"where\":{\"filter\":{...}}} (where selects items instead of id). Returns plan_id (single use, expires) and the exact apply call. Updates, moves, closes, reopens, voids, unlinks need expected_version from a read; tag, untag, link do not. for_each {values, template}: one op per value ({i}, {value}).".into(),
             schema: obj(json!({
                 "ops":{"type":"array","items":{"type":"object"},"minItems":1,"maxItems":200},
                 "claim":{"type":"object","additionalProperties":false,"required":["id","token"],"properties":{"id":{"type":"string"},"token":{"type":"string"}},"description":"Claim you hold, if the items are claimed."},

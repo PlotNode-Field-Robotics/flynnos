@@ -479,6 +479,13 @@ pub trait Schema: Send + Sync {
             _ => None,
         }
     }
+    /// FT-798: the kind's own status for a common status word that is not
+    /// one of its statuses (`doing` on a bug is `fixing`). `None`: the word
+    /// is the kind's own, or has no meaning here (the value is then checked
+    /// as it is). Default: no mapping.
+    fn status_word(&self, _kind: &KindSpec, _word: &str) -> Option<String> {
+        None
+    }
     /// Questions to the owner (tickets spec §8.2, ops `ask` and `answer`):
     /// the kind that is a question and its statuses. `None` (the default):
     /// this model has no questions, and both ops are `not_supported`.
@@ -1331,10 +1338,33 @@ pub fn validate_fields(
             }
         }
     }
-    if out.is_empty() {
-        out.extend(schema.validate(kind, fields, path));
+    // FT-798: every problem in one pass; the model's own checks run too,
+    // except on a field that already has a problem
+    for p in schema.validate(kind, fields, path) {
+        if !out.iter().any(|q| q.path == p.path) {
+            out.push(p);
+        }
+    }
+    // the status list names the kind it belongs to
+    for p in &mut out {
+        if p.path == format!("{path}/status") && p.message.starts_with("status must be one of") {
+            p.message = p.message.replacen(
+                "status must",
+                &format!("status of {} {} must", a_or_an(&kind.name), kind.name),
+                1,
+            );
+        }
     }
     out
+}
+
+/// "a" or "an" before a kind name.
+pub fn a_or_an(word: &str) -> &'static str {
+    if word.starts_with(['a', 'e', 'i', 'o', 'u']) {
+        "an"
+    } else {
+        "a"
+    }
 }
 
 /// A tiny schema for tests and for running the server before the ticket

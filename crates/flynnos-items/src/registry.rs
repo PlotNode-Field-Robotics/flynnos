@@ -240,6 +240,9 @@ impl Schema for Registry {
     fn todo_status(&self, kind: &KindSpec) -> Option<String> {
         self.plugin_of(kind)?.todo_status(kind)
     }
+    fn status_word(&self, kind: &KindSpec, word: &str) -> Option<String> {
+        self.plugin_of(kind)?.status_word(kind, word)
+    }
     fn map_status(&self, from: &KindSpec, to: &KindSpec, status: &str) -> Option<String> {
         match self.plugin_of(to) {
             Some(p) => p.map_status(from, to, status),

@@ -1,0 +1,641 @@
+//! MCP friction (FT-336): one shape for capture and create (FT-797), the
+//! common status words (FT-798), which door this is (FT-799), a brief at a
+//! small budget (FT-800) and the tickets an actor touched today (FT-803).
+//! Through the MCP surface on the tickets model. Synthetic data only.
+
+use disc_store_file::MemStore;
+use flynnos_items::View;
+use flynnos_items::model::Actor;
+use flynnos_items::store::{CounterRng, ManualClock};
+use flynnos_mcp::brief::BriefCfg;
+use flynnos_mcp::{Config, Core, Ident};
+use flynnos_platform::HomeZone;
+use flynnos_sextant::rules::{OwnerToken, Provenance, RuleRow, RuleSource, RuleStrength};
+use flynnos_sextant::{Door, MemOpStore, Sextant, SextantConfig};
+use flynnos_tron::{Tron, TronConfig};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+/// 2026-12-05T05:00 in the default home zone.
+const T0: i64 = 1_796_472_000_000;
+
+/// One safety rule and two others, synthetic text.
+struct ThreeRules;
+
+impl RuleSource for ThreeRules {
+    fn rules(&self, _view: &View) -> Vec<RuleRow> {
+        let owner = Provenance::Owner(OwnerToken::mint());
+        let mk = |id: &str, s: RuleStrength, text: &str| {
+            RuleRow::from_owner(&owner, id, s, "all", text, "F-1").expect("an owner rule builds")
+        };
+        vec![
+            mk("RL-1", RuleStrength::Safety, "Never touch the test pump."),
+            mk(
+                "RL-2",
+                RuleStrength::Should,
+                "Prefer short names for every test fixture, and keep each one under twenty characters.",
+            ),
+            mk(
+                "RL-3",
+                RuleStrength::Must,
+                "Close a test ticket when it is done.",
+            ),
+        ]
+    }
+}
+
+struct World {
+    core: Core<MemStore>,
+    clock: Arc<ManualClock>,
+}
+
+fn world() -> World {
+    let clock = Arc::new(ManualClock::new(T0));
+    let zone = HomeZone::default();
+    let z = zone.clone();
+    let plugins = flynnos_tickets::default_plugins(Arc::new(move |ms| z.date(ms)))
+        .expect("the tickets plugin loads");
+    let tron = Arc::new(
+        Tron::boot(
+            MemStore::new(),
+            plugins,
+            TronConfig::default(),
+            clock.clone(),
+            Arc::new(CounterRng::default()),
+        )
+        .expect("the kernel boots"),
+    );
+    let sx = Arc::new(
+        Sextant::open(
+            Box::new(MemOpStore::new(clock.clone())),
+            clock.clone(),
+            Arc::new(CounterRng::default()),
+            SextantConfig::default(),
+        )
+        .expect("the sextant opens"),
+    );
+    let mut b = BriefCfg::default();
+    b.principals = vec!["desk-a".into(), "desk-b".into()];
+    b.rules = Arc::new(ThreeRules);
+    let core = Core::new(
+        tron,
+        Config {
+            read_only: false,
+            human: false,
+            default_actor: None,
+            time_zone: zone,
+        },
+    )
+    .with_sextant(sx)
+    .with_brief_cfg(b);
+    World { core, clock }
+}
+
+fn who(agent: &str, door: Door) -> Ident {
+    Ident {
+        actor: Some(Actor {
+            agent: agent.into(),
+            session: format!("{agent}-conn"),
+        }),
+        door,
+        scopes: None,
+    }
+}
+
+fn call(c: &Core<MemStore>, w: &Ident, name: &str, args: Value) -> (Value, bool) {
+    let r = c.call(name, args.as_object().cloned(), w);
+    (
+        r.structured_content.clone().unwrap_or(Value::Null),
+        r.is_error.unwrap_or(false),
+    )
+}
+
+fn ok(c: &Core<MemStore>, w: &Ident, name: &str, args: Value) -> Value {
+    let (sc, err) = call(c, w, name, args.clone());
+    assert!(!err, "{name} {args} failed: {sc}");
+    sc
+}
+
+fn a() -> Ident {
+    who("desk-a", Door::Local)
+}
+
+fn plan_err(c: &Core<MemStore>, ops: Value) -> Vec<Value> {
+    let (sc, err) = call(c, &a(), "plan", json!({"ops": ops}));
+    assert!(err, "{sc}");
+    sc["error"]["problems"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn plan_ok(c: &Core<MemStore>, ops: Value) -> Value {
+    ok(c, &a(), "plan", json!({"ops": ops}))
+}
+
+fn apply(c: &Core<MemStore>, w: &Ident, ops: Value, key: &str) -> Value {
+    let p = ok(c, w, "plan", json!({"ops": ops}));
+    ok(
+        c,
+        w,
+        "apply",
+        json!({"plan_id": p["plan_id"], "idempotency_key": key}),
+    )
+}
+
+fn created(r: &Value) -> String {
+    r["data"]["created_ids"][0].as_str().unwrap().to_owned()
+}
+
+fn v_of(c: &Core<MemStore>, id: &str) -> String {
+    ok(c, &a(), "get", json!({"ids":[id]}))["items"][0]["v"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn status_of(c: &Core<MemStore>, id: &str) -> String {
+    let g = ok(c, &a(), "get", json!({"ids":[id],"view":"full"}));
+    g["items"][0]["fields"]["status"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+// ---------------------------------------------------------------- FT-797
+
+#[test]
+fn capture_takes_a_fields_object_and_create_takes_top_level_fields() {
+    let w = world();
+    let c = &w.core;
+    // capture, in the shape create uses
+    let p = plan_ok(
+        c,
+        json!([{"op":"capture","fields":{"subject":"a light over the shed door","tags":["shed"]}}]),
+    );
+    let row = &p["preview"][0];
+    assert_eq!(
+        row["fields"]["subject"], "a light over the shed door",
+        "{p}"
+    );
+    assert_eq!(row["fields"]["tags"], json!(["shed"]), "{p}");
+    // create, with its fields at the top level
+    let p = plan_ok(
+        c,
+        json!([{"op":"create","kind":"task","subject":"order brackets","priority":"high"}]),
+    );
+    let row = &p["preview"][0];
+    assert_eq!(row["fields"]["subject"], "order brackets", "{p}");
+    assert_eq!(row["fields"]["priority"], "high", "{p}");
+    // both places with the same value is fine
+    plan_ok(
+        c,
+        json!([{"op":"create","kind":"task","subject":"same","fields":{"subject":"same"}}]),
+    );
+    plan_ok(
+        c,
+        json!([{"op":"capture","subject":"same","fields":{"subject":"same"}}]),
+    );
+}
+
+#[test]
+fn a_field_given_twice_with_different_values_is_refused() {
+    let w = world();
+    let c = &w.core;
+    for ops in [
+        json!([{"op":"create","kind":"task","subject":"one","fields":{"subject":"two"}}]),
+        json!([{"op":"capture","subject":"one","fields":{"subject":"two"}}]),
+    ] {
+        let probs = plan_err(c, ops.clone());
+        let p = probs
+            .iter()
+            .find(|p| p["path"] == "/ops/0/fields/subject")
+            .unwrap_or_else(|| panic!("{ops}: {probs:?}"));
+        let m = p["message"].as_str().unwrap();
+        assert!(m.contains("twice") && m.contains("top level"), "{m}");
+    }
+    // an unknown top-level key on create is still an unknown property
+    let probs = plan_err(
+        c,
+        json!([{"op":"create","kind":"task","subject":"x","colour":"red"}]),
+    );
+    assert!(
+        probs.iter().any(|p| p["path"] == "/ops/0/colour"),
+        "{probs:?}"
+    );
+}
+
+#[test]
+fn a_capture_with_a_fields_object_still_goes_straight_to_apply() {
+    let w = world();
+    let c = &w.core;
+    let r = ok(
+        c,
+        &a(),
+        "apply",
+        json!({"ops":[{"op":"capture","fields":{"subject":"buy test fuses"}}],"idempotency_key":"k-ft797-cap"}),
+    );
+    assert_eq!(
+        r["data"]["created_ids"].as_array().map(Vec::len),
+        Some(1),
+        "{r}"
+    );
+}
+
+// ---------------------------------------------------------------- FT-798
+
+#[test]
+fn common_status_words_map_to_each_kinds_own() {
+    let w = world();
+    let c = &w.core;
+    let p = plan_ok(
+        c,
+        json!([
+            {"op":"create","kind":"bug","fields":{"subject":"gauge reads zero","status":"doing"}},
+            {"op":"create","kind":"bug","fields":{"subject":"pump hums","status":"in_progress"}},
+            {"op":"create","kind":"task","fields":{"subject":"order fuses","status":"in progress"}},
+            {"op":"create","kind":"bug","fields":{"subject":"fan rattles","status":"todo"}}
+        ]),
+    );
+    let rows = p["preview"].as_array().unwrap();
+    let status = |i: usize| rows[i]["fields"]["status"].as_str().unwrap().to_owned();
+    assert_eq!(status(0), "fixing", "{p}");
+    assert_eq!(status(1), "fixing", "{p}");
+    assert_eq!(status(2), "doing", "{p}");
+    assert_eq!(status(3), "confirmed", "{p}");
+    assert_eq!(
+        rows[0]["mapped"],
+        json!(["status doing → fixing for a bug"]),
+        "{p}"
+    );
+    // a word the kind has is its own: nothing is mapped
+    let p = plan_ok(
+        c,
+        json!([{"op":"create","kind":"task","fields":{"subject":"own word","status":"doing"}}]),
+    );
+    assert!(p["preview"][0].get("mapped").is_none(), "{p}");
+}
+
+#[test]
+fn update_and_close_map_status_words_too() {
+    let w = world();
+    let c = &w.core;
+    let id = created(&apply(
+        c,
+        &a(),
+        json!([{"op":"create","kind":"bug","fields":{"subject":"heater trips"}}]),
+        "k-ft798-mk1",
+    ));
+    let v = v_of(c, &id);
+    let p = plan_ok(
+        c,
+        json!([{"op":"update","id":id,"expected_version":v,"set":{"status":"active"}}]),
+    );
+    assert_eq!(
+        p["preview"][0]["mapped"],
+        json!(["status active → fixing for a bug"]),
+        "{p}"
+    );
+    ok(
+        c,
+        &a(),
+        "apply",
+        json!({"plan_id": p["plan_id"], "idempotency_key": "k-ft798-up1"}),
+    );
+    assert_eq!(status_of(c, &id), "fixing");
+    let v = v_of(c, &id);
+    apply(
+        c,
+        &a(),
+        json!([{"op":"close","id":id,"expected_version":v,"status":"done"}]),
+        "k-ft798-cl1",
+    );
+    assert_eq!(status_of(c, &id), "fixed");
+}
+
+#[test]
+fn a_status_that_still_does_not_fit_lists_the_kinds_words() {
+    let w = world();
+    let c = &w.core;
+    let probs = plan_err(
+        c,
+        json!([{"op":"create","kind":"bug","fields":{"subject":"x","status":"sideways"}}]),
+    );
+    let p = probs
+        .iter()
+        .find(|p| p["path"] == "/ops/0/fields/status")
+        .unwrap_or_else(|| panic!("{probs:?}"));
+    let m = p["message"].as_str().unwrap();
+    assert!(m.starts_with("status of a bug must be one of"), "{m}");
+    for word in ["new", "confirmed", "fixing", "review", "fixed", "wont_fix"] {
+        assert!(m.contains(word), "{m}");
+    }
+}
+
+#[test]
+fn every_field_problem_comes_back_in_one_pass() {
+    let w = world();
+    let c = &w.core;
+    let long = "x".repeat(90);
+    let probs = plan_err(
+        c,
+        json!([{"op":"create","kind":"task","fields":{"subject":long,"status":"sideways","priority":"extreme","category":"Not A Code"}}]),
+    );
+    let paths: Vec<&str> = probs.iter().filter_map(|p| p["path"].as_str()).collect();
+    for want in [
+        "/ops/0/fields/subject",
+        "/ops/0/fields/status",
+        "/ops/0/fields/priority",
+        "/ops/0/fields/category",
+    ] {
+        assert!(paths.contains(&want), "{want} missing: {probs:?}");
+    }
+    // a capture too: a long subject and an unknown property together
+    let probs = plan_err(
+        c,
+        json!([{"op":"capture","subject":"y".repeat(90),"colour":"red"}]),
+    );
+    let paths: Vec<&str> = probs.iter().filter_map(|p| p["path"].as_str()).collect();
+    assert!(
+        paths.contains(&"/ops/0/subject") && paths.contains(&"/ops/0/colour"),
+        "{probs:?}"
+    );
+}
+
+// ---------------------------------------------------------------- FT-799
+
+#[test]
+fn the_brief_says_which_door_this_is() {
+    let w = world();
+    let c = &w.core;
+    let local = ok(c, &a(), "brief", json!({}));
+    assert_eq!(local["door"]["this"], "local", "{}", local["door"]);
+    assert!(
+        local["door"]["other"]
+            .as_str()
+            .unwrap()
+            .starts_with("remote:"),
+        "{}",
+        local["door"]
+    );
+    let remote = ok(c, &who("desk-b", Door::Remote), "brief", json!({}));
+    let d = &remote["door"];
+    assert_eq!(d["this"], "remote", "{d}");
+    let lacks: Vec<&str> = d["lacks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(lacks.iter().any(|l| l.starts_with("upload by path")), "{d}");
+    let other = d["other"].as_str().unwrap();
+    assert!(
+        other.starts_with("local:") && other.contains("upload by path"),
+        "{other}"
+    );
+    // the door comes right after the actor
+    let text = serde_json::to_string(&remote).unwrap();
+    assert!(text.find("\"actor\"") < text.find("\"door\""), "{text}");
+}
+
+// ---------------------------------------------------------------- FT-800
+
+#[test]
+fn a_small_budget_keeps_every_rule_and_a_changes_digest() {
+    let w = world();
+    let c = &w.core;
+    // 30 changes on 3 items, by another actor
+    let b = who("desk-b", Door::Local);
+    let mut ids = Vec::new();
+    for i in 0..3 {
+        ids.push(created(&apply(
+            c,
+            &b,
+            json!([{"op":"create","kind":"task","fields":{"subject":format!("item {i}")}}]),
+            &format!("k-ft800-mk{i}"),
+        )));
+    }
+    for n in 0..9 {
+        for (i, id) in ids.iter().enumerate().take(n % 3 + 1) {
+            let v = v_of(c, id);
+            apply(
+                c,
+                &b,
+                json!([{"op":"update","id":id,"expected_version":v,"set":{"body":format!("note {n} {i}")}}]),
+                &format!("k-ft800-up{n}-{i}"),
+            );
+        }
+    }
+    let small = ok(c, &a(), "brief", json!({"budget": 1500}));
+    // the safety rule in full, the others as id and first words
+    let rules: Vec<&str> = small["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["id"].as_str())
+        .collect();
+    assert_eq!(rules, ["RL-1"], "{small}");
+    let short: Vec<&str> = small["rules_short"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{small}"))
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(short.len(), 2, "{short:?}");
+    assert!(
+        short.iter().any(|s| s.starts_with("RL-3 Close")),
+        "{short:?}"
+    );
+    let rl2 = short.iter().find(|s| s.starts_with("RL-2 ")).unwrap();
+    assert!(
+        rl2.ends_with('…') && rl2.chars().count() <= 5 + 60 + 1,
+        "{rl2}"
+    );
+    assert!(
+        small["rules_note"]
+            .as_str()
+            .unwrap()
+            .contains("rules_short"),
+        "{small}"
+    );
+    // the changes rows were cut, and the digest says where they went
+    let cut = small["cut"].as_array().unwrap();
+    assert!(cut.contains(&json!("changes.recent")), "{cut:?}");
+    let digest = small["changes"]["digest"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{}", small["changes"]));
+    assert!(!digest.is_empty() && digest.len() <= 10, "{digest:?}");
+    let n = |r: &Value| r["n"].as_u64().unwrap();
+    assert!(
+        digest.windows(2).all(|p| n(&p[0]) >= n(&p[1])),
+        "{digest:?}"
+    );
+    assert_eq!(digest[0]["id"], json!(ids[0]), "{digest:?}");
+    // a big budget keeps the full forms and no digest
+    let big = ok(c, &a(), "brief", json!({"budget": 50000}));
+    assert_eq!(big["rules"].as_array().unwrap().len(), 3, "{big}");
+    assert!(big.get("rules_short").is_none());
+    assert!(big["changes"].get("digest").is_none());
+}
+
+// ---------------------------------------------------------------- FT-803
+
+#[test]
+fn touched_by_me_today_lists_what_i_did_and_how() {
+    let w = world();
+    let c = &w.core;
+    let me = a();
+    let other = who("desk-b", Door::Local);
+    // yesterday: one I made, then left alone
+    let old = created(&apply(
+        c,
+        &me,
+        json!([{"op":"create","kind":"task","fields":{"subject":"yesterday's task"}}]),
+        "k-ft803-old",
+    ));
+    w.clock.advance(24 * 3600 * 1000);
+    // today: one I made, one the other made that I updated and closed,
+    // one the other made that I commented on, one I linked, one untouched
+    let mine = created(&apply(
+        c,
+        &me,
+        json!([{"op":"create","kind":"task","fields":{"subject":"today's task"}}]),
+        "k-ft803-mine",
+    ));
+    let theirs: Vec<String> = (0..3)
+        .map(|i| {
+            created(&apply(
+                c,
+                &other,
+                json!([{"op":"create","kind":"task","fields":{"subject":format!("theirs {i}")}}]),
+                &format!("k-ft803-th{i}"),
+            ))
+        })
+        .collect();
+    let v = v_of(c, &theirs[0]);
+    apply(
+        c,
+        &me,
+        json!([{"op":"update","id":theirs[0],"expected_version":v,"set":{"priority":"high"}}]),
+        "k-ft803-up",
+    );
+    let v = v_of(c, &theirs[0]);
+    apply(
+        c,
+        &me,
+        json!([{"op":"close","id":theirs[0],"expected_version":v}]),
+        "k-ft803-cl",
+    );
+    ok(
+        c,
+        &me,
+        "comment",
+        json!({"id":theirs[1],"body":"checked this one","idempotency_key":"k-ft803-cm"}),
+    );
+    apply(
+        c,
+        &me,
+        json!([{"op":"link","from":mine,"type":"relates","to":old}]),
+        "k-ft803-ln",
+    );
+    let r = ok(
+        c,
+        &me,
+        "find",
+        json!({"queries":[{"filter":{"touched":"me"}}]}),
+    );
+    let rows = r["results"][0]["rows"].as_array().unwrap();
+    let got: std::collections::BTreeMap<String, Vec<String>> = rows
+        .iter()
+        .map(|r| {
+            (
+                r["id"].as_str().unwrap().to_owned(),
+                r["touched"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|x| x.as_str().unwrap().to_owned())
+                    .collect(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got.get(&mine),
+        Some(&vec!["created".to_owned(), "linked".to_owned()]),
+        "{r}"
+    );
+    // the closed one is there: touched looks at any state
+    assert_eq!(
+        got.get(&theirs[0]),
+        Some(&vec!["closed".to_owned(), "updated".to_owned()]),
+        "{r}"
+    );
+    assert_eq!(
+        got.get(&theirs[1]),
+        Some(&vec!["commented".to_owned()]),
+        "{r}"
+    );
+    // the far end of today's link was touched today, though made yesterday
+    assert_eq!(got.get(&old), Some(&vec!["linked".to_owned()]), "{r}");
+    assert!(!got.contains_key(&theirs[2]), "{r}");
+    // since yesterday also brings in yesterday's create
+    let r = ok(
+        c,
+        &me,
+        "find",
+        json!({"queries":[{"filter":{"touched":{"by":"me","since":"yesterday"}}}]}),
+    );
+    let old_row = r["results"][0]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"] == json!(old))
+        .cloned()
+        .unwrap_or_else(|| panic!("{r}"));
+    assert_eq!(old_row["touched"], json!(["created", "linked"]), "{r}");
+    // the other actor, by name
+    let r = ok(
+        c,
+        &me,
+        "find",
+        json!({"queries":[{"filter":{"touched":{"by":"desk-b"}},"count_only":true}]}),
+    );
+    assert_eq!(r["results"][0]["counts"]["total"], 3, "{r}");
+}
+
+#[test]
+fn a_bad_touched_filter_is_refused_with_its_shape() {
+    let w = world();
+    let c = &w.core;
+    for (bad, word) in [
+        (json!({"by":"me","when":"today"}), "not when"),
+        (json!({"since":"someday"}), "touched.since"),
+        (json!(7), "touched is"),
+    ] {
+        let (r, _) = call(
+            c,
+            &a(),
+            "find",
+            json!({"queries":[{"filter":{"touched":bad}}]}),
+        );
+        let e = &r["results"][0]["error"];
+        let text = e.to_string();
+        assert!(
+            text.contains("/filter/touched") && text.contains(word),
+            "{bad}: {r}"
+        );
+    }
+    // no known caller: "me" cannot be resolved
+    let nobody = Ident {
+        actor: None,
+        door: Door::Local,
+        scopes: None,
+    };
+    let (r, _) = call(
+        c,
+        &nobody,
+        "find",
+        json!({"queries":[{"filter":{"touched":"me"}}]}),
+    );
+    assert!(r.to_string().contains("known caller"), "{r}");
+}

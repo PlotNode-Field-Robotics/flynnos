@@ -7,16 +7,16 @@
 /// list as the text of the "one of" fix; tests keep the two equal and keep
 /// every name known to the parser.
 pub const OPS: &[(&str, u32)] = &[
-    ("create", 2),
-    ("capture", 2),
-    ("update", 3),
+    ("create", 3),
+    ("capture", 3),
+    ("update", 4),
     ("move", 1),
     ("link", 2),
     ("unlink", 2),
     ("attach", 1),
     ("detach", 1),
     ("revise", 1),
-    ("close", 2),
+    ("close", 3),
     ("reopen", 2),
     ("void", 1),
     ("tag", 2),

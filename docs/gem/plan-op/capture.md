@@ -2,7 +2,7 @@
 id: capture
 kind: plan-op
 summary: Write down an idea, bug, task or chore with only a subject; needs no plan
-spec_hash: f8b21de02fee6217
+spec_hash: 59004bab81a0cd9d
 ---
 
 # capture
@@ -20,13 +20,15 @@ Quick capture of an idea (or, with `kind`, a bug, task or chore): only a subject
 
 Only fields the kind really has are taken. Nothing else is allowed (a status or links need `create`, and so a plan).
 
+The fields may sit at the top level or in a `fields` object, the same shape `create` takes. A field given in both places must have the same value; two different values are refused.
+
 ## What comes back
 
 A plan row like the one `create` gives. After `apply`, `created_ids` holds the new id.
 
 ## When it fails
 
-- `invalid_argument`: no `subject`, a `subject` over 80 characters (the fix says to use `body`), an unknown kind, a `$handle` as `parent`, an unknown property, or a category that is not live.
+- `invalid_argument`: a field given twice with different values (top level and `fields`), no `subject`, a `subject` over 80 characters (the fix says to use `body`), an unknown kind, a `$handle` as `parent`, an unknown property, or a category that is not live.
 - `illegal_state`: the `parent` is closed.
 - `not_found`: the `parent` does not exist.
 
@@ -40,6 +42,12 @@ With more:
 
 ```
 {"op":"capture","subject":"crash on save","kind":"bug","body":"happens after a long edit","tags":["editor"],"category":"home.solar","priority":"high","parent":"FT-12"}
+```
+
+Same, in the shape `create` uses:
+
+```
+{"op":"capture","fields":{"subject":"a light over the shed door"}}
 ```
 
 ## See also
