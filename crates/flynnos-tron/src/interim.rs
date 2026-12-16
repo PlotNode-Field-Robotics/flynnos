@@ -30,7 +30,7 @@ use flynnos_items::plan::{Planned, Presented, Refused};
 use flynnos_items::schema::Problem;
 use flynnos_items::store::{BlobIn, ClaimGrant, Committed, Failure, ItemReader, ReleaseAs};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Text per op index (reasons, plugin op names).
 type ByOp = BTreeMap<usize, String>;
@@ -1673,6 +1673,11 @@ where
         // where each op of `out` sat in the request
         let mut paths: Vec<String> = Vec::with_capacity(list.len());
         let mut undos = Vec::new();
+        // the fields each item has had set or unset by earlier ops of this
+        // batch: a plugin op builds its update from the state before the
+        // batch, so one that sets such a field again would drop the earlier
+        // write (two add_claim on one article, FT-939 review)
+        let mut written: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for (i, op) in list.iter().enumerate() {
             let path = format!("/ops/{i}");
             let mut op = op.clone();
@@ -1775,6 +1780,7 @@ where
                     }
                     Ok(x) => {
                         for (k, o) in x.ops.iter().enumerate() {
+                            note_written(&mut written, o);
                             out.push(o.clone());
                             paths.push(format!("{path}/undo/{k}"));
                         }
@@ -1811,12 +1817,30 @@ where
                 if name == "attach" {
                     self.default_filename(&mut op);
                 }
+                note_written(&mut written, &op);
                 out.push(op);
                 continue;
             }
             let reason = reasons.get(&i).map(String::as_str);
             match self.plugin_op(who, &name, &op, list, &path, reason) {
                 Ok(core) => {
+                    if let Some((id, fields)) = update_fields(&core)
+                        && let Some(f) = fields
+                            .iter()
+                            .find(|f| written.get(&id).is_some_and(|w| w.contains(*f)))
+                    {
+                        problems.push(
+                            Problem::new(
+                                path.clone(),
+                                "illegal_state",
+                                format!(
+                                    "op {name} rewrites {f} of {id}, which an earlier op of this call already changed; the earlier change would be lost"
+                                ),
+                            )
+                            .fix(format!("send {name} for {id} in its own call, after this one")),
+                        );
+                    }
+                    note_written(&mut written, &core);
                     plugin_ops.insert(i, name);
                     out.push(core);
                 }
@@ -1999,6 +2023,37 @@ where
                 format!("the handler of op {name} did not return a core op"),
             )]),
         }
+    }
+}
+
+/// The item and the fields an `update` op sets or unsets.
+fn update_fields(op: &Value) -> Option<(String, Vec<String>)> {
+    if op.get("op").and_then(Value::as_str) != Some("update") {
+        return None;
+    }
+    let id = op.get("id").and_then(Value::as_str)?.to_ascii_uppercase();
+    let mut f: Vec<String> = op
+        .get("set")
+        .and_then(Value::as_object)
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+    f.extend(
+        op.get("unset")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned),
+    );
+    if op.get("append_body").is_some() {
+        f.push("body".to_owned());
+    }
+    Some((id, f))
+}
+
+fn note_written(w: &mut BTreeMap<String, BTreeSet<String>>, op: &Value) {
+    if let Some((id, f)) = update_fields(op) {
+        w.entry(id).or_default().extend(f);
     }
 }
 

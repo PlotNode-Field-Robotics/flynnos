@@ -697,4 +697,14 @@ fn set_claims_warns_when_claims_go_and_add_claim_appends() {
     assert!(first_problem(&r).contains("conflict"), "{r:?}");
     t.refused(json!([{"op":"add_claim","id":id,"claim":{"text":"x","mark":"rumour"}}]));
     t.refused(json!([{"op":"add_claim","id":id}]));
+    // two add_claim on one article in one call would lose the first: refused
+    let r = t.refused(json!([
+        {"op":"add_claim","id":id,"claim":{"text":"five","mark":"tested"}},
+        {"op":"add_claim","id":id,"claim":{"text":"six","mark":"tested"}}
+    ]));
+    assert!(
+        first_problem(&r).contains("earlier op of this call"),
+        "{r:?}"
+    );
+    assert_eq!(t.item(&id).fields["claims"].as_array().unwrap().len(), 3);
 }
