@@ -947,7 +947,9 @@ where
     /// by `files.py` (FT-790): only regular files under that one folder,
     /// with no link, `.` or `..` on the way, at most `cap` bytes. The
     /// service never reads /home itself. Needs the devices:shell permission,
-    /// as `device run` could read the same file.
+    /// as `device run` could read the same file. A local caller's path
+    /// outside its upload roots comes here too; files.py's answer for a path
+    /// outside the files folder never depends on what is there.
     pub(crate) fn arcade_file(
         &self,
         path: &str,
@@ -993,20 +995,27 @@ where
                     format!("ARCADE did not answer: {}", f.message),
                 )
             })?;
+        // FT-804: what is wrong with a file in the folder is said as it is;
+        // anything else (outside the folder, a link) is one not_permitted
+        let code = |k: files::Kind| match k {
+            files::Kind::Missing => "not_found",
+            files::Kind::NotFile => "invalid_argument",
+            files::Kind::TooLarge => "payload_too_large",
+            files::Kind::Refused => "not_permitted",
+        };
         match files::read(&raw) {
             Some(Ok(b)) => Ok(b),
-            Some(Err(r)) if r.too_large => Err((
-                "payload_too_large",
+            Some(Err(r)) if r.kind == files::Kind::TooLarge => Err((
+                code(r.kind),
                 format!(
                     "{}. Larger files cannot be uploaded by path yet; split it, or attach a smaller part",
                     r.why
                 ),
             )),
-            Some(Err(r)) => Err(no(format!(
-                "{}. Otherwise {}",
-                r.why,
-                self.upload_routes(who)
-            ))),
+            Some(Err(r)) => Err((
+                code(r.kind),
+                format!("{}. Otherwise {}", r.why, self.upload_routes(who)),
+            )),
             None => Err((
                 "unavailable",
                 "the reader on ARCADE gave no answer that could be read".into(),

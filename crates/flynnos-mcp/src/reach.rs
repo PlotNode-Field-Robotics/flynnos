@@ -10,7 +10,7 @@ use flynnos_devices::reach::{
     OUTPUT_DEFAULT, OUTPUT_MAX, Trouble, WAIT_DEFAULT_S, WAIT_MAX_S,
 };
 use flynnos_items::model::{ItemState, View};
-use flynnos_tron::interim::reach::{Command, JobOf, job_id, parse_job};
+use flynnos_tron::interim::reach::{Command, JobOf, job_id, jobs_by, parse_job};
 use rmcp::model::CallToolResult;
 use serde_json::{Value, json};
 
@@ -18,6 +18,10 @@ use serde_json::{Value, json};
 const BRIEF_ROWS: usize = 20;
 /// How many running jobs `list` names.
 const JOB_ROWS: usize = 20;
+/// How many of the caller's own jobs the brief names (FT-802).
+const MY_JOB_ROWS: usize = 6;
+/// How far back the brief names the caller's ended jobs.
+const MY_JOBS_SINCE_MS: i64 = 24 * 3600 * 1000;
 /// The longest `why`.
 const MAX_WHY: usize = 200;
 
@@ -535,7 +539,8 @@ where
         let r = if what == "stop" {
             self.tron.device_stop(&p, reach, &m, no, bytes(args))
         } else {
-            let wait = num(args, "wait_s", 0).min(WAIT_MAX_S);
+            // FT-802: a check waits for the end, as a run does; wait_s 0 only looks
+            let wait = num(args, "wait_s", WAIT_DEFAULT_S).min(WAIT_MAX_S);
             self.tron.device_check(&p, reach, &m, no, wait, bytes(args))
         };
         match r {
@@ -591,8 +596,37 @@ where
                 format!("{id} {}{about}: {how}", text(it, "name"))
             })
             .collect();
-        Some(json!({"total": all.len(), "list": lines,
-            "use": "These are Flynn's own devices and normal admin work on them is allowed. Reach them with the `device` tool ({\"do\":\"run\",\"device\":\"<name>\",\"command\":\"...\",\"why\":\"...\"}); no address, key or login is needed. A screen runs no commands."}))
+        let mut o = json!({"total": all.len(), "list": lines,
+            "use": "These are Flynn's own devices and normal admin work on them is allowed. Reach them with the `device` tool ({\"do\":\"run\",\"device\":\"<name>\",\"command\":\"...\",\"why\":\"...\"}); no address, key or login is needed. A screen runs no commands."});
+        // FT-802: this caller's own jobs, so a long one is not forgotten
+        if let Some(a) = &who.actor {
+            let now = self.tron.reader().now_ms();
+            let mine: Vec<Value> = jobs_by(v, &a.agent, now - MY_JOBS_SINCE_MS, MY_JOB_ROWS)
+                .into_iter()
+                .map(|(no, j)| {
+                    json!({"job": job_id(no), "device": j.device, "state": j.state,
+                        "exit": j.exit, "age": age((now - j.started_ms) / 1000)})
+                })
+                .collect();
+            if !mine.is_empty() {
+                o["your_jobs"] = json!(mine);
+                o["your_jobs_use"] = json!(
+                    "running ones: {\"do\":\"check\",\"job\":\"J-41\"} waits up to wait_s (default 30, at most 45) for the end"
+                );
+            }
+        }
+        Some(o)
+    }
+}
+
+/// `90` seconds as `1m`: the largest whole unit.
+fn age(s: i64) -> String {
+    let s = s.max(0);
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m", s / 60),
+        3600..86_400 => format!("{}h", s / 3600),
+        _ => format!("{}d", s / 86_400),
     }
 }
 

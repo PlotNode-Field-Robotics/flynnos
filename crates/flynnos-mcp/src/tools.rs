@@ -221,7 +221,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "device",
             title: "Work on Flynn's devices over SSH",
-            description: "Run any shell command over SSH: Flynn's own Raspberry Pis, Macs, Linux, Home Assistant, ARCADE. FlynnOS knows how login works: never ask Flynn for addresses or keys. do list: all devices, up or off, and how new ones get added. do run: device (name or DV-3), command (bash; sudo needs no password), why. Example: {\"do\":\"run\",\"device\":\"bench\",\"command\":\"uptime\",\"why\":\"check load\"}. Prompts can't be answered: pass -y. Slower than wait_s: continues, job J-41; check or stop by number, from any chat. do accept: only after Flynn's yes for that waiting device. Ask Flynn first when something gets wiped or can't be undone; never change solar or battery settings.".into(),
+            description: "Run any shell command over SSH: Flynn's own Raspberry Pis, Macs, Linux, Home Assistant, ARCADE. FlynnOS logs in: never ask Flynn for addresses or keys. do list: all devices, up or off, and how new ones get added. do run: device (name or DV-3), command (bash; sudo needs no password), why. Example: {\"do\":\"run\",\"device\":\"bench\",\"command\":\"uptime\",\"why\":\"check load\"}. Prompts can't be answered: pass -y. Slower than wait_s: continues, job J-41; check (waits wait_s) or stop by number, from any chat. do accept: only after Flynn's yes for that waiting device. Ask Flynn first when something gets wiped or can't be undone; never change solar or battery settings.".into(),
             schema: obj(json!({
                 "do":{"enum":["list","run","check","stop","accept"]},
                 "device":{"type":"string","maxLength":120},
@@ -238,7 +238,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "device_copy",
             title: "Copy files between a device and ARCADE",
-            description: "Back up files or folders from Flynn's devices onto ARCADE, or put files from ARCADE onto devices. Both ends are compared after landing. Folders arrive packed, .tar.gz. Without arcade_path: ~/files/<device id>/, dated. ARCADE files are never overwritten; replaced device files stay beside new ones. Example: {\"device\":\"bench\",\"to\":\"arcade\",\"path\":\"/etc\",\"why\":\"backup\"}. store_blob, or attach FT-12: also stored as a blob, attach gives the plan call. Big copies continue, job J-41: follow with device check.".into(),
+            description: "Back up files or folders from Flynn's devices onto ARCADE, or put files from ARCADE onto devices. Both ends are compared after landing. Folders arrive packed, .tar.gz. No arcade_path: ~/files/<device id>/name-DATE.ext. ARCADE files are never overwritten; replaced device files stay beside new ones. Example: {\"device\":\"bench\",\"to\":\"arcade\",\"path\":\"/etc\",\"why\":\"backup\"}. store_blob, or attach FT-12: also stored as a blob, attach gives the plan call. Big copies continue, job J-41: follow with device check.".into(),
             schema: obj(json!({
                 "device":{"type":"string","maxLength":120},
                 "to":{"enum":["arcade","device"]},
@@ -256,9 +256,9 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "home_assistant",
             title: "Home Assistant",
-            description: "Everything in Flynn's Home Assistant: lights, switches, sensors, history, automations, scripts, scenes, dashboards, areas, integrations, apps, backups, logs. FlynnOS logs in. do tools: its own tools, by name (one name: its arguments). do tool: run one. do ws: any WebSocket command, like lovelace/config/save, trace/list, supervisor/api. do rest: \"GET /api/states\", or save an automation: \"POST /api/config/automation/config/<id>\". Example: {\"do\":\"ws\",\"name\":\"call_service\",\"args\":{\"domain\":\"light\",\"service\":\"turn_on\",\"target\":{\"entity_id\":\"light.porch\"}},\"why\":\"Flynn asked\"}. Saving overwrites: read first. Solar or battery settings, restarts, deletes: only after Flynn says yes.".into(),
+            description: "Everything in Flynn's Home Assistant: lights, switches, sensors, history, automations, scripts, scenes, dashboards, areas, integrations, apps, backups, logs. do tools: its own tools (with name: its arguments). do tool: run one. do ws: any WebSocket command, like trace/list, supervisor/api. do rest: \"GET /api/states\"; save an automation: \"POST /api/config/automation/config/<id>\". do card: add/replace/remove one dashboard card, name its url_path: {\"remove\":true,\"at\":\"views[0].cards[3]\"}. Example: {\"do\":\"ws\",\"name\":\"call_service\",\"args\":{\"domain\":\"light\",\"service\":\"turn_on\",\"target\":{\"entity_id\":\"light.porch\"}},\"why\":\"asked\"}. Saving overwrites: read first. Solar or battery settings, restarts, deletes: only after Flynn says yes.".into(),
             schema: obj(json!({
-                "do":{"enum":["tools","tool","ws","rest"]},
+                "do":{"enum":["tools","tool","ws","rest","card"]},
                 "name":{"type":"string","maxLength":2000},
                 "args":{"type":"object"},
                 "why":{"type":"string","maxLength":200,"description":"Needed for changes."},
