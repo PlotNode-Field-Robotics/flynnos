@@ -361,6 +361,38 @@ impl Schema for TicketSchema {
         }
         m
     }
+    /// FT-798: the common words map onto the kind's own: todo (its first
+    /// todo status, else backlog), doing, in_progress or active (its first
+    /// active one), done or closed (done), blocked or waiting (its plain
+    /// waiting status), canceled. A word the kind has is its own.
+    fn status_word(&self, kind: &KindSpec, word: &str) -> Option<String> {
+        let d = kinds::def(&kind.name)?;
+        if d.group_of(word).is_some() {
+            return None;
+        }
+        let w = word.trim().to_lowercase().replace(['-', ' '], "_");
+        if d.group_of(&w).is_some() {
+            return Some(d.statuses.iter().find(|(s, _)| *s == w)?.0.to_owned());
+        }
+        let to = match w.as_str() {
+            "todo" | "to_do" | "open" | "ready" => {
+                d.first_in(Group::Todo).or(d.first_in(Group::Backlog))
+            }
+            "doing" | "in_progress" | "inprogress" | "active" | "started" | "working" | "wip" => {
+                d.first_in(Group::Active)
+            }
+            "done" | "closed" | "complete" | "completed" | "finished" | "resolved" => {
+                d.first_in(Group::Done)
+            }
+            "blocked" | "waiting" | "on_hold" | "stuck" => {
+                return self.waiting_status(kind);
+            }
+            "canceled" | "cancelled" => d.first_in(Group::Canceled),
+            "backlog" | "later" | "someday" => d.first_in(Group::Backlog),
+            _ => None,
+        };
+        to.map(str::to_owned)
+    }
     /// A kind change keeps the status group: the new kind's first status in
     /// the same group, else its first status (§2 "Kind change").
     fn map_status(&self, from: &KindSpec, to: &KindSpec, status: &str) -> Option<String> {
