@@ -12,6 +12,12 @@
 # Job summary: every assertion with its result. Artifacts: the Home Assistant log,
 # each reader's log, each fake's request log, dashboard screenshots.
 #
+# The `tentacle-app` job (FT-821 H4) runs the Tentacle app's real image the
+# way the Supervisor runs it (options in /data/options.json, the app's token in
+# SUPERVISOR_TOKEN, the host journal read-only at /var/log/journal) against a
+# fake Supervisor that answers like the `default` role, and the real Kora ingest
+# behind TLS. The token is a random canary that must appear in no output.
+#
 # To make it a required check (the owner's call; nothing here changes branch
 # protection): Settings, Branches (or Rules), the main rule, Require status
 # checks, add `ha-testbench`. Because this workflow only runs when the paths
@@ -26,6 +32,9 @@ on:
       - "crates/eg4-reader/**"
       - "crates/eero-reader/**"
       - "crates/ecoflow-reader/**"
+      - "crates/tentacle/**"
+      - "crates/kora/**"
+      - "crates/kora-core/**"
       - "addons/**"
       - "dashboards/**"
       - "ci/ha-testbench/**"
@@ -38,6 +47,9 @@ on:
       - "crates/eg4-reader/**"
       - "crates/eero-reader/**"
       - "crates/ecoflow-reader/**"
+      - "crates/tentacle/**"
+      - "crates/kora/**"
+      - "crates/kora-core/**"
       - "addons/**"
       - "dashboards/**"
       - "ci/ha-testbench/**"
@@ -248,4 +260,152 @@ jobs:
         with:
           name: ha-testbench-screenshots
           path: ${{ runner.temp }}/tb/shots
+          if-no-files-found: ignore
+
+  tentacle-app:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      TB_DEVICE: DV-900
+      KORA_HOST: kora.example.test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build the fake Supervisor, the TLS Kora and the checker
+        run: cargo build --locked -p ha-testbench
+
+      - name: Build the app image (addons/tentacle/Dockerfile, from the repository root as addon-images.yml does)
+        run: docker build -f addons/tentacle/Dockerfile -t tentacle-app:testbench .
+
+      - name: Per-run canary token, folders, test CA and journal tools
+        run: |
+          set -euo pipefail
+          tb="$RUNNER_TEMP/tb"
+          mkdir -p "$tb"/{logs,pki,journal,data,data-badca,kora}
+          canary="tbcanary$(openssl rand -hex 24)"
+          echo "::add-mask::$canary"
+          gw="$(ip -4 -o addr show docker0 | awk '{print $4}' | cut -d/ -f1)"
+          test -n "$gw"
+          {
+            echo "TB_DIR=$tb"
+            echo "TB_ROWS=$tb/rows.tsv"
+            echo "TB_SUPERVISOR_TOKEN=$canary"
+            echo "TB_GW=$gw"
+            echo "TB_MID=$(openssl rand -hex 16)"
+            echo "BIN=$GITHUB_WORKSPACE/target/debug"
+          } >> "$GITHUB_ENV"
+          : > "$tb/rows.tsv"
+          # The Supervisor is plain http on port 80 at `supervisor`.
+          sudo sysctl -w net.ipv4.ip_unprivileged_port_start=80
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends systemd-journal-remote
+          cd "$tb/pki"
+          printf '%s\n' '[req]' 'distinguished_name = dn' 'prompt = no' 'x509_extensions = v3_ca' \
+            '[dn]' 'CN = testbench CA' \
+            '[v3_ca]' 'basicConstraints = critical,CA:TRUE' 'keyUsage = critical,keyCertSign,cRLSign' 'subjectKeyIdentifier = hash' > ca.cnf
+          printf '%s\n' "subjectAltName = DNS:$KORA_HOST" 'basicConstraints = critical,CA:FALSE' \
+            'keyUsage = critical,digitalSignature' 'extendedKeyUsage = serverAuth' 'authorityKeyIdentifier = keyid' > leaf.ext
+          openssl req -x509 -new -config ca.cnf -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout ca.key -out ca.pem -days 2
+          openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout kora.key -out kora.csr -subj "/CN=$KORA_HOST"
+          openssl x509 -req -in kora.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out kora.pem -days 2 -extfile leaf.ext
+
+      - name: Fake Supervisor (default role) and Kora (real ingest behind TLS) on the Docker bridge
+        run: |
+          set -euo pipefail
+          cd "$TB_DIR"
+          setsid nohup "$BIN/fake-supervisor" --listen "$TB_GW:80" --log "$TB_DIR/fake-supervisor.jsonl" > logs/fake-supervisor.out 2>&1 &
+          setsid nohup "$BIN/fake-kora" --listen "$TB_GW:8443" --cert pki/kora.pem --key pki/kora.key --dir "$TB_DIR/kora" \
+            --device "$TB_DEVICE" --log "$TB_DIR/fake-kora.jsonl" --pub-out "$TB_DIR/kora.pub" > logs/fake-kora.out 2>&1 &
+          for _ in $(seq 1 30); do grep -q ready logs/fake-supervisor.out && grep -q ready logs/fake-kora.out && break; sleep 1; done
+          cat logs/fake-supervisor.out logs/fake-kora.out
+          grep -q ready logs/fake-supervisor.out && grep -q ready logs/fake-kora.out
+
+      - name: Journal from before the start, and the app options (as the Supervisor writes them)
+        run: |
+          set -euo pipefail
+          cd "$TB_DIR"
+          ci="$GITHUB_WORKSPACE/ci/ha-testbench/tentacle"
+          "$ci/write-journal.sh" "$ci/journal-old.export" "journal/$TB_MID" tb-old
+          jq -n --arg d "$TB_DEVICE" --arg u "https://$KORA_HOST:8443" --arg k "$(tr -d '[:space:]' < kora.pub)" \
+            --rawfile ca pki/ca.pem '{device_id: $d, kora_url: $u, kora_public_key: $k, kora_ca_cert: $ca}' > data/options.json
+          jq '.kora_ca_cert = "-----BEGIN CERTIFICATE-----\nthis is not base64 !!\n-----END CERTIFICATE-----\n"' \
+            data/options.json > data-badca/options.json
+
+      - name: A bad kora_ca_cert stops the app early with a clear reason
+        run: |
+          set -uo pipefail
+          cd "$TB_DIR"
+          timeout 120 docker run --name tentacle-badca -e SUPERVISOR_TOKEN="$TB_SUPERVISOR_TOKEN" \
+            -v "$TB_DIR/data-badca:/data" tentacle-app:testbench > /dev/null 2>&1
+          rc=$?
+          docker logs tentacle-badca > logs/tentacle-badca.log 2>&1
+          cat logs/tentacle-badca.log
+          row() { printf '%s\ttentacle app\t%s\t%s\n' "$1" "$2" "$3" >> "$TB_ROWS"; }
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ] && grep -q 'kora_ca_cert is not a PEM certificate: ' logs/tentacle-badca.log \
+            && ! sudo test -e data-badca/tentacle.toml; then
+            row PASS "a bad kora_ca_cert stops run.sh before the config is written" "exit $rc, reason logged"
+          else
+            row FAIL "a bad kora_ca_cert stops run.sh before the config is written" "exit $rc; see logs/tentacle-badca.log"
+            exit 1
+          fi
+
+      - name: Run the app as the Supervisor would, then write journal lines
+        run: |
+          set -euo pipefail
+          cd "$TB_DIR"
+          docker run -d --name tentacle \
+            --add-host "supervisor:$TB_GW" --add-host "$KORA_HOST:$TB_GW" \
+            -e SUPERVISOR_TOKEN="$TB_SUPERVISOR_TOKEN" \
+            -v "$TB_DIR/data:/data" -v "$TB_DIR/journal:/var/log/journal:ro" \
+            tentacle-app:testbench
+          for _ in $(seq 1 120); do grep -q 'Device key fingerprint: ' <<< "$(docker logs tentacle 2>&1)" && break; sleep 1; done
+          # journalctl starts at --since now; give it a moment to be following.
+          sleep 15
+          docker logs tentacle 2>&1 | tail -n 40
+          test "$(docker inspect -f '{{.State.Running}}' tentacle)" = true
+          ci="$GITHUB_WORKSPACE/ci/ha-testbench/tentacle"
+          "$ci/write-journal.sh" "$ci/journal-new.export" "journal/$TB_MID" tb-new
+
+      - name: What reached the fakes (Supervisor allowlist, events, heartbeats)
+        run: '"$BIN/tb" tentacle "$TB_DEVICE"'
+
+      - name: Stop the app; the token canary is in no output
+        if: always()
+        run: |
+          set -euo pipefail
+          cd "$TB_DIR"
+          docker stop -t 20 tentacle > /dev/null 2>&1 || true
+          docker logs tentacle > logs/tentacle-container.log 2>&1 || true
+          sudo chown -R "$(id -u):$(id -g)" data data-badca
+          "$BIN/tb" canary "$TB_DIR/data" "$TB_DIR/data-badca" "$TB_DIR/kora" "$TB_DIR/logs" \
+            "$TB_DIR/fake-kora.jsonl" "$TB_DIR/fake-supervisor.jsonl"
+
+      - name: Job summary (every assertion)
+        if: always()
+        run: |
+          set +e
+          "$BIN/tb" summary "$TB_ROWS" > "$TB_DIR/summary.md"; st=$?
+          sed 's/^### Home Assistant testbench: assertions/### Tentacle app testbench: assertions/' "$TB_DIR/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          exit $st
+
+      - name: Collect logs
+        if: always()
+        run: |
+          set +e
+          cd "$TB_DIR"
+          cp fake-kora.jsonl fake-supervisor.jsonl rows.tsv logs/ 2>/dev/null
+          sudo cp -r data/log logs/app-data-log 2>/dev/null
+          sudo chmod -R a+rX logs
+          true
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: tentacle-app-testbench-logs
+          path: ${{ runner.temp }}/tb/logs
           if-no-files-found: ignore

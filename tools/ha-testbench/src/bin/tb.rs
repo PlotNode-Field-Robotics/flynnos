@@ -4,6 +4,9 @@
 //!   tb bootstrap          onboard Home Assistant, add the MQTT integration
 //!   tb eg4 ro|rw          assertions on the EG4 entities (writes off / on)
 //!   tb eero               assertions on the eero entities and topology topic
+//!   tb tentacle DEVICE    the Tentacle app (FT-821 H4): waits for the fakes' logs
+//!                         in TB_DIR, then asserts on them
+//!   tb canary ROOT...     the token ($TB_SUPERVISOR_TOKEN) is in no file under ROOT
 //!   tb summary ROWS       markdown for the job summary; exit 1 on any failure
 //!
 //! Environment: HA_URL (default http://127.0.0.1:8123), TB_DIR (fake logs, auth
@@ -37,6 +40,8 @@ fn main() {
         Some("eg4") => eg4(&mut rep, args.get(1).map(String::as_str) == Some("rw")),
         Some("eero") => eero(&mut rep),
         Some("ecoflow") => ecoflow(&mut rep),
+        Some("tentacle") => tentacle(&mut rep, args.get(1).map_or("", String::as_str)),
+        Some("canary") => canary(&mut rep, &args[1..]),
         Some("summary") => {
             let t = std::fs::read_to_string(args.get(1).map(String::as_str).unwrap_or(""))
                 .unwrap_or_default();
@@ -44,13 +49,86 @@ fn main() {
             print!("{md}");
             std::process::exit(if ok { 0 } else { 1 });
         }
-        _ => Err("usage: tb bootstrap | eg4 ro|rw | eero | ecoflow | summary ROWS".into()),
+        _ => Err(
+            "usage: tb bootstrap | eg4 ro|rw | eero | ecoflow | tentacle DEVICE | canary ROOT... | summary ROWS"
+                .into(),
+        ),
     };
     if let Err(e) = r {
         rep.check("harness", "the phase ran to the end", false, e);
     }
     println!("{} assertions, {} failed", rep.total, rep.failed);
     std::process::exit(if rep.failed == 0 { 0 } else { 1 });
+}
+
+// ---------------------------------------------------------------- tentacle
+
+fn docker_logs(name: &str) -> String {
+    std::process::Command::new("docker")
+        .args(["logs", name])
+        .output()
+        .map(|o| {
+            let mut s = String::from_utf8_lossy(&o.stdout).into_owned();
+            s.push_str(&String::from_utf8_lossy(&o.stderr));
+            s
+        })
+        .unwrap_or_default()
+}
+
+fn tentacle(rep: &mut Report, device: &str) -> Result<(), String> {
+    use ha_testbench::tentacle as t;
+    if device.is_empty() {
+        return Err("tb tentacle DEVICE".into());
+    }
+    let d = std::path::PathBuf::from(dir());
+    let (sup, kora) = (d.join("fake-supervisor.jsonl"), d.join("fake-kora.jsonl"));
+    let start = Instant::now();
+    let limit = Duration::from_secs(300);
+    loop {
+        let done = t::complete(&t::jsonl(&sup), &t::taken(&t::jsonl(&kora)));
+        if done || start.elapsed() > limit {
+            println!(
+                "{} after {}s",
+                if done {
+                    "everything arrived"
+                } else {
+                    "gave up waiting"
+                },
+                start.elapsed().as_secs()
+            );
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(3));
+    }
+    t::assert_run(
+        rep,
+        device,
+        &docker_logs("tentacle"),
+        &t::jsonl(&sup),
+        &t::jsonl(&kora),
+    );
+    Ok(())
+}
+
+fn canary(rep: &mut Report, roots: &[String]) -> Result<(), String> {
+    let token = env("TB_SUPERVISOR_TOKEN");
+    if token.len() < 16 || roots.is_empty() {
+        return Err("tb canary ROOT... with $TB_SUPERVISOR_TOKEN (16+ characters)".into());
+    }
+    let roots: Vec<std::path::PathBuf> = roots.iter().map(Into::into).collect();
+    let (hits, n) = ha_testbench::tentacle::canary_hits(&roots, token.as_bytes());
+    rep.check(
+        "tentacle app",
+        "the token canary is in no output (container log, /data, spool, Kora, fakes)",
+        hits.is_empty() && n > 0,
+        format!(
+            "{n} files scanned; holding it: {:?}",
+            hits.iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+        ),
+    );
+    Ok(())
 }
 
 // ---------------------------------------------------------------- bootstrap

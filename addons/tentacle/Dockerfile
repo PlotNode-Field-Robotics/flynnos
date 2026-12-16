@@ -30,6 +30,14 @@ LABEL org.opencontainers.image.source="https://github.com/PlotNode-Field-Robotic
       org.opencontainers.image.licenses="MIT OR Apache-2.0"
 # journalctl only (Debian ships it in the systemd package). Nothing here runs
 # systemd; the container's init is the base image's s6.
+#
+# Not pinned to an exact version on purpose: Debian's archive keeps only the
+# newest point release of a stable suite, so `systemd=257.x-y` would break
+# every rebuild after the next stable or security update. What bounds it: the
+# base digest fixes the suite (trixie), trixie's systemd stays 257 for the
+# release's life (stable updates are fixes only), and the smoke check below
+# fails the build on any other major version, because 257 is the reader we
+# know handles HA OS 18's journal.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends systemd \
  && rm -rf /var/lib/apt/lists/*
@@ -39,9 +47,10 @@ COPY addons/tentacle/tentacle-config.sh /usr/local/bin/tentacle-config
 COPY addons/tentacle/run.sh /run.sh
 RUN chmod a+x /run.sh /usr/local/bin/tentacle-config
 # Smoke check at build time, on synthetic values: the binary runs, journalctl
-# is there, and the config run.sh writes passes the Tentacle's own check.
+# is there and is systemd 257, and the config run.sh writes passes the Tentacle's own check.
 RUN tentacle --version \
- && journalctl --version \
+ && v="$(journalctl --version | head -n 1)" && echo "$v" \
+ && case "$v" in "systemd 257 "*) ;; *) echo "expected systemd 257, got: $v" >&2; exit 1 ;; esac \
  && d="$(mktemp -d)" \
  && tentacle-config /etc/tentacle/tentacle.ha-app.toml "$d" DV-0 https://kora.example.test:8443 \
       0000000000000000000000000000000000000000000000000000000000000000 \

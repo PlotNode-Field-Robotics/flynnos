@@ -1617,8 +1617,10 @@ name = "ha-testbench"
 version = "0.1.0"
 dependencies = [
  "eg4-reader",
+ "kora",
  "libc",
  "rumqttc",
+ "rustls",
  "serde_json",
  "ureq",
 ]
