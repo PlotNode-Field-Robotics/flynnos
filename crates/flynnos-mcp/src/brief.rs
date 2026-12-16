@@ -927,7 +927,10 @@ where
         if let Some(s) = &g.status {
             o.push("status_updates", s.clone());
         }
-        if let Some(d) = self.store.read(|v, _| self.device_lines(v, who)) {
+        if let Some(d) = self
+            .store
+            .read(|v, _| self.device_lines(v, who, sid.as_deref()))
+        {
             o.push("devices", d);
         }
         if let Some(w) = &g.working_on {
