@@ -8,6 +8,7 @@ use crate::result::{error, read_ok};
 use flynnos_devices::mask::{MASK, Masker};
 use flynnos_devices::plugin::Scope;
 use flynnos_devices::reach::Machine;
+use flynnos_ha::lovelace;
 use flynnos_ha::{Failed, Ha, for_record, is_read_rest, is_read_tool, is_read_ws, tidy};
 use rmcp::model::CallToolResult;
 use serde_json::{Map, Value, json};
@@ -25,6 +26,8 @@ enum Ask<'a> {
     Tool(&'a str),
     Ws(&'a str),
     Rest(&'a str, &'a str),
+    /// One card of a dashboard (FT-801).
+    Card,
 }
 
 /// Where the state before a change can be read, for what Home Assistant
@@ -123,6 +126,7 @@ where
         };
         let ask = match what {
             "tools" => None,
+            "card" => Some(Ask::Card),
             _ if name.is_empty() => return bad("name says what to call; do tools lists the tools"),
             "tool" => Some(Ask::Tool(name)),
             "ws" => Some(Ask::Ws(name)),
@@ -161,6 +165,9 @@ where
         let only = args["match"].as_str();
         let hide = Masker::new([ha.key().to_owned()]);
         let give = |v: Value, only: Option<&str>| output(&hide.json(&tidy(v, only)), bytes);
+        if matches!(ask, Some(Ask::Card)) {
+            return self.ha_card(&ha, &m, args, &sent, who, &hide);
+        }
 
         // the tool list is needed to list them, and to know what one does
         let tools = match &ask {
@@ -187,6 +194,7 @@ where
             },
             Ask::Ws(k) => is_read_ws(k, &sent),
             Ask::Rest(m, p) => is_read_rest(m, p),
+            Ask::Card => false,
         };
         let run = || match &ask {
             Ask::Tool(n) => ha
@@ -204,6 +212,7 @@ where
                 let body = Value::Object(sent.clone());
                 ha.rest(m, p, (*m != "GET" && !sent.is_empty()).then_some(&body))
             }
+            Ask::Card => unreachable!("answered above"),
         };
         if reads {
             return match run() {
@@ -263,6 +272,129 @@ where
                 self.tron
                     .sent_outcome(&p, no, (!f.sent).then_some(false), &f.message);
                 self.ha_trouble(&m, Some(no), &f)
+            }
+        }
+    }
+
+    /// `do card` (FT-801): add, replace or remove one card of a dashboard.
+    /// It reads the config, changes it, and saves it only if a fresh read
+    /// just before the save hashes the same as the first one, so an edit
+    /// Flynn made in between is never overwritten.
+    fn ha_card(
+        &self,
+        ha: &Ha,
+        m: &Machine,
+        args: &Value,
+        sent: &Map<String, Value>,
+        who: &Ident,
+        hide: &Masker,
+    ) -> CallToolResult {
+        let bad = |s: &str| error("invalid_argument", s, json!({}), &[]);
+        let board = args["name"].as_str().map(str::trim).unwrap_or("");
+        if board.is_empty() {
+            return bad(
+                "card needs name: the dashboard's url_path, like dashboard-media (lovelace for the default one)",
+            );
+        }
+        let change = match lovelace::parse(sent) {
+            Ok(c) => c,
+            Err(e) => return bad(&e),
+        };
+        if Value::Object(sent.clone()).to_string().contains(MASK) {
+            return bad(
+                "the card holds \"[masked]\": a value FlynnOS hid when it was read. Leave it out or ask Flynn",
+            );
+        }
+        if let Some(r) = self.device_door(who, Scope::Write) {
+            return r;
+        }
+        let actor = match self.writer("home_assistant", who, true) {
+            Ok(a) => a,
+            Err(r) => return r,
+        };
+        let Some(why) = args["why"].as_str().filter(|w| !w.trim().is_empty()) else {
+            return bad("a card change changes the dashboard: say why");
+        };
+        let mut at = Map::new();
+        if board != "lovelace" {
+            at.insert("url_path".into(), json!(board));
+        }
+        let hash = |v: &Value| {
+            let h = disc_sha256::sha256(v.to_string().as_bytes());
+            h.iter()
+                .take(8)
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        let read = match ha.ws("lovelace/config", &at) {
+            Ok(v) => v,
+            Err(f) => return self.ha_trouble(m, None, &hidden(hide, f)),
+        };
+        let mut new = read.clone();
+        let done = match lovelace::apply(&mut new, &change) {
+            Ok(d) => d,
+            Err(e) => return bad(&e),
+        };
+        let p = self.principal(&actor);
+        let label = hide.text(&format!(
+            "card {board} {} {} {}",
+            done.what,
+            done.path,
+            for_record(Value::Object(sent.clone()))
+        ));
+        let no = match self
+            .tron
+            .sent_intent(&p, &m.id, "ha.change", &label, &hide.text(why))
+        {
+            Ok(n) => n,
+            Err(e) => {
+                return error(
+                    "unavailable",
+                    format!("the change could not be recorded ({e}), so it was not sent"),
+                    json!({"device": m.id}),
+                    &[],
+                );
+            }
+        };
+        // the check: what is there now is what was read
+        let now = ha.ws("lovelace/config", &at);
+        let (was, is) = (hash(&read), now.as_ref().map(hash).unwrap_or_default());
+        if was != is {
+            let why = if now.is_err() {
+                "the dashboard could not be read again before the save"
+            } else {
+                "the dashboard changed after it was read (Flynn or another chat edited it)"
+            };
+            self.tron.sent_outcome(&p, no, Some(false), why);
+            return error(
+                "conflict",
+                format!(
+                    "{why}, so nothing was saved: send the same call again to apply it to the new version"
+                ),
+                json!({"device": m.id, "record": no, "read_hash": was, "now_hash": is}),
+                &[],
+            );
+        }
+        let mut save = at.clone();
+        save.insert("config".into(), new.clone());
+        match ha.ws("lovelace/config/save", &save) {
+            Ok(_) => {
+                self.tron.sent_outcome(&p, no, Some(true), "done");
+                read_ok(json!({"device": m.id, "record": no, "dashboard": board,
+                    "done": done.what, "path": done.path,
+                    "before": done.before.map(|b| hide.json(&b)),
+                    "after": done.after.map(|a| hide.json(&a)),
+                    // the whole card that was there, to put it back with add
+                    "old_card": done.old.map(|c| hide.json(&c)),
+                    "cards_there": {"before": done.count_before, "after": done.count_after},
+                    "config_hash": {"read": was, "saved": hash(&new)},
+                    "untrusted_device_data": true}))
+            }
+            Err(f) => {
+                let f = hidden(hide, f);
+                self.tron
+                    .sent_outcome(&p, no, (!f.sent).then_some(false), &f.message);
+                self.ha_trouble(m, Some(no), &f)
             }
         }
     }

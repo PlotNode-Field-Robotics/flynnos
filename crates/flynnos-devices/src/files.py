@@ -3,14 +3,19 @@
 # sent with every call. Input on stdin, one JSON object:
 #   {"login": "claude", "dir": "files", "path": "/home/claude/files/x", "max": N}
 # Answer on stdout: one JSON line, {"ok": true, "size": N} followed by the
-# bytes, or {"ok": false, "why": "...", "big": false} and nothing else
-# ("big": the file is over the limit).
+# bytes, or {"ok": false, "why": "...", "kind": "..."} and nothing else.
+# "kind" says why: "missing" (no such file or folder under the files
+# folder), "not_file" (there, but not a regular file), "big" (over the
+# limit) or "refused" (anything else, such as a path outside the folder: the
+# answer for it never depends on what is there).
 #
-# Only a regular file under <home of login>/<dir> is read. Every part of the
-# path below that folder is opened relative to the one before, never
-# following a link, so a link anywhere below the folder, `.` or `..`, a
-# FIFO, a device or a folder is refused, and so is a file with a second hard
-# link (it may be a file from elsewhere).
+# Only a regular file under <home of login>/<dir> is read. The folder itself
+# and every part of the path below it are opened relative to the one
+# before, never following a link (the folder may not be a link either), so
+# a link anywhere below the folder, `.` or `..`, a FIFO, a device or a
+# folder is refused, and so is a file with a second hard link (it may be a
+# file from elsewhere).
+import errno
 import json
 import os
 import pwd
@@ -21,11 +26,19 @@ CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 
 
 class No(Exception):
-    pass
+    kind = "refused"
 
 
 class Big(No):
-    pass
+    kind = "big"
+
+
+class Missing(No):
+    kind = "missing"
+
+
+class NotFile(No):
+    kind = "not_file"
 
 
 def root_of(login, sub):
@@ -48,28 +61,36 @@ def parts(root, path):
 def read_under(root, ps, cap):
     """The bytes of the regular file `ps` below `root`, at most `cap`."""
     try:
-        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | CLOEXEC)
-    except OSError:
-        raise No("the files folder %s is not there yet (device_copy makes it)" % root)
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | CLOEXEC)
+    except OSError as e:
+        if os.path.islink(root):
+            raise No("the files folder %s is a link; it must be a real folder" % root)
+        if e.errno == errno.ENOENT:
+            raise No("the files folder %s is not there yet (device_copy makes it)" % root)
+        raise No("the files folder %s cannot be opened" % root)
     shown = "/".join(ps)
     try:
         for p in ps[:-1]:
             try:
                 n = os.open(p, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | CLOEXEC, dir_fd=fd)
-            except OSError:
+            except OSError as e:
+                if e.errno == errno.ENOENT:
+                    raise Missing("no folder on the way to %s under %s" % (shown, root))
                 raise No("no folder on the way to %s under %s (or a link is in the way; links are not followed)" % (shown, root))
             os.close(fd)
             fd = n
         try:
             f = os.open(ps[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | CLOEXEC, dir_fd=fd)
-        except OSError:
-            raise No("no file %s under %s (or it is a link; links are not followed)" % (shown, root))
+        except OSError as e:
+            if e.errno == errno.ENOENT:
+                raise Missing("no file %s under %s" % (shown, root))
+            raise No("%s under %s cannot be read (it may be a link; links are not followed)" % (shown, root))
     finally:
         os.close(fd)
     try:
         st = os.fstat(f)
         if not stat.S_ISREG(st.st_mode):
-            raise No("%s under %s is not a regular file" % (shown, root))
+            raise NotFile("%s under %s is not a regular file (a folder? pack it with tar first)" % (shown, root))
         if st.st_nlink != 1:
             raise No("%s under %s has another hard link; copy it to a file of its own first" % (shown, root))
         if st.st_size > cap:
@@ -108,12 +129,13 @@ def main():
         data = run(req)
         head = {"ok": True, "size": len(data)}
     except No as e:
-        data, head = b"", {"ok": False, "why": str(e), "big": isinstance(e, Big)}
+        data, head = b"", {"ok": False, "why": str(e), "kind": e.kind}
     except Exception as e:  # noqa: BLE001 - one plain line, never a trace
-        data, head = b"", {"ok": False, "why": "the reader on ARCADE failed: %s" % type(e).__name__}
+        data, head = b"", {"ok": False, "why": "the reader on ARCADE failed: %s" % type(e).__name__, "kind": "refused"}
     sys.stdout.buffer.write(json.dumps(head).encode("utf-8") + b"\n" + data)
     sys.stdout.buffer.flush()
 
 
-if __name__ != "t":
+# run as a program (python3 -c): __main__; the tests load it under another name
+if __name__ == "__main__":
     main()

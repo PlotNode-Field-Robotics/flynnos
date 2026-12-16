@@ -34,12 +34,25 @@ pub fn request(login: &str, path: &str, max: u64) -> Vec<u8> {
         .into_bytes()
 }
 
+/// What kind of no `files.py` gave (FT-804).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// No such file (or folder on the way) under the files folder.
+    Missing,
+    /// There, but not a regular file: a folder, a FIFO, a device.
+    NotFile,
+    /// The file is over the limit.
+    TooLarge,
+    /// Anything else: outside the folder, a link, a second hard link. The
+    /// answer for a path outside the folder never depends on what is there.
+    Refused,
+}
+
 /// Why `files.py` read nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refused {
     pub why: String,
-    /// The file is over the limit.
-    pub too_large: bool,
+    pub kind: Kind,
 }
 
 /// The answer of `files.py`: the bytes, or why not. `None`: no answer that
@@ -51,9 +64,15 @@ pub fn read(raw: &[u8]) -> Option<Result<Vec<u8>, Refused>> {
     if head["ok"] == true {
         (head["size"].as_u64()? == body.len() as u64).then(|| Ok(body.to_vec()))
     } else {
+        let kind = match head["kind"].as_str() {
+            Some("missing") => Kind::Missing,
+            Some("not_file") => Kind::NotFile,
+            Some("big") => Kind::TooLarge,
+            _ => Kind::Refused,
+        };
         Some(Err(Refused {
             why: head["why"].as_str()?.to_owned(),
-            too_large: head["big"] == true,
+            kind,
         }))
     }
 }
@@ -70,13 +89,22 @@ mod tests {
             read(b"{\"ok\": true, \"size\": 3}\nabc"),
             Some(Ok(b"abc".to_vec()))
         );
-        assert_eq!(
-            read(b"{\"ok\": false, \"why\": \"no\", \"big\": true}\n"),
-            Some(Err(Refused {
-                why: "no".into(),
-                too_large: true
-            }))
-        );
+        for (k, want) in [
+            ("big", Kind::TooLarge),
+            ("missing", Kind::Missing),
+            ("not_file", Kind::NotFile),
+            ("refused", Kind::Refused),
+            ("new-one", Kind::Refused),
+        ] {
+            let raw = format!("{{\"ok\": false, \"why\": \"no\", \"kind\": \"{k}\"}}\n");
+            assert_eq!(
+                read(raw.as_bytes()),
+                Some(Err(Refused {
+                    why: "no".into(),
+                    kind: want
+                }))
+            );
+        }
         // a short answer is no answer
         assert_eq!(read(b"{\"ok\": true, \"size\": 4}\nabc"), None);
         assert_eq!(read(b"nothing"), None);
@@ -93,8 +121,9 @@ mod tests {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        // loaded under a name of its own, so main() does not run
         let text = format!(
-            "__name__ = 't'\nexec({})\n{test}\nprint('fine')\n",
+            "g = {{'__name__': 'files'}}\nexec({}, g)\nglobals().update(g)\n{test}\nprint('fine')\n",
             json!(PROGRAM)
         );
         c.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
@@ -156,6 +185,41 @@ try:
 except Big:
     pass
 assert parts(R, R + "/a/b") == ["a", "b"]
+def kind(p):
+    try:
+        read_under(R, parts(R, p), 1000)
+    except No as e:
+        return e.kind
+    raise AssertionError("read: " + p)
+assert kind(R + "/nothing") == "missing"
+assert kind(R + "/DV-9/nothing") == "missing"
+assert kind(R + "/dir") == "not_file"
+assert kind(R + "/DV-3") == "not_file"
+assert kind(R + "/out") == "refused"
+assert kind(R + "/up/secret") == "refused"
+assert kind(R + "/hard") == "refused"
+"##
+        ));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A files folder that is itself a link is not followed (FT-804).
+    #[test]
+    fn a_linked_files_folder_is_refused() {
+        let d = fresh("linked");
+        std::fs::create_dir_all(d.join("elsewhere/DV-3")).unwrap();
+        std::fs::write(d.join("elsewhere/DV-3/notes.md"), "synthetic").unwrap();
+        std::fs::create_dir_all(d.join("home")).unwrap();
+        std::os::unix::fs::symlink(d.join("elsewhere"), d.join("home/files")).unwrap();
+        let r = d.join("home/files").display().to_string();
+        python(&format!(
+            r##"
+R = {r:?}
+try:
+    read_under(R, parts(R, R + "/DV-3/notes.md"), 1000)
+    raise AssertionError("read through a linked files folder")
+except No as e:
+    assert e.kind == "refused" and "is a link" in str(e), e
 "##
         ));
         let _ = std::fs::remove_dir_all(d);

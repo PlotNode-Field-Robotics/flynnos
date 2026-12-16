@@ -12,7 +12,7 @@ use crate::Tron;
 use crate::principal::Principal;
 use flynnos_devices::reach::{Failed, JobReport, JobState, Machine, Reach, Trouble};
 use flynnos_items::canon::hash_value;
-use flynnos_items::model::DeviceActionRec;
+use flynnos_items::model::{DeviceActionRec, View};
 use serde_json::{Value, json};
 
 /// The action name of a command.
@@ -49,6 +49,8 @@ pub struct JobOf {
     pub ok: Option<bool>,
     /// The one line the last record gave (already masked when written).
     pub summary: Option<String>,
+    /// Its exit code, once it ended with one (FT-802).
+    pub exit: Option<i32>,
 }
 
 /// `J-41`.
@@ -66,7 +68,7 @@ fn outcome_of(r: &Result<JobReport, Failed>) -> (Option<bool>, String, String) {
                 (JobState::Done, e) => (
                     Some(false),
                     code,
-                    format!("ended with code {}", e.unwrap_or(-1)),
+                    format!("{ENDED_WITH}{}", e.unwrap_or(-1)),
                 ),
                 (JobState::Timeout, _) => (Some(false), code, "ran into its time limit".into()),
                 (JobState::Stopped, _) => (Some(false), code, "was stopped".into()),
@@ -180,37 +182,7 @@ where
 
     /// What the ledger knows about job `no`; `None` if it is none.
     pub fn device_job(&self, no: u64) -> Option<JobOf> {
-        self.reader.read(|v, _| {
-            let d = v.device_actions.get(&no)?;
-            if d.rec.action != RUN || d.rec.phase != "intent" {
-                return None;
-            }
-            let last = v
-                .device_actions
-                .range(no + 1..)
-                .rev()
-                .find(|(_, o)| o.rec.intent == Some(no))
-                .map(|(_, o)| &o.rec);
-            let state = last
-                .and_then(|r| r.code.clone())
-                .unwrap_or_else(|| JobState::Running.as_str().to_owned());
-            Some(JobOf {
-                device: d.rec.device.clone(),
-                command: d
-                    .rec
-                    .args
-                    .as_ref()
-                    .and_then(|a| a["command"].as_str())
-                    .unwrap_or("")
-                    .to_owned(),
-                why: d.rec.why.clone(),
-                started_ms: d.meta.t,
-                by: d.meta.agent.clone(),
-                state,
-                ok: last.and_then(|r| r.ok),
-                summary: last.and_then(|r| r.summary.clone()),
-            })
-        })
+        self.reader.read(|v, _| job_in(v, no))
     }
 
     /// The newest `max` commands run on each of `devices` (`DV-3`), newest
@@ -304,6 +276,95 @@ where
         }
         r
     }
+}
+
+/// The summary an ended job's outcome gives for an exit code other than 0.
+const ENDED_WITH: &str = "ended with code ";
+
+/// What `v` knows about job `no`; `None` if it is none.
+pub fn job_in(v: &View, no: u64) -> Option<JobOf> {
+    let d = v.device_actions.get(&no)?;
+    if d.rec.action != RUN || d.rec.phase != "intent" {
+        return None;
+    }
+    let last = v
+        .device_actions
+        .range(no + 1..)
+        .rev()
+        .find(|(_, o)| o.rec.intent == Some(no))
+        .map(|(_, o)| &o.rec);
+    let state = last
+        .and_then(|r| r.code.clone())
+        .unwrap_or_else(|| JobState::Running.as_str().to_owned());
+    let ok = last.and_then(|r| r.ok);
+    let summary = last.and_then(|r| r.summary.clone());
+    let exit = match (state.as_str(), ok) {
+        ("done", Some(true)) => Some(0),
+        ("done", _) => summary
+            .as_deref()
+            .and_then(|s| s.strip_prefix(ENDED_WITH))
+            .and_then(|n| n.parse().ok()),
+        _ => None,
+    };
+    Some(JobOf {
+        device: d.rec.device.clone(),
+        command: d
+            .rec
+            .args
+            .as_ref()
+            .and_then(|a| a["command"].as_str())
+            .unwrap_or("")
+            .to_owned(),
+        why: d.rec.why.clone(),
+        started_ms: d.meta.t,
+        by: d.meta.agent.clone(),
+        state,
+        ok,
+        summary,
+        exit,
+    })
+}
+
+/// How long a device keeps a job (its jobs folder is pruned after 14 days).
+pub const JOB_KEPT_MS: i64 = 14 * 24 * 3600 * 1000;
+/// How far back ended jobs, and jobs with no outcome at all, are named.
+pub const RECENT_MS: i64 = 24 * 3600 * 1000;
+
+/// The jobs `agent` started (FT-802), newest first, at most `max`: those
+/// still running at their last record and started within [`JOB_KEPT_MS`],
+/// and the others (ended, or with no outcome at all) started within
+/// [`RECENT_MS`], so old orphans never fill the list.
+pub fn jobs_by(v: &View, agent: &str, now_ms: i64, max: usize) -> Vec<(u64, JobOf)> {
+    // newest first, so the first outcome seen for a job is its last one
+    let mut last: std::collections::BTreeMap<u64, bool> = std::collections::BTreeMap::new();
+    let mut nos = Vec::new();
+    for (no, d) in v.device_actions.iter().rev() {
+        if nos.len() >= max {
+            break;
+        }
+        match (d.rec.phase.as_str(), d.rec.intent) {
+            ("outcome", Some(i)) => {
+                let running = d.rec.code.as_deref() == Some(JobState::Running.as_str());
+                last.entry(i).or_insert(running);
+            }
+            ("intent", _) if d.rec.action == RUN && d.meta.agent == agent => {
+                // a job whose last record says running counts while the
+                // device keeps it (14 days); one with no outcome at all (an
+                // orphan) only within `since_ms`, like an ended one
+                let keep = match last.get(no) {
+                    Some(true) => d.meta.t >= now_ms - JOB_KEPT_MS,
+                    _ => d.meta.t >= now_ms - RECENT_MS,
+                };
+                if keep {
+                    nos.push(*no);
+                }
+            }
+            _ => {}
+        }
+    }
+    nos.into_iter()
+        .filter_map(|n| Some((n, job_in(v, n)?)))
+        .collect()
 }
 
 /// `J-41` or `41` to its number.

@@ -2,7 +2,7 @@
 id: device_copy
 kind: mcp-tool
 summary: Copy files between a device and ARCADE
-spec_hash: 7c0779c801783d55
+spec_hash: f37eeab5f5c62e68
 ---
 
 # device_copy
@@ -17,19 +17,19 @@ Copies a file or a folder from one of Flynn's devices to ARCADE, or a file from 
 - `to` (required): `arcade` or `device`.
 - `path` (required): the full path on the device. To a device it may also be a folder; the file keeps its name then. The folder has to be there: make it with a `run` first.
 - `why` (required): up to 200 characters. It is recorded with the copy.
-- `arcade_path`: the full path on ARCADE. To a device it is required. To ARCADE it may be left out: the copy then goes to `files/DV-3/` in claude's home folder, with the date in its name.
+- `arcade_path`: the full path on ARCADE. To a device it is required. To ARCADE it may be left out: the copy then goes to `files/DV-3/` in claude's home folder, with the date in its name before the extension, so it still opens: `notes.md` lands as `notes-2026-12-15-175213.md`, `pack.tar.gz` as `pack-2026-12-15-175213.tar.gz`, and a folder `conf` as `conf-2026-12-15-175213.tar.gz`.
 - `store_blob`: `true` to also store what landed as a blob, for a ticket. Only for copies to ARCADE, and only into its files folder (leave `arcade_path` out, or put it under `/home/claude/files`). When the copy ends within `wait_s`, the file is read back from the files folder and stored, recorded under the copy's job, so the bytes never pass through the model. A folder is stored as its `.tar.gz`.
 - `attach`: an item id like `FT-12`; implies `store_blob`. Attaching is a plan op, so the answer gives the exact `plan` call as `next_call`; send it, then `apply`.
-- `filename`: the name the blob is shown under. Left out: the device file's own name (a folder's with `.tar.gz`), not the dated name it landed under.
+- `filename`: the name the blob is shown under. Left out: the device file's own name (a folder's with `.tar.gz`), not the dated name it landed under. A name that cannot be shown (a control or bidi character) falls back to the dated name, then to `copy-J-41`.
 - `wait_s`: how long to wait for the end, 0 to 45 seconds, 30 when left out.
 - `limit_min`: the time limit, 1 to 1440 minutes, 240 when left out.
 - `session`: your session handle, see [brief](../mcp-tool/brief.md).
 
 ## What comes back
 
-The same as `run` of the [device](../mcp-tool/device.md) tool, because a copy is a job on ARCADE. `output` says where the copy is, how big it is and its SHA-256. A big copy goes on by itself: follow it with `device` and `check`.
+The same as `run` of the [device](../mcp-tool/device.md) tool, because a copy is a job on ARCADE. `output` says where the copy is, how big it is and its SHA-256. A big copy goes on by itself: follow it with `device` and `check`, which waits up to `wait_s` for the end.
 
-With `store_blob`, `store_blob` says what happened: `stored` true with the `blob` row as [upload](../mcp-tool/upload.md) gives it, or `stored` false with why, and for a failed store the `upload` call that retries it. A copy still running when the answer comes stores nothing yet: when `device check` says it is done, send `upload` with the path from its output.
+With `store_blob`, `store_blob` says what happened: `stored` true with the `blob` row as [upload](../mcp-tool/upload.md) gives it, or `stored` false with why, and for a failed store the `upload` call that retries it. A copy still running when the answer comes stores nothing yet: `device check` with `wait_s` waits for its end, then send `upload` with the path from its output. A copy that failed stores nothing. A copy that landed outside ARCADE's files folder is not stored (`code` `invalid_argument`).
 
 A folder arrives as one `.tar.gz` file, with its owners and rights. To put a folder back, send that file and unpack it with a `run`.
 

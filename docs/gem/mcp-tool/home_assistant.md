@@ -2,7 +2,7 @@
 id: home_assistant
 kind: mcp-tool
 summary: Do anything in Home Assistant, from any chat
-spec_hash: c1d4fe5023d8a028
+spec_hash: 01eb0989bb8ba6ed
 ---
 
 # home_assistant
@@ -15,16 +15,17 @@ Nothing is blocked. Ask Flynn before changing solar or battery settings, before 
 
 ## What it needs
 
-`do` (required) picks one of four:
+`do` (required) picks one of five:
 
 - `tools`: the tools of Home Assistant's own MCP server, one line each, and whether each one changes something. With a `name`: that tool's arguments.
 - `tool`: runs one of those tools. They are the easy way for devices, areas, integrations, history and logs.
 - `ws`: any WebSocket command, the ones Home Assistant's own screens use. This is the way for dashboards (`lovelace/config`, `lovelace/config/save`), traces, backups, and apps (`supervisor/api`).
 - `rest`: any request of the REST API. Automations, scripts and scenes are saved this way.
+- `card`: changes one card of a dashboard, without sending the whole dashboard back. See [Change one card](#change-one-card).
 
 The other arguments:
 
-- `name`: the tool, the WebSocket command type, or the REST method and path, like `GET /api/states`. A space in a path is written as `%20`.
+- `name`: the tool, the WebSocket command type, or the REST method and path, like `GET /api/states`. A space in a path is written as `%20`. With `card`: the dashboard's `url_path`, like `dashboard-media`; `lovelace` is the default dashboard.
 - `args`: the tool's arguments, the other fields of the WebSocket command, or the body of the REST request.
 - `why`: needed for anything that is not plainly a read. Up to 200 characters, kept with the record.
 - `match`: keeps only the list entries that hold this text, in any case. An empty list then means that no entry holds it. Use it on long lists such as all states.
@@ -39,6 +40,18 @@ Values under names like `password`, `token` or `secret` are shown as `[masked]`.
 
 Every change is recorded before it is sent: what, when, who and why. `record` is its number. When an automation, script or scene is saved or deleted with `rest`, or a dashboard with `ws`, `before` has what was there, so it can be put back. No `before` means that it was new, or that the old one could not be read.
 
+## Change one card
+
+`card` reads the dashboard, changes one card, reads it again just before saving, and saves only when that second read hashes the same as the first. So an edit Flynn (or another chat) made in between is never overwritten: the answer is then `conflict`, nothing is saved, and the same call can be sent again. `args` holds one of:
+
+- `{"add": {card}, "at": "views[0]"}`: at the end of a view, or of a section with `views[0].sections[1]`; before a card with `views[0].cards[2]`.
+- `{"replace": {card}, "at": "views[0].cards[3]"}`, or `"title": "Lights"` instead of `at`: puts the new card in the old one's place.
+- `{"remove": true, "at": "views[0].cards[3]"}`, or with `title`.
+
+A view can be named by its `path` or `title` too: `views[media].cards[2]`. Cards inside a stack are `views[0].cards[1].cards[0]`. A title finds the one card with that `title` (or that `heading`) anywhere in the dashboard; when two have it, the answer lists both paths. A card is an object with a `type`. A dashboard without a views list (a strategy dashboard, or one kept in YAML) is not changed this way.
+
+The answer is short: `done` (`added`, `replaced` or `removed`), `path` with numbers only, `before` and `after` (each card's type and title), `old_card` (the whole card that was replaced or removed, so `add` can put it back), `cards_there` (how many cards that list held before and after) and `config_hash` of what was read and what was saved. Like any change it needs `why` and is recorded first.
+
 ## Save an automation
 
 Saving replaces the whole automation, so read it first. Its id is the `id` in its settings, not its entity id. For a new one, take an id nobody uses, such as the time in milliseconds. Home Assistant checks it and uses it at once.
@@ -49,7 +62,8 @@ Home Assistant is only contacted on the home network, and one call may take up t
 
 - `not_supported`: there is no service here that holds the key.
 - `unavailable`: Home Assistant is off or restarting, the key is missing or refused, or it said no; the message says which. When it says the change may have been done, look before sending it again.
-- `invalid_argument`: a tool that does not exist, a change without `why`, or a path that does not start with `/api/`.
+- `invalid_argument`: a tool that does not exist, a change without `why`, a path that does not start with `/api/`, or a `card` change whose place, title or card is wrong (the message says which; nothing was changed).
+- `conflict`: with `card`, the dashboard changed after it was read, so nothing was saved. Send the call again.
 - `not_found`: no ready device on the list has Home Assistant as its system.
 - `not_permitted`: this connection has no device permissions. Flynn connects FlynnOS again in Claude's settings and ticks them.
 
@@ -62,6 +76,8 @@ The key is a long-lived token of an administrator in Home Assistant. It is the o
 ```
 home_assistant {"do": "rest", "name": "GET /api/states", "match": "porch"}
 home_assistant {"do": "ws", "name": "call_service", "args": {"domain": "light", "service": "turn_on", "target": {"entity_id": "light.porch"}}, "why": "Flynn asked"}
+home_assistant {"do": "card", "name": "dashboard-media", "args": {"add": {"type": "media-control", "entity": "media_player.living_room"}, "at": "views[0]"}, "why": "Flynn asked for the player"}
+home_assistant {"do": "card", "name": "lovelace", "args": {"remove": true, "title": "Old notes"}, "why": "Flynn asked"}
 home_assistant {"do": "rest", "name": "POST /api/config/automation/config/1760000000000", "args": {"alias": "Porch light at sunset", "triggers": [{"trigger": "sun", "event": "sunset"}], "actions": [{"action": "light.turn_on", "target": {"entity_id": "light.porch"}}]}, "why": "new automation"}
 ```
 

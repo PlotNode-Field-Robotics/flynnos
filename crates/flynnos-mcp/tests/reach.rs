@@ -44,15 +44,17 @@ impl Carry for Fake {
 struct Rig {
     core: Core<MemStore>,
     fake: Arc<Fake>,
+    clock: Arc<ManualClock>,
 }
 
 fn rig() -> Rig {
     let zone = HomeZone::default();
+    let clock = Arc::new(ManualClock::new(1_796_472_000_000));
     let tron = Tron::boot(
         MemStore::new(),
         flynnos_mcp::default_plugins(&zone).expect("the plugins load"),
         TronConfig::default(),
-        Arc::new(ManualClock::new(1_796_472_000_000)),
+        clock.clone(),
         Arc::new(CounterRng::default()),
     )
     .unwrap();
@@ -68,7 +70,7 @@ fn rig() -> Rig {
         },
     )
     .with_reach(Some(Arc::new(reach)));
-    Rig { core, fake }
+    Rig { core, fake, clock }
 }
 
 impl Rig {
@@ -724,4 +726,68 @@ fn closing_reopening_voiding_and_undoing_leave_flynns_screen_as_it_was() {
     );
     let l = r.ok("device", json!({"do": "list"}));
     assert_eq!(l["count"], 0, "{l}");
+}
+
+/// FT-802: a check waits for the end as a run does (wait_s 0 only looks),
+/// and the brief names the caller's own jobs, running and recently ended.
+#[test]
+fn a_check_waits_and_the_brief_names_your_own_jobs() {
+    let r = rig();
+    r.ready();
+    r.says("hydrap0id running - 0 0 0 0\n");
+    assert_eq!(r.ok("device", run("bench"))["state"], "running");
+    r.fake.got.lock().unwrap().clear();
+    for (args, want) in [
+        (json!({"do": "check", "job": "J-1"}), "check J-1 30 0 12000"),
+        (
+            json!({"do": "check", "job": "J-1", "wait_s": 0}),
+            "check J-1 0 0 12000",
+        ),
+        (
+            json!({"do": "check", "job": "J-1", "wait_s": 45}),
+            "check J-1 45 0 12000",
+        ),
+    ] {
+        assert_eq!(r.ok("device", args)["state"], "running");
+        let got = r.fake.got.lock().unwrap().pop().unwrap().0;
+        assert_eq!(got, want);
+    }
+    // a second job by desk-a ends with code 3; one by desk-b is not desk-a's
+    r.says("hydrap0id done 3 0 0 0 0\n");
+    assert_eq!(r.ok("device", run("bench"))["exit"], 3);
+    let (v, err) = r.call(&common::agent("desk-b"), "device", run("bench"));
+    assert!(!err, "{v}");
+
+    let (b, _) = r.call(&common::agent("desk-a"), "brief", json!({}));
+    let mine = &b["devices"]["your_jobs"];
+    assert_eq!(mine.as_array().map(Vec::len), Some(2), "{b}");
+    assert_eq!(
+        (&mine[0]["device"], &mine[0]["state"], &mine[0]["exit"]),
+        (&json!("DV-1"), &json!("done"), &json!(3)),
+        "{mine}"
+    );
+    assert_eq!(
+        (&mine[1]["job"], &mine[1]["device"], &mine[1]["state"]),
+        (&json!("J-1"), &json!("DV-1"), &json!("running")),
+        "{mine}"
+    );
+    assert_eq!(mine[1]["exit"], Value::Null);
+    assert!(mine[1]["age"].as_str().unwrap().ends_with('s'), "{mine}");
+    assert!(
+        b["devices"]["your_jobs_use"]
+            .as_str()
+            .unwrap()
+            .contains("wait_s")
+    );
+    // a day on, the ended job is gone and the running one stays; after the
+    // device dropped it (14 days), that one is gone too
+    r.clock.advance(25 * 3600 * 1000);
+    let (b, _) = r.call(&common::agent("desk-a"), "brief", json!({}));
+    let mine = &b["devices"]["your_jobs"];
+    assert_eq!(mine.as_array().map(Vec::len), Some(1), "{b}");
+    assert_eq!(mine[0]["state"], "running", "{mine}");
+    assert!(mine[0]["age"].as_str().unwrap().ends_with('d'), "{mine}");
+    r.clock.advance(14 * 24 * 3600 * 1000);
+    let (b, _) = r.call(&common::agent("desk-a"), "brief", json!({}));
+    assert!(b["devices"].get("your_jobs").is_none(), "{b}");
 }

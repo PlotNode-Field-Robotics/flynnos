@@ -85,12 +85,23 @@ impl Drop for Rig {
 /// A rig with ARCADE on the list (`arcade`, DV-1) and a device `bench`
 /// (DV-2); `reach: false` is a server that cannot reach devices.
 fn rig(tag: &str, reach: bool) -> Rig {
+    rig_roots(tag, reach, false)
+}
+
+/// As [`rig`], with `roots`: an upload root `root` in the rig's folder.
+fn rig_roots(tag: &str, reach: bool, roots: bool) -> Rig {
     let dir = std::env::temp_dir().join(format!("fmup-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("home/files/DV-2")).unwrap();
     std::fs::create_dir_all(dir.join("ssh/known")).unwrap();
     // the real path: macOS's temp folder is behind a link
     let dir = std::fs::canonicalize(&dir).unwrap();
+    let roots = if roots {
+        std::fs::create_dir_all(dir.join("root")).unwrap();
+        vec![dir.join("root")]
+    } else {
+        vec![]
+    };
     let zone = HomeZone::default();
     let tron = Tron::boot(
         MemStore::new(),
@@ -117,7 +128,7 @@ fn rig(tag: &str, reach: bool) -> Rig {
     .with_uploads(
         Uploads::new(
             dir.join("blobs"),
-            &[],
+            &roots,
             None,
             flynnos_mcp::blobs::DEFAULT_QUOTA,
         )
@@ -248,13 +259,13 @@ fn text_upload_round_trips_and_keeps_the_byte_cap() {
 #[test]
 fn a_path_in_arcades_files_folder_is_read_there_and_stored() {
     let r = rig("path", true);
-    let f = r.files().join("DV-2/design.md-2026-12-15-175213");
+    let f = r.files().join("DV-2/design-2026-12-15-175213.md");
     std::fs::write(&f, DOC).unwrap();
     let who = remote(SHELL);
     let (v, err) = r.up(&who, json!({"path": f}), "k-path-0001");
     assert!(!err, "{v}");
     let row = &v["data"]["blobs"][0];
-    assert_eq!(row["filename"], "design.md-2026-12-15-175213");
+    assert_eq!(row["filename"], "design-2026-12-15-175213.md");
     assert_eq!(r.bytes(&row["blob"]), DOC.as_bytes());
     // a name of its own
     let (v, err) = r.up(
@@ -281,7 +292,6 @@ fn nothing_outside_the_files_folder_is_read() {
         format!("{files}/DV-2/../../secret.txt"),
         format!("{files}/DV-2/link.md"),
         format!("{files}/up/secret.txt"),
-        format!("{files}/DV-2/dir"),
         secret.display().to_string(),
         "/etc/passwd".into(),
     ]
@@ -294,6 +304,72 @@ fn nothing_outside_the_files_folder_is_read() {
         assert!(!v.to_string().contains("synthetic secret"), "{v}");
     }
     assert_eq!(r.core.store.read(|v, _| v.blobs.len()), 0, "nothing stored");
+}
+
+/// FT-804: inside the folder, a missing file is not_found, a folder is
+/// invalid_argument, and a file over the limit is payload_too_large.
+#[test]
+fn a_file_in_the_folder_says_what_is_wrong_with_it() {
+    let r = rig("kinds", true);
+    std::fs::create_dir_all(r.files().join("DV-2/dir")).unwrap();
+    // sparse: over the limit without writing it
+    let big = std::fs::File::create(r.files().join("DV-2/big.bin")).unwrap();
+    big.set_len(flynnos_devices::files::MAX_BYTES + 1).unwrap();
+    let who = remote(SHELL);
+    let files = r.files().display().to_string();
+    for (i, (p, code)) in [
+        (format!("{files}/DV-2/nothing.md"), "not_found"),
+        (format!("{files}/DV-9/nothing.md"), "not_found"),
+        (format!("{files}/DV-2/dir"), "invalid_argument"),
+        (format!("{files}/DV-2/big.bin"), "payload_too_large"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (v, err) = r.up(&who, json!({"path": p}), &format!("k-kind-{i:04}"));
+        assert!(err, "{p}: {v}");
+        assert_eq!(v["mws"]["code"], *code, "{p}: {v}");
+    }
+    assert_eq!(r.core.store.read(|v, _| v.blobs.len()), 0, "nothing stored");
+}
+
+/// A files folder that is a link is not read through (FT-804).
+#[test]
+fn a_linked_files_folder_is_not_read() {
+    let r = rig("linked", true);
+    let real = r.dir.join("elsewhere");
+    std::fs::rename(r.files(), &real).unwrap();
+    std::fs::write(real.join("DV-2/notes.md"), DOC).unwrap();
+    std::os::unix::fs::symlink(&real, r.files()).unwrap();
+    let p = r.files().join("DV-2/notes.md");
+    let (v, err) = r.up(&remote(SHELL), json!({"path": p}), "k-link-0001");
+    assert!(err, "{v}");
+    assert_eq!(v["mws"]["code"], "not_permitted", "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("is a link"),
+        "{v}"
+    );
+}
+
+/// A local caller with upload roots whose path is outside them falls
+/// through to ARCADE's files folder; there, the answer for a path outside
+/// that folder is the same whether something is there or not.
+#[test]
+fn a_local_path_outside_the_roots_tells_nothing_on_arcade_either() {
+    let r = rig_roots("local", true, true);
+    std::fs::create_dir_all(r.dir.join("outside")).unwrap();
+    std::fs::write(r.dir.join("outside/real.txt"), "synthetic").unwrap();
+    let desk = common::agent("desk-a");
+    let up = |p: PathBuf, key: &str| r.up(&desk, json!({"path": p}), key);
+    let (a, ea) = up(r.dir.join("outside/real.txt"), "k-local-0001");
+    let (b, eb) = up(r.dir.join("outside/none.txt"), "k-local-0002");
+    assert!(ea && eb, "{a} {b}");
+    assert_eq!(a["mws"]["code"], "not_permitted", "{a}");
+    assert_eq!(a["error"]["message"], b["error"]["message"]);
+    assert!(!a.to_string().contains("real.txt"), "{a}");
 }
 
 #[test]
@@ -344,7 +420,7 @@ fn refusals_name_the_route_that_works_here() {
 #[test]
 fn device_copy_stores_what_landed_and_gives_the_attach_call() {
     let r = rig("copy", true);
-    let at = r.files().join("DV-2/design.md-2026-12-15-175213");
+    let at = r.files().join("DV-2/design-2026-12-15-175213.md");
     std::fs::write(&at, DOC).unwrap();
     let out = format!(
         "copied and checked: {} on ARCADE (file, {} bytes, sha256 0)\n",
@@ -393,4 +469,46 @@ fn device_copy_stores_what_landed_and_gives_the_attach_call() {
             .contains("files folder"),
         "{v}"
     );
+}
+
+/// store_blob stores nothing while the copy runs or when it failed, and
+/// says what to do instead (FT-804).
+#[test]
+fn store_blob_waits_for_a_copy_that_runs_and_skips_one_that_failed() {
+    let r = rig("copy-states", true);
+    let copy = |key: &str| {
+        let (v, err) = r.call_as(
+            &remote(SHELL),
+            "device_copy",
+            json!({"device": "bench", "to": "arcade", "path": "/home/me/design.md",
+                "why": key, "store_blob": true}),
+        );
+        assert!(!err, "{v}");
+        v
+    };
+    *r.fake.job.lock().unwrap() = "hydrap0id running - 0 0 0 0\n".into();
+    let v = copy("synthetic running");
+    assert_eq!(v["state"], "running", "{v}");
+    assert_eq!(v["store_blob"]["stored"], false, "{v}");
+    assert!(
+        v["store_blob"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("still running"),
+        "{v}"
+    );
+    let err = "the copy is not complete; nothing was kept\n";
+    *r.fake.job.lock().unwrap() =
+        format!("hydrap0id done 1 0 0 {} {}\n{err}", err.len(), err.len());
+    let v = copy("synthetic failed");
+    assert_eq!(v["ok"], false, "{v}");
+    assert_eq!(v["store_blob"]["stored"], false, "{v}");
+    assert!(
+        v["store_blob"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("did not finish"),
+        "{v}"
+    );
+    assert_eq!(r.core.store.read(|v, _| v.blobs.len()), 0, "nothing stored");
 }
