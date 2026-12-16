@@ -154,6 +154,24 @@ pub fn catalog() -> Vec<ToolDef> {
             read_only: true, destructive: false, idempotent: true, write: false, always_load: false,
         },
         ToolDef {
+            name: "recall",
+            title: "Recall how something was done before",
+            description: "Recall where a past answer lives: like before, how did we, past status updates. Passages from Codex, decisions, rules, tickets, comments, status updates; names resolved (TABLE is DV-4, all-caps as written). Hits: ref, anchor, excerpt (code whole), date, state, reason; coverage; next. intent procedure: Codex first. Example: {\"query\":\"TABLE SD card\"}. Read-only.".into(),
+            schema: obj(json!({
+                "query":{"type":"string","minLength":1,"maxLength":300},
+                "intent":{"enum":["auto","general","procedure","decision","timeline","precedent","current"]},
+                "kinds":{"type":"array","items":{"type":"string"},"maxItems":10},
+                "entities":{"type":"array","items":{"type":"string"},"maxItems":10},
+                "since":{"type":"string"},
+                "until":{"type":"string"},
+                "include_related":{"type":"boolean"},
+                "limit":{"type":"integer","minimum":1,"maximum":50},
+                "budget_tokens":{"type":"integer","minimum":200,"maximum":20000},
+                "cursor":{"type":"string"}
+            }), vec!["query"]),
+            read_only: true, destructive: false, idempotent: true, write: false, always_load: false,
+        },
+        ToolDef {
             name: "plan",
             title: "Plan a batch of changes (preview, nothing is written)",
             description: "Preview (dry run) up to 200 ops, to check before doing; nothing is written, all or nothing. ops: create, capture, update (set kind changes kind), move, link, unlink, close, reopen, void, tag, untag, for_each, undo, comment (or note on close/update), device (alone, see @devices). Examples: {\"op\":\"create\",\"kind\":\"bug\",\"subject\":\"...\"} (fields top level or in fields); {\"op\":\"update\",\"id\":\"FT-5\",\"expected_version\":\"v:2\",\"set\":{...}}; {\"op\":\"close\",\"where\":{\"filter\":{...}}} (where selects items instead of id). Returns plan_id (single use, expires) and the exact apply call. Updates, moves, closes, reopens, voids, unlinks need expected_version from a read; tag, untag, link do not. for_each {values, template}: one op per value ({i}, {value}).".into(),

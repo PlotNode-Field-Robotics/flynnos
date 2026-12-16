@@ -182,6 +182,9 @@ pub struct Core<S: disc::Store> {
     /// "Show me" (FT-283): where `get`'s `show` option leaves its request.
     /// `None`: this server has no Portal beside it and `show` is a no-op.
     pub show: Option<Arc<crate::show::ShowDrop>>,
+    /// `recall`'s index (FT-854), rebuilt when the ledger moves; shared by
+    /// every client of this kernel.
+    pub(crate) recall: crate::recall::Cache,
 }
 
 /// Counts one call in flight until dropped.
@@ -313,6 +316,7 @@ where
             door_allow: None,
             procedure_loads: Arc::new(crate::loads::Loads::memory()),
             show: None,
+            recall: Default::default(),
         }
     }
 
@@ -349,6 +353,7 @@ where
             door_allow: self.door_allow.as_ref().map(|a| Arc::new(a.renewed())),
             procedure_loads: Arc::clone(&self.procedure_loads),
             show: self.show.clone(),
+            recall: Arc::clone(&self.recall),
         }
     }
 
@@ -622,6 +627,7 @@ where
             ),
             "get" => self.with_seen(self.get(&args, who), &args, who, true),
             "history" => self.history(&args),
+            "recall" => self.recall(&args),
             "plan" => self.plan_with(&args, who, note),
             "apply" => self.apply(&args, who),
             "claim" => self.claim(&args, who),

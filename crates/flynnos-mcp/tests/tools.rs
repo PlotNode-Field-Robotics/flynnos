@@ -147,6 +147,7 @@ fn catalog_is_strict_honest_and_deterministic() {
             "find",
             "get",
             "history",
+            "recall",
             "plan",
             "apply",
             "claim",
