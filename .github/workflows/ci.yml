@@ -6,7 +6,9 @@
 # ARCADE (the home box) is aarch64 Debian, the dev machines are arm64 Macs. To
 # keep pull requests quick (FT-479) the macOS leg runs on pushes to main and by
 # hand, not on pull requests, and a pull request that changes only
-# documentation skips the test legs (`rust-changes`). No test is removed.
+# documentation skips the test legs (`rust-changes`). No test is removed. The
+# one exception is `tentacle-macos`: a pull request that changes the Tentacle or
+# kora-core runs those two crates' clippy and tests on macOS (FT-821 M1).
 #
 # A push to main is a commit the merge queue already tested (x86_64 tests,
 # clippy, checks, Chromium and WebKit), so it runs only what the queue does not:
@@ -60,12 +62,14 @@ jobs:
   # as a pass). Not skipped: docs/gem (compiled into flynnos-mcp and checked by
   # the GEM check), the design seed read by a test, anything under crates/,
   # plugins/ or tools/, and every non-text file. Pushes and manual runs always
-  # test.
+  # test. `tentacle` says whether the Tentacle, kora-core or this workflow
+  # changed, which gates the pull-request macOS job (`tentacle-macos`).
   rust-changes:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       rust: ${{ steps.diff.outputs.rust }}
+      tentacle: ${{ steps.diff.outputs.tentacle }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -77,11 +81,16 @@ jobs:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || '' }}
         run: |
           rust=true
+          tentacle=true
           if [ -n "$BASE" ]; then
             git fetch --no-tags --depth=1 origin "$BASE"
             # any changed path that is not plain documentation text means tests run
             changed=$(git diff --no-renames --name-only "$BASE" HEAD)
             rust=false
+            tentacle=false
+            if grep -qE '^(crates/(tentacle|kora-core)/|\.github/workflows/ci\.yml$)' <<< "$changed"; then
+              tentacle=true
+            fi
             [ -n "$changed" ] || rust=true
             while IFS= read -r f; do
               case "$f" in
@@ -95,7 +104,9 @@ jobs:
             done <<< "$changed"
           fi
           echo "rust changed: $rust"
+          echo "tentacle or kora-core changed: $tentacle"
           echo "rust=$rust" >> "$GITHUB_OUTPUT"
+          echo "tentacle=$tentacle" >> "$GITHUB_OUTPUT"
 
   test:
     name: test (${{ matrix.os }})
@@ -224,6 +235,34 @@ jobs:
           path: ${{ runner.temp }}/golden-actual
           if-no-files-found: ignore
           retention-days: 7
+
+  # The Tentacle on macOS, at pull-request time (FT-821 M1). The full macOS leg
+  # above runs only after merge, so macOS-only Tentacle code (the Mac
+  # collectors) would break main first. This job runs clippy and the tests of
+  # the Tentacle and kora-core on a real arm64 Mac, only on a pull request that
+  # changes crates/tentacle, crates/kora-core or this workflow. It restores the
+  # macOS cache main saves and never saves one. `ci` counts it as
+  # skipped-and-fine on any other event or change.
+  tentacle-macos:
+    name: tentacle (macos-15)
+    needs: rust-changes
+    if: ${{ github.event_name == 'pull_request' && needs.rust-changes.outputs.tentacle == 'true' }}
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-test-macos
+          save-if: false
+      - name: Clippy (tentacle, kora-core)
+        run: cargo clippy -p tentacle -p kora-core --all-targets --locked -- -D warnings
+      - name: Tests (tentacle, kora-core)
+        run: cargo test -p tentacle -p kora-core --locked --no-fail-fast
 
   # A red macOS test on main is a finding (the pull request never ran it): open
   # or update one issue labelled `nightly`. The only job here with issues: write.
@@ -556,14 +595,16 @@ jobs:
   # (same reason), the Linux test legs when rust-changes says only
   # documentation changed, the macOS test leg on a pull request or in the merge
   # queue (it runs on main, FT-479) or when rust-changes says only documentation
-  # changed, warm-cache on anything but a push to main, and firetv when
-  # firetv-changes says the TV app did not change or on a push to main.
+  # changed, tentacle-macos on anything but a pull request that changes the
+  # Tentacle or kora-core, warm-cache on anything but a push to main, and
+  # firetv when firetv-changes says the TV app did not change or on a push to
+  # main.
   # A job cancelled with nothing failed (macOS runner queue timeout, FT-410, or
   # a job timeout-minutes) is reported as "rerun needed" (a notice and a step
   # summary line); the check stays red because that job's tests did not run.
   ci:
     if: always()
-    needs: [clippy, checks, test, test-macos, warm-cache, rust-changes, web-changes, web, firetv-changes, firetv]
+    needs: [clippy, checks, test, test-macos, tentacle-macos, warm-cache, rust-changes, web-changes, web, firetv-changes, firetv]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -576,31 +617,34 @@ jobs:
           # a skipped job is fine only where its gate says so (jq text, single quotes on purpose)
           # shellcheck disable=SC2016
           ok_skip='
-            def ok_skip($k; $web; $rust; $firetv; $ev):
+            def ok_skip($k; $web; $rust; $tentacle; $firetv; $ev):
               ($k == "web" and ($web == "false" or $ev == "push"))
               or ($k == "firetv" and ($firetv == "false" or $ev == "push"))
               or (($k == "clippy" or $k == "checks") and $ev == "push")
               or ($k == "test" and $rust == "false")
               or ($k == "test-macos" and ($rust == "false" or $ev == "pull_request" or $ev == "merge_group"))
+              or ($k == "tentacle-macos" and ($tentacle != "true" or $ev != "pull_request"))
               or ($k == "warm-cache" and $ev != "push");
           '
           if echo "$NEEDS" | jq -e --arg ev "$EVENT" "$ok_skip"'
               .["web-changes"].outputs.web as $web
               | .["rust-changes"].outputs.rust as $rust
+              | .["rust-changes"].outputs.tentacle as $tentacle
               | .["firetv-changes"].outputs.firetv as $firetv
               | all(to_entries[];
                   .value.result == "success"
-                  or (.value.result == "skipped" and ok_skip(.key; $web; $rust; $firetv; $ev)))
+                  or (.value.result == "skipped" and ok_skip(.key; $web; $rust; $tentacle; $firetv; $ev)))
             ' > /dev/null; then
             exit 0
           fi
           if echo "$NEEDS" | jq -e --arg ev "$EVENT" "$ok_skip"'
               .["web-changes"].outputs.web as $web
               | .["rust-changes"].outputs.rust as $rust
+              | .["rust-changes"].outputs.tentacle as $tentacle
               | .["firetv-changes"].outputs.firetv as $firetv
               | any(to_entries[];
                   .value.result == "failure"
-                  or (.value.result == "skipped" and (ok_skip(.key; $web; $rust; $firetv; $ev) | not)))
+                  or (.value.result == "skipped" and (ok_skip(.key; $web; $rust; $tentacle; $firetv; $ev) | not)))
             ' > /dev/null; then
             echo "::error::a job failed or was skipped"
             exit 1
