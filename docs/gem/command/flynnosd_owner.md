@@ -126,7 +126,7 @@ sudo flynnosd owner approval-device clear
 ```
 
 ### flynnosd owner kora
-<!-- gem: cli/flynnosd owner kora | 0000000000000000 -->
+<!-- gem: cli/flynnosd owner kora | c4eff2fba809cc1f -->
 
 Use: `flynnosd owner kora [keys | accept DEVICE FP | refuse DEVICE FP | revoke DEVICE]`
 

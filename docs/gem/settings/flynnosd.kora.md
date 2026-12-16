@@ -2,7 +2,7 @@
 id: flynnosd.kora
 kind: settings
 summary: The [kora] part of the service settings: Kora, which takes Tentacle reports, groups problems into incidents and records what it would have done
-spec_hash: 0000000000000000
+spec_hash: ddb87c3576e58932
 ---
 
 # flynnosd.kora
@@ -29,7 +29,7 @@ maps_dir = "/etc/flynnos/kora-maps"
 ## Settings
 
 ### kora.enabled
-<!-- gem: config-key/flynnosd.kora.enabled | 0000000000000000 -->
+<!-- gem: config-key/flynnosd.kora.enabled | 93e24b1320ff9b29 -->
 
 Value: true or false, default false; run Kora: the Tentacle ingest listener, incidents, the warn-mode planner, silence alerts and the scorecard
 
@@ -41,7 +41,7 @@ enabled = true
 ```
 
 ### kora.listen
-<!-- gem: config-key/flynnosd.kora.listen | 0000000000000000 -->
+<!-- gem: config-key/flynnosd.kora.listen | 0e06fd004f8ceb3f -->
 
 Value: loopback address and port, default 127.0.0.1:7841; where the ingest listener takes signed Tentacle batches (Caddy proxies /kora/v1/ingest here over HTTPS)
 
@@ -53,7 +53,7 @@ listen = "127.0.0.1:7841"
 ```
 
 ### kora.retention_days
-<!-- gem: config-key/flynnosd.kora.retention_days | 0000000000000000 -->
+<!-- gem: config-key/flynnosd.kora.retention_days | 20320c855fc6d2ad -->
 
 Value: integer 1 to 365, default 30; days raw events and heartbeats are kept (incidents, would-haves and scores are kept for good)
 
@@ -65,7 +65,7 @@ retention_days = 30
 ```
 
 ### kora.heartbeat_misses
-<!-- gem: config-key/flynnosd.kora.heartbeat_misses | 0000000000000000 -->
+<!-- gem: config-key/flynnosd.kora.heartbeat_misses | d0b59e915c5d6df2 -->
 
 Value: integer 1 to 20, default 3; heartbeats a Tentacle may miss before Kora opens a silence incident and alerts
 
@@ -77,7 +77,7 @@ heartbeat_misses = 3
 ```
 
 ### kora.batches_per_min
-<!-- gem: config-key/flynnosd.kora.batches_per_min | 0000000000000000 -->
+<!-- gem: config-key/flynnosd.kora.batches_per_min | 5e2fc604336cd934 -->
 
 Value: integer 1 to 600, default 30; signed batches one device may send per minute (more are answered 429)
 
@@ -89,7 +89,7 @@ batches_per_min = 30
 ```
 
 ### kora.events_per_min
-<!-- gem: config-key/flynnosd.kora.events_per_min | 0000000000000000 -->
+<!-- gem: config-key/flynnosd.kora.events_per_min | e68efb153bc12c64 -->
 
 Value: integer 10 to 100000, default 5000; events one device may send per minute (more are answered 429)
 
@@ -101,7 +101,7 @@ events_per_min = 5000
 ```
 
 ### kora.incident_window_min
-<!-- gem: config-key/flynnosd.kora.incident_window_min | 0000000000000000 -->
+<!-- gem: config-key/flynnosd.kora.incident_window_min | cbf5050b23782274 -->
 
 Value: integer 1 to 1440, default 30; minutes a quiet incident stays open for related events to join it
 
@@ -113,7 +113,7 @@ incident_window_min = 30
 ```
 
 ### kora.cross_min_devices
-<!-- gem: config-key/flynnosd.kora.cross_min_devices | 0000000000000000 -->
+<!-- gem: config-key/flynnosd.kora.cross_min_devices | 00e5fcd6846eb825 -->
 
 Value: integer 2 to 64, default 2; devices with the same problem at once that make one cross-device incident
 
@@ -125,7 +125,7 @@ cross_min_devices = 2
 ```
 
 ### kora.alerts
-<!-- gem: config-key/flynnosd.kora.alerts | 0000000000000000 -->
+<!-- gem: config-key/flynnosd.kora.alerts | 8408210d0df27bf3 -->
 
 Value: true or false, default true; urgent incidents and silences go to the phone through the Home Assistant alert event
 
@@ -137,7 +137,7 @@ alerts = true
 ```
 
 ### kora.alert_cooldown_min
-<!-- gem: config-key/flynnosd.kora.alert_cooldown_min | 0000000000000000 -->
+<!-- gem: config-key/flynnosd.kora.alert_cooldown_min | 07ccf5c5cd0107f0 -->
 
 Value: integer 1 to 10080, default 120; minutes before the same incident fingerprint may alert the phone again
 
@@ -149,7 +149,7 @@ alert_cooldown_min = 120
 ```
 
 ### kora.tickets
-<!-- gem: config-key/flynnosd.kora.tickets | 0000000000000000 -->
+<!-- gem: config-key/flynnosd.kora.tickets | afd9862fe84250c3 -->
 
 Value: true or false, default true; one bug ticket (tag kora) per incident fingerprint, its count updated instead of duplicates
 
@@ -161,7 +161,7 @@ tickets = true
 ```
 
 ### kora.maps_dir
-<!-- gem: config-key/flynnosd.kora.maps_dir | 0000000000000000 -->
+<!-- gem: config-key/flynnosd.kora.maps_dir | 7294654ec4b76971 -->
 
 Value: absolute path, optional; a folder of dependency maps, one <device id>.toml per device (for example DV-13.toml)
 
@@ -173,7 +173,7 @@ maps_dir = "/etc/flynnos/kora-maps"
 ```
 
 ### kora.lab_repo
-<!-- gem: config-key/flynnosd.kora.lab_repo | 0000000000000000 -->
+<!-- gem: config-key/flynnosd.kora.lab_repo | c609e77dc5f7bb0a -->
 
 Value: owner/name, optional; the public Proving Ground repository whose bundle-* artifacts the lab pull scores (empty: no lab pull)
 
@@ -186,7 +186,7 @@ lab_token_file = "/etc/flynnos/secrets/kora-lab-token"
 ```
 
 ### kora.lab_token_file
-<!-- gem: config-key/flynnosd.kora.lab_token_file | 0000000000000000 -->
+<!-- gem: config-key/flynnosd.kora.lab_token_file | 579e55aa08632065 -->
 
 Value: absolute path, required with lab_repo; a file holding only a read-only GitHub token (artifact downloads need one), not readable by group or others
 
@@ -199,7 +199,7 @@ lab_token_file = "/etc/flynnos/secrets/kora-lab-token"
 ```
 
 ### kora.lab_every_min
-<!-- gem: config-key/flynnosd.kora.lab_every_min | 0000000000000000 -->
+<!-- gem: config-key/flynnosd.kora.lab_every_min | 1bfa255c81ce8c47 -->
 
 Value: integer 30 to 10080, default 360; minutes between Proving Ground pulls
 
@@ -211,7 +211,7 @@ lab_every_min = 360
 ```
 
 ### kora.lab_max_bundles
-<!-- gem: config-key/flynnosd.kora.lab_max_bundles | 0000000000000000 -->
+<!-- gem: config-key/flynnosd.kora.lab_max_bundles | 592f8ea5ce69cc3a -->
 
 Value: integer 1 to 200, default 20; most new bundles scored in one pull
 
@@ -221,3 +221,8 @@ The most new bundles scored in one pull, newest first. Bundles already scored ar
 [kora]
 lab_max_bundles = 20
 ```
+
+## See also
+
+- [flynnosd owner](../command/flynnosd_owner.md): `owner kora` accepts a Tentacle's key
+- [ha_export](../settings/flynnosd.ha_export.md): the alert event Kora's urgent alerts go out on
