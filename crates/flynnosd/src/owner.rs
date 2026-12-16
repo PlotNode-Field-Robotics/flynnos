@@ -475,6 +475,54 @@ fn kora_text(r: &Value) -> String {
             "Accept a waiting one with: sudo flynnosd owner kora accept <device> <fingerprint>\n",
         );
     }
+    if let Some(grants) = r["grants"].as_array() {
+        out.push_str(&grants_text(grants));
+    }
+    out
+}
+
+/// Watcher grants (FT-821) as lines for a person: each one's whole
+/// fingerprint, watcher, subjects and scopes.
+fn grants_text(grants: &[Value]) -> String {
+    let t = |v: &Value| clean(v.as_str().unwrap_or(""));
+    let list = |v: &Value| -> String {
+        v.as_array()
+            .map(|a| a.iter().map(&t).collect::<Vec<_>>().join(", "))
+            .unwrap_or_default()
+    };
+    let mut out = String::new();
+    if grants.is_empty() {
+        out.push_str("No watcher has asked to report about other devices.\n");
+        return out;
+    }
+    out.push_str("Watcher grants (a watcher reports about devices that can't run a Tentacle; it never acts on them):\n");
+    for g in grants.iter().take(100) {
+        out.push_str(&format!(
+            "  {}  {}  {}\n",
+            t(&g["watcher"]),
+            t(&g["state"]),
+            t(&g["fingerprint"])
+        ));
+        let subjects: Vec<String> = g["subjects"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+            .iter()
+            .map(|s| {
+                let (d, n) = (t(&s["device"]), t(&s["name"]));
+                if n.is_empty() {
+                    d
+                } else {
+                    format!("{d} ({n})")
+                }
+            })
+            .collect();
+        out.push_str(&format!("      about: {}\n", subjects.join(", ")));
+        out.push_str(&format!("      by: {}\n", list(&g["scopes"])));
+    }
+    out.push_str(
+        "Accept a waiting one with: sudo flynnosd owner kora grant accept <watcher> <whole fingerprint>\n",
+    );
     out
 }
 

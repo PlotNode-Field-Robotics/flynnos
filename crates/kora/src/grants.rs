@@ -22,7 +22,8 @@
 //!   stays until the new one is accepted, which replaces it.
 //!
 //! The file is `<data>/kora/grants.json`, 0600, written through on every
-//! change. The subjects used at ingest come from here only, never from a
+//! change, and memory changes only after the write succeeds (it fails
+//! closed). The subjects used at ingest come from here only, never from a
 //! posted body.
 
 use std::path::{Path, PathBuf};
@@ -33,14 +34,19 @@ use serde::{Deserialize, Serialize};
 use crate::batch::hex;
 use crate::files;
 
-/// The shortest fingerprint prefix an accept may name.
-pub const MIN_PREFIX: usize = 8;
+/// Hex digits in a grant fingerprint. An owner accept or refuse names all
+/// of them.
+pub const FINGERPRINT_LEN: usize = 16;
 /// Most records of any state. Past it, the oldest decided records go
 /// first; a waiting or active one is never dropped to make room.
 pub const MAX_ENTRIES: usize = 256;
 /// Events per minute taken about one watched device, so a buggy watcher
-/// can't flood one subject.
+/// can't flood one subject. One batch with more than this about one subject
+/// can never be taken and is refused for good (400); a watcher splits its
+/// sends to stay under it.
 pub const SUBJECT_EVENTS_PER_MIN: u32 = 60;
+/// Grant requests taken per watcher per minute; more get 429.
+pub const REQUESTS_PER_MIN: u32 = 6;
 
 /// Where a grant stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,7 +134,7 @@ pub fn grant_fingerprint(g: &Grant, key_hex: &str) -> String {
         scopes.join(",")
     );
     let d = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
-    hex(&d.as_ref()[..8])
+    hex(&d.as_ref()[..FINGERPRINT_LEN / 2])
 }
 
 /// Check an Ed25519 signature over [`kora_core::grant::GRANT_DOMAIN`] +
@@ -169,13 +175,15 @@ impl Grants {
         Ok(Grants { path, entries })
     }
 
-    fn save(&self) -> Result<(), String> {
-        let f = File {
-            v: 1,
-            entries: self.entries.clone(),
-        };
+    /// Write `entries`, then make them the registry. A failed write
+    /// changes nothing in memory either: persistence fails closed.
+    fn commit(&mut self, entries: Vec<GrantRecord>) -> Result<(), String> {
+        let f = File { v: 1, entries };
         let bytes = serde_json::to_vec_pretty(&f).map_err(|e| e.to_string())?;
-        files::write_atomic(&self.path, &bytes).map_err(|e| format!("{}: {e}", self.path.display()))
+        files::write_atomic(&self.path, &bytes)
+            .map_err(|e| format!("{}: {e}", self.path.display()))?;
+        self.entries = f.entries;
+        Ok(())
     }
 
     /// Every record.
@@ -199,7 +207,8 @@ impl Grants {
     }
 
     /// Record a checked request from `key` (enrolled for `grant.watcher`;
-    /// the caller checked that and the subjects).
+    /// the caller checked that and the subjects). Asking again for a grant
+    /// that is waiting or active changes nothing on disk.
     pub fn request(
         &mut self,
         grant: &Grant,
@@ -214,6 +223,7 @@ impl Grants {
             .iter_mut()
             .find(|r| r.grant.watcher == watcher && r.fingerprint == fp && !r.state.decided())
         {
+            // memory only: a last-seen time is not worth a write
             r.last_seen_ms = r.last_seen_ms.max(now_ms);
             return Ok(if r.state == GrantState::Active {
                 Requested::Active(fp)
@@ -221,16 +231,17 @@ impl Grants {
                 Requested::StillWaiting(fp)
             });
         }
+        let mut next = self.entries.clone();
         // one waiting request per watcher: the new one replaces it
-        for r in self.entries.iter_mut() {
+        for r in next.iter_mut() {
             if r.grant.watcher == watcher && r.state == GrantState::Waiting {
                 r.state = GrantState::Replaced;
                 r.decided_ms = Some(now_ms);
             }
         }
-        if self.entries.len() >= MAX_ENTRIES {
-            let oldest = self
-                .entries
+        if next.len() >= MAX_ENTRIES {
+            // the oldest decided record goes; a waiting or active one never
+            let oldest = next
                 .iter()
                 .enumerate()
                 .filter(|(_, r)| r.state.decided())
@@ -238,7 +249,7 @@ impl Grants {
                 .map(|(i, _)| i);
             match oldest {
                 Some(i) => {
-                    self.entries.remove(i);
+                    next.remove(i);
                 }
                 None => return Err("the grant list is full".into()),
             }
@@ -246,7 +257,7 @@ impl Grants {
         let mut g = grant.clone();
         g.subjects.sort();
         g.scopes.sort();
-        self.entries.push(GrantRecord {
+        next.push(GrantRecord {
             grant: g,
             fingerprint: fp.clone(),
             key: k,
@@ -256,91 +267,99 @@ impl Grants {
             last_seen_ms: now_ms,
             decided_ms: None,
         });
-        self.save()?;
+        self.commit(next)?;
         Ok(Requested::New(fp))
     }
 
-    fn pick(&self, watcher: &str, prefix: &str, want: GrantState) -> Result<usize, String> {
-        let prefix = prefix.trim().to_ascii_lowercase();
-        if prefix.len() < MIN_PREFIX || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
+    /// The record of `watcher` in state `want` whose fingerprint is exactly
+    /// `fingerprint` (all [`FINGERPRINT_LEN`] hex: an owner decision names
+    /// the whole thing, never a prefix).
+    fn pick(&self, watcher: &str, fingerprint: &str, want: GrantState) -> Result<usize, String> {
+        let fp = fingerprint.trim().to_ascii_lowercase();
+        if fp.len() != FINGERPRINT_LEN || !fp.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(format!(
-                "name the grant by at least {MIN_PREFIX} hex of its fingerprint"
+                "name the grant by its whole fingerprint ({FINGERPRINT_LEN} hex, from `owner kora grants`)"
             ));
         }
-        let hits: Vec<usize> = self
-            .entries
+        self.entries
             .iter()
-            .enumerate()
-            .filter(|(_, r)| {
-                r.grant.watcher == watcher && r.state == want && r.fingerprint.starts_with(&prefix)
+            .position(|r| r.grant.watcher == watcher && r.state == want && r.fingerprint == fp)
+            .ok_or_else(|| {
+                format!(
+                    "no {} watcher grant for {watcher} has the fingerprint {fp}",
+                    want.as_str()
+                )
             })
-            .map(|(i, _)| i)
-            .collect();
-        match hits.as_slice() {
-            [i] => Ok(*i),
-            [] => Err(format!(
-                "no {} watcher grant for {watcher} has a fingerprint starting {prefix}",
-                want.as_str()
-            )),
-            _ => Err("more than one grant matches: give more of the fingerprint".into()),
-        }
     }
 
     /// The waiting grant an accept would take (the caller re-checks its
     /// subjects and key before [`Grants::accept`]).
-    pub fn waiting(&self, watcher: &str, prefix: &str) -> Result<&GrantRecord, String> {
-        self.pick(watcher, prefix, GrantState::Waiting)
+    pub fn waiting(&self, watcher: &str, fingerprint: &str) -> Result<&GrantRecord, String> {
+        self.pick(watcher, fingerprint, GrantState::Waiting)
             .map(|i| &self.entries[i])
     }
 
     /// Flynn accepts a waiting grant; the watcher's active one, if any, is
-    /// replaced. Returns the fingerprint.
-    pub fn accept(&mut self, watcher: &str, prefix: &str, now_ms: i64) -> Result<String, String> {
-        let i = self.pick(watcher, prefix, GrantState::Waiting)?;
-        for r in self.entries.iter_mut() {
+    /// replaced. Returns the record as accepted.
+    pub fn accept(
+        &mut self,
+        watcher: &str,
+        fingerprint: &str,
+        now_ms: i64,
+    ) -> Result<GrantRecord, String> {
+        let i = self.pick(watcher, fingerprint, GrantState::Waiting)?;
+        let mut next = self.entries.clone();
+        for r in next.iter_mut() {
             if r.grant.watcher == watcher && r.state == GrantState::Active {
                 r.state = GrantState::Replaced;
                 r.decided_ms = Some(now_ms);
             }
         }
-        let r = &mut self.entries[i];
-        r.state = GrantState::Active;
-        r.decided_ms = Some(now_ms);
-        let fp = r.fingerprint.clone();
-        self.save()?;
-        Ok(fp)
+        next[i].state = GrantState::Active;
+        next[i].decided_ms = Some(now_ms);
+        let rec = next[i].clone();
+        self.commit(next)?;
+        Ok(rec)
     }
 
     /// Flynn turns a waiting grant away.
-    pub fn refuse(&mut self, watcher: &str, prefix: &str, now_ms: i64) -> Result<String, String> {
-        let i = self.pick(watcher, prefix, GrantState::Waiting)?;
-        let r = &mut self.entries[i];
-        r.state = GrantState::Refused;
-        r.decided_ms = Some(now_ms);
-        let fp = r.fingerprint.clone();
-        self.save()?;
-        Ok(fp)
+    pub fn refuse(
+        &mut self,
+        watcher: &str,
+        fingerprint: &str,
+        now_ms: i64,
+    ) -> Result<GrantRecord, String> {
+        let i = self.pick(watcher, fingerprint, GrantState::Waiting)?;
+        let mut next = self.entries.clone();
+        next[i].state = GrantState::Refused;
+        next[i].decided_ms = Some(now_ms);
+        let rec = next[i].clone();
+        self.commit(next)?;
+        Ok(rec)
     }
 
     /// Flynn ends a watcher's active grant.
-    pub fn revoke(&mut self, watcher: &str, now_ms: i64) -> Result<String, String> {
-        let r = self
+    pub fn revoke(&mut self, watcher: &str, now_ms: i64) -> Result<GrantRecord, String> {
+        let i = self
             .entries
-            .iter_mut()
-            .find(|r| r.grant.watcher == watcher && r.state == GrantState::Active)
+            .iter()
+            .position(|r| r.grant.watcher == watcher && r.state == GrantState::Active)
             .ok_or_else(|| format!("{watcher} has no active watcher grant"))?;
-        r.state = GrantState::Revoked;
-        r.decided_ms = Some(now_ms);
-        let fp = r.fingerprint.clone();
-        self.save()?;
-        Ok(fp)
+        let mut next = self.entries.clone();
+        next[i].state = GrantState::Revoked;
+        next[i].decided_ms = Some(now_ms);
+        let rec = next[i].clone();
+        self.commit(next)?;
+        Ok(rec)
     }
 
     /// The watcher's key was replaced or revoked: its waiting and active
-    /// grants end. Returns how many ended.
-    pub fn end_for_watcher(&mut self, watcher: &str, now_ms: i64) -> usize {
+    /// grants end. Returns how many ended; a failed write is an error and
+    /// changes nothing in memory.
+    pub fn end_for_watcher(&mut self, watcher: &str, now_ms: i64) -> Result<usize, String> {
+        let mut next = self.entries.clone();
         let mut n = 0;
-        for r in self.entries.iter_mut() {
+        for r in next.iter_mut() {
             if r.grant.watcher == watcher && !r.state.decided() {
                 r.state = GrantState::Ended;
                 r.decided_ms = Some(now_ms);
@@ -348,8 +367,8 @@ impl Grants {
             }
         }
         if n > 0 {
-            let _ = self.save();
+            self.commit(next)?;
         }
-        n
+        Ok(n)
     }
 }

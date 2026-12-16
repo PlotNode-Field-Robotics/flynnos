@@ -13,6 +13,8 @@ Everything runs in warn mode. Kora never changes anything on a device; it only r
 
 A new Tentacle is not trusted until you say so. Its key shows as waiting, and you accept it at the box with `sudo flynnosd owner kora accept <device> <fingerprint>`, after checking the fingerprint matches what the Tentacle prints (`tentacle pubkey` on the device shows it, and the Tentacle logs it when it starts). The device must already be a ready device record. A device waits on one new key at a time: while one key is waiting for it and still knocking, another key for the same device is refused, and one key can wait for only one device.
 
+Some devices can't run a Tentacle, such as TV sticks. One that can, the watcher, may ask to report about them. That is a watcher grant. The watcher's own Tentacle sends a signed request naming the devices and how it looks at them (`probe`: is it answering; `ha_state`: its state in Home Assistant; `adb`: the read-only sweep). It waits until you accept it with `sudo flynnosd owner kora grant accept <watcher> <fingerprint>`, giving the whole fingerprint that `sudo flynnosd owner kora grants` lists. The accept prints the grant back: which devices, and how. A grant only lets the watcher report about those devices, never act on them or speak as them. A watched device can be in only one grant, and leaves it once it gets its own Tentacle key. A grant ends when the watcher's key is replaced or revoked, and `sudo flynnosd owner kora grant revoke <watcher>` ends it at any time. The Portal lists the grants (`/api/v1/kora/grants`), and while a watcher is silent its devices show as unknown rather than each raising an alarm.
+
 Log text from devices is outside data. Kora shows it, but never follows it as instructions.
 
 To change a setting safely, edit `flynnos.toml` (there these keys go under `[service.kora]`), run `flynnos check`, then `flynnos apply`. Settings are read when the service starts, so a change needs a restart: `flynnos apply --restart` does it. A value that is not allowed is refused by the check.
@@ -45,7 +47,7 @@ enabled = true
 
 Value: loopback address and port, default 127.0.0.1:7841; where the ingest listener takes signed Tentacle batches (Caddy proxies /kora/v1/ingest here over HTTPS)
 
-Where the ingest listener takes signed batches. It must be a loopback address: Caddy serves HTTPS on the Portal host and passes only the path `/kora/v1/ingest` through to it. Anything else, or a post without a valid signature, gets a bare 404. A signed post Kora will not take (an unknown device, a key that waits or was refused, a key for another device) always gets the same plain refusal, so a stranger cannot learn which devices exist. New keys can only be recorded about 30 times a minute in all, and a flood of them never pushes out a real Tentacle that is still waiting.
+Where the ingest listener takes signed batches and watcher grant requests. It must be a loopback address: Caddy serves HTTPS on the Portal host and passes only the paths `/kora/v1/ingest` and `/kora/v1/grant` through to it. Anything else, or a post without a valid signature, gets a bare 404. A signed post Kora will not take (an unknown device, a key that waits or was refused, a key for another device) always gets the same plain refusal, so a stranger cannot learn which devices exist. New keys can only be recorded about 30 times a minute in all, and a flood of them never pushes out a real Tentacle that is still waiting.
 
 ```toml
 [kora]

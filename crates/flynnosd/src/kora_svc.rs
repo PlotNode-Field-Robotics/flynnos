@@ -275,6 +275,7 @@ impl flynnos_portal_api::KoraSource for PortalKora {
                 limit: Some(num(p, "limit", 100, kora::views::MAX_ROWS)),
             }),
             "scorecard" => self.0.scorecard(ns, num(p, "days", 14, 90)),
+            "grants" => self.0.grants_view(now),
             _ => return None,
         })
     }
@@ -305,11 +306,25 @@ pub fn owner(k: Option<&kora::Kora>, want: &Value) -> Result<Value, Value> {
     };
     let s = |f: &str| want.get(f).and_then(Value::as_str).unwrap_or("");
     let now = now_ms();
-    let done = match s("do") {
-        "keys" => None,
-        "accept" => Some(k.accept(s("device"), s("fingerprint"), now)),
-        "refuse" => Some(k.refuse(s("device"), s("fingerprint"), now)),
-        "revoke" => Some(k.revoke(s("device"), now)),
+    let what = s("do");
+    let (dev, fp) = (s("device"), s("fingerprint"));
+    let done = match what {
+        "keys" | "grants" => None,
+        "accept" => Some(k.accept(dev, fp, now)),
+        "refuse" => Some(k.refuse(dev, fp, now)),
+        "revoke" => Some(k.revoke(dev, now)),
+        "grant-accept" => Some(
+            k.grant_accept(dev, fp, now)
+                .map(|r| grant_said("Accepted", &r, k, now)),
+        ),
+        "grant-refuse" => Some(
+            k.grant_refuse(dev, fp, now)
+                .map(|r| grant_said("Refused", &r, k, now)),
+        ),
+        "grant-revoke" => Some(
+            k.grant_revoke(dev, now)
+                .map(|r| grant_said("Revoked", &r, k, now)),
+        ),
         _ => return Err(refuse("invalid_argument", "unknown kora request".into())),
     };
     let said = match done {
@@ -325,7 +340,36 @@ pub fn owner(k: Option<&kora::Kora>, want: &Value) -> Result<Value, Value> {
                    "attempts": e.attempts, "last_seen_ms": e.last_seen_ms})
         })
         .collect();
-    Ok(json!({"ok": true, "message": said, "keys": rows, "kora_key": k.public_key()}))
+    let mut out = json!({"ok": true, "message": said, "keys": rows, "kora_key": k.public_key()});
+    if what.starts_with("grant") {
+        out["grants"] = k.grants_view(now)["grants"].clone();
+    }
+    Ok(out)
+}
+
+/// What an owner grant decision says: the whole grant, so Flynn sees
+/// exactly which devices and which ways of looking it covers.
+fn grant_said(done: &str, r: &kora::grants::GrantRecord, k: &kora::Kora, now: i64) -> String {
+    let view = k.grants_view(now);
+    let name = |d: &str| {
+        view["grants"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|g| g["subjects"].as_array().cloned().unwrap_or_default())
+            .find(|s| s["device"] == d)
+            .and_then(|s| s["name"].as_str().map(str::to_string))
+            .filter(|n| !n.is_empty())
+            .map_or_else(|| d.to_string(), |n| format!("{d} ({n})"))
+    };
+    let subjects: Vec<String> = r.grant.subjects.iter().map(|d| name(d)).collect();
+    format!(
+        "{done} watcher grant {}: {} reports about {}, by {}. It can only report about them, never act on them.",
+        r.fingerprint,
+        r.grant.watcher,
+        subjects.join(", "),
+        r.grant.scopes.join(", ")
+    )
 }
 
 /// `brief`'s settings with Kora's short block added, when Kora runs.

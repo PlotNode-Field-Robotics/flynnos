@@ -184,7 +184,7 @@ fn granted(kora: &Kora, now: i64) -> Ed25519KeyPair {
     );
     assert_eq!(r.status, 202, "{r:?}");
     let fp = r.body["fingerprint"].as_str().unwrap().to_string();
-    kora.grant_accept(W, &fp[..8], now).unwrap();
+    kora.grant_accept(W, &fp, now).unwrap();
     k
 }
 
@@ -226,8 +226,18 @@ fn a_grant_waits_until_flynn_accepts_it_then_events_about_subjects_are_taken_wit
     assert_eq!(r.body["message"], "event 0 is about another device");
 
     // Flynn accepts: now it is taken, stored with via
-    assert!(kora.grant_accept(W, "zz", T0).is_err());
-    assert_eq!(kora.grant_accept(W, &fp[..8], T0).unwrap(), fp);
+    // an owner decision names the whole fingerprint, never a prefix
+    for short in ["zz", &fp[..8], &fp[..15]] {
+        assert_eq!(
+            kora.grant_accept(W, short, T0).unwrap_err(),
+            "name the grant by its whole fingerprint (16 hex, from `owner kora grants`)"
+        );
+    }
+    let rec = kora.grant_accept(W, &fp, T0).unwrap();
+    assert_eq!(rec.fingerprint, fp);
+    assert_eq!(rec.state, GrantState::Active);
+    assert_eq!(rec.grant.subjects, vec!["DV-10", "DV-11"]);
+    assert_eq!(rec.grant.scopes, vec!["probe"]);
     let r = post(&kora, &k, &sub, T0);
     assert_eq!(r.status, 200, "{r:?}");
     let raw = kora.with_real(|e| e.store.raw_day(&kora::store::utc_day(T0)));
@@ -722,8 +732,26 @@ fn each_subject_has_its_own_event_cap() {
         vec![],
         T0,
     );
+    let raw_lines = |kora: &Kora| {
+        kora.with_real(|e| e.store.raw_day(&kora::store::utc_day(T0)))
+            .len()
+    };
+    let today = |kora: &Kora, d: &str| {
+        kora.health_view(T0)["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["device"] == d)
+            .map_or(0, |x| x["events_today"].as_u64().unwrap())
+    };
+    let (lines, dv10, own) = (raw_lines(&kora), today(&kora, "DV-10"), today(&kora, W));
     let r = post(&kora, &k, &b, T0);
     assert_eq!(r.status, 429, "{r:?}");
+    // nothing of the refused batch was taken: no raw line, no count, and
+    // the same batch id is taken later (it was never recorded as seen)
+    assert_eq!(raw_lines(&kora), lines);
+    assert_eq!(today(&kora, "DV-10"), dv10);
+    assert_eq!(today(&kora, W), own);
     // another subject, and the watcher itself, are not held back
     let b = batch_of(W, "b-3", many("DV-11"), vec![], T0);
     assert_eq!(post(&kora, &k, &b, T0).status, 200);
@@ -739,6 +767,267 @@ fn each_subject_has_its_own_event_cap() {
         next,
     );
     assert_eq!(post(&kora, &k, &b, next).status, 200);
+    let b2 = batch_of(
+        W,
+        "b-2",
+        vec![about("DV-10", Source::Network, next)],
+        vec![],
+        next,
+    );
+    let r = post(&kora, &k, &b2, next);
+    assert_eq!(r.status, 200, "{r:?}");
+    assert_ne!(r.body["duplicate"], true);
+}
+
+#[test]
+fn one_batch_over_a_subjects_cap_is_refused_for_good() {
+    let t = Tmp::new("cap-one");
+    let kora = open(t.path());
+    let k = granted(&kora, T0);
+    let n = SUBJECT_EVENTS_PER_MIN as usize + 1;
+    let events: Vec<Event> = (0..n)
+        .map(|i| {
+            Event::new(
+                "DV-10",
+                Source::Network,
+                T0,
+                Severity::Info,
+                format!("p {i}"),
+            )
+        })
+        .collect();
+    let b = batch_of(W, "b-1", events, vec![], T0);
+    let r = post(&kora, &k, &b, T0);
+    // a 400 (never taken, so not worth a retry), not a 429
+    assert_eq!(r.status, 400, "{r:?}");
+    assert_eq!(
+        r.body["message"],
+        "more than 60 events about one watched device in one batch: split it"
+    );
+    // a later minute changes nothing
+    assert_eq!(post(&kora, &k, &b, T0 + 120_000).status, 400);
+}
+
+#[test]
+fn grant_requests_are_rate_limited_per_watcher() {
+    use kora::grants::REQUESTS_PER_MIN;
+    let t = Tmp::new("grant-rate");
+    let kora = open(t.path());
+    let k = enrol(&kora, W, T0);
+    for i in 0..REQUESTS_PER_MIN {
+        let r = ask(
+            &kora,
+            &k,
+            &grant(&["DV-10"], &["probe"], T0 + i64::from(i)),
+            T0,
+        );
+        assert_eq!(r.status, 202, "{i}");
+    }
+    let r = ask(&kora, &k, &grant(&["DV-10"], &["probe"], T0), T0);
+    assert_eq!(r.status, 429);
+    assert!(r.body["retry_after_s"].as_i64().unwrap() >= 1);
+    // another watcher is not held back, and the next minute this one isn't
+    let k7 = enrol(&kora, "DV-7", T0);
+    let mut g = grant(&["DV-11"], &["probe"], T0);
+    g.watcher = "DV-7".into();
+    assert_eq!(ask(&kora, &k7, &g, T0).status, 202);
+    let next = T0 + 60_000;
+    assert_eq!(
+        ask(&kora, &k, &grant(&["DV-10"], &["probe"], next), next).status,
+        202
+    );
+    // a stranger is refused before any counting
+    let stranger = keypair();
+    for _ in 0..20 {
+        assert!(is_forbidden(&ask(
+            &kora,
+            &stranger,
+            &grant(&["DV-10"], &["probe"], next),
+            next
+        )));
+    }
+}
+
+/// Make the next write of the grant file fail: a non-empty folder where
+/// the file goes, so the rename over it is refused.
+fn break_grant_file(dir: &Path) {
+    let p = dir.join("kora/grants.json");
+    let _ = std::fs::remove_file(&p);
+    std::fs::create_dir_all(p.join("x")).unwrap();
+}
+
+#[test]
+fn a_failed_grant_write_changes_nothing() {
+    let t = Tmp::new("save-fail");
+    let kora = open(t.path());
+    let k = enrol(&kora, W, T0);
+    let r = ask(&kora, &k, &grant(&["DV-10"], &["probe"], T0), T0);
+    let fp = r.body["fingerprint"].as_str().unwrap().to_string();
+    break_grant_file(t.path());
+    // the accept fails and the grant stays waiting in memory too
+    assert!(kora.grant_accept(W, &fp, T0).is_err());
+    assert_eq!(kora.grants()[0].state, GrantState::Waiting);
+    let b = batch_of(
+        W,
+        "b-1",
+        vec![about("DV-10", Source::Network, T0)],
+        vec![],
+        T0,
+    );
+    assert_eq!(post(&kora, &k, &b, T0).status, 400);
+    // a new request is not recorded either
+    let r = ask(&kora, &k, &grant(&["DV-11"], &["probe"], T0), T0);
+    assert_eq!(r.status, 503);
+    assert_eq!(kora.grants().len(), 1);
+    assert!(kora.grant_refuse(W, &fp, T0).is_err());
+    assert_eq!(kora.grants()[0].state, GrantState::Waiting);
+}
+
+#[test]
+fn a_failed_write_on_a_key_change_is_reported_and_the_grant_still_stops() {
+    let t = Tmp::new("end-fail");
+    let kora = open(t.path());
+    let old = granted(&kora, T0);
+    break_grant_file(t.path());
+    let new = keypair();
+    let r = post(&kora, &new, &batch_of(W, "b-hello", vec![], vec![], T0), T0);
+    assert!(is_forbidden(&r));
+    let e = kora
+        .accept(W, &fingerprint_of(&new)[..8], T0 + 1)
+        .unwrap_err();
+    assert!(e.contains("could not be marked ended"), "{e}");
+    // the record still says active (the write failed), but it was made
+    // with the old key, so it covers nothing for the new one
+    assert_eq!(kora.grants()[0].state, GrantState::Active);
+    let b = batch_of(
+        W,
+        "b-1",
+        vec![about("DV-10", Source::Network, T0)],
+        vec![],
+        T0,
+    );
+    assert_eq!(post(&kora, &new, &b, T0).status, 400);
+    assert!(is_forbidden(&post(&kora, &old, &b, T0)));
+}
+
+#[test]
+fn the_grant_list_keeps_at_most_256_and_never_drops_a_live_one() {
+    use kora::grants::{Grants, MAX_ENTRIES, Requested};
+    let t = Tmp::new("cap256");
+    let mut gs = Grants::load(t.path()).unwrap();
+    let key = [7u8; 32];
+    let g = |watcher: &str, subject: &str| Grant {
+        v: GRANT_V,
+        watcher: watcher.into(),
+        subjects: vec![subject.into()],
+        scopes: vec!["probe".into()],
+        made_ms: T0,
+    };
+    // one watcher asking again and again: each new request replaces the
+    // last, so all but one are decided
+    for i in 0..MAX_ENTRIES {
+        let r = gs
+            .request(&g("DV-6", &format!("DV-{}", 1000 + i)), &key, T0 + i as i64)
+            .unwrap();
+        assert!(matches!(r, Requested::New(_)));
+    }
+    assert_eq!(gs.all().len(), MAX_ENTRIES);
+    let first = gs.all()[0].fingerprint.clone();
+    // one more: the oldest decided record goes
+    gs.request(&g("DV-6", "DV-2000"), &key, T0 + 999).unwrap();
+    assert_eq!(gs.all().len(), MAX_ENTRIES);
+    assert!(gs.all().iter().all(|r| r.fingerprint != first));
+    assert_eq!(
+        gs.all()
+            .iter()
+            .filter(|r| r.state == GrantState::Waiting)
+            .count(),
+        1
+    );
+    // the file holds the same
+    let back = Grants::load(t.path()).unwrap();
+    assert_eq!(back.all(), gs.all());
+
+    // a list full of live grants (one waiting per watcher) refuses more
+    let t = Tmp::new("cap256-live");
+    let mut gs = Grants::load(t.path()).unwrap();
+    for i in 0..MAX_ENTRIES {
+        gs.request(&g(&format!("DV-{}", 3000 + i), "DV-10"), &key, T0)
+            .unwrap();
+    }
+    assert_eq!(
+        gs.request(&g("DV-5000", "DV-10"), &key, T0).unwrap_err(),
+        "the grant list is full"
+    );
+    assert_eq!(gs.all().len(), MAX_ENTRIES);
+    assert!(gs.all().iter().all(|r| r.state == GrantState::Waiting));
+}
+
+#[test]
+fn revoked_and_ended_grants_stay_so_across_a_restart() {
+    let t = Tmp::new("restart");
+    let kora = open(t.path());
+    let k = granted(&kora, T0);
+    kora.grant_revoke(W, T0).unwrap();
+    drop(kora);
+    let kora = open(t.path());
+    assert_eq!(kora.grants()[0].state, GrantState::Revoked);
+    let b = batch_of(
+        W,
+        "b-1",
+        vec![about("DV-10", Source::Network, T0)],
+        vec![],
+        T0,
+    );
+    assert_eq!(post(&kora, &k, &b, T0).status, 400);
+
+    // ended with the key
+    let r = ask(&kora, &k, &grant(&["DV-10"], &["probe"], T0), T0);
+    let fp = r.body["fingerprint"].as_str().unwrap().to_string();
+    kora.grant_accept(W, &fp, T0).unwrap();
+    kora.revoke(W, T0).unwrap();
+    drop(kora);
+    let kora = open(t.path());
+    let states: Vec<GrantState> = kora.grants().iter().map(|g| g.state).collect();
+    assert_eq!(states, vec![GrantState::Revoked, GrantState::Ended]);
+    // a new key for the watcher gets nothing from the old grants
+    let k2 = enrol(&kora, W, T0 + 1);
+    let b = batch_of(
+        W,
+        "b-2",
+        vec![about("DV-10", Source::Network, T0)],
+        vec![],
+        T0,
+    );
+    assert_eq!(post(&kora, &k2, &b, T0).status, 400);
+}
+
+#[test]
+fn the_grants_view_lists_waiting_first_with_names_and_the_accept_command() {
+    let t = Tmp::new("view");
+    let kora = open(t.path());
+    let k = granted(&kora, T0);
+    let r = ask(&kora, &k, &grant(&["DV-12"], &["adb"], T0 + 1), T0 + 1);
+    let fp = r.body["fingerprint"].as_str().unwrap().to_string();
+    let v = kora.grants_view(T0 + 1);
+    assert_eq!(v["waiting"], 1);
+    let rows = v["grants"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["state"], "waiting");
+    assert_eq!(rows[0]["fingerprint"], fp.as_str());
+    assert_eq!(rows[0]["watcher_name"], "hub");
+    assert_eq!(
+        rows[0]["subjects"],
+        json!([{"device": "DV-12", "name": "screen three"}])
+    );
+    assert_eq!(rows[0]["scopes"], json!(["adb"]));
+    assert_eq!(
+        rows[0]["accept"],
+        format!("sudo flynnosd owner kora grant accept DV-6 {fp}")
+    );
+    assert_eq!(rows[1]["state"], "active");
+    assert_eq!(rows[1]["accept"], json!(null));
+    assert_eq!(v["provenance"], kora::views::PROVENANCE);
 }
 
 #[test]
