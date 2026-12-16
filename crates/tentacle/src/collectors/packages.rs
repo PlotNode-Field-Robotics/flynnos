@@ -1,7 +1,15 @@
 //! Packages: what an upgrade would do, without doing it (apt, dnf or
 //! pacman, whichever the device has), plus "reboot required" and an
 //! interrupted dpkg. Nothing here changes the system: apt runs `-s`
-//! (simulate) without the lock, dnf and pacman read their caches.
+//! (simulate) without the lock and dnf reads its cache.
+//!
+//! pacman (FT-821 P3): `pacman -Qu` reads a sync database that may not have
+//! been refreshed for months (a PiKVM's read-only root only syncs when its
+//! own updater runs), so its count would be a stale list, not real
+//! updates. The collector uses `checkupdates` (pacman-contrib), which
+//! syncs into a throwaway database under `$TMPDIR` and leaves the root
+//! alone. Without it, or when it fails, the count is reported as unknown
+//! along with how old the sync database is, never as a number.
 //!
 //! Messages use the package managers' own words where a playbook matches
 //! on them (`System restart required`, `dpkg was interrupted`, `have been
@@ -26,6 +34,12 @@ pub struct Pending {
     pub kept_back: u64,
     /// Error and warning lines from the tool (`E:` / `W:`).
     pub problems: Vec<String>,
+    /// The update count could not be learned (pacman without a working
+    /// `checkupdates`): `updates` means nothing and is not reported.
+    pub updates_unknown: bool,
+    /// How old the newest pacman sync database is, seconds (only when the
+    /// count is unknown; `None` when there is no sync database).
+    pub sync_db_age_s: Option<u64>,
 }
 
 /// Parse `apt-get -s upgrade` output (stdout and stderr together).
@@ -77,10 +91,105 @@ pub fn parse_dnf_security(text: &str) -> u64 {
         .count() as u64
 }
 
-/// Parse `pacman -Qu`: one package per line.
+/// Parse `pacman -Qu` or `checkupdates`: one `name old -> new` per line
+/// (colour codes, if any, are ignored).
 pub fn parse_pacman(text: &str) -> u64 {
-    text.lines().filter(|l| l.contains(" -> ")).count() as u64
+    text.lines()
+        .filter(|l| strip_ansi(l).contains(" -> "))
+        .count() as u64
 }
+
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c == '\u{1b}' {
+            // CSI: ESC [ ... final byte in @..~
+            if it.next() == Some('[') {
+                for c in it.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// What running `checkupdates` gave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Checkupdates<'a> {
+    /// Not installed (no pacman-contrib).
+    Missing,
+    /// It could not be run or timed out.
+    Failed(&'a str),
+    /// It ran: exit code, stdout, stderr.
+    Ran {
+        /// Exit code (0 updates, 2 none, anything else a failure).
+        code: Option<i32>,
+        /// One `name old -> new` per update.
+        stdout: &'a str,
+        /// Its complaints (`==> ERROR: ...`).
+        stderr: &'a str,
+    },
+}
+
+/// The pacman result: `checkupdates`' count when it worked, else "unknown"
+/// with the sync database's age (and why `checkupdates` failed, if it did).
+pub fn pacman_pending(check: Checkupdates<'_>, sync_db_age_s: Option<u64>) -> Pending {
+    let unknown = |why: Option<String>| Pending {
+        updates_unknown: true,
+        sync_db_age_s,
+        problems: why.into_iter().collect(),
+        ..Pending::default()
+    };
+    match check {
+        Checkupdates::Missing => unknown(None),
+        Checkupdates::Failed(e) => unknown(Some(format!("checkupdates: {}", cut(e, 400)))),
+        Checkupdates::Ran {
+            code: Some(0),
+            stdout,
+            ..
+        } => Pending {
+            updates: parse_pacman(stdout),
+            ..Pending::default()
+        },
+        Checkupdates::Ran { code: Some(2), .. } => Pending::default(),
+        Checkupdates::Ran { code, stderr, .. } => {
+            let line = stderr
+                .lines()
+                .map(strip_ansi)
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or_else(|| match code {
+                    Some(c) => format!("exit {c}"),
+                    None => "killed".to_string(),
+                });
+            unknown(Some(format!("checkupdates: {}", cut(line.trim(), 400))))
+        }
+    }
+}
+
+/// Age in seconds of the newest `*.db` in pacman's sync directory (the
+/// last time anything synced it), or `None` when there is none.
+pub fn sync_db_age_s(sync_dir: &Path, now_ms: i64) -> Option<u64> {
+    let newest = std::fs::read_dir(sync_dir)
+        .ok()?
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "db"))
+        .filter_map(|e| e.metadata().ok()?.modified().ok())
+        .max()?;
+    let ms = newest
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_millis() as i64;
+    Some((now_ms.saturating_sub(ms).max(0) / 1000) as u64)
+}
+
+/// A sync database older than this is called out (a week).
+pub const SYNC_DB_STALE_S: u64 = 7 * 24 * 3600;
 
 /// The package manager on this device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,22 +216,53 @@ pub fn events(
         Manager::Dnf => "dnf",
         Manager::Pacman => "pacman",
     };
-    let mut out = vec![
-        Event::new(
-            device,
-            Source::Packages,
-            now_ms,
-            Severity::Info,
-            "packages sample",
-        )
-        .with_field("sample", "packages")
-        .with_field("manager", name)
-        .with_field("updates", p.updates.to_string())
-        .with_field("security", p.security.to_string())
-        .with_field("kept_back", p.kept_back.to_string())
-        .with_field("reboot_required", reboot.to_string()),
-    ];
-    if p.updates > 0 {
+    let mut sample = Event::new(
+        device,
+        Source::Packages,
+        now_ms,
+        Severity::Info,
+        "packages sample",
+    )
+    .with_field("sample", "packages")
+    .with_field("manager", name);
+    if p.updates_unknown {
+        sample = sample.with_field("updates_known", "false");
+        if let Some(age) = p.sync_db_age_s {
+            sample = sample.with_field("sync_db_age_s", age.to_string());
+        }
+    } else {
+        sample = sample
+            .with_field("updates", p.updates.to_string())
+            .with_field("security", p.security.to_string())
+            .with_field("kept_back", p.kept_back.to_string());
+    }
+    let mut out = vec![sample.with_field("reboot_required", reboot.to_string())];
+    if p.updates_unknown {
+        match p.sync_db_age_s {
+            Some(age) if age >= SYNC_DB_STALE_S => out.push(
+                Event::new(
+                    device,
+                    Source::Packages,
+                    now_ms,
+                    Severity::Notice,
+                    format!(
+                        "{name} sync database is {} days old; update count unknown",
+                        age / 86_400
+                    ),
+                )
+                .with_field("sync_db_age_s", age.to_string()),
+            ),
+            Some(_) => {}
+            None => out.push(Event::new(
+                device,
+                Source::Packages,
+                now_ms,
+                Severity::Notice,
+                format!("{name} sync database not found; update count unknown"),
+            )),
+        }
+    }
+    if !p.updates_unknown && p.updates > 0 {
         out.push(
             Event::new(
                 device,
@@ -294,10 +434,22 @@ impl Poll for Packages {
                 }
             }
             Manager::Pacman => {
-                let o = run_cmd(&s(&["pacman", "-Qu"]), t)?;
-                Pending {
-                    updates: parse_pacman(&String::from_utf8_lossy(&o.stdout)),
-                    ..Pending::default()
+                let age = sync_db_age_s(&self.at("/var/lib/pacman/sync"), now_ms);
+                let bin = self.at("/usr/bin/checkupdates");
+                if !bin.exists() {
+                    pacman_pending(Checkupdates::Missing, age)
+                } else {
+                    match run_cmd(&[bin.to_string_lossy().into_owned()], t) {
+                        Ok(o) => pacman_pending(
+                            Checkupdates::Ran {
+                                code: o.code,
+                                stdout: &String::from_utf8_lossy(&o.stdout),
+                                stderr: &String::from_utf8_lossy(&o.stderr),
+                            },
+                            age,
+                        ),
+                        Err(e) => pacman_pending(Checkupdates::Failed(&e), age),
+                    }
                 }
             }
         };
