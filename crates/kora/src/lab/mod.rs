@@ -47,7 +47,7 @@ pub const MAX_ARTIFACT: u64 = 64 << 20;
 pub const REDIRECT_HOST_SUFFIXES: &[&str] =
     &[".actions.githubusercontent.com", ".blob.core.windows.net"];
 /// Of the `*.blob.core.windows.net` hosts, only GitHub's own storage
-/// accounts, whose names start with this.
+/// accounts, whose names are this and at least one digit.
 pub const GITHUB_BLOB_ACCOUNT_PREFIX: &str = "productionresultssa";
 
 /// May an artifact download follow this redirect? An `https://` link on
@@ -83,7 +83,9 @@ pub fn redirect_allowed(url: &str) -> bool {
                     || (!label.contains('.')
                         && label
                             .strip_prefix(GITHUB_BLOB_ACCOUNT_PREFIX)
-                            .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))))
+                            .is_some_and(|n| {
+                                !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+                            })))
         })
     })
 }

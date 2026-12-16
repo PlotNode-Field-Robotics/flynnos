@@ -358,6 +358,7 @@ fn artifact_downloads_follow_only_githubs_hosts() {
         "https://attacker.blob.core.windows.net/x",
         "https://productionresultssa1.evil.blob.core.windows.net/x",
         "https://productionresultssa1x.blob.core.windows.net/x",
+        "https://productionresultssa.blob.core.windows.net/x",
         "https://user@pipelines.actions.githubusercontent.com/x",
         "https://pipelines.actions.githubusercontent.com:8443/x",
         "https://.actions.githubusercontent.com/x",
