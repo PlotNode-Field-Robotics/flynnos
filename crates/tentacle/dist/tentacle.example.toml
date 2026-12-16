@@ -1,0 +1,117 @@
+# /etc/tentacle/tentacle.toml: the Tentacle's config (FT-792).
+#
+# Everything ships in warn mode: the Tentacle records what it would have
+# done and does nothing. Secrets are never written here; a setting only
+# names a file that holds one (read at run time, never logged).
+
+# The FlynnOS device id this Tentacle reports as.
+device = "DV-0"
+
+# observe: collect and push only. warn: also record every "would have"
+# (the default). There is no enforce mode on the Tentacle in this round.
+mode = "warn"
+
+# "enabled" lets orders from Kora reach tentacle-act, and then only for a
+# playbook that is in enforce mode here (none are). Default: disabled.
+act = "disabled"
+# How tentacle-act is called when act = "enabled" (it needs root).
+# act_command = ["/usr/bin/sudo", "-n", "/usr/libexec/tentacle-act"]
+
+# The device's roles, for playbooks that match on device_role.
+roles = ["media_server"]
+
+# What feeds what on this device (kora-core's dependency map format).
+# dependency_map = "/etc/tentacle/deps.toml"
+
+state_dir = "/var/lib/tentacle"
+log_dir = "/var/log/tentacle"
+
+[kora]
+url = "https://kora.example.test:8443"
+# Kora's ed25519 public key, 64 hex characters (for signed orders).
+public_key_file = "/etc/tentacle/kora.pub"
+# Trust this CA instead of the built-in roots (Kora's own certificate).
+# ca_file = "/etc/tentacle/kora-ca.pem"
+heartbeat_s = 60
+batch_max = 200
+timeout_s = 15
+max_backoff_s = 300
+
+[spool]
+# On-disk queue cap. The oldest, lowest-severity items go first; critical
+# items are never dropped.
+max_bytes = 8388608
+
+[pipeline]
+dedup_window_s = 30
+new_template_warmup_s = 86400
+trend_threshold_pct = 95.0
+trend_horizon_h = 168
+# Phoenix is UTC-7 all year.
+utc_offset_s = -25200
+
+# Each collector can be turned off and has its own budget (events per
+# minute; the rest are counted and dropped). Polled ones take interval_s.
+
+[collectors.journal]
+enabled = true
+max_events_per_min = 1200
+
+[collectors.kmsg]
+enabled = true
+max_events_per_min = 600
+
+[collectors.udev]
+enabled = true
+subsystems = ["block", "usb", "net", "scsi"]
+
+[collectors.systemd]
+enabled = true
+interval_s = 30
+restart_threshold = 3
+restart_window_s = 600
+
+[collectors.docker]
+# Needs the tentacle user in the docker group (see the unit file).
+enabled = true
+socket = "/var/run/docker.sock"
+
+[collectors.smart]
+enabled = true
+interval_s = 21600
+# Empty: smartctl --scan finds the disks.
+devices = []
+
+[collectors.metrics]
+enabled = true
+interval_s = 60
+disk_warn_pct = 90.0
+temp_warn_c = 85.0
+
+[collectors.packages]
+enabled = true
+interval_s = 21600
+
+[collectors.network]
+enabled = true
+interval_s = 120
+# Empty: resolve Kora's host name.
+dns_names = []
+clock_max_offset_ms = 1000
+
+[collectors.apps]
+# Optional: Jellyfin sessions (is someone watching), qBittorrent and the
+# Gluetun VPN check. Loopback URLs only.
+enabled = false
+interval_s = 60
+# jellyfin_url = "http://127.0.0.1:8096"
+# jellyfin_api_key_file = "/etc/flynnos/secrets/jellyfin-api-key"
+# gluetun_url = "http://127.0.0.1:8000"
+# gluetun_api_key_file = "/etc/flynnos/secrets/gluetun-api-key"
+# qbittorrent_url = "http://127.0.0.1:8080"
+
+# tentacle-act's own settings (read only by the root helper).
+[act_helper]
+mounts = ["/mnt"]
+containers = []
+nonce_file = "/var/lib/tentacle-act/nonces.json"

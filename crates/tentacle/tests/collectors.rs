@@ -1,0 +1,330 @@
+//! The collectors' parsers, fed synthetic fixtures (tests/fixtures).
+//! Nothing here reads the real system.
+
+use std::path::PathBuf;
+
+use kora_core::{Severity, Source};
+use tentacle::collectors::{
+    docker, journal, kmsg, metrics, network, packages, smart, systemd, udev,
+};
+
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
+
+fn read(name: &str) -> Vec<u8> {
+    std::fs::read(fixture(name)).unwrap()
+}
+
+#[test]
+fn journal_lines_parse_and_bad_lines_are_skipped() {
+    let text = read("journal.jsonl");
+    let entries: Vec<_> = text
+        .split(|b| *b == b'\n')
+        .filter(|l| !l.is_empty())
+        .filter_map(|l| journal::parse_line("DV-0", l))
+        .collect();
+    assert_eq!(entries.len(), 5, "two junk lines are skipped");
+
+    let ssh = &entries[0];
+    assert_eq!(ssh.event.source, Source::Journal);
+    assert_eq!(ssh.event.unit.as_deref(), Some("ssh.service"));
+    assert_eq!(ssh.event.severity, Severity::Info);
+    assert_eq!(ssh.event.time_ms, 1_800_000_000_000);
+    assert_eq!(
+        ssh.cursor.as_deref(),
+        Some("s=0001;i=1;b=boot-a;m=1;t=1;x=1")
+    );
+    assert!(
+        !ssh.event.fields.contains_key("_HOSTNAME"),
+        "host name is not kept"
+    );
+    assert!(
+        !ssh.event.fields.values().any(|v| v.contains("0000000000")),
+        "machine id is not kept"
+    );
+
+    let failed = &entries[1];
+    assert_eq!(failed.event.source, Source::Systemd);
+    assert_eq!(failed.event.unit.as_deref(), Some("sonarr.service"));
+    assert_eq!(failed.event.severity, Severity::Error);
+
+    // A MESSAGE that is not valid UTF-8 arrives as a byte array.
+    assert!(entries[2].event.message.starts_with("hi"));
+    assert!(entries[2].event.message.contains("there"));
+
+    assert!(entries[3].kernel);
+    assert_eq!(entries[3].event.source, Source::Kmsg);
+
+    assert_eq!(entries[4].event.container.as_deref(), Some("sonarr"));
+}
+
+#[test]
+fn journal_argv_resumes_from_the_cursor() {
+    let a = journal::argv("journalctl", Some("s=1;i=2"));
+    assert!(a.iter().any(|x| x == "--after-cursor=s=1;i=2"));
+    assert!(a.iter().any(|x| x == "--output=json"));
+    let b = journal::argv("journalctl", None);
+    assert!(b.iter().any(|x| x.starts_with("--since=")));
+    assert!(!b.iter().any(|x| x.starts_with("--after-cursor")));
+}
+
+#[test]
+fn kmsg_records_parse_with_continuations() {
+    let recs = kmsg::split_records(&read("kmsg.txt"));
+    let parsed: Vec<_> = recs
+        .iter()
+        .filter_map(|r| kmsg::parse_record("DV-0", r, 1_000_000))
+        .collect();
+    assert_eq!(parsed.len(), 4, "the garbage line is skipped");
+    let usb = &parsed[0];
+    assert_eq!(usb.seq, 1001);
+    assert_eq!(usb.event.source, Source::Kmsg);
+    assert_eq!(usb.event.severity, Severity::Info);
+    assert_eq!(usb.event.time_ms, 1_000_000 + 5000);
+    assert_eq!(
+        usb.event.fields.get("subsystem").map(String::as_str),
+        Some("usb")
+    );
+    assert_eq!(parsed[1].event.severity, Severity::Error);
+    assert!(
+        parsed[1]
+            .event
+            .message
+            .starts_with("Out of memory: Killed process")
+    );
+    // Facility 1 (user space) with an escape: unescaped, controls removed later.
+    assert_eq!(parsed[3].seq, 1004);
+}
+
+#[test]
+fn kmsg_unescape() {
+    assert_eq!(kmsg::unescape("a\\x20b\\x5c"), "a b\\");
+    assert_eq!(kmsg::unescape("bad \\xZZ"), "bad \\xZZ");
+}
+
+#[test]
+fn uevents_parse_and_filter() {
+    let buf = b"add@/devices/pci0000:00/usb1/1-2/1-2:1.0/host6/target6:0:0/6:0:0:0/block/sdc\0ACTION=add\0DEVPATH=/devices/x/block/sdc\0SUBSYSTEM=block\0DEVNAME=sdc\0DEVTYPE=disk\0SEQNUM=4242\0ID_SERIAL=SERIAL-MUST-NOT-LEAK\0";
+    let u = udev::parse(buf).unwrap();
+    assert_eq!(u.action, "add");
+    let e = udev::to_event("DV-0", &u, &["block".to_string()], 5).unwrap();
+    assert_eq!(e.source, Source::Udev);
+    assert!(e.message.starts_with("udev add block sdc"));
+    assert!(
+        !e.fields.values().any(|v| v.contains("SERIAL")),
+        "serials are not kept"
+    );
+    assert!(
+        udev::to_event("DV-0", &u, &["net".to_string()], 5).is_none(),
+        "other subsystems are filtered"
+    );
+    assert!(udev::parse(b"libudev\0\xfe\xed").is_none());
+    assert!(udev::parse(b"").is_none());
+}
+
+#[test]
+fn systemd_list_show_and_restart_loop() {
+    let units = systemd::parse_list(&read("systemctl-list.json")).unwrap();
+    assert_eq!(
+        units,
+        vec!["jellyfin.service".to_string(), "sonarr.service".to_string()]
+    );
+    assert!(!systemd::unit_name_ok("-bad name"));
+    assert!(!systemd::unit_name_ok("x.service; rm -rf /"));
+
+    let show = systemd::parse_show(&String::from_utf8(read("systemctl-show.txt")).unwrap());
+    assert_eq!(show.len(), 2);
+    assert_eq!(show[1].active, "failed");
+    assert_eq!(show[1].restarts, 5);
+
+    let mut t = systemd::Tracker::new();
+    let mut out = Vec::new();
+    let mut base = show.clone();
+    base[1].active = "active".into();
+    base[1].result = "success".into();
+    base[1].restarts = 0;
+    t.update("DV-0", 0, &base, 3, 600_000, &mut out);
+    out.clear();
+    t.update("DV-0", 60_000, &show, 3, 600_000, &mut out);
+    let msgs: Vec<&str> = out.iter().map(|e| e.message.as_str()).collect();
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("Failed with result 'exit-code'")),
+        "{msgs:?}"
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| m.starts_with("restart loop: 5 restarts")),
+        "{msgs:?}"
+    );
+    assert!(
+        out.iter()
+            .all(|e| e.unit.as_deref() == Some("sonarr.service"))
+    );
+}
+
+#[test]
+fn docker_head_chunks_and_events() {
+    let h = docker::parse_head(
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked",
+    )
+    .unwrap();
+    assert!(h.chunked);
+    assert_eq!(h.status, 200);
+    assert!(docker::parse_head(b"SSH-2.0-x").is_err());
+
+    let body = read("docker-events.jsonl");
+    // Chunk the body in uneven pieces, then feed the decoder byte by byte.
+    let mut wire = Vec::new();
+    for part in body.chunks(97) {
+        wire.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
+        wire.extend_from_slice(part);
+        wire.extend_from_slice(b"\r\n");
+    }
+    wire.extend_from_slice(b"0\r\n\r\n");
+    let mut dec = docker::Chunked::default();
+    let mut out = Vec::new();
+    for b in &wire {
+        dec.feed(std::slice::from_ref(b), &mut out).unwrap();
+    }
+    assert!(dec.done);
+    assert_eq!(out, body);
+
+    let mut lines = docker::Lines::default();
+    let mut events = Vec::new();
+    lines.feed(&out, 64 * 1024, |l| {
+        if let Some(e) = docker::parse_event("DV-0", l) {
+            events.push(e);
+        }
+    });
+    assert_eq!(events.len(), 3, "the network event is skipped");
+    assert_eq!(events[0].message, "container die sonarr (exit 137)");
+    assert_eq!(events[0].container.as_deref(), Some("sonarr"));
+    assert_eq!(events[0].source, Source::Docker);
+    assert!(
+        events[1]
+            .message
+            .starts_with("container health_status: unhealthy")
+    );
+    assert_eq!(events[2].container.as_deref(), Some("radarr"));
+}
+
+#[test]
+fn docker_chunk_size_is_capped() {
+    let mut dec = docker::Chunked::default();
+    let mut out = Vec::new();
+    assert!(dec.feed(b"fffffffff\r\n", &mut out).is_err());
+}
+
+#[test]
+fn smart_reports_and_changes() {
+    let a = smart::parse_report(&read("smart-ata-1.json")).unwrap();
+    assert_eq!(a.device, "/dev/sda");
+    assert_eq!(a.passed, Some(true));
+    assert_eq!(a.temp_c, Some(38));
+    let b = smart::parse_report(&read("smart-ata-2.json")).unwrap();
+    let ev = smart::events("DV-0", 10, &b, Some(&a));
+    let all = serde_json::to_string(&ev).unwrap();
+    assert!(
+        !all.contains("SERIAL-MUST-NOT-LEAK"),
+        "serial numbers never leave"
+    );
+    assert!(
+        ev.iter().any(|e| e
+            .message
+            .contains("SMART Prefailure Attribute: 5 Reallocated_Sector_Ct changed from 0 to 8")),
+        "{:?}",
+        ev.iter().map(|e| &e.message).collect::<Vec<_>>()
+    );
+    // No change, no change events.
+    let same = smart::events("DV-0", 10, &a, Some(&a));
+    assert!(!same.iter().any(|e| e.message.contains("changed from")));
+
+    let n = smart::parse_report(&read("smart-nvme.json")).unwrap();
+    let ev = smart::events("DV-0", 10, &n, None);
+    assert!(ev.iter().any(|e| e.severity == Severity::Critical));
+
+    let scan = smart::parse_scan(&read("smart-scan.json")).unwrap();
+    let names: Vec<&str> = scan.iter().map(|(d, _)| d.as_str()).collect();
+    assert!(names.contains(&"/dev/sda"));
+    assert!(!names.iter().any(|d| d.contains("..")), "{names:?}");
+    assert!(smart::parse_report(b"not json").is_err());
+}
+
+#[test]
+fn proc_and_sys_metrics() {
+    let root = fixture("proc");
+    let (some, full) =
+        metrics::parse_psi(&std::fs::read_to_string(root.join("pressure/io")).unwrap());
+    assert_eq!(some.unwrap().avg60, 12.5);
+    assert_eq!(full.unwrap().avg60, 6.0);
+    let mem = metrics::parse_meminfo(&std::fs::read_to_string(root.join("meminfo")).unwrap());
+    assert_eq!(mem.get("MemAvailable"), Some(&2_000_000));
+    assert_eq!(
+        metrics::parse_loadavg(&std::fs::read_to_string(root.join("loadavg")).unwrap()),
+        Some((0.52, 0.48, 0.40))
+    );
+    let mounts = metrics::parse_mounts(&std::fs::read_to_string(root.join("self/mounts")).unwrap());
+    let targets: Vec<&str> = mounts.iter().map(|m| m.target.as_str()).collect();
+    assert_eq!(
+        targets,
+        vec!["/", "/mnt/media drive"],
+        "proc, tmpfs, nfs and the bind mount are skipped"
+    );
+
+    let hw = metrics::read_hwmon(&fixture("sys"));
+    assert_eq!(hw.len(), 2);
+    assert!(hw.values().any(|v| (*v - 91.0).abs() < 0.01));
+
+    let m = metrics::Metrics::new(
+        root,
+        fixture("sys"),
+        std::time::Duration::from_secs(60),
+        90.0,
+        85.0,
+    );
+    let e = m.system_sample("DV-0", 1);
+    assert_eq!(e.fields.get("sample").map(String::as_str), Some("metrics"));
+    assert_eq!(e.fields.get("mem_used_pct").map(String::as_str), Some("75"));
+}
+
+#[test]
+fn apt_simulation_counts() {
+    let p = packages::parse_apt(&String::from_utf8(read("apt-upgrade.txt")).unwrap());
+    assert_eq!(p.updates, 3);
+    assert_eq!(p.security, 2);
+    assert_eq!(p.kept_back, 2);
+    assert_eq!(p.problems.len(), 1);
+    let ev = packages::events("DV-0", 1, packages::Manager::Apt, &p, true, true);
+    let msgs: Vec<&str> = ev.iter().map(|e| e.message.as_str()).collect();
+    assert!(msgs.contains(&"2 security updates pending"));
+    assert!(msgs.contains(&"2 packages have been kept back"));
+    assert!(msgs.contains(&"*** System restart required ***"));
+    assert!(msgs.iter().any(|m| m.starts_with("dpkg was interrupted")));
+
+    assert_eq!(packages::parse_pacman("a 1 -> 2\nb 3 -> 4\n"), 2);
+}
+
+#[test]
+fn network_route_and_chrony() {
+    let gw = network::parse_route(&std::fs::read_to_string(fixture("proc/net/route")).unwrap());
+    assert_eq!(gw, Some("192.0.2.1".parse().unwrap()));
+    assert_eq!(network::parse_route("Iface\tDestination\n"), None);
+    let chrony = "A1B2C3D4,203.0.113.7,3,1800000000.0,0.001234567,-0.000001,0.000010,1.0,0.0,0.0,0.1,0.01,0.001,1.0,Normal\n";
+    let off = network::parse_chrony(chrony).unwrap();
+    assert!((off - 0.001_234_567).abs() < 1e-9, "{off}");
+}
+
+#[test]
+fn jellyfin_sessions() {
+    let (sessions, playing) = tentacle::collectors::apps::parse_sessions(
+        &String::from_utf8(read("jellyfin-sessions.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(sessions, 3);
+    assert_eq!(playing, 1);
+    assert!(tentacle::collectors::apps::parse_sessions("{}").is_err());
+}

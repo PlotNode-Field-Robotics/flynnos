@@ -1,0 +1,357 @@
+//! The collectors (design v2 section 3). Each is a module behind the
+//! [`Collector`] trait, can be turned off in the config, and has its own
+//! budget ([`Budget`]). Streaming collectors (journal, kernel log, udev,
+//! Docker) block on their source; polled ones implement [`Poll`] and run
+//! through [`Polled`].
+//!
+//! Every parser is a plain function over bytes or text, so it is tested
+//! with fixtures; the live readers around them are thin.
+//!
+//! A collector builds [`Event`]s with the raw (unscrubbed) text; nothing
+//! leaves the process before the pipeline has scrubbed it.
+
+pub mod apps;
+pub mod docker;
+pub mod journal;
+pub mod kmsg;
+pub mod metrics;
+pub mod network;
+pub mod packages;
+pub mod smart;
+pub mod systemd;
+pub mod udev;
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use kora_core::Event;
+use kora_core::wire::CollectorState;
+
+use crate::util::now_ms;
+
+/// Where a stream has got to, saved so a restart resumes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cursor {
+    /// The journal's `__CURSOR`.
+    Journal(String),
+    /// The kernel log's sequence number in this boot.
+    Kmsg {
+        /// The boot id.
+        boot: String,
+        /// The last sequence number handled.
+        seq: u64,
+    },
+}
+
+/// One collected event, with the position to save once it is handled.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Raw {
+    /// Which collector.
+    pub collector: &'static str,
+    /// The event (raw text, not yet scrubbed).
+    pub event: Event,
+    /// The stream position after this event.
+    pub cursor: Option<Cursor>,
+}
+
+/// The collector states every heartbeat carries.
+pub type States = Arc<Mutex<BTreeMap<String, CollectorState>>>;
+
+/// A token bucket: at most `per_min` events a minute, bursting to that.
+#[derive(Debug, Clone)]
+pub struct Budget {
+    per_min: u32,
+    tokens: f64,
+    last_ms: i64,
+    /// Events dropped for being over budget, since start.
+    pub dropped: u64,
+}
+
+impl Budget {
+    /// A full bucket.
+    pub fn new(per_min: u32, now_ms: i64) -> Budget {
+        Budget {
+            per_min,
+            tokens: f64::from(per_min),
+            last_ms: now_ms,
+            dropped: 0,
+        }
+    }
+
+    /// Take one token; false (and counted) when the budget is spent.
+    pub fn take(&mut self, now_ms: i64) -> bool {
+        let cap = f64::from(self.per_min);
+        let dt = (now_ms - self.last_ms).max(0) as f64;
+        self.tokens = (self.tokens + dt * cap / 60_000.0).min(cap);
+        self.last_ms = now_ms;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            self.dropped += 1;
+            false
+        }
+    }
+}
+
+/// What a collector writes into.
+pub struct Sink {
+    name: &'static str,
+    device: String,
+    tx: SyncSender<Raw>,
+    stop: Arc<AtomicBool>,
+    states: States,
+    budget: Budget,
+    /// Events lost because the pipeline queue was full.
+    pub queue_full: Arc<AtomicU64>,
+}
+
+impl Sink {
+    /// A sink for one collector.
+    pub fn new(
+        name: &'static str,
+        device: &str,
+        per_min: u32,
+        tx: SyncSender<Raw>,
+        stop: Arc<AtomicBool>,
+        states: States,
+        queue_full: Arc<AtomicU64>,
+    ) -> Sink {
+        Sink {
+            name,
+            device: device.to_string(),
+            tx,
+            stop,
+            states,
+            budget: Budget::new(per_min, now_ms()),
+            queue_full,
+        }
+    }
+
+    /// The device id, for building events.
+    pub fn device(&self) -> &str {
+        &self.device
+    }
+
+    /// The collector's name.
+    pub fn name(&self) -> &'static str {
+        self.name
+    }
+
+    /// The stop flag, for helper threads.
+    pub fn stop_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stop)
+    }
+
+    /// Has the Tentacle been asked to stop?
+    pub fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    /// Sleep up to `d`, waking early on stop. False when stopped.
+    pub fn sleep(&self, d: Duration) -> bool {
+        let step = Duration::from_millis(200);
+        let mut left = d;
+        while !left.is_zero() {
+            if self.stopped() {
+                return false;
+            }
+            let s = left.min(step);
+            std::thread::sleep(s);
+            left = left.saturating_sub(s);
+        }
+        !self.stopped()
+    }
+
+    /// Send one event (within the budget).
+    pub fn emit(&mut self, event: Event) {
+        self.emit_raw(event, None);
+    }
+
+    /// Send one event with its stream position.
+    pub fn emit_raw(&mut self, event: Event, cursor: Option<Cursor>) {
+        let now = now_ms();
+        if !self.budget.take(now) {
+            self.note_budget();
+            return;
+        }
+        match self.tx.try_send(Raw {
+            collector: self.name,
+            event,
+            cursor,
+        }) {
+            Ok(()) => self.update(|s| {
+                s.ok = true;
+                s.last_event_ms = Some(now);
+                if s.error
+                    .as_deref()
+                    .is_some_and(|e| !e.starts_with("over budget"))
+                {
+                    s.error = None;
+                }
+            }),
+            Err(TrySendError::Full(_)) => {
+                self.queue_full.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                self.stop.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn note_budget(&self) {
+        let dropped = self.budget.dropped;
+        if dropped == 1 || dropped.is_power_of_two() {
+            self.update(|s| s.error = Some(format!("over budget: {dropped} events dropped")));
+        }
+    }
+
+    /// Mark the collector healthy.
+    pub fn set_ok(&self) {
+        self.update(|s| {
+            s.ok = true;
+            s.error = None;
+        });
+    }
+
+    /// Mark the collector idle: fine, but with nothing to read (for
+    /// example Docker is not installed). Not reported as stalled.
+    pub fn set_idle(&self, why: &str) {
+        let why: String = why.chars().take(200).collect();
+        self.update(|s| {
+            s.ok = true;
+            s.error = Some(why);
+        });
+    }
+
+    /// Mark the collector failing, with a short reason (no secrets).
+    pub fn set_error(&self, why: &str) {
+        let why: String = why.chars().take(200).collect();
+        self.update(|s| {
+            s.ok = false;
+            s.error = Some(why);
+        });
+    }
+
+    fn update(&self, f: impl FnOnce(&mut CollectorState)) {
+        if let Ok(mut m) = self.states.lock() {
+            let s = m.entry(self.name.to_string()).or_insert(CollectorState {
+                ok: true,
+                last_event_ms: None,
+                error: None,
+            });
+            f(s);
+        }
+    }
+}
+
+/// A collector: runs until stopped, or returns an error (it is then
+/// restarted with a growing pause, and reported as stalled).
+pub trait Collector: Send {
+    /// Its name (`journal`, `kmsg`...).
+    fn name(&self) -> &'static str;
+    /// Run until `sink.stopped()`.
+    fn run(&mut self, sink: &mut Sink) -> Result<(), String>;
+}
+
+/// A polled collector.
+pub trait Poll: Send {
+    /// Its name.
+    fn name(&self) -> &'static str;
+    /// Time between polls.
+    fn interval(&self) -> Duration;
+    /// One poll: push events into `out`.
+    fn poll(&mut self, device: &str, now_ms: i64, out: &mut Vec<Event>) -> Result<(), String>;
+}
+
+/// Turns a [`Poll`] into a [`Collector`].
+pub struct Polled<P: Poll>(pub P);
+
+impl<P: Poll> Collector for Polled<P> {
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+
+    fn run(&mut self, sink: &mut Sink) -> Result<(), String> {
+        loop {
+            if sink.stopped() {
+                return Ok(());
+            }
+            let mut out = Vec::new();
+            let res = self.0.poll(sink.device(), now_ms(), &mut out);
+            for e in out {
+                sink.emit(e);
+            }
+            match res {
+                Ok(()) => sink.set_ok(),
+                Err(e) => sink.set_error(&e),
+            }
+            if !sink.sleep(self.0.interval()) {
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Run a collector on its own thread, restarting it with a growing pause
+/// (5 s up to 5 min) when it fails.
+pub fn spawn(
+    mut c: Box<dyn Collector>,
+    mut sink: Sink,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name(format!("tentacle-{}", c.name()))
+        .spawn(move || {
+            let mut pause = Duration::from_secs(5);
+            loop {
+                match c.run(&mut sink) {
+                    Ok(()) => return,
+                    Err(e) => {
+                        sink.set_error(&e);
+                        if !sink.sleep(pause) {
+                            return;
+                        }
+                        pause = (pause * 2).min(Duration::from_secs(300));
+                    }
+                }
+            }
+        })
+}
+
+/// Cut a string to at most `max` bytes on a character boundary.
+pub fn cut(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut i = max;
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    &s[..i]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budget_refills_per_minute() {
+        let mut b = Budget::new(2, 0);
+        assert!(b.take(0));
+        assert!(b.take(0));
+        assert!(!b.take(0));
+        assert_eq!(b.dropped, 1);
+        assert!(b.take(30_000));
+        assert!(!b.take(30_000));
+        assert!(b.take(90_000));
+    }
+
+    #[test]
+    fn cut_keeps_characters_whole() {
+        assert_eq!(cut("héllo", 2), "h");
+        assert_eq!(cut("abc", 10), "abc");
+    }
+}

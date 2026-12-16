@@ -1,0 +1,69 @@
+# The Tentacle: Kora's probe (FT-792). Install to /etc/systemd/system/.
+#
+# It runs as its own unprivileged user, in warn mode: it reads and reports,
+# and never changes the machine. Create the user first:
+#   useradd --system --no-create-home --shell /usr/sbin/nologin tentacle
+#
+# SupplementaryGroups: systemd-journal reads the journal; adm reads the
+# kernel log and some logs; docker lets it read Docker events. Docker group
+# membership is root-equivalent, so drop "docker" from the line (and set
+# [collectors.docker] enabled = false) on machines that do not run Docker.
+# smartctl needs raw disk access, which this user does not have: the SMART
+# collector reports itself idle unless a narrow sudo or capability rule is
+# added by hand.
+
+[Unit]
+Description=Tentacle (Kora device probe, warn mode)
+Documentation=https://github.com/rafe-walker/flynnos/tree/main/crates/tentacle
+After=network-online.target systemd-journald.service
+Wants=network-online.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/local/bin/tentacle --config /etc/tentacle/tentacle.toml
+Restart=always
+RestartSec=10
+WatchdogSec=60
+TimeoutStopSec=20
+
+User=tentacle
+Group=tentacle
+SupplementaryGroups=systemd-journal adm docker
+StateDirectory=tentacle
+StateDirectoryMode=0700
+LogsDirectory=tentacle
+LogsDirectoryMode=0750
+ConfigurationDirectory=tentacle
+
+# Reading /dev/kmsg needs CAP_SYSLOG when dmesg_restrict=1.
+AmbientCapabilities=CAP_SYSLOG
+CapabilityBoundingSet=CAP_SYSLOG
+
+MemoryMax=64M
+CPUQuota=10%
+TasksMax=64
+Nice=10
+IOSchedulingClass=idle
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=no
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
