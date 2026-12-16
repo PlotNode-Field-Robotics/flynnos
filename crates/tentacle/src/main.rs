@@ -1,0 +1,125 @@
+//! `tentacle`: Kora's probe on a Linux device.
+//!
+//! ```text
+//! tentacle [--config PATH] [--mode warn|observe] [--out FILE]
+//! tentacle pubkey [--config PATH]        print the device public key (makes it on first use)
+//! tentacle check-config [--config PATH]  check the config and exit
+//! tentacle --version
+//! ```
+//!
+//! `--out FILE` is the Proving Ground hook: events, plans and heartbeats
+//! go to FILE as JSON Lines instead of being pushed, state lives in a
+//! temporary directory, and SIGTERM ends it cleanly (exit 0). Without a
+//! config file it runs on the defaults, with the device id from
+//! `$TENTACLE_DEVICE` (or `pg`).
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use tentacle::config::{Config, DEFAULT_PATH, RunMode};
+use tentacle::keys::DeviceKey;
+
+const USAGE: &str = "usage: tentacle [--config PATH] [--mode warn|observe] [--out FILE]
+       tentacle pubkey [--config PATH]
+       tentacle check-config [--config PATH]
+       tentacle --version";
+
+fn fail(msg: &str, code: i32) -> ! {
+    eprintln!("tentacle: {msg}");
+    std::process::exit(code);
+}
+
+fn main() {
+    let mut cmd = "run";
+    let mut config_path: Option<PathBuf> = None;
+    let mut mode: Option<RunMode> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut args = std::env::args().skip(1).peekable();
+    if let Some(first) = args.peek()
+        && (first == "pubkey" || first == "check-config" || first == "run")
+    {
+        cmd = match first.as_str() {
+            "pubkey" => "pubkey",
+            "check-config" => "check-config",
+            _ => "run",
+        };
+        args.next();
+    }
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--config" => {
+                config_path = Some(
+                    args.next()
+                        .map_or_else(|| fail("--config needs a path", 2), PathBuf::from),
+                )
+            }
+            "--mode" => {
+                let m = args.next().unwrap_or_default();
+                mode = Some(
+                    RunMode::parse(&m).unwrap_or_else(|| fail("--mode is warn or observe", 2)),
+                );
+            }
+            "--out" => {
+                out = Some(
+                    args.next()
+                        .map_or_else(|| fail("--out needs a file", 2), PathBuf::from),
+                )
+            }
+            "--version" | "-V" => {
+                println!("tentacle {}", tentacle::VERSION);
+                return;
+            }
+            "--help" | "-h" => {
+                println!("{USAGE}");
+                return;
+            }
+            _ => fail(&format!("unknown argument\n{USAGE}"), 2),
+        }
+    }
+
+    let explicit = config_path.is_some();
+    let path = config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_PATH));
+    let mut config = if path.exists() || explicit {
+        Config::load(&path).unwrap_or_else(|e| fail(&e, 2))
+    } else if out.is_some() {
+        let device = std::env::var("TENTACLE_DEVICE").unwrap_or_else(|_| "pg".into());
+        let c = Config::defaults(&device);
+        c.check().unwrap_or_else(|e| fail(&e, 2));
+        c
+    } else {
+        fail(&format!("no config at {}", path.display()), 2)
+    };
+    if let Some(m) = mode {
+        config.mode = m;
+    }
+
+    match cmd {
+        "check-config" => {
+            println!(
+                "config ok: device {}, {} mode",
+                config.device,
+                config.mode.as_str()
+            );
+        }
+        "pubkey" => {
+            let (k, _) =
+                DeviceKey::load_or_create(&config.state_dir).unwrap_or_else(|e| fail(&e, 1));
+            println!("{}", k.public_hex());
+        }
+        _ => {
+            if !tentacle::SUPPORTED_OS {
+                fail("the Tentacle runs on Linux only", 2);
+            }
+            let stop = Arc::new(AtomicBool::new(false));
+            for sig in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
+                if signal_hook::flag::register(sig, Arc::clone(&stop)).is_err() {
+                    fail("cannot install the signal handler", 1);
+                }
+            }
+            if let Err(e) = tentacle::agent::run(tentacle::agent::Options { config, out, stop }) {
+                fail(&e, 1);
+            }
+        }
+    }
+}

@@ -1,0 +1,504 @@
+//! The pipeline, in order (design v2 section 3; FT-792):
+//!
+//! 1. **normalise** into a [`kora_core::Event`] (device id, sizes within
+//!    the wire limits);
+//! 2. **scrub** the message and every field value with a stateful
+//!    [`Scrubber`] per source, before anything else sees the text;
+//! 3. **strip the unit prefix** (`foo.service: `, `sshd[123]: `) so the
+//!    template is about the message, not who wrote it;
+//! 4. **Drain**: learn the template and set its id;
+//! 5. **fingerprint and deduplicate**: identical events inside the window
+//!    become the first one at once, then one summary with the count;
+//! 6. the **local detectors**: a never-seen template (after a warm-up),
+//!    and disk and memory trends that will cross the threshold;
+//! 7. the **local playbooks**: kora-core's planner over the starter pack,
+//!    so the Tentacle still knows what it would do while ARCADE is away.
+//!    Plans are only ever recorded ([`Out::WouldHave`]); nothing here runs
+//!    anything;
+//! 8. then the caller **spools** what comes out.
+//!
+//! Samples (`fields.sample`) skip Drain and deduplication: they are
+//! measurements, not log lines.
+//!
+//! Log text is data, never instructions: an event only ever fills argument
+//! slots in a playbook's fixed steps (kora-core's planner refuses anything
+//! else), and plans are recorded, never run.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use kora_core::detect::{Finding, Rarity, RarityVerdict, TrendVerdict, time_to_threshold};
+use kora_core::drain::Change;
+use kora_core::planner::PlannerState;
+use kora_core::wire::{MAX_FIELD_KEY, MAX_FIELD_VALUE, MAX_FIELDS, MAX_ID, MAX_MESSAGE};
+use kora_core::{DependencyMap, Drain, Event, PlanContext, Planner, Scrubber, Source, WouldHave};
+use serde::{Deserialize, Serialize};
+
+use crate::config::RunMode;
+
+/// What comes out of the pipeline. Short-lived (handed straight to the
+/// spool), so the size difference between the variants does not matter.
+#[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
+pub enum Out {
+    /// An event to spool and push.
+    Event(Event),
+    /// A plan the Tentacle would have run (warn mode).
+    WouldHave(WouldHave),
+}
+
+/// Pipeline settings.
+#[derive(Debug, Clone)]
+pub struct Settings {
+    /// The device id.
+    pub device: String,
+    /// The device's roles.
+    pub roles: BTreeSet<String>,
+    /// What feeds what.
+    pub deps: DependencyMap,
+    /// observe or warn.
+    pub mode: RunMode,
+    /// The deduplication window.
+    pub dedup_window_ms: i64,
+    /// No new-template findings before this long after the first start.
+    pub warmup_ms: i64,
+    /// Trend threshold, percent.
+    pub trend_threshold: f64,
+    /// Report a trend only when it crosses within this long.
+    pub trend_horizon_ms: i64,
+}
+
+impl Settings {
+    /// Defaults for a device.
+    pub fn new(device: &str) -> Settings {
+        Settings {
+            device: device.to_string(),
+            roles: BTreeSet::new(),
+            deps: DependencyMap::default(),
+            mode: RunMode::Warn,
+            dedup_window_ms: 30_000,
+            warmup_ms: 24 * 3600 * 1000,
+            trend_threshold: 95.0,
+            trend_horizon_ms: 7 * 24 * 3600 * 1000,
+        }
+    }
+}
+
+/// Schema version of [`PipelineState`].
+pub const STATE_V: u32 = 1;
+
+/// What the pipeline saves across restarts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PipelineState {
+    /// [`STATE_V`].
+    pub v: u32,
+    /// When this device's Tentacle first started (for the warm-up).
+    pub started_ms: i64,
+    /// The Drain state, as kora-core serialises it.
+    pub drain: String,
+    /// Template counts.
+    pub rarity: Rarity,
+    /// Planner cooldowns and tries.
+    pub planner: PlannerState,
+}
+
+#[derive(Debug, Clone)]
+struct Pending {
+    first: Event,
+    opened_ms: i64,
+    repeats: u64,
+    first_repeat_ms: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Series {
+    points: VecDeque<(i64, f64)>,
+    last_alert_ms: Option<i64>,
+}
+
+/// Points kept per trend series (one per 10 minutes: a day).
+const SERIES_POINTS: usize = 144;
+const SERIES_STEP_MS: i64 = 10 * 60 * 1000;
+const TREND_MIN_POINTS: usize = 6;
+const TREND_REPEAT_MS: i64 = 6 * 3600 * 1000;
+/// Most fingerprints held for deduplication at once.
+pub const MAX_PENDING: usize = 4096;
+
+/// Counters for the heartbeat and the logs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Stats {
+    /// Events in.
+    pub events_in: u64,
+    /// Events folded into a count.
+    pub deduplicated: u64,
+    /// Things the scrubber removed.
+    pub redactions: u64,
+    /// Plans recorded.
+    pub would_haves: u64,
+}
+
+/// The pipeline.
+pub struct Pipeline {
+    s: Settings,
+    scrubbers: BTreeMap<Source, Scrubber>,
+    drain: Drain,
+    rarity: Rarity,
+    planner: Planner,
+    started_ms: i64,
+    pending: BTreeMap<String, Pending>,
+    series: BTreeMap<String, Series>,
+    /// Counters.
+    pub stats: Stats,
+}
+
+/// Remove a leading `<unit>: `, `<identifier>[<pid>]: ` or
+/// `<identifier>: ` from a message.
+pub fn strip_unit_prefix<'a>(msg: &'a str, unit: Option<&str>, ident: Option<&str>) -> &'a str {
+    let mut names: Vec<&str> = Vec::new();
+    if let Some(u) = unit {
+        names.push(u);
+        if let Some((base, _)) = u.rsplit_once('.') {
+            names.push(base);
+        }
+    }
+    if let Some(i) = ident {
+        names.push(i);
+    }
+    for n in names {
+        if n.is_empty() {
+            continue;
+        }
+        let Some(rest) = msg.strip_prefix(n) else {
+            continue;
+        };
+        if let Some(r) = rest.strip_prefix(": ") {
+            return r;
+        }
+        if let Some(r) = rest.strip_prefix('[')
+            && let Some((pid, after)) = r.split_once(']')
+            && !pid.is_empty()
+            && pid.bytes().all(|b| b.is_ascii_digit())
+            && let Some(after) = after.strip_prefix(": ")
+        {
+            return after;
+        }
+    }
+    msg
+}
+
+fn clean_id(s: &str) -> String {
+    let c: String = s.chars().filter(|c| !c.is_control()).collect();
+    crate::collectors::cut(&c, MAX_ID).to_string()
+}
+
+impl Pipeline {
+    /// A fresh pipeline with the embedded starter playbooks.
+    pub fn new(s: Settings, now_ms: i64) -> Result<Pipeline, String> {
+        let planner = Planner::starter().map_err(|e| e.to_string())?;
+        Ok(Pipeline {
+            s,
+            scrubbers: BTreeMap::new(),
+            drain: Drain::default(),
+            rarity: Rarity::default(),
+            planner,
+            started_ms: now_ms,
+            pending: BTreeMap::new(),
+            series: BTreeMap::new(),
+            stats: Stats::default(),
+        })
+    }
+
+    /// The playbook modes (id to mode), for the order gate.
+    pub fn playbook_modes(&self) -> BTreeMap<String, kora_core::wire::Mode> {
+        self.planner
+            .playbooks()
+            .iter()
+            .map(|p| (p.id.clone(), p.mode))
+            .collect()
+    }
+
+    /// Restore saved state. An unreadable part is dropped (and said so)
+    /// rather than stopping the Tentacle.
+    pub fn restore(&mut self, st: PipelineState) -> Vec<String> {
+        let mut problems = Vec::new();
+        if st.v != STATE_V {
+            problems.push(format!(
+                "pipeline state version {} unknown; starting fresh",
+                st.v
+            ));
+            return problems;
+        }
+        self.started_ms = st.started_ms;
+        match Drain::from_json(&st.drain) {
+            Ok(d) => self.drain = d,
+            Err(e) => problems.push(format!("drain state dropped: {e}")),
+        }
+        self.rarity = st.rarity;
+        if let Err(e) = self.planner.set_state(st.planner) {
+            problems.push(format!("planner state dropped: {e}"));
+        }
+        problems
+    }
+
+    /// The state to save.
+    pub fn state(&self) -> Result<PipelineState, String> {
+        Ok(PipelineState {
+            v: STATE_V,
+            started_ms: self.started_ms,
+            drain: self.drain.to_json().map_err(|e| e.to_string())?,
+            rarity: self.rarity.clone(),
+            planner: self.planner.state().clone(),
+        })
+    }
+
+    fn normalise(&self, mut e: Event) -> Event {
+        e.v = kora_core::wire::EVENT_V;
+        e.device = self.s.device.clone();
+        e.count = e.count.max(1);
+        e.message = crate::collectors::cut(&e.message, MAX_MESSAGE).to_string();
+        e.unit = e.unit.as_deref().map(clean_id).filter(|u| !u.is_empty());
+        e.container = e
+            .container
+            .as_deref()
+            .map(clean_id)
+            .filter(|c| !c.is_empty());
+        if e.fields.len() > MAX_FIELDS
+            || e.fields
+                .iter()
+                .any(|(k, v)| k.is_empty() || k.len() > MAX_FIELD_KEY || v.len() > MAX_FIELD_VALUE)
+        {
+            e.fields = e
+                .fields
+                .into_iter()
+                .filter(|(k, _)| !k.is_empty() && k.len() <= MAX_FIELD_KEY)
+                .take(MAX_FIELDS)
+                .map(|(k, v)| {
+                    let v = crate::collectors::cut(&v, MAX_FIELD_VALUE).to_string();
+                    (k, v)
+                })
+                .collect();
+        }
+        e
+    }
+
+    fn scrub(&mut self, mut e: Event) -> Event {
+        let sc = self.scrubbers.entry(e.source).or_default();
+        let s = sc.scrub(&e.message);
+        self.stats.redactions += u64::from(s.redactions.total());
+        e.message = s.text;
+        for v in e.fields.values_mut() {
+            // Plain integers (counts, exit codes) cannot hide a secret.
+            // Anything with a dot can be an address, so it is scrubbed.
+            if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+                continue;
+            }
+            let s = sc.scrub(v);
+            self.stats.redactions += u64::from(s.redactions.total());
+            *v = crate::collectors::cut(&s.text, MAX_FIELD_VALUE).to_string();
+        }
+        e
+    }
+
+    /// Run one collected event through the pipeline.
+    pub fn process(&mut self, raw: Event, now_ms: i64) -> Vec<Out> {
+        self.stats.events_in += 1;
+        let mut outs = Vec::new();
+        let e = self.normalise(raw);
+        let mut e = self.scrub(e);
+        let stripped = strip_unit_prefix(
+            &e.message,
+            e.unit.as_deref(),
+            e.fields.get("identifier").map(String::as_str),
+        );
+        if stripped.len() != e.message.len() {
+            e.message = stripped.to_string();
+        }
+        let sample = e.fields.contains_key("sample");
+        if sample {
+            e.refresh_fingerprint();
+            self.trends(&e, now_ms, &mut outs);
+            self.emit(e, now_ms, &mut outs);
+            return outs;
+        }
+        let m = self.drain.add(&e.message);
+        let e = e.with_template(m.id.clone());
+        let verdict = self.rarity.observe(&m.id);
+        let mut finding = None;
+        if verdict == RarityVerdict::New
+            && m.change == Change::New
+            && now_ms - self.started_ms >= self.s.warmup_ms
+        {
+            finding = Some(
+                Finding::NewTemplate {
+                    template: m.id.clone(),
+                    text: m.template.clone(),
+                }
+                .to_event(&self.s.device, e.time_ms),
+            );
+        }
+        self.admit(e, now_ms, &mut outs);
+        if let Some(f) = finding {
+            self.admit(f, now_ms, &mut outs);
+        }
+        outs
+    }
+
+    /// Deduplicate, then emit.
+    fn admit(&mut self, e: Event, now_ms: i64, outs: &mut Vec<Out>) {
+        if let Some(p) = self.pending.get_mut(&e.fingerprint) {
+            if now_ms - p.opened_ms < self.s.dedup_window_ms {
+                if p.repeats == 0 {
+                    p.first_repeat_ms = e.time_ms;
+                }
+                p.repeats += 1;
+                self.stats.deduplicated += 1;
+                return;
+            }
+            // The window passed and tick() has not run yet: close it now.
+            if let Some(p) = self.pending.remove(&e.fingerprint) {
+                self.close(p, now_ms, outs);
+            }
+        }
+        if self.pending.len() >= MAX_PENDING
+            && let Some(oldest) = self
+                .pending
+                .iter()
+                .min_by_key(|(_, p)| p.opened_ms)
+                .map(|(k, _)| k.clone())
+            && let Some(p) = self.pending.remove(&oldest)
+        {
+            self.close(p, now_ms, outs);
+        }
+        self.pending.insert(
+            e.fingerprint.clone(),
+            Pending {
+                first: e.clone(),
+                opened_ms: now_ms,
+                repeats: 0,
+                first_repeat_ms: e.time_ms,
+            },
+        );
+        self.emit(e, now_ms, outs);
+    }
+
+    /// Close a dedup window: one summary event for the repeats. The
+    /// planner sees the whole count (first plus repeats), so burst
+    /// playbooks (`min_count`) fire.
+    fn close(&mut self, p: Pending, now_ms: i64, outs: &mut Vec<Out>) {
+        if p.repeats == 0 {
+            return;
+        }
+        let mut summary = p.first;
+        summary.count = p.repeats;
+        summary.time_ms = p.first_repeat_ms;
+        outs.push(Out::Event(summary.clone()));
+        let mut whole = summary;
+        whole.count = p.repeats + 1;
+        self.plan(&whole, now_ms, outs);
+    }
+
+    fn emit(&mut self, e: Event, now_ms: i64, outs: &mut Vec<Out>) {
+        outs.push(Out::Event(e.clone()));
+        self.plan(&e, now_ms, outs);
+    }
+
+    fn plan(&mut self, e: &Event, now_ms: i64, outs: &mut Vec<Out>) {
+        if self.s.mode != RunMode::Warn {
+            return;
+        }
+        let mut roles = self.s.roles.clone();
+        roles.extend(self.s.deps.roles_for(e));
+        let ctx = PlanContext {
+            now_ms,
+            roles,
+            ..PlanContext::default()
+        };
+        for wh in self.planner.plan(e, &ctx).plans {
+            self.stats.would_haves += 1;
+            outs.push(Out::WouldHave(wh));
+        }
+    }
+
+    fn trends(&mut self, e: &Event, now_ms: i64, outs: &mut Vec<Out>) {
+        let (metric, subject, value) = match e.fields.get("sample").map(String::as_str) {
+            Some("metrics") => match e
+                .fields
+                .get("mem_used_pct")
+                .and_then(|v| v.parse::<f64>().ok())
+            {
+                Some(v) => ("mem_used_pct", "memory".to_string(), v),
+                None => return,
+            },
+            Some("disk") => match (
+                e.fields.get("mount"),
+                e.fields.get("used_pct").and_then(|v| v.parse::<f64>().ok()),
+            ) {
+                (Some(m), Some(v)) => ("disk_used_pct", m.clone(), v),
+                _ => return,
+            },
+            _ => return,
+        };
+        let key = format!("{metric}|{subject}");
+        let threshold = self.s.trend_threshold;
+        let horizon = self.s.trend_horizon_ms;
+        let series = self.series.entry(key).or_default();
+        if series
+            .points
+            .back()
+            .is_some_and(|(t, _)| now_ms - *t < SERIES_STEP_MS)
+        {
+            return;
+        }
+        series.points.push_back((e.time_ms, value));
+        while series.points.len() > SERIES_POINTS {
+            series.points.pop_front();
+        }
+        if series.points.len() < TREND_MIN_POINTS {
+            return;
+        }
+        let pts: Vec<(i64, f64)> = series.points.iter().copied().collect();
+        if let TrendVerdict::Rising { eta_ms, .. } =
+            time_to_threshold(&pts, threshold, e.time_ms, 0.8)
+            && eta_ms <= horizon
+            && series
+                .last_alert_ms
+                .is_none_or(|t| now_ms - t >= TREND_REPEAT_MS)
+        {
+            series.last_alert_ms = Some(now_ms);
+            let f = Finding::Trend {
+                metric: metric.to_string(),
+                subject,
+                threshold,
+                eta_ms,
+            }
+            .to_event(&self.s.device, e.time_ms);
+            self.admit(f, now_ms, outs);
+        }
+    }
+
+    /// Close every dedup window older than the window.
+    pub fn tick(&mut self, now_ms: i64) -> Vec<Out> {
+        let mut outs = Vec::new();
+        let due: Vec<String> = self
+            .pending
+            .iter()
+            .filter(|(_, p)| now_ms - p.opened_ms >= self.s.dedup_window_ms)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in due {
+            if let Some(p) = self.pending.remove(&k) {
+                self.close(p, now_ms, &mut outs);
+            }
+        }
+        outs
+    }
+
+    /// Close every window (on shutdown).
+    pub fn flush(&mut self, now_ms: i64) -> Vec<Out> {
+        let mut outs = Vec::new();
+        let all = std::mem::take(&mut self.pending);
+        for (_, p) in all {
+            self.close(p, now_ms, &mut outs);
+        }
+        outs
+    }
+}

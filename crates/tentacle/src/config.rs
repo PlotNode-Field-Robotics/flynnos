@@ -1,0 +1,561 @@
+//! `/etc/tentacle/tentacle.toml` (an example ships as
+//! `crates/tentacle/dist/tentacle.example.toml`).
+//!
+//! The config names secrets only as file paths (for example the Jellyfin
+//! API key under /etc/flynnos/secrets/); they are read at run time and
+//! never logged. Unknown keys are refused, so a typo is caught.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+/// Default config path.
+pub const DEFAULT_PATH: &str = "/etc/tentacle/tentacle.toml";
+
+/// What the Tentacle does with a plan. Only `observe` and `warn` exist in
+/// this round: nothing on a device acts on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RunMode {
+    /// Collect and push; make no plans.
+    Observe,
+    /// Collect, push, and record every "would have" (the default).
+    Warn,
+}
+
+impl RunMode {
+    /// Parse `observe` or `warn`.
+    pub fn parse(s: &str) -> Option<RunMode> {
+        match s {
+            "observe" => Some(RunMode::Observe),
+            "warn" => Some(RunMode::Warn),
+            _ => None,
+        }
+    }
+
+    /// The name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RunMode::Observe => "observe",
+            RunMode::Warn => "warn",
+        }
+    }
+}
+
+/// Whether orders from Kora may reach `tentacle-act`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Act {
+    /// Never call the helper (the default).
+    #[default]
+    Disabled,
+    /// Call it, but only for orders whose playbook is `enforce` here.
+    Enabled,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Kora, the brain on ARCADE.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Kora {
+    /// Base URL, `https://...` (plain `http://` only to a loopback address).
+    pub url: String,
+    /// Kora's ed25519 public key (64 hex characters), for orders.
+    pub public_key_file: Option<PathBuf>,
+    /// A PEM file of CA certificates to trust instead of the built-in roots.
+    pub ca_file: Option<PathBuf>,
+    /// Seconds between heartbeats.
+    #[serde(default = "Kora::heartbeat_default")]
+    pub heartbeat_s: u64,
+    /// Most spooled items per batch.
+    #[serde(default = "Kora::batch_default")]
+    pub batch_max: usize,
+    /// Request time limit, seconds.
+    #[serde(default = "Kora::timeout_default")]
+    pub timeout_s: u64,
+    /// Longest wait between failed pushes, seconds.
+    #[serde(default = "Kora::backoff_default")]
+    pub max_backoff_s: u64,
+}
+
+impl Kora {
+    fn heartbeat_default() -> u64 {
+        60
+    }
+    fn batch_default() -> usize {
+        200
+    }
+    fn timeout_default() -> u64 {
+        15
+    }
+    fn backoff_default() -> u64 {
+        300
+    }
+}
+
+/// The offline queue.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct SpoolCfg {
+    /// Size cap in bytes (critical items may exceed it; nothing else does).
+    pub max_bytes: u64,
+}
+
+impl Default for SpoolCfg {
+    fn default() -> Self {
+        SpoolCfg {
+            max_bytes: 8 * 1024 * 1024,
+        }
+    }
+}
+
+/// The pipeline.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct PipelineCfg {
+    /// Identical events inside this window become one with a count.
+    pub dedup_window_s: u64,
+    /// No "new template" findings until this long after the first start
+    /// (everything is new on day one).
+    pub new_template_warmup_s: u64,
+    /// Disk and memory trend threshold, percent.
+    pub trend_threshold_pct: f64,
+    /// Only report a trend that crosses within this many hours.
+    pub trend_horizon_h: u64,
+    /// Seconds from UTC for "hour of day" (the policy zone, for example
+    /// -25200 for Phoenix).
+    pub utc_offset_s: i32,
+}
+
+impl Default for PipelineCfg {
+    fn default() -> Self {
+        PipelineCfg {
+            dedup_window_s: 30,
+            new_template_warmup_s: 24 * 3600,
+            trend_threshold_pct: 95.0,
+            trend_horizon_h: 7 * 24,
+            utc_offset_s: 0,
+        }
+    }
+}
+
+/// The settings every collector shares.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Common {
+    /// On or off.
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// Budget: most events per minute; the rest are counted and dropped.
+    #[serde(default = "Common::budget_default")]
+    pub max_events_per_min: u32,
+    /// Seconds between polls (polled collectors only).
+    pub interval_s: Option<u64>,
+}
+
+impl Common {
+    fn budget_default() -> u32 {
+        600
+    }
+}
+
+impl Default for Common {
+    fn default() -> Self {
+        Common {
+            enabled: true,
+            max_events_per_min: Common::budget_default(),
+            interval_s: None,
+        }
+    }
+}
+
+macro_rules! collector_cfg {
+    ($(#[$m:meta])* $name:ident (on: $on:expr) { $($(#[$fm:meta])* $field:ident : $ty:ty = $def:expr),* $(,)? }) => {
+        $(#[$m])*
+        #[derive(Debug, Clone, Deserialize, PartialEq)]
+        #[serde(deny_unknown_fields, default)]
+        pub struct $name {
+            /// On or off.
+            pub enabled: bool,
+            /// Budget: most events per minute.
+            pub max_events_per_min: u32,
+            /// Seconds between polls (polled collectors).
+            pub interval_s: Option<u64>,
+            $($(#[$fm])* pub $field: $ty,)*
+        }
+        impl Default for $name {
+            fn default() -> Self {
+                $name {
+                    enabled: $on,
+                    max_events_per_min: 600,
+                    interval_s: None,
+                    $($field: $def,)*
+                }
+            }
+        }
+        impl $name {
+            /// The shared settings.
+            pub fn common(&self) -> Common {
+                Common {
+                    enabled: self.enabled,
+                    max_events_per_min: self.max_events_per_min,
+                    interval_s: self.interval_s,
+                }
+            }
+        }
+    };
+}
+
+collector_cfg!(
+    /// The systemd journal through `journalctl -f -o json`.
+    JournalCfg (on: true) {
+        /// The journalctl program.
+        journalctl: String = "journalctl".into(),
+    }
+);
+collector_cfg!(
+    /// The kernel log.
+    KmsgCfg (on: true) {
+        /// The kernel log device.
+        path: String = "/dev/kmsg".into(),
+    }
+);
+collector_cfg!(
+    /// udev, through the kernel's uevent netlink socket.
+    UdevCfg (on: true) {
+        /// Subsystems reported.
+        subsystems: Vec<String> = vec!["block".into(), "usb".into(), "net".into(), "scsi".into()],
+    }
+);
+collector_cfg!(
+    /// systemd failed units and restart loops (`systemctl` polling).
+    SystemdCfg (on: true) {
+        /// The systemctl program.
+        systemctl: String = "systemctl".into(),
+        /// This many restarts within `restart_window_s` is a loop.
+        restart_threshold: u32 = 3,
+        /// The restart loop window.
+        restart_window_s: u64 = 600,
+    }
+);
+collector_cfg!(
+    /// Docker events over the unix socket. Off by default: membership of
+    /// the `docker` group is root-equivalent. To turn it on, point
+    /// `socket` at a read-only Docker socket proxy that allows only
+    /// `GET /events` (and give the Tentacle access to that socket only),
+    /// rather than adding the Tentacle to the `docker` group.
+    DockerCfg (on: false) {
+        /// The socket.
+        socket: String = "/var/run/docker.sock".into(),
+    }
+);
+collector_cfg!(
+    /// `smartctl -j` on a schedule.
+    SmartCfg (on: true) {
+        /// The smartctl program (the Tentacle's user needs access to the disks).
+        smartctl: String = "smartctl".into(),
+        /// Devices; empty means `smartctl --scan`.
+        devices: Vec<String> = Vec::new(),
+    }
+);
+collector_cfg!(
+    /// /proc and /sys: PSI, memory, load, disk fill, hwmon temperatures.
+    MetricsCfg (on: true) {
+        /// Disk fill that is reported as a warning, percent.
+        disk_warn_pct: f64 = 90.0,
+        /// Temperature that is reported as a warning, Celsius.
+        temp_warn_c: f64 = 85.0,
+    }
+);
+collector_cfg!(
+    /// Package manager simulations (apt, dnf, pacman).
+    PackagesCfg (on: true) {}
+);
+collector_cfg!(
+    /// Gateway and DNS probes, and the clock offset.
+    NetworkCfg (on: true) {
+        /// Names to resolve; empty means Kora's host name.
+        dns_names: Vec<String> = Vec::new(),
+        /// TCP ports tried on the gateway (a refusal still means it answered).
+        gateway_ports: Vec<u16> = vec![53, 80, 443],
+        /// A clock offset above this is reported, milliseconds.
+        clock_max_offset_ms: u64 = 1000,
+    }
+);
+collector_cfg!(
+    /// Optional local app checks (off by default).
+    AppsCfg (on: false) {
+        /// Jellyfin's local URL (loopback), for "is someone watching".
+        jellyfin_url: Option<String> = None,
+        /// A file holding the Jellyfin API key (read at run time, never logged).
+        jellyfin_api_key_file: Option<PathBuf> = None,
+        /// Gluetun's control server (loopback).
+        gluetun_url: Option<String> = None,
+        /// A file holding Gluetun's control server API key, if it needs one.
+        gluetun_api_key_file: Option<PathBuf> = None,
+        /// qBittorrent's web UI (loopback), to know whether it runs.
+        qbittorrent_url: Option<String> = None,
+    }
+);
+
+/// Every collector.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct Collectors {
+    /// The journal.
+    pub journal: JournalCfg,
+    /// The kernel log.
+    pub kmsg: KmsgCfg,
+    /// udev.
+    pub udev: UdevCfg,
+    /// systemd.
+    pub systemd: SystemdCfg,
+    /// Docker.
+    pub docker: DockerCfg,
+    /// SMART.
+    pub smart: SmartCfg,
+    /// Metrics.
+    pub metrics: MetricsCfg,
+    /// Packages.
+    pub packages: PackagesCfg,
+    /// Network.
+    pub network: NetworkCfg,
+    /// Apps.
+    pub apps: AppsCfg,
+}
+
+/// The whole config.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// The FlynnOS device id (`DV-13`).
+    pub device: String,
+    /// `observe` or `warn` (the default).
+    #[serde(default = "Config::mode_default")]
+    pub mode: RunMode,
+    /// Whether orders may reach `tentacle-act` (default `disabled`).
+    #[serde(default)]
+    pub act: Act,
+    /// The device's roles (`media_server`, `media_drive`...), for playbook matches.
+    #[serde(default)]
+    pub roles: BTreeSet<String>,
+    /// The dependency map file (TOML, kora-core's format), if any.
+    pub dependency_map: Option<PathBuf>,
+    /// Where state lives (key, spool, cursors, learned templates).
+    #[serde(default = "Config::state_default")]
+    pub state_dir: PathBuf,
+    /// Where the local warn-mode log goes.
+    #[serde(default = "Config::log_default")]
+    pub log_dir: PathBuf,
+    /// /proc (tests point this at a snapshot).
+    #[serde(default = "Config::proc_default")]
+    pub proc_root: PathBuf,
+    /// /sys.
+    #[serde(default = "Config::sys_default")]
+    pub sys_root: PathBuf,
+    /// Kora.
+    pub kora: Option<Kora>,
+    /// The spool.
+    #[serde(default)]
+    pub spool: SpoolCfg,
+    /// The pipeline.
+    #[serde(default)]
+    pub pipeline: PipelineCfg,
+    /// The collectors.
+    #[serde(default)]
+    pub collectors: Collectors,
+    /// The helper's socket (`dist/tentacle-act.socket`), used only when
+    /// `act = "enabled"` and a playbook is enforce here.
+    #[serde(default = "default_act_socket")]
+    pub act_socket: String,
+    /// `tentacle-act`'s own settings; read by the helper, not here.
+    #[serde(default)]
+    pub act_helper: Option<toml::Value>,
+}
+
+/// Where `tentacle-act.socket` listens.
+pub const DEFAULT_ACT_SOCKET: &str = "/run/tentacle-act.sock";
+
+fn default_act_socket() -> String {
+    DEFAULT_ACT_SOCKET.into()
+}
+
+impl Config {
+    fn mode_default() -> RunMode {
+        RunMode::Warn
+    }
+    fn state_default() -> PathBuf {
+        PathBuf::from("/var/lib/tentacle")
+    }
+    fn log_default() -> PathBuf {
+        PathBuf::from("/var/log/tentacle")
+    }
+    fn proc_default() -> PathBuf {
+        PathBuf::from("/proc")
+    }
+    fn sys_default() -> PathBuf {
+        PathBuf::from("/sys")
+    }
+
+    /// The config used when none exists (`--out` mode in the Proving
+    /// Ground): every default, no Kora.
+    pub fn defaults(device: &str) -> Config {
+        Config {
+            device: device.to_string(),
+            mode: RunMode::Warn,
+            act: Act::Disabled,
+            roles: BTreeSet::new(),
+            dependency_map: None,
+            state_dir: Config::state_default(),
+            log_dir: Config::log_default(),
+            proc_root: Config::proc_default(),
+            sys_root: Config::sys_default(),
+            kora: None,
+            spool: SpoolCfg::default(),
+            pipeline: PipelineCfg::default(),
+            collectors: Collectors::default(),
+            act_socket: default_act_socket(),
+            act_helper: None,
+        }
+    }
+
+    /// Parse and check config text.
+    pub fn parse(text: &str) -> Result<Config, String> {
+        let c: Config = toml::from_str(text).map_err(|e| format!("config: {e}"))?;
+        c.check()?;
+        Ok(c)
+    }
+
+    /// Load and check a config file.
+    pub fn load(path: &Path) -> Result<Config, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("config {}: {}", path.display(), e.kind()))?;
+        Config::parse(&text)
+    }
+
+    /// The checks beyond the types.
+    pub fn check(&self) -> Result<(), String> {
+        if self.device.is_empty() || !kora_core::wire::safe_arg(&self.device) {
+            return Err("config: device must be a plain id such as DV-13".into());
+        }
+        if let Some(k) = &self.kora {
+            url_ok(&k.url, "kora.url")?;
+            if k.heartbeat_s == 0 || k.batch_max == 0 || k.timeout_s == 0 {
+                return Err(
+                    "config: kora heartbeat_s, batch_max and timeout_s must be above 0".into(),
+                );
+            }
+        }
+        if self.spool.max_bytes < 64 * 1024 {
+            return Err("config: spool.max_bytes must be at least 65536".into());
+        }
+        if !self.act_socket.starts_with('/') {
+            return Err("config: act_socket must be an absolute path".into());
+        }
+        let a = &self.collectors.apps;
+        for (u, what) in [
+            (&a.jellyfin_url, "jellyfin_url"),
+            (&a.gluetun_url, "gluetun_url"),
+            (&a.qbittorrent_url, "qbittorrent_url"),
+        ] {
+            if let Some(u) = u {
+                url_ok(u, what)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `https://` anywhere, or plain `http://` to a loopback address only (so
+/// no key or event crosses the network in clear text).
+pub fn url_ok(url: &str, what: &str) -> Result<(), String> {
+    if url.starts_with("https://") {
+        return Ok(());
+    }
+    if let Some(rest) = url.strip_prefix("http://") {
+        let host = host_of(rest);
+        let loopback_ip = host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+        if host == "localhost" || loopback_ip {
+            return Ok(());
+        }
+        return Err(format!(
+            "config: {what}: plain http is allowed only to a loopback address"
+        ));
+    }
+    Err(format!(
+        "config: {what} must start with https:// (or http:// to loopback)"
+    ))
+}
+
+fn host_of(rest: &str) -> &str {
+    let hostport = rest.split('/').next().unwrap_or("");
+    if hostport.starts_with('[') {
+        return hostport
+            .split(']')
+            .next()
+            .map_or(hostport, |h| &hostport[..h.len() + 1]);
+    }
+    hostport.split(':').next().unwrap_or(hostport)
+}
+
+/// The host part of a URL (`https://kora.example:8443/x` gives `kora.example`).
+pub fn url_host(url: &str) -> Option<String> {
+    let rest = url.split_once("://")?.1;
+    let h = host_of(rest).trim_start_matches('[').trim_end_matches(']');
+    if h.is_empty() {
+        None
+    } else {
+        Some(h.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urls() {
+        assert!(url_ok("https://kora.example.test:8443", "x").is_ok());
+        assert!(url_ok("http://127.0.0.1:8096", "x").is_ok());
+        assert!(url_ok("http://[::1]:8096", "x").is_ok());
+        assert!(url_ok("http://localhost/x", "x").is_ok());
+        assert!(url_ok("http://192.0.2.10:8096", "x").is_err());
+        assert!(url_ok("http://127.0.0.1.example.test/", "x").is_err());
+        assert!(url_ok("ftp://x", "x").is_err());
+        assert_eq!(
+            url_host("https://kora.example.test:8443/v1").as_deref(),
+            Some("kora.example.test")
+        );
+        assert_eq!(url_host("http://[::1]:80").as_deref(), Some("::1"));
+    }
+
+    #[test]
+    fn the_example_parses() {
+        let c = Config::parse(include_str!("../dist/tentacle.example.toml")).unwrap();
+        assert_eq!(c.mode, RunMode::Warn);
+        assert_eq!(c.act, Act::Disabled);
+        assert!(!c.collectors.apps.enabled);
+    }
+
+    #[test]
+    fn typos_and_bad_values_are_refused() {
+        assert!(Config::parse("device = \"DV-1\"\nmdoe = \"warn\"").is_err());
+        assert!(Config::parse("device = \"DV-1\"\nmode = \"enforce\"").is_err());
+        assert!(Config::parse("device = \"bad id\"").is_err());
+        assert!(
+            Config::parse("device = \"DV-1\"\nact = \"enabled\"\nact_socket = \"run/x.sock\"")
+                .is_err()
+        );
+        let c = Config::parse("device = \"DV-1\"").unwrap();
+        assert_eq!(c.mode, RunMode::Warn);
+        assert!(c.collectors.journal.enabled);
+    }
+}

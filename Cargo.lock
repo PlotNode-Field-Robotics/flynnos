@@ -3688,6 +3688,35 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "38e2e59f9899319b8392d162b49e5c1aa92bea310f46378de43eba6e47f5aebb"
 
 [[package]]
+name = "tentacle"
+version = "0.1.0"
+dependencies = [
+ "kora",
+ "kora-core",
+ "libc",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "signal-hook",
+ "toml",
+ "ureq",
+]
+
+[[package]]
+name = "tentacle-act"
+version = "0.1.0"
+dependencies = [
+ "kora-core",
+ "libc",
+ "regex",
+ "ring",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
 name = "termcolor"
 version = "1.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

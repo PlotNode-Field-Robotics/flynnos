@@ -1,0 +1,274 @@
+//! The systemd journal, through a `journalctl -f -o json` child process
+//! (no libsystemd). The cursor of the last handled entry is saved, so a
+//! restart resumes with `--after-cursor`; a first start begins at
+//! `--since now`.
+//!
+//! Entries that systemd (PID 1) writes about a unit (`UNIT=` or
+//! `USER_UNIT=`) become [`Source::Systemd`] events for that unit, so the
+//! playbooks for failed units, restart loops and failed mounts see them.
+//! Kernel entries (`_TRANSPORT=kernel`) are skipped while the kernel log
+//! collector reads /dev/kmsg itself, and become [`Source::Kmsg`] events
+//! when it cannot.
+
+use std::io::{BufRead, BufReader};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use kora_core::{Event, Severity, Source};
+use serde_json::Value;
+
+use super::{Collector, Cursor, Sink, cut};
+use crate::util::now_ms;
+
+/// Longest journal line read.
+pub const MAX_LINE: usize = 64 * 1024;
+
+/// One parsed journal entry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Entry {
+    /// The event.
+    pub event: Event,
+    /// Its `__CURSOR`.
+    pub cursor: Option<String>,
+    /// It came from the kernel.
+    pub kernel: bool,
+}
+
+fn text(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        // Binary or invalid UTF-8 values come as arrays of byte values.
+        Value::Array(a) => {
+            let bytes: Vec<u8> = a
+                .iter()
+                .filter_map(|x| x.as_u64().and_then(|n| u8::try_from(n).ok()))
+                .collect();
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        }
+        Value::Number(n) => Some(n.to_string()),
+        // A field seen several times in one entry comes as an array of
+        // strings; keep the first.
+        _ => None,
+    }
+}
+
+fn field(obj: &serde_json::Map<String, Value>, k: &str) -> Option<String> {
+    let v = obj.get(k)?;
+    if let Value::Array(a) = v
+        && a.first().is_some_and(Value::is_string)
+    {
+        return a.first().and_then(text);
+    }
+    text(v)
+}
+
+/// Parse one line of `journalctl -o json`. None when it is not an entry.
+pub fn parse_line(device: &str, line: &[u8]) -> Option<Entry> {
+    let v: Value = serde_json::from_slice(line).ok()?;
+    let obj = v.as_object()?;
+    let message = field(obj, "MESSAGE")?;
+    let priority = field(obj, "PRIORITY")
+        .and_then(|p| p.trim().parse::<u8>().ok())
+        .unwrap_or(6);
+    let time_ms = field(obj, "__REALTIME_TIMESTAMP")
+        .and_then(|t| t.parse::<i64>().ok())
+        .map_or_else(now_ms, |us| us / 1000);
+    let transport = field(obj, "_TRANSPORT").unwrap_or_default();
+    let identifier = field(obj, "SYSLOG_IDENTIFIER");
+    let pid = field(obj, "_PID");
+    let about_unit = field(obj, "UNIT").or_else(|| field(obj, "USER_UNIT"));
+    let from_systemd = identifier.as_deref() == Some("systemd") || pid.as_deref() == Some("1");
+    let kernel = transport == "kernel";
+    let (source, unit) = if kernel {
+        (Source::Kmsg, None)
+    } else if from_systemd && about_unit.is_some() {
+        (Source::Systemd, about_unit)
+    } else {
+        (Source::Journal, field(obj, "_SYSTEMD_UNIT"))
+    };
+    let mut e = Event::new(
+        device,
+        source,
+        time_ms,
+        Severity::from_syslog(priority),
+        cut(&message, kora_core::wire::MAX_MESSAGE),
+    );
+    if let Some(u) = unit.filter(|u| !u.is_empty() && u.len() <= kora_core::wire::MAX_ID) {
+        e = e.with_unit(u);
+    }
+    if let Some(c) =
+        field(obj, "CONTAINER_NAME").filter(|c| !c.is_empty() && c.len() <= kora_core::wire::MAX_ID)
+    {
+        e = e.with_container(c);
+    }
+    if let Some(i) = identifier {
+        e = e.with_field("identifier", cut(&i, 128));
+    }
+    if let Some(p) = pid {
+        e = e.with_field("pid", cut(&p, 16));
+    }
+    if !transport.is_empty() {
+        e = e.with_field("transport", cut(&transport, 16));
+    }
+    Some(Entry {
+        event: e,
+        cursor: field(obj, "__CURSOR"),
+        kernel,
+    })
+}
+
+/// The journalctl argv: follow, JSON, and resume after `cursor` or start now.
+pub fn argv(journalctl: &str, cursor: Option<&str>) -> Vec<String> {
+    let mut a = vec![
+        journalctl.to_string(),
+        "--follow".into(),
+        "--output=json".into(),
+        "--no-pager".into(),
+        "--quiet".into(),
+    ];
+    match cursor {
+        Some(c) => a.push(format!("--after-cursor={c}")),
+        None => a.push("--since=now".into()),
+    }
+    a
+}
+
+/// The journal collector.
+pub struct Journal {
+    journalctl: String,
+    cursor: Option<String>,
+    /// True while the kernel log collector reads /dev/kmsg itself.
+    kmsg_live: Arc<AtomicBool>,
+}
+
+impl Journal {
+    /// A collector resuming after `cursor`.
+    pub fn new(journalctl: String, cursor: Option<String>, kmsg_live: Arc<AtomicBool>) -> Journal {
+        Journal {
+            journalctl,
+            cursor,
+            kmsg_live,
+        }
+    }
+}
+
+impl Collector for Journal {
+    fn name(&self) -> &'static str {
+        "journal"
+    }
+
+    fn run(&mut self, sink: &mut Sink) -> Result<(), String> {
+        let a = argv(&self.journalctl, self.cursor.as_deref());
+        let mut child = Command::new(&a[0])
+            .args(&a[1..])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("journalctl: cannot start: {}", e.kind()))?;
+        let out = child.stdout.take().ok_or("journalctl: no output pipe")?;
+        // Kills journalctl on stop (which ends the read below) and when
+        // this function returns.
+        let stopper = ChildGuard::new(child, sink.stop_flag());
+        let mut reader = BufReader::with_capacity(64 * 1024, out);
+        let mut line = Vec::with_capacity(4096);
+        sink.set_ok();
+        loop {
+            line.clear();
+            let n = read_capped(&mut reader, &mut line, MAX_LINE)
+                .map_err(|e| format!("journalctl: read: {}", e.kind()))?;
+            if n == 0 {
+                break;
+            }
+            let Some(entry) = parse_line(sink.device(), &line) else {
+                continue;
+            };
+            if let Some(c) = &entry.cursor {
+                self.cursor = Some(c.clone());
+            }
+            if entry.kernel && self.kmsg_live.load(Ordering::Relaxed) {
+                continue;
+            }
+            sink.emit_raw(entry.event, entry.cursor.map(Cursor::Journal));
+        }
+        drop(stopper);
+        if sink.stopped() {
+            Ok(())
+        } else {
+            Err("journalctl exited".into())
+        }
+    }
+}
+
+/// Read one line, keeping at most `max` bytes of it (the rest is skipped).
+pub fn read_capped(r: &mut impl BufRead, out: &mut Vec<u8>, max: usize) -> std::io::Result<usize> {
+    let mut total = 0usize;
+    loop {
+        let (done, used) = {
+            let buf = match r.fill_buf() {
+                Ok(b) => b,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            if buf.is_empty() {
+                return Ok(total);
+            }
+            match buf.iter().position(|b| *b == b'\n') {
+                Some(i) => {
+                    let room = max.saturating_sub(out.len());
+                    out.extend_from_slice(&buf[..i.min(room)]);
+                    (true, i + 1)
+                }
+                None => {
+                    let room = max.saturating_sub(out.len());
+                    out.extend_from_slice(&buf[..buf.len().min(room)]);
+                    (false, buf.len())
+                }
+            }
+        };
+        r.consume(used);
+        total += used;
+        if done {
+            return Ok(total);
+        }
+    }
+}
+
+/// Owns a child process: kills it when the Tentacle stops, and when
+/// dropped.
+pub struct ChildGuard {
+    child: Arc<Mutex<Child>>,
+    done: Arc<AtomicBool>,
+}
+
+impl ChildGuard {
+    /// Watch `child`; kill it once `stop` is set.
+    pub fn new(child: Child, stop: Arc<AtomicBool>) -> ChildGuard {
+        let child = Arc::new(Mutex::new(child));
+        let done = Arc::new(AtomicBool::new(false));
+        let (c, d) = (Arc::clone(&child), Arc::clone(&done));
+        std::thread::spawn(move || {
+            while !d.load(Ordering::Relaxed) {
+                if stop.load(Ordering::Relaxed) {
+                    if let Ok(mut ch) = c.lock() {
+                        let _ = ch.kill();
+                    }
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        });
+        ChildGuard { child, done }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Relaxed);
+        if let Ok(mut ch) = self.child.lock() {
+            let _ = ch.kill();
+            let _ = ch.wait();
+        }
+    }
+}
