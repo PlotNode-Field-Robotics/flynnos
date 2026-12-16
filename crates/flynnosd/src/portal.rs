@@ -617,6 +617,10 @@ pub fn start(
     state = state.with_github(Arc::new(crate::portal_github::GithubView::new(
         rt.config.sextant.periscope_state.clone(),
     )));
+    // Kora (FT-793): device health, incidents, would-haves, scorecard
+    if let Some(k) = &rt.kora {
+        state = state.with_kora(Arc::new(crate::kora_svc::PortalKora(Arc::clone(k))));
+    }
     // the help pages: compiled in, read only
     state = state.with_gem(Arc::new(crate::portal_gem::GemView));
     // the setup line of a new device (HydraP0id)

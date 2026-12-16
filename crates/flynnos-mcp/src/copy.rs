@@ -74,13 +74,15 @@ echo "copied and checked: $P on the device"
 "#;
 
 /// On ARCADE, device to ARCADE. Before it: `P` the path there, `TO` the
-/// wanted path here or nothing, `DEV` the device's id, `FILES` the files
+/// wanted path here or nothing (then `~/files/<device>/name-DATE.ext`, or
+/// `name-DATE.tar.gz` for a folder), `DEV` the device's id, `FILES` the files
 /// folder ([`files::FILES_DIR`], also where `upload {path}` reads), and `far`.
 const FETCH: &str = r#"umask 077
 N=$(basename "$P"); [ "$N" = / ] && N=root
-W=${TO:-$HOME/$FILES/$DEV/$N-$(date +%Y-%m-%d-%H%M%S)}
+D=$(date +%Y-%m-%d-%H%M%S)
+W=${TO:-$HOME/$FILES/$DEV/$N}
 there() { echo "there is something at $1 on ARCADE already; give another arcade_path" >&2; exit 3; }
-[ ! -e "$W" ] && [ ! -L "$W" ] || there "$W"
+[ -z "$TO" ] || { [ ! -e "$W" ] && [ ! -L "$W" ]; } || there "$W"
 mkdir -p "$(dirname "$W")" || exit 5
 X=$(mktemp -d "$(dirname "$W")/.copy.XXXXXX") || exit 5
 trap 'rm -rf "$X"' EXIT
@@ -93,7 +95,20 @@ grep -v '^sha256 ' "$X/log" | tail -n 20 >&2
 [ "$RC" = 0 ] && [ -n "$WANT" ] && [ "${ST:-9}" -le 1 ] || { echo "the copy is not complete; nothing was kept" >&2; exit 1; }
 sync "$X/part"
 [ "$(sha256sum < "$X/part" | cut -c 1-64)" = "$WANT" ] || { echo "what landed is not what was sent; nothing was kept" >&2; exit 6; }
-T=$W; [ -z "$TO" ] && [ "$KIND" = folder ] && T=$W.tar.gz
+# FT-796: the date goes before the extension, so the name still opens
+T=$W
+if [ -z "$TO" ]; then
+  if [ "$KIND" = folder ]; then E=.tar.gz; B=$W
+  else
+    case "$N" in
+      ?*.tar.gz|?*.tar.bz2|?*.tar.xz|?*.tar.zst) E=.tar.${N##*.tar.} ;;
+      ?*.*) E=.${N##*.} ;;
+      *) E= ;;
+    esac
+    B=${W%"$E"}
+  fi
+  T=$B-$D$E
+fi
 # ln never writes over a file that is there
 ln -T "$X/part" "$T" || there "$T"
 [ "$ST" = 0 ] || echo "note: some files changed while they were read"
@@ -259,6 +274,8 @@ where
                         attach,
                         name: named,
                         from: path,
+                        dev: &m.id,
+                        to: here,
                     };
                     self.keep_copy(&mut out, &j, no, &want, &actor, who);
                 }
@@ -276,6 +293,10 @@ struct Keep<'a> {
     name: Option<&'a str>,
     /// The path on the device.
     from: &'a str,
+    /// The device's id, `DV-3`.
+    dev: &'a str,
+    /// The arcade_path asked for, or "".
+    to: &'a str,
 }
 
 /// Where a finished copy landed on ARCADE, from its last line.
@@ -288,8 +309,9 @@ fn landed(stdout: &str) -> Option<&str> {
 }
 
 /// The name a kept copy is shown under: the one given, else the device
-/// file's name (a folder's with `.tar.gz`), else the name it landed under.
-fn shown_name(want: &Keep<'_>, at: &str) -> String {
+/// file's name (a folder's with `.tar.gz`), else the name it landed under,
+/// else `copy-J-41` (FT-804).
+fn shown_name(want: &Keep<'_>, at: &str, job: &str) -> String {
     if let Some(n) = want.name {
         return n.to_owned();
     }
@@ -304,11 +326,12 @@ fn shown_name(want: &Keep<'_>, at: &str) -> String {
     if at.ends_with(".tar.gz") && !n.ends_with(".tar.gz") {
         n.push_str(".tar.gz");
     }
-    if flynnos_links::filename_ok(&n).is_ok() {
-        n
-    } else {
-        last(at)
+    let ok = |n: &str| flynnos_links::filename_ok(n).is_ok();
+    if ok(&n) {
+        return n;
     }
+    let n = last(at);
+    if ok(&n) { n } else { format!("copy-{job}") }
 }
 
 impl<S: disc::Store> Core<S>
@@ -338,8 +361,22 @@ where
             };
             return;
         };
-        let name = shown_name(want, at);
+        let name = shown_name(want, at, &job_id(no));
         let key = format!("device-copy-{}", job_id(no));
+        // FT-804: only the files folder is read; say so plainly. A copy with
+        // no arcade_path lands in <home>/files/<device>/ (the home folder is
+        // the system's, so only that end of it is known here)
+        let root = self.arcade_home().map_or_else(
+            || files::root_shown("claude"),
+            |h| files::root_shown(&h.login),
+        );
+        let under = at.starts_with(&format!("{root}/"))
+            || (want.to.is_empty() && at.contains(&format!("/{}/{}/", files::FILES_DIR, want.dev)));
+        if !under || at.split('/').any(|p| p == ".." || p == ".") {
+            out["store_blob"] = json!({"stored": false, "code": "invalid_argument",
+                "message": format!("the copy landed at {at}, outside ARCADE's files folder {root}, so it was not stored: store_blob reads only from that folder")});
+            return;
+        }
         let row = self
             .arcade_file(at, who, u64::MAX)
             .and_then(|b| self.store_one(&self.principal(actor), b, &name, &key));
@@ -367,6 +404,48 @@ where
                     "retry": {"tool": "upload", "arguments": {"files": [{"path": at, "filename": name}], "idempotency_key": key}}});
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::*;
+
+    fn keep<'a>(name: Option<&'a str>, from: &'a str) -> Keep<'a> {
+        Keep {
+            attach: None,
+            name,
+            from,
+            dev: "DV-3",
+            to: "",
+        }
+    }
+
+    #[test]
+    fn a_kept_copy_always_gets_a_plain_name() {
+        let at = "/home/claude/files/DV-3/notes-2026-12-15-175213.md";
+        assert_eq!(
+            shown_name(&keep(None, "/srv/notes.md"), at, "J-4"),
+            "notes.md"
+        );
+        assert_eq!(
+            shown_name(&keep(Some("n.md"), "/srv/notes.md"), at, "J-4"),
+            "n.md"
+        );
+        // a folder is shown packed
+        let tgz = "/home/claude/files/DV-3/conf-2026-12-15-175213.tar.gz";
+        assert_eq!(
+            shown_name(&keep(None, "/etc/conf/"), tgz, "J-4"),
+            "conf.tar.gz"
+        );
+        // a name that cannot be shown falls back to the landed one, then the job
+        let odd = "/srv/evil\u{202e}dm.exe";
+        assert_eq!(
+            shown_name(&keep(None, odd), at, "J-4"),
+            "notes-2026-12-15-175213.md"
+        );
+        let odd_at = "/home/claude/files/DV-3/evil\u{202e}dm-2026-12-15-175213.exe";
+        assert_eq!(shown_name(&keep(None, odd), odd_at, "J-4"), "copy-J-4");
     }
 }
 
@@ -448,6 +527,25 @@ mod tests {
             "{says}"
         );
         assert_eq!(std::fs::read_dir(d.join("files/DV-3")).unwrap().count(), 1);
+        // FT-796: the date goes before the extension
+        for (src, stem, ext) in [
+            ("kora-design-v2.md", "kora-design-v2-", ".md"),
+            ("pack.tar.gz", "pack-", ".tar.gz"),
+            ("Makefile", "Makefile-", ""),
+            (".bashrc", ".bashrc-", ""),
+        ] {
+            std::fs::write(d.join(src), "synthetic").unwrap();
+            let (c, says) = run(&d, &p(src), "", true);
+            assert_eq!(c, 0, "{says}");
+            let got: Vec<String> = std::fs::read_dir(d.join("files/DV-3"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with(stem) && n.len() == stem.len() + 17 + ext.len())
+                .collect();
+            assert_eq!(got.len(), 1, "{src}: {got:?}");
+            assert!(got[0].ends_with(ext), "{src}: {got:?}");
+            assert!(says.contains(&got[0]), "{says}");
+        }
         // back: the old file is kept
         std::fs::write(d.join("there"), "old").unwrap();
         let (c, says) = run(&d, &p("there"), &p(odd), false);

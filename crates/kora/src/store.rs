@@ -1,0 +1,272 @@
+//! Kora's event store: plain files under `<data>/kora/<ns>/`, apart from the
+//! DISC ledger so device noise never floods the chain. The repository's
+//! other stores are files too (no SQLite in the tree), so this is an
+//! append-only JSON-lines store:
+//!
+//! ```text
+//! events/2026-12-15.jsonl    raw events and heartbeats, one file per UTC day; pruned
+//! batches/2026-12-15.ids     batch ids taken that day (idempotency); pruned
+//! incidents.jsonl            incident snapshots, newest line per id wins; kept
+//! would_haves.jsonl          every would-have with its evidence; kept
+//! marks.jsonl                scorecard marks; kept
+//! state.json                 planner state, heartbeats, tickets, alert times
+//! ```
+//!
+//! Raw events are kept `retention_days` (30 by default); incidents,
+//! would-haves and marks are kept for good. [`Store::prune`] runs on a
+//! schedule and removes whole day files only.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::files;
+use crate::model::{IncidentRecord, Mark, StoredWouldHave};
+
+/// Milliseconds in a day.
+pub const DAY_MS: i64 = 86_400_000;
+
+/// Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm).
+pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// A civil date to days since 1970-01-01.
+pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = i64::from(if m > 2 { m - 3 } else { m + 9 });
+    let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// The UTC date of an instant, `YYYY-MM-DD`.
+pub fn utc_day(ms: i64) -> String {
+    let (y, m, d) = civil_from_days(ms.div_euclid(DAY_MS));
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// `YYYY-MM-DD` to a day number; `None` if it is not one.
+pub fn parse_day(s: &str) -> Option<i64> {
+    let mut it = s.split('-');
+    let y: i64 = it.next()?.parse().ok()?;
+    let m: u32 = it.next()?.parse().ok()?;
+    let d: u32 = it.next()?.parse().ok()?;
+    if it.next().is_some() || s.len() != 10 || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    Some(days_from_civil(y, m, d))
+}
+
+/// One raw line of the day files.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "k", rename_all = "snake_case")]
+pub enum RawLine {
+    /// An event as received.
+    Event {
+        batch: String,
+        at_ms: i64,
+        e: kora_core::Event,
+    },
+    /// A heartbeat as received.
+    Heartbeat {
+        batch: String,
+        at_ms: i64,
+        h: kora_core::Heartbeat,
+    },
+}
+
+/// One namespace's files.
+#[derive(Debug, Clone)]
+pub struct Store {
+    root: PathBuf,
+}
+
+impl Store {
+    /// Open (and make) `root`.
+    pub fn open(root: &Path) -> Result<Store, String> {
+        for d in [
+            root.to_path_buf(),
+            root.join("events"),
+            root.join("batches"),
+        ] {
+            files::ensure_dir(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+        }
+        Ok(Store {
+            root: root.to_path_buf(),
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn err(&self, what: &str, e: std::io::Error) -> String {
+        format!("kora store {what}: {e}")
+    }
+
+    /// Append raw lines to the day file of `at_ms`.
+    pub fn append_raw(&self, at_ms: i64, lines: &[RawLine]) -> Result<(), String> {
+        if lines.is_empty() {
+            return Ok(());
+        }
+        let path = self
+            .root
+            .join("events")
+            .join(format!("{}.jsonl", utc_day(at_ms)));
+        let mut buf = Vec::new();
+        for l in lines {
+            serde_json::to_writer(&mut buf, l).map_err(|e| e.to_string())?;
+            buf.push(b'\n');
+        }
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|e| self.err("events", e))?;
+        f.write_all(&buf).map_err(|e| self.err("events", e))
+    }
+
+    /// Remember a batch id as taken on the day of `at_ms`.
+    pub fn record_batch(&self, at_ms: i64, id: &str) -> Result<(), String> {
+        let path = self
+            .root
+            .join("batches")
+            .join(format!("{}.ids", utc_day(at_ms)));
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|e| self.err("batches", e))?;
+        writeln!(f, "{id}").map_err(|e| self.err("batches", e))
+    }
+
+    /// The batch ids taken on the last `days` UTC days up to `now_ms`.
+    pub fn load_batch_ids(&self, now_ms: i64, days: i64) -> HashSet<String> {
+        let mut out = HashSet::new();
+        let today = now_ms.div_euclid(DAY_MS);
+        for d in (today - days + 1)..=today {
+            let (y, m, dd) = civil_from_days(d);
+            let path = self
+                .root
+                .join("batches")
+                .join(format!("{y:04}-{m:02}-{dd:02}.ids"));
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                out.extend(text.lines().map(str::to_string));
+            }
+        }
+        out
+    }
+
+    /// The raw lines of one UTC day (tests and the lab).
+    pub fn raw_day(&self, day: &str) -> Vec<RawLine> {
+        files::read_lines(&self.root.join("events").join(format!("{day}.jsonl")))
+    }
+
+    pub fn append_incident(&self, r: &IncidentRecord) -> Result<(), String> {
+        files::append_line(&self.root.join("incidents.jsonl"), r)
+            .map_err(|e| self.err("incidents", e))
+    }
+
+    pub fn append_would_have(&self, w: &StoredWouldHave) -> Result<(), String> {
+        files::append_line(&self.root.join("would_haves.jsonl"), w)
+            .map_err(|e| self.err("would_haves", e))
+    }
+
+    pub fn append_mark(&self, m: &Mark) -> Result<(), String> {
+        files::append_line(&self.root.join("marks.jsonl"), m).map_err(|e| self.err("marks", e))
+    }
+
+    /// Every incident, newest snapshot per id, in first-seen order.
+    pub fn load_incidents(&self) -> Vec<IncidentRecord> {
+        let all: Vec<IncidentRecord> = files::read_lines(&self.root.join("incidents.jsonl"));
+        let mut order: Vec<String> = Vec::new();
+        let mut by: std::collections::HashMap<String, IncidentRecord> = Default::default();
+        for r in all {
+            if !by.contains_key(&r.id) {
+                order.push(r.id.clone());
+            }
+            by.insert(r.id.clone(), r);
+        }
+        order.into_iter().filter_map(|id| by.remove(&id)).collect()
+    }
+
+    pub fn load_would_haves(&self) -> Vec<StoredWouldHave> {
+        files::read_lines(&self.root.join("would_haves.jsonl"))
+    }
+
+    pub fn load_marks(&self) -> Vec<Mark> {
+        files::read_lines(&self.root.join("marks.jsonl"))
+    }
+
+    /// Save a state document (`state.json`).
+    pub fn save_state<T: Serialize>(&self, s: &T) -> Result<(), String> {
+        let bytes = serde_json::to_vec(s).map_err(|e| e.to_string())?;
+        files::write_atomic(&self.root.join("state.json"), &bytes).map_err(|e| self.err("state", e))
+    }
+
+    /// Load the state document; `None` when missing or unreadable.
+    pub fn load_state<T: serde::de::DeserializeOwned>(&self) -> Option<T> {
+        let b = files::read_capped(&self.root.join("state.json"), 64 << 20).ok()?;
+        serde_json::from_slice(&b).ok()
+    }
+
+    /// Remove raw day files (events and batch ids) older than
+    /// `retention_days` before `now_ms`. Returns how many files went.
+    pub fn prune(&self, now_ms: i64, retention_days: u32) -> usize {
+        let keep_from = now_ms.div_euclid(DAY_MS) - i64::from(retention_days);
+        let mut removed = 0;
+        for sub in ["events", "batches"] {
+            let Ok(rd) = std::fs::read_dir(self.root.join(sub)) else {
+                continue;
+            };
+            for ent in rd.flatten() {
+                let name = ent.file_name().to_string_lossy().to_string();
+                let Some(stem) = name.split('.').next() else {
+                    continue;
+                };
+                if parse_day(stem).is_some_and(|d| d < keep_from)
+                    && std::fs::remove_file(ent.path()).is_ok()
+                {
+                    removed += 1;
+                }
+            }
+        }
+        removed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn days_round_trip() {
+        for d in [-1000, 0, 1, 20_000, 20_437] {
+            let (y, m, dd) = civil_from_days(d);
+            assert_eq!(days_from_civil(y, m, dd), d);
+            assert_eq!(parse_day(&format!("{y:04}-{m:02}-{dd:02}")), Some(d));
+        }
+        assert_eq!(utc_day(0), "1970-01-01");
+        assert_eq!(parse_day("2026-13-01"), None);
+        assert_eq!(parse_day("x"), None);
+    }
+}

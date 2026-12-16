@@ -1,0 +1,207 @@
+//! Kora's Portal routes (FT-793): device health, incidents, "What Kora
+//! would have done", and the warn-mode scorecard.
+//!
+//! * `GET /api/v1/kora/health`: each Tentacle's state and the keys waiting.
+//! * `GET /api/v1/kora/incidents?open=1&ns=real&limit=50`
+//! * `GET /api/v1/kora/would-haves?ns=real&device=DV-13&day=2026-12-15&playbook=oom_kill&unscored=1&limit=100`
+//! * `GET /api/v1/kora/scorecard?ns=real&days=14` (`ns=lab`: the Proving
+//!   Ground results)
+//! * `POST /api/v1/kora/score` with `{"ns","target","verdict","note"}`:
+//!   mark a would-have `agreed`, `wrong` or `noise`, or an incident or
+//!   would-have `missed`.
+//!
+//! Same gate as every other `/api/v1` route (a signed-in person; an agent
+//! token is refused), `no-store`, parameters checked by shape before the
+//! source sees them. Everything Kora shows came from device logs: outside
+//! data, labelled so by the source. Without a source every route is 501
+//! after the gate. This crate has no Kora: the daemon supplies a
+//! [`KoraSource`].
+
+use crate::routes::{ApiState, admit, reply};
+use axum::extract::{Request, State};
+use axum::response::Response;
+use http::{Method, StatusCode};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+/// The largest score body.
+const MAX_BODY: usize = 4096;
+
+/// Where Kora's views come from. Blocking: the source takes a lock.
+pub trait KoraSource: Send + Sync + 'static {
+    /// One read view (`health`, `incidents`, `would-haves`, `scorecard`)
+    /// with its checked parameters. `None` when there is no such view.
+    fn view(&self, what: &str, params: &BTreeMap<String, String>) -> Option<Value>;
+    /// Record one mark; `by` names who marked it. An error is a short
+    /// reason for a 400.
+    fn score(
+        &self,
+        ns: &str,
+        target: &str,
+        verdict: &str,
+        note: &str,
+        by: &str,
+    ) -> Result<Value, String>;
+}
+
+const VIEWS: [&str; 4] = ["health", "incidents", "would-haves", "scorecard"];
+const PARAMS: [&str; 8] = [
+    "ns", "open", "limit", "device", "day", "playbook", "unscored", "days",
+];
+
+/// A parameter value: short, and letters, digits, `-`, `_`, `.`, `/` only.
+fn value_ok(v: &str) -> bool {
+    (1..=64).contains(&v.len())
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'))
+}
+
+/// The query string as checked parameters, or why not.
+pub(crate) fn params(q: Option<&str>) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    for pair in q.unwrap_or("").split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, "1"));
+        if !PARAMS.contains(&k) {
+            return Err(format!("unknown parameter {k:.20}"));
+        }
+        if !value_ok(v) {
+            return Err(format!("bad value for {k}"));
+        }
+        if out.insert(k.to_string(), v.to_string()).is_some() {
+            return Err(format!("{k} given twice"));
+        }
+    }
+    if let Some(ns) = out.get("ns")
+        && ns != "real"
+        && ns != "lab"
+    {
+        return Err("ns is real or lab".into());
+    }
+    for k in ["limit", "days"] {
+        if let Some(v) = out.get(k)
+            && v.parse::<u32>().is_err()
+        {
+            return Err(format!("{k} is a number"));
+        }
+    }
+    Ok(out)
+}
+
+fn not_impl() -> Response {
+    reply(
+        StatusCode::NOT_IMPLEMENTED,
+        json!({"error": "not_implemented"}),
+    )
+}
+
+fn internal() -> Response {
+    reply(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        json!({"error": "internal"}),
+    )
+}
+
+/// `GET /api/v1/kora/{view}`.
+pub(crate) async fn view(State(s): State<ApiState>, req: Request) -> Response {
+    if req.method() != Method::GET {
+        return crate::routes::gated_unknown(State(s), req).await;
+    }
+    let access = match admit(&s, req.headers()).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let what = req
+        .uri()
+        .path()
+        .strip_prefix("/api/v1/kora/")
+        .unwrap_or("")
+        .to_string();
+    let r = match (s.kora.clone(), params(req.uri().query())) {
+        (None, _) => not_impl(),
+        (_, Err(e)) => reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "bad_query", "message": e}),
+        ),
+        (Some(_), Ok(_)) if !VIEWS.contains(&what.as_str()) => {
+            reply(StatusCode::NOT_FOUND, json!({"error": "not_found"}))
+        }
+        (Some(src), Ok(p)) => tokio::task::spawn_blocking(move || match src.view(&what, &p) {
+            Some(v) => reply(StatusCode::OK, v),
+            None => reply(StatusCode::NOT_FOUND, json!({"error": "not_found"})),
+        })
+        .await
+        .unwrap_or_else(|_| internal()),
+    };
+    crate::gate::with_cookie(r, &access)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScoreBody {
+    #[serde(default)]
+    ns: Option<String>,
+    target: String,
+    verdict: String,
+    #[serde(default)]
+    note: String,
+}
+
+/// `POST /api/v1/kora/score`.
+pub(crate) async fn score(State(s): State<ApiState>, req: Request) -> Response {
+    if req.method() != Method::POST {
+        return crate::routes::gated_unknown(State(s), req).await;
+    }
+    // the page rules (origin check) ran in the guard layer; the gate is
+    // next, before any of the body is read
+    let access = match admit(&s, req.headers()).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let Some(src) = s.kora.clone() else {
+        return crate::gate::with_cookie(not_impl(), &access);
+    };
+    let body = match axum::body::to_bytes(req.into_body(), MAX_BODY).await {
+        Ok(b) => b,
+        Err(_) => {
+            return crate::gate::with_cookie(
+                reply(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    json!({"error": "too_large", "max_bytes": MAX_BODY}),
+                ),
+                &access,
+            );
+        }
+    };
+    let bad = |m: String| {
+        reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "bad_request", "message": m}),
+        )
+    };
+    let r = match serde_json::from_slice::<ScoreBody>(&body) {
+        Err(e) => bad(format!("not a score: {e}")),
+        Ok(b) => {
+            let ns = b.ns.unwrap_or_else(|| "real".into());
+            if ns != "real" && ns != "lab" {
+                bad("ns is real or lab".into())
+            } else if !value_ok(&b.target) {
+                bad("target is a would-have or incident id".into())
+            } else {
+                // the writer comes from the session alone: a signed-in
+                // Portal person (the body cannot name one)
+                tokio::task::spawn_blocking(move || {
+                    match src.score(&ns, &b.target, &b.verdict, &b.note, "flynn (portal)") {
+                        Ok(v) => reply(StatusCode::OK, v),
+                        Err(e) => reply(
+                            StatusCode::BAD_REQUEST,
+                            json!({"error": "refused", "message": e}),
+                        ),
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| internal())
+            }
+        }
+    };
+    crate::gate::with_cookie(r, &access)
+}

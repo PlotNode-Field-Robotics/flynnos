@@ -1,0 +1,44 @@
+[package]
+name = "kora"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Kora on ARCADE (FT-793): Tentacle enrolment, signed batch ingest, the event store (apart from the ledger, pruned), incidents across devices, the central warn-mode planner, silence alerts, ticket and phone outputs, the Portal and brief views, the warn-mode scorecard, the Proving Ground lab pull and the (unused) signed order path. Warn mode only: nothing here runs a fix."
+license.workspace = true
+
+[features]
+# The HTTPS client for the Proving Ground pull (api.github.com and the
+# artifact download it redirects to). Off by default so the logic and its
+# tests build without a TLS stack; flynnosd turns it on.
+net = ["dep:ureq", "dep:rustls"]
+
+[dependencies]
+# The shared brain library: wire types, scrubber, Drain, detectors,
+# playbooks, planner, incident grouper. A workspace crate.
+kora-core = { path = "../kora-core" }
+# Derive (de)serialisation for the batch envelope, the store's lines, the
+# enrolment file and the lab bundle files. Already in the tree.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The `[kora]` config table and dependency map files are TOML. Parse only.
+# Already in the tree.
+toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
+# Ed25519: verifying a Tentacle's batch signature, and Kora's own order key
+# (generated on first run with ring's system random source). ring is already
+# in the tree (flynnos-webauthn, flynnos-sextant, rustls); it has C and
+# assembly inside, allowed with this written reason (F-051.4).
+ring = "0.17"
+# Raw deflate for the Proving Ground artifact zips (GitHub serves artifacts as
+# zip files). The pure-Rust backend, as in flynnos-blobs and flynnos-preview;
+# already in the tree. The zip container itself is read by src/lab/zip.rs.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# O_NOFOLLOW and O_NONBLOCK (the values differ by platform and architecture)
+# when a token file or a dependency map is opened: a link is never followed
+# and a FIFO never blocks. Constants only, no unsafe calls. Already in the tree.
+libc = "0.2"
+# HTTPS to api.github.com for the lab pull, as in flynnos-periscope and
+# eero-reader: ureq with rustls on the ring provider and webpki roots, no
+# openssl and no aws-lc. Both already in the tree. `net` feature only.
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }

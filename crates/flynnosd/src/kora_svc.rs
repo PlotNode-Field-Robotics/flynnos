@@ -1,0 +1,341 @@
+//! Kora on ARCADE (FT-793), daemon side: thin wiring around the `kora`
+//! crate, which holds all the logic.
+//!
+//! * [`open`]: Kora's state under `<data>/kora/`, when `[kora] enabled`.
+//! * [`start`]: the ingest listener (loopback; Caddy proxies
+//!   `/kora/v1/ingest` to it), the tick (silence checks, incidents closing,
+//!   tickets, pruning) and the Proving Ground lab pull.
+//! * [`Directory`]: device records from the ledger (only a `ready` device
+//!   may enrol a Tentacle).
+//! * [`Tickets`]: one bug ticket per incident fingerprint, written through
+//!   TRON as the `kora` connector.
+//! * [`PortalKora`]: the Portal's `/api/v1/kora/*` routes.
+//!
+//! Warn mode only: nothing here acts on a device.
+
+use crate::daemon::Runtime;
+use crate::logging;
+use disc_store_file::FileStore;
+use flynnos_items::ids::display;
+use flynnos_platform::HomeZone;
+use flynnos_tron::interim::{ApplyErr, Done};
+use flynnos_tron::{Principal, Tron};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+/// The connector name Kora writes tickets as.
+pub const AGENT: &str = "kora";
+/// How often the tick runs.
+pub const TICK: Duration = Duration::from_secs(30);
+
+fn now_ms() -> i64 {
+    crate::up::now_ms()
+}
+
+/// Device records, read from the ledger.
+pub struct Directory {
+    tron: Arc<Tron<FileStore>>,
+}
+
+impl kora::DeviceDirectory for Directory {
+    fn device(&self, id: &str) -> Option<kora::DeviceInfo> {
+        self.tron.reader().read(|v, _| {
+            v.items
+                .values()
+                .find(|it| {
+                    it.kind == flynnos_records::kinds::DEVICE
+                        && !it.voided
+                        && it.closed.is_none()
+                        && display(it.id) == id
+                })
+                .map(|it| {
+                    let f = |k: &str| it.fields.get(k).and_then(Value::as_str).unwrap_or("");
+                    kora::DeviceInfo {
+                        id: id.to_string(),
+                        name: f("name").to_string(),
+                        ready: f("state") == "ready",
+                    }
+                })
+        })
+    }
+}
+
+/// Tickets through TRON as the `kora` connector: one per incident
+/// fingerprint; a closed one is followed by a new one.
+pub struct Tickets {
+    tron: Arc<Tron<FileStore>>,
+    who: Principal,
+    keys: AtomicU64,
+    tag: String,
+}
+
+impl Tickets {
+    pub fn new(tron: Arc<Tron<FileStore>>) -> Tickets {
+        let tag = format!("kora-{}", now_ms());
+        Tickets {
+            who: Principal::connector(AGENT, &tag),
+            tron,
+            keys: AtomicU64::new(0),
+            tag,
+        }
+    }
+
+    fn run(&self, ops: Value) -> Result<flynnos_items::store::Committed, String> {
+        let n = self.keys.fetch_add(1, Ordering::SeqCst);
+        let key = format!("{}-{n}", self.tag);
+        match self.tron.apply_inline(&self.who, &ops, &key) {
+            Ok(Done::Applied(a)) => Ok(a.committed),
+            Ok(_) => Err("the ledger took it for a repeat".into()),
+            Err(ApplyErr::Refused(r)) => Err(format!("refused: {:?}", r.problems)
+                .chars()
+                .take(300)
+                .collect()),
+            Err(ApplyErr::Failed { failure, .. }) => {
+                Err(format!("{}: {}", failure.code, failure.message))
+            }
+            Err(e) => Err(format!("{e:?}").chars().take(300).collect()),
+        }
+    }
+
+    /// The open ticket `id`'s version, `None` when closed or gone.
+    fn open_version(&self, id: &str) -> Option<u32> {
+        self.tron.reader().read(|v, _| {
+            v.items
+                .values()
+                .find(|it| display(it.id) == id && !it.voided && it.closed.is_none())
+                .map(|it| it.version)
+        })
+    }
+}
+
+impl kora::TicketSink for Tickets {
+    fn upsert(&self, existing: Option<&str>, job: &kora::TicketJob) -> Result<String, String> {
+        if let Some(id) = existing
+            && let Some(ver) = self.open_version(id)
+        {
+            self.run(json!([{
+                "op": "update", "id": id,
+                "expected_version": format!("v:{ver}"),
+                "set": {"subject": job.subject, "body": job.body},
+            }]))?;
+            return Ok(id.to_string());
+        }
+        let c = self.run(json!([{
+            "op": "create", "kind": "bug",
+            "fields": {
+                "subject": job.subject,
+                "body": job.body,
+                "priority": job.priority,
+                "tags": ["kora"],
+            },
+        }]))?;
+        c.created
+            .iter()
+            .find(|(_, k)| k == "bug")
+            .map(|(id, _)| display(*id))
+            .ok_or_else(|| "the new ticket has no id".to_string())
+    }
+}
+
+/// Open Kora when `[kora] enabled = true`. `None` (with the reason logged)
+/// otherwise; the service runs on without it.
+pub fn open(
+    cfg: &kora::KoraConfig,
+    zone: &HomeZone,
+    data: &Path,
+    tron: &Arc<Tron<FileStore>>,
+) -> Option<Arc<kora::Kora>> {
+    if !cfg.enabled {
+        return None;
+    }
+    let zone = zone.clone();
+    let day: kora::DayFn = Arc::new(move |ms| zone.date(ms));
+    let log: kora::Log = Arc::new(|l, m| match l {
+        kora::Level::Info => logging::info(m, &[]),
+        kora::Level::Warn => logging::warn(m, &[]),
+        kora::Level::Error => logging::error(m, &[]),
+    });
+    let dir = Arc::new(Directory {
+        tron: Arc::clone(tron),
+    });
+    match kora::Kora::open(cfg.clone(), &data.join("kora"), dir, day, log, now_ms()) {
+        Ok(k) => {
+            logging::info(
+                "kora up (warn mode)",
+                &[
+                    ("kora_key", &k.public_key()),
+                    ("listen", &cfg.listen.to_string()),
+                ],
+            );
+            Some(Arc::new(k))
+        }
+        Err(e) => {
+            logging::error("kora off", &[("error", &e)]);
+            None
+        }
+    }
+}
+
+/// The ingest listener, the tick and the lab pull.
+pub fn start(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
+    let Some(k) = rt.kora.clone() else {
+        return Ok(Vec::new());
+    };
+    let cfg = &rt.config.kora;
+    let mut handles = Vec::new();
+    if !cfg.listen.ip().is_loopback() {
+        return Err("kora.listen must be a loopback address".into());
+    }
+    let listener = std::net::TcpListener::bind(cfg.listen)
+        .map_err(|e| format!("cannot listen on {}: {e}", cfg.listen))?;
+    {
+        let (k, stop) = (Arc::clone(&k), rt.shutdown.clone());
+        handles.push(
+            std::thread::Builder::new()
+                .name("kora-ingest".into())
+                .spawn(move || kora::http::serve(listener, k, |d| stop.sleep(d)))
+                .map_err(|e| format!("cannot start the kora listener: {e}"))?,
+        );
+    }
+    {
+        let (k, stop) = (Arc::clone(&k), rt.shutdown.clone());
+        let sink = Tickets::new(Arc::clone(&rt.tron));
+        let tickets = cfg.tickets;
+        handles.push(
+            std::thread::Builder::new()
+                .name("kora-tick".into())
+                .spawn(move || {
+                    while !stop.sleep(TICK) {
+                        let s: Option<&dyn kora::TicketSink> =
+                            if tickets { Some(&sink) } else { None };
+                        k.tick(now_ms(), s);
+                    }
+                })
+                .map_err(|e| format!("cannot start the kora tick: {e}"))?,
+        );
+    }
+    if let (Some(_), Some(token)) = (cfg.lab_repo.clone(), cfg.lab_token_file.clone()) {
+        let (k, stop) = (Arc::clone(&k), rt.shutdown.clone());
+        let every = Duration::from_secs(u64::from(cfg.lab_every_min) * 60);
+        handles.push(
+            std::thread::Builder::new()
+                .name("kora-lab".into())
+                .spawn(move || {
+                    // a first pull a minute after start, then on the schedule
+                    let mut wait = Duration::from_secs(60);
+                    while !stop.sleep(wait) {
+                        wait = every;
+                        let pulled = kora::lab::github::GitHub::new(&token)
+                            .and_then(|mut gh| k.lab_pull(&mut gh, now_ms()));
+                        match pulled {
+                            Ok(n) => logging::info("kora lab pull", &[("scored", &n.to_string())]),
+                            Err(e) => logging::warn("kora lab pull failed", &[("error", &e)]),
+                        }
+                    }
+                })
+                .map_err(|e| format!("cannot start the kora lab pull: {e}"))?,
+        );
+    }
+    Ok(handles)
+}
+
+/// The Portal's view of Kora.
+pub struct PortalKora(pub Arc<kora::Kora>);
+
+fn num(p: &BTreeMap<String, String>, k: &str, default: usize, max: usize) -> usize {
+    p.get(k)
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(default)
+        .min(max)
+}
+
+impl flynnos_portal_api::KoraSource for PortalKora {
+    fn view(&self, what: &str, p: &BTreeMap<String, String>) -> Option<Value> {
+        let ns = p.get("ns").map_or(kora::model::REAL, String::as_str);
+        let now = now_ms();
+        Some(match what {
+            "health" => self.0.health_view(now),
+            "incidents" => self.0.incidents_view(
+                p.contains_key("open") && p["open"] != "0",
+                ns,
+                num(p, "limit", 50, kora::views::MAX_ROWS),
+                now,
+            ),
+            "would-haves" => self.0.would_haves_view(&kora::views::WouldHaveQuery {
+                ns: Some(ns.to_string()),
+                device: p.get("device").cloned(),
+                day: p.get("day").cloned(),
+                playbook: p.get("playbook").cloned(),
+                unscored: p.get("unscored").is_some_and(|v| v != "0"),
+                limit: Some(num(p, "limit", 100, kora::views::MAX_ROWS)),
+            }),
+            "scorecard" => self.0.scorecard(ns, num(p, "days", 14, 90)),
+            _ => return None,
+        })
+    }
+
+    fn score(
+        &self,
+        ns: &str,
+        target: &str,
+        verdict: &str,
+        note: &str,
+        by: &str,
+    ) -> Result<Value, String> {
+        let v = kora::model::Verdict::parse(verdict)
+            .ok_or("verdict is agreed, missed, wrong or noise")?;
+        let m = self.0.mark(ns, target, v, note, by, now_ms())?;
+        serde_json::to_value(m).map_err(|e| e.to_string())
+    }
+}
+
+/// The owner socket's `kora` request: `keys`, `accept`, `refuse`, `revoke`.
+pub fn owner(k: Option<&kora::Kora>, want: &Value) -> Result<Value, Value> {
+    let refuse = |code: &str, m: String| json!({"ok": false, "code": code, "message": m});
+    let Some(k) = k else {
+        return Err(refuse(
+            "unavailable",
+            "Kora is off: set [kora] enabled = true and restart".into(),
+        ));
+    };
+    let s = |f: &str| want.get(f).and_then(Value::as_str).unwrap_or("");
+    let now = now_ms();
+    let done = match s("do") {
+        "keys" => None,
+        "accept" => Some(k.accept(s("device"), s("fingerprint"), now)),
+        "refuse" => Some(k.refuse(s("device"), s("fingerprint"), now)),
+        "revoke" => Some(k.revoke(s("device"), now)),
+        _ => return Err(refuse("invalid_argument", "unknown kora request".into())),
+    };
+    let said = match done {
+        None => String::new(),
+        Some(Ok(m)) => m,
+        Some(Err(e)) => return Err(refuse("refused", e)),
+    };
+    let rows: Vec<Value> = k
+        .enrolments()
+        .iter()
+        .map(|e| {
+            json!({"device": e.device, "fingerprint": e.fingerprint, "state": e.state.as_str(),
+                   "attempts": e.attempts, "last_seen_ms": e.last_seen_ms})
+        })
+        .collect();
+    Ok(json!({"ok": true, "message": said, "keys": rows, "kora_key": k.public_key()}))
+}
+
+/// `brief`'s settings with Kora's short block added, when Kora runs.
+pub fn brief_cfg(
+    mut cfg: flynnos_mcp::brief::BriefCfg,
+    k: Option<&Arc<kora::Kora>>,
+) -> flynnos_mcp::brief::BriefCfg {
+    if let Some(k) = k {
+        let k = Arc::clone(k);
+        cfg.kora = Some(Arc::new(move |now| k.brief_block(now)));
+    }
+    cfg
+}

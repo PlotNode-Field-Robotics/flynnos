@@ -498,6 +498,21 @@ verify_on_start = true     # replay the whole hash chain at start
 # token_file = \"/etc/flynnos/ha-registry-token\"
 # places = true
 # every_min = 360
+
+# Kora (FT-793): Tentacles post signed batches to /kora/v1/ingest (Caddy
+# proxies that one path here); a new Tentacle key waits until
+# `sudo flynnosd owner kora accept <device> <fingerprint>`. Warn mode only:
+# Kora records what it would have done and never acts. The lab pull scores
+# Proving Ground bundles; only the token file's path is written here.
+# [kora]
+# enabled = false
+# listen = \"127.0.0.1:7841\"
+# retention_days = 30
+# heartbeat_misses = 3
+# alert_cooldown_min = 120
+# maps_dir = \"/etc/flynnos/kora-maps\"
+# lab_repo = \"owner/kora-proving-ground\"
+# lab_token_file = \"/etc/flynnos/secrets/kora-lab-token\"
 ";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -536,6 +551,8 @@ pub struct Config {
     /// `[ha_registry]`: Home Assistant's device, area and floor registries
     /// read for asset suggestions and the places import. Off by default.
     pub ha_registry: flynnos_ha_read::HaRegistry,
+    /// `[kora]`: Kora, the device-watch brain (FT-793). Off by default.
+    pub kora: kora::KoraConfig,
     /// `[sextant]`: orientation (docs/design: sessions, gate, signed card).
     pub sextant: Sextant,
     /// `[records]`: checkpoints, rule scopes, who may update imports.
@@ -589,6 +606,7 @@ impl Default for Config {
             ha_read: flynnos_ha_read::HaRead::default(),
             notify: flynnos_notify::Config::default(),
             ha_registry: flynnos_ha_read::HaRegistry::default(),
+            kora: kora::KoraConfig::default(),
             sextant: Sextant::default(),
             records: Records::default(),
             custody: Custody::default(),
@@ -1312,6 +1330,13 @@ impl Config {
                         E::Invalid { key, want } => ConfigError::Invalid { key, want },
                     })?;
         }
+        if root.contains_key("kora") {
+            use kora::config::ConfigError as E;
+            c.kora = kora::config::parse(section(&mut root, "kora")?).map_err(|e| match e {
+                E::Unknown(k) => ConfigError::Unknown(k),
+                E::Invalid { key, want } => ConfigError::Invalid { key, want },
+            })?;
+        }
         c.sextant = sextant(section(&mut root, "sextant")?)?;
         c.records = records(section(&mut root, "records")?)?;
         c.custody = custody(section(&mut root, "custody")?)?;
@@ -1775,6 +1800,25 @@ mod tests {
     #[test]
     fn notify_keys_are_listed_for_gem() {
         for (k, help) in flynnos_notify::config::KEYS {
+            assert!(
+                KEYS.iter().any(|(kk, h)| kk == k && h == help),
+                "{k} is not in gem.rs KEYS with the same text"
+            );
+        }
+    }
+
+    #[test]
+    fn kora_is_off_by_default_and_keys_are_listed_for_gem() {
+        assert!(!Config::parse("").unwrap().kora.enabled);
+        let c = Config::parse("[kora]\nenabled = true\nretention_days = 14\n").unwrap();
+        assert!(c.kora.enabled);
+        assert_eq!(c.kora.retention_days, 14);
+        assert_eq!(
+            Config::parse("[kora]\nnope = 1"),
+            Err(ConfigError::Unknown("kora.nope".into()))
+        );
+        assert!(Config::parse("[kora]\nlisten = \"0.0.0.0:7841\"").is_err());
+        for (k, help) in kora::config::KEYS {
             assert!(
                 KEYS.iter().any(|(kk, h)| kk == k && h == help),
                 "{k} is not in gem.rs KEYS with the same text"

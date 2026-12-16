@@ -125,6 +125,23 @@ sudo flynnosd owner approval-device 0a0b0c0d0e0f
 sudo flynnosd owner approval-device clear
 ```
 
+### flynnosd owner kora
+<!-- gem: cli/flynnosd owner kora | c4eff2fba809cc1f -->
+
+Use: `flynnosd owner kora [keys | accept DEVICE FP | refuse DEVICE FP | revoke DEVICE]`
+
+Looks after the keys of Kora's Tentacles. A Tentacle that sends its first report is listed as waiting, with its device and the short fingerprint of its key. Nothing it sends is used until you accept it here.
+
+Changes: with no argument or `keys`, nothing, it only lists the keys and Kora's own key. `accept` enrols the waiting key for that device (a key accepted before for the device is replaced); `refuse` turns a waiting key away; `revoke` stops the device's enrolled key. Only a ready device record can have a key accepted.
+
+Compare the fingerprint with the one the Tentacle prints on its device before you accept. The first 8 characters are enough to name it, but they must match only one waiting key. When Kora is off the command says so.
+
+```
+sudo flynnosd owner kora
+sudo flynnosd owner kora accept DV-13 0a1b2c3d
+sudo flynnosd owner kora revoke DV-13
+```
+
 ## Options
 
 ### flynnosd --recovery

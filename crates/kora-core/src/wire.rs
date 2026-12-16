@@ -639,7 +639,11 @@ impl Order {
     /// The canonical bytes a signature covers: [`ORDER_DOMAIN`] followed by
     /// the compact JSON of every field except the signature, in declaration
     /// order. Deterministic: the same order always gives the same bytes.
-    pub fn signed_payload(&self) -> Vec<u8> {
+    ///
+    /// Errors only if the body cannot be serialised (it never should); a
+    /// signer or verifier must treat an error as "do not sign / reject",
+    /// never as an empty payload.
+    pub fn signed_payload(&self) -> Result<Vec<u8>, Error> {
         let body = OrderBody {
             v: self.v,
             id: &self.id,
@@ -652,10 +656,15 @@ impl Order {
             actions: &self.actions,
             nonce: &self.nonce,
         };
+        let json = serde_json::to_vec(&body).map_err(|e| {
+            Error::new(
+                format!("order {}", trunc(&self.id, 40)),
+                format!("cannot serialise the signed payload: {e}"),
+            )
+        })?;
         let mut out = ORDER_DOMAIN.to_vec();
-        // Serialising a struct of strings, numbers and a unit enum cannot fail.
-        out.extend(serde_json::to_vec(&body).unwrap_or_default());
-        out
+        out.extend(json);
+        Ok(out)
     }
 
     /// The device-side shape check, before the signature check: known
@@ -722,10 +731,16 @@ mod hex_bytes {
         if s.len() % 2 != 0 || s.len() > 8192 {
             return Err(serde::de::Error::custom("bad signature hex length"));
         }
-        (0..s.len())
-            .step_by(2)
-            .map(|i| {
-                s.get(i..i + 2)
+        // Only ASCII hex digit pairs: `u8::from_str_radix` alone would also
+        // take a sign such as "+f".
+        if !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(serde::de::Error::custom("bad signature hex"));
+        }
+        s.as_bytes()
+            .chunks(2)
+            .map(|pair| {
+                std::str::from_utf8(pair)
+                    .ok()
                     .and_then(|h| u8::from_str_radix(h, 16).ok())
                     .ok_or_else(|| serde::de::Error::custom("bad signature hex"))
             })

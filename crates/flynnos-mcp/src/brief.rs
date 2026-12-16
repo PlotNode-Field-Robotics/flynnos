@@ -91,6 +91,9 @@ pub const RULE_SHORT_CHARS: usize = 60;
 /// FT-800: the items a changes digest names.
 pub const DIGEST_TOP: usize = 10;
 
+/// Where `brief`'s `kora` block comes from: the daemon's Kora, given now (ms).
+pub type KoraBlock = Arc<dyn Fn(i64) -> Value + Send + Sync>;
+
 /// What the owner's configuration gives `brief` (the `[sextant]` section and
 /// the card key). The defaults make an absent section behave as specified.
 #[derive(Clone)]
@@ -138,6 +141,9 @@ pub struct BriefCfg {
     /// The Portal origin the MCP Apps cockpit links to
     /// (`[sextant].portal_origin`, FT-477). `None`: no links.
     pub portal_origin: Option<String>,
+    /// Kora's short block (FT-793): open incidents, quiet devices, today's
+    /// would-haves, given the time now (ms). `None`: no `kora` block.
+    pub kora: Option<KoraBlock>,
     /// Session handle to the model hash last sent to it (memory only: after a
     /// restart the model is simply sent again).
     model_sent: Arc<Mutex<HashMap<String, String>>>,
@@ -166,6 +172,7 @@ impl Default for BriefCfg {
             keys: crate::keyid::KeyTable::default(),
             periscope_state: None,
             portal_origin: None,
+            kora: None,
             model_sent: Arc::default(),
             rules_sent: Arc::default(),
         }
@@ -939,6 +946,10 @@ where
             .and_then(|p| github_block(p, prior_brief_ms.unwrap_or(0), g.now))
         {
             o.push("github", gh);
+        }
+        // Kora (FT-793): open incidents, quiet devices, today's would-haves
+        if let Some(k) = &cfg.kora {
+            o.push("kora", k(g.now));
         }
         o.push("projects", json!(g.projects));
         o.push("projects_total", json!(g.projects_total));

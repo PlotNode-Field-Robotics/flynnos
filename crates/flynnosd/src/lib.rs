@@ -29,6 +29,7 @@ pub mod ha_meters;
 pub mod ha_read;
 pub mod ha_registry;
 pub mod health;
+pub mod kora_svc;
 pub mod logging;
 pub mod owner;
 pub mod portal;
