@@ -111,7 +111,18 @@ impl DeviceKey {
         let mut f = o
             .open(&tmp)
             .map_err(|e| format!("device key {}: {}", path.display(), e.kind()))?;
-        let written = f.write_all(doc.as_ref()).and_then(|()| f.sync_all());
+        // The mode given to open() is cut by the umask; set it on the open
+        // file (fchmod) so a strict umask can't leave an unreadable key.
+        #[cfg(unix)]
+        let written = {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))
+        };
+        #[cfg(not(unix))]
+        let written = Ok(());
+        let written = written
+            .and_then(|()| f.write_all(doc.as_ref()))
+            .and_then(|()| f.sync_all());
         drop(f);
         let linked = written.and_then(|()| std::fs::hard_link(&tmp, path));
         let _ = std::fs::remove_file(&tmp);

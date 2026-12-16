@@ -1370,3 +1370,87 @@ fn children_do_not_inherit_the_notify_socket() {
     }
     assert!(envs.contains(&("KEEP".to_string(), Some("1".to_string()))));
 }
+
+// ---------- FT-826: PiKVM install and the keygen follow-ups ----------
+
+#[test]
+fn keygen_refuses_a_relative_out_path() {
+    let dir = tmp("keygen-relative");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_tentacle"))
+        .args(["keygen", "--out", "device.key"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("absolute path"));
+    assert!(
+        std::fs::read_dir(&dir).unwrap().next().is_none(),
+        "nothing was written"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn keygen_writes_0600_even_under_a_strict_umask() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tmp("keygen-umask");
+    let key = dir.join("device.key");
+    // umask 0777 would make the file 0000 if the mode came only from open().
+    let out = std::process::Command::new("sh")
+        .arg("-c")
+        .arg("umask 0777 && exec \"$0\" keygen --out \"$1\"")
+        .arg(env!("CARGO_BIN_EXE_tentacle"))
+        .arg(&key)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let mode = std::fs::metadata(&key).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o600);
+    DeviceKey::load_file(&key).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn dist(rel: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("dist")
+        .join(rel)
+}
+
+#[test]
+fn pikvm_example_config_parses_with_a_fixed_key_on_tmpfs() {
+    let c = Config::load(&dist("pikvm/tentacle.pikvm.toml")).unwrap();
+    assert_eq!(c.key_file, Some(PathBuf::from("/etc/tentacle/device.key")));
+    assert_eq!(c.state_dir, PathBuf::from("/run/tentacle"));
+    assert_eq!(c.spool.max_bytes, 4 * 1024 * 1024);
+    assert_eq!(c.act, Act::Disabled);
+    assert!(!c.collectors.smart.enabled && !c.collectors.docker.enabled);
+    let dropin = std::fs::read_to_string(dist("pikvm/tentacle.service.d/pikvm.conf")).unwrap();
+    for line in [
+        "StateDirectory=",
+        "RuntimeDirectory=tentacle",
+        "MemoryMax=48M",
+    ] {
+        assert!(dropin.lines().any(|l| l == line), "drop-in lacks {line}");
+    }
+}
+
+#[test]
+fn install_script_pins_this_crate_version() {
+    let s = std::fs::read_to_string(dist("install.sh")).unwrap();
+    let pinned: Vec<&str> = s
+        .lines()
+        .filter_map(|l| l.strip_prefix("VERSION="))
+        .collect();
+    assert_eq!(pinned, vec![env!("CARGO_PKG_VERSION")]);
+    // The checks the README requires stay in the script.
+    for need in [
+        "gh attestation verify",
+        "--signer-workflow",
+        "sha256sum -c --strict one.sum",
+        "trap ro_at_exit EXIT",
+        "keygen --out",
+    ] {
+        assert!(s.contains(need), "install.sh lacks {need}");
+    }
+}

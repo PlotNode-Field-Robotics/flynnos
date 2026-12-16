@@ -91,6 +91,10 @@ fn main() {
             fail(&format!("keygen takes only --out PATH\n{USAGE}"), 2);
         }
         let path = out.unwrap_or_else(|| fail("keygen needs --out PATH", 2));
+        // The same rule as the config's key_file: an absolute path only.
+        if !path.is_absolute() {
+            fail("keygen --out needs an absolute path", 2);
+        }
         let k = DeviceKey::create_new(&path).unwrap_or_else(|e| fail(&e, 1));
         println!("{}", k.public_hex());
         println!("fingerprint {}", k.fingerprint());
