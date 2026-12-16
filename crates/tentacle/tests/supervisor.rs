@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use kora_core::{Event, Severity, Source};
 use tentacle::collectors::Poll;
 use tentacle::collectors::supervisor::{
-    Endpoint, Http, POLL_DEADLINE, SUPERVISOR_URL, Snapshot, Supervisor, Transport, iso_ms,
-    parse_into,
+    Endpoint, Http, MIN_POLL_DEADLINE, POLL_DEADLINE, SUPERVISOR_URL, Snapshot, Supervisor,
+    Transport, iso_ms, parse_into,
 };
 use tentacle::config::Config;
 use tentacle::out::{Jsonl, Line};
@@ -722,6 +722,44 @@ fn the_poll_deadline_is_the_interval_when_shorter() {
     assert_eq!(mk(300).deadline(), POLL_DEADLINE);
     assert_eq!(mk(5).deadline(), Duration::from_secs(5));
     assert!(POLL_DEADLINE <= Duration::from_secs(60));
+    // An interval of 0 still gets a real deadline, so a poll is not all
+    // "skipped" (the config refuses 0 too; this covers any other caller).
+    assert_eq!(mk(0).deadline(), MIN_POLL_DEADLINE);
+    assert!(MIN_POLL_DEADLINE >= Duration::from_secs(1));
+}
+
+#[test]
+fn a_zero_interval_still_gets_a_real_deadline() {
+    let fake = Fake::start();
+    let s = Supervisor::new(
+        Duration::ZERO,
+        "TENTACLE_TEST_NEVER_SET_TOKEN".into(),
+        7,
+        Box::new(Http::loopback(fake.port)),
+    );
+    let (snap, errs) = s.read(&canary());
+    // Before the fix every endpoint was skipped; now the first read always
+    // has the whole 1 s (later ones may still run out on a slow runner).
+    assert!(snap.info.is_some(), "{errs:?}");
+    assert!(!fake.seen().is_empty());
+}
+
+#[test]
+fn a_zero_interval_is_refused_when_the_collector_is_on() {
+    assert!(
+        Config::parse(
+            "device = \"DV-0\"\n[collectors.supervisor]\nenabled = true\ninterval_s = 0\n"
+        )
+        .is_err()
+    );
+    // Off, the setting is never used, so it is not checked.
+    assert!(Config::parse("device = \"DV-0\"\n[collectors.supervisor]\ninterval_s = 0\n").is_ok());
+    assert!(
+        Config::parse(
+            "device = \"DV-0\"\n[collectors.supervisor]\nenabled = true\ninterval_s = 1\n"
+        )
+        .is_ok()
+    );
 }
 
 #[test]
@@ -756,40 +794,51 @@ fn a_hung_supervisor_cannot_make_a_poll_outlast_its_interval() {
     );
 }
 
-/// A Supervisor that answers, but slowly: the endpoints past the deadline
-/// are skipped, the ones before it are kept.
+/// A Supervisor that answers the first read and then hangs: the read
+/// before the deadline is kept, the hung one times out and the rest are
+/// skipped. No race against the clock: the first read has the whole
+/// deadline (5 s) to finish, and the hung read waits out exactly the time
+/// left, so the outcome is the same on a slow or loaded runner.
 #[test]
 fn a_slow_supervisor_fills_what_it_can_before_the_deadline() {
-    struct Slow(Http, Duration);
-    impl Transport for Slow {
+    struct HangAfterFirst(Http);
+    impl Transport for HangAfterFirst {
         fn get(
             &self,
             ep: Endpoint,
             token: &str,
             timeout: Duration,
         ) -> Result<(u16, String), String> {
-            std::thread::sleep(self.1.min(timeout));
-            self.0.get(ep, token, timeout)
+            if ep == Endpoint::Info {
+                return self.0.get(ep, token, timeout);
+            }
+            std::thread::sleep(timeout);
+            Err("timed out".into())
         }
     }
     let fake = Fake::start();
     let s = Supervisor::new(
-        Duration::from_secs(1),
+        Duration::from_secs(5),
         "TENTACLE_TEST_NEVER_SET_TOKEN".into(),
         7,
-        Box::new(Slow(Http::loopback(fake.port), Duration::from_millis(400))),
+        Box::new(HangAfterFirst(Http::loopback(fake.port))),
     );
     let start = Instant::now();
     let (snap, errs) = s.read(&canary());
-    assert!(start.elapsed() < Duration::from_secs(3));
-    assert!(snap.info.is_some(), "the first read made it");
+    let took = start.elapsed();
+    assert!(took >= Duration::from_secs(4), "the poll took {took:?}");
+    assert!(took < Duration::from_secs(30), "the poll took {took:?}");
+    assert!(snap.info.is_some(), "the first read made it: {errs:?}");
     assert!(snap.backups.is_none(), "the last read did not");
+    assert_eq!(errs.len(), 6, "{errs:?}");
+    assert!(errs[0].starts_with("/host/info: timed out"), "{errs:?}");
     assert!(
-        errs.iter()
-            .all(|e| e.ends_with("skipped, poll deadline reached") || e.contains("timed out")),
+        errs[1..]
+            .iter()
+            .all(|e| e.ends_with("skipped, poll deadline reached")),
         "{errs:?}"
     );
-    assert!(fake.seen().len() < 7);
+    assert_eq!(fake.seen().len(), 1, "only /info reached the Supervisor");
 }
 
 #[test]
