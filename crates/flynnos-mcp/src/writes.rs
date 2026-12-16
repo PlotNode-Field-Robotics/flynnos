@@ -1579,10 +1579,11 @@ where
                     linked.is_empty(),
                     ids_created.is_empty(),
                 );
-                // offer undo only where it can work: a receipt that created,
+                // offer undo only where it can work (an undo is planned:
+                // `tool` says so, FT-946): a receipt that created,
                 // moved, voided or re-kinded an item is refused by undo
                 let undo_hint = (!nothing && self.store.read(|v, _| receipt_undoable(v, &c)))
-                    .then(|| json!({"op": "undo", "receipt": format!("rc-{}", c.no), "within_s": flynnos_tron::UNDO_WINDOW_MS / 1000}));
+                    .then(|| json!({"tool": "plan", "op": "undo", "receipt": format!("rc-{}", c.no), "within_s": flynnos_tron::UNDO_WINDOW_MS / 1000}));
                 // the touched items are `items` only: no `object` repeating
                 // a lone item, no constant keys (FT-640)
                 let mut mws = json!({"shape": "write-result/0.2", "outcome": if nothing { "no_change" } else { "applied" }, "repeat": "same_key", "operation": "apply", "items": items,
