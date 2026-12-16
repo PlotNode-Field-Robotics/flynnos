@@ -180,6 +180,15 @@ fn reading_fits(l: &Look<'_>, id: ItemId) -> Option<Witness> {
     if source == Some("manual") && l.role() == Role::Connector {
         return Some(Witness::at("source/type"));
     }
+    // FT-958: where a thing is, on an agent's word, is the agent's guess
+    // (source agent), never a manual, confirmed location
+    if source == Some("manual")
+        && text(r, "meter") == Some(LOCATION_METER)
+        && matches!(l.role(), Role::Agent | Role::FormAgent)
+        && l.before(id).is_none()
+    {
+        return Some(Witness::at("source/type"));
+    }
     // not from the future (a bare date counts from the start of its day
     // anywhere on Earth, UTC+14)
     if let Some(at) = text(r, "at").and_then(crate::computed::when_ms) {
@@ -397,12 +406,55 @@ fn only_owner_shows_in_ha(c: &Change<'_>) -> Option<Witness> {
         .then(|| Witness::at("show_in_ha"))
 }
 
+/// AS-011 (FT-958, RL-71): an agent does not vouch for an asset it suggested
+/// itself. On an asset the same agent created (not an import, which comes
+/// from an outside source), that agent writes no `review` and confirms it
+/// only on a review the owner or a person wrote. Another agent, a person or
+/// the owner may.
+pub const AS_011: Rule = Rule {
+    id: "AS-011",
+    rev: 1,
+    says: "An agent does not assess or confirm an asset it created itself",
+    fix: "leave it in brief.review: Flynn or another agent assesses and confirms it",
+    gem: "rules/AS-011",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: watch(&[ASSET], &["confirm", "review", "kind"]),
+    check: Check::State(no_self_vouching),
+};
+
+fn no_self_vouching(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    if !matches!(l.role(), Role::Agent | Role::FormAgent) || l.agent().is_empty() {
+        return None;
+    }
+    let it = l.item(id)?;
+    if it.voided || it.kind != ASSET || it.fields.contains_key("import") {
+        return None;
+    }
+    let b = l.before(id);
+    let creator = b.map_or(it.created.agent.as_str(), |b| b.created.agent.as_str());
+    if creator != l.agent() {
+        return None;
+    }
+    let review = it.fields.get("review");
+    if review.is_some() && b.and_then(|b| b.fields.get("review")) != review {
+        return Some(Witness::at("review"));
+    }
+    let confirms = text(it, "confirm") == Some("confirmed")
+        && b.and_then(|b| text(b, "confirm")) != Some("confirmed");
+    let by_person = matches!(
+        setter_role(l.prev(), id, "review").as_deref(),
+        Some("owner" | "human")
+    );
+    (confirms && !by_person).then(|| Witness::at("confirm"))
+}
+
 /// The pack.
 pub fn pack() -> RulePack {
     RulePack {
         plugin: "assets",
         rules: vec![
-            AS_001, AS_002, AS_003, AS_004, AS_005, AS_006, AS_007, AS_008, AS_009, AS_010,
+            AS_001, AS_002, AS_003, AS_004, AS_005, AS_006, AS_007, AS_008, AS_009, AS_010, AS_011,
         ],
     }
 }
