@@ -42,6 +42,7 @@
 //! | RC-050 | Flynn's note keeps his words: nobody else changes its title or body, retypes or voids it (RL-18) |
 //! | RC-051 | only Flynn pins or unpins a note |
 //! | RC-052 | only Flynn writes a note's `owner` label, or changes one |
+//! | RC-053 | only Flynn writes a note's `source` as `portal` or `capture`, or changes one; an agent's is `mcp` |
 //!
 //! A procedure (Stage 4) is Class 2 like a rule: RC-001..008 hold for it,
 //! its `confirmed_hash` being the full manifest digest ([`content_hash`]).
@@ -1185,6 +1186,40 @@ fn note_owner_label_is_flynns(c: &Change<'_>) -> Option<Witness> {
         .then(|| Witness::at("label"))
 }
 
+/// RC-053 (FT-957): a note's `source` says where it was written. `portal`
+/// and `capture` are Flynn's own doors, so only he writes them (or moves a
+/// note off one); an agent's note says `mcp` or leaves it out.
+pub const RC_053: Rule = Rule {
+    id: "RC-053",
+    rev: 1,
+    says: "Only Flynn writes a note's source as portal or capture, or changes one: an agent's note comes from mcp",
+    fix: "set source mcp, or leave source out",
+    gem: "item-kind/note",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: watch(NOTES, &["source"], &[]),
+    check: Check::Change(note_source_is_the_door),
+};
+
+fn note_source_is_the_door(c: &Change<'_>) -> Option<Witness> {
+    if c.field != "source" || by_flynn(c) {
+        return None;
+    }
+    let flynns = |s: &str| matches!(s, "portal" | "capture");
+    let was = c
+        .before
+        .items
+        .get(&c.item)
+        .and_then(|b| text(b, "source"))
+        .map(str::to_owned);
+    let to = c.value.and_then(Value::as_str).map(str::to_owned);
+    if to == was {
+        return None;
+    }
+    (to.as_deref().is_some_and(flynns) || was.as_deref().is_some_and(flynns))
+        .then(|| Witness::at("source"))
+}
+
 /// The records plugin's rule pack.
 pub fn pack() -> RulePack {
     RulePack {
@@ -1192,7 +1227,7 @@ pub fn pack() -> RulePack {
         rules: vec![
             RC_001, RC_002, RC_003, RC_004, RC_005, RC_006, RC_007, RC_008, RC_009, RC_010, RC_011,
             RC_012, RC_013, RC_014, RC_015, RC_020, RC_021, RC_022, RC_023, RC_030, RC_031, RC_032,
-            RC_033, RC_034, RC_035, RC_036, RC_040, RC_041, RC_050, RC_051, RC_052,
+            RC_033, RC_034, RC_035, RC_036, RC_040, RC_041, RC_050, RC_051, RC_052, RC_053,
         ],
     }
 }
