@@ -208,6 +208,8 @@ pub struct Metrics {
     proc_root: PathBuf,
     sys_root: PathBuf,
     interval: Duration,
+    disk_sample_every: Duration,
+    last_disk_sample_ms: Option<i64>,
     disk_warn_pct: f64,
     temp_warn_c: f64,
     disk_edges: BTreeMap<String, Edge>,
@@ -220,6 +222,7 @@ impl Metrics {
         proc_root: PathBuf,
         sys_root: PathBuf,
         interval: Duration,
+        disk_sample_every: Duration,
         disk_warn_pct: f64,
         temp_warn_c: f64,
     ) -> Metrics {
@@ -227,6 +230,8 @@ impl Metrics {
             proc_root,
             sys_root,
             interval,
+            disk_sample_every,
+            last_disk_sample_ms: None,
             disk_warn_pct,
             temp_warn_c,
             disk_edges: BTreeMap::new(),
@@ -310,6 +315,14 @@ impl Poll for Metrics {
             .read("self/mounts")
             .map(|t| parse_mounts(&t))
             .unwrap_or_default();
+        // Disk samples go out every `disk_sample_every` (FT-838); the fill
+        // warning below is still checked on every poll.
+        let disk_samples = self.last_disk_sample_ms.is_none_or(|t| {
+            now_ms.saturating_sub(t) >= self.disk_sample_every.as_millis() as i64 || now_ms < t
+        });
+        if disk_samples {
+            self.last_disk_sample_ms = Some(now_ms);
+        }
         for m in mounts.into_iter().take(64) {
             let Ok(st) = crate::sys::statvfs(Path::new(&m.target)) else {
                 continue;
@@ -321,21 +334,23 @@ impl Poll for Metrics {
             let used = st.total.saturating_sub(st.free) as f64;
             let usable = used + st.avail as f64;
             let used_pct = pct(used, usable);
-            out.push(
-                Event::new(
-                    device,
-                    Source::Metrics,
-                    now_ms,
-                    Severity::Info,
-                    format!("disk sample {}", m.target),
-                )
-                .with_field("sample", "disk")
-                .with_field("mount", cut(&m.target, 200))
-                .with_field("fstype", m.fstype.clone())
-                .with_field("used_pct", used_pct.to_string())
-                .with_field("free_bytes", st.avail.to_string())
-                .with_field("inodes_free", st.inodes_free.to_string()),
-            );
+            if disk_samples {
+                out.push(
+                    Event::new(
+                        device,
+                        Source::Metrics,
+                        now_ms,
+                        Severity::Info,
+                        format!("disk sample {}", m.target),
+                    )
+                    .with_field("sample", "disk")
+                    .with_field("mount", cut(&m.target, 200))
+                    .with_field("fstype", m.fstype.clone())
+                    .with_field("used_pct", used_pct.to_string())
+                    .with_field("free_bytes", st.avail.to_string())
+                    .with_field("inodes_free", st.inodes_free.to_string()),
+                );
+            }
             let edge = self.disk_edges.entry(m.target.clone()).or_default();
             if used_pct >= self.disk_warn_pct {
                 if edge.bad(now_ms, remind) {

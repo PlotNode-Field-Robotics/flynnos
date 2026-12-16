@@ -73,6 +73,8 @@ enabled = false
 [collectors.metrics]
 enabled = true
 interval_s = 60
+# Disk fill samples every 5 minutes (the fill warning is checked every poll).
+disk_sample_s = 300
 disk_warn_pct = 90.0
 temp_warn_c = 80.0
 

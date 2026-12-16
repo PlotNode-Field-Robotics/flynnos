@@ -47,8 +47,10 @@ pub use kora_core::batch::{
     BATCH_DOMAIN, BATCH_PATH, BATCH_V, Batch, MAX_BODY, MAX_EVENTS, MAX_HEARTBEATS, MAX_WOULD_HAVES,
 };
 
-/// How long to wait after a 403 (device not enrolled yet).
-pub const REFUSED_WAIT_MS: i64 = 15 * 60_000;
+/// Longest wait after a 403 (device not enrolled yet). The wait is the
+/// normal backoff capped here, so a key Flynn has just accepted starts
+/// sending within a minute (FT-839).
+pub const REFUSED_MAX_WAIT_MS: i64 = 60_000;
 /// How long to wait after a 429 without `Retry-After`.
 pub const TOO_MANY_WAIT_MS: i64 = 60_000;
 
@@ -242,6 +244,13 @@ impl Backoff {
         self.until_ms = now_ms + self.cur_ms + jitter;
     }
 
+    /// A failure whose wait is never longer than `cap_ms` (jitter included).
+    pub fn fail_capped(&mut self, now_ms: i64, cap_ms: i64) {
+        self.fail(now_ms);
+        self.cur_ms = self.cur_ms.min(cap_ms);
+        self.until_ms = self.until_ms.min(now_ms + cap_ms);
+    }
+
     /// A success: back to normal.
     pub fn ok(&mut self) {
         self.cur_ms = 0;
@@ -251,6 +260,62 @@ impl Backoff {
     /// May it try now?
     pub fn ready(&self, now_ms: i64) -> bool {
         now_ms >= self.until_ms
+    }
+}
+
+/// A failing push is written to the Tentacle's own log (stderr, so the
+/// journal) at most this often while the reason stays the same.
+pub const PUSH_LOG_REPEAT_MS: i64 = 10 * 60_000;
+/// And at most this often when the reason changes.
+pub const PUSH_LOG_MIN_GAP_MS: i64 = 60_000;
+
+/// Which push outcomes go to the Tentacle's own log (FT-839): the first
+/// failure with its reason, a changed reason or a reminder while it keeps
+/// failing (rate limited, so a long outage does not flood the log), and
+/// the first success after failures.
+#[derive(Debug, Clone, Default)]
+pub struct PushLog {
+    failing_since_ms: Option<i64>,
+    failures: u64,
+    last_line_ms: i64,
+    last_why: String,
+}
+
+impl PushLog {
+    /// A failed try at `now_ms`: the line to log, if one is due.
+    pub fn failed(&mut self, now_ms: i64, why: &str) -> Option<String> {
+        self.failures += 1;
+        let Some(since) = self.failing_since_ms else {
+            self.failing_since_ms = Some(now_ms);
+            self.last_line_ms = now_ms;
+            self.last_why = why.to_string();
+            return Some(format!("push to Kora failed: {why}"));
+        };
+        let gap = now_ms.saturating_sub(self.last_line_ms);
+        let changed = why != self.last_why;
+        if (changed && gap >= PUSH_LOG_MIN_GAP_MS) || gap >= PUSH_LOG_REPEAT_MS {
+            self.last_line_ms = now_ms;
+            self.last_why = why.to_string();
+            return Some(format!(
+                "push to Kora still failing ({} tries over {}s): {why}",
+                self.failures,
+                now_ms.saturating_sub(since) / 1000
+            ));
+        }
+        None
+    }
+
+    /// A delivered batch at `now_ms`: a line when it follows failures.
+    pub fn delivered(&mut self, now_ms: i64) -> Option<String> {
+        let since = self.failing_since_ms.take()?;
+        let line = format!(
+            "push to Kora works again after {} failed tries over {}s",
+            self.failures,
+            now_ms.saturating_sub(since) / 1000
+        );
+        self.failures = 0;
+        self.last_why.clear();
+        Some(line)
     }
 }
 
@@ -681,7 +746,7 @@ impl Pusher {
                         format!("Kora does not take this device yet ({state}); keeping the spool"),
                     ));
                 }
-                self.backoff.until_ms = now + REFUSED_WAIT_MS;
+                self.backoff.fail_capped(now, REFUSED_MAX_WAIT_MS);
                 Step::Refused(state)
             }
             413 => {
