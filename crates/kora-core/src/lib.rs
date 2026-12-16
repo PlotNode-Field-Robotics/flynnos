@@ -15,6 +15,8 @@
 //!   [`Incident`]. Each carries a `v` field.
 //! * [`batch`]: the [`Batch`] a Tentacle posts to Kora, its caps and its
 //!   shape check (one type for both sides).
+//! * [`grant`]: the watcher [`Grant`] request, its domain tag and its shape
+//!   check (FT-821).
 //! * [`scrub`]: the [`Scrubber`], which removes secrets, addresses, home
 //!   paths and e-mail addresses before anything leaves a device, and is safe
 //!   on hostile input.
@@ -46,6 +48,7 @@ pub mod detect;
 pub mod drain;
 pub mod dur;
 pub mod glob;
+pub mod grant;
 pub mod hash;
 pub mod incident;
 pub mod maintenance;
@@ -58,6 +61,7 @@ pub mod wire;
 
 pub use batch::Batch;
 pub use drain::Drain;
+pub use grant::Grant;
 pub use incident::{DependencyMap, IncidentGrouper};
 pub use planner::{PlanContext, Planner};
 pub use playbook::Playbook;
