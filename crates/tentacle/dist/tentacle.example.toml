@@ -174,6 +174,16 @@ disk_warn_pct = 90.0
 interval_s = 900
 service_capacity_pct = 80.0
 
+[collectors.mac_system]
+# Mac updates (hourly; the full list daily, on AC only), security posture
+# (daily: SIP, FileVault, firewall, Gatekeeper), the disk's SMART status
+# (every 6 hours) and launchd jobs (every poll) (platform = "macos" only).
+# No root; it never changes a setting or installs an update.
+interval_s = 300
+launchd_labels = ["org.flynnos.tentacle-oslog"]
+restart_threshold = 3
+restart_window_s = 1800
+
 # tentacle-act's own settings (read only by the root helper).
 [act_helper]
 mounts = ["/mnt"]
