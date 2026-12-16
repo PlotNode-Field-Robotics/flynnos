@@ -10,16 +10,23 @@
 //!    remembers an open block across calls, so a caller that scrubs **line
 //!    by line** gets the BEGIN line, every body line and the END line
 //!    redacted (see [`Scrubber`]);
-//! 3. credentials in URLs (`scheme://user:pass@`);
+//! 3. credentials in URLs (`scheme://user:pass@`, `scheme://:pass@`), and
+//!    a credential-like token straight after `scheme://` in the host or
+//!    user part (`redis://<base64>`, `https://<token>@host`); a plain host
+//!    name and the URL path are kept;
 //! 4. JSON Web Tokens, GitHub tokens, AWS access key ids, Slack tokens and
-//!    `sk-` style API keys;
+//!    `sk-` style API keys, also when glued to a short option
+//!    (`mysql -pAKIA...`) or after `_`;
 //! 5. `Authorization:` header values (`Bearer`, `Basic`, `Token`, or no
 //!    scheme at all), and any other `Bearer` / `Basic` value;
 //! 6. secret key/value pairs: `password=`, `"accessToken": "..."`,
 //!    `DBPASSWORD=`, `--token x` and similar (the key stays, the value goes,
 //!    quoted values whole). Key names are matched case-insensitively on
 //!    their parts, so camelCase, snake_case, kebab-case and run-together
-//!    names all count;
+//!    names all count. A password glued to `-p` (`mysql -pVALUE`) goes
+//!    after a password-taking command (`mysql`, `mysqldump`, `sshpass`
+//!    and kin), or anywhere when it looks like a password rather than a
+//!    compiler flag or a port (`-pthread`, `-p2222` stay);
 //! 7. e-mail addresses;
 //! 8. user names in home paths (`/home/<user>`, `/Users/<user>`);
 //! 9. IPv6 (including an embedded IPv4 such as `::ffff:192.0.2.1`) and IPv4
@@ -31,8 +38,12 @@
 //! 10. MAC addresses;
 //! 11. long high-entropy strings: hex of 32+ characters, and hex or
 //!     base64 / base64url tokens of 20+ characters with enough entropy
-//!     (see [`looks_secret`]). UUIDs, hashes labelled with their algorithm
-//!     (`sha256:...`), paths and ordinary identifiers are kept.
+//!     (see [`looks_secret`]), and base64 of a rule 4 token shape (an AWS
+//!     key id in base64 has too little entropy on its own). UUIDs, hashes
+//!     labelled with their algorithm (`sha256:...`), paths and ordinary
+//!     identifiers are kept. A token with slashes is a path only when
+//!     plain names hold at least half of it; in a path, a secret segment
+//!     takes the random-looking segments around it along.
 //!
 //! It is safe on hostile input: the input is capped at
 //! [`ScrubConfig::max_bytes`] before anything else, invalid UTF-8 is
@@ -109,6 +120,7 @@ struct Patterns {
     private_key_open: Regex,
     private_key_end: Regex,
     url_creds: Regex,
+    url_run: Regex,
     jwt: Regex,
     github: Regex,
     aws: Regex,
@@ -118,6 +130,8 @@ struct Patterns {
     auth_header: Regex,
     key_value: Regex,
     flag_value: Regex,
+    short_password: Regex,
+    password_command: Regex,
     placeholder: Regex,
     email: Regex,
     home: Regex,
@@ -141,6 +155,10 @@ fn patterns() -> &'static Patterns {
         // secret value that hits the cap is redacted to its real end in
         // code (`value_end`).
         let value = r#"("(?:[^"\\\n]|\\.){0,1024}"|'[^'\n]{0,1024}'|[^\s"'&,;}]{1,256}|["'][^\s"']{1,256})"#;
+        // In front of a known token shape: a word boundary, or a short
+        // option the token is glued to (`mysql -pAKIA...`), or `_`
+        // (`AWS_KEY_AKIA...`). Group 1 is kept, group 2 is the token.
+        let glued = |shape: &str| r(&format!(r"((?:^|[^A-Za-z0-9])(?:-[A-Za-z])?)({shape})"));
         Patterns {
             // CSI, OSC (ended by BEL or ST) and two-byte escapes.
             ansi: r(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[@-_]?"),
@@ -149,12 +167,17 @@ fn patterns() -> &'static Patterns {
             ),
             private_key_open: r(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*"),
             private_key_end: r(r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"),
-            url_creds: r(r"(?i)\b([a-z][a-z0-9+.\-]{0,15}://)[^/\s:@]{1,256}:[^/\s@]{1,256}@"),
-            jwt: r(r"\beyJ[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}"),
-            github: r(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,255}|github_pat_[A-Za-z0-9_]{20,255})\b"),
-            aws: r(r"\b(?:AKIA|ASIA|AGPA|AIDA|AROA)[A-Z0-9]{16}\b"),
-            slack: r(r"\bxox[abprs]-[A-Za-z0-9\-]{10,}"),
-            sk: r(r"\bsk-[A-Za-z0-9_\-]{20,}"),
+            // The user part may be empty (`redis://:pass@host`).
+            url_creds: r(r"(?i)\b([a-z][a-z0-9+.\-]{0,15}://)[^/\s:@]{0,256}:[^/\s@]{1,256}@"),
+            // What follows `scheme://` up to the first character that is
+            // not base64 (a host stops at `.` or `:`); judged in code
+            // (`scrub_url_run`).
+            url_run: r(r"(?i)\b([a-z][a-z0-9+.\-]{0,15}://)([A-Za-z0-9+/_\-]{1,1024}={0,2})(@?)"),
+            jwt: glued(r"eyJ[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}"),
+            github: glued(r"(?:gh[pousr]_[A-Za-z0-9]{20,255}|github_pat_[A-Za-z0-9_]{20,255})\b"),
+            aws: glued(r"(?:AKIA|ASIA|AGPA|AIDA|AROA)[A-Z0-9]{16}\b"),
+            slack: glued(r"xox[abprs]-[A-Za-z0-9\-]{10,}"),
+            sk: glued(r"sk-[A-Za-z0-9_\-]{20,}"),
             // `Authorization: <scheme> <value>` or `Authorization: <value>`.
             authorization: r(
                 r#"(?i)\b((?:proxy-)?authorization["']?[ \t]*[:=][ \t]*["']?)(?:(bearer|basic|token|digest|negotiate|apikey)([ \t]+))?([^\s"',;]+)"#,
@@ -171,6 +194,15 @@ fn patterns() -> &'static Patterns {
             // `--password x`, `-token x`: a flag, spaces, then a value that
             // is not itself a flag.
             flag_value: r(r#"(?i)(?:^|[\s(\[{,;])(--?)([a-z0-9_][a-z0-9_.\-]{0,127})([ \t]+)("(?:[^"\\\n]|\\.){0,1024}"|'[^'\n]{0,1024}'|[^\s"'\-][^\s"']*)"#),
+            // `mysql -pVALUE`: a password glued to `-p` (judged in code,
+            // `password_like`).
+            short_password: r(
+                r#"(?:^|[\s(\[{,;])-p("(?:[^"\\\n]|\\.){0,1024}"|'[^'\n]{0,1024}'|[^\s"'\-][^\s"']{0,255})"#,
+            ),
+            // Commands whose `-p` takes a password glued to it.
+            password_command: r(
+                r"(?i)(?:^|[^A-Za-z0-9_\-])(?:mysql|mariadb|mysqldump|mysqladmin|mysqlimport|mysqlcheck|mysqlshow|mysqlpump|mariadb-dump|mariadb-admin|sshpass)(?:\.exe)?(?:[^A-Za-z0-9_\-]|$)",
+            ),
             // Our own placeholders, so a second pass leaves them alone.
             placeholder: r(
                 r"\A<(?:secret|private-key|cred|jwt|github-token|aws-key|slack-token|api-key|email|user|mac|ip[46]:(?:\d+|many))>\z",
@@ -408,14 +440,27 @@ impl Scrubber {
                 format!("{}<cred>@", &c[1])
             })
             .into_owned();
+        // A credential-like token straight after `scheme://`, in the
+        // host or user part (`redis://<base64>`, `https://<token>@host`).
+        s = scan(&p.url_run, &s, |c| {
+            let (Some(m), Some(scheme), Some(run), Some(at)) =
+                (c.get(0), c.get(1), c.get(2), c.get(3))
+            else {
+                return Scan::Resume(c.get(0).map_or(0, |m| m.end()));
+            };
+            match scrub_url_run(run.as_str(), !at.as_str().is_empty(), &mut n) {
+                Some(clean) => Scan::Replace(format!("{}{clean}{}", scheme.as_str(), at.as_str())),
+                None => Scan::Resume(m.end()),
+            }
+        });
         red.add("url_credentials", n);
 
-        // 4. known token shapes.
-        s = replace_count(&p.jwt, &s, "<jwt>", "jwt", &mut red);
-        s = replace_count(&p.github, &s, "<github-token>", "github", &mut red);
-        s = replace_count(&p.aws, &s, "<aws-key>", "aws", &mut red);
-        s = replace_count(&p.slack, &s, "<slack-token>", "slack", &mut red);
-        s = replace_count(&p.sk, &s, "<api-key>", "api_key", &mut red);
+        // 4. known token shapes, also glued to a short option.
+        s = replace_glued(&p.jwt, &s, "<jwt>", "jwt", &mut red);
+        s = replace_glued(&p.github, &s, "<github-token>", "github", &mut red);
+        s = replace_glued(&p.aws, &s, "<aws-key>", "aws", &mut red);
+        s = replace_glued(&p.slack, &s, "<slack-token>", "slack", &mut red);
+        s = replace_glued(&p.sk, &s, "<api-key>", "api_key", &mut red);
 
         // 5. Authorization values: the header (any scheme), then any other
         // Bearer or Basic value.
@@ -503,6 +548,28 @@ impl Scrubber {
                     redact_value(val.as_str())
                 ),
                 value_end(&s, val.end(), val.as_str()),
+            )
+        });
+        // `mysql -pVALUE`: the value goes after a password-taking command,
+        // or anywhere when it looks like a password rather than a compiler
+        // flag (`-pthread`) or a port (`-p2222`, `-p8080:80`).
+        let src = s;
+        // Where the first password-taking command starts (found once, so
+        // many `-p` flags on one line stay linear).
+        let command_at = p.password_command.find(&src).map(|m| m.start());
+        s = scan(&p.short_password, &src, |c| {
+            let (Some(m), Some(val)) = (c.get(0), c.get(1)) else {
+                return Scan::Resume(c.get(0).map_or(0, |m| m.end()));
+            };
+            let v = val.as_str();
+            let command = command_at.is_some_and(|at| at < m.start());
+            if is_placeholder(unquote(v)) || !(command || password_like(unquote(v))) {
+                return Scan::Resume(m.start() + 1);
+            }
+            n += 1;
+            Scan::ReplaceTo(
+                format!("{}{}", &src[m.start()..val.start()], redact_value(v)),
+                value_end(&src, val.end(), v),
             )
         });
         red.add("key_value", n);
@@ -623,6 +690,26 @@ fn replace_count(
         .replace_all(s, |_: &Captures| {
             n += 1;
             with.to_string()
+        })
+        .into_owned();
+    red.add(kind, n);
+    out
+}
+
+/// Replace the token (group 2) of a glued pattern, keeping what is in
+/// front of it (group 1).
+fn replace_glued(
+    re: &Regex,
+    s: &str,
+    with: &str,
+    kind: &'static str,
+    red: &mut Redactions,
+) -> String {
+    let mut n = 0u32;
+    let out = re
+        .replace_all(s, |c: &Captures| {
+            n += 1;
+            format!("{}{with}", &c[1])
         })
         .into_owned();
     red.add(kind, n);
@@ -850,18 +937,30 @@ fn labelled_hash(before: &str) -> bool {
     .any(|l| tail.ends_with(l))
 }
 
-/// Scrub one long token: whole if it looks secret; a path-like token is
-/// judged segment by segment, so `/var/lib/<secret>` keeps its path.
+/// Scrub one long token: whole if it looks secret or is base64 of a known
+/// token shape; a path-like token is judged segment by segment, so
+/// `/var/lib/<secret>` keeps its path. Once one segment is a secret, the
+/// segments around it that are not plain names go too, so the short tail
+/// of a base64 token cut at its `/` does not survive.
 fn scrub_token(tok: &str, n: &mut u32) -> String {
+    if decodes_to_secret(tok) {
+        *n += 1;
+        return "<secret>".to_string();
+    }
     if tok.contains('/') && path_like(tok) {
-        let segs: Vec<String> = tok
+        let secret: Vec<bool> = tok.split('/').map(looks_secret).collect();
+        if !secret.contains(&true) {
+            return tok.to_string();
+        }
+        let segs: Vec<&str> = tok
             .split('/')
-            .map(|seg| {
-                if looks_secret(seg) {
+            .zip(&secret)
+            .map(|(seg, &bad)| {
+                if bad || !plain_segment(seg) {
                     *n += 1;
-                    "<secret>".to_string()
+                    "<secret>"
                 } else {
-                    seg.to_string()
+                    seg
                 }
             })
             .collect();
@@ -875,16 +974,166 @@ fn scrub_token(tok: &str, n: &mut u32) -> String {
     }
 }
 
-/// Is a token with slashes a path rather than base64? It starts with a
-/// slash, or one of its segments is a short plain word (`usr`, `lib`).
+/// Judge what follows `scheme://` (`run`, up to the first character that
+/// is not base64; `userinfo` when an `@` follows it). Its first segment is
+/// the host, or the user part before `@`: a host is a plain name, so a
+/// credential-like first segment (mixed case with digits, `+`, padding, or
+/// a secret by [`looks_secret`]) is a secret, and so is a run that is base64
+/// as a whole. Returns the scrubbed run, or `None` to leave it to the later
+/// rules.
+fn scrub_url_run(run: &str, userinfo: bool, n: &mut u32) -> Option<String> {
+    let (first, rest) = match run.find('/') {
+        Some(i) => (&run[..i], &run[i..]),
+        None => (run, ""),
+    };
+    let userinfo = userinfo && rest.is_empty();
+    if credential_like(first, userinfo) {
+        *n += 1;
+        let tail: Vec<&str> = rest
+            .split('/')
+            .map(|seg| {
+                if plain_segment(seg) && !looks_secret(seg) {
+                    seg
+                } else {
+                    "<secret>"
+                }
+            })
+            .collect();
+        return Some(format!("<secret>{}", tail.join("/")));
+    }
+    // A short first segment of a base64 token cut at its `/`.
+    if !first.is_empty()
+        && !rest.is_empty()
+        && !path_like(run)
+        && (looks_secret(run) || decodes_to_secret(run))
+    {
+        *n += 1;
+        return Some("<secret>".to_string());
+    }
+    None
+}
+
+/// Is the host or user part of a URL a credential rather than a name?
+fn credential_like(seg: &str, userinfo: bool) -> bool {
+    if seg.len() < 8 {
+        return false;
+    }
+    if looks_secret(seg) || decodes_to_secret(seg) {
+        return true;
+    }
+    // `+` and `=` padding never appear in a host name.
+    if seg.contains('+') || seg.ends_with('=') {
+        return true;
+    }
+    let core = seg.trim_end_matches('=');
+    let upper = core.bytes().any(|b| b.is_ascii_uppercase());
+    let lower = core.bytes().any(|b| b.is_ascii_lowercase());
+    let digit = core.bytes().any(|b| b.is_ascii_digit());
+    let min = if userinfo { 8 } else { 12 };
+    core.len() >= min && upper && lower && digit && !identifier_like(core)
+}
+
+/// Is one segment of a path a plain name (`lib`, `x86_64`, a hex id,
+/// `Library`, `ExampleApp`) rather than a piece of random text? No
+/// capitals, or mostly word-like runs.
+fn plain_segment(seg: &str) -> bool {
+    !seg.bytes().any(|b| b.is_ascii_uppercase()) || wordiness(seg) >= 0.6
+}
+
+/// Is a token with slashes a path rather than base64? Base64 padding at
+/// the end says no. Otherwise yes when it has two or more short lower-case
+/// word segments (`/srv/cache/...`), or plain-name segments (see
+/// [`plain_segment`]) hold at least half of its characters. Random base64
+/// cut at its slashes is mostly mixed-case pieces, and the one short plain
+/// piece it may have by chance (`svu`, `14`) does not make it a path.
 fn path_like(tok: &str) -> bool {
-    tok.starts_with('/')
-        || tok.split('/').any(|seg| {
-            (3..=16).contains(&seg.len())
-                && seg
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b == b'-' || b == b'_')
-        })
+    if tok.ends_with('=') {
+        return false;
+    }
+    let (mut plain, mut all, mut words) = (0usize, 0usize, 0usize);
+    for seg in tok.split('/') {
+        all += seg.len();
+        if plain_segment(seg) {
+            plain += seg.len();
+        }
+        if (3..=16).contains(&seg.len())
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b == b'-' || b == b'_')
+        {
+            words += 1;
+        }
+    }
+    words >= 2 || plain * 2 >= all
+}
+
+/// Standard or URL-safe base64 (padding optional) decoded, or `None` when
+/// `tok` is not base64 of whole bytes.
+fn base64_decode(tok: &str) -> Option<Vec<u8>> {
+    let core = tok.trim_end_matches('=');
+    if core.len() % 4 == 1 || tok.len() - core.len() > 2 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(core.len() * 3 / 4);
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    for b in core.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        acc = (acc << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+/// Is a token base64 of text that holds a known token shape (an AWS key
+/// id, a GitHub, Slack or `sk-` token, a JWT)? Base64 hides the shape from
+/// rule 4, and base64 of upper-case letters and digits has too little
+/// entropy for rule 11.
+fn decodes_to_secret(tok: &str) -> bool {
+    if tok.len() < 20 {
+        return false;
+    }
+    let Some(raw) = base64_decode(tok) else {
+        return false;
+    };
+    // Text, not random bytes.
+    if raw.iter().any(|b| !(b.is_ascii_graphic() || *b == b' ')) {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&raw);
+    let p = patterns();
+    [&p.aws, &p.github, &p.slack, &p.sk, &p.jwt]
+        .iter()
+        .any(|re| re.is_match(&text))
+}
+
+/// Does `-p<value>` hold a password rather than a compiler flag
+/// (`-pthread`, `-pedantic`), a crate name (`-pkora-core`) or a port
+/// (`-p2222`, `-p8080:80`)? Capitals with other letters or digits, a
+/// symbol, or a secret-looking value.
+fn password_like(v: &str) -> bool {
+    if v.len() < 6 || v.contains([':', '/', '=', ',']) {
+        return false;
+    }
+    let upper = v.bytes().any(|b| b.is_ascii_uppercase());
+    let lower = v.bytes().any(|b| b.is_ascii_lowercase());
+    let digit = v.bytes().any(|b| b.is_ascii_digit());
+    let symbol = v
+        .bytes()
+        .any(|b| !b.is_ascii_alphanumeric() && !b"-_.".contains(&b));
+    (upper && (lower || digit)) || symbol || looks_secret(v)
 }
 
 /// A name built from short lower-case dash or underscore parts
@@ -985,14 +1234,59 @@ fn wordiness(tok: &str) -> f64 {
     }
 }
 
+/// How often the character class (capital, small letter, digit, other)
+/// changes, per character: the number of same-class runs over the length.
+/// Identifiers change class at word edges (`ExampleService2026` has 5 runs
+/// in 18); random base64 changes about two times in three.
+fn class_runs(tok: &str) -> f64 {
+    let class = |b: u8| match b {
+        b'A'..=b'Z' => 0u8,
+        b'a'..=b'z' => 1,
+        b'0'..=b'9' => 2,
+        _ => 3,
+    };
+    let mut runs = 0usize;
+    let mut len = 0usize;
+    let mut last = None;
+    // Separators are left out: `v2_3_1` changes class like `v231`.
+    for b in tok.bytes().filter(|b| !b"_-.".contains(b)) {
+        len += 1;
+        let c = class(b);
+        if last != Some(c) {
+            runs += 1;
+            last = Some(c);
+        }
+    }
+    if len == 0 {
+        0.0
+    } else {
+        runs as f64 / len as f64
+    }
+}
+
+/// Does a token read as an identifier (`ExampleServiceConfigurationLoader2026`,
+/// `Temperature_Celsius`)? At least 30% of it in word-like runs (see
+/// [`wordiness`]) **and** few class changes ([`class_runs`] at most
+/// `MAX_IDENT_RUNS`). Random base64 sometimes holds a word-like run or two by
+/// chance, but the rest of it changes class at almost every character.
+fn identifier_like(tok: &str) -> bool {
+    let w = wordiness(tok);
+    w >= 0.6 || (w >= 0.3 && class_runs(tok) <= MAX_IDENT_RUNS)
+}
+
+/// Most class runs per character an identifier has (see [`identifier_like`]).
+const MAX_IDENT_RUNS: f64 = 0.45;
+
 /// Does a long token look like a secret?
 ///
 /// * Fewer than 20 characters, a UUID, or no digit or no letter: no.
 /// * Hex (one case) of 32 or more characters: yes (API keys, session ids;
 ///   label a hash `sha256:` to keep it, see the module docs).
 /// * Hex of 20 to 31 characters: yes when its entropy is at least 3.0.
-/// * Otherwise (base64, base64url): yes when under 30% of it is word-like
-///   runs, it is not a name of short dashed parts, and its entropy is near what a random token of that length has
+/// * Otherwise (base64, base64url): yes when it is not identifier-like
+///   (30% or more word-like runs with few changes of character class, see
+///   [`identifier_like`]), it is not a name of short dashed parts, and its
+///   entropy is near what a random token of that length has
 ///   (at least `min(4.0, log2(len) - 0.9)` bits per character).
 pub fn looks_secret(tok: &str) -> bool {
     if tok.len() < 20 || patterns().uuid.is_match(tok) {
@@ -1022,7 +1316,7 @@ pub fn looks_secret(tok: &str) -> bool {
     {
         return true;
     }
-    if wordiness(core) >= 0.3 || dashed_name(core) {
+    if identifier_like(core) || dashed_name(core) {
         return false;
     }
     let len = core.len() as f64;
