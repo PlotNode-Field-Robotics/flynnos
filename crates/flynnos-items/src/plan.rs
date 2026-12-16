@@ -5972,10 +5972,16 @@ impl<'a> Sim<'a> {
             && qks.field("category").is_some()
             && !f.contains_key("category")
             && let Some(c) = t.fields.get("category")
+            && c.as_str().is_some_and(|code| self.live_category(code))
         {
             f.insert("category".into(), c.clone());
         }
-        let parent = first.as_ref().and_then(|t| t.parent).map(Ref::Id);
+        // a closed parent would refuse the ask: then the question has none
+        let parent = first
+            .as_ref()
+            .and_then(|t| t.parent)
+            .filter(|p| !self.closed(*p))
+            .map(Ref::Id);
         let links: Vec<(String, Ref)> = on
             .iter()
             .map(|id| ("blocks".to_owned(), Ref::Id(*id)))
@@ -6061,6 +6067,18 @@ impl<'a> Sim<'a> {
             self.preview
                 .push(json!({"i": i, "op": "ask", "at": path, "waiting": waits}));
         }
+    }
+
+    /// Is `code` a category an item may carry now (FT-1011): `unsorted`, or
+    /// a category record that is neither voided nor archived.
+    fn live_category(&self, code: &str) -> bool {
+        code == "unsorted"
+            || self.view.items.values().any(|c| {
+                c.kind == "category"
+                    && !c.voided
+                    && c.fields.get("code").and_then(Value::as_str) == Some(code)
+                    && c.fields.get("archived").and_then(Value::as_bool) != Some(true)
+            })
     }
 
     /// `answer` (tickets spec §8.2.1): set the answer, close the question
