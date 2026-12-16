@@ -1288,6 +1288,18 @@ pub fn validate_fields(
     for (k, v) in fields {
         let p = format!("{path}/{k}");
         match kind.field(k) {
+            // FT-860: a computed field (a note's author) is the server's
+            None if schema.computes(&kind.name, k) => out.push(
+                Problem::new(
+                    p,
+                    "invalid_argument",
+                    format!(
+                        "{k} is set by the server for kind {}; a caller cannot set it",
+                        kind.name
+                    ),
+                )
+                .fix(format!("leave {k} out; reads show it")),
+            ),
             None => {
                 let known: Vec<&str> = kind.fields.iter().map(|f| f.name.as_str()).collect();
                 let lead = field_alias(&kind.name, k, kind)

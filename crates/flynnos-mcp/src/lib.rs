@@ -75,14 +75,14 @@ pub fn default_plugins(zone: &flynnos_platform::HomeZone) -> Result<flynnos_tron
     b.add(flynnos_projects::plugin())?;
     b.add(flynnos_records::plugin())?;
     let plugins = b.build();
-    // every registered kind belongs to one of the fourteen record types
+    // every registered kind belongs to one of the fifteen record types
     flynnos_records::check_registry(&**plugins.schema())?;
     Ok(plugins)
 }
 
 /// The start-up check of a ledger that is open (R7): no ticket of the
 /// removed kind `decision` may be in it, and no item of a kind outside the
-/// fourteen types. A service that fails it does not start.
+/// fifteen types. A service that fails it does not start.
 pub fn check_ledger<S>(tron: &flynnos_tron::Tron<S>) -> Result<(), String>
 where
     S: disc::Store + Send + 'static,

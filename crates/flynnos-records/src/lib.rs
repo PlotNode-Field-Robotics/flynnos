@@ -1,6 +1,6 @@
 //! FlynnOS record types (Stage 3 WP-A; F-061.3).
 //!
-//! The fourteen record types are a closed list ([`types::RECORD_TYPES`]);
+//! The fifteen record types are a closed list ([`types::RECORD_TYPES`]);
 //! a kind inside a type is data. This crate registers the new kinds:
 //!
 //! - `decision` (`F-n`) and the append-only `legacy_decision` (`D-n`): the
@@ -16,6 +16,10 @@
 //!   (`OL-n`);
 //! - `mark` (`MK-n`, its own type, FT-715): Flynn's highlights, notes and
 //!   favourites on GEM pages, stored apart from the page ([`mark`]);
+//! - `note` (`NT-n`, its own type, FT-860, F-085): Flynn's loose thinking or
+//!   an agent's note for him, linked to any item; `author` is worked out
+//!   from the creating write ([`note_author`]), and an agent never changes
+//!   the title or body of Flynn's note (RC-050, RL-18);
 //! - the minimal `person` (`PE-n`), `service` (`SV-n`) and `device` (`DV-n`).
 //!
 //! Payloads are flat (at most two levels) and every list is closed; the item
@@ -38,8 +42,8 @@ use flynnos_items::model::{Event, ItemState, Meta, View};
 use flynnos_items::schema::{FieldMap, KindSpec, LinkType, Problem, Schema};
 use kinds::{
     CHECKPOINT, DECISION, DECISION_STATUSES, DEVICE, DEVICE_STATES, GOES_LIVE, HANDOFF,
-    HANDOFF_STATES, INSTRUCTION, LEGACY_DECISION, LOOP_STATES, MARK, OPEN_LOOP, PERSON, PROCEDURE,
-    PROCEDURE_STATES, RULE, RULE_STATES, SERVICE, STATUS_UPDATE, STATUS_UPDATE_PREFIX,
+    HANDOFF_STATES, INSTRUCTION, LEGACY_DECISION, LOOP_STATES, MARK, NOTE, OPEN_LOOP, PERSON,
+    PROCEDURE, PROCEDURE_STATES, RULE, RULE_STATES, SERVICE, STATUS_UPDATE, STATUS_UPDATE_PREFIX,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -72,7 +76,7 @@ pub fn plugin() -> flynnos_tron::Plugin {
 
 /// The start-up checks over a ledger's view: no ticket of the removed kind
 /// `decision` may be there (R7: the kind moved to its own series), and no
-/// item may have a kind that is in none of the fourteen types.
+/// item may have a kind that is in none of the fifteen types.
 pub fn check_view(view: &View, schema: &dyn Schema) -> Result<(), String> {
     for it in view.items.values().filter(|i| !i.voided) {
         let (prefix, _) = flynnos_items::ids::split_id(it.id).unwrap_or_default();
@@ -120,6 +124,30 @@ pub fn marks<'a>(v: &'a View, target: Option<&'a str>) -> impl Iterator<Item = &
                 && !it.voided
                 && target.is_none_or(|t| it.fields.get("target").and_then(Value::as_str) == Some(t))
         })
+}
+
+/// The author a note shows: `flynn` when Flynn wrote it (the owner, or
+/// Flynn signed in on the Portal, as the creating write's engine record
+/// says), else the name of the agent that wrote it (`agent:flynn` for an
+/// agent whose name is Flynn's). Worked out from the
+/// ledger, never from a field, so no caller can set or spoof it.
+pub fn note_author(v: &View, it: &ItemState) -> String {
+    if note_by_flynn(v, it) {
+        "flynn".to_owned()
+    } else if it.created.agent.eq_ignore_ascii_case("flynn") {
+        // an agent whose door is named like Flynn is still not Flynn
+        format!("agent:{}", it.created.agent)
+    } else {
+        it.created.agent.clone()
+    }
+}
+
+/// Whether Flynn wrote the note: the write that created it came from the
+/// owner or from Flynn on the Portal ([`flynnos_tron::clu::written_by_owner`]).
+pub fn note_by_flynn(v: &View, it: &ItemState) -> bool {
+    v.journal
+        .get(&it.created.rc)
+        .is_some_and(|j| flynnos_tron::clu::written_by_owner(&j.blob))
 }
 
 /// Who last changed a status update's text after it was written, and when;
@@ -210,6 +238,28 @@ fn validate_status_update(fields: &FieldMap, path: &str) -> Vec<Problem> {
         } else if key == "title" && s.contains(['\n', '\r']) {
             out.push(bad(format!("{path}/{key}"), "title is one line").fix("put the rest in body"));
         }
+    }
+    out
+}
+
+/// A note's own checks, on whatever of its fields the map holds: a title of
+/// one line and a body that is not blank. `author` is no field: it is
+/// computed, and a caller who sends it is refused as for any computed field.
+fn validate_note(fields: &FieldMap, path: &str) -> Vec<Problem> {
+    let mut out = Vec::new();
+    if fields
+        .get("title")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.contains(['\n', '\r']))
+    {
+        out.push(bad(format!("{path}/title"), "title is one line").fix("put the rest in body"));
+    }
+    if fields
+        .get("body")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().is_empty())
+    {
+        out.push(bad(format!("{path}/body"), "body must not be blank"));
     }
     out
 }
@@ -319,6 +369,9 @@ pub fn is_media_player(s: &str) -> bool {
 /// When to write a status update, as `@kinds` says it.
 const STATUS_UPDATE_USE: &str = "When Flynn says \"update status\", write one covering what was done since the newest (brief: status_updates)";
 
+/// What `@kinds` says about a note.
+const NOTE_USE: &str = "author is set by the server (flynn or the agent); an agent writing for Flynn sets for: flynn; an agent never changes the title or body of Flynn's note (RL-18)";
+
 /// The one field that names an item of each kind in a compact row.
 fn title_field(kind: &str) -> &'static str {
     match kind {
@@ -359,6 +412,7 @@ impl Schema for RecordSchema {
             HANDOFF => &["objective", "receiver", "state"],
             STATUS_UPDATE => &["title", "health"],
             MARK => &["target", "style", "quote"],
+            NOTE => &["title", "for", "pinned", "archived"],
             OPEN_LOOP => &["text", "owes", "state"],
             PERSON => &["relation"],
             SERVICE | DEVICE => &["name"],
@@ -375,6 +429,9 @@ impl Schema for RecordSchema {
         }
         if kind.name == MARK {
             return validate_mark(fields, path);
+        }
+        if kind.name == NOTE {
+            return validate_note(fields, path);
         }
         if kind.name == DEVICE {
             let p = validate_device(fields, path);
@@ -442,6 +499,20 @@ impl Schema for RecordSchema {
     fn stands_alone(&self, kind: &str) -> bool {
         self.append_only(kind) || kind == STATUS_UPDATE || kind == MARK
     }
+    /// A note's `author`: `flynn` or the writing agent, from the ledger.
+    fn computed_fields(&self) -> Vec<String> {
+        vec!["author".to_owned()]
+    }
+    fn computes(&self, kind: &str, field: &str) -> bool {
+        kind == NOTE && field == "author"
+    }
+    fn computed(&self, view: &View, it: &ItemState, _now: i64) -> FieldMap {
+        let mut m = FieldMap::new();
+        if it.kind == NOTE {
+            m.insert("author".into(), json!(note_author(view, it)));
+        }
+        m
+    }
     /// A mark never shows in a change feed (FT-715).
     fn quiet(&self, kind: &str) -> bool {
         kind == MARK
@@ -474,6 +545,10 @@ impl Schema for RecordSchema {
                 if k.name == STATUS_UPDATE {
                     row["use"] = json!(STATUS_UPDATE_USE);
                 }
+                if k.name == NOTE {
+                    row["computed"] = json!(["author"]);
+                    row["use"] = json!(NOTE_USE);
+                }
                 row
             })
             .collect();
@@ -481,7 +556,7 @@ impl Schema for RecordSchema {
     }
     fn describe(&self) -> String {
         format!(
-            "Model {}. Records, read with find {{kinds:[..]}}: decision F-N (title*, status, words, words_label, reading, body; keeps its number, shown F-058), legacy_decision D-N (append-only), rule RL-N and instruction IN-N (proposed until the owner confirms), procedure PRC-N (a skill: name, version, files as blobs, digest; op propose, live on the owner's confirm; read get @skill/<name>), checkpoint and handoff CP-N, mark MK-N (Flynn's own highlights and notes on GEM pages: target*, style*, quote, before, after, section, note; only Flynn writes one, never shown in changes or the brief; read with find {{kinds:[\"mark\"]}}), status_update SU-N (title*, body*, health, items; when Flynn says \"update status\", write one covering what was done since the newest in status_updates, in one call: apply {{\"ops\":[{{\"op\":\"create\",\"kind\":\"status_update\",\"fields\":{{..}}}}]}}), open_loop OL-N, person PE-N, service SV-N, device DV-N. Flat fields, closed lists; get @kinds shows each kind's type and fields.",
+            "Model {}. Records, read with find {{kinds:[..]}}: decision F-N (title*, status, words, words_label, reading, body; keeps its number, shown F-058), legacy_decision D-N (append-only), rule RL-N and instruction IN-N (proposed until the owner confirms), procedure PRC-N (a skill: name, version, files as blobs, digest; op propose, live on the owner's confirm; read get @skill/<name>), checkpoint and handoff CP-N, mark MK-N (Flynn's own highlights and notes on GEM pages: target*, style*, quote, before, after, section, note; only Flynn writes one, never shown in changes or the brief; read with find {{kinds:[\"mark\"]}}), note NT-N (title, body*, tags, pinned, archived, for, label, source; author is the server's; an agent never edits Flynn's title or body), status_update SU-N (title*, body*, health, items; when Flynn says \"update status\", write one covering what was done since the newest in status_updates, in one call: apply {{\"ops\":[{{\"op\":\"create\",\"kind\":\"status_update\",\"fields\":{{..}}}}]}}), open_loop OL-N, person PE-N, service SV-N, device DV-N. Flat fields, closed lists; get @kinds shows each kind's type and fields.",
             self.name()
         )
     }

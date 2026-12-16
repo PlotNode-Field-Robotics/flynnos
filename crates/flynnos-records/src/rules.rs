@@ -39,11 +39,16 @@
 //! | RC-036 | a live or retired procedure changes only by the owner, and he only retires a live one |
 //! | RC-040 | only the owner makes a screen `ready`; a non-owner never changes a ready screen's identity while it stays `ready` (open, closed or voided), and never flips a ready device into or out of being a screen |
 //! | RC-041 | a device's fields fit its reach: pin and player only on a screen, no login or host keys on one, a ready screen has both |
+//! | RC-050 | Flynn's note keeps his words: nobody else changes its title or body, retypes or voids it (RL-18) |
+//! | RC-051 | only Flynn pins or unpins a note |
+//! | RC-052 | only Flynn writes a note's `owner` label, or changes one |
 //!
 //! A procedure (Stage 4) is Class 2 like a rule: RC-001..008 hold for it,
 //! its `confirmed_hash` being the full manifest digest ([`content_hash`]).
 
-use crate::kinds::{CHECKPOINT, DECISION, DEVICE, INSTRUCTION, LEGACY_DECISION, PROCEDURE, RULE};
+use crate::kinds::{
+    CHECKPOINT, DECISION, DEVICE, INSTRUCTION, LEGACY_DECISION, NOTE, PROCEDURE, RULE,
+};
 use flynnos_items::canon;
 use flynnos_items::model::ItemState;
 use flynnos_items::schema::FieldMap;
@@ -1081,6 +1086,105 @@ fn device_fields_fit(l: &Look<'_>, id: ItemId) -> Option<Witness> {
     bad.map(Witness::at)
 }
 
+// ---------------------------------------------------------------- notes
+
+const NOTES: &[&str] = &[NOTE];
+
+/// Flynn himself: the owner, or Flynn signed in on the Portal.
+fn by_flynn(c: &Change<'_>) -> bool {
+    c.role == Role::Owner || c.writer_is_flynn
+}
+
+/// RC-050: Flynn's words are never edited (RL-18). On a note Flynn wrote,
+/// anyone else's change of its title or body is refused, and so are a kind
+/// change and a void, which would take the words out from under the guard.
+/// Tags, archived, `for` and links stay anyone's; pinning is RC-051's.
+pub const RC_050: Rule = Rule {
+    id: "RC-050",
+    rev: 1,
+    says: "Flynn's own words are never edited (RL-18): only Flynn changes the title or body of a note he wrote, or retypes or voids it",
+    fix: "leave his note as it is: write your own note about it (a note with an about link to it), or add tags or links to it",
+    gem: "item-kind/note",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: watch(NOTES, &["title", "body", "kind", "voided"], &[]),
+    check: Check::Change(flynns_note_keeps_his_words),
+};
+
+fn flynns_note_keeps_his_words(c: &Change<'_>) -> Option<Witness> {
+    if by_flynn(c) {
+        return None;
+    }
+    let b = c.before.items.get(&c.item)?;
+    if b.kind != NOTE || !crate::note_by_flynn(c.before, b) {
+        return None;
+    }
+    match c.field {
+        "title" | "body" => (c.value != b.fields.get(c.field)).then(|| Witness::at(c.field)),
+        "kind" | "voided" => Some(Witness::at(c.field)),
+        _ => None,
+    }
+}
+
+/// RC-051: only Flynn pins a note, as only he pins a Codex article.
+pub const RC_051: Rule = Rule {
+    id: "RC-051",
+    rev: 1,
+    says: "Only Flynn pins or unpins a note",
+    fix: "leave pinned alone; ask Flynn to pin it from the Portal",
+    gem: "item-kind/note",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: watch(NOTES, &["pinned"], &[]),
+    check: Check::Change(only_flynn_pins_a_note),
+};
+
+fn only_flynn_pins_a_note(c: &Change<'_>) -> Option<Witness> {
+    if c.field != "pinned" || by_flynn(c) {
+        return None;
+    }
+    let was = c
+        .before
+        .items
+        .get(&c.item)
+        .and_then(|i| i.fields.get("pinned"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let now = c.value.and_then(Value::as_bool).unwrap_or(false);
+    (was != now).then(|| Witness::at("pinned"))
+}
+
+/// RC-052: a note's `owner` label says Flynn typed it, so only he writes it.
+pub const RC_052: Rule = Rule {
+    id: "RC-052",
+    rev: 1,
+    says: "Only Flynn writes a note's owner label, or changes one",
+    fix: "use label relayed for his words an agent wrote down, or leave label out",
+    gem: "item-kind/note",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: watch(NOTES, &["label"], &[]),
+    check: Check::Change(note_owner_label_is_flynns),
+};
+
+fn note_owner_label_is_flynns(c: &Change<'_>) -> Option<Witness> {
+    if c.field != "label" || by_flynn(c) {
+        return None;
+    }
+    let was = c
+        .before
+        .items
+        .get(&c.item)
+        .and_then(|b| text(b, "label"))
+        .map(str::to_owned);
+    let to = c.value.and_then(Value::as_str).map(str::to_owned);
+    if to == was {
+        return None;
+    }
+    (to.as_deref() == Some("owner") || was.as_deref() == Some("owner"))
+        .then(|| Witness::at("label"))
+}
+
 /// The records plugin's rule pack.
 pub fn pack() -> RulePack {
     RulePack {
@@ -1088,7 +1192,7 @@ pub fn pack() -> RulePack {
         rules: vec![
             RC_001, RC_002, RC_003, RC_004, RC_005, RC_006, RC_007, RC_008, RC_009, RC_010, RC_011,
             RC_012, RC_013, RC_014, RC_015, RC_020, RC_021, RC_022, RC_023, RC_030, RC_031, RC_032,
-            RC_033, RC_034, RC_035, RC_036, RC_040, RC_041,
+            RC_033, RC_034, RC_035, RC_036, RC_040, RC_041, RC_050, RC_051, RC_052,
         ],
     }
 }
@@ -1132,6 +1236,6 @@ mod tests {
         // RuleSet::add checks ids, says, fix and gem
         let mut set = flynnos_tron::clu::RuleSet::default();
         set.add(pack()).unwrap();
-        assert_eq!(set.rules().len(), 28);
+        assert_eq!(set.rules().len(), 31);
     }
 }

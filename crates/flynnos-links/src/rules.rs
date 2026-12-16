@@ -11,6 +11,9 @@ pub enum End {
     Prefix(String),
     /// the same prefix as the other end (`parent`, `supersedes`)
     SameAsFrom,
+    /// any item, when the link starts at an item of this prefix (a note is
+    /// `about` anything, FT-860)
+    AnyFrom(String),
     Url,
     Gh,
     Blob,
@@ -23,6 +26,7 @@ impl End {
             End::Any => "any item".to_owned(),
             End::Prefix(p) => format!("a {p} item"),
             End::SameAsFrom => "an item of the same kind as the other end".to_owned(),
+            End::AnyFrom(p) => format!("any item, from a {p} item"),
             End::Url => "url:https://... (an outside page)".to_owned(),
             End::Gh => "gh:owner/repo#N (a GitHub issue or PR)".to_owned(),
             End::Blob => "blob:sha256:<hex> (an uploaded file)".to_owned(),
@@ -35,6 +39,9 @@ impl End {
             (End::Prefix(p), Ref::Item { prefix, .. }) => p == prefix,
             (End::SameAsFrom, Ref::Item { prefix, .. }) => {
                 matches!(from, Some(Ref::Item { prefix: fp, .. }) if fp == prefix)
+            }
+            (End::AnyFrom(p), Ref::Item { .. }) => {
+                matches!(from, Some(Ref::Item { prefix: fp, .. }) if fp == p)
             }
             (End::Url, Ref::Url(_)) | (End::Gh, Ref::Gh { .. }) | (End::Blob, Ref::Blob(_)) => true,
             _ => false,
@@ -262,9 +269,9 @@ impl LinkTable {
             "about",
             "is about",
             "subject of",
-            vec![p("FT"), p("RS")],
-            vec![p("AS"), p("PL")],
-            "what a ticket or series is about",
+            vec![p("FT"), p("RS"), p("NT")],
+            vec![p("AS"), p("PL"), End::AnyFrom("NT".into())],
+            "what a ticket or series is about; a note may be about any item",
         );
         about.requires =
             Some("a maintenance ticket needs at least one about link to an asset".into());
@@ -403,6 +410,23 @@ mod tests {
         assert!(!f.acyclic && !f.symmetric);
         assert_eq!((f.max_out, f.max_in), (None, None));
         assert_eq!((f.set_by, f.requires.is_none()), (SetBy::Link, true));
+    }
+
+    /// FT-860: a note is about any item; a ticket is still about an asset
+    /// or a place only.
+    #[test]
+    fn a_note_is_about_any_item_and_a_ticket_still_is_not() {
+        let t = LinkTable::standard();
+        let a = t.get("about").unwrap();
+        let (nt, ft) = (Ref::item("NT", 1), Ref::item("FT", 2));
+        assert!(a.accepts_from(&nt));
+        for to in ["FT", "CDX", "AS", "NT", "DV"] {
+            assert!(a.accepts_to(&Ref::item(to, 3), &nt), "{to}");
+        }
+        assert!(a.accepts_to(&Ref::item("AS", 3), &ft));
+        assert!(!a.accepts_to(&Ref::item("FT", 3), &ft));
+        assert!(!a.accepts_to(&Ref::item("CDX", 3), &ft));
+        assert!(!a.accepts_from(&Ref::item("CDX", 3)));
     }
 
     #[test]

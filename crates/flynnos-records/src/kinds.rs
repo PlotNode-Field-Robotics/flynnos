@@ -31,6 +31,19 @@ pub const STATUS_UPDATE_PREFIX: &str = "SU";
 /// top. Its own record type, so nothing that lists work ever shows it.
 pub const MARK: &str = flynnos_items::MARK_KIND;
 pub const MARK_PREFIX: &str = "MK";
+/// A note (FT-860, F-085): Flynn's own loose thinking, or an agent's note
+/// for him, that any item can link to. Tags, no folders. Its own record type.
+pub const NOTE: &str = "note";
+pub const NOTE_PREFIX: &str = "NT";
+/// The longest body of a note, in characters (a Codex article's).
+pub const NOTE_BODY_MAX: usize = 64 * 1024;
+/// Whom an agent's note is for: only Flynn, so it shows in his own list.
+pub const NOTE_FOR: &[&str] = &["flynn"];
+/// How the words got here: Flynn typed them, or an agent wrote down what he
+/// said (relayed). Only Flynn writes `owner` (RC-052).
+pub const NOTE_LABELS: &[&str] = &["owner", "relayed"];
+/// Where a note was written.
+pub const NOTE_SOURCES: &[&str] = &["portal", "capture", "mcp"];
 pub const OPEN_LOOP: &str = "open_loop";
 pub const OPEN_LOOP_PREFIX: &str = "OL";
 pub const PERSON: &str = "person";
@@ -671,6 +684,61 @@ fn mark() -> KindSpec {
     }
 }
 
+/// Who wrote it is the creating write's own writer, worked out by the server
+/// (the computed `author`), so it is not a field a caller can send.
+fn note() -> KindSpec {
+    KindSpec {
+        name: NOTE.into(),
+        prefix: NOTE_PREFIX.into(),
+        parent_kinds: Vec::new(),
+        fields: vec![
+            f(
+                "title",
+                text(200),
+                false,
+                "one line; when empty the first line of the body stands for it",
+            ),
+            f(
+                "body",
+                md(NOTE_BODY_MAX),
+                true,
+                "the note, Markdown; - [ ] and - [x] are tick boxes",
+            ),
+            tags(),
+            f(
+                "pinned",
+                FieldType::Bool,
+                false,
+                "kept at the top of the list; only Flynn pins",
+            ),
+            f(
+                "archived",
+                FieldType::Bool,
+                false,
+                "true hides it from the list; nothing is deleted",
+            ),
+            f(
+                "for",
+                one_of(NOTE_FOR),
+                false,
+                "an agent's note written for Flynn: flynn",
+            ),
+            f(
+                "label",
+                one_of(NOTE_LABELS),
+                false,
+                "owner (Flynn typed it) or relayed (an agent wrote down what he said)",
+            ),
+            f(
+                "source",
+                one_of(NOTE_SOURCES),
+                false,
+                "where it was written: portal, capture or mcp",
+            ),
+        ],
+    }
+}
+
 fn open_loop() -> KindSpec {
     KindSpec {
         name: OPEN_LOOP.into(),
@@ -821,6 +889,7 @@ pub fn kind_specs() -> Vec<KindSpec> {
         handoff(),
         status_update(),
         mark(),
+        note(),
         open_loop(),
         person(),
         service(),
