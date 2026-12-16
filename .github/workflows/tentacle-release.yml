@@ -1,0 +1,239 @@
+# Release binaries of the Tentacle (FT-822, R1 of the FT-821 brief): static
+# musl builds of `tentacle` and `tentacle-act` for x86_64 and aarch64 Linux,
+# with a SHA256SUMS file and a GitHub build provenance attestation.
+#
+# Separate from release.yml: that one follows the flynnosd version, and the
+# Tentacle's version moves on its own.
+#
+# - Push a tag `tentacle-v<version>`: the tag must equal the tentacle crate
+#   version and be on main. Builds, checks, attests and publishes a new GitHub
+#   release. An existing release is never touched (tags are immutable).
+# - Run it by hand (workflow_dispatch), or open a pull request that changes this
+#   file: builds and checks only, and keeps the files as a workflow artifact.
+#   Nothing is attested or published.
+#
+# Each Linux build runs inside a pinned rust:alpine image on a native runner
+# (ubuntu-24.04 and ubuntu-24.04-arm): no QEMU and no cross C compiler (ring
+# compiles C for the target), the same recipe as the Home Assistant apps.
+#
+# Verify a download (both files, before the checksum and the install; see
+# crates/tentacle/README.md):
+#   gh attestation verify <file> -R PlotNode-Field-Robotics/flynnos \
+#     --signer-workflow PlotNode-Field-Robotics/flynnos/.github/workflows/tentacle-release.yml
+#   sha256sum -c --strict --ignore-missing SHA256SUMS
+name: tentacle-release
+
+on:
+  push:
+    tags: ["tentacle-v*"]
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/tentacle-release.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tentacle-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # the tag-is-on-main check needs history
+
+      - name: Work out the version
+        id: version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT: ${{ github.event_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          crate=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/tentacle/Cargo.toml | head -1)
+          test -n "$crate"
+          if [ "$EVENT" = push ] && [ "$REF_TYPE" = tag ]; then
+            if [ "$REF_NAME" != "tentacle-v$crate" ]; then
+              echo "tag $REF_NAME does not match the tentacle crate version $crate" >&2
+              exit 1
+            fi
+            # Only commits that went through the PR flow into main get released.
+            if ! git merge-base --is-ancestor "$SHA" origin/main; then
+              echo "tag $REF_NAME ($SHA) is not on main" >&2
+              exit 1
+            fi
+            echo "version=$crate" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=$crate-dev.${SHA::7}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build (static musl, in rust:alpine)
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          # Multi-arch index digest (amd64 and arm64), the same image the
+          # Home Assistant apps build with. rust-toolchain.toml picks the exact
+          # toolchain; musl targets link statically by default.
+          docker run --rm -v "$PWD:/src" -w /src -e TARGET -e CARGO_TERM_COLOR -e CARGO_INCREMENTAL \
+            docker.io/library/rust:1.97-alpine@sha256:3c38f3f82c2f3d73da3b38e18d279393a04cb43ddded0e35088a8c3324d40900 \
+            sh -euc '
+              apk add --no-cache musl-dev >/dev/null
+              rustup show active-toolchain || rustup toolchain install
+              rustup target add "$TARGET"
+              cargo build --release --locked -p tentacle -p tentacle-act --target "$TARGET"
+              chown -R "$(stat -c %u:%g /src)" target
+            '
+
+      - name: Check the binaries
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          dir="target/$TARGET/release"
+          for b in tentacle tentacle-act; do
+            file "$dir/$b"
+            # Fully static: no ELF interpreter and no shared libraries.
+            if grep -q 'INTERP' <<< "$(readelf -lW "$dir/$b")"; then
+              echo "$b has an ELF interpreter (not static)" >&2
+              exit 1
+            fi
+            if grep -q 'NEEDED' <<< "$(readelf -dW "$dir/$b")"; then
+              echo "$b needs shared libraries (not static)" >&2
+              exit 1
+            fi
+          done
+          out=$("$dir/tentacle" --version)
+          echo "$out"
+          [ "$out" = "tentacle ${VERSION%%-dev.*}" ]
+          out=$("$dir/tentacle-act" --version)
+          echo "$out"
+          [ "$out" = "tentacle-act ${VERSION%%-dev.*}" ]
+          # Every shipped example config must pass the binary's own check.
+          n=0
+          while IFS= read -r cfg; do
+            echo "check-config $cfg"
+            "$dir/tentacle" check-config --config "$cfg"
+            n=$((n + 1))
+          done < <(find crates/tentacle/dist -name 'tentacle*.toml' | sort)
+          [ "$n" -gt 0 ]
+
+      - name: Package
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          name="tentacle-$VERSION-$TARGET"
+          mkdir -p "dist/$name"
+          install -m 0755 "target/$TARGET/release/tentacle" "target/$TARGET/release/tentacle-act" "dist/$name/"
+          # The units and the example config go with the binaries. The
+          # installers never install or enable tentacle-act on their own.
+          cp -R crates/tentacle/dist "dist/$name/dist"
+          tar -C dist --owner=0 --group=0 --numeric-owner -czf "dist/$name.tar.gz" "$name"
+          rm -rf "dist/$name"
+          ls -l dist
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tentacle-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  checksums:
+    name: checksums
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: tentacle-*-linux-musl
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum -- *.tar.gz > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" -eq 2
+          cat SHA256SUMS
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tentacle-dist
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: attestation, release (tags only)
+    needs: checksums
+    if: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # create the release
+      id-token: write # sign the attestation
+      attestations: write # store the attestation
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tentacle-dist
+          path: dist
+
+      - name: Check the checksums again
+        working-directory: dist
+        run: |
+          sha256sum -c SHA256SUMS
+          ls -l
+
+      - name: Refuse an existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          # A published version is never rebuilt or replaced: devices pin it by
+          # version and checksum. To fix a release, tag a new version.
+          if gh release view "$TAG" --repo "$REPO" > /dev/null 2>&1; then
+            echo "release $TAG already exists; refusing to touch it" >&2
+            exit 1
+          fi
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          # gh uploads the files to a draft and publishes it only once all are
+          # attached, so the release never appears half-filled.
+          gh release create "$TAG" dist/* --repo "$REPO" --verify-tag \
+            --title "$TAG" --notes "Tentacle ${TAG#tentacle-v}: static Linux builds (x86_64, aarch64). Check with SHA256SUMS and gh attestation verify."
