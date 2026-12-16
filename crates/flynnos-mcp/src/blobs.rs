@@ -956,6 +956,11 @@ where
     ) -> Result<Vec<u8>, (&'static str, String)> {
         let no = |m: String| ("not_permitted", m);
         let Some(reach) = self.reach.as_ref() else {
+            // a local caller with roots gets the one answer it gets for any
+            // path it may not upload, so a refusal never tells what is there
+            if who.scopes.is_none() && self.uploads.as_ref().is_some_and(|u| !u.roots.is_empty()) {
+                return Err(no(NOT_UPLOADABLE.to_owned()));
+            }
             return Err(no(format!(
                 "this server cannot read a file by path for this connection; {}",
                 self.upload_routes(who)

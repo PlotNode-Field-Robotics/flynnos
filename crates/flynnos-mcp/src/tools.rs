@@ -208,7 +208,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "upload",
             title: "Upload files (store attachments)",
-            description: "Upload (store, add) files as blobs to attach to tickets or other items; returns blob id, size, type. Same bytes: stored once. Then attach with plan: {\"op\":\"attach\",\"id\":\"FT-12\",\"blob\":\"blob:sha256:...\"}. A document: {\"files\":[{\"text\":\"# Plan\",\"filename\":\"plan.md\"}],\"idempotency_key\":\"k-up00001\"}. A file in ARCADE's files folder (device_copy puts files there; no bytes pass through you): {\"path\":\"/home/claude/files/DV-7/plan.md\"}. Other bytes: {\"base64\":\"iVBOR...\",\"filename\":\"a.png\"}. Inline: at most 1 MiB.".into(),
+            description: "Upload (store, add) files as blobs to attach to tickets or other items; returns blob id, size, type. Same bytes: stored once. Then attach with plan: {\"op\":\"attach\",\"id\":\"FT-12\",\"blob\":\"blob:sha256:...\"}. Example, a document: {\"files\":[{\"text\":\"# Plan\",\"filename\":\"plan.md\"}],\"idempotency_key\":\"k-up00001\"}. A file in ARCADE's files folder (device_copy puts files there; no bytes pass through you): {\"path\":\"/home/claude/files/DV-7/plan.md\"}. Other bytes: {\"base64\":\"iVBOR...\",\"filename\":\"a.png\"}. Inline: at most 1 MiB.".into(),
             schema: obj(json!({
                 "files":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"object","additionalProperties":false,"properties":{
                     "path":{"type":"string","maxLength":4096},

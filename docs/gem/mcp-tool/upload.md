@@ -2,7 +2,7 @@
 id: upload
 kind: mcp-tool
 summary: Upload files (store attachments)
-spec_hash: ad055ae357303bc2
+spec_hash: d30190406f3d31db
 ---
 
 # upload
