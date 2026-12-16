@@ -236,7 +236,11 @@ pub fn default_rule_scopes() -> Vec<(String, Vec<String>)> {
             })
             .collect()
     };
-    let mut v = set(&["desk-a", "desk-b", "phone"], &["all", "pm"]);
+    // FT-881: the remote connector is where PM work is done too
+    let mut v = set(
+        &["desk-a", "desk-b", "phone", "remote-claude"],
+        &["all", "pm"],
+    );
     v.extend(set(&["code", "hook", "runner"], &["all", "code"]));
     // by name: the settings file is a JSON object, which reads back sorted
     v.sort();
@@ -428,6 +432,9 @@ struct Gathered {
     now_local: String,
     today: String,
     rules: Vec<RuleRow>,
+    /// Live rules of scopes this principal is not served, counted by scope
+    /// (FT-881), so the brief can say the rules were filtered.
+    rules_other: BTreeMap<String, usize>,
     computed: retract::Computed,
     /// Procedure loads told of a change by these retractions: (digest
     /// loaded, digest current now).
@@ -885,6 +892,17 @@ where
         } else {
             o.push("rules", rules_json(&g.rules));
         }
+        // FT-881: say when rules of other scopes were left out, and how to
+        // read them
+        if !g.rules_other.is_empty() {
+            let shown = cfg.scopes_for(agent.as_deref());
+            let first = g.rules_other.keys().next().cloned().unwrap_or_default();
+            o.push(
+                "rules_scopes",
+                json!({"shown": shown, "other": g.rules_other,
+                       "read": format!("find {{\"queries\":[{{\"kinds\":[\"rule\"],\"filter\":{{\"scope\":\"{first}\"}}}}]}}")}),
+            );
+        }
         o.push("goal", json!(cfg.goal));
         o.push("marker", json!(marker_text));
         o.push("session", json!(sid));
@@ -1102,6 +1120,25 @@ where
     ) -> Vec<RuleRow> {
         let cfg = &self.brief_cfg;
         scoped_rules(gather(&*cfg.rules, v), &cfg.scopes_for(agent), focus)
+    }
+
+    /// The live rules this principal is not served, counted by scope
+    /// (FT-881): what [`Self::rules_for`] left out.
+    pub(crate) fn rules_left_out(
+        &self,
+        v: &View,
+        agent: Option<&str>,
+        focus: Option<&str>,
+    ) -> BTreeMap<String, usize> {
+        let cfg = &self.brief_cfg;
+        let scopes = cfg.scopes_for(agent);
+        let mut out = BTreeMap::new();
+        for r in gather(&*cfg.rules, v) {
+            if !scopes.iter().any(|s| s == r.scope()) && focus != Some(r.scope()) {
+                *out.entry(r.scope().to_owned()).or_insert(0) += 1;
+            }
+        }
+        out
     }
 
     /// The `prov` label of an item: who created it, from the role TRON
@@ -1695,6 +1732,7 @@ where
             None => Vec::new(),
         };
         let rules = self.rules_for(v, agent, focus_id.as_deref());
+        let rules_other = self.rules_left_out(v, agent, focus_id.as_deref());
 
         let mut g = Gathered {
             marker: v.any_entry.then_some(marker),
@@ -1703,6 +1741,7 @@ where
             now_local: self.local(now),
             today: self.cfg.time_zone.date(now),
             rules,
+            rules_other,
             computed,
             proc_told,
             status: self.status_rows(v, now, basis),
@@ -1951,6 +1990,7 @@ mod tests {
         let cfg = BriefCfg::default();
         assert_eq!(cfg.scopes_for(Some("desk-a")), ["all", "pm"]);
         assert_eq!(cfg.scopes_for(Some("phone")), ["all", "pm"]);
+        assert_eq!(cfg.scopes_for(Some("remote-claude")), ["all", "pm"]);
         assert_eq!(cfg.scopes_for(Some("runner")), ["all", "code"]);
         assert_eq!(cfg.scopes_for(Some("someone")), ["all"]);
         assert_eq!(cfg.scopes_for(None), ["all"]);

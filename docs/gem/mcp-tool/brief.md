@@ -27,6 +27,7 @@ Every argument is optional. `brief {}` is a good first call.
 One JSON object, always in the same order so the start repeats between calls. First `v` (`brief/2`), `home_zone`, `model_v`, `model`, `rules_v`, `rules` and `goal`. Then `marker`, `session`, `actor`, `door`, `health`, `drift`, `retractions` and `retractions_total`, then `reconcile` when you sent one. After those come `status_updates`, `working_on`, `you`, `others`, `projects`, `changes`, `next`, `counts`, `in_progress`, `blocked`, `dangling`, the signed `card` and `cut`.
 
 - `model` and `rules`: sent on a call without `since`, on your first call and when `model_v` or `rules_v` changed. A later call with `since`, or one that sends the current `rules_v`, gets only the safety rules and a `rules_note`. Safety rules are always there.
+- `rules_scopes`: only when live rules of other scopes were left out. `shown` names the scopes you are served (by who you are), `other` counts the rest by scope, and `read` is a `find` call that lists one scope's rules.
 - `door`: which way you came in. `this` is `local` (the flynnos server Claude Code runs) or `remote` (the connector in the Claude apps), `lacks` names the tools and abilities this door does not have (such as `upload by path`), and `other` says how to reach the other door. The two doors keep separate sessions, so brief on each.
 - `session`: new on a first call. The owner's own app and read-only connections get `null` and need none.
 - `retractions`: corrections you must read. Pass their ids in `reconcile.ack` to acknowledge.

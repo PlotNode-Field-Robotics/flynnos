@@ -196,6 +196,7 @@ impl Default for Records {
                 ("desk-a".into(), scopes(&["all", "pm"])),
                 ("desk-b".into(), scopes(&["all", "pm"])),
                 ("phone".into(), scopes(&["all", "pm"])),
+                ("remote-claude".into(), scopes(&["all", "pm"])),
                 ("code".into(), scopes(&["all", "code"])),
                 ("hook".into(), scopes(&["all", "code"])),
                 ("runner".into(), scopes(&["all", "code"])),
