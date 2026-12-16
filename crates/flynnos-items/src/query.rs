@@ -496,7 +496,14 @@ pub fn op_holds(
 /// `none`, so `{priority:"none"}` finds the items that have no priority
 /// (FT-950). `exists` still asks whether it was set.
 pub fn absent_as_none(have: Option<Value>, rank: Option<&[String]>, want: &Value) -> Option<Value> {
-    let asks_exists = want.as_object().is_some_and(|o| o.contains_key("exists"));
+    // exists, or a null asked for (unset), still sees the field as unset
+    let asks_exists = want.is_null()
+        || want.as_object().is_some_and(|o| {
+            o.contains_key("exists")
+                || o.values().any(|w| {
+                    w.is_null() || w.as_array().is_some_and(|l| l.iter().any(Value::is_null))
+                })
+        });
     match have {
         None if !asks_exists && rank.is_some_and(|r| r.iter().any(|v| v == "none")) => {
             Some(json!("none"))

@@ -114,7 +114,9 @@ fn an_unset_priority_is_none() {
     );
     assert_eq!(got(json!({"priority": {"lt": "low"}})), ["FT-1", "FT-2"]);
     assert_eq!(got(json!({"priority": {"ne": "none"}})), ["FT-3"]);
-    // exists still says whether it was set
+    // null and exists still say whether it was set
+    assert_eq!(got(json!({"priority": null})), ["FT-2"]);
+    assert_eq!(got(json!({"priority": {"ne": null}})), ["FT-1", "FT-3"]);
     assert_eq!(got(json!({"priority": {"exists": false}})), ["FT-2"]);
     assert_eq!(got(json!({"priority": {"exists": true}})), ["FT-1", "FT-3"]);
 }
