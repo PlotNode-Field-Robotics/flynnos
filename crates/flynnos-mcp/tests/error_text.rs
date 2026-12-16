@@ -101,7 +101,7 @@ fn enum_fixes_name_the_closest_value() {
     let (r, err) = call(
         &c,
         "plan",
-        json!({"ops":[{"op":"create","kind":"bug","fields":{"subject":"x","status":"doing","priority":"extreme"}}]}),
+        json!({"ops":[{"op":"create","kind":"bug","fields":{"subject":"x","status":"fixin","priority":"extreme"}}]}),
     );
     assert!(err, "{r}");
     let problems = r["error"]["problems"].as_array().unwrap();

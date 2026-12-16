@@ -2,7 +2,7 @@
 id: plan
 kind: mcp-tool
 summary: Plan a batch of changes (preview, nothing is written)
-spec_hash: 08c3028743c0f375
+spec_hash: 5e238d0c7cc445ab
 ---
 
 # plan
@@ -20,6 +20,8 @@ Checks a batch of changes without making any and shows what they would do. If th
 
 Versions: `update`, `move`, `close`, `reopen`, `void` and `unlink` need `expected_version`, the `v` from a read. `tag`, `untag` and `link` do not. A later op on an item an earlier op of the same plan wrote may leave it out. A plan holds at most 50 creates and 100 links; `capture` ops count only against the 200.
 
+`create` and `capture` take an item's fields at the top level or in a `fields` object; a common status word (`doing`, `done`, `blocked`) maps to the kind's own, and the preview row shows it under `mapped`.
+
 A device op, `{"op":"device",...}`, goes alone in its plan, see [device](../plan-op/device.md).
 
 ## What comes back
@@ -30,7 +32,7 @@ The plan belongs to you, is used once, and is held in memory: it is gone after i
 
 ## When it fails
 
-Nothing is written and no `plan_id` is returned. `error.problems` lists every problem with its `path` and a fix.
+Nothing is written and no `plan_id` is returned. `error.problems` lists every problem with its `path` and a fix, all of them in one answer (a subject that is too long and a bad status come back together). A status that is still wrong lists the kind's statuses.
 
 - `invalid_argument`: a bad op or argument. A problem inside `for_each` points at `/ops/n/template/...`. An unknown op says which names exist. An `expected_version` the item has not reached yet is this code too, naming the item's `v`: nobody else wrote it.
 - `conflict`: an `expected_version` is stale. `error.conflicts` says who changed what. Read the item again and plan again.

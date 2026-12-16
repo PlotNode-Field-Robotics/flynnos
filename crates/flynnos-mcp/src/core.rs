@@ -614,7 +614,12 @@ where
         }
         let r = match name {
             "brief" => self.brief(&args, who, handle.as_deref()),
-            "find" => self.with_seen(self.find(&args), &args, who, false),
+            "find" => self.with_seen(
+                self.find(&crate::reads::resolve_me(&args, who)),
+                &args,
+                who,
+                false,
+            ),
             "get" => self.with_seen(self.get(&args, who), &args, who, true),
             "history" => self.history(&args),
             "plan" => self.plan_with(&args, who, note),

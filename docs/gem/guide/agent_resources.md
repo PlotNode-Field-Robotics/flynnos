@@ -58,7 +58,7 @@ resources/read {"uri":"flynn://rules/current"}
 ### syntax-guide
 <!-- gem: mcp-resource/syntax-guide | b8d6e814a544e8ce -->
 
-`flynn://guide/syntax` is plain text on how `find` filters, `plan` selections and `for_each` work: the filter shapes and operators, the fields you can filter on, how a `where` picks items, how `for_each` repeats a template, `undo` receipts and the `max_bytes` cap. It is fixed text and does not change with the data.
+`flynn://guide/syntax` is plain text on how `find` filters, `plan` selections and `for_each` work: the filter shapes and operators, the fields you can filter on, how a `where` picks items, how `for_each` repeats a template, the `touched` filter (what one actor did today), the two shapes `create` and `capture` take, how common status words map to each kind's own, `undo` receipts and the `max_bytes` cap. It is fixed text and does not change with the data.
 
 ```
 resources/read {"uri":"flynn://guide/syntax"}
