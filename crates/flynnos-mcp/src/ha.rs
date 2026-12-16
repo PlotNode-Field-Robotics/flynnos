@@ -52,6 +52,31 @@ fn before(ha: &Ha, ask: &Ask<'_>, args: &Map<String, Value>) -> Option<Value> {
     }
 }
 
+/// A REST method in any case, as Home Assistant spells it.
+fn method(m: &str) -> Option<&'static str> {
+    ["GET", "POST", "PUT", "DELETE"]
+        .into_iter()
+        .find(|x| x.eq_ignore_ascii_case(m))
+}
+
+/// What to call after Home Assistant said no to the request itself
+/// (FT-941): never "send it again".
+fn refused_next(code: &str) -> Value {
+    match code {
+        "not_found" => json!([
+            {"tool": "home_assistant", "args": {"do": "rest", "name": "GET /api/states", "match": "<words of its name>"},
+             "why": "Home Assistant has no such thing: find the right entity id"},
+        ]),
+        "not_permitted" => json!([
+            {"tool": "brief", "why": "Home Assistant refused FlynnOS's key for this: only Flynn can change what the key may do"},
+        ]),
+        _ => json!([
+            {"tool": "home_assistant", "args": {"do": "tools"},
+             "why": "Home Assistant refused the request as sent: fix it as the message says (do tools, or a tool's name, shows the arguments)"},
+        ]),
+    }
+}
+
 /// Home Assistant's own tools, every page of them.
 fn tool_list(ha: &Ha) -> Result<Vec<Value>, Failed> {
     let mut all = Vec::new();
@@ -130,8 +155,12 @@ where
             _ if name.is_empty() => return bad("name says what to call; do tools lists the tools"),
             "tool" => Some(Ask::Tool(name)),
             "ws" => Some(Ask::Ws(name)),
-            _ => match name.split_once(' ') {
-                Some((m @ ("GET" | "POST" | "PUT" | "DELETE"), p))
+            // the method in any case (FT-941)
+            _ => match name
+                .split_once(' ')
+                .and_then(|(m, p)| Some((method(m)?, p.trim_start())))
+            {
+                Some((m, p))
                     if p.starts_with("/api/")
                         && !["..", "%2e", "%2f", "%25"]
                             .iter()
@@ -182,9 +211,14 @@ where
             return match find(name) {
                 Some(t) => read_ok(json!({"device": m.id, "output": give(t.clone(), None)})),
                 None if !name.is_empty() => bad("Home Assistant has no tool of that name"),
-                None => read_ok(json!({"device": m.id, "count": tools.len(),
-                    "output": give(Value::Array(tools.iter().map(row).collect()), only),
-                    "note": "do tools with a name gives that tool's arguments; do tool runs it"})),
+                None => {
+                    // FT-941: with match, say how many are shown of how many
+                    let rows = tidy(Value::Array(tools.iter().map(row).collect()), only);
+                    let shown = rows.as_array().map_or(0, Vec::len);
+                    read_ok(json!({"device": m.id, "total": tools.len(), "shown": shown,
+                        "output": output(&hide.json(&rows), bytes),
+                        "note": "do tools with a name gives that tool's arguments; do tool runs it"}))
+                }
             };
         };
         let reads = match &ask {
@@ -204,6 +238,7 @@ where
                         message: format!("Home Assistant said no: {}", unwrapped(r)),
                         // a tool can fail half way
                         sent: true,
+                        refused: None,
                     }),
                     false => Ok(unwrapped(r)),
                 }),
@@ -230,7 +265,16 @@ where
             Err(r) => return r,
         };
         let Some(why) = args["why"].as_str().filter(|w| !w.trim().is_empty()) else {
-            return bad("this may change something: say why");
+            // FT-786: say which argument, and what counts as a read
+            return error(
+                "invalid_argument",
+                format!(
+                    "{what} {name} is not a known read, so it counts as a change: say why (a few words; it is recorded). Reads: rest GET, ws commands ending in get, list, search, render, subscribe or info, and a few named ones such as network/url"
+                ),
+                json!({"argument": "/why",
+                    "legal_next": [{"tool": "home_assistant", "why": "send the same call again with why"}]}),
+                &[],
+            );
         };
         let text = Value::Object(sent.clone()).to_string();
         if text.contains(MASK) {
@@ -401,6 +445,16 @@ where
 
     fn ha_trouble(&self, m: &Machine, no: Option<u64>, f: &Failed) -> CallToolResult {
         let mut msg = f.message.clone();
+        // FT-941: Home Assistant answered no; nothing is down, so no retry
+        if let Some(code) = f.refused {
+            return error(
+                code,
+                msg,
+                json!({"device": m.id, "record": no, "untrusted_device_data": true,
+                    "legal_next": refused_next(code)}),
+                &[],
+            );
+        }
         if f.sent && no.is_some() {
             msg.push_str(". It may have been done: look before you send it again");
         }
@@ -417,6 +471,7 @@ fn hidden(hide: &Masker, f: Failed) -> Failed {
     Failed {
         message: hide.text(&f.message).chars().take(1000).collect(),
         sent: f.sent,
+        refused: f.refused,
     }
 }
 
@@ -441,4 +496,29 @@ fn output(v: &Value, bytes: usize) -> Value {
         ));
     }
     o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_method_is_read_in_any_case() {
+        assert_eq!(method("get"), Some("GET"));
+        assert_eq!(method("Delete"), Some("DELETE"));
+        assert_eq!(method("PATCH"), None);
+    }
+
+    #[test]
+    fn a_refusal_never_says_to_send_it_again() {
+        for code in ["not_found", "invalid_argument", "not_permitted"] {
+            let n = refused_next(code).to_string();
+            assert!(!n.contains("again"), "{code}: {n}");
+        }
+        assert!(
+            refused_next("not_found")
+                .to_string()
+                .contains("/api/states")
+        );
+    }
 }
