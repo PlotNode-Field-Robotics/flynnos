@@ -406,7 +406,7 @@ impl UpdatePolicy {
             if !i.jellyfin_known {
                 why.push("Jellyfin sessions unknown".to_string());
             } else if let Some(last) = i.last_playback_ms
-                && i.now_ms - last < d.ms()
+                && i.now_ms.saturating_sub(last) < d.ms()
             {
                 why.push(format!("someone watched Jellyfin within {d}"));
             }
@@ -459,7 +459,7 @@ impl UpdatePolicy {
             };
         }
         if let Some(since) = i.security_pending_since_ms
-            && i.now_ms - since > self.security_deadline.ms()
+            && i.now_ms.saturating_sub(since) > self.security_deadline.ms()
         {
             reasons.insert(
                 0,

@@ -29,14 +29,14 @@ const DAY_MS: i64 = 24 * HOUR_MS;
 /// (seconds east of UTC). The caller resolves the offset for the device's
 /// time zone; this crate carries no time zone data.
 pub fn hour_of_day(time_ms: i64, utc_offset_s: i32) -> u8 {
-    let local = time_ms + i64::from(utc_offset_s) * 1000;
+    let local = time_ms.saturating_add(i64::from(utc_offset_s) * 1000);
     // rem_euclid keeps times before 1970 correct too; the result is 0..24.
     (local.rem_euclid(DAY_MS) / HOUR_MS) as u8
 }
 
 /// The minute of the day (0 to 1439), as [`hour_of_day`].
 pub fn minute_of_day(time_ms: i64, utc_offset_s: i32) -> u16 {
-    let local = time_ms + i64::from(utc_offset_s) * 1000;
+    let local = time_ms.saturating_add(i64::from(utc_offset_s) * 1000);
     (local.rem_euclid(DAY_MS) / 60_000) as u16
 }
 
@@ -303,7 +303,7 @@ impl Silence {
             if time_ms < s.last_ms {
                 return;
             }
-            let gap = (time_ms - s.last_ms) as f64;
+            let gap = time_ms.saturating_sub(s.last_ms) as f64;
             // Running mean of the gaps (n - 1 gaps so far).
             let gaps = s.n as f64;
             s.mean_gap_ms = (s.mean_gap_ms * (gaps - 1.0).max(0.0) + gap) / gaps.max(1.0);
@@ -330,7 +330,7 @@ impl Silence {
             .filter(|(_, s)| s.n >= self.min_occurrences)
             .filter_map(|(t, s)| {
                 let gap = (s.mean_gap_ms as i64).max(self.min_gap_ms);
-                let quiet = now_ms - s.last_ms;
+                let quiet = now_ms.saturating_sub(s.last_ms);
                 (quiet as f64 > self.factor * gap as f64).then(|| Quiet {
                     template: t.clone(),
                     last_ms: s.last_ms,
@@ -348,7 +348,7 @@ impl Silence {
 /// since the last one.
 pub fn heartbeat_overdue(last_ms: i64, interval_ms: i64, misses: u32, now_ms: i64) -> bool {
     let interval = interval_ms.max(1);
-    now_ms - last_ms > interval.saturating_mul(i64::from(misses.max(1)))
+    now_ms.saturating_sub(last_ms) > interval.saturating_mul(i64::from(misses.max(1)))
 }
 
 /// A least-squares line through points.
@@ -369,7 +369,7 @@ pub struct LinearFit {
 impl LinearFit {
     /// The fitted value at `time_ms`.
     pub fn at(&self, time_ms: i64) -> f64 {
-        self.intercept + self.slope_per_s * ((time_ms - self.t0_ms) as f64 / 1000.0)
+        self.intercept + self.slope_per_s * (time_ms.saturating_sub(self.t0_ms) as f64 / 1000.0)
     }
 }
 
@@ -386,7 +386,10 @@ pub fn fit(points: &[(i64, f64)]) -> Option<LinearFit> {
     }
     let t0 = pts.iter().map(|p| p.0).min()?;
     let n = pts.len() as f64;
-    let xs: Vec<f64> = pts.iter().map(|p| (p.0 - t0) as f64 / 1000.0).collect();
+    let xs: Vec<f64> = pts
+        .iter()
+        .map(|p| p.0.saturating_sub(t0) as f64 / 1000.0)
+        .collect();
     let mx = xs.iter().sum::<f64>() / n;
     let my = pts.iter().map(|p| p.1).sum::<f64>() / n;
     let mut sxx = 0.0;

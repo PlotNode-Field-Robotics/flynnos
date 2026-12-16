@@ -52,6 +52,11 @@ pub struct PlanContext {
 /// Schema version of [`PlannerState`].
 pub const PLANNER_STATE_V: u32 = 1;
 
+/// Most keys the planner remembers. Past this, the key with the oldest
+/// `last_ms` is forgotten first, so a flood of distinct keys from hostile
+/// log text cannot grow the state without bound.
+pub const MAX_TRACKS: usize = 10_000;
+
 /// Cooldown and try counts for one key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Track {
@@ -211,17 +216,37 @@ impl Planner {
             }
             let tries = track.map_or(0, |t| t.tries);
             let escalated = tries >= pb.max_tries;
-            let plan = build_plan(pb, &self.flows, event, ctx, &key, tries + 1, escalated);
+            let next = tries.saturating_add(1);
+            let plan = build_plan(pb, &self.flows, event, ctx, &key, next, escalated);
+            if track.is_none() {
+                make_room(&mut self.state.tracks);
+            }
             self.state.tracks.insert(
                 tk,
                 Track {
                     last_ms: ctx.now_ms,
-                    tries: tries + 1,
+                    tries: next,
                 },
             );
             out.plans.push(plan);
         }
         out
+    }
+}
+
+/// Evict the oldest tracks until one more fits under [`MAX_TRACKS`].
+fn make_room(tracks: &mut BTreeMap<String, Track>) {
+    while tracks.len() >= MAX_TRACKS {
+        let oldest = tracks
+            .iter()
+            .min_by(|a, b| a.1.last_ms.cmp(&b.1.last_ms).then(a.0.cmp(b.0)))
+            .map(|(k, _)| k.clone());
+        match oldest {
+            Some(k) => {
+                tracks.remove(&k);
+            }
+            None => break,
+        }
     }
 }
 

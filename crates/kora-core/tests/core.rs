@@ -238,6 +238,438 @@ fn scrub_address_cap() {
     assert_eq!(s.clean("192.0.2.2"), "<ip4:2>");
 }
 
+// ------------------------------------------------- scrubber hardening (FT-810)
+
+#[test]
+fn scrub_ipv4_inside_ipv6_leaks_nothing() {
+    let mut s = Scrubber::new();
+    for (line, octets) in [
+        ("peer ::ffff:192.0.2.1 connected", "192.0.2.1"),
+        ("nat64 64:ff9b::192.0.2.33 reply", "192.0.2.33"),
+        ("mapped [::ffff:198.51.100.7]:443", "198.51.100.7"),
+    ] {
+        let t = s.clean(line);
+        assert!(t.contains("<ip6:"), "{line} -> {t}");
+        for part in [".0.2.1", ".0.2.33", ".100.7", octets] {
+            assert!(!t.contains(part), "{line} leaked {part}: {t}");
+        }
+    }
+    // The same mapped address keeps one placeholder.
+    let a = s.clean("from ::ffff:192.0.2.1");
+    let b = s.clean("from ::FFFF:192.0.2.1");
+    assert_eq!(a, b);
+}
+
+#[test]
+fn scrub_leaves_code_paths_alone() {
+    let mut s = Scrubber::new();
+    for line in [
+        "thread 'main' panicked at src/main.rs:10:5: std::fmt::Display not implemented",
+        "error[E0277]: `T` doesn't implement `std::fmt::Display`",
+        "called `Result::unwrap()` on an `Err` value: d::f",
+        "at kora_core::scrub::Scrubber::scrub_inner (scrub.rs:120)",
+        "C++: std::vector<int>::iterator a::b ::D Foo::Bar::baz()",
+        "using namespace boost::asio; ::DeleteFileW failed",
+        "dead::beef and cafe::f00d::x are not addresses",
+    ] {
+        assert_eq!(s.clean(line), line, "code line was changed");
+    }
+    // Real addresses next to code still go.
+    let t = s.clean("std::net bound to 2001:db8::7 via fe80::1: ok");
+    assert!(t.starts_with("std::net bound to <ip6:"), "{t}");
+    assert!(!t.contains("2001:db8") && !t.contains("fe80"), "{t}");
+    assert!(t.ends_with(": ok"), "{t}");
+    let t = s.clean("addr:2001:db8::9 up");
+    assert!(!t.contains("2001:db8"), "{t}");
+}
+
+#[test]
+fn scrub_ipv4_with_leading_zeros() {
+    let mut s = Scrubber::new();
+    let a = s.clean("from 010.000.002.001 port 22");
+    assert!(a.contains("<ip4:1>"), "{a}");
+    assert!(!a.contains("010.000"), "{a}");
+    let b = s.clean("from 192.000.002.010");
+    let c = s.clean("from 192.0.2.10");
+    assert_eq!(b, c, "zero-padded and plain forms are the same address");
+    assert_eq!(s.clean("lo 127.000.000.001"), "lo 127.000.000.001");
+}
+
+#[test]
+fn scrub_key_value_names_are_case_insensitive_and_by_part() {
+    let mut s = Scrubber::new();
+    let v = ["Xq7", "Vn2", "Pz9"].concat();
+    for key in [
+        "accessToken",
+        "authToken",
+        "refreshToken",
+        "userpassword",
+        "DBPASSWORD",
+        "client_secret",
+        "clientSecret",
+        "private_key",
+        "privateKey",
+        "passwd",
+        "pwd",
+        "secret",
+        "apikey",
+        "APIKey",
+        "X-Api-Key",
+        "aws_secret_access_key",
+        "spring.datasource.password",
+        "Password",
+    ] {
+        for sep in ["=", ": ", " = "] {
+            let line = format!("cfg {key}{sep}{v} done");
+            let t = s.clean(&line);
+            assert!(!t.contains(&v), "{line} -> {t}");
+            assert!(t.contains(key), "key kept: {t}");
+            assert!(t.ends_with(" done"), "{t}");
+        }
+    }
+    // Names that only mention a secret word keep their value.
+    for line in [
+        "token_file=/etc/app/token.txt",
+        "password_file: /run/secrets/db",
+        "max_tokens=4096",
+        "tokens_used: 512",
+        "author=someone",
+    ] {
+        assert_eq!(s.clean(line), line);
+    }
+    // A pair hidden behind an ordinary one is still found.
+    let t = s.clean(&format!("msg: password={v}"));
+    assert_eq!(t, "msg: password=<secret>");
+}
+
+#[test]
+fn scrub_key_value_shapes() {
+    let mut s = Scrubber::new();
+    let v = ["Xq7", "Vn2", "Pz9"].concat();
+    // Space-separated flags.
+    let t = s.clean(&format!("mysql --user app --password {v} --host db"));
+    assert_eq!(t, "mysql --user app --password <secret> --host db");
+    let t = s.clean(&format!("curl --token {v}"));
+    assert_eq!(t, "curl --token <secret>");
+    let t = s.clean(&format!("run -token \"{v} two\" -v"));
+    assert_eq!(t, "run -token \"<secret>\" -v");
+    // A flag followed by another flag is not a value.
+    assert_eq!(
+        s.clean("docker login --password-stdin --username x"),
+        "docker login --password-stdin --username x"
+    );
+    // Quoted values with spaces go whole.
+    let t = s.clean(&format!(
+        r#"{{"password": "correct horse {v}", "user": "x"}}"#
+    ));
+    assert_eq!(t, r#"{"password": "<secret>", "user": "x"}"#);
+    let t = s.clean(&format!("password='two words {v}' next"));
+    assert_eq!(t, "password='<secret>' next");
+    let t = s.clean(&format!(r#"secret="esc \" {v}" tail"#));
+    assert_eq!(t, r#"secret="<secret>" tail"#);
+    // A value starting with `<` is only skipped when it is our placeholder.
+    assert_eq!(s.clean("password=<secret>"), "password=<secret>");
+    let t = s.clean(&format!("password=<{v}>"));
+    assert!(!t.contains(&v), "{t}");
+    let t = s.clean(&format!("password=<script>{v}"));
+    assert!(!t.contains(&v), "{t}");
+    // Authorization header schemes.
+    for scheme in ["Token", "Bearer", "Basic", "token"] {
+        let t = s.clean(&format!("Authorization: {scheme} {v}"));
+        assert_eq!(t, format!("Authorization: {scheme} <secret>"));
+    }
+    let t = s.clean(&format!("authorization={v}"));
+    assert_eq!(t, "authorization=<secret>");
+    let t = s.clean(&format!("Proxy-Authorization: Basic {v}"));
+    assert_eq!(t, "Proxy-Authorization: Basic <secret>");
+    // Scrubbing twice changes nothing more.
+    let once = s.clean(&format!("token={v} Authorization: Bearer {v}"));
+    assert_eq!(s.clean(&once), once);
+}
+
+#[test]
+fn scrub_private_key_line_by_line() {
+    let mut s = Scrubber::new();
+    let block = fake_key_block();
+    let mut out = Vec::new();
+    for line in format!("before\n{block}\nafter").lines() {
+        out.push(s.clean(line));
+    }
+    assert_eq!(out.first().map(String::as_str), Some("before"));
+    assert_eq!(out.last().map(String::as_str), Some("after"));
+    for line in &out[1..out.len() - 1] {
+        assert_eq!(line, "<private-key>", "{out:?}");
+    }
+    assert!(!s.in_private_key());
+    // The END line with trailing text keeps the text.
+    s.clean(block.lines().next().expect("begin"));
+    assert!(s.in_private_key());
+    let end = block.lines().last().expect("end");
+    assert_eq!(s.clean(&format!("{end} done")), "<private-key> done");
+    assert!(!s.in_private_key());
+    // A block that never ends lets go after MAX_PEM_LINES lines.
+    s.clean(block.lines().next().expect("begin"));
+    for _ in 0..kora_core::scrub::MAX_PEM_LINES {
+        assert_eq!(s.clean("body"), "<private-key>");
+    }
+    assert_eq!(s.clean("ordinary line"), "ordinary line");
+}
+
+/// Random tokens from an alphabet, with the xorshift generator.
+fn random_tokens(alphabet: &[u8], lens: std::ops::Range<usize>, n: usize) -> Vec<String> {
+    let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut next = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    (0..n)
+        .map(|_| {
+            let span = (lens.end - lens.start) as u64;
+            let len = lens.start + (next() % span) as usize;
+            (0..len)
+                .map(|_| char::from(alphabet[(next() % alphabet.len() as u64) as usize]))
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn scrub_high_entropy_detects_random_tokens() {
+    let b64url = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let hex = b"0123456789abcdef";
+    let mut s = Scrubber::new();
+    let mut rate = |toks: Vec<String>| {
+        let missed: Vec<&String> = toks
+            .iter()
+            .filter(|t| s.clean(&format!("value {t} end")).contains(t.as_str()))
+            .collect();
+        eprintln!("missed {} of {}", missed.len(), toks.len());
+        let caught = toks.len() - missed.len();
+        caught as f64 / toks.len() as f64
+    };
+    let r = rate(random_tokens(b64url, 20..64, 2000));
+    assert!(r >= 0.97, "base64url 20-63: {r}");
+    let r = rate(random_tokens(hex, 32..65, 500));
+    assert!(r >= 0.99, "hex 32-64: {r}");
+    let r = rate(random_tokens(hex, 20..32, 1000));
+    assert!(r >= 0.90, "hex 20-31: {r}");
+}
+
+/// Realistic synthetic log lines with nothing secret in them.
+const CLEAN_CORPUS: &[&str] = &[
+    "Started Daily apt download activities.",
+    "Started session-c12.scope - Session c12 of User admin.",
+    "jellyfin.service: Main process exited, code=exited, status=1/FAILURE",
+    "jellyfin.service: Failed with result 'exit-code'.",
+    "systemd-journald[312]: Journal started",
+    "systemd-tmpfiles-setup.service: Deactivated successfully.",
+    "NetworkManager[801]: <info>  [1734300000.1234] device (enp3s0): state change: activated -> deactivated",
+    "kernel: EXT4-fs (sdb1): mounted filesystem 7c1a0d2e-4b8f-4e2a-9c3d-5f6a7b8c9d0e r/w with ordered data mode",
+    "kernel: usb 2-1: new SuperSpeed USB device number 4 using xhci_hcd",
+    "kernel: sd 6:0:0:0: [sdb] 5860533168 512-byte logical blocks: (3.00 TB/2.73 TiB)",
+    "kernel: x86/fpu: Supporting XSAVE feature 0x001: 'x87 floating point registers'",
+    "kernel: ACPI: \\_SB_.PCI0.GP17.XHC0: PM: Power Resources [PWRX]",
+    "kernel: nvme nvme0: 16/0/0 default/read/poll queues",
+    "kernel: Out of memory: Killed process 4242 (python3) total-vm:812345kB, anon-rss:512000kB",
+    "kernel: CPU0: Core temperature above threshold, cpu clock throttled (total events = 1)",
+    "kernel: BTRFS info (device dm-0): first mount of filesystem 1f2e3d4c-5b6a-7980-a1b2-c3d4e5f6a7b8",
+    "kernel: Linux version 6.8.0-49-generic (buildd@lcy02-amd64-103) (x86_64-linux-gnu-gcc-13)",
+    "kernel: Command line: BOOT_IMAGE=/vmlinuz-6.8.0-49-generic root=UUID=0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9 ro quiet splash",
+    "kernel: microcode: Current revision: 0x0a201210",
+    "sshd[2211]: Accepted publickey for admin from <ip4:1> port 50122 ssh2: ED25519 SHA256:Zx9yW8vU7tS6rQ5pO4nM3lK2jI1hG0fEdCbA",
+    "sshd[2212]: Connection closed by authenticating user root <ip4:2> port 41022 [preauth]",
+    "sshd[2213]: Disconnected from invalid user oracle <ip4:3> port 52144 [preauth]",
+    "sudo: admin : TTY=pts/0 ; PWD=/srv ; USER=root ; COMMAND=/usr/bin/apt upgrade",
+    "CRON[3300]: (root) CMD (cd / && run-parts --report /etc/cron.hourly)",
+    "smartd[700]: Device: /dev/sdb [SAT], SMART Usage Attribute: 194 Temperature_Celsius changed from 64 to 62",
+    "smartd[700]: Device: /dev/sda [SAT], 8 Currently unreadable (pending) sectors",
+    "dockerd[1022]: time=\"2026-12-15T18:46:19.081234567Z\" level=info msg=\"ignoring event\" container=3f4e5d6c7b8a module=libcontainerd namespace=moby topic=/tasks/delete type=\"*events.TaskDelete\"",
+    "dockerd[1022]: level=warning msg=\"cleaning up after shim disconnected\" namespace=moby",
+    "containerd[900]: time=\"2026-12-15T18:46:20Z\" level=info msg=\"loading plugin \\\"io.containerd.event.v1.publisher\\\"...\" type=io.containerd.event.v1",
+    "docker: pulling image ghcr.io/linuxserver/sonarr:latest@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+    "docker: container radarr (image lscr.io/linuxserver/radarr:5.2.6) health_status: unhealthy",
+    "kubelet: Pod kube-system/coredns-5d78c9869d-x2k9p status Running",
+    "kubelet: \"Killing container with a grace period\" pod=\"default/nginx-deployment-66b6c48dd5-4jq2n\" containerName=\"nginx\"",
+    "nginx: 203.0.113.9 - - [15/Dec/2026:18:46:19 -0700] \"GET /api/v1/items?limit=50&offset=100 HTTP/1.1\" 200 5123 \"-\" \"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36\"",
+    "nginx: upstream timed out (110: Connection timed out) while reading response header from upstream",
+    "Jellyfin.Server.Implementations.Users.UserManager: Authentication request for admin has succeeded.",
+    "MediaBrowser.Controller.MediaEncoding.TranscodeManager: FFmpeg exited with code 0",
+    "Emby.Server.Implementations.ScheduledTasks.TaskManager: RefreshMediaLibraryTask Completed after 2 minute(s)",
+    "[ERR] Jellyfin.Api.Middleware.ExceptionMiddleware: Error processing request. URL GET /Items/0123abcd/PlaybackInfo.",
+    "System.IO.IOException: Input/output error : '/mnt/media/Movies/Example (2020)/Example.mkv'",
+    "   at System.IO.RandomAccess.ReadAtOffset(SafeFileHandle handle, Span`1 buffer, Int64 fileOffset)",
+    "   at Microsoft.AspNetCore.Server.Kestrel.Core.Internal.Http.HttpProtocol.ProcessRequests[TContext](IHttpApplication`1 application)",
+    "Traceback (most recent call last):",
+    "  File \"/usr/lib/python3/dist-packages/apt/progress/base.py\", line 154, in update",
+    "ModuleNotFoundError: No module named 'homeassistant.components.mobile_app'",
+    "java.lang.NullPointerException: Cannot invoke \"String.length()\" because \"<local1>\" is null",
+    "\tat org.springframework.web.servlet.FrameworkServlet.processRequest(FrameworkServlet.java:1014)",
+    "thread 'tokio-runtime-worker' panicked at crates/flynnosd/src/portal.rs:427:13:",
+    "error[E0599]: no method named `saturating_sub` found for type `f64` in the current scope",
+    "warning: unused import: `std::collections::BTreeMap`",
+    "apt: The following packages will be upgraded: libssl3t64 linux-image-6.8.0-50-generic openssh-server",
+    "apt: Get:1 http://archive.ubuntu.com/ubuntu noble-updates/main amd64 libc6 amd64 2.39-0ubuntu8.3 [3,262 kB]",
+    "unattended-upgrades: Packages that will be upgraded: libgnutls30t64 python3-urllib3",
+    "dpkg: error processing package linux-image-6.8.0-50-generic (--configure):",
+    "snapd[1200]: storehelpers.go:769: cannot refresh snap \"core22\": snap has no updates available",
+    "systemd-resolved[600]: Using degraded feature set UDP instead of UDP+EDNS0 for DNS server <ip4:4>.",
+    "chronyd[500]: Selected source <ip4:5> (2.debian.pool.ntp.org)",
+    "avahi-daemon[650]: Registering new address record for <ip6:1> on enp3s0.*.",
+    "wpa_supplicant[810]: wlp2s0: CTRL-EVENT-CONNECTED - Connection to <mac> completed [id=0 id_str=]",
+    "homeassistant: Setup of domain mobile_app took 0.4 seconds",
+    "homeassistant: Error fetching sensor.solar_production_today data: TimeoutError",
+    "homeassistant: Updating zha switch took longer than the scheduled update interval 0:00:30",
+    "qbittorrent: Torrent \"Example.Linux.ISO.x86_64.2026\" finished downloading",
+    "gluetun: INFO [vpn] connected to server example-region-01 with protocol wireguard",
+    "prowlarr: [Info] IndexerFactory: Indexer ExampleIndexer health check succeeded",
+    "sonarr: [Warn] DownloadedEpisodesImportService: No files found are eligible for import in /downloads/complete",
+    "postgres[2000]: LOG:  checkpoint complete: wrote 1234 buffers (7.5%); 0 WAL file(s) added, 0 removed, 1 recycled",
+    "postgres[2000]: ERROR:  duplicate key value violates unique constraint \"items_pkey\"",
+    "redis: 1:M 15 Dec 2026 18:46:19.081 * Background saving terminated with success",
+    "git: HEAD is now at bf395ff Docs reach tickets: upload by path on ARCADE",
+    "git: Updating 89408bc1..bf395fff Fast-forward",
+    "cargo: Compiling kora-core v0.1.0 (/srv/build/flynnos/crates/kora-core)",
+    "cargo: Finished `release` profile [optimized] target(s) in 1m 42s",
+    "rustc: note: required by a bound in `serde::de::Deserialize::deserialize`",
+    "grafana: logger=context userId=1 orgId=1 uname=admin t=2026-12-15T18:46:19.08-07:00 level=info msg=\"Request Completed\" method=GET path=/api/live/ws status=-1",
+    "prometheus: ts=2026-12-15T18:46:19.081Z caller=head.go:1293 level=info component=tsdb msg=\"WAL checkpoint complete\" first=1023 last=1024 duration=21.334ms",
+    "certbot: Certificate not yet due for renewal; no action taken.",
+    "UFW BLOCK IN=enp3s0 OUT= MAC=<mac>:08:00 SRC=<ip4:6> DST=<ip4:7> LEN=60 TOS=0x00 PREC=0x00 TTL=52 ID=54321 DF PROTO=TCP SPT=443 DPT=51234",
+    "audit: type=1400 audit(1734300000.123:456): apparmor=\"DENIED\" operation=\"open\" profile=\"snap.firefox.firefox\" name=\"/proc/1234/oom_score_adj\"",
+    "polkitd[900]: Registered Authentication Agent for unix-session:c12 (system bus name :1.234, object path /org/freedesktop/PolicyKit1/AuthenticationAgent, locale en_US.UTF-8)",
+    "dbus-daemon[400]: [system] Activating via systemd: service name='org.freedesktop.hostname1' unit='dbus-org.freedesktop.hostname1.service'",
+    "gnome-shell[1500]: JS ERROR: TypeError: this._settings is null _init@resource:///org/gnome/shell/ui/panel.js:123:9",
+    "fwupd[1800]: Daemon ready for requests (locale en_US.UTF-8)",
+    "thermald[700]: sysfs write failed /sys/devices/virtual/thermal/cooling_device3/cur_state",
+    "rsync: sent 1,234,567 bytes  received 2,345 bytes  246,982.40 bytes/sec",
+    "borg: Archive name: nuc-2026-12-15T18:46:19 Archive fingerprint: (labelled elsewhere)",
+    "restic: snapshot 4f5e6d7c saved",
+    "mount: /mnt/media: can't read superblock on /dev/sdb1.",
+    "zfs: pool 'tank' state: ONLINE scan: scrub repaired 0B in 01:23:45 with 0 errors",
+    "mdadm: DegradedArray event detected on md device /dev/md0",
+    "EDAC MC0: 1 CE memory read error on CPU_SrcID#0_Ha#0_Chan#1_DIMM#0",
+    "mce: [Hardware Error]: Machine check events logged",
+    "rpi: Undervoltage detected! (0x00050005)",
+    "VideoCore: hdmi_status_show: HDMI0 connected, 1920x1080@60",
+    "pipewire[1400]: spa.alsa: front:0p: (0 suppressed) snd_pcm_avail after recover: Broken pipe",
+    "flynnosd[3000]: served get ids=[FT-810] in 12ms",
+    "flynnosd[3000]: session s-1155-dw5n brief marker m:19143",
+    "kora: incident inc-7f3e2a opened for DV-13 cause mount_missing:/mnt/media",
+    "tentacle: heartbeat sent seq=1234 spool=0 drops=0",
+    "AppArmor parser error for /etc/apparmor.d/usr.sbin.cupsd in profile /etc/apparmor.d/usr.sbin.cupsd at line 42",
+    "ImportError: cannot import name 'ExampleSensorEntityDescription' from 'homeassistant.components.sensor'",
+    "WARNING: CPU random generator seem to be failing, disabling hardware random number generation",
+    "ACPI BIOS Error (bug): Could not resolve symbol [\\_SB.PCI0.LPCB.HEC.ECAV], AE_NOT_FOUND",
+    "i915 0000:00:02.0: [drm] GuC firmware i915/kbl_guc_70.1.1.bin version 70.1",
+    "iwlwifi 0000:02:00.0: loaded firmware version 77.f92b5fed.0 cc-a0-77.ucode op_mode iwlmvm",
+    "nouveau 0000:01:00.0: DRM: VRAM: 2048 MiB",
+    "systemd[1]: Reached target multi-user.target - Multi-User System.",
+    "systemd[1]: Startup finished in 3.521s (kernel) + 12.044s (userspace) = 15.566s.",
+    "systemd[1]: Condition check resulted in Load AppArmor profiles managed internally by snapd being skipped.",
+    "ExampleServiceConfigurationLoader2026 loaded 12 entries",
+    "LibraryMonitorRefreshTask2 completed with ItemsUpdated=42",
+    "net.ipv4.conf.all.rp_filter = 1",
+    "vm.dirty_background_ratio=5 vm.swappiness=10",
+    "CONFIG_DEBUG_INFO_BTF_MODULES=y CONFIG_X86_X2APIC=y",
+];
+
+#[test]
+fn scrub_high_entropy_false_positives_stay_rare() {
+    let mut s = Scrubber::new();
+    let mut hit = Vec::new();
+    for line in CLEAN_CORPUS {
+        let out = s.scrub(line);
+        if out.redactions.counts.contains_key("high_entropy") {
+            hit.push((line, out.text));
+        }
+    }
+    let rate = hit.len() as f64 / CLEAN_CORPUS.len() as f64;
+    // Measured at 0 of 114 lines; allow a little slack for future rules.
+    assert!(rate <= 0.02, "false positive rate {rate}: {hit:#?}");
+    // UUIDs, labelled digests and paths survive.
+    let find = |needle: &str| {
+        CLEAN_CORPUS
+            .iter()
+            .find(|l| l.contains(needle))
+            .copied()
+            .expect("corpus line")
+    };
+    let t = s.clean(find("mounted filesystem 7c1a"));
+    assert!(t.contains("7c1a0d2e-4b8f-4e2a-9c3d-5f6a7b8c9d0e"), "{t}");
+    let t = s.clean(find("@sha256:"));
+    assert!(t.contains("sha256:9f86d081"), "{t}");
+    eprintln!("corpus: {} of {} lines hit", hit.len(), CLEAN_CORPUS.len());
+}
+
+#[test]
+fn scrub_high_entropy_lower_hex() {
+    let mut s = Scrubber::new();
+    let hex32 = ["0f3a9c", "7e21b4", "d58a6c", "13f0e9", "b2c47d", "18"].concat();
+    let t = s.clean(&format!("api key {hex32} set"));
+    assert_eq!(t, "api key <secret> set");
+    let hex64 = hex32.repeat(2);
+    let t = s.clean(&format!("session {hex64}"));
+    assert_eq!(t, "session <secret>");
+    // A secret inside a path loses only the segment.
+    let t = s.clean(&format!("/var/lib/app/{hex32}/state"));
+    assert_eq!(t, "/var/lib/app/<secret>/state");
+}
+
+#[test]
+fn untrusted_times_never_overflow() {
+    // Debug builds panic on overflow, so reaching the end is the test.
+    for (a, b) in [(i64::MIN, i64::MAX), (i64::MAX, i64::MIN), (0, i64::MIN)] {
+        let _ = detect::heartbeat_overdue(a, 60_000, 3, b);
+        let _ = detect::hour_of_day(a, i32::MAX);
+        let _ = detect::minute_of_day(b, i32::MIN);
+        let mut q = Silence::default();
+        q.observe("t", a);
+        q.observe("t", b);
+        q.observe("t", b);
+        let _ = q.quiet(a);
+        let _ = q.quiet(b);
+        let pts = [(a, 1.0), (b, 2.0), (0, 3.0)];
+        if let Some(f) = detect::fit(&pts) {
+            let _ = f.at(a);
+            let _ = f.at(b);
+        }
+        let _ = detect::time_to_threshold(&pts, 10.0, b, 0.0);
+        let map = DependencyMap::default();
+        let mut g = IncidentGrouper::new(i64::MAX);
+        g.ingest(
+            &map,
+            &Event::new("DV-1", Source::Journal, a, Severity::Error, "x"),
+        );
+        g.ingest(
+            &map,
+            &Event::new("DV-1", Source::Journal, b, Severity::Error, "x"),
+        );
+        let _ = g.close_stale(a);
+        let _ = g.close_stale(b);
+    }
+    assert!(detect::heartbeat_overdue(i64::MIN, 60_000, 3, i64::MAX));
+    assert!(!detect::heartbeat_overdue(i64::MAX, 60_000, 3, i64::MIN));
+    assert_eq!(Dur(u64::MAX).ms(), i64::MAX);
+    assert_eq!(Dur(90).ms(), 90_000);
+}
+
+#[test]
+fn order_signature_hex_is_strict() {
+    let json = serde_json::to_string(&sample_order()).expect("json");
+    for bad in ["+f", "-1", "0g", " f", "f", r"\u00e9\u00e9"] {
+        let j = json.replace("deadbeef", bad);
+        assert!(
+            serde_json::from_str::<Order>(&j).is_err(),
+            "{bad:?} was accepted"
+        );
+    }
+    let j = json.replace("deadbeef", "DEADbeef00");
+    let o: Order = serde_json::from_str(&j).expect("mixed case hex is fine");
+    assert_eq!(o.signature, vec![0xde, 0xad, 0xbe, 0xef, 0x00]);
+}
+
 // ---------------------------------------------------------------- Drain
 
 #[test]
@@ -309,7 +741,7 @@ fn drain_state_round_trips() {
     ] {
         d.add(l);
     }
-    let json = d.to_json();
+    let json = d.to_json().expect("json");
     let back = Drain::from_json(&json).expect("loads");
     assert_eq!(back, d);
     let mut back = back;
@@ -328,11 +760,14 @@ fn drain_refuses_bad_state() {
     assert!(Drain::from_json("not json").is_err());
     let mut d = Drain::default();
     d.add("one line");
-    let json = d.to_json().replace("\"v\":1", "\"v\":99");
+    let json = d.to_json().expect("json").replace("\"v\":1", "\"v\":99");
     assert!(Drain::from_json(&json).is_err());
     let mut d = Drain::default();
     d.add("one line");
-    let json = d.to_json().replace("\"clusters\":[0]", "\"clusters\":[5]");
+    let json = d
+        .to_json()
+        .expect("json")
+        .replace("\"clusters\":[0]", "\"clusters\":[5]");
     assert!(Drain::from_json(&json).is_err());
 }
 
@@ -614,7 +1049,7 @@ fn sample_order() -> Order {
 #[test]
 fn order_signed_payload_is_canonical_and_excludes_signature() {
     let o = sample_order();
-    let p = o.signed_payload();
+    let p = o.signed_payload().expect("payload");
     assert!(p.starts_with(b"kora-order/1\n"));
     let body = std::str::from_utf8(&p[13..]).expect("utf8");
     assert_eq!(
@@ -623,10 +1058,10 @@ fn order_signed_payload_is_canonical_and_excludes_signature() {
     );
     let mut o2 = o.clone();
     o2.signature = vec![1, 2, 3];
-    assert_eq!(o2.signed_payload(), p);
+    assert_eq!(o2.signed_payload().expect("payload"), p);
     let mut o3 = o.clone();
     o3.nonce = "n-43".into();
-    assert_ne!(o3.signed_payload(), p);
+    assert_ne!(o3.signed_payload().expect("payload"), p);
     let json = serde_json::to_string(&o).expect("json");
     assert!(json.contains("\"signature\":\"deadbeef\""));
     let back: Order = serde_json::from_str(&json).expect("back");

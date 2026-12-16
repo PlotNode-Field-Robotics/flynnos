@@ -258,7 +258,7 @@ impl IncidentGrouper {
         let (stale, keep): (Vec<Incident>, Vec<Incident>) = self
             .open
             .drain(..)
-            .partition(|i| now_ms - i.last_ms > window);
+            .partition(|i| now_ms.saturating_sub(i.last_ms) > window);
         self.open = keep;
         stale
             .into_iter()
@@ -275,8 +275,8 @@ impl IncidentGrouper {
         let window = self.window_ms;
         let found = self.open.iter().position(|inc| {
             inc.device == e.device
-                && e.time_ms - inc.last_ms <= window
-                && inc.last_ms - e.time_ms <= window
+                && e.time_ms.saturating_sub(inc.last_ms) <= window
+                && inc.last_ms.saturating_sub(e.time_ms) <= window
                 && inc.events.iter().any(|ie| {
                     ie.fingerprint == e.fingerprint
                         || match (&node, &ie.node) {

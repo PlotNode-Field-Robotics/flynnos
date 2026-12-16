@@ -212,9 +212,11 @@ impl Drain {
         node.clusters.iter().all(|i| *i < n) && node.children.values().all(|c| self.root_ok(c, n))
     }
 
-    /// Save state as JSON.
-    pub fn to_json(&self) -> String {
-        serde_json::to_string(self).unwrap_or_default()
+    /// Save state as JSON. An error (it should never happen) means "do not
+    /// save", never an empty state.
+    pub fn to_json(&self) -> Result<String, crate::Error> {
+        serde_json::to_string(self)
+            .map_err(|e| crate::Error::new("drain state", format!("cannot serialise: {e}")))
     }
 
     /// The learned clusters, oldest first.

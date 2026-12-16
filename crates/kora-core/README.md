@@ -16,7 +16,7 @@ milliseconds), no unsafe code (`#![forbid(unsafe_code)]`).
 | Module | What it does |
 |---|---|
 | `wire` | `Event`, `Heartbeat`, `WouldHave`, `Order` and `Incident`, as JSON. `Order::signed_payload()` gives the canonical bytes a signature covers (a domain tag, then the compact JSON of every field but the signature). The signature itself is opaque bytes: signing lives in the service crates. `Order::check()` is the device-side shape check (device, expiry, mode, allowlisted verbs, safe arguments). |
-| `scrub` | The `Scrubber`: token shapes (GitHub, AWS, JWT, Slack, `sk-`), Bearer and Basic values, private key blocks, `password=` and `api_key` style pairs, URL credentials, long high-entropy strings, IPv4 and IPv6 addresses (stable `<ip4:n>` placeholders per run), MAC addresses, home paths and e-mail addresses. Lines are capped, invalid UTF-8 is decoded lossily, escapes are stripped, and every pattern runs on the linear-time regex engine. |
+| `scrub` | The `Scrubber`: token shapes (GitHub, AWS, JWT, Slack, `sk-`), `Authorization` values (Bearer, Basic, Token), private key blocks (also across lines), secret key/value pairs matched on name parts (`accessToken=`, `DBPASSWORD=`, `--password x`, quoted values whole), URL credentials, long high-entropy strings (hex of 32+, hex and base64url of 20+ with enough entropy; UUIDs and `sha256:` digests kept), IPv4 (also zero-padded) and IPv6 addresses including embedded IPv4 (stable `<ip4:n>` placeholders per run; code like `std::fmt::Display` untouched), MAC addresses, home paths and e-mail addresses. Lines are capped, invalid UTF-8 is decoded lossily, escapes are stripped, and every pattern runs on the linear-time regex engine. |
 | `drain` | The Drain template miner: fixed-depth parse tree, similarity threshold, masking of numbers, hex, UUIDs and paths. A template id is a hash of the template text, so it is stable across runs and devices. The state serialises and loads back. |
 | `detect` | Rate per template per hour of the day, rarity (new or rare), silence (a template that stopped), a least-squares trend with time to threshold ("disk full in 3 days"), a two-sided CUSUM change point, and heartbeat silence. A `Finding` turns into an `Event` so playbooks match it. |
 | `playbook` | TOML playbooks (design v2 section 4): match on source, a message glob, unit, container, fields, device role, severity and burst count; confirm checks, urgency, incident grouping, explanation, pause, remedy, expected result, cooldown, max tries, escalation and mode (`observe`, `warn`, `enforce`, `ask`). Verbs come from the fixed `ACTION_VERBS` allowlist and checks from `CHECKS`. |
@@ -35,6 +35,35 @@ and only when the value passes `wire::safe_arg` (letters, digits and
 `<blocked>` and the plan is marked blocked, so it can never become an order.
 Tests feed prompt-injection text, shell metacharacters and planted secrets
 through the whole pipeline to keep it that way.
+
+## Notes for the Tentacle and executor builders
+
+- **`safe_arg` is a shape check, not a policy.** It allows absolute paths
+  and the characters `=`, `,`, `@` and `+`, so on its own it accepts
+  `/etc/shadow`, `a=b,c=d` or `user@host`. The executor must validate every
+  argument **per verb** before it runs anything: a mount path must sit under
+  an allowlisted prefix (for example `/mnt/`), a unit name must match a unit
+  pattern such as `^[A-Za-z0-9@_.:-]{1,128}\.(service|timer|mount)$`, a
+  container name must be one the device's config names, and so on. Refuse
+  anything else, even inside a validly signed order.
+- **Strip unit prefixes before Drain.** Journal lines often start with
+  `jellyfin[1234]: ` or `systemd[1]: `; feed Drain the message after that
+  prefix (keep the unit and pid as event fields), or one service's lines
+  split into a template per pid and every template looks new.
+- **Scrub line by line with one `Scrubber` per stream.** The scrubber keeps
+  state across calls: address placeholders, and whether a private key block
+  is open (`Scrubber::in_private_key`). Lines that follow a `-----BEGIN ...
+  PRIVATE KEY-----` are redacted whole until the END line (or
+  `scrub::MAX_PEM_LINES` lines). Do not share one scrubber across
+  interleaved streams.
+- **Errors, not empty output.** `Order::signed_payload()` and
+  `Drain::to_json()` return `Result`; on an error do not sign, verify or
+  save.
+- **Bounded state.** The planner remembers at most `planner::MAX_TRACKS`
+  keys and the incident grouper at most `incident::MAX_OPEN` open
+  incidents; past that the oldest (by last time) goes first. Every time
+  difference on an event's `time_ms` saturates, so hostile times cannot
+  overflow.
 
 ## Dependencies and why
 

@@ -44,8 +44,11 @@ impl Dur {
 
     /// Milliseconds, for comparing with event times.
     pub fn ms(self) -> i64 {
-        // MAX_SECS * 1000 fits easily in i64.
-        (self.0 as i64) * 1000
+        // The field is public, so a `Dur` may hold more than `MAX_SECS`;
+        // saturate instead of wrapping.
+        i64::try_from(self.0)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(1000)
     }
 }
 
