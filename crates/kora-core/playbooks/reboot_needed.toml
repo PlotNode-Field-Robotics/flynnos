@@ -9,4 +9,4 @@ expect    = "the device comes back on the new kernel"
 cooldown  = "1d"
 max_tries = 3
 escalate  = ["ticket:fingerprint"]
-mode      = "ask"
+mode      = "warn"
