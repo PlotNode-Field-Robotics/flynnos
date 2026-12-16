@@ -440,6 +440,13 @@ pub trait Schema: Send + Sync {
     fn computed(&self, _view: &View, _it: &ItemState, _now: i64) -> FieldMap {
         FieldMap::new()
     }
+    /// Whether an item that is not closed is finished all the same by its
+    /// own status (a stage that is done or deferred), so `state` open or
+    /// closed in `find` sorts it as closed (FT-904); a plan's `where`
+    /// keeps the stored close, as close and reopen check it. Default false.
+    fn settled(&self, _it: &ItemState) -> bool {
+        false
+    }
     /// Whether items of `kind` show in reads that name no kind (`find`,
     /// `brief`, a `where` without kinds). Registry kinds (categories) are
     /// read through their registry instead.

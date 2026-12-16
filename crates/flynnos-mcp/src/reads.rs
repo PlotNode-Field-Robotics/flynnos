@@ -436,7 +436,7 @@ where
                 .parent
                 .map(|p| json!(id_str(self, v, p)))
                 .unwrap_or(Value::Null),
-            "closed" => json!(it.closed.is_some()),
+            "closed" => json!(it.closed.is_some() || self.store.schema().settled(it)),
             "claimed" => json!(v.live_claim(it.id, now).is_some()),
             "blocked" => json!(!v.open_blockers(it.id).is_empty()),
             "has_children" => json!(v.children.get(&it.id).is_some_and(|c| !c.is_empty())),
@@ -961,9 +961,11 @@ where
                 let hidden_by = schema
                     .hidden_unless(it)
                     .filter(|f| !filter.contains_key(f));
+                // a stage done by its status is closed for state (FT-904)
+                let closed = it.closed.is_some() || schema.settled(it);
                 match state {
-                    "open" if it.closed.is_some() => continue,
-                    "closed" if it.closed.is_none() => continue,
+                    "open" if closed => continue,
+                    "closed" if !closed => continue,
                     _ => {}
                 }
                 if kinds.as_ref().is_some_and(|k| !k.contains(&it.kind)) {
@@ -1187,9 +1189,19 @@ where
             Some(l) if !count_only => self.field_warnings(l, kinds.as_deref(), &[]),
             _ => Vec::new(),
         };
+        // what open means for a decision, which is never closed (FT-904)
+        let decisions = state != "any"
+            && kinds
+                .as_ref()
+                .is_some_and(|k| k.iter().any(|k| k == "decision"));
         out.map(|mut o| {
             if !warnings.is_empty() {
                 o["warnings"] = json!(warnings);
+            }
+            if decisions {
+                o["state_note"] = json!(
+                    "a decision is open until rejected or withdrawn; a decided one is in force and counts as open (filter status to narrow)"
+                );
             }
             o
         })
