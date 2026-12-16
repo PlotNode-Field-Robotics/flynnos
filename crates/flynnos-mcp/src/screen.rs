@@ -47,9 +47,21 @@ pub(crate) const NOT_WIRED: &str = "not known: this PiKVM's notes do not say atx
 pub(crate) fn atx_wired(notes: &str) -> bool {
     let n = notes.to_ascii_lowercase();
     n.match_indices("atx").any(|(i, _)| {
-        n[i + 3..]
-            .trim_start_matches([':', '=', ' '])
-            .starts_with("wired")
+        // a word of its own, then `:` or `=`, then exactly `wired`
+        let starts = n[..i]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        let rest = n[i + 3..].trim_start();
+        let Some(value) = rest.strip_prefix([':', '=']) else {
+            return false;
+        };
+        let value = value.trim_start();
+        let word = value
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+            .next()
+            .unwrap_or("");
+        starts && word == "wired"
     })
 }
 
@@ -405,5 +417,9 @@ mod tests {
         assert!(!atx_wired("works DV-7, a laptop"));
         assert!(!atx_wired("atx: none"));
         assert!(!atx_wired(""));
+        assert!(!atx_wired("no atx wired, laptop"));
+        assert!(!atx_wired("atx wired: no"));
+        assert!(!atx_wired("katx: wired"));
+        assert!(!atx_wired("atx: wired-not"));
     }
 }
