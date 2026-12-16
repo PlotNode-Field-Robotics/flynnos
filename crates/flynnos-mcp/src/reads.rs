@@ -1644,11 +1644,7 @@ where
             for (k, id) in known.iter().enumerate() {
                 let it = &v.items[id];
                 // newest first, as for one item
-                let mut all: Vec<(u64, Value)> = it.history.iter().map(|h| (h.seq, self.hist_json_pub(v, it.id, h))).collect();
-                // its comments are part of its timeline (FT-580)
-                all.extend(v.comments.get(id).into_iter().flatten().map(|c| (c.seq, self.comment_row(v, c, None))));
-                // and so are its claims and releases (FT-767)
-                all.extend(self.claim_rows(v, Some(*id)).into_iter().map(|(s, _, j)| (s, j)));
+                let mut all = self.item_entries(v, it);
                 // older than a cursor from an earlier answer (FT-581)
                 all.retain(|(s, _)| before.is_none_or(|b| *s < b));
                 all.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
@@ -1880,6 +1876,30 @@ impl<S: disc::Store> Core<S>
 where
     S::Error: std::fmt::Debug,
 {
+    /// One item's whole timeline, unsorted: its own events, its comments
+    /// (FT-580) and its claims and releases (FT-767). `history` by id or
+    /// ids and `get` view history read the same entries (FT-896).
+    pub(crate) fn item_entries(&self, v: &View, it: &ItemState) -> Vec<(u64, Value)> {
+        let mut all: Vec<(u64, Value)> = it
+            .history
+            .iter()
+            .map(|h| (h.seq, self.hist_json_pub(v, it.id, h)))
+            .collect();
+        all.extend(
+            v.comments
+                .get(&it.id)
+                .into_iter()
+                .flatten()
+                .map(|c| (c.seq, self.comment_row(v, c, None))),
+        );
+        all.extend(
+            self.claim_rows(v, Some(it.id))
+                .into_iter()
+                .map(|(s, _, j)| (s, j)),
+        );
+        all
+    }
+
     /// A comment as a history entry (FT-580): the same shape brief's
     /// changes show, with its number and receipt; `cut` shortens the body.
     fn comment_row(&self, v: &View, c: &Comment, cut: Option<usize>) -> Value {
