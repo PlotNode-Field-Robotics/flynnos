@@ -1,54 +1,35 @@
-//! The macOS unified log (FT-821 M3), read from a file.
+//! The macOS unified log (FT-821 M3, M6), read from a file.
 //!
 //! `log stream` refuses users outside the `admin` group, and the Tentacle
 //! runs as the unprivileged `_tentacle`. So a separate root launchd job
-//! runs only Apple's own `/usr/bin/log` ([`argv`], with the fixed
-//! [`PREDICATE`]) and its stdout goes to a file owned by `_tentacle`
-//! (0600, capped by launchd's file size limit). No FlynnOS code runs as
-//! root.
+//! (`dist/macos/org.flynnos.tentacle-oslog.plist`) runs only Apple's own
+//! `/usr/bin/log` ([`argv`], with the fixed [`PREDICATE`]) and appends its
+//! stdout to a file in a **root-owned** folder (`/var/db/tentacle-oslog`,
+//! root:wheel 0755; the file root 0644). The Tentacle's user can read the
+//! file but can neither replace it nor put a link in its place, so root
+//! never writes anywhere `_tentacle` chooses. No FlynnOS code runs as root.
 //!
-//! **How the file is read ([`Tailer`]).** The Tentacle never truncates or
-//! rewrites the file, so it can never drop a byte a concurrent writer is
-//! appending. It keeps an offset, reads at most one chunk a pass, and
-//! keeps a half-written last line until its end arrives. The position is
-//! saved in a small cursor file (inode and the start of the first line
-//! not yet whole; written, synced, then renamed into place) only after
-//! the pass's lines were handed on, so a restart never skips a line and
-//! re-reads at most the last pass. A file that shrinks under it (cut or
-//! replaced in place) is read again from its start. To keep the file
-//! small it **rotates by rename**: once it has read everything, the
-//! offset is past `rotate_at` and the path is still the file it reads
-//! (same inode), it renames the file to `<path>.old`.
-//! The writer still holds the same inode and carries on appending there;
-//! the Tentacle keeps reading it by its open handle. When the writer
-//! exits (at the file size limit, or for any other reason) launchd starts
-//! a new one, which creates a fresh file at `path`. Only then, with the
-//! old writer gone, the Tentacle reads `.old` to its end, deletes it and
-//! moves to the new file at offset 0. A `.old` that cannot be deleted is
-//! reported and tried again after a growing pause; reading goes on with
-//! the new file. While the Tentacle is down the file is the spool, up to
-//! launchd's cap.
+//! **Rotation is root's, by macOS's own newsyslog** (an
+//! `/etc/newsyslog.d/` entry installed with the job): past its size it
+//! renames the file to `<path>.0`, makes a new empty one and stops the old
+//! `log` through its pid file; launchd starts a new `log`, which appends to
+//! the new file. The job's `SoftResourceLimits.FileSize` ([`DEFAULT_CAP`])
+//! is only a backstop for when newsyslog has not run yet.
 //!
-//! The file is opened with `O_NOFOLLOW` and must be a regular file owned
-//! by root or by the Tentacle's own user and not writable by group or
-//! others; anything else is refused.
+//! **How the file is read ([`Tailer`]).** The Tentacle never writes,
+//! renames or deletes it. It keeps an offset and the file's inode (saved in
+//! a small cursor file, so a restart neither re-reads nor skips), reads at
+//! most one chunk a pass, and keeps a half-written last line until its end
+//! arrives. It follows rotation **by inode only**: it keeps reading its
+//! open handle; once the path names a different file and has done so for
+//! [`SETTLE`] (so the old `log` has been stopped), it reads its old file to
+//! the end and moves to the new one at offset 0. After a restart, a cursor
+//! whose inode is now `<path>.0` resumes there first.
 //!
-//! **For the launchd job (M6), to check there:**
-//! * The job must open its output with `O_APPEND`: a restarted `log`
-//!   writes into a file that may still hold unread lines, and without
-//!   `O_APPEND` it would write over them from offset 0. Check that
-//!   `StandardOutPath` is opened in append mode; if not, run Apple's
-//!   `log` through `/bin/sh -c 'exec /usr/bin/log … >> FILE'`.
-//! * The job needs a file size limit (`SoftResourceLimits.FileSize`):
-//!   after a rotation the old `log` keeps appending to `.old` until it
-//!   exits, and only the limit makes it exit; without one `.old` grows
-//!   for ever.
-//! * Rotation costs a gap: after the old `log` dies at the size limit,
-//!   launchd waits `ThrottleInterval` before the new one, and `log stream`
-//!   starts at "now". Keep the cap large enough that this is rare.
-//! * `log stream` writing to a file (not a terminal) may buffer its
-//!   output, so lines can arrive late or cut mid-line. The tailer copes
-//!   with cut lines; how late they arrive is to be measured on a Mac.
+//! Every file is opened with `O_NOFOLLOW | O_NONBLOCK` and checked on the
+//! open descriptor itself (no window between check and use): a regular
+//! file owned by root or by the Tentacle's own user and not writable by
+//! group or others; anything else is refused.
 //!
 //! Each `logEvent` line becomes a [`Source::Journal`] event with
 //! `os=macos`, so the existing playbooks see it and the Mac ones can
@@ -72,12 +53,20 @@ pub const MAX_LINE: usize = 64 * 1024;
 /// comes at once).
 pub const CHUNK: usize = 256 * 1024;
 
-/// Where the root job writes by default.
-pub const DEFAULT_PATH: &str = "/var/db/tentacle/oslog.ndjson";
+/// Where the root job writes by default (a root-owned folder).
+pub const DEFAULT_PATH: &str = "/var/db/tentacle-oslog/oslog.ndjson";
 
-/// The default cap, matching the launchd job's file size limit. The
-/// tailer rotates at half of it.
+/// The root job's file size limit, a backstop: newsyslog rotates the file
+/// well before it.
 pub const DEFAULT_CAP: u64 = 64 * 1024 * 1024;
+
+/// What newsyslog renames the file to (`count` 1: one old file).
+pub const ROTATED_SUFFIX: &str = ".0";
+
+/// How long the path must name a new file before the old one is read to
+/// its end and left: newsyslog makes the new file, then stops the old
+/// `log`.
+pub const SETTLE: Duration = Duration::from_secs(2);
 
 /// The fixed predicate: kernel faults and errors and panic reports, APFS
 /// and disk I/O errors, launchd crashes and throttling, power events
@@ -271,9 +260,6 @@ pub struct Pass {
     pub missing: bool,
     /// The pass stopped at [`CHUNK`]: more is waiting, read again now.
     pub more: bool,
-    /// Something to show in the collector state (a `.old` that cannot be
-    /// deleted); reading goes on.
-    pub problem: Option<String>,
 }
 
 /// The file being read.
@@ -282,8 +268,8 @@ struct Current {
     file: File,
     ino: u64,
     offset: u64,
-    /// Renamed to `.old`: the writer may still append to it.
-    rotated: bool,
+    /// When the path was first seen naming another file (rotated).
+    moved_at: Option<std::time::Instant>,
 }
 
 /// Open `p` for reading, refusing a link, anything but a regular file, a
@@ -333,22 +319,20 @@ pub fn open_checked(p: &Path) -> std::io::Result<Option<(File, u64)>> {
     }
 }
 
-/// Reads the file the root job appends to, by offset, rotating by rename
-/// (see the module doc). Call [`Tailer::commit`] once the lines of a pass
-/// are handed on, to save the position.
+/// Reads the file the root job appends to, by offset, following
+/// newsyslog's rotation by inode (see the module doc). Call
+/// [`Tailer::commit`] once the lines of a pass are handed on, to save the
+/// position.
 #[derive(Debug)]
 pub struct Tailer {
     path: PathBuf,
-    old: PathBuf,
+    rotated: PathBuf,
     cursor: Option<PathBuf>,
-    rotate_at: u64,
+    settle: Duration,
     cur: Option<Current>,
     /// The start of a line whose end has not arrived yet.
     carry: Vec<u8>,
     saved: Option<(u64, u64)>,
-    /// A finished `.old` that could not be deleted: when to try again,
-    /// and the pause after that.
-    old_retry: Option<(std::time::Instant, Duration)>,
 }
 
 /// The inode at `p`, without following a link.
@@ -367,22 +351,26 @@ fn ino_at(p: &Path) -> Option<u64> {
 }
 
 impl Tailer {
-    /// A tailer for `path` that renames it to `<path>.old` once it has
-    /// read past `rotate_at` bytes. `cursor`, when given, is where the
-    /// position is saved between runs.
-    pub fn new(path: PathBuf, rotate_at: u64, cursor: Option<PathBuf>) -> Tailer {
-        let mut old = path.clone().into_os_string();
-        old.push(".old");
+    /// A tailer for `path` (rotated by root to `<path>.0`). `cursor`, when
+    /// given, is where the position is saved between runs.
+    pub fn new(path: PathBuf, cursor: Option<PathBuf>) -> Tailer {
+        let mut rotated = path.clone().into_os_string();
+        rotated.push(ROTATED_SUFFIX);
         Tailer {
             path,
-            old: PathBuf::from(old),
+            rotated: PathBuf::from(rotated),
             cursor,
-            rotate_at: rotate_at.max(1),
+            settle: SETTLE,
             cur: None,
             carry: Vec::new(),
             saved: None,
-            old_retry: None,
         }
+    }
+
+    /// The same with another settle time (tests).
+    pub fn with_settle(mut self, settle: Duration) -> Tailer {
+        self.settle = settle;
+        self
     }
 
     fn load_cursor(&self) -> Option<(u64, u64)> {
@@ -421,7 +409,8 @@ impl Tailer {
         }
     }
 
-    /// Open the file to read: a `.old` left by a rotation first, else the
+    /// Open the file to read: the rotated `<path>.0` when the saved
+    /// position is in it (we stopped before reaching its end), else the
     /// file itself, at the saved offset when the saved inode is the same.
     fn open(&mut self) -> std::io::Result<bool> {
         let saved = self.load_cursor();
@@ -429,25 +418,20 @@ impl Tailer {
             Some((i, off)) if i == ino && off <= len => off,
             _ => 0,
         };
-        if let Some((f, ino)) = open_checked(&self.old)? {
-            let fresh = open_checked(&self.path)?;
-            if fresh
-                .as_ref()
-                .is_some_and(|(_, i)| saved.is_some_and(|s| s.0 == *i))
-            {
-                // We had already moved on to the new file: .old is done.
-                drop(f);
-                self.remove_old();
-            } else {
-                let len = f.metadata()?.len();
-                self.cur = Some(Current {
-                    file: f,
-                    ino,
-                    offset: at(ino, len),
-                    rotated: true,
-                });
-                return Ok(true);
-            }
+        if let Some((s_ino, _)) = saved
+            && ino_at(&self.path) != Some(s_ino)
+            && ino_at(&self.rotated) == Some(s_ino)
+            && let Some((f, ino)) = open_checked(&self.rotated)?
+            && ino == s_ino
+        {
+            let len = f.metadata()?.len();
+            self.cur = Some(Current {
+                file: f,
+                ino,
+                offset: at(ino, len),
+                moved_at: None,
+            });
+            return Ok(true);
         }
         match open_checked(&self.path)? {
             Some((f, ino)) => {
@@ -456,36 +440,11 @@ impl Tailer {
                     file: f,
                     ino,
                     offset: at(ino, len),
-                    rotated: false,
+                    moved_at: None,
                 });
                 Ok(true)
             }
             None => Ok(false),
-        }
-    }
-
-    /// Delete a finished `.old`. On failure, try again later with a
-    /// growing pause (1 minute up to 1 hour) instead of every pass.
-    fn remove_old(&mut self) -> Option<String> {
-        match std::fs::remove_file(&self.old) {
-            Ok(()) => {
-                self.old_retry = None;
-                None
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                self.old_retry = None;
-                None
-            }
-            Err(e) => {
-                let pause = self.old_retry.map_or(Duration::from_secs(60), |(_, p)| {
-                    (p * 2).min(Duration::from_secs(3600))
-                });
-                self.old_retry = Some((std::time::Instant::now() + pause, pause));
-                Some(format!(
-                    "cannot delete the finished .old file: {}",
-                    e.kind()
-                ))
-            }
         }
     }
 
@@ -520,17 +479,10 @@ impl Tailer {
     }
 
     /// One pass: read at most [`CHUNK`] new bytes, return the whole lines,
-    /// and rotate or move on to a new file when it is safe. The position
-    /// is saved by [`Tailer::commit`], not here.
+    /// and move on to a new file once the path has named it for
+    /// [`SETTLE`]. The position is saved by [`Tailer::commit`], not here.
     pub fn pass(&mut self) -> std::io::Result<Pass> {
         let mut out = Pass::default();
-        if self
-            .old_retry
-            .is_some_and(|(at, _)| std::time::Instant::now() >= at)
-            && self.cur.as_ref().is_some_and(|c| !c.rotated)
-        {
-            out.problem = self.remove_old();
-        }
         if self.cur.is_none() && !self.open()? {
             out.missing = true;
             return Ok(out);
@@ -549,18 +501,14 @@ impl Tailer {
         let n = Self::read_at(c, CHUNK, &mut buf)?;
         out.more = n == CHUNK;
         if !out.more {
+            // Rotated: the path names another file. Only once it has for
+            // `settle` is the old writer surely stopped; until then keep
+            // reading ours.
             let here = ino_at(&self.path);
-            if !c.rotated && here != Some(c.ino) {
-                // The file at the path is no longer the one we read (gone,
-                // or replaced): treat ours as finished once a new writer
-                // has made the next file.
-                c.rotated = true;
-            }
-            if c.rotated {
-                // A new file at `path` means launchd started a new writer,
-                // so the old one has exited: read ours to its true end,
-                // then move on to the new file.
-                if here.is_some_and(|i| i != c.ino) {
+            if here.is_some_and(|i| i != c.ino) {
+                let now = std::time::Instant::now();
+                let since = *c.moved_at.get_or_insert(now);
+                if now.duration_since(since) >= self.settle {
                     let m = Self::read_at(c, CHUNK, &mut buf)?;
                     if m == CHUNK {
                         out.more = true;
@@ -570,32 +518,21 @@ impl Tailer {
                         out.skipped += self.carry.len() as u64;
                         self.carry.clear();
                         self.cur = None;
-                        if let Some(p) = self.remove_old() {
-                            out.problem = Some(p);
-                        }
                         // Open the new file now, so commit() saves it.
                         if let Some((f, ino)) = open_checked(&self.path)? {
                             self.cur = Some(Current {
                                 file: f,
                                 ino,
                                 offset: 0,
-                                rotated: false,
+                                moved_at: None,
                             });
                         }
                         out.more = true;
                         return Ok(out);
                     }
                 }
-            } else if c.offset >= self.rotate_at
-                && c.file.metadata()?.len() == c.offset
-                && self.old.symlink_metadata().is_err()
-                && ino_at(&self.path) == Some(c.ino)
-            {
-                // Everything read and the path is still our file: rename.
-                // The writer keeps its handle and appends to the renamed
-                // file, which we keep reading.
-                std::fs::rename(&self.path, &self.old)?;
-                c.rotated = true;
+            } else {
+                c.moved_at = None;
             }
         }
         self.split(&buf, &mut out);
@@ -610,11 +547,10 @@ pub struct Oslog {
 }
 
 impl Oslog {
-    /// Tail `path` every `interval`, rotating it at half of `cap`; the
-    /// position is saved in `cursor`.
-    pub fn new(path: PathBuf, cap: u64, interval: Duration, cursor: Option<PathBuf>) -> Oslog {
+    /// Tail `path` every `interval`; the position is saved in `cursor`.
+    pub fn new(path: PathBuf, interval: Duration, cursor: Option<PathBuf>) -> Oslog {
         Oslog {
-            tailer: Tailer::new(path, cap / 2, cursor),
+            tailer: Tailer::new(path, cursor),
             interval,
         }
     }
@@ -658,9 +594,6 @@ impl Collector for Oslog {
                     .with_field("os", "macos")
                     .with_field("identifier", "tentacle"),
                 );
-            }
-            if let Some(problem) = &p.problem {
-                sink.set_error(problem);
             }
             // The lines are handed on: now save the position.
             self.tailer.commit();

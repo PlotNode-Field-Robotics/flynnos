@@ -415,12 +415,9 @@ collector_cfg!(
     /// The macOS unified log, tailed from the file the root `log` job
     /// writes (`collectors::oslog`). Runs only with `platform = "macos"`.
     OslogCfg (on: true) {
-        /// The file the root job appends to (owned by the Tentacle's
-        /// user, 0600). Absolute.
+        /// The file the root job appends to, in a root-owned folder
+        /// (root 0644; newsyslog rotates it to `<path>.0`). Absolute.
         path: PathBuf = PathBuf::from(crate::collectors::oslog::DEFAULT_PATH),
-        /// The launchd job's file size limit; the Tentacle renames the
-        /// file once it has read half of this (`collectors::oslog`).
-        max_bytes: u64 = crate::collectors::oslog::DEFAULT_CAP,
     }
 );
 
@@ -746,10 +743,8 @@ impl Config {
             return Err("config: journal.directory must be an absolute path".into());
         }
         let os = &self.collectors.oslog;
-        if os.enabled && (!os.path.is_absolute() || os.max_bytes < 64 * 1024) {
-            return Err(
-                "config: oslog.path must be absolute and oslog.max_bytes at least 65536".into(),
-            );
+        if os.enabled && !os.path.is_absolute() {
+            return Err("config: oslog.path must be absolute".into());
         }
         let mm = &self.collectors.mac_metrics;
         if mm.enabled

@@ -1,0 +1,42 @@
+# /etc/tentacle/tentacle.toml on a Mac (FT-821 M6), installed by
+# dist/macos/install.sh when there is no config yet.
+#
+# Warn mode only: the Tentacle reads and reports, and never changes the
+# Mac. There is no tentacle-act on macOS, so act stays disabled (enabled
+# is refused). Secrets are never written here.
+
+# The FlynnOS device id this Tentacle reports as (set it before install,
+# or pass --config with your own copy).
+device = "DV-0"
+platform = "macos"
+mode = "warn"
+act = "disabled"
+roles = ["laptop"]
+
+# Owned by _tentacle, 0700: the device key, spool and cursors. The
+# unified-log file is root's, in /var/db/tentacle-oslog (read only here).
+state_dir = "/var/db/tentacle"
+log_dir = "/var/log/tentacle"
+
+[kora]
+url = "https://kora.example.test:8443"
+public_key_file = "/etc/tentacle/kora.pub"
+heartbeat_s = 60
+
+[spool]
+# A laptop can be away for days: the spool keeps what happens meanwhile
+# (oldest, lowest-severity items go first; critical ones never).
+max_bytes = 16777216
+
+[collectors.oslog]
+interval_s = 2
+path = "/var/db/tentacle-oslog/oslog.ndjson"
+
+[collectors.mac_metrics]
+interval_s = 60
+mounts = ["/", "/System/Volumes/Data"]
+disk_warn_pct = 90.0
+
+[collectors.mac_power]
+interval_s = 900
+service_capacity_pct = 80.0
