@@ -67,7 +67,7 @@ attestation check is required). Set the version and the target first
 ```sh
 #!/usr/bin/env bash
 set -euo pipefail
-v=0.1.0
+v=0.2.0
 t=aarch64-unknown-linux-musl
 repo=PlotNode-Field-Robotics/flynnos
 f="tentacle-$v-$t.tar.gz"
@@ -78,21 +78,23 @@ cd "$work"
 curl -fsSLO "$base/$f"
 curl -fsSLO "$base/SHA256SUMS"
 
-# 1. Both files were built by this repo's release workflow.
+# 1. Both files were built by this repo's release workflow, from the tag.
 for x in "$f" SHA256SUMS; do
   gh attestation verify "$x" -R "$repo" \
-    --signer-workflow "$repo/.github/workflows/tentacle-release.yml"
+    --signer-workflow "$repo/.github/workflows/tentacle-release.yml" \
+    --source-ref "refs/tags/tentacle-v$v"
 done
 
 # 2. The tarball's own line is in SHA256SUMS, and it matches.
-grep -E "^[0-9a-f]{64}  $f\$" SHA256SUMS > one.sum
+grep -E "^[0-9a-f]{64}  ${f//./\\.}\$" SHA256SUMS > one.sum
 [ "$(wc -l < one.sum)" -eq 1 ]
 sha256sum -c --strict one.sum
 
 # 3. Only now unpack and install.
 tar -xzf "$f"
 cd "tentacle-$v-$t"
-./tentacle --version
+[ "$(./tentacle --version)" = "tentacle $v" ]
+[ "$(./tentacle-act --version)" = "tentacle-act $v" ]
 id tentacle > /dev/null 2>&1 \
   || sudo useradd --system --no-create-home --shell /usr/sbin/nologin tentacle
 sudo install -m 0755 tentacle /usr/local/bin/tentacle
@@ -144,10 +146,13 @@ Install it with `dist/install.sh --pikvm`, run as root from a copy of the
 sudo bash dist/install.sh --pikvm --config tentacle.toml --kora-pub kora.pub
 ```
 
-It downloads the pinned release into a temp folder, requires the same two
-checks as above (`gh attestation verify --signer-workflow` on the tarball and
-`SHA256SUMS`, and `sha256sum -c --strict` on exactly one line), and runs the new
-binary's `check-config` on the config. Only then does it run `rw`, install the
+It downloads the pinned release into a temp folder, requires the same checks as
+above (`gh attestation verify --signer-workflow --source-ref
+refs/tags/tentacle-v<version>` on the tarball and `SHA256SUMS`, `sha256sum -c
+--strict` on exactly one line, and `tentacle --version` and `tentacle-act
+--version` equal to the pinned version), and runs the new binary's
+`check-config` on the new config and on an existing `/etc/tentacle/tentacle.toml`
+(an upgrade keeps it). Only then does it run `rw`, install the
 binary, the unit, the drop-in, the sysusers file, the config and Kora's public
 key (an existing config or key file is kept), make the `tentacle` user if it is
 missing, run `tentacle keygen --out /etc/tentacle/device.key` if there is no key
@@ -157,9 +162,43 @@ installs `tentacle-act`, and never touches kvmd.
 
 Accept the fingerprint `keygen` prints in Kora, then
 `systemctl start tentacle`. To change anything in `/etc` later, run `rw` first
-and `ro` after. The script's pinned version equals this crate's version (a test
+and `ro` after. The kept config is checked again with the installed binary
+before `try-restart`. The script's pinned version equals this crate's version (a test
 checks it), and the release needs `key_file` and `keygen` (FT-825), so install
 from the first release cut after them.
+
+### A device without gh
+
+The PiKVM has no signed-in `gh`, so it cannot check the attestation itself.
+Check it on a trusted machine that has `gh`, copy the checked files over, and
+let the device check the checksum:
+
+```sh
+# On the trusted machine (needs curl, sha256sum and gh signed in):
+bash dist/verify-release.sh --target aarch64-unknown-linux-musl
+# It downloads the pinned release, runs gh attestation verify
+# --signer-workflow --source-ref on both files and sha256sum -c --strict,
+# then prints the scp line, for example:
+scp /tmp/tmp.XXXX/tentacle-0.2.0-aarch64-unknown-linux-musl.tar.gz \
+  /tmp/tmp.XXXX/SHA256SUMS root@DEVICE:/root/
+
+# On the device, from a copy of the dist/ folder:
+sudo bash dist/install.sh --pikvm --config tentacle.toml --kora-pub kora.pub \
+  --tarball /root/tentacle-0.2.0-aarch64-unknown-linux-musl.tar.gz \
+  --sums /root/SHA256SUMS --attested-elsewhere
+```
+
+`--tarball FILE --sums FILE` use those files instead of downloading. Both
+paths must be absolute and the tarball's name must be
+`tentacle-<pinned version>-<this machine's target>.tar.gz`. They skip the
+attestation step, so the script refuses them without `--attested-elsewhere`,
+and with it prints a warning that the caller must already have run
+`gh attestation verify --signer-workflow ... --source-ref ...` on both files.
+Everything else still runs on the device: the one-line `sha256sum -c --strict`
+check, the version checks, `check-config`, `rw`/`ro` and `keygen`.
+`verify-release.sh` pins the same version as `install.sh` (a test checks it).
+
+### Other systemd Linux
 
 Without `--pikvm`, the same script installs on any other systemd Linux: no
 `rw`/`ro`, no drop-in, and the key is made in `state_dir` on first use.

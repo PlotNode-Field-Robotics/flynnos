@@ -39,7 +39,7 @@ dedup_window_s = 30
 new_template_warmup_s = 86400
 trend_threshold_pct = 95.0
 trend_horizon_h = 168
-# Phoenix is UTC-7 all year.
+# UTC-7 (no DST).
 utc_offset_s = -25200
 
 [collectors.journal]
