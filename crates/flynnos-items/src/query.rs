@@ -276,9 +276,11 @@ impl Where {
             Some(s) if !self.computed.is_empty() => s.computed(v, it, now),
             _ => Map::new(),
         };
+        // a stage done by its status is closed for state too (FT-904)
+        let closed = it.closed.is_some() || schema.is_some_and(|s| s.settled(it));
         match self.state {
-            State::Open if it.closed.is_some() => return false,
-            State::Closed if it.closed.is_none() => return false,
+            State::Open if closed => return false,
+            State::Closed if !closed => return false,
             _ => {}
         }
         if self.kinds.as_ref().is_some_and(|k| !k.contains(&it.kind)) {
