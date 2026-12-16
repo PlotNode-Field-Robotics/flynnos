@@ -424,6 +424,12 @@ pub trait Schema: Send + Sync {
     fn computed_fields(&self) -> Vec<String> {
         Vec::new()
     }
+    /// The type of a computed field's values (a closed list, true or false,
+    /// a number), so a filter on it is checked like a stored field's
+    /// (FT-984). Default `None`: not checked.
+    fn computed_type(&self, _field: &str) -> Option<FieldType> {
+        None
+    }
     /// Whether this schema computes `field` for items of `kind`, so a read
     /// that needs one computed field (the brief's urgency) asks only the
     /// kinds that have it. Default: any of [`Schema::computed_fields`].
