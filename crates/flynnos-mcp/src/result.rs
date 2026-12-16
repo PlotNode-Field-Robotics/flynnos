@@ -150,6 +150,33 @@ fn refused_ids(err: &Value) -> Vec<String> {
     v
 }
 
+/// The call that lists what a tool's not_found was about, for the tools
+/// whose names are no items (FT-892): devices and jobs, screens, Home
+/// Assistant. `None` for item tools, whose next step is find.
+fn not_an_item(tool: &str) -> Option<Value> {
+    let (args, why) = match tool {
+        "device" | "device_copy" | "screen" => (
+            json!({"do": "list"}),
+            "device list names every device (name or DV-n) and the running jobs (J-n); use one from it, do not send the same call again",
+        ),
+        "tv" => (
+            json!({"do": "list"}),
+            "tv list names the screens; use one from it, do not send the same call again",
+        ),
+        "home_assistant" => (
+            json!({"do": "rest", "name": "GET /api/states"}),
+            "Home Assistant's states list its entities; a path it does not know will not appear by sending it again",
+        ),
+        _ => return None,
+    };
+    let tool = if tool == "device_copy" || tool == "screen" {
+        "device"
+    } else {
+        tool
+    };
+    Some(json!({"tool": tool, "args": args, "why": why}))
+}
+
 fn key_hint() -> &'static str {
     "k-<8 to 128 characters, new for each call>"
 }
@@ -236,11 +263,16 @@ pub fn legal_next_for(tool: &str, ids: &[String], err: &Value) -> Vec<Value> {
                     v
                 }
             } else {
-                vec![call(
-                    "find",
-                    json!({"queries": [{"text": "<words of its title>"}]}),
-                    "search by text for the id you want".into(),
-                )]
+                match not_an_item(tool) {
+                    // FT-892: a device, screen, job or HA path is no item;
+                    // the list that names it is the next call, not find
+                    Some(next) => vec![next],
+                    None => vec![call(
+                        "find",
+                        json!({"queries": [{"text": "<words of its title>"}]}),
+                        "search by text for the id you want".into(),
+                    )],
+                }
             }
         }
         "conflict" => vec![
@@ -532,6 +564,24 @@ pub fn write_done(mws: Value, data: Value, sentence: &str, is_error: bool) -> Ca
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// FT-892: a device tool's not_found points at its list, never find.
+    #[test]
+    fn a_not_found_from_a_device_tool_lists_devices_not_items() {
+        let err = json!({"code": "not_found", "message": "no device \"lab\" on the list"});
+        for (tool, next) in [
+            ("device", "device"),
+            ("device_copy", "device"),
+            ("screen", "device"),
+            ("tv", "tv"),
+            ("home_assistant", "home_assistant"),
+        ] {
+            let n = legal_next_for(tool, &[], &err);
+            assert_eq!(n[0]["tool"], next, "{tool}: {n:?}");
+            assert!(!n[0].to_string().contains("title"), "{tool}: {n:?}");
+        }
+        assert_eq!(legal_next_for("get", &[], &err)[0]["tool"], "find");
+    }
 
     /// FT-355: no code leaves a refusal of a write tool with an empty or
     /// plan-only `legal_next`; every entry says why.
