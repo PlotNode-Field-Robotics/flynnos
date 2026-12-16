@@ -1741,6 +1741,21 @@ where
     }
 
     pub(crate) fn history(&self, args: &Value) -> CallToolResult {
+        if args.get("digest").and_then(Value::as_bool) == Some(true)
+            && ["id", "ids", "before"]
+                .iter()
+                .any(|k| args.get(*k).is_some())
+        {
+            return error(
+                "invalid_argument",
+                "digest sums up the feed; it does not take id, ids or before",
+                json!({}),
+                &[aerr(
+                    "/digest",
+                    "send digest with since (or alone), without id, ids or before",
+                )],
+            );
+        }
         if args.get("ids").is_some() {
             return self.history_many(args);
         }
@@ -1773,17 +1788,6 @@ where
         };
         let digest = args.get("digest").and_then(Value::as_bool).unwrap_or(false);
         if digest {
-            if id.is_some() {
-                return error(
-                    "invalid_argument",
-                    "digest sums up the feed; it does not take id",
-                    json!({}),
-                    &[aerr(
-                        "/digest",
-                        "send digest with since (or alone), without id",
-                    )],
-                );
-            }
             return self.history_digest(since, limit, max_bytes);
         }
         let before = match Self::before_arg(args) {
@@ -1948,16 +1952,34 @@ where
                         }
                         Event::Patched { set, before, .. } => {
                             if let Some(to) = set.get("status") {
-                                let from = r
-                                    .get("status")
-                                    .and_then(|x| x.get("from").cloned())
-                                    .or_else(|| before.get("status").cloned())
-                                    .unwrap_or(Value::Null);
-                                r.insert("status".into(), json!({"from": from, "to": to}));
+                                // an item made in the window had no status
+                                // before it: only `to`
+                                let from = if r.contains_key("created") {
+                                    None
+                                } else {
+                                    Some(
+                                        r.get("status")
+                                            .and_then(|x| x.get("from").cloned())
+                                            .or_else(|| before.get("status").cloned())
+                                            .unwrap_or(Value::Null),
+                                    )
+                                };
+                                let st = match from {
+                                    Some(f) => json!({"from": f, "to": to}),
+                                    None => json!({"to": to}),
+                                };
+                                r.insert("status".into(), st);
                             }
                         }
                         Event::Closed { resolution } => {
-                            r.insert("closed".into(), json!(resolution.clone().unwrap_or_else(|| "closed".into())));
+                            r.remove("reopened");
+                            r.insert(
+                                "closed".into(),
+                                json!(resolution.clone().unwrap_or_else(|| "closed".into())),
+                            );
+                        }
+                        Event::Voided {} => {
+                            r.insert("voided".into(), json!(true));
                         }
                         Event::Reopened { .. } => {
                             r.remove("closed");
@@ -1978,8 +2000,7 @@ where
             let mut out = Vec::new();
             let mut used = 300;
             let mut cut = false;
-            let mut last = None;
-            for (s, r) in all.into_iter().take(limit) {
+            for (_, r) in all.into_iter().take(limit) {
                 let j = Value::Object(r);
                 let n = size_of(&j) + 1;
                 if used + n > max_bytes && !out.is_empty() {
@@ -1987,7 +2008,6 @@ where
                     break;
                 }
                 used += n;
-                last = Some(s);
                 out.push(j);
             }
             let mut o = json!({"digest": true, "total": total, "shown": out.len(), "items": out,
@@ -1996,11 +2016,10 @@ where
                 o["since"] = json!(marker_text(m));
             }
             if cut || total > out.len() {
+                // a later since would leave out the earlier entries of the
+                // items not shown, so the way on is a bigger answer
                 o["truncated"] = json!(true);
-                if let Some(l) = last {
-                    o["next_since"] = json!(format!("m:{l}"));
-                }
-                o["narrow"] = json!({"argument": "since", "hint": "ask with since set to next_since for the items changed after these, or raise limit"});
+                o["narrow"] = json!({"argument": "limit", "hint": "rows are oldest change first; raise limit or max_bytes for the rest, or send a later since"});
             }
             o
         });

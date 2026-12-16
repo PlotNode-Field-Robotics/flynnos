@@ -134,6 +134,18 @@ fn a_digest_sums_up_each_changed_item() {
     let all = d.ok("history", json!({"digest":true}));
     assert_eq!(all["items"].as_array().unwrap().len(), 2, "{all}");
     // digest is for the feed, not one item
-    let (_, err) = d.call("history", json!({"id":late,"digest":true}));
-    assert!(err);
+    for bad in [
+        json!({"id":late,"digest":true}),
+        json!({"ids":[late],"digest":true}),
+        json!({"before":"m:3","digest":true}),
+    ] {
+        let (_, err) = d.call("history", bad);
+        assert!(err);
+    }
+    // an item made in the window has no status before it
+    assert!(r["status"].get("from").is_none(), "{r}");
+    // a cut digest says so and how to get the rest
+    let cut = d.ok("history", json!({"digest":true,"limit":1}));
+    assert_eq!(cut["truncated"], true, "{cut}");
+    assert_eq!(cut["narrow"]["argument"], "limit", "{cut}");
 }
