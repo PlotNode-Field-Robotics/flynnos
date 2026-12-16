@@ -597,3 +597,90 @@ fn the_pi_collector_finds_a_firmware_node_by_scanning() {
     assert!(c.poll_once("DV-0", 1, &mut out).is_err());
     let _ = std::fs::remove_dir_all(&root);
 }
+
+fn pi_scratch(name: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!("tentacle-pi-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    root
+}
+
+#[cfg(unix)]
+#[test]
+fn the_pi_scan_never_follows_symlinks() {
+    use std::os::unix::fs::symlink;
+    let root = pi_scratch("links");
+    let elsewhere = root.join("elsewhere");
+    std::fs::create_dir_all(elsewhere.join("x:firmware")).unwrap();
+    std::fs::write(elsewhere.join("get_throttled"), "0\n").unwrap();
+    std::fs::write(elsewhere.join("x:firmware/get_throttled"), "0\n").unwrap();
+    // The known place, a platform dir and a firmware dir: all symlinks.
+    let known = root.join("devices/platform/soc/soc:firmware");
+    std::fs::create_dir_all(&known).unwrap();
+    symlink(elsewhere.join("get_throttled"), known.join("get_throttled")).unwrap();
+    symlink(&elsewhere, root.join("devices/platform/linked-bus")).unwrap();
+    std::fs::create_dir_all(root.join("devices/platform/real-bus")).unwrap();
+    symlink(
+        elsewhere.join("x:firmware"),
+        root.join("devices/platform/real-bus/y:firmware"),
+    )
+    .unwrap();
+    assert_eq!(pi::find(&root), None);
+    // A real file is still found.
+    std::fs::remove_file(known.join("get_throttled")).unwrap();
+    std::fs::write(known.join("get_throttled"), "0\n").unwrap();
+    assert_eq!(pi::find(&root), Some(known.join("get_throttled")));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn the_pi_scan_counts_every_entry_before_filtering() {
+    let root = pi_scratch("budget");
+    let bus = root.join("devices/platform/example-bus");
+    std::fs::create_dir_all(bus.join("example-bus:firmware")).unwrap();
+    std::fs::write(bus.join("example-bus:firmware/get_throttled"), "0\n").unwrap();
+    for i in 0..3 {
+        std::fs::write(bus.join(format!("junk-{i}")), "").unwrap();
+    }
+    let want = bus.join("example-bus:firmware/get_throttled");
+    // The one platform entry uses the whole budget: nothing is read below.
+    assert_eq!(pi::find_within(&root, 1), None);
+    assert_eq!(pi::find_within(&root, 0), None);
+    // 1 platform entry + 4 bus entries.
+    assert_eq!(pi::find_within(&root, 5), Some(want.clone()));
+    assert_eq!(pi::find(&root), Some(want));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn the_pi_collector_keeps_the_path_and_backs_off_after_read_errors() {
+    let root = pi_scratch("backoff");
+    let dir = root.join("devices/platform/soc/soc:firmware");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("get_throttled");
+    std::fs::write(&file, "not hex").unwrap();
+    let minute = std::time::Duration::from_secs(60);
+    let mut c = pi::Pi::new(root.clone(), minute);
+    assert_eq!(c.wait(), minute);
+    let mut out = Vec::new();
+    assert!(c.poll_once("DV-0", 1, &mut out).is_err());
+    assert_eq!(c.path(), Some(file.as_path()), "the path is kept");
+    assert_eq!(c.wait(), minute * 2);
+    assert!(c.poll_once("DV-0", 2, &mut out).is_err());
+    assert_eq!(c.wait(), minute * 4);
+    for i in 0..20 {
+        assert!(c.poll_once("DV-0", 3 + i, &mut out).is_err());
+    }
+    assert_eq!(c.wait(), pi::IDLE_RECHECK, "the back-off is capped");
+    assert_eq!(c.path(), Some(file.as_path()));
+    // A good read resets it.
+    std::fs::write(&file, "0x0\n").unwrap();
+    assert_eq!(c.poll_once("DV-0", 30, &mut out), Ok(true));
+    assert_eq!(c.wait(), minute);
+    // A file that is gone is looked for again (at the backed-off pace).
+    std::fs::remove_file(&file).unwrap();
+    assert!(c.poll_once("DV-0", 31, &mut out).is_err());
+    assert_eq!(c.path(), None);
+    assert_eq!(c.wait(), minute * 2);
+    let _ = std::fs::remove_dir_all(&root);
+}

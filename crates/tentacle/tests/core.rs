@@ -1851,3 +1851,142 @@ fn pikvm_example_map_gives_the_pikvm_role_and_kvmd_down_matches() {
     };
     assert!(p.matching(&full, &ctx).contains(&"msd_filling"));
 }
+
+// FT-829: a kvmd unit failing on a PiKVM must never get a restart plan.
+
+fn failed_unit(unit: &str) -> Event {
+    Event::new(
+        "DV-0",
+        Source::Systemd,
+        1,
+        Severity::Error,
+        format!("{unit}: Failed with result 'exit-code'."),
+    )
+    .with_unit(unit)
+}
+
+const UNIT_VERBS: &[&str] = &[
+    "restart_unit",
+    "start_unit",
+    "stop_unit",
+    "reset_failed_unit",
+];
+
+fn touches_a_unit(plan: &kora_core::WouldHave) -> bool {
+    plan.actions.iter().any(|s| {
+        UNIT_VERBS.contains(&s.verb.as_str()) || (s.verb == "pause" && s.args[0] == "unit")
+    })
+}
+
+#[test]
+fn a_kvmd_failure_on_a_pikvm_records_and_never_restarts() {
+    use kora_core::Planner;
+    use kora_core::incident::DependencyMap;
+    use kora_core::planner::PlanContext;
+
+    let map =
+        DependencyMap::parse(&std::fs::read_to_string(dist("pikvm/map.toml")).unwrap()).unwrap();
+    for unit in [
+        "kvmd-otg.service",
+        "kvmd.service",
+        "kvmd-nginx.service",
+        "kvmd-janus.service",
+        "kvmd-janus-static.service",
+    ] {
+        let e = failed_unit(unit);
+        let ctx = PlanContext {
+            now_ms: 1,
+            roles: map.roles_for(&e),
+            ..PlanContext::default()
+        };
+        assert!(ctx.roles.contains("pikvm"), "{unit}");
+        let mut p = Planner::starter().unwrap();
+        let out = p.plan(&e, &ctx);
+        let ids: Vec<&str> = out.plans.iter().map(|w| w.playbook.as_str()).collect();
+        assert!(ids.contains(&"kvmd_down"), "{unit}: {ids:?}");
+        assert!(!ids.contains(&"unit_failed"), "{unit}: {ids:?}");
+        for w in &out.plans {
+            assert!(!touches_a_unit(w), "{unit}: {} {:?}", w.playbook, w.actions);
+        }
+        // Even without the role (a map that forgot it), unit_failed stays
+        // off kvmd units.
+        let bare = PlanContext {
+            now_ms: 1,
+            ..PlanContext::default()
+        };
+        let mut p = Planner::starter().unwrap();
+        let out = p.plan(&e, &bare);
+        assert!(out.plans.iter().all(|w| !touches_a_unit(w)), "{unit}");
+    }
+    // Nor does it touch any other unit on a PiKVM.
+    let ctx = PlanContext {
+        now_ms: 1,
+        roles: ["pikvm".to_string()].into(),
+        ..PlanContext::default()
+    };
+    let p = Planner::starter().unwrap();
+    assert!(
+        !p.matching(&failed_unit("nginx.service"), &ctx)
+            .contains(&"unit_failed")
+    );
+}
+
+#[test]
+fn unit_failed_still_restarts_other_units_on_other_devices() {
+    use kora_core::Planner;
+    use kora_core::planner::PlanContext;
+
+    let mut p = Planner::starter().unwrap();
+    let ctx = PlanContext {
+        now_ms: 1,
+        ..PlanContext::default()
+    };
+    let out = p.plan(&failed_unit("sonarr.service"), &ctx);
+    let w = out
+        .plans
+        .iter()
+        .find(|w| w.playbook == "unit_failed")
+        .expect("a unit_failed plan");
+    assert!(w.blocked.is_empty(), "{:?}", w.blocked);
+    assert!(
+        w.actions
+            .iter()
+            .any(|s| s.verb == "restart_unit" && s.args == ["sonarr.service"])
+    );
+}
+
+#[test]
+fn the_planner_blocks_kvmd_unit_steps_even_from_an_edited_playbook() {
+    use kora_core::Planner;
+    use kora_core::planner::{PlanContext, unit_never_touched};
+
+    // unit_failed as it was before FT-829, plus every other unit verb.
+    let text = r#"
+[playbook.careless]
+match  = { source = "systemd", template = "*Failed with result*" }
+severity = "normal"
+explain = "{unit} failed"
+pause  = ["unit:{unit}"]
+remedy = ["reset_failed_unit:{unit}", "restart_unit:{unit}", "stop_unit:{unit}", "start_unit:{unit}"]
+"#;
+    let mut p = Planner::new(kora_core::playbook::parse(text).unwrap(), Vec::new());
+    let ctx = PlanContext {
+        now_ms: 1,
+        roles: ["pikvm".to_string()].into(),
+        ..PlanContext::default()
+    };
+    for unit in [
+        "kvmd-otg.service",
+        "kvmd.service",
+        "kvmd-janus-static.service",
+    ] {
+        assert!(unit_never_touched(unit));
+        let out = p.plan(&failed_unit(unit), &ctx);
+        let w = &out.plans[0];
+        assert_eq!(w.blocked.len(), 5, "{unit}: {:?}", w.blocked);
+        assert!(w.blocked.iter().all(|b| b.contains("never-touch")));
+    }
+    assert!(!unit_never_touched("sonarr.service"));
+    let out = p.plan(&failed_unit("sonarr.service"), &ctx);
+    assert!(out.plans[0].blocked.is_empty());
+}

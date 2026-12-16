@@ -21,7 +21,9 @@
 //! `fields`, a table of globs on event fields; `device_role`, which must be
 //! one of the roles the caller gives for the device or the thing the event
 //! is about; `min_severity`; and `min_count` for bursts (the deduplicated
-//! event's count).
+//! event's count). Two negative parts exclude: `not_unit`, a glob the unit
+//! must not match (an event with no unit passes), and `not_device_role`, a
+//! role the device and the things the event is about must not have.
 //!
 //! **Actions** are written `verb:arg:arg`. The verb must be on the fixed
 //! allowlist [`ACTION_VERBS`] and a confirm check on [`CHECKS`]; this is
@@ -338,6 +340,10 @@ pub struct Match {
     pub fields: BTreeMap<String, String>,
     /// A role the device (or the thing it is about) must have.
     pub device_role: Option<String>,
+    /// A glob the unit must not match (no unit passes).
+    pub not_unit: Option<String>,
+    /// A role the device (and the things it is about) must not have.
+    pub not_device_role: Option<String>,
     /// The least severity.
     pub min_severity: Option<Severity>,
     /// The least count (for bursts).
@@ -363,6 +369,16 @@ impl Match {
         }
         if let Some(role) = &self.device_role
             && !roles.contains(role)
+        {
+            return false;
+        }
+        if let Some(role) = &self.not_device_role
+            && roles.contains(role)
+        {
+            return false;
+        }
+        if let Some(p) = &self.not_unit
+            && e.unit.as_deref().is_some_and(|u| glob::matches(p, u))
         {
             return false;
         }
@@ -461,6 +477,8 @@ struct RawMatch {
     #[serde(default)]
     fields: BTreeMap<String, String>,
     device_role: Option<String>,
+    not_unit: Option<String>,
+    not_device_role: Option<String>,
     min_severity: Option<Severity>,
     min_count: Option<u64>,
 }
@@ -529,6 +547,8 @@ fn build(id: String, r: RawPlaybook) -> Result<Playbook, Error> {
         container: r.matcher.container,
         fields: r.matcher.fields,
         device_role: r.matcher.device_role,
+        not_unit: r.matcher.not_unit,
+        not_device_role: r.matcher.not_device_role,
         min_severity: r.matcher.min_severity,
         min_count: r.matcher.min_count,
     };

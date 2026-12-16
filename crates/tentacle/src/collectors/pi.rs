@@ -44,8 +44,8 @@ pub const FLAGS: [(u32, &str); 4] = [
 /// How often a flag that stays set is reported again.
 pub const REMIND_MS: i64 = 6 * 3600 * 1000;
 
-/// Most `devices/platform` entries looked at when searching.
-const SCAN_MAX: usize = 256;
+/// Most directory entries looked at in all when searching.
+pub const SCAN_MAX: usize = 512;
 
 /// One `get_throttled` reading.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,42 +156,72 @@ impl Tracker {
 /// Find `get_throttled` under `sys_root`: the known places first, then
 /// `devices/platform/*/get_throttled` and
 /// `devices/platform/*/*firmware/get_throttled`. None when it is not a Pi.
+/// Symlinks are never followed, and at most [`SCAN_MAX`] directory
+/// entries are looked at in all.
 pub fn find(sys_root: &Path) -> Option<PathBuf> {
+    find_within(sys_root, SCAN_MAX)
+}
+
+/// [`find`] with its own budget of directory entries. Every entry read
+/// counts, before any filtering, so a huge or hostile directory cannot
+/// make the scan long.
+pub fn find_within(sys_root: &Path, budget: usize) -> Option<PathBuf> {
     for c in CANDIDATES {
         let p = sys_root.join(c);
-        if p.is_file() {
+        if plain_file(&p) {
             return Some(p);
         }
     }
-    let platform = sys_root.join("devices/platform");
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(&platform)
-        .ok()?
-        .filter_map(|d| d.ok().map(|d| d.path()))
-        .take(SCAN_MAX)
-        .collect();
+    let mut left = budget;
+    let mut dirs = plain_dirs(&sys_root.join("devices/platform"), &mut left);
     dirs.sort();
     for d in &dirs {
         let p = d.join("get_throttled");
-        if p.is_file() {
+        if plain_file(&p) {
             return Some(p);
         }
     }
     for d in &dirs {
-        let Ok(entries) = std::fs::read_dir(d) else {
-            continue;
-        };
-        let mut subs: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().ends_with("firmware"))
-            .map(|e| e.path().join("get_throttled"))
-            .take(SCAN_MAX)
+        let mut subs: Vec<PathBuf> = plain_dirs(d, &mut left)
+            .into_iter()
+            .filter(|p| {
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().ends_with("firmware"))
+            })
+            .map(|p| p.join("get_throttled"))
             .collect();
         subs.sort();
-        if let Some(p) = subs.into_iter().find(|p| p.is_file()) {
+        if let Some(p) = subs.into_iter().find(|p| plain_file(p)) {
             return Some(p);
         }
     }
     None
+}
+
+/// A regular file, not a symlink to one.
+fn plain_file(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file())
+}
+
+/// The real directories (not symlinks) in `dir`, reading at most `left`
+/// entries and counting each one read against it.
+fn plain_dirs(dir: &Path, left: &mut usize) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for e in entries {
+        if *left == 0 {
+            break;
+        }
+        *left -= 1;
+        let Ok(e) = e else { continue };
+        // DirEntry::file_type does not follow symlinks.
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            out.push(e.path());
+        }
+    }
+    out
 }
 
 /// Read one `get_throttled` file (at most 64 bytes).
@@ -209,6 +239,7 @@ pub struct Pi {
     interval: Duration,
     path: Option<PathBuf>,
     tracker: Tracker,
+    failures: u32,
 }
 
 impl Pi {
@@ -219,6 +250,7 @@ impl Pi {
             interval,
             path: None,
             tracker: Tracker::new(),
+            failures: 0,
         }
     }
 
@@ -237,20 +269,39 @@ impl Pi {
         };
         match read(path) {
             Ok(t) => {
+                self.failures = 0;
                 self.tracker.update(device, now_ms, t, out);
                 Ok(true)
             }
             Err(e) => {
-                // Look again next time (the driver may have moved).
-                self.path = None;
+                // Keep the path and back off ([`Pi::wait`]); scan again
+                // only when the file itself is gone.
+                self.failures = self.failures.saturating_add(1);
+                if !plain_file(path) {
+                    self.path = None;
+                }
                 Err(e)
             }
         }
     }
+
+    /// The `get_throttled` file in use, if one was found.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// How long to wait before the next poll: the interval, doubled for
+    /// each read error in a row, at most [`IDLE_RECHECK`].
+    pub fn wait(&self) -> Duration {
+        let cap = IDLE_RECHECK.max(self.interval);
+        let factor = 1u32 << self.failures.min(16);
+        self.interval.saturating_mul(factor).min(cap)
+    }
 }
 
-/// How long to wait before looking again on a box that is not a Pi.
-const IDLE_RECHECK: Duration = Duration::from_secs(3600);
+/// How long to wait before looking again on a box that is not a Pi, and
+/// the longest back-off after read errors.
+pub const IDLE_RECHECK: Duration = Duration::from_secs(3600);
 
 impl Collector for Pi {
     fn name(&self) -> &'static str {
@@ -278,7 +329,7 @@ impl Collector for Pi {
                 }
                 Err(e) => {
                     sink.set_error(&e);
-                    self.interval
+                    self.wait()
                 }
             };
             if !sink.sleep(wait) {

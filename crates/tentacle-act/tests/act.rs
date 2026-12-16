@@ -592,6 +592,30 @@ fn units_must_be_on_the_list_and_never_denied() {
         let o = sign(order(vec![Step::new("stop_unit", &[denied])]), &kora_key());
         assert!(refused(&o).contains("never-touch"), "{denied}");
     }
+    // FT-829: no kvmd unit, by any unit verb or pause.
+    for unit in [
+        "kvmd.service",
+        "kvmd-otg.service",
+        "kvmd-nginx.service",
+        "kvmd-janus.service",
+        "kvmd-janus-static.service",
+    ] {
+        assert!(allow::unit_denied(unit), "{unit}");
+        for verb in [
+            "restart_unit",
+            "reset_failed_unit",
+            "stop_unit",
+            "start_unit",
+        ] {
+            let o = sign(order(vec![Step::new(verb, &[unit])]), &kora_key());
+            assert!(refused(&o).contains("never-touch"), "{verb} {unit}");
+        }
+        let o = sign(
+            order(vec![Step::new("pause", &["unit", unit])]),
+            &kora_key(),
+        );
+        assert!(refused(&o).contains("never-touch"), "pause {unit}");
+    }
     // Not even the config can allow them.
     let key = |_p: &Path| Ok("ab".repeat(32));
     let base = cfg_text("enabled");
