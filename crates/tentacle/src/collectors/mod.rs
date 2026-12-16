@@ -14,6 +14,8 @@ pub mod apps;
 pub mod docker;
 pub mod journal;
 pub mod kmsg;
+pub mod mac_metrics;
+pub mod mac_power;
 pub mod metrics;
 pub mod network;
 pub mod oslog;

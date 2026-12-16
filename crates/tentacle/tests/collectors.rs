@@ -5,7 +5,8 @@ use std::path::PathBuf;
 
 use kora_core::{Severity, Source};
 use tentacle::collectors::{
-    docker, journal, kmsg, metrics, network, oslog, packages, pi, smart, systemd, udev,
+    docker, journal, kmsg, mac_metrics, mac_power, metrics, network, oslog, packages, pi, smart,
+    systemd, udev,
 };
 
 fn fixture(name: &str) -> PathBuf {
@@ -181,7 +182,15 @@ fn the_ha_app_profile_turns_off_what_a_container_cannot_run() {
     assert_eq!(
         Platform::HaApp.off(),
         [
-            "kmsg", "udev", "systemd", "docker", "smart", "packages", "oslog"
+            "kmsg",
+            "udev",
+            "systemd",
+            "docker",
+            "smart",
+            "packages",
+            "oslog",
+            "mac_metrics",
+            "mac_power"
         ]
     );
     // What does work in a container stays as configured.
@@ -194,7 +203,11 @@ fn the_ha_app_profile_turns_off_what_a_container_cannot_run() {
     // The default platform changes nothing.
     let c = Config::parse("device = \"DV-0\"").unwrap();
     assert_eq!(c.platform, Platform::Linux);
-    assert_eq!(Platform::Linux.off(), ["oslog"], "only the Mac collectors");
+    assert_eq!(
+        Platform::Linux.off(),
+        tentacle::config::MAC_ONLY,
+        "only the Mac collectors"
+    );
     assert!(c.collectors.kmsg.enabled && c.collectors.smart.enabled);
     assert!(c.collectors.journal.directory.is_none());
 
@@ -243,7 +256,7 @@ fn the_macos_profile_turns_off_every_linux_collector() {
     assert_eq!(Platform::Macos.off().len(), linux.len());
     // The app checks are plain HTTP, and the unified log is the Mac's own:
     // they stay as configured.
-    assert!(k.apps.enabled && k.oslog.enabled);
+    assert!(k.apps.enabled && k.oslog.enabled && k.mac_metrics.enabled && k.mac_power.enabled);
 
     // A Mac never lets orders reach tentacle-act.
     assert!(
@@ -930,10 +943,45 @@ fn the_unified_log_tailer_reads_by_offset_and_never_rereads() {
     );
 
     // A restart resumes at the saved offset: nothing again, only what is new.
+    t.commit();
     drop(t);
     append(&f, b"six\n");
     let mut t = oslog::Tailer::new(f.clone(), 1 << 20, Some(cur.clone()));
     assert_eq!(t.pass().unwrap().lines, [b"six".to_vec()]);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn the_unified_log_tailer_restarts_mid_line_and_after_a_shrink() {
+    let d = tail_dir("midline");
+    let f = d.join("oslog.ndjson");
+    let cur = d.join("oslog.cursor");
+    let mut t = oslog::Tailer::new(f.clone(), 1 << 20, Some(cur.clone()));
+    append(&f, b"one\ntw");
+    assert_eq!(t.pass().unwrap().lines, [b"one".to_vec()]);
+    // Saved at the start of the cut line, not at the end of the read.
+    t.commit();
+    let saved = std::fs::read_to_string(&cur).unwrap();
+    assert!(saved.trim_end().ends_with(" 4"), "{saved}");
+    drop(t);
+    // The restart reads the cut line whole, once.
+    append(&f, b"o\nthree\n");
+    let mut t = oslog::Tailer::new(f.clone(), 1 << 20, Some(cur.clone()));
+    assert_eq!(
+        t.pass().unwrap().lines,
+        [b"two".to_vec(), b"three".to_vec()]
+    );
+    // Not committed: a restart now reads those two again (the lines were
+    // never handed on), never fewer.
+    drop(t);
+    let mut t = oslog::Tailer::new(f.clone(), 1 << 20, Some(cur.clone()));
+    assert_eq!(t.pass().unwrap().lines.len(), 2);
+    t.commit();
+
+    // The file shrinks (cut in place): reading starts again at 0.
+    std::fs::write(&f, b"new\n").unwrap();
+    let p = t.pass().unwrap();
+    assert_eq!(p.lines, [b"new".to_vec()]);
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -985,10 +1033,18 @@ fn the_unified_log_tailer_loses_nothing_from_a_concurrent_writer() {
     let lives = 6;
     let per_life = 3000;
     let done = Arc::new(AtomicBool::new(false));
+    // Set even if the writer panics, so the reader loop always ends.
+    struct Done(Arc<AtomicBool>);
+    impl Drop for Done {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
     let writer = {
         let f = f.clone();
-        let done = Arc::clone(&done);
+        let done = Done(Arc::clone(&done));
         std::thread::spawn(move || {
+            let _done = done;
             let mut n = 0u64;
             for _ in 0..lives {
                 let mut w = std::fs::OpenOptions::new()
@@ -1005,7 +1061,6 @@ fn the_unified_log_tailer_loses_nothing_from_a_concurrent_writer() {
                     n += 1;
                 }
             }
-            done.store(true, Ordering::SeqCst);
         })
     };
     // Rotate often: every 4 KiB read.
@@ -1028,10 +1083,49 @@ fn the_unified_log_tailer_loses_nothing_from_a_concurrent_writer() {
         }
         std::thread::yield_now();
     }
-    writer.join().unwrap();
+    writer.join().expect("the writer finished");
     let want: Vec<u64> = (0..lives * per_life).collect();
     assert_eq!(got.len(), want.len(), "every line exactly once");
     assert_eq!(got, want, "in order");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A finished `.old` that cannot be deleted: the tailer moves on to the
+/// new file anyway, says so once, never reads the old lines again, and
+/// tries the delete again only after a pause.
+#[cfg(unix)]
+#[test]
+fn a_stuck_old_file_backs_off_without_duplicates() {
+    use std::os::unix::fs::PermissionsExt;
+    if tentacle::sys::euid() == 0 {
+        return; // root can delete in a read-only folder
+    }
+    let d = tail_dir("stuck");
+    let f = d.join("oslog.ndjson");
+    let cur = d.join("state").join("oslog.cursor");
+    std::fs::create_dir_all(cur.parent().unwrap()).unwrap();
+    let mut t = oslog::Tailer::new(f.clone(), 4, Some(cur));
+    append(&f, b"one\n");
+    assert_eq!(t.pass().unwrap().lines, [b"one".to_vec()]);
+    // Read past rotate_at with nothing left: rotated to .old.
+    t.pass().unwrap();
+    assert!(d.join("oslog.ndjson.old").exists() && !f.exists());
+    // The old writer ends; a new one makes the next file. Then the folder
+    // turns read-only, so .old cannot be deleted.
+    append(&f, b"two\n");
+    std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let p = t.pass().unwrap();
+    assert!(p.lines.is_empty());
+    assert!(p.problem.is_some(), "the stuck .old is reported");
+    t.commit();
+    let p = t.pass().unwrap();
+    assert_eq!(p.lines, [b"two".to_vec()], "the new file, once");
+    for _ in 0..5 {
+        let p = t.pass().unwrap();
+        assert!(p.lines.is_empty(), "no duplicates");
+        assert!(p.problem.is_none(), "no retry before the pause");
+    }
+    std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -1115,4 +1209,231 @@ fn apples_log_accepts_the_predicate() {
             panic!("log exited ({status}): {err}");
         }
     }
+}
+
+// ---------- Mac metrics and power (FT-821 M4) ----------
+
+fn text(name: &str) -> String {
+    String::from_utf8(read(name)).unwrap()
+}
+
+#[test]
+fn mac_sysctl_vm_stat_and_therm_parse() {
+    let s = mac_metrics::parse_sysctl(&text("mac_sysctl.txt"));
+    assert_eq!(s.load, Some((2.25, 1.5, 0.75)));
+    assert_eq!(s.mem_bytes, Some(16 << 30));
+    assert_eq!(s.swap, Some((2048 << 20, 512 << 20)));
+    assert_eq!(s.boot_s, Some(1_797_000_000));
+    assert_eq!(s.pressure, Some(2));
+    // Junk and missing lines give nothing, never a panic.
+    let j = mac_metrics::parse_sysctl(
+        "vm.loadavg: { x y }\nhw.memsize: -1\nvm.swapusage: total = NaNM used = 1M\nnot a line",
+    );
+    assert_eq!(j, mac_metrics::Sysctl::default());
+
+    let (page, counts) = mac_metrics::parse_vm_stat(&text("mac_vm_stat.txt"));
+    assert_eq!(page, Some(16384));
+    assert_eq!(counts.get("free"), Some(&65536));
+    assert_eq!(counts.get("wired down"), Some(&200_000));
+    assert!(!counts.contains_key("\"Translation faults\""));
+    // free + inactive + speculative = 262144 pages of 16 KiB = 4 GiB.
+    assert_eq!(mac_metrics::available_bytes(16384, &counts), 4 << 30);
+
+    assert_eq!(
+        mac_metrics::parse_therm(&text("mac_therm_ok.txt")),
+        mac_metrics::Therm::default()
+    );
+    let t = mac_metrics::parse_therm(&text("mac_therm_limited.txt"));
+    assert_eq!(t.thermal_warning, Some(2));
+    assert_eq!(t.performance_warning, None);
+    assert_eq!(t.cpu_speed_limit, Some(70));
+}
+
+#[test]
+fn mac_metrics_events_sample_and_report_edges() {
+    use tentacle::sys::FsStat;
+    let s = mac_metrics::parse_sysctl(&text("mac_sysctl.txt"));
+    let (page, counts) = mac_metrics::parse_vm_stat(&text("mac_vm_stat.txt"));
+    let full = FsStat {
+        total: 1000,
+        avail: 30,
+        free: 40,
+        inodes_free: 5,
+    };
+    let r = mac_metrics::Readings {
+        sysctl: s,
+        vm: Some((page.unwrap(), counts)),
+        therm: mac_metrics::parse_therm(&text("mac_therm_limited.txt")),
+        disks: vec![("/System/Volumes/Data".into(), full)],
+    };
+    let mut m = mac_metrics::MacMetrics::new(std::time::Duration::from_secs(60), vec![], 90.0);
+    let t0 = 1_797_000_600_000;
+    let mut out = Vec::new();
+    m.events("DV-0", t0, &r, &mut out);
+    for e in &out {
+        assert_eq!(e.source, Source::Metrics);
+        assert_eq!(
+            e.fields.get("os").map(String::as_str),
+            Some("macos"),
+            "{}",
+            e.message
+        );
+        assert!(e.check().is_ok());
+    }
+    let sample = &out[0];
+    assert_eq!(sample.message, "metrics sample");
+    let f = |k: &str| sample.fields.get(k).map(String::as_str);
+    assert_eq!(f("sample"), Some("metrics"));
+    assert_eq!(f("load1"), Some("2.25"));
+    assert_eq!(f("mem_total_kb"), Some("16777216"));
+    assert_eq!(f("mem_available_kb"), Some("4194304"));
+    assert_eq!(f("mem_used_pct"), Some("75"));
+    assert_eq!(f("swap_used_pct"), Some("25"));
+    assert_eq!(f("uptime_s"), Some("600"));
+    assert_eq!(f("memory_pressure"), Some("warn"));
+    let msgs: Vec<&str> = out.iter().map(|e| e.message.as_str()).collect();
+    assert!(msgs.contains(&"memory pressure is warn"), "{msgs:?}");
+    assert!(
+        msgs.contains(&"thermal limit: CPU speed limited to 70%"),
+        "{msgs:?}"
+    );
+    assert!(
+        msgs.contains(&"disk sample /System/Volumes/Data"),
+        "{msgs:?}"
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| m.starts_with("disk /System/Volumes/Data is 97% full")),
+        "{msgs:?}"
+    );
+    // The same readings a minute later: samples only, no repeats.
+    let mut again = Vec::new();
+    m.events("DV-0", t0 + 60_000, &r, &mut again);
+    assert!(
+        again.iter().all(|e| e.severity == Severity::Info),
+        "{again:?}"
+    );
+    // Back to normal: one notice each.
+    let ok = mac_metrics::Readings {
+        sysctl: mac_metrics::Sysctl {
+            pressure: Some(1),
+            ..mac_metrics::Sysctl::default()
+        },
+        disks: vec![(
+            "/System/Volumes/Data".into(),
+            FsStat {
+                total: 1000,
+                avail: 900,
+                free: 900,
+                inodes_free: 5,
+            },
+        )],
+        ..mac_metrics::Readings::default()
+    };
+    let mut back = Vec::new();
+    m.events("DV-0", t0 + 120_000, &ok, &mut back);
+    let notices = back
+        .iter()
+        .filter(|e| e.severity == Severity::Notice)
+        .count();
+    assert_eq!(notices, 3, "{back:?}");
+}
+
+#[test]
+fn mac_battery_parses_and_needs_service_under_the_threshold() {
+    let b = mac_power::parse_batt(&text("mac_pmset_batt.txt"));
+    assert_eq!(b.source.as_deref(), Some("Battery Power"));
+    assert_eq!(b.percent, Some(64));
+    assert_eq!(b.state.as_deref(), Some("discharging"));
+    let io = mac_power::parse_ioreg(&text("mac_ioreg_battery.txt"));
+    assert_eq!(
+        io.get("CycleCount"),
+        Some(&1043),
+        "the top-level key, not BatteryData's"
+    );
+    assert_eq!(io.get("BatteryInstalled"), Some(&1));
+    assert_eq!(mac_power::capacity_pct(&io), Some(71.0));
+
+    let mut p = mac_power::MacPower::new(std::time::Duration::from_secs(900), 80.0);
+    let t0 = 1_797_000_000_000;
+    let mut out = Vec::new();
+    p.events("DV-0", t0, &b, Some(&io), &mut out);
+    assert_eq!(out.len(), 2, "{out:?}");
+    let sample = &out[0];
+    assert_eq!(sample.severity, Severity::Info);
+    let f = |k: &str| sample.fields.get(k).map(String::as_str);
+    assert_eq!(f("check"), Some("battery"));
+    assert_eq!(f("percent"), Some("64"));
+    assert_eq!(f("cycle_count"), Some("1043"));
+    assert_eq!(f("service"), None, "the sample never says service");
+    let w = &out[1];
+    assert_eq!(w.severity, Severity::Warning);
+    assert_eq!(
+        w.message,
+        "battery needs service: 71% of design capacity, 1043 cycles"
+    );
+    assert_eq!(w.fields.get("service").map(String::as_str), Some("yes"));
+    assert_eq!(w.fields.get("os").map(String::as_str), Some("macos"));
+    // No serial or battery id anywhere.
+    for e in &out {
+        let all = format!("{e:?}");
+        assert!(
+            !all.contains("TESTSERIAL") && !all.contains("1234567"),
+            "{all}"
+        );
+    }
+    // Reminded once a day, not every poll.
+    let mut again = Vec::new();
+    p.events("DV-0", t0 + 900_000, &b, Some(&io), &mut again);
+    assert_eq!(again.len(), 1);
+
+    // A healthy battery: the sample only.
+    let healthy = mac_power::parse_ioreg(
+        "\"BatteryInstalled\" = Yes\n\"DesignCapacity\" = 6000\n\"AppleRawMaxCapacity\" = 5900\n\"PermanentFailureStatus\" = 0\n",
+    );
+    let mut p = mac_power::MacPower::new(std::time::Duration::from_secs(900), 80.0);
+    let mut out = Vec::new();
+    p.events("DV-0", t0, &b, Some(&healthy), &mut out);
+    assert_eq!(out.len(), 1);
+    // A permanent failure needs service whatever the capacity.
+    let failed = mac_power::parse_ioreg(
+        "\"BatteryInstalled\" = Yes\n\"DesignCapacity\" = 6000\n\"AppleRawMaxCapacity\" = 5900\n\"PermanentFailureStatus\" = 1\n",
+    );
+    let mut out = Vec::new();
+    p.events("DV-0", t0, &b, Some(&failed), &mut out);
+    assert!(out[1].message.contains("permanent failure"));
+
+    // A desktop Mac: the power source only, no battery events.
+    let desk = mac_power::parse_batt(&text("mac_pmset_batt_desktop.txt"));
+    assert_eq!(desk.source.as_deref(), Some("AC Power"));
+    assert_eq!(desk.percent, None);
+    let mut p = mac_power::MacPower::new(std::time::Duration::from_secs(900), 80.0);
+    let mut out = Vec::new();
+    p.events("DV-0", t0, &desk, None, &mut out);
+    assert_eq!(out.len(), 1);
+    assert_eq!(
+        out[0].fields.get("power_source").map(String::as_str),
+        Some("AC Power")
+    );
+}
+
+#[test]
+fn mac_battery_service_warning_matches_the_mac_playbook() {
+    let b = mac_power::parse_batt(&text("mac_pmset_batt.txt"));
+    let io = mac_power::parse_ioreg(&text("mac_ioreg_battery.txt"));
+    let mut p = mac_power::MacPower::new(std::time::Duration::from_secs(900), 80.0);
+    let mut out = Vec::new();
+    p.events("DV-0", 1_797_000_000_000, &b, Some(&io), &mut out);
+    let planner = kora_core::Planner::starter().unwrap();
+    let ctx = kora_core::planner::PlanContext::default();
+    assert!(
+        planner
+            .matching(&out[1], &ctx)
+            .contains(&"mac_battery_service")
+    );
+    assert!(
+        !planner
+            .matching(&out[0], &ctx)
+            .contains(&"mac_battery_service")
+    );
 }

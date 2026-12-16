@@ -9,18 +9,25 @@
 //!
 //! **How the file is read ([`Tailer`]).** The Tentacle never truncates or
 //! rewrites the file, so it can never drop a byte a concurrent writer is
-//! appending. It keeps an offset (saved in a small cursor file, so a
-//! restart neither re-reads nor skips), reads at most one chunk a pass,
-//! and keeps a half-written last line until its end arrives. To keep the
-//! file small it **rotates by rename**: once it has read everything and
-//! the offset is past `rotate_at`, it renames the file to `<path>.old`.
+//! appending. It keeps an offset, reads at most one chunk a pass, and
+//! keeps a half-written last line until its end arrives. The position is
+//! saved in a small cursor file (inode and the start of the first line
+//! not yet whole; written, synced, then renamed into place) only after
+//! the pass's lines were handed on, so a restart never skips a line and
+//! re-reads at most the last pass. A file that shrinks under it (cut or
+//! replaced in place) is read again from its start. To keep the file
+//! small it **rotates by rename**: once it has read everything, the
+//! offset is past `rotate_at` and the path is still the file it reads
+//! (same inode), it renames the file to `<path>.old`.
 //! The writer still holds the same inode and carries on appending there;
 //! the Tentacle keeps reading it by its open handle. When the writer
 //! exits (at the file size limit, or for any other reason) launchd starts
 //! a new one, which creates a fresh file at `path`. Only then, with the
 //! old writer gone, the Tentacle reads `.old` to its end, deletes it and
-//! moves to the new file at offset 0. While the Tentacle is down the file
-//! is the spool, up to launchd's cap.
+//! moves to the new file at offset 0. A `.old` that cannot be deleted is
+//! reported and tried again after a growing pause; reading goes on with
+//! the new file. While the Tentacle is down the file is the spool, up to
+//! launchd's cap.
 //!
 //! The file is opened with `O_NOFOLLOW` and must be a regular file owned
 //! by root or by the Tentacle's own user and not writable by group or
@@ -32,6 +39,10 @@
 //!   `O_APPEND` it would write over them from offset 0. Check that
 //!   `StandardOutPath` is opened in append mode; if not, run Apple's
 //!   `log` through `/bin/sh -c 'exec /usr/bin/log … >> FILE'`.
+//! * The job needs a file size limit (`SoftResourceLimits.FileSize`):
+//!   after a rotation the old `log` keeps appending to `.old` until it
+//!   exits, and only the limit makes it exit; without one `.old` grows
+//!   for ever.
 //! * Rotation costs a gap: after the old `log` dies at the size limit,
 //!   launchd waits `ThrottleInterval` before the new one, and `log stream`
 //!   starts at "now". Keep the cap large enough that this is rare.
@@ -260,6 +271,9 @@ pub struct Pass {
     pub missing: bool,
     /// The pass stopped at [`CHUNK`]: more is waiting, read again now.
     pub more: bool,
+    /// Something to show in the collector state (a `.old` that cannot be
+    /// deleted); reading goes on.
+    pub problem: Option<String>,
 }
 
 /// The file being read.
@@ -320,7 +334,8 @@ pub fn open_checked(p: &Path) -> std::io::Result<Option<(File, u64)>> {
 }
 
 /// Reads the file the root job appends to, by offset, rotating by rename
-/// (see the module doc).
+/// (see the module doc). Call [`Tailer::commit`] once the lines of a pass
+/// are handed on, to save the position.
 #[derive(Debug)]
 pub struct Tailer {
     path: PathBuf,
@@ -331,6 +346,24 @@ pub struct Tailer {
     /// The start of a line whose end has not arrived yet.
     carry: Vec<u8>,
     saved: Option<(u64, u64)>,
+    /// A finished `.old` that could not be deleted: when to try again,
+    /// and the pause after that.
+    old_retry: Option<(std::time::Instant, Duration)>,
+}
+
+/// The inode at `p`, without following a link.
+fn ino_at(p: &Path) -> Option<u64> {
+    let m = p.symlink_metadata().ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(m.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = m;
+        Some(0)
+    }
 }
 
 impl Tailer {
@@ -348,6 +381,7 @@ impl Tailer {
             cur: None,
             carry: Vec::new(),
             saved: None,
+            old_retry: None,
         }
     }
 
@@ -360,20 +394,29 @@ impl Tailer {
         Some((w.next()?.parse().ok()?, w.next()?.parse().ok()?))
     }
 
-    fn save_cursor(&mut self) {
+    /// Save the position: the start of the line not yet whole (so a
+    /// restart reads that line again from its start). Written to a
+    /// temporary file, synced, then renamed over the cursor. Call it once
+    /// the lines of the last pass were handed on.
+    pub fn commit(&mut self) {
         let (Some(path), Some(c)) = (&self.cursor, &self.cur) else {
             return;
         };
-        let now = (c.ino, c.offset);
+        let now = (c.ino, c.offset.saturating_sub(self.carry.len() as u64));
         if self.saved == Some(now) {
             return;
         }
         let mut tmp = path.clone().into_os_string();
         tmp.push(".tmp");
         let tmp = PathBuf::from(tmp);
-        if std::fs::write(&tmp, format!("v1 {} {}\n", now.0, now.1)).is_ok()
-            && std::fs::rename(&tmp, path).is_ok()
-        {
+        let write = || -> std::io::Result<()> {
+            use std::io::Write;
+            let mut f = File::create(&tmp)?;
+            f.write_all(format!("v1 {} {}\n", now.0, now.1).as_bytes())?;
+            f.sync_all()?;
+            std::fs::rename(&tmp, path)
+        };
+        if write().is_ok() {
             self.saved = Some(now);
         }
     }
@@ -394,7 +437,7 @@ impl Tailer {
             {
                 // We had already moved on to the new file: .old is done.
                 drop(f);
-                let _ = std::fs::remove_file(&self.old);
+                self.remove_old();
             } else {
                 let len = f.metadata()?.len();
                 self.cur = Some(Current {
@@ -418,6 +461,31 @@ impl Tailer {
                 Ok(true)
             }
             None => Ok(false),
+        }
+    }
+
+    /// Delete a finished `.old`. On failure, try again later with a
+    /// growing pause (1 minute up to 1 hour) instead of every pass.
+    fn remove_old(&mut self) -> Option<String> {
+        match std::fs::remove_file(&self.old) {
+            Ok(()) => {
+                self.old_retry = None;
+                None
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                self.old_retry = None;
+                None
+            }
+            Err(e) => {
+                let pause = self.old_retry.map_or(Duration::from_secs(60), |(_, p)| {
+                    (p * 2).min(Duration::from_secs(3600))
+                });
+                self.old_retry = Some((std::time::Instant::now() + pause, pause));
+                Some(format!(
+                    "cannot delete the finished .old file: {}",
+                    e.kind()
+                ))
+            }
         }
     }
 
@@ -452,9 +520,17 @@ impl Tailer {
     }
 
     /// One pass: read at most [`CHUNK`] new bytes, return the whole lines,
-    /// and rotate or move on to a new file when it is safe.
+    /// and rotate or move on to a new file when it is safe. The position
+    /// is saved by [`Tailer::commit`], not here.
     pub fn pass(&mut self) -> std::io::Result<Pass> {
         let mut out = Pass::default();
+        if self
+            .old_retry
+            .is_some_and(|(at, _)| std::time::Instant::now() >= at)
+            && self.cur.as_ref().is_some_and(|c| !c.rotated)
+        {
+            out.problem = self.remove_old();
+        }
         if self.cur.is_none() && !self.open()? {
             out.missing = true;
             return Ok(out);
@@ -463,14 +539,28 @@ impl Tailer {
         let Some(c) = self.cur.as_mut() else {
             return Ok(out);
         };
+        // A file that shrank was cut or replaced in place: start again at
+        // its beginning (the cut line, if any, cannot join up).
+        if c.file.metadata()?.len() < c.offset {
+            c.offset = 0;
+            out.skipped += self.carry.len() as u64;
+            self.carry.clear();
+        }
         let n = Self::read_at(c, CHUNK, &mut buf)?;
         out.more = n == CHUNK;
         if !out.more {
+            let here = ino_at(&self.path);
+            if !c.rotated && here != Some(c.ino) {
+                // The file at the path is no longer the one we read (gone,
+                // or replaced): treat ours as finished once a new writer
+                // has made the next file.
+                c.rotated = true;
+            }
             if c.rotated {
                 // A new file at `path` means launchd started a new writer,
-                // so the old one has exited: read .old to its true end,
-                // then move on.
-                if self.path.symlink_metadata().is_ok() {
+                // so the old one has exited: read ours to its true end,
+                // then move on to the new file.
+                if here.is_some_and(|i| i != c.ino) {
                     let m = Self::read_at(c, CHUNK, &mut buf)?;
                     if m == CHUNK {
                         out.more = true;
@@ -480,7 +570,18 @@ impl Tailer {
                         out.skipped += self.carry.len() as u64;
                         self.carry.clear();
                         self.cur = None;
-                        let _ = std::fs::remove_file(&self.old);
+                        if let Some(p) = self.remove_old() {
+                            out.problem = Some(p);
+                        }
+                        // Open the new file now, so commit() saves it.
+                        if let Some((f, ino)) = open_checked(&self.path)? {
+                            self.cur = Some(Current {
+                                file: f,
+                                ino,
+                                offset: 0,
+                                rotated: false,
+                            });
+                        }
                         out.more = true;
                         return Ok(out);
                     }
@@ -488,15 +589,16 @@ impl Tailer {
             } else if c.offset >= self.rotate_at
                 && c.file.metadata()?.len() == c.offset
                 && self.old.symlink_metadata().is_err()
+                && ino_at(&self.path) == Some(c.ino)
             {
-                // Everything read: rename. The writer keeps its handle and
-                // appends to the renamed file, which we keep reading.
+                // Everything read and the path is still our file: rename.
+                // The writer keeps its handle and appends to the renamed
+                // file, which we keep reading.
                 std::fs::rename(&self.path, &self.old)?;
                 c.rotated = true;
             }
         }
         self.split(&buf, &mut out);
-        self.save_cursor();
         Ok(out)
     }
 }
@@ -557,6 +659,11 @@ impl Collector for Oslog {
                     .with_field("identifier", "tentacle"),
                 );
             }
+            if let Some(problem) = &p.problem {
+                sink.set_error(problem);
+            }
+            // The lines are handed on: now save the position.
+            self.tailer.commit();
             if !p.more && !sink.sleep(self.interval) {
                 return Ok(());
             }

@@ -69,14 +69,30 @@ fn check_case(id: &str, event: Event, r: &[&str]) {
     }
 }
 
+/// One case: a module named after the playbook holding its event, the
+/// roles it needs and the test (so other tests can reuse the event).
 macro_rules! case {
     ($id:ident, $event:expr) => {
         case!($id, $event, &[]);
     };
     ($id:ident, $event:expr, $roles:expr) => {
-        #[test]
-        fn $id() {
-            check_case(stringify!($id), $event, $roles);
+        #[allow(non_snake_case)]
+        mod $id {
+            #[allow(unused_imports)]
+            use super::*;
+
+            pub fn event() -> Event {
+                $event
+            }
+
+            pub fn roles() -> &'static [&'static str] {
+                $roles
+            }
+
+            #[test]
+            fn matches_and_plans() {
+                check_case(stringify!($id), event(), roles());
+            }
         }
     };
 }
@@ -1309,4 +1325,267 @@ fn fuzz_scrubber_drain_planner_glob() {
     // The miner stayed bounded and round-trips.
     let back = Drain::from_json(&d.to_json().expect("json")).expect("state");
     assert_eq!(back.clusters().len(), d.clusters().len());
+}
+
+/// Every case's event, with the roles it needs.
+fn all_cases() -> Vec<(&'static str, Event, &'static [&'static str])> {
+    vec![
+        (
+            "usb_drive_dropped",
+            usb_drive_dropped::event(),
+            usb_drive_dropped::roles(),
+        ),
+        ("fs_readonly", fs_readonly::event(), fs_readonly::roles()),
+        (
+            "disk_filling_trend",
+            disk_filling_trend::event(),
+            disk_filling_trend::roles(),
+        ),
+        (
+            "smart_worsening",
+            smart_worsening::event(),
+            smart_worsening::roles(),
+        ),
+        ("ext4_errors", ext4_errors::event(), ext4_errors::roles()),
+        (
+            "mount_missing",
+            mount_missing::event(),
+            mount_missing::roles(),
+        ),
+        (
+            "disk_io_errors",
+            disk_io_errors::event(),
+            disk_io_errors::roles(),
+        ),
+        ("usb_reset", usb_reset::event(), usb_reset::roles()),
+        ("oom_kill", oom_kill::event(), oom_kill::roles()),
+        (
+            "memory_leak_trend",
+            memory_leak_trend::event(),
+            memory_leak_trend::roles(),
+        ),
+        ("mce_edac", mce_edac::event(), mce_edac::roles()),
+        (
+            "mce_hardware_error",
+            mce_hardware_error::event(),
+            mce_hardware_error::roles(),
+        ),
+        (
+            "segfault_burst",
+            segfault_burst::event(),
+            segfault_burst::roles(),
+        ),
+        (
+            "thermal_throttle",
+            thermal_throttle::event(),
+            thermal_throttle::roles(),
+        ),
+        ("unit_failed", unit_failed::event(), unit_failed::roles()),
+        ("restart_loop", restart_loop::event(), restart_loop::roles()),
+        ("kvmd_down", kvmd_down::event(), kvmd_down::roles()),
+        ("msd_filling", msd_filling::event(), msd_filling::roles()),
+        (
+            "container_unhealthy",
+            container_unhealthy::event(),
+            container_unhealthy::roles(),
+        ),
+        (
+            "container_died",
+            container_died::event(),
+            container_died::roles(),
+        ),
+        ("timer_missed", timer_missed::event(), timer_missed::roles()),
+        (
+            "backup_silent",
+            backup_silent::event(),
+            backup_silent::roles(),
+        ),
+        (
+            "security_updates_waiting",
+            security_updates_waiting::event(),
+            security_updates_waiting::roles(),
+        ),
+        (
+            "reboot_needed",
+            reboot_needed::event(),
+            reboot_needed::roles(),
+        ),
+        (
+            "dpkg_interrupted",
+            dpkg_interrupted::event(),
+            dpkg_interrupted::roles(),
+        ),
+        (
+            "held_packages",
+            held_packages::event(),
+            held_packages::roles(),
+        ),
+        (
+            "apt_sources_broken",
+            apt_sources_broken::event(),
+            apt_sources_broken::roles(),
+        ),
+        (
+            "failed_login_burst",
+            failed_login_burst::event(),
+            failed_login_burst::roles(),
+        ),
+        ("new_ssh_key", new_ssh_key::event(), new_ssh_key::roles()),
+        (
+            "new_sudo_user",
+            new_sudo_user::event(),
+            new_sudo_user::roles(),
+        ),
+        (
+            "login_new_network",
+            login_new_network::event(),
+            login_new_network::roles(),
+        ),
+        (
+            "link_flapping",
+            link_flapping::event(),
+            link_flapping::roles(),
+        ),
+        ("dns_failing", dns_failing::event(), dns_failing::roles()),
+        ("clock_drift", clock_drift::event(), clock_drift::roles()),
+        (
+            "vpn_down_qbittorrent",
+            vpn_down_qbittorrent::event(),
+            vpn_down_qbittorrent::roles(),
+        ),
+        (
+            "jellyfin_down",
+            jellyfin_down::event(),
+            jellyfin_down::roles(),
+        ),
+        (
+            "stream_stutter_io",
+            stream_stutter_io::event(),
+            stream_stutter_io::roles(),
+        ),
+        (
+            "media_maintenance",
+            media_maintenance::event(),
+            media_maintenance::roles(),
+        ),
+        (
+            "collector_stalled",
+            collector_stalled::event(),
+            collector_stalled::roles(),
+        ),
+        (
+            "spool_near_full",
+            spool_near_full::event(),
+            spool_near_full::roles(),
+        ),
+        ("version_skew", version_skew::event(), version_skew::roles()),
+        (
+            "heartbeat_missing",
+            heartbeat_missing::event(),
+            heartbeat_missing::roles(),
+        ),
+        (
+            "pi_undervoltage",
+            pi_undervoltage::event(),
+            pi_undervoltage::roles(),
+        ),
+        ("pi_throttled", pi_throttled::event(), pi_throttled::roles()),
+        ("mmc_errors", mmc_errors::event(), mmc_errors::roles()),
+        ("new_template", new_template::event(), new_template::roles()),
+        (
+            "mac_kernel_panic",
+            mac_kernel_panic::event(),
+            mac_kernel_panic::roles(),
+        ),
+        (
+            "mac_battery_service",
+            mac_battery_service::event(),
+            mac_battery_service::roles(),
+        ),
+        (
+            "mac_posture_off",
+            mac_posture_off::event(),
+            mac_posture_off::roles(),
+        ),
+        (
+            "mac_updates_waiting",
+            mac_updates_waiting::event(),
+            mac_updates_waiting::roles(),
+        ),
+        (
+            "mac_smart_failing",
+            mac_smart_failing::event(),
+            mac_smart_failing::roles(),
+        ),
+        (
+            "mac_launchd_crash_loop",
+            mac_launchd_crash_loop::event(),
+            mac_launchd_crash_loop::roles(),
+        ),
+    ]
+}
+
+/// The macOS guard (FT-821): every playbook's own case event, sent as if
+/// from a Mac (`os = "macos"`), never gets an act or pause step, whatever
+/// the playbook's remedy says; a plan that lost steps says so in
+/// `blocked`.
+#[test]
+fn a_mac_event_never_gets_an_act_or_pause_step_from_any_playbook() {
+    let ids: BTreeSet<&str> = all_cases().iter().map(|(i, _, _)| *i).collect();
+    assert_eq!(ids, CASES.iter().copied().collect(), "every case is walked");
+    let mut refused = 0;
+    for (id, e, roles) in all_cases() {
+        let mut p = planner();
+        let ctx = ctx_at(T0, roles);
+        let had_act = p
+            .playbooks()
+            .iter()
+            .find(|pb| pb.id == id)
+            .is_some_and(|pb| {
+                !pb.pause.is_empty()
+                    || pb
+                        .remedy
+                        .iter()
+                        .any(|s| !playbook::ESCALATE_VERBS.contains(&s.verb.as_str()))
+            });
+        let e = e.with_field("os", "macos");
+        let out = p.plan(&e, &ctx);
+        let mine = out.plans.iter().find(|w| w.playbook == id);
+        assert!(mine.is_some(), "{id}: still plans (record at least)");
+        for w in &out.plans {
+            assert!(!w.actions.is_empty(), "{id}/{}: no actions", w.playbook);
+            for a in &w.actions {
+                assert!(
+                    playbook::ESCALATE_VERBS.contains(&a.verb.as_str()),
+                    "{id}/{}: {a} planned for a Mac",
+                    w.playbook
+                );
+            }
+        }
+        if had_act {
+            let w = mine.unwrap();
+            assert!(
+                w.blocked.iter().any(|b| b.starts_with("macOS:")),
+                "{id}: the refusal is said"
+            );
+            refused += 1;
+        }
+    }
+    assert!(
+        refused >= 10,
+        "the walk covers playbooks with remedies: {refused}"
+    );
+    // The same events from Linux keep their steps (the guard is only for
+    // macOS).
+    let (_, usb, roles) = all_cases()
+        .into_iter()
+        .find(|(i, _, _)| *i == "usb_drive_dropped")
+        .unwrap();
+    let mut p = planner();
+    let out = p.plan(&usb, &ctx_at(T0, roles));
+    assert!(
+        out.plans
+            .iter()
+            .any(|w| w.actions.iter().any(|a| a.verb == "mount"))
+    );
 }
