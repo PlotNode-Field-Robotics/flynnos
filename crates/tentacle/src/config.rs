@@ -550,7 +550,10 @@ mod tests {
         assert!(Config::parse("device = \"DV-1\"\nmdoe = \"warn\"").is_err());
         assert!(Config::parse("device = \"DV-1\"\nmode = \"enforce\"").is_err());
         assert!(Config::parse("device = \"bad id\"").is_err());
-        assert!(Config::parse("device = \"DV-1\"\nact = \"enabled\"").is_err());
+        assert!(
+            Config::parse("device = \"DV-1\"\nact = \"enabled\"\nact_socket = \"run/x.sock\"")
+                .is_err()
+        );
         let c = Config::parse("device = \"DV-1\"").unwrap();
         assert_eq!(c.mode, RunMode::Warn);
         assert!(c.collectors.journal.enabled);
