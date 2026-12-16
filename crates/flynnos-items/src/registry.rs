@@ -13,7 +13,7 @@
 
 use crate::ids::valid_prefix;
 use crate::model::{ItemState, View};
-use crate::schema::{FieldMap, KindSpec, LinkType, Problem, Schema, Warning};
+use crate::schema::{FieldMap, FieldType, KindSpec, LinkType, Problem, Schema, Warning};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -300,6 +300,9 @@ impl Schema for Registry {
             }
         }
         out
+    }
+    fn computed_type(&self, field: &str) -> Option<FieldType> {
+        self.plugins.iter().find_map(|p| p.computed_type(field))
     }
     fn computes(&self, kind: &str, field: &str) -> bool {
         self.owner

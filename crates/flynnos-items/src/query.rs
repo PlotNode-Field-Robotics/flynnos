@@ -556,8 +556,26 @@ pub fn check_values(
             vec![FieldType::Bool]
         } else if ["kind", "id", "parent"].contains(&k.as_str()) {
             vec![FieldType::Text { max: 0 }]
-        } else if computed.contains(k) || PSEUDO.contains(&k.as_str()) {
+        } else if PSEUDO.contains(&k.as_str()) {
             continue;
+        } else if computed.contains(k) {
+            // a computed field's own type (FT-984), and the stored field of
+            // that name in a kind that keeps one (FT-560)
+            let Some(t) = schema.computed_type(k) else {
+                continue;
+            };
+            let mut ts = vec![t];
+            ts.extend(
+                schema
+                    .kinds()
+                    .iter()
+                    .filter(|kd| match kinds {
+                        Some(ks) if !ks.is_empty() => ks.contains(&kd.name),
+                        _ => schema.listed(&kd.name),
+                    })
+                    .filter_map(|kd| kd.field(k).map(|f| f.ty.clone())),
+            );
+            ts
         } else {
             schema
                 .kinds()
