@@ -499,10 +499,13 @@ where
             // FT-782: a restart closes the connection; that is what was asked
             Ok((no, Err(f))) if went_down(&f) && restarts(command) => {
                 let p = self.principal(&actor);
-                let _ = self.tron.device_restarting(&p, reach, no);
+                // not recorded: say what happened, as any other dropped call
+                if self.tron.device_restarting(&p, reach, no).is_err() {
+                    return self.trouble(&m, Some(no), &f);
+                }
                 read_ok(
                     json!({"device": m.id, "job": job_id(no), "state": RESTARTING, "ok": true,
-                    "hint": "the device closed the connection as it went down, as a restart or shutdown does. Do not send it again: device list shows it up when it is back (a minute or two for a restart)",
+                    "hint": "the device closed the connection as it went down, as a restart or shutdown does. Do not send it again: device list shows it up when it is back (a restart is usually a minute or two; after a shutdown or poweroff it stays off until someone turns it on)",
                     "next_call": {"tool": "device", "arguments": {"do": "list"}}}),
                 )
             }
@@ -676,19 +679,75 @@ fn went_down(f: &Failed) -> bool {
         || (f.trouble == Trouble::Off && !f.message.contains("nothing answered"))
 }
 
-/// Does this command restart or shut down the machine it runs on (FT-782)?
-/// Word by word, so `reboot`, `sudo systemctl reboot`, `shutdown -r now`,
-/// `poweroff` and `init 6` count; a word inside another (`rebooted`) does not.
+/// Does this command end by restarting or shutting down the machine it runs
+/// on (FT-782)? Only the last simple command counts, and only its command
+/// word (after `sudo`, `env`, `nohup` and `VAR=value`): `reboot`,
+/// `sudo systemctl reboot`, `shutdown -r now`, `poweroff`, `init 6`. An
+/// argument (`grep reboot log`), `shutdown -c` or an earlier command does not.
 pub(crate) fn restarts(command: &str) -> bool {
-    let words: Vec<&str> = command
-        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'))
-        .filter(|w| !w.is_empty())
-        .map(|w| w.rsplit('/').next().unwrap_or(w))
-        .collect();
-    words.iter().enumerate().any(|(i, w)| {
-        matches!(*w, "reboot" | "poweroff" | "halt" | "shutdown")
-            || (*w == "init" && words.get(i + 1).is_some_and(|n| matches!(*n, "0" | "6")))
-    })
+    let last = command
+        .split(['\n', ';', '&', '|'])
+        .map(str::trim)
+        .rfind(|c| !c.is_empty())
+        .unwrap_or("");
+    let mut words = last
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c| matches!(c, '(' | ')' | '"' | '\'')));
+    let mut cmd = None;
+    for w in words.by_ref() {
+        let base = w.rsplit('/').next().unwrap_or(w);
+        if matches!(base, "sudo" | "env" | "nohup" | "exec" | "doas")
+            || w.starts_with('-')
+            || w.contains('=')
+        {
+            continue;
+        }
+        cmd = Some(base);
+        break;
+    }
+    let rest: Vec<&str> = words.collect();
+    match cmd {
+        Some("reboot" | "poweroff" | "halt") => true,
+        Some("shutdown") => !rest.contains(&"-c"),
+        Some("init") => rest.first().is_some_and(|n| matches!(*n, "0" | "6")),
+        Some("systemctl") => rest
+            .iter()
+            .find(|w| !w.starts_with('-'))
+            .is_some_and(|w| matches!(*w, "reboot" | "poweroff" | "halt" | "kexec")),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use super::restarts;
+
+    #[test]
+    fn only_a_last_command_that_restarts_counts() {
+        for c in [
+            "reboot",
+            "sudo reboot",
+            "sudo -n systemctl reboot",
+            "/sbin/shutdown -r now",
+            "sudo poweroff",
+            "init 6",
+            "apt-get -y upgrade && sudo reboot",
+        ] {
+            assert!(restarts(c), "{c}");
+        }
+        for c in [
+            "grep shutdown /var/log/syslog",
+            "journalctl -b -1 | grep reboot",
+            "cat /var/log/shutdown",
+            "echo reboot",
+            "sudo shutdown -c",
+            "sudo reboot; echo after",
+            "systemctl status reboot.target",
+            "uptime",
+        ] {
+            assert!(!restarts(c), "{c}");
+        }
+    }
 }
 
 /// `90` seconds as `1m`: the largest whole unit.
