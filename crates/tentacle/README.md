@@ -237,3 +237,23 @@ Inside a Home Assistant app (add-on) the Tentacle runs with `platform =
   `token_env` (checked only when the collector is on). No redirects, no proxy,
   and one deadline per poll (30 s, or the interval when shorter, never under
   1 s; `interval_s = 0` is refused when the collector is on).
+
+## macOS
+
+On a Mac the Tentacle runs with `platform = "macos"` (FT-821 M2 and M3). The
+install pieces (the launchd jobs) come in M6.
+
+- A Mac is an allow-list: only the app checks and the Mac collectors run;
+  every Linux collector is off whatever its section says. `act = "enabled"`
+  is refused (macOS has no `tentacle-act`).
+- The binary refuses a config whose platform is not the system it runs on.
+  With no config (`--out`) it uses the Mac defaults, unified log included.
+- `[collectors.oslog]` reads the unified log from a file that a separate root
+  launchd job fills by running only Apple's `/usr/bin/log stream` with a
+  fixed predicate (`collectors::oslog::PREDICATE`). The Tentacle reads it by
+  offset, never truncates it, and renames it to `oslog.ndjson.old` once it
+  has read half of `max_bytes`. The file must be a regular file (no link),
+  owned by root or the Tentacle's user, and not writable by group or others.
+- Kora's `mac_*` playbooks record, alert and open tickets only: kernel panic,
+  battery needs service, a security setting off, macOS updates waiting, disk
+  SMART failing and a launchd job crash loop.

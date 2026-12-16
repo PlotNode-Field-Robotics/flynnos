@@ -1,0 +1,17 @@
+# Playbook: mac_posture_off (macOS). FT-821 M8. The Mac system collector
+# (M5) checks once a day that SIP, FileVault, the application firewall and
+# Gatekeeper are on, and reports each one that is off as a packages event
+# with os = "macos", check = "posture", state = "off" and `setting` naming
+# it. Record, alert and ticket only: the Tentacle never turns a setting
+# back on.
+[playbook.mac_posture_off]
+match     = { source = "packages", min_severity = "warning", fields = { os = "macos", check = "posture", state = "off" } }
+severity  = "high"
+incident  = "group by setting for 1d"
+explain   = "A Mac security setting is off ({setting}): {message}"
+remedy    = ["record:mac_posture_off"]
+expect    = "Flynn turns {setting} back on, or notes why it is off"
+cooldown  = "1d"
+max_tries = 1
+escalate  = ["alert:portal", "ticket:fingerprint"]
+mode      = "warn"

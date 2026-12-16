@@ -418,8 +418,8 @@ collector_cfg!(
         /// The file the root job appends to (owned by the Tentacle's
         /// user, 0600). Absolute.
         path: PathBuf = PathBuf::from(crate::collectors::oslog::DEFAULT_PATH),
-        /// Most bytes read in one pass; a larger file is read from its
-        /// newest `max_bytes`. Matches the launchd job's file size limit.
+        /// The launchd job's file size limit; the Tentacle renames the
+        /// file once it has read half of this (`collectors::oslog`).
         max_bytes: u64 = crate::collectors::oslog::DEFAULT_CAP,
     }
 );
@@ -598,11 +598,19 @@ impl Config {
     }
 
     /// The config used when none exists (`--out` mode in the Proving
-    /// Ground): every default, no Kora.
+    /// Ground): every default for the system this runs on
+    /// ([`Platform::native`]), no Kora.
     pub fn defaults(device: &str) -> Config {
+        Config::defaults_for(device, Platform::native())
+    }
+
+    /// Every default for `platform`: the collectors start from their own
+    /// defaults and the platform then turns off what it cannot run (so a
+    /// Mac keeps the unified log on).
+    pub fn defaults_for(device: &str, platform: Platform) -> Config {
         let mut c = Config {
             device: device.to_string(),
-            platform: Platform::Linux,
+            platform,
             mode: RunMode::Warn,
             act: Act::Disabled,
             roles: BTreeSet::new(),

@@ -4,22 +4,48 @@
 //! runs as the unprivileged `_tentacle`. So a separate root launchd job
 //! runs only Apple's own `/usr/bin/log` ([`argv`], with the fixed
 //! [`PREDICATE`]) and its stdout goes to a file owned by `_tentacle`
-//! (0600, capped by launchd). No FlynnOS code runs as root.
+//! (0600, capped by launchd's file size limit). No FlynnOS code runs as
+//! root.
 //!
-//! This collector tails that file: each pass reads what is there and
-//! truncates it ([`Tailer`]). The writer appends, so its next line lands
-//! at the new end. Lines are never read twice; a line cut in half by a
-//! pass is kept until its end arrives. While the Tentacle is down the
-//! file is the spool, up to its cap; a file somehow larger than the cap
-//! is read from its last `cap` bytes, and what was skipped is reported.
+//! **How the file is read ([`Tailer`]).** The Tentacle never truncates or
+//! rewrites the file, so it can never drop a byte a concurrent writer is
+//! appending. It keeps an offset (saved in a small cursor file, so a
+//! restart neither re-reads nor skips), reads at most one chunk a pass,
+//! and keeps a half-written last line until its end arrives. To keep the
+//! file small it **rotates by rename**: once it has read everything and
+//! the offset is past `rotate_at`, it renames the file to `<path>.old`.
+//! The writer still holds the same inode and carries on appending there;
+//! the Tentacle keeps reading it by its open handle. When the writer
+//! exits (at the file size limit, or for any other reason) launchd starts
+//! a new one, which creates a fresh file at `path`. Only then, with the
+//! old writer gone, the Tentacle reads `.old` to its end, deletes it and
+//! moves to the new file at offset 0. While the Tentacle is down the file
+//! is the spool, up to launchd's cap.
+//!
+//! The file is opened with `O_NOFOLLOW` and must be a regular file owned
+//! by root or by the Tentacle's own user and not writable by group or
+//! others; anything else is refused.
+//!
+//! **For the launchd job (M6), to check there:**
+//! * The job must open its output with `O_APPEND`: a restarted `log`
+//!   writes into a file that may still hold unread lines, and without
+//!   `O_APPEND` it would write over them from offset 0. Check that
+//!   `StandardOutPath` is opened in append mode; if not, run Apple's
+//!   `log` through `/bin/sh -c 'exec /usr/bin/log … >> FILE'`.
+//! * Rotation costs a gap: after the old `log` dies at the size limit,
+//!   launchd waits `ThrottleInterval` before the new one, and `log stream`
+//!   starts at "now". Keep the cap large enough that this is rare.
+//! * `log stream` writing to a file (not a terminal) may buffer its
+//!   output, so lines can arrive late or cut mid-line. The tailer copes
+//!   with cut lines; how late they arrive is to be measured on a Mac.
 //!
 //! Each `logEvent` line becomes a [`Source::Journal`] event with
 //! `os=macos`, so the existing playbooks see it and the Mac ones can
 //! tell. [`parse_line`] has no cfg, so it is tested on Linux.
 
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use kora_core::{Event, Severity, Source};
@@ -31,10 +57,15 @@ use crate::util::now_ms;
 /// Longest unified-log line kept; a longer one is dropped.
 pub const MAX_LINE: usize = 64 * 1024;
 
+/// Most bytes read in one pass (the rest waits for the next pass, which
+/// comes at once).
+pub const CHUNK: usize = 256 * 1024;
+
 /// Where the root job writes by default.
 pub const DEFAULT_PATH: &str = "/var/db/tentacle/oslog.ndjson";
 
-/// The default cap, matching the launchd job's file size limit.
+/// The default cap, matching the launchd job's file size limit. The
+/// tailer rotates at half of it.
 pub const DEFAULT_CAP: u64 = 64 * 1024 * 1024;
 
 /// The fixed predicate: kernel faults and errors and panic reports, APFS
@@ -85,61 +116,86 @@ pub fn severity(message_type: &str) -> Severity {
     }
 }
 
-/// Days since 1970-01-01 for a civil date (proleptic Gregorian).
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
+fn digits(s: &str, n: usize) -> Option<i64> {
+    if s.len() != n || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// Days since 1970-01-01 for a civil date (proleptic Gregorian), with
+/// checked arithmetic.
+fn days_from_civil(y: i64, m: i64, d: i64) -> Option<i64> {
+    let y = if m <= 2 { y.checked_sub(1)? } else { y };
     let era = y.div_euclid(400);
-    let yoe = y - era * 400;
+    let yoe = y.checked_sub(era.checked_mul(400)?)?;
     let mp = (m + 9) % 12;
     let doy = (153 * mp + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    era.checked_mul(146_097)?
+        .checked_add(doe)?
+        .checked_sub(719_468)
+}
+
+fn days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        2 if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
 }
 
 /// Parse `log`'s timestamp, `2026-12-16 03:19:02.976543-0700`, to Unix
-/// milliseconds.
+/// milliseconds. Every part has its fixed number of digits (so no sign,
+/// no overflow); anything out of range is None, never a panic.
 pub fn parse_time(s: &str) -> Option<i64> {
     let s = s.trim();
     let (date, rest) = s.split_once(' ')?;
     let mut d = date.split('-');
-    let y: i64 = d.next()?.parse().ok()?;
-    let mo: i64 = d.next()?.parse().ok()?;
-    let da: i64 = d.next()?.parse().ok()?;
-    if d.next().is_some() || !(1..=12).contains(&mo) || !(1..=31).contains(&da) {
+    let y = digits(d.next()?, 4)?;
+    let mo = digits(d.next()?, 2)?;
+    let da = digits(d.next()?, 2)?;
+    if d.next().is_some() || !(1..=12).contains(&mo) || da < 1 || da > days_in_month(y, mo) {
         return None;
     }
-    // The zone is the last 5 characters: +hhmm or -hhmm.
-    if rest.len() < 13 || !rest.is_char_boundary(rest.len() - 5) {
+    // The zone is the last 5 bytes: +hhmm or -hhmm.
+    let split = rest.len().checked_sub(5)?;
+    if !rest.is_char_boundary(split) {
         return None;
     }
-    let (clock, zone) = rest.split_at(rest.len() - 5);
-    let sign = match zone.as_bytes()[0] {
+    let (clock, zone) = rest.split_at(split);
+    let sign = match zone.as_bytes().first()? {
         b'+' => 1,
         b'-' => -1,
         _ => return None,
     };
-    let zh: i64 = zone.get(1..3)?.parse().ok()?;
-    let zm: i64 = zone.get(3..5)?.parse().ok()?;
+    let zh = digits(zone.get(1..3)?, 2)?;
+    let zm = digits(zone.get(3..5)?, 2)?;
+    if zh > 23 || zm > 59 {
+        return None;
+    }
     let (hms, frac) = clock.split_once('.').unwrap_or((clock, ""));
     let mut t = hms.split(':');
-    let h: i64 = t.next()?.parse().ok()?;
-    let mi: i64 = t.next()?.parse().ok()?;
-    let se: i64 = t.next()?.parse().ok()?;
+    let h = digits(t.next()?, 2)?;
+    let mi = digits(t.next()?, 2)?;
+    let se = digits(t.next()?, 2)?;
     if t.next().is_some() || h > 23 || mi > 59 || se > 60 {
         return None;
     }
-    let ms: i64 = if frac.is_empty() {
-        0
-    } else {
-        if !frac.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let f3: String = frac.chars().chain("000".chars()).take(3).collect();
-        f3.parse().ok()?
-    };
-    let secs = days_from_civil(y, mo, da) * 86_400 + h * 3600 + mi * 60 + se
-        - sign * (zh * 3600 + zm * 60);
-    Some(secs * 1000 + ms)
+    if frac.len() > 9 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let ms: i64 = frac
+        .bytes()
+        .chain(std::iter::repeat(b'0'))
+        .take(3)
+        .fold(0, |a, b| a * 10 + i64::from(b - b'0'));
+    let secs = days_from_civil(y, mo, da)?
+        .checked_mul(86_400)?
+        .checked_add(h * 3600 + mi * 60 + se)?
+        .checked_sub(sign * (zh * 3600 + zm * 60))?;
+    secs.checked_mul(1000)?.checked_add(ms)
 }
 
 fn str_field<'a>(o: &'a serde_json::Map<String, Value>, k: &str) -> Option<&'a str> {
@@ -197,92 +253,187 @@ pub fn parse_line(device: &str, line: &[u8]) -> Option<Event> {
 pub struct Pass {
     /// Whole lines, without the newline.
     pub lines: Vec<Vec<u8>>,
-    /// Bytes skipped: over the cap, or a line longer than [`MAX_LINE`].
+    /// Bytes skipped: a line longer than [`MAX_LINE`], or a cut last line
+    /// of a finished file.
     pub skipped: u64,
-    /// The file is not there (the root job has not written yet).
+    /// There is no file yet (the root job has not written).
     pub missing: bool,
+    /// The pass stopped at [`CHUNK`]: more is waiting, read again now.
+    pub more: bool,
 }
 
-/// Reads and truncates the file the root job appends to.
+/// The file being read.
+#[derive(Debug)]
+struct Current {
+    file: File,
+    ino: u64,
+    offset: u64,
+    /// Renamed to `.old`: the writer may still append to it.
+    rotated: bool,
+}
+
+/// Open `p` for reading, refusing a link, anything but a regular file, a
+/// file owned by anyone but root or this user, and a file group or others
+/// may write. None when it is not there.
+pub fn open_checked(p: &Path) -> std::io::Result<Option<(File, u64)>> {
+    let mut o = OpenOptions::new();
+    o.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // No link; and a FIFO put in its place must not block the open.
+        o.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let f = match o.open(p) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let m = f.metadata()?;
+    if !m.file_type().is_file() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if m.uid() != 0 && m.uid() != crate::sys::euid() {
+            return Err(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                "owned by another user",
+            ));
+        }
+        if m.mode() & 0o022 != 0 {
+            return Err(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                "writable by group or others",
+            ));
+        }
+        Ok(Some((f, m.ino())))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(Some((f, 0)))
+    }
+}
+
+/// Reads the file the root job appends to, by offset, rotating by rename
+/// (see the module doc).
 #[derive(Debug)]
 pub struct Tailer {
     path: PathBuf,
-    cap: u64,
+    old: PathBuf,
+    cursor: Option<PathBuf>,
+    rotate_at: u64,
+    cur: Option<Current>,
     /// The start of a line whose end has not arrived yet.
     carry: Vec<u8>,
+    saved: Option<(u64, u64)>,
 }
 
 impl Tailer {
-    /// A tailer for `path` that reads at most `cap` bytes a pass.
-    pub fn new(path: PathBuf, cap: u64) -> Tailer {
+    /// A tailer for `path` that renames it to `<path>.old` once it has
+    /// read past `rotate_at` bytes. `cursor`, when given, is where the
+    /// position is saved between runs.
+    pub fn new(path: PathBuf, rotate_at: u64, cursor: Option<PathBuf>) -> Tailer {
+        let mut old = path.clone().into_os_string();
+        old.push(".old");
         Tailer {
             path,
-            cap: cap.max(1),
+            old: PathBuf::from(old),
+            cursor,
+            rotate_at: rotate_at.max(1),
+            cur: None,
             carry: Vec::new(),
+            saved: None,
         }
     }
 
-    /// Read everything the file holds, truncate it, and return the whole
-    /// lines (with any line left over from the last pass in front).
-    pub fn pass(&mut self) -> std::io::Result<Pass> {
-        let mut f = match OpenOptions::new().read(true).write(true).open(&self.path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                return Ok(Pass {
-                    missing: true,
-                    ..Pass::default()
-                });
-            }
-            Err(e) => return Err(e),
-        };
-        let mut out = Pass::default();
-        let size = f.metadata()?.len();
-        if size == 0 {
-            return Ok(out);
+    fn load_cursor(&self) -> Option<(u64, u64)> {
+        let text = std::fs::read_to_string(self.cursor.as_ref()?).ok()?;
+        let mut w = text.split_whitespace();
+        if w.next()? != "v1" {
+            return None;
         }
-        // Larger than the cap: keep the newest `cap` bytes.
-        let start = size.saturating_sub(self.cap);
-        if start > 0 {
-            f.seek(SeekFrom::Start(start))?;
-            out.skipped += start;
-        }
-        let mut buf = Vec::new();
-        loop {
-            let room = self.cap.saturating_sub(buf.len() as u64);
-            (&mut f).take(room).read_to_end(&mut buf)?;
-            let len = f.metadata()?.len();
-            let pos = start + buf.len() as u64;
-            if len <= pos {
-                break;
-            }
-            if buf.len() as u64 >= self.cap {
-                // Still growing past the cap: what is beyond is lost.
-                out.skipped += len - pos;
-                break;
-            }
-        }
-        // Truncate straight away, so the next pass never sees these bytes
-        // again; the writer appends at the new end.
-        f.set_len(0)?;
+        Some((w.next()?.parse().ok()?, w.next()?.parse().ok()?))
+    }
 
-        if start > 0 {
-            // The read began mid-file: drop the cut line and anything
-            // carried, which no longer joins up.
-            out.skipped += self.carry.len() as u64;
-            self.carry.clear();
-            match buf.iter().position(|&b| b == b'\n') {
-                Some(i) => {
-                    out.skipped += i as u64 + 1;
-                    buf.drain(..=i);
-                }
-                None => {
-                    out.skipped += buf.len() as u64;
-                    buf.clear();
-                }
+    fn save_cursor(&mut self) {
+        let (Some(path), Some(c)) = (&self.cursor, &self.cur) else {
+            return;
+        };
+        let now = (c.ino, c.offset);
+        if self.saved == Some(now) {
+            return;
+        }
+        let mut tmp = path.clone().into_os_string();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+        if std::fs::write(&tmp, format!("v1 {} {}\n", now.0, now.1)).is_ok()
+            && std::fs::rename(&tmp, path).is_ok()
+        {
+            self.saved = Some(now);
+        }
+    }
+
+    /// Open the file to read: a `.old` left by a rotation first, else the
+    /// file itself, at the saved offset when the saved inode is the same.
+    fn open(&mut self) -> std::io::Result<bool> {
+        let saved = self.load_cursor();
+        let at = |ino: u64, len: u64| match saved {
+            Some((i, off)) if i == ino && off <= len => off,
+            _ => 0,
+        };
+        if let Some((f, ino)) = open_checked(&self.old)? {
+            let fresh = open_checked(&self.path)?;
+            if fresh
+                .as_ref()
+                .is_some_and(|(_, i)| saved.is_some_and(|s| s.0 == *i))
+            {
+                // We had already moved on to the new file: .old is done.
+                drop(f);
+                let _ = std::fs::remove_file(&self.old);
+            } else {
+                let len = f.metadata()?.len();
+                self.cur = Some(Current {
+                    file: f,
+                    ino,
+                    offset: at(ino, len),
+                    rotated: true,
+                });
+                return Ok(true);
             }
         }
+        match open_checked(&self.path)? {
+            Some((f, ino)) => {
+                let len = f.metadata()?.len();
+                self.cur = Some(Current {
+                    file: f,
+                    ino,
+                    offset: at(ino, len),
+                    rotated: false,
+                });
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Read up to `max` bytes at the current offset into `buf`.
+    fn read_at(c: &mut Current, max: usize, buf: &mut Vec<u8>) -> std::io::Result<usize> {
+        c.file.seek(SeekFrom::Start(c.offset))?;
+        let start = buf.len();
+        (&mut c.file).take(max as u64).read_to_end(buf)?;
+        let n = buf.len() - start;
+        c.offset += n as u64;
+        Ok(n)
+    }
+
+    fn split(&mut self, buf: &[u8], out: &mut Pass) {
         let mut data = std::mem::take(&mut self.carry);
-        data.extend_from_slice(&buf);
+        data.extend_from_slice(buf);
         let mut rest: &[u8] = &data;
         while let Some(i) = rest.iter().position(|&b| b == b'\n') {
             let line = &rest[..i];
@@ -298,6 +449,54 @@ impl Tailer {
         } else {
             self.carry = rest.to_vec();
         }
+    }
+
+    /// One pass: read at most [`CHUNK`] new bytes, return the whole lines,
+    /// and rotate or move on to a new file when it is safe.
+    pub fn pass(&mut self) -> std::io::Result<Pass> {
+        let mut out = Pass::default();
+        if self.cur.is_none() && !self.open()? {
+            out.missing = true;
+            return Ok(out);
+        }
+        let mut buf = Vec::new();
+        let Some(c) = self.cur.as_mut() else {
+            return Ok(out);
+        };
+        let n = Self::read_at(c, CHUNK, &mut buf)?;
+        out.more = n == CHUNK;
+        if !out.more {
+            if c.rotated {
+                // A new file at `path` means launchd started a new writer,
+                // so the old one has exited: read .old to its true end,
+                // then move on.
+                if self.path.symlink_metadata().is_ok() {
+                    let m = Self::read_at(c, CHUNK, &mut buf)?;
+                    if m == CHUNK {
+                        out.more = true;
+                    } else {
+                        self.split(&buf, &mut out);
+                        // A cut last line of a finished file never ends.
+                        out.skipped += self.carry.len() as u64;
+                        self.carry.clear();
+                        self.cur = None;
+                        let _ = std::fs::remove_file(&self.old);
+                        out.more = true;
+                        return Ok(out);
+                    }
+                }
+            } else if c.offset >= self.rotate_at
+                && c.file.metadata()?.len() == c.offset
+                && self.old.symlink_metadata().is_err()
+            {
+                // Everything read: rename. The writer keeps its handle and
+                // appends to the renamed file, which we keep reading.
+                std::fs::rename(&self.path, &self.old)?;
+                c.rotated = true;
+            }
+        }
+        self.split(&buf, &mut out);
+        self.save_cursor();
         Ok(out)
     }
 }
@@ -309,10 +508,11 @@ pub struct Oslog {
 }
 
 impl Oslog {
-    /// Tail `path` every `interval`, at most `cap` bytes a pass.
-    pub fn new(path: PathBuf, cap: u64, interval: Duration) -> Oslog {
+    /// Tail `path` every `interval`, rotating it at half of `cap`; the
+    /// position is saved in `cursor`.
+    pub fn new(path: PathBuf, cap: u64, interval: Duration, cursor: Option<PathBuf>) -> Oslog {
         Oslog {
-            tailer: Tailer::new(path, cap),
+            tailer: Tailer::new(path, cap / 2, cursor),
             interval,
         }
     }
@@ -331,7 +531,7 @@ impl Collector for Oslog {
             let p = self
                 .tailer
                 .pass()
-                .map_err(|e| format!("unified log file: {}", e.kind()))?;
+                .map_err(|e| format!("unified log file: {e}"))?;
             if p.missing {
                 sink.set_idle("no unified log file yet (the oslog launchd job writes it)");
             }
@@ -349,7 +549,7 @@ impl Collector for Oslog {
                         now_ms(),
                         Severity::Warning,
                         format!(
-                            "unified log: {} bytes skipped (over the cap or an overlong line)",
+                            "unified log: {} bytes skipped (an overlong or cut line)",
                             p.skipped
                         ),
                     )
@@ -357,7 +557,7 @@ impl Collector for Oslog {
                     .with_field("identifier", "tentacle"),
                 );
             }
-            if !sink.sleep(self.interval) {
+            if !p.more && !sink.sleep(self.interval) {
                 return Ok(());
             }
         }

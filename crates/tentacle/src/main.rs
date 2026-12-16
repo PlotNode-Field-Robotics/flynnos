@@ -23,7 +23,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use tentacle::config::{Config, DEFAULT_PATH, Platform, RunMode};
+use tentacle::config::{Config, DEFAULT_PATH, RunMode};
 use tentacle::keys::DeviceKey;
 
 const USAGE: &str = "usage: tentacle [--config PATH] [--mode warn|observe] [--out FILE]
@@ -108,10 +108,8 @@ fn main() {
     } else if out.is_some() {
         let device = std::env::var("TENTACLE_DEVICE").unwrap_or_else(|_| "pg".into());
         // No config: the defaults for the system this runs on (on a Mac,
-        // the Linux collectors off).
-        let mut c = Config::defaults(&device);
-        c.platform = Platform::native();
-        c.apply_platform();
+        // the Linux collectors off and the unified log on).
+        let c = Config::defaults(&device);
         c.check().unwrap_or_else(|e| fail(&e, 2));
         c
     } else {
