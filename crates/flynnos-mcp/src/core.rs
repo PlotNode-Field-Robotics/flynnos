@@ -655,6 +655,15 @@ where
             );
         }
         self.log_reads(name, &ctx, &r);
+        // FT-994: a handle that is not the caller's is said, not swallowed;
+        // a brief replaces it with a new session and says so itself
+        let mut r = r;
+        if let (Some(code), Some(h)) = (ctx.bad_handle, handle.as_deref())
+            && name != "brief"
+        {
+            let recorded = ctx.who.actor.as_ref().map(|a| a.session.as_str());
+            crate::sessions::warn_bad_handle(&mut r, code, h, recorded);
+        }
         r
     }
 
