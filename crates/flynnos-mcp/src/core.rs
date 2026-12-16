@@ -691,6 +691,33 @@ where
         );
     }
 
+    /// `get @health` (and `@system`'s `up`): the watched targets, and every
+    /// ready device of the list with what the last look said (FT-882). A
+    /// target switched off in flynnos.toml is never checked, so it is not
+    /// listed as "Off" (RL-16: no fake data); only counted.
+    pub(crate) fn health_fields(&self) -> Value {
+        let mut f = self
+            .up
+            .as_ref()
+            .and_then(|b| b.read("@health", now_ms()))
+            .unwrap_or_else(|| json!({"targets": [], "worst": null, "checked": 0, "off": 0}));
+        let off = f["off"].as_u64().unwrap_or(0);
+        if let Some(m) = f.as_object_mut() {
+            m.remove("off");
+            if let Some(Value::Array(t)) = m.get_mut("targets") {
+                t.retain(|t| t["state"] != "off");
+            }
+            m.insert("not_watched".into(), json!(off));
+        }
+        if self.reach.is_some() {
+            f["devices"] = json!(self.store.read(|v, _| self.device_health(v)));
+            f["devices_note"] = json!(
+                "devices: the device list's ready devices; Off means the last look found no answer (off or not on the network); device {\"do\":\"list\"} looks again"
+            );
+        }
+        f
+    }
+
     /// The registry `id` (`@system`, ...) as a `get` item, or None when
     /// there is no such registry (F-023: plugins add registries to `get`,
     /// not new tools).
@@ -725,16 +752,19 @@ where
                 // the device hub's head count (configured devices only: the
                 // hub reads configuration and never contacts a device); null
                 // when this connection may not read devices
+                // `listed`: the device records (FT-884), the ones `device` reaches
                 snap["devices"] = if who.devices_grant().read {
-                    json!({"configured": self.devices.as_ref().map_or(0, |h| h.device_ids().count())})
+                    json!({"configured": self.devices.as_ref().map_or(0, |h| h.device_ids().count()),
+                        "listed": self.device_records().len()})
                 } else {
                     Value::Null
                 };
                 // the Up list (the same as `get @health`); null when this
-                // connection may not read devices or no checker runs
-                snap["up"] = match (&self.up, who.devices_grant().read) {
-                    (Some(b), true) => b.read("@health", now_ms()).unwrap_or(Value::Null),
-                    _ => Value::Null,
+                // connection may not read devices
+                snap["up"] = if who.devices_grant().read {
+                    self.health_fields()
+                } else {
+                    Value::Null
                 };
                 if let (Some(l), Some(m)) = (sel, snap.as_object_mut()) {
                     m.retain(|k, _| l.iter().any(|f| f == k));
@@ -788,21 +818,35 @@ where
             }
             // the device hub's registries (devices.md §5.1)
             _ if id == "@devices" || id.starts_with("@device/") => {
-                let mut f = match &self.devices {
-                    Some(h) => h.read(id)?,
-                    // no device hub on this box: an empty list that says why,
-                    // never "not found" (FT-606)
-                    None if id == "@devices" => {
-                        let mut f = json!({"count": 0, "devices": [], "configured": false,
+                let mut f = match (&self.devices, id.strip_prefix("@device/")) {
+                    (Some(h), None) => {
+                        let mut f = h.read(id)?;
+                        // the plugin devices, and the list's devices beside them
+                        let rows = self.device_records();
+                        if !rows.is_empty() {
+                            f["listed"] = json!(rows);
+                        }
+                        f
+                    }
+                    // a plugin device first, then the list's (FT-884)
+                    (h, Some(rest)) => match h.as_ref().and_then(|h| h.read(id)) {
+                        Some(f) => f,
+                        None => self.device_record(rest)?,
+                    },
+                    // no device hub on this box: the device list's devices
+                    // (FT-884), and why there are no plugin devices; never
+                    // "not found" (FT-606)
+                    (None, None) => {
+                        let rows = self.device_records();
+                        let mut f = json!({"count": rows.len(), "devices": rows, "configured": false,
                             "why": "this box has no [[device]] section in flynnos.toml, so it has no plugin devices"});
                         if self.reach.is_some() {
                             f["next"] = json!(
-                                "device {\"do\":\"list\"} lists the devices reached over SSH"
+                                "get @device/DV-n for one; device {\"do\":\"list\"} also looks which answer now; device {\"do\":\"run\",...} works on one"
                             );
                         }
                         f
                     }
-                    None => return None,
                 };
                 if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
                     m.retain(|k, _| l.iter().any(|x| x == k));
@@ -811,12 +855,24 @@ where
             }
             // "Up": the health of every target (docs/design/plugins.md)
             _ if id == "@health" || id.starts_with("@health/") => {
-                let mut f = match &self.up {
-                    Some(b) => b.read(id, now_ms())?,
-                    None if id == "@health" => {
-                        json!({"targets": [], "worst": null, "checked": 0, "off": 0})
-                    }
-                    None => return None,
+                let mut f = match id.strip_prefix("@health/") {
+                    None => self.health_fields(),
+                    // a target by its id, else a device of the list (FT-882)
+                    Some(name) => match self.up.as_ref().and_then(|b| b.read(id, now_ms())) {
+                        Some(t) if t["state"] != "off" => t,
+                        _ => self
+                            .store
+                            .read(|v, _| self.device_health(v))
+                            .into_iter()
+                            .find(|d| {
+                                d["id"]
+                                    .as_str()
+                                    .is_some_and(|x| x.eq_ignore_ascii_case(name))
+                                    || d["name"]
+                                        .as_str()
+                                        .is_some_and(|x| x.eq_ignore_ascii_case(name))
+                            })?,
+                    },
                 };
                 if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
                     m.retain(|k, _| l.iter().any(|x| x == k));

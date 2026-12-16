@@ -617,6 +617,113 @@ where
     }
 }
 
+/// What the last look said about one ready SSH device (FT-882): `up`,
+/// `off`, or `unknown` when nobody looked yet; and how long ago it was.
+fn live(
+    reach: Option<&flynnos_devices::reach::Reach>,
+    id: &str,
+    now: i64,
+) -> (&'static str, Option<i64>) {
+    match reach.and_then(|r| r.seen(id)) {
+        Some(s) => (
+            if s.up { "up" } else { "off" },
+            Some((now - s.at_ms).max(0) / 1000),
+        ),
+        None => ("unknown", None),
+    }
+}
+
+impl<S: disc::Store> Core<S>
+where
+    S::Error: std::fmt::Debug,
+{
+    /// `@health`'s `devices`: every ready SSH device of the list with what
+    /// the service's last look said (FT-882). The same state the brief's
+    /// device lines and `device list` show; never a guess.
+    pub(crate) fn device_health(&self, v: &View) -> Vec<Value> {
+        let now = self.tron.reader().now_ms();
+        ready_items(v)
+            .map(|it| {
+                let id = flynnos_items::ids::display(it.id);
+                let (state, ago) = live(self.reach.as_deref(), &id, now);
+                let word = match state {
+                    "up" => "Up",
+                    "off" => "Off",
+                    _ => "Not checked yet",
+                };
+                let mut o =
+                    json!({"id": id, "name": text(it, "name"), "state": state, "word": word});
+                if let Some(a) = ago {
+                    o["checked_s_ago"] = json!(a);
+                }
+                o
+            })
+            .collect()
+    }
+
+    /// One device of the list as a `get @devices` row (FT-884): `full` adds
+    /// its addresses and notes (`get @device/DV-n`). A waiting device's own
+    /// words are not repeated here: `device list` shows them, marked.
+    fn device_row(&self, v: &View, it: &ItemState, full: bool, now: i64) -> Value {
+        let id = id_str(self, v, it.id);
+        let reach = if is_screen(it) { "screen" } else { "ssh" };
+        if text(it, "state") == "waiting" {
+            return json!({"id": id, "reach": reach, "state": "waiting",
+                "note": "a new device waits for Flynn's yes; device {\"do\":\"list\"} shows what it says about itself"});
+        }
+        let mut o = json!({"id": id, "name": text(it, "name"), "reach": reach,
+            "job": text(it, "job"), "system": text(it, "system"), "state": text(it, "state")});
+        if !is_screen(it) {
+            let (now_state, ago) = live(self.reach.as_deref(), &id, now);
+            o["now"] = json!(now_state);
+            if let Some(a) = ago {
+                o["checked_s_ago"] = json!(a);
+            }
+        }
+        if full {
+            o["addresses"] = json!(texts(it, "addresses"));
+            o["notes"] = json!(text(it, "notes"));
+            o["next"] = json!(if is_screen(it) {
+                "tv {\"do\":\"show\",\"screen\":\"<id>\",...} shows things on it"
+            } else {
+                "device {\"do\":\"run\",\"device\":\"<id>\",\"command\":\"...\",\"why\":\"...\"} works on it"
+            });
+        }
+        o
+    }
+
+    /// `get @devices` rows from the device records (FT-884).
+    pub(crate) fn device_records(&self) -> Vec<Value> {
+        let now = self.tron.reader().now_ms();
+        self.store.read(|v, _| {
+            v.items
+                .values()
+                .filter(|it| listed(it))
+                .map(|it| self.device_row(v, it, false, now))
+                .collect()
+        })
+    }
+
+    /// `get @device/<id>` from the device records: its id (`DV-3`) or its
+    /// name in any case (FT-884).
+    pub(crate) fn device_record(&self, want: &str) -> Option<Value> {
+        let now = self.tron.reader().now_ms();
+        self.store.read(|v, _| {
+            let all: Vec<&ItemState> = v.items.values().filter(|it| listed(it)).collect();
+            let hit = all
+                .iter()
+                .find(|it| id_str(self, v, it.id).eq_ignore_ascii_case(want))
+                .or_else(|| {
+                    all.iter().find(|it| {
+                        text(it, "state") != "waiting"
+                            && text(it, "name").eq_ignore_ascii_case(want)
+                    })
+                })?;
+            Some(self.device_row(v, hit, true, now))
+        })
+    }
+}
+
 /// `90` seconds as `1m`: the largest whole unit.
 fn age(s: i64) -> String {
     let s = s.max(0);
