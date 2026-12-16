@@ -24,6 +24,12 @@
 //! the event. An event field only ever fills an argument slot, and only
 //! when it passes [`crate::wire::safe_arg`]; otherwise the argument becomes
 //! `<blocked>` and the plan is marked blocked, so it can never be run.
+//!
+//! **Some units are never touched**, whatever a playbook says: a systemd
+//! step (`restart_unit`, `start_unit`, `stop_unit`, `reset_failed_unit`,
+//! `pause:unit`) on a unit starting with one of [`NEVER_TOUCH_UNITS`] marks
+//! the plan blocked (FT-829: restarting kvmd-otg drops the USB keyboard,
+//! mouse and drive of the machine a PiKVM controls).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -47,6 +53,36 @@ pub struct PlanContext {
     pub checks: BTreeMap<String, bool>,
     /// Services running before a maintenance run (for flows).
     pub was_running: BTreeSet<String>,
+}
+
+/// Unit name prefixes no plan may restart, start, stop, reset or pause.
+/// Hard-coded so that editing a playbook cannot lift it. tentacle-act
+/// refuses the same units on its side.
+pub const NEVER_TOUCH_UNITS: &[&str] = &["kvmd"];
+
+/// The systemd verbs that change a unit.
+const UNIT_VERBS: &[&str] = &[
+    "restart_unit",
+    "start_unit",
+    "stop_unit",
+    "reset_failed_unit",
+];
+
+/// Is this unit one no plan may change?
+pub fn unit_never_touched(unit: &str) -> bool {
+    NEVER_TOUCH_UNITS.iter().any(|p| unit.starts_with(p))
+}
+
+/// The unit a step would change, if it changes one.
+fn changed_unit(step: &Step) -> Option<&str> {
+    let v = step.verb.as_str();
+    if UNIT_VERBS.contains(&v) {
+        return step.args.first().map(String::as_str);
+    }
+    if v == "pause" && step.args.first().is_some_and(|k| k == "unit") {
+        return step.args.get(1).map(String::as_str);
+    }
+    None
 }
 
 /// Schema version of [`PlannerState`].
@@ -353,6 +389,13 @@ fn build_plan(
             continue;
         }
         actions.push(step);
+    }
+    for step in &actions {
+        if let Some(u) = changed_unit(step)
+            && unit_never_touched(u)
+        {
+            blocked.push(format!("{step}: {u} is on the never-touch list"));
+        }
     }
     if escalated {
         notes.push(format!(

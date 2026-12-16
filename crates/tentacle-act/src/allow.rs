@@ -18,7 +18,7 @@
 //!
 //! * a **unit** matches [`UNIT_PATTERN`]; one that a verb changes must also
 //!   be on the config's `units` list and must not start with one of
-//!   [`DENIED_UNITS`] (`sshd`, `ssh.`, `tentacle`, `systemd-`...);
+//!   [`DENIED_UNITS`] (`sshd`, `ssh.`, `tentacle`, `systemd-`, `kvmd`...);
 //! * a **container** matches [`CONTAINER_PATTERN`] and is on the config's
 //!   `containers` list;
 //! * a **mount point** is a plain absolute path (no `..`, no `//`, no
@@ -144,9 +144,11 @@ pub fn unit_ok(s: &str) -> bool {
 }
 
 /// Units the helper never touches, whatever the config says: anything
-/// whose name starts with one of these.
+/// whose name starts with one of these. `kvmd` (FT-829): restarting or
+/// stopping kvmd-otg drops the USB keyboard, mouse and drive of the machine
+/// a PiKVM controls.
 pub const DENIED_UNITS: &[&str] = &[
-    "sshd", "ssh.", "ssh@", "tentacle", "systemd-", "dbus", "init.",
+    "sshd", "ssh.", "ssh@", "tentacle", "systemd-", "dbus", "init.", "kvmd",
 ];
 
 /// Is this unit on the never-touch list?

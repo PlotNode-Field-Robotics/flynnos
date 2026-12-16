@@ -1,6 +1,9 @@
 # Starter playbook: unit_failed (Services). Design v2 section 4.
+# Never on a PiKVM or a kvmd unit (FT-829): restarting kvmd-otg drops the
+# target machine's USB keyboard, mouse and drive; kvmd_down records those.
+# The planner also blocks any unit step on kvmd* (planner::NEVER_TOUCH_UNITS).
 [playbook.unit_failed]
-match     = { source = "systemd", template = "*Failed with result*" }
+match     = { source = "systemd", template = "*Failed with result*", not_unit = "kvmd*", not_device_role = "pikvm" }
 confirm   = ["unit_failed:{unit}"]
 severity  = "normal"
 explain   = "{unit} failed: {message}"
