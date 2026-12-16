@@ -8,12 +8,13 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kora_core::{Event, Severity, Source};
 use tentacle::collectors::Poll;
 use tentacle::collectors::supervisor::{
-    Endpoint, Http, SUPERVISOR_URL, Snapshot, Supervisor, iso_ms, parse_into,
+    Endpoint, Http, POLL_DEADLINE, SUPERVISOR_URL, Snapshot, Supervisor, Transport, iso_ms,
+    parse_into,
 };
 use tentacle::config::Config;
 use tentacle::out::{Jsonl, Line};
@@ -548,6 +549,250 @@ fn iso_times_parse() {
 }
 
 #[test]
+fn iso_times_with_multibyte_characters_are_refused_not_a_panic() {
+    // Six bytes after the seconds, but not six ASCII characters: the old
+    // `&o[..1]` and `&o[3..4]` slices panicked on these.
+    for bad in [
+        "2099-01-01T00:00:00\u{e9}0:00",  // é (2 bytes) first
+        "2099-01-01T00:00:00\u{20ac}:00", // € (3 bytes) first
+        "2099-01-01T00:00:00+\u{e9}:00",  // é across the hours
+        "2099-01-01T00:00:00+01\u{e9}0",  // é where the colon goes
+        "2099-01-01T00:00:00\u{1f600}00", // a 4-byte emoji first
+        "2099-01-01T00:00:00.\u{e9}",     // after the fraction dot
+        "2099-01-01T00:00:00.12\u{e9}0:00",
+        "\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}",
+    ] {
+        assert_eq!(iso_ms(bad), None, "{bad:?}");
+    }
+    // A multibyte character in every position of a good time.
+    let good = "2099-01-01T03:00:00.123+01:00";
+    for i in 0..=good.len() {
+        for c in ['\u{e9}', '\u{20ac}', '\u{1f600}'] {
+            let mut t = good.to_string();
+            t.insert(i, c);
+            let _ = iso_ms(&t);
+            let mut t = good.to_string();
+            if i < good.len() {
+                t.replace_range(i..=i, &c.to_string());
+                assert_eq!(iso_ms(&t), None, "{t:?}");
+            }
+        }
+    }
+}
+
+// ---------- no redirects, no proxy ----------
+
+/// A loopback server that gives every connection the same raw reply and
+/// records each request's first line.
+fn canned(reply: String) -> (u16, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let s = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(conn) = conn else { continue };
+            conn.set_read_timeout(Some(Duration::from_secs(5))).ok();
+            let mut reader = BufReader::new(conn.try_clone().unwrap());
+            let mut first = String::new();
+            let _ = reader.read_line(&mut first);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_err() || line == "\r\n" || line.is_empty() {
+                    break;
+                }
+            }
+            s.lock().unwrap().push(first.trim().to_string());
+            let mut w = conn;
+            let _ = w.write_all(reply.as_bytes());
+            let _ = w.flush();
+        }
+    });
+    (port, seen)
+}
+
+fn ok_reply() -> String {
+    let body = fixture("info.json");
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+#[test]
+fn a_redirect_is_never_followed() {
+    // Where a redirect would send the token.
+    let (elsewhere, elsewhere_seen) = canned(ok_reply());
+    let (port, seen) = canned(format!(
+        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{elsewhere}/info\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    ));
+    let token = canary();
+    let (status, _) = Http::loopback(port)
+        .get(Endpoint::Info, &token, Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(status, 302, "the redirect comes back as it is");
+    let s = supervisor(port);
+    let (snap, errs) = s.read(&token);
+    assert!(snap.info.is_none());
+    assert_eq!(errs.len(), 7);
+    assert!(errs[0].starts_with("/info: HTTP 302"), "{errs:?}");
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        8,
+        "every request reached the first host"
+    );
+    assert!(
+        elsewhere_seen.lock().unwrap().is_empty(),
+        "the redirect target was never asked"
+    );
+}
+
+const PROXY_CHILD_PORT: &str = "TENTACLE_TEST_SUPERVISOR_PROXY_PORT";
+
+/// The child half of the next test: one GET with proxy variables set in
+/// its environment.
+#[test]
+fn child_get_with_proxy_variables() {
+    let Ok(port) = std::env::var(PROXY_CHILD_PORT) else {
+        return; // only meaningful when started by the parent test
+    };
+    let (status, _) = Http::loopback(port.parse().unwrap())
+        .get(Endpoint::Info, "synthetic-token", Duration::from_secs(5))
+        .unwrap();
+    println!("STATUS {status}");
+}
+
+/// `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` (either case) are ignored:
+/// the request goes straight to the Supervisor, and the proxy sees
+/// nothing. Run in a child process so no test changes this process's
+/// environment.
+#[test]
+fn proxy_variables_in_the_environment_are_ignored() {
+    if std::env::var(PROXY_CHILD_PORT).is_ok() {
+        return;
+    }
+    let fake = Fake::start();
+    let (proxy, proxy_seen) = canned(ok_reply());
+    let proxy_url = format!("http://127.0.0.1:{proxy}");
+    let exe = std::env::current_exe().unwrap();
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["--exact", "child_get_with_proxy_variables", "--nocapture"])
+        .env(PROXY_CHILD_PORT, fake.port.to_string())
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy");
+    for k in [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        cmd.env(k, &proxy_url);
+    }
+    let o = cmd.output().unwrap();
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        o.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(stdout.contains("STATUS 200"), "{stdout}");
+    assert!(proxy_seen.lock().unwrap().is_empty(), "the proxy was used");
+    let seen = fake.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(
+        seen[0].1, "/info",
+        "straight to the Supervisor, not via a proxy"
+    );
+}
+
+// ---------- one deadline per poll ----------
+
+#[test]
+fn the_poll_deadline_is_the_interval_when_shorter() {
+    let mk = |s| {
+        Supervisor::new(
+            Duration::from_secs(s),
+            "TENTACLE_TEST_NEVER_SET_TOKEN".into(),
+            7,
+            Box::new(Http::loopback(1)),
+        )
+    };
+    assert_eq!(mk(300).deadline(), POLL_DEADLINE);
+    assert_eq!(mk(5).deadline(), Duration::from_secs(5));
+    assert!(POLL_DEADLINE <= Duration::from_secs(60));
+}
+
+#[test]
+fn a_hung_supervisor_cannot_make_a_poll_outlast_its_interval() {
+    // Accepts every connection and never answers.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let held: Arc<Mutex<Vec<TcpStream>>> = Arc::default();
+    let h = Arc::clone(&held);
+    std::thread::spawn(move || {
+        for conn in listener.incoming().flatten() {
+            h.lock().unwrap().push(conn);
+        }
+    });
+    let s = Supervisor::new(
+        Duration::from_secs(1),
+        "TENTACLE_TEST_NEVER_SET_TOKEN".into(),
+        7,
+        Box::new(Http::loopback(port)),
+    );
+    let start = Instant::now();
+    let (snap, errs) = s.read(&canary());
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(3), "the poll took {took:?}");
+    assert_eq!(snap, Snapshot::default());
+    assert_eq!(errs.len(), 7, "{errs:?}");
+    assert!(errs[0].starts_with("/info: timed out"), "{errs:?}");
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("skipped, poll deadline reached")),
+        "{errs:?}"
+    );
+}
+
+/// A Supervisor that answers, but slowly: the endpoints past the deadline
+/// are skipped, the ones before it are kept.
+#[test]
+fn a_slow_supervisor_fills_what_it_can_before_the_deadline() {
+    struct Slow(Http, Duration);
+    impl Transport for Slow {
+        fn get(
+            &self,
+            ep: Endpoint,
+            token: &str,
+            timeout: Duration,
+        ) -> Result<(u16, String), String> {
+            std::thread::sleep(self.1.min(timeout));
+            self.0.get(ep, token, timeout)
+        }
+    }
+    let fake = Fake::start();
+    let s = Supervisor::new(
+        Duration::from_secs(1),
+        "TENTACLE_TEST_NEVER_SET_TOKEN".into(),
+        7,
+        Box::new(Slow(Http::loopback(fake.port), Duration::from_millis(400))),
+    );
+    let start = Instant::now();
+    let (snap, errs) = s.read(&canary());
+    assert!(start.elapsed() < Duration::from_secs(3));
+    assert!(snap.info.is_some(), "the first read made it");
+    assert!(snap.backups.is_none(), "the last read did not");
+    assert!(
+        errs.iter()
+            .all(|e| e.ends_with("skipped, poll deadline reached") || e.contains("timed out")),
+        "{errs:?}"
+    );
+    assert!(fake.seen().len() < 7);
+}
+
+#[test]
 fn the_config_switch_is_off_by_default_and_checked() {
     let c = Config::parse("device = \"DV-0\"").unwrap();
     assert!(!c.collectors.supervisor.enabled);
@@ -558,13 +803,31 @@ fn the_config_switch_is_off_by_default_and_checked() {
     .unwrap();
     assert!(c.collectors.supervisor.enabled);
     assert_eq!(c.collectors.supervisor.backup_max_age_days, 3);
-    for bad in ["", "lower", "HAS SPACE", "A=B"] {
+    for bad in ["", "lower", "HAS SPACE", "A=B", "1TOKEN", "9"] {
+        assert!(
+            Config::parse(&format!(
+                "device = \"DV-0\"\n[collectors.supervisor]\nenabled = true\ntoken_env = \"{bad}\"\n"
+            ))
+            .is_err(),
+            "{bad:?}"
+        );
+        // Checked only when the collector is on: a Tentacle that never
+        // reads the Supervisor never fails on this setting.
         assert!(
             Config::parse(&format!(
                 "device = \"DV-0\"\n[collectors.supervisor]\ntoken_env = \"{bad}\"\n"
             ))
-            .is_err(),
+            .is_ok(),
             "{bad:?}"
+        );
+    }
+    for good in ["SUPERVISOR_TOKEN", "_T", "T1", "A_2_B"] {
+        assert!(
+            Config::parse(&format!(
+                "device = \"DV-0\"\n[collectors.supervisor]\nenabled = true\ntoken_env = \"{good}\"\n"
+            ))
+            .is_ok(),
+            "{good:?}"
         );
     }
     // No setting can move the token to another host.

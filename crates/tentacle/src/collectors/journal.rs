@@ -3,6 +3,11 @@
 //! restart resumes with `--after-cursor`; a first start begins at
 //! `--since now`.
 //!
+//! With a `directory` (the `ha_app` profile, FT-821 H2) it reads the
+//! journal files there (`journalctl --directory`), which is the host
+//! journal mounted read-only into a Home Assistant app, instead of the
+//! journal of the system it runs on.
+//!
 //! Entries that systemd (PID 1) writes about a unit (`UNIT=` or
 //! `USER_UNIT=`) become [`Source::Systemd`] events for that unit, so the
 //! playbooks for failed units, restart loops and failed mounts see them.
@@ -11,6 +16,7 @@
 //! when it cannot.
 
 use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -118,8 +124,10 @@ pub fn parse_line(device: &str, line: &[u8]) -> Option<Entry> {
     })
 }
 
-/// The journalctl argv: follow, JSON, and resume after `cursor` or start now.
-pub fn argv(journalctl: &str, cursor: Option<&str>) -> Vec<String> {
+/// The journalctl argv: follow, JSON, the files in `directory` when one
+/// is given (else the system journal), and resume after `cursor` or start
+/// now.
+pub fn argv(journalctl: &str, directory: Option<&Path>, cursor: Option<&str>) -> Vec<String> {
     let mut a = vec![
         journalctl.to_string(),
         "--follow".into(),
@@ -127,6 +135,9 @@ pub fn argv(journalctl: &str, cursor: Option<&str>) -> Vec<String> {
         "--no-pager".into(),
         "--quiet".into(),
     ];
+    if let Some(d) = directory {
+        a.push(format!("--directory={}", d.display()));
+    }
     match cursor {
         Some(c) => a.push(format!("--after-cursor={c}")),
         None => a.push("--since=now".into()),
@@ -137,16 +148,24 @@ pub fn argv(journalctl: &str, cursor: Option<&str>) -> Vec<String> {
 /// The journal collector.
 pub struct Journal {
     journalctl: String,
+    directory: Option<PathBuf>,
     cursor: Option<String>,
     /// True while the kernel log collector reads /dev/kmsg itself.
     kmsg_live: Arc<AtomicBool>,
 }
 
 impl Journal {
-    /// A collector resuming after `cursor`.
-    pub fn new(journalctl: String, cursor: Option<String>, kmsg_live: Arc<AtomicBool>) -> Journal {
+    /// A collector resuming after `cursor`, reading the journal files in
+    /// `directory` when one is given.
+    pub fn new(
+        journalctl: String,
+        directory: Option<PathBuf>,
+        cursor: Option<String>,
+        kmsg_live: Arc<AtomicBool>,
+    ) -> Journal {
         Journal {
             journalctl,
+            directory,
             cursor,
             kmsg_live,
         }
@@ -159,7 +178,11 @@ impl Collector for Journal {
     }
 
     fn run(&mut self, sink: &mut Sink) -> Result<(), String> {
-        let a = argv(&self.journalctl, self.cursor.as_deref());
+        let a = argv(
+            &self.journalctl,
+            self.directory.as_deref(),
+            self.cursor.as_deref(),
+        );
         let mut child = crate::util::no_systemd_env(&mut Command::new(&a[0]))
             .args(&a[1..])
             .stdin(Stdio::null())
