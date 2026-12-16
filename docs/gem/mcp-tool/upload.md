@@ -2,7 +2,7 @@
 id: upload
 kind: mcp-tool
 summary: Upload files (store attachments)
-spec_hash: d4e19540538ee4b9
+spec_hash: d30190406f3d31db
 ---
 
 # upload
@@ -14,8 +14,12 @@ Stores files as blobs. Each file comes back as a blob id (`blob:sha256:<hex>`) w
 ## What it needs
 
 - `files` (required): 1 to 20 objects. Each is one of:
-  - `{"path": "/abs/file"}`: an absolute path under one of the server's upload roots. The file name is taken from the path, so `filename` is not allowed with it. A remote connection cannot use paths. Over SSH, an app whose `flynnos-bridge` runs with `--upload-root DIR` can still send `{"path": ...}` for a file under DIR on its own machine: the bridge reads the file and sends it as base64 itself, so the bytes never pass through the model (at most 1 MiB, the inline limit). See [flynnos bridge](../command/flynnos_bridge.md).
-  - `{"base64": "...", "filename": "pic.png"}`: the bytes inline, at most 1 MiB, with a name of 1 to 255 characters. The name is one plain name, not a path. An empty file (0 bytes) is refused.
+  - `{"text": "...", "filename": "design.md"}`: a UTF-8 document as it is, such as markdown, at most 1 MiB in UTF-8, with a name of 1 to 255 characters. Nothing has to be turned into base64 first, so a design doc costs its own length once. An empty text is refused.
+  - `{"path": "/abs/file"}`: a file the server reads itself, so its bytes never pass through the model. Two places qualify:
+    - On the service on ARCADE: a file in ARCADE's files folder, `files` in the home folder of ARCADE's login (`/home/claude/files`), which is where [device_copy](../mcp-tool/device_copy.md) puts files. It is read on ARCADE, as root, by a small program sent with the call: only a regular file under that folder, never through a link, never with `.` or `..` in the path, never a file with a second hard link, and at most about 1.9 MB. Nothing else on ARCADE can be read this way. It needs the `devices:shell` permission, the same as `device run`, which could read the file anyway.
+    - On a local stdio server: a file under one of its upload roots (`--upload-root DIR`). Over SSH, an app whose `flynnos-bridge` runs with `--upload-root DIR` can still send `{"path": ...}` for a file under DIR on its own machine: the bridge reads the file and sends it as base64 itself, so the bytes never pass through the model (at most 1 MiB, the inline limit). See [flynnos bridge](../command/flynnos_bridge.md).
+    The file name is taken from the path unless `filename` is sent too.
+  - `{"base64": "...", "filename": "pic.png"}`: other bytes inline, at most 1 MiB, with a name of 1 to 255 characters. The name is one plain name, not a path. An empty file (0 bytes) is refused.
 - `idempotency_key` (required): 8 to 128 characters, see [apply](../mcp-tool/apply.md).
 - `session`: your session handle, see [brief](../mcp-tool/brief.md). `upload` is not gated.
 
@@ -30,16 +34,20 @@ A client reads the bytes back with MCP `resources/read` on the link: only blobs 
 Nothing is recorded.
 
 - `not_supported`: the server has no blob store.
-- `not_permitted`: a path is outside the upload roots or cannot be uploaded, path uploads are off on this server, or the connection is remote. Send the file as `base64`, or through the bridge's `--upload-root` as above.
-- `payload_too_large`: inline over 1 MiB, a file over the per-file limit (512 MiB unless the owner set another) or the store would pass its quota.
-- `invalid_argument`: a file that is neither a path nor base64 with a filename, a relative path, bad base64, an empty file, a `filename` that is not one plain name (the message quotes it and suggests its last part), or `filename` with a path.
+- `not_permitted`: a path is outside ARCADE's files folder or the upload roots, is a link, a folder or not there, path uploads are off on this server, or the connection lacks `devices:shell`. The message names the route that works for this connection: on the service, a path under the files folder, `device_copy` with `store_blob`, or `text`; on a local server without roots, how to set `--upload-root`.
+- `payload_too_large`: inline (text or base64) over 1 MiB, a path on ARCADE over about 1.9 MB, a file over the per-file limit (512 MiB unless the owner set another) or the store would pass its quota.
+- `invalid_argument`: a file that is not exactly one of path, text with a filename or base64 with a filename, a relative path, bad base64, an empty file or text, or a `filename` that is not one plain name (the message quotes it and suggests its last part).
+- `illegal_state`: ARCADE itself is not on the device list, so a path there cannot be read.
+- `unavailable`: ARCADE did not answer the read. Try again.
 - `unavailable`: the blob store is busy in another process. Try again.
 - `conflict`: the file changed while uploading. Send it again.
 
 ## Example
 
 ```
-upload {"files": [{"path": "/home/me/scans/manual.pdf"}, {"base64": "iVBORw0KGgo=", "filename": "panel.png"}], "idempotency_key": "k-up00001"}
+upload {"files": [{"text": "# Design\n\nThe plan.", "filename": "design.md"}], "idempotency_key": "k-up00001"}
+upload {"files": [{"path": "/home/claude/files/DV-7/design.md-2026-12-15-175213", "filename": "design.md"}], "idempotency_key": "k-up00002"}
+upload {"files": [{"base64": "iVBORw0KGgo=", "filename": "panel.png"}], "idempotency_key": "k-up00003"}
 ```
 
 Then attach: `plan {"ops": [{"op": "attach", "id": "FT-12", "blob": "blob:sha256:<hex>"}]}` and `apply`. The attachment takes the name the file was uploaded under; send `filename` to name it otherwise.
@@ -47,5 +55,6 @@ Then attach: `plan {"ops": [{"op": "attach", "id": "FT-12", "blob": "blob:sha256
 ## See also
 
 - [attach](../plan-op/attach.md): put a stored file on an item
+- [device_copy](../mcp-tool/device_copy.md): bring a file from a device and store it in the same call
 - [view](../registry/view.md): read what a stored file contains
 - [apply](../mcp-tool/apply.md): the write result

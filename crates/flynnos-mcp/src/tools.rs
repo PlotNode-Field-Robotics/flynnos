@@ -156,7 +156,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "plan",
             title: "Plan a batch of changes (preview, nothing is written)",
-            description: "Preview (dry run) up to 200 ops, to check before doing; nothing is written, all or nothing. ops: create, capture, update (set kind changes kind), move, link, unlink, close, reopen, void, tag, untag, for_each, undo, comment (or note on close/update), device (alone, see @devices). Examples: {\"op\":\"create\",\"kind\":\"bug\",\"subject\":\"...\",\"status\":\"doing\"} (fields top level or in fields); {\"op\":\"update\",\"id\":\"FT-5\",\"expected_version\":\"v:2\",\"set\":{...}}; {\"op\":\"close\",\"where\":{\"filter\":{...}}} (where selects items instead of id). Returns plan_id (single use, expires) and the exact apply call. Updates, moves, closes, reopens, voids, unlinks need expected_version from a read; tag, untag, link do not. for_each {values, template}: one op per value ({i}, {value}).".into(),
+            description: "Preview (dry run) up to 200 ops, to check before doing; nothing is written, all or nothing. ops: create, capture, update (set kind changes kind), move, link, unlink, close, reopen, void, tag, untag, for_each, undo, comment (or note on close/update), device (alone, see @devices). Examples: {\"op\":\"create\",\"kind\":\"bug\",\"subject\":\"...\"} (fields top level or in fields); {\"op\":\"update\",\"id\":\"FT-5\",\"expected_version\":\"v:2\",\"set\":{...}}; {\"op\":\"close\",\"where\":{\"filter\":{...}}} (where selects items instead of id). Returns plan_id (single use, expires) and the exact apply call. Updates, moves, closes, reopens, voids, unlinks need expected_version from a read; tag, untag, link do not. for_each {values, template}: one op per value ({i}, {value}).".into(),
             schema: obj(json!({
                 "ops":{"type":"array","items":{"type":"object"},"minItems":1,"maxItems":200},
                 "claim":{"type":"object","additionalProperties":false,"required":["id","token"],"properties":{"id":{"type":"string"},"token":{"type":"string"}},"description":"Claim you hold, if the items are claimed."},
@@ -208,12 +208,13 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "upload",
             title: "Upload files (store attachments)",
-            description: "Upload (store, add) files as blobs to attach to tickets or other items; returns blob id, size, type. Same bytes: stored once. Example, then attach with plan: {\"op\":\"attach\",\"id\":\"FT-12\",\"blob\":\"blob:sha256:...\"} (filename defaults to the uploaded name). A local file under the upload roots: {\"files\":[{\"path\":\"/home/me/scan.pdf\"}],\"idempotency_key\":\"k-up00001\"}. Inline, at most 1 MiB: {\"files\":[{\"base64\":\"iVBORw0...\",\"filename\":\"pic.png\"}],\"idempotency_key\":\"k-up00002\"}.".into(),
+            description: "Upload (store, add) files as blobs to attach to tickets or other items; returns blob id, size, type. Same bytes: stored once. Then attach with plan: {\"op\":\"attach\",\"id\":\"FT-12\",\"blob\":\"blob:sha256:...\"}. Example, a document: {\"files\":[{\"text\":\"# Plan\",\"filename\":\"plan.md\"}],\"idempotency_key\":\"k-up00001\"}. A file in ARCADE's files folder (device_copy puts files there; no bytes pass through you): {\"path\":\"/home/claude/files/DV-7/plan.md\"}. Other bytes: {\"base64\":\"iVBOR...\",\"filename\":\"a.png\"}. Inline: at most 1 MiB.".into(),
             schema: obj(json!({
                 "files":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"object","additionalProperties":false,"properties":{
-                    "path":{"type":"string","maxLength":4096,"description":"Absolute path under an upload root."},
+                    "path":{"type":"string","maxLength":4096},
+                    "text":{"type":"string","maxLength":1048576},
                     "base64":{"type":"string","maxLength":1398104},
-                    "filename":{"type":"string","minLength":1,"maxLength":255,"description":"With base64."}}}},
+                    "filename":{"type":"string","minLength":1,"maxLength":255}}}},
                 "idempotency_key": key_prop()}), vec!["files","idempotency_key"]),
             read_only: false, destructive: false, idempotent: true, write: true, always_load: false,
         },
@@ -237,12 +238,15 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "device_copy",
             title: "Copy files between a device and ARCADE",
-            description: "Back up files or folders from Flynn's devices onto ARCADE, or put files from ARCADE onto devices. Both ends are compared after landing. Folders arrive packed, .tar.gz. Without arcade_path, backups go in ~/files/<device id>/ with today's date. ARCADE files are never overwritten; replaced device files stay beside new ones. Example: {\"device\":\"bench\",\"to\":\"arcade\",\"path\":\"/etc\",\"why\":\"backup\"}. Big copies continue, job J-41: follow with device check.".into(),
+            description: "Back up files or folders from Flynn's devices onto ARCADE, or put files from ARCADE onto devices. Both ends are compared after landing. Folders arrive packed, .tar.gz. Without arcade_path: ~/files/<device id>/, dated. ARCADE files are never overwritten; replaced device files stay beside new ones. Example: {\"device\":\"bench\",\"to\":\"arcade\",\"path\":\"/etc\",\"why\":\"backup\"}. store_blob, or attach FT-12: also stored as a blob, attach gives the plan call. Big copies continue, job J-41: follow with device check.".into(),
             schema: obj(json!({
                 "device":{"type":"string","maxLength":120},
                 "to":{"enum":["arcade","device"]},
                 "path":{"type":"string","maxLength":4096,"description":"Full path on the device."},
                 "arcade_path":{"type":"string","maxLength":4096,"description":"Full path on ARCADE."},
+                "store_blob":{"type":"boolean"},
+                "attach":{"type":"string","maxLength":40},
+                "filename":{"type":"string","maxLength":255},
                 "why":{"type":"string","maxLength":200},
                 "wait_s":{"type":"integer","minimum":0,"maximum":45},
                 "limit_min":{"type":"integer","minimum":1,"maximum":1440,"description":"Time limit, default 240."}

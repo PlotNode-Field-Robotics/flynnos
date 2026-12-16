@@ -1,6 +1,6 @@
 {
   "estimated": true,
-  "hash": "229646ea707311280b17ec424e39b5cfceb22c8352e5c061e87c6c18877aad5f",
+  "hash": "10190f55ae19e78c2952d040373814af7493bf40e7e701336cf28fcddc5ad166",
   "instructions_tokens": 232,
   "method": "estimate: characters / 1.96, rounded up (calibrated on the 2026-12-06 and 2026-12-09 count_tokens refreshes so the estimate is at least the exact count); refresh with `cargo run -p flynnos-mcp --features dev-tools --bin tool-budget -- refresh`",
   "tools": [
@@ -22,7 +22,7 @@
     },
     {
       "name": "plan",
-      "tokens": 645
+      "tokens": 634
     },
     {
       "name": "apply",
@@ -42,7 +42,7 @@
     },
     {
       "name": "upload",
-      "tokens": 603
+      "tokens": 609
     },
     {
       "name": "device",
@@ -50,7 +50,7 @@
     },
     {
       "name": "device_copy",
-      "tokens": 556
+      "tokens": 645
     },
     {
       "name": "home_assistant",

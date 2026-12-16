@@ -7,11 +7,12 @@
 //! of FlynnOS, and is checked and stopped like any other job.
 
 use crate::core::{Core, Ident};
-use crate::reach::{job_json, num, ready_machines};
+use crate::reach::{job_json, num};
 use crate::result::{error, read_ok};
+use flynnos_devices::files;
 use flynnos_devices::plugin::Scope;
-use flynnos_devices::reach::{Machine, quoted};
-use flynnos_tron::interim::reach::Command;
+use flynnos_devices::reach::{JobReport, JobState, Machine, quoted};
+use flynnos_tron::interim::reach::{Command, job_id};
 use rmcp::model::CallToolResult;
 use serde_json::{Value, json};
 
@@ -73,10 +74,11 @@ echo "copied and checked: $P on the device"
 "#;
 
 /// On ARCADE, device to ARCADE. Before it: `P` the path there, `TO` the
-/// wanted path here or nothing, `DEV` the device's id, and `far`.
+/// wanted path here or nothing, `DEV` the device's id, `FILES` the files
+/// folder ([`files::FILES_DIR`], also where `upload {path}` reads), and `far`.
 const FETCH: &str = r#"umask 077
 N=$(basename "$P"); [ "$N" = / ] && N=root
-W=${TO:-$HOME/files/$DEV/$N-$(date +%Y-%m-%d-%H%M%S)}
+W=${TO:-$HOME/$FILES/$DEV/$N-$(date +%Y-%m-%d-%H%M%S)}
 there() { echo "there is something at $1 on ARCADE already; give another arcade_path" >&2; exit 3; }
 [ ! -e "$W" ] && [ ! -L "$W" ] || there "$W"
 mkdir -p "$(dirname "$W")" || exit 5
@@ -118,10 +120,11 @@ fn script(ssh: &str, m: &Machine, path: &str, here: &str, to_arcade: bool) -> St
     };
     if to_arcade {
         format!(
-            "P={}\nTO={}\nDEV={}\nfar() {{ sudo -n {ssh} {}; }}\n{FETCH}",
+            "P={}\nTO={}\nDEV={}\nFILES={}\nfar() {{ sudo -n {ssh} {}; }}\n{FETCH}",
             quoted(path),
             quoted(here),
             quoted(&m.id),
+            quoted(files::FILES_DIR),
             quoted(&there(READ)),
         )
     } else {
@@ -159,6 +162,31 @@ where
         if !to_arcade && here.is_empty() {
             return bad("to the device: arcade_path names the file on ARCADE");
         }
+        // FT-790: store what landed as a blob, and say how to attach it
+        let attach = get("attach").map(str::trim);
+        let keep = args["store_blob"] == true || attach.is_some();
+        let named = get("filename");
+        if keep {
+            if !to_arcade {
+                return bad("store_blob and attach are for copies to ARCADE (to: arcade)");
+            }
+            if self.uploads.is_none() {
+                return error(
+                    "not_supported",
+                    "this server has no blob store, so store_blob cannot keep the copy",
+                    json!({}),
+                    &[],
+                );
+            }
+            if attach.is_some_and(|a| a.len() > 40 || a.contains(char::is_whitespace)) {
+                return bad("attach is one item id, like FT-12");
+            }
+            if let Some(n) = named
+                && let Err(e) = flynnos_links::filename_ok(n)
+            {
+                return bad(&format!("filename {n:?} is not one plain name: {e}"));
+            }
+        }
         if [path, here]
             .iter()
             .any(|p| !p.is_empty() && (!p.starts_with('/') || p.chars().any(char::is_control)))
@@ -172,12 +200,7 @@ where
         if let Some(r) = self.not_a_shell(&m) {
             return r;
         }
-        let home = self.store.read(|v, _| {
-            ready_machines(v)
-                .into_iter()
-                .find(|m| m.addresses.iter().any(|a| a == "localhost"))
-        });
-        let Some(home) = home else {
+        let Some(home) = self.arcade_home() else {
             return error(
                 "illegal_state",
                 "ARCADE itself is not on the device list (a ready device with the address localhost), and copies run there",
@@ -187,6 +210,12 @@ where
         };
         if home.id == m.id {
             return bad("that is ARCADE itself: copy there with device run and cp");
+        }
+        let root = files::root_shown(&home.login);
+        if keep && !here.is_empty() && !here.starts_with(&format!("{root}/")) {
+            return bad(&format!(
+                "store_blob reads only from ARCADE's files folder {root}: leave arcade_path out, or put it under that folder"
+            ));
         }
         let reach = self.reach.as_ref().expect("checked by the door");
         let ssh = match reach.line(&m, self.tron.reader().now_ms()) {
@@ -223,8 +252,120 @@ where
                 json!({"device": m.id}),
                 &[],
             ),
-            Ok((no, Ok(j))) => read_ok(job_json(&home.id, no, &j)),
+            Ok((no, Ok(j))) => {
+                let mut out = job_json(&home.id, no, &j);
+                if keep {
+                    let want = Keep {
+                        attach,
+                        name: named,
+                        from: path,
+                    };
+                    self.keep_copy(&mut out, &j, no, &want, &actor, who);
+                }
+                read_ok(out)
+            }
             Ok((no, Err(f))) => self.trouble(&home, Some(no), &f),
+        }
+    }
+}
+
+/// What `store_blob` was asked for.
+struct Keep<'a> {
+    attach: Option<&'a str>,
+    /// The name to show; else the device file's own name.
+    name: Option<&'a str>,
+    /// The path on the device.
+    from: &'a str,
+}
+
+/// Where a finished copy landed on ARCADE, from its last line.
+fn landed(stdout: &str) -> Option<&str> {
+    stdout.lines().rev().find_map(|l| {
+        l.strip_prefix("copied and checked: ")?
+            .rsplit_once(" on ARCADE (")
+            .map(|(p, _)| p)
+    })
+}
+
+/// The name a kept copy is shown under: the one given, else the device
+/// file's name (a folder's with `.tar.gz`), else the name it landed under.
+fn shown_name(want: &Keep<'_>, at: &str) -> String {
+    if let Some(n) = want.name {
+        return n.to_owned();
+    }
+    let last = |p: &str| {
+        p.trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .to_owned()
+    };
+    let mut n = last(want.from);
+    if at.ends_with(".tar.gz") && !n.ends_with(".tar.gz") {
+        n.push_str(".tar.gz");
+    }
+    if flynnos_links::filename_ok(&n).is_ok() {
+        n
+    } else {
+        last(at)
+    }
+}
+
+impl<S: disc::Store> Core<S>
+where
+    S::Error: std::fmt::Debug,
+{
+    /// `store_blob`: once the copy is done, read what landed from ARCADE's
+    /// files folder and store it, recorded under the copy's job, and give
+    /// the exact `plan` call that attaches it (attach is a plan op).
+    fn keep_copy(
+        &self,
+        out: &mut Value,
+        j: &JobReport,
+        no: u64,
+        want: &Keep<'_>,
+        actor: &flynnos_items::model::Actor,
+        who: &Ident,
+    ) {
+        let at = (j.state == JobState::Done && j.exit == Some(0))
+            .then(|| landed(&j.stdout))
+            .flatten();
+        let Some(at) = at else {
+            out["store_blob"] = if j.state == JobState::Running {
+                json!({"stored": false, "hint": "the copy is still running, so nothing is stored yet: when device check says it is done, send upload {\"files\":[{\"path\":\"<the path in its output>\"}]} to store it"})
+            } else {
+                json!({"stored": false, "hint": "the copy did not finish, so nothing was stored"})
+            };
+            return;
+        };
+        let name = shown_name(want, at);
+        let key = format!("device-copy-{}", job_id(no));
+        let row = self
+            .arcade_file(at, who, u64::MAX)
+            .and_then(|b| self.store_one(&self.principal(actor), b, &name, &key));
+        match row {
+            Ok(row) => {
+                let blob = row["blob"].clone();
+                out["store_blob"] = json!({"stored": true, "blob": row});
+                match want.attach {
+                    Some(id) => {
+                        out["next_call"] = json!({"tool": "plan", "arguments": {"ops": [
+                            {"op": "attach", "id": id, "blob": blob, "filename": name}]}});
+                        out["hint"] = json!(format!(
+                            "stored; attaching goes through plan then apply: send next_call, then apply its plan_id to put it on {id}"
+                        ));
+                    }
+                    None => {
+                        out["hint"] = json!(
+                            "stored; attach it with plan {\"ops\":[{\"op\":\"attach\",\"id\":\"FT-1\",\"blob\":\"<blob>\"}]}, then apply"
+                        );
+                    }
+                }
+            }
+            Err((code, m)) => {
+                out["store_blob"] = json!({"stored": false, "code": code, "message": m,
+                    "retry": {"tool": "upload", "arguments": {"files": [{"path": at, "filename": name}], "idempotency_key": key}}});
+            }
         }
     }
 }
