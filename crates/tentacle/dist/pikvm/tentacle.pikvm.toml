@@ -77,8 +77,12 @@ disk_warn_pct = 90.0
 temp_warn_c = 80.0
 
 [collectors.packages]
-# Off for now: `pacman -Qu` reads a sync database that only PiKVM's own
-# updater refreshes, so it would report a stale list as updates.
+# Off: the brief's PiKVM collector list leaves it out. When on, it uses
+# `checkupdates` (a throwaway sync database in /tmp, never the stale one on
+# the read-only root) or, without it, reports the sync database's age
+# instead of a count. Before turning it on, note that pacman itself peaks
+# near 45 MB, above the drop-in's MemoryMax=48M once the Tentacle's own
+# memory is counted.
 enabled = false
 
 [collectors.network]
