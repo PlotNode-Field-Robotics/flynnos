@@ -136,8 +136,11 @@ fn patterns() -> &'static Patterns {
         let r = |s: &str| Regex::new(s).expect("scrubber pattern compiles");
         // A value after a secret key: a double-quoted string (escapes
         // allowed), a single-quoted string, a bare word, or an opening
-        // quote that is never closed.
-        let value = r#"("(?:[^"\\\n]|\\.){0,1024}"|'[^'\n]{0,1024}'|[^\s"'&,;}]+|["'][^\s"']+)"#;
+        // quote that is never closed. Bare values are capped at
+        // `BARE_VALUE_CAP` bytes so a rejected pair is cheap to rescan; a
+        // secret value that hits the cap is redacted to its real end in
+        // code (`value_end`).
+        let value = r#"("(?:[^"\\\n]|\\.){0,1024}"|'[^'\n]{0,1024}'|[^\s"'&,;}]{1,256}|["'][^\s"']{1,256})"#;
         Patterns {
             // CSI, OSC (ended by BEL or ST) and two-byte escapes.
             ansi: r(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[@-_]?"),
@@ -159,12 +162,15 @@ fn patterns() -> &'static Patterns {
             auth_header: r(r"(?i)\b(bearer|basic)(\s+)[A-Za-z0-9._~+/=\-]{8,}"),
             // Any `name = value` / `name: value`; the name is judged in code
             // (`secret_name`), so camelCase and run-together names count.
+            // No `\b` in front: a name may start with `_` or a digit
+            // (`_auth=`, `2fa_token=`), and a name longer than the limit
+            // is still judged on its last 128 characters.
             key_value: r(&format!(
-                r#"(?i)\b([a-z][a-z0-9_.\-]{{0,63}})(["']?[ \t]*[:=][ \t]*){value}"#
+                r#"(?i)([a-z0-9_][a-z0-9_.\-]{{0,127}})(["']?[ \t]*[:=][ \t]*){value}"#
             )),
             // `--password x`, `-token x`: a flag, spaces, then a value that
             // is not itself a flag.
-            flag_value: r(r#"(?i)(?:^|[\s(\[{,;])(--?)([a-z][a-z0-9_.\-]{0,63})([ \t]+)("(?:[^"\\\n]|\\.){0,1024}"|'[^'\n]{0,1024}'|[^\s"'\-][^\s"']*)"#),
+            flag_value: r(r#"(?i)(?:^|[\s(\[{,;])(--?)([a-z0-9_][a-z0-9_.\-]{0,127})([ \t]+)("(?:[^"\\\n]|\\.){0,1024}"|'[^'\n]{0,1024}'|[^\s"'\-][^\s"']*)"#),
             // Our own placeholders, so a second pass leaves them alone.
             placeholder: r(
                 r"\A<(?:secret|private-key|cred|jwt|github-token|aws-key|slack-token|api-key|email|user|mac|ip[46]:(?:\d+|many))>\z",
@@ -213,6 +219,9 @@ pub struct Scrubber {
 enum Scan {
     /// Replace the whole match with this text.
     Replace(String),
+    /// Replace from the match start up to this byte offset (at or past the
+    /// match end) with this text.
+    ReplaceTo(String, usize),
     /// Keep the text and search again from this byte offset (always past
     /// the match start).
     Resume(usize),
@@ -220,8 +229,10 @@ enum Scan {
 
 /// Run `re` over `s` from left to right, letting `f` replace a match or
 /// skip ahead. Unlike `Regex::replace_all`, a rejected match does not hide
-/// a real one that starts inside it. Linear in practice: every resume
-/// moves forward and the patterns used here have short matches.
+/// a real one that starts inside it. Every resume moves forward, and every
+/// pattern scanned this way has a bounded match length (key names up to
+/// 128 bytes, values up to 1024, addresses and tokens short or judged
+/// whole), so the work is at most the input length times that bound.
 fn scan<F>(re: &Regex, s: &str, mut f: F) -> String
 where
     F: FnMut(&Captures) -> Scan,
@@ -245,6 +256,20 @@ where
                     m.end()
                 } else {
                     next_char(s, m.end())
+                };
+            }
+            Scan::ReplaceTo(with, end) => {
+                let mut end = end.clamp(m.end(), s.len());
+                while !s.is_char_boundary(end) {
+                    end += 1;
+                }
+                out.push_str(&s[copied..m.start()]);
+                out.push_str(&with);
+                copied = end;
+                pos = if end > m.start() {
+                    end
+                } else {
+                    next_char(s, end)
                 };
             }
             Scan::Resume(at) => {
@@ -421,21 +446,32 @@ impl Scrubber {
         // 6. secret key = value pairs (keep the key), then `--flag value`.
         let mut n = 0u32;
         s = scan(&p.key_value, &s, |c| {
-            let (Some(key), Some(sep), Some(val)) = (c.get(1), c.get(2), c.get(3)) else {
+            let (Some(m), Some(key), Some(sep), Some(val)) =
+                (c.get(0), c.get(1), c.get(2), c.get(3))
+            else {
                 return Scan::Resume(c.get(0).map_or(0, |m| m.end()));
             };
             if !secret_name(key.as_str()) || is_placeholder(unquote(val.as_str())) {
-                // Not a secret: look again from the value, which may itself
-                // start a `key=value` pair (`msg: password=...`).
-                return Scan::Resume(val.start());
+                // Not a secret. The value may itself start a pair
+                // (`msg: password=...`), so look again from it when it
+                // holds a separator; otherwise skip past it.
+                let v = val.as_str();
+                return Scan::Resume(if v.contains(['=', ':']) {
+                    val.start()
+                } else {
+                    m.end()
+                });
             }
             n += 1;
-            Scan::Replace(format!(
-                "{}{}{}",
-                key.as_str(),
-                sep.as_str(),
-                redact_value(val.as_str())
-            ))
+            Scan::ReplaceTo(
+                format!(
+                    "{}{}{}",
+                    key.as_str(),
+                    sep.as_str(),
+                    redact_value(val.as_str())
+                ),
+                value_end(&s, val.end(), val.as_str()),
+            )
         });
         s = scan(&p.flag_value, &s, |c| {
             let (Some(m), Some(dash), Some(name), Some(gap), Some(val)) =
@@ -447,14 +483,17 @@ impl Scrubber {
                 return Scan::Resume(dash.start().max(m.start() + 1));
             }
             n += 1;
-            Scan::Replace(format!(
-                "{}{}{}{}{}",
-                &s[m.start()..dash.start()],
-                dash.as_str(),
-                name.as_str(),
-                gap.as_str(),
-                redact_value(val.as_str())
-            ))
+            Scan::ReplaceTo(
+                format!(
+                    "{}{}{}{}{}",
+                    &s[m.start()..dash.start()],
+                    dash.as_str(),
+                    name.as_str(),
+                    gap.as_str(),
+                    redact_value(val.as_str())
+                ),
+                value_end(&s, val.end(), val.as_str()),
+            )
         });
         red.add("key_value", n);
 
@@ -597,6 +636,21 @@ fn is_placeholder(s: &str) -> bool {
     patterns().placeholder.is_match(s)
 }
 
+/// Where a redacted value really ends. A bare value that filled the
+/// pattern's cap runs on to the next delimiter, so a long secret is
+/// redacted whole rather than cut at the cap.
+fn value_end(s: &str, end: usize, val: &str) -> usize {
+    let quoted = val.starts_with(['"', '\'']) && val.len() >= 2 && val.ends_with(&val[..1]);
+    if quoted || val.len() < 256 {
+        return end;
+    }
+    let rest = &s[end.min(s.len())..];
+    let extra = rest
+        .find(|c: char| c.is_whitespace() || "\"'&,;}".contains(c))
+        .unwrap_or(rest.len());
+    end + extra
+}
+
 /// A value without its surrounding quotes.
 fn unquote(v: &str) -> &str {
     let b = v.as_bytes();
@@ -717,8 +771,9 @@ fn secret_name(name: &str) -> bool {
 
 /// Does a candidate look like an IPv6 address rather than code (`d::f`,
 /// `std::fmt`)? It needs two or more groups with hex digits, and when it
-/// has only two, one of them must hold a decimal digit (`fe80::1` yes,
-/// `dead::beef` no). An embedded dotted quad counts as two groups.
+/// has only one or two, one of them must hold a decimal digit (`fe80::1`
+/// and `2001::` yes, `dead::beef` and `::D` no). An embedded dotted quad
+/// counts as two groups.
 fn plausible_ipv6(s: &str) -> bool {
     let mut groups = 0;
     let mut digit = false;
@@ -731,7 +786,9 @@ fn plausible_ipv6(s: &str) -> bool {
             digit |= g.bytes().any(|b| b.is_ascii_digit());
         }
     }
-    groups >= 3 || (groups == 2 && digit)
+    // One group next to `::` (`2001::`, `fd12::`, `::2`) is an address
+    // when it holds a decimal digit; `::D` and `d::f` are not.
+    groups >= 3 || (groups == 2 && digit) || (groups == 1 && digit && s.contains("::"))
 }
 
 /// Parse a dotted quad, allowing leading zeros (`010.000.002.001`), which
@@ -817,7 +874,9 @@ fn dashed_name(tok: &str) -> bool {
         return false;
     }
     let mut lens: Vec<usize> = tok.split(['-', '_']).map(str::len).collect();
-    if lens.len() < 3 {
+    // A part of 20 or more characters is a token, not a name part
+    // (`dop_v1_<64 hex>`).
+    if lens.len() < 3 || lens.iter().any(|l| *l >= 20) {
         return false;
     }
     lens.sort_unstable();
@@ -931,6 +990,15 @@ pub fn looks_secret(tok: &str) -> bool {
             return true;
         }
         return core.len() >= 20 && entropy(core) >= 3.0;
+    }
+    // A long part between dashes or underscores that is a secret on its
+    // own makes the whole token one (`dop_v1_<64 hex>`).
+    if core.contains(['-', '_'])
+        && core
+            .split(['-', '_'])
+            .any(|part| part.len() >= 20 && part.len() < core.len() && looks_secret(part))
+    {
+        return true;
     }
     if wordiness(core) >= 0.3 || dashed_name(core) {
         return false;

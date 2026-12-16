@@ -52,9 +52,14 @@ pub struct PlanContext {
 /// Schema version of [`PlannerState`].
 pub const PLANNER_STATE_V: u32 = 1;
 
-/// Most keys the planner remembers. Past this, the key with the oldest
-/// `last_ms` is forgotten first, so a flood of distinct keys from hostile
-/// log text cannot grow the state without bound.
+/// Most keys the planner remembers, so a flood of distinct keys from
+/// hostile log text cannot grow the state without bound. When it is full,
+/// only an idle key is forgotten (oldest first): one that is not escalated
+/// and whose whole retry budget has run out of time (no plan for at least
+/// `(max_tries + 1)` cooldowns, and at least a day). Live keys are never
+/// dropped; if none is idle, a new key is refused with
+/// [`SuppressReason::StateFull`] instead, so a flood cannot reset a real
+/// key's cooldown or try count.
 pub const MAX_TRACKS: usize = 10_000;
 
 /// Cooldown and try counts for one key.
@@ -94,6 +99,10 @@ pub enum SuppressReason {
     },
     /// Already escalated; waiting for it to be resolved.
     Escalated,
+    /// The planner already remembers [`MAX_TRACKS`] keys and none is idle,
+    /// so this new key was refused rather than forgetting a live one.
+    /// Treat it as a warning: something is flooding distinct keys.
+    StateFull,
 }
 
 /// A matching playbook that made no plan.
@@ -214,13 +223,18 @@ impl Planner {
                     continue;
                 }
             }
+            if track.is_none() && !make_room(&mut self.state.tracks, &self.playbooks, ctx.now_ms) {
+                out.suppressed.push(Suppressed {
+                    playbook: pb.id.clone(),
+                    key,
+                    reason: SuppressReason::StateFull,
+                });
+                continue;
+            }
             let tries = track.map_or(0, |t| t.tries);
             let escalated = tries >= pb.max_tries;
             let next = tries.saturating_add(1);
             let plan = build_plan(pb, &self.flows, event, ctx, &key, next, escalated);
-            if track.is_none() {
-                make_room(&mut self.state.tracks);
-            }
             self.state.tracks.insert(
                 tk,
                 Track {
@@ -234,20 +248,44 @@ impl Planner {
     }
 }
 
-/// Evict the oldest tracks until one more fits under [`MAX_TRACKS`].
-fn make_room(tracks: &mut BTreeMap<String, Track>) {
+/// Make room for one more track by forgetting idle ones, oldest first.
+/// Returns false when the state is full and nothing is idle.
+fn make_room(tracks: &mut BTreeMap<String, Track>, playbooks: &[Playbook], now_ms: i64) -> bool {
     while tracks.len() >= MAX_TRACKS {
         let oldest = tracks
             .iter()
+            .filter(|(k, t)| idle(k, t, playbooks, now_ms))
             .min_by(|a, b| a.1.last_ms.cmp(&b.1.last_ms).then(a.0.cmp(b.0)))
             .map(|(k, _)| k.clone());
         match oldest {
             Some(k) => {
                 tracks.remove(&k);
             }
-            None => break,
+            None => return false,
         }
     }
+    true
+}
+
+/// Can a track be forgotten without changing what the planner would do?
+/// Not when it is escalated, and not while any of its retry budget could
+/// still matter: it must have been quiet for `(max_tries + 1)` cooldowns,
+/// and at least a day. A track whose playbook is gone is always idle.
+fn idle(track_key: &str, t: &Track, playbooks: &[Playbook], now_ms: i64) -> bool {
+    const DAY_MS: i64 = 86_400_000;
+    let id = track_key.split('|').next().unwrap_or("");
+    let Some(pb) = playbooks.iter().find(|p| p.id == id) else {
+        return true;
+    };
+    if t.tries > pb.max_tries {
+        return false;
+    }
+    let quiet = pb
+        .cooldown
+        .ms()
+        .saturating_mul(i64::from(pb.max_tries).saturating_add(1))
+        .max(DAY_MS);
+    now_ms.saturating_sub(t.last_ms) >= quiet
 }
 
 fn track_key(playbook: &str, key: &str) -> String {

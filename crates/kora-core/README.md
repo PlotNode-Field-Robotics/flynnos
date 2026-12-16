@@ -56,12 +56,22 @@ through the whole pipeline to keep it that way.
   PRIVATE KEY-----` are redacted whole until the END line (or
   `scrub::MAX_PEM_LINES` lines). Do not share one scrubber across
   interleaved streams.
+- **Redacted key lines are not silence.** While a stream is inside a key
+  block every line becomes `<private-key>`, so detection that runs on
+  scrubbed text sees a blind window. Check `Scrubber::in_private_key()`
+  (or a line equal to `<private-key>`) and skip those lines in rarity,
+  silence and rate detectors; never count the window as a template going
+  quiet.
+- **Planner state can fill up.** A new key is refused with
+  `SuppressReason::StateFull` when `MAX_TRACKS` keys are live; surface it
+  as a warning (something is flooding distinct keys).
 - **Errors, not empty output.** `Order::signed_payload()` and
   `Drain::to_json()` return `Result`; on an error do not sign, verify or
   save.
 - **Bounded state.** The planner remembers at most `planner::MAX_TRACKS`
-  keys and the incident grouper at most `incident::MAX_OPEN` open
-  incidents; past that the oldest (by last time) goes first. Every time
+  keys (only idle keys are forgotten, never live cooldowns or try counts)
+  and the incident grouper at most `incident::MAX_OPEN` open incidents
+  (the oldest by last time goes first). Every time
   difference on an event's `time_ms` saturates, so hostile times cannot
   overflow.
 

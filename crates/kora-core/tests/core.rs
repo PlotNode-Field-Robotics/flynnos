@@ -388,6 +388,83 @@ fn scrub_key_value_shapes() {
 }
 
 #[test]
+fn scrub_key_names_starting_with_underscore_or_digit_or_very_long() {
+    let mut s = Scrubber::new();
+    let v = ["hun", "ter", "2"].concat();
+    for key in ["_password", "_auth", "__token", "2fa_token", "_authToken"] {
+        let t = s.clean(&format!("{key}={v}"));
+        assert_eq!(t, format!("{key}=<secret>"));
+    }
+    // .npmrc style.
+    let t = s.clean(&format!("//registry.example.org/:_authToken={v}"));
+    assert!(!t.contains(&v), "{t}");
+    // Names longer than any fixed limit still lose their value.
+    for len in [70usize, 100, 300] {
+        let key = format!("{}_password", "a".repeat(len));
+        let t = s.clean(&format!("{key}={v} end"));
+        assert!(!t.contains(&v), "{len}: {t}");
+        assert!(t.ends_with("=<secret> end"), "{len}: {t}");
+    }
+    let key = format!("{}_password", "a".repeat(91));
+    assert_eq!(key.len(), 100);
+    assert_eq!(s.clean(&format!("{key}={v}")), format!("{key}=<secret>"));
+}
+
+#[test]
+fn scrub_long_secret_value_goes_whole() {
+    let mut s = Scrubber::new();
+    let v = "Ab1".repeat(400);
+    let t = s.clean(&format!("password={v} tail"));
+    assert_eq!(t, "password=<secret> tail");
+    let t = s.clean(&format!("tool --token {v} tail"));
+    assert_eq!(t, "tool --token <secret> tail");
+}
+
+#[test]
+fn scrub_repeated_pairs_stay_fast() {
+    // `a=a=a=...` and `a:a:a:...` once made the key/value scan quadratic.
+    let mut s = Scrubber::new();
+    for unit in ["a=", "a:", "ab=c:", "x=y "] {
+        let line = unit.repeat(16 * 1024 / unit.len());
+        let start = std::time::Instant::now();
+        let out = s.scrub(&line);
+        let took = start.elapsed();
+        assert_eq!(out.truncated_bytes, 0);
+        // Generous: an unoptimised build on a slow CI runner. Quadratic
+        // work took far longer.
+        assert!(took.as_secs() < 5, "{unit:?} took {took:?}");
+    }
+}
+
+#[test]
+fn scrub_single_group_ipv6() {
+    let mut s = Scrubber::new();
+    for (line, gone) in [
+        ("route 2001:: via eth0", "2001::"),
+        ("prefix fd12:: assigned", "fd12::"),
+        ("bound to ::2 now", "::2"),
+    ] {
+        let t = s.clean(line);
+        assert!(!t.contains(gone), "{line} -> {t}");
+        assert!(t.contains("<ip6:"), "{line} -> {t}");
+    }
+    assert_eq!(s.clean("call ::D and d::f"), "call ::D and d::f");
+    assert_eq!(s.clean("loopback ::1"), "loopback ::1");
+}
+
+#[test]
+fn scrub_prefixed_lower_case_tokens() {
+    let mut s = Scrubber::new();
+    let hex = ["0f3a9c7e21b4d58a6c13f0e9b2c47d18"; 2].concat();
+    let tok = format!("{}_v1_{hex}", ["d", "op"].concat());
+    let t = s.clean(&format!("using {tok} now"));
+    assert_eq!(t, "using <secret> now");
+    // Short dashed names stay.
+    let name = "nginx-deployment-66b6c48dd5-4jq2n";
+    assert_eq!(s.clean(name), name);
+}
+
+#[test]
 fn scrub_private_key_line_by_line() {
     let mut s = Scrubber::new();
     let block = fake_key_block();

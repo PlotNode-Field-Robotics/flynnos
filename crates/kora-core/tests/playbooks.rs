@@ -642,34 +642,64 @@ fn planner_state_round_trips() {
 }
 
 #[test]
-fn planner_tracks_are_capped_oldest_first() {
-    let mut state = PlannerState::default();
-    for i in 0..MAX_TRACKS {
-        state.tracks.insert(
-            format!("container_died|old-{i:05}"),
-            Track {
-                last_ms: T0 + i as i64,
-                tries: 1,
-            },
-        );
-    }
-    let mut p = planner();
-    p.set_state(state).expect("state");
+fn planner_tracks_are_capped_without_dropping_live_state() {
+    const DAY: i64 = 86_400_000;
+    let full = |tries: u32| {
+        let mut state = PlannerState::default();
+        for i in 0..MAX_TRACKS {
+            state.tracks.insert(
+                format!("container_died|old-{i:05}"),
+                Track {
+                    last_ms: T0 + i as i64,
+                    tries,
+                },
+            );
+        }
+        state
+    };
     let e = ev(Source::Docker, "container die exitCode=137").with_container("radarr");
-    let out = p.plan(&e, &ctx_at(T0 + 10_000_000, &[]));
-    assert!(!out.plans.is_empty());
+
+    // Every remembered key is live: the new key is refused, nothing is lost.
+    let mut p = planner();
+    p.set_state(full(1)).expect("state");
+    let out = p.plan(&e, &ctx_at(T0 + 3_600_000, &[]));
+    assert!(out.plans.iter().all(|w| w.playbook != "container_died"));
+    assert!(
+        out.suppressed
+            .iter()
+            .any(|x| x.playbook == "container_died" && x.reason == SuppressReason::StateFull),
+        "{:?}",
+        out.suppressed
+    );
+    assert_eq!(p.state().tracks.len(), MAX_TRACKS);
+    assert!(p.state().tracks.contains_key("container_died|old-00000"));
+
+    // Long quiet keys are idle: the oldest goes first and the new key is planned.
+    let mut p = planner();
+    p.set_state(full(1)).expect("state");
+    let out = p.plan(&e, &ctx_at(T0 + 60 * DAY, &[]));
+    assert!(out.plans.iter().any(|w| w.playbook == "container_died"));
     let tracks = &p.state().tracks;
     assert!(tracks.len() <= MAX_TRACKS, "{}", tracks.len());
-    assert!(
-        !tracks.contains_key("container_died|old-00000"),
-        "the oldest track went first"
-    );
+    assert!(!tracks.contains_key("container_died|old-00000"));
     assert!(tracks.contains_key(&format!("container_died|old-{:05}", MAX_TRACKS - 1)));
+
+    // Escalated keys are never forgotten, however old.
+    let mut p = planner();
+    p.set_state(full(u32::MAX)).expect("state");
+    let out = p.plan(&e, &ctx_at(T0 + 3650 * DAY, &[]));
+    assert!(
+        out.suppressed
+            .iter()
+            .any(|x| x.reason == SuppressReason::StateFull)
+    );
+    assert!(p.state().tracks.contains_key("container_died|old-00000"));
+
     // A hostile far-past or far-future time does not overflow.
-    let out = p.plan(&e, &ctx_at(i64::MIN, &[]));
-    let _ = out;
-    let out = p.plan(&e, &ctx_at(i64::MAX, &[]));
-    let _ = out;
+    let mut p = planner();
+    p.set_state(full(1)).expect("state");
+    let _ = p.plan(&e, &ctx_at(i64::MIN, &[]));
+    let _ = p.plan(&e, &ctx_at(i64::MAX, &[]));
 }
 
 #[test]
