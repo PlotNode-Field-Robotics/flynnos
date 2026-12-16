@@ -15,7 +15,9 @@
 //! get wrong on either side. Signing and checking signatures need a crypto
 //! library and live in the Tentacle and in Kora; this module holds the type,
 //! the caps and the shape check, which are pure logic. Every item must name
-//! the batch's device; anything wrong refuses the whole batch.
+//! the batch's device (or, for a watcher's events only, a subject of its
+//! active grant, [`Batch::check_with`]); anything wrong refuses the whole
+//! batch.
 
 use serde::{Deserialize, Serialize};
 
@@ -88,6 +90,16 @@ impl Batch {
     /// the batch's device, and `sent_ms` near `now_ms`. The message never
     /// echoes item content.
     pub fn check(&self, now_ms: i64) -> Result<(), String> {
+        self.check_with::<&str>(now_ms, &[])
+    }
+
+    /// [`Batch::check`] for a watcher (FT-821 W2): an event may also be
+    /// about one of `subjects`, the subjects of the watcher's active grant
+    /// ([`crate::grant`]). Heartbeats and would-haves must still be about
+    /// the batch's own device: a watched device has no heartbeat and no act
+    /// path. An item about anything else refuses the whole batch with the
+    /// same message as before.
+    pub fn check_with<S: AsRef<str>>(&self, now_ms: i64, subjects: &[S]) -> Result<(), String> {
         if self.v != BATCH_V {
             return Err(format!("unknown batch version {}", self.v));
         }
@@ -109,7 +121,7 @@ impl Batch {
         for (i, e) in self.events.iter().enumerate() {
             e.check()
                 .map_err(|err| format!("event {i}: {}", err.message))?;
-            if e.device != self.device {
+            if e.device != self.device && !subjects.iter().any(|s| s.as_ref() == e.device) {
                 return Err(format!("event {i} is about another device"));
             }
         }
