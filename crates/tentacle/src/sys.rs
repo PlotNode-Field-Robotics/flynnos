@@ -153,3 +153,10 @@ impl Uevents {
         Ok(Some(usize::try_from(n).unwrap_or(0)))
     }
 }
+
+/// The effective user id of this process (who owns the files it makes).
+#[cfg(unix)]
+pub fn euid() -> u32 {
+    // SAFETY: geteuid(2) takes no arguments and always succeeds.
+    unsafe { libc::geteuid() }
+}

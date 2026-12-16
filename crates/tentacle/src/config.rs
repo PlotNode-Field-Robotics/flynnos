@@ -348,6 +348,12 @@ pub struct Config {
     /// Where state lives (key, spool, cursors, learned templates).
     #[serde(default = "Config::state_default")]
     pub state_dir: PathBuf,
+    /// A fixed device key file, written once at install (`tentacle keygen
+    /// --out PATH`), for a device whose root is read-only (the PiKVM).
+    /// When set the Tentacle only reads it and never makes a key on its
+    /// own; unset, the key is `<state_dir>/device.key`, made on first use.
+    #[serde(default)]
+    pub key_file: Option<PathBuf>,
     /// Where the local warn-mode log goes.
     #[serde(default = "Config::log_default")]
     pub log_dir: PathBuf,
@@ -411,6 +417,7 @@ impl Config {
             roles: BTreeSet::new(),
             dependency_map: None,
             state_dir: Config::state_default(),
+            key_file: None,
             log_dir: Config::log_default(),
             proc_root: Config::proc_default(),
             sys_root: Config::sys_default(),
@@ -452,6 +459,9 @@ impl Config {
         }
         if self.spool.max_bytes < 64 * 1024 {
             return Err("config: spool.max_bytes must be at least 65536".into());
+        }
+        if self.key_file.as_ref().is_some_and(|p| !p.is_absolute()) {
+            return Err("config: key_file must be an absolute path".into());
         }
         if !self.act_socket.starts_with('/') {
             return Err("config: act_socket must be an absolute path".into());

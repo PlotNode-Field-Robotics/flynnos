@@ -4,6 +4,32 @@ Kora's probe on each Linux device (FT-792). What it collects and how it runs is
 in the crate table of the top-level `README.md`; the units and the example
 config are in `dist/`.
 
+## The device key
+
+The Tentacle signs every batch with an ed25519 key that speaks for this one
+device. Kora lists a new key as waiting until the owner accepts it by its
+fingerprint.
+
+- By default the key is `<state_dir>/device.key` (PKCS#8, mode 0600), made on
+  first use. `tentacle pubkey` prints the public key and its fingerprint.
+- A device whose root is read-only (the PiKVM) writes the key once at install
+  instead, inside its read-write window:
+
+  ```sh
+  tentacle keygen --out /etc/tentacle/device.key
+  ```
+
+  It writes a new key with mode 0600, refuses to replace a file that is already
+  there, and prints the public key and the 16-hex fingerprint (the same one
+  `tentacle pubkey` prints). Make the `tentacle` user its owner
+  (`chown tentacle:tentacle`), keep it 0600 or 0400, then set
+  `key_file = "/etc/tentacle/device.key"` in the config.
+- With `key_file` set the Tentacle only reads that file and never makes a key on
+  its own. It refuses to start, with a clear error, if the file is missing, is
+  a link or not a regular file, is not owned by the Tentacle's user or root, or
+  has any mode other than 0600 or 0400. A re-flashed device therefore stops
+  instead of quietly sending a new key that would sit waiting.
+
 ## Releases
 
 Devices install the Tentacle only from a GitHub release, by exact version and
