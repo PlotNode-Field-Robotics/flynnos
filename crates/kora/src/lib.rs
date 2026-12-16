@@ -415,8 +415,12 @@ impl Kora {
         let mut hb = saved.hb;
         // after a restart every device gets a fresh window before it can
         // read as silent: ARCADE being away is not the device's fault
-        for h in hb.values_mut() {
-            h.last_ms = h.last_ms.max(now_ms);
+        // (a sleepy device keeps its real last-seen time: its days-long
+        // clock is not reset by a restart of ARCADE)
+        for (d, h) in hb.iter_mut() {
+            if !cfg.sleepy_devices.contains(d) {
+                h.last_ms = h.last_ms.max(now_ms);
+            }
         }
         let lab_results = lab::load_results(&dir.join(LAB));
         // a device rate-limited just before the restart starts limited for
@@ -848,8 +852,15 @@ impl Kora {
             let job = self.ticket_job(g, &rec, n_inc, n_ev);
             g.outbox.insert(rec.fingerprint.clone(), job);
         }
+        // a sleepy device's silence never reaches the phone (its incident
+        // is high, not urgent)
         let urgent = rec.urgency == Urgency::Urgent
-            || matches!(rec.kind, IncidentKind::Silence | IncidentKind::Cross);
+            || rec.kind == IncidentKind::Cross
+            || (rec.kind == IncidentKind::Silence
+                && !rec
+                    .devices
+                    .iter()
+                    .all(|d| self.cfg.sleepy_devices.contains(d)));
         if self.cfg.alerts && urgent && rec.is_open() {
             let cooldown = i64::from(self.cfg.alert_cooldown_min).saturating_mul(60_000);
             let due = g
@@ -985,16 +996,23 @@ impl Kora {
                     collectors_failing: Vec::new(),
                     silent: false,
                 });
-                let overdue = kora_core::detect::heartbeat_overdue(
-                    h.last_ms,
-                    h.interval_ms,
-                    self.cfg.heartbeat_misses,
-                    now_ms,
-                );
+                // a sleepy device (a laptop) is silent only after days;
+                // until then it is asleep and shows when it was last seen
+                let sleepy = self.cfg.sleepy_devices.contains(&dev);
+                let overdue = if sleepy {
+                    now_ms.saturating_sub(h.last_ms) > config::SLEEPY_TICKET_DAYS * store::DAY_MS
+                } else {
+                    kora_core::detect::heartbeat_overdue(
+                        h.last_ms,
+                        h.interval_ms,
+                        self.cfg.heartbeat_misses,
+                        now_ms,
+                    )
+                };
                 if overdue && !h.silent {
                     h.silent = true;
                     let (last, interval) = (h.last_ms, h.interval_ms);
-                    if let Some(id) = g.real.open_silence(&dev, now_ms, last, interval) {
+                    if let Some(id) = g.real.open_silence(&dev, now_ms, last, interval, sleepy) {
                         self.log(Level::Warn, &format!("kora: {dev} went silent ({id})"));
                         self.consider(&mut g, &id, now_ms);
                     }

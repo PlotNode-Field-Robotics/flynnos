@@ -8,6 +8,7 @@
 //! raw_mb_per_day = 256             # raw event bytes stored per day
 //! tickets_per_hour = 10            # new tickets per hour, then one rollup
 //! heartbeat_misses = 3
+//! sleepy_devices = ["DV-7"]        # laptops: "last seen", a ticket after 7 days, never the phone
 //! alert_cooldown_min = 120
 //! lab_repo = "owner/kora-proving-ground"
 //! lab_token_file = "/etc/flynnos/secrets/kora-lab-token"
@@ -41,6 +42,10 @@ pub const KEYS: &[(&str, &str)] = &[
     (
         "kora.heartbeat_misses",
         "integer 1 to 20, default 3; heartbeats a Tentacle may miss before Kora opens a silence incident and alerts",
+    ),
+    (
+        "kora.sleepy_devices",
+        "list of device ids, default empty; devices that sleep or leave home, such as laptops: their silence shows as asleep with when they were last seen, opens a ticket only after 7 days and never alerts the phone",
     ),
     (
         "kora.batches_per_min",
@@ -96,6 +101,13 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
 ];
 
+/// Days a sleepy device may stay silent before Kora opens an incident (a
+/// ticket, never a phone alert).
+pub const SLEEPY_TICKET_DAYS: i64 = 7;
+
+/// The most devices `sleepy_devices` takes.
+pub const MAX_SLEEPY: usize = 64;
+
 /// A config value Kora refuses.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfigError {
@@ -121,6 +133,8 @@ pub struct KoraConfig {
     pub listen: SocketAddr,
     pub retention_days: u32,
     pub heartbeat_misses: u32,
+    /// Devices whose silence is normal (laptops): see [`SLEEPY_TICKET_DAYS`].
+    pub sleepy_devices: Vec<String>,
     pub batches_per_min: u32,
     pub events_per_min: u32,
     pub incident_window_min: u32,
@@ -148,6 +162,7 @@ impl Default for KoraConfig {
             listen: DEFAULT_LISTEN.parse().expect("a valid address"),
             retention_days: 30,
             heartbeat_misses: 3,
+            sleepy_devices: Vec::new(),
             batches_per_min: 30,
             events_per_min: 5000,
             incident_window_min: 30,
@@ -266,6 +281,32 @@ pub fn parse(mut t: toml::Table) -> Result<KoraConfig, ConfigError> {
     int(&mut t, "raw_mb_per_day", 1, 65_536, &mut c.raw_mb_per_day)?;
     int(&mut t, "lab_every_min", 30, 10_080, &mut c.lab_every_min)?;
     int(&mut t, "lab_max_bundles", 1, 200, &mut c.lab_max_bundles)?;
+    match t.remove("sleepy_devices") {
+        None => {}
+        Some(toml::Value::Array(a)) if a.len() <= MAX_SLEEPY => {
+            for v in a {
+                match v {
+                    toml::Value::String(d) if kora_core::batch::valid_device(&d) => {
+                        if !c.sleepy_devices.contains(&d) {
+                            c.sleepy_devices.push(d);
+                        }
+                    }
+                    _ => {
+                        return Err(invalid(
+                            "sleepy_devices",
+                            "a list of device ids such as \"DV-7\"",
+                        ));
+                    }
+                }
+            }
+        }
+        Some(_) => {
+            return Err(invalid(
+                "sleepy_devices",
+                &format!("a list of at most {MAX_SLEEPY} device ids such as \"DV-7\""),
+            ));
+        }
+    }
     c.maps_dir = abs_path(&mut t, "maps_dir")?;
     c.lab_token_file = abs_path(&mut t, "lab_token_file")?;
     match t.remove("lab_repo") {
@@ -314,11 +355,18 @@ mod tests {
         assert!(p("tickets_per_hour = 0").is_err());
         assert!(p("raw_mb_per_day = 0").is_err());
         assert!(p("raw_mb_per_day = 65537").is_err());
+        assert!(c.sleepy_devices.is_empty());
+        let c = p("sleepy_devices = [\"DV-7\", \"DV-9\", \"DV-7\"]").unwrap();
+        assert_eq!(c.sleepy_devices, vec!["DV-7", "DV-9"]);
+        assert!(p("sleepy_devices = [\"DV-07\"]").is_err());
+        assert!(p("sleepy_devices = [\"laptop\"]").is_err());
+        assert!(p("sleepy_devices = \"DV-7\"").is_err());
+        assert!(p("sleepy_devices = [7]").is_err());
     }
 
     #[test]
     fn every_key_is_documented() {
-        let all = "enabled = true\nlisten = \"127.0.0.1:1\"\nretention_days = 2\nheartbeat_misses = 2\nbatches_per_min = 2\nevents_per_min = 20\nincident_window_min = 2\ncross_min_devices = 2\nalerts = true\nalert_cooldown_min = 2\ntickets = true\ntickets_per_hour = 5\nraw_mb_per_day = 10\nmaps_dir = \"/m\"\nlab_repo = \"a/b\"\nlab_token_file = \"/t\"\nlab_every_min = 30\nlab_max_bundles = 2\n";
+        let all = "enabled = true\nlisten = \"127.0.0.1:1\"\nretention_days = 2\nheartbeat_misses = 2\nsleepy_devices = [\"DV-7\"]\nbatches_per_min = 2\nevents_per_min = 20\nincident_window_min = 2\ncross_min_devices = 2\nalerts = true\nalert_cooldown_min = 2\ntickets = true\ntickets_per_hour = 5\nraw_mb_per_day = 10\nmaps_dir = \"/m\"\nlab_repo = \"a/b\"\nlab_token_file = \"/t\"\nlab_every_min = 30\nlab_max_bundles = 2\n";
         p(all).unwrap();
         let table: toml::Table = all.parse().unwrap();
         for k in table.keys() {
