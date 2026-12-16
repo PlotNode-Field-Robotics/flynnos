@@ -1,4 +1,5 @@
-//! The Tentacle (FT-792, epic FT-771): Kora's probe on each Linux device.
+//! The Tentacle (FT-792, epic FT-771): Kora's probe on each Linux device
+//! and Mac.
 //!
 //! It runs as its own unprivileged user and only reads and thinks:
 //!
@@ -19,8 +20,10 @@
 //! root helper `tentacle-act` only when the config says `act = "enabled"`
 //! and the order's playbook is `enforce` on this device; both are off.
 //!
-//! Linux only: other systems build (so the workspace builds everywhere)
-//! but the binary refuses to run there.
+//! Linux and macOS (FT-821 M2): other systems build (so the workspace
+//! builds everywhere) but the binary refuses to run there. On a Mac the
+//! config says `platform = "macos"`, which turns every Linux collector
+//! off ([`config::Platform::Macos`]) and refuses `act = "enabled"`.
 
 #![deny(unsafe_code)]
 
@@ -40,4 +43,4 @@ pub mod util;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Is this a system the Tentacle supports?
-pub const SUPPORTED_OS: bool = cfg!(target_os = "linux");
+pub const SUPPORTED_OS: bool = cfg!(any(target_os = "linux", target_os = "macos"));

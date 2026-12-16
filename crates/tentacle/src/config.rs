@@ -58,6 +58,13 @@ pub enum Platform {
     /// replaces it) and Docker. The journal is read from the host journal
     /// mounted into the app (`collectors.journal.directory`).
     HaApp,
+    /// A Mac (FT-821 M2). Every Linux collector is off whatever the config
+    /// says: they read /proc, /sys, the journal, udev, systemd, apt or
+    /// pacman, none of which a Mac has. The app checks stay as configured
+    /// (they are plain HTTP). The Mac collectors come in their own items
+    /// (M3 to M5). `act = "enabled"` is refused here: macOS has no
+    /// `tentacle-act`.
+    Macos,
 }
 
 impl Platform {
@@ -66,6 +73,47 @@ impl Platform {
         match self {
             Platform::Linux => &[],
             Platform::HaApp => &["kmsg", "udev", "systemd", "smart", "packages", "docker"],
+            Platform::Macos => &[
+                "kmsg",
+                "journal",
+                "udev",
+                "systemd",
+                "smart",
+                "metrics",
+                "packages",
+                "pi",
+                "network",
+                "docker",
+                "supervisor",
+            ],
+        }
+    }
+
+    /// The platform of the system this binary was built for: `macos` on
+    /// a Mac, otherwise `linux`. Used when there is no config (`--out`).
+    pub fn native() -> Platform {
+        if cfg!(target_os = "macos") {
+            Platform::Macos
+        } else {
+            Platform::Linux
+        }
+    }
+
+    /// Can this platform run on `os` (`std::env::consts::OS`)? `linux` and
+    /// `ha_app` need Linux; `macos` needs macOS.
+    pub fn runs_on(self, os: &str) -> bool {
+        match self {
+            Platform::Linux | Platform::HaApp => os == "linux",
+            Platform::Macos => os == "macos",
+        }
+    }
+
+    /// The name used in the config.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Platform::Linux => "linux",
+            Platform::HaApp => "ha_app",
+            Platform::Macos => "macos",
         }
     }
 }
@@ -388,8 +436,9 @@ pub struct Collectors {
 pub struct Config {
     /// The FlynnOS device id (`DV-13`).
     pub device: String,
-    /// Where it runs: `linux` (the default) or `ha_app` (inside a Home
-    /// Assistant app; see [`Platform::HaApp`]).
+    /// Where it runs: `linux` (the default), `ha_app` (inside a Home
+    /// Assistant app; see [`Platform::HaApp`]) or `macos` (a Mac; see
+    /// [`Platform::Macos`]).
     #[serde(default)]
     pub platform: Platform,
     /// `observe` or `warn` (the default).
@@ -508,6 +557,11 @@ impl Config {
                 "smart" => c.smart.enabled = false,
                 "packages" => c.packages.enabled = false,
                 "docker" => c.docker.enabled = false,
+                "journal" => c.journal.enabled = false,
+                "metrics" => c.metrics.enabled = false,
+                "pi" => c.pi.enabled = false,
+                "network" => c.network.enabled = false,
+                "supervisor" => c.supervisor.enabled = false,
                 _ => {}
             }
         }
@@ -541,6 +595,13 @@ impl Config {
         }
         if !self.act_socket.starts_with('/') {
             return Err("config: act_socket must be an absolute path".into());
+        }
+        // No tentacle-act exists on macOS (FT-821): refused for a macos
+        // config anywhere, and for any config on a Mac.
+        if self.act == Act::Enabled
+            && (self.platform == Platform::Macos || cfg!(target_os = "macos"))
+        {
+            return Err("config: act = \"enabled\" is refused on macOS".into());
         }
         if self
             .collectors
@@ -675,5 +736,14 @@ mod tests {
         let c = Config::parse("device = \"DV-1\"").unwrap();
         assert_eq!(c.mode, RunMode::Warn);
         assert!(c.collectors.journal.enabled);
+    }
+
+    #[test]
+    fn act_is_refused_on_macos_only() {
+        let mac = "device = \"DV-1\"\nplatform = \"macos\"\nact = \"enabled\"";
+        assert!(Config::parse(mac).is_err());
+        let linux = "device = \"DV-1\"\nact = \"enabled\"";
+        // On a Mac even a linux config may not enable act.
+        assert_eq!(Config::parse(linux).is_err(), cfg!(target_os = "macos"));
     }
 }
