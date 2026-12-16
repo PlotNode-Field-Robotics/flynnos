@@ -250,6 +250,9 @@ struct Inner {
     raw_dropped: DayCount,
     /// The day the over-cap incident was last raised.
     raw_cap_day: Option<i64>,
+    /// Ticket writes that failed, per fingerprint: (failures in a row, not
+    /// before this time). Memory only (FT-991).
+    ticket_retry: BTreeMap<String, (u32, i64)>,
 }
 
 /// Kora.
@@ -285,6 +288,11 @@ const DEFAULT_INTERVAL_MS: i64 = 60_000;
 const HOUR_MS: i64 = 3_600_000;
 /// The fingerprint the rollup ticket is kept under.
 pub const ROLLUP_FINGERPRINT: &str = "kora:rollup";
+/// The first wait after a refused ticket write; it doubles on each failure
+/// in a row, up to [`TICKET_RETRY_MAX_MS`] (FT-991).
+pub const TICKET_RETRY_MS: i64 = 60_000;
+/// The longest wait between two tries of one ticket write.
+pub const TICKET_RETRY_MAX_MS: i64 = 6 * HOUR_MS;
 /// Incident kinds listed by name on the rollup ticket; more are counted.
 pub const ROLLUP_LISTED: usize = 200;
 /// Days the alert times and ticket links of a fingerprint are kept after
@@ -474,6 +482,7 @@ impl Kora {
                 rollup_dirty: false,
                 raw_dropped: saved.raw_dropped,
                 raw_cap_day: saved.raw_cap_day,
+                ticket_retry: BTreeMap::new(),
             }),
             lab_chunks: std::sync::atomic::AtomicU64::new(0),
         };
@@ -1068,6 +1077,16 @@ impl Kora {
             }
             match r {
                 Ok(id) => {
+                    if let Some((n, _)) = g.ticket_retry.remove(&fp)
+                        && n > 1
+                    {
+                        self.log(
+                            Level::Info,
+                            &format!(
+                                "kora: ticket for {fp} written as {id} after {n} failed tries"
+                            ),
+                        );
+                    }
                     g.tickets.entry(fp.clone()).or_default().id = Some(id.clone());
                     let ids: Vec<String> = g
                         .real
@@ -1082,11 +1101,23 @@ impl Kora {
                     }
                 }
                 Err(e) => {
-                    self.log(
-                        Level::Warn,
-                        &format!("kora: ticket for {fp} not written: {e}"),
-                    );
-                    // try again next tick, unless a newer job replaced it
+                    // FT-991: said once, then tried again later and later
+                    // (never every tick), unless a newer job replaced it
+                    let (n, _) = g.ticket_retry.get(&fp).copied().unwrap_or((0, 0));
+                    let n = n.saturating_add(1);
+                    let wait = TICKET_RETRY_MS
+                        .saturating_mul(1i64 << (n - 1).min(20))
+                        .min(TICKET_RETRY_MAX_MS);
+                    g.ticket_retry
+                        .insert(fp.clone(), (n, now_ms.saturating_add(wait)));
+                    if n == 1 {
+                        self.log(
+                            Level::Warn,
+                            &format!(
+                                "kora: ticket for {fp} not written (tried again later, said once): {e}"
+                            ),
+                        );
+                    }
                     g.outbox.entry(fp).or_insert(job);
                 }
             }
@@ -1153,6 +1184,14 @@ impl Kora {
         let outbox = std::mem::take(&mut g.outbox);
         let mut jobs = Vec::with_capacity(outbox.len());
         for j in outbox.into_values() {
+            // a write that failed waits out its backoff (FT-991)
+            if g.ticket_retry
+                .get(&j.fingerprint)
+                .is_some_and(|(_, at)| *at > now_ms)
+            {
+                g.outbox.insert(j.fingerprint.clone(), j);
+                continue;
+            }
             let id = g.tickets.get(&j.fingerprint).and_then(|t| t.id.clone());
             if id.is_none() {
                 let th = &mut g.ticket_hour;
