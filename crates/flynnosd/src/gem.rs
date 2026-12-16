@@ -682,6 +682,10 @@ pub const KEYS: &[(&str, &str)] = &[
         "integer 1 to 20, default 3; heartbeats a Tentacle may miss before Kora opens a silence incident and alerts",
     ),
     (
+        "kora.sleepy_devices",
+        "list of device ids, default empty; devices that sleep or leave home, such as laptops: their silence shows as asleep with when they were last seen, opens a ticket only after 7 days and never alerts the phone",
+    ),
+    (
         "kora.batches_per_min",
         "integer 1 to 600, default 30; signed batches one device may send per minute (more are answered 429)",
     ),

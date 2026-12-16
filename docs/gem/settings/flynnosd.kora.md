@@ -90,6 +90,18 @@ How many heartbeat intervals a Tentacle may stay quiet before Kora opens a silen
 heartbeat_misses = 3
 ```
 
+### kora.sleepy_devices
+<!-- gem: config-key/flynnosd.kora.sleepy_devices | 10abb9ffb14e1816 -->
+
+Value: list of device ids, default empty; devices that sleep or leave home, such as laptops: their silence shows as asleep with when they were last seen, opens a ticket only after 7 days and never alerts the phone
+
+Devices that are often off for normal reasons, such as a laptop with its lid closed or away from home. When one stops sending heartbeats, Kora does not treat it as an outage: the device health page shows it as asleep, with the time it was last seen. Its Tentacle keeps what happens while it is away and sends it when it is back. Only after 7 days without a heartbeat does Kora open an incident, which gets a ticket but never a phone alert, and no heartbeat playbook is planned for it. A restart of the service does not reset that 7-day clock.
+
+```toml
+[kora]
+sleepy_devices = ["DV-7", "DV-9"]
+```
+
 ### kora.batches_per_min
 <!-- gem: config-key/flynnosd.kora.batches_per_min | 5e2fc604336cd934 -->
 

@@ -626,6 +626,65 @@ fn a_silent_tentacle_opens_an_incident_and_alerts_then_closes() {
 }
 
 #[test]
+fn a_sleepy_laptop_is_asleep_for_days_then_a_ticket_never_the_phone() {
+    let t = Tmp::new("sleepy");
+    let sleepy = |c: &mut KoraConfig| c.sleepy_devices = vec!["DV-4".into()];
+    let kora = open_with(t.path(), None, sleepy, T0);
+    let sink = Sink::default();
+    let k = enrol(&kora, "DV-4", T0);
+    let b = batch_of("DV-4", "b-1", vec![], vec![hb("DV-4", 1, T0)], T0);
+    assert_eq!(post(&kora, &k, &b, T0).status, 200);
+    // the lid closes: an hour on it is asleep, not silent
+    let hour = T0 + 3_600_000;
+    kora.tick(hour, Some(&sink));
+    assert_eq!(kora.take_alerts(), 0);
+    assert_eq!(kora.incidents_view(true, REAL, 10, hour)["total"], 0);
+    let h = kora.health_view(hour);
+    assert_eq!(h["devices"][0]["state"], "asleep");
+    assert_eq!(h["devices"][0]["sleepy"], true);
+    assert_eq!(h["devices"][0]["last_heartbeat_ms"], T0);
+    assert_eq!(kora.brief_block(hour)["quiet_devices"], json!([]));
+    // ARCADE restarts on day 3: the last-seen time is kept, not reset
+    drop(kora);
+    let day3 = T0 + 3 * 86_400_000;
+    let kora = open_with(t.path(), None, sleepy, day3);
+    kora.tick(day3, Some(&sink));
+    assert_eq!(
+        kora.health_view(day3)["devices"][0]["last_heartbeat_ms"],
+        T0
+    );
+    // six days: still asleep, nothing filed
+    let six = T0 + 6 * 86_400_000;
+    kora.tick(six, Some(&sink));
+    assert_eq!(kora.incidents_view(true, REAL, 10, six)["total"], 0);
+    assert!(sink.calls.lock().unwrap().is_empty());
+    // past seven days: one high incident and its ticket, no phone, no plan
+    let eight = T0 + 8 * 86_400_000;
+    kora.tick(eight, Some(&sink));
+    assert_eq!(kora.take_alerts(), 0, "a sleepy device never pages");
+    let inc = kora.incidents_view(true, REAL, 10, eight);
+    assert_eq!(inc["total"], 1);
+    assert_eq!(inc["incidents"][0]["kind"], "silence");
+    assert_eq!(inc["incidents"][0]["urgency"], "high");
+    let calls = sink.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert!(
+        calls[0].1.subject.contains("not seen for 8 days"),
+        "{}",
+        calls[0].1.subject
+    );
+    let wh = kora.would_haves_view(&kora::views::WouldHaveQuery::default());
+    assert_eq!(wh["total"], 0, "no heartbeat playbook for a sleepy device");
+    assert_eq!(kora.health_view(eight)["devices"][0]["state"], "silent");
+    // the lid opens: the incident closes
+    let back = eight + 60_000;
+    let b = batch_of("DV-4", "b-2", vec![], vec![hb("DV-4", 2, back)], back);
+    assert_eq!(post(&kora, &k, &b, back).status, 200);
+    assert_eq!(kora.incidents_view(true, REAL, 10, back)["total"], 0);
+    assert_eq!(kora.health_view(back)["devices"][0]["state"], "ok");
+}
+
+#[test]
 fn the_scorecard_marks_and_sums_per_day() {
     let t = Tmp::new("score");
     let maps = t.path().join("maps");

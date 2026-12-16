@@ -434,14 +434,17 @@ impl Engine {
     }
 
     /// A device's Tentacle went quiet: open a silence incident (once) and
-    /// plan with the heartbeat playbook. Returns the incident id when one
-    /// was opened now.
+    /// plan with the heartbeat playbook. A sleepy device (a laptop that
+    /// sleeps or leaves home) gets a high, not urgent, incident and no plan:
+    /// its silence is a ticket only, and the heartbeat playbook is written
+    /// for Linux boxes. Returns the incident id when one was opened now.
     pub fn open_silence(
         &mut self,
         device: &str,
         now_ms: i64,
         last_ms: i64,
         interval_ms: i64,
+        sleepy: bool,
     ) -> Option<String> {
         if self.incidents.values().any(|r| {
             r.kind == IncidentKind::Silence && r.is_open() && r.devices.iter().any(|d| d == device)
@@ -462,19 +465,32 @@ impl Engine {
             now_ms,
             ..PlanContext::default()
         };
-        let planned = self.planner.plan(&e, &ctx);
+        let plans = if sleepy {
+            Vec::new()
+        } else {
+            self.planner.plan(&e, &ctx).plans
+        };
         let id = hash::id("sinc-", &[device, &now_ms.to_string()]);
-        let title = format!(
-            "{device}: Tentacle silent, no heartbeat for {}m",
-            now_ms.saturating_sub(last_ms).max(0) / 60_000
-        );
+        let quiet_min = now_ms.saturating_sub(last_ms).max(0) / 60_000;
+        let title = if sleepy {
+            format!(
+                "{device}: not seen for {} days (a sleepy device)",
+                quiet_min / (24 * 60)
+            )
+        } else {
+            format!("{device}: Tentacle silent, no heartbeat for {quiet_min}m")
+        };
         let mut rec = IncidentRecord {
             id: id.clone(),
             fingerprint: format!("silence:{device}"),
             kind: IncidentKind::Silence,
             devices: vec![device.to_string()],
             title: title.clone(),
-            urgency: Urgency::Urgent,
+            urgency: if sleepy {
+                Urgency::High
+            } else {
+                Urgency::Urgent
+            },
             severity: Severity::Critical,
             opened_ms: now_ms,
             last_ms: now_ms,
@@ -497,7 +513,7 @@ impl Engine {
             "last heartbeat {quiet_s}s ago, every {}s expected",
             interval_ms / 1000
         )];
-        for plan in planned.plans {
+        for plan in plans {
             rec.would_haves.push(plan.id.clone());
             let w = StoredWouldHave {
                 ns: self.cfg.ns.to_string(),
