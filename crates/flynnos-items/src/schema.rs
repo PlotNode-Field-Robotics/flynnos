@@ -642,6 +642,20 @@ fn valid_date(s: &str) -> bool {
     d <= dim
 }
 
+/// A character a text being written may not hold (FT-982): NUL or a
+/// direction override (U+202A..U+202E, U+2066..U+2069) anywhere. A one-line
+/// field (subject, title, name) also takes no other control character
+/// (line breaks and tabs are left to the FT-588 check) and no zero-width or
+/// direction mark (U+200B, U+200E, U+200F, U+FEFF); the joiners U+200C and
+/// U+200D stay, as emoji use them. A body keeps other controls, so pasted
+/// log lines still go in.
+fn hidden_char(c: char, one_line: bool) -> bool {
+    let overrides = matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+    let control = c.is_control() && !matches!(c, '\n' | '\r' | '\t');
+    let marks = matches!(c, '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{FEFF}');
+    c == '\0' || overrides || (one_line && (control || marks))
+}
+
 fn valid_when(s: &str) -> bool {
     if s.len() == 10 {
         return valid_date(s);
@@ -1326,6 +1340,35 @@ pub fn validate_fields(
             }
             Some(spec) => {
                 out.extend(check_value(spec, v, &p));
+                let text_field =
+                    matches!(spec.ty, FieldType::Text { .. } | FieldType::Markdown { .. });
+                // FT-982: no control or hidden direction characters in a
+                // text being written (NUL, BEL, U+202E); a one-line name
+                // (subject, title, name) also takes no zero-width ones
+                let one_line = ["subject", "title", "name"].contains(&k.as_str())
+                    && matches!(spec.ty, FieldType::Text { .. });
+                if text_field
+                    && let Some(s) = v.as_str()
+                    && let Some(c) = s.chars().find(|c| hidden_char(*c, one_line))
+                {
+                    out.push(
+                        Problem::new(
+                            p.clone(),
+                            "invalid_argument",
+                            format!(
+                                "{k} holds the hidden character U+{:04X}; {}",
+                                c as u32,
+                                if one_line {
+                                    "a one-line field takes no control, zero-width or direction character"
+                                } else {
+                                    "a text takes no NUL or direction-override character"
+                                }
+                            ),
+                        )
+                        .fix("remove the character and send the text again"),
+                    );
+                    continue;
+                }
                 // FT-588: a one-line field takes no line break or tab. Only
                 // values being written are looked at, never stored ones.
                 if k == "subject"
