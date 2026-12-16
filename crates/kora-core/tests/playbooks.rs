@@ -218,6 +218,60 @@ case!(
     )
     .with_unit("sonarr.service")
 );
+// PiKVM.
+case!(
+    kvmd_down,
+    ev(
+        Source::Systemd,
+        "kvmd-otg.service: Failed with result 'exit-code'."
+    )
+    .with_unit("kvmd-otg.service"),
+    &["pikvm"]
+);
+case!(
+    msd_filling,
+    {
+        let mut e = ev(Source::Metrics, "disk /var/lib/kvmd/msd is 93.5% full")
+            .with_field("mount", "/var/lib/kvmd/msd")
+            .with_field("used_pct", "93.5");
+        e.severity = Severity::Warning;
+        e
+    },
+    &["pikvm"]
+);
+
+#[test]
+fn pikvm_playbooks_need_the_role_and_a_real_problem() {
+    let p = planner();
+    let failed = ev(
+        Source::Systemd,
+        "kvmd.service: Failed with result 'exit-code'.",
+    )
+    .with_unit("kvmd.service");
+    assert!(!p.matching(&failed, &ctx_at(T0, &[])).contains(&"kvmd_down"));
+    let mut left = ev(Source::Systemd, "unit left the failed state").with_unit("kvmd.service");
+    left.severity = Severity::Notice;
+    assert!(
+        !p.matching(&left, &ctx_at(T0, &["pikvm"]))
+            .contains(&"kvmd_down")
+    );
+    let mut back = ev(
+        Source::Metrics,
+        "disk /var/lib/kvmd/msd is back under 90% full",
+    )
+    .with_field("mount", "/var/lib/kvmd/msd");
+    back.severity = Severity::Notice;
+    assert!(
+        !p.matching(&back, &ctx_at(T0, &["pikvm"]))
+            .contains(&"msd_filling")
+    );
+    let mut root = ev(Source::Metrics, "disk / is 95% full").with_field("mount", "/");
+    root.severity = Severity::Warning;
+    assert!(
+        !p.matching(&root, &ctx_at(T0, &["pikvm"]))
+            .contains(&"msd_filling")
+    );
+}
 case!(
     container_unhealthy,
     ev(Source::Docker, "container health_status: unhealthy").with_container("sonarr")
@@ -438,6 +492,8 @@ const CASES: &[&str] = &[
     "thermal_throttle",
     "unit_failed",
     "restart_loop",
+    "kvmd_down",
+    "msd_filling",
     "container_unhealthy",
     "container_died",
     "timer_missed",

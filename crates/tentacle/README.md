@@ -204,6 +204,17 @@ Everything else still runs on the device: the one-line `sha256sum -c --strict`
 check, the version checks, `check-config`, `rw`/`ro` and `keygen`.
 `verify-release.sh` pins the same version as `install.sh` (a test checks it).
 
+### Kora playbooks and map
+
+`dist/pikvm/map.toml` (FT-821 P5) is an example dependency map: kvmd-otg
+feeds kvmd, which feeds nginx and janus, plus the MSD mount. Every node gives
+its events the `pikvm` role. Kora reads it from its maps folder as `<device
+id>.toml`. Two starter playbooks need that role:
+
+- `kvmd_down`: a kvmd unit failed or is looping. Record only; Kora never
+  restarts kvmd, since a kvmd-otg restart drops the target's USB devices.
+- `msd_filling`: the MSD partition crossed the disk warning. Record only.
+
 ### Other systemd Linux
 
 Without `--pikvm`, the same script installs on any other systemd Linux: no

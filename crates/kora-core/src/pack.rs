@@ -78,6 +78,10 @@ pub const PLAYBOOK_FILES: &[(&str, &str)] = &[
         include_str!("../playbooks/jellyfin_down.toml"),
     ),
     (
+        "kvmd_down.toml",
+        include_str!("../playbooks/kvmd_down.toml"),
+    ),
+    (
         "link_flapping.toml",
         include_str!("../playbooks/link_flapping.toml"),
     ),
@@ -101,6 +105,10 @@ pub const PLAYBOOK_FILES: &[(&str, &str)] = &[
     (
         "mmc_errors.toml",
         include_str!("../playbooks/mmc_errors.toml"),
+    ),
+    (
+        "msd_filling.toml",
+        include_str!("../playbooks/msd_filling.toml"),
     ),
     (
         "mount_missing.toml",
