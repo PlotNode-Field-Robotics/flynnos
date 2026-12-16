@@ -1,0 +1,220 @@
+//! The starter pack (design v2 section 4): about 40 playbooks, one TOML
+//! file each under `playbooks/`, and the maintenance flows under
+//! `maintenance/`, all embedded in the crate so every Tentacle, Kora and
+//! the Proving Ground run the same pack.
+//!
+//! Every playbook starts in `warn` (a few that only record start in
+//! `observe`, and the reboot one in `ask`). Flynn promotes a playbook to
+//! `enforce`, one at a time, from the warn-mode scorecard.
+
+use crate::Error;
+use crate::maintenance::{self, Flow};
+use crate::playbook::{self, Playbook};
+
+/// The embedded playbook files, by file name.
+pub const PLAYBOOK_FILES: &[(&str, &str)] = &[
+    (
+        "apt_sources_broken.toml",
+        include_str!("../playbooks/apt_sources_broken.toml"),
+    ),
+    (
+        "backup_silent.toml",
+        include_str!("../playbooks/backup_silent.toml"),
+    ),
+    (
+        "clock_drift.toml",
+        include_str!("../playbooks/clock_drift.toml"),
+    ),
+    (
+        "collector_stalled.toml",
+        include_str!("../playbooks/collector_stalled.toml"),
+    ),
+    (
+        "container_died.toml",
+        include_str!("../playbooks/container_died.toml"),
+    ),
+    (
+        "container_unhealthy.toml",
+        include_str!("../playbooks/container_unhealthy.toml"),
+    ),
+    (
+        "disk_filling_trend.toml",
+        include_str!("../playbooks/disk_filling_trend.toml"),
+    ),
+    (
+        "disk_io_errors.toml",
+        include_str!("../playbooks/disk_io_errors.toml"),
+    ),
+    (
+        "dns_failing.toml",
+        include_str!("../playbooks/dns_failing.toml"),
+    ),
+    (
+        "dpkg_interrupted.toml",
+        include_str!("../playbooks/dpkg_interrupted.toml"),
+    ),
+    (
+        "ext4_errors.toml",
+        include_str!("../playbooks/ext4_errors.toml"),
+    ),
+    (
+        "failed_login_burst.toml",
+        include_str!("../playbooks/failed_login_burst.toml"),
+    ),
+    (
+        "fs_readonly.toml",
+        include_str!("../playbooks/fs_readonly.toml"),
+    ),
+    (
+        "heartbeat_missing.toml",
+        include_str!("../playbooks/heartbeat_missing.toml"),
+    ),
+    (
+        "held_packages.toml",
+        include_str!("../playbooks/held_packages.toml"),
+    ),
+    (
+        "jellyfin_down.toml",
+        include_str!("../playbooks/jellyfin_down.toml"),
+    ),
+    (
+        "link_flapping.toml",
+        include_str!("../playbooks/link_flapping.toml"),
+    ),
+    (
+        "login_new_network.toml",
+        include_str!("../playbooks/login_new_network.toml"),
+    ),
+    ("mce_edac.toml", include_str!("../playbooks/mce_edac.toml")),
+    (
+        "mce_hardware_error.toml",
+        include_str!("../playbooks/mce_hardware_error.toml"),
+    ),
+    (
+        "media_maintenance.toml",
+        include_str!("../playbooks/media_maintenance.toml"),
+    ),
+    (
+        "memory_leak_trend.toml",
+        include_str!("../playbooks/memory_leak_trend.toml"),
+    ),
+    (
+        "mmc_errors.toml",
+        include_str!("../playbooks/mmc_errors.toml"),
+    ),
+    (
+        "mount_missing.toml",
+        include_str!("../playbooks/mount_missing.toml"),
+    ),
+    (
+        "new_ssh_key.toml",
+        include_str!("../playbooks/new_ssh_key.toml"),
+    ),
+    (
+        "new_sudo_user.toml",
+        include_str!("../playbooks/new_sudo_user.toml"),
+    ),
+    (
+        "new_template.toml",
+        include_str!("../playbooks/new_template.toml"),
+    ),
+    ("oom_kill.toml", include_str!("../playbooks/oom_kill.toml")),
+    (
+        "pi_undervoltage.toml",
+        include_str!("../playbooks/pi_undervoltage.toml"),
+    ),
+    (
+        "reboot_needed.toml",
+        include_str!("../playbooks/reboot_needed.toml"),
+    ),
+    (
+        "restart_loop.toml",
+        include_str!("../playbooks/restart_loop.toml"),
+    ),
+    (
+        "security_updates_waiting.toml",
+        include_str!("../playbooks/security_updates_waiting.toml"),
+    ),
+    (
+        "segfault_burst.toml",
+        include_str!("../playbooks/segfault_burst.toml"),
+    ),
+    (
+        "smart_worsening.toml",
+        include_str!("../playbooks/smart_worsening.toml"),
+    ),
+    (
+        "spool_near_full.toml",
+        include_str!("../playbooks/spool_near_full.toml"),
+    ),
+    (
+        "stream_stutter_io.toml",
+        include_str!("../playbooks/stream_stutter_io.toml"),
+    ),
+    (
+        "thermal_throttle.toml",
+        include_str!("../playbooks/thermal_throttle.toml"),
+    ),
+    (
+        "timer_missed.toml",
+        include_str!("../playbooks/timer_missed.toml"),
+    ),
+    (
+        "unit_failed.toml",
+        include_str!("../playbooks/unit_failed.toml"),
+    ),
+    (
+        "usb_drive_dropped.toml",
+        include_str!("../playbooks/usb_drive_dropped.toml"),
+    ),
+    (
+        "usb_reset.toml",
+        include_str!("../playbooks/usb_reset.toml"),
+    ),
+    (
+        "version_skew.toml",
+        include_str!("../playbooks/version_skew.toml"),
+    ),
+    (
+        "vpn_down_qbittorrent.toml",
+        include_str!("../playbooks/vpn_down_qbittorrent.toml"),
+    ),
+];
+
+/// The embedded maintenance flow files, by file name.
+pub const FLOW_FILES: &[(&str, &str)] = &[(
+    "nuc_media.toml",
+    include_str!("../maintenance/nuc_media.toml"),
+)];
+
+/// Load every starter playbook, in file order. Fails if any file is bad or
+/// two files define the same id (a test keeps both from happening).
+pub fn playbooks() -> Result<Vec<Playbook>, Error> {
+    let mut out: Vec<Playbook> = Vec::new();
+    for (name, text) in PLAYBOOK_FILES {
+        let pbs = playbook::parse(text)
+            .map_err(|e| Error::new(format!("{name}: {}", e.context), e.message))?;
+        for pb in pbs {
+            if out.iter().any(|p| p.id == pb.id) {
+                return Err(Error::new(
+                    *name,
+                    format!("playbook {} is defined twice", pb.id),
+                ));
+            }
+            out.push(pb);
+        }
+    }
+    Ok(out)
+}
+
+/// Load every starter maintenance flow.
+pub fn flows() -> Result<Vec<Flow>, Error> {
+    let mut out = Vec::new();
+    for (name, text) in FLOW_FILES {
+        out.extend(
+            maintenance::parse(text)
+                .map_err(|e| Error::new(format!("{name}: {}", e.context), e.message))?,
+        );
+    }
+    Ok(out)
+}

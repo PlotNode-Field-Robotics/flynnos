@@ -1,0 +1,13 @@
+# Starter playbook: ext4_errors (Storage). Design v2 section 4.
+[playbook.ext4_errors]
+match     = { source = "kernel", template = "EXT4-fs error*" }
+confirm   = ["fs_errors:{mount}"]
+severity  = "high"
+incident  = "group by mount for 1h"
+explain   = "ext4 reported an error: {message}"
+remedy    = ["record:ext4_errors"]
+expect    = "Flynn runs a file system check in a quiet window"
+cooldown  = "1h"
+max_tries = 1
+escalate  = ["alert:phone", "ticket:fingerprint"]
+mode      = "warn"

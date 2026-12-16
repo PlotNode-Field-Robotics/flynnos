@@ -1,0 +1,12 @@
+# Starter playbook: reboot_needed (Updates). Design v2 section 4.
+[playbook.reboot_needed]
+match     = { source = "packages", template = "*System restart required*" }
+confirm   = ["reboot_required:yes"]
+severity  = "normal"
+explain   = "A reboot is needed to finish updates."
+remedy    = ["reboot_if_needed", "verify:heartbeat_ok"]
+expect    = "the device comes back on the new kernel"
+cooldown  = "1d"
+max_tries = 3
+escalate  = ["ticket:fingerprint"]
+mode      = "ask"

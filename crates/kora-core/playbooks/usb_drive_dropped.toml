@@ -1,0 +1,14 @@
+# Starter playbook: usb_drive_dropped (Storage). Design v2 section 4.
+[playbook.usb_drive_dropped]
+match     = { source = "kernel", template = "usb * USB disconnect*", device_role = "media_drive" }
+confirm   = ["mount_missing:{mount}", "block_device_absent:{uuid}"]
+severity  = "urgent"
+incident  = "group by uuid for 30m"          # the follow-on errors join this incident
+explain   = "Media drive {label} left USB ({message})."
+pause     = ["docker:sonarr", "docker:radarr", "docker:bazarr"]   # so nothing marks media missing
+remedy    = ["wait_for_device:{uuid}:5m", "mount:{mount}", "verify:mount_present:{mount}", "resume_paused"]
+expect    = "the media drive is back and mounted, and the paused apps run again"
+cooldown  = "15m"
+max_tries = 3
+escalate  = ["alert:phone", "ticket:fingerprint"]
+mode      = "warn"

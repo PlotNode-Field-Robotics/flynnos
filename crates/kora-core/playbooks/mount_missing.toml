@@ -1,0 +1,13 @@
+# Starter playbook: mount_missing (Storage). Design v2 section 4.
+[playbook.mount_missing]
+match     = { source = "systemd", unit = "*.mount", template = "Failed to mount *" }
+confirm   = ["mount_missing:{mount}", "block_device_present:{uuid}"]
+severity  = "high"
+incident  = "group by mount for 30m"
+explain   = "{mount} should be mounted and is not: {message}"
+remedy    = ["mount:{mount}", "verify:mount_present:{mount}"]
+expect    = "{mount} is mounted"
+cooldown  = "10m"
+max_tries = 3
+escalate  = ["alert:phone", "ticket:fingerprint"]
+mode      = "warn"

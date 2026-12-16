@@ -1,0 +1,13 @@
+# Starter playbook: fs_readonly (Storage). Design v2 section 4.
+[playbook.fs_readonly]
+match     = { source = "kernel", template = "*Remounting filesystem read-only*" }
+confirm   = ["mount_readonly:{mount}"]
+severity  = "urgent"
+incident  = "group by mount for 1h"
+explain   = "A file system went read-only: {message}"
+remedy    = ["record:fs_readonly"]
+expect    = "Flynn checks the disk; nothing is repaired automatically"
+cooldown  = "1h"
+max_tries = 1
+escalate  = ["alert:phone", "ticket:fingerprint"]
+mode      = "warn"
