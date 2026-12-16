@@ -14,7 +14,10 @@
 #    and checks both with `gh attestation verify --signer-workflow
 #    --source-ref` (built by this repo's release workflow from the tag
 #    tentacle-v<version>), then the tarball against its one line in
-#    SHA256SUMS. Nothing is unpacked before both pass. `tentacle --version`
+#    SHA256SUMS. gh runs as the user who ran sudo (SUDO_USER), never as
+#    root: that user's gh must be signed in. Without gh, or with no signed-in
+#    user, run ../verify-release.sh --target aarch64-apple-darwin on a
+#    trusted machine and pass --tarball --sums --attested-elsewhere. Nothing is unpacked before both pass. `tentacle --version`
 #    must equal the pinned version and check-config must pass on the new
 #    config and on an existing /etc/tentacle/tentacle.toml.
 #    --tarball/--sums skip the download and the attestation step (run
@@ -22,14 +25,18 @@
 #    first), so they are refused without --attested-elsewhere.
 # 2. Makes the hidden service user and group _tentacle if missing (a free
 #    id under 500, no shell, no home, no password).
-# 3. Installs the binary to /usr/local/libexec/flynnos/ (root-owned), the
+# 3. Installs the binary to /usr/local/libexec/flynnos/ (every folder on
+#    the way root-owned and not writable by group or others, checked), the
 #    config to /etc/tentacle/ (an existing one is always kept) and Kora's
 #    public key (--kora-pub FILE) if there is none; makes /var/db/tentacle
-#    (_tentacle, 0700) and /var/log/tentacle (_tentacle, 0750).
-# 4. Makes the device key and writes the two LaunchDaemons and (re)loads them: org.flynnos.tentacle-oslog
-#    (root, only Apple's /usr/bin/log) and org.flynnos.tentacle (_tentacle).
-#    An upgrade restarts the Tentacle; the log job is reloaded only if its
-#    plist changed.
+#    (_tentacle 0700: key, spool, cursors), /var/log/tentacle (_tentacle
+#    0750) and /var/db/tentacle-oslog (root:_tentacle 0750: the only folder
+#    root's log job writes to, so _tentacle can read but never redirect it),
+#    and the newsyslog entry that rotates that file as root.
+# 4. Makes the device key and writes and (re)loads the two LaunchDaemons:
+#    org.flynnos.tentacle-oslog (root, only Apple's /usr/bin/log) and
+#    org.flynnos.tentacle (_tentacle). An upgrade restarts the Tentacle; the
+#    log job is reloaded only if its plist changed.
 # 5. Prints the device key's fingerprint, to accept in Kora.
 #
 # No FlynnOS code runs as root after the install. No Full Disk Access is
@@ -47,6 +54,9 @@ LIBEXEC=/usr/local/libexec/flynnos
 ETC=/etc/tentacle
 STATE=/var/db/tentacle
 LOGS=/var/log/tentacle
+OSLOG_DIR=/var/db/tentacle-oslog
+NEWSYSLOG=/etc/newsyslog.d/org.flynnos.tentacle-oslog.conf
+ERR=/var/log/org.flynnos.tentacle.err
 DAEMONS=/Library/LaunchDaemons
 USER_NAME=_tentacle
 JOB=org.flynnos.tentacle
@@ -127,21 +137,58 @@ if [ "$local_files" -eq 1 ] && [ "$(basename "$tarball")" != "$f" ]; then
 fi
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-for x in "$here/$JOB.plist" "$here/$OSLOG_JOB.plist"; do
+for x in "$here/$JOB.plist" "$here/$OSLOG_JOB.plist" "$here/$OSLOG_JOB.newsyslog.conf"; do
   [ -f "$x" ] || die "missing $x (run from a copy of the dist/macos/ folder)"
 done
 config_src=${config_src:-$here/tentacle.macos.toml}
 [ -f "$config_src" ] || die "missing config $config_src"
 [ -z "$kora_pub_src" ] || [ -f "$kora_pub_src" ] || die "missing $kora_pub_src"
 
-needs="shasum tar launchctl dscl plutil"
-[ "$local_files" -eq 1 ] || needs="$needs curl gh"
-for c in $needs; do
+for c in shasum tar launchctl dscl plutil stat; do
   command -v "$c" > /dev/null || die "needs $c"
 done
+# gh runs as the user who ran sudo, never as root (root has no gh login,
+# and Homebrew's gh is that user's file). sudo's PATH may not hold it.
+as_user() {
+  if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+    sudo -u "$SUDO_USER" -H "$@"
+  else
+    "$@"
+  fi
+}
+gh_bin=""
+if [ "$local_files" -eq 0 ]; then
+  command -v curl > /dev/null || die "needs curl"
+  for g in "$(command -v gh || true)" /opt/homebrew/bin/gh /usr/local/bin/gh; do
+    if [ -n "$g" ] && [ -x "$g" ]; then
+      gh_bin=$g
+      break
+    fi
+  done
+  [ -n "$gh_bin" ] \
+    || die "needs gh signed in as ${SUDO_USER:-you}; or use verify-release.sh and --attested-elsewhere"
+fi
 
-work=$(mktemp -d)
+# A folder root installs into must be root's all the way up: no other user
+# may rename or replace any part of the path.
+root_path() {
+  local d=$1 m
+  while :; do
+    m=$(stat -f '%u %Lp' "$d") || die "cannot stat $d"
+    [ "${m%% *}" = 0 ] || die "$d is not owned by root"
+    [ $((8#${m##* } & 8#022)) -eq 0 ] || die "$d is writable by group or others"
+    [ "$d" = / ] && break
+    d=$(dirname "$d")
+  done
+}
+
+# Root's own temp folder in sticky /private/tmp (never a TMPDIR another
+# user owns, who could swap it between the checks and the install).
+work=$(mktemp -d /private/tmp/tentacle-install.XXXXXX)
 trap 'rm -rf "$work"' EXIT
+# Readable (not writable) by the user gh runs as: only the public release
+# files go here.
+chmod 0755 "$work"
 trap 'exit 130' INT TERM HUP
 
 # ---- 1. Get, verify, unpack. ----
@@ -150,8 +197,9 @@ if [ "$local_files" -eq 0 ]; then
   echo "Downloading $f"
   curl -fsSL -o "$work/$f" "$base/$f"
   curl -fsSL -o "$work/SHA256SUMS" "$base/SHA256SUMS"
+  chmod 0644 "$work/$f" "$work/SHA256SUMS"
   for x in "$f" SHA256SUMS; do
-    gh attestation verify "$work/$x" -R "$REPO" \
+    as_user "$gh_bin" attestation verify "$work/$x" -R "$REPO" \
       --signer-workflow "$REPO/$WORKFLOW" \
       --source-ref "refs/tags/tentacle-v$VERSION"
   done
@@ -219,9 +267,11 @@ id "$USER_NAME" > /dev/null 2>&1 || die "could not make the user $USER_NAME"
 
 # ---- 3. Files. ----
 install -d -o root -g wheel -m 0755 "$LIBEXEC"
+root_path "$LIBEXEC"
 install -o root -g wheel -m 0755 "$bin" "$LIBEXEC/tentacle.new"
 mv -f "$LIBEXEC/tentacle.new" "$LIBEXEC/tentacle"
 install -d -o root -g wheel -m 0755 "$ETC"
+root_path "$ETC"
 if [ -e "$ETC/tentacle.toml" ]; then
   echo "Kept the existing $ETC/tentacle.toml"
 else
@@ -237,11 +287,25 @@ if [ -n "$kora_pub_src" ]; then
 fi
 install -d -o "$USER_NAME" -g "$USER_NAME" -m 0700 "$STATE"
 install -d -o "$USER_NAME" -g "$USER_NAME" -m 0750 "$LOGS"
-# The Tentacle's stderr file has no size limit of its own (a limit would
-# kill the Tentacle): keep one old copy past 1 MiB, at each install.
-err=$LOGS/tentacle.err
-if [ -f "$err" ] && [ "$(stat -f %z "$err")" -gt 1048576 ]; then
-  mv -f "$err" "$err.old"
+# Root's log job writes only here: root-owned, so _tentacle (group, read
+# only) can never swap the file for a link. New files take this group.
+install -d -o root -g "$USER_NAME" -m 0750 "$OSLOG_DIR"
+root_path "$OSLOG_DIR"
+root_path /var/run
+root_path /etc/newsyslog.d
+install -o root -g wheel -m 0644 "$here/$OSLOG_JOB.newsyslog.conf" "$NEWSYSLOG"
+# The Tentacle's stderr: a file in root-owned /var/log that launchd opens
+# for it (owned by _tentacle so it can write; it cannot rename or replace
+# it). It has no size limit (a limit would stop the Tentacle): keep one old
+# copy past 1 MiB, at each install.
+if [ -f "$ERR" ] && [ ! -L "$ERR" ] && [ "$(stat -f %z "$ERR")" -gt 1048576 ]; then
+  mv -f "$ERR" "$ERR.0"
+fi
+if [ ! -f "$ERR" ] || [ -L "$ERR" ]; then
+  rm -f "$ERR"
+  : > "$ERR"
+  chown "$USER_NAME:$USER_NAME" "$ERR"
+  chmod 0640 "$ERR"
 fi
 # The config the job will run with must pass before anything is loaded.
 "$LIBEXEC/tentacle" check-config --config "$ETC/tentacle.toml"
@@ -285,4 +349,4 @@ echo "Installed tentacle $VERSION. Accept this key in Kora (it waits until you d
 echo "$pub"
 echo
 echo "Check: launchctl print system/$JOB | grep state"
-echo "Its errors, if any: $err"
+echo "Its errors, if any: $ERR"

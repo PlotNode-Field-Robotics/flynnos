@@ -6,10 +6,12 @@
 
   It runs as the hidden service user _tentacle, never as root. The binary
   sits in /usr/local/libexec/flynnos/ (root-owned, so _tentacle cannot
-  replace it). Its state, key and the unified-log file are in
-  /var/db/tentacle (_tentacle, 0700). It reads the file the root job
-  org.flynnos.tentacle-oslog writes and runs every other collector
-  unprivileged, at background priority. There is no tentacle-act on macOS.
+  replace it). Its state and key are in /var/db/tentacle (_tentacle,
+  0700). It reads the file the root job org.flynnos.tentacle-oslog writes
+  in /var/db/tentacle-oslog and runs every other collector unprivileged, at
+  background priority. There is no tentacle-act on macOS.
+  Its stderr file sits in root-owned /var/log (made by install.sh, owned by
+  _tentacle so it can write, but it cannot replace the name with a link).
 -->
 <plist version="1.0">
 <dict>
@@ -44,6 +46,6 @@
 	<key>StandardInPath</key>
 	<string>/dev/null</string>
 	<key>StandardErrorPath</key>
-	<string>/var/log/tentacle/tentacle.err</string>
+	<string>/var/log/org.flynnos.tentacle.err</string>
 </dict>
 </plist>

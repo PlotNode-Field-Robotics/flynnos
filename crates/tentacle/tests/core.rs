@@ -2009,13 +2009,16 @@ fn plist_after<'a>(s: &'a str, key: &str) -> Option<&'a str> {
 #[test]
 fn mac_log_job_runs_only_apples_log_with_the_fixed_predicate_and_cap() {
     use tentacle::collectors::oslog::{DEFAULT_CAP, DEFAULT_PATH, PREDICATE};
+    const PID: &str = "/var/run/org.flynnos.tentacle-oslog.pid";
     let s = std::fs::read_to_string(dist("macos/org.flynnos.tentacle-oslog.plist")).unwrap();
     assert_eq!(plist_after(&s, "Label"), Some("org.flynnos.tentacle-oslog"));
     // No UserName: root, but only /bin/sh exec'ing Apple's /usr/bin/log,
-    // appending (>>) to the file the Tentacle reads, the predicate as $0.
+    // appending (>>) to the file the Tentacle reads, the predicate as $0,
+    // writing only in root-owned folders.
     assert!(!s.contains("<key>UserName</key>"));
+    assert!(DEFAULT_PATH.starts_with("/var/db/tentacle-oslog/"));
     let cmd = format!(
-        "<string>umask 022; exec /usr/bin/log stream --style ndjson --level default --predicate \"$0\" &gt;&gt; {DEFAULT_PATH}</string>"
+        "<string>umask 027; echo $$ &gt; {PID}; exec /usr/bin/log stream --style ndjson --level default --predicate \"$0\" &gt;&gt; {DEFAULT_PATH}</string>"
     );
     assert!(s.contains(&cmd), "the log command changed");
     assert!(
@@ -2025,10 +2028,41 @@ fn mac_log_job_runs_only_apples_log_with_the_fixed_predicate_and_cap() {
     assert!(s.contains(&format!(
         "<key>FileSize</key>\n\t\t<integer>{DEFAULT_CAP}</integer>"
     )));
+    assert_eq!(
+        plist_after(&s, "StandardErrorPath"),
+        Some("/var/log/org.flynnos.tentacle-oslog.err")
+    );
+    // newsyslog rotates it as root, below the backstop, without a
+    // "turned over" line, and stops this log through the same pid file.
+    let n =
+        std::fs::read_to_string(dist("macos/org.flynnos.tentacle-oslog.newsyslog.conf")).unwrap();
+    let rows: Vec<Vec<&str>> = n
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+        .map(|l| l.split_whitespace().collect())
+        .collect();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows[0],
+        [
+            DEFAULT_PATH,
+            "root:_tentacle",
+            "640",
+            "1",
+            "16384",
+            "*",
+            "B",
+            PID,
+            "15"
+        ]
+    );
+    const { assert!(16384 * 1024 < DEFAULT_CAP) };
+    assert_eq!(rows[1][0], "/var/log/org.flynnos.tentacle-oslog.err");
+    assert_eq!(rows[1][7..], [PID, "15"]);
     // The Mac config reads the same file with the same cap.
     let c = Config::load(&dist("macos/tentacle.macos.toml")).unwrap();
     assert_eq!(c.collectors.oslog.path, PathBuf::from(DEFAULT_PATH));
-    assert_eq!(c.collectors.oslog.max_bytes, DEFAULT_CAP);
+    assert!(!c.state_dir.starts_with("/var/db/tentacle-oslog"));
     assert_eq!(c.state_dir, PathBuf::from("/var/db/tentacle"));
     assert_eq!(c.platform.as_str(), "macos");
     assert_eq!(c.act, Act::Disabled);
@@ -2046,6 +2080,11 @@ fn mac_tentacle_job_runs_as_the_service_user_from_a_root_owned_folder() {
     );
     assert_eq!(plist_after(&s, "ProcessType"), Some("Background"));
     assert!(s.contains("<key>LowPriorityIO</key>\n\t<true/>"));
+    // Its stderr is in root-owned /var/log, not in a folder it owns.
+    assert_eq!(
+        plist_after(&s, "StandardErrorPath"),
+        Some("/var/log/org.flynnos.tentacle.err")
+    );
 }
 
 #[test]
@@ -2057,7 +2096,7 @@ fn mac_install_script_pins_this_version_and_keeps_the_checks() {
         .collect();
     assert_eq!(pinned, vec![env!("CARGO_PKG_VERSION")]);
     for need in [
-        "gh attestation verify \"$work/$x\" -R \"$REPO\"",
+        "attestation verify \"$work/$x\" -R \"$REPO\"",
         "--signer-workflow \"$REPO/$WORKFLOW\"",
         "--source-ref \"refs/tags/tentacle-v$VERSION\"",
         "refused without --attested-elsewhere",
@@ -2066,6 +2105,11 @@ fn mac_install_script_pins_this_version_and_keeps_the_checks() {
         "check-config --config \"$ETC/tentacle.toml\"",
         "install -d -o \"$USER_NAME\" -g \"$USER_NAME\" -m 0700 \"$STATE\"",
         "install -d -o root -g wheel -m 0755 \"$LIBEXEC\"",
+        "root_path \"$LIBEXEC\"",
+        "install -d -o root -g \"$USER_NAME\" -m 0750 \"$OSLOG_DIR\"",
+        "root_path \"$OSLOG_DIR\"",
+        "as_user \"$gh_bin\" attestation verify",
+        "sudo -u \"$SUDO_USER\" -H \"$@\"",
     ] {
         assert!(s.contains(need), "macos/install.sh lacks {need}");
     }

@@ -13,8 +13,8 @@ mode = "warn"
 act = "disabled"
 roles = ["laptop"]
 
-# Owned by _tentacle, 0700: the device key, spool, cursors, and the
-# unified-log file the root job org.flynnos.tentacle-oslog appends to.
+# Owned by _tentacle, 0700: the device key, spool and cursors. The
+# unified-log file is root's, in /var/db/tentacle-oslog (read only here).
 state_dir = "/var/db/tentacle"
 log_dir = "/var/log/tentacle"
 
@@ -30,9 +30,7 @@ max_bytes = 16777216
 
 [collectors.oslog]
 interval_s = 2
-path = "/var/db/tentacle/oslog.ndjson"
-# Equal to the root job's SoftResourceLimits.FileSize (a test checks it).
-max_bytes = 67108864
+path = "/var/db/tentacle-oslog/oslog.ndjson"
 
 [collectors.mac_metrics]
 interval_s = 60

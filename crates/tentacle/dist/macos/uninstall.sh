@@ -4,9 +4,10 @@
 #   sudo bash uninstall.sh [--purge]
 #
 # Stops and removes both LaunchDaemons (org.flynnos.tentacle and
-# org.flynnos.tentacle-oslog) and the binary in /usr/local/libexec/flynnos/.
-# It keeps the config (/etc/tentacle), the device key and spool
-# (/var/db/tentacle), the logs (/var/log/tentacle) and the _tentacle user,
+# org.flynnos.tentacle-oslog), their newsyslog entry and the binary in
+# /usr/local/libexec/flynnos/. It keeps the config (/etc/tentacle), the
+# device key and spool (/var/db/tentacle), the unified-log file
+# (/var/db/tentacle-oslog), the logs and the _tentacle user,
 # so a later install.sh picks up the same key and Kora needs no new accept.
 #
 # --purge also deletes those folders (the device key with them: a new
@@ -49,16 +50,19 @@ for label in org.flynnos.tentacle org.flynnos.tentacle-oslog; do
 done
 rm -f "$LIBEXEC/tentacle" "$LIBEXEC/tentacle.new"
 rmdir "$LIBEXEC" 2> /dev/null || true
+rm -f /etc/newsyslog.d/org.flynnos.tentacle-oslog.conf /var/run/org.flynnos.tentacle-oslog.pid
 
 if [ "$purge" -eq 1 ]; then
-  rm -rf /etc/tentacle /var/db/tentacle /var/log/tentacle
+  rm -rf /etc/tentacle /var/db/tentacle /var/db/tentacle-oslog /var/log/tentacle
+  rm -f /var/log/org.flynnos.tentacle.err /var/log/org.flynnos.tentacle.err.0 \
+    /var/log/org.flynnos.tentacle-oslog.err /var/log/org.flynnos.tentacle-oslog.err.0
   if dscl . -read "/Users/$USER_NAME" > /dev/null 2>&1; then
     dscl . -delete "/Users/$USER_NAME"
   fi
   if dscl . -read "/Groups/$USER_NAME" > /dev/null 2>&1; then
     dscl . -delete "/Groups/$USER_NAME"
   fi
-  echo "Purged the config, key, spool, logs and the $USER_NAME user."
+  echo "Purged the config, key, spool, unified-log file, logs and the $USER_NAME user."
 else
   echo "Removed the Tentacle; kept /etc/tentacle, /var/db/tentacle (the key), /var/log/tentacle and $USER_NAME."
 fi

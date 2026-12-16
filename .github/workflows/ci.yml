@@ -202,6 +202,8 @@ jobs:
     name: test (macos-15)
     needs: rust-changes
     if: ${{ !contains(fromJSON('["pull_request","merge_group"]'), github.event_name) && needs.rust-changes.outputs.rust == 'true' }}
+    permissions:
+      contents: read
     runs-on: macos-15
     timeout-minutes: 30
     env:
@@ -249,6 +251,8 @@ jobs:
     name: tentacle (macos-15)
     needs: rust-changes
     if: ${{ github.event_name == 'pull_request' && needs.rust-changes.outputs.tentacle == 'true' }}
+    permissions:
+      contents: read
     runs-on: macos-15
     timeout-minutes: 30
     steps:
@@ -307,9 +311,10 @@ jobs:
           echo "heartbeat, a parsed unified-log line and a metrics sample: ok"
       # The install on this real Mac (FT-821 M6): dist/macos/install.sh with
       # the binary just built, on the real launchd as root (the runner has
-      # passwordless sudo; Flynn's Macs are never used). It checks append
-      # across a log restart, line latency, the file size limit (SIGXFSZ,
-      # .old stops growing), an upgrade and uninstall --purge.
+      # passwordless sudo; Flynn's Macs are never used). It checks that root
+      # writes only in root-owned folders, append across a log restart, line
+      # latency, newsyslog's rotation followed by inode, the file size
+      # backstop (SIGXFSZ), an upgrade and uninstall --purge.
       - name: Live install (launchd, install.sh and uninstall.sh)
         run: bash .github/scripts/tentacle-macos-install.sh target/debug/tentacle
 
