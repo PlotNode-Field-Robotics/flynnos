@@ -578,6 +578,12 @@ where
                 !PSEUDO.contains(&k.as_str())
                     && !LINK_KEYS.contains(&k.as_str())
                     && !computed.contains(k)
+                    // text operators keep reading the date as text
+                    && !filter[k.as_str()].as_object().is_some_and(|o| {
+                        ["contains", "len_gt", "len_lt"]
+                            .iter()
+                            .any(|t| o.contains_key(*t))
+                    })
             })
             .filter(|k| {
                 let mut types = schema
@@ -2146,7 +2152,7 @@ fn time_ms(
                     let (oh, om) = o[1..].split_once(':').unwrap_or((&o[1..], "00"));
                     match (num(oh), num(om)) {
                         (Some(h), Some(mi))
-                            if oh.len() <= 2 && om.len() == 2 && h <= 18 && mi <= 59 =>
+                            if oh.len() <= 2 && om.len() == 2 && h <= 23 && mi <= 59 =>
                         {
                             Some(sign * (h * 60 + mi))
                         }

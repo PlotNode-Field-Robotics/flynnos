@@ -131,6 +131,9 @@ fn date_fields_compare_as_instants() {
     // 2026-12-18T02:00Z is the 17th at home
     let r = find(&c, json!({"filter": {"start": "2026-12-17"}}));
     assert_eq!(ids(&r), ["FT-5"], "{r}");
+    // a text operator still reads the date as written
+    let r = find(&c, json!({"filter": {"due": {"contains": "2026-12-20"}}}));
+    assert_eq!(ids(&r), ["FT-1", "FT-2"], "{r}");
     for bad in ["2026-13-45", "2026-02-30", "2026-11-31", "soon"] {
         let r = query(&c, json!({"filter": {"due": {"lt": bad}}}));
         assert_eq!(r["error"]["code"], json!("invalid_argument"), "{bad}: {r}");
