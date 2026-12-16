@@ -310,7 +310,7 @@ fn copy_refused(j: &JobReport, no: u64, dev: &str) -> Option<CallToolResult> {
         ),
         4 => {
             // the script says which side lacks it
-            let on = if said.contains("on ARCADE") {
+            let on = if said.starts_with("no such file on ARCADE") {
                 "ARCADE"
             } else {
                 dev
