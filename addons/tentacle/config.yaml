@@ -1,0 +1,39 @@
+name: FlynnOS Tentacle
+version: "0.1.0"
+slug: flynnos_tentacle
+description: Kora's probe for Home Assistant. Reads the host journal and the Supervisor's own info endpoints and reports to Kora in warn mode. It never changes anything.
+url: https://github.com/PlotNode-Field-Robotics/flynnos/tree/main/addons/tentacle
+image: ghcr.io/plotnode-field-robotics/{arch}-addon-tentacle
+arch:
+  - aarch64
+  - amd64
+startup: application
+boot: auto
+init: false
+# Supervisor API with the lowest role (FT-821, question 3): `default` may
+# only read info endpoints. The Tentacle calls seven fixed GET paths on
+# http://supervisor and nothing else (crates/tentacle/src/collectors/supervisor.rs).
+# Never `manager` or above: those can stop, update and install apps.
+hassio_api: true
+hassio_role: default
+# The host journal, mounted read-only at /var/log/journal: HA Core, the
+# Supervisor, every app container and the kernel.
+journald: true
+# Not asked for on purpose: homeassistant_api (comes with the TV watcher, W5,
+# together with its fixed-path allowlist), host_network, privileged,
+# full_access, host_pid, docker_api, uart, usb, udev, devices, ports and map.
+# /data (always mounted) holds the key, the state and the spool.
+#
+# The device key never goes into a backup: after a restore the app makes a
+# new key, which waits in Kora until Flynn accepts it.
+backup_exclude:
+  - "*/device.key"
+# device_id, kora_url and kora_public_key have no default on purpose: the app
+# will not start until they are set.
+options:
+  kora_ca_cert: ""
+schema:
+  device_id: 'match(^DV-[0-9]{1,6}$)'
+  kora_url: 'match(^https://[A-Za-z0-9.-]{1,253}(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]{0,200})?$)'
+  kora_public_key: 'match(^[0-9a-f]{64}$)'
+  kora_ca_cert: str?
