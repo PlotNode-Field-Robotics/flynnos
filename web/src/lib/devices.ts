@@ -78,6 +78,18 @@ export interface ReadyDevice extends DeviceBase {
   checked_ms: number | null;
   last_used_ms: number | null;
   jobs: DeviceJob[];
+  /**
+   * The Codex articles linked to it (a `relates`, `about` or `references`
+   * link, either way round), in id order. Missing from an older server.
+   */
+  codex?: CodexLink[];
+}
+
+/** A Codex article linked to a device. */
+export interface CodexLink {
+  /** `CDX-83`. */
+  id: string;
+  title: string;
 }
 
 export type Device = WaitingDevice | ReadyDevice;
@@ -103,4 +115,30 @@ export function approveDevice(w: { id: string; v: string }, older?: { id: string
   if (older) Object.assign(op, { replaces: older.id, replaces_version: older.v });
   const shown = older ? [older.id, w.id] : [w.id];
   return asOwner(op, 'Flynn approved a new device in the Portal', shown);
+}
+
+/** The picture a device tile draws (DeviceIcon.svelte). */
+export type DeviceKind = 'server' | 'pi' | 'tablet' | 'hub' | 'laptop' | 'thinkpad' | 'kvm' | 'tv' | 'minipc' | 'sensor' | 'device';
+
+/**
+ * Which picture fits a device, guessed only from what it already has: how it
+ * is reached, its name, job, system and tags. Nothing is stored; a device the
+ * words do not match draws the plain one. The first rule that matches wins.
+ */
+export function deviceKind(d: Device): DeviceKind {
+  const f = d.state === 'waiting' ? d.says_about_itself : d;
+  if (f.reach === 'screen') return 'tv';
+  const words = [f.name, f.job, f.system, ...(f.tags ?? [])].join(' ').toLowerCase();
+  const has = (re: RegExp) => re.test(words);
+  if (has(/\b(sensor|cm4|chip|brain)\b/)) return 'sensor';
+  if (has(/kvm/)) return 'kvm';
+  if (has(/home assistant|smart.?home|\bhub\b/)) return 'hub';
+  if (has(/thinkpad|\bt\d{3}s?\b|\bx\d{3}\b/)) return 'thinkpad';
+  if (has(/tablet|ipad|slate/)) return 'tablet';
+  if (has(/laptop|macbook|notebook/)) return 'laptop';
+  if (has(/raspberry|\bpi\b|\bpi ?\d\b|\brpi/)) return 'pi';
+  if (has(/\bnuc\b|mini ?pc|media server/)) return 'minipc';
+  if (has(/server|\bnas\b|backups?|runs flynnos/)) return 'server';
+  if (has(/\btv\b|screen|fire ?stick/)) return 'tv';
+  return 'device';
 }
