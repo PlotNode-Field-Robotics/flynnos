@@ -26,7 +26,8 @@ WORKFLOW=.github/workflows/tentacle-release.yml
 
 usage() {
   echo "usage: bash verify-release.sh [--version V] [--target T] [--out DIR]" >&2
-  echo "  T: aarch64-unknown-linux-musl (default, the PiKVM) or x86_64-unknown-linux-musl" >&2
+  echo "  T: aarch64-unknown-linux-musl (default, the PiKVM), x86_64-unknown-linux-musl" >&2
+  echo "     or aarch64-apple-darwin (a Mac: dist/macos/install.sh)" >&2
   exit 2
 }
 
@@ -62,7 +63,7 @@ done
 
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "version must look like 1.2.3"
 case "$target" in
-  x86_64-unknown-linux-musl | aarch64-unknown-linux-musl) ;;
+  x86_64-unknown-linux-musl | aarch64-unknown-linux-musl | aarch64-apple-darwin) ;;
   *) die "no release for target $target" ;;
 esac
 for c in curl sha256sum gh; do
@@ -97,6 +98,13 @@ rm -f "$out/one.sum"
 
 echo
 echo "Verified $f and SHA256SUMS (attestation and checksum). Copy them to the device:"
+if [ "$target" = aarch64-apple-darwin ]; then
+  echo "  scp $out/$f $out/SHA256SUMS USER@MAC:/tmp/"
+  echo "then, on the Mac, from a copy of the dist/macos/ folder:"
+  echo "  sudo bash dist/macos/install.sh --config tentacle.toml --kora-pub kora.pub \\"
+  echo "    --tarball /tmp/$f --sums /tmp/SHA256SUMS --attested-elsewhere"
+  exit 0
+fi
 echo "  scp $out/$f $out/SHA256SUMS root@DEVICE:/root/"
 echo "then, on the device, from a copy of the dist/ folder:"
 echo "  sudo bash dist/install.sh --pikvm --config tentacle.toml --kora-pub kora.pub \\"

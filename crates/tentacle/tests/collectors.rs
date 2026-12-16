@@ -967,7 +967,7 @@ fn the_unified_log_tailer_reads_by_offset_and_never_rereads() {
     let d = tail_dir("offset");
     let f = d.join("oslog.ndjson");
     let cur = d.join("oslog.cursor");
-    let mut t = oslog::Tailer::new(f.clone(), 1 << 20, Some(cur.clone()));
+    let mut t = oslog::Tailer::new(f.clone(), Some(cur.clone()));
     // No file yet: missing, nothing read.
     assert!(t.pass().unwrap().missing);
 
@@ -994,7 +994,7 @@ fn the_unified_log_tailer_reads_by_offset_and_never_rereads() {
     t.commit();
     drop(t);
     append(&f, b"six\n");
-    let mut t = oslog::Tailer::new(f.clone(), 1 << 20, Some(cur.clone()));
+    let mut t = oslog::Tailer::new(f.clone(), Some(cur.clone()));
     assert_eq!(t.pass().unwrap().lines, [b"six".to_vec()]);
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -1004,7 +1004,7 @@ fn the_unified_log_tailer_restarts_mid_line_and_after_a_shrink() {
     let d = tail_dir("midline");
     let f = d.join("oslog.ndjson");
     let cur = d.join("oslog.cursor");
-    let mut t = oslog::Tailer::new(f.clone(), 1 << 20, Some(cur.clone()));
+    let mut t = oslog::Tailer::new(f.clone(), Some(cur.clone()));
     append(&f, b"one\ntw");
     assert_eq!(t.pass().unwrap().lines, [b"one".to_vec()]);
     // Saved at the start of the cut line, not at the end of the read.
@@ -1014,7 +1014,7 @@ fn the_unified_log_tailer_restarts_mid_line_and_after_a_shrink() {
     drop(t);
     // The restart reads the cut line whole, once.
     append(&f, b"o\nthree\n");
-    let mut t = oslog::Tailer::new(f.clone(), 1 << 20, Some(cur.clone()));
+    let mut t = oslog::Tailer::new(f.clone(), Some(cur.clone()));
     assert_eq!(
         t.pass().unwrap().lines,
         [b"two".to_vec(), b"three".to_vec()]
@@ -1022,7 +1022,7 @@ fn the_unified_log_tailer_restarts_mid_line_and_after_a_shrink() {
     // Not committed: a restart now reads those two again (the lines were
     // never handed on), never fewer.
     drop(t);
-    let mut t = oslog::Tailer::new(f.clone(), 1 << 20, Some(cur.clone()));
+    let mut t = oslog::Tailer::new(f.clone(), Some(cur.clone()));
     assert_eq!(t.pass().unwrap().lines.len(), 2);
     t.commit();
 
@@ -1037,7 +1037,7 @@ fn the_unified_log_tailer_restarts_mid_line_and_after_a_shrink() {
 fn the_unified_log_tailer_reads_in_chunks() {
     let d = tail_dir("chunk");
     let f = d.join("oslog.ndjson");
-    let mut t = oslog::Tailer::new(f.clone(), u64::MAX, None);
+    let mut t = oslog::Tailer::new(f.clone(), None);
     // Three chunks' worth of 100-byte lines.
     let line = [b'x'; 99];
     let n = 3 * oslog::CHUNK / 100;
@@ -1066,20 +1066,24 @@ fn the_unified_log_tailer_reads_in_chunks() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A writer appends with O_APPEND while the tailer reads and rotates; each
-/// writer "life" ends as `log` does at the size limit, and the next one
-/// opens a fresh file at the path (as launchd does). Every line arrives
-/// exactly once, in order.
+/// A writer appends with O_APPEND while the tailer reads; each writer
+/// "life" ends as newsyslog rotates: the file is renamed to `.0`, a new
+/// empty one is made, the old writer still appends a few lines before it
+/// is stopped, and the next writer appends to the new file. Every line
+/// arrives exactly once, in order.
 #[test]
 fn the_unified_log_tailer_loses_nothing_from_a_concurrent_writer() {
     use std::io::Write;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
 
     let d = tail_dir("concurrent");
     let f = d.join("oslog.ndjson");
-    let lives = 6;
-    let per_life = 3000;
+    let f0 = d.join("oslog.ndjson.0");
+    let lives = 6u64;
+    let per_life = 3000u64;
+    let late = 20u64;
     let done = Arc::new(AtomicBool::new(false));
     // Set even if the writer panics, so the reader loop always ends.
     struct Done(Arc<AtomicBool>);
@@ -1089,33 +1093,52 @@ fn the_unified_log_tailer_loses_nothing_from_a_concurrent_writer() {
         }
     }
     let writer = {
-        let f = f.clone();
+        let (f, f0) = (f.clone(), f0.clone());
         let done = Done(Arc::clone(&done));
         std::thread::spawn(move || {
             let _done = done;
             let mut n = 0u64;
-            for _ in 0..lives {
+            let line = |w: &mut std::fs::File, n: &mut u64| {
+                // Lines written in two parts, so the tailer sees cut lines.
+                let s = format!("{{\"n\":{:08}}}\n", *n);
+                let (a, b) = s.as_bytes().split_at(5);
+                w.write_all(a).unwrap();
+                w.write_all(b).unwrap();
+                *n += 1;
+            };
+            for life in 0..lives {
                 let mut w = std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
                     .open(&f)
                     .unwrap();
                 for _ in 0..per_life {
-                    // Lines written in two parts, so the tailer sees cut lines.
-                    let s = format!("{{\"n\":{n:08}}}\n");
-                    let (a, b) = s.as_bytes().split_at(5);
-                    w.write_all(a).unwrap();
-                    w.write_all(b).unwrap();
-                    n += 1;
+                    line(&mut w, &mut n);
+                }
+                if life + 1 < lives {
+                    // newsyslog: rename, a new empty file, then the old
+                    // writer is stopped (a few lines still land in .0).
+                    std::fs::rename(&f, &f0).unwrap();
+                    std::fs::File::create(&f).unwrap();
+                    for _ in 0..late {
+                        line(&mut w, &mut n);
+                    }
+                    // newsyslog rotates at most every few minutes: let
+                    // the reader settle on the new file first.
+                    std::thread::sleep(Duration::from_millis(500));
                 }
             }
         })
     };
-    // Rotate often: every 4 KiB read.
-    let mut t = oslog::Tailer::new(f.clone(), 4096, None);
+    let mut t = oslog::Tailer::new(f.clone(), None).with_settle(Duration::from_millis(200));
     let mut got: Vec<u64> = Vec::new();
-    let mut idle = 0;
-    while idle < 50 {
+    let mut idle_since: Option<std::time::Instant> = None;
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the reader took over 60 s"
+        );
         let finished = done.load(Ordering::SeqCst);
         let p = t.pass().unwrap();
         assert_eq!(p.skipped, 0, "nothing skipped");
@@ -1125,55 +1148,57 @@ fn the_unified_log_tailer_loses_nothing_from_a_concurrent_writer() {
             got.push(s[5..13].parse().unwrap());
         }
         if finished && empty {
-            idle += 1;
+            // idle for longer than the settle time: all read
+            let since = *idle_since.get_or_insert_with(std::time::Instant::now);
+            if since.elapsed() > Duration::from_millis(600) {
+                break;
+            }
         } else {
-            idle = 0;
+            idle_since = None;
         }
-        std::thread::yield_now();
+        std::thread::sleep(Duration::from_millis(1));
     }
     writer.join().expect("the writer finished");
-    let want: Vec<u64> = (0..lives * per_life).collect();
+    let want: Vec<u64> = (0..lives * per_life + (lives - 1) * late).collect();
     assert_eq!(got.len(), want.len(), "every line exactly once");
     assert_eq!(got, want, "in order");
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A finished `.old` that cannot be deleted: the tailer moves on to the
-/// new file anyway, says so once, never reads the old lines again, and
-/// tries the delete again only after a pause.
-#[cfg(unix)]
+/// The Tentacle stopped half way through a file that newsyslog then
+/// rotated: after the restart it finishes `.0` from the saved offset,
+/// then reads the new file; the tailer itself never renames or deletes.
 #[test]
-fn a_stuck_old_file_backs_off_without_duplicates() {
-    use std::os::unix::fs::PermissionsExt;
-    if tentacle::sys::euid() == 0 {
-        return; // root can delete in a read-only folder
-    }
-    let d = tail_dir("stuck");
+fn the_unified_log_tailer_resumes_in_the_rotated_file_after_a_restart() {
+    use std::time::Duration;
+    let d = tail_dir("resume0");
     let f = d.join("oslog.ndjson");
-    let cur = d.join("state").join("oslog.cursor");
-    std::fs::create_dir_all(cur.parent().unwrap()).unwrap();
-    let mut t = oslog::Tailer::new(f.clone(), 4, Some(cur));
+    let cur = d.join("oslog.cursor");
+    let mut t = oslog::Tailer::new(f.clone(), Some(cur.clone())).with_settle(Duration::ZERO);
     append(&f, b"one\n");
     assert_eq!(t.pass().unwrap().lines, [b"one".to_vec()]);
-    // Read past rotate_at with nothing left: rotated to .old.
-    t.pass().unwrap();
-    assert!(d.join("oslog.ndjson.old").exists() && !f.exists());
-    // The old writer ends; a new one makes the next file. Then the folder
-    // turns read-only, so .old cannot be deleted.
-    append(&f, b"two\n");
-    std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o555)).unwrap();
-    let p = t.pass().unwrap();
-    assert!(p.lines.is_empty());
-    assert!(p.problem.is_some(), "the stuck .old is reported");
     t.commit();
-    let p = t.pass().unwrap();
-    assert_eq!(p.lines, [b"two".to_vec()], "the new file, once");
+    drop(t);
+    // While it is down: more lines, a rotation, lines in the new file.
+    append(&f, b"two\n");
+    std::fs::rename(&f, d.join("oslog.ndjson.0")).unwrap();
+    append(&f, b"three\n");
+    let mut t = oslog::Tailer::new(f.clone(), Some(cur.clone())).with_settle(Duration::ZERO);
+    let mut got = Vec::new();
     for _ in 0..5 {
         let p = t.pass().unwrap();
-        assert!(p.lines.is_empty(), "no duplicates");
-        assert!(p.problem.is_none(), "no retry before the pause");
+        got.extend(p.lines);
+        t.commit();
     }
-    std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(got, [b"two".to_vec(), b"three".to_vec()]);
+    assert!(
+        d.join("oslog.ndjson.0").exists(),
+        "never deleted by the reader"
+    );
+    // A second restart reads nothing again.
+    drop(t);
+    let mut t = oslog::Tailer::new(f.clone(), Some(cur)).with_settle(Duration::ZERO);
+    assert!(t.pass().unwrap().lines.is_empty());
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -1189,7 +1214,7 @@ fn the_unified_log_tailer_refuses_unsafe_paths() {
     let link = d.join("link.ndjson");
     std::os::unix::fs::symlink(&target, &link).unwrap();
     assert!(oslog::open_checked(&link).is_err());
-    assert!(oslog::Tailer::new(link, 1 << 20, None).pass().is_err());
+    assert!(oslog::Tailer::new(link, None).pass().is_err());
     // A directory is not a regular file.
     let dir = d.join("dir.ndjson");
     std::fs::create_dir(&dir).unwrap();

@@ -323,7 +323,6 @@ fn build_collectors(
         v.push((
             Box::new(collectors::oslog::Oslog::new(
                 c.oslog.path.clone(),
-                c.oslog.max_bytes,
                 secs(c.oslog.interval_s, 2),
                 Some(state_dir.join("oslog.cursor")),
             )),

@@ -240,8 +240,9 @@ Inside a Home Assistant app (add-on) the Tentacle runs with `platform =
 
 ## macOS
 
-On a Mac the Tentacle runs with `platform = "macos"` (FT-821 M2 and M3). The
-install pieces (the launchd jobs) come in M6.
+On a Mac the Tentacle runs with `platform = "macos"` (FT-821 M2 and M3).
+Releases carry `tentacle-<version>-aarch64-apple-darwin.tar.gz` (Apple
+Silicon only, ad-hoc signed by the linker, no `tentacle-act`).
 
 - A Mac is an allow-list: only the app checks and the Mac collectors run;
   every Linux collector is off whatever its section says. `act = "enabled"`
@@ -250,10 +251,10 @@ install pieces (the launchd jobs) come in M6.
   With no config (`--out`) it uses the Mac defaults, unified log included.
 - `[collectors.oslog]` reads the unified log from a file that a separate root
   launchd job fills by running only Apple's `/usr/bin/log stream` with a
-  fixed predicate (`collectors::oslog::PREDICATE`). The Tentacle reads it by
-  offset, never truncates it, and renames it to `oslog.ndjson.old` once it
-  has read half of `max_bytes`. The file must be a regular file (no link),
-  owned by root or the Tentacle's user, and not writable by group or others.
+  fixed predicate (`collectors::oslog::PREDICATE`), in a root-owned folder.
+  The Tentacle only reads it, by offset, and follows newsyslog's rotation by
+  inode. The file must be a regular file (no link), owned by root or the
+  Tentacle's user, and not writable by group or others.
 - `[collectors.mac_system]` (no root): launchd jobs from `launchd_labels`
   every poll (a crash loop or a missing job), macOS updates hourly from the
   update preferences and daily from `softwareupdate --list` on AC power,
@@ -265,3 +266,44 @@ install pieces (the launchd jobs) come in M6.
 - Kora's `mac_*` playbooks record, alert and open tickets only: kernel panic,
   battery needs service, a security setting off, macOS updates waiting, disk
   SMART failing and a launchd job crash loop.
+
+### Install on a Mac
+
+One admin prompt per Mac, no standing sudo rule. From a copy of
+`dist/macos/`, with a config that names the device and Kora's public key:
+
+```sh
+sudo bash dist/macos/install.sh --config tentacle.toml --kora-pub kora.pub
+```
+
+It checks the release like the Linux installer (`gh attestation verify`, run
+as the user who ran sudo, then the checksum; a Mac without a signed-in gh
+takes `--tarball --sums --attested-elsewhere` after `verify-release.sh
+--target aarch64-apple-darwin` on a trusted machine), makes the hidden user
+`_tentacle`, installs the binary to `/usr/local/libexec/flynnos/` (it checks
+every folder up the path is root's and not writable by others), keeps an
+existing `/etc/tentacle/tentacle.toml`, makes `/var/db/tentacle` (`_tentacle`,
+0700: key, spool, cursors) and loads two LaunchDaemons:
+
+- `org.flynnos.tentacle-oslog`, as root, runs only `/bin/sh -c 'umask 027;
+  echo $$ > /var/db/tentacle-oslog/oslog.pid; exec /usr/bin/log stream
+  … >> /var/db/tentacle-oslog/oslog.ndjson'`. Root writes only in root-owned
+  places: `/var/db/tentacle-oslog` is root:_tentacle 0750 (the file
+  root:_tentacle 0640), its errors go to `/var/log`. `_tentacle` can read the
+  file but never swap it for a link. The `>>` appends, so a restarted `log`
+  never writes over unread lines.
+- macOS's own newsyslog rotates it as root
+  (`/etc/newsyslog.d/org.flynnos.tentacle-oslog.conf`): past 16 MiB it
+  renames it to `oslog.ndjson.0`, makes a new file and stops `log` through
+  the pid file; launchd starts a new one. `SoftResourceLimits.FileSize`
+  (64 MiB) is a backstop until newsyslog runs (every 30 minutes).
+- `org.flynnos.tentacle`, as `_tentacle`, at background priority; its stderr
+  is `/var/log/org.flynnos.tentacle.err`.
+
+It prints the device key's fingerprint to accept in Kora. Running it again
+with a new version upgrades (the key and config are kept; the log job is
+reloaded only if its plist changed). `sudo bash dist/macos/uninstall.sh`
+removes the jobs, the newsyslog entry and the binary and keeps the key;
+`--purge` also removes the config, key, spool, logs and the user. The
+`tentacle-macos` CI job runs the whole install, the append, rotation and
+size checks, and the uninstall on a GitHub macOS runner.
