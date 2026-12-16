@@ -1173,3 +1173,200 @@ fn keygen_binary_prints_the_key_and_refuses_to_overwrite() {
     assert_eq!(none.status.code(), Some(2));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------- FT-815 follow-ups ----------
+
+fn hb(seq: u64) -> kora_core::Heartbeat {
+    kora_core::Heartbeat {
+        v: kora_core::wire::HEARTBEAT_V,
+        device: "DV-13".into(),
+        time_ms: 1000 + seq as i64,
+        seq,
+        tentacle_version: tentacle::VERSION.into(),
+        interval_ms: 60_000,
+        uptime_s: 5,
+        spool_depth: 0,
+        spool_dropped: 0,
+        collectors: Default::default(),
+    }
+}
+
+fn one_event_spool(n: usize) -> std::sync::Mutex<Spool> {
+    let mut s = Spool::in_memory(64 << 20);
+    for i in 0..n {
+        let e = Event::new(
+            "DV-13",
+            Source::Journal,
+            1,
+            Severity::Info,
+            format!("big {i}"),
+        );
+        s.push(
+            Kind::Event,
+            Severity::Info,
+            serde_json::to_value(&e).unwrap(),
+        )
+        .unwrap();
+    }
+    std::sync::Mutex::new(s)
+}
+
+/// The Tentacle and Kora use one batch type, from kora-core.
+#[test]
+fn the_batch_type_is_kora_cores() {
+    let b: kora_core::batch::Batch = push::Batch {
+        v: push::BATCH_V,
+        device: "DV-13".into(),
+        batch_id: "b-1".into(),
+        sent_ms: 1,
+        events: Vec::new(),
+        heartbeats: Vec::new(),
+        would_haves: Vec::new(),
+    };
+    b.check(1).unwrap();
+    assert_eq!(push::BATCH_PATH, kora_core::batch::BATCH_PATH);
+}
+
+/// 413 on a one-item batch: the item is dropped with a self-event and the
+/// pusher backs off, instead of asking again at once forever.
+#[test]
+fn a_413_on_one_item_drops_it_and_backs_off() {
+    let (mut p, sent) = pusher(vec![(413, "", None), (413, "", None), (413, "", None)]);
+    let sp = one_event_spool(2);
+    let mut ev = Vec::new();
+    // Two items: halved to one, no backoff yet.
+    assert!(matches!(p.step(&sp, 1000, &mut ev), push::Step::Retry(_)));
+    assert!(p.backoff.ready(1001));
+    // One item and still 413: dropped, reported, backing off.
+    let step = p.step(&sp, 1001, &mut ev);
+    assert!(matches!(step, push::Step::Dropped(_)), "{step:?}");
+    assert_eq!(
+        sp.lock().unwrap().depth(),
+        1,
+        "only the oversized item goes"
+    );
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].severity, Severity::Error);
+    assert!(ev[0].message.contains("too large"), "{}", ev[0].message);
+    assert!(!p.backoff.ready(1002), "no hot loop");
+    assert_eq!(p.step(&sp, 1002, &mut ev), push::Step::Waiting);
+    assert_eq!(sent.lock().unwrap().len(), 2);
+    // After the wait the next item goes, alone.
+    p.backoff.until_ms = 0;
+    assert!(matches!(
+        p.step(&sp, 99_000, &mut ev),
+        push::Step::Dropped(_)
+    ));
+    assert_eq!(sp.lock().unwrap().depth(), 0);
+}
+
+/// Heartbeats taken for a batch come back when Kora answers 413.
+#[test]
+fn heartbeats_survive_a_413() {
+    let (mut p, sent) = pusher(vec![(413, "", None), (200, "{}", None)]);
+    p.heartbeat(hb(1));
+    p.heartbeat(hb(2));
+    let sp = one_event_spool(4);
+    let mut ev = Vec::new();
+    assert!(matches!(p.step(&sp, 1000, &mut ev), push::Step::Retry(_)));
+    assert_eq!(p.heartbeats.lock().unwrap().len(), 2);
+    // A newer one queued meanwhile goes after them.
+    p.heartbeat(hb(3));
+    assert!(matches!(
+        p.step(&sp, 1001, &mut ev),
+        push::Step::Delivered { .. }
+    ));
+    let sent = sent.lock().unwrap();
+    let b: push::Batch = serde_json::from_slice(&sent[1].1).unwrap();
+    let seqs: Vec<u64> = b.heartbeats.iter().map(|h| h.seq).collect();
+    assert_eq!(seqs, vec![1, 2, 3]);
+    assert!(p.heartbeats.lock().unwrap().is_empty());
+}
+
+/// Heartbeats taken for a batch come back when it cannot be sealed.
+#[test]
+fn heartbeats_survive_a_failed_seal() {
+    let dir = tmp("sealfail");
+    {
+        let mut s = Spool::open(&dir, 1 << 20).unwrap();
+        let e = Event::new("DV-13", Source::Journal, 1, Severity::Info, "x");
+        s.push(
+            Kind::Event,
+            Severity::Info,
+            serde_json::to_value(&e).unwrap(),
+        )
+        .unwrap();
+    }
+    let s = Spool::open(&dir, 1 << 20).unwrap();
+    // The spool file can no longer be written: recording the batch fails.
+    std::fs::remove_file(dir.join("spool.jsonl")).unwrap();
+    std::fs::create_dir(dir.join("spool.jsonl")).unwrap();
+    let sp = std::sync::Mutex::new(s);
+    let (mut p, sent) = pusher(vec![(200, "{}", None)]);
+    p.heartbeat(hb(7));
+    let mut ev = Vec::new();
+    assert!(matches!(p.step(&sp, 1000, &mut ev), push::Step::Retry(_)));
+    assert!(sent.lock().unwrap().is_empty());
+    let kept: Vec<u64> = p.heartbeats.lock().unwrap().iter().map(|h| h.seq).collect();
+    assert_eq!(kept, vec![7]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// At most MAX_ACT_IN_FLIGHT orders go to tentacle-act at once.
+#[test]
+fn act_runs_in_flight_are_capped() {
+    assert_eq!(push::MAX_ACT_IN_FLIGHT, 2);
+    let slots = push::ActSlots::new(push::MAX_ACT_IN_FLIGHT);
+    let a = slots.try_take().unwrap();
+    let shared = slots.clone();
+    let b = shared.try_take().unwrap();
+    assert_eq!(slots.in_use(), 2);
+    assert!(slots.try_take().is_none(), "a third is refused");
+    drop(a);
+    assert_eq!(shared.in_use(), 1);
+    // A slot held by a finished thread is freed.
+    let c = slots.try_take().unwrap();
+    std::thread::spawn(move || drop(c)).join().unwrap();
+    assert!(slots.try_take().is_some());
+    drop(b);
+    assert_eq!(slots.in_use(), 0);
+    assert!(push::ACT_TIMEOUT >= std::time::Duration::from_secs(25 * 60));
+    assert!(push::ACT_TIMEOUT < std::time::Duration::from_secs(60 * 60));
+}
+
+/// The fingerprint the Tentacle prints is the one Kora lists and
+/// `flynnosd owner kora accept` takes.
+#[test]
+fn the_printed_fingerprint_matches_koras() {
+    for seed in [[3u8; 32], [4u8; 32]] {
+        let k = DeviceKey::from_seed(seed);
+        let fp = k.fingerprint();
+        assert_eq!(fp.len(), 16);
+        assert_eq!(fp, kora::batch::key_fingerprint(&k.public()));
+    }
+}
+
+/// Programs the Tentacle starts do not inherit its sd_notify socket or
+/// watchdog settings.
+#[test]
+fn children_do_not_inherit_the_notify_socket() {
+    let mut c = std::process::Command::new("/bin/true");
+    c.env("KEEP", "1");
+    tentacle::util::no_systemd_env(&mut c);
+    let envs: Vec<(String, Option<String>)> = c
+        .get_envs()
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.map(|v| v.to_string_lossy().into_owned()),
+            )
+        })
+        .collect();
+    for k in ["NOTIFY_SOCKET", "WATCHDOG_PID", "WATCHDOG_USEC"] {
+        assert!(
+            envs.contains(&(k.to_string(), None)),
+            "{k} not removed: {envs:?}"
+        );
+    }
+    assert!(envs.contains(&("KEEP".to_string(), Some("1".to_string()))));
+}

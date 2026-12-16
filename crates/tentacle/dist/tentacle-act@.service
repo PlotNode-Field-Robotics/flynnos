@@ -16,8 +16,9 @@ StandardError=journal
 User=root
 StateDirectory=tentacle-act
 StateDirectoryMode=0700
-# 32 steps at most, the longest a 600 s device wait.
-TimeoutStartSec=5h
+# tentacle-act refuses an order whose actions could take more than 20
+# minutes in all (MAX_ORDER_RUN), and gives the order 10 s to arrive.
+TimeoutStartSec=25min
 KillMode=control-group
 PrivateTmp=yes
 ProtectHome=yes

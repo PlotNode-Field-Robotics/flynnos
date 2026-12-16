@@ -43,8 +43,8 @@ libc = "0.2"
 signal-hook = "0.4"
 
 [dev-dependencies]
-# Kora's own ingest types (crates/kora, FT-793), so a test checks the batch
-# this crate sends against the exact struct, caps, shape check and signature
-# check Kora uses. Test only: the device binary does not link the server.
-# Once both crates are on main the shared batch type moves into kora-core.
+# Kora's own ingest code (crates/kora, FT-793), so a test checks the batch
+# this crate sends against the caps, shape check and signature check Kora
+# uses. The batch type itself is shared through kora-core (FT-815). Test
+# only: the device binary does not link the server.
 kora = { path = "../kora" }

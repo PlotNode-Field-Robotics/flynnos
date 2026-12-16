@@ -11,7 +11,7 @@ The `[kora]` part of the service settings (`flynnosd.toml`) runs Kora, the brain
 
 Everything runs in warn mode. Kora never changes anything on a device; it only records its plan, with the evidence, so you can mark each one Agreed, Missed, Wrong or Noise. Those marks become the scorecard for the review.
 
-A new Tentacle is not trusted until you say so. Its key shows as waiting, and you accept it at the box with `sudo flynnosd owner kora accept <device> <fingerprint>`, after checking the fingerprint matches what the Tentacle prints. The device must already be a ready device record. A device waits on one new key at a time: while one key is waiting for it and still knocking, another key for the same device is refused, and one key can wait for only one device.
+A new Tentacle is not trusted until you say so. Its key shows as waiting, and you accept it at the box with `sudo flynnosd owner kora accept <device> <fingerprint>`, after checking the fingerprint matches what the Tentacle prints (`tentacle pubkey` on the device shows it, and the Tentacle logs it when it starts). The device must already be a ready device record. A device waits on one new key at a time: while one key is waiting for it and still knocking, another key for the same device is refused, and one key can wait for only one device.
 
 Log text from devices is outside data. Kora shows it, but never follows it as instructions.
 

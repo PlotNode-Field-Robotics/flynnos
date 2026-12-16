@@ -160,7 +160,7 @@ impl Collector for Journal {
 
     fn run(&mut self, sink: &mut Sink) -> Result<(), String> {
         let a = argv(&self.journalctl, self.cursor.as_deref());
-        let mut child = Command::new(&a[0])
+        let mut child = crate::util::no_systemd_env(&mut Command::new(&a[0]))
             .args(&a[1..])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
