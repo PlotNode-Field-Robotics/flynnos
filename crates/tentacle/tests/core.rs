@@ -1560,3 +1560,248 @@ fn install_script_requires_attested_elsewhere_for_tarball() {
     assert!(err.contains("only goes with --tarball"), "stderr: {err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------- FT-821 P3: pacman on a read-only root ----------
+
+use tentacle::collectors::Poll;
+use tentacle::collectors::packages::{self, Checkupdates, Manager, Pending};
+
+fn msgs(ev: &[Event]) -> Vec<String> {
+    ev.iter().map(|e| e.message.clone()).collect()
+}
+
+fn sample(ev: &[Event]) -> &Event {
+    ev.iter()
+        .find(|e| e.fields.get("sample").map(String::as_str) == Some("packages"))
+        .expect("a packages sample")
+}
+
+const CHECKUPDATES_OUT: &str = "\
+synthetic-core 1.0.0-1 -> 1.0.1-1
+synthetic-tool 2.3-4 -> 2.4-1
+\x1b[1msynthetic-lib\x1b[0m \x1b[1;31m0.9\x1b[0m -> \x1b[1;32m1.0\x1b[0m
+";
+
+#[test]
+fn checkupdates_counts_its_list_and_ignores_the_stale_db_age() {
+    let p = packages::pacman_pending(
+        Checkupdates::Ran {
+            code: Some(0),
+            stdout: CHECKUPDATES_OUT,
+            stderr: "",
+        },
+        Some(200 * 86_400),
+    );
+    assert_eq!(p.updates, 3);
+    assert!(!p.updates_unknown && p.sync_db_age_s.is_none());
+    let ev = packages::events("DV-0", 1, Manager::Pacman, &p, false, false);
+    assert_eq!(sample(&ev).fields["updates"], "3");
+    assert!(!sample(&ev).fields.contains_key("updates_known"));
+    assert!(msgs(&ev).contains(&"3 updates pending".to_string()));
+    assert!(!msgs(&ev).iter().any(|m| m.contains("sync database")));
+}
+
+#[test]
+fn checkupdates_with_nothing_to_do_is_zero_not_unknown() {
+    // Exit 2 with empty output: no updates.
+    let p = packages::pacman_pending(
+        Checkupdates::Ran {
+            code: Some(2),
+            stdout: "",
+            stderr: "",
+        },
+        Some(1),
+    );
+    assert_eq!(p, Pending::default());
+    let ev = packages::events("DV-0", 1, Manager::Pacman, &p, false, false);
+    assert_eq!(ev.len(), 1);
+    assert_eq!(sample(&ev).fields["updates"], "0");
+}
+
+#[test]
+fn without_checkupdates_the_count_is_unknown_and_the_db_age_is_reported() {
+    let p = packages::pacman_pending(Checkupdates::Missing, Some(30 * 86_400 + 5));
+    assert!(p.updates_unknown);
+    assert!(p.problems.is_empty());
+    let ev = packages::events("DV-0", 1, Manager::Pacman, &p, false, false);
+    let s = sample(&ev);
+    assert!(!s.fields.contains_key("updates"), "no fake count: {s:?}");
+    assert_eq!(s.fields["updates_known"], "false");
+    assert_eq!(s.fields["sync_db_age_s"], (30 * 86_400 + 5).to_string());
+    let m = msgs(&ev);
+    assert!(m.contains(&"pacman sync database is 30 days old; update count unknown".to_string()));
+    assert!(!m.iter().any(|m| m.contains("updates pending")));
+    let stale = ev.iter().find(|e| e.message.contains("days old")).unwrap();
+    assert_eq!(stale.severity, Severity::Notice);
+}
+
+#[test]
+fn a_fresh_or_missing_sync_db_without_checkupdates() {
+    // Synced within the week: only the sample.
+    let p = packages::pacman_pending(Checkupdates::Missing, Some(3600));
+    let ev = packages::events("DV-0", 1, Manager::Pacman, &p, false, false);
+    assert_eq!(ev.len(), 1);
+    assert_eq!(sample(&ev).fields["sync_db_age_s"], "3600");
+    // No sync database at all.
+    let p = packages::pacman_pending(Checkupdates::Missing, None);
+    let ev = packages::events("DV-0", 1, Manager::Pacman, &p, false, false);
+    assert!(!sample(&ev).fields.contains_key("sync_db_age_s"));
+    assert!(
+        msgs(&ev).contains(&"pacman sync database not found; update count unknown".to_string())
+    );
+}
+
+#[test]
+fn a_failed_checkupdates_falls_back_to_the_db_age_and_says_why() {
+    let p = packages::pacman_pending(
+        Checkupdates::Ran {
+            code: Some(1),
+            stdout: "",
+            stderr: "\n\x1b[1;31m==> ERROR:\x1b[0m Cannot fetch updates\n",
+        },
+        Some(10 * 86_400),
+    );
+    assert!(p.updates_unknown);
+    assert_eq!(
+        p.problems,
+        vec!["checkupdates: ==> ERROR: Cannot fetch updates"]
+    );
+    let ev = packages::events("DV-0", 1, Manager::Pacman, &p, false, false);
+    let m = msgs(&ev);
+    assert!(m.contains(&"checkupdates: ==> ERROR: Cannot fetch updates".to_string()));
+    assert!(m.contains(&"pacman sync database is 10 days old; update count unknown".to_string()));
+    // A timeout (no exit code reached us) is the same.
+    let p = packages::pacman_pending(Checkupdates::Failed("timed out after 300s"), None);
+    assert!(p.updates_unknown);
+    assert_eq!(p.problems, vec!["checkupdates: timed out after 300s"]);
+    let p = packages::pacman_pending(
+        Checkupdates::Ran {
+            code: None,
+            stdout: CHECKUPDATES_OUT,
+            stderr: "",
+        },
+        None,
+    );
+    assert!(p.updates_unknown && p.updates == 0);
+    assert_eq!(p.problems, vec!["checkupdates: killed"]);
+}
+
+fn set_age(path: &std::path::Path, now: std::time::SystemTime, age_s: u64) {
+    let f = std::fs::File::options().write(true).open(path).unwrap();
+    f.set_modified(now - std::time::Duration::from_secs(age_s))
+        .unwrap();
+}
+
+fn now_ms(now: std::time::SystemTime) -> i64 {
+    now.duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+#[test]
+fn sync_db_age_is_the_newest_db_file() {
+    let dir = tmp("pacman-sync");
+    let now = std::time::SystemTime::now();
+    assert_eq!(packages::sync_db_age_s(&dir, now_ms(now)), None);
+    for (name, age) in [
+        ("core.db", 90 * 86_400),
+        ("extra.db", 40 * 86_400),
+        ("extra.db.sig", 60),
+        ("notes.txt", 60),
+    ] {
+        std::fs::write(dir.join(name), b"synthetic").unwrap();
+        set_age(&dir.join(name), now, age);
+    }
+    let age = packages::sync_db_age_s(&dir, now_ms(now)).unwrap();
+    assert!((40 * 86_400..40 * 86_400 + 5).contains(&age), "{age}");
+    assert_eq!(
+        packages::sync_db_age_s(&dir.join("missing"), now_ms(now)),
+        None
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A fake pacman root: `usr/bin/pacman` (never run), a sync database of
+/// the given age and, optionally, a fake `checkupdates`.
+fn pacman_root(name: &str, db_age_s: u64, checkupdates: Option<&str>) -> (PathBuf, i64) {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tmp(name);
+    let bin = root.join("usr/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    // A `pacman -Qu` that would report a stale list; it must never be used.
+    let stale: String = (0..300)
+        .map(|i| format!("echo 'stale-{i} 1 -> 2'\n"))
+        .collect();
+    let mut files = vec![("pacman", format!("#!/bin/sh\n{stale}"))];
+    if let Some(script) = checkupdates {
+        files.push(("checkupdates", script.to_string()));
+    }
+    for (file, body) in files {
+        let p = bin.join(file);
+        std::fs::write(&p, body).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let sync = root.join("var/lib/pacman/sync");
+    std::fs::create_dir_all(&sync).unwrap();
+    let now = std::time::SystemTime::now();
+    std::fs::write(sync.join("core.db"), b"synthetic").unwrap();
+    set_age(&sync.join("core.db"), now, db_age_s);
+    std::fs::create_dir_all(root.join("proc")).unwrap();
+    (root, now_ms(now))
+}
+
+fn poll_root(root: &std::path::Path, now: i64) -> Vec<Event> {
+    let mut p = packages::Packages::new(
+        root.to_path_buf(),
+        root.join("proc"),
+        std::time::Duration::from_secs(3600),
+    );
+    assert_eq!(p.manager(), Some(Manager::Pacman));
+    let mut out = Vec::new();
+    p.poll("DV-0", now, &mut out).unwrap();
+    out
+}
+
+#[test]
+fn poll_uses_checkupdates_not_the_stale_sync_db() {
+    let script =
+        "#!/bin/sh\necho 'synthetic-a 1-1 -> 1-2'\necho 'synthetic-b 3-1 -> 4-1'\nexit 0\n";
+    let (root, now) = pacman_root("pacman-poll-cu", 200 * 86_400, Some(script));
+    let ev = poll_root(&root, now);
+    assert_eq!(sample(&ev).fields["updates"], "2");
+    assert!(msgs(&ev).contains(&"2 updates pending".to_string()));
+    assert!(!msgs(&ev).iter().any(|m| m.contains("300")));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn poll_without_checkupdates_reports_the_db_age_not_a_count() {
+    let (root, now) = pacman_root("pacman-poll-age", 200 * 86_400, None);
+    let ev = poll_root(&root, now);
+    let s = sample(&ev);
+    assert!(!s.fields.contains_key("updates"));
+    assert_eq!(s.fields["updates_known"], "false");
+    assert!(
+        msgs(&ev)
+            .contains(&"pacman sync database is 200 days old; update count unknown".to_string())
+    );
+    assert!(!msgs(&ev).iter().any(|m| m.contains("updates pending")));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn poll_with_a_failing_checkupdates_reports_the_db_age() {
+    let script = "#!/bin/sh\necho '==> ERROR: Cannot fetch updates' >&2\nexit 1\n";
+    let (root, now) = pacman_root("pacman-poll-fail", 8 * 86_400, Some(script));
+    let ev = poll_root(&root, now);
+    let m = msgs(&ev);
+    assert!(m.contains(&"checkupdates: ==> ERROR: Cannot fetch updates".to_string()));
+    assert!(m.contains(&"pacman sync database is 8 days old; update count unknown".to_string()));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn pikvm_example_keeps_packages_off() {
+    let c = Config::load(&dist("pikvm/tentacle.pikvm.toml")).unwrap();
+    assert!(!c.collectors.packages.enabled);
+}
