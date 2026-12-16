@@ -164,15 +164,16 @@ fn build_collectors(
     let secs = |o: Option<u64>, d: u64| Duration::from_secs(o.unwrap_or(d).max(1));
     let mut v: Vec<(Box<dyn Collector>, u32)> = Vec::new();
     if c.kmsg.enabled {
-        v.push((
-            Box::new(collectors::kmsg::Kmsg::new(
-                PathBuf::from(&c.kmsg.path),
-                cfg.proc_root.clone(),
-                kmsg_resume,
-                Arc::clone(&kmsg_live),
-            )),
-            c.kmsg.max_events_per_min,
-        ));
+        let mut k = collectors::kmsg::Kmsg::new(
+            PathBuf::from(&c.kmsg.path),
+            cfg.proc_root.clone(),
+            kmsg_resume,
+            Arc::clone(&kmsg_live),
+        );
+        if c.kmsg.rollup_firewall {
+            k = k.with_firewall_rollup(c.kmsg.firewall_window_s);
+        }
+        v.push((Box::new(k), c.kmsg.max_events_per_min));
     }
     if c.journal.enabled {
         v.push((
