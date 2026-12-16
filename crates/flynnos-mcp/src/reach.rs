@@ -788,6 +788,7 @@ mod tests {
             ok: None,
             summary: None,
             exit: None,
+            limit_s: None,
         }
     }
 
