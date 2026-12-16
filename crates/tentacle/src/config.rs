@@ -43,6 +43,33 @@ impl RunMode {
     }
 }
 
+/// Where the Tentacle runs. A profile only turns things off; it never
+/// turns on a collector the config leaves off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Platform {
+    /// A normal systemd Linux box (the default): nothing changes.
+    #[default]
+    Linux,
+    /// Inside a Home Assistant app (add-on) container (FT-821 H2). The
+    /// collectors that cannot work in a container are off whatever the
+    /// config says: the kernel log (kernel lines come through the host
+    /// journal), udev, systemd, SMART, packages (the Supervisor collector
+    /// replaces it) and Docker. The journal is read from the host journal
+    /// mounted into the app (`collectors.journal.directory`).
+    HaApp,
+}
+
+impl Platform {
+    /// The collectors this platform always turns off.
+    pub fn off(self) -> &'static [&'static str] {
+        match self {
+            Platform::Linux => &[],
+            Platform::HaApp => &["kmsg", "udev", "systemd", "smart", "packages", "docker"],
+        }
+    }
+}
+
 /// Whether orders from Kora may reach `tentacle-act`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -215,6 +242,10 @@ collector_cfg!(
     JournalCfg (on: true) {
         /// The journalctl program.
         journalctl: String = "journalctl".into(),
+        /// Read the journal files in this directory (`journalctl
+        /// --directory`) instead of the local system journal: the host
+        /// journal mounted into an HA app (`/var/log/journal`). Absolute.
+        directory: Option<PathBuf> = None,
     }
 );
 collector_cfg!(
@@ -349,6 +380,10 @@ pub struct Collectors {
 pub struct Config {
     /// The FlynnOS device id (`DV-13`).
     pub device: String,
+    /// Where it runs: `linux` (the default) or `ha_app` (inside a Home
+    /// Assistant app; see [`Platform::HaApp`]).
+    #[serde(default)]
+    pub platform: Platform,
     /// `observe` or `warn` (the default).
     #[serde(default = "Config::mode_default")]
     pub mode: RunMode,
@@ -427,6 +462,7 @@ impl Config {
     pub fn defaults(device: &str) -> Config {
         Config {
             device: device.to_string(),
+            platform: Platform::Linux,
             mode: RunMode::Warn,
             act: Act::Disabled,
             roles: BTreeSet::new(),
@@ -447,9 +483,26 @@ impl Config {
 
     /// Parse and check config text.
     pub fn parse(text: &str) -> Result<Config, String> {
-        let c: Config = toml::from_str(text).map_err(|e| format!("config: {e}"))?;
+        let mut c: Config = toml::from_str(text).map_err(|e| format!("config: {e}"))?;
+        c.apply_platform();
         c.check()?;
         Ok(c)
+    }
+
+    /// Turn off the collectors the platform cannot run ([`Platform::off`]).
+    pub fn apply_platform(&mut self) {
+        let c = &mut self.collectors;
+        for name in self.platform.off() {
+            match *name {
+                "kmsg" => c.kmsg.enabled = false,
+                "udev" => c.udev.enabled = false,
+                "systemd" => c.systemd.enabled = false,
+                "smart" => c.smart.enabled = false,
+                "packages" => c.packages.enabled = false,
+                "docker" => c.docker.enabled = false,
+                _ => {}
+            }
+        }
     }
 
     /// Load and check a config file.
@@ -481,12 +534,17 @@ impl Config {
         if !self.act_socket.starts_with('/') {
             return Err("config: act_socket must be an absolute path".into());
         }
-        let t = &self.collectors.supervisor.token_env;
-        if t.is_empty()
-            || !t
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        if self
+            .collectors
+            .journal
+            .directory
+            .as_ref()
+            .is_some_and(|d| !d.is_absolute())
         {
+            return Err("config: journal.directory must be an absolute path".into());
+        }
+        let sup = &self.collectors.supervisor;
+        if sup.enabled && !env_name_ok(&sup.token_env) {
             return Err(
                 "config: supervisor.token_env must be a variable name such as SUPERVISOR_TOKEN"
                     .into(),
@@ -504,6 +562,15 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// An environment variable name: `A-Z`, `0-9` and `_`, not starting with
+/// a digit.
+pub fn env_name_ok(name: &str) -> bool {
+    name.bytes().next().is_some_and(|b| !b.is_ascii_digit())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
 }
 
 /// `https://` anywhere, or plain `http://` to a loopback address only (so

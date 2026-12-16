@@ -18,6 +18,12 @@ act = "disabled"
 # root). The Tentacle never uses sudo: its unit sets NoNewPrivileges.
 # act_socket = "/run/tentacle-act.sock"
 
+# Where it runs. "linux" (the default) changes nothing. "ha_app" is for a
+# Tentacle inside a Home Assistant app (dist/ha-app/tentacle.ha-app.toml):
+# it turns off kmsg, udev, systemd, smart, packages and docker whatever
+# their sections say, since none of them can work in a container.
+# platform = "linux"
+
 # The device's roles, for playbooks that match on device_role.
 roles = ["media_server"]
 
@@ -64,6 +70,10 @@ utc_offset_s = -25200
 [collectors.journal]
 enabled = true
 max_events_per_min = 1200
+# Read the journal files in this directory (journalctl --directory) instead
+# of this system's own journal, for example the host journal mounted into
+# an HA app. Unset: the system journal.
+# directory = "/var/log/journal"
 
 [collectors.kmsg]
 enabled = true
@@ -120,6 +130,18 @@ interval_s = 60
 # gluetun_url = "http://127.0.0.1:8000"
 # gluetun_api_key_file = "/etc/flynnos/secrets/gluetun-api-key"
 # qbittorrent_url = "http://127.0.0.1:8080"
+
+[collectors.supervisor]
+# The Home Assistant Supervisor, only for a Tentacle running as an HA app
+# (off elsewhere). It reads seven fixed info endpoints at
+# http://supervisor with GET only, using the app's own token. The setting
+# names the environment variable the Supervisor puts the token in, never
+# the token itself.
+enabled = false
+interval_s = 300
+token_env = "SUPERVISOR_TOKEN"
+# A newest backup older than this is reported (once a day while it lasts).
+backup_max_age_days = 7
 
 # tentacle-act's own settings (read only by the root helper).
 [act_helper]

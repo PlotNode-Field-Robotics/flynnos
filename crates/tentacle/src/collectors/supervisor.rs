@@ -22,6 +22,10 @@
 //! * The token is sent only in the `Authorization` header to that host.
 //!   It is never logged, put in an error, an event or a collector state.
 //!   Errors carry the path and the HTTP status, never a reply body.
+//! * Each poll has one total deadline ([`POLL_DEADLINE`], or the interval
+//!   when that is shorter): every request gets only the time left, and an
+//!   endpoint not reached in time is skipped and reported. A slow or hung
+//!   Supervisor can't make a poll outlast its interval.
 //!
 //! Only parsed fields leave: versions, flags, counts, issue types and
 //! app slugs. Host names, IP addresses and disk ids in the replies are
@@ -35,7 +39,7 @@
 //! out on every poll.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kora_core::{Event, Severity, Source};
 use serde::Deserialize;
@@ -49,6 +53,12 @@ pub const SUPERVISOR_URL: &str = "http://supervisor";
 
 /// The environment variable the Supervisor puts the app's token in.
 pub const DEFAULT_TOKEN_ENV: &str = "SUPERVISOR_TOKEN";
+
+/// The longest one poll (all seven reads together) may take.
+pub const POLL_DEADLINE: Duration = Duration::from_secs(30);
+
+/// The longest one request may take, within the poll's deadline.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// One endpoint the collector may read. There is no other way to make a
 /// request: the transport takes one of these.
@@ -99,9 +109,10 @@ impl Endpoint {
 
 /// A read-only Supervisor client, behind a trait for tests.
 pub trait Transport: Send {
-    /// `GET` one allowlisted endpoint with the bearer token: (status,
-    /// body). An error says what failed without the token or a body.
-    fn get(&self, ep: Endpoint, token: &str) -> Result<(u16, String), String>;
+    /// `GET` one allowlisted endpoint with the bearer token, within
+    /// `timeout` in all: (status, body). An error says what failed
+    /// without the token or a body.
+    fn get(&self, ep: Endpoint, token: &str, timeout: Duration) -> Result<(u16, String), String>;
 }
 
 /// The real client: ureq, plain http to [`SUPERVISOR_URL`], short time
@@ -114,7 +125,7 @@ pub struct Http {
 impl Http {
     fn with(base: String) -> Http {
         let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(10)))
+            .timeout_global(Some(REQUEST_TIMEOUT))
             .http_status_as_error(false)
             .max_redirects(0)
             .proxy(None)
@@ -138,11 +149,14 @@ impl Default for Http {
 }
 
 impl Transport for Http {
-    fn get(&self, ep: Endpoint, token: &str) -> Result<(u16, String), String> {
+    fn get(&self, ep: Endpoint, token: &str, timeout: Duration) -> Result<(u16, String), String> {
         let url = format!("{}{}", self.base, ep.path());
         let mut resp = self
             .agent
             .get(&url)
+            .config()
+            .timeout_global(Some(timeout.min(REQUEST_TIMEOUT)))
+            .build()
             .header("Accept", "application/json")
             .header("Authorization", format!("Bearer {token}"))
             .call()
@@ -371,7 +385,9 @@ pub fn iso_ms(s: &str) -> Option<i64> {
     }
     let offset_s = match rest {
         "" | "Z" | "z" => 0,
-        o if o.len() == 6 && matches!(&o[..1], "+" | "-") && &o[3..4] == ":" => {
+        // Bytes, not string slices: a multibyte character here must be a
+        // plain "not a time", never a panic.
+        o if o.len() == 6 && matches!(o.as_bytes()[0], b'+' | b'-') && o.as_bytes()[3] == b':' => {
             let oh: i64 = o.get(1..3)?.parse().ok()?;
             let om: i64 = o.get(4..6)?.parse().ok()?;
             let v = oh * 3600 + om * 60;
@@ -396,6 +412,7 @@ const DAY_MS: i64 = 24 * 3600 * 1000;
 /// The Supervisor poller.
 pub struct Supervisor {
     interval: Duration,
+    deadline: Duration,
     token_env: String,
     backup_max_age_days: u64,
     api: Box<dyn Transport>,
@@ -418,6 +435,7 @@ impl Supervisor {
     ) -> Supervisor {
         Supervisor {
             interval,
+            deadline: interval.min(POLL_DEADLINE),
             token_env,
             backup_max_age_days: backup_max_age_days.max(1),
             api,
@@ -430,16 +448,29 @@ impl Supervisor {
         }
     }
 
-    /// Read every allowlisted endpoint. Failures are listed by path and
-    /// status (a 403 means the role does not allow it); the rest of the
-    /// snapshot is still filled.
+    /// The total time one poll may take: [`POLL_DEADLINE`], or the
+    /// interval when that is shorter.
+    pub fn deadline(&self) -> Duration {
+        self.deadline
+    }
+
+    /// Read every allowlisted endpoint within the poll's deadline.
+    /// Failures are listed by path and status (a 403 means the role does
+    /// not allow it), and an endpoint not reached before the deadline is
+    /// listed as skipped; the rest of the snapshot is still filled.
     pub fn read(&self, token: &str) -> (Snapshot, Vec<String>) {
         let mut snap = Snapshot::default();
         let mut errs = Vec::new();
+        let deadline = Instant::now() + self.deadline;
         for ep in Endpoint::ALL {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                errs.push(format!("{}: skipped, poll deadline reached", ep.path()));
+                continue;
+            }
             let res = self
                 .api
-                .get(ep, token)
+                .get(ep, token, left)
                 .and_then(|(status, body)| match status {
                     200 => parse_into(&mut snap, ep, &body),
                     401 | 403 => Err(format!("HTTP {status} (not allowed for this app's role)")),
