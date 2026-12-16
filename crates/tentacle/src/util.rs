@@ -78,11 +78,25 @@ pub struct CmdOutput {
 /// Most output read from a program.
 pub const MAX_CMD_OUTPUT: u64 = 4 * 1024 * 1024;
 
+/// The systemd variables meant for the Tentacle alone (sd_notify and the
+/// watchdog). A child that inherits them may try to notify systemd, which
+/// logs "reception only permitted for main PID" for every try.
+pub const SYSTEMD_ONLY_ENV: &[&str] = &["NOTIFY_SOCKET", "WATCHDOG_PID", "WATCHDOG_USEC"];
+
+/// Remove [`SYSTEMD_ONLY_ENV`] from a child's environment. Every program
+/// the Tentacle starts goes through this.
+pub fn no_systemd_env(cmd: &mut Command) -> &mut Command {
+    for k in SYSTEMD_ONLY_ENV {
+        cmd.env_remove(k);
+    }
+    cmd
+}
+
 /// Run `argv` (no shell) with stdin closed, `LANG=C`, and a time limit.
 /// Err when it could not start or ran out of time.
 pub fn run_cmd(argv: &[String], timeout: Duration) -> Result<CmdOutput, String> {
     let (prog, args) = argv.split_first().ok_or("empty command")?;
-    let mut child = Command::new(prog)
+    let mut child = no_systemd_env(&mut Command::new(prog))
         .args(args)
         .env("LANG", "C")
         .env("LC_ALL", "C")

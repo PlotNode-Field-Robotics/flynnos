@@ -291,12 +291,16 @@ fn the_nonce_store_survives_a_restart() {
         &kora_key(),
     );
     let c = cfg("enabled");
+    let me = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(&dir).unwrap().uid()
+    };
     {
-        let mut n = NonceStore::load(path.clone()).unwrap();
+        let mut n = NonceStore::open_owned(path.clone(), me).unwrap();
         let mut rec = Rec::default();
         assert!(run_with(&o, &c, &mut n, &mut rec, false).ok);
     }
-    let mut n = NonceStore::load(path.clone()).unwrap();
+    let mut n = NonceStore::open_owned(path.clone(), me).unwrap();
     assert!(n.seen("n-0001"));
     let mut rec = Rec::default();
     assert!(run_with(&o, &c, &mut n, &mut rec, false).refused.is_some());
@@ -309,7 +313,7 @@ fn the_nonce_store_survives_a_restart() {
     // The lock is held as long as the store lives.
     drop(n);
     std::fs::write(&path, b"not json").unwrap();
-    assert!(NonceStore::load(path.clone()).is_err());
+    assert!(NonceStore::open_owned(path.clone(), me).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -722,7 +726,8 @@ mod files {
                 let (path, o, c, ran) = (path.clone(), o.clone(), c.clone(), ran.clone());
                 std::thread::spawn(move || {
                     // As main does: open (lock) and hold until the run ends.
-                    let mut n = NonceStore::open(path).unwrap();
+                    let uid = me(path.parent().unwrap());
+                    let mut n = NonceStore::open_owned(path, uid).unwrap();
                     let mut rec = Rec::default();
                     let r = run_with(&o, &c, &mut n, &mut rec, false);
                     if r.ok {
@@ -753,8 +758,278 @@ mod files {
         let victim = d.join("victim");
         write(&victim, "keep me", 0o644);
         std::os::unix::fs::symlink(&victim, d.join("nonces.lock")).unwrap();
-        assert!(NonceStore::open(d.join("nonces.json")).is_err());
+        assert!(NonceStore::open_owned(d.join("nonces.json"), me(&d)).is_err());
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+// ---------- FT-815 follow-ups ----------
+
+/// An order whose actions could run past MAX_ORDER_RUN in all is refused
+/// before anything runs, so the unit's start timeout can stay short.
+#[test]
+fn orders_that_could_run_too_long_are_refused() {
+    let wait = Step::new("wait_for_device", &["0000-TEST", "10m"]);
+    let restart = Step::new("restart_unit", &["a.service"]);
+    let ok = sign(order(vec![wait.clone(), restart.clone()]), &kora_key());
+    let mut rec = Rec {
+        exists_after: 0,
+        ..Rec::default()
+    };
+    let mut n = NonceStore::in_memory();
+    assert!(run_with(&ok, &cfg("enabled"), &mut n, &mut rec, false).ok);
+    let long = sign(
+        order(vec![wait.clone(), wait, restart.clone()]),
+        &kora_key(),
+    );
+    let why = refused(&long);
+    assert!(why.contains("over the 1200s limit"), "{why}");
+    // Many quick steps add up too.
+    let many = sign(order(vec![restart; 10]), &kora_key());
+    assert!(refused(&many).contains("limit"));
+    // Every action's worst case is counted.
+    assert_eq!(
+        Action::WaitForPath("/x".into(), allow::MAX_WAIT).budget(),
+        allow::MAX_WAIT + Duration::from_secs(5)
+    );
+    assert!(Action::Exec(vec!["/bin/true".into()]).budget() > tentacle_act::run::EXEC_TIMEOUT);
+    assert_eq!(tentacle_act::MAX_ORDER_RUN, Duration::from_secs(20 * 60));
+}
+
+/// The unit files agree with the limits in code.
+#[test]
+fn the_units_bound_a_run_and_its_start() {
+    let svc = include_str!("../../tentacle/dist/tentacle-act@.service");
+    assert!(svc.contains("\nTimeoutStartSec=25min\n"), "{svc}");
+    assert!(!svc.contains("5h"));
+    let sock = include_str!("../../tentacle/dist/tentacle-act.socket");
+    assert!(sock.contains("\nMaxConnections=2\n"));
+}
+
+mod socket_checks {
+    use super::*;
+    use tentacle_act::socket;
+
+    #[test]
+    fn only_root_and_the_tentacle_user_are_served() {
+        let passwd = "root:x:0:0:root:/root:/bin/sh\n\
+                      tentaclex:x:998:998::/:/usr/sbin/nologin\n\
+                      tentacle:x:999:999::/var/lib/tentacle:/usr/sbin/nologin\n";
+        assert_eq!(socket::uid_in_passwd(passwd, "tentacle"), Some(999));
+        assert_eq!(socket::uid_in_passwd(passwd, "nobody"), None);
+        assert_eq!(
+            socket::uid_in_passwd("tentacle:x:abc:1::/:/bin/sh", "tentacle"),
+            None
+        );
+        assert!(socket::peer_allowed(0, Some(999)));
+        assert!(socket::peer_allowed(999, Some(999)));
+        assert!(!socket::peer_allowed(998, Some(999)));
+        assert!(!socket::peer_allowed(1000, None));
+        assert!(socket::peer_allowed(0, None));
+    }
+
+    /// A peer that connects and never finishes sending is cut off.
+    #[test]
+    fn a_peer_that_holds_the_connection_open_is_cut_off() {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+        let (mut tx, rx) = UnixStream::pair().unwrap();
+        tx.write_all(b"{\"v\":1").unwrap();
+        let t = std::time::Instant::now();
+        let e = socket::read_with_deadline(rx, 1024, Duration::from_millis(300)).unwrap_err();
+        assert!(e.contains("did not arrive"), "{e}");
+        assert!(t.elapsed() < Duration::from_secs(5));
+        drop(tx);
+        // A peer that sends and closes is read in full.
+        let (mut tx, rx) = UnixStream::pair().unwrap();
+        tx.write_all(b"order").unwrap();
+        drop(tx);
+        assert_eq!(
+            socket::read_with_deadline(rx, 1024, socket::READ_DEADLINE).unwrap(),
+            b"order"
+        );
+        // And never more than the cap.
+        let (mut tx, rx) = UnixStream::pair().unwrap();
+        tx.write_all(&[b'x'; 100]).unwrap();
+        drop(tx);
+        assert_eq!(
+            socket::read_with_deadline(rx, 10, socket::READ_DEADLINE)
+                .unwrap()
+                .len(),
+            10
+        );
+        assert_eq!(socket::READ_DEADLINE, Duration::from_secs(10));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn peer_credentials_are_read_from_the_socket() {
+        use std::os::fd::AsFd;
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::net::UnixStream;
+        let me = std::fs::metadata("/proc/self").unwrap().uid();
+        let (a, _b) = UnixStream::pair().unwrap();
+        assert_eq!(socket::peer_uid(a.as_fd()).unwrap(), Some(me));
+        // Not a socket: run by hand, nothing to check.
+        let f = std::fs::File::open("/proc/self/status").unwrap();
+        assert_eq!(socket::peer_uid(f.as_fd()).unwrap(), None);
+    }
+
+    /// The binary refuses a peer that is neither root nor the Tentacle,
+    /// before it reads anything.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_binary_refuses_other_peers() {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::net::UnixStream;
+        let me = std::fs::metadata("/proc/self").unwrap().uid();
+        if me == 0 || socket::tentacle_uid() == Some(me) {
+            return;
+        }
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_tentacle-act"))
+            .stdin(std::process::Stdio::from(OwnedFd::from(theirs)))
+            .output()
+            .unwrap();
+        drop(ours);
+        assert_eq!(out.status.code(), Some(2));
+        let r: ActResult = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(r.refused.as_deref(), Some("this user may not send orders"));
+    }
+}
+
+#[cfg(unix)]
+mod store_and_parents {
+    use super::*;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use tentacle_act::secure;
+
+    fn root(name: &str) -> std::path::PathBuf {
+        let d = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("act815-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        d
+    }
+
+    fn mode(p: &std::path::Path, m: u32) {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+    }
+
+    /// nonces.lock and nonces.json are checked on the open handle.
+    #[test]
+    fn the_nonce_files_must_be_owned_and_0600() {
+        let d = root("mode");
+        let me = std::fs::metadata(&d).unwrap().uid();
+        let path = d.join("nonces.json");
+        let mut n = NonceStore::open_owned(path.clone(), me).unwrap();
+        assert!(n.claim("a", NOW + 1000, NOW).unwrap());
+        drop(n);
+        assert!(NonceStore::open_owned(path.clone(), me).is_ok());
+        // Someone else's files (as root sees a user's): refused.
+        let e = NonceStore::open_owned(path.clone(), me.wrapping_add(1)).unwrap_err();
+        assert!(e.contains("not owned by root"), "{e}");
+        // A readable store: refused.
+        mode(&path, 0o644);
+        let e = NonceStore::open_owned(path.clone(), me).unwrap_err();
+        assert!(e.contains("nonce file") && e.contains("644"), "{e}");
+        mode(&path, 0o600);
+        // A loose lock file: refused.
+        let lock = d.join(tentacle_act::nonce::LOCK_FILE);
+        mode(&lock, 0o666);
+        let e = NonceStore::open_owned(path.clone(), me).unwrap_err();
+        assert!(e.contains("nonce lock"), "{e}");
+        mode(&lock, 0o600);
+        // The store as a directory: refused.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(NonceStore::open_owned(path.clone(), me).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Temporary files a crash left behind go when the store opens.
+    #[test]
+    fn stale_temporary_files_are_removed_on_open() {
+        let d = root("tmp");
+        let me = std::fs::metadata(&d).unwrap().uid();
+        for name in [".nonces.1.2.3.tmp", ".nonces.99.0.0.tmp"] {
+            std::fs::write(d.join(name), b"{}").unwrap();
+        }
+        std::fs::write(d.join("keep.tmp"), b"x").unwrap();
+        std::fs::write(d.join(".nonces.json"), b"x").unwrap();
+        let _n = NonceStore::open_owned(d.join("nonces.json"), me).unwrap();
+        let mut names: Vec<String> = std::fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec![".nonces.json", "keep.tmp", "nonces.lock"]);
+        assert!(tentacle_act::nonce::is_tmp_name(".nonces.1.tmp"));
+        assert!(!tentacle_act::nonce::is_tmp_name(".nonces..tmp"));
+        assert!(!tentacle_act::nonce::is_tmp_name("nonces.json"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A symlinked directory is resolved and every directory on its real
+    /// path is checked, not just the link's target.
+    #[test]
+    fn symlinked_parents_are_checked_all_the_way() {
+        let d = root("links");
+        let me = std::fs::metadata(&d).unwrap().uid();
+        let good = d.join("etc");
+        std::fs::create_dir(&good).unwrap();
+        mode(&good, 0o755);
+        std::fs::write(good.join("f"), b"x").unwrap();
+        mode(&good.join("f"), 0o644);
+        // A link to a good directory, inside a good directory: fine.
+        std::os::unix::fs::symlink("etc", d.join("goodlink")).unwrap();
+        assert!(secure::read_checked(&d.join("goodlink/f"), me, Some(&d)).is_ok());
+
+        // A link whose target sits under a world-writable directory: the
+        // target itself is fine, but its parent is not.
+        let open = d.join("open");
+        std::fs::create_dir(&open).unwrap();
+        let inner = open.join("inner");
+        std::fs::create_dir(&inner).unwrap();
+        mode(&inner, 0o755);
+        std::fs::write(inner.join("f"), b"x").unwrap();
+        mode(&inner.join("f"), 0o644);
+        mode(&open, 0o777);
+        std::os::unix::fs::symlink(&inner, d.join("badlink")).unwrap();
+        let e = secure::read_checked(&d.join("badlink/f"), me, Some(&d)).unwrap_err();
+        assert!(e.contains("writable"), "{e}");
+        // The same file named directly is refused too.
+        assert!(secure::read_checked(&inner.join("f"), me, Some(&d)).is_err());
+
+        // A link that lives in a writable directory is not followed.
+        mode(&open, 0o755);
+        std::os::unix::fs::symlink(&good, open.join("hop")).unwrap();
+        assert!(secure::read_checked(&open.join("hop/f"), me, Some(&d)).is_ok());
+        mode(&open, 0o777);
+        let e = secure::read_checked(&open.join("hop/f"), me, Some(&d)).unwrap_err();
+        assert!(e.contains("writable"), "{e}");
+        mode(&open, 0o755);
+
+        // A chain of links through a bad directory is caught at the hop.
+        let bad2 = d.join("bad2");
+        std::fs::create_dir(&bad2).unwrap();
+        std::os::unix::fs::symlink(&good, bad2.join("next")).unwrap();
+        std::os::unix::fs::symlink("bad2/next", d.join("chain")).unwrap();
+        assert!(secure::read_checked(&d.join("chain/f"), me, Some(&d)).is_ok());
+        mode(&bad2, 0o777);
+        assert!(secure::read_checked(&d.join("chain/f"), me, Some(&d)).is_err());
+        mode(&bad2, 0o755);
+
+        // A loop of links ends.
+        std::os::unix::fs::symlink("loop2", d.join("loop1")).unwrap();
+        std::os::unix::fs::symlink("loop1", d.join("loop2")).unwrap();
+        assert!(secure::read_checked(&d.join("loop1/f"), me, Some(&d)).is_err());
+        // check_dir follows the same rules.
+        assert!(secure::check_dir(&d.join("goodlink"), me, Some(&d)).is_err());
+        assert!(secure::check_dir(&good, me, Some(&d)).is_ok());
         let _ = std::fs::remove_dir_all(&d);
     }
 }

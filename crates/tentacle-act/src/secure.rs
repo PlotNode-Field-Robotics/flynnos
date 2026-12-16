@@ -25,44 +25,113 @@ fn mode_ok(uid: u32, mode: u32, want: u32, what: &str, path: &Path) -> Result<()
     Ok(())
 }
 
-/// Check every directory above `path` (stopping after `stop_at`, if given,
-/// otherwise at `/`): owned by `owner` (or root) and not writable by group
-/// or others.
+/// Most symlinks followed while resolving one path (as the kernel's 40).
+pub const MAX_LINKS: usize = 40;
+
+/// One directory: owned by `owner` (or root), not writable by group or
+/// others. Directories strictly above `stop` are not checked (tests).
+#[cfg(unix)]
+fn check_one_dir(dir: &Path, owner: u32, stop: Option<&Path>) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    if let Some(s) = stop
+        && s != dir
+        && s.starts_with(dir)
+    {
+        return Ok(());
+    }
+    let m =
+        std::fs::symlink_metadata(dir).map_err(|e| format!("{}: {}", dir.display(), e.kind()))?;
+    if !m.is_dir() {
+        return Err(format!("{}: not a directory", dir.display()));
+    }
+    if m.uid() != owner && m.uid() != 0 {
+        return Err(format!("{}: directory is not owned by root", dir.display()));
+    }
+    if m.mode() & 0o022 != 0 {
+        return Err(format!(
+            "{}: directory is writable by group or others",
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve `dir` (absolute) to its real path one name at a time, like
+/// `realpath`, checking every directory a name is looked up in, so a
+/// symlink is only followed when it sits in a trusted directory, and the
+/// directories a link leads through are checked too.
+#[cfg(unix)]
+fn resolve_checked(
+    dir: &Path,
+    owner: u32,
+    stop: Option<&Path>,
+) -> Result<std::path::PathBuf, String> {
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
+    use std::path::{Component, PathBuf};
+    if !dir.is_absolute() {
+        return Err(format!("{}: not an absolute path", dir.display()));
+    }
+    fn parts(p: &Path) -> VecDeque<OsString> {
+        p.components()
+            .filter_map(|c| match c {
+                Component::Normal(n) => Some(n.to_os_string()),
+                Component::ParentDir => Some(OsString::from("..")),
+                _ => None,
+            })
+            .collect()
+    }
+    let mut todo = parts(dir);
+    let mut cur = PathBuf::from("/");
+    let mut links = 0;
+    while let Some(name) = todo.pop_front() {
+        if name == ".." {
+            // `cur` holds no symlinks, so its parent is the real parent.
+            cur.pop();
+            continue;
+        }
+        check_one_dir(&cur, owner, stop)?;
+        let next = cur.join(&name);
+        let m = std::fs::symlink_metadata(&next)
+            .map_err(|e| format!("{}: {}", next.display(), e.kind()))?;
+        if m.file_type().is_symlink() {
+            links += 1;
+            if links > MAX_LINKS {
+                return Err(format!("{}: too many symlinks", dir.display()));
+            }
+            let target = std::fs::read_link(&next)
+                .map_err(|e| format!("{}: {}", next.display(), e.kind()))?;
+            if target.is_absolute() {
+                cur = PathBuf::from("/");
+            }
+            let mut t = parts(&target);
+            t.extend(todo);
+            todo = t;
+        } else {
+            cur = next;
+        }
+    }
+    Ok(cur)
+}
+
+/// Check every directory above `path`: resolve its directory to the real
+/// path (`realpath`, following symlinks only through trusted directories),
+/// then check every ancestor of that real path, up to `/` (or `stop_at`,
+/// if given, which is itself checked): owned by `owner` (or root) and not
+/// writable by group or others.
 pub fn check_parents(path: &Path, owner: u32, stop_at: Option<&Path>) -> Result<(), String> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        let mut cur = path.parent();
-        while let Some(dir) = cur {
-            if dir.as_os_str().is_empty() {
+        let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+            return Ok(());
+        };
+        let stop = stop_at.map(|s| std::fs::canonicalize(s).unwrap_or_else(|_| s.to_path_buf()));
+        let real = resolve_checked(parent, owner, stop.as_deref())?;
+        for dir in real.ancestors() {
+            check_one_dir(dir, owner, stop.as_deref())?;
+            if stop.as_deref() == Some(dir) {
                 break;
             }
-            let m = std::fs::symlink_metadata(dir)
-                .map_err(|e| format!("{}: {}", dir.display(), e.kind()))?;
-            if m.uid() != owner && m.uid() != 0 {
-                return Err(format!("{}: directory is not owned by root", dir.display()));
-            }
-            if !m.file_type().is_symlink() && m.mode() & 0o022 != 0 {
-                return Err(format!(
-                    "{}: directory is writable by group or others",
-                    dir.display()
-                ));
-            }
-            if m.file_type().is_symlink() {
-                // A symlink root owns: check what it points at too.
-                let t = std::fs::metadata(dir)
-                    .map_err(|e| format!("{}: {}", dir.display(), e.kind()))?;
-                if (t.uid() != owner && t.uid() != 0) || t.mode() & 0o022 != 0 {
-                    return Err(format!(
-                        "{}: link target is not root's alone",
-                        dir.display()
-                    ));
-                }
-            }
-            if stop_at == Some(dir) {
-                break;
-            }
-            cur = dir.parent();
         }
         Ok(())
     }

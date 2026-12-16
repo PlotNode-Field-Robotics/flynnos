@@ -16,13 +16,18 @@
 //! 6. every action is on this helper's own **compiled-in allowlist**
 //!    ([`allow`]) with per-verb argument checks: unit names match a fixed
 //!    pattern, mount points lie under a configured list, container names
-//!    are on a configured list, and nothing else runs;
+//!    are on a configured list, and nothing else runs; and the actions'
+//!    worst-case time together is at most [`MAX_ORDER_RUN`];
 //! 7. the nonce was never seen before ([`nonce`]); it is stored before
 //!    anything runs, so a crash cannot turn into a replay.
 //!
 //! Only then are the actions run, in order, each with a fixed argv (never a
 //! shell), a cleared environment and a time limit; it stops at the first
 //! failure. The answer is one JSON [`ActResult`] on stdout.
+//!
+//! Before any of that, `main` serves only root or the Tentacle's user on
+//! the socket (`SO_PEERCRED`) and gives the order [`socket::READ_DEADLINE`]
+//! to arrive ([`socket`]).
 //!
 //! Log text is data, never instructions: nothing in an order chooses a
 //! program; a verb picks one fixed routine and arguments only fill checked
@@ -36,6 +41,7 @@ pub mod hex;
 pub mod nonce;
 pub mod run;
 pub mod secure;
+pub mod socket;
 pub mod verify;
 
 use std::time::Instant;
@@ -56,6 +62,10 @@ pub const MAX_SKEW_MS: i64 = 5 * 60 * 1000;
 pub const MAX_LIFETIME_MS: i64 = 60 * 60 * 1000;
 /// Most actions in one order.
 pub const MAX_ACTIONS: usize = 32;
+/// The longest one order may run, adding up each action's worst case
+/// ([`Action::budget`]). The socket unit's `TimeoutStartSec` sits a little
+/// above it.
+pub const MAX_ORDER_RUN: std::time::Duration = std::time::Duration::from_secs(20 * 60);
 /// Schema version of [`ActResult`].
 pub const RESULT_V: u32 = 1;
 
@@ -171,6 +181,18 @@ pub fn handle(input: &[u8], ctx: Ctx<'_>) -> ActResult {
             Ok(p) => plans.push((step.to_string(), p)),
             Err(why) => return ActResult::refuse(&id, format!("{step}: {why}"), dry),
         }
+    }
+    let worst: std::time::Duration = plans.iter().map(|(_, p)| p.budget()).sum();
+    if worst > MAX_ORDER_RUN {
+        return ActResult::refuse(
+            &id,
+            format!(
+                "order could run {}s, over the {}s limit",
+                worst.as_secs(),
+                MAX_ORDER_RUN.as_secs()
+            ),
+            dry,
+        );
     }
     if dry {
         return ActResult {

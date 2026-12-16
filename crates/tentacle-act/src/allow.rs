@@ -111,6 +111,17 @@ pub enum Action {
 pub type ActionPlan = Action;
 
 impl Action {
+    /// The longest this action can take: a program's time limit plus the
+    /// few seconds kept for its output, a wait's limit plus its slack, a
+    /// check's own limit.
+    pub fn budget(&self) -> Duration {
+        match self {
+            Action::Exec(_) => crate::run::EXEC_TIMEOUT + Duration::from_secs(5),
+            Action::WaitForPath(_, d) => *d + Duration::from_secs(5),
+            Action::Verify(_) => Duration::from_secs(35),
+        }
+    }
+
     /// A one-line description for the result.
     pub fn describe(&self) -> String {
         match self {

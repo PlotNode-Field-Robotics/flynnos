@@ -99,6 +99,13 @@ impl DeviceKey {
         hex(self.pair.public_key().as_ref())
     }
 
+    /// The short fingerprint Kora lists a waiting key under and
+    /// `flynnosd owner kora accept` takes: the first 16 hex of SHA-256
+    /// over the public key (the same as Kora's `key_fingerprint`).
+    pub fn fingerprint(&self) -> String {
+        fingerprint(&self.public())
+    }
+
     /// The public key bytes.
     pub fn public(&self) -> [u8; 32] {
         let mut k = [0u8; 32];
@@ -110,6 +117,12 @@ impl DeviceKey {
     pub fn sign(&self, msg: &[u8]) -> Vec<u8> {
         self.pair.sign(msg).as_ref().to_vec()
     }
+}
+
+/// The short fingerprint of a public key: the first 16 hex of SHA-256.
+pub fn fingerprint(public: &[u8; 32]) -> String {
+    let d = ring::digest::digest(&ring::digest::SHA256, public);
+    hex(&d.as_ref()[..8])
 }
 
 /// Check an ed25519 signature.

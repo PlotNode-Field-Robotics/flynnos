@@ -13,6 +13,8 @@
 //! * [`wire`]: the versioned JSON wire types: [`Event`], [`Heartbeat`],
 //!   [`WouldHave`], [`Order`] (with [`Order::signed_payload`]) and
 //!   [`Incident`]. Each carries a `v` field.
+//! * [`batch`]: the [`Batch`] a Tentacle posts to Kora, its caps and its
+//!   shape check (one type for both sides).
 //! * [`scrub`]: the [`Scrubber`], which removes secrets, addresses, home
 //!   paths and e-mail addresses before anything leaves a device, and is safe
 //!   on hostile input.
@@ -39,6 +41,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod batch;
 pub mod detect;
 pub mod drain;
 pub mod dur;
@@ -53,6 +56,7 @@ pub mod policy;
 pub mod scrub;
 pub mod wire;
 
+pub use batch::Batch;
 pub use drain::Drain;
 pub use incident::{DependencyMap, IncidentGrouper};
 pub use planner::{PlanContext, Planner};
