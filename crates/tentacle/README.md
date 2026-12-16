@@ -255,6 +255,14 @@ Silicon only, ad-hoc signed by the linker, no `tentacle-act`).
   The Tentacle only reads it, by offset, and follows newsyslog's rotation by
   inode. The file must be a regular file (no link), owned by root or the
   Tentacle's user, and not writable by group or others.
+- `[collectors.mac_system]` (no root): launchd jobs from `launchd_labels`
+  every poll (a crash loop or a missing job), macOS updates hourly from the
+  update preferences and daily from `softwareupdate --list` on AC power,
+  security posture daily (SIP, FileVault, firewall, Gatekeeper; each one off
+  is a warning) and the disk's SMART status from `diskutil info /`.
+- Every event from a Mac carries `os = "macos"`: the pipeline stamps it on
+  all of them, the Tentacle's own self-checks and findings included, so
+  kora-core's planner never gives one a Linux act or pause step.
 - Kora's `mac_*` playbooks record, alert and open tickets only: kernel panic,
   battery needs service, a security setting off, macOS updates waiting, disk
   SMART failing and a launchd job crash loop.

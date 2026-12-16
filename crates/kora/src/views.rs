@@ -146,6 +146,19 @@ impl Kora {
                 let watched_by = g.watched_by(d);
                 let watcher_silent =
                     watched_by.is_some_and(|w| g.hb.get(w).is_some_and(|h| h.silent));
+                // a sleepy device (a laptop) past its usual heartbeat is
+                // asleep, not silent: the Portal shows when it was last seen
+                let sleepy = self.cfg.sleepy_devices.contains(d);
+                let asleep = sleepy
+                    && hb.is_some_and(|h| {
+                        !h.silent
+                            && kora_core::detect::heartbeat_overdue(
+                                h.last_ms,
+                                h.interval_ms,
+                                self.cfg.heartbeat_misses,
+                                now_ms,
+                            )
+                    });
                 let state = match (enrolled, hb) {
                     // a watched device has no heartbeat: it is never
                     // "silent"; when its watcher is, it is unknown
@@ -154,6 +167,7 @@ impl Kora {
                     (None, _) if watched_by.is_some() => "watched",
                     (None, _) => "not_enrolled",
                     (Some(_), Some(h)) if h.silent => "silent",
+                    (Some(_), Some(_)) if asleep => "asleep",
                     (Some(_), Some(h)) if h.seq == 0 && h.tentacle_version.is_empty() => "never_heard",
                     (Some(_), Some(_)) if open > 0 => "trouble",
                     (Some(_), Some(_)) => "ok",
@@ -165,6 +179,7 @@ impl Kora {
                     "name": name,
                     "state": state,
                     "watched_by": watched_by,
+                    "sleepy": sleepy,
                     "key_fingerprint": enrolled.map(|e| e.fingerprint.clone()),
                     "keys_waiting": waiting,
                     "last_heartbeat_ms": hb.map(|h| h.last_ms),

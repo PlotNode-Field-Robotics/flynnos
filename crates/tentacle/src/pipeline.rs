@@ -65,6 +65,11 @@ pub struct Settings {
     pub trend_threshold: f64,
     /// Report a trend only when it crosses within this long.
     pub trend_horizon_ms: i64,
+    /// The operating system every event is stamped with (`os` field), when
+    /// set: `macos` on a Mac (FT-832 item 4), so every event from a Mac,
+    /// the Tentacle's own and its findings included, carries `os = macos`
+    /// and kora-core's planner never gives it a Linux act or pause step.
+    pub os: Option<String>,
 }
 
 impl Settings {
@@ -79,6 +84,7 @@ impl Settings {
             warmup_ms: 24 * 3600 * 1000,
             trend_threshold: 95.0,
             trend_horizon_ms: 7 * 24 * 3600 * 1000,
+            os: None,
         }
     }
 }
@@ -250,6 +256,14 @@ impl Pipeline {
         })
     }
 
+    /// Set the `os` field, when this pipeline has one, over whatever the
+    /// collector wrote.
+    fn stamp(&self, e: &mut Event) {
+        if let Some(os) = &self.s.os {
+            e.fields.insert("os".to_string(), os.clone());
+        }
+    }
+
     fn normalise(&self, mut e: Event) -> Event {
         e.v = kora_core::wire::EVENT_V;
         e.device = self.s.device.clone();
@@ -277,6 +291,7 @@ impl Pipeline {
                 })
                 .collect();
         }
+        self.stamp(&mut e);
         e
     }
 
@@ -343,7 +358,9 @@ impl Pipeline {
     }
 
     /// Deduplicate, then emit.
-    fn admit(&mut self, e: Event, now_ms: i64, outs: &mut Vec<Out>) {
+    fn admit(&mut self, mut e: Event, now_ms: i64, outs: &mut Vec<Out>) {
+        // findings made here (new template, trend) are stamped too
+        self.stamp(&mut e);
         if let Some(p) = self.pending.get_mut(&e.fingerprint) {
             if now_ms - p.opened_ms < self.s.dedup_window_ms {
                 if p.repeats == 0 {
@@ -396,7 +413,8 @@ impl Pipeline {
         self.plan(&whole, now_ms, outs);
     }
 
-    fn emit(&mut self, e: Event, now_ms: i64, outs: &mut Vec<Out>) {
+    fn emit(&mut self, mut e: Event, now_ms: i64, outs: &mut Vec<Out>) {
+        self.stamp(&mut e);
         outs.push(Out::Event(e.clone()));
         self.plan(&e, now_ms, outs);
     }

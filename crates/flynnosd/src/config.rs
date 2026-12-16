@@ -509,6 +509,7 @@ verify_on_start = true     # replay the whole hash chain at start
 # listen = \"127.0.0.1:7841\"
 # retention_days = 30
 # heartbeat_misses = 3
+# sleepy_devices = [\"DV-7\"]
 # alert_cooldown_min = 120
 # maps_dir = \"/etc/flynnos/kora-maps\"
 # lab_repo = \"owner/kora-proving-ground\"

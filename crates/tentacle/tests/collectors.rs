@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use kora_core::{Severity, Source};
 use tentacle::collectors::{
-    docker, journal, kmsg, mac_metrics, mac_power, metrics, network, oslog, packages, pi, smart,
-    systemd, udev,
+    docker, journal, kmsg, mac_metrics, mac_power, mac_system, metrics, network, oslog, packages,
+    pi, smart, systemd, udev,
 };
 
 fn fixture(name: &str) -> PathBuf {
@@ -190,7 +190,8 @@ fn the_ha_app_profile_turns_off_what_a_container_cannot_run() {
             "packages",
             "oslog",
             "mac_metrics",
-            "mac_power"
+            "mac_power",
+            "mac_system"
         ]
     );
     // What does work in a container stays as configured.
@@ -257,6 +258,7 @@ fn the_macos_profile_turns_off_every_linux_collector() {
     // The app checks are plain HTTP, and the unified log is the Mac's own:
     // they stay as configured.
     assert!(k.apps.enabled && k.oslog.enabled && k.mac_metrics.enabled && k.mac_power.enabled);
+    assert!(k.mac_system.enabled);
 
     // A Mac never lets orders reach tentacle-act.
     assert!(
@@ -1461,4 +1463,200 @@ fn mac_battery_service_warning_matches_the_mac_playbook() {
             .matching(&out[0], &ctx)
             .contains(&"mac_battery_service")
     );
+}
+
+// ---------- Mac updates, posture, launchd and disk (FT-821 M5) ----------
+
+#[test]
+fn mac_launchctl_prefs_list_posture_and_diskutil_parse() {
+    let j = mac_system::parse_launchctl(&text("mac_launchctl_print.txt"));
+    assert_eq!(j.state.as_deref(), Some("running"));
+    assert_eq!(j.runs, Some(7), "the job's own runs, not a nested block's");
+    assert_eq!(j.last_exit, Some(78));
+    assert_eq!(j.last_signal.as_deref(), Some("Abort trap: 6"));
+    assert!(j.failing());
+    let never = mac_system::parse_launchctl(
+        "x = {\n\tstate = running\n\truns = 1\n\tlast exit code = (never exited)\n}\n",
+    );
+    assert_eq!(never.last_exit, None);
+    assert!(!never.failing());
+    assert_eq!(
+        mac_system::parse_launchctl("junk\n\t= =\n"),
+        mac_system::LaunchJob::default()
+    );
+
+    let p = mac_system::parse_su_prefs(&text("mac_su_prefs.txt"));
+    assert_eq!(p.available, Some(2), "the top-level key, not a nested one");
+    assert_eq!(p.recommended, Some(1));
+    assert_eq!(p.last_success.as_deref(), Some("2026-01-02 03:04:05 +0000"));
+
+    let l = mac_system::parse_su_list(&text("mac_su_list.txt"));
+    assert_eq!(l.len(), 2);
+    assert_eq!(l[0].label, "macOS Synthetic 99.1-99A1");
+    assert!(l[0].restart && l[0].recommended);
+    assert!(!l[1].restart);
+    assert!(
+        mac_system::parse_su_list("Software Update Tool\n\nNo new software available.\n")
+            .is_empty()
+    );
+
+    let on = mac_system::parse_posture(
+        "System Integrity Protection status: enabled.\n",
+        "true\n",
+        "Firewall is enabled. (State = 1)\n",
+        "assessments enabled\n",
+    );
+    assert_eq!(on.settings().map(|(_, v)| v), [Some(true); 4]);
+    let off = mac_system::parse_posture(
+        "System Integrity Protection status: disabled.\n",
+        "false\n",
+        "Firewall is disabled. (State = 0)\n",
+        "assessments disabled\n",
+    );
+    assert_eq!(off.settings().map(|(_, v)| v), [Some(false); 4]);
+    let odd = mac_system::parse_posture("", "maybe", "?", "");
+    assert_eq!(odd.settings().map(|(_, v)| v), [None; 4]);
+
+    assert_eq!(
+        mac_system::parse_diskutil_smart(&text("mac_diskutil_info.txt")).as_deref(),
+        Some("Verified")
+    );
+    assert_eq!(mac_system::parse_diskutil_smart("no such line"), None);
+    assert!(mac_system::on_ac(&text("mac_pmset_batt_desktop.txt")));
+}
+
+#[test]
+fn mac_system_events_match_the_mac_playbooks() {
+    use kora_core::Event;
+    use kora_core::planner::{PlanContext, Planner};
+    let mut planner = Planner::starter().unwrap();
+    let ctx = PlanContext {
+        now_ms: 1,
+        ..PlanContext::default()
+    };
+    let playbooks_for = |planner: &mut Planner, e: &Event| -> Vec<String> {
+        planner
+            .plan(e, &ctx)
+            .plans
+            .into_iter()
+            .map(|w| w.playbook)
+            .collect()
+    };
+    let mut m = mac_system::MacSystem::new(
+        std::time::Duration::from_secs(300),
+        vec!["org.example.synthetic".into()],
+        3,
+        std::time::Duration::from_secs(1800),
+    );
+    let failing = |runs| mac_system::LaunchJob {
+        state: Some("waiting".into()),
+        runs: Some(runs),
+        last_exit: Some(78),
+        last_signal: None,
+    };
+    // A crash loop: runs climb by 3 within the window, failing.
+    let mut out = Vec::new();
+    for (i, runs) in [10u64, 11, 12, 13].iter().enumerate() {
+        m.launchd_events(
+            "DV-0",
+            60_000 * i as i64,
+            "org.example.synthetic",
+            Some(&failing(*runs)),
+            &mut out,
+        );
+    }
+    assert_eq!(out.len(), 1, "one report");
+    let e = &out[0];
+    assert_eq!(e.field("state"), Some("crash_loop"));
+    assert_eq!(e.unit.as_deref(), Some("org.example.synthetic"));
+    assert!(playbooks_for(&mut planner, e).contains(&"mac_launchd_crash_loop".to_string()));
+    // Still looping within the window: quiet.
+    out.clear();
+    m.launchd_events(
+        "DV-0",
+        300_000,
+        "org.example.synthetic",
+        Some(&failing(20)),
+        &mut out,
+    );
+    assert!(out.is_empty());
+    // Climbing runs with a clean exit is not a crash loop.
+    let mut m2 = mac_system::MacSystem::new(
+        std::time::Duration::from_secs(300),
+        vec![],
+        3,
+        std::time::Duration::from_secs(1800),
+    );
+    let clean = |runs| mac_system::LaunchJob {
+        runs: Some(runs),
+        last_exit: Some(0),
+        ..Default::default()
+    };
+    for (i, r) in [1u64, 5, 9].iter().enumerate() {
+        m2.launchd_events(
+            "DV-0",
+            i as i64 * 1000,
+            "org.example.clean",
+            Some(&clean(*r)),
+            &mut out,
+        );
+    }
+    assert!(out.is_empty());
+    m2.launchd_events("DV-0", 1, "org.example.gone", None, &mut out);
+    assert_eq!(out[0].field("state"), Some("missing"));
+    out.clear();
+
+    // Updates waiting: once a day, from the prefs or the list.
+    let prefs = mac_system::parse_su_prefs(&text("mac_su_prefs.txt"));
+    m.prefs_events("DV-0", 0, &prefs, &mut out);
+    let waiting: Vec<&Event> = out
+        .iter()
+        .filter(|e| e.field("state") == Some("waiting"))
+        .collect();
+    assert_eq!(waiting.len(), 1);
+    assert!(playbooks_for(&mut planner, waiting[0]).contains(&"mac_updates_waiting".to_string()));
+    out.clear();
+    m.prefs_events("DV-0", 3_600_000, &prefs, &mut out);
+    assert!(
+        out.iter().all(|e| e.field("state") != Some("waiting")),
+        "not again within the day"
+    );
+    out.clear();
+    m.list_events(
+        "DV-0",
+        3_700_000,
+        &mac_system::parse_su_list(&text("mac_su_list.txt")),
+        &mut out,
+    );
+    assert_eq!(out.len(), 1);
+    assert!(out[0].message.contains("restart needed"));
+    out.clear();
+
+    // Posture: one sample and one warning per setting that is off.
+    let off = mac_system::parse_posture(
+        "status: enabled.",
+        "false",
+        "Firewall is disabled. (State = 0)",
+        "assessments enabled",
+    );
+    m.posture_events("DV-0", 0, &off, &mut out);
+    let offs: Vec<&Event> = out
+        .iter()
+        .filter(|e| e.field("state") == Some("off"))
+        .collect();
+    assert_eq!(
+        offs.iter()
+            .map(|e| e.field("setting").unwrap())
+            .collect::<Vec<_>>(),
+        ["filevault", "firewall"]
+    );
+    assert!(playbooks_for(&mut planner, offs[0]).contains(&"mac_posture_off".to_string()));
+    out.clear();
+
+    // The disk: Verified is a sample; Failing is an urgent playbook.
+    m.disk_events("DV-0", 0, Some("Verified"), &mut out);
+    assert_eq!(out[0].severity, Severity::Info);
+    m.disk_events("DV-0", 0, Some("Failing"), &mut out);
+    assert!(playbooks_for(&mut planner, &out[1]).contains(&"mac_smart_failing".to_string()));
+    assert!(out.iter().all(|e| e.field("os") == Some("macos")));
 }

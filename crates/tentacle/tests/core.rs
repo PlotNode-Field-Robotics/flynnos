@@ -2119,3 +2119,59 @@ fn mac_install_script_pins_this_version_and_keeps_the_checks() {
     let u = std::fs::read_to_string(dist("macos/uninstall.sh")).unwrap();
     assert!(u.contains("launchctl bootout"));
 }
+
+// ---------- FT-832 item 4: every event from a Mac says os = macos ----------
+
+#[test]
+fn a_mac_pipeline_stamps_os_on_every_event_and_its_plans_never_act() {
+    let mut s = Settings::new("DV-0");
+    s.warmup_ms = 0;
+    s.os = Some("macos".into());
+    let mut p = Pipeline::new(s, 0).unwrap();
+    // The Tentacle's own self-check, with no os field: collector_stalled
+    // would restart a collector on Linux.
+    let out = p.process(
+        Event::new(
+            "DV-0",
+            Source::App,
+            1,
+            Severity::Warning,
+            "collector apps stalled: no poll for 600 s",
+        )
+        .with_field("collector", "apps"),
+        1,
+    );
+    let evs = events(&out);
+    assert!(evs.len() >= 2, "the event and the new-template finding");
+    for e in &evs {
+        assert_eq!(e.field("os"), Some("macos"), "{}", e.message);
+    }
+    let mut saw = false;
+    for o in &out {
+        if let Out::WouldHave(w) = o {
+            saw |= w.playbook == "collector_stalled";
+            for a in &w.actions {
+                assert!(
+                    kora_core::playbook::ESCALATE_VERBS.contains(&a.verb.as_str()),
+                    "{a} planned for a Mac"
+                );
+            }
+        }
+    }
+    assert!(saw, "collector_stalled still records");
+    // A collector cannot claim another os on a Mac.
+    let out = p.process(
+        Event::new("DV-0", Source::Metrics, 2, Severity::Info, "sample")
+            .with_field("os", "linux")
+            .with_field("sample", "metrics"),
+        2,
+    );
+    assert_eq!(events(&out)[0].field("os"), Some("macos"));
+    // A Linux pipeline adds nothing.
+    let mut l = Pipeline::new(Settings::new("DV-0"), 0).unwrap();
+    let out = l.process(
+        Event::new("DV-0", Source::App, 1, Severity::Warning, "x"),
+        1,
+    );
+    assert_eq!(events(&out)[0].field("os"), None);
+}

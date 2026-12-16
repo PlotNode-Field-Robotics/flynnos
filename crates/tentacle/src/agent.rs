@@ -328,6 +328,17 @@ fn build_collectors(
             c.mac_power.max_events_per_min,
         ));
     }
+    if c.mac_system.enabled {
+        v.push((
+            Box::new(Polled(collectors::mac_system::MacSystem::new(
+                secs(c.mac_system.interval_s, 300),
+                c.mac_system.launchd_labels.clone(),
+                c.mac_system.restart_threshold,
+                Duration::from_secs(c.mac_system.restart_window_s),
+            ))),
+            c.mac_system.max_events_per_min,
+        ));
+    }
     v
 }
 
@@ -519,6 +530,8 @@ pub fn run(opts: Options) -> Result<(), String> {
         trend_threshold: cfg.pipeline.trend_threshold_pct,
         trend_horizon_ms: i64::try_from(cfg.pipeline.trend_horizon_h.saturating_mul(3_600_000))
             .unwrap_or(i64::MAX),
+        // Every event from a Mac says so (FT-832 item 4).
+        os: (cfg.platform == crate::config::Platform::Macos).then(|| "macos".to_string()),
     };
     let mut pipeline = Pipeline::new(settings, started)?;
     let state_file = state_dir.join("pipeline.json");

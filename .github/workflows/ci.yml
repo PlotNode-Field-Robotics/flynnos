@@ -308,7 +308,11 @@ jobs:
               and .event.fields.sample == "metrics" and (.event.fields.load1 | type) == "string")' \
               "$d/out.jsonl" > /dev/null \
             || { echo "::error::no Mac metrics sample"; exit 1; }
-          echo "heartbeat, a parsed unified-log line and a metrics sample: ok"
+          jq -e -s 'any(.[]; .kind == "event" and .event.fields.os == "macos"
+              and .event.fields.sample == "posture" and (.event.fields.sip | type) == "string")' \
+              "$d/out.jsonl" > /dev/null \
+            || { echo "::error::no Mac posture sample (mac_system)"; exit 1; }
+          echo "heartbeat, a parsed unified-log line, a metrics sample and a posture sample: ok"
       # The install on this real Mac (FT-821 M6): dist/macos/install.sh with
       # the binary just built, on the real launchd as root (the runner has
       # passwordless sudo; Flynn's Macs are never used). It checks that root

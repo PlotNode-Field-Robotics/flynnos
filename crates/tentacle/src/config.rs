@@ -69,7 +69,7 @@ pub enum Platform {
 }
 
 /// The collectors that read macOS sources; off on every other platform.
-pub const MAC_ONLY: &[&str] = &["oslog", "mac_metrics", "mac_power"];
+pub const MAC_ONLY: &[&str] = &["oslog", "mac_metrics", "mac_power", "mac_system"];
 
 /// The collectors an HA app turns off (they cannot work in a container),
 /// besides the Mac ones.
@@ -77,7 +77,7 @@ pub const HA_APP_OFF: &[&str] = &["kmsg", "udev", "systemd", "smart", "packages"
 
 /// The collectors a Mac runs (the allow-list): the app checks and the Mac
 /// collectors.
-pub const MAC_ALLOWED: &[&str] = &["apps", "oslog", "mac_metrics", "mac_power"];
+pub const MAC_ALLOWED: &[&str] = &["apps", "oslog", "mac_metrics", "mac_power", "mac_system"];
 
 impl Platform {
     /// May the collector `name` run on this platform? Linux runs every
@@ -441,6 +441,20 @@ collector_cfg!(
         service_capacity_pct: f64 = 80.0,
     }
 );
+collector_cfg!(
+    /// Mac updates, security posture, launchd jobs and the disk
+    /// (`collectors::mac_system`). Runs only with `platform = "macos"`.
+    MacSystemCfg (on: true) {
+        /// launchd labels watched in the system domain (ours and
+        /// third-party daemons; never Apple's own hundreds).
+        launchd_labels: Vec<String> = vec!["org.flynnos.tentacle-oslog".into()],
+        /// Restarts within the window that, with a failing last exit,
+        /// make a crash loop.
+        restart_threshold: u64 = 3,
+        /// The crash-loop window, seconds.
+        restart_window_s: u64 = 1800,
+    }
+);
 
 /// Every collector.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
@@ -476,11 +490,13 @@ pub struct Collectors {
     pub mac_metrics: MacMetricsCfg,
     /// Mac battery and power.
     pub mac_power: MacPowerCfg,
+    /// Mac updates, posture, launchd and disk.
+    pub mac_system: MacSystemCfg,
 }
 
 impl Collectors {
     /// Every collector's name, in the order of [`Collectors::switches`].
-    pub const NAMES: [&'static str; 15] = [
+    pub const NAMES: [&'static str; 16] = [
         "journal",
         "kmsg",
         "udev",
@@ -496,13 +512,14 @@ impl Collectors {
         "oslog",
         "mac_metrics",
         "mac_power",
+        "mac_system",
     ];
 
     /// Every collector's name with its on/off switch. The destructuring
     /// has no `..`, so a new collector does not compile until it is named
     /// here, and then [`Platform::allows`] decides where it runs (on a Mac
     /// it is off until listed in [`MAC_ALLOWED`]).
-    pub fn switches(&mut self) -> [(&'static str, &mut bool); 15] {
+    pub fn switches(&mut self) -> [(&'static str, &mut bool); 16] {
         let Collectors {
             journal,
             kmsg,
@@ -519,6 +536,7 @@ impl Collectors {
             oslog,
             mac_metrics,
             mac_power,
+            mac_system,
         } = self;
         let n = Collectors::NAMES;
         [
@@ -537,6 +555,7 @@ impl Collectors {
             (n[12], &mut oslog.enabled),
             (n[13], &mut mac_metrics.enabled),
             (n[14], &mut mac_power.enabled),
+            (n[15], &mut mac_system.enabled),
         ]
     }
 }
@@ -740,6 +759,17 @@ impl Config {
         if mp.enabled && !(mp.service_capacity_pct > 0.0 && mp.service_capacity_pct <= 100.0) {
             return Err("config: mac_power.service_capacity_pct must be in 1..100".into());
         }
+        let ms = &self.collectors.mac_system;
+        if ms.enabled
+            && (ms.launchd_labels.len() > 64
+                || ms.launchd_labels.iter().any(|l| !launchd_label_ok(l))
+                || ms.restart_threshold == 0
+                || ms.restart_window_s == 0)
+        {
+            return Err(
+                "config: mac_system.launchd_labels must be at most 64 labels such as org.example.daemon, restart_threshold and restart_window_s above 0".into(),
+            );
+        }
         let sup = &self.collectors.supervisor;
         // Checked only when the collector is on: a Tentacle that never reads
         // the Supervisor (every one outside an HA app) never fails on it.
@@ -766,6 +796,17 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// A launchd label: letters, digits, `.`, `-` and `_`, at most 128, no
+/// leading dot (it is passed to `launchctl print system/<label>`).
+pub fn launchd_label_ok(l: &str) -> bool {
+    !l.is_empty()
+        && l.len() <= 128
+        && !l.starts_with('.')
+        && !l.starts_with('-')
+        && l.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
 /// An environment variable name: `A-Z`, `0-9` and `_`, not starting with
