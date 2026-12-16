@@ -307,6 +307,12 @@ collector_cfg!(
     PackagesCfg (on: true) {}
 );
 collector_cfg!(
+    /// The Raspberry Pi firmware's `get_throttled` word under `sys_root`
+    /// (under-voltage and throttling, now and since boot). Read-only; idle
+    /// on a box that is not a Pi.
+    PiCfg (on: true) {}
+);
+collector_cfg!(
     /// Gateway and DNS probes, and the clock offset.
     NetworkCfg (on: true) {
         /// Names to resolve; empty means Kora's host name.
@@ -366,6 +372,8 @@ pub struct Collectors {
     pub metrics: MetricsCfg,
     /// Packages.
     pub packages: PackagesCfg,
+    /// The Raspberry Pi firmware.
+    pub pi: PiCfg,
     /// Network.
     pub network: NetworkCfg,
     /// Apps.

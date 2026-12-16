@@ -85,6 +85,12 @@ temp_warn_c = 80.0
 # memory is counted.
 enabled = false
 
+[collectors.pi]
+# get_throttled from /sys (no root, no kvmd): under-voltage and throttling,
+# now and since boot. Read-only; the pi_throttled playbook reports it.
+enabled = true
+interval_s = 60
+
 [collectors.network]
 enabled = true
 interval_s = 120

@@ -17,6 +17,7 @@ pub mod kmsg;
 pub mod metrics;
 pub mod network;
 pub mod packages;
+pub mod pi;
 pub mod smart;
 pub mod supervisor;
 pub mod systemd;

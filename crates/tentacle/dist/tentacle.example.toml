@@ -113,6 +113,14 @@ temp_warn_c = 85.0
 enabled = true
 interval_s = 21600
 
+[collectors.pi]
+# The Raspberry Pi firmware's get_throttled word in /sys: under-voltage,
+# a capped CPU clock, throttling and the soft temperature limit, now and
+# since boot. It only reads that one file; on a box that is not a Pi it
+# finds none and stays idle.
+enabled = true
+interval_s = 60
+
 [collectors.network]
 enabled = true
 interval_s = 120

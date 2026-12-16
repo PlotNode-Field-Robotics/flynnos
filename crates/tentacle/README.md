@@ -138,6 +138,12 @@ where things live:
 - The key is written once at install, inside the read-write window, and the
   Tentacle only reads it. A re-flashed PiKVM stops with a clear error instead
   of sending a new key.
+- `[collectors.pi]` (FT-821 P4) reads the firmware's `get_throttled` word
+  from `/sys` without root: under-voltage, a capped clock, throttling and the
+  soft temperature limit, now and since boot. It reads that one file and
+  nothing else (no kvmd, no power, GPIO or USB). Any Tentacle has it on; a box
+  that is not a Pi finds no file and the collector stays idle. Kora's
+  `pi_throttled` playbook records what it sends.
 
 Install it with `dist/install.sh --pikvm`, run as root from a copy of the
 `dist/` folder on the PiKVM:

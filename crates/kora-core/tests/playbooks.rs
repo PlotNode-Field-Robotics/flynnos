@@ -378,6 +378,32 @@ case!(
     ev(Source::Kmsg, "hwmon hwmon1: Undervoltage detected!")
 );
 case!(
+    pi_throttled,
+    ev(
+        Source::Metrics,
+        "Raspberry Pi firmware reports under-voltage, throttled now"
+    )
+    .with_field("pi", "get_throttled")
+    .with_field("state", "now")
+    .with_field("throttled", "0x50005")
+);
+
+#[test]
+fn pi_throttled_ignores_the_cleared_notice() {
+    let p = planner();
+    let mut cleared = ev(
+        Source::Metrics,
+        "Raspberry Pi firmware no longer reports throttling",
+    )
+    .with_field("pi", "get_throttled")
+    .with_field("state", "cleared");
+    cleared.severity = Severity::Notice;
+    assert!(
+        !p.matching(&cleared, &ctx_at(T0, &[]))
+            .contains(&"pi_throttled")
+    );
+}
+case!(
     mmc_errors,
     ev(
         Source::Kmsg,
@@ -437,6 +463,7 @@ const CASES: &[&str] = &[
     "version_skew",
     "heartbeat_missing",
     "pi_undervoltage",
+    "pi_throttled",
     "mmc_errors",
     "new_template",
 ];
