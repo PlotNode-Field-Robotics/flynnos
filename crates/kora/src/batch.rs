@@ -99,7 +99,8 @@ impl Batch {
             return Err("too many items in one batch".into());
         }
         for (i, e) in self.events.iter().enumerate() {
-            e.check().map_err(|err| format!("event {i}: {}", err.message))?;
+            e.check()
+                .map_err(|err| format!("event {i}: {}", err.message))?;
             if e.device != self.device {
                 return Err(format!("event {i} is about another device"));
             }
@@ -165,15 +166,12 @@ pub fn hex(bytes: &[u8]) -> String {
 
 /// Hex to bytes; `None` for odd length or a non-hex character.
 pub fn unhex(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     (0..s.len())
         .step_by(2)
-        .map(|i| {
-            s.get(i..i + 2)
-                .and_then(|h| u8::from_str_radix(h, 16).ok())
-        })
+        .map(|i| s.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok()))
         .collect()
 }
 
@@ -215,7 +213,10 @@ mod tests {
 
     #[test]
     fn hex_round_trip_and_ids() {
-        assert_eq!(unhex(&hex(&[0, 1, 254, 255])).unwrap(), vec![0, 1, 254, 255]);
+        assert_eq!(
+            unhex(&hex(&[0, 1, 254, 255])).unwrap(),
+            vec![0, 1, 254, 255]
+        );
         assert!(unhex("abc").is_none());
         assert!(unhex("zz").is_none());
         assert!(valid_device("DV-13"));

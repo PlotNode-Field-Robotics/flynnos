@@ -209,15 +209,24 @@ impl Kora {
         let right = if none {
             real.iter().all(|(_, at)| *at < t.inject_start_ms)
         } else {
-            real.iter().any(|(p, at)| norm(p) == expected && window(*at))
+            real.iter()
+                .any(|(p, at)| norm(p) == expected && window(*at))
         };
         let first = real
             .iter()
             .filter(|(p, at)| window(*at) && (none || norm(p) == expected))
             .map(|(_, at)| *at)
             .min()
-            .or_else(|| real.iter().filter(|(_, at)| window(*at)).map(|(_, at)| *at).min());
-        let mut false_alarms = real.iter().filter(|(_, at)| *at < t.inject_start_ms).count() as u64;
+            .or_else(|| {
+                real.iter()
+                    .filter(|(_, at)| window(*at))
+                    .map(|(_, at)| *at)
+                    .min()
+            });
+        let mut false_alarms = real
+            .iter()
+            .filter(|(_, at)| *at < t.inject_start_ms)
+            .count() as u64;
         if none {
             false_alarms += real.iter().filter(|(_, at)| window(*at)).count() as u64;
         }

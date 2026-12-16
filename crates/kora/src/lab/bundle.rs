@@ -76,7 +76,9 @@ pub fn parse_iso(s: &str) -> Option<i64> {
         let (t, o) = rest.split_at(i);
         let sign = if o.starts_with('-') { -1 } else { 1 };
         let o = &o[1..];
-        let (h, m) = o.split_once(':').unwrap_or((o.get(..2)?, o.get(2..).unwrap_or("0")));
+        let (h, m) = o
+            .split_once(':')
+            .unwrap_or((o.get(..2)?, o.get(2..).unwrap_or("0")));
         let h: i64 = h.parse().ok()?;
         let m: i64 = if m.is_empty() { 0 } else { m.parse().ok()? };
         (t, sign * (h * 3600 + m * 60))
@@ -116,7 +118,8 @@ pub fn parse_truth(b: &[u8]) -> Result<Truth, String> {
     if v.get("schema").and_then(Value::as_u64) != Some(1) {
         return Err("truth.json schema is not 1".into());
     }
-    let t = |k: &str| parse_iso(&text(&v, k)).ok_or_else(|| format!("truth.json {k} is not a time"));
+    let t =
+        |k: &str| parse_iso(&text(&v, k)).ok_or_else(|| format!("truth.json {k} is not a time"));
     let expected: Vec<Expected> = v
         .get("expected_detections")
         .cloned()
@@ -172,7 +175,8 @@ pub fn parse_journal(b: &[u8], out: &mut Vec<LogLine>) {
         let Some(msg) = journal_text(v.get("MESSAGE")) else {
             continue;
         };
-        let Some(us) = journal_text(v.get("__REALTIME_TIMESTAMP")).and_then(|s| s.parse::<i64>().ok())
+        let Some(us) =
+            journal_text(v.get("__REALTIME_TIMESTAMP")).and_then(|s| s.parse::<i64>().ok())
         else {
             continue;
         };
@@ -182,7 +186,11 @@ pub fn parse_journal(b: &[u8], out: &mut Vec<LogLine>) {
         let kernel = journal_text(v.get("_TRANSPORT")).as_deref() == Some("kernel");
         out.push(LogLine {
             time_ms: us / 1000,
-            source: if kernel { Source::Kmsg } else { Source::Journal },
+            source: if kernel {
+                Source::Kmsg
+            } else {
+                Source::Journal
+            },
             severity: Severity::from_syslog(prio),
             unit: journal_text(v.get("_SYSTEMD_UNIT")).map(|u| u.chars().take(200).collect()),
             container: journal_text(v.get("CONTAINER_NAME")).map(|u| u.chars().take(200).collect()),
@@ -241,10 +249,11 @@ pub fn parse_docker(b: &[u8], out: &mut Vec<LogLine>) {
         let Ok(v) = serde_json::from_slice::<Value>(line) else {
             continue;
         };
-        let ns = v
-            .get("timeNano")
-            .and_then(Value::as_i64)
-            .or_else(|| v.get("time").and_then(Value::as_i64).map(|s| s * 1_000_000_000));
+        let ns = v.get("timeNano").and_then(Value::as_i64).or_else(|| {
+            v.get("time")
+                .and_then(Value::as_i64)
+                .map(|s| s * 1_000_000_000)
+        });
         let Some(ns) = ns else { continue };
         let action = text(&v, "Action");
         let name = v

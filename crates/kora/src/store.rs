@@ -97,7 +97,11 @@ pub struct Store {
 impl Store {
     /// Open (and make) `root`.
     pub fn open(root: &Path) -> Result<Store, String> {
-        for d in [root.to_path_buf(), root.join("events"), root.join("batches")] {
+        for d in [
+            root.to_path_buf(),
+            root.join("events"),
+            root.join("batches"),
+        ] {
             files::ensure_dir(&d).map_err(|e| format!("{}: {e}", d.display()))?;
         }
         Ok(Store {
@@ -178,7 +182,8 @@ impl Store {
     }
 
     pub fn append_incident(&self, r: &IncidentRecord) -> Result<(), String> {
-        files::append_line(&self.root.join("incidents.jsonl"), r).map_err(|e| self.err("incidents", e))
+        files::append_line(&self.root.join("incidents.jsonl"), r)
+            .map_err(|e| self.err("incidents", e))
     }
 
     pub fn append_would_have(&self, w: &StoredWouldHave) -> Result<(), String> {

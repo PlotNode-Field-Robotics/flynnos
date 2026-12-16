@@ -520,7 +520,8 @@ impl Engine {
             })?
             .id
             .clone();
-        let fp = Event::new(device, Source::App, 0, Severity::Critical, SILENCE_MESSAGE).fingerprint;
+        let fp =
+            Event::new(device, Source::App, 0, Severity::Critical, SILENCE_MESSAGE).fingerprint;
         self.planner.resolved(SILENCE_PLAYBOOK, &fp);
         if let Some(r) = self.incidents.get_mut(&id) {
             r.closed_ms = Some(now_ms);

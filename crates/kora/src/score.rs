@@ -28,7 +28,12 @@ impl Kora {
         now_ms: i64,
     ) -> Result<Mark, String> {
         let target = target.trim();
-        if target.is_empty() || target.len() > 64 || !target.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        if target.is_empty()
+            || target.len() > 64
+            || !target
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
             return Err("name a would-have id (wh-...) or an incident id".into());
         }
         let mut g = lock(&self.inner);
@@ -65,7 +70,11 @@ impl Kora {
     /// results.
     pub fn scorecard(&self, ns: &str, days: usize) -> Value {
         let g = lock(&self.inner);
-        let eng = if ns == crate::model::LAB { &g.lab } else { &g.real };
+        let eng = if ns == crate::model::LAB {
+            &g.lab
+        } else {
+            &g.real
+        };
         let marks = eng.marks();
         #[derive(Default, Clone)]
         struct Row {

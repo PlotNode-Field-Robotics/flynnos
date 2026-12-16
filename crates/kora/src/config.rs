@@ -233,9 +233,21 @@ pub fn parse(mut t: toml::Table) -> Result<KoraConfig, ConfigError> {
     int(&mut t, "heartbeat_misses", 1, 20, &mut c.heartbeat_misses)?;
     int(&mut t, "batches_per_min", 1, 600, &mut c.batches_per_min)?;
     int(&mut t, "events_per_min", 10, 100_000, &mut c.events_per_min)?;
-    int(&mut t, "incident_window_min", 1, 1440, &mut c.incident_window_min)?;
+    int(
+        &mut t,
+        "incident_window_min",
+        1,
+        1440,
+        &mut c.incident_window_min,
+    )?;
     int(&mut t, "cross_min_devices", 2, 64, &mut c.cross_min_devices)?;
-    int(&mut t, "alert_cooldown_min", 1, 10_080, &mut c.alert_cooldown_min)?;
+    int(
+        &mut t,
+        "alert_cooldown_min",
+        1,
+        10_080,
+        &mut c.alert_cooldown_min,
+    )?;
     int(&mut t, "lab_every_min", 30, 10_080, &mut c.lab_every_min)?;
     int(&mut t, "lab_max_bundles", 1, 200, &mut c.lab_max_bundles)?;
     c.maps_dir = abs_path(&mut t, "maps_dir")?;

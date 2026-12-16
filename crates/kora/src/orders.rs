@@ -111,7 +111,7 @@ impl KoraKey {
         order
             .check(&order.device.clone(), order.issued_ms)
             .map_err(|e| e.to_string())?;
-        let payload = order.signed_payload();
+        let payload = order.signed_payload().into_bytes()?;
         order.signature = self.pair.sign(&payload).as_ref().to_vec();
         Ok(order)
     }
@@ -120,8 +120,29 @@ impl KoraKey {
 /// Check an order's signature against Kora's public key (what
 /// `tentacle-act` does on the device).
 pub fn verify_order(public: &[u8], order: &Order) -> bool {
-    let payload = order.signed_payload();
+    let Ok(payload) = order.signed_payload().into_bytes() else {
+        return false;
+    };
     ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, public)
         .verify(&payload, &order.signature)
         .is_ok()
+}
+
+/// kora-core's `Order::signed_payload` is becoming fallible (core
+/// hardening); this takes either shape, so the signing path builds against
+/// both.
+trait IntoBytes {
+    fn into_bytes(self) -> Result<Vec<u8>, String>;
+}
+
+impl IntoBytes for Vec<u8> {
+    fn into_bytes(self) -> Result<Vec<u8>, String> {
+        Ok(self)
+    }
+}
+
+impl<E: std::fmt::Display> IntoBytes for Result<Vec<u8>, E> {
+    fn into_bytes(self) -> Result<Vec<u8>, String> {
+        self.map_err(|e| e.to_string())
+    }
 }

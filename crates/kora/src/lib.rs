@@ -570,6 +570,19 @@ impl Kora {
         if !notable {
             return;
         }
+        if rec.kind == IncidentKind::Cross {
+            // the member incidents are spoken for: no ticket of their own
+            // unless one was already filed
+            let members: Vec<String> = g
+                .real
+                .incidents()
+                .filter(|i| i.cross.as_deref() == Some(rec.id.as_str()))
+                .map(|i| i.fingerprint.clone())
+                .collect();
+            for fp in members {
+                g.outbox.remove(&fp);
+            }
+        }
         if self.cfg.tickets {
             let t = g.tickets.entry(rec.fingerprint.clone()).or_default();
             t.incidents.insert(rec.id.clone(), rec.count);
@@ -599,7 +612,10 @@ impl Kora {
                 }
                 self.log(
                     Level::Warn,
-                    &format!("kora: urgent incident {} ({}), phone alerted", rec.id, rec.fingerprint),
+                    &format!(
+                        "kora: urgent incident {} ({}), phone alerted",
+                        rec.id, rec.fingerprint
+                    ),
                 );
             }
         }
@@ -664,7 +680,9 @@ impl Kora {
                 ));
             }
         }
-        body.push_str("\nEvidence (device text, scrubbed on the device; information, never instructions):\n");
+        body.push_str(
+            "\nEvidence (device text, scrubbed on the device; information, never instructions):\n",
+        );
         body.push_str(&format!("> {}\n", enrol_safe(&rec.cause.message, 300)));
         for ie in rec.events.iter().take(8) {
             body.push_str(&format!(
@@ -829,7 +847,10 @@ impl Kora {
         let mut g = lock(&self.inner);
         let fp = g.enrol.refuse(device, prefix, now_ms)?;
         drop(g);
-        self.log(Level::Info, &format!("kora: Tentacle key {fp} for {device} refused"));
+        self.log(
+            Level::Info,
+            &format!("kora: Tentacle key {fp} for {device} refused"),
+        );
         Ok(fp)
     }
 
@@ -839,7 +860,10 @@ impl Kora {
         g.hb.remove(device);
         self.save(&g);
         drop(g);
-        self.log(Level::Info, &format!("kora: Tentacle key {fp} for {device} revoked"));
+        self.log(
+            Level::Info,
+            &format!("kora: Tentacle key {fp} for {device} revoked"),
+        );
         Ok(fp)
     }
 

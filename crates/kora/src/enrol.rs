@@ -106,8 +106,8 @@ impl Enrolments {
         let path = dir.join("enrol.json");
         let entries = match files::read_capped(&path, 4 << 20) {
             Ok(b) => {
-                let f: File = serde_json::from_slice(&b)
-                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                let f: File =
+                    serde_json::from_slice(&b).map_err(|e| format!("{}: {e}", path.display()))?;
                 f.entries
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),

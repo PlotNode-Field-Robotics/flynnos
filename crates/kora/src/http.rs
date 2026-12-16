@@ -163,7 +163,10 @@ pub fn write_reply(s: &mut impl Write, r: &Reply) -> std::io::Result<()> {
         head.push_str("Content-Type: application/json\r\n");
     }
     if r.status == 429
-        && let Some(s) = r.body.get("retry_after_s").and_then(serde_json::Value::as_u64)
+        && let Some(s) = r
+            .body
+            .get("retry_after_s")
+            .and_then(serde_json::Value::as_u64)
     {
         head.push_str(&format!("Retry-After: {s}\r\n"));
     }

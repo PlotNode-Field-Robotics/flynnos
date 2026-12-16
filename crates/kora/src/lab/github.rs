@@ -151,7 +151,8 @@ impl ArtifactSource for GitHub {
             .limit(MAX_LIST)
             .read_to_string()
             .map_err(|e| why(&e))?;
-        let v: Value = serde_json::from_str(&body).map_err(|_| "the list is not JSON".to_string())?;
+        let v: Value =
+            serde_json::from_str(&body).map_err(|_| "the list is not JSON".to_string())?;
         Ok(v.get("artifacts")
             .and_then(Value::as_array)
             .into_iter()
