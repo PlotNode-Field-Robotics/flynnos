@@ -2,7 +2,7 @@
 id: brief
 kind: mcp-tool
 summary: Orient: what changed, who holds what, what is blocked
-spec_hash: 5822afabb615971a
+spec_hash: e4e8c69648d036ea
 ---
 
 # brief
