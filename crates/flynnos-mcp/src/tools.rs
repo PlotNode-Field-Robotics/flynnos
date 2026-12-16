@@ -88,7 +88,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "brief",
             title: "Orient: what changed, who holds what, what is blocked",
-            description: "Start here: status overview: changes since your last brief, who holds what, blocked work, retractions (ack them in reconcile) and next work. The first call mints your session; send that with every call (writes without one are warned). Example: {} first; then {\"session\":\"s-1-ab12\",\"rules_v\":\"r-1a2b3c4d\"}. rules_v: the full rules you still hold; if current, only safety rules come. budget caps tokens, rules too. Read-only.".into(),
+            description: "Start here: status overview: changes since your last brief, who holds what, blocked work, retractions (ack them in reconcile) and next work. A brief without session mints a new session every time; keep the one you get and send it with every call (writes without one are warned). Example: {} first; then {\"session\":\"s-1-ab12\",\"rules_v\":\"r-1a2b3c4d\"}. rules_v: the full rules you still hold; if current, only safety rules come. budget caps tokens, rules too. Read-only.".into(),
             schema: obj(json!({
                 "since":{"type":"string","description":"A marker like \"m:120\" from an earlier brief; omit for changes since your last one."},
                 "focus":{"type":"string"},
