@@ -298,6 +298,16 @@ fn build_collectors(
             s.max_events_per_min,
         ));
     }
+    if c.oslog.enabled {
+        v.push((
+            Box::new(collectors::oslog::Oslog::new(
+                c.oslog.path.clone(),
+                c.oslog.max_bytes,
+                secs(c.oslog.interval_s, 2),
+            )),
+            c.oslog.max_events_per_min,
+        ));
+    }
     v
 }
 

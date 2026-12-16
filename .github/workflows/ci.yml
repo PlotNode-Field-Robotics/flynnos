@@ -265,6 +265,42 @@ jobs:
         run: cargo clippy -p tentacle -p kora-core --all-targets --locked -- -D warnings
       - name: Tests (tentacle, kora-core)
         run: cargo test -p tentacle -p kora-core --locked --no-fail-fast
+      # The live run (FT-821 M3): the real binary on this real Mac for 30
+      # seconds. Apple's `log` appends to a file as the root launchd job
+      # will (here as the runner user, an admin, with a test predicate),
+      # `logger` writes probe lines, and the Tentacle's --out file must
+      # hold a heartbeat and a probe parsed from the unified log. The
+      # metrics sample is checked once the Mac metrics collector exists (M4).
+      - name: Live run (tentacle --out, 30 s)
+        run: |
+          set -euo pipefail
+          cargo build -p tentacle --locked
+          d="$RUNNER_TEMP/live"
+          mkdir -p "$d"
+          printf '%s\n' 'device = "DV-0"' 'platform = "macos"' \
+            '[collectors.oslog]' 'interval_s = 1' "path = \"$d/oslog.ndjson\"" > "$d/tentacle.toml"
+          /usr/bin/log stream --style ndjson --level default \
+            --predicate 'process == "logger" AND eventMessage BEGINSWITH "tentacle-ci probe"' \
+            >> "$d/oslog.ndjson" 2> "$d/log.err" &
+          log_pid=$!
+          ./target/debug/tentacle --config "$d/tentacle.toml" --out "$d/out.jsonl" 2> "$d/tentacle.err" &
+          t_pid=$!
+          for i in $(seq 1 10); do
+            sleep 3
+            logger -p user.error "tentacle-ci probe $i"
+          done
+          kill -TERM "$t_pid"
+          wait "$t_pid" || { echo "tentacle exited badly"; cat "$d/tentacle.err"; exit 1; }
+          kill "$log_pid" || true
+          cat "$d/tentacle.err"
+          echo "--- out.jsonl (first lines)"
+          head -n 20 "$d/out.jsonl"
+          jq -e -s 'any(.[]; .kind == "heartbeat")' "$d/out.jsonl" > /dev/null \
+            || { echo "::error::no heartbeat"; exit 1; }
+          jq -e -s 'any(.[]; .kind == "event" and .event.fields.os == "macos"
+              and (.event.message | startswith("tentacle-ci probe")))' "$d/out.jsonl" > /dev/null \
+            || { echo "::error::no unified-log line parsed"; cat "$d/log.err"; exit 1; }
+          echo "heartbeat and a parsed unified-log line: ok"
 
   # A red macOS test on main is a finding (the pull request never ran it): open
   # or update one issue labelled `nightly`. The only job here with issues: write.

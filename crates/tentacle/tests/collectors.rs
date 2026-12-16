@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use kora_core::{Severity, Source};
 use tentacle::collectors::{
-    docker, journal, kmsg, metrics, network, packages, pi, smart, systemd, udev,
+    docker, journal, kmsg, metrics, network, oslog, packages, pi, smart, systemd, udev,
 };
 
 fn fixture(name: &str) -> PathBuf {
@@ -177,7 +177,13 @@ fn the_ha_app_profile_turns_off_what_a_container_cannot_run() {
         assert!(!on, "{name} must be off in an HA app");
         assert!(Platform::HaApp.off().contains(&name));
     }
-    assert_eq!(Platform::HaApp.off().len(), 6);
+    // The six above, and the Mac-only unified log.
+    assert_eq!(
+        Platform::HaApp.off(),
+        [
+            "kmsg", "udev", "systemd", "docker", "smart", "packages", "oslog"
+        ]
+    );
     // What does work in a container stays as configured.
     assert!(k.journal.enabled && k.metrics.enabled && k.network.enabled && k.supervisor.enabled);
     assert_eq!(
@@ -188,7 +194,7 @@ fn the_ha_app_profile_turns_off_what_a_container_cannot_run() {
     // The default platform changes nothing.
     let c = Config::parse("device = \"DV-0\"").unwrap();
     assert_eq!(c.platform, Platform::Linux);
-    assert!(Platform::Linux.off().is_empty());
+    assert_eq!(Platform::Linux.off(), ["oslog"], "only the Mac collectors");
     assert!(c.collectors.kmsg.enabled && c.collectors.smart.enabled);
     assert!(c.collectors.journal.directory.is_none());
 
@@ -235,8 +241,9 @@ fn the_macos_profile_turns_off_every_linux_collector() {
         assert!(Platform::Macos.off().contains(&name));
     }
     assert_eq!(Platform::Macos.off().len(), linux.len());
-    // The app checks are plain HTTP: they stay as configured.
-    assert!(k.apps.enabled);
+    // The app checks are plain HTTP, and the unified log is the Mac's own:
+    // they stay as configured.
+    assert!(k.apps.enabled && k.oslog.enabled);
 
     // A Mac never lets orders reach tentacle-act.
     assert!(
@@ -740,4 +747,234 @@ fn the_pi_collector_keeps_the_path_and_backs_off_after_read_errors() {
     assert_eq!(c.path(), None);
     assert_eq!(c.wait(), minute * 2);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn every_collector_has_a_platform_decision() {
+    use tentacle::config::{Collectors, MAC_ALLOWED, MAC_ONLY, Platform};
+
+    // switches() names every collector (its destructuring has no `..`, so
+    // a new field fails to compile until it is listed), in NAMES order.
+    let mut c = Collectors::default();
+    let names: Vec<&str> = c.switches().iter().map(|(n, _)| *n).collect();
+    assert_eq!(names, Collectors::NAMES);
+    let mut sorted = names.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(sorted.len(), names.len(), "names are unique");
+
+    // A Mac is an allow-list; every listed name is a real collector.
+    for n in MAC_ALLOWED.iter().chain(MAC_ONLY) {
+        assert!(Collectors::NAMES.contains(n), "{n}");
+    }
+    for n in Collectors::NAMES {
+        assert_eq!(Platform::Macos.allows(n), MAC_ALLOWED.contains(&n), "{n}");
+        // The Mac-only collectors never run on Linux or in an HA app.
+        if MAC_ONLY.contains(&n) {
+            assert!(
+                !Platform::Linux.allows(n) && !Platform::HaApp.allows(n),
+                "{n}"
+            );
+        }
+    }
+    // A name that is not a collector runs nowhere on a Mac.
+    assert!(!Platform::Macos.allows("not_a_collector"));
+}
+
+#[test]
+fn the_unified_log_ndjson_parses() {
+    let text = read("oslog.ndjson");
+    let events: Vec<_> = text
+        .split(|&b| b == b'\n')
+        .filter_map(|l| oslog::parse_line("DV-0", l))
+        .collect();
+    // The header, the empty message, the activity event and the cut line
+    // are skipped.
+    assert_eq!(events.len(), 3);
+    for e in &events {
+        assert_eq!(e.source, Source::Journal);
+        assert_eq!(e.fields.get("os").map(String::as_str), Some("macos"));
+    }
+    let k = &events[0];
+    assert_eq!(k.severity, Severity::Error, "a fault");
+    assert_eq!(k.message, "example: disk0s2 I/O error on read");
+    assert_eq!(
+        k.fields.get("identifier").map(String::as_str),
+        Some("kernel")
+    );
+    assert_eq!(k.fields.get("pid").map(String::as_str), Some("0"));
+    assert_eq!(k.fields.get("level").map(String::as_str), Some("Fault"));
+    // 2026-12-16 10:19:02.976 UTC
+    assert_eq!(k.time_ms, 1_797_416_342_976);
+    let l = &events[1];
+    assert_eq!(l.severity, Severity::Warning, "an error");
+    assert_eq!(
+        l.fields.get("identifier").map(String::as_str),
+        Some("launchd")
+    );
+    assert_eq!(
+        l.fields.get("subsystem").map(String::as_str),
+        Some("com.apple.xpc.launchd")
+    );
+    assert_eq!(l.time_ms, 1_797_415_200_500);
+    let p = &events[2];
+    assert_eq!(p.severity, Severity::Notice);
+    assert_eq!(
+        p.fields.get("identifier").map(String::as_str),
+        Some("exampled")
+    );
+    assert_eq!(p.time_ms, 1_797_415_201_000);
+}
+
+#[test]
+fn unified_log_times_and_the_root_job_argv() {
+    assert_eq!(
+        oslog::parse_time("1970-01-01 00:00:00.000000+0000"),
+        Some(0)
+    );
+    assert_eq!(oslog::parse_time("1970-01-01 01:00:00+0100"), Some(0));
+    assert_eq!(
+        oslog::parse_time("2000-03-01 00:00:00.25-0000"),
+        Some(951_868_800_250)
+    );
+    for bad in [
+        "",
+        "2026-12-16",
+        "2026-13-01 00:00:00+0000",
+        "2026-12-16 25:00:00+0000",
+        "2026-12-16 00:00:00",
+        "2026-12-16 00:00:00.x+0000",
+        "2026-12-16 00:00:00*0000",
+    ] {
+        assert_eq!(oslog::parse_time(bad), None, "{bad}");
+    }
+    let a = oslog::argv(oslog::PREDICATE);
+    assert_eq!(a[0], "/usr/bin/log");
+    assert_eq!(
+        &a[1..7],
+        [
+            "stream",
+            "--style",
+            "ndjson",
+            "--level",
+            "default",
+            "--predicate"
+        ]
+    );
+    assert_eq!(a[7], oslog::PREDICATE);
+    assert_eq!(a.len(), 8);
+}
+
+fn tail_dir(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("tentacle-oslog-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn append(p: &std::path::Path, b: &[u8]) {
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(p)
+        .unwrap()
+        .write_all(b)
+        .unwrap();
+}
+
+#[test]
+fn the_unified_log_tailer_truncates_and_never_rereads() {
+    let d = tail_dir("trunc");
+    let f = d.join("oslog.ndjson");
+    let mut t = oslog::Tailer::new(f.clone(), 1 << 20);
+    // No file yet: missing, nothing read.
+    assert!(t.pass().unwrap().missing);
+
+    append(&f, b"one\ntwo\n");
+    let p = t.pass().unwrap();
+    assert_eq!(p.lines, [b"one".to_vec(), b"two".to_vec()]);
+    assert_eq!(p.skipped, 0);
+    assert_eq!(std::fs::metadata(&f).unwrap().len(), 0, "truncated");
+    // Nothing new: nothing read again.
+    assert!(t.pass().unwrap().lines.is_empty());
+
+    // The writer appends at the new end; only the new line comes.
+    append(&f, b"three\n");
+    assert_eq!(t.pass().unwrap().lines, [b"three".to_vec()]);
+
+    // A partial last line waits for its end.
+    append(&f, b"fo");
+    assert!(t.pass().unwrap().lines.is_empty());
+    append(&f, b"ur\nfive\n");
+    assert_eq!(
+        t.pass().unwrap().lines,
+        [b"four".to_vec(), b"five".to_vec()]
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn the_unified_log_tailer_keeps_the_newest_cap_bytes() {
+    let d = tail_dir("cap");
+    let f = d.join("oslog.ndjson");
+    let mut t = oslog::Tailer::new(f.clone(), 64);
+    // 20 lines of 10 bytes each: 200 bytes, over the 64-byte cap.
+    for i in 0..20 {
+        append(&f, format!("line-{i:04}\n").as_bytes());
+    }
+    let p = t.pass().unwrap();
+    // The last 64 bytes start mid-line: that cut line is skipped too, so
+    // the whole lines are the newest six and nothing older.
+    let want: Vec<Vec<u8>> = (14..20)
+        .map(|i| format!("line-{i:04}").into_bytes())
+        .collect();
+    assert_eq!(p.lines, want);
+    assert_eq!(p.skipped, 140, "everything before the newest six lines");
+    assert_eq!(std::fs::metadata(&f).unwrap().len(), 0);
+    assert!(t.pass().unwrap().lines.is_empty(), "never re-read");
+
+    // A carried partial line is dropped when the next read starts mid-file.
+    append(&f, b"half");
+    assert!(t.pass().unwrap().lines.is_empty());
+    for i in 0..10 {
+        append(&f, format!("next-{i:04}\n").as_bytes());
+    }
+    let p = t.pass().unwrap();
+    assert!(p.lines.iter().all(|l| l.starts_with(b"next-")));
+    assert!(p.skipped >= 4);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// On a Mac: Apple's `log` accepts the fixed predicate (a syntax error
+/// makes it exit at once). Skipped where `log stream` is refused (not an
+/// admin user).
+#[cfg(target_os = "macos")]
+#[test]
+fn apples_log_accepts_the_predicate() {
+    use std::process::{Command, Stdio};
+    let a = oslog::argv(oslog::PREDICATE);
+    let mut child = Command::new(&a[0])
+        .args(&a[1..])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    match child.try_wait().unwrap() {
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        Some(status) => {
+            let mut err = String::new();
+            use std::io::Read;
+            let _ = child.stderr.take().unwrap().read_to_string(&mut err);
+            if err.to_lowercase().contains("admin") || err.contains("must be run as") {
+                eprintln!("skipped: log stream refused here");
+                return;
+            }
+            panic!("log exited ({status}): {err}");
+        }
+    }
 }

@@ -120,6 +120,21 @@ fn main() {
     if let Some(m) = mode {
         config.mode = m;
     }
+    // Before any arm: a config for another system never runs here, not
+    // even once (`pubkey` makes a key, `--out` starts the collectors).
+    if !tentacle::SUPPORTED_OS {
+        fail("the Tentacle runs on Linux and macOS only", 2);
+    }
+    if !config.platform.runs_on(std::env::consts::OS) {
+        fail(
+            &format!(
+                "platform = \"{}\" does not run on {}",
+                config.platform.as_str(),
+                std::env::consts::OS
+            ),
+            2,
+        );
+    }
 
     match cmd {
         "check-config" => {
@@ -136,19 +151,6 @@ fn main() {
             println!("fingerprint {}", k.fingerprint());
         }
         _ => {
-            if !tentacle::SUPPORTED_OS {
-                fail("the Tentacle runs on Linux and macOS only", 2);
-            }
-            if !config.platform.runs_on(std::env::consts::OS) {
-                fail(
-                    &format!(
-                        "platform = \"{}\" does not run on {}",
-                        config.platform.as_str(),
-                        std::env::consts::OS
-                    ),
-                    2,
-                );
-            }
             let stop = Arc::new(AtomicBool::new(false));
             for sig in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
                 if signal_hook::flag::register(sig, Arc::clone(&stop)).is_err() {
