@@ -115,3 +115,51 @@ pinned by its `SHA256SUMS` hash (after the same attestation check).
 
 The tag and `tentacle --version` must agree, and `tentacle-act --version` must
 too, so bump both crates' `version` together.
+
+## PiKVM
+
+The PiKVM runs the normal Tentacle with a PiKVM profile. Its root file system is
+read-only (`/run`, `/var/log` and `/tmp` are tmpfs), so the profile changes only
+where things live:
+
+- `dist/pikvm/tentacle.service.d/pikvm.conf` is a drop-in for the normal unit.
+  State and the spool move to tmpfs (`RuntimeDirectory=tentacle`, so
+  `/run/tentacle`, kept across a restart and lost on reboot), and `MemoryMax`
+  drops to 48M. The user, the one capability and the hardening are the normal
+  unit's.
+- `dist/pikvm/tentacle.pikvm.toml` is the example config: `state_dir =
+  "/run/tentacle"`, a 4 MB spool, `key_file = "/etc/tentacle/device.key"`,
+  SMART, Docker and packages off (no `smartctl`; the pacman sync list is stale
+  on a read-only root).
+- `dist/pikvm/sysusers.d/tentacle.conf` makes the `tentacle` user at boot if it
+  is ever missing.
+- The key is written once at install, inside the read-write window, and the
+  Tentacle only reads it. A re-flashed PiKVM stops with a clear error instead
+  of sending a new key.
+
+Install it with `dist/install.sh --pikvm`, run as root from a copy of the
+`dist/` folder on the PiKVM:
+
+```sh
+sudo bash dist/install.sh --pikvm --config tentacle.toml --kora-pub kora.pub
+```
+
+It downloads the pinned release into a temp folder, requires the same two
+checks as above (`gh attestation verify --signer-workflow` on the tarball and
+`SHA256SUMS`, and `sha256sum -c --strict` on exactly one line), and runs the new
+binary's `check-config` on the config. Only then does it run `rw`, install the
+binary, the unit, the drop-in, the sysusers file, the config and Kora's public
+key (an existing config or key file is kept), make the `tentacle` user if it is
+missing, run `tentacle keygen --out /etc/tentacle/device.key` if there is no key
+(then `chown tentacle:tentacle` and `chmod 0600`), and enable the unit. A trap
+runs `ro` on every exit, error or not. It does not start the unit, never
+installs `tentacle-act`, and never touches kvmd.
+
+Accept the fingerprint `keygen` prints in Kora, then
+`systemctl start tentacle`. To change anything in `/etc` later, run `rw` first
+and `ro` after. The script's pinned version equals this crate's version (a test
+checks it), and the release needs `key_file` and `keygen` (FT-825), so install
+from the first release cut after them.
+
+Without `--pikvm`, the same script installs on any other systemd Linux: no
+`rw`/`ro`, no drop-in, and the key is made in `state_dir` on first use.
