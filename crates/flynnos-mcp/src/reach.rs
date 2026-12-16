@@ -10,7 +10,7 @@ use flynnos_devices::reach::{
     OUTPUT_DEFAULT, OUTPUT_MAX, Trouble, WAIT_DEFAULT_S, WAIT_MAX_S,
 };
 use flynnos_items::model::{ItemState, View};
-use flynnos_tron::interim::reach::{Command, JobOf, job_id, jobs_by, parse_job};
+use flynnos_tron::interim::reach::{Command, JobOf, RESTARTING, job_id, jobs_by, parse_job};
 use rmcp::model::CallToolResult;
 use serde_json::{Value, json};
 
@@ -269,7 +269,7 @@ where
         });
         let jobs: Vec<Value> = self
             .tron
-            .device_jobs_running(JOB_ROWS)
+            .device_jobs_running(JOB_ROWS, now)
             .into_iter()
             .map(|(no, j)| self.job_row(no, &j))
             .collect();
@@ -287,10 +287,12 @@ where
         read_ok(o)
     }
 
+    /// One running job of `list`: short, no command text (FT-883); `check`
+    /// shows the command.
     fn job_row(&self, no: u64, j: &JobOf) -> Value {
-        json!({"job": job_id(no), "device": j.device,
-            "command": j.command.chars().take(200).collect::<String>(), "why": j.why,
-            "started": self.local(j.started_ms), "by": j.by})
+        let now = self.tron.reader().now_ms();
+        json!({"job": job_id(no), "device": j.device, "why": j.why,
+            "age": age((now - j.started_ms) / 1000), "by": j.by})
     }
 
     /// The device `name` means: its id, or its name in any case.
@@ -494,6 +496,16 @@ where
                 &[],
             ),
             Ok((no, Ok(j))) => read_ok(job_json(&m.id, no, &j)),
+            // FT-782: a restart closes the connection; that is what was asked
+            Ok((no, Err(f))) if went_down(&f) && restarts(command) => {
+                let p = self.principal(&actor);
+                let _ = self.tron.device_restarting(&p, reach, no);
+                read_ok(
+                    json!({"device": m.id, "job": job_id(no), "state": RESTARTING, "ok": true,
+                    "hint": "the device closed the connection as it went down, as a restart or shutdown does. Do not send it again: device list shows it up when it is back (a minute or two for a restart)",
+                    "next_call": {"tool": "device", "arguments": {"do": "list"}}}),
+                )
+            }
             Ok((no, Err(f))) => self.trouble(&m, Some(no), &f),
         }
     }
@@ -546,6 +558,19 @@ where
                 let mut o = job_json(&m.id, no, &j);
                 o["command"] = json!(job.command.chars().take(500).collect::<String>());
                 read_ok(o)
+            }
+            // FT-883: past its limit the device ended it; an off device can
+            // not say how, so it is over, not an error to retry forever
+            Err(f)
+                if f.trouble == Trouble::Off
+                    && job.state == "running"
+                    && job.past_limit(self.tron.reader().now_ms()) =>
+            {
+                read_ok(
+                    json!({"device": m.id, "job": job_id(no), "state": "lost", "exit": null,
+                    "ok": false, "command": job.command.chars().take(500).collect::<String>(),
+                    "hint": "past its time limit, and the device does not answer now: it ended (the device stopped it at the limit, or restarted). Nothing more to check; run it again if it is still needed"}),
+                )
             }
             Err(f) => self.trouble(&m, Some(no), &f),
         }
@@ -604,7 +629,12 @@ where
             let mine: Vec<Value> = own_jobs(jobs_by(v, &a.agent, now, MY_JOB_ROWS * 4), sid)
                 .into_iter()
                 .map(|(no, j, other)| {
-                    let mut row = json!({"job": job_id(no), "device": j.device, "state": j.state,
+                    let state = if j.state == "running" && j.past_limit(now) {
+                        "past_limit"
+                    } else {
+                        j.state.as_str()
+                    };
+                    let mut row = json!({"job": job_id(no), "device": j.device, "state": state,
                         "exit": j.exit, "age": age((now - j.started_ms) / 1000)});
                     if other {
                         row["session"] = json!(j.session);
@@ -636,6 +666,29 @@ fn own_jobs(jobs: Vec<(u64, JobOf)>, sid: Option<&str>) -> Vec<(u64, JobOf, bool
         })
         .take(MY_JOB_ROWS)
         .collect()
+}
+
+/// The connection ended after the command was sent: it broke, or ssh
+/// timed out mid-call. Not "off" from the check before anything was sent
+/// (that one says nothing answered).
+fn went_down(f: &Failed) -> bool {
+    f.trouble == Trouble::Broke
+        || (f.trouble == Trouble::Off && !f.message.contains("nothing answered"))
+}
+
+/// Does this command restart or shut down the machine it runs on (FT-782)?
+/// Word by word, so `reboot`, `sudo systemctl reboot`, `shutdown -r now`,
+/// `poweroff` and `init 6` count; a word inside another (`rebooted`) does not.
+pub(crate) fn restarts(command: &str) -> bool {
+    let words: Vec<&str> = command
+        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'))
+        .filter(|w| !w.is_empty())
+        .map(|w| w.rsplit('/').next().unwrap_or(w))
+        .collect();
+    words.iter().enumerate().any(|(i, w)| {
+        matches!(*w, "reboot" | "poweroff" | "halt" | "shutdown")
+            || (*w == "init" && words.get(i + 1).is_some_and(|n| matches!(*n, "0" | "6")))
+    })
 }
 
 /// `90` seconds as `1m`: the largest whole unit.
