@@ -183,20 +183,23 @@ fn build_collectors(
                     journal_cursor,
                     Arc::clone(&kmsg_live),
                 )
-                .with_quiet(collectors::quiet::Quiet::new(
-                    c.journal
-                        .quiet_units
-                        .iter()
-                        .chain(&c.journal.extra_quiet_units)
-                        .cloned()
-                        .collect(),
-                    c.journal
-                        .quiet_lines
-                        .iter()
-                        .chain(&c.journal.extra_quiet_lines)
-                        .cloned()
-                        .collect(),
-                )),
+                .with_quiet(
+                    collectors::quiet::Quiet::new(
+                        c.journal
+                            .quiet_units
+                            .iter()
+                            .chain(&c.journal.extra_quiet_units)
+                            .cloned()
+                            .collect(),
+                        c.journal
+                            .quiet_lines
+                            .iter()
+                            .chain(&c.journal.extra_quiet_lines)
+                            .cloned()
+                            .collect(),
+                    )
+                    .with_user_managers(c.journal.quiet_user_managers),
+                ),
             ),
             c.journal.max_events_per_min,
         ));

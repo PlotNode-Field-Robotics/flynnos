@@ -18,6 +18,10 @@
 //!
 //! `extra_quiet_units` and `extra_quiet_lines` add to the defaults, so a
 //! device's config names only its own chatty units.
+//!
+//! `quiet_user_managers` (on by default): the lifecycle lines of a
+//! per-user systemd manager (identifier `systemd`, not PID 1), which
+//! starts and stops two dozen user units for every SSH login.
 
 use kora_core::glob::matches;
 use kora_core::{Event, Severity, Source};
@@ -54,6 +58,15 @@ pub const LIFECYCLE: &[&str] = &[
     "Deactivated successfully",
     "Consumed ",
     "Succeeded",
+    "Created slice ",
+    "Removed slice ",
+    "Reached target ",
+    "Stopped target ",
+    "Listening on ",
+    "Closed ",
+    "Startup finished",
+    "Activating special unit ",
+    "Exiting",
 ];
 
 /// Units whose lifecycle lines are dropped by default: D-Bus activated
@@ -68,6 +81,7 @@ pub fn default_units() -> Vec<String> {
         "session-*.scope",
         "user@*.service",
         "user-runtime-dir@*.service",
+        "user-*.slice",
         "systemd-tmpfiles-clean.service",
         "sysstat-collect.service",
     ]
@@ -117,12 +131,23 @@ pub fn default_lines() -> Vec<QuietLine> {
 pub struct Quiet {
     units: Vec<String>,
     lines: Vec<QuietLine>,
+    user_managers: bool,
 }
 
 impl Quiet {
     /// A filter from the two lists (defaults plus extras, already joined).
     pub fn new(units: Vec<String>, lines: Vec<QuietLine>) -> Quiet {
-        Quiet { units, lines }
+        Quiet {
+            units,
+            lines,
+            user_managers: false,
+        }
+    }
+
+    /// Also drop the lifecycle lines of per-user systemd managers.
+    pub fn with_user_managers(mut self, on: bool) -> Quiet {
+        self.user_managers = on;
+        self
     }
 
     /// Is `e` (as the journal collector made it) a routine line to drop?
@@ -134,9 +159,12 @@ impl Quiet {
         if NEVER_DROP.iter().any(|w| lower.contains(w)) {
             return false;
         }
+        let user_manager = self.user_managers
+            && e.fields.get("identifier").map(String::as_str) == Some("systemd")
+            && e.fields.get("pid").is_some_and(|p| p != "1");
         if e.source == Source::Systemd
             && let Some(unit) = e.unit.as_deref()
-            && self.units.iter().any(|g| matches(g, unit))
+            && (user_manager || self.units.iter().any(|g| matches(g, unit)))
         {
             let msg = e
                 .message
@@ -301,6 +329,41 @@ mod tests {
             "sshd",
             Severity::Warning,
             "Connection closed by <ip4:1> port 5"
+        )));
+    }
+
+    #[test]
+    fn user_manager_lifecycle_is_dropped_but_not_pid_1() {
+        let q = quiet().with_user_managers(true);
+        let user = |unit: &str, m: &str| sys(unit, Severity::Info, m).with_field("pid", "4242");
+        assert!(q.drops(&user(
+            "paths.target",
+            "Reached target paths.target - Paths."
+        )));
+        assert!(q.drops(&user(
+            "gpg-agent.socket",
+            "Listening on gpg-agent.socket - agent."
+        )));
+        assert!(q.drops(&user(
+            "app.slice",
+            "Created slice app.slice - User Application Slice."
+        )));
+        assert!(!q.drops(&user(
+            "app.service",
+            "app.service: Failed with result 'exit-code'."
+        )));
+        // PID 1 about a unit not in the list is kept.
+        let pid1 = sys(
+            "paths.target",
+            Severity::Info,
+            "Reached target paths.target - Paths.",
+        )
+        .with_field("pid", "1");
+        assert!(!q.drops(&pid1));
+        // Off: kept.
+        assert!(!quiet().drops(&user(
+            "paths.target",
+            "Reached target paths.target - Paths."
         )));
     }
 
