@@ -268,7 +268,14 @@ where
                 &[],
             ),
             Ok((no, Ok(j))) => {
-                let mut out = job_json(&home.id, no, &j);
+                // FT-965: the job runs on ARCADE, but the copy is of `m`
+                if let Some(r) = copy_refused(&j, no, &m.id) {
+                    return r;
+                }
+                let mut out = job_json(&m.id, no, &j);
+                out["runs_on"] = json!(home.id);
+                out["from"] = json!(if to_arcade { m.id.as_str() } else { "ARCADE" });
+                out["to"] = json!(if to_arcade { "ARCADE" } else { m.id.as_str() });
                 if keep {
                     let want = Keep {
                         attach,
@@ -284,6 +291,49 @@ where
             Ok((no, Err(f))) => self.trouble(&home, Some(no), &f),
         }
     }
+}
+
+/// A copy that ended with the script's own "no" (FT-965): an error with
+/// its code and a next step, not a job that is `ok: false` with the reason
+/// only in stderr. `None` for anything else (done, running, or a failure a
+/// look at the job explains).
+fn copy_refused(j: &JobReport, no: u64, dev: &str) -> Option<CallToolResult> {
+    if j.state != JobState::Done {
+        return None;
+    }
+    let said = j.stderr.trim().lines().last().unwrap_or("").to_owned();
+    let (code, next) = match j.exit? {
+        3 => (
+            "conflict",
+            json!([{"tool": "device_copy",
+                "why": "ARCADE files are never overwritten: send it again with another arcade_path, or leave arcade_path out for a dated name"}]),
+        ),
+        4 => {
+            // the script says which side lacks it
+            let on = if said.contains("on ARCADE") {
+                "ARCADE"
+            } else {
+                dev
+            };
+            (
+                "not_found",
+                json!([{"tool": "device", "args": {"do": "run", "device": on, "command": "ls -la <the folder>", "why": "find the path"},
+                    "why": format!("the path is not there: look for it on {on}")}]),
+            )
+        }
+        _ => return None,
+    };
+    Some(error(
+        code,
+        if said.is_empty() {
+            "the copy was refused".to_owned()
+        } else {
+            said
+        },
+        json!({"device": dev, "job": job_id(no), "exit": j.exit, "untrusted_device_data": true,
+            "legal_next": next}),
+        &[],
+    ))
 }
 
 /// What `store_blob` was asked for.
@@ -410,6 +460,60 @@ where
 #[cfg(test)]
 mod name_tests {
     use super::*;
+
+    fn ended(exit: i32, stderr: &str) -> JobReport {
+        JobReport {
+            state: JobState::Done,
+            exit: Some(exit),
+            stdout: String::new(),
+            stderr: stderr.into(),
+            stdout_bytes: 0,
+            stdout_shown: 0,
+            stderr_bytes: stderr.len(),
+            stderr_shown: stderr.len(),
+        }
+    }
+
+    #[test]
+    fn a_taken_arcade_path_is_a_conflict_with_a_next_step() {
+        let r = copy_refused(
+            &ended(
+                3,
+                "there is something at /x on ARCADE already; give another arcade_path\n",
+            ),
+            7,
+            "DV-13",
+        )
+        .expect("an error");
+        let sc = r.structured_content.unwrap();
+        assert_eq!(sc["error"]["code"], "conflict", "{sc}");
+        assert_eq!(sc["error"]["device"], "DV-13", "{sc}");
+        assert_eq!(sc["error"]["job"], "J-7", "{sc}");
+        assert!(
+            sc["error"]["message"].as_str().unwrap().contains("already"),
+            "{sc}"
+        );
+        assert!(
+            sc["error"]["legal_next"][0]["why"]
+                .as_str()
+                .unwrap()
+                .contains("arcade_path")
+        );
+        assert_eq!(
+            copy_refused(&ended(4, "no such file"), 7, "DV-13")
+                .unwrap()
+                .structured_content
+                .unwrap()["error"]["code"],
+            "not_found"
+        );
+        let r = copy_refused(&ended(4, "no such file on ARCADE: /x\n"), 7, "DV-13").unwrap();
+        assert_eq!(
+            r.structured_content.unwrap()["error"]["legal_next"][0]["args"]["device"],
+            "ARCADE"
+        );
+        assert!(copy_refused(&ended(0, ""), 7, "DV-13").is_none());
+        assert!(copy_refused(&ended(1, "the copy is not complete"), 7, "DV-13").is_none());
+    }
 
     fn keep<'a>(name: Option<&'a str>, from: &'a str) -> Keep<'a> {
         Keep {
