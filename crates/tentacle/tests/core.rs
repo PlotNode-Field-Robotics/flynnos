@@ -1145,13 +1145,16 @@ fn keygen_binary_prints_the_key_and_refuses_to_overwrite() {
     assert!(String::from_utf8_lossy(&second.stderr).contains("already exists"));
     assert_eq!(std::fs::read(&key).unwrap(), before);
     // pubkey with key_file set and missing: refused, and nothing is made.
+    // The config names this system's platform (a Linux config is refused
+    // on a Mac before any arm runs).
     let cfg = dir.join("tentacle.toml");
     let absent = dir.join("absent.key");
     let state = dir.join("state");
     std::fs::write(
         &cfg,
         format!(
-            "device = \"DV-0\"\nstate_dir = \"{}\"\nkey_file = \"{}\"\n",
+            "device = \"DV-0\"\nplatform = \"{}\"\nstate_dir = \"{}\"\nkey_file = \"{}\"\n",
+            tentacle::config::Platform::native().as_str(),
             state.display(),
             absent.display()
         ),
