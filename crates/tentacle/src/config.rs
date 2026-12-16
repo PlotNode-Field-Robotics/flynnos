@@ -127,7 +127,7 @@ pub struct PipelineCfg {
     /// Only report a trend that crosses within this many hours.
     pub trend_horizon_h: u64,
     /// Seconds from UTC for "hour of day" (the policy zone, for example
-    /// -25200 for Phoenix).
+    /// -25200 for UTC-7 with no DST).
     pub utc_offset_s: i32,
 }
 

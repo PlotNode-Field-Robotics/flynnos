@@ -1454,3 +1454,109 @@ fn install_script_pins_this_crate_version() {
         assert!(s.contains(need), "install.sh lacks {need}");
     }
 }
+
+// ---------- FT-826 follow-up: attestation checked on a trusted machine ----------
+
+/// The lines of `s` from the first one containing `from` up to the next line
+/// that is exactly `fi`.
+fn block_from<'a>(s: &'a str, from: &str) -> Vec<&'a str> {
+    s.lines()
+        .skip_while(|l| !l.contains(from))
+        .take_while(|l| *l != "fi")
+        .collect()
+}
+
+#[test]
+fn install_script_requires_attestation_in_the_default_path() {
+    let s = std::fs::read_to_string(dist("install.sh")).unwrap();
+    // The default path downloads and needs gh; only --tarball drops it.
+    assert!(s.contains("[ \"$local_files\" -eq 1 ] || needs=\"$needs curl gh\""));
+    // The attestation step runs whenever the files were not given locally,
+    // pinned to this repo's release workflow and the version's tag.
+    let step = block_from(&s, "# ---- 2. Verify");
+    assert_eq!(step.get(1), Some(&"if [ \"$local_files\" -eq 0 ]; then"));
+    let step = step.join("\n");
+    for need in [
+        "gh attestation verify \"$work/$x\" -R \"$REPO\"",
+        "--signer-workflow \"$REPO/$WORKFLOW\"",
+        "--source-ref \"refs/tags/tentacle-v$VERSION\"",
+    ] {
+        assert!(step.contains(need), "the default path lacks {need}");
+    }
+    // Then, on both paths: the escaped one-line checksum and the versions.
+    for need in [
+        "f_re=${f//./\\\\.}",
+        "sha256sum -c --strict one.sum",
+        "[ \"$got\" = \"tentacle $VERSION\" ]",
+        "[ \"$got\" = \"tentacle-act $VERSION\" ]",
+        "check-config --config \"$ETC/tentacle.toml\"",
+    ] {
+        assert!(s.contains(need), "install.sh lacks {need}");
+    }
+    // The trusted-machine helper pins the same version and the same checks.
+    let v = std::fs::read_to_string(dist("verify-release.sh")).unwrap();
+    let pinned: Vec<&str> = v
+        .lines()
+        .filter_map(|l| l.strip_prefix("VERSION="))
+        .collect();
+    assert_eq!(pinned, vec![env!("CARGO_PKG_VERSION")]);
+    for need in [
+        "gh attestation verify",
+        "--signer-workflow \"$REPO/$WORKFLOW\"",
+        "--source-ref \"refs/tags/tentacle-v$VERSION\"",
+        "sha256sum -c --strict one.sum",
+        "scp ",
+    ] {
+        assert!(v.contains(need), "verify-release.sh lacks {need}");
+    }
+}
+
+/// Runs `bash install.sh ARGS` as the test user and returns (ok, stderr).
+fn run_install(args: &[&str]) -> (bool, String) {
+    let o = std::process::Command::new("bash")
+        .arg(dist("install.sh"))
+        .args(args)
+        .output()
+        .unwrap();
+    (
+        o.status.success(),
+        String::from_utf8_lossy(&o.stderr).into(),
+    )
+}
+
+#[test]
+fn install_script_requires_attested_elsewhere_for_tarball() {
+    let dir = tmp("attested-elsewhere");
+    let t = dir.join("tentacle-0.0.0-x86_64-unknown-linux-musl.tar.gz");
+    let sums = dir.join("SHA256SUMS");
+    std::fs::write(&t, b"synthetic").unwrap();
+    std::fs::write(&sums, b"synthetic").unwrap();
+    let (t, sums) = (t.to_str().unwrap(), sums.to_str().unwrap());
+
+    // Without the flag: refused, before anything else (even the root check).
+    let (ok, err) = run_install(&["--tarball", t, "--sums", sums]);
+    assert!(!ok);
+    assert!(
+        err.contains("refused without --attested-elsewhere"),
+        "stderr: {err}"
+    );
+    // Relative paths are refused.
+    let (ok, err) = run_install(&[
+        "--tarball",
+        "t.tar.gz",
+        "--sums",
+        "SHA256SUMS",
+        "--attested-elsewhere",
+    ]);
+    assert!(!ok);
+    assert!(err.contains("must be an absolute path"), "stderr: {err}");
+    // One without the other is refused.
+    let (ok, err) = run_install(&["--tarball", t, "--attested-elsewhere"]);
+    assert!(!ok);
+    assert!(err.contains("go together"), "stderr: {err}");
+    // The flag alone means nothing and is refused.
+    let (ok, err) = run_install(&["--attested-elsewhere"]);
+    assert!(!ok);
+    assert!(err.contains("only goes with --tarball"), "stderr: {err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
