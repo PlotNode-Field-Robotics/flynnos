@@ -16,6 +16,7 @@ pub mod journal;
 pub mod kmsg;
 pub mod mac_metrics;
 pub mod mac_power;
+pub mod mac_system;
 pub mod metrics;
 pub mod network;
 pub mod oslog;

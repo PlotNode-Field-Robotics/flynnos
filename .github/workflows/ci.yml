@@ -304,7 +304,11 @@ jobs:
               and .event.fields.sample == "metrics" and (.event.fields.load1 | type) == "string")' \
               "$d/out.jsonl" > /dev/null \
             || { echo "::error::no Mac metrics sample"; exit 1; }
-          echo "heartbeat, a parsed unified-log line and a metrics sample: ok"
+          jq -e -s 'any(.[]; .kind == "event" and .event.fields.os == "macos"
+              and .event.fields.sample == "posture" and (.event.fields.sip | type) == "string")' \
+              "$d/out.jsonl" > /dev/null \
+            || { echo "::error::no Mac posture sample (mac_system)"; exit 1; }
+          echo "heartbeat, a parsed unified-log line, a metrics sample and a posture sample: ok"
 
   # A red macOS test on main is a finding (the pull request never ran it): open
   # or update one issue labelled `nightly`. The only job here with issues: write.
