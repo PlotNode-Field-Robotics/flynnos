@@ -428,9 +428,6 @@ fn github_ref(u: &str) -> Option<String> {
         .then(|| format!("gh:{owner}/{repo}#{n}"))
 }
 
-/// The display id of an item (`FT-21`). The id carries its own prefix, so
-/// neither the schema nor the view is needed; they stay in the signature so
-/// callers do not change.
 /// A `When` value (`2026-12-08` or `2026-12-08T09:00-05:00[zone]`) as its
 /// date and, for a date-time, its instant in ms since 1970 UTC.
 fn when_key(v: &Value) -> Option<(String, Option<i64>)> {
@@ -511,6 +508,9 @@ fn date_order_warnings(fields: &FieldMap, path: &str) -> Vec<Warning> {
     out
 }
 
+/// The display id of an item (`FT-21`). The id carries its own prefix, so
+/// neither the schema nor the view is needed; they stay in the signature so
+/// callers do not change.
 pub fn fmt_id(_schema: &dyn Schema, _view: &View, id: u64) -> String {
     crate::ids::display(id)
 }
