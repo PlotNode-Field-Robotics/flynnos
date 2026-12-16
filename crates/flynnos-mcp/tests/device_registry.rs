@@ -1,0 +1,217 @@
+//! `get @health`, `@system`'s `up` and `get @devices` / `@device/<id>` built
+//! from the device list (FT-882, FT-884). Synthetic data only.
+
+use disc_store_file::MemStore;
+use flynnos_devices::health::{Board, Monitor, TargetConfig, UpConfig};
+use flynnos_devices::reach::{Carry, Raw, Reach};
+use flynnos_items::store::{CounterRng, ManualClock};
+use flynnos_mcp::{Config, Core};
+use flynnos_platform::HomeZone;
+use flynnos_tron::{Tron, TronConfig};
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+mod common;
+
+/// Devices that answer when their address is in `up`.
+#[derive(Default)]
+struct Fake {
+    up: Mutex<Vec<String>>,
+}
+
+impl Carry for Fake {
+    fn answers(&self, address: &str, _: u16) -> bool {
+        self.up.lock().unwrap().iter().any(|a| a == address)
+    }
+    fn ssh(&self, _: &[String], _: &[u8], _: Duration) -> Result<Raw, String> {
+        Err("no ssh in this test".into())
+    }
+}
+
+/// The shipped example targets, all switched off (as on a box whose
+/// flynnos.toml switches none on).
+fn seeds_board() -> Board {
+    let t: Vec<TargetConfig> = flynnos_devices::health::seed_targets();
+    let m = Monitor::new(UpConfig::default(), t, 0);
+    let b = Board::new();
+    b.publish(m.status());
+    b
+}
+
+struct Rig {
+    core: Core<MemStore>,
+    fake: Arc<Fake>,
+}
+
+fn rig(reach: bool) -> Rig {
+    let zone = HomeZone::default();
+    let tron = Tron::boot(
+        MemStore::new(),
+        flynnos_mcp::default_plugins(&zone).expect("the plugins load"),
+        TronConfig::default(),
+        Arc::new(ManualClock::new(1_796_472_000_000)),
+        Arc::new(CounterRng::default()),
+    )
+    .unwrap();
+    let fake = Arc::new(Fake::default());
+    let core = Core::new(
+        Arc::new(tron),
+        Config {
+            read_only: false,
+            human: false,
+            default_actor: None,
+            time_zone: zone,
+        },
+    )
+    .with_up(seeds_board());
+    let core = if reach {
+        core.with_reach(Some(Arc::new(Reach::with_carry(
+            std::path::Path::new("/nowhere"),
+            fake.clone(),
+        ))))
+    } else {
+        core
+    };
+    Rig { core, fake }
+}
+
+impl Rig {
+    fn ok(&self, name: &str, args: Value) -> Value {
+        let who = common::agent("desk-a");
+        let r = self.core.call(name, args.as_object().cloned(), &who);
+        let v = r.structured_content.clone().unwrap_or(Value::Null);
+        assert!(!r.is_error.unwrap_or(false), "{name}: {v}");
+        v
+    }
+    fn write(&self, op: Value, key: &str) {
+        let p = self.ok("plan", json!({"ops": [op]}));
+        self.ok(
+            "apply",
+            json!({"plan_id": p["plan_id"], "idempotency_key": key}),
+        );
+    }
+    /// A ready SSH device `name` at `address`, as `DV-n`.
+    fn device(&self, n: u32, name: &str, address: &str) {
+        self.write(
+            json!({"op": "create", "kind": "device", "fields": {"name": name,
+                "job": "synthetic", "system": "Synthetic Linux", "addresses": [address]}}),
+            &format!("k-create-{name}"),
+        );
+        self.write(
+            json!({"op": "update", "id": format!("DV-{n}"), "expected_version": "v:1",
+                "set": {"state": "ready"}, "reason": "synthetic check"}),
+            &format!("k-ready-{name}"),
+        );
+    }
+    /// The service's look at the ready devices (the daemon does it now and then).
+    fn look(&self) {
+        let list = self
+            .core
+            .tron
+            .reader()
+            .read(|v, _| flynnos_mcp::reach::ready_machines(v));
+        let now = self.core.tron.reader().now_ms();
+        self.core.reach.as_ref().unwrap().look(&list, now);
+    }
+    fn fields(&self, id: &str) -> Value {
+        self.ok("get", json!({"ids": [id]}))["items"][0]["fields"].clone()
+    }
+}
+
+#[test]
+fn health_says_what_the_device_list_says_and_no_seed_is_called_off() {
+    let r = rig(true);
+    r.device(1, "lab-a", "a.example");
+    r.device(2, "lab-b", "b.example");
+    r.device(3, "lab-c", "c.example");
+    *r.fake.up.lock().unwrap() = vec!["a.example".into()];
+    r.look();
+    // lab-c was added after the look: nobody looked at it yet
+    *r.fake.up.lock().unwrap() = vec!["a.example".into(), "c.example".into()];
+
+    let f = r.fields("@health");
+    // the shipped examples are switched off: counted, never listed as Off
+    assert_eq!(f["targets"], json!([]), "{f}");
+    assert_eq!(f["not_watched"], 7, "{f}");
+    assert!(f.get("off").is_none(), "{f}");
+    let devs = f["devices"].as_array().unwrap();
+    let state = |id: &str| {
+        devs.iter()
+            .find(|d| d["id"] == id)
+            .map(|d| d["state"].as_str().unwrap().to_owned())
+    };
+    assert_eq!(state("DV-1").as_deref(), Some("up"), "{f}");
+    assert_eq!(state("DV-2").as_deref(), Some("off"), "{f}");
+    assert_eq!(devs.len(), 2 + 1, "{f}");
+    assert_eq!(devs[0]["checked_s_ago"], 0, "{f}");
+
+    // one device by its id or name
+    let one = r.fields("@health/dv-1");
+    assert_eq!(
+        (&one["name"], &one["state"]),
+        (&json!("lab-a"), &json!("up"))
+    );
+    assert_eq!(r.fields("@health/LAB-B")["word"], "Off");
+
+    // @system's up is the same block
+    let s = r.fields("@system");
+    assert_eq!(s["up"]["devices"], f["devices"], "{s}");
+    assert_eq!(s["devices"]["listed"], 3, "{s}");
+}
+
+#[test]
+fn a_device_nobody_looked_at_is_not_checked_yet() {
+    let r = rig(true);
+    r.device(1, "lab-a", "a.example");
+    let f = r.fields("@health");
+    assert_eq!(f["devices"][0]["state"], "unknown", "{f}");
+    assert_eq!(f["devices"][0]["word"], "Not checked yet", "{f}");
+    assert!(f["devices"][0].get("checked_s_ago").is_none(), "{f}");
+}
+
+#[test]
+fn devices_lists_the_device_records_and_one_resolves_by_id_or_name() {
+    let r = rig(true);
+    r.device(1, "lab-a", "a.example");
+    r.device(2, "lab-b", "b.example");
+    *r.fake.up.lock().unwrap() = vec!["b.example".into()];
+    r.look();
+
+    let f = r.fields("@devices");
+    assert_eq!(f["count"], 2, "{f}");
+    assert_eq!(f["devices"][0]["id"], "DV-1", "{f}");
+    assert_eq!(f["devices"][0]["now"], "off", "{f}");
+    assert_eq!(f["devices"][1]["now"], "up", "{f}");
+    assert_eq!(f["devices"][1]["reach"], "ssh", "{f}");
+    // compact: no addresses or notes in the list
+    assert!(f["devices"][0].get("addresses").is_none(), "{f}");
+
+    for id in ["@device/DV-2", "@device/dv-2", "@device/LAB-B"] {
+        let one = r.fields(id);
+        assert_eq!(one["id"], "DV-2", "{id}: {one}");
+        assert_eq!(one["addresses"], json!(["b.example"]), "{id}: {one}");
+        assert!(one["next"].as_str().unwrap().contains("device"), "{one}");
+    }
+    let miss = r
+        .core
+        .call(
+            "get",
+            json!({"ids": ["@device/DV-9"]}).as_object().cloned(),
+            &common::agent("desk-a"),
+        )
+        .structured_content
+        .unwrap();
+    assert_eq!(miss["error"]["not_found"][0], "@device/DV-9", "{miss}");
+}
+
+#[test]
+fn without_reach_the_records_still_list_and_health_has_no_device_block() {
+    let r = rig(false);
+    r.device(1, "lab-a", "a.example");
+    let f = r.fields("@devices");
+    assert_eq!(f["count"], 1, "{f}");
+    assert_eq!(f["devices"][0]["now"], "unknown", "{f}");
+    let h = r.fields("@health");
+    assert!(h.get("devices").is_none(), "{h}");
+}
