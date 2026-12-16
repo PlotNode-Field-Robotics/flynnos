@@ -40,7 +40,7 @@ fn one_close_and_one_reopen_apply_inline() {
     let v = v_of(&a, &id);
     a.ok(
         "apply",
-        json!({"ops":[{"op":"reopen","id":id,"expected_version":v}],"idempotency_key":"k-ic-0003"}),
+        json!({"ops":[{"op":"reopen","id":id,"expected_version":v,"note":"back for a second pass"}],"idempotency_key":"k-ic-0003"}),
     );
     assert_eq!(
         a.ok("get", json!({"ids":[id],"view":"full"}))["items"][0]["state"],

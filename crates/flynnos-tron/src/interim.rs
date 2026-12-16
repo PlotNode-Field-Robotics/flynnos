@@ -1800,9 +1800,9 @@ where
                 }
                 continue;
             }
-            // a close or update may carry a note: a comment on its item in
+            // a close, reopen or update may carry a note: a comment on its item in
             // the same batch (FT-561)
-            if matches!(name.as_str(), "close" | "update")
+            if matches!(name.as_str(), "close" | "reopen" | "update")
                 && let Some(note) = op.as_object_mut().and_then(|o| o.remove("note"))
             {
                 match op.get("id").filter(|v| v.is_string()) {
