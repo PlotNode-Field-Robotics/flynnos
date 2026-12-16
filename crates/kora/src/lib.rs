@@ -1095,7 +1095,7 @@ impl Kora {
         self.save(&g);
     }
 
-    /// Once a day: prune raw day files, would-haves past
+    /// Once a day: prune raw day files, gzip the ones of past days, prune would-haves past
     /// [`store::WOULD_HAVE_DAYS`] and old alert times and ticket links;
     /// compact `incidents.jsonl` to the newest snapshot per id.
     fn daily(&self, g: &mut Inner, now_ms: i64) {
@@ -1103,6 +1103,17 @@ impl Kora {
             + g.lab.store.prune(now_ms, self.cfg.retention_days);
         if n > 0 {
             self.log(Level::Info, &format!("kora: pruned {n} raw day files"));
+        }
+        // Past days' raw files are gzipped once the day is over (FT-838).
+        for (ns, eng) in [(REAL, &g.real), (LAB, &g.lab)] {
+            match eng.store.gzip_past_days(now_ms) {
+                Ok(0) => {}
+                Ok(n) => self.log(
+                    Level::Info,
+                    &format!("kora: gzipped {n} raw day files ({ns})"),
+                ),
+                Err(e) => self.log(Level::Warn, &e),
+            }
         }
         for (ns, eng) in [(REAL, &g.real), (LAB, &g.lab)] {
             match eng.store.prune_would_haves(now_ms) {
