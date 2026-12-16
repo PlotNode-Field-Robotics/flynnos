@@ -7,6 +7,9 @@
 //! * [`enrol`]: a Tentacle's Ed25519 key is tied to an existing FlynnOS
 //!   device record. A new key waits; only Flynn's owner action enrols it.
 //! * [`batch`]: the signed batch (`kora-batch/1`) and its checks.
+//! * [`grants`]: watcher grants (FT-821): an enrolled key may report about
+//!   named devices that can't run a Tentacle, once Flynn accepts its
+//!   signed `kora-grant/1` request ([`Kora::grant_request`]).
 //! * [`Kora::ingest`]: signature, shape (kora-core's `check()`), enrolment,
 //!   idempotency by batch id, a per-device rate limit, then the pipeline.
 //! * [`store`]: the event store, apart from the DISC ledger: raw events kept
@@ -37,6 +40,7 @@ pub mod config;
 pub mod engine;
 pub mod enrol;
 pub mod files;
+pub mod grants;
 pub mod http;
 pub mod lab;
 pub mod model;
@@ -221,6 +225,7 @@ pub struct DayCount {
 
 struct Inner {
     enrol: Enrolments,
+    grants: grants::Grants,
     real: Engine,
     lab: Engine,
     hb: BTreeMap<String, HbState>,
@@ -294,6 +299,29 @@ pub fn forbidden() -> Reply {
     Reply::new(403, json!({"error": "forbidden"}))
 }
 
+impl Inner {
+    /// The grant a batch from `key` for `device` may use: the device's
+    /// active grant, only when it was made with this very key, and without
+    /// any subject that has since enrolled a key of its own.
+    fn effective_grant(&self, device: &str, key: &[u8; 32]) -> Option<kora_core::Grant> {
+        let rec = self.grants.active(device)?;
+        if rec.key != batch::hex(key) || !self.enrol.is_enrolled(device, key) {
+            return None;
+        }
+        let mut g = rec.grant.clone();
+        g.subjects.retain(|s| self.enrol.enrolled_key(s).is_none());
+        Some(g)
+    }
+
+    /// The watcher of a device that has no key of its own, if any.
+    fn watched_by(&self, device: &str) -> Option<&str> {
+        if self.enrol.enrolled_key(device).is_some() {
+            return None;
+        }
+        self.grants.watcher_of(device)
+    }
+}
+
 fn lock(m: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -347,6 +375,7 @@ impl Kora {
         files::ensure_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let key = orders::KoraKey::load_or_create(dir)?;
         let enrol = Enrolments::load(dir)?;
+        let grants = grants::Grants::load(dir)?;
         let window_ms = i64::from(cfg.incident_window_min).saturating_mul(60_000);
         let raw_cap = u64::from(cfg.raw_mb_per_day) << 20;
         let cross = cfg.cross_min_devices as usize;
@@ -419,6 +448,7 @@ impl Kora {
             directory,
             inner: Mutex::new(Inner {
                 enrol,
+                grants,
                 real,
                 lab,
                 hb,
@@ -514,7 +544,9 @@ impl Kora {
                 return forbidden();
             }
         };
-        if let Err(m) = b.check(now_ms) {
+        // the subjects come from the stored, accepted grant only
+        let grant = lock(&self.inner).effective_grant(&b.device, &key);
+        if let Err(m) = b.check_with(now_ms, grant.as_ref()) {
             if lock(&self.inner).enrol.is_enrolled(&b.device, &key) {
                 return Reply::new(400, json!({"error": "bad_batch", "message": m}));
             }
@@ -573,6 +605,43 @@ impl Kora {
         }
         w.batches = w.batches.saturating_add(1);
         w.events = w.events.saturating_add(n_events);
+        // each watched device has its own cap, so a buggy watcher can't
+        // flood one subject (the batch is still counted to the watcher)
+        let mut per_subject: BTreeMap<&str, u32> = BTreeMap::new();
+        for e in b.events.iter().filter(|e| e.device != b.device) {
+            let n = per_subject.entry(e.device.as_str()).or_default();
+            *n = n.saturating_add(1);
+        }
+        let over = per_subject.iter().any(|(d, n)| {
+            g.rate
+                .get(*d)
+                .filter(|w| w.minute == minute)
+                .map_or(0, |w| w.events)
+                .saturating_add(*n)
+                > grants::SUBJECT_EVENTS_PER_MIN
+        });
+        if over {
+            // undo the watcher's count: nothing of this batch is taken
+            if let Some(w) = g.rate.get_mut(&b.device) {
+                w.batches = w.batches.saturating_sub(1);
+                w.events = w.events.saturating_sub(n_events);
+            }
+            let wait = 60 - (now_ms.rem_euclid(60_000) / 1000);
+            return Reply::new(
+                429,
+                json!({"error": "rate_limited", "retry_after_s": wait.max(1)}),
+            );
+        }
+        for (d, n) in per_subject {
+            let w = g.rate.entry(d.to_string()).or_default();
+            if w.minute != minute {
+                *w = RateWin {
+                    minute,
+                    ..RateWin::default()
+                };
+            }
+            w.events = w.events.saturating_add(n);
+        }
 
         // store the raw lines first: the event store is the record
         let mut raw = Vec::with_capacity(b.events.len() + b.heartbeats.len());
@@ -588,6 +657,7 @@ impl Kora {
                 batch: b.batch_id.clone(),
                 at_ms: now_ms,
                 e: e.clone(),
+                via: (e.device != b.device).then(|| b.device.clone()),
             });
         }
         let raw_dropped = match g.real.store.append_raw(now_ms, &raw) {
@@ -609,12 +679,13 @@ impl Kora {
         g.seen_batches.insert(seen_key);
 
         let day = now_ms.div_euclid(store::DAY_MS);
-        let t = g.events_today.entry(b.device.clone()).or_insert((day, 0));
-        if t.0 != day {
-            *t = (day, 0);
+        for e in &b.events {
+            let t = g.events_today.entry(e.device.clone()).or_insert((day, 0));
+            if t.0 != day {
+                *t = (day, 0);
+            }
+            t.1 = t.1.saturating_add(e.count);
         }
-        t.1 =
-            t.1.saturating_add(b.events.iter().fold(0u64, |a, e| a.saturating_add(e.count)));
 
         for h in &b.heartbeats {
             let failing = h
@@ -1105,6 +1176,8 @@ impl Kora {
             .ok_or_else(|| format!("{device} is not a ready device record"))?;
         let mut g = lock(&self.inner);
         let fp = g.enrol.accept(&d.id, prefix, now_ms)?;
+        // a grant is bound to the key it was made with: a new key ends it
+        let ended = g.grants.end_for_watcher(&d.id, now_ms);
         // a fresh heartbeat window from the accept
         g.hb.remove(&d.id);
         self.save(&g);
@@ -1113,6 +1186,12 @@ impl Kora {
             Level::Info,
             &format!("kora: Tentacle key {fp} enrolled for {device}"),
         );
+        if ended > 0 {
+            self.log(
+                Level::Info,
+                &format!("kora: {ended} watcher grant(s) of {device} ended with its old key"),
+            );
+        }
         Ok(fp)
     }
 
@@ -1130,6 +1209,7 @@ impl Kora {
     pub fn revoke(&self, device: &str, now_ms: i64) -> Result<String, String> {
         let mut g = lock(&self.inner);
         let fp = g.enrol.revoke(device, now_ms)?;
+        g.grants.end_for_watcher(device, now_ms);
         g.hb.remove(device);
         self.save(&g);
         drop(g);
@@ -1138,6 +1218,155 @@ impl Kora {
             &format!("kora: Tentacle key {fp} for {device} revoked"),
         );
         Ok(fp)
+    }
+
+    /// One signed grant request from a watcher (`POST /kora/v1/grant`,
+    /// FT-821). The same doors as [`Kora::ingest`]: no valid signature over
+    /// [`kora_core::grant::GRANT_DOMAIN`] is a bare 404; a key that is not
+    /// the enrolled key of the grant's watcher gets the one generic 403
+    /// (and, unlike a batch, never becomes a waiting key). Only an enrolled
+    /// watcher hears 400 for a bad shape or a subject Kora won't take: not a
+    /// ready device record, a device with its own enrolled key, or one in
+    /// another watcher's active grant. A good request waits for Flynn
+    /// (202); asking again for the active grant is a 200.
+    pub fn grant_request(&self, key_hex: &str, sig_hex: &str, body: &[u8], now_ms: i64) -> Reply {
+        use kora_core::grant::{Grant, MAX_GRANT_BODY};
+        if body.len() > MAX_GRANT_BODY {
+            return Reply::new(413, json!({"error": "too_large"}));
+        }
+        let (Some(key), Some(sig)) = (batch::parse_key(key_hex), batch::unhex(sig_hex.trim()))
+        else {
+            return Reply::new(404, Value::Null);
+        };
+        if sig.len() != 64 || !grants::verify(&key, body, &sig) {
+            return Reply::new(404, Value::Null);
+        }
+        let bad = |m: String| Reply::new(400, json!({"error": "bad_grant", "message": m}));
+        let req: Grant = match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(_) => {
+                if lock(&self.inner).enrol.key_enrolled_anywhere(&key) {
+                    return bad("the body is not a kora-grant/1 document".into());
+                }
+                return forbidden();
+            }
+        };
+        let enrolled = |g: &Inner| {
+            batch::valid_device(&req.watcher) && g.enrol.is_enrolled(&req.watcher, &key)
+        };
+        if let Err(m) = req.check(now_ms) {
+            if enrolled(&lock(&self.inner)) {
+                return bad(m);
+            }
+            return forbidden();
+        }
+        if !self.directory.device(&req.watcher).is_some_and(|d| d.ready) {
+            return forbidden();
+        }
+        let mut g = lock(&self.inner);
+        if !enrolled(&g) {
+            return forbidden();
+        }
+        if let Err(m) = self.subjects_ok(&g, &req) {
+            return bad(m);
+        }
+        match g.grants.request(&req, &key, now_ms) {
+            Ok(grants::Requested::Active(fp)) => {
+                Reply::new(200, json!({"state": "active", "fingerprint": fp}))
+            }
+            Ok(grants::Requested::StillWaiting(fp)) => {
+                Reply::new(202, json!({"state": "waiting", "fingerprint": fp}))
+            }
+            Ok(grants::Requested::New(fp)) => {
+                drop(g);
+                self.log(
+                    Level::Info,
+                    &format!(
+                        "kora: a watcher grant from {} for {} device(s) is waiting for Flynn (fingerprint {fp})",
+                        req.watcher,
+                        req.subjects.len()
+                    ),
+                );
+                Reply::new(202, json!({"state": "waiting", "fingerprint": fp}))
+            }
+            Err(e) => {
+                drop(g);
+                self.log(Level::Warn, &format!("kora: grant not recorded: {e}"));
+                Reply::new(503, json!({"error": "store_unavailable"}))
+            }
+        }
+    }
+
+    /// Every subject of `req` is a ready device record with no enrolled key
+    /// of its own and in no other watcher's active grant.
+    fn subjects_ok(&self, g: &Inner, req: &kora_core::Grant) -> Result<(), String> {
+        for (i, s) in req.subjects.iter().enumerate() {
+            if !self.directory.device(s).is_some_and(|d| d.ready) {
+                return Err(format!("subject {i} is not a ready device record"));
+            }
+            if g.enrol.enrolled_key(s).is_some() {
+                return Err(format!(
+                    "subject {i} reports for itself (it has an enrolled key)"
+                ));
+            }
+            if g.grants.watcher_of(s).is_some_and(|w| w != req.watcher) {
+                return Err(format!("subject {i} is already watched by another device"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Flynn accepts a waiting watcher grant (owner action). The subjects
+    /// are checked again, and the grant's key must still be the watcher's
+    /// enrolled key. Returns the fingerprint.
+    pub fn grant_accept(&self, watcher: &str, prefix: &str, now_ms: i64) -> Result<String, String> {
+        if !self.directory.device(watcher).is_some_and(|d| d.ready) {
+            return Err(format!("{watcher} is not a ready device record"));
+        }
+        let mut g = lock(&self.inner);
+        let rec = g.grants.waiting(watcher, prefix)?.clone();
+        let key = batch::parse_key(&rec.key).ok_or("the grant's key is damaged")?;
+        if !g.enrol.is_enrolled(watcher, &key) {
+            return Err(format!(
+                "the grant was made by a key that is no longer {watcher}'s enrolled key"
+            ));
+        }
+        self.subjects_ok(&g, &rec.grant)?;
+        let fp = g.grants.accept(watcher, &rec.fingerprint, now_ms)?;
+        drop(g);
+        self.log(
+            Level::Info,
+            &format!(
+                "kora: watcher grant {fp} accepted: {watcher} may report about {}",
+                rec.grant.subjects.join(", ")
+            ),
+        );
+        Ok(fp)
+    }
+
+    /// Flynn turns a waiting watcher grant away.
+    pub fn grant_refuse(&self, watcher: &str, prefix: &str, now_ms: i64) -> Result<String, String> {
+        let fp = lock(&self.inner).grants.refuse(watcher, prefix, now_ms)?;
+        self.log(
+            Level::Info,
+            &format!("kora: watcher grant {fp} for {watcher} refused"),
+        );
+        Ok(fp)
+    }
+
+    /// Flynn ends a watcher's active grant.
+    pub fn grant_revoke(&self, watcher: &str, now_ms: i64) -> Result<String, String> {
+        let fp = lock(&self.inner).grants.revoke(watcher, now_ms)?;
+        self.log(
+            Level::Info,
+            &format!("kora: watcher grant {fp} for {watcher} revoked"),
+        );
+        Ok(fp)
+    }
+
+    /// Every watcher grant, any state.
+    pub fn grants(&self) -> Vec<grants::GrantRecord> {
+        lock(&self.inner).grants.all().to_vec()
     }
 
     /// The enrolment list (owner `kora-keys`).

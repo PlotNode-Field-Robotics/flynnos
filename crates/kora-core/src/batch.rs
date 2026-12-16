@@ -16,11 +16,12 @@
 //! library and live in the Tentacle and in Kora; this module holds the type,
 //! the caps and the shape check, which are pure logic. Every item must name
 //! the batch's device (or, for a watcher's events only, a subject of its
-//! active grant, [`Batch::check_with`]); anything wrong refuses the whole
-//! batch.
+//! accepted grant, through a source the grant allows,
+//! [`Batch::check_with`]); anything wrong refuses the whole batch.
 
 use serde::{Deserialize, Serialize};
 
+use crate::grant::Grant;
 use crate::wire::{Event, Heartbeat, WouldHave};
 
 /// Schema version of [`Batch`].
@@ -76,11 +77,14 @@ pub fn valid_batch_id(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-/// Is this a FlynnOS device id (`DV-13`)?
+/// Is this a FlynnOS device id (`DV-13`)? Only the canonical spelling:
+/// digits with no leading zero, so `DV-007` and `DV-7` can never be two
+/// names for one device (a watched device sits in one grant only).
 pub fn valid_device(s: &str) -> bool {
     s.len() > 3
         && s.len() <= 16
         && s.starts_with("DV-")
+        && !s[3..].starts_with('0')
         && s[3..].bytes().all(|b| b.is_ascii_digit())
 }
 
@@ -90,16 +94,19 @@ impl Batch {
     /// the batch's device, and `sent_ms` near `now_ms`. The message never
     /// echoes item content.
     pub fn check(&self, now_ms: i64) -> Result<(), String> {
-        self.check_with::<&str>(now_ms, &[])
+        self.check_with(now_ms, None)
     }
 
-    /// [`Batch::check`] for a watcher (FT-821 W2): an event may also be
-    /// about one of `subjects`, the subjects of the watcher's active grant
-    /// ([`crate::grant`]). Heartbeats and would-haves must still be about
-    /// the batch's own device: a watched device has no heartbeat and no act
-    /// path. An item about anything else refuses the whole batch with the
-    /// same message as before.
-    pub fn check_with<S: AsRef<str>>(&self, now_ms: i64, subjects: &[S]) -> Result<(), String> {
+    /// [`Batch::check`] for a watcher (FT-821): an event may also be about
+    /// a subject of `grant`, when its source is one the grant's scopes
+    /// allow ([`Grant::allows`]) and the grant's watcher is the batch's
+    /// device. `grant` must be the watcher's **stored, accepted** grant as
+    /// Kora holds it, never anything from the posted body. Heartbeats and
+    /// would-haves must still be about the batch's own device: a watched
+    /// device has no heartbeat and no act path. Anything else refuses the
+    /// whole batch.
+    pub fn check_with(&self, now_ms: i64, grant: Option<&Grant>) -> Result<(), String> {
+        let grant = grant.filter(|g| g.watcher == self.device);
         if self.v != BATCH_V {
             return Err(format!("unknown batch version {}", self.v));
         }
@@ -121,8 +128,15 @@ impl Batch {
         for (i, e) in self.events.iter().enumerate() {
             e.check()
                 .map_err(|err| format!("event {i}: {}", err.message))?;
-            if e.device != self.device && !subjects.iter().any(|s| s.as_ref() == e.device) {
-                return Err(format!("event {i} is about another device"));
+            if e.device != self.device {
+                let Some(g) = grant.filter(|g| g.covers(&e.device)) else {
+                    return Err(format!("event {i} is about another device"));
+                };
+                if !g.allows(e.source) {
+                    return Err(format!(
+                        "event {i} has a source its watcher grant does not allow"
+                    ));
+                }
             }
         }
         for (i, h) in self.heartbeats.iter().enumerate() {

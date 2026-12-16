@@ -1,7 +1,8 @@
-//! The ingest listener: one path, signed posts only.
+//! The ingest listener: two paths, signed posts only.
 //!
-//! Tentacles post to [`INGEST_PATH`] on the Portal host over HTTPS; Caddy
-//! proxies that one path to `[kora] listen`, a loopback address (the same
+//! Tentacles post batches to [`INGEST_PATH`] (and a watcher its grant
+//! request to [`GRANT_PATH`]) on the Portal host over HTTPS; Caddy
+//! proxies those paths to `[kora] listen`, a loopback address (the same
 //! shape as PERISCOPE's webhook). The Ed25519 signature is the sign-in
 //! (RL-57): a post without a valid one, any other path or method, or a
 //! malformed request gets a bare `404`. Requests are small and few, so this
@@ -16,8 +17,10 @@ use std::time::{Duration, Instant};
 
 use crate::{Kora, Reply};
 
-/// The one path taken.
+/// The batch path.
 pub const INGEST_PATH: &str = "/kora/v1/ingest";
+/// The watcher grant request path (FT-821).
+pub const GRANT_PATH: &str = kora_core::grant::GRANT_PATH;
 /// The largest request line plus headers.
 pub const MAX_HEAD: usize = 16 * 1024;
 /// The most header lines.
@@ -118,24 +121,26 @@ pub fn read_request(s: &mut impl Read, max_body: usize) -> Option<Request> {
 
 /// The answer to one request.
 pub fn route(kora: &Kora, req: &Request, now_ms: i64) -> Reply {
-    if req.method != "POST" || req.target != INGEST_PATH {
-        return Reply {
-            status: 404,
-            body: serde_json::Value::Null,
-        };
+    let not_found = || Reply {
+        status: 404,
+        body: serde_json::Value::Null,
+    };
+    if req.method != "POST" || (req.target != INGEST_PATH && req.target != GRANT_PATH) {
+        return not_found();
     }
     let (Some(key), Some(sig)) = (req.one("kora-key"), req.one("kora-signature")) else {
-        return Reply {
-            status: 404,
-            body: serde_json::Value::Null,
-        };
+        return not_found();
     };
+    if req.target == GRANT_PATH {
+        return kora.grant_request(key, sig, &req.body, now_ms);
+    }
     kora.ingest(key, sig, &req.body, now_ms)
 }
 
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        202 => "Accepted",
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
