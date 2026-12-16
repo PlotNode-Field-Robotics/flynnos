@@ -1,4 +1,4 @@
-//! Stage 3 WP-A acceptance: the closed list of fourteen record types, flat
+//! Stage 3 WP-A acceptance: the closed list of fifteen record types, flat
 //! payloads, closed lists, decision numbers that survive, and the removed
 //! ticket kind. Every value is synthetic.
 
@@ -40,9 +40,9 @@ fn boot() -> Tron<MemStore> {
 }
 
 /// T1: every registered kind belongs to a type and the list of types is the
-/// fourteen, all of them present.
+/// fifteen, all of them present.
 #[test]
-fn every_kind_is_in_one_of_the_fourteen_types() {
+fn every_kind_is_in_one_of_the_fifteen_types() {
     let p = plugins();
     let schema = p.schema().clone();
     check_registry(&*schema).unwrap();
@@ -52,8 +52,8 @@ fn every_kind_is_in_one_of_the_fourteen_types() {
         .map(|k| type_of(&k.name).expect(&k.name))
         .collect();
     let all: BTreeSet<&str> = RECORD_TYPES.into_iter().collect();
-    assert_eq!(RECORD_TYPES.len(), 14);
-    assert_eq!(all.len(), 14);
+    assert_eq!(RECORD_TYPES.len(), 15);
+    assert_eq!(all.len(), 15);
     assert_eq!(seen, all);
     // the removed ticket kind is gone, and a made-up kind is in no type
     assert!(
