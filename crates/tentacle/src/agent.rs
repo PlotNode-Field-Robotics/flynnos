@@ -481,7 +481,7 @@ pub fn run(opts: Options) -> Result<(), String> {
                     None
                 }
             };
-            let (key, created) = DeviceKey::load_or_create(&state_dir)?;
+            let (key, created) = DeviceKey::for_config(&state_dir, cfg.key_file.as_deref())?;
             if created {
                 log(&format!(
                     "made a new device key; public key for enrolment: {}",

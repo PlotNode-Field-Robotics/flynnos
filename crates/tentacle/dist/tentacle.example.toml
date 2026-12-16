@@ -27,6 +27,13 @@ roles = ["media_server"]
 state_dir = "/var/lib/tentacle"
 log_dir = "/var/log/tentacle"
 
+# The device key. Unset (the usual case), it is <state_dir>/device.key and
+# is made on first use. A device whose root is read-only (the PiKVM) writes
+# it once at install with `tentacle keygen --out PATH` and names it here;
+# the Tentacle then only reads it, never makes one, and refuses to start if
+# the file is missing, not owned by its user or root, or not 0600 or 0400.
+# key_file = "/etc/tentacle/device.key"
+
 [kora]
 url = "https://kora.example.test:8443"
 # Kora's ed25519 public key, 64 hex characters (for signed orders).

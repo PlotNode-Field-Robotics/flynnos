@@ -978,3 +978,198 @@ fn out_mode_binary_ends_cleanly_on_sigterm() {
     assert!(text.contains("tentacle started"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------- FT-825: key_file and `tentacle keygen` ----------
+
+fn names_in(dir: &std::path::Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn key_file_set_and_missing_is_refused_and_never_made() {
+    let dir = tmp("keyfile-missing");
+    let state = dir.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let key = dir.join("device.key");
+    let e = DeviceKey::for_config(&state, Some(&key)).unwrap_err();
+    assert!(e.contains("missing"), "{e}");
+    assert!(e.contains("tentacle keygen --out"), "{e}");
+    assert!(!key.exists(), "no key was made at key_file");
+    assert!(names_in(&state).is_empty(), "no key was made in state_dir");
+    let e = DeviceKey::load_file(&key).unwrap_err();
+    assert!(e.contains("never makes a key"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn keygen_writes_a_private_key_once_and_never_overwrites() {
+    let dir = tmp("keygen");
+    let key = dir.join("device.key");
+    let a = DeviceKey::create_new(&key).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let m = std::fs::metadata(&key).unwrap().permissions().mode();
+        assert_eq!(m & 0o7777, 0o600);
+    }
+    let before = std::fs::read(&key).unwrap();
+    let e = DeviceKey::create_new(&key).unwrap_err();
+    assert!(e.contains("already exists"), "{e}");
+    assert_eq!(std::fs::read(&key).unwrap(), before, "the key is unchanged");
+    assert_eq!(
+        names_in(&dir),
+        vec!["device.key".to_string()],
+        "no temp file"
+    );
+    // key_file reads the same key back.
+    let b = DeviceKey::load_file(&key).unwrap();
+    assert_eq!(a.public_hex(), b.public_hex());
+    let state = dir.join("state");
+    let (c, made) = DeviceKey::for_config(&state, Some(&key)).unwrap();
+    assert!(!made);
+    assert_eq!(c.public_hex(), a.public_hex());
+    assert!(!state.exists(), "key_file never touches state_dir");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn key_file_with_unsafe_mode_or_a_link_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tmp("keyfile-mode");
+    let key = dir.join("device.key");
+    let k = DeviceKey::create_new(&key).unwrap();
+    for (mode, ok) in [
+        (0o600, true),
+        (0o400, true),
+        (0o640, false),
+        (0o644, false),
+        (0o604, false),
+        (0o700, false),
+        (0o4600, false),
+    ] {
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(mode)).unwrap();
+        let r = DeviceKey::load_file(&key);
+        assert_eq!(r.is_ok(), ok, "mode {mode:o}: {r:?}");
+        if !ok {
+            let e = r.unwrap_err();
+            assert!(e.contains("0600 or 0400"), "mode {mode:o}: {e}");
+        }
+    }
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    // A link to a good key is still refused.
+    let link = dir.join("link.key");
+    std::os::unix::fs::symlink(&key, &link).unwrap();
+    let e = DeviceKey::load_file(&link).unwrap_err();
+    assert!(e.contains("symbolic link"), "{e}");
+    // A directory is not a key.
+    let e = DeviceKey::load_file(&dir).unwrap_err();
+    assert!(e.contains("not a regular file"), "{e}");
+    // Junk in a private file is not a key.
+    let junk = dir.join("junk.key");
+    std::fs::write(&junk, b"not a key").unwrap();
+    std::fs::set_permissions(&junk, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let e = DeviceKey::load_file(&junk).unwrap_err();
+    assert!(e.contains("not a valid key"), "{e}");
+    assert_eq!(
+        DeviceKey::load_file(&key).unwrap().public_hex(),
+        k.public_hex()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A read-only state_dir (the PiKVM's root) never gets a write attempt
+/// for the key when key_file is set.
+#[cfg(unix)]
+#[test]
+fn key_file_never_writes_to_a_read_only_state_dir() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tmp("keyfile-ro");
+    let key = dir.join("device.key");
+    DeviceKey::create_new(&key).unwrap();
+    let state = dir.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let r = DeviceKey::for_config(&state, Some(&key));
+    let missing = DeviceKey::for_config(&state, Some(&dir.join("gone.key")));
+    let names = names_in(&state);
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(r.is_ok(), "{r:?}");
+    assert!(missing.is_err());
+    assert!(names.is_empty(), "nothing written to state_dir: {names:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn key_file_config_parses_and_must_be_absolute() {
+    let base = "device = \"DV-0\"\n";
+    let c = Config::parse(&format!("{base}key_file = \"/etc/tentacle/device.key\"\n")).unwrap();
+    assert_eq!(
+        c.key_file.as_deref(),
+        Some(std::path::Path::new("/etc/tentacle/device.key"))
+    );
+    assert_eq!(Config::parse(base).unwrap().key_file, None);
+    assert_eq!(Config::defaults("DV-0").key_file, None);
+    let e = Config::parse(&format!("{base}key_file = \"device.key\"\n")).unwrap_err();
+    assert!(e.contains("key_file"), "{e}");
+}
+
+#[test]
+fn keygen_binary_prints_the_key_and_refuses_to_overwrite() {
+    let dir = tmp("keygen-bin");
+    let key = dir.join("device.key");
+    let run = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_tentacle"))
+            .args(["keygen", "--out"])
+            .arg(&key)
+            .output()
+            .unwrap()
+    };
+    let first = run();
+    assert!(first.status.success(), "{first:?}");
+    let text = String::from_utf8(first.stdout).unwrap();
+    let k = DeviceKey::load_file(&key).unwrap();
+    let mut lines = text.lines();
+    assert_eq!(lines.next(), Some(k.public_hex().as_str()));
+    let fp = format!("fingerprint {}", k.fingerprint());
+    assert_eq!(lines.next(), Some(fp.as_str()));
+    assert_eq!(k.fingerprint().len(), 16);
+    let before = std::fs::read(&key).unwrap();
+    let second = run();
+    assert_eq!(second.status.code(), Some(1), "{second:?}");
+    assert!(String::from_utf8_lossy(&second.stderr).contains("already exists"));
+    assert_eq!(std::fs::read(&key).unwrap(), before);
+    // pubkey with key_file set and missing: refused, and nothing is made.
+    let cfg = dir.join("tentacle.toml");
+    let absent = dir.join("absent.key");
+    let state = dir.join("state");
+    std::fs::write(
+        &cfg,
+        format!(
+            "device = \"DV-0\"\nstate_dir = \"{}\"\nkey_file = \"{}\"\n",
+            state.display(),
+            absent.display()
+        ),
+    )
+    .unwrap();
+    let pk = std::process::Command::new(env!("CARGO_BIN_EXE_tentacle"))
+        .args(["pubkey", "--config"])
+        .arg(&cfg)
+        .output()
+        .unwrap();
+    assert_eq!(pk.status.code(), Some(1), "{pk:?}");
+    assert!(String::from_utf8_lossy(&pk.stderr).contains("missing"));
+    assert!(!absent.exists() && !state.exists());
+    // keygen without --out is a usage error.
+    let none = std::process::Command::new(env!("CARGO_BIN_EXE_tentacle"))
+        .arg("keygen")
+        .output()
+        .unwrap();
+    assert_eq!(none.status.code(), Some(2));
+    let _ = std::fs::remove_dir_all(&dir);
+}
