@@ -2,7 +2,9 @@
 //!
 //! It answers like the real Supervisor does for an app with
 //! `hassio_role: default`: a `GET` of an `info` endpoint with the app's
-//! token gets `{"result":"ok","data":{...}}`, any other path or method gets
+//! token gets `{"result":"ok","data":{...}}`, and so does the app's own
+//! options (`/addons/self/options/config`, which every role may read and
+//! which `bashio::config` in run.sh fetches); any other path or method gets
 //! 403, and a missing or wrong token gets 401. The replies are synthetic
 //! (invented versions and slugs) and chosen so every kind of Supervisor
 //! event the Tentacle knows shows up once: Core and OS updates, an app in
@@ -30,10 +32,16 @@ pub const ALLOWLIST: [&str; 7] = [
     "/backups/info",
 ];
 
-/// What the Supervisor lets the `default` role read: the `info`
-/// endpoints, `GET` only.
+/// The app's own options, which run.sh reads through `bashio::config`.
+pub const OPTIONS_PATH: &str = "/addons/self/options/config";
+
+/// What the Supervisor lets the `default` role read, `GET` only: the
+/// `info` endpoints, and the app's own options (on the Supervisor's list
+/// for every role).
 pub fn default_role_allows(method: &str, path: &str) -> bool {
-    method == "GET" && (path == "/info" || path.ends_with("/info")) && !path.contains("..")
+    method == "GET"
+        && !path.contains("..")
+        && (path == "/info" || path.ends_with("/info") || path == OPTIONS_PATH)
 }
 
 fn ok(data: &str) -> String {
@@ -102,13 +110,16 @@ pub fn auth(header: Option<&str>, token: &str) -> Auth {
 }
 
 /// `(status, body)` for one request, as the Supervisor answers the
-/// `default` role.
-pub fn respond(method: &str, path: &str, a: Auth) -> (u16, String) {
+/// `default` role. `options` is the app's options JSON.
+pub fn respond(method: &str, path: &str, a: Auth, options: &str) -> (u16, String) {
     if a != Auth::Ok {
         return (401, r#"{"result":"error","message":"Unauthorized"}"#.into());
     }
     if !default_role_allows(method, path) {
         return (403, r#"{"result":"error","message":"Forbidden"}"#.into());
+    }
+    if path == OPTIONS_PATH {
+        return (200, ok(options));
     }
     match reply(path) {
         Some(b) => (200, b),
@@ -122,7 +133,7 @@ fn now_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
-fn handle(mut s: TcpStream, token: &str, log: &Mutex<std::fs::File>) {
+fn handle(mut s: TcpStream, token: &str, options: &str, log: &Mutex<std::fs::File>) {
     let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
     let Some(req) = kora::http::read_request(&mut s, 0) else {
         if let Ok(mut f) = log.lock() {
@@ -135,7 +146,15 @@ fn handle(mut s: TcpStream, token: &str, log: &Mutex<std::fs::File>) {
         return;
     };
     let a = auth(req.one("authorization"), token);
-    let (code, body) = respond(&req.method, &req.target, a);
+    let (code, body) = respond(&req.method, &req.target, a, options);
+    // Who asked: the Tentacle says `tentacle/<version>`; run.sh's bashio
+    // uses curl.
+    let agent: String = req
+        .one("user-agent")
+        .unwrap_or("")
+        .chars()
+        .take(64)
+        .collect();
     if let Ok(mut f) = log.lock() {
         let _ = writeln!(
             f,
@@ -146,6 +165,7 @@ fn handle(mut s: TcpStream, token: &str, log: &Mutex<std::fs::File>) {
                 "path": req.target,
                 "status": code,
                 "auth": a.as_str(),
+                "agent": agent,
             })
         );
     }
@@ -163,8 +183,18 @@ fn handle(mut s: TcpStream, token: &str, log: &Mutex<std::fs::File>) {
     );
 }
 
-/// Serve forever on `listener`; `token` is the app's token.
-pub fn serve(listener: TcpListener, token: String, log_path: &str) -> Result<(), String> {
+/// Serve forever on `listener`; `token` is the app's token, `options` the
+/// app's options JSON.
+pub fn serve(
+    listener: TcpListener,
+    token: String,
+    options: String,
+    log_path: &str,
+) -> Result<(), String> {
+    serde_json::from_str::<serde_json::Value>(&options)
+        .ok()
+        .filter(serde_json::Value::is_object)
+        .ok_or("the options are not a JSON object")?;
     let log = Arc::new(Mutex::new(
         std::fs::OpenOptions::new()
             .create(true)
@@ -173,8 +203,8 @@ pub fn serve(listener: TcpListener, token: String, log_path: &str) -> Result<(),
             .map_err(|e| format!("{log_path}: {e}"))?,
     ));
     for conn in listener.incoming().flatten() {
-        let (token, log) = (token.clone(), Arc::clone(&log));
-        std::thread::spawn(move || handle(conn, &token, &log));
+        let (token, options, log) = (token.clone(), options.clone(), Arc::clone(&log));
+        std::thread::spawn(move || handle(conn, &token, &options, &log));
     }
     Ok(())
 }
@@ -187,14 +217,22 @@ mod tests {
     fn the_default_role_reads_info_only() {
         for p in ALLOWLIST {
             assert!(default_role_allows("GET", p), "{p}");
-            assert_eq!(respond("GET", p, Auth::Ok).0, 200, "{p}");
+            assert_eq!(respond("GET", p, Auth::Ok, "{}").0, 200, "{p}");
         }
-        assert_eq!(respond("POST", "/core/info", Auth::Ok).0, 403);
-        assert_eq!(respond("GET", "/core/logs", Auth::Ok).0, 403);
-        assert_eq!(respond("POST", "/addons/x/stop", Auth::Ok).0, 403);
-        assert_eq!(respond("GET", "/core/info", Auth::Missing).0, 401);
-        assert_eq!(respond("GET", "/core/info", Auth::Wrong).0, 401);
-        assert_eq!(respond("GET", "/network/info", Auth::Ok).0, 404);
+        assert_eq!(respond("POST", "/core/info", Auth::Ok, "{}").0, 403);
+        assert_eq!(respond("GET", "/core/logs", Auth::Ok, "{}").0, 403);
+        assert_eq!(respond("POST", "/addons/x/stop", Auth::Ok, "{}").0, 403);
+        assert_eq!(respond("GET", "/core/info", Auth::Missing, "{}").0, 401);
+        assert_eq!(respond("GET", "/core/info", Auth::Wrong, "{}").0, 401);
+        assert_eq!(respond("GET", "/network/info", Auth::Ok, "{}").0, 404);
+        let (st, body) = respond("GET", OPTIONS_PATH, Auth::Ok, r#"{"device_id":"DV-1"}"#);
+        assert_eq!(st, 200);
+        assert!(body.contains(r#""data":{"device_id":"DV-1"}"#));
+        assert_eq!(respond("POST", OPTIONS_PATH, Auth::Ok, "{}").0, 403);
+        assert_eq!(
+            respond("GET", "/addons/self/options", Auth::Ok, "{}").0,
+            403
+        );
     }
 
     #[test]

@@ -56,8 +56,10 @@ the Docker bridge. Around it:
 
 - **A fake Supervisor** (`fake-supervisor`, `src/supervisor.rs`) answers like
   the real one does for `hassio_role: default`: `GET` of an `info` endpoint with
-  the right token gets synthetic data, any other path or method 403, a wrong
-  token 401. Every request is logged, the token never is.
+  the right token gets synthetic data, and so does the app's own options
+  (`/addons/self/options/config`, open to every role, which run.sh reads with
+  `bashio::config`); any other path or method gets 403, a wrong token 401.
+  Every request is logged with its user agent, the token never is.
 - **The real Kora ingest** (`fake-kora`, `src/kora_tls.rs`): `kora::Kora` with
   its signature check, `Batch::check` and enrolment, behind TLS with a per-run
   test CA (given to the app as `kora_ca_cert`), as Caddy fronts it on ARCADE.
@@ -69,8 +71,8 @@ the Docker bridge. Around it:
 `tb tentacle` then asserts: run.sh logs the key fingerprint and that key is the
 only one Kora enrolled; every request to Kora is a TLS POST to the ingest path
 and the real ingest took the batches; the Supervisor collector read all seven
-allowlisted endpoints, `GET` only, with the token, nothing outside them and no
-401 or 403; every expected Supervisor event and journal line reached Kora; a
+allowlisted endpoints, `GET` only, with the token, nothing outside them (run.sh
+only its options) and no 401 or 403; every expected Supervisor event and journal line reached Kora; a
 heartbeat shows the journal and Supervisor collectors ok. `tb canary` then
 scans the container logs, the app's `/data` (spool, state, log), Kora's store
 and the fakes' logs: the random token must be in none of them. A second run

@@ -314,16 +314,15 @@ jobs:
           openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout kora.key -out kora.csr -subj "/CN=$KORA_HOST"
           openssl x509 -req -in kora.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out kora.pem -days 2 -extfile leaf.ext
 
-      - name: Fake Supervisor (default role) and Kora (real ingest behind TLS) on the Docker bridge
+      - name: Kora (the real ingest behind TLS) on the Docker bridge
         run: |
           set -euo pipefail
           cd "$TB_DIR"
-          setsid nohup "$BIN/fake-supervisor" --listen "$TB_GW:80" --log "$TB_DIR/fake-supervisor.jsonl" > logs/fake-supervisor.out 2>&1 &
           setsid nohup "$BIN/fake-kora" --listen "$TB_GW:8443" --cert pki/kora.pem --key pki/kora.key --dir "$TB_DIR/kora" \
             --device "$TB_DEVICE" --log "$TB_DIR/fake-kora.jsonl" --pub-out "$TB_DIR/kora.pub" > logs/fake-kora.out 2>&1 &
-          for _ in $(seq 1 30); do grep -q ready logs/fake-supervisor.out && grep -q ready logs/fake-kora.out && break; sleep 1; done
-          cat logs/fake-supervisor.out logs/fake-kora.out
-          grep -q ready logs/fake-supervisor.out && grep -q ready logs/fake-kora.out
+          for _ in $(seq 1 30); do grep -q ready logs/fake-kora.out && break; sleep 1; done
+          cat logs/fake-kora.out
+          grep -q ready logs/fake-kora.out
 
       - name: Journal from before the start, and the app options (as the Supervisor writes them)
         run: |
@@ -341,9 +340,15 @@ jobs:
           # Not -e (GitHub's default shell sets it): the run is meant to fail.
           set +e -uo pipefail
           cd "$TB_DIR"
-          timeout 120 docker run --name tentacle-badca -e SUPERVISOR_TOKEN="$TB_SUPERVISOR_TOKEN" \
-            -v "$TB_DIR/data-badca:/data" tentacle-app:testbench > /dev/null 2>&1
+          # A Supervisor holding the bad options (bashio::config reads them from it).
+          setsid nohup "$BIN/fake-supervisor" --listen "$TB_GW:80" --options data-badca/options.json \
+            --log "$TB_DIR/fake-supervisor-badca.jsonl" > logs/fake-supervisor-badca.out 2>&1 &
+          sup=$!
+          for _ in $(seq 1 30); do grep -q ready logs/fake-supervisor-badca.out && break; sleep 1; done
+          timeout 120 docker run --name tentacle-badca --add-host "supervisor:$TB_GW" \
+            -e SUPERVISOR_TOKEN="$TB_SUPERVISOR_TOKEN" -v "$TB_DIR/data-badca:/data" tentacle-app:testbench > /dev/null 2>&1
           rc=$?
+          kill "$sup" 2>/dev/null; pkill -f fake-supervisor-badca.jsonl; sleep 1
           docker logs tentacle-badca > logs/tentacle-badca.log 2>&1
           cat logs/tentacle-badca.log
           row() { printf '%s\ttentacle app\t%s\t%s\n' "$1" "$2" "$3" >> "$TB_ROWS"; }
@@ -354,6 +359,16 @@ jobs:
             row FAIL "a bad kora_ca_cert stops run.sh before the config is written" "exit $rc; see logs/tentacle-badca.log"
             exit 1
           fi
+
+      - name: Fake Supervisor (the default role) on the Docker bridge
+        run: |
+          set -euo pipefail
+          cd "$TB_DIR"
+          setsid nohup "$BIN/fake-supervisor" --listen "$TB_GW:80" --options data/options.json \
+            --log "$TB_DIR/fake-supervisor.jsonl" > logs/fake-supervisor.out 2>&1 &
+          for _ in $(seq 1 30); do grep -q ready logs/fake-supervisor.out && break; sleep 1; done
+          cat logs/fake-supervisor.out
+          grep -q ready logs/fake-supervisor.out
 
       - name: Run the app as the Supervisor would, then write journal lines
         run: |
@@ -384,7 +399,7 @@ jobs:
           docker logs tentacle > logs/tentacle-container.log 2>&1 || true
           sudo chown -R "$(id -u):$(id -g)" data data-badca
           "$BIN/tb" canary "$TB_DIR/data" "$TB_DIR/data-badca" "$TB_DIR/kora" "$TB_DIR/logs" \
-            "$TB_DIR/fake-kora.jsonl" "$TB_DIR/fake-supervisor.jsonl"
+            "$TB_DIR/fake-kora.jsonl" "$TB_DIR/fake-supervisor.jsonl" "$TB_DIR/fake-supervisor-badca.jsonl"
 
       - name: Job summary (every assertion)
         if: always()
@@ -399,7 +414,7 @@ jobs:
         run: |
           set +e
           cd "$TB_DIR"
-          cp fake-kora.jsonl fake-supervisor.jsonl rows.tsv logs/ 2>/dev/null
+          cp fake-kora.jsonl fake-supervisor.jsonl fake-supervisor-badca.jsonl rows.tsv logs/ 2>/dev/null
           sudo cp -r data/log logs/app-data-log 2>/dev/null
           sudo chmod -R a+rX logs
           true

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::report::Report;
-use crate::supervisor::ALLOWLIST;
+use crate::supervisor::{ALLOWLIST, OPTIONS_PATH};
 
 /// Kora's ingest path.
 pub const INGEST: &str = "/kora/v1/ingest";
@@ -217,7 +217,14 @@ pub fn assert_run(
     let missing: Vec<&str> = ALLOWLIST
         .iter()
         .copied()
-        .filter(|p| !reqs.iter().any(|l| l["path"] == *p))
+        .filter(|p| {
+            !reqs.iter().any(|l| {
+                l["path"] == *p
+                    && l["agent"]
+                        .as_str()
+                        .is_some_and(|a| a.starts_with("tentacle/"))
+            })
+        })
         .collect();
     rep.check(
         G,
@@ -225,17 +232,36 @@ pub fn assert_run(
         missing.is_empty(),
         format!("{} requests; missing {missing:?}", reqs.len()),
     );
+    // The Tentacle's own reads are the allowlist; run.sh's bashio reads the
+    // app's options (`bashio::config`) and nothing else.
+    let from_tentacle = |l: &Value| {
+        l["agent"]
+            .as_str()
+            .is_some_and(|a| a.starts_with("tentacle/"))
+    };
     let outside: Vec<String> = reqs
         .iter()
-        .filter(|l| l["method"] != "GET" || !ALLOWLIST.iter().any(|p| l["path"] == *p))
-        .map(|l| format!("{} {}", l["method"], l["path"]))
+        .filter(|l| {
+            let get = l["method"] == "GET";
+            let tentacle_ok = from_tentacle(l) && get && ALLOWLIST.iter().any(|p| l["path"] == *p);
+            let runsh_ok = !from_tentacle(l) && get && l["path"] == OPTIONS_PATH;
+            !(tentacle_ok || runsh_ok)
+        })
+        .map(|l| format!("{} {} ({})", l["method"], l["path"], l["agent"]))
         .collect();
     let unreadable = sup_log.len() - reqs.len();
     rep.check(
         G,
-        "it never called anything outside the allowlist (GET only)",
+        "the Tentacle called nothing outside the allowlist (GET only), run.sh only its options",
         outside.is_empty() && unreadable == 0,
         format!("outside: {outside:?}; unreadable requests: {unreadable}"),
+    );
+    rep.check(
+        G,
+        "run.sh read its options from the Supervisor (bashio::config)",
+        reqs.iter()
+            .any(|l| !from_tentacle(l) && l["path"] == OPTIONS_PATH && l["status"] == 200),
+        OPTIONS_PATH,
     );
     let bad_auth = reqs.iter().filter(|l| l["auth"] != "ok").count();
     rep.check(
@@ -251,7 +277,7 @@ pub fn assert_run(
         .collect();
     rep.check(
         G,
-        "the default role got no 401 or 403 on the allowlist",
+        "the default role got no 401 or 403 (allowlist and options)",
         denied.is_empty(),
         format!("refused: {denied:?}"),
     );
