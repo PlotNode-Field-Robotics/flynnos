@@ -580,6 +580,50 @@ fn ready_overdue_due_soon_and_urgency() {
     assert_eq!(u(&past), 0.0);
 }
 
+/// FT-888: priority dominates the urgency order. An urgent active epic
+/// outranks a normal backlog epic that blocks another ticket, and a high
+/// active ticket outranks a low one that blocks.
+#[test]
+fn priority_dominates_urgency() {
+    let t = boot();
+    let a = agent();
+    let u = |id: &str| t.computed(id)["urgency"].as_f64().unwrap();
+    let urgent = t.create(
+        &a,
+        "epic",
+        json!({"subject":"urgent active","priority":"urgent","status":"active"}),
+    );
+    let normal = t.create(
+        &a,
+        "epic",
+        json!({"subject":"normal backlog","priority":"normal"}),
+    );
+    let high = t.create(
+        &a,
+        "task",
+        json!({"subject":"high doing","priority":"high","status":"doing"}),
+    );
+    let low = t.create(
+        &a,
+        "task",
+        json!({"subject":"low backlog","priority":"low"}),
+    );
+    let other = t.create(&a, "task", json!({"subject":"blocked one"}));
+    let other2 = t.create(&a, "task", json!({"subject":"blocked two"}));
+    t.run(
+        &a,
+        json!([
+            {"op":"link","from":normal,"type":"blocks","to":other},
+            {"op":"link","from":low,"type":"blocks","to":other2}
+        ]),
+    );
+    assert!(u(&urgent) > u(&normal), "{} {}", u(&urgent), u(&normal));
+    assert!(u(&high) > u(&low), "{} {}", u(&high), u(&low));
+    // a high backlog ticket still outranks a normal one that blocks
+    let high_backlog = t.create(&a, "bug", json!({"subject":"high bug","priority":"high"}));
+    assert!(u(&high_backlog) > u(&normal));
+}
+
 // ---------------------------------------------------------------- capture
 
 #[test]

@@ -58,10 +58,13 @@ impl Default for Weights {
             overdue: 12.0,
             due_far: 6.0,
             due_window_days: 14.0,
-            urgent: 6.0,
-            high: 4.0,
-            normal: 2.0,
-            blocking: 8.0,
+            // FT-888: priority dominates: an urgent ticket outranks a normal
+            // one that blocks another and is active; blocking only breaks
+            // ties within a priority
+            urgent: 15.0,
+            high: 9.0,
+            normal: 3.0,
+            blocking: 4.0,
             blocked: -5.0,
             active: 4.0,
             age: 2.0,
