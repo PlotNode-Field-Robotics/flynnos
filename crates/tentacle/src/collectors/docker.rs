@@ -178,7 +178,7 @@ pub fn parse_event(device: &str, line: &[u8]) -> Option<Event> {
     let time_ms = if d.time_nano > 0 {
         d.time_nano / 1_000_000
     } else {
-        d.time * 1000
+        d.time.checked_mul(1000).unwrap_or(0)
     };
     let mut msg = format!("container {action} {name}");
     if let Some(c) = &exit {

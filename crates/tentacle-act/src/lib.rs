@@ -28,13 +28,14 @@
 //! program; a verb picks one fixed routine and arguments only fill checked
 //! slots.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod allow;
 pub mod config;
 pub mod hex;
 pub mod nonce;
 pub mod run;
+pub mod secure;
 pub mod verify;
 
 use std::time::Instant;

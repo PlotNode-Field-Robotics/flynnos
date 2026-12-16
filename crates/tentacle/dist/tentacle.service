@@ -5,16 +5,22 @@
 #   useradd --system --no-create-home --shell /usr/sbin/nologin tentacle
 #
 # SupplementaryGroups: systemd-journal reads the journal; adm reads the
-# kernel log and some logs; docker lets it read Docker events. Docker group
-# membership is root-equivalent, so drop "docker" from the line (and set
-# [collectors.docker] enabled = false) on machines that do not run Docker.
+# kernel log and some logs. Never add "docker": that group is
+# root-equivalent. The Docker collector is off by default; to use it, run a
+# read-only socket proxy that allows only GET /events and give this user
+# that socket alone.
 # smartctl needs raw disk access, which this user does not have: the SMART
-# collector reports itself idle unless a narrow sudo or capability rule is
-# added by hand.
+# collector reports itself idle unless a capability rule is added by hand.
+#
+# Acting: this unit sets NoNewPrivileges and a one-capability bounding set,
+# so the Tentacle can never use sudo. When act is ever enabled it hands an
+# order to the root helper by connecting to /run/tentacle-act.sock
+# (tentacle-act.socket + tentacle-act@.service, socket activated). Both
+# ship disabled.
 
 [Unit]
 Description=Tentacle (Kora device probe, warn mode)
-Documentation=https://github.com/rafe-walker/flynnos/tree/main/crates/tentacle
+Documentation=https://github.com/PlotNode-Field-Robotics/flynnos/tree/main/crates/tentacle
 After=network-online.target systemd-journald.service
 Wants=network-online.target
 
@@ -29,7 +35,7 @@ TimeoutStopSec=20
 
 User=tentacle
 Group=tentacle
-SupplementaryGroups=systemd-journal adm docker
+SupplementaryGroups=systemd-journal adm
 StateDirectory=tentacle
 StateDirectoryMode=0700
 LogsDirectory=tentacle

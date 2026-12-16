@@ -39,6 +39,7 @@ public_key_file = "/etc/tentacle/kora.pub"
 [act_helper]
 mounts = ["/mnt", "/srv/media/"]
 containers = ["sonarr", "qbittorrent"]
+units = ["a.service", "b.service", "fine.service", "jellyfin.service"]
 nonce_file = "/var/lib/tentacle-act/nonces.json"
 
 [collectors.journal]
@@ -306,6 +307,8 @@ fn the_nonce_store_survives_a_restart() {
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
     }
+    // The lock is held as long as the store lives.
+    drop(n);
     std::fs::write(&path, b"not json").unwrap();
     assert!(NonceStore::load(path.clone()).is_err());
     let _ = std::fs::remove_dir_all(&dir);
@@ -567,4 +570,192 @@ fn config_is_checked() {
     assert_eq!(c.mounts, vec!["/mnt".to_string(), "/srv/media".to_string()]);
     assert!(c.enabled());
     assert!(!config::parse(&cfg_text("disabled"), key).unwrap().enabled());
+}
+
+#[test]
+fn units_must_be_on_the_list_and_never_denied() {
+    let o = sign(
+        order(vec![Step::new("restart_unit", &["other.service"])]),
+        &kora_key(),
+    );
+    assert!(refused(&o).contains("not on the allowed list"));
+    for denied in [
+        "sshd.service",
+        "ssh.service",
+        "tentacle.service",
+        "systemd-journald.service",
+    ] {
+        assert!(allow::unit_denied(denied), "{denied}");
+        let o = sign(order(vec![Step::new("stop_unit", &[denied])]), &kora_key());
+        assert!(refused(&o).contains("never-touch"), "{denied}");
+    }
+    // Not even the config can allow them.
+    let key = |_p: &Path| Ok("ab".repeat(32));
+    let base = cfg_text("enabled");
+    assert!(config::parse(&base.replace("\"a.service\"", "\"sshd.service\""), key).is_err());
+    // Read-only checks need no list.
+    let c = cfg("enabled");
+    assert!(allow::plan(&Step::new("verify", &["unit_active", "other.service"]), &c).is_ok());
+}
+
+#[test]
+fn the_nonce_file_must_be_under_its_directory() {
+    let key = |_p: &Path| Ok("ab".repeat(32));
+    let base = cfg_text("enabled");
+    for bad in [
+        "/tmp/nonces.json",
+        "/var/lib/tentacle-act",
+        "/var/lib/tentacle-act/../x",
+        "/var/lib/tentacle-actx/n",
+    ] {
+        let t = base.replace("/var/lib/tentacle-act/nonces.json", bad);
+        assert!(config::parse(&t, key).is_err(), "{bad}");
+    }
+}
+
+/// B1: the helper takes no config path: a caller cannot hand root its own.
+#[test]
+fn the_binary_refuses_a_config_option() {
+    for args in [
+        vec!["--config", "/tmp/evil.toml"],
+        vec!["--config=/tmp/evil.toml"],
+        vec!["--dry-run", "--config", "/tmp/x"],
+    ] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_tentacle-act"))
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        let r: ActResult = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(r.refused.as_deref(), Some("unknown argument"), "{args:?}");
+    }
+}
+
+#[cfg(unix)]
+mod files {
+    use super::*;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use tentacle_act::secure;
+
+    fn root(name: &str) -> std::path::PathBuf {
+        let d = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("act-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("etc")).unwrap();
+        for p in [d.clone(), d.join("etc")] {
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        d
+    }
+
+    fn write(p: &std::path::Path, text: &str, mode: u32) {
+        std::fs::write(p, text).unwrap();
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn me(p: &std::path::Path) -> u32 {
+        std::fs::metadata(p).unwrap().uid()
+    }
+
+    /// B1: only files their owner alone can write are believed.
+    #[test]
+    fn config_and_key_must_be_owned_and_unwritable_by_others() {
+        let d = root("cfg");
+        let etc = d.join("etc");
+        let key = etc.join("kora.pub");
+        write(&key, &hex::encode(kora_key().public_key().as_ref()), 0o644);
+        let text = cfg_text("enabled").replace("/etc/tentacle/kora.pub", key.to_str().unwrap());
+        let cfgp = etc.join("tentacle.toml");
+        write(&cfgp, &text, 0o644);
+        let uid = me(&cfgp);
+        let ok = config::load_checked(&cfgp, uid, Some(&d)).unwrap();
+        assert_eq!(ok.device, DEVICE);
+
+        // As the helper checks it: root must own it. A test user's file fails.
+        if uid != 0 {
+            let e = config::load_checked(&cfgp, 0, Some(&d)).unwrap_err();
+            assert!(e.contains("not owned by root"), "{e}");
+        }
+        // Group or other writable config: refused.
+        for mode in [0o664, 0o646, 0o666] {
+            std::fs::set_permissions(&cfgp, std::fs::Permissions::from_mode(mode)).unwrap();
+            let e = config::load_checked(&cfgp, uid, Some(&d)).unwrap_err();
+            assert!(e.contains("writable"), "{mode:o}: {e}");
+        }
+        std::fs::set_permissions(&cfgp, std::fs::Permissions::from_mode(0o644)).unwrap();
+        // A writable key: refused.
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(config::load_checked(&cfgp, uid, Some(&d)).is_err());
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        // A writable directory above it: refused.
+        std::fs::set_permissions(&etc, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let e = config::load_checked(&cfgp, uid, Some(&d)).unwrap_err();
+        assert!(e.contains("directory"), "{e}");
+        std::fs::set_permissions(&etc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A symlink in place of the config: refused (not followed).
+        let link = etc.join("link.toml");
+        std::os::unix::fs::symlink(&cfgp, &link).unwrap();
+        assert!(config::load_checked(&link, uid, Some(&d)).is_err());
+        // The nonce directory too.
+        let nd = d.join("nonces");
+        std::fs::create_dir(&nd).unwrap();
+        std::fs::set_permissions(&nd, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(secure::check_dir(&nd, uid, Some(&d)).is_ok());
+        std::fs::set_permissions(&nd, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(secure::check_dir(&nd, uid, Some(&d)).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// B2: many copies of one order at once: exactly one runs.
+    #[test]
+    fn concurrent_copies_of_one_order_run_once() {
+        let d = root("race");
+        let path = d.join("nonces.json");
+        let o = sign(
+            order(vec![Step::new("restart_unit", &["a.service"])]),
+            &kora_key(),
+        );
+        let c = cfg("enabled");
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let (path, o, c, ran) = (path.clone(), o.clone(), c.clone(), ran.clone());
+                std::thread::spawn(move || {
+                    // As main does: open (lock) and hold until the run ends.
+                    let mut n = NonceStore::open(path).unwrap();
+                    let mut rec = Rec::default();
+                    let r = run_with(&o, &c, &mut n, &mut rec, false);
+                    if r.ok {
+                        ran.fetch_add(rec.argvs.len(), std::sync::atomic::Ordering::SeqCst);
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // No temporary files left behind, and the store is private.
+        let names: Vec<String> = std::fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().all(|n| !n.ends_with(".tmp")), "{names:?}");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A symlink planted where the nonce store goes is not followed.
+    #[test]
+    fn the_nonce_store_does_not_follow_symlinks() {
+        let d = root("link");
+        let victim = d.join("victim");
+        write(&victim, "keep me", 0o644);
+        std::os::unix::fs::symlink(&victim, d.join("nonces.lock")).unwrap();
+        assert!(NonceStore::open(d.join("nonces.json")).is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

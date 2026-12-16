@@ -18,7 +18,7 @@ use crate::config::{Act, Config};
 use crate::keys::DeviceKey;
 use crate::out::{Jsonl, Line};
 use crate::pipeline::{Out, Pipeline, PipelineState, Settings};
-use crate::push::{self, Backoff, Gate, Https, Transport};
+use crate::push::{self, Gate, Https};
 use crate::sdnotify::Notify;
 use crate::spool::{Kind, Spool};
 use crate::util::{Edge, now_ms, uptime_s, write_atomic};
@@ -92,7 +92,7 @@ impl Sinks {
         }
     }
 
-    fn heartbeat(&mut self, hb: &Heartbeat, slot: &Mutex<Option<Heartbeat>>) {
+    fn heartbeat(&mut self, hb: &Heartbeat, slot: &Mutex<Vec<Heartbeat>>) {
         match self {
             Sinks::File(f) => {
                 if let Err(x) = f.write(&Line::Heartbeat { heartbeat: hb }) {
@@ -101,7 +101,9 @@ impl Sinks {
             }
             Sinks::Live { .. } => {
                 if let Ok(mut s) = slot.lock() {
-                    *s = Some(hb.clone());
+                    s.push(hb.clone());
+                    let extra = s.len().saturating_sub(push::MAX_HEARTBEATS);
+                    s.drain(..extra);
                 }
             }
         }
@@ -111,9 +113,16 @@ impl Sinks {
         match self {
             Sinks::Live { spool, .. } => spool
                 .lock()
-                .map(|s| (s.depth(), s.dropped, s.fill_pct()))
+                .map(|s| (s.depth(), s.dropped + s.dropped_hard, s.fill_pct()))
                 .unwrap_or((0, 0, 0)),
             Sinks::File(_) => (0, 0, 0),
+        }
+    }
+
+    fn dropped_hard(&self) -> u64 {
+        match self {
+            Sinks::Live { spool, .. } => spool.lock().map(|s| s.dropped_hard).unwrap_or(0),
+            Sinks::File(_) => 0,
         }
     }
 
@@ -271,13 +280,10 @@ fn build_collectors(
 }
 
 struct PushCtx {
-    transport: Box<dyn Transport>,
-    key: DeviceKey,
+    pusher: push::Pusher,
     device: String,
-    batch_max: usize,
-    max_backoff: Duration,
     act: Act,
-    act_command: Vec<String>,
+    act_socket: String,
     modes: BTreeMap<String, Mode>,
 }
 
@@ -296,86 +302,51 @@ fn set_push_state(states: &States, ok: bool, err: Option<String>) {
     }
 }
 
+fn spool_event(spool: &Mutex<Spool>, e: &Event) {
+    if let Ok(v) = serde_json::to_value(e)
+        && let Ok(mut s) = spool.lock()
+        && let Err(x) = s.push(Kind::Event, e.severity, v)
+    {
+        log(&x);
+    }
+}
+
 fn spawn_pusher(
-    ctx: PushCtx,
+    mut ctx: PushCtx,
     spool: Arc<Mutex<Spool>>,
-    slot: Arc<Mutex<Option<Heartbeat>>>,
     states: States,
     stop: Arc<AtomicBool>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("tentacle-push".into())
         .spawn(move || {
-            let mut backoff = Backoff::new(ctx.max_backoff);
-            let mut batch_max = ctx.batch_max;
             while !stop.load(Ordering::Relaxed) {
-                let now = now_ms();
-                if !backoff.ready(now) {
-                    std::thread::sleep(Duration::from_millis(200));
-                    continue;
+                let mut events = Vec::new();
+                let step = ctx.pusher.step(&spool, now_ms(), &mut events);
+                for e in &events {
+                    spool_event(&spool, e);
                 }
-                let hb = slot.lock().ok().and_then(|mut s| s.take());
-                let (seqs, batch) = {
-                    let Ok(sp) = spool.lock() else { return };
-                    let items = sp.peek(batch_max);
-                    if items.is_empty() && hb.is_none() {
-                        drop(sp);
-                        std::thread::sleep(Duration::from_millis(500));
-                        continue;
-                    }
-                    let seqs: Vec<u64> = items.iter().map(|i| i.seq).collect();
-                    (seqs, push::build(&ctx.device, &ctx.key, now, &items, hb))
-                };
-                let (body, sig) = match push::seal(&batch, &ctx.key) {
-                    Ok(x) => x,
-                    Err(e) => {
-                        set_push_state(&states, false, Some(e));
-                        backoff.fail(now);
-                        continue;
-                    }
-                };
-                let headers = [
-                    ("X-Kora-Device", ctx.device.clone()),
-                    ("X-Kora-Key", ctx.key.public_hex()),
-                    ("X-Kora-Signature", sig),
-                ];
-                match ctx.transport.post(push::BATCH_PATH, &body, &headers) {
-                    Ok((status, reply)) if (200..300).contains(&status) => {
-                        backoff.ok();
-                        batch_max = ctx.batch_max;
+                match step {
+                    push::Step::Idle => std::thread::sleep(Duration::from_millis(500)),
+                    push::Step::Waiting => std::thread::sleep(Duration::from_millis(200)),
+                    push::Step::Delivered { orders, .. } => {
                         set_push_state(&states, true, None);
-                        if let Ok(mut sp) = spool.lock()
-                            && let Err(e) = sp.ack(&seqs)
-                        {
-                            log(&e);
-                        }
-                        let r: push::Reply = serde_json::from_slice(&reply).unwrap_or_default();
-                        for order in r.orders.iter().take(16) {
+                        for order in orders.iter().take(16) {
                             handle_order(&ctx, order, &spool);
                         }
                     }
-                    Ok((413, _)) => {
-                        batch_max = (batch_max / 2).max(1);
-                        set_push_state(&states, false, Some("batch too large; halving".into()));
+                    push::Step::Retry(why) | push::Step::Dropped(why) => {
+                        set_push_state(&states, false, Some(why));
                     }
-                    Ok((status, _)) => {
-                        set_push_state(
-                            &states,
-                            false,
-                            Some(format!("Kora answered HTTP {status}")),
-                        );
-                        backoff.fail(now);
-                    }
-                    Err(e) => {
-                        set_push_state(&states, false, Some(e));
-                        backoff.fail(now);
+                    push::Step::Refused(state) => {
+                        set_push_state(&states, false, Some(format!("Kora: {state}")));
                     }
                 }
             }
         })
 }
 
-fn handle_order(ctx: &PushCtx, order: &kora_core::Order, spool: &Mutex<Spool>) {
+fn handle_order(ctx: &PushCtx, order: &kora_core::Order, spool: &Arc<Mutex<Spool>>) {
     let id: String = order.id.chars().take(64).collect();
     match push::gate(order, ctx.act, &ctx.modes) {
         Gate::Ignore(why) => {
@@ -396,21 +367,47 @@ fn handle_order(ctx: &PushCtx, order: &kora_core::Order, spool: &Mutex<Spool>) {
             }
         }
         Gate::Run => {
-            let result = push::run_act(&ctx.act_command, order, Duration::from_secs(900));
-            let ok = result
-                .get("ok")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            if let Ok(mut s) = spool.lock() {
-                let _ = s.push(
-                    Kind::ActResult,
-                    if ok {
-                        Severity::Notice
-                    } else {
-                        Severity::Error
-                    },
-                    result,
-                );
+            // On its own thread: an order may take a long time and must not
+            // hold up pushing.
+            let socket = ctx.act_socket.clone();
+            let device = ctx.device.clone();
+            let order = order.clone();
+            let spool = Arc::clone(spool);
+            let spawned = std::thread::Builder::new()
+                .name("tentacle-act".into())
+                .spawn(move || {
+                    let result = push::run_act(&socket, &order, push::ACT_TIMEOUT);
+                    let ok = result
+                        .get("ok")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    // Kora's batch has no act results yet: report as an event.
+                    let why: String = result
+                        .get("refused")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .chars()
+                        .take(200)
+                        .collect();
+                    let id: String = order.id.chars().take(64).collect();
+                    let e = self_event(
+                        &device,
+                        if ok {
+                            Severity::Notice
+                        } else {
+                            Severity::Error
+                        },
+                        if ok {
+                            format!("order {id} ran")
+                        } else {
+                            format!("order {id} failed or was refused: {why}")
+                        },
+                    )
+                    .with_field("order", id.clone());
+                    spool_event(&spool, &e);
+                });
+            if spawned.is_err() {
+                log("cannot start the tentacle-act thread");
             }
         }
     }
@@ -468,7 +465,7 @@ pub fn run(opts: Options) -> Result<(), String> {
     let modes = pipeline.playbook_modes();
 
     let states: States = Arc::new(Mutex::new(BTreeMap::new()));
-    let hb_slot: Arc<Mutex<Option<Heartbeat>>> = Arc::new(Mutex::new(None));
+    let hb_slot: Arc<Mutex<Vec<Heartbeat>>> = Arc::new(Mutex::new(Vec::new()));
     let mut sinks = match &opts.out {
         Some(p) => Sinks::File(Jsonl::open(p, 0)?),
         None => {
@@ -503,19 +500,23 @@ pub fn run(opts: Options) -> Result<(), String> {
                     };
                     let transport =
                         Https::new(&k.url, Duration::from_secs(k.timeout_s), ca.as_deref())?;
+                    let mut pusher = push::Pusher::new(
+                        Box::new(transport),
+                        key,
+                        &cfg.device,
+                        k.batch_max,
+                        Duration::from_secs(k.max_backoff_s),
+                    );
+                    pusher.heartbeats = Arc::clone(&hb_slot);
                     spawn_pusher(
                         PushCtx {
-                            transport: Box::new(transport),
-                            key,
+                            pusher,
                             device: cfg.device.clone(),
-                            batch_max: k.batch_max,
-                            max_backoff: Duration::from_secs(k.max_backoff_s),
                             act: cfg.act,
-                            act_command: cfg.act_command.clone(),
+                            act_socket: cfg.act_socket.clone(),
                             modes,
                         },
                         Arc::clone(&spool),
-                        Arc::clone(&hb_slot),
                         Arc::clone(&states),
                         Arc::clone(&stop),
                     )
@@ -592,6 +593,7 @@ pub fn run(opts: Options) -> Result<(), String> {
         prev_ok: BTreeMap::new(),
         spool_edge: Edge::default(),
         last_queue_full: 0,
+        last_dropped_hard: 0,
         journal_cursor: None,
         kmsg_cursor: None,
         cursors_dirty: false,
@@ -692,6 +694,7 @@ struct Loop {
     prev_ok: BTreeMap<String, bool>,
     spool_edge: Edge,
     last_queue_full: u64,
+    last_dropped_hard: u64,
     journal_cursor: Option<String>,
     kmsg_cursor: Option<(String, u64)>,
     cursors_dirty: bool,
@@ -806,6 +809,18 @@ impl Loop {
             }
         } else {
             self.spool_edge.good();
+        }
+        let hard = sinks.dropped_hard();
+        if hard > self.last_dropped_hard {
+            out.push(self_event(
+                &self.device,
+                Severity::Critical,
+                format!(
+                    "spool over its hard ceiling: {} items dropped, critical ones included",
+                    hard - self.last_dropped_hard
+                ),
+            ));
+            self.last_dropped_hard = hard;
         }
         let lost = queue_full.load(Ordering::Relaxed);
         if lost > self.last_queue_full {

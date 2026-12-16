@@ -1,11 +1,23 @@
-//! `tentacle-act [--config PATH] [--dry-run]`: read one signed order on
-//! stdin, check it, run it, print one JSON result. Exit 0 when every
-//! action worked, 1 when one failed, 2 when the order was refused.
+//! `tentacle-act [--dry-run]`: read one signed order on stdin, check it,
+//! run it, print one JSON result. Exit 0 when every action worked, 1 when
+//! one failed, 2 when the order was refused.
+//!
+//! The config path is fixed (`/etc/tentacle/tentacle.toml`) and there is
+//! deliberately no option to change it: the caller must not be able to
+//! hand root its own config, key or nonce file. The config, Kora's key and
+//! the nonce directory are believed only when root owns them and nobody
+//! else can write them.
+//!
+//! How it is started: `crates/tentacle/dist/tentacle-act.socket` and
+//! `tentacle-act@.service` (socket activation, one root process per
+//! connection, stdin and stdout on the socket). The Tentacle runs with
+//! `NoNewPrivileges`, so it can never use sudo; it only connects to the
+//! socket. Both units ship disabled, like `act`.
 //!
 //! Linux only. On other systems only `--dry-run` works.
 
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::Path;
 
 use tentacle_act::{ActResult, Ctx, NonceStore, SystemRunner, config, handle};
 
@@ -30,18 +42,12 @@ fn refuse(why: &str, dry_run: bool) -> ! {
 }
 
 fn main() {
-    let mut config_path = PathBuf::from(config::DEFAULT_PATH);
     let mut dry_run = false;
-    let mut args = std::env::args().skip(1);
-    while let Some(a) = args.next() {
+    for a in std::env::args().skip(1) {
         match a.as_str() {
-            "--config" => match args.next() {
-                Some(p) => config_path = PathBuf::from(p),
-                None => refuse("--config needs a path", dry_run),
-            },
             "--dry-run" => dry_run = true,
             "--help" | "-h" => {
-                println!("usage: tentacle-act [--config PATH] [--dry-run] < order.json");
+                println!("usage: tentacle-act [--dry-run] < order.json");
                 return;
             }
             _ => refuse("unknown argument", dry_run),
@@ -50,7 +56,7 @@ fn main() {
     if !cfg!(target_os = "linux") && !dry_run {
         refuse("tentacle-act runs actions on Linux only", dry_run);
     }
-    let cfg = match config::load(&config_path) {
+    let cfg = match config::load() {
         Ok(c) => c,
         Err(e) => refuse(&e, dry_run),
     };
@@ -65,7 +71,17 @@ fn main() {
     let mut nonces = if dry_run {
         NonceStore::in_memory()
     } else {
-        match NonceStore::load(cfg.nonce_file.clone()) {
+        // The directory must be root's alone before the lock and store
+        // inside it are trusted. Opening takes the lock, which is held
+        // until this process exits, across the claim and every action.
+        let dir = cfg
+            .nonce_file
+            .parent()
+            .unwrap_or(Path::new(config::NONCE_DIR));
+        if let Err(e) = tentacle_act::secure::check_dir(dir, 0, None) {
+            refuse(&format!("nonce directory: {e}"), dry_run);
+        }
+        match NonceStore::open(cfg.nonce_file.clone()) {
             Ok(n) => n,
             Err(e) => refuse(&e, dry_run),
         }

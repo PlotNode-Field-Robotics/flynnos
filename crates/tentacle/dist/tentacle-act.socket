@@ -1,0 +1,23 @@
+# tentacle-act's socket (FT-792). Ships disabled; enable only together with
+# act = "enabled" in /etc/tentacle/tentacle.toml.
+#
+# One root tentacle-act process per connection (Accept=yes), the order on
+# its stdin and the JSON result on its stdout. Only root and the tentacle
+# group can connect. There is no sudo rule: the Tentacle's unit sets
+# NoNewPrivileges, so sudo could never work from it anyway.
+
+[Unit]
+Description=Tentacle root helper socket (signed Kora orders)
+Documentation=https://github.com/PlotNode-Field-Robotics/flynnos/tree/main/crates/tentacle-act
+
+[Socket]
+ListenStream=/run/tentacle-act.sock
+SocketUser=root
+SocketGroup=tentacle
+SocketMode=0660
+Accept=yes
+MaxConnections=2
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

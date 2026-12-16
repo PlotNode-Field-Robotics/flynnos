@@ -3691,6 +3691,7 @@ name = "tentacle-act"
 version = "0.1.0"
 dependencies = [
  "kora-core",
+ "libc",
  "regex",
  "ring",
  "serde",

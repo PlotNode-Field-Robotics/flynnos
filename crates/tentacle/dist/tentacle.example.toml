@@ -14,8 +14,9 @@ mode = "warn"
 # "enabled" lets orders from Kora reach tentacle-act, and then only for a
 # playbook that is in enforce mode here (none are). Default: disabled.
 act = "disabled"
-# How tentacle-act is called when act = "enabled" (it needs root).
-# act_command = ["/usr/bin/sudo", "-n", "/usr/libexec/tentacle-act"]
+# Where tentacle-act listens (dist/tentacle-act.socket, socket activated,
+# root). The Tentacle never uses sudo: its unit sets NoNewPrivileges.
+# act_socket = "/run/tentacle-act.sock"
 
 # The device's roles, for playbooks that match on device_role.
 roles = ["media_server"]
@@ -72,9 +73,12 @@ restart_threshold = 3
 restart_window_s = 600
 
 [collectors.docker]
-# Needs the tentacle user in the docker group (see the unit file).
-enabled = true
-socket = "/var/run/docker.sock"
+# Off by default. The docker group is root-equivalent, so never add the
+# tentacle user to it. To collect Docker events, run a read-only socket
+# proxy that allows only GET /events, give the tentacle user access to the
+# proxy's socket alone, and point `socket` at it.
+enabled = false
+socket = "/run/docker-events-proxy.sock"
 
 [collectors.smart]
 enabled = true
@@ -114,4 +118,8 @@ interval_s = 60
 [act_helper]
 mounts = ["/mnt"]
 containers = []
+# The only units start/stop/restart_unit may touch. sshd*, ssh.*,
+# tentacle*, systemd-*, dbus* and init.* are refused whatever this says.
+units = []
+# Must be under /var/lib/tentacle-act (root-owned, 0700).
 nonce_file = "/var/lib/tentacle-act/nonces.json"

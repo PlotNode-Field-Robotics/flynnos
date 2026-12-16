@@ -1,33 +1,41 @@
 //! Pushing to Kora: signed batches over HTTPS (ureq, rustls on ring, no
 //! openssl), with backoff, and the gate in front of `tentacle-act`.
 //!
-//! **The batch contract** (for Kora's ingest):
+//! **The batch contract** is Kora's ingest (`crates/kora/src/batch.rs`,
+//! PR #593); [`Batch`] mirrors Kora's type field for field, and a test
+//! checks the field set against a copy of Kora's shape. Once both crates
+//! are on main the type should move into kora-core and both use it.
 //!
-//! * `POST <kora.url>/v1/tentacle/batch`, `Content-Type: application/json`;
-//! * headers `X-Kora-Device: <device id>`, `X-Kora-Key: <device public key,
-//!   hex>`, `X-Kora-Signature: <ed25519 signature, hex>` over
-//!   [`BATCH_DOMAIN`] followed by the exact body bytes;
-//! * body: a [`Batch`] (`v` = [`BATCH_V`]); events, would-haves and act
-//!   results are in spool order, and `heartbeat` rides along when due;
-//! * any 2xx acknowledges every item in it (items carry `seq`, so a
-//!   repeated batch after a lost reply is recognisable); 413 halves the
-//!   next batch; anything else is retried with backoff;
-//! * the reply may carry `{"orders": [Order...]}`; orders only ever reach
-//!   `tentacle-act` through [`gate`].
+//! * `POST <kora.url>/kora/v1/ingest`, `Content-Type: application/json`;
+//! * headers `Kora-Key: <device public key, 64 hex>` and
+//!   `Kora-Signature: <128 hex>`: ed25519 over [`BATCH_DOMAIN`] followed by
+//!   the exact body bytes;
+//! * body `{v, device, batch_id, sent_ms, events, heartbeats, would_haves}`
+//!   (Kora refuses unknown fields), within [`MAX_BODY`], [`MAX_EVENTS`],
+//!   [`MAX_HEARTBEATS`] and [`MAX_WOULD_HAVES`];
+//! * `batch_id` is fixed when a batch is first sealed and recorded in the
+//!   spool, so retries and restarts resend it under the same id and Kora
+//!   takes it once;
+//! * replies: 2xx (`{accepted, plans, mode}` or `{duplicate: true}`) is
+//!   delivered; 403 (device unknown, waiting or refused) keeps the spool
+//!   and waits long; 400 is a bug on this side, so the batch is dropped and
+//!   reported; 429 waits for `Retry-After`; 413 halves the batch; anything
+//!   else retries with backoff;
+//! * orders only ever reach `tentacle-act` through [`gate`]; Kora's reply
+//!   carries none yet.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kora_core::wire::Mode;
-use kora_core::{Heartbeat, Order};
+use kora_core::{Event, Heartbeat, Order, Severity, Source, WouldHave};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Act;
 use crate::keys::DeviceKey;
-use crate::spool::{Item, Kind};
+use crate::spool::{Kind, Spool};
 use crate::util::hex;
 
 /// The domain tag in front of a batch body when it is signed, so a batch
@@ -36,83 +44,61 @@ pub const BATCH_DOMAIN: &[u8] = b"kora-batch/1\n";
 /// Schema version of [`Batch`].
 pub const BATCH_V: u32 = 1;
 /// The ingest path under `kora.url`.
-pub const BATCH_PATH: &str = "/v1/tentacle/batch";
+pub const BATCH_PATH: &str = "/kora/v1/ingest";
+/// Kora's largest body.
+pub const MAX_BODY: usize = 4 * 1024 * 1024;
+/// Most events in one batch.
+pub const MAX_EVENTS: usize = 2000;
+/// Most heartbeats in one batch.
+pub const MAX_HEARTBEATS: usize = 16;
+/// Most would-haves in one batch.
+pub const MAX_WOULD_HAVES: usize = 256;
+/// How long to wait after a 403 (device not enrolled yet).
+pub const REFUSED_WAIT_MS: i64 = 15 * 60_000;
+/// How long to wait after a 429 without `Retry-After`.
+pub const TOO_MANY_WAIT_MS: i64 = 60_000;
 
-/// One spooled item as it travels.
+/// A batch to Kora (Kora's `kora::batch::Batch`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Spooled {
-    /// The spool sequence number.
-    pub seq: u64,
-    /// The item.
-    pub item: serde_json::Value,
-}
-
-/// A batch to Kora.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Batch {
     /// [`BATCH_V`].
     pub v: u32,
-    /// The device id.
+    /// The FlynnOS device id.
     pub device: String,
-    /// The device public key, hex (also in the header).
-    pub key: String,
+    /// Unique per batch, the same on every retry.
+    pub batch_id: String,
     /// When it was sent, unix ms.
     pub sent_ms: i64,
-    /// The Tentacle's version.
-    pub tentacle_version: String,
     /// Events.
     #[serde(default)]
-    pub events: Vec<Spooled>,
+    pub events: Vec<Event>,
+    /// Heartbeats.
+    #[serde(default)]
+    pub heartbeats: Vec<Heartbeat>,
     /// Plans it would have run.
     #[serde(default)]
-    pub would_haves: Vec<Spooled>,
-    /// `tentacle-act` results.
-    #[serde(default)]
-    pub act_results: Vec<Spooled>,
-    /// The heartbeat, when one is due.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub heartbeat: Option<Heartbeat>,
+    pub would_haves: Vec<WouldHave>,
 }
 
-/// Kora's reply.
+/// Kora's reply (fields it does not know yet are ignored).
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Reply {
-    /// Signed orders (only run through the gate).
+    /// Signed orders (only run through the gate). Kora sends none yet.
     #[serde(default)]
     pub orders: Vec<Order>,
-}
-
-/// Build a batch from spool items.
-pub fn build(
-    device: &str,
-    key: &DeviceKey,
-    now_ms: i64,
-    items: &[&Item],
-    hb: Option<Heartbeat>,
-) -> Batch {
-    let mut b = Batch {
-        v: BATCH_V,
-        device: device.to_string(),
-        key: key.public_hex(),
-        sent_ms: now_ms,
-        tentacle_version: crate::VERSION.to_string(),
-        events: Vec::new(),
-        would_haves: Vec::new(),
-        act_results: Vec::new(),
-        heartbeat: hb,
-    };
-    for it in items {
-        let s = Spooled {
-            seq: it.seq,
-            item: it.body.clone(),
-        };
-        match it.kind {
-            Kind::Event => b.events.push(s),
-            Kind::WouldHave => b.would_haves.push(s),
-            Kind::ActResult => b.act_results.push(s),
-        }
-    }
-    b
+    /// The batch was already taken.
+    #[serde(default)]
+    pub duplicate: bool,
+    /// Kora's state word on a 403 (`waiting`, `refused`...).
+    #[serde(default)]
+    pub state: Option<String>,
+    /// Kora's error word on a 4xx.
+    #[serde(default)]
+    pub error: Option<String>,
+    /// Kora's message on a 400.
+    #[serde(default)]
+    pub message: Option<String>,
 }
 
 /// Serialise and sign a batch: (body, signature hex).
@@ -133,15 +119,26 @@ pub fn verify_sealed(body: &[u8], sig_hex: &str, public: &[u8; 32]) -> bool {
     crate::keys::verify(public, &msg, &sig)
 }
 
+/// An HTTP answer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Response {
+    /// The status.
+    pub status: u16,
+    /// The body (at most 1 MiB).
+    pub body: Vec<u8>,
+    /// `Retry-After`, in seconds, when given as a number.
+    pub retry_after_s: Option<u64>,
+}
+
 /// The HTTP side, behind a trait for tests.
 pub trait Transport: Send {
-    /// POST `body` to `path`: (status, reply body). Err carries no secret.
+    /// POST `body` to `path`. Err carries no secret.
     fn post(
         &self,
         path: &str,
         body: &[u8],
         headers: &[(&'static str, String)],
-    ) -> Result<(u16, Vec<u8>), String>;
+    ) -> Result<Response, String>;
 }
 
 /// HTTPS to Kora.
@@ -209,7 +206,7 @@ impl Transport for Https {
         path: &str,
         body: &[u8],
         headers: &[(&'static str, String)],
-    ) -> Result<(u16, Vec<u8>), String> {
+    ) -> Result<Response, String> {
         let url = format!("{}{}", self.base, path);
         let mut r = self
             .agent
@@ -221,13 +218,22 @@ impl Transport for Https {
         }
         let mut resp = r.send(body).map_err(|e| why(&e))?;
         let status = resp.status().as_u16();
-        let reply = resp
+        let retry_after_s = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        let body = resp
             .body_mut()
             .with_config()
             .limit(1024 * 1024)
             .read_to_vec()
             .unwrap_or_default();
-        Ok((status, reply))
+        Ok(Response {
+            status,
+            body,
+            retry_after_s,
+        })
     }
 }
 
@@ -302,49 +308,343 @@ pub fn gate(order: &Order, act: Act, modes: &BTreeMap<String, Mode>) -> Gate {
     }
 }
 
-/// Run `tentacle-act` with the order on stdin; its JSON result.
-pub fn run_act(argv: &[String], order: &Order, timeout: Duration) -> serde_json::Value {
+/// The longest `tentacle-act` can take for one order: its step limit
+/// (32) times its longest step (a 600 s device wait; commands stop at
+/// 120 s), plus a minute.
+pub const ACT_TIMEOUT: Duration = Duration::from_secs(32 * 600 + 60);
+
+/// Hand the order to `tentacle-act` over its socket (socket activation
+/// starts one root process per connection, stdin and stdout on the
+/// socket); its JSON result.
+pub fn run_act(socket: &str, order: &Order, timeout: Duration) -> serde_json::Value {
     let fail = |why: &str| serde_json::json!({"v": 1, "order": order.id, "ok": false, "refused": why, "dry_run": false, "steps": []});
-    let Some((prog, args)) = argv.split_first() else {
-        return fail("no act_command");
-    };
     let Ok(input) = serde_json::to_vec(order) else {
         return fail("cannot encode the order");
     };
-    let child = Command::new(prog)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn();
-    let mut child = match child {
-        Ok(c) => c,
-        Err(e) => return fail(&format!("cannot start tentacle-act: {}", e.kind())),
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&input);
-    }
-    let mut out = child.stdout.take();
-    let reader = std::thread::spawn(move || {
+    #[cfg(unix)]
+    {
+        use std::os::unix::net::UnixStream;
+        let mut s = match UnixStream::connect(socket) {
+            Ok(s) => s,
+            Err(e) => return fail(&format!("cannot reach tentacle-act: {}", e.kind())),
+        };
+        let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
+        if s.write_all(&input).is_err() || s.shutdown(std::net::Shutdown::Write).is_err() {
+            return fail("cannot send the order to tentacle-act");
+        }
+        let _ = s.set_read_timeout(Some(timeout));
         let mut b = Vec::new();
-        if let Some(o) = out.as_mut() {
-            let _ = o.take(256 * 1024).read_to_end(&mut b);
+        if let Err(e) = (&mut s).take(256 * 1024).read_to_end(&mut b) {
+            return fail(&format!("no answer from tentacle-act: {}", e.kind()));
         }
-        b
-    });
-    let start = std::time::Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if start.elapsed() >= timeout => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return fail("tentacle-act timed out");
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
-            Err(_) => return fail("tentacle-act wait failed"),
+        serde_json::from_slice(&b).unwrap_or_else(|_| fail("tentacle-act gave no JSON"))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (socket, input, timeout);
+        fail("tentacle-act needs a Unix system")
+    }
+}
+
+/// One sealed batch, sent until Kora answers for it.
+#[derive(Debug, Clone)]
+struct Sealed {
+    seqs: Vec<u64>,
+    body: Vec<u8>,
+    sig: String,
+}
+
+/// What one [`Pusher::step`] did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Step {
+    /// Nothing to send.
+    Idle,
+    /// Backing off.
+    Waiting,
+    /// Kora took it (or had it already).
+    Delivered {
+        /// Spool items delivered.
+        items: usize,
+        /// Orders in the reply (only for the gate).
+        orders: Vec<Order>,
+    },
+    /// Not delivered; tried again later. Why.
+    Retry(String),
+    /// Kora said the batch was malformed: it was dropped.
+    Dropped(String),
+    /// Kora does not take this device yet (403): the spool is kept.
+    Refused(String),
+}
+
+/// The sending side: seals batches from the spool and sends them.
+pub struct Pusher {
+    transport: Box<dyn Transport>,
+    key: DeviceKey,
+    device: String,
+    batch_max: usize,
+    cur_max: usize,
+    /// Backoff.
+    pub backoff: Backoff,
+    pending: Option<Sealed>,
+    refused_reported: bool,
+    /// Heartbeats waiting to go (the newest [`MAX_HEARTBEATS`]).
+    pub heartbeats: Arc<Mutex<Vec<Heartbeat>>>,
+}
+
+/// A self-event from the sending side.
+pub fn push_event(device: &str, sev: Severity, msg: String) -> Event {
+    Event::new(device, Source::App, crate::util::now_ms(), sev, msg)
+        .with_field("component", "tentacle")
+}
+
+impl Pusher {
+    /// A pusher.
+    pub fn new(
+        transport: Box<dyn Transport>,
+        key: DeviceKey,
+        device: &str,
+        batch_max: usize,
+        max_backoff: Duration,
+    ) -> Pusher {
+        let batch_max = batch_max.clamp(1, MAX_EVENTS + MAX_WOULD_HAVES);
+        Pusher {
+            transport,
+            key,
+            device: device.to_string(),
+            batch_max,
+            cur_max: batch_max,
+            backoff: Backoff::new(max_backoff),
+            pending: None,
+            refused_reported: false,
+            heartbeats: Arc::new(Mutex::new(Vec::new())),
         }
     }
-    let bytes = reader.join().unwrap_or_default();
-    serde_json::from_slice(&bytes).unwrap_or_else(|_| fail("tentacle-act gave no JSON"))
+
+    /// Queue a heartbeat (keeping the newest [`MAX_HEARTBEATS`]).
+    pub fn heartbeat(&self, hb: Heartbeat) {
+        if let Ok(mut v) = self.heartbeats.lock() {
+            v.push(hb);
+            let extra = v.len().saturating_sub(MAX_HEARTBEATS);
+            v.drain(..extra);
+        }
+    }
+
+    /// Seal the next batch, if there is anything to send.
+    fn seal_next(&mut self, spool: &mut Spool, now: i64) -> Result<Option<Sealed>, String> {
+        // Resume the recorded batch (after a restart) under its own id,
+        // without adding anything new to it.
+        let (id, seqs) = match spool.batch() {
+            Some((id, seqs)) => (Some(id), seqs),
+            None => (
+                None,
+                spool.peek(self.cur_max).iter().map(|i| i.seq).collect(),
+            ),
+        };
+        let hbs: Vec<Heartbeat> = if id.is_some() {
+            Vec::new()
+        } else {
+            self.heartbeats
+                .lock()
+                .map(|mut v| std::mem::take(&mut *v))
+                .unwrap_or_default()
+        };
+        let mut b = Batch {
+            v: BATCH_V,
+            device: self.device.clone(),
+            batch_id: String::new(),
+            sent_ms: now,
+            events: Vec::new(),
+            heartbeats: hbs,
+            would_haves: Vec::new(),
+        };
+        let mut used = Vec::new();
+        let mut junk = Vec::new();
+        for seq in seqs {
+            let Some(it) = spool.get(seq) else { continue };
+            match it.kind {
+                Kind::Event if b.events.len() < MAX_EVENTS => {
+                    match serde_json::from_value::<Event>(it.body.clone()) {
+                        Ok(e) => b.events.push(e),
+                        Err(_) => junk.push(seq),
+                    }
+                }
+                Kind::WouldHave if b.would_haves.len() < MAX_WOULD_HAVES => {
+                    match serde_json::from_value::<WouldHave>(it.body.clone()) {
+                        Ok(w) => b.would_haves.push(w),
+                        Err(_) => junk.push(seq),
+                    }
+                }
+                _ => continue,
+            }
+            if !junk.contains(&seq) {
+                used.push(seq);
+            }
+        }
+        if !junk.is_empty() {
+            spool.ack(&junk)?;
+        }
+        if used.is_empty() && b.heartbeats.is_empty() {
+            spool.clear_batch();
+            return Ok(None);
+        }
+        b.batch_id = id.unwrap_or_else(|| {
+            format!(
+                "b-{now}-{}-{}",
+                used.first().copied().unwrap_or(0),
+                used.len()
+            )
+        });
+        let (mut body, mut sig) = seal(&b, &self.key)?;
+        // Too big for Kora: send the first half (the rest goes next time).
+        while body.len() > MAX_BODY && (b.events.len() + b.would_haves.len()) > 1 {
+            let keep_e = b.events.len() / 2;
+            let keep_w = b.would_haves.len() / 2;
+            b.events.truncate(keep_e);
+            b.would_haves.truncate(keep_w);
+            // `used` is in spool order, events and would-haves mixed: keep
+            // the seqs whose items are still in the batch.
+            let mut ne = 0;
+            let mut nw = 0;
+            used.retain(|seq| match spool.get(*seq).map(|i| i.kind) {
+                Some(Kind::Event) if ne < keep_e => {
+                    ne += 1;
+                    true
+                }
+                Some(Kind::WouldHave) if nw < keep_w => {
+                    nw += 1;
+                    true
+                }
+                _ => false,
+            });
+            (body, sig) = seal(&b, &self.key)?;
+        }
+        if !used.is_empty() {
+            spool.set_batch(&b.batch_id, &used)?;
+        }
+        Ok(Some(Sealed {
+            seqs: used,
+            body,
+            sig,
+        }))
+    }
+
+    /// Send one batch (or wait). Self-events to record go to `events`.
+    pub fn step(&mut self, spool: &Mutex<Spool>, now: i64, events: &mut Vec<Event>) -> Step {
+        if !self.backoff.ready(now) {
+            return Step::Waiting;
+        }
+        if self.pending.is_none() {
+            let sealed = {
+                let Ok(mut sp) = spool.lock() else {
+                    return Step::Retry("spool lock".into());
+                };
+                self.seal_next(&mut sp, now)
+            };
+            match sealed {
+                Ok(Some(s)) => self.pending = Some(s),
+                Ok(None) => return Step::Idle,
+                Err(e) => {
+                    self.backoff.fail(now);
+                    return Step::Retry(e);
+                }
+            }
+        }
+        let Some(p) = self.pending.clone() else {
+            return Step::Idle;
+        };
+        let headers = [
+            ("Kora-Key", self.key.public_hex()),
+            ("Kora-Signature", p.sig.clone()),
+        ];
+        let resp = match self.transport.post(BATCH_PATH, &p.body, &headers) {
+            Ok(r) => r,
+            Err(e) => {
+                self.backoff.fail(now);
+                return Step::Retry(e);
+            }
+        };
+        let reply: Reply = serde_json::from_slice(&resp.body).unwrap_or_default();
+        let mut done = |me: &mut Pusher| {
+            me.pending = None;
+            if let Ok(mut sp) = spool.lock() {
+                if let Err(e) = sp.ack(&p.seqs) {
+                    events.push(push_event(
+                        &me.device,
+                        Severity::Error,
+                        format!("spool: {e}"),
+                    ));
+                }
+                sp.clear_batch();
+            }
+        };
+        match resp.status {
+            200..=299 => {
+                done(self);
+                self.backoff.ok();
+                self.cur_max = self.batch_max;
+                self.refused_reported = false;
+                Step::Delivered {
+                    items: p.seqs.len(),
+                    orders: reply.orders,
+                }
+            }
+            400 => {
+                done(self);
+                let why: String = reply
+                    .message
+                    .or(reply.error)
+                    .unwrap_or_default()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(200)
+                    .collect();
+                events.push(push_event(
+                    &self.device,
+                    Severity::Error,
+                    format!("Kora refused a batch as malformed and it was dropped: {why}"),
+                ));
+                Step::Dropped(why)
+            }
+            403 => {
+                let state: String = reply
+                    .state
+                    .or(reply.error)
+                    .unwrap_or_else(|| "refused".into())
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .take(32)
+                    .collect();
+                if !self.refused_reported {
+                    self.refused_reported = true;
+                    events.push(push_event(
+                        &self.device,
+                        Severity::Warning,
+                        format!("Kora does not take this device yet ({state}); keeping the spool"),
+                    ));
+                }
+                self.backoff.until_ms = now + REFUSED_WAIT_MS;
+                Step::Refused(state)
+            }
+            413 => {
+                // Not taken: seal again, smaller, under a new id.
+                self.pending = None;
+                if let Ok(mut sp) = spool.lock() {
+                    sp.clear_batch();
+                }
+                self.cur_max = (self.cur_max / 2).max(1);
+                Step::Retry("batch too large; halving".into())
+            }
+            429 => {
+                let wait = resp.retry_after_s.map_or(TOO_MANY_WAIT_MS, |s| {
+                    i64::try_from(s.min(3600)).unwrap_or(3600) * 1000
+                });
+                self.backoff.until_ms = now + wait;
+                Step::Retry("Kora asked to slow down".into())
+            }
+            s => {
+                self.backoff.fail(now);
+                Step::Retry(format!("Kora answered HTTP {s}"))
+            }
+        }
+    }
 }

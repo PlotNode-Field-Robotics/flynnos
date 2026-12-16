@@ -33,12 +33,16 @@ impl DeviceKey {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    if let Ok(m) = std::fs::metadata(&path)
-                        && m.permissions().mode() & 0o077 != 0
-                    {
-                        // Tighten it rather than refuse to start.
-                        let _ =
-                            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                    let m = std::fs::symlink_metadata(&path)
+                        .map_err(|e| format!("device key: {}", e.kind()))?;
+                    if !m.is_file() {
+                        return Err("device key is not a regular file".into());
+                    }
+                    if m.permissions().mode() & 0o077 != 0 {
+                        return Err(format!(
+                            "device key {} is readable or writable by others; fix it to 0600 or make a new key",
+                            path.display()
+                        ));
                     }
                 }
                 let pair = Ed25519KeyPair::from_pkcs8(&bytes)
@@ -49,20 +53,31 @@ impl DeviceKey {
                 std::fs::create_dir_all(dir).map_err(|e| format!("state dir: {}", e.kind()))?;
                 let doc = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
                     .map_err(|_| "cannot generate the device key".to_string())?;
+                // Write a private temporary file, then link it into place:
+                // the link fails rather than replace a key that appeared
+                // meanwhile, and a crash never leaves half a key.
+                let tmp = dir.join(format!(".{KEY_FILE}.{}.tmp", std::process::id()));
+                let _ = std::fs::remove_file(&tmp);
                 let mut o = std::fs::OpenOptions::new();
                 o.write(true).create_new(true);
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::OpenOptionsExt;
-                    o.mode(0o600);
+                    o.mode(0o600)
+                        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
                 }
                 use std::io::Write;
                 let mut f = o
-                    .open(&path)
+                    .open(&tmp)
                     .map_err(|e| format!("device key: {}", e.kind()))?;
-                f.write_all(doc.as_ref())
-                    .and_then(|()| f.sync_all())
-                    .map_err(|e| format!("device key: {}", e.kind()))?;
+                let written = f.write_all(doc.as_ref()).and_then(|()| f.sync_all());
+                drop(f);
+                let linked = written.and_then(|()| std::fs::hard_link(&tmp, &path));
+                let _ = std::fs::remove_file(&tmp);
+                linked.map_err(|e| format!("device key: {}", e.kind()))?;
+                if let Ok(d) = std::fs::File::open(dir) {
+                    let _ = d.sync_all();
+                }
                 let pair = Ed25519KeyPair::from_pkcs8(doc.as_ref())
                     .map_err(|_| "device key: bad key".to_string())?;
                 Ok((DeviceKey { pair }, true))

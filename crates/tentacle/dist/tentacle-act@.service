@@ -1,0 +1,24 @@
+# One run of tentacle-act for one connection on tentacle-act.socket.
+# It takes no arguments and always reads /etc/tentacle/tentacle.toml, which
+# (with Kora's key and /var/lib/tentacle-act) must be root's alone.
+
+[Unit]
+Description=Tentacle root helper (one signed Kora order)
+Documentation=https://github.com/PlotNode-Field-Robotics/flynnos/tree/main/crates/tentacle-act
+CollectMode=inactive-or-failed
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/tentacle-act
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+User=root
+StateDirectory=tentacle-act
+StateDirectoryMode=0700
+# 32 steps at most, the longest a 600 s device wait.
+TimeoutStartSec=5h
+KillMode=control-group
+PrivateTmp=yes
+ProtectHome=yes
+NoNewPrivileges=yes

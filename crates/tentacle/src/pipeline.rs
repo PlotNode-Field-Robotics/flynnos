@@ -287,9 +287,9 @@ impl Pipeline {
         self.stats.redactions += u64::from(s.redactions.total());
         e.message = s.text;
         for v in e.fields.values_mut() {
-            if v.bytes()
-                .all(|b| b.is_ascii_digit() || b == b'.' || b == b'-')
-            {
+            // Plain integers (counts, exit codes) cannot hide a secret.
+            // Anything with a dot can be an address, so it is scrubbed.
+            if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
                 continue;
             }
             let s = sc.scrub(v);

@@ -8,9 +8,9 @@
 //! * [`pipeline`]: normalise, scrub (per source), strip the unit prefix,
 //!   Drain, fingerprint and deduplicate, the local detectors, and the
 //!   local playbooks in **warn mode** (kora-core's planner);
-//! * [`spool`]: an on-disk queue with a size cap that never drops a
-//!   critical item;
-//! * [`push`]: signed batches to Kora over HTTPS, with backoff, a
+//! * [`spool`]: an on-disk queue with a size cap that keeps critical items
+//!   up to a hard ceiling;
+//! * [`push`]: signed batches to Kora's ingest over HTTPS, with backoff, a
 //!   heartbeat every minute, and the gate in front of `tentacle-act`;
 //! * [`sdnotify`]: `Type=notify` and the systemd watchdog, by hand;
 //! * [`out`]: the local warn-mode log and the Proving Ground's `--out` file.

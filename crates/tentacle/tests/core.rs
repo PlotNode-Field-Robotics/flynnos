@@ -54,7 +54,7 @@ fn spool_drops_lowest_severity_oldest_first() {
 fn spool_never_drops_critical() {
     let mut s = Spool::in_memory(300);
     let mut crit = Vec::new();
-    for _ in 0..10 {
+    for _ in 0..5 {
         crit.push(
             s.push(Kind::WouldHave, Severity::Critical, body(100))
                 .unwrap(),
@@ -68,6 +68,35 @@ fn spool_never_drops_critical() {
         "over the cap rather than lose a critical item"
     );
     assert_eq!(s.dropped, 1);
+    assert_eq!(s.dropped_hard, 0);
+}
+
+#[test]
+fn spool_hard_ceiling_drops_oldest_even_critical() {
+    let mut s = Spool::in_memory(300);
+    let mut seqs = Vec::new();
+    for _ in 0..20 {
+        seqs.push(s.push(Kind::Event, Severity::Critical, body(100)).unwrap());
+    }
+    assert!(s.bytes() <= 300 * tentacle::spool::HARD_FACTOR);
+    assert!(s.dropped_hard > 0);
+    let left: Vec<u64> = s.peek(100).iter().map(|i| i.seq).collect();
+    assert_eq!(left.last(), seqs.last(), "the newest stay");
+    assert!(!left.contains(&seqs[0]), "the oldest went");
+}
+
+#[test]
+fn spool_open_skips_duplicate_and_max_seqs() {
+    let dir = tmp("dupseq");
+    let line =
+        |seq: u64| format!("{{\"seq\":{seq},\"sev\":\"info\",\"kind\":\"event\",\"body\":{{}}}}\n");
+    let text = format!("{}{}{}", line(5), line(5), line(u64::MAX));
+    std::fs::write(dir.join("spool.jsonl"), text).unwrap();
+    let mut s = Spool::open(&dir, 1 << 20).unwrap();
+    assert_eq!(s.depth(), 1);
+    let next = s.push(Kind::Event, Severity::Info, body(1)).unwrap();
+    assert_eq!(next, 6);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -289,35 +318,404 @@ fn pipeline_state_round_trips() {
 
 // ---------- batches and the gate ----------
 
+struct Mock {
+    sent: Sent,
+    answers: std::sync::Arc<std::sync::Mutex<Vec<push::Response>>>,
+}
+
+impl push::Transport for Mock {
+    fn post(
+        &self,
+        path: &str,
+        body: &[u8],
+        headers: &[(&'static str, String)],
+    ) -> Result<push::Response, String> {
+        self.sent
+            .lock()
+            .unwrap()
+            .push((path.to_string(), body.to_vec(), headers.to_vec()));
+        let mut a = self.answers.lock().unwrap();
+        if a.is_empty() {
+            Err("offline".into())
+        } else {
+            Ok(a.remove(0))
+        }
+    }
+}
+
+type Request = (String, Vec<u8>, Vec<(&'static str, String)>);
+type Sent = std::sync::Arc<std::sync::Mutex<Vec<Request>>>;
+
+fn pusher(answers: Vec<(u16, &str, Option<u64>)>) -> (push::Pusher, Sent) {
+    let sent: Sent = Default::default();
+    let answers = answers
+        .into_iter()
+        .map(|(status, body, retry_after_s)| push::Response {
+            status,
+            body: body.as_bytes().to_vec(),
+            retry_after_s,
+        })
+        .collect();
+    let m = Mock {
+        sent: sent.clone(),
+        answers: std::sync::Arc::new(std::sync::Mutex::new(answers)),
+    };
+    let p = push::Pusher::new(
+        Box::new(m),
+        DeviceKey::from_seed([3; 32]),
+        "DV-13",
+        200,
+        std::time::Duration::from_secs(60),
+    );
+    (p, sent)
+}
+
+fn spool_with(n_events: usize) -> std::sync::Mutex<Spool> {
+    let mut s = Spool::in_memory(64 << 20);
+    for i in 0..n_events {
+        let e = Event::new(
+            "DV-13",
+            Source::Journal,
+            1,
+            Severity::Info,
+            format!("line {i}"),
+        );
+        s.push(
+            Kind::Event,
+            Severity::Info,
+            serde_json::to_value(&e).unwrap(),
+        )
+        .unwrap();
+    }
+    let mut p = Pipeline::new(Settings::new("DV-13"), 0).unwrap();
+    for o in p.process(
+        Event::new(
+            "DV-13",
+            Source::Docker,
+            1,
+            Severity::Warning,
+            "container die sonarr (exit 1)",
+        )
+        .with_container("sonarr"),
+        1,
+    ) {
+        if let Out::WouldHave(w) = o {
+            s.push(
+                Kind::WouldHave,
+                Severity::Warning,
+                serde_json::to_value(&w).unwrap(),
+            )
+            .unwrap();
+        }
+    }
+    std::sync::Mutex::new(s)
+}
+
+fn keys_of(v: &serde_json::Value) -> Vec<String> {
+    let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+    k.sort();
+    k
+}
+
+/// The body matches Kora's `kora::batch::Batch` (PR #593) field for field.
 #[test]
-fn batches_are_signed_and_tamper_evident() {
+fn batches_match_koras_ingest_shape() {
+    let kora: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/kora-batch.json")).unwrap();
+    // Kora's shape parses as ours...
+    let b: push::Batch = serde_json::from_value(kora.clone()).unwrap();
+    // ...and ours serialises to exactly Kora's field set.
+    assert_eq!(keys_of(&serde_json::to_value(&b).unwrap()), keys_of(&kora));
+    // Unknown fields are refused, as Kora refuses them.
+    let mut extra = kora.clone();
+    extra["key"] = serde_json::json!("x");
+    assert!(serde_json::from_value::<push::Batch>(extra).is_err());
+
+    let (mut p, sent) = pusher(vec![(
+        200,
+        r#"{"accepted":3,"plans":[],"mode":"warn"}"#,
+        None,
+    )]);
+    p.heartbeat(kora_core::Heartbeat {
+        v: kora_core::wire::HEARTBEAT_V,
+        device: "DV-13".into(),
+        time_ms: 1,
+        seq: 1,
+        tentacle_version: tentacle::VERSION.into(),
+        interval_ms: 60_000,
+        uptime_s: 5,
+        spool_depth: 0,
+        spool_dropped: 0,
+        collectors: Default::default(),
+    });
+    let sp = spool_with(2);
+    let mut ev = Vec::new();
+    let step = p.step(&sp, 1000, &mut ev);
+    assert!(
+        matches!(step, push::Step::Delivered { items: 3, .. }),
+        "{step:?}"
+    );
+    assert_eq!(sp.lock().unwrap().depth(), 0);
+    let sent = sent.lock().unwrap();
+    let (path, body, headers) = &sent[0];
+    assert_eq!(path, "/kora/v1/ingest");
+    let v: serde_json::Value = serde_json::from_slice(body).unwrap();
+    assert_eq!(keys_of(&v), keys_of(&kora));
+    assert_eq!(v["events"].as_array().unwrap().len(), 2);
+    assert_eq!(v["would_haves"].as_array().unwrap().len(), 1);
+    assert_eq!(v["heartbeats"].as_array().unwrap().len(), 1);
+    // Every event, heartbeat and plan passes kora-core's own checks.
+    let b: push::Batch = serde_json::from_slice(body).unwrap();
+    for e in &b.events {
+        e.check().unwrap();
+    }
+    for h in &b.heartbeats {
+        h.check().unwrap();
+    }
+    let names: Vec<&str> = headers.iter().map(|(k, _)| *k).collect();
+    assert_eq!(names, vec!["Kora-Key", "Kora-Signature"]);
     let key = DeviceKey::from_seed([3; 32]);
-    let mut s = Spool::in_memory(1 << 20);
-    let e = Event::new("DV-0", Source::Journal, 1, Severity::Info, "hello");
-    s.push(
-        Kind::Event,
-        Severity::Info,
-        serde_json::to_value(&e).unwrap(),
-    )
-    .unwrap();
-    s.push(
-        Kind::WouldHave,
-        Severity::Warning,
-        serde_json::json!({"playbook": "x"}),
-    )
-    .unwrap();
-    let items = s.peek(10);
-    let b = push::build("DV-0", &key, 5, &items, None);
-    assert_eq!(b.events.len(), 1);
-    assert_eq!(b.would_haves.len(), 1);
-    let (body, sig) = push::seal(&b, &key).unwrap();
-    assert!(push::verify_sealed(&body, &sig, &key.public()));
+    assert_eq!(headers[0].1, key.public_hex());
+    assert_eq!(headers[1].1.len(), 128);
+    assert!(push::verify_sealed(body, &headers[1].1, &key.public()));
     let mut bad = body.clone();
     bad[10] ^= 1;
-    assert!(!push::verify_sealed(&bad, &sig, &key.public()));
-    let other = DeviceKey::from_seed([4; 32]);
-    assert!(!push::verify_sealed(&body, &sig, &other.public()));
-    assert!(!push::verify_sealed(&body, "zz", &key.public()));
+    assert!(!push::verify_sealed(&bad, &headers[1].1, &key.public()));
+    assert!(!push::verify_sealed(
+        body,
+        &headers[1].1,
+        &DeviceKey::from_seed([4; 32]).public()
+    ));
+}
+
+#[test]
+fn a_retry_keeps_its_batch_id() {
+    let (mut p, sent) = pusher(vec![(503, "", None), (200, r#"{"duplicate":true}"#, None)]);
+    let sp = spool_with(3);
+    let mut ev = Vec::new();
+    assert!(matches!(p.step(&sp, 1000, &mut ev), push::Step::Retry(_)));
+    // A new item arriving meanwhile does not join the batch being retried.
+    sp.lock()
+        .unwrap()
+        .push(
+            Kind::Event,
+            Severity::Info,
+            serde_json::to_value(Event::new(
+                "DV-13",
+                Source::Journal,
+                1,
+                Severity::Info,
+                "late",
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+    p.backoff.until_ms = 0;
+    assert!(matches!(
+        p.step(&sp, 99_000, &mut ev),
+        push::Step::Delivered { items: 4, .. }
+    ));
+    let sent = sent.lock().unwrap();
+    let ids: Vec<String> = sent
+        .iter()
+        .map(|(_, b, _)| {
+            serde_json::from_slice::<serde_json::Value>(b).unwrap()["batch_id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(ids[0], ids[1]);
+    assert_eq!(sent[0].1, sent[1].1, "the same bytes go again");
+    assert_eq!(
+        sp.lock().unwrap().depth(),
+        1,
+        "the late item waits for the next batch"
+    );
+}
+
+#[test]
+fn the_batch_id_survives_a_restart() {
+    let dir = tmp("batchid");
+    let id;
+    {
+        let mut s = Spool::open(&dir, 1 << 20).unwrap();
+        for i in 0..3 {
+            let e = Event::new(
+                "DV-13",
+                Source::Journal,
+                1,
+                Severity::Info,
+                format!("x {i}"),
+            );
+            s.push(
+                Kind::Event,
+                Severity::Info,
+                serde_json::to_value(&e).unwrap(),
+            )
+            .unwrap();
+        }
+        let sp = std::sync::Mutex::new(s);
+        let (mut p, sent) = pusher(vec![]);
+        let mut ev = Vec::new();
+        assert!(matches!(p.step(&sp, 1000, &mut ev), push::Step::Retry(_)));
+        let b = &sent.lock().unwrap()[0].1;
+        id = serde_json::from_slice::<serde_json::Value>(b).unwrap()["batch_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        sp.lock().unwrap().sync();
+    }
+    let s = Spool::open(&dir, 1 << 20).unwrap();
+    assert_eq!(s.batch().map(|b| b.0), Some(id.clone()));
+    let sp = std::sync::Mutex::new(s);
+    let (mut p, sent) = pusher(vec![(200, "{}", None)]);
+    let mut ev = Vec::new();
+    assert!(matches!(
+        p.step(&sp, 2000, &mut ev),
+        push::Step::Delivered { items: 3, .. }
+    ));
+    let b = &sent.lock().unwrap()[0].1;
+    let v: serde_json::Value = serde_json::from_slice(b).unwrap();
+    assert_eq!(v["batch_id"].as_str().unwrap(), id);
+    drop(sp);
+    let s = Spool::open(&dir, 1 << 20).unwrap();
+    assert!(s.batch().is_none());
+    assert_eq!(s.depth(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn replies_403_400_429_and_413() {
+    // 403: keep everything, wait long, say so once.
+    let (mut p, _) = pusher(vec![
+        (403, r#"{"state":"waiting"}"#, None),
+        (403, r#"{"state":"waiting"}"#, None),
+    ]);
+    let sp = spool_with(2);
+    let mut ev = Vec::new();
+    assert_eq!(
+        p.step(&sp, 1000, &mut ev),
+        push::Step::Refused("waiting".into())
+    );
+    assert!(p.step(&sp, 2000, &mut ev) == push::Step::Waiting);
+    assert!(p.backoff.until_ms >= 1000 + push::REFUSED_WAIT_MS);
+    p.backoff.until_ms = 0;
+    assert!(matches!(p.step(&sp, 3000, &mut ev), push::Step::Refused(_)));
+    assert_eq!(ev.len(), 1, "one self-event, not one per try");
+    assert_eq!(sp.lock().unwrap().depth(), 3);
+
+    // 400: drop the batch, report it.
+    let (mut p, _) = pusher(vec![(
+        400,
+        r#"{"error":"bad_batch","message":"event 0: bad"}"#,
+        None,
+    )]);
+    let sp = spool_with(2);
+    let mut ev = Vec::new();
+    assert!(matches!(p.step(&sp, 1000, &mut ev), push::Step::Dropped(_)));
+    assert_eq!(sp.lock().unwrap().depth(), 0);
+    assert!(ev[0].message.contains("malformed"));
+
+    // 429: honour Retry-After.
+    let (mut p, _) = pusher(vec![(429, "", Some(120))]);
+    let sp = spool_with(1);
+    let mut ev = Vec::new();
+    assert!(matches!(p.step(&sp, 1000, &mut ev), push::Step::Retry(_)));
+    assert_eq!(p.backoff.until_ms, 1000 + 120_000);
+
+    // 413: the next batch is half the size.
+    let (mut p, sent) = pusher(vec![(413, "", None), (200, "{}", None)]);
+    let sp = spool_with(299);
+    let mut ev = Vec::new();
+    assert!(matches!(p.step(&sp, 1000, &mut ev), push::Step::Retry(_)));
+    let step = p.step(&sp, 1001, &mut ev);
+    assert!(
+        matches!(step, push::Step::Delivered { items: 100, .. }),
+        "{step:?}"
+    );
+    let sent = sent.lock().unwrap();
+    let id = |i: usize| {
+        serde_json::from_slice::<serde_json::Value>(&sent[i].1).unwrap()["batch_id"].clone()
+    };
+    assert_ne!(id(0), id(1), "a smaller batch is a new batch");
+}
+
+#[test]
+fn batches_respect_koras_caps() {
+    let (mut p, sent) = pusher(vec![(200, "{}", None)]);
+    let p_max = push::MAX_EVENTS;
+    let mut s = Spool::in_memory(64 << 20);
+    for i in 0..(p_max + 10) {
+        let e = Event::new(
+            "DV-13",
+            Source::Journal,
+            1,
+            Severity::Info,
+            format!("l {i}"),
+        );
+        s.push(
+            Kind::Event,
+            Severity::Info,
+            serde_json::to_value(&e).unwrap(),
+        )
+        .unwrap();
+    }
+    let sp = std::sync::Mutex::new(s);
+    let (mut big, sent_big) = {
+        let sent: Sent = Default::default();
+        let m = Mock {
+            sent: sent.clone(),
+            answers: std::sync::Arc::new(std::sync::Mutex::new(vec![push::Response {
+                status: 200,
+                body: b"{}".to_vec(),
+                retry_after_s: None,
+            }])),
+        };
+        (
+            push::Pusher::new(
+                Box::new(m),
+                DeviceKey::from_seed([3; 32]),
+                "DV-13",
+                100_000,
+                std::time::Duration::from_secs(60),
+            ),
+            sent,
+        )
+    };
+    let mut ev = Vec::new();
+    assert!(matches!(
+        big.step(&sp, 1000, &mut ev),
+        push::Step::Delivered { .. }
+    ));
+    let b = &sent_big.lock().unwrap()[0].1;
+    let v: serde_json::Value = serde_json::from_slice(b).unwrap();
+    assert!(v["events"].as_array().unwrap().len() <= push::MAX_EVENTS);
+    assert!(b.len() <= push::MAX_BODY);
+    for i in 0..30 {
+        p.heartbeat(kora_core::Heartbeat {
+            v: kora_core::wire::HEARTBEAT_V,
+            device: "DV-13".into(),
+            time_ms: i,
+            seq: u64::try_from(i).unwrap(),
+            tentacle_version: tentacle::VERSION.into(),
+            interval_ms: 60_000,
+            uptime_s: 5,
+            spool_depth: 0,
+            spool_dropped: 0,
+            collectors: Default::default(),
+        });
+    }
+    let empty = std::sync::Mutex::new(Spool::in_memory(1 << 20));
+    assert!(matches!(
+        p.step(&empty, 1000, &mut ev),
+        push::Step::Delivered { items: 0, .. }
+    ));
+    let v: serde_json::Value = serde_json::from_slice(&sent.lock().unwrap()[0].1).unwrap();
+    assert_eq!(
+        v["heartbeats"].as_array().unwrap().len(),
+        push::MAX_HEARTBEATS
+    );
 }
 
 #[test]
@@ -337,7 +735,23 @@ fn device_key_is_made_once_and_private() {
             .permissions()
             .mode();
         assert_eq!(m & 0o777, 0o600);
+        // A key others can read is refused, not quietly used.
+        std::fs::set_permissions(
+            dir.join("device.key"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert!(DeviceKey::load_or_create(&dir).is_err());
     }
+    let names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["device.key".to_string()],
+        "no temporary file left"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -415,6 +829,16 @@ fn example_config_parses_and_defaults_are_safe() {
     assert_eq!(d.act, Act::Disabled);
     assert_eq!(d.mode, tentacle::config::RunMode::Warn);
     assert!(d.kora.is_none());
+    assert!(
+        !d.collectors.docker.enabled,
+        "docker is root-equivalent: off by default"
+    );
+    assert!(!c.collectors.docker.enabled);
+    assert!(!d.collectors.apps.enabled);
+    // A section that does not say enabled stays off.
+    let x =
+        Config::parse("device = \"x\"\n[collectors.docker]\nsocket = \"/run/p.sock\"\n").unwrap();
+    assert!(!x.collectors.docker.enabled);
     assert!(
         Config::parse("device = \"x\"\nnot_a_key = 1\n").is_err(),
         "unknown keys are refused"

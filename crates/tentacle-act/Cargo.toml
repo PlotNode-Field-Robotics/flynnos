@@ -28,3 +28,8 @@ ring = { version = "0.17", default-features = false }
 # Unit and container name checks. regex is already in the tree through
 # kora-core and matches in linear time.
 regex = "1"
+# O_NOFOLLOW and O_CLOEXEC when the root helper opens its config, Kora's key
+# and the nonce files (no symlink clobbering), and kill(2) on a timed-out
+# action's whole process group (one small unsafe call in run.rs). Already
+# in the tree (flynnos-platform, tentacle).
+libc = "0.2"

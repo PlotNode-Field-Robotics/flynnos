@@ -4,8 +4,11 @@
 //! * Items are appended to `spool.jsonl`, one JSON line each:
 //!   `{"seq":N,"sev":"warning","kind":"event","body":{...}}`.
 //! * Over the cap, the **lowest-severity, oldest** item is dropped first.
-//!   **Critical items are never dropped**, even if that means going over
-//!   the cap.
+//!   Critical items are not dropped for the cap; they may take the spool
+//!   over it, up to a **hard ceiling** of [`HARD_FACTOR`] times the cap.
+//!   Past that (Kora gone for a long time and a flood of critical items)
+//!   the oldest items go whatever their severity, counted in
+//!   [`Spool::dropped_hard`] so the Tentacle reports it.
 //! * Delivery is recorded at once as an `{"ack":[seq...]}` line, so a
 //!   restart does not send delivered items again.
 //! * Delivered and dropped items are removed by rewriting the
@@ -24,6 +27,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::util::write_atomic;
 
+/// The hard ceiling is this many times the cap.
+pub const HARD_FACTOR: u64 = 4;
+
 /// What an item is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -32,14 +38,20 @@ pub enum Kind {
     Event,
     /// A [`kora_core::WouldHave`].
     WouldHave,
-    /// A `tentacle-act` result.
-    ActResult,
 }
 
 /// A delivery record: these items are gone.
 #[derive(Serialize, Deserialize)]
 struct AckLine {
     ack: Vec<u64>,
+}
+
+/// The batch being sent: its id stays the same across retries and
+/// restarts, so Kora can take it once.
+#[derive(Serialize, Deserialize)]
+struct BatchLine {
+    batch: String,
+    seqs: Vec<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -77,6 +89,9 @@ pub struct Spool {
     file: Option<File>,
     /// Items dropped over the cap since start (never critical ones).
     pub dropped: u64,
+    /// Items dropped over the hard ceiling, critical ones included.
+    pub dropped_hard: u64,
+    batch: Option<(String, Vec<u64>)>,
 }
 
 impl Spool {
@@ -92,6 +107,8 @@ impl Spool {
             next_seq: 1,
             file: None,
             dropped: 0,
+            dropped_hard: 0,
+            batch: None,
         }
     }
 
@@ -119,8 +136,15 @@ impl Spool {
                                 for seq in a.ack {
                                     s.remove(seq);
                                 }
-                            } else if let Ok(l) = serde_json::from_str::<Line>(line.trim_end()) {
-                                s.next_seq = s.next_seq.max(l.seq + 1);
+                                s.settle_batch();
+                            } else if let Ok(b) = serde_json::from_str::<BatchLine>(line.trim_end())
+                            {
+                                s.batch = Some((b.batch, b.seqs));
+                            } else if let Ok(l) = serde_json::from_str::<Line>(line.trim_end())
+                                && l.seq != u64::MAX
+                                && !s.items.contains_key(&l.seq)
+                            {
+                                s.next_seq = s.next_seq.max(l.seq.saturating_add(1));
                                 s.insert(Item {
                                     seq: l.seq,
                                     sev: l.sev,
@@ -137,6 +161,7 @@ impl Spool {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("spool: {}", e.kind())),
         }
+        s.settle_batch();
         // Start clean: rewrite what was read (drops torn lines and dead items).
         s.compact()?;
         s.enforce_cap();
@@ -215,11 +240,19 @@ impl Spool {
     fn enforce_cap(&mut self) {
         while self.live_bytes > self.cap {
             let Some(&(_, seq)) = self.order.iter().next() else {
-                // Only critical items left: keep them all.
+                // Only critical items left: keep them, up to the ceiling.
                 break;
             };
             self.remove(seq);
             self.dropped += 1;
+        }
+        let hard = self.cap.saturating_mul(HARD_FACTOR);
+        while self.live_bytes > hard {
+            let Some(&seq) = self.items.keys().next() else {
+                break;
+            };
+            self.remove(seq);
+            self.dropped_hard += 1;
         }
     }
 
@@ -243,7 +276,57 @@ impl Spool {
             .map_err(|_| "spool: cannot encode".to_string())?;
         text.push('\n');
         self.append(&text)?;
+        self.settle_batch();
         self.maybe_compact()
+    }
+
+    /// Forget the batch once none of its items is waiting any more.
+    fn settle_batch(&mut self) {
+        if let Some((_, seqs)) = &self.batch
+            && !seqs.iter().any(|s| self.items.contains_key(s))
+        {
+            self.batch = None;
+        }
+    }
+
+    /// The batch being sent (id and items still waiting), if any.
+    pub fn batch(&self) -> Option<(String, Vec<u64>)> {
+        let (id, seqs) = self.batch.as_ref()?;
+        let live: Vec<u64> = seqs
+            .iter()
+            .copied()
+            .filter(|s| self.items.contains_key(s))
+            .collect();
+        if live.is_empty() {
+            None
+        } else {
+            Some((id.clone(), live))
+        }
+    }
+
+    /// Record the batch being sent, durably, before it goes out.
+    pub fn set_batch(&mut self, id: &str, seqs: &[u64]) -> Result<(), String> {
+        let mut text = serde_json::to_string(&BatchLine {
+            batch: id.to_string(),
+            seqs: seqs.to_vec(),
+        })
+        .map_err(|_| "spool: cannot encode".to_string())?;
+        text.push('\n');
+        self.append(&text)?;
+        self.sync();
+        self.batch = Some((id.to_string(), seqs.to_vec()));
+        Ok(())
+    }
+
+    /// Forget the batch (Kora did not take it; its items go again under a
+    /// new id).
+    pub fn clear_batch(&mut self) {
+        self.batch = None;
+    }
+
+    /// Items by sequence number.
+    pub fn get(&self, seq: u64) -> Option<&Item> {
+        self.items.get(&seq)
     }
 
     fn maybe_compact(&mut self) -> Result<(), String> {
@@ -273,6 +356,15 @@ impl Spool {
                 out.extend_from_slice(t.as_bytes());
                 out.push(b'\n');
             }
+        }
+        if let Some((id, seqs)) = &self.batch
+            && let Ok(t) = serde_json::to_string(&BatchLine {
+                batch: id.clone(),
+                seqs: seqs.clone(),
+            })
+        {
+            out.extend_from_slice(t.as_bytes());
+            out.push(b'\n');
         }
         self.file = None;
         write_atomic(&path, &out, 0o600)?;

@@ -16,7 +16,9 @@
 //!
 //! Argument checks:
 //!
-//! * a **unit** matches [`UNIT_PATTERN`];
+//! * a **unit** matches [`UNIT_PATTERN`]; one that a verb changes must also
+//!   be on the config's `units` list and must not start with one of
+//!   [`DENIED_UNITS`] (`sshd`, `ssh.`, `tentacle`, `systemd-`...);
 //! * a **container** matches [`CONTAINER_PATTERN`] and is on the config's
 //!   `containers` list;
 //! * a **mount point** is a plain absolute path (no `..`, no `//`, no
@@ -130,6 +132,17 @@ pub fn unit_ok(s: &str) -> bool {
     re(&R, UNIT_PATTERN).is_match(s)
 }
 
+/// Units the helper never touches, whatever the config says: anything
+/// whose name starts with one of these.
+pub const DENIED_UNITS: &[&str] = &[
+    "sshd", "ssh.", "ssh@", "tentacle", "systemd-", "dbus", "init.",
+];
+
+/// Is this unit on the never-touch list?
+pub fn unit_denied(s: &str) -> bool {
+    DENIED_UNITS.iter().any(|p| s.starts_with(p))
+}
+
 /// Is this a well-formed container name (list membership is separate)?
 pub fn container_name_ok(s: &str) -> bool {
     static R: OnceLock<Regex> = OnceLock::new();
@@ -207,6 +220,18 @@ fn unit(s: &str) -> Result<String, String> {
     }
 }
 
+/// A unit a verb may change: well formed, not denied, on the config list.
+fn unit_to_change(s: &str, cfg: &ActConfig) -> Result<String, String> {
+    let u = unit(s)?;
+    if unit_denied(&u) {
+        return Err("unit is on the never-touch list".into());
+    }
+    if !cfg.units.contains(&u) {
+        return Err("unit is not on the allowed list".into());
+    }
+    Ok(u)
+}
+
 fn arity(step: &Step, n: usize) -> Result<(), String> {
     if step.args.len() == n {
         Ok(())
@@ -241,11 +266,11 @@ pub fn plan(step: &Step, cfg: &ActConfig) -> Result<Action, String> {
         v @ ("restart_unit" | "start_unit" | "stop_unit") => {
             arity(step, 1)?;
             let verb = v.trim_end_matches("_unit");
-            Ok(systemctl(verb, unit(&a[0])?))
+            Ok(systemctl(verb, unit_to_change(&a[0], cfg)?))
         }
         "reset_failed_unit" => {
             arity(step, 1)?;
-            Ok(systemctl("reset-failed", unit(&a[0])?))
+            Ok(systemctl("reset-failed", unit_to_change(&a[0], cfg)?))
         }
         v @ ("restart_container" | "start_container" | "stop_container") => {
             arity(step, 1)?;
@@ -256,7 +281,7 @@ pub fn plan(step: &Step, cfg: &ActConfig) -> Result<Action, String> {
             arity(step, 2)?;
             match a[0].as_str() {
                 "docker" => Ok(docker("stop", container(&a[1], cfg)?)),
-                "unit" => Ok(systemctl("stop", unit(&a[1])?)),
+                "unit" => Ok(systemctl("stop", unit_to_change(&a[1], cfg)?)),
                 _ => Err("pause kind is not allowed".into()),
             }
         }

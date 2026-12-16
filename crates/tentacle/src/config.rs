@@ -174,7 +174,7 @@ impl Default for Common {
 }
 
 macro_rules! collector_cfg {
-    ($(#[$m:meta])* $name:ident { $($(#[$fm:meta])* $field:ident : $ty:ty = $def:expr),* $(,)? }) => {
+    ($(#[$m:meta])* $name:ident (on: $on:expr) { $($(#[$fm:meta])* $field:ident : $ty:ty = $def:expr),* $(,)? }) => {
         $(#[$m])*
         #[derive(Debug, Clone, Deserialize, PartialEq)]
         #[serde(deny_unknown_fields, default)]
@@ -190,7 +190,7 @@ macro_rules! collector_cfg {
         impl Default for $name {
             fn default() -> Self {
                 $name {
-                    enabled: true,
+                    enabled: $on,
                     max_events_per_min: 600,
                     interval_s: None,
                     $($field: $def,)*
@@ -212,28 +212,28 @@ macro_rules! collector_cfg {
 
 collector_cfg!(
     /// The systemd journal through `journalctl -f -o json`.
-    JournalCfg {
+    JournalCfg (on: true) {
         /// The journalctl program.
         journalctl: String = "journalctl".into(),
     }
 );
 collector_cfg!(
     /// The kernel log.
-    KmsgCfg {
+    KmsgCfg (on: true) {
         /// The kernel log device.
         path: String = "/dev/kmsg".into(),
     }
 );
 collector_cfg!(
     /// udev, through the kernel's uevent netlink socket.
-    UdevCfg {
+    UdevCfg (on: true) {
         /// Subsystems reported.
         subsystems: Vec<String> = vec!["block".into(), "usb".into(), "net".into(), "scsi".into()],
     }
 );
 collector_cfg!(
     /// systemd failed units and restart loops (`systemctl` polling).
-    SystemdCfg {
+    SystemdCfg (on: true) {
         /// The systemctl program.
         systemctl: String = "systemctl".into(),
         /// This many restarts within `restart_window_s` is a loop.
@@ -243,15 +243,19 @@ collector_cfg!(
     }
 );
 collector_cfg!(
-    /// Docker events over the unix socket.
-    DockerCfg {
+    /// Docker events over the unix socket. Off by default: membership of
+    /// the `docker` group is root-equivalent. To turn it on, point
+    /// `socket` at a read-only Docker socket proxy that allows only
+    /// `GET /events` (and give the Tentacle access to that socket only),
+    /// rather than adding the Tentacle to the `docker` group.
+    DockerCfg (on: false) {
         /// The socket.
         socket: String = "/var/run/docker.sock".into(),
     }
 );
 collector_cfg!(
     /// `smartctl -j` on a schedule.
-    SmartCfg {
+    SmartCfg (on: true) {
         /// The smartctl program (the Tentacle's user needs access to the disks).
         smartctl: String = "smartctl".into(),
         /// Devices; empty means `smartctl --scan`.
@@ -260,7 +264,7 @@ collector_cfg!(
 );
 collector_cfg!(
     /// /proc and /sys: PSI, memory, load, disk fill, hwmon temperatures.
-    MetricsCfg {
+    MetricsCfg (on: true) {
         /// Disk fill that is reported as a warning, percent.
         disk_warn_pct: f64 = 90.0,
         /// Temperature that is reported as a warning, Celsius.
@@ -269,11 +273,11 @@ collector_cfg!(
 );
 collector_cfg!(
     /// Package manager simulations (apt, dnf, pacman).
-    PackagesCfg {}
+    PackagesCfg (on: true) {}
 );
 collector_cfg!(
     /// Gateway and DNS probes, and the clock offset.
-    NetworkCfg {
+    NetworkCfg (on: true) {
         /// Names to resolve; empty means Kora's host name.
         dns_names: Vec<String> = Vec::new(),
         /// TCP ports tried on the gateway (a refusal still means it answered).
@@ -284,7 +288,7 @@ collector_cfg!(
 );
 collector_cfg!(
     /// Optional local app checks (off by default).
-    AppsCfg {
+    AppsCfg (on: false) {
         /// Jellyfin's local URL (loopback), for "is someone watching".
         jellyfin_url: Option<String> = None,
         /// A file holding the Jellyfin API key (read at run time, never logged).
@@ -299,7 +303,7 @@ collector_cfg!(
 );
 
 /// Every collector.
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields, default)]
 pub struct Collectors {
     /// The journal.
@@ -322,26 +326,6 @@ pub struct Collectors {
     pub network: NetworkCfg,
     /// Apps.
     pub apps: AppsCfg,
-}
-
-impl Default for Collectors {
-    fn default() -> Self {
-        Collectors {
-            journal: JournalCfg::default(),
-            kmsg: KmsgCfg::default(),
-            udev: UdevCfg::default(),
-            systemd: SystemdCfg::default(),
-            docker: DockerCfg::default(),
-            smart: SmartCfg::default(),
-            metrics: MetricsCfg::default(),
-            packages: PackagesCfg::default(),
-            network: NetworkCfg::default(),
-            apps: AppsCfg {
-                enabled: false,
-                ..AppsCfg::default()
-            },
-        }
-    }
 }
 
 /// The whole config.
@@ -384,12 +368,20 @@ pub struct Config {
     /// The collectors.
     #[serde(default)]
     pub collectors: Collectors,
-    /// How the helper is called (only when `act = "enabled"`).
-    #[serde(default)]
-    pub act_command: Vec<String>,
+    /// The helper's socket (`dist/tentacle-act.socket`), used only when
+    /// `act = "enabled"` and a playbook is enforce here.
+    #[serde(default = "default_act_socket")]
+    pub act_socket: String,
     /// `tentacle-act`'s own settings; read by the helper, not here.
     #[serde(default)]
     pub act_helper: Option<toml::Value>,
+}
+
+/// Where `tentacle-act.socket` listens.
+pub const DEFAULT_ACT_SOCKET: &str = "/run/tentacle-act.sock";
+
+fn default_act_socket() -> String {
+    DEFAULT_ACT_SOCKET.into()
 }
 
 impl Config {
@@ -426,7 +418,7 @@ impl Config {
             spool: SpoolCfg::default(),
             pipeline: PipelineCfg::default(),
             collectors: Collectors::default(),
-            act_command: Vec::new(),
+            act_socket: default_act_socket(),
             act_helper: None,
         }
     }
@@ -461,13 +453,8 @@ impl Config {
         if self.spool.max_bytes < 64 * 1024 {
             return Err("config: spool.max_bytes must be at least 65536".into());
         }
-        if self.act == Act::Enabled && self.act_command.is_empty() {
-            return Err("config: act = \"enabled\" needs act_command".into());
-        }
-        if let Some(p) = self.act_command.first()
-            && !p.starts_with('/')
-        {
-            return Err("config: act_command must start with an absolute path".into());
+        if !self.act_socket.starts_with('/') {
+            return Err("config: act_socket must be an absolute path".into());
         }
         let a = &self.collectors.apps;
         for (u, what) in [
