@@ -310,6 +310,25 @@ fn build_collectors(
             c.oslog.max_events_per_min,
         ));
     }
+    if c.mac_metrics.enabled {
+        v.push((
+            Box::new(Polled(collectors::mac_metrics::MacMetrics::new(
+                secs(c.mac_metrics.interval_s, 60),
+                c.mac_metrics.mounts.clone(),
+                c.mac_metrics.disk_warn_pct,
+            ))),
+            c.mac_metrics.max_events_per_min,
+        ));
+    }
+    if c.mac_power.enabled {
+        v.push((
+            Box::new(Polled(collectors::mac_power::MacPower::new(
+                secs(c.mac_power.interval_s, 900),
+                c.mac_power.service_capacity_pct,
+            ))),
+            c.mac_power.max_events_per_min,
+        ));
+    }
     v
 }
 

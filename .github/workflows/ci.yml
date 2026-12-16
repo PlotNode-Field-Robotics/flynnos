@@ -269,8 +269,8 @@ jobs:
       # seconds. Apple's `log` appends to a file as the root launchd job
       # will (here as the runner user, an admin, with a test predicate),
       # `logger` writes probe lines, and the Tentacle's --out file must
-      # hold a heartbeat and a probe parsed from the unified log. The
-      # metrics sample is checked once the Mac metrics collector exists (M4).
+      # hold a heartbeat, a probe parsed from the unified log and a Mac
+      # metrics sample (M4).
       - name: Live run (tentacle --out, 30 s)
         run: |
           set -euo pipefail
@@ -300,7 +300,11 @@ jobs:
           jq -e -s 'any(.[]; .kind == "event" and .event.fields.os == "macos"
               and (.event.message | startswith("tentacle-ci probe")))' "$d/out.jsonl" > /dev/null \
             || { echo "::error::no unified-log line parsed"; cat "$d/log.err"; exit 1; }
-          echo "heartbeat and a parsed unified-log line: ok"
+          jq -e -s 'any(.[]; .kind == "event" and .event.fields.os == "macos"
+              and .event.fields.sample == "metrics" and (.event.fields.load1 | type) == "string")' \
+              "$d/out.jsonl" > /dev/null \
+            || { echo "::error::no Mac metrics sample"; exit 1; }
+          echo "heartbeat, a parsed unified-log line and a metrics sample: ok"
 
   # A red macOS test on main is a finding (the pull request never ran it): open
   # or update one issue labelled `nightly`. The only job here with issues: write.

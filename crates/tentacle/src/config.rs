@@ -69,7 +69,7 @@ pub enum Platform {
 }
 
 /// The collectors that read macOS sources; off on every other platform.
-pub const MAC_ONLY: &[&str] = &["oslog"];
+pub const MAC_ONLY: &[&str] = &["oslog", "mac_metrics", "mac_power"];
 
 /// The collectors an HA app turns off (they cannot work in a container),
 /// besides the Mac ones.
@@ -77,7 +77,7 @@ pub const HA_APP_OFF: &[&str] = &["kmsg", "udev", "systemd", "smart", "packages"
 
 /// The collectors a Mac runs (the allow-list): the app checks and the Mac
 /// collectors.
-pub const MAC_ALLOWED: &[&str] = &["apps", "oslog"];
+pub const MAC_ALLOWED: &[&str] = &["apps", "oslog", "mac_metrics", "mac_power"];
 
 impl Platform {
     /// May the collector `name` run on this platform? Linux runs every
@@ -424,6 +424,27 @@ collector_cfg!(
     }
 );
 
+collector_cfg!(
+    /// Mac metrics (`collectors::mac_metrics`): sysctl, vm_stat, statvfs
+    /// and `pmset -g therm`. Runs only with `platform = "macos"`.
+    MacMetricsCfg (on: true) {
+        /// Mounts whose fill is sampled.
+        mounts: Vec<String> = vec!["/".into(), "/System/Volumes/Data".into()],
+        /// Disk fill that is reported as a warning, percent.
+        disk_warn_pct: f64 = 90.0,
+    }
+);
+collector_cfg!(
+    /// Mac battery and power (`collectors::mac_power`): `pmset -g batt`
+    /// and `ioreg -rn AppleSmartBattery`. Runs only with
+    /// `platform = "macos"`.
+    MacPowerCfg (on: true) {
+        /// A maximum capacity under this percent of design means the
+        /// battery needs service.
+        service_capacity_pct: f64 = 80.0,
+    }
+);
+
 /// Every collector.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields, default)]
@@ -454,11 +475,15 @@ pub struct Collectors {
     pub supervisor: SupervisorCfg,
     /// The macOS unified log.
     pub oslog: OslogCfg,
+    /// Mac metrics.
+    pub mac_metrics: MacMetricsCfg,
+    /// Mac battery and power.
+    pub mac_power: MacPowerCfg,
 }
 
 impl Collectors {
     /// Every collector's name, in the order of [`Collectors::switches`].
-    pub const NAMES: [&'static str; 13] = [
+    pub const NAMES: [&'static str; 15] = [
         "journal",
         "kmsg",
         "udev",
@@ -472,13 +497,15 @@ impl Collectors {
         "apps",
         "supervisor",
         "oslog",
+        "mac_metrics",
+        "mac_power",
     ];
 
     /// Every collector's name with its on/off switch. The destructuring
     /// has no `..`, so a new collector does not compile until it is named
     /// here, and then [`Platform::allows`] decides where it runs (on a Mac
     /// it is off until listed in [`MAC_ALLOWED`]).
-    pub fn switches(&mut self) -> [(&'static str, &mut bool); 13] {
+    pub fn switches(&mut self) -> [(&'static str, &mut bool); 15] {
         let Collectors {
             journal,
             kmsg,
@@ -493,6 +520,8 @@ impl Collectors {
             apps,
             supervisor,
             oslog,
+            mac_metrics,
+            mac_power,
         } = self;
         let n = Collectors::NAMES;
         [
@@ -509,6 +538,8 @@ impl Collectors {
             (n[10], &mut apps.enabled),
             (n[11], &mut supervisor.enabled),
             (n[12], &mut oslog.enabled),
+            (n[13], &mut mac_metrics.enabled),
+            (n[14], &mut mac_power.enabled),
         ]
     }
 }
@@ -700,6 +731,19 @@ impl Config {
             return Err(
                 "config: oslog.path must be absolute and oslog.max_bytes at least 65536".into(),
             );
+        }
+        let mm = &self.collectors.mac_metrics;
+        if mm.enabled
+            && (mm.mounts.iter().any(|m| !m.starts_with('/'))
+                || !(mm.disk_warn_pct > 0.0 && mm.disk_warn_pct <= 100.0))
+        {
+            return Err(
+                "config: mac_metrics.mounts must be absolute and disk_warn_pct in 1..100".into(),
+            );
+        }
+        let mp = &self.collectors.mac_power;
+        if mp.enabled && !(mp.service_capacity_pct > 0.0 && mp.service_capacity_pct <= 100.0) {
+            return Err("config: mac_power.service_capacity_pct must be in 1..100".into());
         }
         let sup = &self.collectors.supervisor;
         // Checked only when the collector is on: a Tentacle that never reads

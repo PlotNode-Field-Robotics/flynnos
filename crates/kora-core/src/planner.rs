@@ -30,6 +30,12 @@
 //! `pause:unit`) on a unit starting with one of [`NEVER_TOUCH_UNITS`] marks
 //! the plan blocked (FT-829: restarting kvmd-otg drops the USB keyboard,
 //! mouse and drive of the machine a PiKVM controls).
+//!
+//! **A Mac is never acted on** (FT-821): for an event with `os = "macos"`
+//! every step but `record`, `alert` and `ticket` is taken out of the plan,
+//! whatever the playbook says (a Linux playbook with a remedy may match a
+//! Mac's journal line), and the plan says so in `blocked`. macOS has no
+//! `tentacle-act`; this keeps the plans honest too.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -37,7 +43,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::hash;
 use crate::maintenance::Flow;
-use crate::playbook::{Playbook, render_text};
+use crate::playbook::{ESCALATE_VERBS, Playbook, render_text};
 use crate::wire::{CheckOutcome, Event, Evidence, Precondition, Step, WOULD_HAVE_V, WouldHave};
 
 /// What the caller knows besides the event.
@@ -67,6 +73,12 @@ const UNIT_VERBS: &[&str] = &[
     "stop_unit",
     "reset_failed_unit",
 ];
+
+/// Is this event from a Mac (`os = "macos"`)? Its plans hold no act or
+/// pause step.
+pub fn from_mac(e: &Event) -> bool {
+    e.field("os") == Some("macos")
+}
 
 /// Is this unit one no plan may change?
 pub fn unit_never_touched(unit: &str) -> bool {
@@ -389,6 +401,19 @@ fn build_plan(
             continue;
         }
         actions.push(step);
+    }
+    if from_mac(event) {
+        let before = actions.len();
+        actions.retain(|s| ESCALATE_VERBS.contains(&s.verb.as_str()));
+        let refused = before - actions.len();
+        if refused > 0 {
+            blocked.push(format!(
+                "macOS: {refused} act or pause steps refused (a Mac is never acted on)"
+            ));
+            if actions.is_empty() {
+                actions.push(Step::new("record", &[pb.id.as_str()]));
+            }
+        }
     }
     for step in &actions {
         if let Some(u) = changed_unit(step)

@@ -161,6 +161,19 @@ path = "/var/db/tentacle/oslog.ndjson"
 # oslog.ndjson.old once it has read half of this, never truncating it.
 max_bytes = 67108864
 
+[collectors.mac_metrics]
+# Mac load, memory, swap, memory pressure, disk fill and thermal limits
+# (platform = "macos" only). No root, no temperatures.
+interval_s = 60
+mounts = ["/", "/System/Volumes/Data"]
+disk_warn_pct = 90.0
+
+[collectors.mac_power]
+# Mac battery: charge, cycles and capacity against design (platform =
+# "macos" only). Under this percent of design it needs service.
+interval_s = 900
+service_capacity_pct = 80.0
+
 # tentacle-act's own settings (read only by the root helper).
 [act_helper]
 mounts = ["/mnt"]
