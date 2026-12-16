@@ -6,9 +6,11 @@
 # ARCADE (the home box) is aarch64 Debian, the dev machines are arm64 Macs. To
 # keep pull requests quick (FT-479) the macOS leg runs on pushes to main and by
 # hand, not on pull requests, and a pull request that changes only
-# documentation skips the test legs (`rust-changes`). No test is removed. The
-# one exception is `tentacle-macos`: a pull request that changes the Tentacle or
-# kora-core runs those two crates' clippy and tests on macOS (FT-821 M1).
+# documentation skips the test legs (`rust-changes`). No test is removed.
+# `tentacle-macos` (the Tentacle and kora-core on a real Mac, plus the live
+# install) also runs only after merge (FT-835): GitHub's hosted Mac queue kept
+# cancelling it unstarted and blocking pull requests. A failure on main files
+# an issue labelled `nightly`.
 #
 # A push to main is a commit the merge queue already tested (x86_64 tests,
 # clippy, checks, Chromium and WebKit), so it runs only what the queue does not:
@@ -64,7 +66,7 @@ jobs:
   # plugins/ or tools/, and every non-text file. Pushes and manual runs always
   # test. `tentacle` says whether the Tentacle, kora-core, this workflow, the
   # lockfile, the root Cargo.toml or the toolchain changed, which gates the
-  # pull-request macOS job (`tentacle-macos`).
+  # macOS Tentacle job (`tentacle-macos`); on a push it is always true.
   rust-changes:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -239,18 +241,18 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  # The Tentacle on macOS, at pull-request time (FT-821 M1). The full macOS leg
-  # above runs only after merge, so macOS-only Tentacle code (the Mac
-  # collectors) would break main first. This job runs clippy and the tests of
-  # the Tentacle and kora-core on a real arm64 Mac, only on a pull request that
-  # changes crates/tentacle, crates/kora-core, this workflow, Cargo.lock, the
-  # root Cargo.toml or rust-toolchain(.toml). It restores the
-  # macOS cache main saves and never saves one. `ci` counts it as
-  # skipped-and-fine on any other event or change.
+  # The Tentacle on macOS (FT-821 M1): clippy and the tests of the Tentacle and
+  # kora-core on a real arm64 Mac, then the live install. It ran on pull
+  # requests until FT-835: GitHub's hosted Mac queue cancelled it unstarted
+  # after 15 minutes again and again, blocking merges. Now, like `test-macos`,
+  # it runs on pushes to main and by hand; a failure on main files an issue
+  # (`macos-issue`). It restores the macOS cache main saves and never saves
+  # one. `ci` counts it as skipped-and-fine on a pull request or in the merge
+  # queue.
   tentacle-macos:
     name: tentacle (macos-15)
     needs: rust-changes
-    if: ${{ github.event_name == 'pull_request' && needs.rust-changes.outputs.tentacle == 'true' }}
+    if: ${{ !contains(fromJSON('["pull_request","merge_group"]'), github.event_name) && needs.rust-changes.outputs.tentacle == 'true' }}
     permissions:
       contents: read
     runs-on: macos-15
@@ -325,8 +327,8 @@ jobs:
   # A red macOS test on main is a finding (the pull request never ran it): open
   # or update one issue labelled `nightly`. The only job here with issues: write.
   macos-issue:
-    needs: test-macos
-    if: ${{ always() && github.event_name == 'push' && needs.test-macos.result == 'failure' }}
+    needs: [test-macos, tentacle-macos]
+    if: ${{ always() && github.event_name == 'push' && (needs.test-macos.result == 'failure' || needs.tentacle-macos.result == 'failure') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -341,7 +343,7 @@ jobs:
           run_url="$GITHUB_SERVER_URL/$repo/actions/runs/$GITHUB_RUN_ID"
           title="ci: macOS tests failing on main"
           gh label create nightly --repo "$repo" --color D93F0B --description "Findings from non-blocking nightly jobs" 2>/dev/null || true
-          body=$(printf 'The macOS arm64 test leg failed on a push to main (pull requests do not run it).\n\n- run: %s\n- ref: %s\n- commit: %s\n' "$run_url" "$GITHUB_REF_NAME" "$GITHUB_SHA")
+          body=$(printf 'A macOS arm64 job (test-macos or tentacle-macos) failed on a push to main (pull requests do not run them).\n\n- run: %s\n- ref: %s\n- commit: %s\n' "$run_url" "$GITHUB_REF_NAME" "$GITHUB_SHA")
           num=$(gh issue list --repo "$repo" --label nightly --state open --limit 100 --json number,title --jq "[.[] | select(.title == \"$title\")][0].number // empty")
           if [ -n "$num" ]; then
             gh issue comment "$num" --repo "$repo" --body "$body"
@@ -653,8 +655,8 @@ jobs:
   # (same reason), the Linux test legs when rust-changes says only
   # documentation changed, the macOS test leg on a pull request or in the merge
   # queue (it runs on main, FT-479) or when rust-changes says only documentation
-  # changed, tentacle-macos on anything but a pull request that changes the
-  # Tentacle or kora-core, warm-cache on anything but a push to main, and
+  # changed, tentacle-macos on a pull request or in the merge queue (it runs
+  # on main, FT-835), warm-cache on anything but a push to main, and
   # firetv when firetv-changes says the TV app did not change or on a push to
   # main.
   # A job cancelled with nothing failed (macOS runner queue timeout, FT-410, or
@@ -681,7 +683,7 @@ jobs:
               or (($k == "clippy" or $k == "checks") and $ev == "push")
               or ($k == "test" and $rust == "false")
               or ($k == "test-macos" and ($rust == "false" or $ev == "pull_request" or $ev == "merge_group"))
-              or ($k == "tentacle-macos" and ($tentacle != "true" or $ev != "pull_request"))
+              or ($k == "tentacle-macos" and ($tentacle != "true" or $ev == "pull_request" or $ev == "merge_group"))
               or ($k == "warm-cache" and $ev != "push");
           '
           if echo "$NEEDS" | jq -e --arg ev "$EVENT" "$ok_skip"'
