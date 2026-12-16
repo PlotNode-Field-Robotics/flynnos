@@ -710,7 +710,8 @@ where
             m.insert("not_watched".into(), json!(off));
         }
         if self.reach.is_some() {
-            f["devices"] = json!(self.store.read(|v, _| self.device_health(v)));
+            let now = self.tron.reader().now_ms();
+            f["devices"] = json!(self.store.read(|v, _| self.device_health(v, now)));
             f["devices_note"] = json!(
                 "devices: the device list's ready devices; Off means the last look found no answer (off or not on the network); device {\"do\":\"list\"} looks again"
             );
@@ -760,12 +761,13 @@ where
                     Value::Null
                 };
                 // the Up list (the same as `get @health`); null when this
-                // connection may not read devices
-                snap["up"] = if who.devices_grant().read {
-                    self.health_fields()
-                } else {
-                    Value::Null
-                };
+                // connection may not read devices, or nothing is watched
+                snap["up"] =
+                    if who.devices_grant().read && (self.up.is_some() || self.reach.is_some()) {
+                        self.health_fields()
+                    } else {
+                        Value::Null
+                    };
                 if let (Some(l), Some(m)) = (sel, snap.as_object_mut()) {
                     m.retain(|k, _| l.iter().any(|f| f == k));
                 }
@@ -855,14 +857,17 @@ where
             }
             // "Up": the health of every target (docs/design/plugins.md)
             _ if id == "@health" || id.starts_with("@health/") => {
+                let dev_now = self.tron.reader().now_ms();
                 let mut f = match id.strip_prefix("@health/") {
                     None => self.health_fields(),
                     // a target by its id, else a device of the list (FT-882)
                     Some(name) => match self.up.as_ref().and_then(|b| b.read(id, now_ms())) {
                         Some(t) if t["state"] != "off" => t,
+                        // devices only where the service looks at them
+                        _ if self.reach.is_none() => return None,
                         _ => self
                             .store
-                            .read(|v, _| self.device_health(v))
+                            .read(|v, _| self.device_health(v, dev_now))
                             .into_iter()
                             .find(|d| {
                                 d["id"]

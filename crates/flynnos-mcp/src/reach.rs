@@ -640,8 +640,7 @@ where
     /// `@health`'s `devices`: every ready SSH device of the list with what
     /// the service's last look said (FT-882). The same state the brief's
     /// device lines and `device list` show; never a guess.
-    pub(crate) fn device_health(&self, v: &View) -> Vec<Value> {
-        let now = self.tron.reader().now_ms();
+    pub(crate) fn device_health(&self, v: &View, now: i64) -> Vec<Value> {
         ready_items(v)
             .map(|it| {
                 let id = flynnos_items::ids::display(it.id);
@@ -667,8 +666,9 @@ where
     fn device_row(&self, v: &View, it: &ItemState, full: bool, now: i64) -> Value {
         let id = id_str(self, v, it.id);
         let reach = if is_screen(it) { "screen" } else { "ssh" };
-        if text(it, "state") == "waiting" {
-            return json!({"id": id, "reach": reach, "state": "waiting",
+        // anything but ready is what a device says about itself, unchecked
+        if text(it, "state") != "ready" {
+            return json!({"id": id, "reach": reach, "state": text(it, "state"),
                 "note": "a new device waits for Flynn's yes; device {\"do\":\"list\"} shows what it says about itself"});
         }
         let mut o = json!({"id": id, "name": text(it, "name"), "reach": reach,
@@ -715,8 +715,7 @@ where
                 .find(|it| id_str(self, v, it.id).eq_ignore_ascii_case(want))
                 .or_else(|| {
                     all.iter().find(|it| {
-                        text(it, "state") != "waiting"
-                            && text(it, "name").eq_ignore_ascii_case(want)
+                        text(it, "state") == "ready" && text(it, "name").eq_ignore_ascii_case(want)
                     })
                 })?;
             Some(self.device_row(v, hit, true, now))
