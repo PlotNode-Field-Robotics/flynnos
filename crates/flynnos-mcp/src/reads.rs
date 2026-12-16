@@ -993,6 +993,7 @@ where
                         it.fields.get(k).cloned()
                     };
                     let rank = flynnos_items::query::rank_of(&*schema, &it.kind, k);
+                    let have = flynnos_items::query::absent_as_none(have, rank, w);
                     ok &= Self::cond(have.as_ref(), w, rank, &format!("/filter/{k}"), &mut ferrs);
                 }
                 if ok && !text.is_empty() {

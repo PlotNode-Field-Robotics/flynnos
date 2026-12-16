@@ -301,6 +301,7 @@ impl Where {
                 it.fields.get(k).cloned()
             };
             let rank = schema.and_then(|s| rank_of(s, &it.kind, k));
+            let have = absent_as_none(have, rank, w);
             if !cond(have.as_ref(), w, rank) {
                 return false;
             }
@@ -449,7 +450,11 @@ pub fn op_holds(
         "in" => w
             .as_array()
             .is_some_and(|l| l.iter().any(|x| value_eq(have, x))),
-        "exists" => have.is_some_and(|x| !x.is_null()) == w.as_bool().unwrap_or(true),
+        // an empty list is no value: files [] has no files (FT-943)
+        "exists" => {
+            have.is_some_and(|x| !x.is_null() && x.as_array().is_none_or(|a| !a.is_empty()))
+                == w.as_bool().unwrap_or(true)
+        }
         // text: a substring in any case; a list: holds the element in any
         // case, or every element of a list (FT-572)
         "contains" => match (have, w) {
@@ -485,6 +490,19 @@ pub fn op_holds(
         "_outside" => !within(have),
         _ => return None,
     })
+}
+
+/// A closed list with a `none` value (priority) reads an unset field as
+/// `none`, so `{priority:"none"}` finds the items that have no priority
+/// (FT-950). `exists` still asks whether it was set.
+pub fn absent_as_none(have: Option<Value>, rank: Option<&[String]>, want: &Value) -> Option<Value> {
+    let asks_exists = want.as_object().is_some_and(|o| o.contains_key("exists"));
+    match have {
+        None if !asks_exists && rank.is_some_and(|r| r.iter().any(|v| v == "none")) => {
+            Some(json!("none"))
+        }
+        h => h,
+    }
 }
 
 /// The values of a closed list field (an enum) of `kind`, in their order.
