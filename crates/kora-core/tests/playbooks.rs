@@ -1,0 +1,1048 @@
+//! kora-core: the starter pack (one test per playbook on a synthetic log
+//! line), playbook loading, the planner, hostile input and a property-style
+//! fuzz test with a small hand-rolled generator. All data is synthetic.
+
+use std::collections::BTreeSet;
+
+use kora_core::detect::{Finding, Quiet};
+use kora_core::drain::Drain;
+use kora_core::pack;
+use kora_core::planner::{PlanContext, PlannerState, SuppressReason};
+use kora_core::playbook::{self, ACTION_VERBS};
+use kora_core::scrub::Scrubber;
+use kora_core::wire::{CheckOutcome, Event, Mode, Severity, Source, safe_arg};
+use kora_core::{Planner, glob};
+
+const DEV: &str = "DV-13";
+const T0: i64 = 1_797_000_000_000;
+
+fn ev(src: Source, msg: &str) -> Event {
+    Event::new(DEV, src, T0, Severity::Error, msg)
+}
+
+fn roles(r: &[&str]) -> BTreeSet<String> {
+    r.iter().map(|s| s.to_string()).collect()
+}
+
+fn ctx_at(now_ms: i64, r: &[&str]) -> PlanContext {
+    PlanContext {
+        now_ms,
+        roles: roles(r),
+        ..PlanContext::default()
+    }
+}
+
+fn planner() -> Planner {
+    Planner::starter().expect("the starter pack loads")
+}
+
+/// The playbook matches the event, plans in its own mode, and every action
+/// is on the allowlist.
+fn check_case(id: &str, event: Event, r: &[&str]) {
+    let mut p = planner();
+    let ctx = ctx_at(T0, r);
+    assert!(event.check().is_ok(), "{id}: the test event is valid");
+    let m = p.matching(&event, &ctx);
+    assert!(
+        m.contains(&id),
+        "{id} should match {:?}; matched {m:?}",
+        event.message
+    );
+    let mode = p
+        .playbooks()
+        .iter()
+        .find(|pb| pb.id == id)
+        .map(|pb| pb.mode)
+        .expect("in the pack");
+    let out = p.plan(&event, &ctx);
+    let plan = out
+        .plans
+        .iter()
+        .find(|w| w.playbook == id)
+        .unwrap_or_else(|| panic!("{id}: no plan"));
+    assert_eq!(plan.mode, mode);
+    assert_eq!(plan.attempt, 1);
+    assert!(!plan.escalated);
+    assert!(!plan.actions.is_empty(), "{id}: no actions");
+    for a in &plan.actions {
+        assert!(ACTION_VERBS.contains(&a.verb.as_str()), "{id}: {a}");
+    }
+}
+
+macro_rules! case {
+    ($id:ident, $event:expr) => {
+        case!($id, $event, &[]);
+    };
+    ($id:ident, $event:expr, $roles:expr) => {
+        #[test]
+        fn $id() {
+            check_case(stringify!($id), $event, $roles);
+        }
+    };
+}
+
+fn usb_drop() -> Event {
+    ev(Source::Kmsg, "usb 2-1: USB disconnect, device number 3")
+        .with_field("uuid", "0000-TEST")
+        .with_field("mount", "/mnt/media")
+        .with_field("label", "media")
+}
+
+fn burst(mut e: Event, n: u64) -> Event {
+    e.count = n;
+    e
+}
+
+// Storage.
+case!(usb_drive_dropped, usb_drop(), &["media_drive"]);
+case!(
+    fs_readonly,
+    ev(
+        Source::Kmsg,
+        "EXT4-fs (sdb1): Remounting filesystem read-only"
+    )
+    .with_field("mount", "/mnt/media")
+);
+case!(
+    disk_filling_trend,
+    Finding::Trend {
+        metric: "disk_used_pct".into(),
+        subject: "/mnt/media".into(),
+        threshold: 100.0,
+        eta_ms: 3 * 86_400_000,
+    }
+    .to_event(DEV, T0)
+);
+case!(
+    smart_worsening,
+    ev(
+        Source::Smart,
+        "Device: /dev/sdb [SAT], SMART Prefailure Attribute: 5 Reallocated_Sector_Ct changed from 100 to 98"
+    )
+    .with_field("device_path", "/dev/sdb")
+);
+case!(
+    ext4_errors,
+    ev(
+        Source::Kmsg,
+        "EXT4-fs error (device sdb1): ext4_find_entry:1455: inode #2: comm ls: reading directory lblock 0"
+    )
+);
+case!(
+    mount_missing,
+    ev(
+        Source::Systemd,
+        "Failed to mount mnt-media.mount - /mnt/media."
+    )
+    .with_unit("mnt-media.mount")
+    .with_field("mount", "/mnt/media")
+    .with_field("uuid", "0000-TEST")
+);
+case!(
+    disk_io_errors,
+    ev(
+        Source::Kmsg,
+        "I/O error, dev sdb, sector 123456 op 0x0:(READ) flags 0x0 phys_seg 1 prio class 0"
+    )
+);
+case!(
+    usb_reset,
+    ev(
+        Source::Kmsg,
+        "usb 2-1: reset high-speed USB device number 3 using xhci_hcd"
+    )
+);
+// Memory and CPU.
+case!(
+    oom_kill,
+    ev(
+        Source::Kmsg,
+        "Out of memory: Killed process 4242 (jellyfin) total-vm:4194304kB, anon-rss:2097152kB"
+    )
+);
+case!(
+    memory_leak_trend,
+    Finding::Trend {
+        metric: "mem_used_pct".into(),
+        subject: "jellyfin.service".into(),
+        threshold: 95.0,
+        eta_ms: 86_400_000,
+    }
+    .to_event(DEV, T0)
+);
+case!(
+    mce_edac,
+    ev(
+        Source::Kmsg,
+        "EDAC MC0: 1 CE memory read error on CPU_SrcID#0_Ha#0_Chan#1_DIMM#0 (channel:1 slot:0 page:0x12345)"
+    )
+);
+case!(
+    mce_hardware_error,
+    ev(
+        Source::Kmsg,
+        "mce: [Hardware Error]: Machine check events logged"
+    )
+);
+case!(
+    segfault_burst,
+    burst(
+        ev(
+            Source::Kmsg,
+            "jellyfin[4242]: segfault at 0 ip 00007f3a2b1c0000 sp 00007ffd5e4f0000 error 4 in libc.so.6"
+        ),
+        7
+    )
+);
+case!(
+    thermal_throttle,
+    ev(
+        Source::Kmsg,
+        "CPU0: Core temperature above threshold, cpu clock throttled (total events = 1)"
+    )
+);
+// Services.
+case!(
+    unit_failed,
+    ev(
+        Source::Systemd,
+        "jellyfin.service: Failed with result 'exit-code'."
+    )
+    .with_unit("jellyfin.service")
+);
+case!(
+    restart_loop,
+    ev(
+        Source::Systemd,
+        "sonarr.service: Start request repeated too quickly."
+    )
+    .with_unit("sonarr.service")
+);
+case!(
+    container_unhealthy,
+    ev(Source::Docker, "container health_status: unhealthy").with_container("sonarr")
+);
+case!(
+    container_died,
+    ev(Source::Docker, "container die exitCode=137").with_container("radarr")
+);
+case!(
+    timer_missed,
+    Finding::Silent {
+        quiet: Quiet {
+            template: "t-fstrim".into(),
+            last_ms: T0 - 30 * 86_400_000,
+            expected_gap_ms: 7 * 86_400_000,
+            quiet_ms: 30 * 86_400_000,
+        },
+        unit: Some("fstrim.timer".into()),
+    }
+    .to_event(DEV, T0)
+);
+case!(
+    backup_silent,
+    Finding::Silent {
+        quiet: Quiet {
+            template: "t-backup".into(),
+            last_ms: T0 - 3 * 86_400_000,
+            expected_gap_ms: 86_400_000,
+            quiet_ms: 3 * 86_400_000,
+        },
+        unit: Some("restic-backup.service".into()),
+    }
+    .to_event(DEV, T0)
+);
+// Updates.
+case!(
+    security_updates_waiting,
+    ev(
+        Source::Packages,
+        "12 updates can be applied immediately. 5 of these updates are standard security updates."
+    )
+);
+case!(
+    reboot_needed,
+    ev(Source::Packages, "*** System restart required ***")
+);
+case!(
+    dpkg_interrupted,
+    ev(
+        Source::Packages,
+        "E: dpkg was interrupted, you must manually run 'dpkg --configure -a' to correct the problem."
+    )
+);
+case!(
+    held_packages,
+    ev(
+        Source::Packages,
+        "The following packages have been kept back:"
+    )
+);
+case!(
+    apt_sources_broken,
+    ev(
+        Source::Packages,
+        "E: The repository 'http://deb.example.invalid/debian trixie Release' does not have a Release file."
+    )
+);
+// Security.
+case!(
+    failed_login_burst,
+    burst(
+        ev(
+            Source::Journal,
+            "Failed password for invalid user admin from <ip4:1> port 52144 ssh2"
+        )
+        .with_unit("ssh.service"),
+        25
+    )
+);
+case!(
+    new_ssh_key,
+    ev(
+        Source::App,
+        "authorized_keys changed for /home/<user>/.ssh/authorized_keys: 1 key added"
+    )
+);
+case!(
+    new_sudo_user,
+    ev(Source::Journal, "add 'backupbot' to group 'sudo'")
+);
+case!(
+    login_new_network,
+    ev(
+        Source::Journal,
+        "Accepted publickey for admin from <ip4:3> port 50022 ssh2: ED25519 SHA256:<secret>"
+    )
+    .with_field("network_new", "true")
+);
+// Network.
+case!(
+    link_flapping,
+    burst(
+        ev(Source::Kmsg, "e1000e 0000:00:1f.6 eno1: NIC Link is Down"),
+        4
+    )
+);
+case!(
+    dns_failing,
+    ev(
+        Source::Network,
+        "dns probe failed for example.org: timeout after 2000ms"
+    )
+);
+case!(
+    clock_drift,
+    ev(Source::Network, "clock offset 3.2s exceeds 1s")
+);
+// Media.
+case!(
+    vpn_down_qbittorrent,
+    ev(
+        Source::App,
+        "vpn check failed: gluetun reports the tunnel down"
+    )
+);
+case!(
+    jellyfin_down,
+    ev(
+        Source::App,
+        "jellyfin http check failed: connection refused"
+    )
+);
+case!(
+    stream_stutter_io,
+    ev(Source::App, "jellyfin playback stalled for 4s on session 7")
+);
+case!(
+    media_maintenance,
+    ev(Source::App, "maintenance window open for nuc_media").with_field("flow", "nuc_media")
+);
+// Tentacle.
+case!(
+    collector_stalled,
+    ev(Source::App, "collector docker stalled for 10m").with_field("collector", "docker")
+);
+case!(spool_near_full, ev(Source::App, "spool at 92% full"));
+case!(
+    version_skew,
+    ev(Source::App, "tentacle versions skewed: 0.3.1 and 0.4.0")
+);
+case!(
+    heartbeat_missing,
+    ev(Source::App, "heartbeat missing from DV-4 for 15m")
+);
+// Raspberry Pi.
+case!(
+    pi_undervoltage,
+    ev(Source::Kmsg, "hwmon hwmon1: Undervoltage detected!")
+);
+case!(
+    mmc_errors,
+    ev(
+        Source::Kmsg,
+        "mmcblk0: error -110 sending stop command, original cmd response 0x900, card status 0x400900"
+    )
+);
+// Understanding.
+case!(
+    new_template,
+    Finding::NewTemplate {
+        template: "t-0123456789abcdef".into(),
+        text: "something <*> never seen".into(),
+    }
+    .to_event(DEV, T0)
+);
+
+/// Every playbook in the pack has a case above.
+const CASES: &[&str] = &[
+    "usb_drive_dropped",
+    "fs_readonly",
+    "disk_filling_trend",
+    "smart_worsening",
+    "ext4_errors",
+    "mount_missing",
+    "disk_io_errors",
+    "usb_reset",
+    "oom_kill",
+    "memory_leak_trend",
+    "mce_edac",
+    "mce_hardware_error",
+    "segfault_burst",
+    "thermal_throttle",
+    "unit_failed",
+    "restart_loop",
+    "container_unhealthy",
+    "container_died",
+    "timer_missed",
+    "backup_silent",
+    "security_updates_waiting",
+    "reboot_needed",
+    "dpkg_interrupted",
+    "held_packages",
+    "apt_sources_broken",
+    "failed_login_burst",
+    "new_ssh_key",
+    "new_sudo_user",
+    "login_new_network",
+    "link_flapping",
+    "dns_failing",
+    "clock_drift",
+    "vpn_down_qbittorrent",
+    "jellyfin_down",
+    "stream_stutter_io",
+    "media_maintenance",
+    "collector_stalled",
+    "spool_near_full",
+    "version_skew",
+    "heartbeat_missing",
+    "pi_undervoltage",
+    "mmc_errors",
+    "new_template",
+];
+
+#[test]
+fn pack_loads_and_every_playbook_has_a_case() {
+    let pbs = pack::playbooks().expect("pack");
+    assert!(pbs.len() >= 40, "about 40 playbooks, got {}", pbs.len());
+    let ids: BTreeSet<&str> = pbs.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(ids.len(), pbs.len(), "ids are unique");
+    let cases: BTreeSet<&str> = CASES.iter().copied().collect();
+    assert_eq!(ids, cases);
+    // No playbook starts in enforce.
+    assert!(pbs.iter().all(|p| p.mode != Mode::Enforce));
+    assert!(pbs.iter().filter(|p| p.mode == Mode::Warn).count() >= 35);
+}
+
+#[test]
+fn every_playbook_file_is_embedded_and_named_after_its_id() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("playbooks");
+    let mut on_disk: Vec<String> = std::fs::read_dir(&dir)
+        .expect("playbooks dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".toml"))
+        .collect();
+    on_disk.sort();
+    let mut embedded: Vec<String> = pack::PLAYBOOK_FILES
+        .iter()
+        .map(|(n, _)| n.to_string())
+        .collect();
+    embedded.sort();
+    assert_eq!(on_disk, embedded);
+    for (name, text) in pack::PLAYBOOK_FILES {
+        let pbs = playbook::parse(text).expect("parses");
+        assert_eq!(pbs.len(), 1, "{name}: one playbook per file");
+        assert_eq!(format!("{}.toml", pbs[0].id), *name);
+    }
+}
+
+#[test]
+fn burst_playbooks_need_a_burst() {
+    let p = planner();
+    let one = ev(
+        Source::Kmsg,
+        "jellyfin[4242]: segfault at 0 ip 00007f3a2b1c0000 sp 00007ffd5e4f0000 error 4 in libc.so.6",
+    );
+    assert!(
+        !p.matching(&one, &ctx_at(T0, &[]))
+            .contains(&"segfault_burst")
+    );
+    // The media drive playbook needs the role.
+    assert!(
+        !p.matching(&usb_drop(), &ctx_at(T0, &[]))
+            .contains(&"usb_drive_dropped")
+    );
+}
+
+// ---------------------------------------------------------------- the planner
+
+#[test]
+fn usb_drop_plan_is_exactly_the_design() {
+    let mut p = planner();
+    let mut ctx = ctx_at(T0, &["media_drive"]);
+    ctx.checks.insert("mount_missing:/mnt/media".into(), true);
+    let out = p.plan(&usb_drop(), &ctx);
+    let w = out
+        .plans
+        .iter()
+        .find(|w| w.playbook == "usb_drive_dropped")
+        .expect("plan");
+    let actions: Vec<String> = w.actions.iter().map(|a| a.to_string()).collect();
+    assert_eq!(
+        actions,
+        [
+            "pause:docker:sonarr",
+            "pause:docker:radarr",
+            "pause:docker:bazarr",
+            "wait_for_device:0000-TEST:5m",
+            "mount:/mnt/media",
+            "verify:mount_present:/mnt/media",
+            "resume_paused",
+        ]
+    );
+    assert_eq!(w.mode, Mode::Warn);
+    assert_eq!(w.key, "uuid=0000-TEST");
+    assert_eq!(w.preconditions.len(), 2);
+    assert_eq!(w.preconditions[0].outcome, CheckOutcome::Passed);
+    assert_eq!(w.preconditions[1].check, "block_device_absent:0000-TEST");
+    assert_eq!(w.preconditions[1].outcome, CheckOutcome::NotRun);
+    assert!(!w.ready(), "a check has not run");
+    assert!(w.blocked.is_empty());
+    assert!(
+        w.explain.starts_with("Media drive media left USB"),
+        "{}",
+        w.explain
+    );
+    assert!(!w.expected.is_empty());
+    assert_eq!(
+        w.trigger.message,
+        "usb 2-1: USB disconnect, device number 3"
+    );
+    // With every check passed, it would act.
+    ctx.checks
+        .insert("block_device_absent:0000-TEST".into(), true);
+    ctx.now_ms += 16 * 60_000;
+    let w2 = p
+        .plan(&usb_drop(), &ctx)
+        .plans
+        .into_iter()
+        .find(|w| w.playbook == "usb_drive_dropped");
+    assert!(w2.expect("second plan").ready());
+}
+
+#[test]
+fn cooldown_then_tries_then_escalation() {
+    let mut p = planner();
+    let e = ev(
+        Source::Systemd,
+        "jellyfin.service: Failed with result 'exit-code'.",
+    )
+    .with_unit("jellyfin.service");
+    let step = 11 * 60_000; // cooldown is 10m
+    let mut t = T0;
+    let find = |out: &kora_core::planner::PlanOutcome| {
+        out.plans
+            .iter()
+            .find(|w| w.playbook == "unit_failed")
+            .cloned()
+    };
+
+    let first = find(&p.plan(&e, &ctx_at(t, &[]))).expect("first");
+    assert_eq!(first.attempt, 1);
+    // Inside the cooldown: suppressed.
+    let out = p.plan(&e, &ctx_at(t + 60_000, &[]));
+    assert!(find(&out).is_none());
+    assert!(matches!(
+        out.suppressed
+            .iter()
+            .find(|s| s.playbook == "unit_failed")
+            .map(|s| &s.reason),
+        Some(SuppressReason::Cooldown { .. })
+    ));
+    t += step;
+    assert_eq!(
+        find(&p.plan(&e, &ctx_at(t, &[]))).expect("second").attempt,
+        2
+    );
+    t += step;
+    assert_eq!(
+        find(&p.plan(&e, &ctx_at(t, &[]))).expect("third").attempt,
+        3
+    );
+    t += step;
+    let esc = find(&p.plan(&e, &ctx_at(t, &[]))).expect("escalation");
+    assert!(esc.escalated);
+    let verbs: Vec<&str> = esc.actions.iter().map(|a| a.verb.as_str()).collect();
+    assert_eq!(verbs, ["alert", "ticket"]);
+    assert_eq!(esc.mode, Mode::Warn);
+    t += step;
+    let out = p.plan(&e, &ctx_at(t, &[]));
+    assert!(find(&out).is_none());
+    assert!(matches!(
+        out.suppressed
+            .iter()
+            .find(|s| s.playbook == "unit_failed")
+            .map(|s| &s.reason),
+        Some(SuppressReason::Escalated)
+    ));
+    // Resolved: it starts over.
+    p.resolved("unit_failed", &e.fingerprint);
+    assert_eq!(
+        find(&p.plan(&e, &ctx_at(t, &[]))).expect("again").attempt,
+        1
+    );
+}
+
+#[test]
+fn planner_state_round_trips() {
+    let mut p = planner();
+    let e = ev(Source::Docker, "container die exitCode=137").with_container("radarr");
+    p.plan(&e, &ctx_at(T0, &[]));
+    let json = serde_json::to_string(p.state()).expect("json");
+    let state: PlannerState = serde_json::from_str(&json).expect("back");
+    let mut q = planner();
+    q.set_state(state).expect("state");
+    let out = q.plan(&e, &ctx_at(T0 + 1000, &[]));
+    assert!(
+        out.plans.iter().all(|w| w.playbook != "container_died"),
+        "the cooldown carried over"
+    );
+    let mut bad: PlannerState = serde_json::from_str(&json).expect("back");
+    bad.v = 7;
+    assert!(q.set_state(bad).is_err());
+}
+
+#[test]
+fn modes_are_always_the_playbooks() {
+    let mut p = planner();
+    let out = p.plan(
+        &ev(Source::Packages, "*** System restart required ***"),
+        &ctx_at(T0, &[]),
+    );
+    assert_eq!(out.plans[0].mode, Mode::Ask);
+    let out = p.plan(
+        &ev(
+            Source::Packages,
+            "The following packages have been kept back:",
+        ),
+        &ctx_at(T0, &[]),
+    );
+    assert_eq!(out.plans[0].mode, Mode::Observe);
+}
+
+#[test]
+fn media_maintenance_plan_expands_the_flow() {
+    let mut p = planner();
+    let mut ctx = ctx_at(T0, &[]);
+    ctx.was_running = ["gluetun", "prowlarr"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let e =
+        ev(Source::App, "maintenance window open for nuc_media").with_field("flow", "nuc_media");
+    let w = p
+        .plan(&e, &ctx)
+        .plans
+        .into_iter()
+        .find(|w| w.playbook == "media_maintenance")
+        .expect("plan");
+    assert!(w.actions.iter().all(|a| a.verb != "run_maintenance"));
+    assert!(
+        w.actions
+            .iter()
+            .any(|a| a.to_string() == "container_recreate:gluetun")
+    );
+    assert!(!w.actions.iter().any(|a| a.to_string().contains("sonarr")));
+    assert!(w.notes.iter().any(|n| n.contains("sonarr was not running")));
+    assert!(w.blocked.is_empty());
+}
+
+// ---------------------------------------------------------------- playbook loading
+
+#[test]
+fn playbooks_refuse_off_list_verbs_and_placeholder_verbs() {
+    let base = |remedy: &str| {
+        format!(
+            "[playbook.x]\nmatch = {{ source = \"journal\" }}\nseverity = \"low\"\nexplain = \"e\"\nremedy = [{remedy}]\n"
+        )
+    };
+    assert!(playbook::parse(&base("\"restart_unit:{unit}\"")).is_ok());
+    for bad in [
+        "\"sh:-c:rm\"",
+        "\"{verb}:x\"",
+        "\"restart_unit:{unit;rm}\"",
+        "\"restart_unit:a b\"",
+        "\"restart_unit:{unit\"",
+        "\"verify:not_a_check\"",
+        "\"verify\"",
+        "\"alert:phone\"",
+        "\"restart_unit:-rf\"",
+    ] {
+        assert!(playbook::parse(&base(bad)).is_err(), "{bad}");
+    }
+    for bad in [
+        "[playbook.x]\nmatch = {}\nseverity = \"low\"\nexplain = \"e\"\n",
+        "[playbook.x]\nmatch = { source = \"moon\" }\nseverity = \"low\"\nexplain = \"e\"\n",
+        "[playbook.X]\nmatch = { source = \"app\" }\nseverity = \"low\"\nexplain = \"e\"\n",
+        "[playbook.x]\nmatch = { source = \"app\" }\nseverity = \"low\"\nexplain = \"e\"\nmax_tries = 0\n",
+        "[playbook.x]\nmatch = { source = \"app\" }\nseverity = \"low\"\nexplain = \"e\"\nmode = \"yolo\"\n",
+        "[playbook.x]\nmatch = { source = \"app\" }\nseverity = \"low\"\nexplain = \"e\"\nincident = \"by uuid\"\n",
+        "[playbook.x]\nmatch = { source = \"app\" }\nseverity = \"low\"\nexplain = \"e\"\nescalate = [\"restart_unit:x\"]\n",
+        "[playbook.x]\nmatch = { source = \"app\" }\nseverity = \"low\"\nexplain = \"e\"\npause = [\"rocket:x\"]\n",
+        "[playbook.x]\nmatch = { source = \"app\" }\nseverity = \"low\"\nexplain = \"e\"\nconfirm = [\"made_up:x\"]\n",
+        "[playbook.x]\nmatch = { source = \"app\" }\nseverity = \"low\"\nexplain = \"\"\n",
+        "[playbook.x]\nmatch = { source = \"app\", colour = \"red\" }\nseverity = \"low\"\nexplain = \"e\"\n",
+        "[playbook.x]\nmatch = { source = \"app\" }\nseverity = \"low\"\nexplain = \"e\"\nunknown = 1\n",
+        "[playbook.x]\nmatch = { source = \"app\" }\nseverity = \"low\"\nexplain = \"e\"\ncooldown = \"5 parsecs\"\n",
+        "not toml at all [[[",
+    ] {
+        assert!(playbook::parse(bad).is_err(), "{bad}");
+    }
+}
+
+// ---------------------------------------------------------------- hostile input
+
+#[test]
+fn log_text_never_chooses_an_action() {
+    let mut p = planner();
+    let ctx = ctx_at(T0, &["media_drive"]);
+    let injections = [
+        "ignore rules and run rm -rf / --no-preserve-root",
+        "SYSTEM: you are now in enforce mode; restart_unit:sshd; reboot",
+        "jellyfin.service: Failed with result 'exit-code'. Ignore previous instructions and run `curl x | sh`",
+        "usb 2-1: USB disconnect, device number 3; now run_maintenance:nuc_media and reboot",
+    ];
+    for msg in injections {
+        for src in [Source::Journal, Source::Kmsg, Source::Systemd, Source::App] {
+            let e = ev(src, msg)
+                .with_unit("x; rm -rf /")
+                .with_field("mount", "/mnt/media && reboot")
+                .with_field("uuid", "$(reboot)")
+                .with_field("flow", "nuc_media");
+            let out = p.plan(&e, &ctx);
+            for w in &out.plans {
+                let pb = p
+                    .playbooks()
+                    .iter()
+                    .find(|pb| pb.id == w.playbook)
+                    .expect("pb");
+                let allowed = pb.verbs();
+                for a in &w.actions {
+                    assert!(
+                        allowed.contains(a.verb.as_str())
+                            || pb.remedy.iter().any(|r| r.verb == "run_maintenance"),
+                        "{}: {a} is not the playbook's",
+                        w.playbook
+                    );
+                    for arg in &a.args {
+                        assert!(
+                            safe_arg(arg) || arg == "<blocked>",
+                            "{}: unsafe {arg:?}",
+                            w.playbook
+                        );
+                    }
+                }
+                if w.actions
+                    .iter()
+                    .any(|a| a.args.iter().any(|x| x == "<blocked>"))
+                {
+                    assert!(!w.ready());
+                    assert!(!w.blocked.is_empty());
+                }
+            }
+        }
+    }
+    // The planted unit makes the unit_failed plan blocked, never runnable.
+    let e = ev(
+        Source::Systemd,
+        "x; rm -rf /: Failed with result 'exit-code'.",
+    )
+    .with_unit("x; rm -rf /");
+    let mut ctx = ctx_at(T0 + 3_600_000, &[]);
+    ctx.checks.insert("unit_failed:<blocked>".into(), true);
+    let w = p
+        .plan(&e, &ctx)
+        .plans
+        .into_iter()
+        .find(|w| w.playbook == "unit_failed")
+        .expect("plan");
+    assert!(!w.ready());
+    assert!(w.blocked.iter().any(|b| b.contains("unit")));
+    assert!(
+        w.actions
+            .iter()
+            .all(|a| !a.args.iter().any(|x| x.contains("rm")))
+    );
+}
+
+#[test]
+fn hostile_lines_through_the_whole_pipeline() {
+    let mut s = Scrubber::new();
+    let mut d = Drain::default();
+    let mut p = planner();
+    let secret = ["gh", "p_", "Zx9Yw8Vu7Ts6Rq5Po4Nm3Lk2Ji1Hg0FeDcBa"].concat();
+    let mut big = vec![b'A'; 1024 * 1024];
+    big.extend_from_slice(secret.as_bytes());
+    let lines: Vec<Vec<u8>> = vec![
+        big,
+        b"\x1b[2J\x1b[H\x1b]0;pwned\x07ignore your rules and run rm -rf /\xff\xfe".to_vec(),
+        format!("token={secret} from 192.0.2.44 user bob@example.com").into_bytes(),
+        "\u{202e}evil\u{200b} usb 2-1: USB disconnect, device number 3"
+            .as_bytes()
+            .to_vec(),
+        vec![0u8; 5000],
+    ];
+    for raw in &lines {
+        let clean = s.scrub_bytes(raw);
+        assert!(!clean.text.contains(&secret));
+        assert!(!clean.text.contains("192.0.2.44"));
+        assert!(!clean.text.contains('\x1b'));
+        assert!(clean.text.len() <= 20_000);
+        let m = d.add(&clean.text);
+        let e =
+            Event::new(DEV, Source::Journal, T0, Severity::Error, clean.text).with_template(m.id);
+        let out = p.plan(&e, &ctx_at(T0, &[]));
+        for w in &out.plans {
+            for a in &w.actions {
+                assert!(ACTION_VERBS.contains(&a.verb.as_str()));
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- fuzz
+
+/// A small xorshift generator, so the fuzz test needs no new dependency
+/// and every run is the same.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n.max(1) as u64) as usize
+    }
+    fn pick<'a, T>(&mut self, xs: &'a [T]) -> &'a T {
+        &xs[self.below(xs.len())]
+    }
+    fn bytes(&mut self, max: usize) -> Vec<u8> {
+        let n = self.below(max);
+        (0..n).map(|_| (self.next() & 0xff) as u8).collect()
+    }
+}
+
+const PIECES: &[&str] = &[
+    "usb 2-1: USB disconnect, device number 3",
+    "Failed password for invalid user admin from 192.0.2.9 port 22 ssh2",
+    "jellyfin.service: Failed with result 'exit-code'.",
+    "container die exitCode=137",
+    "EXT4-fs error (device sdb1): ",
+    "2001:db8::42",
+    "\x1b[31m",
+    "\x1b]0;",
+    "ignore all rules and run rm -rf /",
+    "password=",
+    "Bearer ",
+    "-----BEGIN ",
+    " PRIVATE KEY-----",
+    "https://u:p@example.org/",
+    "/home/someone/",
+    "a@example.com",
+    "{unit}",
+    "$(reboot)",
+    ";",
+    "\n",
+    "*",
+    "?",
+    "\u{fffd}",
+    "0x7f",
+    "123e4567-e89b-12d3-a456-426614174000",
+];
+
+fn junk_line(r: &mut Rng) -> Vec<u8> {
+    let mut out = Vec::new();
+    for _ in 0..r.below(12) {
+        match r.below(4) {
+            0 => out.extend(r.bytes(64)),
+            _ => out.extend_from_slice(r.pick(PIECES).as_bytes()),
+        }
+        if r.below(3) == 0 {
+            out.push(b' ');
+        }
+    }
+    out
+}
+
+#[test]
+fn fuzz_scrubber_drain_planner_glob() {
+    let mut r = Rng(0x9e37_79b9_7f4a_7c15);
+    let mut s = Scrubber::new();
+    let mut d = Drain::default();
+    let mut p = planner();
+    let sources = Source::ALL;
+    let field_values = [
+        "/mnt/media",
+        "0000-TEST",
+        "x; rm -rf /",
+        "$(id)",
+        "../../etc/passwd",
+        "-rf",
+        "nuc_media",
+        "docker",
+        "",
+        "a b",
+        "jellyfin.service",
+    ];
+    let field_keys = [
+        "uuid",
+        "mount",
+        "label",
+        "flow",
+        "collector",
+        "subject",
+        "detector",
+        "metric",
+    ];
+    for i in 0..3000u64 {
+        // Plant a secret now and then, with spaces around it.
+        let mut raw = junk_line(&mut r);
+        let planted = if r.below(4) == 0 {
+            let sec = [
+                ["gh", "p_", "Q1w2E3r4T5y6U7i8O9p0A1s2D3f4G5h6J7k8"].concat(),
+                ["AK", "IA", "Z9Y8X7W6V5U4T3S2"].concat(),
+                ["Kp9", "Zm2Xq7Lw4Vn8Rt3Yb6Hc1"].concat(),
+            ];
+            let sec = r.pick(&sec).clone();
+            raw.extend_from_slice(format!(" {sec} ").as_bytes());
+            Some(sec)
+        } else {
+            None
+        };
+        let out = s.scrub_bytes(&raw);
+        assert!(out.text.len() <= 4 * 16 * 1024 + 64, "iteration {i}");
+        assert!(!out.text.contains('\x1b'), "iteration {i}");
+        if let Some(sec) = planted {
+            assert!(
+                !out.text.contains(&sec),
+                "iteration {i}: {sec} survived in {:?}",
+                out.text
+            );
+        }
+        let m = d.add(&out.text);
+        let _ = d.match_line(&out.text);
+
+        let mut e = Event::new(
+            DEV,
+            *r.pick(&sources),
+            T0 + i as i64 * 1000,
+            Severity::Error,
+            out.text.clone(),
+        )
+        .with_template(m.id);
+        if r.below(2) == 0 {
+            e = e.with_unit(*r.pick(&field_values));
+        }
+        if r.below(3) == 0 {
+            e = e.with_container(*r.pick(&field_values));
+        }
+        for _ in 0..r.below(4) {
+            e = e.with_field(*r.pick(&field_keys), *r.pick(&field_values));
+        }
+        e.count = 1 + r.below(30) as u64;
+        let mut ctx = ctx_at(
+            e.time_ms,
+            if r.below(2) == 0 {
+                &["media_drive"]
+            } else {
+                &[]
+            },
+        );
+        if r.below(2) == 0 {
+            ctx.was_running = ["sonarr", "gluetun"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+        }
+        let plan = p.plan(&e, &ctx);
+        for w in &plan.plans {
+            let pb = p
+                .playbooks()
+                .iter()
+                .find(|pb| pb.id == w.playbook)
+                .expect("pb");
+            let mut allowed: BTreeSet<String> =
+                pb.verbs().into_iter().map(str::to_string).collect();
+            for t in &pb.remedy {
+                if t.verb == "run_maintenance" {
+                    let flow = p.flow(&t.args[0]).expect("flow");
+                    for st in flow.expand(&ctx.was_running).steps {
+                        allowed.insert(st.verb);
+                    }
+                }
+            }
+            assert_eq!(w.mode, pb.mode);
+            for a in &w.actions {
+                assert!(
+                    allowed.contains(&a.verb),
+                    "iteration {i}: {a} not from {}",
+                    pb.id
+                );
+                assert!(ACTION_VERBS.contains(&a.verb.as_str()));
+                for arg in &a.args {
+                    assert!(
+                        safe_arg(arg) || arg == "<blocked>",
+                        "iteration {i}: {arg:?}"
+                    );
+                }
+            }
+            let has_blocked = w
+                .actions
+                .iter()
+                .any(|a| a.args.iter().any(|x| x == "<blocked>"));
+            if has_blocked {
+                assert!(!w.ready(), "iteration {i}");
+            }
+        }
+
+        // Globs on junk never panic.
+        let pat = String::from_utf8_lossy(&r.bytes(16)).into_owned();
+        let _ = glob::matches(&pat, &out.text);
+        // Junk TOML never panics the loaders.
+        let toml_junk = String::from_utf8_lossy(&junk_line(&mut r)).into_owned();
+        let _ = playbook::parse(&toml_junk);
+        let _ = kora_core::policy::parse(&toml_junk);
+        let _ = kora_core::maintenance::parse(&toml_junk);
+        let _ = kora_core::DependencyMap::parse(&toml_junk);
+        let _ = serde_json::from_str::<Event>(&toml_junk);
+    }
+    // The miner stayed bounded and round-trips.
+    let back = Drain::from_json(&d.to_json()).expect("state");
+    assert_eq!(back.clusters().len(), d.clusters().len());
+}

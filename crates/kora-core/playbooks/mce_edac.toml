@@ -1,0 +1,12 @@
+# Starter playbook: mce_edac (Memory and CPU). Design v2 section 4.
+[playbook.mce_edac]
+match     = { source = "kernel", template = "EDAC *error*" }
+confirm   = ["edac_errors:1"]
+severity  = "high"
+explain   = "The memory controller reported an error: {message}"
+remedy    = ["record:mce_edac"]
+expect    = "Flynn runs a memory test"
+cooldown  = "1d"
+max_tries = 1
+escalate  = ["ticket:fingerprint"]
+mode      = "warn"

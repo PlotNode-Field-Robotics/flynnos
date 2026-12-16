@@ -1,0 +1,12 @@
+# Starter playbook: thermal_throttle (Memory and CPU). Design v2 section 4.
+[playbook.thermal_throttle]
+match     = { source = "kernel", template = "*temperature above threshold, cpu clock throttled*" }
+confirm   = ["temperature_above:85"]
+severity  = "normal"
+explain   = "The CPU is throttling from heat: {message}"
+remedy    = ["record:thermal_throttle"]
+expect    = "Flynn checks the fans and the airflow"
+cooldown  = "6h"
+max_tries = 1
+escalate  = ["ticket:fingerprint"]
+mode      = "warn"

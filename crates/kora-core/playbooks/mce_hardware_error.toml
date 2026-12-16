@@ -1,0 +1,11 @@
+# Starter playbook: mce_hardware_error (Memory and CPU). Design v2 section 4.
+[playbook.mce_hardware_error]
+match     = { source = "kernel", template = "mce: *Hardware Error*" }
+severity  = "high"
+explain   = "The CPU logged a machine check: {message}"
+remedy    = ["record:mce_hardware_error"]
+expect    = "Flynn checks the hardware"
+cooldown  = "1d"
+max_tries = 1
+escalate  = ["ticket:fingerprint"]
+mode      = "warn"

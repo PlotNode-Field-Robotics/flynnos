@@ -29,6 +29,140 @@ fn strs(v: Option<&Value>) -> Option<Vec<String>> {
     })
 }
 
+/// FT-803: a `touched` filter names "me": the calling actor. Rewritten to
+/// the caller's agent name before the query runs; with no known caller it
+/// stays "me" and the query says so.
+pub(crate) fn resolve_me(args: &Value, who: &Ident) -> Value {
+    let Some(agent) = who.actor.as_ref().map(|a| a.agent.clone()) else {
+        return args.clone();
+    };
+    let mut out = args.clone();
+    if let Some(qs) = out.get_mut("queries").and_then(Value::as_array_mut) {
+        for q in qs {
+            let Some(t) = q.pointer_mut("/filter/touched") else {
+                continue;
+            };
+            match t {
+                Value::String(s) if s == "me" => *t = json!(agent),
+                Value::Object(o) if o.get("by").is_none_or(|b| b == "me") => {
+                    o.insert("by".into(), json!(agent));
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// FT-803: who a `touched` filter asks about, and the window (ms, both
+/// ends in).
+struct Touched {
+    by: String,
+    from: i64,
+    to: i64,
+}
+
+impl Touched {
+    /// `"agent"` (since today) or `{"by", "since", "until"}`; since and
+    /// until take today, yesterday, a home-zone date or time, or ms.
+    fn parse(w: &Value, zone: &flynnos_platform::HomeZone, now: i64) -> Result<Touched, String> {
+        let (by, since, until) = match w {
+            Value::String(s) => (s.clone(), json!("today"), None),
+            Value::Object(o) => {
+                if let Some(k) = o
+                    .keys()
+                    .find(|k| !["by", "since", "until"].contains(&k.as_str()))
+                {
+                    return Err(format!("touched takes by, since and until, not {k}"));
+                }
+                let by = match o.get("by") {
+                    None => "me".to_owned(),
+                    Some(Value::String(s)) => s.clone(),
+                    Some(_) => return Err("touched.by is an agent name or \"me\"".into()),
+                };
+                (
+                    by,
+                    o.get("since").cloned().unwrap_or(json!("today")),
+                    o.get("until").cloned(),
+                )
+            }
+            _ => {
+                return Err("touched is \"me\" or {\"by\":\"me\",\"since\":\"today\"}".into());
+            }
+        };
+        if by == "me" {
+            return Err("touched by me needs a known caller; name the agent in by".into());
+        }
+        let day = |v: &Value| match v.as_str() {
+            Some("today") => json!(zone.date(now)),
+            Some("yesterday") => json!(zone.date(now - 86_400_000)),
+            _ => v.clone(),
+        };
+        let ms = |key: &str, v: &Value, end: bool| -> Result<i64, String> {
+            time_ms(key, &day(v), zone, end)?
+                .as_i64()
+                .ok_or_else(|| format!("{key} must be a whole number of ms"))
+        };
+        let from = ms("touched.since", &since, false)?;
+        let to = match until {
+            None => i64::MAX,
+            Some(u) => ms("touched.until", &u, true)?,
+        };
+        Ok(Touched { by, from, to })
+    }
+
+    /// What `by` did to each item in the window: created, updated, moved,
+    /// closed, reopened, voided, commented, linked, unlinked, attached,
+    /// detached.
+    fn acts(&self, v: &View) -> BTreeMap<u64, std::collections::BTreeSet<&'static str>> {
+        let mut out: BTreeMap<u64, std::collections::BTreeSet<&'static str>> = BTreeMap::new();
+        let inw = |agent: &str, t: i64| agent == self.by && t >= self.from && t <= self.to;
+        for it in v.items.values() {
+            for h in it.history.iter().filter(|h| inw(&h.meta.agent, h.meta.t)) {
+                let a = match h.ev.name() {
+                    "create" => "created",
+                    "update" | "tag" | "untag" => "updated",
+                    "move" => "moved",
+                    "close" => "closed",
+                    "reopen" => "reopened",
+                    "void" => "voided",
+                    "link" => "linked",
+                    "unlink" => "unlinked",
+                    "comment" => "commented",
+                    _ => continue,
+                };
+                out.entry(it.id).or_default().insert(a);
+            }
+        }
+        for (item, list) in &v.comments {
+            if list.iter().any(|c| inw(&c.meta.agent, c.meta.t)) {
+                out.entry(*item).or_default().insert("commented");
+            }
+        }
+        for r in v.links.records() {
+            let attach = r.ty == "attachment";
+            let mut mark = |word: &'static str| {
+                for end in [&r.from, &r.to] {
+                    if let Some(id) = flynnos_items::model::id_of_ref(end)
+                        && v.items.contains_key(&id)
+                    {
+                        out.entry(id).or_default().insert(word);
+                    }
+                }
+            };
+            if inw(&r.by, r.at) {
+                mark(if attach { "attached" } else { "linked" });
+            }
+            if let Some(rm) = &r.removed
+                && inw(&rm.by, rm.at)
+            {
+                mark(if attach { "detached" } else { "unlinked" });
+            }
+        }
+        out
+    }
+}
+
 /// The smallest share of the byte budget one query of a batch gets.
 const MIN_QUERY_BYTES: usize = 500;
 /// The smallest share of a history budget one item gets.
@@ -607,7 +741,12 @@ where
                 .map_err(|(code, msg, errs)| FindErr::new(code, msg, errs));
         }
         let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(25) as usize;
-        let state = args.get("state").and_then(Value::as_str).unwrap_or("open");
+        // FT-803: "what I touched" includes what I closed: any state unless asked
+        let touched_given = args.pointer("/filter/touched").is_some();
+        let state = args
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or(if touched_given { "any" } else { "open" });
         let kinds = strs(args.get("kinds"));
         let sel = strs(args.get("fields"));
         let order = args.get("order").and_then(Value::as_str).unwrap_or("id");
@@ -662,6 +801,20 @@ where
             .cloned()
             .unwrap_or_default();
         let mut filter = filter;
+        // FT-803: touched is the reader's own key, read from the history
+        let touched = match filter.remove("touched") {
+            None => None,
+            Some(t) => {
+                let now = self.store.read(|_, now| now);
+                match Touched::parse(&t, &self.cfg.time_zone, now) {
+                    Ok(t) => Some(t),
+                    Err(m) => {
+                        errs.push(aerr("/filter/touched", m));
+                        None
+                    }
+                }
+            }
+        };
         // `_within` and `_outside` are the reader's own (a whole day)
         for (k, w) in &filter {
             for op in w.as_object().into_iter().flat_map(|o| o.keys()) {
@@ -791,6 +944,7 @@ where
                             || kinds.as_ref().is_some_and(|k| k.contains(&f.kind)))
                 })
             };
+            let acts = touched.as_ref().map(|t| t.acts(v));
             let mut hits: Vec<&ItemState> = Vec::new();
             let mut ferrs = Vec::new();
             let mut comp: BTreeMap<u64, Map<String, Value>> = BTreeMap::new();
@@ -813,6 +967,9 @@ where
                     _ => {}
                 }
                 if kinds.as_ref().is_some_and(|k| !k.contains(&it.kind)) {
+                    continue;
+                }
+                if acts.as_ref().is_some_and(|a| !a.contains_key(&it.id)) {
                     continue;
                 }
                 // links out, links in, a pull request (FT-646, FT-661)
@@ -967,6 +1124,9 @@ where
                     if !val.is_null() || PSEUDO.contains(&f.as_str()) {
                         r.insert(f, val);
                     }
+                }
+                if let Some(a) = acts.as_ref().and_then(|a| a.get(&it.id)) {
+                    r.insert("touched".into(), json!(a));
                 }
                 if sel.is_none() && v.live_claim(it.id, now).is_some() {
                     r.insert(

@@ -1,0 +1,12 @@
+# Starter playbook: failed_login_burst (Security). Design v2 section 4.
+[playbook.failed_login_burst]
+match     = { source = "journal", template = "Failed password for *", min_count = 10 }
+confirm   = ["failed_logins_above:10"]
+severity  = "high"
+explain   = "{count} failed logins in a short time: {message}"
+remedy    = ["record:failed_login_burst"]
+expect    = "Flynn checks who is trying; nothing is blocked automatically"
+cooldown  = "1h"
+max_tries = 1
+escalate  = ["alert:portal", "ticket:fingerprint"]
+mode      = "warn"

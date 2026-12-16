@@ -2,7 +2,7 @@
 id: close
 kind: plan-op
 summary: Finish an item as done, or as canceled with a resolution
-spec_hash: 3917d6c043e8b2cf
+spec_hash: ea99911bcb045f00
 ---
 
 # close
@@ -14,7 +14,7 @@ Finishes an item. The kind picks the closed status that fits, and the item stops
 - `id`: the item. Or a `$handle` made earlier in the plan, with no version.
 - `expected_version`: the `v` you read (see [update](../plan-op/update.md); `targets` and `where` work too).
 - `resolution`: optional, up to 200 characters. `done` (the default), or for a canceled close `wont_do`, `duplicate` or `obsolete`. A resolution that names a done or canceled status of the kind, like `fixed` or `dropped`, picks that status.
-- `status`: optional. A done or canceled status of the item's kind, like `wont_fix`.
+- `status`: optional. A done or canceled status of the item's kind, like `wont_fix`. The common words map to the kind's own: `done` or `closed` is the kind's done status (`fixed` on a bug), `canceled` its canceled one.
 - `note`: optional, 1 to 4000 characters, for a close of one item by `id`. It is added as a comment on the item in the same batch, for example the PR that finished it. `reason` is kept in the history instead.
 
 An idea closes with `done` (status `promoted`) or `dropped`; a bug closes as `fixed` or `wont_fix`. A ticket that was waiting loses its `waiting_on`. A `duplicate` close needs a `duplicates` link in the same plan.

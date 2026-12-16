@@ -1,0 +1,12 @@
+# Starter playbook: apt_sources_broken (Updates). Design v2 section 4.
+[playbook.apt_sources_broken]
+match     = { source = "packages", template = "*does not have a Release file*" }
+confirm   = ["apt_sources_ok:no"]
+severity  = "normal"
+explain   = "A package source is broken: {message}"
+remedy    = ["record:apt_sources_broken"]
+expect    = "Flynn fixes or removes the source"
+cooldown  = "1d"
+max_tries = 1
+escalate  = ["ticket:fingerprint"]
+mode      = "warn"

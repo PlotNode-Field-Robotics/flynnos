@@ -1,0 +1,12 @@
+# Starter playbook: unit_failed (Services). Design v2 section 4.
+[playbook.unit_failed]
+match     = { source = "systemd", template = "*Failed with result*" }
+confirm   = ["unit_failed:{unit}"]
+severity  = "normal"
+explain   = "{unit} failed: {message}"
+remedy    = ["reset_failed_unit:{unit}", "restart_unit:{unit}", "verify:unit_active:{unit}"]
+expect    = "{unit} is active again"
+cooldown  = "10m"
+max_tries = 3
+escalate  = ["alert:portal", "ticket:fingerprint"]
+mode      = "warn"

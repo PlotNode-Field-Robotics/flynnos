@@ -1,0 +1,12 @@
+# Starter playbook: restart_loop (Services). Design v2 section 4.
+[playbook.restart_loop]
+match     = { source = "systemd", template = "*Start request repeated too quickly*" }
+confirm   = ["unit_restarts_above:{unit}:5"]
+severity  = "high"
+explain   = "{unit} is stuck in a restart loop: {message}"
+remedy    = ["record:restart_loop"]
+expect    = "restarting again would not help; Flynn looks at the cause"
+cooldown  = "1h"
+max_tries = 1
+escalate  = ["alert:portal", "ticket:fingerprint"]
+mode      = "warn"
