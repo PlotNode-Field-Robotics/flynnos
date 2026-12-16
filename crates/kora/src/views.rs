@@ -3,8 +3,11 @@
 //! are; every string from a device was scrubbed on the device and is shown
 //! as outside data (`provenance`).
 
+use std::collections::BTreeMap;
+
 use serde_json::{Value, json};
 
+use crate::grants::GrantState;
 use crate::model::{IncidentKind, IncidentRecord, LAB, REAL, StoredWouldHave};
 use crate::{Kora, lock, utc_time};
 
@@ -102,17 +105,23 @@ impl Kora {
     /// collectors, and open incidents.
     pub fn health_view(&self, now_ms: i64) -> Value {
         let store = self.store_health(now_ms);
-        let g = lock(&self.inner);
-        let mut ids: Vec<String> = g.enrol.all().iter().map(|e| e.device.clone()).collect();
-        ids.extend(g.hb.keys().cloned());
-        // watched devices (FT-821): the subjects of active grants
-        for r in g.grants.all() {
-            if r.state == crate::grants::GrantState::Active {
-                ids.extend(r.grant.subjects.iter().cloned());
+        let mut ids: Vec<String> = {
+            let g = lock(&self.inner);
+            let mut ids: Vec<String> = g.enrol.all().iter().map(|e| e.device.clone()).collect();
+            ids.extend(g.hb.keys().cloned());
+            // watched devices (FT-821): the subjects of active grants
+            for r in g.grants.all() {
+                if r.state == crate::grants::GrantState::Active {
+                    ids.extend(r.grant.subjects.iter().cloned());
+                }
             }
-        }
+            ids
+        };
         ids.sort();
         ids.dedup();
+        // the device directory is asked with the lock released
+        let names = self.names(ids.iter());
+        let g = lock(&self.inner);
         let today = now_ms.div_euclid(crate::store::DAY_MS);
         let devices: Vec<Value> = ids
             .iter()
@@ -150,11 +159,7 @@ impl Kora {
                     (Some(_), Some(_)) => "ok",
                     (Some(_), None) => "never_heard",
                 };
-                let name = self
-                    .directory
-                    .device(d)
-                    .map(|i| crate::enrol_safe(&i.name, 120))
-                    .unwrap_or_default();
+                let name = names.get(d).cloned().unwrap_or_default();
                 json!({
                     "device": d,
                     "name": name,
@@ -194,6 +199,81 @@ impl Kora {
             "waiting": waiting,
             "store": store,
             "kora_key": self.public_key(),
+            "provenance": PROVENANCE,
+        })
+    }
+
+    /// Device names from the directory, made safe to show. Never called
+    /// with Kora's lock held.
+    fn names<'a>(&self, ids: impl Iterator<Item = &'a String>) -> BTreeMap<String, String> {
+        ids.map(|d| {
+            let n = self
+                .directory
+                .device(d)
+                .map(|i| crate::enrol_safe(&i.name, 120))
+                .unwrap_or_default();
+            (d.clone(), n)
+        })
+        .collect()
+    }
+
+    /// Watcher grants (FT-821) for the Portal: waiting ones first, then
+    /// active, then the rest newest first, each with its watcher, subjects
+    /// (named), scopes and whole fingerprint, and for a waiting one the
+    /// exact owner command that accepts it.
+    pub fn grants_view(&self, now_ms: i64) -> Value {
+        let mut recs = lock(&self.inner).grants.all().to_vec();
+        let rank = |s: GrantState| match s {
+            GrantState::Waiting => 0,
+            GrantState::Active => 1,
+            _ => 2,
+        };
+        recs.sort_by(|a, b| {
+            rank(a.state).cmp(&rank(b.state)).then(
+                b.decided_ms
+                    .unwrap_or(b.last_seen_ms)
+                    .cmp(&a.decided_ms.unwrap_or(a.last_seen_ms)),
+            )
+        });
+        recs.truncate(MAX_ROWS);
+        let mut ids: Vec<&String> = Vec::new();
+        for r in &recs {
+            ids.push(&r.grant.watcher);
+            ids.extend(r.grant.subjects.iter());
+        }
+        let names = self.names(ids.into_iter());
+        let name = |d: &String| names.get(d).cloned().unwrap_or_default();
+        let rows: Vec<Value> = recs
+            .iter()
+            .map(|r| {
+                let subjects: Vec<Value> = r
+                    .grant
+                    .subjects
+                    .iter()
+                    .map(|d| json!({"device": d, "name": name(d)}))
+                    .collect();
+                json!({
+                    "watcher": r.grant.watcher,
+                    "watcher_name": name(&r.grant.watcher),
+                    "fingerprint": r.fingerprint,
+                    "state": r.state.as_str(),
+                    "subjects": subjects,
+                    "scopes": r.grant.scopes,
+                    "key_fingerprint": r.key_fingerprint,
+                    "first_seen_ms": r.first_seen_ms,
+                    "last_seen_ms": r.last_seen_ms,
+                    "decided_ms": r.decided_ms,
+                    "accept": (r.state == GrantState::Waiting).then(|| format!(
+                        "sudo flynnosd owner kora grant accept {} {}",
+                        r.grant.watcher, r.fingerprint
+                    )),
+                })
+            })
+            .collect();
+        json!({
+            "now_ms": now_ms,
+            "waiting": rows.iter().filter(|r| r["state"] == "waiting").count(),
+            "grants": rows,
             "provenance": PROVENANCE,
         })
     }

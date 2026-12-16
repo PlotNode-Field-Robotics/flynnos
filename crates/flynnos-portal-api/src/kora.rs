@@ -6,6 +6,9 @@
 //! * `GET /api/v1/kora/would-haves?ns=real&device=DV-13&day=2026-12-15&playbook=oom_kill&unscored=1&limit=100`
 //! * `GET /api/v1/kora/scorecard?ns=real&days=14` (`ns=lab`: the Proving
 //!   Ground results)
+//! * `GET /api/v1/kora/grants`: watcher grants (FT-821), waiting ones first,
+//!   each with its watcher, named subjects, scopes and whole fingerprint.
+//!   Read only: a grant is accepted at the box (`owner kora grant accept`).
 //! * `POST /api/v1/kora/score` with `{"ns","target","verdict","note"}`:
 //!   mark a would-have `agreed`, `wrong` or `noise`, or an incident or
 //!   would-have `missed`.
@@ -29,7 +32,8 @@ const MAX_BODY: usize = 4096;
 
 /// Where Kora's views come from. Blocking: the source takes a lock.
 pub trait KoraSource: Send + Sync + 'static {
-    /// One read view (`health`, `incidents`, `would-haves`, `scorecard`)
+    /// One read view (`health`, `incidents`, `would-haves`, `scorecard`,
+    /// `grants`)
     /// with its checked parameters. `None` when there is no such view.
     fn view(&self, what: &str, params: &BTreeMap<String, String>) -> Option<Value>;
     /// Record one mark; `by` names who marked it. An error is a short
@@ -44,7 +48,7 @@ pub trait KoraSource: Send + Sync + 'static {
     ) -> Result<Value, String>;
 }
 
-const VIEWS: [&str; 4] = ["health", "incidents", "would-haves", "scorecard"];
+const VIEWS: [&str; 5] = ["health", "incidents", "would-haves", "scorecard", "grants"];
 const PARAMS: [&str; 8] = [
     "ns", "open", "limit", "device", "day", "playbook", "unscored", "days",
 ];

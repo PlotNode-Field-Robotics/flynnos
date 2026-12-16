@@ -68,6 +68,10 @@ commands:
                                   Kora's Tentacle keys (FT-793): list them; accept a waiting key
                                   for a ready device record (compare the fingerprint first);
                                   refuse one; revoke a device's enrolled key
+    kora [grants | grant accept <watcher> <fp> | grant refuse <watcher> <fp> | grant revoke <watcher>]
+                                  watcher grants (FT-821): list them with their devices and
+                                  scopes; accept or refuse a waiting one by its whole
+                                  fingerprint; end a watcher's active grant
   version | help
 
 flags:
@@ -172,7 +176,9 @@ pub enum OwnerCmd {
         id: String,
         path: Option<String>,
     },
-    /// `owner kora [keys | accept DEVICE FP | refuse DEVICE FP | revoke DEVICE]`.
+    /// `owner kora [keys | accept DEVICE FP | refuse DEVICE FP | revoke DEVICE]`,
+    /// and `owner kora [grants | grant accept|refuse WATCHER FP | grant
+    /// revoke WATCHER]` (`what` is then `grants` or `grant-<verb>`).
     Kora {
         what: String,
         device: String,
@@ -539,9 +545,33 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                         fingerprint: fp.clone(),
                     })
                 }
+                ("kora", [w]) if w == "grants" => Command::Owner(OwnerCmd::Kora {
+                    what: "grants".into(),
+                    device: String::new(),
+                    fingerprint: String::new(),
+                }),
+                ("kora", [g, w, dev]) if g == "grant" && w == "revoke" && kora_arg_ok(dev) => {
+                    Command::Owner(OwnerCmd::Kora {
+                        what: "grant-revoke".into(),
+                        device: dev.clone(),
+                        fingerprint: String::new(),
+                    })
+                }
+                ("kora", [g, w, dev, fp])
+                    if g == "grant"
+                        && (w == "accept" || w == "refuse")
+                        && kora_arg_ok(dev)
+                        && kora_arg_ok(fp) =>
+                {
+                    Command::Owner(OwnerCmd::Kora {
+                        what: format!("grant-{w}"),
+                        device: dev.clone(),
+                        fingerprint: fp.clone(),
+                    })
+                }
                 ("kora", _) => {
                     return Err(
-                        "`owner kora` takes nothing or `keys` (list), `accept DEVICE FINGERPRINT`, `refuse DEVICE FINGERPRINT` or `revoke DEVICE`"
+                        "`owner kora` takes nothing or `keys` (list), `accept DEVICE FINGERPRINT`, `refuse DEVICE FINGERPRINT`, `revoke DEVICE`, `grants` (list), `grant accept WATCHER FINGERPRINT`, `grant refuse WATCHER FINGERPRINT` or `grant revoke WATCHER`"
                             .into(),
                     );
                 }
@@ -808,6 +838,35 @@ mod tests {
         assert!(p(&["owner", "kora", "accept", "DV-13"]).is_err());
         assert!(p(&["owner", "kora", "accept", "../x", "ab"]).is_err());
         assert!(p(&["owner", "kora", "wipe"]).is_err());
+        // watcher grants
+        assert!(matches!(
+            p(&["owner", "kora", "grants"]).unwrap().command,
+            Command::Owner(OwnerCmd::Kora { ref what, .. }) if what == "grants"
+        ));
+        assert_eq!(
+            p(&[
+                "owner",
+                "kora",
+                "grant",
+                "accept",
+                "DV-6",
+                "0a1b2c3d4e5f6a7b"
+            ])
+            .unwrap()
+            .command,
+            Command::Owner(OwnerCmd::Kora {
+                what: "grant-accept".into(),
+                device: "DV-6".into(),
+                fingerprint: "0a1b2c3d4e5f6a7b".into()
+            })
+        );
+        assert!(matches!(
+            p(&["owner", "kora", "grant", "revoke", "DV-6"]).unwrap().command,
+            Command::Owner(OwnerCmd::Kora { ref what, .. }) if what == "grant-revoke"
+        ));
+        assert!(p(&["owner", "kora", "grant", "accept", "DV-6"]).is_err());
+        assert!(p(&["owner", "kora", "grant", "wipe", "DV-6", "ab"]).is_err());
+        assert!(p(&["owner", "kora", "grant", "accept", "../x", "ab"]).is_err());
         assert!(p(&["owner", "approval-device", "../x"]).is_err());
         assert!(p(&["owner", "approval-device", "--recovery"]).is_err());
         // the flags belong to that command alone
