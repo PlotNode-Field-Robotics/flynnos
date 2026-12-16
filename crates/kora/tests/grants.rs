@@ -1,0 +1,815 @@
+//! Kora watcher grants end to end on synthetic data (FT-821 W3): the
+//! signed request, Flynn's accept, ingest about subjects with `via`, the
+//! scope binding, the per-subject cap, key binding and silence. Device ids
+//! and names are invented.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use kora::batch::{self, Batch};
+use kora::grants::{self, GrantState, SUBJECT_EVENTS_PER_MIN};
+use kora::model::REAL;
+use kora::store::RawLine;
+use kora::{DeviceDirectory, DeviceInfo, Kora, KoraConfig, Level};
+use kora_core::Event;
+use kora_core::grant::{GRANT_V, Grant};
+use kora_core::wire::{
+    Evidence, Heartbeat, Mode, Severity, Source, Urgency, WOULD_HAVE_V, WouldHave,
+};
+use ring::signature::{Ed25519KeyPair, KeyPair};
+use serde_json::json;
+
+const T0: i64 = 1_800_000_000_000;
+/// The watcher.
+const W: &str = "DV-6";
+
+struct Tmp(PathBuf);
+
+impl Tmp {
+    fn new(tag: &str) -> Tmp {
+        let p = std::env::temp_dir().join(format!(
+            "kora-grants-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&p).unwrap();
+        Tmp(p)
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Tmp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Dir;
+
+impl DeviceDirectory for Dir {
+    fn device(&self, id: &str) -> Option<DeviceInfo> {
+        let (name, ready) = match id {
+            "DV-6" => ("hub", true),
+            "DV-7" => ("second hub", true),
+            "DV-10" => ("screen one", true),
+            "DV-11" => ("screen two", true),
+            "DV-12" => ("screen three", true),
+            "DV-13" => ("media box", true),
+            "DV-99" => ("new thing", false),
+            _ => return None,
+        };
+        Some(DeviceInfo {
+            id: id.into(),
+            name: name.into(),
+            ready,
+        })
+    }
+}
+
+fn open(dir: &Path) -> Kora {
+    let log: kora::Log = Arc::new(|_: Level, _: &str| {});
+    Kora::open(
+        KoraConfig {
+            enabled: true,
+            batches_per_min: 100,
+            events_per_min: 10_000,
+            ..KoraConfig::default()
+        },
+        &dir.join("kora"),
+        Arc::new(Dir),
+        Arc::new(kora::store::utc_day),
+        log,
+        T0,
+    )
+    .unwrap()
+}
+
+fn is_forbidden(r: &kora::Reply) -> bool {
+    r.status == 403 && r.body == json!({"error": "forbidden"})
+}
+
+fn keypair() -> Ed25519KeyPair {
+    let rng = ring::rand::SystemRandom::new();
+    let doc = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap()
+}
+
+fn key_hex(k: &Ed25519KeyPair) -> String {
+    batch::hex(k.public_key().as_ref())
+}
+
+fn fingerprint_of(k: &Ed25519KeyPair) -> String {
+    batch::key_fingerprint(&k.public_key().as_ref().try_into().unwrap())
+}
+
+fn post(kora: &Kora, k: &Ed25519KeyPair, b: &Batch, now: i64) -> kora::Reply {
+    let body = serde_json::to_vec(b).unwrap();
+    kora.ingest(&key_hex(k), &batch::sign(k, &body), &body, now)
+}
+
+fn batch_of(device: &str, id: &str, events: Vec<Event>, hbs: Vec<Heartbeat>, now: i64) -> Batch {
+    Batch {
+        v: batch::BATCH_V,
+        device: device.into(),
+        batch_id: id.into(),
+        sent_ms: now,
+        events,
+        heartbeats: hbs,
+        would_haves: Vec::new(),
+    }
+}
+
+fn hb(device: &str, seq: u64, now: i64) -> Heartbeat {
+    Heartbeat {
+        v: kora_core::wire::HEARTBEAT_V,
+        device: device.into(),
+        time_ms: now,
+        seq,
+        tentacle_version: "0.1.0".into(),
+        interval_ms: 60_000,
+        uptime_s: 100,
+        spool_depth: 0,
+        spool_dropped: 0,
+        collectors: BTreeMap::new(),
+    }
+}
+
+/// Enrol a fresh key for `device`, the way Flynn does.
+fn enrol(kora: &Kora, device: &str, now: i64) -> Ed25519KeyPair {
+    let k = keypair();
+    let r = post(
+        kora,
+        &k,
+        &batch_of(device, "b-hello", vec![], vec![], now),
+        now,
+    );
+    assert!(is_forbidden(&r), "{r:?}");
+    kora.accept(device, &fingerprint_of(&k)[..8], now).unwrap();
+    k
+}
+
+fn grant(subjects: &[&str], scopes: &[&str], now: i64) -> Grant {
+    Grant {
+        v: GRANT_V,
+        watcher: W.into(),
+        subjects: subjects.iter().map(|s| s.to_string()).collect(),
+        scopes: scopes.iter().map(|s| s.to_string()).collect(),
+        made_ms: now,
+    }
+}
+
+fn ask(kora: &Kora, k: &Ed25519KeyPair, g: &Grant, now: i64) -> kora::Reply {
+    let body = serde_json::to_vec(g).unwrap();
+    kora.grant_request(&key_hex(k), &grants::sign(k, &body), &body, now)
+}
+
+/// Ask for and accept a grant of DV-10..12 with every scope.
+fn granted(kora: &Kora, now: i64) -> Ed25519KeyPair {
+    let k = enrol(kora, W, now);
+    let r = ask(
+        kora,
+        &k,
+        &grant(
+            &["DV-10", "DV-11", "DV-12"],
+            &["probe", "ha_state", "adb"],
+            now,
+        ),
+        now,
+    );
+    assert_eq!(r.status, 202, "{r:?}");
+    let fp = r.body["fingerprint"].as_str().unwrap().to_string();
+    kora.grant_accept(W, &fp[..8], now).unwrap();
+    k
+}
+
+fn about(device: &str, source: Source, now: i64) -> Event {
+    Event::new(device, source, now, Severity::Warning, "not answering")
+}
+
+#[test]
+fn a_grant_waits_until_flynn_accepts_it_then_events_about_subjects_are_taken_with_via() {
+    let t = Tmp::new("flow");
+    let kora = open(t.path());
+    let k = enrol(&kora, W, T0);
+    let r = ask(&kora, &k, &grant(&["DV-11", "DV-10"], &["probe"], T0), T0);
+    assert_eq!(r.status, 202, "{r:?}");
+    assert_eq!(r.body["state"], "waiting");
+    let fp = r.body["fingerprint"].as_str().unwrap().to_string();
+    assert_eq!(fp.len(), 16);
+    // asking again (a later made_ms) is the same grant, still waiting
+    let again = ask(
+        &kora,
+        &k,
+        &grant(&["DV-10", "DV-11"], &["probe"], T0 + 5),
+        T0 + 5,
+    );
+    assert_eq!(again.status, 202);
+    assert_eq!(again.body["fingerprint"], fp.as_str());
+    assert_eq!(kora.grants().len(), 1);
+
+    // waiting widens nothing: an event about a subject is refused
+    let sub = batch_of(
+        W,
+        "b-1",
+        vec![about("DV-10", Source::Network, T0)],
+        vec![],
+        T0,
+    );
+    let r = post(&kora, &k, &sub, T0);
+    assert_eq!(r.status, 400, "{r:?}");
+    assert_eq!(r.body["message"], "event 0 is about another device");
+
+    // Flynn accepts: now it is taken, stored with via
+    assert!(kora.grant_accept(W, "zz", T0).is_err());
+    assert_eq!(kora.grant_accept(W, &fp[..8], T0).unwrap(), fp);
+    let r = post(&kora, &k, &sub, T0);
+    assert_eq!(r.status, 200, "{r:?}");
+    let raw = kora.with_real(|e| e.store.raw_day(&kora::store::utc_day(T0)));
+    let vias: Vec<(String, Option<String>)> = raw
+        .iter()
+        .filter_map(|l| match l {
+            RawLine::Event { e, via, .. } => Some((e.device.clone(), via.clone())),
+            RawLine::Heartbeat { .. } => None,
+        })
+        .collect();
+    assert_eq!(vias, vec![("DV-10".to_string(), Some(W.to_string()))]);
+    // the watcher's own events carry no via
+    let own = batch_of(W, "b-2", vec![about(W, Source::Journal, T0)], vec![], T0);
+    assert_eq!(post(&kora, &k, &own, T0).status, 200);
+    let raw = kora.with_real(|e| e.store.raw_day(&kora::store::utc_day(T0)));
+    assert!(matches!(raw.last(), Some(RawLine::Event { via: None, .. })));
+
+    // the health view names the watcher
+    let h = kora.health_view(T0);
+    let dev = |id: &str| {
+        h["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["device"] == id)
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(dev("DV-10")["watched_by"], W);
+    assert!(
+        dev("DV-10")["state"]
+            .as_str()
+            .unwrap()
+            .starts_with("watched")
+    );
+    assert_eq!(dev("DV-10")["events_today"], 1);
+    assert_eq!(dev("DV-11")["state"], "watched");
+    assert_eq!(dev(W)["watched_by"], json!(null));
+
+    // a device outside the grant is still refused
+    let other = batch_of(
+        W,
+        "b-3",
+        vec![about("DV-12", Source::Network, T0)],
+        vec![],
+        T0,
+    );
+    assert_eq!(post(&kora, &k, &other, T0).status, 400);
+
+    // the file is 0600 and survives a restart
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let m = std::fs::metadata(t.path().join("kora/grants.json")).unwrap();
+        assert_eq!(m.permissions().mode() & 0o777, 0o600);
+    }
+    drop(kora);
+    let kora = open(t.path());
+    let g = kora.grants();
+    assert_eq!(g.len(), 1);
+    assert_eq!(g[0].state, GrantState::Active);
+    assert_eq!(g[0].grant.subjects, vec!["DV-10", "DV-11"]);
+    let again = batch_of(
+        W,
+        "b-4",
+        vec![about("DV-11", Source::Network, T0)],
+        vec![],
+        T0,
+    );
+    assert_eq!(post(&kora, &k, &again, T0).status, 200);
+}
+
+#[test]
+fn signatures_need_the_grant_domain() {
+    let t = Tmp::new("domain");
+    let kora = open(t.path());
+    let k = enrol(&kora, W, T0);
+    let body = serde_json::to_vec(&grant(&["DV-10"], &["probe"], T0)).unwrap();
+    // signed as a batch: a bare 404
+    let r = kora.grant_request(&key_hex(&k), &batch::sign(&k, &body), &body, T0);
+    assert_eq!((r.status, r.body.clone()), (404, serde_json::Value::Null));
+    // and a batch signed with the grant domain is not a batch
+    let b = serde_json::to_vec(&batch_of(W, "b-1", vec![], vec![], T0)).unwrap();
+    let r = kora.ingest(&key_hex(&k), &grants::sign(&k, &b), &b, T0);
+    assert_eq!(r.status, 404);
+    assert!(kora.grants().is_empty());
+}
+
+#[test]
+fn only_the_watchers_enrolled_key_may_ask() {
+    let t = Tmp::new("who");
+    let kora = open(t.path());
+    // an unknown key: forbidden, and it never becomes a waiting key
+    let stranger = keypair();
+    assert!(is_forbidden(&ask(
+        &kora,
+        &stranger,
+        &grant(&["DV-10"], &["probe"], T0),
+        T0
+    )));
+    assert!(kora.enrolments().is_empty());
+    // a waiting key: forbidden
+    let waiting = keypair();
+    let r = post(&kora, &waiting, &batch_of(W, "b-1", vec![], vec![], T0), T0);
+    assert!(is_forbidden(&r));
+    assert!(is_forbidden(&ask(
+        &kora,
+        &waiting,
+        &grant(&["DV-10"], &["probe"], T0),
+        T0
+    )));
+    // a key enrolled for another device asking as the watcher: forbidden,
+    // even with a bad shape (it learns nothing)
+    let media = enrol(&kora, "DV-13", T0);
+    assert!(is_forbidden(&ask(
+        &kora,
+        &media,
+        &grant(&["DV-10"], &["probe"], T0),
+        T0
+    )));
+    assert!(is_forbidden(&ask(
+        &kora,
+        &media,
+        &grant(&["DV-10"], &["act"], T0),
+        T0
+    )));
+    // garbage from an unknown key: forbidden; from an enrolled one: 400
+    let body = b"{\"v\":1}".to_vec();
+    let r = kora.grant_request(
+        &key_hex(&stranger),
+        &grants::sign(&stranger, &body),
+        &body,
+        T0,
+    );
+    assert!(is_forbidden(&r));
+    let r = kora.grant_request(&key_hex(&media), &grants::sign(&media, &body), &body, T0);
+    assert_eq!(r.status, 400);
+    assert!(kora.grants().is_empty());
+}
+
+#[test]
+fn subjects_kora_wont_take_are_refused() {
+    let t = Tmp::new("subjects");
+    let kora = open(t.path());
+    let k = enrol(&kora, W, T0);
+    let msg = |r: kora::Reply| {
+        assert_eq!(r.status, 400, "{r:?}");
+        r.body["message"].as_str().unwrap().to_string()
+    };
+    // not a device record, or not ready
+    assert_eq!(
+        msg(ask(
+            &kora,
+            &k,
+            &grant(&["DV-10", "DV-500"], &["probe"], T0),
+            T0
+        )),
+        "subject 1 is not a ready device record"
+    );
+    assert_eq!(
+        msg(ask(&kora, &k, &grant(&["DV-99"], &["probe"], T0), T0)),
+        "subject 0 is not a ready device record"
+    );
+    // a device that reports for itself
+    enrol(&kora, "DV-13", T0);
+    assert_eq!(
+        msg(ask(&kora, &k, &grant(&["DV-13"], &["probe"], T0), T0)),
+        "subject 0 reports for itself (it has an enrolled key)"
+    );
+    // a leading-zero spelling is not a device id at all
+    assert_eq!(
+        msg(ask(&kora, &k, &grant(&["DV-010"], &["probe"], T0), T0)),
+        "subject 0 is not a FlynnOS device id"
+    );
+    // a scope off the list
+    assert_eq!(
+        msg(ask(&kora, &k, &grant(&["DV-10"], &["adb_command"], T0), T0)),
+        "scope 0 is not on the scope list"
+    );
+    assert!(kora.grants().is_empty());
+
+    // one watcher per subject: a second watcher can't take DV-10
+    let r = ask(&kora, &k, &grant(&["DV-10"], &["probe"], T0), T0);
+    let fp = r.body["fingerprint"].as_str().unwrap().to_string();
+    kora.grant_accept(W, &fp, T0).unwrap();
+    let k7 = enrol(&kora, "DV-7", T0);
+    let mut g7 = grant(&["DV-11", "DV-10"], &["probe"], T0);
+    g7.watcher = "DV-7".into();
+    assert_eq!(
+        msg(ask(&kora, &k7, &g7, T0)),
+        "subject 1 is already watched by another device"
+    );
+    // and if two waiting grants race, the second accept is refused
+    let g7 = {
+        let mut g = grant(&["DV-11"], &["probe"], T0);
+        g.watcher = "DV-7".into();
+        g
+    };
+    let fp7 = ask(&kora, &k7, &g7, T0).body["fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = ask(&kora, &k, &grant(&["DV-10", "DV-11"], &["probe"], T0), T0);
+    let fp6 = r.body["fingerprint"].as_str().unwrap().to_string();
+    kora.grant_accept("DV-7", &fp7, T0).unwrap();
+    assert_eq!(
+        kora.grant_accept(W, &fp6, T0).unwrap_err(),
+        "subject 1 is already watched by another device"
+    );
+}
+
+#[test]
+fn event_sources_must_match_the_granted_scopes() {
+    let t = Tmp::new("scopes");
+    let kora = open(t.path());
+    let k = enrol(&kora, W, T0);
+    let r = ask(&kora, &k, &grant(&["DV-10"], &["probe"], T0), T0);
+    let fp = r.body["fingerprint"].as_str().unwrap().to_string();
+    kora.grant_accept(W, &fp, T0).unwrap();
+    let ok = batch_of(
+        W,
+        "b-1",
+        vec![about("DV-10", Source::Network, T0)],
+        vec![],
+        T0,
+    );
+    assert_eq!(post(&kora, &k, &ok, T0).status, 200);
+    for (i, src) in [
+        Source::App,
+        Source::Metrics,
+        Source::Journal,
+        Source::Systemd,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let b = batch_of(
+            W,
+            &format!("b-x{i}"),
+            vec![about("DV-10", src, T0)],
+            vec![],
+            T0,
+        );
+        let r = post(&kora, &k, &b, T0);
+        assert_eq!(r.status, 400, "{src:?}");
+        assert_eq!(
+            r.body["message"],
+            "event 0 has a source its watcher grant does not allow"
+        );
+    }
+}
+
+#[test]
+fn a_subject_never_gets_a_heartbeat_or_a_would_have() {
+    let t = Tmp::new("no-act");
+    let kora = open(t.path());
+    let k = granted(&kora, T0);
+    let b = batch_of(W, "b-1", vec![], vec![hb("DV-10", 1, T0)], T0);
+    let r = post(&kora, &k, &b, T0);
+    assert_eq!(r.status, 400);
+    assert_eq!(r.body["message"], "heartbeat 0 is about another device");
+    let mut b = batch_of(W, "b-2", vec![], vec![], T0);
+    let mut w = WouldHave {
+        v: WOULD_HAVE_V,
+        id: "wh-1".into(),
+        device: "DV-10".into(),
+        playbook: "test".into(),
+        mode: Mode::Warn,
+        at_ms: T0,
+        key: "k".into(),
+        urgency: Urgency::Normal,
+        explain: "x".into(),
+        trigger: Evidence::of(&about("DV-10", Source::Network, T0)),
+        preconditions: vec![],
+        actions: vec![],
+        expected: "y".into(),
+        attempt: 1,
+        escalated: false,
+        blocked: vec![],
+        notes: vec![],
+    };
+    b.would_haves.push(w.clone());
+    let r = post(&kora, &k, &b, T0);
+    assert_eq!(r.status, 400);
+    assert_eq!(r.body["message"], "would_have 0 is about another device");
+    w.device = W.into();
+    b.would_haves = vec![w];
+    assert_eq!(post(&kora, &k, &b, T0).status, 200);
+}
+
+#[test]
+fn the_subjects_come_from_the_stored_grant_never_the_body() {
+    let t = Tmp::new("body");
+    let kora = open(t.path());
+    let k = enrol(&kora, W, T0);
+    // a batch that names its own subjects doesn't parse
+    let mut v = serde_json::to_value(batch_of(
+        W,
+        "b-1",
+        vec![about("DV-10", Source::Network, T0)],
+        vec![],
+        T0,
+    ))
+    .unwrap();
+    v["subjects"] = json!(["DV-10"]);
+    let body = serde_json::to_vec(&v).unwrap();
+    let r = kora.ingest(&key_hex(&k), &batch::sign(&k, &body), &body, T0);
+    assert_eq!(r.status, 400);
+    assert_eq!(r.body["error"], "bad_batch");
+    // a grant request (even a waiting one for exactly these subjects)
+    // widens nothing until Flynn accepts it
+    let r = ask(&kora, &k, &grant(&["DV-10"], &["probe"], T0), T0);
+    assert_eq!(r.status, 202);
+    let b = batch_of(
+        W,
+        "b-2",
+        vec![about("DV-10", Source::Network, T0)],
+        vec![],
+        T0,
+    );
+    assert_eq!(post(&kora, &k, &b, T0).status, 400);
+    // a grant accepted for a smaller list doesn't cover what the body adds
+    let fp = r.body["fingerprint"].as_str().unwrap().to_string();
+    kora.grant_accept(W, &fp, T0).unwrap();
+    assert_eq!(post(&kora, &k, &b, T0).status, 200);
+    let b = batch_of(
+        W,
+        "b-3",
+        vec![about("DV-11", Source::Network, T0)],
+        vec![],
+        T0,
+    );
+    assert_eq!(post(&kora, &k, &b, T0).status, 400);
+}
+
+#[test]
+fn a_new_or_revoked_watcher_key_ends_the_grant() {
+    let t = Tmp::new("bind");
+    let kora = open(t.path());
+    let old = granted(&kora, T0);
+    // a new key for the watcher: the grant ends with the old key
+    let new = enrol(&kora, W, T0 + 1);
+    assert_eq!(kora.grants()[0].state, GrantState::Ended);
+    let b = batch_of(
+        W,
+        "b-1",
+        vec![about("DV-10", Source::Network, T0)],
+        vec![],
+        T0,
+    );
+    assert_eq!(post(&kora, &new, &b, T0).status, 400);
+    assert!(is_forbidden(&post(&kora, &old, &b, T0)));
+
+    // a fresh grant for the new key, then revoking the key ends it too
+    let r = ask(&kora, &new, &grant(&["DV-10"], &["probe"], T0), T0);
+    let fp = r.body["fingerprint"].as_str().unwrap().to_string();
+    kora.grant_accept(W, &fp, T0).unwrap();
+    assert_eq!(post(&kora, &new, &b, T0).status, 200);
+    kora.revoke(W, T0 + 2).unwrap();
+    assert!(
+        kora.grants()
+            .iter()
+            .all(|g| g.state != GrantState::Active && g.state != GrantState::Waiting)
+    );
+
+    // Flynn can also revoke just the grant
+    let t = Tmp::new("bind2");
+    let kora = open(t.path());
+    let k = granted(&kora, T0);
+    kora.grant_revoke(W, T0).unwrap();
+    assert!(kora.grant_revoke(W, T0).is_err());
+    let b = batch_of(
+        W,
+        "b-1",
+        vec![about("DV-10", Source::Network, T0)],
+        vec![],
+        T0,
+    );
+    assert_eq!(post(&kora, &k, &b, T0).status, 400);
+}
+
+#[test]
+fn a_subject_that_enrols_its_own_key_leaves_the_grant() {
+    let t = Tmp::new("own-key");
+    let kora = open(t.path());
+    let k = granted(&kora, T0);
+    let own = enrol(&kora, "DV-10", T0);
+    let b = batch_of(
+        W,
+        "b-1",
+        vec![about("DV-10", Source::Network, T0)],
+        vec![],
+        T0,
+    );
+    assert_eq!(post(&kora, &k, &b, T0).status, 400);
+    // the other subjects still work, and DV-10 speaks for itself
+    let b = batch_of(
+        W,
+        "b-2",
+        vec![about("DV-11", Source::Network, T0)],
+        vec![],
+        T0,
+    );
+    assert_eq!(post(&kora, &k, &b, T0).status, 200);
+    let b = batch_of(
+        "DV-10",
+        "b-3",
+        vec![about("DV-10", Source::Journal, T0)],
+        vec![],
+        T0,
+    );
+    assert_eq!(post(&kora, &own, &b, T0).status, 200);
+}
+
+#[test]
+fn a_new_request_replaces_the_waiting_one_and_the_active_one_stays_until_accepted() {
+    let t = Tmp::new("replace");
+    let kora = open(t.path());
+    let k = granted(&kora, T0);
+    let r1 = ask(&kora, &k, &grant(&["DV-10"], &["probe"], T0), T0);
+    let r2 = ask(&kora, &k, &grant(&["DV-11"], &["probe"], T0), T0);
+    let (fp1, fp2) = (
+        r1.body["fingerprint"].as_str().unwrap().to_string(),
+        r2.body["fingerprint"].as_str().unwrap().to_string(),
+    );
+    assert_ne!(fp1, fp2);
+    assert!(kora.grant_accept(W, &fp1, T0).is_err(), "replaced");
+    // the old active grant still covers DV-12
+    let b = batch_of(
+        W,
+        "b-1",
+        vec![about("DV-12", Source::Network, T0)],
+        vec![],
+        T0,
+    );
+    assert_eq!(post(&kora, &k, &b, T0).status, 200);
+    kora.grant_accept(W, &fp2, T0).unwrap();
+    let b = batch_of(
+        W,
+        "b-2",
+        vec![about("DV-12", Source::Network, T0)],
+        vec![],
+        T0,
+    );
+    assert_eq!(post(&kora, &k, &b, T0).status, 400);
+    let active: Vec<_> = kora
+        .grants()
+        .into_iter()
+        .filter(|g| g.state == GrantState::Active)
+        .collect();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].grant.subjects, vec!["DV-11"]);
+    // asking for the active grant again is a 200
+    let r = ask(&kora, &k, &grant(&["DV-11"], &["probe"], T0), T0);
+    assert_eq!((r.status, r.body["state"].clone()), (200, json!("active")));
+    // refusing a waiting one
+    let r = ask(&kora, &k, &grant(&["DV-12"], &["probe"], T0), T0);
+    let fp = r.body["fingerprint"].as_str().unwrap().to_string();
+    kora.grant_refuse(W, &fp, T0).unwrap();
+    assert!(kora.grant_accept(W, &fp, T0).is_err());
+}
+
+#[test]
+fn each_subject_has_its_own_event_cap() {
+    let t = Tmp::new("cap");
+    let kora = open(t.path());
+    let k = granted(&kora, T0);
+    let n = SUBJECT_EVENTS_PER_MIN as usize;
+    let many = |dev: &str| -> Vec<Event> {
+        (0..n)
+            .map(|i| {
+                Event::new(
+                    dev,
+                    Source::Network,
+                    T0,
+                    Severity::Info,
+                    format!("probe {i}"),
+                )
+            })
+            .collect()
+    };
+    let b = batch_of(W, "b-1", many("DV-10"), vec![], T0);
+    assert_eq!(post(&kora, &k, &b, T0).status, 200);
+    // one more about DV-10 this minute is too many, and nothing is taken
+    let b = batch_of(
+        W,
+        "b-2",
+        vec![
+            about("DV-10", Source::Network, T0),
+            about(W, Source::Journal, T0),
+        ],
+        vec![],
+        T0,
+    );
+    let r = post(&kora, &k, &b, T0);
+    assert_eq!(r.status, 429, "{r:?}");
+    // another subject, and the watcher itself, are not held back
+    let b = batch_of(W, "b-3", many("DV-11"), vec![], T0);
+    assert_eq!(post(&kora, &k, &b, T0).status, 200);
+    let b = batch_of(W, "b-4", vec![about(W, Source::Journal, T0)], vec![], T0);
+    assert_eq!(post(&kora, &k, &b, T0).status, 200);
+    // the next minute DV-10 is taken again
+    let next = T0 + 60_000;
+    let b = batch_of(
+        W,
+        "b-5",
+        vec![about("DV-10", Source::Network, next)],
+        vec![],
+        next,
+    );
+    assert_eq!(post(&kora, &k, &b, next).status, 200);
+}
+
+#[test]
+fn a_silent_watcher_is_one_incident_and_its_subjects_read_unknown() {
+    let t = Tmp::new("silence");
+    let kora = open(t.path());
+    let k = granted(&kora, T0);
+    let b = batch_of(
+        W,
+        "b-1",
+        vec![about("DV-10", Source::Network, T0)],
+        vec![hb(W, 1, T0)],
+        T0,
+    );
+    assert_eq!(post(&kora, &k, &b, T0).status, 200);
+    kora.tick(T0 + 60_000, None);
+    let h = kora.health_view(T0 + 60_000);
+    let state = |h: &serde_json::Value, id: &str| {
+        h["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["device"] == id)
+            .map(|d| d["state"].clone())
+            .unwrap()
+    };
+    // a watched device is never silent on its own: it has no heartbeat
+    assert_eq!(state(&h, "DV-12"), "watched");
+    let late = T0 + 4 * 60_000;
+    kora.tick(late, None);
+    let inc = kora.incidents_view(true, REAL, 10, late);
+    let silences: Vec<_> = inc["incidents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["kind"] == "silence")
+        .collect();
+    assert_eq!(silences.len(), 1, "{inc}");
+    assert_eq!(silences[0]["fingerprint"], format!("silence:{W}"));
+    let h = kora.health_view(late);
+    assert_eq!(state(&h, W), "silent");
+    for s in ["DV-10", "DV-11", "DV-12"] {
+        assert_eq!(state(&h, s), "unknown_watcher_silent", "{s}");
+    }
+}
+
+#[test]
+fn the_http_listener_routes_the_grant_path() {
+    use kora::http::{GRANT_PATH, Request, route};
+    let t = Tmp::new("http");
+    let kora = open(t.path());
+    let k = enrol(&kora, W, T0);
+    let body = serde_json::to_vec(&grant(&["DV-10"], &["probe"], T0)).unwrap();
+    let req = |method: &str, target: &str| Request {
+        method: method.into(),
+        target: target.into(),
+        headers: vec![
+            ("kora-key".into(), key_hex(&k)),
+            ("kora-signature".into(), grants::sign(&k, &body)),
+        ],
+        body: body.clone(),
+    };
+    assert_eq!(route(&kora, &req("POST", GRANT_PATH), T0).status, 202);
+    assert_eq!(route(&kora, &req("GET", GRANT_PATH), T0).status, 404);
+    assert_eq!(
+        route(&kora, &req("POST", "/kora/v1/grants"), T0).status,
+        404
+    );
+    // the grant signature is no good on the ingest path
+    assert_eq!(
+        route(&kora, &req("POST", kora::http::INGEST_PATH), T0).status,
+        404
+    );
+}

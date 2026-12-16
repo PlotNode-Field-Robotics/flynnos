@@ -25,7 +25,8 @@
 //! A grant only ever widens what a key may **report about**. It never lets a
 //! key speak as a subject: a batch is still about the watcher's own device,
 //! and [`crate::Batch::check_with`] takes events (never heartbeats or
-//! would-haves) about a subject. Who the watcher is, which subjects are
+//! would-haves) about a subject, only from a source whose scope
+//! ([`scope_for`]) the grant holds. Who the watcher is, which subjects are
 //! ready device records without a key of their own, and that a subject sits
 //! in at most one active grant are Kora's checks, because they need its
 //! enrolment and grant stores.
@@ -33,6 +34,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::batch::{MAX_SKEW_MS, valid_device};
+use crate::wire::Source;
 
 /// Schema version of [`Grant`].
 pub const GRANT_V: u32 = 1;
@@ -55,6 +57,31 @@ pub const MAX_GRANT_SKEW_MS: i64 = MAX_SKEW_MS;
 /// * `ha_state`: an entity's state and availability read from Home Assistant;
 /// * `adb`: the fixed, read-only ADB sweep through Home Assistant.
 pub const SCOPES: &[&str] = &["probe", "ha_state", "adb"];
+
+/// The scope an event source needs when the event is about a subject.
+/// Each source maps to at most one scope; a source with none (the journal,
+/// the kernel, systemd, Docker, SMART, packages) can never be about a
+/// watched device.
+///
+/// * [`Source::Network`]: `probe` (reachability, a TCP connect);
+/// * [`Source::App`]: `ha_state` (an entity's state read from Home
+///   Assistant's API);
+/// * [`Source::Metrics`]: `adb` (the numbers the ADB sweep parses: storage,
+///   memory, uptime, crash counts).
+pub fn scope_for(source: Source) -> Option<&'static str> {
+    match source {
+        Source::Network => Some("probe"),
+        Source::App => Some("ha_state"),
+        Source::Metrics => Some("adb"),
+        Source::Journal
+        | Source::Kmsg
+        | Source::Udev
+        | Source::Systemd
+        | Source::Docker
+        | Source::Smart
+        | Source::Packages => None,
+    }
+}
 
 /// One grant request: "let my key report about these devices".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +145,12 @@ impl Grant {
     /// Is `device` one of this grant's subjects?
     pub fn covers(&self, device: &str) -> bool {
         self.subjects.iter().any(|s| s == device)
+    }
+
+    /// May an event from `source` be about a subject under this grant?
+    /// Only when the source's scope ([`scope_for`]) is one of the grant's.
+    pub fn allows(&self, source: Source) -> bool {
+        scope_for(source).is_some_and(|want| self.scopes.iter().any(|s| s == want))
     }
 }
 

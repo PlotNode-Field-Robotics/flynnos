@@ -97,6 +97,10 @@ pub enum RawLine {
         batch: String,
         at_ms: i64,
         e: kora_core::Event,
+        /// The watcher that saw it, when the event is about a watched
+        /// device rather than the batch's own (FT-821).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        via: Option<String>,
     },
     /// A heartbeat as received.
     Heartbeat {

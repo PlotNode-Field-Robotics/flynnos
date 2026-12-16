@@ -105,6 +105,12 @@ impl Kora {
         let g = lock(&self.inner);
         let mut ids: Vec<String> = g.enrol.all().iter().map(|e| e.device.clone()).collect();
         ids.extend(g.hb.keys().cloned());
+        // watched devices (FT-821): the subjects of active grants
+        for r in g.grants.all() {
+            if r.state == crate::grants::GrantState::Active {
+                ids.extend(r.grant.subjects.iter().cloned());
+            }
+        }
         ids.sort();
         ids.dedup();
         let today = now_ms.div_euclid(crate::store::DAY_MS);
@@ -128,7 +134,15 @@ impl Kora {
                     .incidents()
                     .filter(|r| r.is_open() && r.devices.contains(d))
                     .count();
+                let watched_by = g.watched_by(d);
+                let watcher_silent =
+                    watched_by.is_some_and(|w| g.hb.get(w).is_some_and(|h| h.silent));
                 let state = match (enrolled, hb) {
+                    // a watched device has no heartbeat: it is never
+                    // "silent"; when its watcher is, it is unknown
+                    (None, _) if watcher_silent => "unknown_watcher_silent",
+                    (None, _) if watched_by.is_some() && open > 0 => "watched_trouble",
+                    (None, _) if watched_by.is_some() => "watched",
                     (None, _) => "not_enrolled",
                     (Some(_), Some(h)) if h.silent => "silent",
                     (Some(_), Some(h)) if h.seq == 0 && h.tentacle_version.is_empty() => "never_heard",
@@ -145,6 +159,7 @@ impl Kora {
                     "device": d,
                     "name": name,
                     "state": state,
+                    "watched_by": watched_by,
                     "key_fingerprint": enrolled.map(|e| e.fingerprint.clone()),
                     "keys_waiting": waiting,
                     "last_heartbeat_ms": hb.map(|h| h.last_ms),

@@ -1,0 +1,355 @@
+//! Watcher grants (FT-821 W3): which enrolled key may report **about**
+//! which other devices.
+//!
+//! A device that can't run an agent (a TV stick) is watched by one that
+//! can. The watcher posts a signed `kora-grant/1` request
+//! ([`kora_core::grant`]) to `/kora/v1/grant`. Kora records it as
+//! **waiting**; only Flynn's owner action makes it **active**. From then
+//! on the watcher's batches may carry events about the grant's subjects,
+//! each stored with `via` = the watcher.
+//!
+//! The rules (brief part 4):
+//!
+//! * Only an **enrolled** key may ask, and only for its own device.
+//! * A grant is bound to the watcher's key: when that key is replaced or
+//!   revoked, the grant ends with it ([`Grants::end_for_watcher`]), and an
+//!   active grant is only ever used with the key it was made with.
+//! * A subject must be a ready device record with **no enrolled key of its
+//!   own**, and in **at most one** active grant. A subject that later
+//!   enrols its own key drops out of the grant at once (Kora filters it at
+//!   ingest).
+//! * A new request replaces the watcher's waiting one; the active grant
+//!   stays until the new one is accepted, which replaces it.
+//!
+//! The file is `<data>/kora/grants.json`, 0600, written through on every
+//! change. The subjects used at ingest come from here only, never from a
+//! posted body.
+
+use std::path::{Path, PathBuf};
+
+use kora_core::grant::Grant;
+use serde::{Deserialize, Serialize};
+
+use crate::batch::hex;
+use crate::files;
+
+/// The shortest fingerprint prefix an accept may name.
+pub const MIN_PREFIX: usize = 8;
+/// Most records of any state. Past it, the oldest decided records go
+/// first; a waiting or active one is never dropped to make room.
+pub const MAX_ENTRIES: usize = 256;
+/// Events per minute taken about one watched device, so a buggy watcher
+/// can't flood one subject.
+pub const SUBJECT_EVENTS_PER_MIN: u32 = 60;
+
+/// Where a grant stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrantState {
+    /// Asked for, not yet accepted: it widens nothing.
+    Waiting,
+    /// Flynn accepted it: the watcher may report about its subjects.
+    Active,
+    /// Flynn turned it away.
+    Refused,
+    /// A newer grant for the same watcher was accepted (or asked for, while
+    /// this one was still waiting).
+    Replaced,
+    /// Flynn ended it.
+    Revoked,
+    /// The watcher's key was replaced or revoked.
+    Ended,
+}
+
+impl GrantState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GrantState::Waiting => "waiting",
+            GrantState::Active => "active",
+            GrantState::Refused => "refused",
+            GrantState::Replaced => "replaced",
+            GrantState::Revoked => "revoked",
+            GrantState::Ended => "ended",
+        }
+    }
+
+    fn decided(self) -> bool {
+        !matches!(self, GrantState::Waiting | GrantState::Active)
+    }
+}
+
+/// One grant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantRecord {
+    /// The request as checked, subjects and scopes sorted.
+    pub grant: Grant,
+    /// The short fingerprint Flynn names on accept ([`grant_fingerprint`]).
+    pub fingerprint: String,
+    /// The watcher's key, 64 hex: the grant is bound to it.
+    pub key: String,
+    /// That key's short fingerprint ([`crate::batch::key_fingerprint`]).
+    pub key_fingerprint: String,
+    pub state: GrantState,
+    pub first_seen_ms: i64,
+    pub last_seen_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_ms: Option<i64>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct File {
+    v: u32,
+    entries: Vec<GrantRecord>,
+}
+
+/// What a request did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Requested {
+    /// Recorded as waiting now (a new log line for Flynn).
+    New(String),
+    /// The same request is already waiting.
+    StillWaiting(String),
+    /// The same grant is already active.
+    Active(String),
+}
+
+/// The fingerprint of a grant: the first 16 hex of SHA-256 over its own
+/// domain, the watcher, the sorted subjects, the sorted scopes and the
+/// watcher's key. `made_ms` is left out, so asking again is the same grant.
+pub fn grant_fingerprint(g: &Grant, key_hex: &str) -> String {
+    let mut subjects = g.subjects.clone();
+    subjects.sort();
+    let mut scopes = g.scopes.clone();
+    scopes.sort();
+    let text = format!(
+        "kora-grant-fp/1\n{}\n{}\n{}\n{key_hex}",
+        g.watcher,
+        subjects.join(","),
+        scopes.join(",")
+    );
+    let d = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
+    hex(&d.as_ref()[..8])
+}
+
+/// Check an Ed25519 signature over [`kora_core::grant::GRANT_DOMAIN`] +
+/// `body`.
+pub fn verify(key: &[u8; 32], body: &[u8], signature: &[u8]) -> bool {
+    let msg = kora_core::grant::signed_message(body);
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key)
+        .verify(&msg, signature)
+        .is_ok()
+}
+
+/// Sign a grant body as a watcher would (tests, and the Tentacle may use
+/// it): the hex signature for the `Kora-Signature` header.
+pub fn sign(pair: &ring::signature::Ed25519KeyPair, body: &[u8]) -> String {
+    hex(pair.sign(&kora_core::grant::signed_message(body)).as_ref())
+}
+
+/// The grant registry, kept in memory and written through.
+#[derive(Debug)]
+pub struct Grants {
+    path: PathBuf,
+    entries: Vec<GrantRecord>,
+}
+
+impl Grants {
+    /// Load `<dir>/grants.json` (missing: empty).
+    pub fn load(dir: &Path) -> Result<Grants, String> {
+        let path = dir.join("grants.json");
+        let entries = match files::read_capped(&path, 4 << 20) {
+            Ok(b) => {
+                let f: File =
+                    serde_json::from_slice(&b).map_err(|e| format!("{}: {e}", path.display()))?;
+                f.entries
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        Ok(Grants { path, entries })
+    }
+
+    fn save(&self) -> Result<(), String> {
+        let f = File {
+            v: 1,
+            entries: self.entries.clone(),
+        };
+        let bytes = serde_json::to_vec_pretty(&f).map_err(|e| e.to_string())?;
+        files::write_atomic(&self.path, &bytes).map_err(|e| format!("{}: {e}", self.path.display()))
+    }
+
+    /// Every record.
+    pub fn all(&self) -> &[GrantRecord] {
+        &self.entries
+    }
+
+    /// The watcher's active grant, if any.
+    pub fn active(&self, watcher: &str) -> Option<&GrantRecord> {
+        self.entries
+            .iter()
+            .find(|r| r.state == GrantState::Active && r.grant.watcher == watcher)
+    }
+
+    /// The watcher whose active grant names `subject`, if any.
+    pub fn watcher_of(&self, subject: &str) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|r| r.state == GrantState::Active && r.grant.covers(subject))
+            .map(|r| r.grant.watcher.as_str())
+    }
+
+    /// Record a checked request from `key` (enrolled for `grant.watcher`;
+    /// the caller checked that and the subjects).
+    pub fn request(
+        &mut self,
+        grant: &Grant,
+        key: &[u8; 32],
+        now_ms: i64,
+    ) -> Result<Requested, String> {
+        let k = hex(key);
+        let fp = grant_fingerprint(grant, &k);
+        let watcher = grant.watcher.as_str();
+        if let Some(r) = self
+            .entries
+            .iter_mut()
+            .find(|r| r.grant.watcher == watcher && r.fingerprint == fp && !r.state.decided())
+        {
+            r.last_seen_ms = r.last_seen_ms.max(now_ms);
+            return Ok(if r.state == GrantState::Active {
+                Requested::Active(fp)
+            } else {
+                Requested::StillWaiting(fp)
+            });
+        }
+        // one waiting request per watcher: the new one replaces it
+        for r in self.entries.iter_mut() {
+            if r.grant.watcher == watcher && r.state == GrantState::Waiting {
+                r.state = GrantState::Replaced;
+                r.decided_ms = Some(now_ms);
+            }
+        }
+        if self.entries.len() >= MAX_ENTRIES {
+            let oldest = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.state.decided())
+                .min_by_key(|(_, r)| r.decided_ms.unwrap_or(r.last_seen_ms))
+                .map(|(i, _)| i);
+            match oldest {
+                Some(i) => {
+                    self.entries.remove(i);
+                }
+                None => return Err("the grant list is full".into()),
+            }
+        }
+        let mut g = grant.clone();
+        g.subjects.sort();
+        g.scopes.sort();
+        self.entries.push(GrantRecord {
+            grant: g,
+            fingerprint: fp.clone(),
+            key: k,
+            key_fingerprint: crate::batch::key_fingerprint(key),
+            state: GrantState::Waiting,
+            first_seen_ms: now_ms,
+            last_seen_ms: now_ms,
+            decided_ms: None,
+        });
+        self.save()?;
+        Ok(Requested::New(fp))
+    }
+
+    fn pick(&self, watcher: &str, prefix: &str, want: GrantState) -> Result<usize, String> {
+        let prefix = prefix.trim().to_ascii_lowercase();
+        if prefix.len() < MIN_PREFIX || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!(
+                "name the grant by at least {MIN_PREFIX} hex of its fingerprint"
+            ));
+        }
+        let hits: Vec<usize> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                r.grant.watcher == watcher && r.state == want && r.fingerprint.starts_with(&prefix)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        match hits.as_slice() {
+            [i] => Ok(*i),
+            [] => Err(format!(
+                "no {} watcher grant for {watcher} has a fingerprint starting {prefix}",
+                want.as_str()
+            )),
+            _ => Err("more than one grant matches: give more of the fingerprint".into()),
+        }
+    }
+
+    /// The waiting grant an accept would take (the caller re-checks its
+    /// subjects and key before [`Grants::accept`]).
+    pub fn waiting(&self, watcher: &str, prefix: &str) -> Result<&GrantRecord, String> {
+        self.pick(watcher, prefix, GrantState::Waiting)
+            .map(|i| &self.entries[i])
+    }
+
+    /// Flynn accepts a waiting grant; the watcher's active one, if any, is
+    /// replaced. Returns the fingerprint.
+    pub fn accept(&mut self, watcher: &str, prefix: &str, now_ms: i64) -> Result<String, String> {
+        let i = self.pick(watcher, prefix, GrantState::Waiting)?;
+        for r in self.entries.iter_mut() {
+            if r.grant.watcher == watcher && r.state == GrantState::Active {
+                r.state = GrantState::Replaced;
+                r.decided_ms = Some(now_ms);
+            }
+        }
+        let r = &mut self.entries[i];
+        r.state = GrantState::Active;
+        r.decided_ms = Some(now_ms);
+        let fp = r.fingerprint.clone();
+        self.save()?;
+        Ok(fp)
+    }
+
+    /// Flynn turns a waiting grant away.
+    pub fn refuse(&mut self, watcher: &str, prefix: &str, now_ms: i64) -> Result<String, String> {
+        let i = self.pick(watcher, prefix, GrantState::Waiting)?;
+        let r = &mut self.entries[i];
+        r.state = GrantState::Refused;
+        r.decided_ms = Some(now_ms);
+        let fp = r.fingerprint.clone();
+        self.save()?;
+        Ok(fp)
+    }
+
+    /// Flynn ends a watcher's active grant.
+    pub fn revoke(&mut self, watcher: &str, now_ms: i64) -> Result<String, String> {
+        let r = self
+            .entries
+            .iter_mut()
+            .find(|r| r.grant.watcher == watcher && r.state == GrantState::Active)
+            .ok_or_else(|| format!("{watcher} has no active watcher grant"))?;
+        r.state = GrantState::Revoked;
+        r.decided_ms = Some(now_ms);
+        let fp = r.fingerprint.clone();
+        self.save()?;
+        Ok(fp)
+    }
+
+    /// The watcher's key was replaced or revoked: its waiting and active
+    /// grants end. Returns how many ended.
+    pub fn end_for_watcher(&mut self, watcher: &str, now_ms: i64) -> usize {
+        let mut n = 0;
+        for r in self.entries.iter_mut() {
+            if r.grant.watcher == watcher && !r.state.decided() {
+                r.state = GrantState::Ended;
+                r.decided_ms = Some(now_ms);
+                n += 1;
+            }
+        }
+        if n > 0 {
+            let _ = self.save();
+        }
+        n
+    }
+}
