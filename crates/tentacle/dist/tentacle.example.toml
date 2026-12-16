@@ -151,6 +151,15 @@ token_env = "SUPERVISOR_TOKEN"
 # A newest backup older than this is reported (once a day while it lasts).
 backup_max_age_days = 7
 
+[collectors.oslog]
+# The macOS unified log (platform = "macos" only; off on Linux whatever
+# this says). A root launchd job runs only Apple's /usr/bin/log and
+# appends to this file; the Tentacle reads and truncates it.
+interval_s = 2
+path = "/var/db/tentacle/oslog.ndjson"
+# The most read in one pass; matches the launchd job's file size cap.
+max_bytes = 67108864
+
 # tentacle-act's own settings (read only by the root helper).
 [act_helper]
 mounts = ["/mnt"]

@@ -16,6 +16,7 @@ pub mod journal;
 pub mod kmsg;
 pub mod metrics;
 pub mod network;
+pub mod oslog;
 pub mod packages;
 pub mod pi;
 pub mod smart;

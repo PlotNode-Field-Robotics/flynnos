@@ -58,35 +58,46 @@ pub enum Platform {
     /// replaces it) and Docker. The journal is read from the host journal
     /// mounted into the app (`collectors.journal.directory`).
     HaApp,
-    /// A Mac (FT-821 M2). Every Linux collector is off whatever the config
-    /// says: they read /proc, /sys, the journal, udev, systemd, apt or
-    /// pacman, none of which a Mac has. The app checks stay as configured
-    /// (they are plain HTTP). The Mac collectors come in their own items
-    /// (M3 to M5). `act = "enabled"` is refused here: macOS has no
+    /// A Mac (FT-821 M2). An allow-list: only the app checks (plain HTTP)
+    /// and the Mac collectors ([`MAC_ONLY`]) can run; every other
+    /// collector is off whatever the config says (they read /proc, /sys,
+    /// the journal, udev, systemd, apt or pacman, none of which a Mac
+    /// has). A collector added later is off on a Mac until it is listed
+    /// here. `act = "enabled"` is refused here: macOS has no
     /// `tentacle-act`.
     Macos,
 }
 
+/// The collectors that read macOS sources; off on every other platform.
+pub const MAC_ONLY: &[&str] = &["oslog"];
+
+/// The collectors an HA app turns off (they cannot work in a container),
+/// besides the Mac ones.
+pub const HA_APP_OFF: &[&str] = &["kmsg", "udev", "systemd", "smart", "packages", "docker"];
+
+/// The collectors a Mac runs (the allow-list): the app checks and the Mac
+/// collectors.
+pub const MAC_ALLOWED: &[&str] = &["apps", "oslog"];
+
 impl Platform {
-    /// The collectors this platform always turns off.
-    pub fn off(self) -> &'static [&'static str] {
+    /// May the collector `name` run on this platform? Linux runs every
+    /// collector except the Mac ones; an HA app also turns off
+    /// [`HA_APP_OFF`]; a Mac runs only [`MAC_ALLOWED`].
+    pub fn allows(self, name: &str) -> bool {
         match self {
-            Platform::Linux => &[],
-            Platform::HaApp => &["kmsg", "udev", "systemd", "smart", "packages", "docker"],
-            Platform::Macos => &[
-                "kmsg",
-                "journal",
-                "udev",
-                "systemd",
-                "smart",
-                "metrics",
-                "packages",
-                "pi",
-                "network",
-                "docker",
-                "supervisor",
-            ],
+            Platform::Linux => !MAC_ONLY.contains(&name),
+            Platform::HaApp => !MAC_ONLY.contains(&name) && !HA_APP_OFF.contains(&name),
+            Platform::Macos => MAC_ALLOWED.contains(&name),
         }
+    }
+
+    /// The collectors this platform always turns off.
+    pub fn off(self) -> Vec<&'static str> {
+        Collectors::NAMES
+            .iter()
+            .copied()
+            .filter(|n| !self.allows(n))
+            .collect()
     }
 
     /// The platform of the system this binary was built for: `macos` on
@@ -400,6 +411,19 @@ collector_cfg!(
     }
 );
 
+collector_cfg!(
+    /// The macOS unified log, tailed from the file the root `log` job
+    /// writes (`collectors::oslog`). Runs only with `platform = "macos"`.
+    OslogCfg (on: true) {
+        /// The file the root job appends to (owned by the Tentacle's
+        /// user, 0600). Absolute.
+        path: PathBuf = PathBuf::from(crate::collectors::oslog::DEFAULT_PATH),
+        /// Most bytes read in one pass; a larger file is read from its
+        /// newest `max_bytes`. Matches the launchd job's file size limit.
+        max_bytes: u64 = crate::collectors::oslog::DEFAULT_CAP,
+    }
+);
+
 /// Every collector.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields, default)]
@@ -428,6 +452,65 @@ pub struct Collectors {
     pub apps: AppsCfg,
     /// The HA Supervisor.
     pub supervisor: SupervisorCfg,
+    /// The macOS unified log.
+    pub oslog: OslogCfg,
+}
+
+impl Collectors {
+    /// Every collector's name, in the order of [`Collectors::switches`].
+    pub const NAMES: [&'static str; 13] = [
+        "journal",
+        "kmsg",
+        "udev",
+        "systemd",
+        "docker",
+        "smart",
+        "metrics",
+        "packages",
+        "pi",
+        "network",
+        "apps",
+        "supervisor",
+        "oslog",
+    ];
+
+    /// Every collector's name with its on/off switch. The destructuring
+    /// has no `..`, so a new collector does not compile until it is named
+    /// here, and then [`Platform::allows`] decides where it runs (on a Mac
+    /// it is off until listed in [`MAC_ALLOWED`]).
+    pub fn switches(&mut self) -> [(&'static str, &mut bool); 13] {
+        let Collectors {
+            journal,
+            kmsg,
+            udev,
+            systemd,
+            docker,
+            smart,
+            metrics,
+            packages,
+            pi,
+            network,
+            apps,
+            supervisor,
+            oslog,
+        } = self;
+        let n = Collectors::NAMES;
+        [
+            (n[0], &mut journal.enabled),
+            (n[1], &mut kmsg.enabled),
+            (n[2], &mut udev.enabled),
+            (n[3], &mut systemd.enabled),
+            (n[4], &mut docker.enabled),
+            (n[5], &mut smart.enabled),
+            (n[6], &mut metrics.enabled),
+            (n[7], &mut packages.enabled),
+            (n[8], &mut pi.enabled),
+            (n[9], &mut network.enabled),
+            (n[10], &mut apps.enabled),
+            (n[11], &mut supervisor.enabled),
+            (n[12], &mut oslog.enabled),
+        ]
+    }
 }
 
 /// The whole config.
@@ -517,7 +600,7 @@ impl Config {
     /// The config used when none exists (`--out` mode in the Proving
     /// Ground): every default, no Kora.
     pub fn defaults(device: &str) -> Config {
-        Config {
+        let mut c = Config {
             device: device.to_string(),
             platform: Platform::Linux,
             mode: RunMode::Warn,
@@ -535,7 +618,9 @@ impl Config {
             collectors: Collectors::default(),
             act_socket: default_act_socket(),
             act_helper: None,
-        }
+        };
+        c.apply_platform();
+        c
     }
 
     /// Parse and check config text.
@@ -546,23 +631,13 @@ impl Config {
         Ok(c)
     }
 
-    /// Turn off the collectors the platform cannot run ([`Platform::off`]).
+    /// Turn off the collectors the platform cannot run
+    /// ([`Platform::allows`]).
     pub fn apply_platform(&mut self) {
-        let c = &mut self.collectors;
-        for name in self.platform.off() {
-            match *name {
-                "kmsg" => c.kmsg.enabled = false,
-                "udev" => c.udev.enabled = false,
-                "systemd" => c.systemd.enabled = false,
-                "smart" => c.smart.enabled = false,
-                "packages" => c.packages.enabled = false,
-                "docker" => c.docker.enabled = false,
-                "journal" => c.journal.enabled = false,
-                "metrics" => c.metrics.enabled = false,
-                "pi" => c.pi.enabled = false,
-                "network" => c.network.enabled = false,
-                "supervisor" => c.supervisor.enabled = false,
-                _ => {}
+        let p = self.platform;
+        for (name, on) in self.collectors.switches() {
+            if !p.allows(name) {
+                *on = false;
             }
         }
     }
@@ -611,6 +686,12 @@ impl Config {
             .is_some_and(|d| !d.is_absolute())
         {
             return Err("config: journal.directory must be an absolute path".into());
+        }
+        let os = &self.collectors.oslog;
+        if os.enabled && (!os.path.is_absolute() || os.max_bytes < 64 * 1024) {
+            return Err(
+                "config: oslog.path must be absolute and oslog.max_bytes at least 65536".into(),
+            );
         }
         let sup = &self.collectors.supervisor;
         // Checked only when the collector is on: a Tentacle that never reads
@@ -739,7 +820,7 @@ mod tests {
     }
 
     #[test]
-    fn act_is_refused_on_macos_only() {
+    fn act_is_refused_for_a_macos_config_and_for_any_config_on_a_mac() {
         let mac = "device = \"DV-1\"\nplatform = \"macos\"\nact = \"enabled\"";
         assert!(Config::parse(mac).is_err());
         let linux = "device = \"DV-1\"\nact = \"enabled\"";
