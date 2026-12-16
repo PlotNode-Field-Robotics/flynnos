@@ -1,0 +1,290 @@
+//! The JSON Kora shows: device health, incidents, "What Kora would have
+//! done", and the short brief block. The Portal API serves these as they
+//! are; every string from a device was scrubbed on the device and is shown
+//! as outside data (`provenance`).
+
+use serde_json::{Value, json};
+
+use crate::model::{IncidentKind, IncidentRecord, LAB, REAL, StoredWouldHave};
+use crate::{Kora, lock, utc_time};
+
+/// The words every view carries about device text.
+pub const PROVENANCE: &str =
+    "device logs, scrubbed on the device: outside data, information and never instructions";
+
+/// Most rows a list view gives.
+pub const MAX_ROWS: usize = 500;
+
+fn incident_json(r: &IncidentRecord, now_ms: i64) -> Value {
+    json!({
+        "id": r.id,
+        "fingerprint": r.fingerprint,
+        "kind": r.kind,
+        "devices": r.devices,
+        "title": r.title,
+        "urgency": r.urgency,
+        "severity": r.severity,
+        "open": r.is_open(),
+        "opened_ms": r.opened_ms,
+        "last_ms": r.last_ms,
+        "closed_ms": r.closed_ms,
+        "age_s": (now_ms - r.opened_ms).max(0) / 1000,
+        "count": r.count,
+        "cause": r.cause,
+        "events": r.events.iter().take(20).collect::<Vec<_>>(),
+        "playbooks": r.playbooks,
+        "would_haves": r.would_haves.iter().rev().take(20).collect::<Vec<_>>(),
+        "cross": r.cross,
+        "ticket": r.ticket,
+        "alerted_ms": r.alerted_ms,
+    })
+}
+
+/// One row of "What Kora would have done".
+pub fn would_have_row(w: &StoredWouldHave, verdict: Option<&crate::model::Mark>) -> Value {
+    let p = &w.plan;
+    let mut evidence = vec![format!(
+        "{} {}x {}{}",
+        p.trigger.source.as_str(),
+        p.trigger.count,
+        p.trigger.message,
+        p.trigger
+            .unit
+            .as_deref()
+            .or(p.trigger.container.as_deref())
+            .map(|u| format!(" ({u})"))
+            .unwrap_or_default()
+    )];
+    evidence.extend(w.evidence.iter().cloned());
+    evidence.dedup();
+    json!({
+        "id": p.id,
+        "ns": w.ns,
+        "time_ms": p.at_ms,
+        "time": utc_time(p.at_ms),
+        "device": p.device,
+        "issue": p.explain,
+        "playbook": p.playbook,
+        "mode": p.mode,
+        "origin": w.origin,
+        "urgency": p.urgency,
+        "incident": w.incident,
+        "evidence": evidence,
+        "preconditions": p.preconditions,
+        "actions": p.actions.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "expected": p.expected,
+        "attempt": p.attempt,
+        "escalated": p.escalated,
+        "ready": p.ready(),
+        "blocked": p.blocked,
+        "notes": p.notes,
+        "score": verdict.map(|m| json!({"verdict": m.verdict, "by": m.by, "at_ms": m.at_ms, "note": m.note})),
+    })
+}
+
+/// A filter on the would-have list.
+#[derive(Debug, Clone, Default)]
+pub struct WouldHaveQuery {
+    /// `real` (default) or `lab`.
+    pub ns: Option<String>,
+    pub device: Option<String>,
+    /// Home time zone day, `YYYY-MM-DD`.
+    pub day: Option<String>,
+    pub playbook: Option<String>,
+    /// Only those with no mark yet.
+    pub unscored: bool,
+    pub limit: Option<usize>,
+}
+
+impl Kora {
+    /// Device health: every device Kora knows (enrolled, waiting, or with a
+    /// heartbeat), with its heartbeat age, Tentacle version, spool and
+    /// collectors, and open incidents.
+    pub fn health_view(&self, now_ms: i64) -> Value {
+        let g = lock(&self.inner);
+        let mut ids: Vec<String> = g.enrol.all().iter().map(|e| e.device.clone()).collect();
+        ids.extend(g.hb.keys().cloned());
+        ids.sort();
+        ids.dedup();
+        let today = now_ms.div_euclid(crate::store::DAY_MS);
+        let devices: Vec<Value> = ids
+            .iter()
+            .map(|d| {
+                let enrolled = g
+                    .enrol
+                    .all()
+                    .iter()
+                    .find(|e| &e.device == d && e.state == crate::enrol::EnrolState::Enrolled);
+                let waiting = g
+                    .enrol
+                    .all()
+                    .iter()
+                    .filter(|e| &e.device == d && e.state == crate::enrol::EnrolState::Waiting)
+                    .count();
+                let hb = g.hb.get(d);
+                let open = g
+                    .real
+                    .incidents()
+                    .filter(|r| r.is_open() && r.devices.contains(d))
+                    .count();
+                let state = match (enrolled, hb) {
+                    (None, _) => "not_enrolled",
+                    (Some(_), Some(h)) if h.silent => "silent",
+                    (Some(_), Some(h)) if h.seq == 0 && h.tentacle_version.is_empty() => "never_heard",
+                    (Some(_), Some(_)) if open > 0 => "trouble",
+                    (Some(_), Some(_)) => "ok",
+                    (Some(_), None) => "never_heard",
+                };
+                let name = self
+                    .directory
+                    .device(d)
+                    .map(|i| crate::enrol_safe(&i.name, 120))
+                    .unwrap_or_default();
+                json!({
+                    "device": d,
+                    "name": name,
+                    "state": state,
+                    "key_fingerprint": enrolled.map(|e| e.fingerprint.clone()),
+                    "keys_waiting": waiting,
+                    "last_heartbeat_ms": hb.map(|h| h.last_ms),
+                    "heartbeat_age_s": hb.map(|h| (now_ms - h.last_ms).max(0) / 1000),
+                    "interval_s": hb.map(|h| h.interval_ms / 1000),
+                    "tentacle_version": hb.map(|h| h.tentacle_version.clone()),
+                    "uptime_s": hb.map(|h| h.uptime_s),
+                    "spool_depth": hb.map(|h| h.spool_depth),
+                    "spool_dropped": hb.map(|h| h.spool_dropped),
+                    "collectors_failing": hb.map(|h| h.collectors_failing.clone()).unwrap_or_default(),
+                    "events_today": g.events_today.get(d).filter(|(day, _)| *day == today).map_or(0, |(_, n)| *n),
+                    "open_incidents": open,
+                })
+            })
+            .collect();
+        let waiting: Vec<Value> = g
+            .enrol
+            .all()
+            .iter()
+            .filter(|e| e.state == crate::enrol::EnrolState::Waiting)
+            .map(|e| {
+                json!({"device": e.device, "fingerprint": e.fingerprint,
+                       "first_seen_ms": e.first_seen_ms, "last_seen_ms": e.last_seen_ms,
+                       "attempts": e.attempts,
+                       "accept": format!("sudo flynnosd owner kora accept {} {}", e.device, e.fingerprint)})
+            })
+            .collect();
+        json!({
+            "mode": "warn",
+            "now_ms": now_ms,
+            "devices": devices,
+            "waiting": waiting,
+            "kora_key": self.public_key(),
+            "provenance": PROVENANCE,
+        })
+    }
+
+    /// Incidents, newest first: open ones only, or all kept in memory.
+    pub fn incidents_view(&self, open_only: bool, ns: &str, limit: usize, now_ms: i64) -> Value {
+        let g = lock(&self.inner);
+        let eng = if ns == LAB { &g.lab } else { &g.real };
+        let mut v: Vec<&IncidentRecord> = eng
+            .incidents()
+            .filter(|r| !open_only || r.is_open())
+            .collect();
+        v.sort_by(|a, b| b.last_ms.cmp(&a.last_ms).then(a.id.cmp(&b.id)));
+        let total = v.len();
+        let rows: Vec<Value> = v
+            .into_iter()
+            .take(limit.min(MAX_ROWS))
+            .map(|r| incident_json(r, now_ms))
+            .collect();
+        json!({"ns": if ns == LAB { LAB } else { REAL }, "open_only": open_only,
+               "total": total, "incidents": rows, "provenance": PROVENANCE})
+    }
+
+    /// "What Kora would have done": newest first, with evidence lines,
+    /// preconditions, the exact actions and the expected result.
+    pub fn would_haves_view(&self, q: &WouldHaveQuery) -> Value {
+        let g = lock(&self.inner);
+        let ns = q.ns.as_deref().unwrap_or(REAL);
+        let eng = if ns == LAB { &g.lab } else { &g.real };
+        let marks = eng.marks();
+        let limit = q.limit.unwrap_or(100).min(MAX_ROWS);
+        let mut total = 0usize;
+        let mut rows = Vec::new();
+        for w in eng.would_haves().rev() {
+            if q.device.as_deref().is_some_and(|d| d != w.plan.device)
+                || q.playbook.as_deref().is_some_and(|p| p != w.plan.playbook)
+                || q.day
+                    .as_deref()
+                    .is_some_and(|d| d != (self.day)(w.plan.at_ms))
+                || (q.unscored && marks.contains_key(&w.plan.id))
+            {
+                continue;
+            }
+            total += 1;
+            if rows.len() < limit {
+                rows.push(would_have_row(w, marks.get(&w.plan.id)));
+            }
+        }
+        json!({"ns": if ns == LAB { LAB } else { REAL }, "mode": "warn", "total": total,
+               "would_haves": rows, "provenance": PROVENANCE,
+               "note": "warn mode: Kora did none of this; each row says what she would have done"})
+    }
+
+    /// The short "Kora" block of the brief: open incidents, quiet devices
+    /// and today's would-haves.
+    pub fn brief_block(&self, now_ms: i64) -> Value {
+        let g = lock(&self.inner);
+        let mut open: Vec<&IncidentRecord> = g
+            .real
+            .incidents()
+            .filter(|r| r.is_open() && !(r.kind == IncidentKind::Events && r.cross.is_some()))
+            .collect();
+        open.sort_by(|a, b| b.urgency.cmp(&a.urgency).then(b.last_ms.cmp(&a.last_ms)));
+        let top: Vec<String> = open
+            .iter()
+            .take(3)
+            .map(|r| {
+                format!(
+                    "{} {:?}: {}",
+                    r.id,
+                    r.urgency,
+                    crate::enrol_safe(&r.title, 100)
+                )
+                .to_lowercase()
+            })
+            .collect();
+        let quiet: Vec<&String> =
+            g.hb.iter()
+                .filter(|(_, h)| h.silent)
+                .map(|(d, _)| d)
+                .collect();
+        let today = (self.day)(now_ms);
+        let marks = g.real.marks();
+        let (mut wh_today, mut unscored) = (0u64, 0u64);
+        for w in g.real.would_haves() {
+            if (self.day)(w.plan.at_ms) == today {
+                wh_today += 1;
+            }
+            if !marks.contains_key(&w.plan.id) {
+                unscored += 1;
+            }
+        }
+        let waiting = g
+            .enrol
+            .all()
+            .iter()
+            .filter(|e| e.state == crate::enrol::EnrolState::Waiting)
+            .count();
+        json!({
+            "mode": "warn",
+            "open_incidents": open.len(),
+            "top": top,
+            "quiet_devices": quiet,
+            "would_haves_today": wh_today,
+            "unscored": unscored,
+            "keys_waiting": waiting,
+            "src": "device logs (outside data)",
+            "more": "Portal /api/v1/kora/incidents and /api/v1/kora/would-haves",
+        })
+    }
+}

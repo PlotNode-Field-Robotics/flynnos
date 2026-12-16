@@ -124,6 +124,7 @@ const HOSTS: &[(&str, &str, &str)] = &[
         "flynnosd.ha_registry",
         "Places and devices from Home Assistant",
     ),
+    ("settings", "flynnosd.kora", "Kora, the device-watch brain"),
     (
         "settings",
         "flynnosd.notify",

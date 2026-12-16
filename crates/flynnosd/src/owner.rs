@@ -128,6 +128,7 @@ pub fn serve(
     tron: Arc<Tron<FileStore>>,
     verifier: Arc<LocalRoot>,
     portal: Option<Arc<PortalAuth>>,
+    kora: Option<Arc<kora::Kora>>,
     data: &Path,
     shutdown: Shutdown,
 ) -> Result<JoinHandle<()>, String> {
@@ -161,7 +162,14 @@ pub fn serve(
                     }
                     // one at a time: a person at a prompt, and a peer that
                     // is not root is turned away before anything is read
-                    handle(stream, &tron, &verifier, &blobs, portal.as_deref());
+                    handle(
+                        stream,
+                        &tron,
+                        &verifier,
+                        &blobs,
+                        portal.as_deref(),
+                        kora.as_deref(),
+                    );
                 }
             }
             let _ = std::fs::remove_file(&path);
@@ -179,10 +187,11 @@ fn handle(
     verifier: &LocalRoot,
     blobs: &Path,
     portal: Option<&PortalAuth>,
+    kora: Option<&kora::Kora>,
 ) {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-    let reply = match respond(&stream, tron, verifier, blobs, portal) {
+    let reply = match respond(&stream, tron, verifier, blobs, portal, kora) {
         Ok(v) | Err(v) => v,
     };
     let mut s = &stream;
@@ -199,6 +208,7 @@ fn respond(
     verifier: &LocalRoot,
     blobs: &Path,
     portal: Option<&PortalAuth>,
+    kora: Option<&kora::Kora>,
 ) -> Result<Value, Value> {
     match peer_uid(stream) {
         Some(uid) if is_owner_uid(uid) => {}
@@ -224,6 +234,10 @@ fn respond(
     // `owner approval-device`: which Portal session may approve (FT-316)
     if let Some(want) = req.get("approval_device") {
         return approval_device(portal, want);
+    }
+    // `owner kora`: Tentacle keys, accepted only here (RL-55, FT-793)
+    if let Some(want) = req.get("kora") {
+        return crate::kora_svc::owner(kora, want);
     }
     // `owner show`: a read, for root only like every request here
     if let Some(id) = req.get("show") {
@@ -436,6 +450,34 @@ pub fn approval_device_text(r: &Value) -> String {
     out
 }
 
+/// `owner kora`'s answer as lines for a person.
+fn kora_text(r: &Value) -> String {
+    let t = |v: &Value| clean(v.as_str().unwrap_or(""));
+    let mut out = String::new();
+    if let Some(m) = r["message"].as_str().filter(|m| !m.is_empty()) {
+        out.push_str(&format!("{}\n", clean(m)));
+    }
+    out.push_str(&format!("Kora's own key: {}\n", t(&r["kora_key"])));
+    let rows = r["keys"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    if rows.is_empty() {
+        out.push_str("No Tentacle has asked to join yet.\n");
+    } else {
+        out.push_str("Tentacle keys (compare the fingerprint with the one the Tentacle prints):\n");
+        for k in rows.iter().take(100) {
+            out.push_str(&format!(
+                "  {}  {}  {}\n",
+                t(&k["device"]),
+                t(&k["fingerprint"]),
+                t(&k["state"])
+            ));
+        }
+        out.push_str(
+            "Accept a waiting one with: sudo flynnosd owner kora accept <device> <fingerprint>\n",
+        );
+    }
+    out
+}
+
 // ---------------------------------------------------------------- client
 
 /// `flynnosd owner …`.
@@ -494,6 +536,24 @@ pub fn run(ctx: &Ctx, cmd: &OwnerCmd) -> Result<u8, String> {
                 ));
             }
             print!("{}", approval_device_text(&reply));
+            return Ok(0);
+        }
+        OwnerCmd::Kora {
+            what,
+            device,
+            fingerprint,
+        } => {
+            let req = json!({"v": 1, "kora": {
+                "do": what, "device": device, "fingerprint": fingerprint}});
+            let reply = send_request(&socket_path(&ctx.dirs.data), &req)?;
+            if reply["ok"] != json!(true) {
+                return Err(format!(
+                    "{}: {}",
+                    clean(reply["code"].as_str().unwrap_or("refused")),
+                    clean(reply["message"].as_str().unwrap_or("refused"))
+                ));
+            }
+            print!("{}", kora_text(&reply));
             return Ok(0);
         }
         OwnerCmd::Confirm { id, digest } => {

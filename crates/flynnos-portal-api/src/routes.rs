@@ -163,6 +163,8 @@ pub struct ApiState {
     pub(crate) decisions: Option<Arc<dyn crate::decisions::DecisionSource>>,
     /// GitHub status from PERISCOPE behind `GET /api/v1/github` (`None`: 501).
     pub(crate) github: Option<Arc<dyn crate::github::GithubSource>>,
+    /// Kora's views and scorecard behind `/api/v1/kora/*` (`None`: 501 after the gate).
+    pub(crate) kora: Option<Arc<dyn crate::kora::KoraSource>>,
     /// The help pages behind `GET /api/v1/gem` (`None`: 501 after the gate).
     pub(crate) gem: Option<Arc<dyn crate::gem::GemSource>>,
     /// The setup line of a new device (`None`: 404).
@@ -216,6 +218,7 @@ impl ApiState {
             devices: None,
             decisions: None,
             github: None,
+            kora: None,
             gem: None,
             setup: None,
             items: None,
@@ -273,6 +276,12 @@ impl ApiState {
     /// Where `GET /api/v1/smart` reads the smart filters from.
     pub fn with_smart(mut self, smart: Arc<dyn crate::smart::SmartSource>) -> ApiState {
         self.smart = Some(smart);
+        self
+    }
+
+    /// Where the `/api/v1/kora/*` routes read Kora's views and record marks.
+    pub fn with_kora(mut self, kora: Arc<dyn crate::kora::KoraSource>) -> ApiState {
+        self.kora = Some(kora);
         self
     }
 
@@ -469,6 +478,9 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/decisions/{id}", any(crate::decisions::detail))
         // GitHub status (stage 6): same gate, read only
         .route("/api/v1/github", any(crate::github::github))
+        // Kora (FT-793): device health, incidents, would-haves, scorecard
+        .route("/api/v1/kora/score", any(crate::kora::score))
+        .route("/api/v1/kora/{view}", any(crate::kora::view))
         // the help pages: same gate, read only, compiled in
         .route("/api/v1/gem", any(crate::gem::list))
         .route("/api/v1/gem/search", any(crate::gem::search))

@@ -242,6 +242,17 @@ impl<S: Sink> Exporter<S> {
             let topic = events::topic(&self.cfg);
             self.put(&topic, &e.payload(), false);
         }
+        // urgent alerts from Kora (FT-793): already past their per-incident
+        // cooldown; the count is how many, never what or where
+        let urgent = self.collector.take_urgent();
+        if urgent > 0 {
+            let e = events::Event {
+                kind: events::SOMETHING_DOWN,
+                count: urgent,
+            };
+            let topic = events::topic(&self.cfg);
+            self.put(&topic, &e.payload(), false);
+        }
         // installed against latest (FT-310)
         if self.cfg.install_unit.is_some() {
             let info = self.collector.update_info();
@@ -628,6 +639,7 @@ mod tests {
         sea: Option<SeaCounts>,
         up: Vec<UpEntry>,
         assets: Vec<crate::assets::AssetFacts>,
+        urgent: u32,
     }
     struct LiveInputs(Arc<Mutex<Live>>);
     impl Inputs for LiveInputs {
@@ -648,6 +660,9 @@ mod tests {
         }
         fn assets(&self) -> Vec<crate::assets::AssetFacts> {
             self.0.lock().unwrap().assets.clone()
+        }
+        fn take_urgent(&self) -> u32 {
+            std::mem::take(&mut self.0.lock().unwrap().urgent)
         }
     }
 
@@ -730,6 +745,25 @@ mod tests {
         assert_eq!(ev.len(), 2);
         assert!(ev[1].0.contains("something_down"));
         assert!(!ev[1].0.contains("nas"), "no target name in an event");
+    }
+
+    #[test]
+    fn kora_urgent_alerts_fire_something_down_once_each_and_are_not_retained() {
+        let (mut ex, rec, st) = live(base(), "/nonexistent/s", None);
+        ex.on_connect(0);
+        ex.tick_status(60);
+        assert!(on(&rec, "flynnos/arcade/event").is_empty());
+        st.lock().unwrap().urgent = 2;
+        ex.tick_status(120);
+        ex.tick_status(180);
+        let ev = on(&rec, "flynnos/arcade/event");
+        assert_eq!(ev.len(), 1, "taken once");
+        assert!(!ev[0].1, "not retained");
+        let v: serde_json::Value = serde_json::from_str(&ev[0].0).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"event_type": "something_down", "count": 2})
+        );
     }
 
     #[test]

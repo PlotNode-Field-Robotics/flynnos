@@ -30,6 +30,12 @@ pub trait Inputs: Send {
     fn assets(&self) -> Vec<AssetFacts> {
         Vec::new()
     }
+    /// Urgent alerts raised since the last call by another part of FlynnOS
+    /// (Kora's urgent incidents and silent Tentacles, FT-793), each already
+    /// past its own cooldown. Taking them clears them. None by default.
+    fn take_urgent(&self) -> u32 {
+        0
+    }
 }
 
 /// Files read from the box; overridable so tests use a scratch dir.
@@ -164,6 +170,11 @@ impl Collector {
     }
 
     /// The 60 s group.
+    /// Urgent alerts waiting to go out (see [`Inputs::take_urgent`]).
+    pub fn take_urgent(&self) -> u32 {
+        self.inputs.take_urgent()
+    }
+
     pub fn status(&self) -> StatusSnapshot {
         let [(_, sea_unit), (_, vw_unit)] = BACKUPS else {
             unreachable!("two backup jobs")
