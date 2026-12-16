@@ -291,7 +291,6 @@ install -d -o "$USER_NAME" -g "$USER_NAME" -m 0750 "$LOGS"
 # only) can never swap the file for a link. New files take this group.
 install -d -o root -g "$USER_NAME" -m 0750 "$OSLOG_DIR"
 root_path "$OSLOG_DIR"
-root_path /var/run
 root_path /etc/newsyslog.d
 install -o root -g wheel -m 0644 "$here/$OSLOG_JOB.newsyslog.conf" "$NEWSYSLOG"
 # The Tentacle's stderr: a file in root-owned /var/log that launchd opens

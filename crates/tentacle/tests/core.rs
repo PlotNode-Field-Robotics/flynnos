@@ -2009,7 +2009,7 @@ fn plist_after<'a>(s: &'a str, key: &str) -> Option<&'a str> {
 #[test]
 fn mac_log_job_runs_only_apples_log_with_the_fixed_predicate_and_cap() {
     use tentacle::collectors::oslog::{DEFAULT_CAP, DEFAULT_PATH, PREDICATE};
-    const PID: &str = "/var/run/org.flynnos.tentacle-oslog.pid";
+    const PID: &str = "/var/db/tentacle-oslog/oslog.pid";
     let s = std::fs::read_to_string(dist("macos/org.flynnos.tentacle-oslog.plist")).unwrap();
     assert_eq!(plist_after(&s, "Label"), Some("org.flynnos.tentacle-oslog"));
     // No UserName: root, but only /bin/sh exec'ing Apple's /usr/bin/log,

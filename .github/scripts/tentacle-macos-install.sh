@@ -149,7 +149,7 @@ want /var/db/tentacle-oslog "root _tentacle 750"
 want /var/db/tentacle "_tentacle _tentacle 700"
 want /var/log/org.flynnos.tentacle.err "_tentacle _tentacle 640"
 want /etc/newsyslog.d/org.flynnos.tentacle-oslog.conf "root wheel 644"
-[ "$(sudo cat /var/run/org.flynnos.tentacle-oslog.pid)" = "$lpid" ] || fail "the pid file does not name the log job"
+[ "$(sudo cat /var/db/tentacle-oslog/oslog.pid)" = "$lpid" ] || fail "the pid file does not name the log job"
 # The root log job delivers at all (before any restart).
 probe_until 90 "tentacle-ci I/O error first probe $RANDOM"
 echo "the root log job's first line arrived after $PROBES probe(s), ${PROBE_MS} ms"

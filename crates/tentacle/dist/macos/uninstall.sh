@@ -50,7 +50,7 @@ for label in org.flynnos.tentacle org.flynnos.tentacle-oslog; do
 done
 rm -f "$LIBEXEC/tentacle" "$LIBEXEC/tentacle.new"
 rmdir "$LIBEXEC" 2> /dev/null || true
-rm -f /etc/newsyslog.d/org.flynnos.tentacle-oslog.conf /var/run/org.flynnos.tentacle-oslog.pid
+rm -f /etc/newsyslog.d/org.flynnos.tentacle-oslog.conf /var/db/tentacle-oslog/oslog.pid
 
 if [ "$purge" -eq 1 ]; then
   rm -rf /etc/tentacle /var/db/tentacle /var/db/tentacle-oslog /var/log/tentacle

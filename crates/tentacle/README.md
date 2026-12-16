@@ -278,7 +278,7 @@ existing `/etc/tentacle/tentacle.toml`, makes `/var/db/tentacle` (`_tentacle`,
 0700: key, spool, cursors) and loads two LaunchDaemons:
 
 - `org.flynnos.tentacle-oslog`, as root, runs only `/bin/sh -c 'umask 027;
-  echo $$ > /var/run/org.flynnos.tentacle-oslog.pid; exec /usr/bin/log stream
+  echo $$ > /var/db/tentacle-oslog/oslog.pid; exec /usr/bin/log stream
   … >> /var/db/tentacle-oslog/oslog.ndjson'`. Root writes only in root-owned
   places: `/var/db/tentacle-oslog` is root:_tentacle 0750 (the file
   root:_tentacle 0640), its errors go to `/var/log`. `_tentacle` can read the

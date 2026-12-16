@@ -10,7 +10,7 @@
 
   - Root writes only in root-owned places: the file in
     /var/db/tentacle-oslog (root:_tentacle 0750; the file takes the
-    folder's group, umask 027 makes it 0640), its pid in /var/run and its
+    folder's group, umask 027 makes it 0640) and its pid sit there, its
     errors in /var/log. _tentacle can read the file but cannot replace it
     or put a link or another name in its place.
   - The shell opens the file with `>>` (O_APPEND), so a restarted `log`
@@ -35,7 +35,7 @@
 	<array>
 		<string>/bin/sh</string>
 		<string>-c</string>
-		<string>umask 027; echo $$ &gt; /var/run/org.flynnos.tentacle-oslog.pid; exec /usr/bin/log stream --style ndjson --level default --predicate "$0" &gt;&gt; /var/db/tentacle-oslog/oslog.ndjson</string>
+		<string>umask 027; echo $$ &gt; /var/db/tentacle-oslog/oslog.pid; exec /usr/bin/log stream --style ndjson --level default --predicate "$0" &gt;&gt; /var/db/tentacle-oslog/oslog.ndjson</string>
 		<string>(process == "kernel" AND (messageType == fault OR messageType == error OR eventMessage CONTAINS[c] "panic")) OR (subsystem == "com.apple.apfs" AND (messageType == error OR messageType == fault)) OR (eventMessage CONTAINS[c] "I/O error") OR (process == "launchd" AND (eventMessage CONTAINS[c] "crashed" OR eventMessage CONTAINS[c] "exited due to" OR eventMessage CONTAINS[c] "throttl")) OR (process == "powerd" AND (eventMessage CONTAINS[c] "sleep" OR eventMessage CONTAINS[c] "wake" OR eventMessage CONTAINS[c] "shutdown cause")) OR (process == "softwareupdated" AND (messageType == error OR messageType == fault)) OR ((process == "sudo" OR process == "sshd" OR process == "loginwindow") AND (eventMessage CONTAINS[c] "fail" OR eventMessage CONTAINS[c] "incorrect"))</string>
 	</array>
 	<key>RunAtLoad</key>
