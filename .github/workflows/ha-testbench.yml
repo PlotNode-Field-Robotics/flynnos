@@ -338,7 +338,8 @@ jobs:
 
       - name: A bad kora_ca_cert stops the app early with a clear reason
         run: |
-          set -uo pipefail
+          # Not -e (GitHub's default shell sets it): the run is meant to fail.
+          set +e -uo pipefail
           cd "$TB_DIR"
           timeout 120 docker run --name tentacle-badca -e SUPERVISOR_TOKEN="$TB_SUPERVISOR_TOKEN" \
             -v "$TB_DIR/data-badca:/data" tentacle-app:testbench > /dev/null 2>&1
