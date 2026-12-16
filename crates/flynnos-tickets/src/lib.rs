@@ -814,7 +814,7 @@ impl Schema for TicketSchema {
     fn describe(&self) -> String {
         let ks: Vec<&str> = kinds::KINDS.iter().map(|k| k.name).collect();
         format!(
-            "Model {}. Tickets FT-N, kinds: {}. Fields: subject* (one line), status (per kind; get @kinds), category (get @categories; default unsorted), tags, priority none|low|normal|high|urgent, body, origin_note, start, planned, due (dates \"2026-12-08\"), waiting_on (needed while waiting; owner = needs Flynn); per-kind extras in @kinds. Computed: group, lane, ready, overdue, due_soon, urgency. close picks the kind's done status (or name one: status/resolution); reopen goes back to an open status. Capture ideas in one call: apply {{\"ops\":[{{\"op\":\"capture\",\"subject\":\"...\"}}]}}. Links: parent (create/move), blocks, relates, duplicates, fixes, sparked, about, references.",
+            "Model {}. Tickets FT-N, kinds: {}. Fields: subject* (one line), status (per kind; get @kinds), category (get @categories; default unsorted), tags, priority none|low|normal|high|urgent, body, origin_note, start, planned, due (dates \"2026-12-08\"), waiting_on (needed while waiting; owner = needs Flynn; to ask him, op ask {subject, choices, on}); per-kind extras in @kinds. Computed: group, lane, ready, overdue, due_soon, urgency. close picks the kind's done status (or name one: status/resolution); reopen goes back to an open status. Capture ideas in one call: apply {{\"ops\":[{{\"op\":\"capture\",\"subject\":\"...\"}}]}}. Links: parent (create/move), blocks, relates, duplicates, fixes, sparked, about, references.",
             self.name(),
             ks.join(", ")
         )

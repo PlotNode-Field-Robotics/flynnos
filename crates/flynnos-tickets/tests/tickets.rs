@@ -1693,6 +1693,37 @@ fn an_unanswered_question_is_finished_by_the_owner() {
     assert_eq!(t.status(&z), "answered");
 }
 
+/// FT-1011: ask takes one id as well as a list, and the question takes the
+/// category and parent of the first ticket it is about.
+#[test]
+fn ask_takes_one_id_and_inherits_category_and_parent() {
+    let t = boot();
+    let a = agent();
+    t.run(
+        &t.owner(),
+        json!([{"op":"add_category","code":"home","label":"Home"}]),
+    );
+    let epic = t.create(&a, "epic", json!({"subject":"shed"}));
+    let task = t.create(
+        &a,
+        "task",
+        json!({"subject":"roof","status":"waiting","waiting_on":"agent:qa","category":"home"}),
+    );
+    t.run(
+        &a,
+        json!([{"op":"move","id":task,"expected_version":t.v(&task),"parent":epic}]),
+    );
+    let c = t.run(
+        &a,
+        json!([{"op":"ask","on":task,"subject":"which roof screws?","choices":["a","b"]}]),
+    );
+    let q = flynnos_items::ids::display(c.created[0].0);
+    let qi = t.item(&q);
+    assert_eq!(qi.fields["category"], json!("home"));
+    assert_eq!(qi.parent.map(flynnos_items::ids::display), Some(epic));
+    assert_eq!(t.item(&task).fields["waiting_on"], json!("owner"));
+}
+
 /// An asked question (made by ask, about `on`), with waiting_on set.
 fn asked_question(t: &T, a: &Principal, on: &str) -> String {
     let c = t.run(
