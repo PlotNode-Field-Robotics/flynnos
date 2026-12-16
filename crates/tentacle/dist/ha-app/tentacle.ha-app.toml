@@ -46,6 +46,12 @@ trend_horizon_h = 168
 enabled = true
 max_events_per_min = 1200
 directory = "/var/log/journal"
+# Container stdout reaches the journal at error level whatever the line
+# says, so a line that names its own level (INFO, WARNING, ERROR...) takes
+# that level (FT-874). A line with no level word keeps the stream's.
+# Chatty Bluetooth line seen at info level or below only; at warning or
+# above it is always kept.
+extra_quiet_lines = [{ identifier = "*", message = "*No matching connection for device*" }]
 
 [collectors.metrics]
 # /proc and /sys in the container show the host's memory, load, PSI and

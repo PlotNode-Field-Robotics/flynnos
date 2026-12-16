@@ -70,6 +70,40 @@ fn field(obj: &serde_json::Map<String, Value>, k: &str) -> Option<String> {
     text(v)
 }
 
+/// The severity a log line names itself: an upper-case level word at the
+/// start, after an optional time or date-time and an optional `[`: `13:16:38
+/// INFO [x] ...`, `2026-01-02 03:04:05.678 WARNING (MainThread) ...`,
+/// `ERROR: ...`. Container stdout is logged by the runtime at error level
+/// whatever it says, so the word is the better guide (FT-874). Only exact
+/// upper-case words count, so ordinary prose never matches.
+pub fn level_word(msg: &str) -> Option<Severity> {
+    let mut toks = msg.split_whitespace().peekable();
+    let is_clock = |t: &str| {
+        t.len() >= 5
+            && t.starts_with(|c: char| c.is_ascii_digit())
+            && t.chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, ':' | '.' | ',' | '-' | 'T' | 'Z'))
+            && (t.contains(':') || t.matches('-').count() == 2)
+    };
+    // Up to a date and a time.
+    for _ in 0..2 {
+        if toks.peek().is_some_and(|t| is_clock(t)) {
+            toks.next();
+        }
+    }
+    let t = toks.next()?;
+    let t = t.trim_start_matches('[').trim_end_matches([']', ':']);
+    Some(match t {
+        "TRACE" | "DEBUG" => Severity::Debug,
+        "INFO" => Severity::Info,
+        "NOTICE" => Severity::Notice,
+        "WARNING" | "WARN" => Severity::Warning,
+        "ERROR" => Severity::Error,
+        "CRITICAL" | "FATAL" => Severity::Critical,
+        _ => return None,
+    })
+}
+
 /// Parse one line of `journalctl -o json`. None when it is not an entry.
 pub fn parse_line(device: &str, line: &[u8]) -> Option<Entry> {
     let v: Value = serde_json::from_slice(line).ok()?;
@@ -94,11 +128,21 @@ pub fn parse_line(device: &str, line: &[u8]) -> Option<Entry> {
     } else {
         (Source::Journal, field(obj, "_SYSTEMD_UNIT"))
     };
+    let mut severity = Severity::from_syslog(priority);
+    // A container's or service's own stdout: the line's own level word
+    // wins over the stream's level (not for the kernel or systemd itself).
+    let own_stream = !kernel
+        && source == Source::Journal
+        && (field(obj, "CONTAINER_NAME").is_some()
+            || matches!(transport.as_str(), "stdout" | "stderr" | "journal"));
+    if own_stream && let Some(s) = level_word(&message) {
+        severity = s;
+    }
     let mut e = Event::new(
         device,
         source,
         time_ms,
-        Severity::from_syslog(priority),
+        severity,
         cut(&message, kora_core::wire::MAX_MESSAGE),
     );
     if let Some(u) = unit.filter(|u| !u.is_empty() && u.len() <= kora_core::wire::MAX_ID) {
@@ -306,5 +350,96 @@ impl Drop for ChildGuard {
             let _ = ch.kill();
             let _ = ch.wait();
         }
+    }
+}
+
+#[cfg(test)]
+mod level_tests {
+    use super::*;
+
+    fn entry(transport: &str, prio: &str, container: bool, msg: &str) -> Entry {
+        let mut v = serde_json::json!({
+            "PRIORITY": prio, "_TRANSPORT": transport,
+            "SYSLOG_IDENTIFIER": "addon_example", "MESSAGE": msg,
+        });
+        if container {
+            v["CONTAINER_NAME"] = "addon_example".into();
+        }
+        parse_line("DV-0", v.to_string().as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn level_words_are_read_after_a_time() {
+        for (m, want) in [
+            (
+                "13:16:38 INFO [sampling] connected bms pack_1!",
+                Severity::Info,
+            ),
+            (
+                "2026-01-02 03:04:05.678 WARNING (MainThread) [x] slow",
+                Severity::Warning,
+            ),
+            ("2026-01-02T03:04:05Z ERROR boom", Severity::Error),
+            ("DEBUG: detail", Severity::Debug),
+            ("[CRITICAL] down", Severity::Critical),
+            ("INFO", Severity::Info),
+        ] {
+            assert_eq!(level_word(m), Some(want), "{m}");
+        }
+        for m in [
+            "Information received",
+            "info lower case",
+            "No matching connection for device",
+            "the ERROR was",
+            "",
+            "13:16:38",
+        ] {
+            assert_eq!(level_word(m), None, "{m}");
+        }
+    }
+
+    #[test]
+    fn container_stdout_takes_the_line_level_not_the_stream_level() {
+        let e = entry(
+            "journal",
+            "3",
+            true,
+            "13:16:38 INFO [sampling] connected bms pack_1!",
+        );
+        assert_eq!(e.event.severity, Severity::Info);
+        let e = entry("stdout", "3", true, "13:16:38 WARNING [x] retrying");
+        assert_eq!(e.event.severity, Severity::Warning);
+        // A real error stays an error, and one the stream under-reported goes up.
+        assert_eq!(
+            entry("journal", "3", true, "13:16:38 ERROR [x] failed")
+                .event
+                .severity,
+            Severity::Error
+        );
+        assert_eq!(
+            entry("stdout", "6", true, "13:16:38 ERROR [x] failed")
+                .event
+                .severity,
+            Severity::Error
+        );
+        // No level word: the stream's level stands.
+        assert_eq!(
+            entry("journal", "3", true, "No matching connection for device")
+                .event
+                .severity,
+            Severity::Error
+        );
+    }
+
+    #[test]
+    fn kernel_and_syslog_lines_keep_their_priority() {
+        assert_eq!(
+            entry("kernel", "3", false, "INFO fake").event.severity,
+            Severity::Error
+        );
+        assert_eq!(
+            entry("syslog", "3", false, "INFO fake").event.severity,
+            Severity::Error
+        );
     }
 }
