@@ -64,6 +64,10 @@ commands:
                                   the Portal session that may approve power changes (the
                                   iPhone's): without an argument, list the signed-in sessions
                                   and the one bound; with a session id, bind it; `clear` unbinds
+    kora [keys | accept <device> <fp> | refuse <device> <fp> | revoke <device>]
+                                  Kora's Tentacle keys (FT-793): list them; accept a waiting key
+                                  for a ready device record (compare the fingerprint first);
+                                  refuse one; revoke a device's enrolled key
   version | help
 
 flags:
@@ -168,6 +172,12 @@ pub enum OwnerCmd {
         id: String,
         path: Option<String>,
     },
+    /// `owner kora [keys | accept DEVICE FP | refuse DEVICE FP | revoke DEVICE]`.
+    Kora {
+        what: String,
+        device: String,
+        fingerprint: String,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -187,6 +197,12 @@ pub struct Cli {
     pub command: Command,
     pub config: Option<PathBuf>,
     pub overrides: Overrides,
+}
+
+/// A device id or key fingerprint for `owner kora`: short, letters, digits
+/// and dashes.
+fn kora_arg_ok(s: &str) -> bool {
+    (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 /// Parse the arguments after the program name. Flags may come before or after
@@ -450,7 +466,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         }
         "owner" => {
             let sub = rest.first().ok_or(
-                "`owner` needs one of: add-category, apply, show, confirm, portal-enrol-link, approval-device",
+                "`owner` needs one of: add-category, apply, show, confirm, portal-enrol-link, approval-device, kora",
             )?;
             let args = &rest[1..];
             if sub == "portal-enrol-link" {
@@ -494,6 +510,38 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 ("approval-device", _) => {
                     return Err(
                         "`owner approval-device` takes nothing, a session id (from the list it prints), or `clear`"
+                            .into(),
+                    );
+                }
+                ("kora", []) => Command::Owner(OwnerCmd::Kora {
+                    what: "keys".into(),
+                    device: String::new(),
+                    fingerprint: String::new(),
+                }),
+                ("kora", [w]) if w == "keys" => Command::Owner(OwnerCmd::Kora {
+                    what: "keys".into(),
+                    device: String::new(),
+                    fingerprint: String::new(),
+                }),
+                ("kora", [w, dev]) if w == "revoke" && kora_arg_ok(dev) => {
+                    Command::Owner(OwnerCmd::Kora {
+                        what: "revoke".into(),
+                        device: dev.clone(),
+                        fingerprint: String::new(),
+                    })
+                }
+                ("kora", [w, dev, fp])
+                    if (w == "accept" || w == "refuse") && kora_arg_ok(dev) && kora_arg_ok(fp) =>
+                {
+                    Command::Owner(OwnerCmd::Kora {
+                        what: w.clone(),
+                        device: dev.clone(),
+                        fingerprint: fp.clone(),
+                    })
+                }
+                ("kora", _) => {
+                    return Err(
+                        "`owner kora` takes nothing or `keys` (list), `accept DEVICE FINGERPRINT`, `refuse DEVICE FINGERPRINT` or `revoke DEVICE`"
                             .into(),
                     );
                 }
@@ -742,6 +790,24 @@ mod tests {
             })
         );
         assert!(p(&["owner", "approval-device", "a", "b"]).is_err());
+        // Kora's Tentacle keys
+        assert_eq!(
+            p(&["owner", "kora", "accept", "DV-13", "0a1b2c3d"])
+                .unwrap()
+                .command,
+            Command::Owner(OwnerCmd::Kora {
+                what: "accept".into(),
+                device: "DV-13".into(),
+                fingerprint: "0a1b2c3d".into()
+            })
+        );
+        assert!(matches!(
+            p(&["owner", "kora"]).unwrap().command,
+            Command::Owner(OwnerCmd::Kora { ref what, .. }) if what == "keys"
+        ));
+        assert!(p(&["owner", "kora", "accept", "DV-13"]).is_err());
+        assert!(p(&["owner", "kora", "accept", "../x", "ab"]).is_err());
+        assert!(p(&["owner", "kora", "wipe"]).is_err());
         assert!(p(&["owner", "approval-device", "../x"]).is_err());
         assert!(p(&["owner", "approval-device", "--recovery"]).is_err());
         // the flags belong to that command alone

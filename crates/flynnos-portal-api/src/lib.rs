@@ -86,6 +86,9 @@ mod hub;
 mod item;
 #[cfg(test)]
 mod item_tests;
+mod kora;
+#[cfg(test)]
+mod kora_tests;
 mod loops;
 #[cfg(test)]
 mod loops_tests;
@@ -152,6 +155,7 @@ pub use home::{CaughtUpError, DigestQuery, HomeSource, MAX_HOURS};
 pub use http::StatusCode;
 pub use hub::{Backlog, Hub, Notice, SHOW_REPLAY, Shown};
 pub use item::{ItemAnswer, ItemSource};
+pub use kora::KoraSource;
 pub use loops::LoopsSource;
 pub use marks::{MAX_MARKS, MarkQuery, MarkSource};
 pub use registry::RegistrySource;

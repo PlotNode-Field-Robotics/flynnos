@@ -131,6 +131,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "list the signed-in Portal sessions and bind one (Flynn's iPhone) as the only one that may approve or deny a power-equipment change, or clear it (local root only)",
     ),
     (
+        "owner kora",
+        "owner kora [keys | accept DEVICE FP | refuse DEVICE FP | revoke DEVICE]",
+        "list Kora's Tentacle keys, accept a waiting one for a ready device record, refuse one, or revoke a device's key (local root only)",
+    ),
+    (
         "owner apply",
         "owner apply FILE",
         "plan and apply a JSON list of ops as the owner (local root only)",
@@ -655,5 +660,69 @@ pub const KEYS: &[(&str, &str)] = &[
     (
         "ha_registry.every_min",
         "integer 5 to 10080, default 360; minutes between looks for new Home Assistant devices to suggest",
+    ),
+    (
+        "kora.enabled",
+        "true or false, default false; run Kora: the Tentacle ingest listener, incidents, the warn-mode planner, silence alerts and the scorecard",
+    ),
+    (
+        "kora.listen",
+        "loopback address and port, default 127.0.0.1:7841; where the ingest listener takes signed Tentacle batches (Caddy proxies /kora/v1/ingest here over HTTPS)",
+    ),
+    (
+        "kora.retention_days",
+        "integer 1 to 365, default 30; days raw events and heartbeats are kept (incidents, would-haves and scores are kept for good)",
+    ),
+    (
+        "kora.heartbeat_misses",
+        "integer 1 to 20, default 3; heartbeats a Tentacle may miss before Kora opens a silence incident and alerts",
+    ),
+    (
+        "kora.batches_per_min",
+        "integer 1 to 600, default 30; signed batches one device may send per minute (more are answered 429)",
+    ),
+    (
+        "kora.events_per_min",
+        "integer 10 to 100000, default 5000; events one device may send per minute (more are answered 429)",
+    ),
+    (
+        "kora.incident_window_min",
+        "integer 1 to 1440, default 30; minutes a quiet incident stays open for related events to join it",
+    ),
+    (
+        "kora.cross_min_devices",
+        "integer 2 to 64, default 2; devices with the same problem at once that make one cross-device incident",
+    ),
+    (
+        "kora.alerts",
+        "true or false, default true; urgent incidents and silences go to the phone through the Home Assistant alert event",
+    ),
+    (
+        "kora.alert_cooldown_min",
+        "integer 1 to 10080, default 120; minutes before the same incident fingerprint may alert the phone again",
+    ),
+    (
+        "kora.tickets",
+        "true or false, default true; one bug ticket (tag kora) per incident fingerprint, its count updated instead of duplicates",
+    ),
+    (
+        "kora.maps_dir",
+        "absolute path, optional; a folder of dependency maps, one <device id>.toml per device (for example DV-13.toml)",
+    ),
+    (
+        "kora.lab_repo",
+        "owner/name, optional; the public Proving Ground repository whose bundle-* artifacts the lab pull scores (empty: no lab pull)",
+    ),
+    (
+        "kora.lab_token_file",
+        "absolute path, required with lab_repo; a file holding only a read-only GitHub token (artifact downloads need one), not readable by group or others",
+    ),
+    (
+        "kora.lab_every_min",
+        "integer 30 to 10080, default 360; minutes between Proving Ground pulls",
+    ),
+    (
+        "kora.lab_max_bundles",
+        "integer 1 to 200, default 20; most new bundles scored in one pull",
     ),
 ];

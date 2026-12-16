@@ -46,6 +46,8 @@ pub struct Runtime {
     /// The Home tiles: the latest allowlisted Home Assistant values (empty
     /// and "not configured" unless `[ha_read]` lists entities).
     pub tiles: Arc<flynnos_ha_read::Tiles>,
+    /// Kora, the device-watch brain (FT-793), when `[kora] enabled`.
+    pub kora: Option<Arc<kora::Kora>>,
 }
 
 /// How often the remote listener checks the config file for client changes.
@@ -92,10 +94,16 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
         // the service runs on without it; stdio clients then say why
         Err(e) => logging::warn("mcp socket off", &[("error", &e)]),
     }
+    // Kora (FT-793): off unless `[kora] enabled = true`; warn mode only
+    match crate::kora_svc::start(rt) {
+        Ok(h) => handles.extend(h),
+        Err(e) => logging::error("kora listener off", &[("error", &e)]),
+    }
     match crate::owner::serve(
         Arc::clone(&rt.tron),
         Arc::clone(&rt.local_root),
         rt.portal_auth.clone(),
+        rt.kora.clone(),
         &rt.dirs.data,
         rt.shutdown.clone(),
     ) {
@@ -265,7 +273,7 @@ fn serve_mcp_socket(
         Some(x) => core
             .with_sextant(Arc::clone(&x.sextant))
             .with_procedure_loads(Arc::clone(&x.loads))
-            .with_brief_cfg(x.brief_cfg()),
+            .with_brief_cfg(crate::kora_svc::brief_cfg(x.brief_cfg(), rt.kora.as_ref())),
         None => core,
     };
     let core = with_blob_store(core, &ledger);
@@ -406,7 +414,7 @@ fn serve_remote(
         Some(x) => core
             .with_sextant(Arc::clone(&x.sextant))
             .with_procedure_loads(Arc::clone(&x.loads))
-            .with_brief_cfg(x.brief_cfg()),
+            .with_brief_cfg(crate::kora_svc::brief_cfg(x.brief_cfg(), rt.kora.as_ref())),
         None => core,
     };
     // the same blob store as the local socket: upload and the readers of
@@ -747,8 +755,10 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
         });
     }
     let portal_auth = crate::portal::open_auth(&ctx.config, data);
+    let tron = Arc::new(tron);
+    let kora = crate::kora_svc::open(&ctx.config.kora, &ctx.config.time_zone, data, &tron);
     let rt = Runtime {
-        tron: Arc::new(tron),
+        tron,
         status,
         shutdown: shutdown.clone(),
         config: Arc::new(ctx.config.clone()),
@@ -762,6 +772,7 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
         sextant,
         portal_auth,
         tiles: Arc::new(flynnos_ha_read::Tiles::new(&ctx.config.ha_read)),
+        kora,
     };
     let handles = start_components(&rt)?;
     rt.status.set_ready(true);

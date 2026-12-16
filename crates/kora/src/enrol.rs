@@ -3,7 +3,7 @@
 //! A Tentacle makes its own Ed25519 key and posts signed batches naming a
 //! device record (`DV-13`). The first time Kora sees a key for a device it
 //! records it as **waiting** (the post is refused, 403). Only Flynn moves it
-//! to **enrolled**: the owner action `flynnosd owner kora-accept DV-13
+//! to **enrolled**: the owner action `flynnosd owner kora accept DV-13
 //! <fingerprint>` (local root, RL-55). From then on that key, and only that
 //! key, is taken for that device. Accepting a new key for a device retires
 //! the old one (`replaced`); `kora-refuse` turns a waiting key away for good

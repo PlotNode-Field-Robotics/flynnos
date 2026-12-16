@@ -1356,6 +1356,7 @@ dependencies = [
  "flynnos-webauthn",
  "flynnosd",
  "iotower",
+ "kora",
  "recognizer",
  "serde_json",
  "tokio",

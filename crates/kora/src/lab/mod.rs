@@ -159,13 +159,20 @@ impl Kora {
             .take(80)
             .collect();
         let device = format!("lab/{scen}/{artifact_id}");
-        let mut scrubber = Scrubber::new();
+        // one scrubber per log stream: it carries state across lines (an
+        // open private-key block), so streams must not share one
+        let mut streams: BTreeMap<String, Scrubber> = BTreeMap::new();
+        let mut names = Scrubber::new();
         let mut drain = Drain::new(DrainConfig::default());
         let mut rarity = Rarity::default();
         let mut plans: Vec<(String, i64)> = Vec::new();
         let mut g = lock(&self.inner);
         for l in &b.lines {
-            let clean = scrubber.scrub(&l.message).text;
+            let clean = streams
+                .entry(format!("{:?}", l.source))
+                .or_default()
+                .scrub(&l.message)
+                .text;
             if clean.trim().is_empty() {
                 continue;
             }
@@ -173,9 +180,9 @@ impl Kora {
             let mut e = Event::new(&device, l.source, l.time_ms, l.severity, clean.clone())
                 .with_template(m.id.clone());
             if let Some(u) = &l.unit {
-                e = e.with_unit(scrubber.scrub(u).text);
+                e = e.with_unit(names.scrub(u).text);
             } else if let Some(c) = &l.container {
-                e = e.with_container(scrubber.scrub(c).text);
+                e = e.with_container(names.scrub(c).text);
             }
             let mut events = vec![e];
             // a never-seen template after the baseline is a signal of its own

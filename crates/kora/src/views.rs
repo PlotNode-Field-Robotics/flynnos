@@ -168,7 +168,7 @@ impl Kora {
                 json!({"device": e.device, "fingerprint": e.fingerprint,
                        "first_seen_ms": e.first_seen_ms, "last_seen_ms": e.last_seen_ms,
                        "attempts": e.attempts,
-                       "accept": format!("sudo flynnosd owner kora-accept {} {}", e.device, e.fingerprint)})
+                       "accept": format!("sudo flynnosd owner kora accept {} {}", e.device, e.fingerprint)})
             })
             .collect();
         json!({

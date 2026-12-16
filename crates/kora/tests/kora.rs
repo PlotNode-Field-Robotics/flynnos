@@ -230,7 +230,7 @@ fn a_new_key_waits_until_flynn_accepts_it_and_strangers_learn_nothing() {
         h["waiting"][0]["accept"]
             .as_str()
             .unwrap()
-            .contains("kora-accept DV-13")
+            .contains("kora accept DV-13")
     );
     // a short or wrong fingerprint is refused; the right one enrols
     assert!(kora.accept("DV-13", "abc", T0).is_err());
