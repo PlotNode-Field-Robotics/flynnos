@@ -66,16 +66,21 @@ impl kora::DeviceDirectory for Directory {
 }
 
 /// Tickets through TRON as the `kora` connector: one per incident
-/// fingerprint; a closed one is followed by a new one.
-pub struct Tickets {
-    tron: Arc<Tron<FileStore>>,
+/// fingerprint; a closed one is followed by a new one. Every write goes
+/// through plan, then apply (FT-991): a new bug ticket is not a create the
+/// inline apply takes, so it was refused on every tick.
+pub struct Tickets<S: disc::Store = FileStore> {
+    tron: Arc<Tron<S>>,
     who: Principal,
     keys: AtomicU64,
     tag: String,
 }
 
-impl Tickets {
-    pub fn new(tron: Arc<Tron<FileStore>>) -> Tickets {
+impl<S: disc::Store> Tickets<S>
+where
+    S::Error: std::fmt::Debug,
+{
+    pub fn new(tron: Arc<Tron<S>>) -> Tickets<S> {
         let tag = format!("kora-{}", now_ms());
         Tickets {
             who: Principal::connector(AGENT, &tag),
@@ -88,7 +93,13 @@ impl Tickets {
     fn run(&self, ops: Value) -> Result<flynnos_items::store::Committed, String> {
         let n = self.keys.fetch_add(1, Ordering::SeqCst);
         let key = format!("{}-{n}", self.tag);
-        match self.tron.apply_inline(&self.who, &ops, &key) {
+        let plan = self.tron.plan(&self.who, &ops, None).map_err(|r| {
+            format!("refused: {:?}", r.problems)
+                .chars()
+                .take(300)
+                .collect::<String>()
+        })?;
+        match self.tron.apply(&self.who, plan.n, &key) {
             Ok(Done::Applied(a)) => Ok(a.committed),
             Ok(_) => Err("the ledger took it for a repeat".into()),
             Err(ApplyErr::Refused(r)) => Err(format!("refused: {:?}", r.problems)
@@ -113,7 +124,10 @@ impl Tickets {
     }
 }
 
-impl kora::TicketSink for Tickets {
+impl<S: disc::Store + Send + Sync + 'static> kora::TicketSink for Tickets<S>
+where
+    S::Error: std::fmt::Debug,
+{
     fn upsert(&self, existing: Option<&str>, job: &kora::TicketJob) -> Result<String, String> {
         if let Some(id) = existing
             && let Some(ver) = self.open_version(id)
@@ -382,4 +396,63 @@ pub fn brief_cfg(
         cfg.kora = Some(Arc::new(move |now| k.brief_block(now)));
     }
     cfg
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use disc_store_file::MemStore;
+    use flynnos_items::ManualClock;
+    use flynnos_items::store::CounterRng;
+    use flynnos_tron::TronConfig;
+    use kora::TicketSink;
+
+    fn boot() -> Arc<Tron<MemStore>> {
+        let mut b = flynnos_tron::Plugins::builder();
+        b.add(flynnos_tickets::plugin(flynnos_tickets::computed::utc_day()))
+            .unwrap();
+        Arc::new(
+            Tron::boot(
+                MemStore::new(),
+                b.build(),
+                TronConfig {
+                    owner_verifier: None,
+                    exporter: None,
+                    devices: None,
+                },
+                Arc::new(ManualClock::new(1_800_000_000_000)),
+                Arc::new(CounterRng::default()),
+            )
+            .unwrap(),
+        )
+    }
+
+    fn job(subject: &str) -> kora::TicketJob {
+        kora::TicketJob {
+            fingerprint: "dev:DV-1:fp-synthetic".into(),
+            subject: subject.into(),
+            body: "a synthetic incident".into(),
+            priority: "normal",
+        }
+    }
+
+    /// FT-991: a new bug ticket is written (it went through the inline
+    /// apply, which refuses a create of a kind that does not stand alone),
+    /// and the same ticket is updated on a repeat.
+    #[test]
+    fn kora_writes_its_ticket_and_updates_it() {
+        let tron = boot();
+        let t = Tickets::new(Arc::clone(&tron));
+        let id = t.upsert(None, &job("Kora: synthetic")).expect("written");
+        assert!(id.starts_with("FT-"), "{id}");
+        let again = t.upsert(Some(&id), &job("Kora: synthetic again")).unwrap();
+        assert_eq!(again, id);
+        let subject = tron.reader().read(|v, _| {
+            v.items
+                .values()
+                .find(|it| display(it.id) == id)
+                .and_then(|it| it.fields.get("subject").cloned())
+        });
+        assert_eq!(subject, Some(json!("Kora: synthetic again")));
+    }
 }

@@ -225,7 +225,9 @@ where
         } else {
             json!({"argument_errors": argument_errors})
         };
-        write_refused(op, code, f.message, extra, mws_extra)
+        // the message says a lock's end in the home zone too (FT-945)
+        let message = humanize_until(&f.message, now, |ms| self.local(ms)).unwrap_or(f.message);
+        write_refused(op, code, message, extra, mws_extra)
     }
 
     /// Replace the value of every Sensitive field in the ops' `set` and
@@ -1506,15 +1508,24 @@ where
                 );
             }
             Err(ApplyErr::NotFound) => {
-                return write_refused(
-                    op,
-                    "plan_not_found",
-                    format!(
+                // say it was spent, when the server still knows (FT-945)
+                let spent = self.tron.plan_spent(&self.principal(&actor), n);
+                let message = match spent {
+                    Some("applied") => format!(
+                        "{pid} was already applied; a plan is single use. Nothing was written"
+                    ),
+                    Some(code) => format!(
+                        "{pid} was spent by an apply refused with {code}; a refused plan is single use (only a locked one stays). Plan again; nothing was written"
+                    ),
+                    None => format!(
                         "no plan {pid} for you: it was never made, already used, or the server restarted; nothing was written"
                     ),
-                    json!({}),
-                    json!({}),
-                );
+                };
+                let extra = match spent {
+                    Some(c) => json!({"cause": if c == "applied" { "applied" } else { "spent" }}),
+                    None => json!({}),
+                };
+                return write_refused(op, "plan_not_found", message, extra, json!({}));
             }
             Err(ApplyErr::Expired) => {
                 return write_refused(

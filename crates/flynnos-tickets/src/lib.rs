@@ -26,7 +26,7 @@ pub mod rules;
 use computed::{DayFn, Weights};
 use flynnos_items::ids::display;
 use flynnos_items::model::{ItemState, View};
-use flynnos_items::schema::{FieldMap, KindSpec, LinkType, Problem, Schema, Warning};
+use flynnos_items::schema::{FieldMap, FieldType, KindSpec, LinkType, Problem, Schema, Warning};
 use kinds::{CATEGORY_KIND, CATEGORY_PREFIX, Group, IDEA, UNSORTED};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -553,6 +553,19 @@ impl Schema for TicketSchema {
     }
     fn computed_fields(&self) -> Vec<String> {
         computed::NAMES.iter().map(|s| (*s).to_owned()).collect()
+    }
+    fn computed_type(&self, field: &str) -> Option<FieldType> {
+        let list = |v: Vec<&str>| FieldType::Enum(v.into_iter().map(str::to_owned).collect());
+        match field {
+            "group" => Some(list(Group::ALL.iter().map(|g| g.as_str()).collect())),
+            "lane" => Some(list(computed::LANES.to_vec())),
+            "ready" | "overdue" | "due_soon" => Some(FieldType::Bool),
+            "urgency" => Some(FieldType::Number {
+                min: f64::MIN,
+                max: f64::MAX,
+            }),
+            _ => None,
+        }
     }
     fn computes(&self, kind: &str, field: &str) -> bool {
         kinds::is_ticket(kind) && computed::NAMES.contains(&field)
