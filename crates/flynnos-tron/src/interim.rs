@@ -199,7 +199,8 @@ pub(crate) struct Interim {
     /// plan number -> digest of every plan applied (from the ledger), so a
     /// replay can be checked against the plan it was made for
     applied: BTreeMap<u64, String>,
-    /// plans spent by a refused apply (plan number, agent, refusal code),
+    /// plans spent by an apply (plan number, agent, `applied` or the
+    /// refusal code),
     /// newest last and at most [`SPENT_KEPT`]: plan_not_found says why
     /// (FT-945)
     spent: std::collections::VecDeque<(u64, String, &'static str)>,
@@ -1002,8 +1003,9 @@ where
             .is_some_and(|p| p.who != *who && p.who.actor().agent == agent && p.expires_ms > now)
     }
 
-    /// Why plan `n` is gone for `who`'s agent, when it is known: `applied`,
-    /// or the code of the refusal that spent it (FT-945).
+    /// Why plan `n` is gone for `who`'s agent, when this server still knows:
+    /// `applied`, or the code of the refusal that spent it (FT-945). Another
+    /// agent's plan numbers are never answered.
     pub fn plan_spent(&self, who: &Principal, n: u64) -> Option<&'static str> {
         let im = self.im();
         let agent = who.actor().agent;
@@ -1015,7 +1017,7 @@ where
         {
             return Some(code);
         }
-        im.applied.contains_key(&n).then_some("applied")
+        None
     }
 
     /// Apply plan `n` once, under `key`: one DISC batch or nothing.
@@ -1038,6 +1040,7 @@ where
         // because an item is locked (FT-945)
         let rec = im.plans.remove(&n).expect("checked just above");
         if rec.expires_ms <= now {
+            im.note_spent(n, &actor.agent, "plan_expired");
             return Err(ApplyErr::Expired);
         }
         // the undo window is checked again here, on the same clock
@@ -1072,6 +1075,7 @@ where
         ) {
             im.bind(&actor.agent, key, &hash, NOTHING_RC);
             im.note_applied(n, &rec.planned.digest);
+            im.note_spent(n, &actor.agent, "applied");
             return Ok(Done::Applied(nothing_committed(
                 &rec.planned,
                 rec.comments.len(),
@@ -1141,7 +1145,11 @@ where
             // a lock is someone else's claim, not a fault of the plan: the
             // plan stays usable until it expires, so the same apply works
             // once the claim ends (FT-945)
-            Err(failure) if failure.code == "locked" && failure.conflicts.is_empty() => {
+            Err(failure)
+                if failure.conflicts.is_empty()
+                    && !failure.problems.is_empty()
+                    && failure.problems.iter().all(|p| p.code == "locked") =>
+            {
                 let (ops, presented) = (rec.ops.clone(), rec.presented.clone());
                 im.plans.insert(n, rec);
                 Err(ApplyErr::Failed {
@@ -1161,6 +1169,7 @@ where
             Ok(c) => {
                 im.bind(&actor.agent, key, &hash, c.no);
                 im.note_applied(n, &rec.planned.digest);
+                im.note_spent(n, &actor.agent, "applied");
                 Ok(Done::Applied(ApplyOk {
                     committed: c,
                     ops: rec.planned.ops.len() + rec.comments.len(),

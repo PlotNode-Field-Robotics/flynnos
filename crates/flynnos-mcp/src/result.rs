@@ -135,10 +135,15 @@ fn refused_ids(err: &Value) -> Vec<String> {
     }
     if v.is_empty() {
         for p in err["problems"].as_array().into_iter().flatten() {
-            for id in p["message"].as_str().map(named_in).unwrap_or_default() {
-                if !id.starts_with("rc-") && !v.contains(&id) {
-                    v.push(id);
-                }
+            // only the first id a problem names: the item it is about
+            // ("FT-3 is claimed by ..."); later words name the holder
+            if let Some(id) = p["message"]
+                .as_str()
+                .map(named_in)
+                .and_then(|n| n.into_iter().find(|i| !i.starts_with("rc-")))
+                && !v.contains(&id)
+            {
+                v.push(id);
             }
         }
     }
