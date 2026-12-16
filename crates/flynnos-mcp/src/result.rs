@@ -122,6 +122,29 @@ pub fn named_ids(args: &serde_json::Map<String, Value>, n: usize) -> Vec<String>
     out
 }
 
+/// The item ids a refusal itself names, when the call named none: its
+/// conflicts' ids, then the items its problems' words name (FT-945).
+fn refused_ids(err: &Value) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for c in err["conflicts"].as_array().into_iter().flatten() {
+        if let Some(id) = c["id"].as_str()
+            && !v.iter().any(|x| x == id)
+        {
+            v.push(id.to_owned());
+        }
+    }
+    if v.is_empty() {
+        for p in err["problems"].as_array().into_iter().flatten() {
+            for id in p["message"].as_str().map(named_in).unwrap_or_default() {
+                if !id.starts_with("rc-") && !v.contains(&id) {
+                    v.push(id);
+                }
+            }
+        }
+    }
+    v
+}
+
 fn key_hint() -> &'static str {
     "k-<8 to 128 characters, new for each call>"
 }
@@ -132,7 +155,18 @@ fn key_hint() -> &'static str {
 /// (its problems and argument errors say what to fix).
 pub fn legal_next_for(tool: &str, ids: &[String], err: &Value) -> Vec<Value> {
     let code = err["code"].as_str().unwrap_or("");
-    let first_id = ids.first().cloned().unwrap_or_else(|| "FT-12".to_owned());
+    // never a made-up example id (FT-945): a placeholder says what goes there
+    let first_id = ids
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "<item id>".to_owned());
+    let ids_or = |v: &str| {
+        if ids.is_empty() {
+            json!([v])
+        } else {
+            json!(ids)
+        }
+    };
     let call =
         |tool: &str, args: Value, why: String| json!({"tool": tool, "args": args, "why": why});
     let only_owner = |why: String| json!({"owner_only": true, "why": why});
@@ -205,7 +239,7 @@ pub fn legal_next_for(tool: &str, ids: &[String], err: &Value) -> Vec<Value> {
             }
         }
         "conflict" => vec![
-            call("get", json!({"ids": ids, "view": "full"}), "read the item again, then send the write with the v it returns as expected_version".into()),
+            call("get", json!({"ids": ids_or("<item id>"), "view": "full"}), "read the item again, then send the write with the v it returns as expected_version".into()),
             if tool == "plan" || tool == "apply" {
                 call("plan", json!({"ops": "<the same ops with the new expected_version>"}), "plan again from what you read".into())
             } else {
@@ -213,7 +247,7 @@ pub fn legal_next_for(tool: &str, ids: &[String], err: &Value) -> Vec<Value> {
             },
         ],
         "locked" => vec![
-            call("get", json!({"ids": ids, "view": "work"}), "read who holds it; the locked problem's t_local and seconds_left say when it frees".into()),
+            call("get", json!({"ids": ids_or("<item id>"), "view": "work"}), "read who holds it; the locked problem's t_local and seconds_left say when it frees".into()),
             call(
                 "comment",
                 json!({"id": first_id, "body": "...", "idempotency_key": key_hint()}),
@@ -223,8 +257,15 @@ pub fn legal_next_for(tool: &str, ids: &[String], err: &Value) -> Vec<Value> {
         ],
         "stale_generation" | "claim_expired" => vec![call(
             "claim",
-            json!({"ids": ids, "idempotency_key": key_hint()}),
+            json!({"ids": ids_or("<item id>"), "idempotency_key": key_hint()}),
             "claim the item again, then plan and apply with the new token".into(),
+        )],
+        // FT-945: a release names a claim, not an item: the brief lists
+        // the caller's live claims; a get with no ids is refused
+        "claim_not_found" if ids.is_empty() => vec![call(
+            "brief",
+            json!({}),
+            "its `you` list shows your live claims (cl-N) and their items; a released or expired claim is gone".into(),
         )],
         "claim_not_found" => vec![call(
             "get",
@@ -233,7 +274,7 @@ pub fn legal_next_for(tool: &str, ids: &[String], err: &Value) -> Vec<Value> {
         )],
         "version_required" => vec![call(
             "get",
-            json!({"ids": ids, "view": "summary"}),
+            json!({"ids": ids_or("<item id>"), "view": "summary"}),
             "read the item and pass its v as expected_version".into(),
         )],
         "idempotency_key_reused" => vec![
@@ -315,17 +356,11 @@ pub fn refine(tool: &str, ids: &[String], mut r: CallToolResult) -> CallToolResu
         return r;
     }
     let mut new = sc.clone();
-    // a conflict names its items in the refusal, not in the call's arguments
-    let from_conflicts: Vec<String> = if ids.is_empty() && code == "conflict" {
-        let mut v: Vec<String> = Vec::new();
-        for c in sc["error"]["conflicts"].as_array().into_iter().flatten() {
-            if let Some(id) = c["id"].as_str()
-                && !v.iter().any(|x| x == id)
-            {
-                v.push(id.to_owned());
-            }
-        }
-        v
+    // a conflict names its items in the refusal, not in the call's
+    // arguments; a lock (an apply by plan_id names no ids) names them in
+    // its problems (FT-945)
+    let from_conflicts: Vec<String> = if ids.is_empty() {
+        refused_ids(&sc["error"])
     } else {
         Vec::new()
     };
