@@ -1,4 +1,4 @@
-//! `tentacle`: Kora's probe on a Linux device.
+//! `tentacle`: Kora's probe on a Linux device or a Mac.
 //!
 //! ```text
 //! tentacle [--config PATH] [--mode warn|observe] [--out FILE]
@@ -23,7 +23,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use tentacle::config::{Config, DEFAULT_PATH, RunMode};
+use tentacle::config::{Config, DEFAULT_PATH, Platform, RunMode};
 use tentacle::keys::DeviceKey;
 
 const USAGE: &str = "usage: tentacle [--config PATH] [--mode warn|observe] [--out FILE]
@@ -107,7 +107,11 @@ fn main() {
         Config::load(&path).unwrap_or_else(|e| fail(&e, 2))
     } else if out.is_some() {
         let device = std::env::var("TENTACLE_DEVICE").unwrap_or_else(|_| "pg".into());
-        let c = Config::defaults(&device);
+        // No config: the defaults for the system this runs on (on a Mac,
+        // the Linux collectors off).
+        let mut c = Config::defaults(&device);
+        c.platform = Platform::native();
+        c.apply_platform();
         c.check().unwrap_or_else(|e| fail(&e, 2));
         c
     } else {
@@ -133,7 +137,17 @@ fn main() {
         }
         _ => {
             if !tentacle::SUPPORTED_OS {
-                fail("the Tentacle runs on Linux only", 2);
+                fail("the Tentacle runs on Linux and macOS only", 2);
+            }
+            if !config.platform.runs_on(std::env::consts::OS) {
+                fail(
+                    &format!(
+                        "platform = \"{}\" does not run on {}",
+                        config.platform.as_str(),
+                        std::env::consts::OS
+                    ),
+                    2,
+                );
             }
             let stop = Arc::new(AtomicBool::new(false));
             for sig in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
