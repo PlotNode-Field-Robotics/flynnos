@@ -520,7 +520,7 @@ fn one_call_writes_the_page_links_claims_and_notes_all_or_nothing() {
     };
     t.run(json!([
         {"op":"create","kind":"article","as":"$a","fields":{"title":"One call","notes":"n",
-          "claims":[{"text":"c","mark":"flynn-saw"}]},"links":[{"type":"relates","to":asset}]},
+          "claims":[{"text":"c","mark":"tested"}]},"links":[{"type":"relates","to":asset}]},
         {"op":"create","kind":"article","fields":{"title":"Second"},"links":[{"type":"relates","to":"$a"}]}
     ]));
     let n = t.tron.reader().read(|v, _| v.links.live().count());
@@ -616,4 +616,85 @@ fn search_filters_are_checked() {
     let r = t.reg("@codex/search/tga:solar");
     assert_eq!(r["searched_as_words"], json!(["tga:solar"]), "{r}");
     assert_eq!(r["count"], 1, "{r}");
+}
+
+/// FT-938: an agent cannot mark a claim flynn-saw (CDX-014), on a create, a
+/// set or an add_claim; Flynn can, and an agent's later write keeps his.
+#[test]
+fn only_flynn_marks_a_claim_flynn_saw() {
+    let t = boot();
+    let r = t.refused(
+        json!([{"op":"create","kind":"article","fields":{"title":"Mine",
+        "claims":[{"text":"Fan is loud","mark":"flynn-saw"}]}}]),
+    );
+    assert!(first_problem(&r).contains("CDX-014"), "{r:?}");
+    let id = t.article(json!({"title":"Plain","claims":[{"text":"a","mark":"tested"}]}));
+    let r = t.refused(json!([{"op":"update","id":id,"expected_version":t.v(&id),
+        "set":{"claims":[{"text":"a","mark":"flynn-saw"}]}}]));
+    assert!(first_problem(&r).contains("CDX-014"), "{r:?}");
+    let r = t.refused(json!([{"op":"add_claim","id":id,
+        "claim":{"text":"b","mark":"flynn-saw"}}]));
+    assert!(first_problem(&r).contains("CDX-014"), "{r:?}");
+    // Flynn marks one himself
+    t.run_owner(
+        json!([{"op":"add_claim","id":id,"claim":{"text":"Fan is loud","mark":"flynn-saw"}}]),
+    );
+    // an agent adds its own claim; his stays, and it cannot copy his twice
+    t.run(
+        json!([{"op":"add_claim","id":id,"reason":"manual p. 4 says so",
+        "claim":{"text":"c","mark":"source-says","source":"p. 4"}}]),
+    );
+    let it = t.item(&id);
+    assert_eq!(it.fields["claims"].as_array().unwrap().len(), 3);
+    assert_eq!(it.fields["claims"][1]["mark"], "flynn-saw");
+    let r = t.refused(json!([{"op":"add_claim","id":id,"reason":"r",
+        "claim":{"text":"Fan is loud","mark":"flynn-saw"}}]));
+    assert!(first_problem(&r).contains("CDX-014"), "{r:?}");
+}
+
+/// FT-939: set.claims that drops claims warns claims_dropped with the count;
+/// add_claim appends one with no read-modify-write and checks the version.
+#[test]
+fn set_claims_warns_when_claims_go_and_add_claim_appends() {
+    let t = boot();
+    let id = t.article(json!({"title":"a","claims":[
+        {"text":"one","mark":"tested"},{"text":"two","mark":"source-says"}]}));
+    let who = agent();
+    let warned = |ops: Value| {
+        let p = t.tron.plan(&who, &ops, None).expect("not refused");
+        p.planned
+            .warnings
+            .iter()
+            .filter(|w| w.code == "claims_dropped")
+            .map(|w| w.message.clone())
+            .collect::<Vec<_>>()
+    };
+    let w = warned(json!([{"op":"update","id":id,"expected_version":t.v(&id),
+        "set":{"claims":[{"text":"new","mark":"tested"}]}}]));
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert!(
+        w[0].contains("2 of 2") && w[0].contains("add_claim"),
+        "{w:?}"
+    );
+    // keeping every claim and adding one does not warn
+    let w = warned(json!([{"op":"update","id":id,"expected_version":t.v(&id),
+        "set":{"claims":[{"text":"one","mark":"tested"},{"text":"two","mark":"source-says"},
+                         {"text":"three","mark":"tested"}]}}]));
+    assert!(w.is_empty(), "{w:?}");
+    // add_claim keeps both and adds a third
+    t.run(json!([{"op":"add_claim","id":id,"claim":{"text":"three","mark":"tested"}}]));
+    let it = t.item(&id);
+    let texts: Vec<&str> = it.fields["claims"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(texts, ["one", "two", "three"]);
+    // a stale expected_version is a conflict; a bad claim is refused
+    let r = t.refused(json!([{"op":"add_claim","id":id,"expected_version":"v:1",
+        "claim":{"text":"four","mark":"tested"}}]));
+    assert!(first_problem(&r).contains("conflict"), "{r:?}");
+    t.refused(json!([{"op":"add_claim","id":id,"claim":{"text":"x","mark":"rumour"}}]));
+    t.refused(json!([{"op":"add_claim","id":id}]));
 }
