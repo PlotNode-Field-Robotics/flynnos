@@ -438,6 +438,39 @@ fn an_idea_cannot_be_a_parent_and_promotes_in_place() {
 
 // ------------------------------------------------------------------ lanes
 
+/// FT-975: `waiting_on` that names the owner with a note, or as `flynn`,
+/// still puts the ticket in needs_flynn and the brief's list.
+#[test]
+fn owner_with_a_note_needs_flynn() {
+    let t = boot();
+    let a = agent();
+    let lane = |id: &str| t.computed(id)["lane"].clone();
+    let note = t.create(
+        &a,
+        "task",
+        json!({"subject":"three picks","status":"waiting","waiting_on":"owner: three yes/no picks"}),
+    );
+    let name = t.create(
+        &a,
+        "idea",
+        json!({"subject":"his call","waiting_on":"Flynn"}),
+    );
+    let other = t.create(
+        &a,
+        "task",
+        json!({"subject":"bot","status":"waiting","waiting_on":"flynnos-bot"}),
+    );
+    assert_eq!(lane(&note), json!("needs_flynn"));
+    assert_eq!(lane(&name), json!("needs_flynn"));
+    assert_eq!(lane(&other), json!("blocked_waiting"));
+    let schema = t.tron.reader().schema().clone();
+    let b = t
+        .tron
+        .reader()
+        .read(|v, now| schema.brief(v, now, 10, None));
+    assert_eq!(b["needs_flynn_total"], json!(2));
+}
+
 #[test]
 fn lanes_follow_section_11() {
     let t = boot();
@@ -578,6 +611,50 @@ fn ready_overdue_due_soon_and_urgency() {
     );
     assert_eq!(t.computed(&past)["overdue"], json!(false));
     assert_eq!(u(&past), 0.0);
+}
+
+/// FT-888: priority dominates the urgency order. An urgent active epic
+/// outranks a normal backlog epic that blocks another ticket, and a high
+/// active ticket outranks a low one that blocks.
+#[test]
+fn priority_dominates_urgency() {
+    let t = boot();
+    let a = agent();
+    let u = |id: &str| t.computed(id)["urgency"].as_f64().unwrap();
+    let urgent = t.create(
+        &a,
+        "epic",
+        json!({"subject":"urgent active","priority":"urgent","status":"active"}),
+    );
+    let normal = t.create(
+        &a,
+        "epic",
+        json!({"subject":"normal backlog","priority":"normal"}),
+    );
+    let high = t.create(
+        &a,
+        "task",
+        json!({"subject":"high doing","priority":"high","status":"doing"}),
+    );
+    let low = t.create(
+        &a,
+        "task",
+        json!({"subject":"low backlog","priority":"low"}),
+    );
+    let other = t.create(&a, "task", json!({"subject":"blocked one"}));
+    let other2 = t.create(&a, "task", json!({"subject":"blocked two"}));
+    t.run(
+        &a,
+        json!([
+            {"op":"link","from":normal,"type":"blocks","to":other},
+            {"op":"link","from":low,"type":"blocks","to":other2}
+        ]),
+    );
+    assert!(u(&urgent) > u(&normal), "{} {}", u(&urgent), u(&normal));
+    assert!(u(&high) > u(&low), "{} {}", u(&high), u(&low));
+    // a high backlog ticket still outranks a normal one that blocks
+    let high_backlog = t.create(&a, "bug", json!({"subject":"high bug","priority":"high"}));
+    assert!(u(&high_backlog) > u(&normal));
 }
 
 // ---------------------------------------------------------------- capture

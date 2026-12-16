@@ -1,0 +1,751 @@
+//! `recall` (FT-854, build step 1 of the recall brief): one call that finds
+//! where an answer lives, in a Codex page, a ticket, a comment, a decision,
+//! a rule or a status update, and says how sure and how current it is.
+//!
+//! **Staying current:** the index is built lazily. A call compares the ledger
+//! position it reads at with the one the cached index was built at, and
+//! rebuilds (inside the same read, so index and view agree) when the ledger
+//! has moved. Every answer is therefore built from the ledger head it read;
+//! `coverage` says so. One cache is shared by every client of a service.
+
+pub mod index;
+pub mod text;
+
+use crate::core::Core;
+use crate::result::{error, read_ok};
+use crate::validate::ArgError;
+use index::{Class, Index, Passage, Target};
+use rmcp::model::CallToolResult;
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+
+/// The shared, lazily rebuilt index.
+pub type Cache = Arc<Mutex<Option<Arc<Index>>>>;
+
+pub const DEFAULT_LIMIT: usize = 8;
+pub const DEFAULT_BUDGET: usize = 1200;
+/// Characters per token for the budget of an answer (JSON with prose).
+const CHARS_PER_TOKEN: usize = 3;
+/// The most related ids shown on one hit.
+const RELATED_MAX: usize = 5;
+/// Intents that are part of the design but not built yet.
+const LATER_INTENTS: [&str; 4] = ["decision", "timeline", "precedent", "current"];
+/// Words that ask for a way of doing something.
+const PROCEDURE_CUES: [&str; 12] = [
+    "how to",
+    "how do",
+    "how did",
+    "steps",
+    "procedure",
+    "method",
+    "like we did",
+    "like before",
+    "like last time",
+    "set up",
+    "setup",
+    "do it again",
+];
+
+fn aerr(p: &str, m: impl Into<String>) -> ArgError {
+    ArgError {
+        argument: p.into(),
+        code: "invalid_argument",
+        message: m.into(),
+    }
+}
+
+/// Which kinds of record to search: a class, or one item kind.
+#[derive(Default)]
+struct Kinds {
+    classes: BTreeSet<Class>,
+    kinds: BTreeSet<String>,
+}
+
+impl Kinds {
+    fn parse(v: Option<&Value>) -> Result<Kinds, ArgError> {
+        let mut k = Kinds::default();
+        let list = v.and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+        for (i, x) in list.iter().enumerate() {
+            let s = x.as_str().unwrap_or("");
+            match s {
+                "codex" | "article" => {
+                    k.classes.insert(Class::Codex);
+                }
+                "decision" | "legacy_decision" => {
+                    k.classes.insert(Class::Decision);
+                }
+                "rule" | "instruction" => {
+                    k.classes.insert(Class::Rule);
+                }
+                "ticket" => {
+                    k.classes.insert(Class::Ticket);
+                }
+                "comment" => {
+                    k.classes.insert(Class::Comment);
+                }
+                "status_update" => {
+                    k.classes.insert(Class::Status);
+                }
+                t if flynnos_tickets::kinds::is_ticket(t) => {
+                    k.kinds.insert(t.to_owned());
+                }
+                _ => {
+                    return Err(aerr(
+                        &format!("/kinds/{i}"),
+                        format!(
+                            "{s:?} is not a kind recall searches: codex, decision, rule, ticket (or one ticket kind such as task), comment, status_update"
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(k)
+    }
+
+    fn all(&self) -> bool {
+        self.classes.is_empty() && self.kinds.is_empty()
+    }
+
+    fn takes(&self, p: &Passage) -> bool {
+        self.all()
+            || self.classes.contains(&p.class)
+            || (p.class == Class::Ticket && self.kinds.contains(&p.kind))
+    }
+
+    fn searched(&self) -> Vec<String> {
+        if self.all() {
+            return Class::ALL.iter().map(|c| c.name().to_owned()).collect();
+        }
+        self.classes
+            .iter()
+            .map(|c| c.name().to_owned())
+            .chain(self.kinds.iter().cloned())
+            .collect()
+    }
+}
+
+/// A date bound: `2026-12-14`, or the date part of a longer time.
+fn date_arg(args: &Value, name: &str) -> Result<Option<String>, ArgError> {
+    let Some(s) = args.get(name).and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let d = s.get(..10).unwrap_or("");
+    let ok = d.len() == 10
+        && d.bytes().enumerate().all(|(i, b)| {
+            if i == 4 || i == 7 {
+                b == b'-'
+            } else {
+                b.is_ascii_digit()
+            }
+        });
+    if ok {
+        Ok(Some(d.to_owned()))
+    } else {
+        Err(aerr(
+            &format!("/{name}"),
+            format!("{s:?} is not a date; send one like \"2026-12-14\""),
+        ))
+    }
+}
+
+/// One resolved (or guessed) name of the question.
+struct Resolved {
+    name: String,
+    id: Option<String>,
+    kind: &'static str,
+    method: &'static str,
+    candidates: Vec<String>,
+    retired: bool,
+}
+
+impl Resolved {
+    fn to_json(&self) -> Value {
+        let mut o = Map::new();
+        o.insert("name".into(), json!(self.name));
+        if let Some(id) = &self.id {
+            o.insert("id".into(), json!(id));
+        }
+        o.insert("kind".into(), json!(self.kind));
+        o.insert("method".into(), json!(self.method));
+        if self.candidates.len() > 1 {
+            o.insert("ambiguous".into(), json!(true));
+        }
+        if !self.candidates.is_empty() {
+            o.insert("candidates".into(), json!(self.candidates));
+        }
+        if self.method == "guess" {
+            o.insert("used".into(), json!(false));
+            o.insert(
+                "note".into(),
+                json!("written in another case than the name; write it as the name or the id to use it"),
+            );
+        }
+        if self.retired {
+            o.insert("retired".into(), json!(true));
+        }
+        Value::Object(o)
+    }
+}
+
+/// The question, worked out: terms for BM25, targets for the entity bonus.
+struct Asked {
+    terms: Vec<String>,
+    /// for each term, the word as it was written
+    words: Vec<String>,
+    targets: Vec<Target>,
+    resolved: Vec<Resolved>,
+}
+
+fn ask(
+    ix: &Index,
+    query: &str,
+    named: &[String],
+    view_has: &dyn Fn(u64) -> Option<&'static str>,
+) -> Asked {
+    let mut resolved = Vec::new();
+    let mut targets: Vec<Target> = Vec::new();
+    let words = text::raw_words(query);
+    let mut taken: BTreeSet<usize> = BTreeSet::new();
+    // item ids written in the question (`DV-4`): two raw words, `DV` and `4`
+    for i in 0..words.len().saturating_sub(1) {
+        let (a, w) = words[i];
+        let (b, n) = words[i + 1];
+        if a + w.len() + 1 != b || query.as_bytes().get(a + w.len()) != Some(&b'-') {
+            continue;
+        }
+        let Some(id) = index::parse_ref(&format!("{w}-{n}")) else {
+            continue;
+        };
+        let Some(kind) = view_has(id) else { continue };
+        taken.extend([i, i + 1]);
+        let ent = ix.entities.iter().position(|e| e.item == Some(id));
+        let mut ids: BTreeSet<u64> = BTreeSet::from([id]);
+        if let Some(e) = ent {
+            ids.extend(ix.entities[e].also.iter().copied());
+        }
+        targets.push(Target {
+            key: flynnos_items::ids::display(id),
+            entity: ent,
+            ids,
+            tag: None,
+            weight: 1.0,
+        });
+        resolved.push(Resolved {
+            name: format!("{w}-{n}"),
+            id: Some(flynnos_items::ids::display(id)),
+            kind,
+            method: "id",
+            candidates: Vec::new(),
+            retired: ent.is_some_and(|e| ix.entities[e].retired),
+        });
+    }
+    // names and aliases, longest first; the same words naming several
+    // entities are shown as ambiguous and each counts less (never merged)
+    let found = ix.names_in(query);
+    let mut by_span: BTreeMap<(usize, usize), Vec<(usize, usize)>> = BTreeMap::new();
+    for (e, n, a, b) in found {
+        if (a..b).any(|i| taken.contains(&i)) {
+            continue;
+        }
+        by_span.entry((a, b)).or_default().push((e, n));
+    }
+    // other entities with the very same name at that span
+    for list in by_span.values_mut() {
+        let (e0, n0) = list[0];
+        let text0 = ix.entities[e0].names[n0].text.to_lowercase();
+        for (e, ent) in ix.entities.iter().enumerate() {
+            if e == e0 {
+                continue;
+            }
+            for (n, name) in ent.names.iter().enumerate() {
+                let same = name.text.to_lowercase() == text0;
+                let fits = name.exact_case == ix.entities[e0].names[n0].exact_case;
+                if same && fits && !list.contains(&(e, n)) {
+                    list.push((e, n));
+                }
+            }
+        }
+    }
+    for ((a, b), list) in by_span {
+        let shown = query[words[a].0..words[b - 1].0 + words[b - 1].1.len()].to_owned();
+        let w = 1.0 / list.len() as f64;
+        let mut candidates = Vec::new();
+        for &(e, _) in &list {
+            let ent = &ix.entities[e];
+            let mut ids: BTreeSet<u64> = ent.item.into_iter().collect();
+            ids.extend(ent.also.iter().copied());
+            targets.push(Target {
+                key: ent.key.clone(),
+                entity: Some(e),
+                ids,
+                tag: ent.tag.clone(),
+                weight: w,
+            });
+            candidates.push(ent.key.clone());
+        }
+        let (e0, n0) = list[0];
+        let ent = &ix.entities[e0];
+        // a tag only adds its articles; its word still counts as a word
+        if ent.tag.is_none() {
+            taken.extend(a..b);
+        }
+        resolved.push(Resolved {
+            name: shown,
+            id: (list.len() == 1).then(|| ent.key.clone()),
+            kind: ent.kind,
+            method: ent.names[n0].how,
+            candidates: if list.len() > 1 {
+                candidates
+            } else {
+                Vec::new()
+            },
+            retired: ent.retired,
+        });
+    }
+    for (w, e) in ix.guesses_in(query, &taken) {
+        if resolved.iter().any(|r| r.name == w) {
+            continue;
+        }
+        resolved.push(Resolved {
+            name: w,
+            id: None,
+            kind: ix.entities[e].kind,
+            method: "guess",
+            candidates: vec![ix.entities[e].key.clone()],
+            retired: false,
+        });
+    }
+    // names given in `entities` count like names in the question
+    for name in named {
+        let sub = ask(ix, name, &[], view_has);
+        if sub.targets.is_empty() {
+            resolved.push(Resolved {
+                name: name.clone(),
+                id: None,
+                kind: "unknown",
+                method: "none",
+                candidates: Vec::new(),
+                retired: false,
+            });
+        }
+        targets.extend(sub.targets);
+        resolved.extend(sub.resolved.into_iter().filter(|r| r.method != "guess"));
+    }
+    let mut terms = Vec::new();
+    let mut shown_words = Vec::new();
+    for (i, (_, w)) in words.iter().enumerate() {
+        if taken.contains(&i) {
+            continue;
+        }
+        if let Some(t) = text::term(w)
+            && !terms.contains(&t)
+        {
+            terms.push(t);
+            shown_words.push((*w).to_owned());
+        }
+    }
+    Asked {
+        terms,
+        words: shown_words,
+        targets,
+        resolved,
+    }
+}
+
+/// One ranked passage.
+struct Scored {
+    p: usize,
+    score: f64,
+    matched: Vec<usize>,
+    /// (target key, relation)
+    rel: Vec<(String, &'static str)>,
+}
+
+/// The bonus a relation earns, as a share of the target's idf.
+fn rel_share(r: &str, include_related: bool) -> f64 {
+    match (r, include_related) {
+        ("is", _) => 1.6,
+        ("mentions", _) => 1.0,
+        ("links", true) => 1.3,
+        ("item_mentions", true) => 0.5,
+        _ => 0.0,
+    }
+}
+
+struct Ranked {
+    hits: Vec<Scored>,
+    status_updates_matched: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rank(
+    ix: &Index,
+    asked: &Asked,
+    kinds: &Kinds,
+    procedure: bool,
+    include_related: bool,
+    since: Option<&str>,
+    until: Option<&str>,
+    date_of: &dyn Fn(i64) -> String,
+) -> Ranked {
+    // each target's idf: how rare a relation to it is
+    let target_idf: Vec<f64> = asked
+        .targets
+        .iter()
+        .map(|t| {
+            let n = ix
+                .passages
+                .iter()
+                .filter(|p| ix.relation(p, t).is_some())
+                .count();
+            ix.idf_of_count(n)
+        })
+        .collect();
+    let mut best: BTreeMap<u64, Scored> = BTreeMap::new();
+    let mut status: BTreeSet<u64> = BTreeSet::new();
+    for (i, p) in ix.passages.iter().enumerate() {
+        if !kinds.takes(p) {
+            continue;
+        }
+        if since.is_some() || until.is_some() {
+            let d = date_of(p.recorded_ms);
+            if since.is_some_and(|s| d.as_str() < s) || until.is_some_and(|u| d.as_str() > u) {
+                continue;
+            }
+        }
+        let (bm, matched) = ix.bm25(p, &asked.terms);
+        let mut ent = 0.0;
+        let mut rel = Vec::new();
+        for (t, idf) in asked.targets.iter().zip(&target_idf) {
+            if let Some(r) = ix.relation(p, t) {
+                let share = rel_share(r, include_related);
+                if share > 0.0 {
+                    ent += idf * share * t.weight;
+                    rel.push((t.key.clone(), r));
+                }
+            }
+        }
+        if bm <= 0.0 && ent <= 0.0 {
+            continue;
+        }
+        // with words to match, a passage tied only by an entity counts less
+        // than one that also has the words
+        if !asked.terms.is_empty() && matched.is_empty() {
+            ent *= 0.5;
+        }
+        let score =
+            (bm + ent) * p.class.weight(procedure) * if p.state == "closed" { 0.85 } else { 1.0 };
+        if p.class == Class::Status {
+            status.insert(p.item);
+        }
+        let s = Scored {
+            p: i,
+            score,
+            matched,
+            rel,
+        };
+        match best.get(&p.item) {
+            Some(b) if b.score >= s.score => {}
+            _ => {
+                best.insert(p.item, s);
+            }
+        }
+    }
+    let mut hits: Vec<Scored> = best.into_values().collect();
+    let newer = |a: &Scored, b: &Scored| {
+        ix.passages[b.p]
+            .recorded_ms
+            .cmp(&ix.passages[a.p].recorded_ms)
+    };
+    hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| newer(a, b)));
+    if procedure {
+        // authority order among the hits that are clearly relevant
+        let top = hits.first().map_or(0.0, |h| h.score);
+        let (mut strong, weak): (Vec<Scored>, Vec<Scored>) =
+            hits.into_iter().partition(|h| h.score >= 0.4 * top);
+        strong.sort_by(|a, b| {
+            ix.passages[a.p]
+                .class
+                .tier()
+                .cmp(&ix.passages[b.p].class.tier())
+                .then(b.score.total_cmp(&a.score))
+        });
+        strong.extend(weak);
+        hits = strong;
+    }
+    Ranked {
+        hits,
+        status_updates_matched: status.len(),
+    }
+}
+
+fn class_label(c: Class) -> &'static str {
+    match c {
+        Class::Codex => "Codex page",
+        Class::Decision => "decision",
+        Class::Rule => "rule",
+        Class::Ticket => "ticket",
+        Class::Comment => "comment",
+        Class::Status => "status update",
+    }
+}
+
+fn reason(ix: &Index, s: &Scored, asked: &Asked) -> String {
+    let p = &ix.passages[s.p];
+    let mut parts = vec![class_label(p.class).to_owned()];
+    for (key, r) in &s.rel {
+        let verb = match *r {
+            "is" => "is",
+            "links" => "linked to",
+            "mentions" => "names",
+            _ => "its item names",
+        };
+        parts.push(format!("{verb} {key}"));
+    }
+    if !s.matched.is_empty() {
+        let w: Vec<&str> = s.matched.iter().map(|i| asked.words[*i].as_str()).collect();
+        let place = p
+            .heading
+            .as_deref()
+            .map(|h| format!(" in \"{h}\""))
+            .unwrap_or_default();
+        parts.push(format!("matches {}{place}", w.join(", ")));
+    }
+    parts.join("; ")
+}
+
+/// Where the excerpt starts: the first matched word, else the first name.
+fn first_match(ix: &Index, p: &Passage, asked: &Asked) -> usize {
+    let mut at = usize::MAX;
+    for (off, w) in text::raw_words(&p.text) {
+        if let Some(t) = text::term(w)
+            && asked.terms.contains(&t)
+        {
+            at = off;
+            break;
+        }
+    }
+    if at == usize::MAX
+        && let Some(&(_, _, a, _)) = ix.names_in(&p.text).first()
+    {
+        at = text::raw_words(&p.text)[a].0;
+    }
+    if at == usize::MAX { 0 } else { at }
+}
+
+impl<S: disc::Store> Core<S>
+where
+    S::Error: std::fmt::Debug,
+{
+    /// The `recall` tool.
+    pub(crate) fn recall(&self, args: &Value) -> CallToolResult {
+        let query = args["query"].as_str().unwrap_or("").trim().to_owned();
+        if query.is_empty() {
+            return error(
+                "invalid_argument",
+                "query is empty",
+                json!({}),
+                &[aerr(
+                    "/query",
+                    "say what to look for, like \"TABLE SD card\"",
+                )],
+            );
+        }
+        let kinds = match Kinds::parse(args.get("kinds")) {
+            Ok(k) => k,
+            Err(e) => return error("invalid_argument", e.message.clone(), json!({}), &[e]),
+        };
+        let (since, until) = match (date_arg(args, "since"), date_arg(args, "until")) {
+            (Ok(a), Ok(b)) => (a, b),
+            (Err(e), _) | (_, Err(e)) => {
+                return error("invalid_argument", e.message.clone(), json!({}), &[e]);
+            }
+        };
+        let offset = match args.get("cursor").and_then(Value::as_str) {
+            None => 0,
+            Some(c) => match c.strip_prefix("rc:").and_then(|n| n.parse::<usize>().ok()) {
+                Some(n) => n,
+                None => {
+                    return error(
+                        "invalid_argument",
+                        format!("{c:?} is not a recall cursor"),
+                        json!({}),
+                        &[aerr(
+                            "/cursor",
+                            "send next_cursor from an earlier answer, like \"rc:8\"",
+                        )],
+                    );
+                }
+            },
+        };
+        let asked_intent = args["intent"].as_str().unwrap_or("auto");
+        let lower = query.to_lowercase();
+        let (intent, note) = match asked_intent {
+            "procedure" => ("procedure", None),
+            "general" => ("general", None),
+            "auto" => {
+                if PROCEDURE_CUES.iter().any(|c| lower.contains(c)) {
+                    ("procedure", None)
+                } else {
+                    ("general", None)
+                }
+            }
+            other if LATER_INTENTS.contains(&other) => (
+                "general",
+                Some(format!(
+                    "intent {other} is not built yet; ranked as general (auto, general and procedure work now)"
+                )),
+            ),
+            _ => ("general", None),
+        };
+        let procedure = intent == "procedure";
+        let include_related = args["include_related"].as_bool().unwrap_or(true);
+        let limit = args["limit"].as_u64().map_or(DEFAULT_LIMIT, |n| n as usize);
+        let budget = args["budget_tokens"]
+            .as_u64()
+            .map_or(DEFAULT_BUDGET, |n| n as usize);
+        let named: Vec<String> = args["entities"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        let zone = self.cfg.time_zone.clone();
+        self.store.read(|v, _| {
+            let seq = v.last_seq;
+            let ix = self.recall_index(v);
+            let has = |id: u64| -> Option<&'static str> {
+                v.items
+                    .get(&id)
+                    .filter(|i| !i.voided)
+                    .map(|i| match i.kind.as_str() {
+                        "device" => "device",
+                        "asset" => "asset",
+                        "article" => "article",
+                        _ => "item",
+                    })
+            };
+            let asked = ask(&ix, &query, &named, &has);
+            let date_of = |ms: i64| zone.date(ms);
+            let ranked = rank(
+                &ix,
+                &asked,
+                &kinds,
+                procedure,
+                include_related,
+                since.as_deref(),
+                until.as_deref(),
+                &date_of,
+            );
+            let total = ranked.hits.len();
+            let page: Vec<&Scored> = ranked.hits.iter().skip(offset).take(limit).collect();
+            let mut hits = Vec::new();
+            let mut more = Vec::new();
+            let mut used = 0usize;
+            for s in &page {
+                let p = &ix.passages[s.p];
+                let info = ix.items.get(&p.item);
+                let mut h = Map::new();
+                h.insert("ref".into(), json!(flynnos_items::ids::display(p.item)));
+                h.insert("kind".into(), json!(p.kind));
+                h.insert("title".into(), json!(info.map_or("", |i| i.title.as_str())));
+                h.insert("anchor".into(), json!(p.anchor));
+                h.insert(
+                    "excerpt".into(),
+                    json!(text::excerpt(&p.text, first_match(&ix, p, &asked))),
+                );
+                h.insert("recorded".into(), json!(zone.date(p.recorded_ms)));
+                h.insert("state".into(), json!(p.state));
+                h.insert("reason".into(), json!(reason(&ix, s, &asked)));
+                if include_related {
+                    let rel: Vec<String> = info
+                        .into_iter()
+                        .flat_map(|i| i.linked.iter())
+                        .take(RELATED_MAX)
+                        .map(|i| flynnos_items::ids::display(*i))
+                        .collect();
+                    if !rel.is_empty() {
+                        h.insert("related".into(), json!(rel));
+                    }
+                }
+                h.insert("outside_data".into(), json!(p.outside));
+                let h = Value::Object(h);
+                let cost = h.to_string().chars().count().div_ceil(CHARS_PER_TOKEN);
+                // the first hit always comes whole; later ones while they fit
+                if hits.is_empty() || used + cost <= budget {
+                    used += cost;
+                    hits.push(h);
+                } else {
+                    more.push(
+                        json!({"ref": flynnos_items::ids::display(p.item), "anchor": p.anchor}),
+                    );
+                }
+            }
+            let end = offset + page.len();
+            let truncated = end < total || !more.is_empty();
+            let mut coverage = Map::new();
+            coverage.insert("kinds".into(), json!(kinds.searched()));
+            coverage.insert("passages".into(), json!(ix.passages.len()));
+            coverage.insert("matched".into(), json!(total));
+            coverage.insert(
+                "status_updates_matched".into(),
+                json!(ranked.status_updates_matched),
+            );
+            coverage.insert("index_seq".into(), json!(ix.seq));
+            coverage.insert("ledger_head".into(), json!(seq));
+            coverage.insert("index_current".into(), json!(ix.seq == seq));
+            coverage.insert("truncated".into(), json!(truncated));
+            if end < total {
+                coverage.insert("next_cursor".into(), json!(format!("rc:{end}")));
+            }
+            let mut out = Map::new();
+            out.insert("query".into(), json!(query));
+            out.insert("intent".into(), json!(intent));
+            if let Some(n) = note {
+                out.insert("note".into(), json!(n));
+            }
+            out.insert(
+                "resolved".into(),
+                Value::Array(asked.resolved.iter().map(Resolved::to_json).collect()),
+            );
+            out.insert("hits".into(), Value::Array(hits));
+            if !more.is_empty() {
+                out.insert("more".into(), Value::Array(more));
+            }
+            out.insert("coverage".into(), Value::Object(coverage));
+            if let Some(s) = page.first() {
+                let id = flynnos_items::ids::display(ix.passages[s.p].item);
+                out.insert(
+                    "next".into(),
+                    json!({"tool": "get", "arguments": {"ids": [id], "view": "full"}}),
+                );
+            }
+            read_ok(Value::Object(out))
+        })
+    }
+
+    /// The index as of the view `v`: the cached one when the ledger has not
+    /// moved since it was built, else a fresh build (kept for the next call).
+    fn recall_index(&self, v: &flynnos_items::model::View) -> Arc<Index> {
+        let mut cache = self
+            .recall
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(ix) = cache.as_ref().filter(|ix| ix.seq == v.last_seq) {
+            return Arc::clone(ix);
+        }
+        let outside = |m: &flynnos_items::model::Meta| {
+            let role = v
+                .journal
+                .get(&m.rc)
+                .and_then(|j| j.blob.get("role"))
+                .and_then(Value::as_str);
+            self.brief_cfg.prov_of(role, &m.agent) == "outside"
+        };
+        let ix = Arc::new(Index::build(v, v.last_seq, &outside));
+        *cache = Some(Arc::clone(&ix));
+        ix
+    }
+}

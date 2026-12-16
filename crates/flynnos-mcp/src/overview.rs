@@ -59,9 +59,15 @@ pub fn blocked(schema: &dyn Schema, v: &View) -> Vec<(u64, Vec<u64>)> {
         .collect()
 }
 
+/// Lanes of work someone could not just start (FT-981): it is under way
+/// (`in_progress`), waits on something (`blocked_waiting`) or on Flynn
+/// (`needs_flynn`, listed on its own).
+const NOT_NEXT_LANES: &[&str] = &["in_progress", "blocked_waiting", "needs_flynn"];
+
 /// The suggested next work: open, unblocked, unclaimed, with no open
-/// children, most urgent first when the schema ranks by urgency (then the
-/// urgency is `Some`), else in id order with `None`.
+/// children, not already under way or waiting (FT-981), most urgent first
+/// when the schema ranks by urgency (then the urgency is `Some`), else in
+/// id order with `None`.
 pub fn next_ready(schema: &dyn Schema, v: &View, now: i64) -> Vec<(u64, Option<f64>)> {
     let by_urgency = schema.computed_fields().iter().any(|f| f == "urgency");
     let mut cands: Vec<(f64, &ItemState)> = v
@@ -75,14 +81,17 @@ pub fn next_ready(schema: &dyn Schema, v: &View, now: i64) -> Vec<(u64, Option<f
                 .is_some_and(|c| c.iter().any(|k| v.is_open(*k)))
         })
         .filter_map(|it| {
+            let c = schema.computed(v, it, now);
+            if c.get("lane")
+                .and_then(Value::as_str)
+                .is_some_and(|l| NOT_NEXT_LANES.contains(&l))
+            {
+                return None;
+            }
             if !by_urgency {
                 Some((0.0, it))
             } else if schema.computes(&it.kind, "urgency") {
-                schema
-                    .computed(v, it, now)
-                    .get("urgency")
-                    .and_then(Value::as_f64)
-                    .map(|u| (u, it))
+                c.get("urgency").and_then(Value::as_f64).map(|u| (u, it))
             } else {
                 None
             }

@@ -428,7 +428,7 @@ function newWork(): Record<string, unknown> {
   };
 }
 
-/** What GET /devices answers: one up, one off, one not looked at yet, one waiting for Flynn's yes (synthetic). */
+/** What GET /devices answers: one up (with a Codex page), one off, one looked at long ago, one not looked at yet, a screen, and one waiting for Flynn's yes (synthetic). */
 export function newDevices(): Record<string, unknown> {
   const now = Date.now();
   const base = { v: 'v:2', host_key_fingerprints: ['SHA256:SyntheticBenchPrintAAAAAAAAAAAAAAAAAAAAAAAAA'], port: 22, tags: [], addresses: [] as string[], jobs: [] as unknown[], up: null, checked_ms: null, last_used_ms: null, reach: 'ssh', screen_pin: '', ha_entity: '' };
@@ -449,6 +449,7 @@ export function newDevices(): Record<string, unknown> {
         up: true,
         checked_ms: now - 60_000,
         last_used_ms: now - 3_600_000,
+        codex: [{ id: 'CDX-1', title: 'Bench: device page' }],
         jobs: [
           { job: 'J-2', by: 'desk-a', at_ms: now - 3_600_000, why: 'Check the disk', state: 'done', ok: true, summary: 'finished', command: 'df -h' },
           { job: 'J-1', by: 'desk-b', at_ms: now - 86_400_000, why: 'Look at the log', state: 'done', ok: false, summary: 'ended with code 2', command: 'cat /var/log/missing\ncurl -H "Authorization: [masked]" x' },
@@ -470,6 +471,7 @@ export function newDevices(): Record<string, unknown> {
       },
       { ...base, id: 'DV-5', state: 'ready', name: 'old-look', job: 'Looked at long ago', system: 'Synthetic Linux', login: 'claude', addresses: ['192.0.2.50'], notes: '', checked_ms: now - 3_600_000 },
       { ...base, id: 'DV-3', state: 'ready', name: 'shed-pi', job: 'Shed sensors', system: 'Synthetic Linux', login: 'claude', addresses: ['192.0.2.40'], notes: '' },
+      { ...base, id: 'DV-6', state: 'ready', name: 'hall-tv', job: 'TV screen', system: 'Synthetic TV app', login: 'claude', addresses: ['192.0.2.60'], notes: '', host_key_fingerprints: [], reach: 'screen', screen_pin: 'cd'.repeat(32), ha_entity: 'media_player.synthetic_hall' },
       {
         id: 'DV-4',
         state: 'waiting',

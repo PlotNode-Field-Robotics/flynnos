@@ -326,6 +326,14 @@ collector_cfg!(
     KmsgCfg (on: true) {
         /// The kernel log device.
         path: String = "/dev/kmsg".into(),
+        /// Roll firewall block lines (`[UFW BLOCK] IN=... SRC=...`, any
+        /// netfilter prefix with BLOCK, DROP or REJECT) into one summary
+        /// event per `firewall_window_s`, with counts per interface,
+        /// protocol and port and no addresses. Every other kernel line is
+        /// kept as it is. Set `false` to keep each block line.
+        rollup_firewall: bool = true,
+        /// The roll-up window, seconds.
+        firewall_window_s: u64 = 300,
     }
 );
 collector_cfg!(

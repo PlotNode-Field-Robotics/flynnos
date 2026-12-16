@@ -313,7 +313,8 @@ pub fn row_in(
         // only an open ticket in the needs_flynn lane: a closed one that still
         // says waiting_on = owner does not need him
         row.needs_you = row.lane.as_deref() == Some("needs_flynn")
-            && plain_str(spec, it, "waiting_on").is_some_and(|w| w.trim() == "owner");
+            && plain_str(spec, it, "waiting_on")
+                .is_some_and(flynnos_tickets::computed::names_owner);
     }
     let (named, other) = blockers_of(v, spec, n, it);
     row.blocked_by = named.into_iter().map(flynnos_items::ids::display).collect();

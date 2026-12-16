@@ -43,6 +43,8 @@ pub struct JobOf {
     pub why: String,
     pub started_ms: i64,
     pub by: String,
+    /// The session that started it (FT-899).
+    pub session: String,
     /// How it stood at the last record: `running`, `done`, ...
     pub state: String,
     /// Whether it worked, once it ended; `None` while it runs.
@@ -318,6 +320,7 @@ pub fn job_in(v: &View, no: u64) -> Option<JobOf> {
         why: d.rec.why.clone(),
         started_ms: d.meta.t,
         by: d.meta.agent.clone(),
+        session: d.meta.session.clone(),
         state,
         ok,
         summary,

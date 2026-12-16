@@ -84,6 +84,12 @@ max_events_per_min = 1200
 [collectors.kmsg]
 enabled = true
 max_events_per_min = 600
+# Firewall block lines ("[UFW BLOCK] IN=... SRC=...") are normal LAN drops;
+# one summary event per window replaces them, with counts per interface,
+# protocol and port and no addresses. Other kernel lines are never touched.
+# rollup_firewall = false keeps every block line.
+rollup_firewall = true
+firewall_window_s = 300
 
 [collectors.udev]
 enabled = true

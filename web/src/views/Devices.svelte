@@ -1,5 +1,6 @@
 <script lang="ts">
-  // Devices: Flynn's own machines, read only. The list comes at once from
+  // Devices: Flynn's own machines, read only, as large tiles in groups
+  // (FT-869): waiting for his yes, machines, screens. The list comes at once from
   // /api/v1/devices; up or off is only what the service's own look found (it
   // never asks a device when this page loads). A device not looked at yet says
   // "Checking" and the page asks again a few times to fill it in; after that it
@@ -7,12 +8,14 @@
   // in its case) and is drawn calmly. A device that waits for Flynn's yes stands
   // out and says what to do. Text is only text; notes use the safe markdown.
   import { onMount } from 'svelte';
+  import DeviceIcon from '../lib/DeviceIcon.svelte';
+  import Icon from '../lib/Icon.svelte';
   import Markdown from '../lib/Markdown.svelte';
   import { ApiFailure, Unconfirmed } from '../lib/api';
   import { PlanDiffers, sayError } from '../lib/auth';
-  import { approveDevice, getDevices, type Device, type DeviceJob, type DevicesResponse, type ReadyDevice, type WaitingDevice } from '../lib/devices';
+  import { approveDevice, deviceKind, getDevices, type Device, type DeviceJob, type DevicesResponse, type ReadyDevice, type WaitingDevice } from '../lib/devices';
   import { ago } from '../lib/greeting';
-  import { navigateHref, route } from '../lib/router.svelte';
+  import { itemHref, navigateHref, openItem, route } from '../lib/router.svelte';
   import { status } from '../lib/status.svelte';
 
   let data = $state<DevicesResponse | null>(null);
@@ -80,6 +83,16 @@
   const open = $derived(data?.devices.find((d) => d.id === openId) ?? null);
   const href = (id: string) => `/devices?d=${encodeURIComponent(id)}`;
   const age = (ms: number) => ago((now - ms) / 1000);
+  /** The same, short enough for a tile's facts row: "3 min ago", "2 h ago", "4 days ago". */
+  function short(ms: number): string {
+    const s = Math.max(0, Math.round((now - ms) / 1000));
+    if (s < 45) return 'just now';
+    const m = Math.round(s / 60);
+    if (m < 60) return `${m} min ago`;
+    const h = Math.round(m / 60);
+    if (h < 48) return `${h} h ago`;
+    return `${Math.round(h / 24)} days ago`;
+  }
 
   function pick(e: MouseEvent, id: string) {
     if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
@@ -166,6 +179,48 @@
     }
   }
 
+  // the groups and the filter
+  type Show = 'all' | 'up' | 'off' | 'screens';
+  let show = $state<Show>('all');
+  const ready = $derived((data?.devices ?? []).filter((d): d is ReadyDevice => d.state === 'ready'));
+  const waiting = $derived((data?.devices ?? []).filter((d): d is WaitingDevice => d.state === 'waiting'));
+  const machines = $derived(ready.filter((d) => d.reach !== 'screen'));
+  const screens = $derived(ready.filter((d) => d.reach === 'screen'));
+  const upCount = $derived(machines.filter((d) => how(d).key === 'up').length);
+  const offCount = $derived(machines.filter((d) => how(d).key === 'off').length);
+  const notKnown = $derived(machines.length - upCount - offCount);
+  const shownMachines = $derived(show === 'all' ? machines : show === 'up' || show === 'off' ? machines.filter((d) => how(d).key === show) : []);
+  const filters = $derived<{ key: Show; word: string; n: number }[]>([
+    { key: 'all', word: 'All', n: data?.devices.length ?? 0 },
+    { key: 'up', word: 'Up', n: upCount },
+    { key: 'off', word: 'Off', n: offCount },
+    { key: 'screens', word: 'Screens', n: screens.length },
+  ]);
+  const summary = $derived(
+    [
+      `${upCount} up`,
+      `${offCount} off`,
+      notKnown ? `${notKnown} not known yet` : '',
+      `${screens.length} screen${screens.length === 1 ? '' : 's'}`,
+      waiting.length ? `${waiting.length} waiting` : '',
+    ]
+      .filter(Boolean)
+      .join(', '),
+  );
+
+  /** What a waiting device says it is, in one line; none of it checked. */
+  function says(w: WaitingDevice): string {
+    const s = w.says_about_itself;
+    const what = [s.job, s.system && `on ${s.system}`].filter(Boolean).join(' ');
+    return what ? `It says it is: ${what}.` : 'It says nothing about what it is.';
+  }
+
+  function onKey(e: KeyboardEvent) {
+    if (e.key === 'Escape' && open && !e.defaultPrevented) {
+      navigateHref('/devices', 'devices');
+    }
+  }
+
   const label = (d: Device) => (d.state === 'waiting' ? d.says_about_itself.name || d.id : d.name);
   const result = (j: DeviceJob) =>
     j.ok === true ? 'worked' : j.ok === false ? (j.summary ?? 'did not work') : j.state === 'running' ? 'still running' : (j.summary ?? j.state);
@@ -173,64 +228,143 @@
 
 {#snippet chip(d: Device)}
   {#if d.state === 'waiting'}
-    <span class="chip waiting" data-how="waiting">Waiting for your yes</span>
+    <span class="chip waiting" data-how="waiting"><span class="mark" aria-hidden="true"></span>Waiting for your yes</span>
   {:else if d.reach === 'screen'}
-    <span class="chip screen" data-how="screen">Screen</span>
+    <span class="chip screen" data-how="screen"><span class="mark" aria-hidden="true"></span>Screen</span>
   {:else}
     {@const h = how(d)}
-    <span class="chip {h.key}" data-how={h.key}>{h.word}</span>
+    <span class="chip {h.key}" data-how={h.key}><span class="mark" aria-hidden="true"></span>{h.word}</span>
   {/if}
 {/snippet}
 
-<div class="page">
-  <h1>Devices</h1>
+{#snippet tile(d: ReadyDevice)}
+  {@const h = d.reach === 'screen' ? 'screen' : how(d).key}
+  <li data-device={d.id}>
+    <a class="tile" data-look={h} class:current={d.id === openId} href={href(d.id)} onclick={(e) => pick(e, d.id)} aria-current={d.id === openId ? 'true' : undefined}>
+      <span class="art"><DeviceIcon kind={deviceKind(d)} /></span>
+      <span class="body">
+        <span class="line">
+          <span class="name">{d.name || d.id}</span>
+          {@render chip(d)}
+        </span>
+        <span class="job">{d.job || 'No job written down'}</span>
+        <dl class="tfacts">
+          {#if d.reach === 'screen'}
+            {#if d.last_used_ms !== null}<div><dt>Last used</dt><dd>{short(d.last_used_ms)}</dd></div>{/if}
+            <div><dt>Commands</dt><dd>None</dd></div>
+            <div class="reach"><dt>Reach</dt><dd>Screen</dd></div>
+          {:else}
+            <div><dt>Seen</dt><dd>{d.checked_ms !== null ? short(d.checked_ms) : 'Not yet'}</dd></div>
+            <div><dt>Last used</dt><dd>{d.last_used_ms !== null ? short(d.last_used_ms) : 'Nothing run'}</dd></div>
+            <div class="reach"><dt>Reach</dt><dd>SSH</dd></div>
+          {/if}
+        </dl>
+        <span class="sys"><span>{d.system || 'No system written down'}</span><span class="id">{d.id}</span></span>
+      </span>
+    </a>
+  </li>
+{/snippet}
 
+<svelte:window onkeydown={onKey} />
+
+<div class="page">
   {#if !data}
+    <h1>Devices</h1>
     {#if failed}
       <p class="problem" role="alert">Cannot load your devices. Check the connection; this page tries again by itself.</p>
     {:else}
       <p class="hint" role="status">Loading</p>
     {/if}
   {:else}
-    <p class="hint" data-testid="asof" data-stale={failed ? 'true' : 'false'}>
-      Read from the server {age(data.at_ms)}, {when.format(new Date(data.at_ms))}.
-      {#if failed}<strong class="stale">Stale: cannot refresh. This is the last answer.</strong>{/if}
-      {#if !data.reach}Up or off is not known: this service has no way to reach devices.{/if}
-    </p>
+    <div class="split" class:has-open={open !== null} data-stale={failed ? 'true' : 'false'}>
+      <div class="board">
+        <div class="headrow">
+          <div class="title">
+            <h1>Devices</h1>
+            <p class="hint" data-testid="asof" data-stale={failed ? 'true' : 'false'}>
+              {#if data.devices.length}<span data-testid="counts">{summary}.</span>{/if}
+              <span title={when.format(new Date(data.at_ms))}>Read from the server {age(data.at_ms)}.</span>
+              {#if failed}<strong class="stale">Stale: cannot refresh. This is the last answer.</strong>{/if}
+              {#if !data.reach}Up or off is not known: this service has no way to reach devices.{/if}
+            </p>
+          </div>
+          {#if data.devices.length}
+            <div class="filters" role="group" aria-label="Show">
+              {#each filters as f (f.key)}
+                <button type="button" aria-pressed={show === f.key} onclick={() => (show = f.key)}>{f.word}<span class="n">{f.n}</span></button>
+              {/each}
+            </div>
+          {/if}
+        </div>
 
-    {#if done}<p class="ok" role="status" data-testid="approved">{done}</p>{/if}
+        {#if done}<p class="ok" role="status" data-testid="approved">{done}</p>{/if}
 
-    {#if data.devices.length === 0}
-      <p class="quiet" data-testid="empty">
-        No devices yet. To add one, ask Claude in a chat for the setup line, run it once on the device, then approve it here. <a href="/help?p=guide/add_a_device">How to add a device</a>
-      </p>
-    {:else}
-      <div class="split" class:has-open={open !== null} data-stale={failed ? 'true' : 'false'}>
-        <ul class="rows" aria-label="Devices" data-testid="list">
-          {#each data.devices as d (d.id)}
-            <li data-device={d.id}>
-              <a class="row" class:current={d.id === openId} class:waits={d.state === 'waiting'} href={href(d.id)} onclick={(e) => pick(e, d.id)} aria-current={d.id === openId ? 'true' : undefined}>
-                <span class="line">
-                  <span class="name">{label(d)}</span>
-                  {@render chip(d)}
-                </span>
-                {#if d.state === 'waiting'}
-                  <span class="meta">New device: it says this about itself and nobody has checked it.</span>
-                {:else}
-                  <span class="meta">{[d.job, d.system].filter(Boolean).join(' · ') || 'No job or system written down'}</span>
-                {/if}
-              </a>
-            </li>
-          {/each}
-        </ul>
+        {#if data.devices.length === 0}
+          <p class="quiet" data-testid="empty">
+            No devices yet. To add one, ask Claude in a chat for the setup line, run it once on the device, then approve it here. <a href="/help?p=guide/add_a_device">How to add a device</a>
+          </p>
+        {:else}
+          <div class="groups" data-testid="list">
+            {#if show === 'all' && waiting.length}
+              <section class="group" aria-labelledby="g-wait">
+                <h2 id="g-wait">Waiting for your yes <span class="n">{waiting.length}</span></h2>
+                <ul class="grid one">
+                  {#each waiting as w (w.id)}
+                    <li data-device={w.id}>
+                      <div class="tile waits" class:current={w.id === openId}>
+                        <span class="art"><DeviceIcon kind={deviceKind(w)} /></span>
+                        <span class="body">
+                          <span class="line start">
+                            <span class="name">{label(w)}</span>
+                            {@render chip(w)}
+                          </span>
+                          <span class="said">New device. {says(w)} Nobody has checked it yet. Asked to join {age(w.asked_ms)}.</span>
+                          <a class="said" href={href(w.id)} onclick={(e) => pick(e, w.id)}>See what it says about itself</a>
+                        </span>
+                        <span class="act">
+                          <a class="go" href={href(w.id)} onclick={(e) => pick(e, w.id)} data-testid="tile-approve"><Icon name="lock" /> Approve</a>
+                          <small>Only you: Face ID or Touch ID</small>
+                        </span>
+                      </div>
+                    </li>
+                  {/each}
+                </ul>
+              </section>
+            {/if}
+            {#if shownMachines.length}
+              <section class="group" aria-labelledby="g-machines">
+                <h2 id="g-machines">Machines <span class="n">{shownMachines.length}</span></h2>
+                <ul class="grid">
+                  {#each shownMachines as d (d.id)}{@render tile(d)}{/each}
+                </ul>
+              </section>
+            {/if}
+            {#if (show === 'all' || show === 'screens') && screens.length}
+              <section class="group" aria-labelledby="g-screens">
+                <h2 id="g-screens">Screens <span class="n">{screens.length}</span></h2>
+                <ul class="grid">
+                  {#each screens as d (d.id)}{@render tile(d)}{/each}
+                </ul>
+              </section>
+            {/if}
+            {#if show !== 'all' && !shownMachines.length && !(show === 'screens' && screens.length)}
+              <p class="quiet" data-testid="none-shown">None right now.</p>
+            {/if}
+          </div>
+        {/if}
+      </div>
 
+      {#if open}
+        <a class="scrim" href="/devices" onclick={back} tabindex="-1" aria-hidden="true"></a>
         <section class="pane" aria-label="Open device" data-testid="pane">
-          {#if !open}
-            <p class="quiet">Choose a device to see its notes, how to reach it and what was run on it.</p>
-          {:else}
-            <a class="back" href="/devices" onclick={back}>Back to devices</a>
-            <h2>{label(open)} <span class="mono">{open.id}</span></h2>
-            {@render chip(open)}
+          <a class="back" href="/devices" onclick={back}><Icon name="back" /> Back to devices</a>
+          <div class="phead">
+            <span class="art small"><DeviceIcon kind={deviceKind(open)} size={40} /></span>
+            <div>
+              <h2>{label(open)} <span class="mono">{open.id}</span></h2>
+              {@render chip(open)}
+            </div>
+          </div>
 
             {#if open.state === 'waiting'}
               {@const s = open.says_about_itself}
@@ -344,6 +478,14 @@
                 {/if}
                 <dt>Last used</dt>
                 <dd data-testid="last-used">{open.last_used_ms !== null ? age(open.last_used_ms) : 'Nothing has been run on it'}</dd>
+                <dt>Codex page</dt>
+                <dd data-testid="codex">
+                  {#if open.codex?.length}
+                    {#each open.codex as c, i (c.id)}{#if i}, {/if}<a href={itemHref(c.id)} onclick={(e) => openItem(e, c.id)}><span class="mono">{c.id}</span>{c.title ? ` ${c.title}` : ''}</a>{/each}
+                  {:else}
+                    No Codex page yet
+                  {/if}
+                </dd>
               </dl>
 
               <h3>Ways in</h3>
@@ -393,10 +535,9 @@
                 </ul>
               {/if}
             {/if}
-          {/if}
         </section>
-      </div>
-    {/if}
+      {/if}
+    </div>
   {/if}
 </div>
 
@@ -405,7 +546,21 @@
     display: flex;
     flex-direction: column;
     gap: var(--sp-4);
-    max-width: 120ch;
+    max-width: 1400px;
+    container-type: inline-size;
+  }
+
+  .board,
+  .groups,
+  .group {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-4);
+    min-width: 0;
+  }
+
+  .group {
+    gap: var(--sp-3);
   }
 
   .hint,
@@ -420,124 +575,425 @@
     font-size: var(--fs-s);
   }
 
-  .split {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
-    gap: var(--sp-4);
-    align-items: start;
+  h1 {
+    margin: 0;
   }
 
-  /* narrow: the list, or the open device with a way back */
-  .split.has-open .rows {
-    display: none;
+  .headrow {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-3);
   }
 
-  .split:not(.has-open) .pane {
-    display: none;
+  .title {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
   }
 
-  @media (min-width: 1000px) {
-    .split {
-      grid-template-columns: minmax(280px, 380px) minmax(0, 1fr);
-    }
-
-    .split.has-open .rows,
-    .split:not(.has-open) .pane {
-      display: flex;
-    }
+  .filters {
+    display: flex;
+    gap: var(--sp-1);
+    padding: 3px;
+    border-radius: var(--radius-s);
+    background: var(--ink-2);
+    border: 1px solid var(--line);
   }
 
-  .rows,
-  .jobs,
-  .ways {
+  .filters button {
+    min-height: 38px;
+    padding: 0 var(--sp-3);
+    border: 0;
+    border-radius: calc(var(--radius-s) - 3px);
+    background: transparent;
+    color: var(--text-dim);
+    font: inherit;
+    font-size: var(--fs-s);
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .filters button:hover {
+    color: var(--text);
+  }
+
+  .filters button[aria-pressed='true'] {
+    background: var(--live-soft);
+    color: var(--live);
+  }
+
+  .filters .n {
+    font-weight: 500;
+    opacity: 0.8;
+    margin-left: 4px;
+  }
+
+  .group h2 {
+    display: flex;
+    align-items: baseline;
+    gap: var(--sp-2);
+    margin: 0;
+    font-size: var(--fs-xs);
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--text-faint);
+  }
+
+  .group h2 .n {
+    font-weight: 500;
+    letter-spacing: 0;
+  }
+
+  /* the tiles: 1 across on a phone, 2 on a tablet, 3 on a desktop */
+  .grid {
     list-style: none;
     margin: 0;
     padding: 0;
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-1);
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--sp-2);
   }
 
-  .row {
+  @container (min-width: 640px) {
+    .grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: var(--sp-4);
+    }
+  }
+
+  @container (min-width: 1000px) {
+    .grid {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+  }
+
+  .grid.one {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .grid > li {
     display: flex;
-    flex-direction: column;
-    justify-content: center;
-    gap: 2px;
-    min-height: 44px;
-    padding: var(--sp-2) var(--sp-3);
-    border-radius: var(--radius-s);
+    min-width: 0;
+  }
+
+  .tile {
+    flex: 1;
+    display: grid;
+    grid-template-columns: 76px minmax(0, 1fr);
+    border-radius: var(--radius);
     background: var(--ink-2);
     border: 1px solid var(--line);
     color: inherit;
     text-decoration: none;
+    overflow: hidden;
+    min-width: 0;
   }
 
-  .row:hover,
-  .row.current {
+  a.tile:hover,
+  .tile.current {
     background: var(--ink-3);
-  }
-
-  .row.current {
     border-color: var(--line-strong);
   }
 
-  .row.waits {
-    border-color: var(--needs);
-    background: var(--needs-soft);
+  .art {
+    display: grid;
+    place-items: center;
+    background: var(--ink-3);
+    border-right: 1px solid var(--line);
+    color: var(--text);
+  }
+
+  .art :global(svg) {
+    width: 40px;
+    height: 40px;
+  }
+
+  .body {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: var(--sp-3);
+    min-width: 0;
   }
 
   .line {
     display: flex;
     flex-wrap: wrap;
-    align-items: baseline;
+    align-items: center;
     justify-content: space-between;
-    gap: var(--sp-2);
-    overflow-wrap: anywhere;
+    gap: 6px var(--sp-2);
   }
 
-  .what {
-    overflow-wrap: anywhere;
+  .line.start {
+    justify-content: flex-start;
   }
 
   .name {
-    font-weight: 600;
+    font-size: 1.125rem;
+    font-weight: 650;
+    letter-spacing: -0.015em;
+    line-height: 1.2;
+    overflow-wrap: anywhere;
   }
 
-  .meta {
+  .job {
     color: var(--text-dim);
     font-size: var(--fs-s);
     overflow-wrap: anywhere;
   }
 
+  .tfacts {
+    margin: auto 0 0;
+    padding-top: var(--sp-2);
+    border-top: 1px solid var(--line);
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--sp-2);
+  }
+
+  .tfacts div {
+    min-width: 0;
+  }
+
+  .tfacts dt {
+    color: var(--text-faint);
+    font-size: var(--fs-xs);
+  }
+
+  .tfacts dd {
+    margin: 0;
+    font-size: var(--fs-s);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .tfacts .reach,
+  .sys .id {
+    display: none;
+  }
+
+  .sys {
+    display: flex;
+    justify-content: space-between;
+    gap: var(--sp-2);
+    color: var(--text-faint);
+    font-size: var(--fs-xs);
+  }
+
+  .sys .id {
+    font-family: var(--font-mono);
+    white-space: nowrap;
+  }
+
+  @container (min-width: 640px) {
+    .tile {
+      grid-template-columns: 112px minmax(0, 1fr);
+      min-height: 196px;
+    }
+
+    .art :global(svg) {
+      width: 60px;
+      height: 60px;
+    }
+
+    .body {
+      padding: var(--sp-4);
+      gap: 6px;
+    }
+
+    .name {
+      font-size: 1.375rem;
+    }
+
+    .tfacts {
+      padding-top: var(--sp-3);
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+
+    .tfacts .reach,
+    .sys .id {
+      display: block;
+    }
+  }
+
+  /* off is normal: dimmed and quiet, never the colour of a fault */
+  .tile[data-look='off'] .art {
+    color: var(--text-faint);
+    background: color-mix(in srgb, var(--ink-3) 50%, transparent);
+  }
+
+  .tile[data-look='off'] .name,
+  .tile[data-look='off'] .tfacts dd {
+    color: var(--text-dim);
+  }
+
+  /* waiting: its own band at the top */
+  .tile.waits {
+    border-color: var(--needs);
+    background: var(--needs-soft);
+    min-height: 0;
+  }
+
+  .tile.waits .art {
+    color: var(--needs);
+    background: color-mix(in srgb, var(--needs) 8%, transparent);
+    border-right-color: color-mix(in srgb, var(--needs) 40%, transparent);
+  }
+
+  .said {
+    color: var(--text-dim);
+    font-size: var(--fs-s);
+    overflow-wrap: anywhere;
+  }
+
+  a.said {
+    color: var(--live);
+    align-self: flex-start;
+  }
+
+  .act {
+    grid-column: 1 / -1;
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4px;
+    padding: 0 var(--sp-3) var(--sp-3);
+  }
+
+  .act small {
+    color: var(--text-dim);
+    font-size: var(--fs-xs);
+    text-align: center;
+  }
+
+  @container (min-width: 640px) {
+    .tile.waits {
+      grid-template-columns: 112px minmax(0, 1fr) auto;
+    }
+
+    .act {
+      grid-column: auto;
+      justify-content: center;
+      align-items: flex-end;
+      padding: var(--sp-4);
+    }
+  }
+
+  .go {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--sp-2);
+    min-height: 44px;
+    padding: 0 var(--sp-5);
+    border-radius: var(--radius-s);
+    border: 1px solid var(--live);
+    background: var(--live);
+    color: var(--on-live);
+    font: inherit;
+    font-weight: 600;
+    text-decoration: none;
+    cursor: pointer;
+  }
+
+  .go :global(svg) {
+    width: 18px;
+    height: 18px;
+  }
+
+  .go:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+
+  /* status: a shape and a word, never colour alone */
   .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
     padding: 2px var(--sp-2);
     border-radius: 999px;
     border: 1px solid var(--line-strong);
     font-size: var(--fs-s);
+    font-weight: 600;
     white-space: nowrap;
     color: var(--text-dim);
     align-self: flex-start;
   }
 
+  .chip .mark {
+    flex: none;
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    box-sizing: border-box;
+  }
+
   .chip.up {
     color: var(--up);
     border-color: var(--up);
+    background: var(--up-soft);
   }
 
-  /* off is normal: quiet, never the colour of a fault */
-  .chip.off,
-  .chip.checking,
-  .chip.unknown {
-    color: var(--text-dim);
+  .chip.up .mark {
+    background: var(--up);
+  }
+
+  .chip.off .mark {
+    border: 2px solid var(--text-faint);
+  }
+
+  .chip.checking .mark {
+    border: 2px dashed var(--text-faint);
+  }
+
+  .chip.unknown .mark {
+    width: 9px;
+    height: 2px;
+    border-radius: 1px;
+    background: var(--text-faint);
   }
 
   .chip.screen {
-    color: var(--ink-2, inherit);
+    color: var(--text);
   }
+
+  .chip.screen .mark {
+    width: 11px;
+    height: 8px;
+    border-radius: 2px;
+    border: 2px solid var(--text-dim);
+  }
+
   .chip.waiting {
     color: var(--needs);
     border-color: var(--needs);
     background: var(--needs-soft);
+  }
+
+  .chip.waiting .mark {
+    border-radius: 1px;
+    transform: rotate(45deg);
+    background: var(--needs);
+  }
+
+  .ok {
+    color: var(--up);
+    font-size: var(--fs-s);
+  }
+
+  /* the open device: a full page with a way back on a phone, a sheet on the right on a wide screen */
+  .split.has-open .board {
+    display: none;
+  }
+
+  .scrim {
+    display: none;
   }
 
   .pane {
@@ -551,16 +1007,76 @@
     min-width: 0;
   }
 
+  .phead {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+  }
+
+  .phead > div {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-1);
+    min-width: 0;
+  }
+
+  .art.small {
+    flex: none;
+    width: 64px;
+    height: 64px;
+    border-radius: var(--radius-s);
+    border: 1px solid var(--line);
+  }
+
   .back {
     display: inline-flex;
     align-items: center;
+    gap: var(--sp-1);
     min-height: 44px;
+    align-self: flex-start;
     color: var(--live);
   }
 
   @media (min-width: 1000px) {
+    .split.has-open .board {
+      display: flex;
+    }
+
+    .scrim {
+      display: block;
+      position: fixed;
+      inset: 0;
+      z-index: 24;
+      background: var(--scrim);
+    }
+
+    .pane {
+      position: fixed;
+      z-index: 25;
+      inset: var(--sp-4) var(--sp-4) var(--sp-4) auto;
+      width: min(560px, 46vw);
+      overflow: auto;
+      background: var(--glass-solid, var(--ink-2));
+      border-color: var(--line-strong);
+      box-shadow: 0 20px 60px rgb(0 0 0 / 0.45);
+      animation: slide var(--t-med) var(--ease);
+    }
+
     .back {
-      display: none;
+      min-height: 32px;
+    }
+  }
+
+  @keyframes slide {
+    from {
+      transform: translateX(24px);
+      opacity: 0;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .pane {
+      animation: none;
     }
   }
 
@@ -617,28 +1133,6 @@
     white-space: nowrap;
   }
 
-  .go {
-    min-height: 44px;
-    padding: 0 var(--sp-5);
-    border-radius: var(--radius-s);
-    border: 1px solid var(--live);
-    background: var(--live);
-    color: var(--on-live);
-    font: inherit;
-    font-weight: 600;
-    cursor: pointer;
-  }
-
-  .go:disabled {
-    opacity: 0.5;
-    cursor: default;
-  }
-
-  .ok {
-    color: var(--up);
-    font-size: var(--fs-s);
-  }
-
   .facts {
     display: grid;
     grid-template-columns: max-content minmax(0, 1fr);
@@ -655,9 +1149,15 @@
     overflow-wrap: anywhere;
   }
 
-  h2,
+  .pane h2,
   h3 {
     margin: 0;
+  }
+
+  .pane h2 {
+    font-size: 1.375rem;
+    font-weight: 650;
+    letter-spacing: -0.015em;
   }
 
   h3 {
@@ -671,6 +1171,16 @@
     overflow-wrap: anywhere;
   }
 
+  .jobs,
+  .ways {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-1);
+  }
+
   .jobs li {
     display: flex;
     flex-direction: column;
@@ -678,6 +1188,16 @@
     padding: var(--sp-2) var(--sp-3);
     border-radius: var(--radius-s);
     border: 1px solid var(--line);
+  }
+
+  .what {
+    overflow-wrap: anywhere;
+  }
+
+  .meta {
+    color: var(--text-dim);
+    font-size: var(--fs-s);
+    overflow-wrap: anywhere;
   }
 
   .bad {

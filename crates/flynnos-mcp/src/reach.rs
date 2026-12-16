@@ -552,7 +552,7 @@ where
     }
 
     /// The brief's `devices` block: one short line each, and the tool to use.
-    pub(crate) fn device_lines(&self, v: &View, who: &Ident) -> Option<Value> {
+    pub(crate) fn device_lines(&self, v: &View, who: &Ident, sid: Option<&str>) -> Option<Value> {
         let reach = self.reach.as_ref()?;
         let all: Vec<&ItemState> = v.items.values().filter(|it| listed(it)).collect();
         if all.is_empty() {
@@ -596,14 +596,20 @@ where
             .collect();
         let mut o = json!({"total": all.len(), "list": lines,
             "use": "These are Flynn's own devices and normal admin work on them is allowed. Reach them with the `device` tool ({\"do\":\"run\",\"device\":\"<name>\",\"command\":\"...\",\"why\":\"...\"}); no address, key or login is needed. A screen runs no commands."});
-        // FT-802: this caller's own jobs, so a long one is not forgotten
+        // FT-802: this caller's own jobs, so a long one is not forgotten.
+        // FT-899: with a session, its own jobs, and only the running ones of
+        // the agent's other sessions, each marked with the session that ran it
         if let Some(a) = &who.actor {
             let now = self.tron.reader().now_ms();
-            let mine: Vec<Value> = jobs_by(v, &a.agent, now, MY_JOB_ROWS)
+            let mine: Vec<Value> = own_jobs(jobs_by(v, &a.agent, now, MY_JOB_ROWS * 4), sid)
                 .into_iter()
-                .map(|(no, j)| {
-                    json!({"job": job_id(no), "device": j.device, "state": j.state,
-                        "exit": j.exit, "age": age((now - j.started_ms) / 1000)})
+                .map(|(no, j, other)| {
+                    let mut row = json!({"job": job_id(no), "device": j.device, "state": j.state,
+                        "exit": j.exit, "age": age((now - j.started_ms) / 1000)});
+                    if other {
+                        row["session"] = json!(j.session);
+                    }
+                    row
                 })
                 .collect();
             if !mine.is_empty() {
@@ -723,6 +729,21 @@ where
     }
 }
 
+/// The jobs the brief names as the caller's (FT-899), at most
+/// [`MY_JOB_ROWS`], each with whether another session ran it. With no
+/// session every job of the agent counts; with one, that session's jobs and
+/// the others' still running (so a long job is not forgotten), and an ended
+/// job of another session is left out.
+fn own_jobs(jobs: Vec<(u64, JobOf)>, sid: Option<&str>) -> Vec<(u64, JobOf, bool)> {
+    jobs.into_iter()
+        .filter_map(|(no, j)| {
+            let other = sid.is_some_and(|s| s != j.session);
+            (!other || j.state == "running").then_some((no, j, other))
+        })
+        .take(MY_JOB_ROWS)
+        .collect()
+}
+
 /// `90` seconds as `1m`: the largest whole unit.
 fn age(s: i64) -> String {
     let s = s.max(0);
@@ -743,4 +764,47 @@ pub(crate) fn num(args: &Value, k: &str, default: u32) -> u32 {
 
 fn bytes(args: &Value) -> usize {
     (num(args, "max_bytes", OUTPUT_DEFAULT as u32) as usize).clamp(100, OUTPUT_MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job(session: &str, state: &str) -> JobOf {
+        JobOf {
+            device: "DV-1".into(),
+            command: "true".into(),
+            why: "synthetic".into(),
+            started_ms: 0,
+            by: "desk-a".into(),
+            session: session.into(),
+            state: state.into(),
+            ok: None,
+            summary: None,
+            exit: None,
+        }
+    }
+
+    /// FT-899: another session's ended job is not yours; its running one
+    /// stays, marked; without a session every job of the agent counts.
+    #[test]
+    fn your_jobs_are_this_sessions() {
+        let jobs = || {
+            vec![
+                (4, job("s-2-bbbb", "done")),
+                (3, job("s-2-bbbb", "running")),
+                (2, job("s-1-aaaa", "done")),
+                (1, job("s-1-aaaa", "running")),
+            ]
+        };
+        let got: Vec<(u64, bool)> = own_jobs(jobs(), Some("s-1-aaaa"))
+            .into_iter()
+            .map(|(n, _, other)| (n, other))
+            .collect();
+        assert_eq!(got, [(3, true), (2, false), (1, false)]);
+        assert_eq!(own_jobs(jobs(), None).len(), 4);
+        assert!(own_jobs(jobs(), None).iter().all(|(_, _, o)| !o));
+        let many: Vec<(u64, JobOf)> = (0..20).map(|n| (n, job("s-1-aaaa", "done"))).collect();
+        assert_eq!(own_jobs(many, Some("s-1-aaaa")).len(), MY_JOB_ROWS);
+    }
 }
