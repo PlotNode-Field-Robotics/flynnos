@@ -90,7 +90,7 @@ pub fn catalog() -> Vec<ToolDef> {
             title: "Orient: what changed, who holds what, what is blocked",
             description: "Start here: status overview: changes since your last brief, who holds what, blocked work, retractions (ack them in reconcile) and next work. The first call mints your session; send that with every call (writes without one are warned). Example: {} first; then {\"session\":\"s-1-ab12\",\"rules_v\":\"r-1a2b3c4d\"}. rules_v: the full rules you still hold; if current, only safety rules come. budget caps tokens, rules too. Read-only.".into(),
             schema: obj(json!({
-                "since":{"type":"string","description":"A marker like \"m:120\" from an earlier brief; omit for changes since your last one."},
+                "since":{"type":"string","description":"A marker like \"m:120\" from an earlier brief, or a date or time like 2026-12-16T09:00; omit for changes since your last one."},
                 "focus":{"type":"string"},
                 "budget":{"type":"integer","minimum":500,"maximum":50000},
                 "rules_v":{"type":"string"},
@@ -146,7 +146,8 @@ pub fn catalog() -> Vec<ToolDef> {
             schema: obj(json!({
                 "id":{"type":"string"},
                 "ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":50,"description":"Many items at once; instead of id and since."},
-                "since":{"type":"string","description":"A marker like \"m:120\". With neither id, ids nor since: the whole feed from the start."},
+                "since":{"type":"string","description":"A marker like \"m:120\", or a date or time (home zone) like 2026-12-16T09:00. With neither id, ids nor since: the whole feed from the start."},
+                "digest":{"type":"boolean","description":"One row per changed item (subject, ops, status from/to, closed) instead of every entry; with since or alone."},
                 "before":{"type":"string","description":"Older entries, from next_before; with id or ids."},
                 "limit":{"type":"integer","minimum":1,"maximum":100,"description":"Entries per item (with ids) or in total."},
                 "max_bytes": max_bytes()
