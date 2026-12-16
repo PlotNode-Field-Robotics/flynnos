@@ -299,3 +299,34 @@ fn budget_limit_cursor_and_later_intents() {
     assert!(err);
     assert_eq!(e["error"]["argument"], "/kinds/0");
 }
+
+#[test]
+fn unconfirmed_assets_and_hidden_links_stay_out() {
+    let (r, dv, cdx) = world();
+    // an asset an agent suggested is unconfirmed: not a name recall knows
+    r.create("asset", json!({"name": "LATHE", "type": "tool"}));
+    let out = r.recall(json!({"query": "LATHE"}));
+    assert!(
+        out["resolved"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|x| x.get("id").is_none()),
+        "{out:#}"
+    );
+    // a voided ticket and a person linked to the page are never shown
+    let gone = r.create("task", json!({"subject": "Synthetic scratch task"}));
+    r.link(&gone, &cdx);
+    let v = r.ok("get", json!({"ids": [gone.clone()]}))["items"][0]["v"].clone();
+    r.write(json!({"op": "void", "id": gone, "expected_version": v, "reason": "synthetic check"}));
+    let pe = r.create("person", json!({"full_name": "Synthetic Person"}));
+    r.link(&pe, &cdx);
+    let out = r.recall(json!({"query": "TABLE SD card"}));
+    assert_eq!(out["hits"][0]["ref"], json!(cdx), "{out:#}");
+    let rel = out["hits"][0]["related"].as_array().unwrap();
+    assert!(rel.contains(&json!(dv)), "{out:#}");
+    assert!(
+        !rel.contains(&json!(gone)) && !rel.contains(&json!(pe)),
+        "{out:#}"
+    );
+}

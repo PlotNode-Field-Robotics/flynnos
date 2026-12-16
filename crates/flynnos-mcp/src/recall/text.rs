@@ -93,12 +93,12 @@ pub fn slug(s: &str) -> String {
         .into_iter()
         .map(|(_, w)| w.to_lowercase())
         .collect();
-    let mut out = words.join("-");
+    let out = words.join("-");
     if out.is_empty() {
-        out.push_str("section");
+        return "section".to_owned();
     }
-    out.truncate(60);
-    out
+    // 60 characters, not bytes: a heading may be in any script
+    out.chars().take(60).collect()
 }
 
 /// Is this line a code fence (``` or ~~~), and with which marker?
@@ -337,8 +337,13 @@ pub fn excerpt(text: &str, at: usize) -> String {
         let back = &text[floor(text, start.saturating_sub(60))..start];
         if let Some(nl) = back.rfind('\n') {
             start = start - back.len() + nl + 1;
-        } else if let Some(sp) = text[start..].find(char::is_whitespace).filter(|n| *n < 20) {
-            start += sp + 1;
+        } else if let Some((sp, c)) = text[start..]
+            .char_indices()
+            .find(|(_, c)| c.is_whitespace())
+            .filter(|(n, _)| *n < 20)
+        {
+            // past the whole space, which may be more than one byte (NBSP)
+            start += sp + c.len_utf8();
         }
     }
     let end_rel = text[start..]
@@ -456,6 +461,42 @@ mod tests {
         assert!(
             e.contains("[code block, 402 lines") && !e.contains("line\nline"),
             "{e}"
+        );
+    }
+
+    #[test]
+    fn long_non_ascii_headings_slug_on_char_bounds() {
+        for h in [
+            "Überprüfung der Stromversorgung für die Werkbank und das Kartenlesegerät é".to_owned(),
+            "Настройка карты памяти для верстака и проверка после записи образа".to_owned(),
+            "作業台のカードを書き込む手順と確認と電源を入れる前の注意事項についての長い見出し"
+                .repeat(2),
+        ] {
+            let s = slug(&h);
+            assert_eq!(s.chars().count(), 60, "{s}");
+            let md = format!("## {h}\nbody text");
+            assert_eq!(sections(&md, "top")[0].anchor, s);
+        }
+        assert_eq!(slug("Ünïcödé"), "ünïcödé");
+    }
+
+    #[test]
+    fn excerpt_steps_over_wide_spaces() {
+        for space in ['\u{a0}', '\u{3000}', '\u{2003}'] {
+            // the window starts mid-word just before a wide space
+            let word = "x".repeat(10);
+            let text: String = std::iter::repeat_n(format!("{word}{space}"), 80).collect();
+            for at in 81..120 {
+                let e = excerpt(&text, at);
+                assert!(e.starts_with('…'), "{e}");
+            }
+        }
+        let cjk = "語".repeat(300);
+        let e = excerpt(&cjk, 600);
+        assert!(
+            e.chars().count() <= EXCERPT_MAX + 2,
+            "{}",
+            e.chars().count()
         );
     }
 

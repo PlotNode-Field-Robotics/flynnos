@@ -468,15 +468,20 @@ impl Index {
                 tags: strs(it, "tags"),
                 ..ItemInfo::default()
             };
-            for l in view.links_out(it.id).into_iter().map(|l| &l.to) {
-                info.linked.extend(id_of_ref(l));
-            }
-            for l in view.backlinks(it.id).into_iter().map(|l| &l.from) {
-                info.linked.extend(id_of_ref(l));
-            }
-            for x in strs(it, "items") {
-                info.linked.extend(parse_ref(&x));
-            }
+            let outs = view.links_out(it.id).into_iter().map(|l| id_of_ref(&l.to));
+            let ins = view
+                .backlinks(it.id)
+                .into_iter()
+                .map(|l| id_of_ref(&l.from));
+            let named = strs(it, "items").into_iter().map(|x| parse_ref(&x));
+            // only live items that may be shown: no voided ones, no people
+            // (RL-53) and no marks
+            info.linked
+                .extend(outs.chain(ins).chain(named).flatten().filter(|id| {
+                    view.items
+                        .get(id)
+                        .is_some_and(|o| !o.voided && !private_kind(&o.kind))
+                }));
             let item_outside = it.history.first().is_none_or(|h| outside(&h.meta));
             if let Some(class) = own {
                 let state = state_of(it, class);
@@ -741,7 +746,9 @@ fn entities(view: &View) -> Vec<Entity> {
         .values()
         .filter(|i| !i.voided && i.kind == "asset")
     {
-        if s(it, "confirm") == Some("ignored") {
+        // like find: an asset counts once it is confirmed (absent means
+        // unconfirmed; ignored never counts)
+        if s(it, "confirm") != Some("confirmed") {
             continue;
         }
         let mut names: Vec<Name> = s(it, "name")
