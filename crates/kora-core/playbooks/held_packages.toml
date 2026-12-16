@@ -1,0 +1,11 @@
+# Starter playbook: held_packages (Updates). Design v2 section 4.
+[playbook.held_packages]
+match     = { source = "packages", template = "*have been kept back*" }
+confirm   = ["packages_held:1"]
+severity  = "low"
+explain   = "Some packages are held back: {message}"
+remedy    = ["record:held_packages"]
+expect    = "Flynn decides whether to release them"
+cooldown  = "7d"
+max_tries = 1
+mode      = "observe"

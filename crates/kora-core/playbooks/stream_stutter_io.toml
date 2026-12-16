@@ -1,0 +1,12 @@
+# Starter playbook: stream_stutter_io (Media). Design v2 section 4.
+[playbook.stream_stutter_io]
+match     = { source = "app", template = "jellyfin playback stalled*" }
+confirm   = ["psi_io_above:40", "torrents_active:qbittorrent"]
+severity  = "normal"
+explain   = "A stream stutters while disk pressure is high: {message}"
+remedy    = ["pause_torrents:qbittorrent", "verify:jellyfin_stream_ok"]
+expect    = "the stream plays smoothly; torrents resume after playback"
+cooldown  = "30m"
+max_tries = 2
+escalate  = ["ticket:fingerprint"]
+mode      = "warn"

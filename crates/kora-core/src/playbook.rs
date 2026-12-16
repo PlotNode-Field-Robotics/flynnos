@@ -1,0 +1,608 @@
+//! Playbooks: one TOML table per issue type (design v2 section 4).
+//!
+//! ```text
+//! [playbook.usb_drive_dropped]
+//! match     = { source = "kernel", template = "usb * USB disconnect*", device_role = "media_drive" }
+//! confirm   = ["mount_missing:{mount}", "block_device_absent:{uuid}"]
+//! severity  = "urgent"
+//! incident  = "group by uuid for 30m"
+//! explain   = "Media drive {label} left USB."
+//! pause     = ["docker:sonarr", "docker:radarr", "docker:bazarr"]
+//! remedy    = ["wait_for_device:{uuid}:5m", "mount:{mount}", "verify:mount_present:{mount}", "resume_paused"]
+//! expect    = "the media drive is mounted again and the paused apps run"
+//! cooldown  = "15m"
+//! max_tries = 3
+//! escalate  = ["alert:phone", "ticket:fingerprint"]
+//! mode      = "warn"
+//! ```
+//!
+//! **match** (all given parts must hold): `source`; `template`, a glob
+//! ([`crate::glob`]) on the scrubbed message; `unit` and `container` globs;
+//! `fields`, a table of globs on event fields; `device_role`, which must be
+//! one of the roles the caller gives for the device or the thing the event
+//! is about; `min_severity`; and `min_count` for bursts (the deduplicated
+//! event's count).
+//!
+//! **Actions** are written `verb:arg:arg`. The verb must be on the fixed
+//! allowlist [`ACTION_VERBS`] and a confirm check on [`CHECKS`]; this is
+//! checked when the playbook loads. Arguments may hold `{field}`
+//! placeholders, filled from the event at plan time and refused unless the
+//! result is a [`crate::wire::safe_arg`]. A placeholder can never stand in
+//! for a verb, so nothing in a log line can pick an action.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::Deserialize;
+
+use crate::Error;
+use crate::dur::Dur;
+use crate::glob;
+use crate::wire::{Event, Mode, Severity, Source, Step, Urgency, safe_arg};
+
+/// Every action verb a plan or order may hold. Each one maps to one fixed,
+/// audited routine in `tentacle-act`; nothing else can run.
+pub const ACTION_VERBS: &[&str] = &[
+    // Storage.
+    "wait_for_device",
+    "mount",
+    "remount_ro_check",
+    // Read-only verification between steps.
+    "verify",
+    // Pause and resume what a playbook paused.
+    "pause",
+    "resume_paused",
+    // systemd.
+    "restart_unit",
+    "start_unit",
+    "stop_unit",
+    "reset_failed_unit",
+    // Docker.
+    "restart_container",
+    "start_container",
+    "stop_container",
+    "container_pull",
+    "container_recreate",
+    "container_rollback",
+    // qBittorrent and the arr apps.
+    "pause_torrents",
+    "resume_torrents",
+    "wait_imports_idle",
+    // Packages.
+    "apt_simulate",
+    "apt_upgrade",
+    "dpkg_configure",
+    "reboot_if_needed",
+    "reboot",
+    // Network and time.
+    "time_sync",
+    // The Tentacle itself.
+    "collector_restart",
+    "spool_compact",
+    // A named, ordered maintenance flow ([`crate::maintenance`]).
+    "run_maintenance",
+    // Escalation.
+    "alert",
+    "ticket",
+    "record",
+];
+
+/// The escalation verbs (`escalate = [...]` may only use these).
+pub const ESCALATE_VERBS: &[&str] = &["alert", "ticket", "record"];
+
+/// Every read-only check a playbook may confirm with or `verify:` on.
+pub const CHECKS: &[&str] = &[
+    "mount_missing",
+    "mount_present",
+    "mount_readonly",
+    "mount_writable",
+    "block_device_absent",
+    "block_device_present",
+    "disk_used_above",
+    "smart_worse",
+    "fs_errors",
+    "unit_failed",
+    "unit_active",
+    "unit_restarts_above",
+    "timer_missed",
+    "container_unhealthy",
+    "container_healthy",
+    "container_running",
+    "container_stopped",
+    "process_running",
+    "memory_used_above",
+    "edac_errors",
+    "temperature_above",
+    "psi_io_above",
+    "updates_pending",
+    "security_updates_pending",
+    "reboot_required",
+    "dpkg_interrupted",
+    "packages_held",
+    "apt_sources_ok",
+    "simulation_clean",
+    "failed_logins_above",
+    "ssh_key_new",
+    "sudo_user_new",
+    "login_network_new",
+    "link_flaps_above",
+    "dns_fails",
+    "gateway_reachable",
+    "clock_offset_above",
+    "vpn_down",
+    "vpn_healthy",
+    "vpn_leak_free",
+    "torrents_paused",
+    "torrents_active",
+    "imports_idle",
+    "http_ok",
+    "jellyfin_stream_ok",
+    "jellyfin_idle",
+    "collector_stalled",
+    "spool_above",
+    "versions_skewed",
+    "undervoltage",
+    "mmc_errors",
+    "heartbeat_ok",
+    "clock_synced",
+];
+
+/// The pause kinds (`pause = ["docker:sonarr", "unit:foo.service", "torrents:qbittorrent"]`).
+pub const PAUSE_KINDS: &[&str] = &["docker", "unit", "torrents"];
+
+/// A step whose arguments may still hold `{field}` placeholders.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepTemplate {
+    /// The verb (or, for a confirm check, the check name).
+    pub verb: String,
+    /// The argument templates.
+    pub args: Vec<String>,
+}
+
+impl std::fmt::Display for StepTemplate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.verb)?;
+        for a in &self.args {
+            write!(f, ":{a}")?;
+        }
+        Ok(())
+    }
+}
+
+impl StepTemplate {
+    /// Fill the placeholders from an event. On failure, the reasons (a
+    /// missing field, or a value that is not a safe argument); the step
+    /// then carries `<blocked>` in place of the bad argument.
+    pub fn render(&self, event: &Event) -> (Step, Vec<String>) {
+        let mut problems = Vec::new();
+        let args = self
+            .args
+            .iter()
+            .map(|a| match render_arg(a, event) {
+                Ok(v) => v,
+                Err(why) => {
+                    problems.push(format!("{}: {why}", self.verb));
+                    "<blocked>".to_string()
+                }
+            })
+            .collect();
+        (
+            Step {
+                verb: self.verb.clone(),
+                args,
+            },
+            problems,
+        )
+    }
+}
+
+/// Fill `{field}` placeholders in one argument; the result must be a
+/// [`safe_arg`].
+pub fn render_arg(template: &str, event: &Event) -> Result<String, String> {
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let close = after
+            .find('}')
+            .ok_or_else(|| "unclosed placeholder".to_string())?;
+        let name = &after[..close];
+        let val = event
+            .field(name)
+            .ok_or_else(|| format!("the event has no {name}"))?;
+        out.push_str(val);
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
+    if safe_arg(&out) {
+        Ok(out)
+    } else {
+        Err(format!(
+            "{name} is not a safe argument",
+            name = placeholder_names(template).join(",")
+        ))
+    }
+}
+
+/// Fill `{field}` placeholders in free text (an explanation). Values are
+/// data: control characters are dropped and each value is cut to 200
+/// characters. Missing fields show as `?`. `{count}` is the event's count.
+pub fn render_text(template: &str, event: &Event) -> String {
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('}') else {
+            out.push_str(&rest[open..]);
+            return out;
+        };
+        let name = &after[..close];
+        if name == "count" {
+            out.push_str(&event.count.to_string());
+        } else {
+            let val = event.field(name).unwrap_or("?");
+            out.extend(val.chars().filter(|c| !c.is_control()).take(200));
+        }
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn placeholder_names(s: &str) -> Vec<&str> {
+    let mut names = Vec::new();
+    let mut rest = s;
+    while let Some(open) = rest.find('{') {
+        let after = &rest[open + 1..];
+        match after.find('}') {
+            Some(close) => {
+                names.push(&after[..close]);
+                rest = &after[close + 1..];
+            }
+            None => break,
+        }
+    }
+    names
+}
+
+fn valid_placeholder(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// Check an argument template at load: placeholders well formed, and the
+/// literal parts safe.
+fn check_arg_template(a: &str) -> Result<(), String> {
+    let names = placeholder_names(a);
+    if a.matches('{').count() != names.len() || a.matches('}').count() != names.len() {
+        return Err(format!("bad braces in {a:?}"));
+    }
+    if let Some(bad) = names.iter().find(|n| !valid_placeholder(n)) {
+        return Err(format!("bad placeholder {{{bad}}}"));
+    }
+    let mut literal = a.to_string();
+    for n in &names {
+        literal = literal.replace(&format!("{{{n}}}"), "x");
+    }
+    if safe_arg(&literal) {
+        Ok(())
+    } else {
+        Err(format!("unsafe literal argument {a:?}"))
+    }
+}
+
+/// Parse `verb:arg:arg` with the verb from `allowed`.
+pub fn parse_step(s: &str, allowed: &[&str], what: &str) -> Result<StepTemplate, String> {
+    let mut parts = s.split(':');
+    let verb = parts.next().unwrap_or("").trim();
+    if verb.contains('{') {
+        return Err(format!("{what} {s:?}: a placeholder cannot be the verb"));
+    }
+    if !allowed.contains(&verb) {
+        return Err(format!("{what} {s:?}: {verb:?} is not on the allowlist"));
+    }
+    let args: Vec<String> = parts.map(str::to_string).collect();
+    for a in &args {
+        check_arg_template(a).map_err(|e| format!("{what} {s:?}: {e}"))?;
+    }
+    if verb == "verify" {
+        let check = args
+            .first()
+            .ok_or_else(|| format!("{what} {s:?}: verify needs a check"))?;
+        if !CHECKS.contains(&check.as_str()) {
+            return Err(format!("{what} {s:?}: {check:?} is not a known check"));
+        }
+    }
+    Ok(StepTemplate {
+        verb: verb.to_string(),
+        args,
+    })
+}
+
+/// When this playbook applies.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Match {
+    /// The source, if it must be one.
+    pub source: Option<Source>,
+    /// A glob on the scrubbed message.
+    pub template: Option<String>,
+    /// A glob on the unit.
+    pub unit: Option<String>,
+    /// A glob on the container.
+    pub container: Option<String>,
+    /// Globs on fields (see [`Event::field`]).
+    pub fields: BTreeMap<String, String>,
+    /// A role the device (or the thing it is about) must have.
+    pub device_role: Option<String>,
+    /// The least severity.
+    pub min_severity: Option<Severity>,
+    /// The least count (for bursts).
+    pub min_count: Option<u64>,
+}
+
+impl Match {
+    /// Does the event match? `roles` are the roles the caller knows for
+    /// the device and the things the event is about.
+    pub fn matches(&self, e: &Event, roles: &BTreeSet<String>) -> bool {
+        if self.source.is_some_and(|s| s != e.source) {
+            return false;
+        }
+        if let Some(sev) = self.min_severity
+            && e.severity < sev
+        {
+            return false;
+        }
+        if let Some(c) = self.min_count
+            && e.count < c
+        {
+            return false;
+        }
+        if let Some(role) = &self.device_role
+            && !roles.contains(role)
+        {
+            return false;
+        }
+        let glob_on = |pat: &Option<String>, val: Option<&str>| match pat {
+            None => true,
+            Some(p) => val.is_some_and(|v| glob::matches(p, v)),
+        };
+        if !glob_on(&self.template, Some(&e.message))
+            || !glob_on(&self.unit, e.unit.as_deref())
+            || !glob_on(&self.container, e.container.as_deref())
+        {
+            return false;
+        }
+        self.fields
+            .iter()
+            .all(|(k, p)| e.field(k).is_some_and(|v| glob::matches(p, v)))
+    }
+}
+
+/// `incident = "group by uuid for 30m"`: follow-on events with the same
+/// value of `field` join the same key for `window`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncidentRule {
+    /// The field that names the incident.
+    pub field: String,
+    /// How long it stays open.
+    pub window: Dur,
+}
+
+impl IncidentRule {
+    /// Parse `group by <field> for <duration>`.
+    pub fn parse(s: &str) -> Result<IncidentRule, String> {
+        let w: Vec<&str> = s.split_whitespace().collect();
+        match w.as_slice() {
+            ["group", "by", field, "for", dur] if valid_placeholder(field) => Ok(IncidentRule {
+                field: (*field).to_string(),
+                window: Dur::parse(dur)?,
+            }),
+            _ => Err(format!(
+                "incident {s:?}: write \"group by <field> for <duration>\""
+            )),
+        }
+    }
+}
+
+/// A loaded, checked playbook.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Playbook {
+    /// Its id (the TOML table name).
+    pub id: String,
+    /// When it applies.
+    pub matcher: Match,
+    /// Read-only checks that confirm the problem.
+    pub confirm: Vec<StepTemplate>,
+    /// How urgent.
+    pub urgency: Urgency,
+    /// How follow-on events group.
+    pub incident: Option<IncidentRule>,
+    /// The explanation template.
+    pub explain: String,
+    /// What to pause first (each becomes a `pause:<kind>:<name>` step).
+    pub pause: Vec<StepTemplate>,
+    /// The fix, in order.
+    pub remedy: Vec<StepTemplate>,
+    /// What should be true afterwards.
+    pub expect: String,
+    /// The least time between two plans for the same key.
+    pub cooldown: Dur,
+    /// Plans per key before escalating.
+    pub max_tries: u32,
+    /// What to do when the tries run out.
+    pub escalate: Vec<StepTemplate>,
+    /// The mode.
+    pub mode: Mode,
+}
+
+impl Playbook {
+    /// Every verb this playbook can ever put in a plan (pause, remedy and
+    /// escalation; `run_maintenance` adds its flow's verbs at plan time).
+    pub fn verbs(&self) -> BTreeSet<&str> {
+        let mut v: BTreeSet<&str> = BTreeSet::new();
+        for s in self.pause.iter().chain(&self.remedy).chain(&self.escalate) {
+            v.insert(s.verb.as_str());
+        }
+        v
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawMatch {
+    source: Option<String>,
+    template: Option<String>,
+    unit: Option<String>,
+    container: Option<String>,
+    #[serde(default)]
+    fields: BTreeMap<String, String>,
+    device_role: Option<String>,
+    min_severity: Option<Severity>,
+    min_count: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPlaybook {
+    #[serde(rename = "match")]
+    matcher: RawMatch,
+    #[serde(default)]
+    confirm: Vec<String>,
+    severity: Urgency,
+    incident: Option<String>,
+    explain: String,
+    #[serde(default)]
+    pause: Vec<String>,
+    #[serde(default)]
+    remedy: Vec<String>,
+    expect: Option<String>,
+    cooldown: Option<Dur>,
+    max_tries: Option<u32>,
+    #[serde(default)]
+    escalate: Vec<String>,
+    mode: Option<Mode>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawFile {
+    #[serde(default)]
+    playbook: BTreeMap<String, RawPlaybook>,
+}
+
+/// Longest playbook id.
+pub const MAX_PLAYBOOK_ID: usize = 64;
+
+/// Parse every `[playbook.<id>]` table in a TOML text.
+pub fn parse(text: &str) -> Result<Vec<Playbook>, Error> {
+    let raw: RawFile =
+        toml::from_str(text).map_err(|e| Error::new("playbook file", e.message().to_string()))?;
+    raw.playbook
+        .into_iter()
+        .map(|(id, r)| build(id, r))
+        .collect()
+}
+
+fn build(id: String, r: RawPlaybook) -> Result<Playbook, Error> {
+    let ctx = format!("playbook {}", crate::wire::trunc(&id, MAX_PLAYBOOK_ID));
+    let err = |m: String| Error::new(ctx.clone(), m);
+    if id.is_empty()
+        || id.len() > MAX_PLAYBOOK_ID
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return Err(err("the id must be lower case letters, digits and _".into()));
+    }
+    let source = match &r.matcher.source {
+        None => None,
+        Some(s) => Some(Source::parse(s).ok_or_else(|| err(format!("unknown source {s:?}")))?),
+    };
+    let matcher = Match {
+        source,
+        template: r.matcher.template,
+        unit: r.matcher.unit,
+        container: r.matcher.container,
+        fields: r.matcher.fields,
+        device_role: r.matcher.device_role,
+        min_severity: r.matcher.min_severity,
+        min_count: r.matcher.min_count,
+    };
+    if matcher == Match::default() {
+        return Err(err("match must say something".into()));
+    }
+    let confirm = r
+        .confirm
+        .iter()
+        .map(|s| parse_step(s, CHECKS, "confirm"))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(err)?;
+    let pause = r
+        .pause
+        .iter()
+        .map(|s| {
+            let (kind, name) = s
+                .split_once(':')
+                .ok_or_else(|| format!("pause {s:?}: write kind:name"))?;
+            if !PAUSE_KINDS.contains(&kind) {
+                return Err(format!("pause {s:?}: kind must be one of {PAUSE_KINDS:?}"));
+            }
+            check_arg_template(name).map_err(|e| format!("pause {s:?}: {e}"))?;
+            Ok(StepTemplate {
+                verb: "pause".to_string(),
+                args: vec![kind.to_string(), name.to_string()],
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(err)?;
+    let remedy = r
+        .remedy
+        .iter()
+        .map(|s| parse_step(s, ACTION_VERBS, "remedy"))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(err)?;
+    if remedy
+        .iter()
+        .any(|s| ESCALATE_VERBS.contains(&s.verb.as_str()) && s.verb != "record")
+    {
+        return Err(err("alert and ticket belong in escalate, not remedy".into()));
+    }
+    let escalate = r
+        .escalate
+        .iter()
+        .map(|s| parse_step(s, ESCALATE_VERBS, "escalate"))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(err)?;
+    let incident = r
+        .incident
+        .as_deref()
+        .map(IncidentRule::parse)
+        .transpose()
+        .map_err(err)?;
+    let max_tries = r.max_tries.unwrap_or(3);
+    if max_tries == 0 || max_tries > 100 {
+        return Err(err("max_tries must be 1 to 100".into()));
+    }
+    if r.explain.trim().is_empty() {
+        return Err(err("explain must not be empty".into()));
+    }
+    Ok(Playbook {
+        id,
+        matcher,
+        confirm,
+        urgency: r.severity,
+        incident,
+        explain: r.explain,
+        pause,
+        remedy,
+        expect: r.expect.unwrap_or_default(),
+        cooldown: r.cooldown.unwrap_or(Dur(15 * 60)),
+        max_tries,
+        escalate,
+        mode: r.mode.unwrap_or(Mode::Warn),
+    })
+}

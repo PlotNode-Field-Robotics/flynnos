@@ -1,0 +1,13 @@
+# Starter playbook: disk_io_errors (Storage). Design v2 section 4.
+[playbook.disk_io_errors]
+match     = { source = "kernel", template = "*I/O error, dev *" }
+confirm   = ["smart_worse:{device_path}"]
+severity  = "high"
+incident  = "group by device_path for 1h"
+explain   = "The kernel saw I/O errors: {message}"
+remedy    = ["record:disk_io_errors"]
+expect    = "Flynn checks the cable, the enclosure and the drive's SMART data"
+cooldown  = "1h"
+max_tries = 1
+escalate  = ["ticket:fingerprint"]
+mode      = "warn"

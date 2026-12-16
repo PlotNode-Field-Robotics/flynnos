@@ -1,0 +1,11 @@
+# Starter playbook: version_skew (Tentacle). Design v2 section 4.
+[playbook.version_skew]
+match     = { source = "app", template = "tentacle versions skewed*" }
+confirm   = ["versions_skewed:yes"]
+severity  = "low"
+explain   = "Tentacles run different versions: {message}"
+remedy    = ["record:version_skew"]
+expect    = "every device runs the same Tentacle"
+cooldown  = "1d"
+max_tries = 1
+mode      = "observe"
