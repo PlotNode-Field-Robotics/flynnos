@@ -71,6 +71,52 @@ pub fn read_capped(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// The file's bytes, through gzip when its name ends in `.gz` (FT-838:
+/// past day files of raw events are kept gzipped).
+pub fn plain_or_gz(path: &Path, f: File) -> Box<dyn Read> {
+    if path.extension().is_some_and(|e| e == "gz") {
+        Box::new(flate2::read::MultiGzDecoder::new(BufReader::new(f)))
+    } else {
+        Box::new(f)
+    }
+}
+
+/// Gzip `path` to `<path>.gz`: written to a temporary file beside it,
+/// synced, renamed into place (and the folder synced), and only then is
+/// the plain file removed, so a crash leaves the plain file, or the
+/// finished `.gz` (with or without the plain file). Mode 0600.
+pub fn gzip_file(path: &Path) -> std::io::Result<()> {
+    let mut gz_name = path.as_os_str().to_owned();
+    gz_name.push(".gz");
+    let gz = std::path::PathBuf::from(gz_name);
+    if gz.exists() {
+        // A crash after the rename: the .gz is whole.
+        return fs::remove_file(path);
+    }
+    let mut tmp_name = gz.as_os_str().to_owned();
+    tmp_name.push(".tmp");
+    let tmp = std::path::PathBuf::from(tmp_name);
+    let src = File::open(path)?;
+    let out = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    let mut enc = flate2::write::GzEncoder::new(out, flate2::Compression::default());
+    std::io::copy(&mut BufReader::new(src), &mut enc)?;
+    let out = enc.finish()?;
+    out.sync_all()?;
+    drop(out);
+    fs::rename(&tmp, &gz)?;
+    if let Some(dir) = gz.parent()
+        && let Ok(d) = File::open(dir)
+    {
+        let _ = d.sync_all();
+    }
+    fs::remove_file(path)
+}
+
 /// Lines skipped by [`read_lines`] since the service started (torn or
 /// damaged lines), for the health view.
 static SKIPPED_LINES: AtomicU64 = AtomicU64::new(0);
@@ -98,7 +144,7 @@ pub fn read_lines_counted<T: serde::de::DeserializeOwned>(path: &Path) -> (Vec<T
     let Ok(f) = File::open(path) else {
         return (out, 0);
     };
-    let mut r = BufReader::new(f);
+    let mut r = BufReader::new(plain_or_gz(path, f));
     let mut buf = Vec::new();
     loop {
         buf.clear();
@@ -138,7 +184,7 @@ pub fn for_each_line(path: &Path, mut f: impl FnMut(&[u8])) -> std::io::Result<(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    let mut r = BufReader::new(file);
+    let mut r = BufReader::new(plain_or_gz(path, file));
     let mut buf = Vec::new();
     loop {
         buf.clear();

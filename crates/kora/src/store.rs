@@ -4,7 +4,8 @@
 //! append-only JSON-lines store:
 //!
 //! ```text
-//! events/2026-12-15.jsonl    raw events and heartbeats, one file per UTC day; capped per day, pruned
+//! events/2026-12-15.jsonl    raw events and heartbeats, one file per UTC day; capped per day,
+//!                            gzipped once the day is over (.jsonl.gz), pruned
 //! batches/2026-12-15.ids     batch ids taken that day (idempotency); pruned
 //! incidents.jsonl            incident snapshots, newest line per id wins; compacted daily; kept
 //! would_haves.jsonl          every would-have with its evidence; capped, kept 90 days
@@ -221,9 +222,45 @@ impl Store {
         out
     }
 
-    /// The raw lines of one UTC day (tests and the lab).
+    /// The raw lines of one UTC day (tests and the lab): the plain day
+    /// file, or the gzipped one once the day is over.
     pub fn raw_day(&self, day: &str) -> Vec<RawLine> {
-        files::read_lines(&self.root.join("events").join(format!("{day}.jsonl")))
+        let dir = self.root.join("events");
+        let plain = dir.join(format!("{day}.jsonl"));
+        if plain.exists() {
+            return files::read_lines(&plain);
+        }
+        files::read_lines(&dir.join(format!("{day}.jsonl.gz")))
+    }
+
+    /// Gzip every raw day file of a UTC day before the day of `now_ms`
+    /// (FT-838: they shrink about 16 times). Today's file is never
+    /// touched: it is still being appended to. Returns how many went.
+    pub fn gzip_past_days(&self, now_ms: i64) -> Result<usize, String> {
+        let today = now_ms.div_euclid(DAY_MS);
+        let dir = self.root.join("events");
+        let rd = std::fs::read_dir(&dir).map_err(|e| self.err("events", e))?;
+        let mut done = 0;
+        let mut first_err = None;
+        for ent in rd.flatten() {
+            let name = ent.file_name().to_string_lossy().to_string();
+            let Some(stem) = name.strip_suffix(".jsonl") else {
+                continue;
+            };
+            if !parse_day(stem).is_some_and(|d| d < today) {
+                continue;
+            }
+            match files::gzip_file(&ent.path()) {
+                Ok(()) => done += 1,
+                Err(e) => {
+                    first_err.get_or_insert_with(|| self.err(&format!("gzip {name}"), e));
+                }
+            }
+        }
+        match first_err {
+            Some(e) if done == 0 => Err(e),
+            _ => Ok(done),
+        }
     }
 
     pub fn append_incident(&self, r: &IncidentRecord) -> Result<(), String> {
@@ -366,5 +403,50 @@ mod tests {
         assert_eq!(utc_day(0), "1970-01-01");
         assert_eq!(parse_day("2026-13-01"), None);
         assert_eq!(parse_day("x"), None);
+    }
+
+    #[test]
+    fn past_days_are_gzipped_read_back_and_pruned() {
+        let dir = std::env::temp_dir().join(format!("kora-gz-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let st = Store::open(&dir).unwrap();
+        let day0 = 20_000 * DAY_MS + 1_000;
+        let line = |n: u64| RawLine::Event {
+            batch: format!("b-{n}"),
+            at_ms: day0,
+            e: kora_core::Event::new(
+                "DV-0",
+                kora_core::Source::App,
+                day0,
+                kora_core::Severity::Info,
+                format!("line {n}"),
+            ),
+            via: None,
+        };
+        st.append_raw(day0, &[line(1), line(2)]).unwrap();
+        st.append_raw(day0 + DAY_MS, &[line(3)]).unwrap();
+        let d0 = utc_day(day0);
+        let d1 = utc_day(day0 + DAY_MS);
+        // On day 1, only day 0 is over.
+        assert_eq!(st.gzip_past_days(day0 + DAY_MS).unwrap(), 1);
+        let ev = dir.join("events");
+        assert!(!ev.join(format!("{d0}.jsonl")).exists());
+        assert!(ev.join(format!("{d0}.jsonl.gz")).exists());
+        assert!(ev.join(format!("{d1}.jsonl")).exists(), "today stays plain");
+        assert_eq!(st.raw_day(&d0).len(), 2, "read back through gzip");
+        assert_eq!(st.raw_day(&d1).len(), 1);
+        assert_eq!(
+            st.gzip_past_days(day0 + DAY_MS).unwrap(),
+            0,
+            "nothing twice"
+        );
+        // A crash after the rename left both: the plain one goes.
+        std::fs::write(ev.join(format!("{d0}.jsonl")), b"{}\n").unwrap();
+        assert_eq!(st.gzip_past_days(day0 + DAY_MS).unwrap(), 1);
+        assert_eq!(st.raw_day(&d0).len(), 2);
+        // Retention prunes the .gz like the plain file.
+        assert!(st.prune(day0 + 3 * DAY_MS, 1) >= 1);
+        assert!(!ev.join(format!("{d0}.jsonl.gz")).exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
