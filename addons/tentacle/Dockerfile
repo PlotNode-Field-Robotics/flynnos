@@ -1,0 +1,50 @@
+# Build context: the REPOSITORY ROOT, not this folder. The workflow
+# .github/workflows/addon-images.yml builds it with
+#   docker build -f addons/tentacle/Dockerfile .
+# so the binary is compiled from the checkout of the same commit (nothing is
+# fetched at build time) and pushed to ghcr.io/plotnode-field-robotics/<arch>-addon-tentacle.
+# Home Assistant pulls that image (config.yaml sets `image:`); the Supervisor
+# does not build this file on the device.
+#
+# Two stages: a Rust Alpine builder makes the static (musl) Tentacle, the same
+# recipe as the other apps and tentacle-release.yml. The runtime is the Debian
+# Home Assistant base (bashio for run.sh) because the journal collector needs
+# `journalctl`: Alpine has none, and HA OS writes zstd-compressed journals that
+# Debian 13's systemd 257 reads (FT-821 H3). Both images are pinned by digest
+# (multi-arch indexes: amd64 and arm64). No BUILD_FROM argument: a plain FROM
+# line is what Dependabot (docker, /addons/tentacle) can update.
+FROM docker.io/library/rust:1.100-alpine@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS build
+# build-base: `ring` (the device key and rustls) compiles a little C and assembly.
+RUN apk add --no-cache musl-dev build-base
+WORKDIR /src
+COPY . .
+RUN cargo build --release --locked -p tentacle --bin tentacle \
+ && strip target/release/tentacle \
+ && if readelf -l target/release/tentacle | grep -q 'program interpreter'; then \
+      echo "tentacle is not static" >&2; exit 1; \
+    fi
+
+FROM ghcr.io/home-assistant/base-debian:trixie-2026.11.1@sha256:a7e1db1748f4b3c2d5c01d680f5f85ab32bfd3a0d320d1a9647e6a74e049ed9e
+LABEL org.opencontainers.image.source="https://github.com/PlotNode-Field-Robotics/flynnos" \
+      org.opencontainers.image.description="FlynnOS Home Assistant app: tentacle" \
+      org.opencontainers.image.licenses="MIT OR Apache-2.0"
+# journalctl only (Debian ships it in the systemd package). Nothing here runs
+# systemd; the container's init is the base image's s6.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends systemd \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=build /src/target/release/tentacle /usr/local/bin/tentacle
+COPY crates/tentacle/dist/ha-app/tentacle.ha-app.toml /etc/tentacle/tentacle.ha-app.toml
+COPY addons/tentacle/tentacle-config.sh /usr/local/bin/tentacle-config
+COPY addons/tentacle/run.sh /run.sh
+RUN chmod a+x /run.sh /usr/local/bin/tentacle-config
+# Smoke check at build time, on synthetic values: the binary runs, journalctl
+# is there, and the config run.sh writes passes the Tentacle's own check.
+RUN tentacle --version \
+ && journalctl --version \
+ && d="$(mktemp -d)" \
+ && tentacle-config /etc/tentacle/tentacle.ha-app.toml "$d" DV-0 https://kora.example.test:8443 \
+      0000000000000000000000000000000000000000000000000000000000000000 \
+ && tentacle check-config --config "$d/tentacle.toml" \
+ && rm -rf "$d"
+CMD [ "/run.sh" ]

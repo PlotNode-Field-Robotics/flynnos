@@ -77,7 +77,7 @@ jobs:
           set -euo pipefail
           # app and path names have no spaces: word splitting is intended below
           # ADD AN APP: its folder name here.
-          apps="eg4-reader eero-reader ecoflow-reader flynnos-dashboards"
+          apps="eg4-reader eero-reader ecoflow-reader flynnos-dashboards tentacle"
           # every directory the app's image is built from: its add-on folder,
           # its crate, and (transitively) the crates it names with `path =`
           inputs() {
@@ -180,7 +180,7 @@ jobs:
       fail-fast: false
       matrix:
         # ADD AN APP: one entry here and one in the `changes` job.
-        app: [eg4-reader, eero-reader, ecoflow-reader, flynnos-dashboards]
+        app: [eg4-reader, eero-reader, ecoflow-reader, flynnos-dashboards, tentacle]
         arch: [aarch64, amd64]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

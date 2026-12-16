@@ -218,4 +218,5 @@ Inside a Home Assistant app (add-on) the Tentacle runs with `platform =
 - `[collectors.supervisor]` reads seven fixed `info` endpoints at
   `http://supervisor` with `GET` only and the app's own token, named by
   `token_env` (checked only when the collector is on). No redirects, no proxy,
-  and one deadline per poll (30 s, or the interval when shorter).
+  and one deadline per poll (30 s, or the interval when shorter, never under
+  1 s; `interval_s = 0` is refused when the collector is on).

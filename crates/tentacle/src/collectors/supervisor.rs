@@ -23,7 +23,7 @@
 //!   It is never logged, put in an error, an event or a collector state.
 //!   Errors carry the path and the HTTP status, never a reply body.
 //! * Each poll has one total deadline ([`POLL_DEADLINE`], or the interval
-//!   when that is shorter): every request gets only the time left, and an
+//!   when that is shorter, never under [`MIN_POLL_DEADLINE`]): every request gets only the time left, and an
 //!   endpoint not reached in time is skipped and reported. A slow or hung
 //!   Supervisor can't make a poll outlast its interval.
 //!
@@ -56,6 +56,10 @@ pub const DEFAULT_TOKEN_ENV: &str = "SUPERVISOR_TOKEN";
 
 /// The longest one poll (all seven reads together) may take.
 pub const POLL_DEADLINE: Duration = Duration::from_secs(30);
+
+/// The shortest deadline a poll gets, whatever the interval (an interval
+/// of 0 must not skip every endpoint).
+pub const MIN_POLL_DEADLINE: Duration = Duration::from_secs(1);
 
 /// The longest one request may take, within the poll's deadline.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -435,7 +439,7 @@ impl Supervisor {
     ) -> Supervisor {
         Supervisor {
             interval,
-            deadline: interval.min(POLL_DEADLINE),
+            deadline: interval.min(POLL_DEADLINE).max(MIN_POLL_DEADLINE),
             token_env,
             backup_max_age_days: backup_max_age_days.max(1),
             api,
@@ -449,7 +453,7 @@ impl Supervisor {
     }
 
     /// The total time one poll may take: [`POLL_DEADLINE`], or the
-    /// interval when that is shorter.
+    /// interval when that is shorter, but never under [`MIN_POLL_DEADLINE`].
     pub fn deadline(&self) -> Duration {
         self.deadline
     }

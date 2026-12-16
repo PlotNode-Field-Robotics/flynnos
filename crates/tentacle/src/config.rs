@@ -544,11 +544,18 @@ impl Config {
             return Err("config: journal.directory must be an absolute path".into());
         }
         let sup = &self.collectors.supervisor;
+        // Checked only when the collector is on: a Tentacle that never reads
+        // the Supervisor (every one outside an HA app) never fails on it.
         if sup.enabled && !env_name_ok(&sup.token_env) {
             return Err(
                 "config: supervisor.token_env must be a variable name such as SUPERVISOR_TOKEN"
                     .into(),
             );
+        }
+        // The poll deadline is the interval when shorter, so 0 would skip
+        // every endpoint on every poll.
+        if sup.enabled && sup.interval_s == Some(0) {
+            return Err("config: supervisor.interval_s must be above 0".into());
         }
         let a = &self.collectors.apps;
         for (u, what) in [
