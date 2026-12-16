@@ -38,6 +38,8 @@ pub const NEVER_DROP: &[&str] = &[
     "killed",
     "abort",
     "authenticating",
+    // A connection that never logged in (scanners, brute force).
+    "preauth",
     "watchdog",
     "panic",
 ];
@@ -289,6 +291,11 @@ mod tests {
             "sshd",
             Severity::Info,
             "Connection closed by invalid user admin <ip4:1> port 5 [preauth]"
+        )));
+        assert!(!q.drops(&line(
+            "sshd-session",
+            Severity::Info,
+            "Connection closed by <ip4:1> port 5 [preauth]"
         )));
         assert!(!q.drops(&line(
             "sshd",
