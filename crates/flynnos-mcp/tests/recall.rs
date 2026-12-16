@@ -1,0 +1,332 @@
+//! FT-854: the `recall` regression set. Synthetic data only (RL-49): a
+//! device called TABLE, its Codex page with an SD-card procedure, a ticket
+//! that copies its script, noisy status updates and lowercase "table" prose.
+
+use disc_store_file::MemStore;
+use flynnos_items::store::{CounterRng, ManualClock};
+use flynnos_mcp::{Config, Core};
+use flynnos_platform::HomeZone;
+use flynnos_tron::{Tron, TronConfig};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+mod common;
+
+const CODE: &str = "```sh\n# write the card; it asks for the owner's password\n./write-card.sh --target TABLE --verify\n```";
+
+struct Rig {
+    core: Core<MemStore>,
+    clock: Arc<ManualClock>,
+    n: std::cell::Cell<u32>,
+}
+
+fn rig() -> Rig {
+    let zone = HomeZone::default();
+    let clock = Arc::new(ManualClock::new(1_796_472_000_000));
+    let tron = Tron::boot(
+        MemStore::new(),
+        flynnos_mcp::default_plugins(&zone).expect("the plugins load"),
+        TronConfig::default(),
+        clock.clone(),
+        Arc::new(CounterRng::default()),
+    )
+    .unwrap();
+    let core = Core::new(
+        Arc::new(tron),
+        Config {
+            read_only: false,
+            human: false,
+            default_actor: None,
+            time_zone: zone,
+        },
+    );
+    Rig {
+        core,
+        clock,
+        n: std::cell::Cell::new(0),
+    }
+}
+
+impl Rig {
+    fn call(&self, name: &str, args: Value) -> (Value, bool) {
+        let r = self
+            .core
+            .call(name, args.as_object().cloned(), &common::agent("desk-a"));
+        (
+            r.structured_content.clone().unwrap_or(Value::Null),
+            r.is_error.unwrap_or(false),
+        )
+    }
+
+    fn ok(&self, name: &str, args: Value) -> Value {
+        let (v, err) = self.call(name, args);
+        assert!(!err, "{name} failed: {v}");
+        v
+    }
+
+    /// Plan, then apply, one op.
+    fn write(&self, op: Value) -> Value {
+        self.n.set(self.n.get() + 1);
+        self.clock.advance(60_000);
+        let p = self.ok("plan", json!({"ops": [op]}));
+        self.ok(
+            "apply",
+            json!({"plan_id": p["plan_id"],
+                "idempotency_key": format!("k-recall-{:04}", self.n.get())}),
+        )
+    }
+
+    /// One create; its id.
+    fn create(&self, kind: &str, fields: Value) -> String {
+        let r = self.write(
+            json!({"op": "create", "kind": kind, "fields": fields, "reason": "synthetic tag"}),
+        );
+        common::first_created(&r)
+    }
+
+    fn link(&self, from: &str, to: &str) {
+        self.write(json!({"op": "link", "from": from, "type": "relates", "to": to}));
+    }
+
+    fn recall(&self, args: Value) -> Value {
+        self.ok("recall", args)
+    }
+}
+
+/// The synthetic world: TABLE, its page, a copying ticket, noise.
+fn world() -> (Rig, String, String) {
+    let r = rig();
+    let dv = r.create(
+        "device",
+        json!({"name": "TABLE", "job": "the synthetic workbench", "system": "Synthetic Linux",
+            "addresses": ["table.example"]}),
+    );
+    let body = format!(
+        "# TABLE\n\nThe synthetic workbench, device {dv}. Often switched off.\n\n\
+         ## What it is\n- A small board computer.\n- Starts from a 32 GB microSD card.\n\n\
+         ## Fresh SD card\nWrite a fresh card on the laptop with the adapter, then check it.\n\n{CODE}\n\n\
+         After writing, put the card in TABLE and switch it on.\n\n\
+         ## What did not work\n- Using the board itself as a card reader.\n"
+    );
+    let cdx = r.create(
+        "article",
+        json!({"title": "TABLE: device page", "type": "reference", "body": body,
+            "tags": ["devices"]}),
+    );
+    r.link(&cdx, &dv);
+    // a ticket that copies the card script: a strong competitor
+    r.create(
+        "task",
+        json!({"subject": "Card writer for the second box (copy of the TABLE script)",
+            "body": "Copy write-table-sd.sh with a size check for this SD card and the same checks (SD protocol, verify after writing)."}),
+    );
+    // lowercase table in prose: not the device
+    r.create(
+        "task",
+        json!({"subject": "Fix the readings table layout",
+            "body": "The table of readings wraps badly; make the table scroll."}),
+    );
+    // noisy status updates naming TABLE
+    for (t, b) in [
+        (
+            "Bench day",
+            "**Done**\n- TABLE was off all day.\n- The readings table was tidied.\n\n**Next**\n- Look at TABLE again tomorrow.",
+        ),
+        (
+            "Quiet morning",
+            "**Done**\n- TABLE answered after a restart.\n- Nothing else changed.",
+        ),
+        (
+            "Card trouble",
+            "**Done**\n- The SD card adapter for the laptop is missing; TABLE waits.",
+        ),
+    ] {
+        r.create("status_update", json!({"title": t, "body": b}));
+    }
+    (r, dv, cdx)
+}
+
+#[test]
+fn the_codex_page_is_the_top_hit_for_table_sd_card() {
+    let (r, dv, cdx) = world();
+    for q in ["TABLE SD card", "the TABLE SD card thing"] {
+        let out = r.recall(json!({"query": q}));
+        let hits = out["hits"].as_array().unwrap();
+        assert_eq!(hits[0]["ref"], json!(cdx), "{q}: {out:#}");
+        assert_eq!(hits[0]["kind"], "article");
+        assert_eq!(hits[0]["anchor"], "fresh-sd-card", "{out:#}");
+        assert_eq!(hits[0]["state"], "current");
+        assert_eq!(hits[0]["outside_data"], false);
+        assert!(hits[0]["reason"].as_str().unwrap().contains(&dv), "{out:#}");
+        assert_eq!(
+            out["next"],
+            json!({"tool": "get", "arguments": {"ids": [cdx], "view": "full"}})
+        );
+        let res = &out["resolved"][0];
+        assert_eq!(
+            (&res["name"], &res["id"], &res["method"]),
+            (&json!("TABLE"), &json!(dv), &json!("name"))
+        );
+        assert_eq!(out["coverage"]["index_current"], true);
+        assert_eq!(out["coverage"]["index_seq"], out["coverage"]["ledger_head"]);
+    }
+    // procedure puts Codex first too
+    let out = r.recall(json!({"query": "TABLE SD card", "intent": "procedure"}));
+    assert_eq!(out["intent"], "procedure");
+    assert_eq!(out["hits"][0]["ref"], json!(cdx));
+}
+
+#[test]
+fn a_code_block_is_never_cut() {
+    let (r, _, cdx) = world();
+    let out = r.recall(json!({"query": "TABLE write card verify"}));
+    let hit = &out["hits"][0];
+    assert_eq!(hit["ref"], json!(cdx), "{out:#}");
+    let ex = hit["excerpt"].as_str().unwrap();
+    assert!(ex.contains(CODE), "the fence must come whole: {ex}");
+    assert_eq!(ex.matches("```").count() % 2, 0, "{ex}");
+}
+
+#[test]
+fn lowercase_table_is_not_the_device() {
+    let (r, dv, _) = world();
+    // the name only: what links to or names TABLE, never the layout ticket
+    let out = r.recall(json!({"query": "TABLE", "limit": 20, "budget_tokens": 20000}));
+    let titles: Vec<&str> = out["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["title"].as_str().unwrap())
+        .collect();
+    assert!(
+        !titles.contains(&"Fix the readings table layout"),
+        "{titles:?}"
+    );
+    assert!(titles.contains(&"TABLE: device page"), "{titles:?}");
+    // a lowercase question does not resolve; it is shown as a guess only
+    let out = r.recall(json!({"query": "table layout"}));
+    let res = &out["resolved"][0];
+    assert_eq!(
+        (&res["name"], &res["method"], &res["used"]),
+        (&json!("table"), &json!("guess"), &json!(false)),
+        "{out:#}"
+    );
+    assert!(res.get("id").is_none());
+    assert_eq!(res["candidates"], json!([dv]));
+    assert_eq!(out["hits"][0]["title"], "Fix the readings table layout");
+    assert!(
+        !out["hits"][0]["reason"].as_str().unwrap().contains(&dv),
+        "{out:#}"
+    );
+}
+
+#[test]
+fn coverage_counts_status_updates_honestly() {
+    let (r, _, _) = world();
+    let out = r.recall(json!({"query": "laptop adapter script"}));
+    let su = out["coverage"]["status_updates_matched"].as_u64().unwrap();
+    assert_eq!(su, 1, "only Card trouble names the laptop adapter: {out:#}");
+    let out = r.recall(json!({"query": "flamingo"}));
+    assert_eq!(out["coverage"]["status_updates_matched"], 0);
+    assert_eq!(out["hits"], json!([]));
+    assert!(out.get("next").is_none());
+    let out = r.recall(json!({"query": "verify", "kinds": ["codex", "ticket"]}));
+    assert_eq!(out["coverage"]["status_updates_matched"], 0);
+    assert_eq!(out["coverage"]["kinds"], json!(["codex", "ticket"]));
+    // status updates are history, and rank under the page that names TABLE
+    let out = r.recall(json!({"query": "TABLE", "kinds": ["status_update"]}));
+    assert_eq!(out["coverage"]["status_updates_matched"], 3);
+    assert!(
+        out["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|h| h["state"] == "historical" && h["kind"] == "status_update")
+    );
+}
+
+#[test]
+fn the_index_follows_new_writes() {
+    let (r, _, _) = world();
+    let out = r.recall(json!({"query": "heatsink"}));
+    assert_eq!(out["hits"], json!([]));
+    let id = r.create(
+        "article",
+        json!({"title": "Cooling notes", "body": "## Heatsink\nUse the small heatsink."}),
+    );
+    let out = r.recall(json!({"query": "heatsink"}));
+    assert_eq!(out["hits"][0]["ref"], json!(id), "{out:#}");
+    assert_eq!(out["coverage"]["index_current"], true);
+    // a comment is its own passage, anchored by its number
+    r.ok(
+        "comment",
+        json!({"id": id, "body": "The fan is quieter than the heatsink alone.", "idempotency_key": "k-recall-c001"}),
+    );
+    let out = r.recall(json!({"query": "fan quieter", "kinds": ["comment"]}));
+    assert_eq!(out["hits"][0]["kind"], "comment", "{out:#}");
+    assert!(out["hits"][0]["anchor"].as_str().unwrap().starts_with('c'));
+}
+
+#[test]
+fn budget_limit_cursor_and_later_intents() {
+    let (r, _, _) = world();
+    let out = r.recall(json!({"query": "TABLE", "limit": 2}));
+    assert_eq!(out["hits"].as_array().unwrap().len(), 2);
+    assert_eq!(out["coverage"]["truncated"], true);
+    let cur = out["coverage"]["next_cursor"].as_str().unwrap().to_owned();
+    assert_eq!(cur, "rc:2");
+    let next = r.recall(json!({"query": "TABLE", "limit": 2, "cursor": cur}));
+    assert_ne!(next["hits"][0]["ref"], out["hits"][0]["ref"]);
+    // a tiny budget: the first hit whole, the rest as ids only
+    let out = r.recall(json!({"query": "TABLE", "budget_tokens": 200}));
+    let shown = out["hits"].as_array().unwrap().len();
+    let more = out["more"].as_array().unwrap();
+    assert!(shown >= 1 && !more.is_empty(), "{out:#}");
+    assert!(
+        more.iter()
+            .all(|m| m["ref"].is_string() && m.get("excerpt").is_none())
+    );
+    assert_eq!(out["coverage"]["truncated"], true);
+    // intents not built yet answer as general, and say so
+    let out = r.recall(json!({"query": "TABLE", "intent": "timeline"}));
+    assert_eq!(out["intent"], "general");
+    assert!(out["note"].as_str().unwrap().contains("not built yet"));
+    // bad input names the argument
+    let (e, err) = r.call("recall", json!({"query": "x", "since": "last week"}));
+    assert!(err);
+    assert_eq!(e["error"]["argument"], "/since");
+    let (e, err) = r.call("recall", json!({"query": "x", "kinds": ["device"]}));
+    assert!(err);
+    assert_eq!(e["error"]["argument"], "/kinds/0");
+}
+
+#[test]
+fn unconfirmed_assets_and_hidden_links_stay_out() {
+    let (r, dv, cdx) = world();
+    // an asset an agent suggested is unconfirmed: not a name recall knows
+    r.create("asset", json!({"name": "LATHE", "type": "tool"}));
+    let out = r.recall(json!({"query": "LATHE"}));
+    assert!(
+        out["resolved"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|x| x.get("id").is_none()),
+        "{out:#}"
+    );
+    // a voided ticket and a person linked to the page are never shown
+    let gone = r.create("task", json!({"subject": "Synthetic scratch task"}));
+    r.link(&gone, &cdx);
+    let v = r.ok("get", json!({"ids": [gone.clone()]}))["items"][0]["v"].clone();
+    r.write(json!({"op": "void", "id": gone, "expected_version": v, "reason": "synthetic check"}));
+    let pe = r.create("person", json!({"full_name": "Synthetic Person"}));
+    r.link(&pe, &cdx);
+    let out = r.recall(json!({"query": "TABLE SD card"}));
+    assert_eq!(out["hits"][0]["ref"], json!(cdx), "{out:#}");
+    let rel = out["hits"][0]["related"].as_array().unwrap();
+    assert!(rel.contains(&json!(dv)), "{out:#}");
+    assert!(
+        !rel.contains(&json!(gone)) && !rel.contains(&json!(pe)),
+        "{out:#}"
+    );
+}

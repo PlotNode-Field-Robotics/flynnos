@@ -104,7 +104,7 @@ pub fn group_for(tool: &str) -> &str {
     }
     match tool {
         "brief" => "system",
-        "find" | "get" | "history" | "plan" | "apply" | "comment" | "upload" => "items",
+        "find" | "get" | "history" | "recall" | "plan" | "apply" | "comment" | "upload" => "items",
         "claim" | "release" => "claims",
         "device" | "device_copy" | "home_assistant" | "screen" | "tv" => "devices",
         _ => "other",
