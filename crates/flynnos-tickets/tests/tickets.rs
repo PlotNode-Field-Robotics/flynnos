@@ -438,6 +438,39 @@ fn an_idea_cannot_be_a_parent_and_promotes_in_place() {
 
 // ------------------------------------------------------------------ lanes
 
+/// FT-975: `waiting_on` that names the owner with a note, or as `flynn`,
+/// still puts the ticket in needs_flynn and the brief's list.
+#[test]
+fn owner_with_a_note_needs_flynn() {
+    let t = boot();
+    let a = agent();
+    let lane = |id: &str| t.computed(id)["lane"].clone();
+    let note = t.create(
+        &a,
+        "task",
+        json!({"subject":"three picks","status":"waiting","waiting_on":"owner: three yes/no picks"}),
+    );
+    let name = t.create(
+        &a,
+        "idea",
+        json!({"subject":"his call","waiting_on":"Flynn"}),
+    );
+    let other = t.create(
+        &a,
+        "task",
+        json!({"subject":"bot","status":"waiting","waiting_on":"flynnos-bot"}),
+    );
+    assert_eq!(lane(&note), json!("needs_flynn"));
+    assert_eq!(lane(&name), json!("needs_flynn"));
+    assert_eq!(lane(&other), json!("blocked_waiting"));
+    let schema = t.tron.reader().schema().clone();
+    let b = t
+        .tron
+        .reader()
+        .read(|v, now| schema.brief(v, now, 10, None));
+    assert_eq!(b["needs_flynn_total"], json!(2));
+}
+
 #[test]
 fn lanes_follow_section_11() {
     let t = boot();

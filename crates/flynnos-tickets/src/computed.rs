@@ -220,9 +220,27 @@ fn text<'a>(it: &'a ItemState, f: &str) -> Option<&'a str> {
     it.fields.get(f).and_then(Value::as_str)
 }
 
-/// Does the ticket wait on the owner (`waiting_on = owner`)?
+/// Does the ticket wait on the owner? `waiting_on` is `owner` or `flynn`,
+/// alone or followed by a note (`owner: three picks`, `Flynn - BAT1`), in
+/// any case (FT-975): agents write the note form, and an exact match let
+/// those tickets fall out of `needs_flynn`.
 pub fn waits_on_owner(it: &ItemState) -> bool {
-    text(it, "waiting_on").is_some_and(|w| w.trim() == "owner")
+    text(it, "waiting_on").is_some_and(names_owner)
+}
+
+/// Does a `waiting_on` value name the owner? Its first word (letters only)
+/// is `owner` or `flynn`, whatever the case; `owners-guide` or `flynnos`
+/// are other words and do not count.
+pub fn names_owner(w: &str) -> bool {
+    let w = w.trim_start();
+    let end = w
+        .find(|c: char| !c.is_ascii_alphabetic())
+        .unwrap_or(w.len());
+    let (word, rest) = w.split_at(end);
+    // `flynn-bot` or `owner_x` is one longer word; `flynn - note` is not
+    let joined =
+        (rest.starts_with('-') && !rest.starts_with("- ") && rest != "-") || rest.starts_with('_');
+    (word.eq_ignore_ascii_case("owner") || word.eq_ignore_ascii_case("flynn")) && !joined
 }
 
 /// The lane of a ticket (§11.1), `None` for a voided ticket or a non-ticket.
@@ -347,6 +365,38 @@ mod tests {
             parse_when("2026-12-08T16:00:30.5+00:00"),
             Some(When::At(days_from_civil(2026, 12, 8) * DAY_MS + 57_630_000))
         );
+    }
+
+    #[test]
+    fn owner_words() {
+        for w in [
+            "owner",
+            " Owner ",
+            "OWNER",
+            "flynn",
+            "Flynn",
+            "owner: three yes/no picks",
+            "owner:BAT1 reseat",
+            "flynn: said wait",
+            "Flynn - his call",
+            "flynn's OK",
+            "owner (picks)",
+        ] {
+            assert!(names_owner(w), "{w:?} names the owner");
+        }
+        for w in [
+            "",
+            "part",
+            "agent:desk-a",
+            "owners-guide",
+            "flynnos",
+            "flynn-bot",
+            "owner_x",
+            "weather",
+            "the owner",
+        ] {
+            assert!(!names_owner(w), "{w:?} does not name the owner");
+        }
     }
 
     #[test]
