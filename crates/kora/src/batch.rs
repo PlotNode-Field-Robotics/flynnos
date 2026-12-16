@@ -89,7 +89,7 @@ impl Batch {
         if !valid_batch_id(&self.batch_id) {
             return Err("bad batch_id".into());
         }
-        if (self.sent_ms - now_ms).abs() > MAX_SKEW_MS {
+        if self.sent_ms.abs_diff(now_ms) > MAX_SKEW_MS.unsigned_abs() {
             return Err("sent_ms is too far from Kora's clock".into());
         }
         if self.events.len() > MAX_EVENTS

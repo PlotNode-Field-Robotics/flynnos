@@ -36,10 +36,13 @@ impl std::fmt::Debug for KoraKey {
 }
 
 impl KoraKey {
-    /// Load `<dir>/kora-key.pk8`, or make it (0600) when there is none.
+    /// Load `<dir>/kora-key.pk8`, or make it (0600) when there is none. An
+    /// existing key file is refused unless it is a regular file owned by the
+    /// user Kora runs as with no group or other rights
+    /// ([`files::check_private`]).
     pub fn load_or_create(dir: &Path) -> Result<KoraKey, String> {
         let path = dir.join(KEY_FILE);
-        let pkcs8 = match files::read_capped(&path, 4096) {
+        let pkcs8 = match files::read_private(&path, 4096, "Kora's key file") {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let rng = ring::rand::SystemRandom::new();
@@ -95,7 +98,7 @@ impl KoraKey {
             id: kora_core::hash::id("ord-", &[&plan.id, &now_ms.to_string(), &hex(&nonce)]),
             device: plan.device.clone(),
             issued_ms: now_ms,
-            expires_ms: now_ms + ttl,
+            expires_ms: now_ms.saturating_add(ttl),
             playbook: plan.playbook.clone(),
             would_have: Some(plan.id.clone()),
             mode,

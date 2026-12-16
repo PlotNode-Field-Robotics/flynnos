@@ -671,7 +671,11 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     (
         "kora.retention_days",
-        "integer 1 to 365, default 30; days raw events and heartbeats are kept (incidents, would-haves and scores are kept for good)",
+        "integer 1 to 365, default 30; days raw events and heartbeats are kept (would-haves are kept 90 days; incidents and scores for good)",
+    ),
+    (
+        "kora.raw_mb_per_day",
+        "integer 1 to 65536, default 256; MiB of raw events and heartbeats stored per UTC day (past it events are dropped, counted, and Kora opens one incident about it that day)",
     ),
     (
         "kora.heartbeat_misses",
@@ -704,6 +708,10 @@ pub const KEYS: &[(&str, &str)] = &[
     (
         "kora.tickets",
         "true or false, default true; one bug ticket (tag kora) per incident fingerprint, its count updated instead of duplicates",
+    ),
+    (
+        "kora.tickets_per_hour",
+        "integer 1 to 1000, default 10; most new tickets Kora makes in one hour across all devices (past it one rollup ticket counts the rest)",
     ),
     (
         "kora.maps_dir",

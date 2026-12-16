@@ -4,7 +4,9 @@
 //! [kora]
 //! enabled = true
 //! listen = "127.0.0.1:7841"        # loopback; Caddy proxies /kora/v1/ingest to it
-//! retention_days = 30              # raw events; incidents and would-haves are kept
+//! retention_days = 30              # raw events; would-haves 90 days; incidents kept
+//! raw_mb_per_day = 256             # raw event bytes stored per day
+//! tickets_per_hour = 10            # new tickets per hour, then one rollup
 //! heartbeat_misses = 3
 //! alert_cooldown_min = 120
 //! lab_repo = "owner/kora-proving-ground"
@@ -30,7 +32,11 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     (
         "kora.retention_days",
-        "integer 1 to 365, default 30; days raw events and heartbeats are kept (incidents, would-haves and scores are kept for good)",
+        "integer 1 to 365, default 30; days raw events and heartbeats are kept (would-haves are kept 90 days; incidents and scores for good)",
+    ),
+    (
+        "kora.raw_mb_per_day",
+        "integer 1 to 65536, default 256; MiB of raw events and heartbeats stored per UTC day (past it events are dropped, counted, and Kora opens one incident about it that day)",
     ),
     (
         "kora.heartbeat_misses",
@@ -63,6 +69,10 @@ pub const KEYS: &[(&str, &str)] = &[
     (
         "kora.tickets",
         "true or false, default true; one bug ticket (tag kora) per incident fingerprint, its count updated instead of duplicates",
+    ),
+    (
+        "kora.tickets_per_hour",
+        "integer 1 to 1000, default 10; most new tickets Kora makes in one hour across all devices (past it one rollup ticket counts the rest)",
     ),
     (
         "kora.maps_dir",
@@ -118,6 +128,8 @@ pub struct KoraConfig {
     pub alerts: bool,
     pub alert_cooldown_min: u32,
     pub tickets: bool,
+    pub tickets_per_hour: u32,
+    pub raw_mb_per_day: u32,
     pub maps_dir: Option<PathBuf>,
     pub lab_repo: Option<String>,
     pub lab_token_file: Option<PathBuf>,
@@ -143,6 +155,8 @@ impl Default for KoraConfig {
             alerts: true,
             alert_cooldown_min: 120,
             tickets: true,
+            tickets_per_hour: 10,
+            raw_mb_per_day: 256,
             maps_dir: None,
             lab_repo: None,
             lab_token_file: None,
@@ -248,6 +262,8 @@ pub fn parse(mut t: toml::Table) -> Result<KoraConfig, ConfigError> {
         10_080,
         &mut c.alert_cooldown_min,
     )?;
+    int(&mut t, "tickets_per_hour", 1, 1000, &mut c.tickets_per_hour)?;
+    int(&mut t, "raw_mb_per_day", 1, 65_536, &mut c.raw_mb_per_day)?;
     int(&mut t, "lab_every_min", 30, 10_080, &mut c.lab_every_min)?;
     int(&mut t, "lab_max_bundles", 1, 200, &mut c.lab_max_bundles)?;
     c.maps_dir = abs_path(&mut t, "maps_dir")?;
@@ -293,11 +309,16 @@ mod tests {
         assert_eq!(c.lab_repo.as_deref(), Some("a/b"));
         assert!(p("lab_repo = \"a/../b\"\nlab_token_file = \"/etc/t\"").is_err());
         assert!(p("maps_dir = \"rel\"").is_err());
+        assert_eq!(c.tickets_per_hour, 10);
+        assert_eq!(p("").unwrap().raw_mb_per_day, 256);
+        assert!(p("tickets_per_hour = 0").is_err());
+        assert!(p("raw_mb_per_day = 0").is_err());
+        assert!(p("raw_mb_per_day = 65537").is_err());
     }
 
     #[test]
     fn every_key_is_documented() {
-        let all = "enabled = true\nlisten = \"127.0.0.1:1\"\nretention_days = 2\nheartbeat_misses = 2\nbatches_per_min = 2\nevents_per_min = 20\nincident_window_min = 2\ncross_min_devices = 2\nalerts = true\nalert_cooldown_min = 2\ntickets = true\nmaps_dir = \"/m\"\nlab_repo = \"a/b\"\nlab_token_file = \"/t\"\nlab_every_min = 30\nlab_max_bundles = 2\n";
+        let all = "enabled = true\nlisten = \"127.0.0.1:1\"\nretention_days = 2\nheartbeat_misses = 2\nbatches_per_min = 2\nevents_per_min = 20\nincident_window_min = 2\ncross_min_devices = 2\nalerts = true\nalert_cooldown_min = 2\ntickets = true\ntickets_per_hour = 5\nraw_mb_per_day = 10\nmaps_dir = \"/m\"\nlab_repo = \"a/b\"\nlab_token_file = \"/t\"\nlab_every_min = 30\nlab_max_bundles = 2\n";
         p(all).unwrap();
         let table: toml::Table = all.parse().unwrap();
         for k in table.keys() {

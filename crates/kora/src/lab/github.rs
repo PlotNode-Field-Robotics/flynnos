@@ -4,10 +4,11 @@
 //! placed in the `Authorization` header of API requests only, and never
 //! logged. An artifact download answers with a redirect to GitHub's blob
 //! storage; that one request goes out **without** the token (the link is
-//! already signed), so the token never leaves api.github.com.
+//! already signed), so the token never leaves api.github.com, and only to a
+//! host on [`super::REDIRECT_HOST_SUFFIXES`].
 
 use std::io::Read;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,8 +31,8 @@ impl std::fmt::Debug for Token {
     }
 }
 
-/// Read the token file: a regular file (a link is refused), closed to
-/// group and others, at most 4096 bytes, one line of visible characters.
+/// Read the token file: a regular file (a link is refused), owned by the
+/// user Kora runs as and closed to group and others, at most 4096 bytes, one line of visible characters.
 /// The error never carries the file's content.
 pub fn read_token(path: &Path) -> Result<Token, String> {
     let f = std::fs::OpenOptions::new()
@@ -42,12 +43,7 @@ pub fn read_token(path: &Path) -> Result<Token, String> {
     let meta = f
         .metadata()
         .map_err(|_| "the lab token file cannot be read".to_string())?;
-    if !meta.is_file() {
-        return Err("the lab token file is not a regular file".into());
-    }
-    if meta.mode() & 0o077 != 0 {
-        return Err("the lab token file is readable by group or others (chmod 600)".into());
-    }
+    crate::files::check_private(&meta, "the lab token file")?;
     let mut buf = Vec::new();
     f.take(4097)
         .read_to_end(&mut buf)
@@ -185,9 +181,13 @@ impl ArtifactSource for GitHub {
             .headers()
             .get("location")
             .and_then(|v| v.to_str().ok())
-            .filter(|l| l.starts_with("https://") && l.len() < 8192)
-            .ok_or("artifact download: no https redirect")?
+            .filter(|l| l.len() < 8192)
+            .ok_or("artifact download: no redirect")?
             .to_string();
+        // pinned to GitHub's artifact hosts (see REDIRECT_HOST_SUFFIXES)
+        if !super::redirect_allowed(&loc) {
+            return Err("artifact download: redirect to a host that is not GitHub's".into());
+        }
         // the signed storage link: no token on this request
         let mut r = self.agent.get(&loc).call().map_err(|e| why(&e))?;
         if r.status().as_u16() != 200 {

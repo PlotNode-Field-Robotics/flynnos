@@ -4,17 +4,21 @@
 //! append-only JSON-lines store:
 //!
 //! ```text
-//! events/2026-12-15.jsonl    raw events and heartbeats, one file per UTC day; pruned
+//! events/2026-12-15.jsonl    raw events and heartbeats, one file per UTC day; capped per day, pruned
 //! batches/2026-12-15.ids     batch ids taken that day (idempotency); pruned
-//! incidents.jsonl            incident snapshots, newest line per id wins; kept
-//! would_haves.jsonl          every would-have with its evidence; kept
+//! incidents.jsonl            incident snapshots, newest line per id wins; compacted daily; kept
+//! would_haves.jsonl          every would-have with its evidence; capped, kept 90 days
 //! marks.jsonl                scorecard marks; kept
 //! state.json                 planner state, heartbeats, tickets, alert times
 //! ```
 //!
-//! Raw events are kept `retention_days` (30 by default); incidents,
-//! would-haves and marks are kept for good. [`Store::prune`] runs on a
-//! schedule and removes whole day files only.
+//! Raw events are kept `retention_days` (30 by default) and each day file
+//! stops growing at `raw_mb_per_day` ([`Store::append_raw`] drops past it).
+//! Would-haves are kept [`WOULD_HAVE_DAYS`] and the file stops growing at
+//! [`MAX_WOULD_HAVES_BYTES`]; incidents and marks are kept for good, and
+//! `incidents.jsonl` is rewritten once a day to the newest snapshot per id
+//! ([`Store::compact_incidents`]). [`Store::prune`] runs on a schedule and
+//! removes whole day files only.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -26,6 +30,20 @@ use crate::model::{IncidentRecord, Mark, StoredWouldHave};
 
 /// Milliseconds in a day.
 pub const DAY_MS: i64 = 86_400_000;
+/// Days a would-have is kept.
+pub const WOULD_HAVE_DAYS: i64 = 90;
+/// The largest `would_haves.jsonl` grows; past it a new would-have is kept
+/// in memory only (and counted).
+pub const MAX_WOULD_HAVES_BYTES: u64 = 256 << 20;
+
+/// What [`Store::append_raw`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Appended {
+    /// Written to the day file.
+    Written,
+    /// Not written: the day file is at its cap. Carries the lines dropped.
+    OverCap(usize),
+}
 
 /// Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm).
 pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
@@ -92,6 +110,8 @@ pub enum RawLine {
 #[derive(Debug, Clone)]
 pub struct Store {
     root: PathBuf,
+    /// The most bytes one raw day file may hold.
+    raw_cap: u64,
 }
 
 impl Store {
@@ -106,7 +126,14 @@ impl Store {
         }
         Ok(Store {
             root: root.to_path_buf(),
+            raw_cap: u64::MAX,
         })
+    }
+
+    /// Cap each raw day file at `bytes`.
+    pub fn with_raw_cap(mut self, bytes: u64) -> Store {
+        self.raw_cap = bytes;
+        self
     }
 
     pub fn root(&self) -> &Path {
@@ -117,10 +144,12 @@ impl Store {
         format!("kora store {what}: {e}")
     }
 
-    /// Append raw lines to the day file of `at_ms`.
-    pub fn append_raw(&self, at_ms: i64, lines: &[RawLine]) -> Result<(), String> {
+    /// Append raw lines to the day file of `at_ms`. When the lines would
+    /// take the day file past its cap they are not written
+    /// ([`Appended::OverCap`]); the caller counts the drop.
+    pub fn append_raw(&self, at_ms: i64, lines: &[RawLine]) -> Result<Appended, String> {
         if lines.is_empty() {
-            return Ok(());
+            return Ok(Appended::Written);
         }
         let path = self
             .root
@@ -139,7 +168,12 @@ impl Store {
             .mode(0o600)
             .open(&path)
             .map_err(|e| self.err("events", e))?;
-        f.write_all(&buf).map_err(|e| self.err("events", e))
+        let size = f.metadata().map_err(|e| self.err("events", e))?.len();
+        if size.saturating_add(buf.len() as u64) > self.raw_cap {
+            return Ok(Appended::OverCap(lines.len()));
+        }
+        f.write_all(&buf).map_err(|e| self.err("events", e))?;
+        Ok(Appended::Written)
     }
 
     /// Remember a batch id as taken on the day of `at_ms`.
@@ -169,8 +203,15 @@ impl Store {
                 .root
                 .join("batches")
                 .join(format!("{y:04}-{m:02}-{dd:02}.ids"));
-            if let Ok(text) = std::fs::read_to_string(&path) {
-                out.extend(text.lines().map(str::to_string));
+            // bytes, not text: one damaged line never hides the rest
+            if let Ok(bytes) = std::fs::read(&path) {
+                out.extend(
+                    bytes
+                        .split(|b| *b == b'\n')
+                        .filter_map(|l| std::str::from_utf8(l).ok())
+                        .filter(|l| !l.is_empty())
+                        .map(str::to_string),
+                );
             }
         }
         out
@@ -186,9 +227,62 @@ impl Store {
             .map_err(|e| self.err("incidents", e))
     }
 
-    pub fn append_would_have(&self, w: &StoredWouldHave) -> Result<(), String> {
-        files::append_line(&self.root.join("would_haves.jsonl"), w)
-            .map_err(|e| self.err("would_haves", e))
+    /// Append a would-have. Past [`MAX_WOULD_HAVES_BYTES`] it is not
+    /// written (`Ok(false)`).
+    pub fn append_would_have(&self, w: &StoredWouldHave) -> Result<bool, String> {
+        let path = self.root.join("would_haves.jsonl");
+        let size = std::fs::metadata(&path).map_or(0, |m| m.len());
+        if size >= MAX_WOULD_HAVES_BYTES {
+            return Ok(false);
+        }
+        files::append_line(&path, w).map_err(|e| self.err("would_haves", e))?;
+        Ok(true)
+    }
+
+    /// Drop would-haves received more than [`WOULD_HAVE_DAYS`] before
+    /// `now_ms` (and damaged lines), rewriting the file atomically. Returns
+    /// how many went.
+    pub fn prune_would_haves(&self, now_ms: i64) -> Result<u64, String> {
+        #[derive(Deserialize)]
+        struct At {
+            received_ms: i64,
+        }
+        let keep_from = now_ms.saturating_sub(WOULD_HAVE_DAYS.saturating_mul(DAY_MS));
+        files::rewrite_lines(&self.root.join("would_haves.jsonl"), |l| {
+            serde_json::from_slice::<At>(l).is_ok_and(|a| a.received_ms >= keep_from)
+        })
+        .map(|(_, dropped)| dropped)
+        .map_err(|e| self.err("would_haves", e))
+    }
+
+    /// Rewrite `incidents.jsonl` to the newest snapshot of each id, in the
+    /// order of those snapshots, atomically. Damaged lines go too. Returns
+    /// how many lines went.
+    pub fn compact_incidents(&self) -> Result<u64, String> {
+        #[derive(Deserialize)]
+        struct Id {
+            id: String,
+        }
+        let path = self.root.join("incidents.jsonl");
+        // first pass: the line number of each id's newest snapshot
+        let mut newest: std::collections::HashMap<String, u64> = Default::default();
+        let mut n = 0u64;
+        files::for_each_line(&path, |l| {
+            if let Ok(i) = serde_json::from_slice::<Id>(l) {
+                newest.insert(i.id, n);
+            }
+            n += 1;
+        })
+        .map_err(|e| self.err("incidents", e))?;
+        // second pass: keep only those lines
+        let mut n = 0u64;
+        files::rewrite_lines(&path, |l| {
+            let keep = serde_json::from_slice::<Id>(l).is_ok_and(|i| newest.get(&i.id) == Some(&n));
+            n += 1;
+            keep
+        })
+        .map(|(_, dropped)| dropped)
+        .map_err(|e| self.err("incidents", e))
     }
 
     pub fn append_mark(&self, m: &Mark) -> Result<(), String> {

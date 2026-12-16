@@ -111,16 +111,40 @@ fn cfg(maps: Option<&Path>) -> KoraConfig {
 }
 
 fn open(dir: &Path, maps: Option<&Path>) -> Kora {
+    open_with(dir, maps, |_| {}, T0)
+}
+
+fn open_with(
+    dir: &Path,
+    maps: Option<&Path>,
+    tweak: impl FnOnce(&mut KoraConfig),
+    now: i64,
+) -> Kora {
+    try_open(dir, maps, tweak, now).unwrap()
+}
+
+fn try_open(
+    dir: &Path,
+    maps: Option<&Path>,
+    tweak: impl FnOnce(&mut KoraConfig),
+    now: i64,
+) -> Result<Kora, String> {
     let log: kora::Log = Arc::new(|_: Level, _: &str| {});
+    let mut c = cfg(maps);
+    tweak(&mut c);
     Kora::open(
-        cfg(maps),
+        c,
         &dir.join("kora"),
         Arc::new(Dir),
         Arc::new(kora::store::utc_day),
         log,
-        T0,
+        now,
     )
-    .unwrap()
+}
+
+/// The one body every refused signed post gets.
+fn is_forbidden(r: &kora::Reply) -> bool {
+    r.status == 403 && r.body == json!({"error": "forbidden"})
 }
 
 fn tentacle() -> Ed25519KeyPair {
@@ -178,8 +202,7 @@ fn enrol(kora: &Kora, device: &str, now: i64) -> Ed25519KeyPair {
         &batch_of(device, "b-hello", vec![], vec![], now),
         now,
     );
-    assert_eq!(r.status, 403, "{r:?}");
-    assert_eq!(r.body["state"], "waiting");
+    assert!(is_forbidden(&r), "{r:?}");
     kora.accept(device, &fingerprint_of(&k)[..8], now).unwrap();
     k
 }
@@ -204,8 +227,7 @@ fn a_new_key_waits_until_flynn_accepts_it_and_strangers_learn_nothing() {
     let k = tentacle();
     let b = batch_of("DV-13", "b-1", vec![], vec![hb("DV-13", 1, T0)], T0);
     let r = post(&kora, &k, &b, T0);
-    assert_eq!(r.status, 403);
-    assert_eq!(r.body["state"], "waiting");
+    assert!(is_forbidden(&r), "{r:?}");
     // a bad signature, a missing key, any other device record: no trace
     let body = serde_json::to_vec(&b).unwrap();
     let other = tentacle();
@@ -216,13 +238,9 @@ fn a_new_key_waits_until_flynn_accepts_it_and_strangers_learn_nothing() {
     );
     assert_eq!(kora.ingest("zz", "00", &body, T0).status, 404);
     let r = post(&kora, &k, &batch_of("DV-77", "b-2", vec![], vec![], T0), T0);
-    assert_eq!(r.status, 403);
-    assert_eq!(r.body["error"], "unknown_device");
+    assert!(is_forbidden(&r), "{r:?}");
     let r = post(&kora, &k, &batch_of("DV-99", "b-2", vec![], vec![], T0), T0);
-    assert_eq!(
-        r.body["error"], "unknown_device",
-        "a waiting device record is not ready"
-    );
+    assert!(is_forbidden(&r), "a waiting device record is not ready");
     // the waiting key is listed with the exact owner command
     let h = kora.health_view(T0);
     assert_eq!(h["waiting"][0]["device"], "DV-13");
@@ -251,10 +269,12 @@ fn a_new_key_waits_until_flynn_accepts_it_and_strangers_learn_nothing() {
         403
     );
     kora.accept("DV-13", &fingerprint_of(&k2), T0).unwrap();
-    assert_eq!(
-        post(&kora, &k, &batch_of("DV-13", "b-4", vec![], vec![], T0), T0).body["state"],
-        "refused"
-    );
+    assert!(is_forbidden(&post(
+        &kora,
+        &k,
+        &batch_of("DV-13", "b-4", vec![], vec![], T0),
+        T0
+    )));
     assert_eq!(
         post(
             &kora,
@@ -267,16 +287,12 @@ fn a_new_key_waits_until_flynn_accepts_it_and_strangers_learn_nothing() {
     );
     // revoked: refused
     kora.revoke("DV-13", T0).unwrap();
-    assert_eq!(
-        post(
-            &kora,
-            &k2,
-            &batch_of("DV-13", "b-5", vec![], vec![], T0),
-            T0
-        )
-        .body["state"],
-        "refused"
-    );
+    assert!(is_forbidden(&post(
+        &kora,
+        &k2,
+        &batch_of("DV-13", "b-5", vec![], vec![], T0),
+        T0
+    )));
     // enrolment survives a restart
     drop(kora);
     let kora = open(t.path(), None);
@@ -850,4 +866,640 @@ fn hostile_log_text_never_becomes_an_action() {
             assert_eq!(w["ready"], false);
         }
     }
+}
+
+#[test]
+fn every_refusal_of_a_signed_post_looks_the_same() {
+    let t = Tmp::new("oracle");
+    let kora = open(t.path(), None);
+    let enrolled = enrol(&kora, "DV-4", T0);
+    let stranger = tentacle();
+    let mut bodies = Vec::new();
+    // unknown device, a device record that is not ready, a new key
+    // (waiting), the same waiting key again, a key enrolled for another
+    // device, a bad shape from a stranger and a body that is not a batch
+    for (k, b) in [
+        (&stranger, batch_of("DV-77", "b-1", vec![], vec![], T0)),
+        (&stranger, batch_of("DV-99", "b-1", vec![], vec![], T0)),
+        (&stranger, batch_of("DV-13", "b-1", vec![], vec![], T0)),
+        (&stranger, batch_of("DV-13", "b-2", vec![], vec![], T0)),
+        (&enrolled, batch_of("DV-13", "b-3", vec![], vec![], T0)),
+        (&stranger, {
+            let mut b = batch_of("DV-13", "b-4", vec![], vec![], T0);
+            b.v = 9;
+            b
+        }),
+        (
+            &stranger,
+            batch_of("DV-77", "b-5", vec![], vec![], T0 - 3 * 86_400_000),
+        ),
+    ] {
+        let r = post(&kora, k, &b, T0);
+        assert!(is_forbidden(&r), "{r:?}");
+        bodies.push(serde_json::to_vec(&r.body).unwrap());
+    }
+    let junk = b"not a batch".to_vec();
+    let r = kora.ingest(
+        &key_hex(&stranger),
+        &batch::sign(&stranger, &junk),
+        &junk,
+        T0,
+    );
+    assert!(is_forbidden(&r), "{r:?}");
+    bodies.push(serde_json::to_vec(&r.body).unwrap());
+    bodies.dedup();
+    assert_eq!(bodies.len(), 1, "one body for every refusal");
+    // the key enrolled for DV-4 was not recorded as waiting for DV-13
+    assert!(
+        !kora
+            .enrolments()
+            .iter()
+            .any(|e| e.device == "DV-13" && e.key == key_hex(&enrolled))
+    );
+    // a bad shape from the enrolled key is a 400 it can act on
+    let mut bad = batch_of("DV-4", "b-6", vec![], vec![], T0);
+    bad.v = 9;
+    assert_eq!(post(&kora, &enrolled, &bad, T0).status, 400);
+    let r = kora.ingest(
+        &key_hex(&enrolled),
+        &batch::sign(&enrolled, &junk),
+        &junk,
+        T0,
+    );
+    assert_eq!(r.status, 400);
+}
+
+/// Let `device`'s Tentacle go quiet from `from` until a silence incident
+/// opens; returns when it did.
+fn go_silent(kora: &Kora, k: &Ed25519KeyPair, device: &str, id: &str, from: i64) -> i64 {
+    assert_eq!(
+        post(
+            kora,
+            k,
+            &batch_of(device, id, vec![], vec![hb(device, 1, from)], from),
+            from
+        )
+        .status,
+        200
+    );
+    let late = from + 4 * 60_000;
+    kora.tick(late, None);
+    late
+}
+
+#[test]
+fn new_tickets_are_capped_per_hour_and_the_rest_roll_up() {
+    let t = Tmp::new("ticketcap");
+    let kora = open_with(t.path(), None, |c| c.tickets_per_hour = 1, T0);
+    let sink = Sink::default();
+    let k4 = enrol(&kora, "DV-4", T0);
+    let k6 = enrol(&kora, "DV-6", T0);
+    let k13 = enrol(&kora, "DV-13", T0);
+    go_silent(&kora, &k4, "DV-4", "a-1", T0);
+    go_silent(&kora, &k6, "DV-6", "a-1", T0);
+    let late = go_silent(&kora, &k13, "DV-13", "a-1", T0);
+    kora.tick(late + 1000, Some(&sink));
+    let calls = sink.calls.lock().unwrap().clone();
+    let new: Vec<&TicketJob> = calls
+        .iter()
+        .filter(|(id, j)| id.is_none() && j.fingerprint != kora::ROLLUP_FINGERPRINT)
+        .map(|(_, j)| j)
+        .collect();
+    assert_eq!(new.len(), 1, "one new ticket this hour: {calls:?}");
+    let rollup: Vec<&TicketJob> = calls
+        .iter()
+        .filter(|(_, j)| j.fingerprint == kora::ROLLUP_FINGERPRINT)
+        .map(|(_, j)| j)
+        .collect();
+    assert_eq!(rollup.len(), 1);
+    assert_eq!(rollup[0].subject, "Kora: 2 more incidents this hour");
+    assert!(rollup[0].body.contains("silence:"));
+    let h = kora.health_view(late + 1000);
+    assert_eq!(h["store"]["tickets_this_hour"], 1);
+    assert_eq!(h["store"]["tickets_rolled_up_this_hour"], 2);
+    let rollup_id = h["store"]["rollup_ticket"].as_str().unwrap().to_string();
+    // nothing new: no more writes
+    sink.calls.lock().unwrap().clear();
+    kora.tick(late + 2000, Some(&sink));
+    assert!(sink.calls.lock().unwrap().is_empty());
+    // the device with a ticket goes quiet again: its ticket is updated
+    // (repeats are never capped) and nothing rolls up
+    let ticketed = new[0].fingerprint.clone();
+    let dev = ticketed.strip_prefix("silence:").unwrap().to_string();
+    let k = match dev.as_str() {
+        "DV-4" => &k4,
+        "DV-6" => &k6,
+        _ => &k13,
+    };
+    let again = go_silent(&kora, k, &dev, "a-2", late + 60_000);
+    kora.tick(again + 1000, Some(&sink));
+    let calls = sink.calls.lock().unwrap().clone();
+    assert!(
+        calls
+            .iter()
+            .any(|(id, j)| id.is_some() && j.fingerprint == ticketed),
+        "{calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .all(|(_, j)| j.fingerprint != kora::ROLLUP_FINGERPRINT)
+    );
+    // the next hour: a rolled-up kind gets its own ticket, and the rollup
+    // ticket is the same one when it is needed again
+    sink.calls.lock().unwrap().clear();
+    let next_hour = T0 + 2 * 3_600_000;
+    for (k, dev) in [(&k4, "DV-4"), (&k6, "DV-6"), (&k13, "DV-13")] {
+        post(
+            &kora,
+            k,
+            &batch_of(dev, "a-3", vec![], vec![hb(dev, 3, next_hour)], next_hour),
+            next_hour,
+        );
+    }
+    let quiet = next_hour + 4 * 60_000;
+    kora.tick(quiet, Some(&sink));
+    let calls = sink.calls.lock().unwrap().clone();
+    let new = calls
+        .iter()
+        .filter(|(id, j)| id.is_none() && j.fingerprint != kora::ROLLUP_FINGERPRINT)
+        .count();
+    assert_eq!(new, 1, "{calls:?}");
+    let r: Vec<&(Option<String>, TicketJob)> = calls
+        .iter()
+        .filter(|(_, j)| j.fingerprint == kora::ROLLUP_FINGERPRINT)
+        .collect();
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].0.as_deref(), Some(rollup_id.as_str()));
+    assert_eq!(r[0].1.subject, "Kora: 1 more incidents this hour");
+}
+
+#[test]
+fn alert_times_and_ticket_links_are_forgotten_30_days_after_close() {
+    let t = Tmp::new("outputs");
+    let kora = open(t.path(), None);
+    let sink = Sink::default();
+    let k = enrol(&kora, "DV-13", T0);
+    let late = go_silent(&kora, &k, "DV-13", "b-1", T0);
+    assert_eq!(kora.take_alerts(), 1);
+    kora.tick(late + 1000, Some(&sink));
+    // back: the silence closes
+    let back = late + 120_000;
+    post(
+        &kora,
+        &k,
+        &batch_of("DV-13", "b-2", vec![], vec![hb("DV-13", 2, back)], back),
+        back,
+    );
+    // ten days on it goes quiet again: the same ticket, no cooldown issue
+    let ten = back + 10 * 86_400_000;
+    let late = go_silent(&kora, &k, "DV-13", "b-3", ten);
+    kora.tick(late + 1000, Some(&sink));
+    {
+        let calls = sink.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].0.as_deref(), Some("FT-901"), "{calls:?}");
+    }
+    let back = late + 120_000;
+    post(
+        &kora,
+        &k,
+        &batch_of("DV-13", "b-4", vec![], vec![hb("DV-13", 4, back)], back),
+        back,
+    );
+    kora.tick(back + 1000, Some(&sink));
+    // 31 days after that close, the daily prune forgets the fingerprint:
+    // the next silence is a new ticket
+    let month = back + 31 * 86_400_000;
+    post(
+        &kora,
+        &k,
+        &batch_of("DV-13", "b-5", vec![], vec![hb("DV-13", 5, month)], month),
+        month,
+    );
+    kora.tick(month + 1000, Some(&sink));
+    let late = month + 4 * 60_000;
+    kora.tick(late, None);
+    kora.tick(late + 1000, Some(&sink));
+    let calls = sink.calls.lock().unwrap();
+    let last = calls.last().unwrap();
+    assert_eq!(last.1.fingerprint, "silence:DV-13");
+    assert_eq!(last.0, None, "{calls:?}");
+    // kora.json keeps no ticket for it before the new one was made
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(t.path().join("kora/kora.json")).unwrap()).unwrap();
+    assert_eq!(saved["tickets"]["silence:DV-13"]["id"], "FT-902");
+}
+
+#[test]
+fn the_raw_store_stops_at_its_daily_cap_and_says_so_once() {
+    let t = Tmp::new("rawcap");
+    let kora = open_with(
+        t.path(),
+        None,
+        |c| {
+            c.raw_mb_per_day = 1;
+            c.events_per_min = 100_000;
+        },
+        T0,
+    );
+    let k = enrol(&kora, "DV-4", T0);
+    let small = Event::new("DV-4", Source::Journal, T0, Severity::Info, "small");
+    let r = post(
+        &kora,
+        &k,
+        &batch_of("DV-4", "b-1", vec![small], vec![], T0),
+        T0,
+    );
+    assert_eq!(r.body["raw_dropped"], 0);
+    let big = |id: &str, n: usize| {
+        let events = (0..n)
+            .map(|i| {
+                Event::new(
+                    "DV-4",
+                    Source::Journal,
+                    T0,
+                    Severity::Info,
+                    format!("{i} {}", "y".repeat(8000)),
+                )
+            })
+            .collect();
+        batch_of("DV-4", id, events, vec![], T0)
+    };
+    let r = post(&kora, &k, &big("b-2", 150), T0);
+    assert_eq!(r.status, 200, "{r:?}");
+    assert_eq!(r.body["raw_dropped"], 150);
+    let r = post(&kora, &k, &big("b-3", 10), T0);
+    assert_eq!(r.body["raw_dropped"], 0, "a small one still fits");
+    let r = post(&kora, &k, &big("b-4", 150), T0);
+    assert_eq!(r.body["raw_dropped"], 150);
+    let size = std::fs::metadata(
+        t.path()
+            .join("kora/real/events")
+            .join(format!("{}.jsonl", kora::store::utc_day(T0))),
+    )
+    .unwrap()
+    .len();
+    assert!(size <= 1 << 20, "{size}");
+    let h = kora.health_view(T0);
+    assert_eq!(h["store"]["raw_dropped_today"], 300);
+    // one self-incident for the day, and a ticket for it
+    let open = kora.incidents_view(true, REAL, 50, T0);
+    let own: Vec<&serde_json::Value> = open["incidents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["fingerprint"] == "kora:raw_cap")
+        .collect();
+    assert_eq!(own.len(), 1, "{open}");
+    let sink = Sink::default();
+    kora.tick(T0 + 1000, Some(&sink));
+    assert!(
+        sink.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, j)| j.fingerprint == "kora:raw_cap" && j.subject.contains("daily cap"))
+    );
+    assert_eq!(kora.take_alerts(), 0, "a ticket, not a phone alert");
+}
+
+#[test]
+fn would_haves_are_kept_90_days_and_incidents_compact_daily() {
+    let t = Tmp::new("compact");
+    let kora = open(t.path(), None);
+    let k = enrol(&kora, "DV-4", T0);
+    let oom = |t: i64| {
+        Event::new(
+            "DV-4",
+            Source::Kmsg,
+            t,
+            Severity::Error,
+            "Out of memory: Killed process 7 (x)",
+        )
+    };
+    for i in 0..3 {
+        let now = T0 + i * 1000;
+        post(
+            &kora,
+            &k,
+            &batch_of("DV-4", &format!("b-{i}"), vec![oom(now)], vec![], now),
+            now,
+        );
+    }
+    let inc = t.path().join("kora/real/incidents.jsonl");
+    let lines = |p: &Path| {
+        std::fs::read_to_string(p)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let ids = kora.with_real(|e| e.incidents().count());
+    assert!(ids >= 1);
+    assert!(lines(&inc) > ids, "several snapshots before compaction");
+    // the first tick of a day compacts
+    kora.tick(T0 + 10_000, None);
+    assert_eq!(lines(&inc), ids);
+    // a day on: the incidents close and the file is compacted again
+    let day = T0 + 86_400_000;
+    kora.tick(day, None);
+    let before = lines(&inc);
+    kora.tick(day + 86_400_000, None);
+    let ids = kora.with_real(|e| e.incidents().count());
+    assert_eq!(lines(&inc), ids, "one line per incident (was {before})");
+    let reopened = open(t.path(), None);
+    assert_eq!(reopened.with_real(|e| e.incidents().count()), ids);
+    assert!(reopened.with_real(|e| {
+        e.incidents()
+            .filter(|r| r.fingerprint.starts_with("dev:"))
+            .all(|r| !r.is_open())
+    }));
+    drop(reopened);
+    // would-haves stay past the raw retention, and go after 90 days
+    let wh = t.path().join("kora/real/would_haves.jsonl");
+    assert!(lines(&wh) >= 1);
+    kora.tick(T0 + 89 * 86_400_000, None);
+    assert!(lines(&wh) >= 1);
+    // (the silence plan from day 1 is the newest: it goes a day later)
+    kora.tick(T0 + 92 * 86_400_000, None);
+    assert_eq!(lines(&wh), 0);
+}
+
+#[test]
+fn a_rate_limited_device_stays_limited_across_a_restart() {
+    let t = Tmp::new("ratepersist");
+    // the middle of a minute, so the restart lands in the same one
+    let now = T0 + 10_000;
+    let kora = open_with(t.path(), None, |_| {}, now);
+    let k = enrol(&kora, "DV-4", now);
+    let mut last = 0;
+    for i in 0..6 {
+        last = post(
+            &kora,
+            &k,
+            &batch_of("DV-4", &format!("b-{i}"), vec![], vec![], now),
+            now,
+        )
+        .status;
+    }
+    assert_eq!(last, 429);
+    drop(kora);
+    let kora = open_with(t.path(), None, |_| {}, now + 5_000);
+    let r = post(
+        &kora,
+        &k,
+        &batch_of("DV-4", "b-after", vec![], vec![], now + 5_000),
+        now + 5_000,
+    );
+    assert_eq!(r.status, 429, "{r:?}");
+    // the window after: taken again
+    let next = now + 60_000;
+    assert_eq!(
+        post(
+            &kora,
+            &k,
+            &batch_of("DV-4", "b-next", vec![], vec![], next),
+            next
+        )
+        .status,
+        200
+    );
+}
+
+#[test]
+fn a_key_file_open_to_others_is_refused_at_start() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = Tmp::new("keyperm");
+    drop(open(t.path(), None));
+    let key_file = t.path().join("kora").join(kora::orders::KEY_FILE);
+    std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let e = try_open(t.path(), None, |_| {}, T0).unwrap_err();
+    assert!(e.contains("group or others"), "{e}");
+    std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(try_open(t.path(), None, |_| {}, T0).is_ok());
+}
+
+// ---- enrolment: the waiting path's limits (kora::enrol) ----
+
+use kora::enrol::{EnrolState, Enrolment, Enrolments, MAX_WAITING, Standing, WRITES_PER_MIN};
+
+fn ekey(n: u32) -> [u8; 32] {
+    let mut k = [7u8; 32];
+    k[..4].copy_from_slice(&n.to_be_bytes());
+    k
+}
+
+fn on_disk(dir: &Path) -> Vec<Enrolment> {
+    Enrolments::load(dir).unwrap().all().to_vec()
+}
+
+#[test]
+fn a_waiting_key_is_written_at_most_once_a_minute() {
+    let t = Tmp::new("write");
+    let mut e = Enrolments::load(t.path()).unwrap();
+    let s = e.standing("DV-13", &ekey(1), T0);
+    assert_eq!(s.standing, Standing::Waiting);
+    assert!(s.noteworthy, "a new key is logged");
+    // knocking again within the minute: memory only, nothing to log
+    for i in 1..=20 {
+        let s = e.standing("DV-13", &ekey(1), T0 + i * 1000);
+        assert_eq!(s.standing, Standing::Waiting);
+        assert!(!s.noteworthy);
+    }
+    assert_eq!(on_disk(t.path())[0].last_seen_ms, T0);
+    assert_eq!(e.all()[0].last_seen_ms, T0 + 20_000);
+    // past a minute since the last write: written and logged once
+    let s = e.standing("DV-13", &ekey(1), T0 + 61_000);
+    assert!(s.noteworthy);
+    assert_eq!(on_disk(t.path())[0].last_seen_ms, T0 + 61_000);
+    assert!(!e.standing("DV-13", &ekey(1), T0 + 62_000).noteworthy);
+}
+
+#[test]
+fn new_keys_share_one_write_budget() {
+    let t = Tmp::new("bucket");
+    let mut e = Enrolments::load(t.path()).unwrap();
+    let mut waiting = 0;
+    for n in 0..(WRITES_PER_MIN + 10) {
+        if e.standing("DV-13", &ekey(n), T0).standing == Standing::Waiting {
+            waiting += 1;
+        }
+    }
+    assert_eq!(waiting, WRITES_PER_MIN as usize);
+    assert_eq!(on_disk(t.path()).len(), WRITES_PER_MIN as usize);
+    // the bucket refills over the minute: one more after two seconds
+    assert_eq!(
+        e.standing("DV-13", &ekey(900), T0 + 2_000).standing,
+        Standing::Waiting
+    );
+    assert_eq!(
+        e.standing("DV-13", &ekey(901), T0 + 2_000).standing,
+        Standing::Refused
+    );
+}
+
+#[test]
+fn a_flood_of_new_keys_never_pushes_out_a_real_waiting_key() {
+    let t = Tmp::new("flood");
+    let mut e = Enrolments::load(t.path()).unwrap();
+    let real = ekey(u32::MAX);
+    // an old waiting key that stopped knocking, then the real one
+    e.standing("DV-4", &ekey(5_000_000), T0);
+    e.standing("DV-13", &real, T0 + 1000);
+    let mut now = T0 + 1000;
+    let mut n = 0u32;
+    // an hour of strangers, one new key every 2 s; the real Tentacle
+    // knocks every 5 minutes
+    while now < T0 + 3_600_000 {
+        now += 2_000;
+        n += 1;
+        e.standing("DV-13", &ekey(n), now);
+        if now % 300_000 < 2_000 {
+            e.standing("DV-13", &real, now);
+        }
+        let waiting = e
+            .all()
+            .iter()
+            .filter(|x| x.state == EnrolState::Waiting)
+            .count();
+        assert!(waiting <= MAX_WAITING);
+    }
+    let k = batch::hex(&real);
+    assert!(
+        e.all()
+            .iter()
+            .any(|x| x.key == k && x.state == EnrolState::Waiting),
+        "the real key is still waiting"
+    );
+    assert!(
+        on_disk(t.path()).iter().any(|x| x.key == k),
+        "and still in the file"
+    );
+    // the key that stopped knocking was the one forgotten
+    let old = batch::hex(&ekey(5_000_000));
+    assert!(!e.all().iter().any(|x| x.key == old));
+}
+
+#[test]
+fn when_every_waiting_key_is_fresh_a_new_one_is_refused_unrecorded() {
+    let t = Tmp::new("full");
+    let mut e = Enrolments::load(t.path()).unwrap();
+    // fill the waiting list slowly enough for the bucket
+    for n in 0..MAX_WAITING as u32 {
+        let s = e.standing("DV-13", &ekey(n), T0 + i64::from(n) * 2_000);
+        assert_eq!(s.standing, Standing::Waiting);
+    }
+    let now = T0 + 5 * 60_000;
+    let s = e.standing("DV-13", &ekey(10_000), now);
+    assert_eq!(s.standing, Standing::Refused);
+    assert!(!s.noteworthy);
+    assert_eq!(e.all().len(), MAX_WAITING);
+    // once the first ones have been quiet for ten minutes, the oldest
+    // goes to make room
+    let later = T0 + 11 * 60_000;
+    let s = e.standing("DV-13", &ekey(10_001), later);
+    assert_eq!(s.standing, Standing::Waiting);
+    assert!(!e.all().iter().any(|x| x.key == batch::hex(&ekey(0))));
+    assert!(e.all().iter().any(|x| x.key == batch::hex(&ekey(1))));
+}
+
+#[test]
+fn a_key_enrolled_for_one_device_is_refused_for_another_unrecorded() {
+    let t = Tmp::new("mismatch");
+    let mut e = Enrolments::load(t.path()).unwrap();
+    e.standing("DV-4", &ekey(1), T0);
+    let fp = batch::key_fingerprint(&ekey(1));
+    e.accept("DV-4", &fp, T0).unwrap();
+    assert!(e.is_enrolled("DV-4", &ekey(1)));
+    assert!(!e.is_enrolled("DV-13", &ekey(1)));
+    assert!(e.key_enrolled_anywhere(&ekey(1)));
+    let s = e.standing("DV-13", &ekey(1), T0 + 1000);
+    assert_eq!(s.standing, Standing::Refused);
+    assert_eq!(e.all().len(), 1);
+}
+
+// ---- files: torn lines, rewrites, private files (kora::files) ----
+
+fn ftmp(tag: &str) -> std::path::PathBuf {
+    let p = std::env::temp_dir().join(format!(
+        "kora-files-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&p).unwrap();
+    p
+}
+
+#[test]
+fn torn_and_damaged_lines_are_skipped_and_the_rest_is_read() {
+    let d = ftmp("lines");
+    let p = d.join("x.jsonl");
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"{\"a\":1}\n");
+    bytes.extend_from_slice(b"{\"a\":\xff\xfe}\n"); // not UTF-8
+    bytes.extend_from_slice(b"{\"a\":2}\n");
+    bytes.extend_from_slice(b"{\"a\": tor\n"); // not JSON
+    bytes.extend_from_slice(b"\n");
+    bytes.extend_from_slice(b"{\"a\":3}\r\n");
+    bytes.extend_from_slice(b"{\"a\":4"); // torn last line
+    std::fs::write(&p, &bytes).unwrap();
+    let before = kora::files::skipped_lines();
+    let (v, skipped): (Vec<serde_json::Value>, u64) = kora::files::read_lines_counted(&p);
+    let a: Vec<i64> = v.iter().map(|x| x["a"].as_i64().unwrap()).collect();
+    assert_eq!(a, vec![1, 2, 3]);
+    assert_eq!(skipped, 3);
+    assert!(kora::files::skipped_lines() >= before + 3);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn rewrite_keeps_only_what_is_asked_and_is_atomic() {
+    let d = ftmp("rewrite");
+    let p = d.join("x.jsonl");
+    std::fs::write(&p, b"1\n2\n3\n4\n").unwrap();
+    let (k, dr) = kora::files::rewrite_lines(&p, |l| l != b"2" && l != b"4").unwrap();
+    assert_eq!((k, dr), (2, 2));
+    assert_eq!(std::fs::read(&p).unwrap(), b"1\n3\n");
+    assert!(!p.with_extension("rewrite.tmp").exists());
+    assert_eq!(
+        kora::files::rewrite_lines(&d.join("none"), |_| true).unwrap(),
+        (0, 0)
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_secret_open_to_others_is_refused() {
+    let d = ftmp("private");
+    let p = d.join("secret");
+    std::fs::write(&p, b"s").unwrap();
+    std::fs::set_permissions(
+        &p,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
+    )
+    .unwrap();
+    assert_eq!(
+        kora::files::read_private(&p, 10, "the secret").unwrap(),
+        b"s"
+    );
+    for mode in [0o640, 0o604, 0o660] {
+        std::fs::set_permissions(
+            &p,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(mode),
+        )
+        .unwrap();
+        let e = kora::files::read_private(&p, 10, "the secret").unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(e.to_string().contains("group or others"), "{e}");
+    }
+    assert_eq!(
+        kora::files::read_private(&d.join("none"), 10, "x")
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::NotFound
+    );
+    let _ = std::fs::remove_dir_all(&d);
 }
