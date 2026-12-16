@@ -211,6 +211,32 @@ fn registries_computed_fields_and_brief() {
     assert!(b["model"].as_str().unwrap().contains("tickets/1"));
 }
 
+/// FT-981: next offers only work someone could start: not a ticket already
+/// under way, waiting, or waiting on Flynn.
+#[test]
+fn next_leaves_out_work_under_way_or_waiting() {
+    let c = core();
+    plan_apply(
+        &c,
+        json!([
+            {"op":"create","kind":"task","fields":{"subject":"doing it","status":"doing","priority":"urgent"}},
+            {"op":"create","kind":"task","fields":{"subject":"on a part","status":"waiting","waiting_on":"part","priority":"urgent"}},
+            {"op":"create","kind":"task","fields":{"subject":"his pick","status":"waiting","waiting_on":"owner","priority":"urgent"}},
+            {"op":"create","kind":"task","fields":{"subject":"start me","status":"todo"}},
+            {"op":"create","kind":"task","fields":{"subject":"later"}}
+        ]),
+        "k-next-0981",
+    );
+    let b = ok(&c, "brief", json!({}));
+    let ids: Vec<&str> = b["next"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["id"].as_str())
+        .collect();
+    assert_eq!(ids, ["FT-4", "FT-5"], "{b}");
+}
+
 #[test]
 fn categories_stay_out_of_plain_finds() {
     let c = core();

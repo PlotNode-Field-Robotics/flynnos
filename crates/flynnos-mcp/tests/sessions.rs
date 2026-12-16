@@ -266,6 +266,26 @@ fn a_bad_handle_is_said_on_the_answer() {
     assert!(r.get("session_warning").is_none(), "{r}");
 }
 
+/// FT-977: a footer that says something to act on is in the structured
+/// answer too (clients show that one); a plain footer is not.
+#[test]
+fn a_footer_to_act_on_is_in_the_structured_answer() {
+    let t = t(true);
+    t.seed(1);
+    let a = who("desk-a");
+    let w = t.ok(
+        "comment",
+        json!({"id":"FT-1","body":"x","idempotency_key":"key-footer-1"}),
+        &a,
+    );
+    let f = w["_footer"].as_str().unwrap_or_default();
+    assert!(f.contains("call brief"), "{w}");
+    let s = t.sx.mint("desk-a", Door::Local, "desk-a-conn");
+    t.ok("brief", json!({"session": s.id}), &a);
+    let r = t.ok("find", json!({"queries":[{"limit":1}],"session": s.id}), &a);
+    assert!(r.get("_footer").is_none(), "{r}");
+}
+
 #[test]
 fn a_gated_write_without_a_session_writes_an_f_line_and_a_tower_line() {
     let t = t(true);
