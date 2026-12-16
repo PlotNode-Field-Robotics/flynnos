@@ -202,3 +202,20 @@ check, the version checks, `check-config`, `rw`/`ro` and `keygen`.
 
 Without `--pikvm`, the same script installs on any other systemd Linux: no
 `rw`/`ro`, no drop-in, and the key is made in `state_dir` on first use.
+
+## Home Assistant app
+
+Inside a Home Assistant app (add-on) the Tentacle runs with `platform =
+"ha_app"` (FT-821 H2; example: `dist/ha-app/tentacle.ha-app.toml`):
+
+- The collectors that can't work in a container are off whatever their
+  sections say: kmsg, udev, systemd, SMART, packages and Docker. Kernel lines
+  still arrive through the host journal.
+- The journal collector reads the host journal that the app's `journald: true`
+  mounts read-only, through `[collectors.journal] directory =
+  "/var/log/journal"` (`journalctl --directory`). Any Tentacle may set
+  `directory`; unset, it reads its own system's journal.
+- `[collectors.supervisor]` reads seven fixed `info` endpoints at
+  `http://supervisor` with `GET` only and the app's own token, named by
+  `token_env` (checked only when the collector is on). No redirects, no proxy,
+  and one deadline per poll (30 s, or the interval when shorter).

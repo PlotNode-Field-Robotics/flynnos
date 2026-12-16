@@ -63,12 +63,167 @@ fn journal_lines_parse_and_bad_lines_are_skipped() {
 
 #[test]
 fn journal_argv_resumes_from_the_cursor() {
-    let a = journal::argv("journalctl", Some("s=1;i=2"));
+    let a = journal::argv("journalctl", None, Some("s=1;i=2"));
     assert!(a.iter().any(|x| x == "--after-cursor=s=1;i=2"));
     assert!(a.iter().any(|x| x == "--output=json"));
-    let b = journal::argv("journalctl", None);
+    assert!(
+        !a.iter().any(|x| x.starts_with("--directory")),
+        "the system journal by default"
+    );
+    let b = journal::argv("journalctl", None, None);
     assert!(b.iter().any(|x| x.starts_with("--since=")));
     assert!(!b.iter().any(|x| x.starts_with("--after-cursor")));
+}
+
+// ---------- the HA app profile (FT-821 H2) ----------
+
+fn dist(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("dist")
+        .join(name)
+}
+
+#[test]
+fn journal_argv_reads_a_mounted_directory() {
+    let d = std::path::Path::new("/var/log/journal");
+    let a = journal::argv("journalctl", Some(d), Some("s=1;i=2"));
+    assert!(
+        a.iter().any(|x| x == "--directory=/var/log/journal"),
+        "{a:?}"
+    );
+    assert!(a.iter().any(|x| x == "--after-cursor=s=1;i=2"));
+    assert!(a.iter().any(|x| x == "--follow"));
+    let b = journal::argv("journalctl", Some(d), None);
+    assert!(b.iter().any(|x| x == "--directory=/var/log/journal"));
+    assert!(b.iter().any(|x| x.starts_with("--since=")));
+}
+
+/// The journal collector, run for real against a fake `journalctl` that
+/// answers with its own arguments: the directory reaches it, and its
+/// lines become events.
+#[test]
+fn the_journal_collector_reads_the_directory_it_is_given() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::sync::{Arc, Mutex, mpsc};
+    use tentacle::collectors::{Collector, Sink};
+
+    let dir = std::env::temp_dir().join(format!("tentacle-h2-journal-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let host_journal = dir.join("host journal");
+    std::fs::create_dir_all(&host_journal).unwrap();
+    let fake = dir.join("journalctl");
+    std::fs::write(
+        &fake,
+        "#!/bin/sh\n\
+         for a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$(dirname \"$0\")/args\"\n\
+         echo '{\"MESSAGE\":\"synthetic host line\",\"PRIORITY\":\"4\",\"_SYSTEMD_UNIT\":\"example.service\",\"__CURSOR\":\"s=9;i=1\",\"__REALTIME_TIMESTAMP\":\"1000000\"}'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (tx, rx) = mpsc::sync_channel(16);
+    let mut sink = Sink::new(
+        "journal",
+        "DV-0",
+        600,
+        tx,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(Mutex::default()),
+        Arc::new(AtomicU64::new(0)),
+    );
+    let mut j = journal::Journal::new(
+        fake.display().to_string(),
+        Some(host_journal.clone()),
+        None,
+        Arc::new(AtomicBool::new(false)),
+    );
+    // The fake exits after one line, which the collector reports.
+    assert_eq!(j.run(&mut sink).unwrap_err(), "journalctl exited");
+    let args = std::fs::read_to_string(dir.join("args")).unwrap();
+    let args: Vec<&str> = args.lines().collect();
+    let want = format!("--directory={}", host_journal.display());
+    assert!(args.contains(&want.as_str()), "{args:?}");
+    assert!(args.contains(&"--follow"));
+    let raw = rx.try_recv().unwrap();
+    assert_eq!(raw.event.message, "synthetic host line");
+    assert_eq!(raw.event.unit.as_deref(), Some("example.service"));
+    assert_eq!(raw.event.severity, Severity::Warning);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_ha_app_profile_turns_off_what_a_container_cannot_run() {
+    use tentacle::config::{Config, Platform};
+
+    // Every collector switched on by hand; the profile still wins.
+    let all_on = "device = \"DV-0\"\nplatform = \"ha_app\"\n\
+        [collectors.journal]\ndirectory = \"/var/log/journal\"\n\
+        [collectors.kmsg]\nenabled = true\n[collectors.udev]\nenabled = true\n\
+        [collectors.systemd]\nenabled = true\n[collectors.smart]\nenabled = true\n\
+        [collectors.packages]\nenabled = true\n[collectors.docker]\nenabled = true\n\
+        [collectors.supervisor]\nenabled = true\n";
+    let c = Config::parse(all_on).unwrap();
+    assert_eq!(c.platform, Platform::HaApp);
+    let k = &c.collectors;
+    for (name, on) in [
+        ("kmsg", k.kmsg.enabled),
+        ("udev", k.udev.enabled),
+        ("systemd", k.systemd.enabled),
+        ("smart", k.smart.enabled),
+        ("packages", k.packages.enabled),
+        ("docker", k.docker.enabled),
+    ] {
+        assert!(!on, "{name} must be off in an HA app");
+        assert!(Platform::HaApp.off().contains(&name));
+    }
+    assert_eq!(Platform::HaApp.off().len(), 6);
+    // What does work in a container stays as configured.
+    assert!(k.journal.enabled && k.metrics.enabled && k.network.enabled && k.supervisor.enabled);
+    assert_eq!(
+        k.journal.directory.as_deref(),
+        Some(std::path::Path::new("/var/log/journal"))
+    );
+
+    // The default platform changes nothing.
+    let c = Config::parse("device = \"DV-0\"").unwrap();
+    assert_eq!(c.platform, Platform::Linux);
+    assert!(Platform::Linux.off().is_empty());
+    assert!(c.collectors.kmsg.enabled && c.collectors.smart.enabled);
+    assert!(c.collectors.journal.directory.is_none());
+
+    // A typo in the platform, or a relative directory, is refused.
+    assert!(Config::parse("device = \"DV-0\"\nplatform = \"ha-app\"").is_err());
+    assert!(
+        Config::parse("device = \"DV-0\"\n[collectors.journal]\ndirectory = \"var/log/journal\"")
+            .is_err()
+    );
+}
+
+#[test]
+fn the_example_configs_parse_with_the_supervisor_section() {
+    use tentacle::config::{Config, Platform};
+
+    let c = Config::load(&dist("tentacle.example.toml")).unwrap();
+    assert_eq!(c.platform, Platform::Linux);
+    assert!(!c.collectors.supervisor.enabled, "off outside an HA app");
+    assert_eq!(c.collectors.supervisor.token_env, "SUPERVISOR_TOKEN");
+    let text = std::fs::read_to_string(dist("tentacle.example.toml")).unwrap();
+    assert!(text.contains("[collectors.supervisor]"));
+
+    let c = Config::load(&dist("ha-app/tentacle.ha-app.toml")).unwrap();
+    assert_eq!(c.platform, Platform::HaApp);
+    let k = &c.collectors;
+    assert!(k.supervisor.enabled);
+    assert_eq!(k.supervisor.token_env, "SUPERVISOR_TOKEN");
+    assert_eq!(k.supervisor.interval_s, Some(300));
+    assert_eq!(
+        k.journal.directory.as_deref(),
+        Some(std::path::Path::new("/var/log/journal"))
+    );
+    assert!(!k.kmsg.enabled && !k.udev.enabled && !k.systemd.enabled);
+    assert!(!k.smart.enabled && !k.packages.enabled && !k.docker.enabled);
+    assert!(c.state_dir.starts_with("/data") && c.log_dir.starts_with("/data"));
 }
 
 #[test]

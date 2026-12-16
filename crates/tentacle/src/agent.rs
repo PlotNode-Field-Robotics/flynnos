@@ -177,6 +177,7 @@ fn build_collectors(
         v.push((
             Box::new(collectors::journal::Journal::new(
                 c.journal.journalctl.clone(),
+                c.journal.directory.clone(),
                 journal_cursor,
                 Arc::clone(&kmsg_live),
             )),
