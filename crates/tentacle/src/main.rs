@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! tentacle [--config PATH] [--mode warn|observe] [--out FILE]
-//! tentacle pubkey [--config PATH]        print the device public key (makes it on first use)
+//! tentacle pubkey [--config PATH]        print the device public key and its fingerprint (makes it on first use)
 //! tentacle check-config [--config PATH]  check the config and exit
 //! tentacle --version
 //! ```
@@ -106,6 +106,7 @@ fn main() {
             let (k, _) =
                 DeviceKey::load_or_create(&config.state_dir).unwrap_or_else(|e| fail(&e, 1));
             println!("{}", k.public_hex());
+            println!("fingerprint {}", k.fingerprint());
         }
         _ => {
             if !tentacle::SUPPORTED_OS {

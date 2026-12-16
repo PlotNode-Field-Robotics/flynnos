@@ -1,10 +1,10 @@
 //! Pushing to Kora: signed batches over HTTPS (ureq, rustls on ring, no
 //! openssl), with backoff, and the gate in front of `tentacle-act`.
 //!
-//! **The batch contract** is Kora's ingest (`crates/kora/src/batch.rs`,
-//! PR #593); [`Batch`] mirrors Kora's type field for field, and a test
-//! checks the field set against a copy of Kora's shape. Once both crates
-//! are on main the type should move into kora-core and both use it.
+//! **The batch contract** is Kora's ingest. [`Batch`], its caps and its
+//! shape check live in `kora_core::batch`, so the Tentacle and Kora share
+//! one type (FT-815); a test still checks the field set against a copy of
+//! Kora's shape.
 //!
 //! * `POST <kora.url>/kora/v1/ingest`, `Content-Type: application/json`;
 //! * headers `Kora-Key: <device public key, 64 hex>` and
@@ -19,10 +19,15 @@
 //! * replies: 2xx (`{accepted, plans, mode}` or `{duplicate: true}`) is
 //!   delivered; 403 (device unknown, waiting or refused) keeps the spool
 //!   and waits long; 400 is a bug on this side, so the batch is dropped and
-//!   reported; 429 waits for `Retry-After`; 413 halves the batch; anything
-//!   else retries with backoff;
-//! * orders only ever reach `tentacle-act` through [`gate`]; Kora's reply
-//!   carries none yet.
+//!   reported; 429 waits for `Retry-After`; 413 halves the batch, and when
+//!   the batch is already down to one item that one item is dropped with a
+//!   self-event and the pusher backs off (no hot loop); anything else
+//!   retries with backoff;
+//! * heartbeats taken for a batch go back in the queue if the batch cannot
+//!   be sealed or Kora answers 413, so none are lost;
+//! * orders only ever reach `tentacle-act` through [`gate`], and at most
+//!   [`MAX_ACT_IN_FLIGHT`] run at once ([`ActSlots`]); the rest are refused
+//!   with a self-event. Kora's reply carries none yet.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -31,55 +36,21 @@ use std::time::Duration;
 
 use kora_core::wire::Mode;
 use kora_core::{Event, Heartbeat, Order, Severity, Source, WouldHave};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use crate::config::Act;
 use crate::keys::DeviceKey;
 use crate::spool::{Kind, Spool};
 use crate::util::hex;
 
-/// The domain tag in front of a batch body when it is signed, so a batch
-/// signature can never be replayed as anything else.
-pub const BATCH_DOMAIN: &[u8] = b"kora-batch/1\n";
-/// Schema version of [`Batch`].
-pub const BATCH_V: u32 = 1;
-/// The ingest path under `kora.url`.
-pub const BATCH_PATH: &str = "/kora/v1/ingest";
-/// Kora's largest body.
-pub const MAX_BODY: usize = 4 * 1024 * 1024;
-/// Most events in one batch.
-pub const MAX_EVENTS: usize = 2000;
-/// Most heartbeats in one batch.
-pub const MAX_HEARTBEATS: usize = 16;
-/// Most would-haves in one batch.
-pub const MAX_WOULD_HAVES: usize = 256;
+pub use kora_core::batch::{
+    BATCH_DOMAIN, BATCH_PATH, BATCH_V, Batch, MAX_BODY, MAX_EVENTS, MAX_HEARTBEATS, MAX_WOULD_HAVES,
+};
+
 /// How long to wait after a 403 (device not enrolled yet).
 pub const REFUSED_WAIT_MS: i64 = 15 * 60_000;
 /// How long to wait after a 429 without `Retry-After`.
 pub const TOO_MANY_WAIT_MS: i64 = 60_000;
-
-/// A batch to Kora (Kora's `kora::batch::Batch`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Batch {
-    /// [`BATCH_V`].
-    pub v: u32,
-    /// The FlynnOS device id.
-    pub device: String,
-    /// Unique per batch, the same on every retry.
-    pub batch_id: String,
-    /// When it was sent, unix ms.
-    pub sent_ms: i64,
-    /// Events.
-    #[serde(default)]
-    pub events: Vec<Event>,
-    /// Heartbeats.
-    #[serde(default)]
-    pub heartbeats: Vec<Heartbeat>,
-    /// Plans it would have run.
-    #[serde(default)]
-    pub would_haves: Vec<WouldHave>,
-}
 
 /// Kora's reply (fields it does not know yet are ignored).
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -308,10 +279,64 @@ pub fn gate(order: &Order, act: Act, modes: &BTreeMap<String, Mode>) -> Gate {
     }
 }
 
-/// The longest `tentacle-act` can take for one order: its step limit
-/// (32) times its longest step (a 600 s device wait; commands stop at
-/// 120 s), plus a minute.
-pub const ACT_TIMEOUT: Duration = Duration::from_secs(32 * 600 + 60);
+/// The longest `tentacle-act` can take for one order: it refuses an order
+/// whose worst case is over 20 minutes, and its unit stops it after 25
+/// (`TimeoutStartSec`); one more minute for the socket.
+pub const ACT_TIMEOUT: Duration = Duration::from_secs(26 * 60);
+
+/// Most orders handed to `tentacle-act` at once (its socket takes two
+/// connections, `MaxConnections=2`).
+pub const MAX_ACT_IN_FLIGHT: usize = 2;
+
+/// A count of the `tentacle-act` runs in flight, so a reply full of orders
+/// cannot start a thread for each one. Cloning shares the count.
+#[derive(Debug, Clone)]
+pub struct ActSlots {
+    max: usize,
+    used: Arc<Mutex<usize>>,
+}
+
+/// One taken slot; dropping it frees the slot.
+#[derive(Debug)]
+pub struct ActSlot {
+    used: Arc<Mutex<usize>>,
+}
+
+impl ActSlots {
+    /// At most `max` (at least 1) at once.
+    pub fn new(max: usize) -> ActSlots {
+        ActSlots {
+            max: max.max(1),
+            used: Arc::new(Mutex::new(0)),
+        }
+    }
+
+    /// Take a slot, or `None` when all are busy (the order is refused, not
+    /// queued: a queued order could outlive its expiry).
+    pub fn try_take(&self) -> Option<ActSlot> {
+        let mut n = self.used.lock().ok()?;
+        if *n >= self.max {
+            return None;
+        }
+        *n += 1;
+        Some(ActSlot {
+            used: Arc::clone(&self.used),
+        })
+    }
+
+    /// Slots in use.
+    pub fn in_use(&self) -> usize {
+        self.used.lock().map(|n| *n).unwrap_or(self.max)
+    }
+}
+
+impl Drop for ActSlot {
+    fn drop(&mut self) {
+        if let Ok(mut n) = self.used.lock() {
+            *n = n.saturating_sub(1);
+        }
+    }
+}
 
 /// Hand the order to `tentacle-act` over its socket (socket activation
 /// starts one root process per connection, stdin and stdout on the
@@ -350,6 +375,8 @@ pub fn run_act(socket: &str, order: &Order, timeout: Duration) -> serde_json::Va
 #[derive(Debug, Clone)]
 struct Sealed {
     seqs: Vec<u64>,
+    /// The heartbeats in it, put back in the queue if Kora answers 413.
+    heartbeats: Vec<Heartbeat>,
     body: Vec<u8>,
     sig: String,
 }
@@ -429,24 +456,55 @@ impl Pusher {
         }
     }
 
-    /// Seal the next batch, if there is anything to send.
+    /// Put heartbeats that were not sent back in front of the queue (they
+    /// are older than any queued since), keeping the newest
+    /// [`MAX_HEARTBEATS`].
+    fn requeue_heartbeats(&self, mut old: Vec<Heartbeat>) {
+        if old.is_empty() {
+            return;
+        }
+        if let Ok(mut v) = self.heartbeats.lock() {
+            old.append(&mut v);
+            let extra = old.len().saturating_sub(MAX_HEARTBEATS);
+            old.drain(..extra);
+            *v = old;
+        }
+    }
+
+    /// Seal the next batch, if there is anything to send. Heartbeats taken
+    /// for it go back in the queue when sealing fails.
     fn seal_next(&mut self, spool: &mut Spool, now: i64) -> Result<Option<Sealed>, String> {
         // Resume the recorded batch (after a restart) under its own id,
         // without adding anything new to it.
-        let (id, seqs) = match spool.batch() {
-            Some((id, seqs)) => (Some(id), seqs),
-            None => (
-                None,
-                spool.peek(self.cur_max).iter().map(|i| i.seq).collect(),
-            ),
-        };
-        let hbs: Vec<Heartbeat> = if id.is_some() {
+        let resumed = spool.batch();
+        let hbs: Vec<Heartbeat> = if resumed.is_some() {
             Vec::new()
         } else {
             self.heartbeats
                 .lock()
                 .map(|mut v| std::mem::take(&mut *v))
                 .unwrap_or_default()
+        };
+        let res = self.seal_with(spool, now, resumed, hbs.clone());
+        if res.is_err() {
+            self.requeue_heartbeats(hbs);
+        }
+        res
+    }
+
+    fn seal_with(
+        &mut self,
+        spool: &mut Spool,
+        now: i64,
+        resumed: Option<(String, Vec<u64>)>,
+        hbs: Vec<Heartbeat>,
+    ) -> Result<Option<Sealed>, String> {
+        let (id, seqs) = match resumed {
+            Some((id, seqs)) => (Some(id), seqs),
+            None => (
+                None,
+                spool.peek(self.cur_max).iter().map(|i| i.seq).collect(),
+            ),
         };
         let mut b = Batch {
             v: BATCH_V,
@@ -523,6 +581,7 @@ impl Pusher {
         }
         Ok(Some(Sealed {
             seqs: used,
+            heartbeats: b.heartbeats,
             body,
             sig,
         }))
@@ -626,12 +685,49 @@ impl Pusher {
                 Step::Refused(state)
             }
             413 => {
-                // Not taken: seal again, smaller, under a new id.
+                // Not taken: seal again, smaller, under a new id. The
+                // heartbeats go back in the queue.
                 self.pending = None;
                 if let Ok(mut sp) = spool.lock() {
                     sp.clear_batch();
                 }
-                self.cur_max = (self.cur_max / 2).max(1);
+                self.requeue_heartbeats(p.heartbeats.clone());
+                if p.seqs.len() <= 1 {
+                    // Already one item (or none): it can get no smaller.
+                    // Drop that item so it cannot block the spool, say so,
+                    // and back off instead of asking again at once.
+                    let mut dropped = 0;
+                    if !p.seqs.is_empty()
+                        && let Ok(mut sp) = spool.lock()
+                    {
+                        match sp.ack(&p.seqs) {
+                            Ok(()) => dropped = p.seqs.len(),
+                            Err(e) => events.push(push_event(
+                                &self.device,
+                                Severity::Error,
+                                format!("spool: {e}"),
+                            )),
+                        }
+                    }
+                    events.push(push_event(
+                        &self.device,
+                        Severity::Error,
+                        if dropped > 0 {
+                            format!(
+                                "Kora refused a one-item batch as too large ({} bytes); the item was dropped",
+                                p.body.len()
+                            )
+                        } else {
+                            format!(
+                                "Kora refused a batch with no spool items as too large ({} bytes)",
+                                p.body.len()
+                            )
+                        },
+                    ));
+                    self.backoff.fail(now);
+                    return Step::Dropped("one item too large for Kora".into());
+                }
+                self.cur_max = (self.cur_max / 2).clamp(1, p.seqs.len() / 2);
                 Step::Retry("batch too large; halving".into())
             }
             429 => {

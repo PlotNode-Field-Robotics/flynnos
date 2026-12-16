@@ -3,7 +3,10 @@
 #
 # One root tentacle-act process per connection (Accept=yes), the order on
 # its stdin and the JSON result on its stdout. Only root and the tentacle
-# group can connect. There is no sudo rule: the Tentacle's unit sets
+# group can connect, and tentacle-act itself serves only root and the
+# tentacle user (SO_PEERCRED); the order must arrive within 10 s and the
+# whole run is bounded (TimeoutStartSec in tentacle-act@.service), so no
+# peer can hold both connections. There is no sudo rule: the Tentacle's unit sets
 # NoNewPrivileges, so sudo could never work from it anyway.
 
 [Unit]

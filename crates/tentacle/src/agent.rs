@@ -285,6 +285,8 @@ struct PushCtx {
     act: Act,
     act_socket: String,
     modes: BTreeMap<String, Mode>,
+    /// The `tentacle-act` runs in flight (at most [`push::MAX_ACT_IN_FLIGHT`]).
+    act_slots: push::ActSlots,
 }
 
 fn set_push_state(states: &States, ok: bool, err: Option<String>) {
@@ -367,8 +369,23 @@ fn handle_order(ctx: &PushCtx, order: &kora_core::Order, spool: &Arc<Mutex<Spool
             }
         }
         Gate::Run => {
+            // At most MAX_ACT_IN_FLIGHT at once; the rest are refused (not
+            // queued: an order waiting its turn could expire or pile up).
+            let Some(slot) = ctx.act_slots.try_take() else {
+                let e = self_event(
+                    &ctx.device,
+                    Severity::Warning,
+                    format!(
+                        "order {id} not run: {} tentacle-act runs already in flight",
+                        push::MAX_ACT_IN_FLIGHT
+                    ),
+                )
+                .with_field("order", id.clone());
+                spool_event(spool, &e);
+                return;
+            };
             // On its own thread: an order may take a long time and must not
-            // hold up pushing.
+            // hold up pushing. The slot is freed when the thread ends.
             let socket = ctx.act_socket.clone();
             let device = ctx.device.clone();
             let order = order.clone();
@@ -376,6 +393,7 @@ fn handle_order(ctx: &PushCtx, order: &kora_core::Order, spool: &Arc<Mutex<Spool
             let spawned = std::thread::Builder::new()
                 .name("tentacle-act".into())
                 .spawn(move || {
+                    let _slot = slot;
                     let result = push::run_act(&socket, &order, push::ACT_TIMEOUT);
                     let ok = result
                         .get("ok")
@@ -484,11 +502,16 @@ pub fn run(opts: Options) -> Result<(), String> {
             let (key, created) = DeviceKey::load_or_create(&state_dir)?;
             if created {
                 log(&format!(
-                    "made a new device key; public key for enrolment: {}",
-                    key.public_hex()
+                    "made a new device key; public key for enrolment: {} (fingerprint {})",
+                    key.public_hex(),
+                    key.fingerprint()
                 ));
             } else {
-                log(&format!("device public key: {}", key.public_hex()));
+                log(&format!(
+                    "device public key: {} (fingerprint {})",
+                    key.public_hex(),
+                    key.fingerprint()
+                ));
             }
             match &cfg.kora {
                 Some(k) => {
@@ -515,6 +538,7 @@ pub fn run(opts: Options) -> Result<(), String> {
                             act: cfg.act,
                             act_socket: cfg.act_socket.clone(),
                             modes,
+                            act_slots: push::ActSlots::new(push::MAX_ACT_IN_FLIGHT),
                         },
                         Arc::clone(&spool),
                         Arc::clone(&states),
