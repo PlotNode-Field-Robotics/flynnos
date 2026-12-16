@@ -455,9 +455,19 @@ impl Scrubber {
                 // Not a secret. The value may itself start a pair
                 // (`msg: password=...`), so look again from it when it
                 // holds a separator; otherwise skip past it.
+                // A value cut at the cap may end inside a secret name
+                // (`x=AAAA…Apassword=…`): back up by the longest name so it
+                // is matched whole. Each resume still moves forward by at
+                // least half the cap, so the scan stays linear.
                 let v = val.as_str();
                 return Scan::Resume(if v.contains(['=', ':']) {
                     val.start()
+                } else if value_cut(&s, val.end()) {
+                    let mut at = val.end().saturating_sub(MAX_NAME);
+                    while !s.is_char_boundary(at) {
+                        at += 1;
+                    }
+                    at.max(m.start() + 1)
                 } else {
                     m.end()
                 });
@@ -649,6 +659,18 @@ fn value_end(s: &str, end: usize, val: &str) -> usize {
         .find(|c: char| c.is_whitespace() || "\"'&,;}".contains(c))
         .unwrap_or(rest.len());
     end + extra
+}
+
+/// Longest key name the key/value pattern matches, in bytes (its names
+/// are ASCII).
+const MAX_NAME: usize = 128;
+
+/// Did a value match stop at the pattern's cap rather than at a
+/// delimiter? True when the next character could still be part of it.
+fn value_cut(s: &str, end: usize) -> bool {
+    s.get(end..)
+        .and_then(|rest| rest.chars().next())
+        .is_some_and(|c| !c.is_whitespace() && !"\"'&,;}".contains(c))
 }
 
 /// A value without its surrounding quotes.

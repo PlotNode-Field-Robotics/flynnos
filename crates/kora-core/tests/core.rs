@@ -421,6 +421,35 @@ fn scrub_long_secret_value_goes_whole() {
 }
 
 #[test]
+fn scrub_secret_name_at_the_value_cap() {
+    let mut s = Scrubber::new();
+    let secret = ["hun", "ter", "2"].concat();
+    let name = ["pass", "word"].concat();
+    // The reviewer's case: a 256-character value that ends inside the name.
+    let line = format!("x={}{name}={secret}", "A".repeat(248));
+    let t = s.clean(&line);
+    assert!(!t.contains(&secret), "{t}");
+    // The secret name crossing the cap at many offsets.
+    for off in 240..=260 {
+        let line = format!("x={}{name}={secret} end", "A".repeat(off));
+        let t = s.clean(&line);
+        assert!(!t.contains(&secret), "offset {off}: {t}");
+        assert!(t.ends_with("=<secret> end"), "offset {off}: {t}");
+    }
+    // A long URL with the token right at the boundary.
+    let tok = ["to", "ken"].concat();
+    for pad in 220..=270 {
+        let line = format!(
+            "fetch url=https://example.org/{}?{tok}={secret}&page=2",
+            "p".repeat(pad)
+        );
+        let t = s.clean(&line);
+        assert!(!t.contains(&secret), "pad {pad}: {t}");
+        assert!(t.contains("&page=2"), "pad {pad}: {t}");
+    }
+}
+
+#[test]
 fn scrub_repeated_pairs_stay_fast() {
     // `a=a=a=...` and `a:a:a:...` once made the key/value scan quadratic.
     let mut s = Scrubber::new();
