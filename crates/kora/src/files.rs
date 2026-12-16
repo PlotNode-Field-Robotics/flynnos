@@ -28,7 +28,17 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         f.write_all(bytes)?;
         f.sync_all()?;
     }
-    fs::rename(&tmp, path)
+    fs::rename(&tmp, path)?;
+    sync_parent(path)
+}
+
+/// Sync the folder holding `path`, so a rename into it survives a crash.
+fn sync_parent(path: &Path) -> std::io::Result<()> {
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    File::open(dir)?.sync_all()
 }
 
 /// Append one JSON line.
@@ -145,8 +155,8 @@ pub fn for_each_line(path: &Path, mut f: impl FnMut(&[u8])) -> std::io::Result<(
 /// Rewrite a JSON-lines file in place, keeping the lines `keep` says yes
 /// to (it sees each non-empty line's bytes without the newline, in order,
 /// as [`for_each_line`] does; empty lines are dropped). Streamed through a
-/// temporary file beside it, synced, then renamed over, so a crash leaves
-/// the old or the new file. A missing file is left missing. Returns
+/// temporary file beside it, synced, then renamed over (and the folder
+/// synced), so a crash leaves the old or the new file. A missing file is left missing. Returns
 /// (lines kept, lines dropped).
 pub fn rewrite_lines(
     path: &Path,
@@ -187,6 +197,7 @@ pub fn rewrite_lines(
     f.sync_all()?;
     drop(f);
     fs::rename(&tmp, path)?;
+    sync_parent(path)?;
     Ok((kept, dropped))
 }
 
