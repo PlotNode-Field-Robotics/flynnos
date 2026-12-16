@@ -302,6 +302,19 @@ collector_cfg!(
     }
 );
 
+collector_cfg!(
+    /// The Home Assistant Supervisor, when the Tentacle runs as an HA app
+    /// (off by default). Reads only the allowlisted `info` endpoints at
+    /// `http://supervisor` (`collectors::supervisor`).
+    SupervisorCfg (on: false) {
+        /// The environment variable holding the app's token (its name,
+        /// never the value; read at run time, never logged).
+        token_env: String = crate::collectors::supervisor::DEFAULT_TOKEN_ENV.into(),
+        /// A newest backup older than this many days is reported.
+        backup_max_age_days: u64 = 7,
+    }
+);
+
 /// Every collector.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields, default)]
@@ -326,6 +339,8 @@ pub struct Collectors {
     pub network: NetworkCfg,
     /// Apps.
     pub apps: AppsCfg,
+    /// The HA Supervisor.
+    pub supervisor: SupervisorCfg,
 }
 
 /// The whole config.
@@ -465,6 +480,17 @@ impl Config {
         }
         if !self.act_socket.starts_with('/') {
             return Err("config: act_socket must be an absolute path".into());
+        }
+        let t = &self.collectors.supervisor.token_env;
+        if t.is_empty()
+            || !t
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        {
+            return Err(
+                "config: supervisor.token_env must be a variable name such as SUPERVISOR_TOKEN"
+                    .into(),
+            );
         }
         let a = &self.collectors.apps;
         for (u, what) in [

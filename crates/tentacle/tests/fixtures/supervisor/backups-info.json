@@ -1,0 +1,1 @@
+{"result":"ok","data":{"backups":[{"slug":"aaaa0001","name":"Example weekly","date":"2099-01-01T03:00:00.123456+00:00","type":"full","size":1.5,"location":null,"protected":false,"compressed":true},{"slug":"aaaa0002","name":"Example older","date":"2098-12-20T03:00:00+00:00","type":"partial","size":0.5,"location":null,"protected":false,"compressed":true}],"days_until_stale":30}}
