@@ -23,9 +23,10 @@
 //!   It is never logged, put in an error, an event or a collector state.
 //!   Errors carry the path and the HTTP status, never a reply body.
 //! * Each poll has one total deadline ([`POLL_DEADLINE`], or the interval
-//!   when that is shorter, never under [`MIN_POLL_DEADLINE`]): every request gets only the time left, and an
-//!   endpoint not reached in time is skipped and reported. A slow or hung
-//!   Supervisor can't make a poll outlast its interval.
+//!   when that is shorter, never under [`MIN_POLL_DEADLINE`]): every
+//!   request gets only the time left, and an endpoint not reached in time
+//!   is skipped and reported. A slow or hung Supervisor can't make a poll
+//!   outlast its interval.
 //!
 //! Only parsed fields leave: versions, flags, counts, issue types and
 //! app slugs. Host names, IP addresses and disk ids in the replies are

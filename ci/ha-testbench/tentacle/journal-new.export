@@ -1,0 +1,29 @@
+__REALTIME_TIMESTAMP=@REALTIME@
+__MONOTONIC_TIMESTAMP=@MONOTONIC@
+_BOOT_ID=@BOOT@
+_HOSTNAME=testbench-host
+_TRANSPORT=journal
+PRIORITY=3
+SYSLOG_IDENTIFIER=homeassistant
+CONTAINER_NAME=homeassistant
+MESSAGE=tb-journal core: Setup failed for integration example_fake (synthetic)
+
+__REALTIME_TIMESTAMP=@REALTIME@
+__MONOTONIC_TIMESTAMP=@MONOTONIC@
+_BOOT_ID=@BOOT@
+_HOSTNAME=testbench-host
+_TRANSPORT=journal
+PRIORITY=4
+SYSLOG_IDENTIFIER=hassio_supervisor
+CONTAINER_NAME=hassio_supervisor
+MESSAGE=tb-journal supervisor: synthetic warning from the testbench
+
+__REALTIME_TIMESTAMP=@REALTIME@
+__MONOTONIC_TIMESTAMP=@MONOTONIC@
+_BOOT_ID=@BOOT@
+_HOSTNAME=testbench-host
+_TRANSPORT=kernel
+PRIORITY=4
+SYSLOG_IDENTIFIER=kernel
+MESSAGE=tb-journal kernel: synthetic line from the testbench
+
