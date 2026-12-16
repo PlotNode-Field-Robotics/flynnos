@@ -976,9 +976,22 @@ fn decisions_supersede_in_their_own_series_and_the_old_series_is_append_only() {
         &agent(),
         json!([
             {"op":"create","kind":"decision","fields":{"title":"old"}},
-            {"op":"create","kind":"decision","fields":{"title":"new"}},
-            {"op":"create","kind":"legacy_decision","fields":{"title":"history","heading":"D-001: history","md":"text"}}
+            {"op":"create","kind":"decision","fields":{"title":"new"}}
         ]),
+    ));
+    // FT-970: a legacy decision comes from an importer, never an agent
+    refused(
+        run(
+            &t,
+            &agent(),
+            json!([{"op":"create","kind":"legacy_decision","fields":{"title":"junk","md":"x"}}]),
+        ),
+        &["RC-014"],
+    );
+    ok(run(
+        &t,
+        &Principal::mcp("copy", "n0"),
+        json!([{"op":"create","kind":"legacy_decision","fields":{"title":"history","heading":"D-001: history","md":"text"}}]),
     ));
     ok(run(
         &t,
@@ -1015,7 +1028,7 @@ fn decisions_supersede_in_their_own_series_and_the_old_series_is_append_only() {
     );
     let c = ok(run(
         &t,
-        &agent(),
+        &Principal::mcp("copy", "n0"),
         json!([{"op":"create","kind":"legacy_decision","fields":{"title":"imported","md":"v1",
             "import_key":"ea:docs/decisions.md#D-002","import_hash":"h1"}}]),
     ));
@@ -1055,15 +1068,24 @@ fn decisions_supersede_in_their_own_series_and_the_old_series_is_append_only() {
         &copy,
         json!([upd(&t, &r, json!({"import_hash":"h9"}))]),
     ));
-    // nor hidden, and a checkpoint is never changed
+    // an imported one is never hidden, even by the owner; nor by an agent
     refused(
         run(
             &t,
             &owner(&t),
+            json!([{"op":"void","id":d2,"expected_version":ver(&t,&d2)}]),
+        ),
+        &["RC-014"],
+    );
+    refused(
+        run(
+            &t,
+            &agent(),
             json!([{"op":"void","id":"D-1","expected_version":ver(&t,"D-1")}]),
         ),
         &["RC-014"],
     );
+    // and a checkpoint is never changed
     let c = ok(run(
         &t,
         &agent(),
@@ -1086,6 +1108,45 @@ fn decisions_supersede_in_their_own_series_and_the_old_series_is_append_only() {
         ),
         &["RC-014"],
     );
+    // FT-970: the owner may take away a legacy decision that no import
+    // brought in (one written by hand)
+    ok(run(
+        &t,
+        &owner(&t),
+        json!([{"op":"void","id":"D-1","expected_version":ver(&t,"D-1")}]),
+    ));
+}
+
+/// FT-970: a junk checkpoint can go: its own writer voids it within the
+/// undo window, the owner any time; another agent never, and nobody edits
+/// one. The refusal names the field that changed.
+#[test]
+fn a_checkpoint_is_voided_by_its_writer_or_the_owner() {
+    let t = boot();
+    let mk = |who: &Principal| {
+        let c = ok(run(
+            &t,
+            who,
+            json!([{"op":"create","kind":"checkpoint","fields":{"summary":"s"}}]),
+        ));
+        flynnos_items::ids::display(c.created[0].0)
+    };
+    let void = |id: &str| json!([{"op":"void","id":id,"expected_version":ver(&t,id)}]);
+    let a = mk(&agent());
+    let e = run(
+        &t,
+        &agent(),
+        json!([upd(&t, &a, json!({"summary":"edited"}))]),
+    )
+    .expect_err("an edit is refused");
+    assert!(e.contains("RC-014") && e.contains("summary"), "{e}");
+    refused(
+        run(&t, &Principal::mcp("desk-a", "d1"), void(&a)),
+        &["RC-014"],
+    );
+    ok(run(&t, &agent(), void(&a)));
+    let b = mk(&agent());
+    ok(run(&t, &owner(&t), void(&b)));
 }
 
 #[test]
