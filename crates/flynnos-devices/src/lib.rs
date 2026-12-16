@@ -23,6 +23,7 @@ pub mod arcade;
 pub mod ca;
 pub mod config;
 pub mod fake;
+pub mod files;
 pub mod fingerprint;
 pub mod health;
 pub mod holds;
