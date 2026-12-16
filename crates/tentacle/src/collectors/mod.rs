@@ -18,6 +18,7 @@ pub mod metrics;
 pub mod network;
 pub mod packages;
 pub mod smart;
+pub mod supervisor;
 pub mod systemd;
 pub mod udev;
 

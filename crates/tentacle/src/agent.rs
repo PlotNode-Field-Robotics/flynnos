@@ -276,6 +276,18 @@ fn build_collectors(
             a.max_events_per_min,
         ));
     }
+    if c.supervisor.enabled {
+        let s = &c.supervisor;
+        v.push((
+            Box::new(Polled(collectors::supervisor::Supervisor::new(
+                secs(s.interval_s, 300),
+                s.token_env.clone(),
+                s.backup_max_age_days,
+                Box::new(collectors::supervisor::Http::default()),
+            ))),
+            s.max_events_per_min,
+        ));
+    }
     v
 }
 
