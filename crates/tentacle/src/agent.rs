@@ -239,6 +239,15 @@ fn build_collectors(
             c.packages.max_events_per_min,
         ));
     }
+    if c.pi.enabled {
+        v.push((
+            Box::new(collectors::pi::Pi::new(
+                cfg.sys_root.clone(),
+                secs(c.pi.interval_s, 60),
+            )),
+            c.pi.max_events_per_min,
+        ));
+    }
     if c.network.enabled {
         let mut names = c.network.dns_names.clone();
         if names.is_empty()

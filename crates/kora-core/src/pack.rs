@@ -120,6 +120,10 @@ pub const PLAYBOOK_FILES: &[(&str, &str)] = &[
     ),
     ("oom_kill.toml", include_str!("../playbooks/oom_kill.toml")),
     (
+        "pi_throttled.toml",
+        include_str!("../playbooks/pi_throttled.toml"),
+    ),
+    (
         "pi_undervoltage.toml",
         include_str!("../playbooks/pi_undervoltage.toml"),
     ),

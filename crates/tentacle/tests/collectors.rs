@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use kora_core::{Severity, Source};
 use tentacle::collectors::{
-    docker, journal, kmsg, metrics, network, packages, smart, systemd, udev,
+    docker, journal, kmsg, metrics, network, packages, pi, smart, systemd, udev,
 };
 
 fn fixture(name: &str) -> PathBuf {
@@ -482,4 +482,118 @@ fn jellyfin_sessions() {
     assert_eq!(sessions, 3);
     assert_eq!(playing, 1);
     assert!(tentacle::collectors::apps::parse_sessions("{}").is_err());
+}
+
+fn pi_events(words: &[u32]) -> Vec<kora_core::Event> {
+    let mut t = pi::Tracker::new();
+    let mut out = Vec::new();
+    for (i, w) in words.iter().enumerate() {
+        t.update("DV-0", i as i64 * 60_000, pi::Throttled(*w), &mut out);
+    }
+    out
+}
+
+fn field<'a>(e: &'a kora_core::Event, k: &str) -> &'a str {
+    e.fields.get(k).map_or("", String::as_str)
+}
+
+#[test]
+fn get_throttled_words_parse() {
+    assert_eq!(pi::Throttled::parse("0x0\n"), Some(pi::Throttled(0)));
+    assert_eq!(
+        pi::Throttled::parse("50005\n"),
+        Some(pi::Throttled(0x50005))
+    );
+    assert_eq!(
+        pi::Throttled::parse("0x50000"),
+        Some(pi::Throttled(0x50000))
+    );
+    assert_eq!(pi::Throttled::parse(""), None);
+    assert_eq!(pi::Throttled::parse("junk"), None);
+    assert_eq!(pi::Throttled::parse("123456789"), None);
+    assert_eq!(pi::names(0x5), vec!["under-voltage", "throttled"]);
+    assert_eq!(pi::Throttled(0x50005).hex(), "0x50005");
+}
+
+#[test]
+fn get_throttled_zero_says_nothing() {
+    assert!(pi_events(&[0, 0, 0]).is_empty());
+}
+
+#[test]
+fn get_throttled_now_warns_once_then_clears() {
+    let ev = pi_events(&[0x50005, 0x50005, 0x50000]);
+    assert_eq!(ev.len(), 2, "{ev:?}");
+    let now = &ev[0];
+    assert_eq!(now.source, Source::Metrics);
+    assert_eq!(now.severity, Severity::Warning);
+    assert_eq!(field(now, "pi"), "get_throttled");
+    assert_eq!(field(now, "state"), "now");
+    assert_eq!(field(now, "throttled"), "0x50005");
+    assert_eq!(field(now, "now"), "under-voltage,throttled");
+    assert_eq!(field(now, "undervoltage"), "yes");
+    assert!(now.message.contains("under-voltage, throttled now"));
+    // Clearing is a notice; the since-boot bits were already reported.
+    let cleared = &ev[1];
+    assert_eq!(cleared.severity, Severity::Notice);
+    assert_eq!(field(cleared, "state"), "cleared");
+}
+
+#[test]
+fn get_throttled_since_boot_warns_once() {
+    let ev = pi_events(&[0x50000, 0x50000]);
+    assert_eq!(ev.len(), 1, "{ev:?}");
+    assert_eq!(ev[0].severity, Severity::Warning);
+    assert_eq!(field(&ev[0], "state"), "since_boot");
+    assert_eq!(field(&ev[0], "since_boot"), "under-voltage,throttled");
+    assert_eq!(field(&ev[0], "now"), "");
+    // A new since-boot flag (the soft temperature limit) is reported alone.
+    let ev = pi_events(&[0x50000, 0x80000 | 0x50000]);
+    assert_eq!(ev.len(), 2);
+    assert!(ev[1].message.contains("soft temperature limit since boot"));
+    assert!(!ev[1].message.contains("under-voltage"));
+}
+
+#[test]
+fn get_throttled_reminds_while_it_lasts() {
+    let mut t = pi::Tracker::new();
+    let mut out = Vec::new();
+    t.update("DV-0", 0, pi::Throttled(0x1), &mut out);
+    t.update("DV-0", 60_000, pi::Throttled(0x1), &mut out);
+    t.update("DV-0", pi::REMIND_MS, pi::Throttled(0x1), &mut out);
+    assert_eq!(out.len(), 2);
+}
+
+#[test]
+fn the_pi_collector_reads_the_fixture_and_idles_elsewhere() {
+    let sys = fixture("pi-sys");
+    let found = pi::find(&sys).expect("found under the known path");
+    assert!(found.ends_with("soc:firmware/get_throttled"));
+    let mut c = pi::Pi::new(sys, std::time::Duration::from_secs(60));
+    let mut out = Vec::new();
+    assert_eq!(c.poll_once("DV-0", 1, &mut out), Ok(true));
+    assert_eq!(out.len(), 1);
+    assert_eq!(field(&out[0], "throttled"), "0x50005");
+
+    // Not a Pi: the hwmon-only fixture has no get_throttled.
+    let mut c = pi::Pi::new(fixture("sys"), std::time::Duration::from_secs(60));
+    let mut out = Vec::new();
+    assert_eq!(c.poll_once("DV-0", 1, &mut out), Ok(false));
+    assert!(out.is_empty());
+}
+
+#[test]
+fn the_pi_collector_finds_a_firmware_node_by_scanning() {
+    let root = std::env::temp_dir().join(format!("tentacle-pi-scan-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("devices/platform/example-bus/example-bus:firmware");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(root.join("devices/platform/other")).unwrap();
+    std::fs::write(dir.join("get_throttled"), "0\n").unwrap();
+    assert_eq!(pi::find(&root), Some(dir.join("get_throttled")));
+    std::fs::write(dir.join("get_throttled"), "not hex").unwrap();
+    let mut c = pi::Pi::new(root.clone(), std::time::Duration::from_secs(60));
+    let mut out = Vec::new();
+    assert!(c.poll_once("DV-0", 1, &mut out).is_err());
+    let _ = std::fs::remove_dir_all(&root);
 }
