@@ -89,7 +89,7 @@ jobs:
             changed=$(git diff --no-renames --name-only "$BASE" HEAD)
             rust=false
             tentacle=false
-            if grep -qE '^(crates/(tentacle|kora-core)/|\.github/workflows/ci\.yml$|Cargo\.(lock|toml)$|rust-toolchain(\.toml)?$)' <<< "$changed"; then
+            if grep -qE '^(crates/(tentacle|kora-core)/|\.github/workflows/ci\.yml$|\.github/scripts/tentacle-macos-install\.sh$|Cargo\.(lock|toml)$|rust-toolchain(\.toml)?$)' <<< "$changed"; then
               tentacle=true
             fi
             [ -n "$changed" ] || rust=true
@@ -305,6 +305,13 @@ jobs:
               "$d/out.jsonl" > /dev/null \
             || { echo "::error::no Mac metrics sample"; exit 1; }
           echo "heartbeat, a parsed unified-log line and a metrics sample: ok"
+      # The install on this real Mac (FT-821 M6): dist/macos/install.sh with
+      # the binary just built, on the real launchd as root (the runner has
+      # passwordless sudo; Flynn's Macs are never used). It checks append
+      # across a log restart, line latency, the file size limit (SIGXFSZ,
+      # .old stops growing), an upgrade and uninstall --purge.
+      - name: Live install (launchd, install.sh and uninstall.sh)
+        run: bash .github/scripts/tentacle-macos-install.sh target/debug/tentacle
 
   # A red macOS test on main is a finding (the pull request never ran it): open
   # or update one issue labelled `nightly`. The only job here with issues: write.

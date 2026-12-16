@@ -240,8 +240,9 @@ Inside a Home Assistant app (add-on) the Tentacle runs with `platform =
 
 ## macOS
 
-On a Mac the Tentacle runs with `platform = "macos"` (FT-821 M2 and M3). The
-install pieces (the launchd jobs) come in M6.
+On a Mac the Tentacle runs with `platform = "macos"` (FT-821 M2 and M3).
+Releases carry `tentacle-<version>-aarch64-apple-darwin.tar.gz` (Apple
+Silicon only, ad-hoc signed by the linker, no `tentacle-act`).
 
 - A Mac is an allow-list: only the app checks and the Mac collectors run;
   every Linux collector is off whatever its section says. `act = "enabled"`
@@ -257,3 +258,36 @@ install pieces (the launchd jobs) come in M6.
 - Kora's `mac_*` playbooks record, alert and open tickets only: kernel panic,
   battery needs service, a security setting off, macOS updates waiting, disk
   SMART failing and a launchd job crash loop.
+
+### Install on a Mac
+
+One admin prompt per Mac, no standing sudo rule. From a copy of
+`dist/macos/`, with a config that names the device and Kora's public key:
+
+```sh
+sudo bash dist/macos/install.sh --config tentacle.toml --kora-pub kora.pub
+```
+
+It checks the release like the Linux installer (`gh attestation verify`,
+then the checksum; a Mac without gh takes `--tarball --sums
+--attested-elsewhere` after `verify-release.sh --target aarch64-apple-darwin`
+on a trusted machine), makes the hidden user `_tentacle`, installs the binary
+to `/usr/local/libexec/flynnos/` (root-owned), keeps an existing
+`/etc/tentacle/tentacle.toml`, makes `/var/db/tentacle` (`_tentacle`, 0700:
+key, spool, the unified-log file) and loads two LaunchDaemons:
+
+- `org.flynnos.tentacle-oslog`, as root, runs only `/bin/sh -c 'umask 022;
+  exec /usr/bin/log stream … >> /var/db/tentacle/oslog.ndjson'`. The `>>`
+  opens the file in append mode, so a restarted `log` never writes over
+  unread lines. `SoftResourceLimits.FileSize` (64 MiB, equal to
+  `oslog.max_bytes`) makes `log` exit at the limit (SIGXFSZ) and launchd start
+  a new one, so after a rename the old `log` stops growing `.old` there.
+- `org.flynnos.tentacle`, as `_tentacle`, at background priority.
+
+It prints the device key's fingerprint to accept in Kora. Running it again
+with a new version upgrades (the key and config are kept; the log job is
+reloaded only if its plist changed). `sudo bash dist/macos/uninstall.sh`
+removes the jobs and the binary and keeps the key; `--purge` also removes the
+config, key, spool, logs and the user. The `tentacle-macos` CI job runs the
+whole install, the append, limit and `.old` checks, and the uninstall on a
+GitHub macOS runner.

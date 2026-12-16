@@ -1993,3 +1993,85 @@ remedy = ["reset_failed_unit:{unit}", "restart_unit:{unit}", "stop_unit:{unit}",
     let out = p.plan(&failed_unit("sonarr.service"), &ctx);
     assert!(out.plans[0].blocked.is_empty());
 }
+
+// ---------- FT-821 M6: the macOS dist ----------
+
+/// The `<string>` right after `<key>KEY</key>` in a plist (plain text: the
+/// shipped plists are simple and checked by plutil in CI).
+fn plist_after<'a>(s: &'a str, key: &str) -> Option<&'a str> {
+    let at = s.find(&format!("<key>{key}</key>"))?;
+    let rest = &s[at..];
+    let v = rest.find("<string>")? + "<string>".len();
+    let end = rest[v..].find("</string>")?;
+    Some(&rest[v..v + end])
+}
+
+#[test]
+fn mac_log_job_runs_only_apples_log_with_the_fixed_predicate_and_cap() {
+    use tentacle::collectors::oslog::{DEFAULT_CAP, DEFAULT_PATH, PREDICATE};
+    let s = std::fs::read_to_string(dist("macos/org.flynnos.tentacle-oslog.plist")).unwrap();
+    assert_eq!(plist_after(&s, "Label"), Some("org.flynnos.tentacle-oslog"));
+    // No UserName: root, but only /bin/sh exec'ing Apple's /usr/bin/log,
+    // appending (>>) to the file the Tentacle reads, the predicate as $0.
+    assert!(!s.contains("<key>UserName</key>"));
+    let cmd = format!(
+        "<string>umask 022; exec /usr/bin/log stream --style ndjson --level default --predicate \"$0\" &gt;&gt; {DEFAULT_PATH}</string>"
+    );
+    assert!(s.contains(&cmd), "the log command changed");
+    assert!(
+        s.contains(&format!("<string>{PREDICATE}</string>")),
+        "the plist's predicate is not collectors::oslog::PREDICATE"
+    );
+    assert!(s.contains(&format!(
+        "<key>FileSize</key>\n\t\t<integer>{DEFAULT_CAP}</integer>"
+    )));
+    // The Mac config reads the same file with the same cap.
+    let c = Config::load(&dist("macos/tentacle.macos.toml")).unwrap();
+    assert_eq!(c.collectors.oslog.path, PathBuf::from(DEFAULT_PATH));
+    assert_eq!(c.collectors.oslog.max_bytes, DEFAULT_CAP);
+    assert_eq!(c.state_dir, PathBuf::from("/var/db/tentacle"));
+    assert_eq!(c.platform.as_str(), "macos");
+    assert_eq!(c.act, Act::Disabled);
+}
+
+#[test]
+fn mac_tentacle_job_runs_as_the_service_user_from_a_root_owned_folder() {
+    let s = std::fs::read_to_string(dist("macos/org.flynnos.tentacle.plist")).unwrap();
+    assert_eq!(plist_after(&s, "Label"), Some("org.flynnos.tentacle"));
+    assert_eq!(plist_after(&s, "UserName"), Some("_tentacle"));
+    assert_eq!(plist_after(&s, "GroupName"), Some("_tentacle"));
+    assert_eq!(
+        plist_after(&s, "ProgramArguments"),
+        Some("/usr/local/libexec/flynnos/tentacle")
+    );
+    assert_eq!(plist_after(&s, "ProcessType"), Some("Background"));
+    assert!(s.contains("<key>LowPriorityIO</key>\n\t<true/>"));
+}
+
+#[test]
+fn mac_install_script_pins_this_version_and_keeps_the_checks() {
+    let s = std::fs::read_to_string(dist("macos/install.sh")).unwrap();
+    let pinned: Vec<&str> = s
+        .lines()
+        .filter_map(|l| l.strip_prefix("VERSION="))
+        .collect();
+    assert_eq!(pinned, vec![env!("CARGO_PKG_VERSION")]);
+    for need in [
+        "gh attestation verify \"$work/$x\" -R \"$REPO\"",
+        "--signer-workflow \"$REPO/$WORKFLOW\"",
+        "--source-ref \"refs/tags/tentacle-v$VERSION\"",
+        "refused without --attested-elsewhere",
+        "shasum -a 256 -c --strict one.sum",
+        "[ \"$got\" = \"tentacle $VERSION\" ]",
+        "check-config --config \"$ETC/tentacle.toml\"",
+        "install -d -o \"$USER_NAME\" -g \"$USER_NAME\" -m 0700 \"$STATE\"",
+        "install -d -o root -g wheel -m 0755 \"$LIBEXEC\"",
+    ] {
+        assert!(s.contains(need), "macos/install.sh lacks {need}");
+    }
+    // Never a standing sudo rule, never tentacle-act.
+    assert!(!s.contains("sudoers"));
+    assert!(!s.contains("tentacle-act"));
+    let u = std::fs::read_to_string(dist("macos/uninstall.sh")).unwrap();
+    assert!(u.contains("launchctl bootout"));
+}

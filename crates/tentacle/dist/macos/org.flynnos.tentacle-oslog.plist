@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  The Tentacle's unified-log reader (FT-821 M6). Installed by install.sh to
+  /Library/LaunchDaemons/, root:wheel 0644.
+
+  The only job that runs as root, and it runs only Apple's own /bin/sh and
+  /usr/bin/log with a fixed argument list: `log stream` refuses users
+  outside the admin group, and no FlynnOS code runs as root.
+
+  - The shell opens the file with `>>` (O_APPEND), so a restarted `log`
+    always writes at the end of a file that may still hold unread lines.
+    The predicate is passed as $0, never spliced into the command line; it
+    equals collectors::oslog::PREDICATE (a test checks it).
+  - The file lives in /var/db/tentacle (owner _tentacle, 0700): no other
+    user can reach it. umask 022 makes it root-owned 0644, which the
+    Tentacle's reader accepts (root-owned, not writable by group or others).
+  - SoftResourceLimits.FileSize caps every file `log` writes at 64 MiB
+    (equal to the Tentacle's oslog.max_bytes). Past it the write fails with
+    SIGXFSZ and `log` exits; launchd starts a new one after
+    ThrottleInterval. After the Tentacle renames the file to .old at half
+    the cap, the old `log` keeps appending to .old only until this limit,
+    so .old can never grow past 64 MiB.
+  - `log`'s own errors go to /var/log/tentacle/oslog.err (the same cap).
+  - While the Tentacle is down the file is the spool. Once it is full, each
+    new `log` dies at its first write and launchd retries every 10 s: no
+    harm, and it stops once the Tentacle reads and rotates the file.
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>org.flynnos.tentacle-oslog</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/sh</string>
+		<string>-c</string>
+		<string>umask 022; exec /usr/bin/log stream --style ndjson --level default --predicate "$0" &gt;&gt; /var/db/tentacle/oslog.ndjson</string>
+		<string>(process == "kernel" AND (messageType == fault OR messageType == error OR eventMessage CONTAINS[c] "panic")) OR (subsystem == "com.apple.apfs" AND (messageType == error OR messageType == fault)) OR (eventMessage CONTAINS[c] "I/O error") OR (process == "launchd" AND (eventMessage CONTAINS[c] "crashed" OR eventMessage CONTAINS[c] "exited due to" OR eventMessage CONTAINS[c] "throttl")) OR (process == "powerd" AND (eventMessage CONTAINS[c] "sleep" OR eventMessage CONTAINS[c] "wake" OR eventMessage CONTAINS[c] "shutdown cause")) OR (process == "softwareupdated" AND (messageType == error OR messageType == fault)) OR ((process == "sudo" OR process == "sshd" OR process == "loginwindow") AND (eventMessage CONTAINS[c] "fail" OR eventMessage CONTAINS[c] "incorrect"))</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>SoftResourceLimits</key>
+	<dict>
+		<key>FileSize</key>
+		<integer>67108864</integer>
+	</dict>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>StandardInPath</key>
+	<string>/dev/null</string>
+	<key>StandardErrorPath</key>
+	<string>/var/log/tentacle/oslog.err</string>
+</dict>
+</plist>

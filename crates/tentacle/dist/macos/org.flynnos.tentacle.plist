@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  The Tentacle on a Mac (FT-821 M6): Kora's probe, warn mode. Installed by
+  install.sh to /Library/LaunchDaemons/, root:wheel 0644.
+
+  It runs as the hidden service user _tentacle, never as root. The binary
+  sits in /usr/local/libexec/flynnos/ (root-owned, so _tentacle cannot
+  replace it). Its state, key and the unified-log file are in
+  /var/db/tentacle (_tentacle, 0700). It reads the file the root job
+  org.flynnos.tentacle-oslog writes and runs every other collector
+  unprivileged, at background priority. There is no tentacle-act on macOS.
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>org.flynnos.tentacle</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/libexec/flynnos/tentacle</string>
+		<string>--config</string>
+		<string>/etc/tentacle/tentacle.toml</string>
+	</array>
+	<key>UserName</key>
+	<string>_tentacle</string>
+	<key>GroupName</key>
+	<string>_tentacle</string>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>LowPriorityIO</key>
+	<true/>
+	<key>Nice</key>
+	<integer>10</integer>
+	<key>Umask</key>
+	<integer>63</integer>
+	<key>WorkingDirectory</key>
+	<string>/var/db/tentacle</string>
+	<key>StandardInPath</key>
+	<string>/dev/null</string>
+	<key>StandardErrorPath</key>
+	<string>/var/log/tentacle/tentacle.err</string>
+</dict>
+</plist>
