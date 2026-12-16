@@ -65,6 +65,9 @@ pub(crate) fn warn_bad_handle(
             "fix": "that session is not one of yours: call brief and pass the session it gives on every call",
         }),
     );
+    // the text block mirrors the structured answer
+    let text = Value::Object(m.clone()).to_string();
+    r.content = vec![rmcp::model::ContentBlock::text(text)];
 }
 
 /// Remove the `session` argument from the call's arguments and return it.
