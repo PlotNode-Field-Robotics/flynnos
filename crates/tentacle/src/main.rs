@@ -4,6 +4,7 @@
 //! tentacle [--config PATH] [--mode warn|observe] [--out FILE]
 //! tentacle pubkey [--config PATH]        print the device public key and its fingerprint (makes it on first use)
 //! tentacle check-config [--config PATH]  check the config and exit
+//! tentacle keygen --out PATH             write a new device key to PATH (0600, never replaces one)
 //! tentacle --version
 //! ```
 //!
@@ -12,6 +13,11 @@
 //! temporary directory, and SIGTERM ends it cleanly (exit 0). Without a
 //! config file it runs on the defaults, with the device id from
 //! `$TENTACLE_DEVICE` (or `pg`).
+//!
+//! `keygen --out PATH` is for a device whose root is read-only (the
+//! PiKVM): it runs once at install, and the config's `key_file` names
+//! PATH. It needs no config, prints the public key and its fingerprint,
+//! and refuses to replace a file that is already there.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -23,6 +29,7 @@ use tentacle::keys::DeviceKey;
 const USAGE: &str = "usage: tentacle [--config PATH] [--mode warn|observe] [--out FILE]
        tentacle pubkey [--config PATH]
        tentacle check-config [--config PATH]
+       tentacle keygen --out PATH
        tentacle --version";
 
 fn fail(msg: &str, code: i32) -> ! {
@@ -37,11 +44,12 @@ fn main() {
     let mut out: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1).peekable();
     if let Some(first) = args.peek()
-        && (first == "pubkey" || first == "check-config" || first == "run")
+        && (first == "pubkey" || first == "check-config" || first == "keygen" || first == "run")
     {
         cmd = match first.as_str() {
             "pubkey" => "pubkey",
             "check-config" => "check-config",
+            "keygen" => "keygen",
             _ => "run",
         };
         args.next();
@@ -78,6 +86,17 @@ fn main() {
         }
     }
 
+    if cmd == "keygen" {
+        if config_path.is_some() || mode.is_some() {
+            fail(&format!("keygen takes only --out PATH\n{USAGE}"), 2);
+        }
+        let path = out.unwrap_or_else(|| fail("keygen needs --out PATH", 2));
+        let k = DeviceKey::create_new(&path).unwrap_or_else(|e| fail(&e, 1));
+        println!("{}", k.public_hex());
+        println!("fingerprint {}", k.fingerprint());
+        return;
+    }
+
     let explicit = config_path.is_some();
     let path = config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_PATH));
     let mut config = if path.exists() || explicit {
@@ -103,8 +122,8 @@ fn main() {
             );
         }
         "pubkey" => {
-            let (k, _) =
-                DeviceKey::load_or_create(&config.state_dir).unwrap_or_else(|e| fail(&e, 1));
+            let (k, _) = DeviceKey::for_config(&config.state_dir, config.key_file.as_deref())
+                .unwrap_or_else(|e| fail(&e, 1));
             println!("{}", k.public_hex());
             println!("fingerprint {}", k.fingerprint());
         }
