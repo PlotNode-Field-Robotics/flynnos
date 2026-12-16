@@ -201,6 +201,63 @@ fn the_ha_app_profile_turns_off_what_a_container_cannot_run() {
 }
 
 #[test]
+fn the_macos_profile_turns_off_every_linux_collector() {
+    use tentacle::config::{Act, Config, Platform};
+
+    // Every Linux collector switched on by hand; the profile still wins.
+    let all_on = "device = \"DV-0\"\nplatform = \"macos\"\n\
+        [collectors.kmsg]\nenabled = true\n[collectors.journal]\nenabled = true\n\
+        [collectors.udev]\nenabled = true\n[collectors.systemd]\nenabled = true\n\
+        [collectors.smart]\nenabled = true\n[collectors.metrics]\nenabled = true\n\
+        [collectors.packages]\nenabled = true\n[collectors.pi]\nenabled = true\n\
+        [collectors.network]\nenabled = true\n[collectors.docker]\nenabled = true\n\
+        [collectors.supervisor]\nenabled = true\n\
+        [collectors.apps]\nenabled = true\n";
+    let c = Config::parse(all_on).unwrap();
+    assert_eq!(c.platform, Platform::Macos);
+    assert_eq!(c.act, Act::Disabled);
+    let k = &c.collectors;
+    let linux = [
+        ("kmsg", k.kmsg.enabled),
+        ("journal", k.journal.enabled),
+        ("udev", k.udev.enabled),
+        ("systemd", k.systemd.enabled),
+        ("smart", k.smart.enabled),
+        ("metrics", k.metrics.enabled),
+        ("packages", k.packages.enabled),
+        ("pi", k.pi.enabled),
+        ("network", k.network.enabled),
+        ("docker", k.docker.enabled),
+        ("supervisor", k.supervisor.enabled),
+    ];
+    for (name, on) in linux {
+        assert!(!on, "{name} must be off on a Mac");
+        assert!(Platform::Macos.off().contains(&name));
+    }
+    assert_eq!(Platform::Macos.off().len(), linux.len());
+    // The app checks are plain HTTP: they stay as configured.
+    assert!(k.apps.enabled);
+
+    // A Mac never lets orders reach tentacle-act.
+    assert!(
+        Config::parse("device = \"DV-0\"\nplatform = \"macos\"\nact = \"enabled\"")
+            .unwrap_err()
+            .contains("refused on macOS")
+    );
+
+    // Which platform runs where.
+    assert!(Platform::Macos.runs_on("macos"));
+    assert!(!Platform::Macos.runs_on("linux"));
+    assert!(Platform::Linux.runs_on("linux") && Platform::HaApp.runs_on("linux"));
+    assert!(!Platform::Linux.runs_on("macos") && !Platform::HaApp.runs_on("macos"));
+    assert!(!Platform::Linux.runs_on("windows"));
+    assert_eq!(Platform::Macos.as_str(), "macos");
+    let native = Platform::native();
+    assert_eq!(native == Platform::Macos, cfg!(target_os = "macos"));
+    assert!(native.runs_on(std::env::consts::OS) || !tentacle::SUPPORTED_OS);
+}
+
+#[test]
 fn the_example_configs_parse_with_the_supervisor_section() {
     use tentacle::config::{Config, Platform};
 

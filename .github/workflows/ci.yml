@@ -62,8 +62,9 @@ jobs:
   # as a pass). Not skipped: docs/gem (compiled into flynnos-mcp and checked by
   # the GEM check), the design seed read by a test, anything under crates/,
   # plugins/ or tools/, and every non-text file. Pushes and manual runs always
-  # test. `tentacle` says whether the Tentacle, kora-core or this workflow
-  # changed, which gates the pull-request macOS job (`tentacle-macos`).
+  # test. `tentacle` says whether the Tentacle, kora-core, this workflow, the
+  # lockfile, the root Cargo.toml or the toolchain changed, which gates the
+  # pull-request macOS job (`tentacle-macos`).
   rust-changes:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -88,7 +89,7 @@ jobs:
             changed=$(git diff --no-renames --name-only "$BASE" HEAD)
             rust=false
             tentacle=false
-            if grep -qE '^(crates/(tentacle|kora-core)/|\.github/workflows/ci\.yml$)' <<< "$changed"; then
+            if grep -qE '^(crates/(tentacle|kora-core)/|\.github/workflows/ci\.yml$|Cargo\.(lock|toml)$|rust-toolchain(\.toml)?$)' <<< "$changed"; then
               tentacle=true
             fi
             [ -n "$changed" ] || rust=true
@@ -240,7 +241,8 @@ jobs:
   # above runs only after merge, so macOS-only Tentacle code (the Mac
   # collectors) would break main first. This job runs clippy and the tests of
   # the Tentacle and kora-core on a real arm64 Mac, only on a pull request that
-  # changes crates/tentacle, crates/kora-core or this workflow. It restores the
+  # changes crates/tentacle, crates/kora-core, this workflow, Cargo.lock, the
+  # root Cargo.toml or rust-toolchain(.toml). It restores the
   # macOS cache main saves and never saves one. `ci` counts it as
   # skipped-and-fine on any other event or change.
   tentacle-macos:
