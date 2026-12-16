@@ -276,11 +276,9 @@ impl Where {
             Some(s) if !self.computed.is_empty() => s.computed(v, it, now),
             _ => Map::new(),
         };
-        // a stage done by its status is closed for state too (FT-904)
-        let closed = it.closed.is_some() || schema.is_some_and(|s| s.settled(it));
         match self.state {
-            State::Open if closed => return false,
-            State::Closed if !closed => return false,
+            State::Open if it.closed.is_some() => return false,
+            State::Closed if it.closed.is_none() => return false,
             _ => {}
         }
         if self.kinds.as_ref().is_some_and(|k| !k.contains(&it.kind)) {
@@ -558,8 +556,26 @@ pub fn check_values(
             vec![FieldType::Bool]
         } else if ["kind", "id", "parent"].contains(&k.as_str()) {
             vec![FieldType::Text { max: 0 }]
-        } else if computed.contains(k) || PSEUDO.contains(&k.as_str()) {
+        } else if PSEUDO.contains(&k.as_str()) {
             continue;
+        } else if computed.contains(k) {
+            // a computed field's own type (FT-984), and the stored field of
+            // that name in a kind that keeps one (FT-560)
+            let Some(t) = schema.computed_type(k) else {
+                continue;
+            };
+            let mut ts = vec![t];
+            ts.extend(
+                schema
+                    .kinds()
+                    .iter()
+                    .filter(|kd| match kinds {
+                        Some(ks) if !ks.is_empty() => ks.contains(&kd.name),
+                        _ => schema.listed(&kd.name),
+                    })
+                    .filter_map(|kd| kd.field(k).map(|f| f.ty.clone())),
+            );
+            ts
         } else {
             schema
                 .kinds()
