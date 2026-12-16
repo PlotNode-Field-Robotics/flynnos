@@ -85,24 +85,34 @@ pub fn plain_or_gz(path: &Path, f: File) -> Box<dyn Read> {
 /// synced, renamed into place (and the folder synced), and only then is
 /// the plain file removed, so a crash leaves the plain file, or the
 /// finished `.gz` (with or without the plain file). Mode 0600.
+///
+/// When `<path>.gz` exists already (a crash after the rename, or a late
+/// line appended to the plain file after the day was gzipped), the plain
+/// file's lines are added to it as one more gzip member, never thrown
+/// away: [`plain_or_gz`] reads every member. A crash replay may repeat
+/// lines; readers already skip or tolerate repeats (batch ids are unique).
 pub fn gzip_file(path: &Path) -> std::io::Result<()> {
     let mut gz_name = path.as_os_str().to_owned();
     gz_name.push(".gz");
     let gz = std::path::PathBuf::from(gz_name);
-    if gz.exists() {
-        // A crash after the rename: the .gz is whole.
-        return fs::remove_file(path);
-    }
     let mut tmp_name = gz.as_os_str().to_owned();
     tmp_name.push(".tmp");
     let tmp = std::path::PathBuf::from(tmp_name);
     let src = File::open(path)?;
-    let out = OpenOptions::new()
+    let mut out = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .mode(0o600)
         .open(&tmp)?;
+    match File::open(&gz) {
+        // Keep what is gzipped already, then add the plain lines.
+        Ok(old) => {
+            std::io::copy(&mut BufReader::new(old), &mut out)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
     let mut enc = flate2::write::GzEncoder::new(out, flate2::Compression::default());
     std::io::copy(&mut BufReader::new(src), &mut enc)?;
     let out = enc.finish()?;

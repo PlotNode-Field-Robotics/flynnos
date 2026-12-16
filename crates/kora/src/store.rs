@@ -222,15 +222,14 @@ impl Store {
         out
     }
 
-    /// The raw lines of one UTC day (tests and the lab): the plain day
-    /// file, or the gzipped one once the day is over.
+    /// The raw lines of one UTC day (tests and the lab): the gzipped day
+    /// file once the day is over, then the plain one (a late line can
+    /// land in a fresh plain file until the next daily run merges it).
     pub fn raw_day(&self, day: &str) -> Vec<RawLine> {
         let dir = self.root.join("events");
-        let plain = dir.join(format!("{day}.jsonl"));
-        if plain.exists() {
-            return files::read_lines(&plain);
-        }
-        files::read_lines(&dir.join(format!("{day}.jsonl.gz")))
+        let mut out = files::read_lines(&dir.join(format!("{day}.jsonl.gz")));
+        out.extend(files::read_lines(&dir.join(format!("{day}.jsonl"))));
+        out
     }
 
     /// Gzip every raw day file of a UTC day before the day of `now_ms`
@@ -258,8 +257,8 @@ impl Store {
             }
         }
         match first_err {
-            Some(e) if done == 0 => Err(e),
-            _ => Ok(done),
+            Some(e) => Err(format!("{e} ({done} other files gzipped)")),
+            None => Ok(done),
         }
     }
 
@@ -440,10 +439,14 @@ mod tests {
             0,
             "nothing twice"
         );
-        // A crash after the rename left both: the plain one goes.
-        std::fs::write(ev.join(format!("{d0}.jsonl")), b"{}\n").unwrap();
+        // A late line for day 0 after it was gzipped (a batch that waited
+        // on the lock over midnight) lands in a fresh plain file: it is
+        // read with the rest, then merged, never dropped.
+        st.append_raw(day0, &[line(4)]).unwrap();
+        assert_eq!(st.raw_day(&d0).len(), 3);
         assert_eq!(st.gzip_past_days(day0 + DAY_MS).unwrap(), 1);
-        assert_eq!(st.raw_day(&d0).len(), 2);
+        assert!(!ev.join(format!("{d0}.jsonl")).exists());
+        assert_eq!(st.raw_day(&d0).len(), 3, "merged into the .gz");
         // Retention prunes the .gz like the plain file.
         assert!(st.prune(day0 + 3 * DAY_MS, 1) >= 1);
         assert!(!ev.join(format!("{d0}.jsonl.gz")).exists());
