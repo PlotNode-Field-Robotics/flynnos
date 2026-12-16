@@ -995,6 +995,95 @@ impl<'a> Parser<'a> {
         x
     }
 
+    /// FT-797: a capture given a `fields` object reads as if its fields sat
+    /// at the top level. A field given in both places with different values
+    /// is refused; the same value twice is fine.
+    fn fields_down(
+        &mut self,
+        o: &serde_json::Map<String, Value>,
+        path: &str,
+    ) -> serde_json::Map<String, Value> {
+        let mut out = o.clone();
+        let Some(f) = out.remove("fields") else {
+            return out;
+        };
+        let Some(f) = f.as_object() else {
+            self.bad(
+                &format!("{path}/fields"),
+                "fields must be an object of field values (or put them at the top level)",
+            );
+            return out;
+        };
+        for (k, v) in f {
+            match out.get(k) {
+                Some(top) if top != v => self.both_places(path, k),
+                Some(_) => {}
+                None => {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// FT-797: a create's top-level keys that are fields of `kind` (and not
+    /// one of the op's own keys) move into its `fields` object. A field
+    /// given in both places with different values is refused.
+    fn fields_up(
+        &mut self,
+        o: &serde_json::Map<String, Value>,
+        kind: &str,
+        own: &[&str],
+        path: &str,
+    ) -> serde_json::Map<String, Value> {
+        let Some(ks) = self.schema.kind(kind) else {
+            return o.clone();
+        };
+        let top: Vec<String> = o
+            .keys()
+            .filter(|k| !own.contains(&k.as_str()) && ks.field(k).is_some())
+            .cloned()
+            .collect();
+        if top.is_empty() {
+            return o.clone();
+        }
+        let mut out = o.clone();
+        let mut fields = match out.remove("fields") {
+            None => serde_json::Map::new(),
+            Some(Value::Object(m)) => m,
+            // a fields that is not an object is reported by fields_of
+            Some(other) => {
+                out.insert("fields".into(), other);
+                return out;
+            }
+        };
+        for k in top {
+            let v = out.remove(&k).unwrap_or(Value::Null);
+            match fields.get(&k) {
+                Some(inner) if *inner != v => self.both_places(path, &k),
+                Some(_) => {}
+                None => {
+                    fields.insert(k, v);
+                }
+            }
+        }
+        out.insert("fields".into(), Value::Object(fields));
+        out
+    }
+
+    fn both_places(&mut self, path: &str, k: &str) {
+        self.problems.push(
+            Problem::new(
+                format!("{path}/fields/{k}"),
+                "invalid_argument",
+                format!("{k} is given twice with different values: at the top level and in fields"),
+            )
+            .fix(format!(
+                "give {k} once, either at the top level or in fields"
+            )),
+        );
+    }
+
     fn fields_of(&mut self, v: Option<&Value>, path: &str) -> FieldMap {
         match v {
             Some(Value::Object(m)) => m.clone(),
@@ -1292,6 +1381,15 @@ impl<'a> Parser<'a> {
             return None;
         };
         let n0 = self.problems.len();
+        // FT-797: capture and create take their item fields either at the
+        // top level or in a fields object; both read the same merged form
+        let lifted;
+        let o = if name == "capture" {
+            lifted = self.fields_down(o, path);
+            &lifted
+        } else {
+            o
+        };
         let op = match name {
             "capture" => {
                 self.captures.insert(path.to_owned());
@@ -1414,19 +1512,26 @@ impl<'a> Parser<'a> {
                 }
             }
             "create" => {
-                self.only_keys(
-                    o,
-                    &[
-                        "op",
-                        "kind",
-                        "fields",
-                        "parent",
-                        "links",
-                        "as",
-                        "resolution",
-                    ],
-                    path,
-                );
+                const CREATE_KEYS: [&str; 7] = [
+                    "op",
+                    "kind",
+                    "fields",
+                    "parent",
+                    "links",
+                    "as",
+                    "resolution",
+                ];
+                // FT-797: a field of the kind given at the top level goes
+                // into fields (same value in both places is fine)
+                let lifted_up;
+                let o = match o.get("kind").and_then(Value::as_str) {
+                    Some(k) if self.schema.kind(k).is_some() => {
+                        lifted_up = self.fields_up(o, k, &CREATE_KEYS, path);
+                        &lifted_up
+                    }
+                    _ => o,
+                };
+                self.only_keys(o, &CREATE_KEYS, path);
                 let kind = match o.get("kind").and_then(Value::as_str) {
                     Some(k) if self.schema.kind(k).is_some() => k.to_owned(),
                     Some(k) => {
@@ -3752,6 +3857,10 @@ impl<'a> Sim<'a> {
         let Some(ks) = self.schema.kind(kind).cloned() else {
             return;
         };
+        // FT-798: a common status word becomes the kind's own
+        let mut fields_in = fields.clone();
+        let mapped = self.status_word(&ks, &mut fields_in);
+        let fields = &fields_in;
         // the status the caller named, before the kind's defaults fill in
         let given_status = fields
             .get("status")
@@ -3954,6 +4063,9 @@ impl<'a> Sim<'a> {
         }
         if let Some(res) = closed_as {
             row["closed"] = json!(res);
+        }
+        if let Some(m) = mapped {
+            row["mapped"] = json!([m]);
         }
         self.preview.push(row);
     }
@@ -4356,6 +4468,7 @@ impl<'a> Sim<'a> {
                 return;
             }
         }
+        let mapped = self.status_word(&ks, &mut set);
         let n0 = self.r.problems.len();
         // type-check only what is being set; required fields may not be unset
         let probs = validate_fields(self.schema, &ks, &set, &format!("{path}/set"), false);
@@ -4404,9 +4517,11 @@ impl<'a> Sim<'a> {
                 }
             }
         }
-        if self.r.problems.len() == n0 {
-            let probs = self.schema.validate(&ks, &merged, &format!("{path}/set"));
-            self.r.problems.extend(probs);
+        // FT-798: one pass; a path already reported is not reported twice
+        for p in self.schema.validate(&ks, &merged, &format!("{path}/set")) {
+            if !self.r.problems[n0..].iter().any(|q| q.path == p.path) {
+                self.r.problems.push(p);
+            }
         }
         if self.r.problems.len() > n0 {
             return;
@@ -4505,14 +4620,35 @@ impl<'a> Sim<'a> {
                 "status": p.status.as_ref().map(|(a, b)| json!({"from": a, "to": b})),
                 "changes": changes
             }));
+            if let (Some(m), Some(row)) = (&mapped, self.preview.last_mut()) {
+                row["mapped"] = json!([m]);
+            }
         } else {
             self.effects.push(Effect::Patch {
                 id,
                 set: eff_set,
                 unset: eff_unset,
             });
-            self.preview.push(json!({"i": i, "op": "update", "at": path, "id": self.id_s(id), "from_version": format!("v:{}", expected.unwrap_or(0)), "changes": changes}));
+            let mut row = json!({"i": i, "op": "update", "at": path, "id": self.id_s(id), "from_version": format!("v:{}", expected.unwrap_or(0)), "changes": changes});
+            if let Some(m) = mapped {
+                row["mapped"] = json!([m]);
+            }
+            self.preview.push(row);
         }
+    }
+
+    /// FT-798: a common status word in `fields` (todo, doing, in_progress,
+    /// done, closed, blocked...) becomes the kind's own word. The note for
+    /// the preview, like "status doing → fixing for a bug".
+    fn status_word(&self, ks: &KindSpec, fields: &mut FieldMap) -> Option<String> {
+        let w = fields.get("status")?.as_str()?.to_owned();
+        let to = self.schema.status_word(ks, &w)?;
+        fields.insert("status".into(), json!(to));
+        Some(format!(
+            "status {w} → {to} for {} {}",
+            a_or_an(&ks.name),
+            ks.name
+        ))
     }
 
     /// Work out a kind change: which fields stay, which move to `extra`,
@@ -5542,6 +5678,10 @@ impl<'a> Sim<'a> {
         if let Some(it) = self.state(id).cloned()
             && let Some(ks) = self.schema.kind(&it.kind).cloned()
         {
+            // FT-798: "done" or "closed" names the kind's own done status
+            let status = status
+                .as_ref()
+                .map(|w| self.schema.status_word(&ks, w).unwrap_or_else(|| w.clone()));
             match self.schema.close_status(
                 &ks,
                 &it.fields,
@@ -6557,13 +6697,7 @@ fn plan_inner(
 }
 
 /// "a" or "an" before a kind name ("an idea", "a task").
-fn a_or_an(word: &str) -> &'static str {
-    if word.starts_with(['a', 'e', 'i', 'o', 'u']) {
-        "an"
-    } else {
-        "a"
-    }
-}
+use crate::schema::a_or_an;
 
 #[cfg(test)]
 mod tests {

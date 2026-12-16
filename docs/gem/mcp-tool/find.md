@@ -2,7 +2,7 @@
 id: find
 kind: mcp-tool
 summary: Find items: filters plus text, compact rows
-spec_hash: 49e8acb9539f4103
+spec_hash: d94a8e5fca0b2e92
 ---
 
 # find
@@ -16,8 +16,8 @@ Searches and counts items by kind, state, filter or words, and returns short row
 - `queries` (required): 1 to 10 query objects. Each one takes:
   - `text`: words, at most 200 characters. Every word must appear (any case, and as part of a longer word) in the id or a text field of the item, so `log` finds `login`. Quotes and `OR` are plain text, not syntax: there is no phrase or either-or search, so use `filter` for that. Sensitive fields are never searched.
   - `kinds`: up to 10 kind names. An unknown kind is refused and the message lists the real ones. Without it, only the kinds that are listed in rows are searched. Records such as rules are found by naming their kind.
-  - `state`: `open` (the default), `closed` or `any`.
-  - `filter`: an object keyed by field names, such as `{"status":{"in":["doing","review"]}}`. The operators are `eq`, `ne`, `in`, `lt`, `lte`, `gt`, `gte`, `exists`, `contains`, `len_gt` and `len_lt`. `lt` and the others order ids by number (`FT-9` before `FT-564`) and closed lists by their rank (priority `none` < `low` < `normal` < `high` < `urgent`). `contains` is a substring in any case on text, and an element in any case on a list such as `tags`. `len_gt` and `len_lt` take a whole number and compare the length of a text (in characters) or of a list (`{"subject":{"len_gt":80}}`). A list value on a list field means it holds all of them (`{"tags":["a","b"]}`). A value of the wrong type (`"blocked":"yes"`, priority `3`) is refused with the type it needs. `updated` and `created` take a date in the home zone (`2026-12-01`, a bare date means the whole day, also with `eq` and `ne`), a time as rows show it (`2026-12-01T09:30:00.000-07:00`) or milliseconds since 1970. An offset is `Z` or a sign, one or two digits of hours and, after a colon, two of minutes (`-07:00`, `+05:30`, `-7`); any other form, such as `--5:00`, is refused. Links have their own keys: `link` for links out of the item and `linked_from` for links into it, each an id (`{"link":"FT-5"}`), an object with `type` and `to` (`from` for `linked_from`), either one alone (`{"linked_from":{"type":"blocks"}}`), or `{"exists":false}` for none. A link to an item a plain find hides (an unconfirmed import, or a mark when `kinds` does not name it) does not count, so a link filter never shows that such an item exists. `pr` takes a pull request number (`572`, `"#572"` or `"gh:owner/repo#572"`) and finds the items that link to it. Also usable: `kind`, `id`, `parent`, `closed`, `claimed`, `blocked`, `has_children` and the computed fields. A sensitive field cannot be filtered on.
+  - `state`: `open` (the default), `closed` or `any`. With a `touched` filter the default is `any`.
+  - `filter`: an object keyed by field names, such as `{"status":{"in":["doing","review"]}}`. The operators are `eq`, `ne`, `in`, `lt`, `lte`, `gt`, `gte`, `exists`, `contains`, `len_gt` and `len_lt`. `lt` and the others order ids by number (`FT-9` before `FT-564`) and closed lists by their rank (priority `none` < `low` < `normal` < `high` < `urgent`). `contains` is a substring in any case on text, and an element in any case on a list such as `tags`. `len_gt` and `len_lt` take a whole number and compare the length of a text (in characters) or of a list (`{"subject":{"len_gt":80}}`). A list value on a list field means it holds all of them (`{"tags":["a","b"]}`). A value of the wrong type (`"blocked":"yes"`, priority `3`) is refused with the type it needs. `updated` and `created` take a date in the home zone (`2026-12-01`, a bare date means the whole day, also with `eq` and `ne`), a time as rows show it (`2026-12-01T09:30:00.000-07:00`) or milliseconds since 1970. An offset is `Z` or a sign, one or two digits of hours and, after a colon, two of minutes (`-07:00`, `+05:30`, `-7`); any other form, such as `--5:00`, is refused. Links have their own keys: `link` for links out of the item and `linked_from` for links into it, each an id (`{"link":"FT-5"}`), an object with `type` and `to` (`from` for `linked_from`), either one alone (`{"linked_from":{"type":"blocks"}}`), or `{"exists":false}` for none. A link to an item a plain find hides (an unconfirmed import, or a mark when `kinds` does not name it) does not count, so a link filter never shows that such an item exists. `pr` takes a pull request number (`572`, `"#572"` or `"gh:owner/repo#572"`) and finds the items that link to it. Also usable: `kind`, `id`, `parent`, `closed`, `claimed`, `blocked`, `has_children` and the computed fields. A sensitive field cannot be filtered on. `touched` finds what one actor did in a time window, for an end-of-day check of your own tickets: `"me"` (you, since the start of today in the home zone) or `{"by":"me","since":"today","until":"2026-12-15"}`. `by` is `me` or an agent name; `since` and `until` take `today`, `yesterday`, a home-zone date or time, or milliseconds. It keeps the items that actor created, updated, moved, closed, reopened, voided, commented on, linked, unlinked, attached a file to or took one off, and each row gets `touched`, the list of what was done (`["commented","updated"]`).
   - `fields`: up to 20 field names to put in each row (`updated` and `created` show the time in the home zone, such as `2026-12-01T09:30:00.000-07:00`, which a filter takes back unchanged). Without it, the kind's main fields are used. A name the rows cannot have is ignored, and the query's `warnings` says so and names the closest real field.
   - `order`: `id` (the default), `-id`, `updated`, `-updated`, `created`, `-created`, `urgency` or `-urgency`.
   - `limit`: 1 to 200, default 25.
@@ -40,7 +40,7 @@ If a query is cut by the byte budget, it has `truncated`, a `narrow` hint and `n
 
 A bad query fails alone. Its entry holds `error` with `code` and `argument_errors`, and the other queries still answer. `failed` counts them.
 
-- `invalid_argument`: an unknown kind or filter key (the message names the closest key, or lists the real keys when none is close; a link type such as `blocks` points at the `link` key), a bad link filter or link type, a bad operator, a value of the wrong type for its field, or a bad `updated` or `created` date. Fix the named argument.
+- `invalid_argument`: a bad `touched` (an unknown key, a bad date, or `me` on a connection with no agent name), an unknown kind or filter key (the message names the closest key, or lists the real keys when none is close; a link type such as `blocks` points at the `link` key), a bad link filter or link type, a bad operator, a value of the wrong type for its field, or a bad `updated` or `created` date. Fix the named argument.
 - `not_permitted`: you filtered on a sensitive field. Filter on another field.
 - `cursor_invalid`: the cursor is from a different query. Send `next_cursor` unchanged, with the same other arguments.
 - `invalid_argument` on `/max_bytes`: too small for that many queries. The message gives the minimum.
@@ -50,6 +50,12 @@ A bad query fails alone. Its entry holds `error` with `code` and `argument_error
 
 ```
 find {"queries": [{"text": "login", "kinds": ["bug"], "limit": 10}, {"filter": {"updated": {"gte": "2026-12-01"}}, "order": "-updated", "count_only": true}]}
+```
+
+What you touched today, closed ones included:
+
+```
+find {"queries": [{"filter": {"touched": "me"}, "order": "-updated"}]}
 ```
 
 ## See also

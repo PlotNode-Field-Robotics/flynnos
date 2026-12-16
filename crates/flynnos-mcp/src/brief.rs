@@ -86,6 +86,10 @@ pub const NEEDS_FLOOR: usize = 5;
 const CHARS_PER_TOKEN: f64 = 2.19;
 /// At most this many `ack` / `check` references are read from one call.
 const RECONCILE_CAP: usize = 50;
+/// FT-800: the rule text a compact brief keeps, in characters.
+pub const RULE_SHORT_CHARS: usize = 60;
+/// FT-800: the items a changes digest names.
+pub const DIGEST_TOP: usize = 10;
 
 /// What the owner's configuration gives `brief` (the `[sextant]` section and
 /// the card key). The defaults make an absent section behave as specified.
@@ -324,6 +328,20 @@ fn safety_rules(rules: &[RuleRow]) -> Vec<RuleRow> {
         .collect()
 }
 
+/// FT-800: rules as `"<id> <first words>"`, safety first.
+fn short_rules(rows: &[RuleRow]) -> Value {
+    let mut sorted = rows.to_vec();
+    flynnos_sextant::rules::sort_rules(&mut sorted);
+    let line = |r: &RuleRow| {
+        let mut l = r.card_line(RULE_SHORT_CHARS);
+        if r.text().chars().count() > RULE_SHORT_CHARS {
+            l.push('…');
+        }
+        l
+    };
+    Value::Array(sorted.iter().map(|r| json!(line(r))).collect())
+}
+
 /// Put `key` right after `after` (or at the end when `after` is missing).
 fn insert_after(o: &mut Ordered, after: &str, key: &str, value: Value) {
     let mut n = Ordered::new();
@@ -417,6 +435,8 @@ struct Gathered {
     focus: Option<(Value, Vec<Value>, Option<String>)>,
     decisions: Vec<Value>,
     changes: Value,
+    /// FT-800: changes per item id since the basis, most first (top 10)
+    digest: Vec<Value>,
     next: Vec<Value>,
     counts: Value,
     working_on: Option<Value>,
@@ -875,6 +895,7 @@ where
             });
         }
         o.push("actor", actor);
+        o.push("door", self.door_block(who));
         o.push("now_local", json!(g.now_local));
         o.push("today", json!(g.today));
         o.push(
@@ -948,19 +969,37 @@ where
         // get them all. Rules that were cut are not recorded as sent.
         let count_rules = req.budget_given;
         let mut cut = cut_to_budget(&mut o, budget, &tail_keys, count_rules);
+        // FT-800: when rows of changes were cut, a digest (changes per item,
+        // top 10) says where they went
+        if cut.iter().any(|c| c == "changes.recent")
+            && !g.digest.is_empty()
+            && let Some(mut ch) = o.get("changes").cloned()
+        {
+            ch["digest"] = json!(g.digest);
+            o.push("changes", ch);
+        }
         let mut rules_cut = false;
         if count_rules && !rules_unchanged && tokens_of(&o.to_text()) > budget {
             // the answer as it stands, full rules in, is what they need
             let need = tokens_of(&o.to_text());
-            let safety = rules_json(&safety_rules(&g.rules));
-            if g.rules.len() > safety.as_array().map_or(0, Vec::len) {
-                o.push("rules", safety);
+            let safety_rows = safety_rules(&g.rules);
+            if g.rules.len() > safety_rows.len() {
+                // FT-800: no rule disappears: the others stay as id plus
+                // their first words
+                let others: Vec<RuleRow> = g
+                    .rules
+                    .iter()
+                    .filter(|r| r.strength() != RuleStrength::Safety)
+                    .cloned()
+                    .collect();
+                o.push("rules", rules_json(&safety_rows));
+                insert_after(&mut o, "rules", "rules_short", short_rules(&others));
                 insert_after(
                     &mut o,
-                    "rules",
+                    "rules_short",
                     "rules_note",
                     json!(format!(
-                        "rules cut to fit budget {budget}: safety rules only, you do not hold the rest; brief again with budget >= {need} and no rules_v for all of them"
+                        "rules cut to fit budget {budget}: safety rules in full, the rest as id and first words in rules_short; brief again with budget >= {need} and no rules_v for all of them in full"
                     )),
                 );
                 cut.insert(0, "rules".to_owned());
@@ -1014,6 +1053,31 @@ where
         }
 
         (Value::Object(o.to_map()), o.to_text())
+    }
+
+    /// FT-799: which door this is (local or remote), what it lacks that the
+    /// server has, and how to reach the other door. The two doors keep
+    /// separate sessions.
+    fn door_block(&self, who: &Ident) -> Value {
+        let remote = who.door == crate::core::Door::Remote;
+        let mut lacks: Vec<String> = self
+            .catalog
+            .iter()
+            .filter(|t| {
+                !who.may_use(t) || self.door_allow.as_ref().is_some_and(|a| !a.lists(t.name))
+            })
+            .map(|t| t.name.to_owned())
+            .collect();
+        let paths = !remote && self.uploads.as_ref().is_some_and(|u| !u.roots.is_empty());
+        if !paths {
+            lacks.push("upload by path (send base64)".into());
+        }
+        let other = if remote {
+            "local: the flynnos server Claude Code runs (stdio, over SSH); it can upload by path; its own session, so brief there first"
+        } else {
+            "remote: the FlynnOS connector in the Claude apps; its own session, so brief there first"
+        };
+        json!({"this": if remote { "remote" } else { "local" }, "lacks": lacks, "other": other})
     }
 
     /// The rules this principal is served: the confirmed, live rule records,
@@ -1406,6 +1470,20 @@ where
         }
         ch.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
         let total = ch.len();
+        // FT-800: a digest that survives the cutter: changes per item id
+        let mut per: BTreeMap<String, usize> = BTreeMap::new();
+        for (_, j) in &ch {
+            if let Some(id) = j.get("id").and_then(Value::as_str) {
+                *per.entry(id.to_owned()).or_default() += 1;
+            }
+        }
+        let mut per: Vec<(String, usize)> = per.into_iter().collect();
+        per.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let digest: Vec<Value> = per
+            .into_iter()
+            .take(DIGEST_TOP)
+            .map(|(id, n)| json!({"id": id, "n": n}))
+            .collect();
         let recent: Vec<Value> = ch.into_iter().take(limit).map(|(_, j)| j).collect();
         // FT-360: `next_since` is the marker the `history` call in `more` uses
         let next_since = if lo == 0 {
@@ -1626,6 +1704,7 @@ where
             focus,
             decisions,
             changes,
+            digest,
             next,
             counts: Value::Object(counts),
             in_progress,

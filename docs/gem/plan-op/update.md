@@ -2,7 +2,7 @@
 id: update
 kind: plan-op
 summary: Change, clear or add to fields of one existing item
-spec_hash: a28b9d85eb350f5b
+spec_hash: 538757734769ac0c
 ---
 
 # update
@@ -20,6 +20,8 @@ Changes fields of one item you have read. It needs the version you read, so it c
 - `note`: optional, 1 to 4000 characters, for an update of one item by `id`. It is added as a comment on the item in the same batch.
 
 Give at least one of `set`, `unset` or `append_body`.
+
+A common status word in `set.status` maps to the kind's own: `todo`, `doing` (or `in_progress`, `active`), `done` (or `closed`), `blocked` (or `waiting`). On a bug `doing` becomes `fixing`, and the preview row carries `mapped`, like `status doing → fixing for a bug`. A word that still does not fit is refused, and the message lists the kind's statuses. Every problem with the fields comes back in one answer.
 
 Moving a ticket off a waiting status also clears `waiting_on`, unless the same update sets or unsets it. `set.body` replaces the whole body: if the new body is under half the old length the preview carries a `body_shrinks` warning, so use `append_body` to add text.
 
