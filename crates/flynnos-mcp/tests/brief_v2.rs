@@ -335,6 +335,33 @@ fn the_budget_trims_lists_and_names_them() {
     assert_eq!(small["rules_v"], big["rules_v"]);
 }
 
+/// FT-1048: every cut part with a read of its own names the call.
+#[test]
+fn cut_parts_name_the_call_that_reads_them() {
+    let t = t(true, false);
+    let a = who("desk-a");
+    let b = who("desk-b");
+    for i in 0..30 {
+        t.create(
+            &format!("item number {i}"),
+            &format!("key-cut-1048-{i:02}"),
+            &b,
+        );
+    }
+    let small = t.ok("brief", json!({"limit": 50, "budget": 500}), &a);
+    let cut = small["cut"].as_array().unwrap();
+    assert!(cut.contains(&json!("next")), "{small}");
+    let reads = &small["cut_read"];
+    assert_eq!(reads["next"]["tool"], "find", "{reads}");
+    assert_eq!(
+        reads["next"]["arguments"]["queries"][0]["filter"]["ready"], true,
+        "{reads}"
+    );
+    // nothing cut, nothing to read
+    let big = t.ok("brief", json!({"limit": 50, "budget": 50000}), &a);
+    assert!(big.get("cut_read").is_none(), "{big}");
+}
+
 #[test]
 fn limit_is_accepted_and_the_schema_does_not_advertise_it() {
     let t = t(true, false);
