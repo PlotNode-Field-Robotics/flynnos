@@ -1888,6 +1888,27 @@ impl<'a> Parser<'a> {
             }
             "move" => {
                 self.only_keys(o, &["op", "id", "expected_version", "parent"], path);
+                // FT-1060: an item made in this plan gets its parent in its
+                // create; one problem that says so, not two that disagree
+                if let Some(h) = o
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| s.starts_with('$'))
+                {
+                    let to = match o.get("parent") {
+                        Some(Value::String(p)) => format!("\"parent\":\"{p}\""),
+                        _ => "\"parent\":\"<parent>\"".to_owned(),
+                    };
+                    self.problems.push(
+                        Problem::new(
+                            format!("{path}/id"),
+                            "invalid_argument",
+                            format!("{h} is made in this plan: move takes an item that exists, and a new item gets its parent in its create"),
+                        )
+                        .fix(format!("drop this move and give the create of {h} {to}; create the parent before it in the plan (a $handle works as parent)")),
+                    );
+                    return None;
+                }
                 let id = self.id_of(o, "id", path);
                 let expected = self.expected_of(o, path, true);
                 let parent = match o.get("parent") {
@@ -2789,8 +2810,14 @@ pub fn parse_ops_partial(
                 p.bad(
                     &format!("{path}/values"),
                     format!(
-                        "this for_each would expand to {} operations in a batch of at most {MAX_OPS}; split the batch",
-                        out.len() + values.len()
+                        "this for_each would expand to {} operations; a plan takes at most {MAX_OPS} ops, of which at most {MAX_CREATES} creates and {MAX_LINKS} links; split the batch{}",
+                        out.len() + values.len(),
+                        // FT-1077: a template of creates meets the create limit first
+                        if o.get("template").and_then(|t| t.get("op")).and_then(Value::as_str) == Some("create") {
+                            format!(" into plans of at most {MAX_CREATES} creates")
+                        } else {
+                            String::new()
+                        }
                     ),
                 );
                 break;
@@ -2920,7 +2947,7 @@ pub fn parse_ops_partial(
         if out.len() > MAX_OPS {
             p.bad(
                 "/ops",
-                format!("too many operations after expanding templates (limit {MAX_OPS})"),
+                format!("too many operations after expanding templates and where: a plan takes at most {MAX_OPS} ops, of which at most {MAX_CREATES} creates and {MAX_LINKS} links; split the batch"),
             );
             break;
         }

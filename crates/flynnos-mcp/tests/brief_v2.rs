@@ -278,6 +278,16 @@ fn a_change_by_someone_else_is_told_once_and_reconcile_works() {
     assert_eq!(rows[0]["item"], "FT-1");
     assert_eq!(rows[0]["by"], "desk-b");
     assert_eq!(second["retractions_total"], 1);
+    // FT-1046: an informational row says it is shown once, and the note says
+    // only ack:true rows come back
+    assert_eq!(rows[0]["ack"], false, "{second}");
+    assert_eq!(rows[0]["state"], "shown_once", "{second}");
+    assert!(
+        second["retractions_note"]
+            .as_str()
+            .is_some_and(|n| n.contains("shown once")),
+        "{second}"
+    );
     let rec = &second["reconcile"];
     assert_eq!(rec["acked"], json!([]));
     assert!(
@@ -297,6 +307,7 @@ fn a_change_by_someone_else_is_told_once_and_reconcile_works() {
     // informational: told once
     let third = t.ok("brief", json!({"session": s}), &a);
     assert!(third["retractions"].as_array().unwrap().is_empty());
+    assert!(third.get("retractions_note").is_none(), "{third}");
     assert!(third.get("reconcile").is_none());
 }
 
