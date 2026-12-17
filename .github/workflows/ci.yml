@@ -661,7 +661,9 @@ jobs:
   # main.
   # A job cancelled with nothing failed (macOS runner queue timeout, FT-410, or
   # a job timeout-minutes) is reported as "rerun needed" (a notice and a step
-  # summary line); the check stays red because that job's tests did not run.
+  # summary line); the check stays red because that job's tests did not run,
+  # except a macOS leg cancelled alone on a push to main (a warning only: the
+  # merge queue ran the tests and a Mac queue stall is not a finding).
   ci:
     if: always()
     needs: [clippy, checks, test, test-macos, tentacle-macos, warm-cache, rust-changes, web-changes, web, firetv-changes, firetv]
@@ -709,7 +711,19 @@ jobs:
             echo "::error::a job failed or was skipped"
             exit 1
           fi
-          # only cancelled jobs are left: queue or job timeout, not a test failure
+          # only cancelled jobs are left: queue or job timeout, not a test failure.
+          # On a push to main, a macOS leg cancelled alone is GitHub's hosted Mac
+          # queue giving up before a runner came (15 minutes, no step ran): the
+          # merge queue already tested this commit, so warn, do not turn main red.
+          # shellcheck disable=SC2016
+          if [ "$EVENT" = "push" ] && echo "$NEEDS" | jq -e '
+              [to_entries[] | select(.value.result == "cancelled") | .key]
+              | length > 0 and all(. == "test-macos" or . == "tentacle-macos")
+            ' > /dev/null; then
+            echo "::warning::macOS leg cancelled (hosted Mac queue, no runner came). Re-run it by hand."
+            echo "### macOS leg cancelled in the runner queue (no step ran); re-run it" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           echo "::notice::RERUN NEEDED: a job was cancelled (queue or job timeout), none failed. Re-run the cancelled jobs."
           echo "### Rerun needed: a job was cancelled (queue or job timeout), none failed" >> "$GITHUB_STEP_SUMMARY"
           exit 1
