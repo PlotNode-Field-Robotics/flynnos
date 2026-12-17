@@ -874,9 +874,7 @@ where
         } else if model_cut {
             o.push(
                 "model",
-                json!(format!(
-                    "model cut: get @kinds reads it; brief with budget >= {model_floor} brings it with every list"
-                )),
+                json!("model cut: get @kinds reads it, or send a budget that fits it"),
             );
         }
         // FT-442: the full rules go once per session while `rules_v` is
@@ -1025,7 +1023,6 @@ where
         // FT-1047: the whole answer, every list in full, before anything is cut
         let full_need = tokens_of(&o.to_text());
         let mut cut = cut_to_budget(&mut o, budget, &tail_keys, count_rules);
-        let removed = full_need.saturating_sub(tokens_of(&o.to_text()));
         // FT-800: when rows of changes were cut, a digest (changes per item,
         // top 10) says where they went
         if cut.iter().any(|c| c == "changes.recent")
@@ -1081,7 +1078,9 @@ where
             } else {
                 // a budget that really brings it: every list in full plus
                 // the model text
-                let need = now.saturating_sub(pointer) + removed + model_tokens;
+                // the answer with every list and every rule in full, as
+                // measured before any cut, plus the model and the cut key
+                let need = full_need.saturating_sub(pointer) + model_tokens + 20;
                 o.push(
                     "model",
                     json!(format!(
