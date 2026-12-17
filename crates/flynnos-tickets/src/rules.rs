@@ -73,7 +73,7 @@ pub const TK_002: Rule = Rule {
     rev: 1,
     says: "A ticket in a waiting status needs waiting_on",
     // FT-554: the fix is a valid op fragment the caller can paste
-    fix: "add waiting_on in the same set, e.g. \"set\":{\"status\":\"waiting\",\"waiting_on\":\"owner\"}; owner (or owner: <what>) means it needs Flynn, else part, weather, agent:<name> or a short note",
+    fix: "add waiting_on in the same set, e.g. \"set\":{\"status\":\"waiting\",\"waiting_on\":\"owner\"}; owner (or owner: <what>) means it needs Flynn (to ask him a question use op ask {subject, choices, on}), else part, weather, agent:<name> or a short note",
     gem: "rules/TK-002",
     code: RuleCode::IllegalState,
     mode: Mode::Enforce,
