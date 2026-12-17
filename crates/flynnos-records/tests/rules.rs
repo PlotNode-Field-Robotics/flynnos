@@ -1519,16 +1519,39 @@ fn a_decided_decision_is_the_owners_record() {
         ),
         &["RC-016"],
     );
-    // the agent's own reading and tags stay open, and nothing else changed
+    // the agent's own reading, tags and a new addendum stay open
+    let first = json!({"title":"later","body":"an addendum"});
     ok(run(
         &t,
         &agent(),
         json!([upd(
             &t,
             &d,
-            json!({"reading":"what it means","tags":["qa"]})
+            json!({"reading":"what it means","tags":["qa"],"addenda":[first.clone()]})
         )]),
     ));
+    ok(run(
+        &t,
+        &agent(),
+        json!([upd(
+            &t,
+            &d,
+            json!({"addenda":[first.clone(),{"title":"again","body":"one more"}]})
+        )]),
+    ));
+    // but the addenda there stay
+    refused(
+        run(
+            &t,
+            &agent(),
+            json!([upd(
+                &t,
+                &d,
+                json!({"addenda":[{"title":"later","body":"rewritten"}]})
+            )]),
+        ),
+        &["RC-016"],
+    );
     assert_eq!(field(&t, &d, "title"), json!("synthetic decision"));
     // an undecided decision is still anyone's to edit
     let c = ok(run(

@@ -48,7 +48,7 @@ The owner answers with `answer`. It sets the answer, moves the question to `answ
 - Anyone but the owner using `answer`, or setting `answer` any other way (a create, an update, a kind change).
 - Anyone but the owner putting a question at `asked` without `ask`.
 - A non-owner marking a question `answered`, or closing it as done, when it has no answer (rule `TK-015`). The same rule stops them changing the kind of an unanswered question.
-- A non-owner voiding or retyping a question that holds the owner's answer, or changing its `answer`, `subject` or `body` (rule `TK-017`). Anyone may still close, reopen, tag or link it, and comment on it; a new question can link to it.
+- A non-owner voiding or retyping a question that holds the owner's answer, or changing its `answer`, `subject`, `body`, `choices`, `recommendation`, `import_key` or `import_hash` (rule `TK-017`). Anyone may still close, reopen, tag or link it, and comment on it; a new question can link to it.
 - A non-owner closing or voiding an unanswered question without a `reason` (rule `TK-016`). They may drop it, with that `reason`, by setting `resolution` to `wont_do`, `duplicate` or `obsolete`.
 
 ## See also

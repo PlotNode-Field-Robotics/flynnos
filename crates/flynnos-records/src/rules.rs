@@ -521,7 +521,8 @@ fn decided_is_grounded(l: &Look<'_>, id: ItemId) -> Option<Witness> {
 }
 
 /// What anyone may still change on a decided decision: later notes
-/// (addenda), the agent's own reading, and tags. Links are records of their own.
+/// (addenda, added only: the ones there stay), the agent's own reading, and
+/// tags. Links are records of their own.
 const DECIDED_OPEN: &[&str] = &["addenda", "reading", "tags"];
 
 /// RC-016 (FT-1076): a decided decision is the owner's record (RL-18,
@@ -534,7 +535,7 @@ const DECIDED_OPEN: &[&str] = &["addenda", "reading", "tags"];
 pub const RC_016: Rule = Rule {
     id: "RC-016",
     rev: 1,
-    says: "A decided decision is the owner's record: only the owner voids, closes or retypes it or changes its title, body, words, status or any field but addenda, reading and tags",
+    says: "A decided decision is the owner's record: only the owner voids, closes, moves or retypes it or changes its title, body, words, status or any field but reading, tags and new addenda (the ones there stay)",
     fix: "leave it as decided: add an addendum or a comment, or write a new decision that amends it (amends) and ask the owner to decide that one",
     gem: "item-kind/decision",
     code: RuleCode::NotPermitted,
@@ -561,6 +562,21 @@ fn decided_is_the_owners(l: &Look<'_>, id: ItemId) -> Option<Witness> {
     }
     if a.closed != b.closed {
         return Some(Witness::at("closed"));
+    }
+    if a.parent != b.parent {
+        return Some(Witness::at("parent"));
+    }
+    // addenda only grow: the ones there stay, in order
+    let list = |it: &ItemState| {
+        it.fields
+            .get("addenda")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let (was, now) = (list(b), list(a));
+    if now.len() < was.len() || now[..was.len()] != was[..] {
+        return Some(Witness::at("addenda"));
     }
     let mut keys: Vec<&String> = b.fields.keys().chain(a.fields.keys()).collect();
     keys.sort();

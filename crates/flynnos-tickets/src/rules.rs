@@ -393,22 +393,32 @@ fn unanswered_close_needs_reason(c: &Change<'_>) -> Option<Witness> {
     ends.then(|| Witness::at("reason"))
 }
 
+/// What a question that holds the owner's answer keeps: what was asked,
+/// the options and pick he answered, his answer, and where it came from.
+const ANSWERED_KEPT: &[&str] = &[
+    "answer",
+    "subject",
+    "body",
+    "choices",
+    "recommendation",
+    "import_key",
+    "import_hash",
+];
+
 /// TK-017 (FT-1076): a question that holds the owner's answer is his
-/// record. Nobody else voids it, retypes it, or changes its answer, subject
-/// or body; it may still be closed, reopened, tagged or linked, and anyone
-/// may comment.
+/// record. Nobody else voids it, retypes it, or changes its answer, subject,
+/// body, choices, recommendation or import marks; it may still be closed,
+/// reopened, tagged or linked, and anyone may comment.
 pub const TK_017: Rule = Rule {
     id: "TK-017",
     rev: 1,
-    says: "Only the owner voids or retypes a question that holds his answer, or changes its answer, subject or body",
+    says: "Only the owner voids or retypes a question that holds his answer, or changes its answer, subject, body, choices, recommendation or import marks",
     fix: "leave the question as it is: comment on it, or ask a new question that links to it",
     gem: "item-kind/question",
     code: RuleCode::NotPermitted,
     mode: Mode::Enforce,
-    watch: watch(
-        &["question"],
-        &["voided", "kind", "answer", "subject", "body"],
-    ),
+    // any change at all: a void, a kind change, a field of ANSWERED_KEPT
+    watch: watch(&["question"], &[]),
     check: Check::State(answered_question_is_the_owners),
 };
 
@@ -431,8 +441,9 @@ fn answered_question_is_the_owners(l: &Look<'_>, id: ItemId) -> Option<Witness> 
     if a.kind != b.kind {
         return Some(Witness::at("kind"));
     }
-    ["answer", "subject", "body"]
-        .into_iter()
+    ANSWERED_KEPT
+        .iter()
+        .copied()
         .find(|f| b.fields.get(*f) != a.fields.get(*f))
         .map(Witness::at)
 }

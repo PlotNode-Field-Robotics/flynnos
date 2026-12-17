@@ -2464,6 +2464,8 @@ fn an_answered_question_is_the_owners_record() {
     for set in [
         json!({"subject":"another question"}),
         json!({"body":"a new body"}),
+        json!({"choices":["red","blue"]}),
+        json!({"recommendation":"red"}),
     ] {
         let r = t.refused(
             &a,
