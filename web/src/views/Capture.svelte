@@ -137,6 +137,7 @@
         {#each wait as e (e.n)}
           <li>
             <span class="text">{e.text}</span>
+            {#if e.as === 'note'}<span class="as">note</span>{/if}
           </li>
         {/each}
       </ol>
@@ -151,6 +152,7 @@
           <li>
             <div class="what">
               <span class="text">{e.text}</span>
+              {#if e.as === 'note'}<span class="as">note</span>{/if}
               <span class="bad">{e.why}</span>
             </div>
             <button class="btn" type="button" aria-label={`Edit: ${e.text}`} onclick={() => void change(e.n)}>Edit</button>
@@ -238,6 +240,11 @@
     display: flex;
     flex-direction: column;
     min-width: 0;
+  }
+
+  .as {
+    color: var(--text-dim);
+    font-size: var(--fs-s);
   }
 
   .text {

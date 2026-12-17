@@ -6,8 +6,7 @@
   // and the backdrop close it. What waited or was refused stays on the Capture
   // page (/capture), which this dialog links to.
   import { tick } from 'svelte';
-  import { CAPTURE_TARGETS, capturing, firstTarget, type CaptureTarget } from './capture.svelte';
-  import { MAX_SUBJECT } from './captureKeys.svelte';
+  import { CAPTURE_TARGETS, capturing, firstTarget, maxFor, type CaptureTarget } from './capture.svelte';
   import { openQueue, refused, waiting } from './captureQueue.svelte';
   import Icon from './Icon.svelte';
   import { hrefFor, linkClick } from './router.svelte';
@@ -20,7 +19,8 @@
   let say = $state<{ tone: 'ok' | 'bad'; words: string; more: boolean } | null>(null);
 
   const target = $derived(CAPTURE_TARGETS.find((t) => t.id === chosen && !t.disabled));
-  const tooLong = $derived(text.trim().length > MAX_SUBJECT);
+  const max = $derived(maxFor(target));
+  const tooLong = $derived(text.trim().length > max);
   const held = $derived(waiting().length + refused().length);
 
   $effect(() => {
@@ -136,8 +136,8 @@
         }}
       ></textarea>
     </label>
-    {#if text.length >= MAX_SUBJECT - 20}<p class="count" class:bad={text.length >= MAX_SUBJECT} data-testid="subject-count" aria-live="polite">{text.length}/{MAX_SUBJECT}</p>{/if}
-    {#if tooLong}<p class="bad">Too long: {MAX_SUBJECT} characters at most.</p>{/if}
+    {#if text.length >= max - 20}<p class="count" class:bad={text.length >= max} data-testid="subject-count" aria-live="polite">{text.length}/{max}</p>{/if}
+    {#if tooLong}<p class="bad">Too long: {max} characters at most.</p>{/if}
 
     <div class="choices" role="radiogroup" aria-label="Save as" tabindex="-1" onkeydown={keyPick}>
       {#each CAPTURE_TARGETS as t (t.id)}
