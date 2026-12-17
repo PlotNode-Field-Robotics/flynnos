@@ -4,8 +4,9 @@
 //! Portal's step-up route after a fresh passkey assertion for one action.
 //! It is not the owner for everything: TRON lets it run exactly these ops,
 //! each in exactly this shape, and refuses any batch with anything else
-//! (`not_permitted`, nothing planned). One step-up approves exactly one op: a
-//! list of two or more is refused, so one touch never approves a batch:
+//! (`not_permitted`, nothing planned). One step-up approves exactly one action:
+//! a list of two or more ops is refused, so one touch never approves a batch,
+//! except the two records of one device accept (see [`accept_shape`]):
 //!
 //! | op | shape | what it is |
 //! |---|---|---|
@@ -13,6 +14,7 @@
 //! | `undo` | `{"op":"undo","receipt":"rc-n"}` (+ `reason`) | undo a change an agent made (the receipt's stamped role is `agent`), inside the usual undo window |
 //! | `add_category` | `{"op":"add_category","code":"home","label":"Home"}` (+ `reason`) | add a top-level ticket category (an area); CLU TK-010 lets only the owner (FT-685) |
 //! | `archive_category` | `{"op":"archive_category","code":"home"}` (+ `reason`) | hide an area, and with it its live sub-categories (TK-014) |
+//! | `accept_device` | `[{"op":"update","id":"DV-n","expected_version":..,"set":{"state":"ready"}}]`, or with a re-set-up device the update of the older record plus a `void` of the new one (FT-747) | accept a device that is `waiting`; the two-record form is still one approved action, and it is the only batch of two a step-up takes |
 //! | `unarchive_category` | `{"op":"unarchive_category","code":"home"}` (+ `reason`) | show a hidden area again, the area alone (TK-014) |
 //!
 //! The category ops take a top-level code only: a code with a dot
@@ -89,22 +91,63 @@ fn op_target(op: &Value) -> Option<(&'static str, Vec<String>)> {
     Some((op, target))
 }
 
+/// A write that only accepts a waiting device (FT-747), by its shape alone:
+/// the id that takes the `waiting` record's place in the ready list, never
+/// more than this. `[update new {state: ready}]` is a plain accept, and
+/// `[update old {state: ready, + the identity fields}, void new]` is the same
+/// device set up again. Returns the new (waiting) record's id and the older
+/// record's id. [`refuse_accept`] checks the state.
+pub fn accept_shape(ops: &Value) -> Option<(String, Option<String>)> {
+    let list = ops.as_array()?;
+    let keys_ok = |o: &serde_json::Map<String, Value>, allowed: &[&str]| {
+        o.keys().all(|k| allowed.contains(&k.as_str()))
+    };
+    let id_of = |o: &serde_json::Map<String, Value>| Some(o.get("id")?.as_str()?.to_owned());
+    let update = |op: &Value| -> Option<(String, serde_json::Map<String, Value>)> {
+        let o = op.as_object()?;
+        if o.get("op")?.as_str()? != "update"
+            || !keys_ok(o, &["op", "id", "expected_version", "set", "reason"])
+        {
+            return None;
+        }
+        let set = o.get("set")?.as_object()?.clone();
+        (set.get("state")?.as_str()? == "ready").then_some(())?;
+        Some((id_of(o)?, set))
+    };
+    match &list[..] {
+        [one] => {
+            let (id, set) = update(one)?;
+            (set.len() == 1).then_some((id, None))
+        }
+        [first, second] => {
+            let (old, set) = update(first)?;
+            let o = second.as_object()?;
+            if o.get("op")?.as_str()? != "void"
+                || !keys_ok(o, &["op", "id", "expected_version", "reason"])
+            {
+                return None;
+            }
+            let new = id_of(o)?;
+            let only_identity = set
+                .keys()
+                .all(|k| k == "state" || crate::device_accept::COPIED.contains(&k.as_str()));
+            (only_identity && new != old).then_some((new, Some(old)))
+        }
+        _ => None,
+    }
+}
+
 /// The digest a step-up approves: hex SHA-256 over the session, the plan id
 /// `n`, each op with its target, and the plan digest. Two different actions,
 /// the same action planned against other versions, or two identical plans
 /// (different ids), never share one.
 pub fn action_digest(session: &str, n: u64, ops: &Value, plan_digest: &str) -> String {
-    let named: Vec<Value> = ops
-        .as_array()
-        .map(|l| {
-            l.iter()
-                .map(|o| match op_target(o) {
-                    Some((op, target)) => std::iter::once(op.to_owned()).chain(target).collect(),
-                    None => json!(["?", o]),
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    // a device accept names the new record and the older one it replaces
+    let named: Vec<Value> = if let Some((new, old)) = accept_shape(ops) {
+        vec![json!(["accept_device", new, old.unwrap_or_default()])]
+    } else {
+        named_ops(ops)
+    };
     hash_value(&json!({
         "v": 1,
         "what": "flynnos/owner-step-up",
@@ -113,6 +156,19 @@ pub fn action_digest(session: &str, n: u64, ops: &Value, plan_digest: &str) -> S
         "ops": named,
         "plan": plan_digest,
     }))
+}
+
+fn named_ops(ops: &Value) -> Vec<Value> {
+    ops.as_array()
+        .map(|l| {
+            l.iter()
+                .map(|o| match op_target(o) {
+                    Some((op, target)) => std::iter::once(op.to_owned()).chain(target).collect(),
+                    None => json!(["?", o]),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn not_permitted(path: String, message: impl Into<String>) -> Problem {
@@ -139,6 +195,17 @@ pub(crate) fn check(
             "a step-up runs a list of ops",
         )));
     };
+    // accepting a waiting device: its own shape and its own state check
+    if let Some((new, old)) = accept_shape(ops) {
+        return match refuse_accept(schema, view, &new, old.as_deref(), ops) {
+            None => Ok(()),
+            Some(p) => Err(Refused {
+                problems: vec![p],
+                lead: Some("not_permitted"),
+                ..Default::default()
+            }),
+        };
+    }
     let mut problems = Vec::new();
     if list.is_empty() {
         problems.push(not_permitted("/ops".into(), "a step-up needs an op"));
@@ -175,6 +242,78 @@ pub(crate) fn check(
             ..Default::default()
         })
     }
+}
+
+/// Why a step-up may not run this device accept, if it may not: the new
+/// record must be a device that is `waiting`, the older (if any) a device that
+/// is `ready`, and what the older record takes over must be exactly the new
+/// record's own identity fields, so a step-up changes nothing else.
+fn refuse_accept(
+    schema: &dyn Schema,
+    view: &View,
+    new: &str,
+    old: Option<&str>,
+    ops: &Value,
+) -> Option<Problem> {
+    let get = |id: &str| {
+        flynnos_items::plan::parse_id(schema, id)
+            .ok()
+            .and_then(|id| view.items.get(&id))
+            .filter(|it| it.kind == "device" && !it.voided && it.closed.is_none())
+    };
+    let state = |it: &flynnos_items::model::ItemState| {
+        it.fields
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned()
+    };
+    let bad = |m: String| Some(not_permitted("/ops/0".into(), m));
+    let Some(n) = get(new).filter(|it| state(it) == "waiting") else {
+        return bad(format!(
+            "a passkey step-up accepts only a device that is waiting; {new} is not one"
+        ));
+    };
+    if let Err(m) = crate::device_accept::fully_shown(n) {
+        return bad(format!("{new} cannot be approved here: {m}"));
+    }
+    let Some(old) = old else {
+        // a plain accept: no other device on the list has this name
+        return crate::device_accept::name_taken(view, n).map(|t| {
+            not_permitted(
+                "/ops/0".into(),
+                format!(
+                    "{} has the same name; say it is the same device set up again, or give this one another name first",
+                    flynnos_items::ids::display(t.id)
+                ),
+            )
+        });
+    };
+    let Some(o) = get(old).filter(|it| state(it) == "ready") else {
+        return bad(format!(
+            "a passkey step-up replaces only a device that is ready; {old} is not one"
+        ));
+    };
+    if crate::device_accept::reach_of(o) != crate::device_accept::reach_of(n) {
+        return bad(format!(
+            "{old} and {new} are not reached the same way (ssh and screen): not the same device set up again"
+        ));
+    }
+    // the same device set up again carries the same name
+    if !crate::device_accept::same_name(
+        o.fields.get("name").and_then(Value::as_str).unwrap_or(""),
+        n.fields.get("name").and_then(Value::as_str).unwrap_or(""),
+    ) {
+        return bad(format!("{old} and {new} do not have the same name"));
+    }
+    let set = ops[0]["set"].as_object()?;
+    let want = crate::device_accept::replaces_set(n);
+    (Value::Object(set.clone()) != want).then(|| {
+        not_permitted(
+            "/ops/0/set".into(),
+            "a passkey step-up hands over only the new device's own identity",
+        )
+    })
 }
 
 /// Why a step-up may not run op `name` on `target` in this state, if it may
@@ -284,6 +423,67 @@ mod tests {
         ] {
             assert_eq!(op_target(&bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn only_the_two_plain_accept_shapes_are_an_accept() {
+        let up = |id: &str, set: Value| json!({"op": "update", "id": id, "expected_version": "v:1", "set": set});
+        let void =
+            |id: &str| json!({"op": "void", "id": id, "expected_version": "v:1", "reason": "r"});
+        assert_eq!(
+            accept_shape(&json!([up("DV-2", json!({"state": "ready"}))])),
+            Some(("DV-2".into(), None))
+        );
+        assert_eq!(
+            accept_shape(&json!([
+                up("DV-1", json!({"state": "ready", "port": 22})),
+                void("DV-2")
+            ])),
+            Some(("DV-2".into(), Some("DV-1".into())))
+        );
+        for bad in [
+            json!([up("DV-2", json!({"state": "ready", "name": "x"}))]),
+            json!([up("DV-2", json!({"state": "retired"}))]),
+            json!([up("DV-2", json!({"notes": "x"}))]),
+            json!([
+                up("DV-1", json!({"state": "ready", "name": "x"})),
+                void("DV-2")
+            ]),
+            json!([up("DV-1", json!({"state": "ready"})), void("DV-1")]),
+            json!([
+                up("DV-1", json!({"state": "ready"})),
+                up("DV-2", json!({"state": "ready"}))
+            ]),
+            json!([void("DV-2")]),
+            json!([
+                up("DV-1", json!({"state": "ready"})),
+                void("DV-2"),
+                void("DV-3")
+            ]),
+            json!([{"op": "update", "id": "DV-2", "set": {"state": "ready"}, "where": {"all": true}}]),
+        ] {
+            assert_eq!(accept_shape(&bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_digest_of_a_device_accept_names_both_records() {
+        let up = |id: &str| json!({"op": "update", "id": id, "expected_version": "v:1", "set": {"state": "ready"}});
+        let void = |id: &str| json!({"op": "void", "id": id, "expected_version": "v:1"});
+        let d = |ops: Value| action_digest("s1", 1, &ops, "p1");
+        let both = d(json!([up("DV-1"), void("DV-2")]));
+        assert_eq!(both, d(json!([up("DV-1"), void("DV-2")])));
+        assert_ne!(
+            both,
+            d(json!([up("DV-3"), void("DV-2")])),
+            "another older record"
+        );
+        assert_ne!(
+            both,
+            d(json!([up("DV-1"), void("DV-4")])),
+            "another new record"
+        );
+        assert_ne!(both, d(json!([up("DV-2")])), "a plain accept");
     }
 
     #[test]

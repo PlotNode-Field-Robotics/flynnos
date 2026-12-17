@@ -33,6 +33,7 @@
 #![allow(clippy::result_large_err)]
 
 pub mod core;
+pub mod device_accept;
 pub mod interim;
 pub mod mws;
 pub mod plugin;
@@ -46,7 +47,7 @@ pub mod undo;
 pub use clu;
 pub use interim::{
     ApplyErr, ApplyOk, DeviceApplyErr, DeviceApplyOk, DevicePlanOut, Done, MAX_INLINE_OPS,
-    PLAN_TTL_MS, PlanOut, StepResult,
+    NOTHING_RC, PLAN_TTL_MS, PlanOut, StepResult,
 };
 pub use plugin::{
     Mode, OpCtx, OpHandler, OpSpec, Plugin, Plugins, PluginsBuilder, Rule, RulePack, RuleSet,
@@ -350,7 +351,9 @@ pub(crate) fn stamp_for(who: &Principal, rules: [u8; 32]) -> Stamp {
         // provenance (RL-78, "Flynn"). This is a label only: the role the
         // gates see is still an agent's, and nothing here makes an owner.
         (Role::Human, Channel::Web) => disc::LABEL_OWNER,
-        (Role::Agent | Role::Human | Role::FormAgent, _) => disc::LABEL_AI_GUESS,
+        (Role::Agent | Role::Human | Role::FormAgent | Role::AcceptAgent, _) => {
+            disc::LABEL_AI_GUESS
+        }
     };
     Stamp {
         label,

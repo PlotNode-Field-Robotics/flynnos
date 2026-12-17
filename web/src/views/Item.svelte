@@ -21,15 +21,19 @@
   // History) and a comment box pinned to the bottom. It fills whatever box
   // holds it (the full page or the right pane of the desktop split) and
   // scrolls inside it; the width rules are container queries, not the window.
+  import { isCodexArticle, keepArticle, keptGeneration } from '../lib/offlineArticles';
   import { untrack } from 'svelte';
   import type { Attachment } from 'svelte/attachments';
   import { ApiFailure, confirmed, Unconfirmed } from '../lib/api';
   import Article from '../lib/Article.svelte';
+  import ArticleEdit from '../lib/ArticleEdit.svelte';
+  import BlockedMark from '../lib/BlockedMark.svelte';
   import Empty from '../lib/Empty.svelte';
   import HandOff from '../lib/HandOff.svelte';
   import Markdown from '../lib/Markdown.svelte';
   import TagChips from '../lib/TagChips.svelte';
   import TicketLinks from '../lib/TicketLinks.svelte';
+  import NotesAbout from '../lib/NotesAbout.svelte';
   import {
     categoryName,
     fieldText,
@@ -100,11 +104,16 @@
     }
     const mine = ++seq;
     if (shown !== id) load = { phase: 'loading' };
+    const keptGen = keptGeneration();
     getItem(id)
       .then((item) => {
         if (mine !== seq) return;
         shown = id;
         load = { phase: 'ok', item };
+        // offline reading (C8): this device keeps the last 20 Codex articles opened
+        if (item.article && isCodexArticle(item.id, item.kind)) {
+          void keepArticle({ id: item.id, title: item.title ?? item.id, provenance: item.provenance, updated: item.updated, article: item.article }, keptGen);
+        }
       })
       .catch((e: unknown) => {
         if (mine !== seq) return;
@@ -152,6 +161,9 @@
   // (the description is not one of them: it always has its own box)
   const unset = $derived(names.filter((n) => n !== 'body' && !body.some((f) => f.name === n)));
   const comments = $derived(item?.comments ?? []);
+  // an older server names none
+  const blockedBy = $derived(item?.blocked_by ?? []);
+  const otherBlockers = $derived(item?.other_blockers ?? 0);
   // the kinds a ticket can become (FT-664): the registry's kinds with the same
   // id prefix (a kind change stays within one prefix, the server's rule)
   const kindChoices = $derived.by((): string[] => {
@@ -168,6 +180,21 @@
   let marking = $state<string | null>(null);
   let markNote = $state<{ blob: string; text: string; ok: boolean } | null>(null);
   const marked = $derived(item ? isMarked(item) : false);
+
+  // The Codex edit view (Codex C9, FT-1036): offered only when the server
+  // says some field is shown exactly as stored, and never for an article of
+  // Flynn's own words (type words), which keeps them as recorded.
+  let editingArticle = $state<string | null>(null);
+  let articleNote = $state<{ id: string; text: string } | null>(null);
+  const articleEditable = $derived(!!item?.article && item.article.type !== 'words' && (item.article.exact?.length ?? 0) > 0);
+
+  async function articleSaved(id: string) {
+    editingArticle = null;
+    void syncIndex();
+    const fresh = await reload(id);
+    if (!still(id)) return;
+    articleNote = { id, text: fresh ? `Saved: version ${fresh.v.replace('v:', '')}.` : 'Saved. Reload to see it.' };
+  }
 
   async function readThis(a: ItemAttachment) {
     if (!item || marking) return;
@@ -985,7 +1012,7 @@
   </ul>
 {/snippet}
 
-<div class="item" class:dropping={dropping && editable} data-testid="item-detail" {@attach dropZone(addFiles, (on) => (dropping = on))}>
+<div class="item" class:article-page={!!item?.article} class:dropping={dropping && editable} data-testid="item-detail" {@attach dropZone(addFiles, (on) => (dropping = on))}>
   <div class="scroll">
     {#if load.phase === 'loading'}
       <h1 class="mono">{route.id ?? 'Item'}</h1>
@@ -999,36 +1026,42 @@
     {:else if load.phase === 'failed'}
       <h1 class="mono">{route.id}</h1>
       <Empty title="Cannot read this item right now" why="The server did not answer. Reload to try again." />
+    {:else if item && item.article && editingArticle === item.id}
+      <!-- the Codex edit view (Codex C9): text with a live preview, claims, conflicts -->
+      <ArticleEdit {item} onclose={() => (editingArticle = null)} onsaved={() => void articleSaved(item.id)} />
     {:else if item && item.article}
-      <!-- a Codex article reads as an article: a reading column, files, claims, versions -->
-      <div class="page">
-        <header class="old">
-          <div class="line">
-            <span class="id mono" data-testid="item-id">{item.id}</span>
-            <span class="chip">{item.kind}</span>
-            {#if item.closed}<span class="chip" data-testid="closed-chip">closed</span>{/if}
-            <span class="prov" data-prov={item.provenance.prov} title={PROV[item.provenance.prov].means} data-testid="item-prov">
-              Made by {PROV[item.provenance.prov].word}{item.provenance.prov === 'flynn' ? '' : `, ${item.provenance.by}`}
-            </span>
-          </div>
-          <h1>{heading}</h1>
-          <p class="hint">
-            Created {when.format(new Date(item.created))}. Updated {when.format(new Date(item.updated))}. Version
-            <span class="mono">{item.v}</span>.
-          </p>
-        </header>
-        <Article article={item.article} />
-        {#if linkCount}
-          <section aria-labelledby="h-links">
-            <h2 id="h-links">Connected</h2>
-            <TicketLinks {item} />
+      {#if articleNote?.id === item.id}<p class="hint" role="status" data-testid="article-saved">{articleNote.text}</p>{/if}
+      <!-- a Codex article reads like a Wikipedia page (Codex C1): rail, infobox, pictures, claims, versions -->
+      <Article
+        article={item.article}
+        id={item.id}
+        title={heading}
+        provenance={item.provenance}
+        updated={item.updated}
+        links={item.links}
+        attachOrder={(item.attachments ?? []).map((a) => a.filename)}
+        tailSections={[...(linkCount ? [{ id: 'h-links', label: 'Connected' }] : []), { id: 'h-history', label: 'Activity' }]}
+        v={item.v}
+        onchanged={() => void reload(item.id)}
+        onreviewed={() => void reload(item.id)}
+        version={item.v}
+        onedit={articleEditable ? () => ((articleNote = null), (editingArticle = item.id)) : undefined}
+      >
+        {#snippet tail()}
+          {#if item.closed}<p class="hint" data-testid="closed-chip">Closed.</p>{/if}
+          {#key item.id}<NotesAbout id={item.id} />{/key}
+          {#if linkCount}
+            <section aria-labelledby="h-links">
+              <h2 id="h-links">Connected</h2>
+              <TicketLinks {item} />
+            </section>
+          {/if}
+          <section aria-labelledby="h-history">
+            <h2 id="h-history">Activity</h2>
+            {@render historyList()}
           </section>
-        {/if}
-        <section aria-labelledby="h-history">
-          <h2 id="h-history">History</h2>
-          {@render historyList()}
-        </section>
-      </div>
+        {/snippet}
+      </Article>
     {:else if item}
       <!-- the header strip: one line, wrapping only in a narrow box -->
       <div class="strip">
@@ -1094,6 +1127,20 @@
         <div class="dtitle"><h1>{heading}</h1></div>
       {/if}
       {@render noteLine(headField)}
+
+      {#if blockedBy.length || otherBlockers}
+        <!-- what blocks it, worked out by the server from its open "blocks" links (FT-691) -->
+        <div class="blocked" data-testid="blocked-by">
+          <BlockedMark by={blockedBy.map((b) => b.id)} other={otherBlockers} />
+          <span aria-hidden="true">by</span>
+          <ul>
+            {#each blockedBy as b (b.id)}
+              <li><a href={itemHref(b.id)} onclick={(e) => openItem(e, b.id)}><span class="mono">{b.id}</span> {b.title ?? b.kind}</a></li>
+            {/each}
+            {#if otherBlockers}<li class="hint">{blockedBy.length ? 'and ' : ''}{otherBlockers}{blockedBy.length ? ' more' : ''} not shown here</li>{/if}
+          </ul>
+        </div>
+      {/if}
 
       <p class="times" data-testid="item-times">
         Created {short.format(new Date(item.created))} · Updated {short.format(new Date(item.updated))}{#if item.parent}{@const p = item.parent}&nbsp;· part of <a
@@ -1236,6 +1283,11 @@
         </section>
       {/if}
 
+      <!-- the notes about this item, in their own section (FT-865); a note's own page has none -->
+      {#if item.kind !== 'note'}
+        {#key item.id}<NotesAbout id={item.id} />{/key}
+      {/if}
+
       <div class="tabs" role="tablist" aria-label="Ticket sections" tabindex="-1" onkeydown={tabKeys}>
         <button id="tab-activity" role="tab" type="button" aria-selected={tab === 'activity'} aria-controls="panel" tabindex={tab === 'activity' ? 0 : -1} onclick={() => pickTab('activity')}
           >Activity <span class="n">{activity.length}</span></button
@@ -1333,6 +1385,12 @@
   :global(main.content) > .item {
     max-width: 56rem;
     min-height: calc(100dvh - var(--safe-t) - var(--top-h) - var(--sp-3) - var(--sp-5) - var(--safe-b));
+  }
+
+  /* a Codex article has a rail and an infobox beside its text: it gets the
+     reader's own width (Article.svelte caps it) */
+  :global(main.content) > .item.article-page {
+    max-width: none;
   }
 
   @media (min-width: 870px) {
@@ -1525,6 +1583,38 @@
     width: auto;
     height: auto;
     clip-path: none;
+  }
+
+  .blocked {
+    display: flex;
+    align-items: baseline;
+    gap: var(--sp-2);
+    font-size: var(--fs-s);
+  }
+
+  .blocked ul {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px var(--sp-4);
+    min-width: 0;
+  }
+
+  .blocked li {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .blocked a {
+    display: block;
+    color: var(--live);
+    text-decoration: none;
+  }
+
+  .blocked a:hover {
+    text-decoration: underline;
   }
 
   .times {
@@ -1888,7 +1978,18 @@
     white-space: nowrap;
   }
   .k .badge {
+    /* on a line of its own under the label */
+    display: block;
+    width: max-content;
     margin-top: 2px;
+  }
+
+  /* the badge is wider than the label column: that column grows to hold it, the value gets the rest (FT-693) */
+  .k:has(.badge) {
+    width: auto;
+    min-width: 5.5rem;
+    max-width: 9rem;
+    overflow-wrap: anywhere;
   }
 
   .sect h2 {
@@ -2199,39 +2300,6 @@
     overflow-wrap: anywhere;
   }
 
-  /* ---- a Codex article keeps its own page ---- */
-  .page {
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-4);
-  }
-
-  .page section,
-  header.old {
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-2);
-  }
-
-  .line {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--sp-2);
-  }
-
-  .chip {
-    padding: 2px var(--sp-2);
-    border-radius: var(--radius-s);
-    border: 1px solid var(--line-strong);
-    color: var(--text-dim);
-    font-size: var(--fs-s);
-  }
-
-  header.old .prov {
-    border-bottom: 1px dotted var(--line-strong);
-  }
-
   /* a narrow box (a phone, a slim pane): one column of fields */
   @container (max-width: 560px) {
     .props {
@@ -2252,6 +2320,13 @@
   }
 
   @media (pointer: coarse), (max-width: 600px) {
+    /* each blocker is a finger target */
+    .blocked a {
+      min-height: 44px;
+      padding: 10px 0;
+      box-sizing: border-box;
+    }
+
     .item :global(.btn),
     .pv,
     .pick,

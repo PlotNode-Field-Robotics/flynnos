@@ -1,0 +1,1 @@
+{"result":"ok","data":{"agent_version":"9.9.9","chassis":"embedded","deployment":"production","disk_total":100.0,"disk_used":40.0,"disk_free":60.0,"features":["reboot"],"hostname":"ha.example.test","llmnr_hostname":"ha.example.test","kernel":"9.9.9-example","operating_system":"Example OS 99.1","timezone":"UTC","boot_timestamp":4070908800000000,"startup_time":1.5}}

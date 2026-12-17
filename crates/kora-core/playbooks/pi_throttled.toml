@@ -1,0 +1,14 @@
+# Playbook: pi_throttled (Raspberry Pi). FT-821 P4: the Tentacle's `pi`
+# collector reads the firmware's get_throttled word (under-voltage, a capped
+# clock, throttling, the soft temperature limit; now or since boot). The
+# cleared notice does not match. Record only: nothing on the Pi is changed.
+[playbook.pi_throttled]
+match     = { source = "metrics", min_severity = "warning", fields = { pi = "get_throttled" } }
+severity  = "normal"
+explain   = "The Pi's firmware reports trouble: {message}"
+remedy    = ["record:pi_throttled"]
+expect    = "Flynn checks the power supply, the cable and the cooling"
+cooldown  = "1d"
+max_tries = 1
+escalate  = ["ticket:fingerprint"]
+mode      = "warn"

@@ -69,6 +69,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "config migrate [--flynnosd FILE] [--out FILE] [--why TEXT] [--undo] [--dry-run] [--unrecorded] [--ledger-data DIR]",
         "ARCADE: write flynnos.toml from the live flynnosd.toml, keep the old file, check the round trip; --undo puts it all back",
     ),
+    (
+        "gem",
+        "gem [NAME [PART]] | gem find WORDS | gem list [SECTION]",
+        "read the GEM manual in the terminal like man pages: the front page, a page (opened at a part of it), a search over every page, or the pages of one section; the short name gem does the same",
+    ),
     ("version", "version", "print the version"),
     ("help", "help", "print the usage"),
 ];

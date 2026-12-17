@@ -104,8 +104,9 @@ pub fn group_for(tool: &str) -> &str {
     }
     match tool {
         "brief" => "system",
-        "find" | "get" | "history" | "plan" | "apply" | "comment" | "upload" => "items",
+        "find" | "get" | "history" | "recall" | "plan" | "apply" | "comment" | "upload" => "items",
         "claim" | "release" => "claims",
+        "device" | "device_copy" | "home_assistant" | "screen" | "tv" => "devices",
         _ => "other",
     }
 }
@@ -646,7 +647,17 @@ fn arr_len(v: &Value) -> u32 {
 /// (`rows 12`), an object id (`cl-3`), and `truncated`.
 fn summary_of(sc: &Value) -> String {
     let mut parts: Vec<String> = Vec::new();
-    if let Some(id) = sc.pointer("/mws/object/id").and_then(Value::as_str)
+    // a one-item write no longer repeats mws.object (FT-640): fall back to
+    // its single item
+    let one_item = sc
+        .pointer("/mws/items")
+        .and_then(Value::as_array)
+        .filter(|a| a.len() == 1)
+        .and_then(|a| a[0].get("id"));
+    if let Some(id) = sc
+        .pointer("/mws/object/id")
+        .or(one_item)
+        .and_then(Value::as_str)
         && id_shaped(id)
     {
         parts.push(id.to_owned());
@@ -754,6 +765,9 @@ mod tests {
         assert_eq!(summary_of(&sc), "rows 1, truncated");
         let sc = json!({"mws":{"object":{"type":"claim","id":"cl-3"}},"data":{"items":[1,2]}});
         assert_eq!(summary_of(&sc), "cl-3, items 2");
+        // a one-item write without mws.object still names its item (FT-640)
+        let sc = json!({"mws":{"items":[{"id":"FT-7","outcome":"applied"}]},"data":{}});
+        assert_eq!(summary_of(&sc), "FT-7");
     }
 
     #[test]

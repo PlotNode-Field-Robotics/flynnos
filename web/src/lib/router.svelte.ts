@@ -55,6 +55,8 @@ export interface MenuDef {
   order: number;
   /** A starting query, like `kind=task` (no leading `?`). */
   query?: string;
+  /** Its GEM page, when that is not the screen's own (`web-screen/<id>`). */
+  help?: string;
 }
 
 /** Every screen file. */
@@ -235,15 +237,19 @@ function read() {
     view,
     // an item page: the id in the path (null: not a valid id, the page says not found).
     // the approval page: the record id in the path (null: not valid, not found).
-    // the decision register: F-58, D-90 in the query
+    // the decision register: F-58, D-90 in the query; Notes: NT-12 (FT-863)
     id:
       view === 'item'
         ? itemIdOf(location.pathname)
         : view === 'approve'
           ? approvalIdOf(location.pathname)
-          : qid && /^[FD]-\d{1,6}$/.test(qid)
-            ? qid
-            : null,
+          : view === 'notes'
+            ? qid && /^NT-\d{1,12}$/.test(qid)
+              ? qid
+              : null
+            : qid && /^[FD]-\d{1,6}$/.test(qid)
+              ? qid
+              : null,
     sheet: sheet && /^[a-z-]{1,24}$/.test(sheet) ? sheet : null,
     /** The query this history step arrived with (Back and Forward included); a screen may rewrite the address since. */
     search: step.at ?? location.search,
@@ -330,8 +336,10 @@ export function upTarget(): { href: string; menu: string | null } | null {
   const up = upOf(route.view);
   if (!up) return null;
   // Categories is reached from Tickets and goes back up to it
+  // a Codex article goes up to the Codex landing (FT-1030)
+  if (route.view === 'item' && route.id?.startsWith('CDX-') && screenOf('codex')) return { href: hrefFor('codex'), menu: 'codex' };
   if (route.view === 'item' || route.view === 'categories') {
-    const key = route.id?.startsWith('CDX-') ? 'codex' : 'tickets';
+    const key = 'tickets';
     const defs = screenOf(up)?.menu;
     const m = (Array.isArray(defs) ? defs : defs ? [defs] : []).find((d) => d.key === key);
     if (m) return { href: hrefFor(up) + (m.query ? `?${m.query}` : ''), menu: key };

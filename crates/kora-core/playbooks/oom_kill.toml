@@ -1,0 +1,12 @@
+# Starter playbook: oom_kill (Memory and CPU). Design v2 section 4.
+[playbook.oom_kill]
+match     = { source = "kernel", template = "Out of memory: Killed process*" }
+confirm   = ["memory_used_above:90"]
+severity  = "high"
+explain   = "The kernel ran out of memory and killed a process: {message}"
+remedy    = ["record:oom_kill"]
+expect    = "the unit_failed playbook restarts the service if it was one"
+cooldown  = "30m"
+max_tries = 3
+escalate  = ["ticket:fingerprint"]
+mode      = "warn"

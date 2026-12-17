@@ -1,7 +1,7 @@
 <script lang="ts">
   // Security: the passkeys, the signed-in sessions, the agent tokens and the
   // Chrome extension's tokens, with what each last did. Removing a passkey or
-  // an agent token needs a fresh Face ID check (one check, used up by that one
+  // an agent token needs a fresh passkey check (one check, used up by that one
   // change). Signing out, ending a session and ending an extension token need
   // none (they only take access away). No secret is ever shown: the server sends labels and
   // short ids only.
@@ -20,6 +20,7 @@
     signOutEverywhere,
   } from '../lib/auth';
   import { clearQueue, openQueue, queue } from '../lib/captureQueue.svelte';
+  import { keptCounts, wipeMarks } from '../lib/markHook';
   import { checkSession } from '../lib/status.svelte';
   import Toolbar from '../lib/Toolbar.svelte';
   import type { SecurityPage } from '../lib/types';
@@ -70,7 +71,8 @@
         run: async () => {
           // captures that never reached the server live only on this device:
           // signing out drops them, so ask first
-          await openQueue();
+          // (and marks and notes, which the disk is asked about)
+          await count();
           if (unsent() > 0) ask({ kind: 'signout' });
           else await doSignOut();
         },
@@ -79,13 +81,30 @@
         id: 'security.sign-out-everywhere',
         label: 'Sign out everywhere',
         touch: 'button',
-        run: () => ask({ kind: 'everywhere' }),
+        run: async () => {
+          await count();
+          ask({ kind: 'everywhere' });
+        },
       },
     ]);
   });
 
-  const unsent = () => queue.items.length;
-  const lost = (n: number) => `${n} unsent ${n === 1 ? 'capture' : 'captures'}`;
+  /** What was never sent from this device, counted when the question is asked (the disk is the truth). */
+  let kept = $state({ marks: 0, notes: 0 });
+  async function count() {
+    await openQueue();
+    kept = await keptCounts();
+  }
+  const unsent = () => queue.items.length + kept.marks + kept.notes;
+  const lost = () => {
+    const n = queue.items.length;
+    const parts = [
+      n > 0 ? `${n} unsent ${n === 1 ? 'capture' : 'captures'}` : '',
+      kept.marks > 0 ? `${kept.marks} unsent mark ${kept.marks === 1 ? 'change' : 'changes'}` : '',
+      kept.notes > 0 ? `${kept.notes} unsent ${kept.notes === 1 ? 'note' : 'notes'}` : '',
+    ].filter((x) => x !== '');
+    return parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}` : (parts[0] ?? '');
+  };
 
   const doSignOut = () =>
     step('Signed out.', async () => {
@@ -93,6 +112,7 @@
       await checkSession();
       // not awaited: the page must not wait on the disk
       void clearQueue();
+      wipeMarks(true);
     });
 
   function ask(p: Pending) {
@@ -136,11 +156,13 @@
         await checkSession();
         // not awaited: the page must not wait on the disk
         void clearQueue();
+        wipeMarks(true);
       } else {
         await signOutEverywhere();
         await checkSession();
         // not awaited: the page must not wait on the disk
         void clearQueue();
+        wipeMarks(true);
       }
     });
 
@@ -166,16 +188,16 @@
           <span>Name the new device</span>
           <input type="text" bind:value={newLabel} maxlength="40" autocomplete="off" />
         </label>
-        <p class="hint">Face ID is asked twice: once to check it is you, once to make the new passkey.</p>
+        <p class="hint">You are asked twice. First to check it is you, with a passkey you already have (on a tablet or computer without one, use your phone). Then to make the new passkey: Face ID, Touch ID, a fingerprint or a security key.</p>
         <div class="toolbar">
           <button class="btn btn-primary" type="button" disabled={busy} onclick={runPending}>
-            Add with Face ID
+            Add the passkey
           </button>
           <button class="btn btn-quiet" type="button" disabled={busy} onclick={() => (pending = null)}>Cancel</button>
         </div>
       {:else if pending.kind === 'signout'}
         <p role="alert">
-          {lost(unsent())} will be lost. They have not reached the server and are kept only on this device.
+          {lost()} will be lost. They have not reached the server and are kept only on this device.
         </p>
         <div class="toolbar">
           <button class="btn btn-danger" type="button" disabled={busy} onclick={runPending}>
@@ -186,7 +208,7 @@
       {:else}
         <p>Every signed-in device, including this one, is signed out. Passkeys stay.</p>
         {#if unsent() > 0}
-          <p role="alert">{lost(unsent())} on this device will be lost.</p>
+          <p role="alert">{lost()} on this device will be lost.</p>
         {/if}
         <div class="toolbar">
           <button class="btn btn-danger" type="button" disabled={busy} onclick={runPending}>
@@ -214,7 +236,7 @@
             </div>
             {#if is('passkey', p.id)}
               <button class="btn btn-danger" type="button" disabled={busy} onclick={runPending}>
-                Remove with Face ID
+                Remove with a passkey check
               </button>
               <button class="btn btn-quiet" type="button" disabled={busy} onclick={() => (pending = null)}>Cancel</button>
             {:else}
@@ -276,7 +298,7 @@
             </div>
             {#if is('token', t.id)}
               <button class="btn btn-danger" type="button" disabled={busy} onclick={runPending}>
-                Revoke with Face ID
+                Revoke with a passkey check
               </button>
               <button class="btn btn-quiet" type="button" disabled={busy} onclick={() => (pending = null)}>Cancel</button>
             {:else}

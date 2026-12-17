@@ -1,0 +1,15 @@
+[package]
+name = "flynnos-ha"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Home Assistant for the MCP tools (FT-67): its own MCP server, its WebSocket commands and its REST API over the home network with the key ARCADE holds, and the guard that keeps agents off power equipment (RL-60)."
+license.workspace = true
+
+[dependencies]
+# The token file reader and its checks.
+flynnos-ha-read = { path = "../flynnos-ha-read" }
+serde_json = "1"
+# The WebSocket client, as in flynnos-ha-read.
+tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }

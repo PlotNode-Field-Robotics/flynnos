@@ -1,23 +1,55 @@
 ---
 id: close
 kind: plan-op
-summary: plan/apply op `close`
-spec_hash: 3917d6c043e8b2cf
+summary: Finish an item as done, or as canceled with a resolution
+spec_hash: ea99911bcb045f00
 ---
 
 # close
 
-Finishes an item (done, or canceled with a resolution). Send the version you read.
+Finishes an item. The kind picks the closed status that fits, and the item stops counting as open.
 
-Examples:
+## What it needs
 
-- `{"op":"close","id":"FT-5","expected_version":"v:4"}`
-- `{"op":"close","id":"FT-5","expected_version":"v:4","resolution":"wont_do"}`
-- An item made earlier in the same plan: `{"op":"close","id":"$t","resolution":"done"}` with no version. Later ops in the plan may not update or close it again (a tag is fine).
-- An existing item an earlier op of the same plan already wrote: the later op may leave out `expected_version`, since the first op's version guards the item (`update` then `close` with no version on the close). If you do send one it must be the item's version after the earlier ops (the version you read plus one per earlier write), or the version you read it at; any other one is refused with the right one in the fix.
+- `id`: the item. Or a `$handle` made earlier in the plan, with no version.
+- `expected_version`: the `v` you read (see [update](../plan-op/update.md); `targets` and `where` work too).
+- `resolution`: optional, up to 200 characters. `done` (the default), or for a canceled close `wont_do`, `duplicate` or `obsolete`. A resolution that names a done or canceled status of the kind, like `fixed` or `dropped`, picks that status.
+- `status`: optional. A done or canceled status of the item's kind, like `wont_fix`. The common words map to the kind's own: `done` or `closed` is the kind's done status (`fixed` on a bug), `canceled` its canceled one.
+- `note`: optional, 1 to 4000 characters, for a close of one item by `id`. It is added as a comment on the item in the same batch, for example the PR that finished it. `reason` is kept in the history instead.
 
-An idea closes with resolution `done` (status `promoted`) or `dropped` (status `dropped`); a bug closes as `fixed` or `wont_fix`.
+An idea closes with `done` (status `promoted`) or `dropped`; a bug closes as `fixed` or `wont_fix`. A ticket that was waiting loses its `waiting_on`. A `duplicate` close needs a `duplicates` link in the same plan.
 
-A ticket that was waiting also loses its `waiting_on`, since a closed ticket waits on nothing.
+## What comes back
 
-Why: closing is one step, and so is making an already-finished item.
+A plan row with the final `resolution`, a `status` change when the close moves it, `open_children` (children stay open, with a warning) and `unblocks`, the items that stop being blocked. After `apply`, the new version is in `items`.
+
+## When it fails
+
+- `illegal_state`: already closed.
+- `invalid_argument`: a resolution or status that does not fit the kind. The fix lists the ones that do.
+- A rule can refuse (for example a `duplicate` with no link); the refusal lists its ids in `rules`.
+- `conflict`, `version_required`, `not_found`, `locked`: as for `update`.
+
+## Example
+
+```
+{"op":"close","id":"FT-5","expected_version":"v:4"}
+```
+
+Canceled on purpose:
+
+```
+{"op":"close","id":"FT-5","expected_version":"v:4","resolution":"wont_do","reason":"the old sensor is being replaced"}
+```
+
+An item made in the same plan, no version:
+
+```
+{"op":"close","id":"$t","resolution":"done"}
+```
+
+## See also
+
+- [reopen](../plan-op/reopen.md): open it again
+- [update](../plan-op/update.md): version rules
+- [bug](../item-kind/bug.md): its closing statuses

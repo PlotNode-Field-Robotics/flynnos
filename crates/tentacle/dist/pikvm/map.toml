@@ -1,0 +1,34 @@
+# Example dependency map for a PiKVM (FT-821 P5), kora-core's format. Kora
+# reads it from its maps folder as <device id>.toml; a Tentacle can point
+# `dependency_map` at a copy. Every node gives its events the `pikvm` role,
+# which the kvmd_down and msd_filling playbooks need.
+#
+# kvmd-otg sets up the USB gadget kvmd drives; kvmd feeds nginx (the web UI)
+# and janus (the video stream). The MSD mount holds the drive images.
+
+[node.kvmd_otg]
+kind  = "service"
+match = ["unit=kvmd-otg.service"]
+feeds = ["kvmd"]
+roles = ["pikvm"]
+
+[node.kvmd]
+kind  = "service"
+match = ["unit=kvmd.service"]
+feeds = ["kvmd_nginx", "kvmd_janus"]
+roles = ["pikvm"]
+
+[node.kvmd_nginx]
+kind  = "service"
+match = ["unit=kvmd-nginx.service"]
+roles = ["pikvm"]
+
+[node.kvmd_janus]
+kind  = "service"
+match = ["unit=kvmd-janus.service", "unit=kvmd-janus-static.service"]
+roles = ["pikvm"]
+
+[node.msd]
+kind  = "mount"
+match = ["mount=/var/lib/kvmd/msd"]
+roles = ["pikvm"]

@@ -62,6 +62,12 @@ pub fn applies() -> FieldType {
 fn claim() -> FieldType {
     FieldType::Object {
         fields: vec![
+            FieldSpec::new(
+                "id",
+                text(8),
+                false,
+                "the claim's stable id, c1, c2, ...; set by the server, kept when sent back",
+            ),
             FieldSpec::new("text", text(1000), true, "what is claimed"),
             FieldSpec::new(
                 "mark",
@@ -164,6 +170,15 @@ fn article() -> KindSpec {
                 "agents read pinned articles first (brief); Flynn's preferences",
             ),
             FieldSpec::new("favorite", FieldType::Bool, false, "starred by Flynn"),
+            FieldSpec::new(
+                "reviewed",
+                FieldType::Int {
+                    min: 1,
+                    max: u32::MAX as i64,
+                },
+                false,
+                "the version Flynn last read (I've read it); only Flynn sets it, with review_article",
+            ),
             FieldSpec::new(
                 "label",
                 FieldType::Enum(WORD_LABELS.iter().map(|m| (*m).to_owned()).collect()),

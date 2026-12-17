@@ -26,6 +26,24 @@ pub const CHECKPOINT_PREFIX: &str = "CP";
 /// the last one. A kind inside the `checkpoint` type with its own counter.
 pub const STATUS_UPDATE: &str = "status_update";
 pub const STATUS_UPDATE_PREFIX: &str = "SU";
+/// A mark (FT-715, F-082): one highlight, note or favourite Flynn made on a
+/// GEM page. The page is never changed; the mark is stored apart and drawn on
+/// top. Its own record type, so nothing that lists work ever shows it.
+pub const MARK: &str = flynnos_items::MARK_KIND;
+pub const MARK_PREFIX: &str = "MK";
+/// A note (FT-860, F-085): Flynn's own loose thinking, or an agent's note
+/// for him, that any item can link to. Tags, no folders. Its own record type.
+pub const NOTE: &str = "note";
+pub const NOTE_PREFIX: &str = "NT";
+/// The longest body of a note, in characters (a Codex article's).
+pub const NOTE_BODY_MAX: usize = 64 * 1024;
+/// Whom an agent's note is for: only Flynn, so it shows in his own list.
+pub const NOTE_FOR: &[&str] = &["flynn"];
+/// How the words got here: Flynn typed them, or an agent wrote down what he
+/// said (relayed). Only Flynn writes `owner` (RC-052).
+pub const NOTE_LABELS: &[&str] = &["owner", "relayed"];
+/// Where a note was written.
+pub const NOTE_SOURCES: &[&str] = &["portal", "capture", "mcp"];
 pub const OPEN_LOOP: &str = "open_loop";
 pub const OPEN_LOOP_PREFIX: &str = "OL";
 pub const PERSON: &str = "person";
@@ -34,6 +52,11 @@ pub const SERVICE: &str = "service";
 pub const SERVICE_PREFIX: &str = "SV";
 pub const DEVICE: &str = "device";
 pub const DEVICE_PREFIX: &str = "DV";
+/// A device is reached only while `ready` (HydraP0id, F-084).
+pub const DEVICE_STATES: &[&str] = &["waiting", "ready", "retired"];
+/// How FlynnOS reaches a device: over SSH (the default), or as a screen
+/// running the FlynnOS TV app, which only shows things and has no shell (FT-756).
+pub const DEVICE_REACH: &[&str] = &["ssh", "screen"];
 
 /// The id prefixes whose numbers display padded to three digits, so every
 /// doc, commit and chat that cites `F-058` still finds it.
@@ -79,6 +102,25 @@ pub const STATUS_BODY_MAX: usize = 4000;
 pub const STATUS_ITEMS: &[&str] = &[
     "FT", "AS", "PL", "CDX", "PJ", "ST", "SP", "F", "D", "RL", "IN", "PRC", "CP", "OL", "SV", "DV",
 ];
+/// The kinds of mark: three highlight colours, bold, underline, a note on a
+/// piece of text, a note on the whole page, and a favourite (star).
+pub const MARK_STYLES: &[&str] = &[
+    "yellow",
+    "green",
+    "blue",
+    "bold",
+    "underline",
+    "note",
+    "page_note",
+    "star",
+];
+/// The longest `target`, `quote`, `before`/`after`, `section` and `note` of a
+/// mark, in characters.
+pub const MARK_TARGET_MAX: usize = 210;
+pub const MARK_QUOTE_MAX: usize = 1000;
+pub const MARK_AROUND_MAX: usize = 120;
+pub const MARK_SECTION_MAX: usize = 200;
+pub const MARK_NOTE_MAX: usize = 4000;
 /// The state of a handoff; the first is the default.
 pub const HANDOFF_STATES: &[&str] = &["open", "accepted", "expired"];
 /// The state of an open loop; the first is the default.
@@ -604,6 +646,99 @@ fn status_update() -> KindSpec {
     }
 }
 
+/// Who and when are the write's own, so neither is a field.
+fn mark() -> KindSpec {
+    KindSpec {
+        name: MARK.into(),
+        prefix: MARK_PREFIX.into(),
+        parent_kinds: Vec::new(),
+        fields: vec![
+            f(
+                "target",
+                text(MARK_TARGET_MAX),
+                true,
+                "what it is on: gem:<kind>/<name>",
+            ),
+            f("style", one_of(MARK_STYLES), true, "which kind of mark"),
+            f("quote", text(MARK_QUOTE_MAX), false, "the marked words"),
+            f(
+                "before",
+                text(MARK_AROUND_MAX),
+                false,
+                "the words just before the quote",
+            ),
+            f(
+                "after",
+                text(MARK_AROUND_MAX),
+                false,
+                "the words just after the quote",
+            ),
+            f(
+                "section",
+                text(MARK_SECTION_MAX),
+                false,
+                "the heading it is under",
+            ),
+            f("note", text(MARK_NOTE_MAX), false, "Flynn's note"),
+        ],
+    }
+}
+
+/// Who wrote it is the creating write's own writer, worked out by the server
+/// (the computed `author`), so it is not a field a caller can send.
+fn note() -> KindSpec {
+    KindSpec {
+        name: NOTE.into(),
+        prefix: NOTE_PREFIX.into(),
+        parent_kinds: Vec::new(),
+        fields: vec![
+            f(
+                "title",
+                text(200),
+                false,
+                "one line; when empty the first line of the body stands for it",
+            ),
+            f(
+                "body",
+                md(NOTE_BODY_MAX),
+                true,
+                "the note, Markdown; - [ ] and - [x] are tick boxes",
+            ),
+            tags(),
+            f(
+                "pinned",
+                FieldType::Bool,
+                false,
+                "kept at the top of the list; only Flynn pins",
+            ),
+            f(
+                "archived",
+                FieldType::Bool,
+                false,
+                "true hides it from the list; nothing is deleted",
+            ),
+            f(
+                "for",
+                one_of(NOTE_FOR),
+                false,
+                "an agent's note written for Flynn: flynn",
+            ),
+            f(
+                "label",
+                one_of(NOTE_LABELS),
+                false,
+                "owner (Flynn typed it) or relayed (an agent wrote down what he said)",
+            ),
+            f(
+                "source",
+                one_of(NOTE_SOURCES),
+                false,
+                "where it was written: portal, capture or mcp",
+            ),
+        ],
+    }
+}
+
 fn open_loop() -> KindSpec {
     KindSpec {
         name: OPEN_LOOP.into(),
@@ -691,6 +826,52 @@ fn device() -> KindSpec {
                 false,
                 "its id in the config file",
             ),
+            f("job", text(200), false, "what it is for right now"),
+            f("system", text(80), false, "what it runs"),
+            f(
+                "state",
+                one_of(DEVICE_STATES),
+                false,
+                "waiting for the owner's yes, ready to use, or retired; default waiting",
+            ),
+            f(
+                "addresses",
+                list(8, 253),
+                false,
+                "names and addresses it answers at, tried in order",
+            ),
+            f(
+                "reach",
+                one_of(DEVICE_REACH),
+                false,
+                "ssh (default), or screen: a TV with the FlynnOS app, shown things with the tv tool, no shell",
+            ),
+            f(
+                "port",
+                int(1, 65535),
+                false,
+                "its SSH port, default 22; for a screen, the TV app's port",
+            ),
+            f("login", text(32), false, "the login FlynnOS uses on it"),
+            f(
+                "host_keys",
+                list(4, 1000),
+                false,
+                "its public SSH identity, from the setup line",
+            ),
+            f(
+                "screen_pin",
+                text(64),
+                false,
+                "a screen's TLS certificate SHA-256 (64 hex), read from it over ADB",
+            ),
+            f(
+                "ha_entity",
+                text(120),
+                false,
+                "a screen's Home Assistant media player, to wake it and reach it over ADB",
+            ),
+            f("notes", md(4 * 1024), false, "anything odd about it"),
             tags(),
         ],
     }
@@ -707,6 +888,8 @@ pub fn kind_specs() -> Vec<KindSpec> {
         checkpoint(),
         handoff(),
         status_update(),
+        mark(),
+        note(),
         open_loop(),
         person(),
         service(),

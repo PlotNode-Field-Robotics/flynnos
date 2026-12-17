@@ -156,7 +156,7 @@ fn all_clear_is_yes_everywhere() {
     let t = t(&[], true);
     let w = who("desk-a", Door::Local);
     assert_eq!(all_four(&t, &w, None, None), "yes");
-    assert_eq!(all_four(&t, &w, Some("m:1"), None), "yes");
+    assert_eq!(all_four(&t, &w, Some("m:none"), None), "yes");
 }
 
 #[test]
@@ -165,7 +165,7 @@ fn a_remote_grant_is_known_in_every_place() {
     let t = t(&["desk-a"], true);
     let w = who("remote-claude", Door::Remote);
     assert_eq!(all_four(&t, &w, None, None), "yes");
-    assert_eq!(all_four(&t, &w, Some("m:1"), None), "yes");
+    assert_eq!(all_four(&t, &w, Some("m:none"), None), "yes");
 }
 
 #[test]

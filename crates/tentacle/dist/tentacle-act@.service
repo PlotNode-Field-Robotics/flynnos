@@ -1,0 +1,25 @@
+# One run of tentacle-act for one connection on tentacle-act.socket.
+# It takes no arguments and always reads /etc/tentacle/tentacle.toml, which
+# (with Kora's key and /var/lib/tentacle-act) must be root's alone.
+
+[Unit]
+Description=Tentacle root helper (one signed Kora order)
+Documentation=https://github.com/PlotNode-Field-Robotics/flynnos/tree/main/crates/tentacle-act
+CollectMode=inactive-or-failed
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/tentacle-act
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+User=root
+StateDirectory=tentacle-act
+StateDirectoryMode=0700
+# tentacle-act refuses an order whose actions could take more than 20
+# minutes in all (MAX_ORDER_RUN), and gives the order 10 s to arrive.
+TimeoutStartSec=25min
+KillMode=control-group
+PrivateTmp=yes
+ProtectHome=yes
+NoNewPrivileges=yes

@@ -1,0 +1,249 @@
+{
+  "id": "pd-trigger",
+  "name": "PD trigger board guide",
+  "instrument": "USB-C PD trigger board (DIP switch, display, screw terminals)",
+  "short": "trigger board",
+  "codex": "CDX-102",
+  "intro": "Set the voltage with nothing plugged in, then find the + screw with the meter before you wire anything. The pink outline shows where to look.",
+  "live": null,
+  "sides": {
+    "front": {
+      "image": "pd-trigger-board.jpg",
+      "aspect": 1.14,
+      "label": "Board",
+      "alt": "Flynn's PD trigger board beside its instruction card with the DIP switch table",
+      "caption": "Flynn's board and its card (photo 2026-12-16). The card's 1 means ON, O means off."
+    }
+  },
+  "spots": {
+    "table": {
+      "side": "front",
+      "box": [
+        6.0,
+        14.5,
+        44.5,
+        29.5
+      ],
+      "name": "DIP switch table (card)",
+      "what": "Which switch gives which voltage. 1 = ON, O = off, one of switches 1 to 4 at a time: all off 5 V, SW1 9 V, SW2 12 V, SW3 15 V, SW4 20 V.",
+      "source": "Card page 3, CDX-102"
+    },
+    "row9": {
+      "side": "front",
+      "box": [
+        6.0,
+        27.2,
+        44.5,
+        4.0
+      ],
+      "name": "9 V row",
+      "what": "Switch 1 ON, switches 2, 3 and 4 off: 9 V out. This is the SAW 9 setting.",
+      "source": "Card page 3"
+    },
+    "specs": {
+      "side": "front",
+      "box": [
+        1.3,
+        60.0,
+        51.3,
+        25.5
+      ],
+      "name": "Specs (card)",
+      "what": "In: PD adapters and power banks of 65 W or more. Out: 5, 9, 12, 15 or 20 V, 3 A maximum. Use at 0 to 30 degC.",
+      "source": "Card page 3"
+    },
+    "usbc": {
+      "side": "front",
+      "box": [
+        73.7,
+        22.2,
+        10.5,
+        9.2
+      ],
+      "name": "USB-C socket (IN)",
+      "what": "Power in from a PD charger. In SAW: a USB-C cable from the KM003C's bottom socket.",
+      "source": "Card page 1, part 1"
+    },
+    "dip": {
+      "side": "front",
+      "box": [
+        70.9,
+        47.8,
+        8.8,
+        16.0
+      ],
+      "name": "DIP switch (5 switches)",
+      "what": "Switches 1 to 4 pick the voltage; switch 5 turns the display on or off. ON is the side marked ON beside the switches. Only move them with nothing plugged in.",
+      "source": "Card page 1, part 3"
+    },
+    "sw1": {
+      "side": "front",
+      "box": [
+        71.2,
+        48.2,
+        8.4,
+        3.4
+      ],
+      "name": "Switch 1",
+      "what": "ON for 9 V (with 2, 3 and 4 off).",
+      "source": "Card page 3"
+    },
+    "display": {
+      "side": "front",
+      "box": [
+        84.5,
+        46.2,
+        10.5,
+        18.6
+      ],
+      "name": "LED display",
+      "what": "Shows the output voltage. If it stays dark, switch 5 is off; flip it with the board unplugged.",
+      "source": "Card page 1, part 2"
+    },
+    "terminal": {
+      "side": "front",
+      "box": [
+        69.5,
+        77.2,
+        14.9,
+        14.0
+      ],
+      "name": "Screw terminal (OUT)",
+      "what": "The output, two screws. The + side is not marked: find it with the meter before wiring.",
+      "source": "Card page 1, part 4; CDX-102"
+    },
+    "socket": {
+      "side": "front",
+      "box": [
+        85.8,
+        73.8,
+        12.3,
+        17.5
+      ],
+      "name": "Black socket (not on the card)",
+      "what": "Not described on the card. Leave it unused until it is checked.",
+      "source": "CDX-102 (to verify)"
+    },
+    "trim": {
+      "side": "front",
+      "box": [
+        87.5,
+        39.0,
+        4.0,
+        4.4
+      ],
+      "round": true,
+      "name": "Trimmer screw",
+      "what": "Not described on the card. Leave it alone.",
+      "source": "CDX-102"
+    }
+  },
+  "common": {
+    "unplug": {
+      "side": "front",
+      "spots": [
+        "usbc"
+      ],
+      "text": "Unplug the USB-C cable from the trigger board. Nothing may be plugged in while you set the switches.",
+      "why": "The card says to set the voltage with the board unpowered."
+    },
+    "iso": {
+      "side": "front",
+      "spots": [
+        "terminal"
+      ],
+      "text": "Unplug the OWON meter's USB cable from SAW, so the meter runs on its own battery.",
+      "why": "The OWON meter has no USB isolator yet: unplug its USB cable from SAW before you measure anything here, because the PinePower is wall-powered."
+    }
+  },
+  "tests": [
+    {
+      "id": "set9",
+      "name": "Set 9 V",
+      "tag": "SAW 9 setting",
+      "safety": "**12 V is the SAW limit this round:** never set switch 3 (15 V) or switch 4 (20 V). Stop if the display ever shows more than 12 V.",
+      "steps": [
+        "unplug",
+        {
+          "side": "front",
+          "spots": [
+            "table",
+            "row9"
+          ],
+          "text": "Find the 9 V row on the card: switch 1 is 1 (ON), switches 2, 3 and 4 are O (off).",
+          "why": "One of switches 1 to 4 at a time. All four off gives 5 V."
+        },
+        {
+          "side": "front",
+          "spots": [
+            "sw1"
+          ],
+          "text": "Push switch 1 to ON (the side marked ON).",
+          "why": "A small screwdriver or a toothpick works. The numbers 1 to 5 are printed beside the switches."
+        },
+        {
+          "side": "front",
+          "spots": [
+            "dip"
+          ],
+          "text": "Check switches 2, 3 and 4 are all off. Leave switch 5 as it is.",
+          "why": "Switch 5 only turns the display on or off."
+        },
+        {
+          "side": "front",
+          "spots": [
+            "usbc",
+            "display"
+          ],
+          "text": "Plug the USB-C cable back in. The display should show about 9.0.",
+          "why": "**Above 12: unplug at once and stop.** Dark display: unplug, flip switch 5, try again. A charger that does not offer 9 V cannot give it; the PinePower's C3 port offers 5, 9, 12, 15 and 20 V."
+        }
+      ]
+    },
+    {
+      "id": "plus",
+      "name": "Find the + screw",
+      "tag": "Before any wiring",
+      "safety": "Check polarity before wiring: the barrel plug's centre pin must be + for the HW-131. Stop if anything reads above 12 V.",
+      "steps": [
+        "iso",
+        {
+          "side": "front",
+          "spots": [
+            "terminal"
+          ],
+          "text": "With the board powered and set to 9 V, set the meter to DC volts. Touch the red probe to the left screw and the black probe to the right screw.",
+          "why": "Probes on the screw heads only; nothing is wired yet."
+        },
+        {
+          "side": "front",
+          "spots": [
+            "terminal"
+          ],
+          "check": {
+            "id": "tv",
+            "label": "What does the meter say? (number in V, with its sign)",
+            "lo": 8.5,
+            "hi": 9.5,
+            "unit": "V",
+            "hint": "A minus sign means the + side is the right screw: write that down. Above 12 V: unplug and stop."
+          },
+          "text": "Read the meter. About +9 V means the left screw is +. About −9 V means the right screw is +.",
+          "why": "Mark the + side (a dab of red marker or a bit of tape) before you wire it."
+        },
+        {
+          "side": "front",
+          "spots": [
+            "usbc"
+          ],
+          "text": "Unplug the USB-C cable again before you put any wire in the terminal.",
+          "why": "Wire only with the power off. Red wire to the + screw, black to the other."
+        }
+      ]
+    }
+  ],
+  "sources": [
+    "Steps and switch table: the instruction card that came with the board (pages 1 to 3) and the Codex page CDX-102.",
+    "The photo is Flynn's own board. The card's 1 means ON and O means off."
+  ]
+}

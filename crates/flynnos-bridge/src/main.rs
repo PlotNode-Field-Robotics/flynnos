@@ -11,13 +11,14 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const USAGE: &str =
-    "usage: flynnos-bridge [--] COMMAND [ARGS...]   (COMMAND is the app's ssh line)";
+const USAGE: &str = "usage: flynnos-bridge [--upload-root DIR]... [--] COMMAND [ARGS...]   (COMMAND is the app's ssh line)";
 /// The most lines waiting for a child before it counts as stuck.
 const MAX_BACKLOG: usize = 256;
 
 enum Msg {
     Ev(Event),
+    /// An answer the bridge made itself (a refused path upload).
+    Answer(String),
     AppEof,
     /// A writer could not keep up or failed: give the child up.
     Stuck(u64),
@@ -126,6 +127,15 @@ fn give_up(r: Option<Running>, tx: &Sender<Msg>) {
 fn main() {
     use std::sync::atomic::Ordering;
     let mut cmd: Vec<String> = std::env::args().skip(1).collect();
+    let mut given_roots = Vec::new();
+    while cmd.first().is_some_and(|a| a == "--upload-root") {
+        if cmd.len() < 2 {
+            eprintln!("{USAGE}");
+            std::process::exit(2);
+        }
+        given_roots.push(cmd.remove(1));
+        cmd.remove(0);
+    }
     if cmd.first().is_some_and(|a| a == "--") {
         cmd.remove(0);
     }
@@ -133,12 +143,25 @@ fn main() {
         eprintln!("{USAGE}");
         std::process::exit(2);
     }
+    let roots = match flynnos_bridge::upload::roots(&given_roots) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("flynnos-bridge: {e}");
+            std::process::exit(2);
+        }
+    };
     let (tx, rx) = mpsc::channel::<Msg>();
     {
         let tx = tx.clone();
         std::thread::spawn(move || {
+            use flynnos_bridge::upload::{Inline, inline_paths};
             lines(std::io::stdin().lock(), |l| {
-                tx.send(Msg::Ev(Event::App(l))).is_ok()
+                let m = match inline_paths(&l, &roots) {
+                    Inline::Pass => Msg::Ev(Event::App(l)),
+                    Inline::Line(n) => Msg::Ev(Event::App(n)),
+                    Inline::Answer(a) => Msg::Answer(a),
+                };
+                tx.send(m).is_ok()
             });
             // after every line before it, so nothing the app sent is lost
             let _ = tx.send(Msg::AppEof);
@@ -154,6 +177,13 @@ fn main() {
             Some(e) => e,
             None => match rx.recv_timeout(Duration::from_millis(250)) {
                 Ok(Msg::Ev(e)) => e,
+                Ok(Msg::Answer(l)) => {
+                    if writeln!(out, "{l}").and_then(|()| out.flush()).is_err() {
+                        stop(child.take());
+                        return;
+                    }
+                    continue;
+                }
                 Ok(Msg::AppEof) => {
                     // let answers already on their way arrive, briefly
                     ending = true;

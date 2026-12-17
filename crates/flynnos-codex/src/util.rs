@@ -53,6 +53,6 @@ pub fn row(it: &ItemState) -> Value {
     serde_json::json!({
         "id": display(it.id),
         "title": text(it, "title"),
-        "v": it.version,
+        "v": format!("v:{}", it.version),
     })
 }

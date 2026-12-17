@@ -33,6 +33,8 @@ pub struct Runtime {
     pub devices: Option<Arc<flynnos_devices::Hub>>,
     /// The latest "Up" results (`get @health`, PORTAL's System panel).
     pub up: flynnos_devices::health::Board,
+    /// Reaches devices over SSH (the `device` tool, HydraP0id).
+    pub reach: Option<Arc<flynnos_devices::reach::Reach>>,
     /// The interim owner proof: local root on the owner socket.
     pub local_root: Arc<crate::owner::LocalRoot>,
     /// Orientation: the operational store and the anchor card, if the store
@@ -44,6 +46,8 @@ pub struct Runtime {
     /// The Home tiles: the latest allowlisted Home Assistant values (empty
     /// and "not configured" unless `[ha_read]` lists entities).
     pub tiles: Arc<flynnos_ha_read::Tiles>,
+    /// Kora, the device-watch brain (FT-793), when `[kora] enabled`.
+    pub kora: Option<Arc<kora::Kora>>,
 }
 
 /// How often the remote listener checks the config file for client changes.
@@ -90,10 +94,16 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
         // the service runs on without it; stdio clients then say why
         Err(e) => logging::warn("mcp socket off", &[("error", &e)]),
     }
+    // Kora (FT-793): off unless `[kora] enabled = true`; warn mode only
+    match crate::kora_svc::start(rt) {
+        Ok(h) => handles.extend(h),
+        Err(e) => logging::error("kora listener off", &[("error", &e)]),
+    }
     match crate::owner::serve(
         Arc::clone(&rt.tron),
         Arc::clone(&rt.local_root),
         rt.portal_auth.clone(),
+        rt.kora.clone(),
         &rt.dirs.data,
         rt.shutdown.clone(),
     ) {
@@ -134,6 +144,25 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
         ));
         logging::info("up checker", &[("enabled_targets", &enabled.to_string())]);
     }
+    // which devices of the list answer, for every new chat's brief
+    if let Some(reach) = rt.reach.clone() {
+        let (tron, stop) = (Arc::clone(&rt.tron), rt.shutdown.clone());
+        let h = std::thread::Builder::new()
+            .name("device-look".into())
+            .spawn(move || {
+                loop {
+                    let list = tron
+                        .reader()
+                        .read(|v, _| flynnos_mcp::reach::ready_machines(v));
+                    reach.look(&list, crate::up::now_ms());
+                    if stop.sleep(Duration::from_secs(crate::devices::LOOK_EVERY_S)) {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| format!("cannot start the device look: {e}"))?;
+        handles.push(h);
+    }
     if rt.config.health_enabled {
         let addr = rt.config.health_listen;
         let listener = health::bind(addr).map_err(|e| format!("cannot listen on {addr}: {e}"))?;
@@ -143,7 +172,10 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
                 &[("listen", &addr.to_string())],
             );
         }
-        logging::info("health endpoint up", &[("listen", &addr.to_string())]);
+        // the address really bound: with port 0 in the config the system
+        // picks one, and this line is how a caller (the tests) learns it
+        let bound = listener.local_addr().unwrap_or(addr);
+        logging::info("health endpoint up", &[("listen", &bound.to_string())]);
         handles.push(health::serve(
             listener,
             Arc::clone(&rt.status),
@@ -241,29 +273,10 @@ fn serve_mcp_socket(
         Some(x) => core
             .with_sextant(Arc::clone(&x.sextant))
             .with_procedure_loads(Arc::clone(&x.loads))
-            .with_brief_cfg(x.brief_cfg()),
+            .with_brief_cfg(crate::kora_svc::brief_cfg(x.brief_cfg(), rt.kora.as_ref())),
         None => core,
     };
-    // the blob store beside the ledger; base64 uploads only (no path roots
-    // are configured on the service yet)
-    let core = match ledger.parent() {
-        Some(d) => match flynnos_mcp::blobs::Uploads::new(
-            d.join("blobs"),
-            &[],
-            Some(d),
-            flynnos_mcp::blobs::DEFAULT_QUOTA,
-        ) {
-            Ok(u) => core.with_uploads(u),
-            Err(e) => {
-                crate::logging::warn(
-                    "uploads are off: the blob store cannot be opened",
-                    &[("reason", &e)],
-                );
-                core
-            }
-        },
-        None => core,
-    };
+    let core = with_blob_store(core, &ledger);
     // previews come from the preview service, when this box runs one
     let core = match ledger.parent() {
         Some(d) if std::path::Path::new(flynnos_preview::client::DEFAULT_SOCKET).exists() => {
@@ -280,10 +293,14 @@ fn serve_mcp_socket(
         }
         _ => core,
     };
-    let core = Arc::new(match &rt.devices {
-        Some(h) => core.with_devices(Arc::clone(h)).with_up(rt.up.clone()),
-        None => core.with_up(rt.up.clone()),
-    });
+    let core = Arc::new(
+        match &rt.devices {
+            Some(h) => core.with_devices(Arc::clone(h)).with_up(rt.up.clone()),
+            None => core.with_up(rt.up.clone()),
+        }
+        .with_reach(rt.reach.clone())
+        .with_ha_key(crate::devices::ha_key(&rt.dirs.data)),
+    );
 
     logging::info(
         "mcp socket up",
@@ -319,6 +336,34 @@ fn serve_mcp_socket(
             runtime.shutdown_timeout(Duration::from_secs(2));
         })
         .map_err(|e| format!("cannot start the MCP socket thread: {e}"))
+}
+
+/// The blob store beside the ledger, for `upload` and every reader of
+/// stored files (`resources/read`, `get @view`, `tv` with a file); base64
+/// uploads only (no path roots are configured on the service yet). The
+/// local socket and the remote connector share it (FT-756).
+fn with_blob_store(
+    core: flynnos_mcp::Core<FileStore>,
+    ledger: &std::path::Path,
+) -> flynnos_mcp::Core<FileStore> {
+    let Some(d) = ledger.parent() else {
+        return core;
+    };
+    match flynnos_mcp::blobs::Uploads::new(
+        d.join("blobs"),
+        &[],
+        Some(d),
+        flynnos_mcp::blobs::DEFAULT_QUOTA,
+    ) {
+        Ok(u) => core.with_uploads(u),
+        Err(e) => {
+            logging::warn(
+                "uploads are off: the blob store cannot be opened",
+                &[("reason", &e)],
+            );
+            core
+        }
+    }
 }
 
 /// Remote MCP with OAuth (`[remote]`, docs/design/remote-mcp.md): the
@@ -369,13 +414,20 @@ fn serve_remote(
         Some(x) => core
             .with_sextant(Arc::clone(&x.sextant))
             .with_procedure_loads(Arc::clone(&x.loads))
-            .with_brief_cfg(x.brief_cfg()),
+            .with_brief_cfg(crate::kora_svc::brief_cfg(x.brief_cfg(), rt.kora.as_ref())),
         None => core,
     };
-    let core = Arc::new(match &rt.devices {
-        Some(h) => core.with_devices(Arc::clone(h)).with_up(rt.up.clone()),
-        None => core.with_up(rt.up.clone()),
-    });
+    // the same blob store as the local socket: upload and the readers of
+    // stored files (tv with a file, resources/read) work here too (FT-756)
+    let core = with_blob_store(core, &rt.dirs.data.join(crate::store::STORE_FILE));
+    let core = Arc::new(
+        match &rt.devices {
+            Some(h) => core.with_devices(Arc::clone(h)).with_up(rt.up.clone()),
+            None => core.with_up(rt.up.clone()),
+        }
+        .with_reach(rt.reach.clone())
+        .with_ha_key(crate::devices::ha_key(&rt.dirs.data)),
+    );
 
     let state = Arc::new(remote::Remote::new(
         engine,
@@ -450,13 +502,38 @@ fn serve_remote(
                 })
             };
             let reload = runtime.spawn_blocking(reloader);
-            if let Err(e) = runtime.block_on(remote::serve(listener, app, stop.clone())) {
-                logging::error("remote mcp stopped", &[("error", &e.to_string())]);
-            }
-            stop.cancel();
-            if !runtime.block_on(flynnos_mcp::hub::drain(&core, flynnos_mcp::hub::DRAIN_CAP)) {
-                logging::warn("remote mcp calls still running after the drain time", &[]);
-            }
+            // stopping keeps the port open while the calls in flight drain:
+            // new requests get a retryable "restarting" answer instead of the
+            // tunnel's 502 for a closed port (FT-774); the port closes after
+            let closed = tokio_util::sync::CancellationToken::new();
+            let drained = {
+                let (stop, closed, core) = (stop.clone(), closed.clone(), Arc::clone(&core));
+                async move {
+                    stop.cancelled().await;
+                    if !flynnos_mcp::hub::drain(&core, flynnos_mcp::hub::DRAIN_CAP).await {
+                        logging::warn("remote mcp calls still running after the drain time", &[]);
+                    }
+                    closed.cancel();
+                }
+            };
+            // the server ending for any reason (an error included) cancels
+            // `stop` too, so the drain above always starts, stays bounded by
+            // DRAIN_CAP and the join below cannot wait forever (FT-775)
+            let serving = {
+                let stop = stop.clone();
+                let closed = closed.clone();
+                async move {
+                    let served = remote::serve(listener, app, stop.clone(), closed).await;
+                    if let Err(e) = &served {
+                        logging::error("remote mcp stopped", &[("error", &e.to_string())]);
+                    }
+                    stop.cancel();
+                    served
+                }
+            };
+            runtime.block_on(async {
+                let (_served, ()) = tokio::join!(serving, drained);
+            });
             drop(watcher);
             drop(reload);
             runtime.shutdown_timeout(Duration::from_secs(2));
@@ -678,8 +755,10 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
         });
     }
     let portal_auth = crate::portal::open_auth(&ctx.config, data);
+    let tron = Arc::new(tron);
+    let kora = crate::kora_svc::open(&ctx.config.kora, &ctx.config.time_zone, data, &tron);
     let rt = Runtime {
-        tron: Arc::new(tron),
+        tron,
         status,
         shutdown: shutdown.clone(),
         config: Arc::new(ctx.config.clone()),
@@ -688,10 +767,12 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
         config_file: ctx.config_file.clone(),
         devices,
         up: flynnos_devices::health::Board::new(),
+        reach: crate::devices::open_reach(data),
         local_root,
         sextant,
         portal_auth,
         tiles: Arc::new(flynnos_ha_read::Tiles::new(&ctx.config.ha_read)),
+        kora,
     };
     let handles = start_components(&rt)?;
     rt.status.set_ready(true);

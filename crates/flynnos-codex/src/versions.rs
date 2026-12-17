@@ -16,7 +16,7 @@ pub fn list(view: &View, it: &ItemState) -> Value {
             Event::KindChanged { .. } => vec!["kind".into()],
             _ => continue,
         };
-        let mut j = json!({"v": h.version, "at": h.meta.t, "by": h.meta.agent,
+        let mut j = json!({"v": format!("v:{}", h.version), "at": h.meta.t, "by": h.meta.agent,
             "what": h.ev.name(), "fields": fields});
         // one shape everywhere: `reasons`, a list, left out when empty
         let reasons = view
@@ -153,18 +153,122 @@ pub fn diff(it: &ItemState, a: u32, b: u32) -> Option<Value> {
     Some(json!({"id": flynnos_items::ids::display(it.id), "from": a, "to": b, "changes": changes}))
 }
 
+/// Fields a rollback never touches: Flynn's own marks on the page (his
+/// review receipt, his pin and his star), not what the page says. Only he
+/// sets them (CDX-002, CDX-015), so a rollback leaves them as they are.
+pub const KEEP_ON_ROLLBACK: &[&str] = &["reviewed", "pinned", "favorite"];
+
+/// Is this a `words` article (Flynn's verbatim words, CDX-011)?
+fn is_words(f: &FieldMap) -> bool {
+    f.get("type").and_then(Value::as_str) == Some("words")
+}
+
+/// Did this change write what the page says (not only his own marks)?
+fn writes_content(ev: &Event) -> bool {
+    let kept = |k: &String| KEEP_ON_ROLLBACK.contains(&k.as_str());
+    match ev {
+        Event::Created { .. } | Event::Tagged { .. } | Event::KindChanged { .. } => true,
+        Event::Patched { set, unset, .. } => set.keys().chain(unset.iter()).any(|k| !kept(k)),
+        _ => false,
+    }
+}
+
+/// The oldest version a rollback may go back to, so that it never undoes
+/// Flynn's own words: the last version he wrote himself (the owner, or a
+/// signed-in Portal person) that changed what the page says; 1 when he wrote
+/// none. `None`: no rollback at all, for a `words` article (his verbatim
+/// words are never edited, RL-18).
+pub fn rollback_floor(view: &View, it: &ItemState) -> Option<u32> {
+    if is_words(&it.fields) {
+        return None;
+    }
+    let floor = it
+        .history
+        .iter()
+        .filter(|h| writes_content(&h.ev) && crate::review::by_flynn(view, h))
+        .map(|h| h.version)
+        .max()
+        .unwrap_or(1);
+    Some(floor.max(1))
+}
+
+/// Why a rollback to `to` is refused before it is planned, in words.
+pub fn rollback_refusal(view: &View, it: &ItemState, to: u32) -> Option<String> {
+    let id = flynnos_items::ids::display(it.id);
+    match rollback_floor(view, it) {
+        None => Some(format!(
+            "{id} is a words article: Flynn's own words are never rolled back"
+        )),
+        Some(f) if to < f => Some(format!(
+            "version {f} of {id} is Flynn's own edit and a rollback never undoes his words: roll back to version {f} or later"
+        )),
+        Some(_) if fields_at(it, to).is_some_and(|f| is_words(&f)) => Some(format!(
+            "version {to} of {id} was a words article: Flynn's own words are never rolled back"
+        )),
+        Some(_) => None,
+    }
+}
+
+/// The claims a rollback writes: the old list, plus every claim marked
+/// `flynn-saw` now that the old list lacks (only Flynn marks one, CDX-014;
+/// a rollback never takes his mark away).
+pub fn claims_on_rollback(old: Option<&Value>, now: Option<&Value>) -> Option<Value> {
+    let saw = |c: &&Value| c.get("mark").and_then(Value::as_str) == Some("flynn-saw");
+    let id = |c: &Value| c.get("id").and_then(Value::as_str).map(str::to_owned);
+    let text = |c: &Value| {
+        c.get("text")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .map(str::to_owned)
+    };
+    let mut out: Vec<Value> = old.and_then(Value::as_array).cloned().unwrap_or_default();
+    let mine: Vec<Value> = now
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(saw)
+        .cloned()
+        .collect();
+    if mine.is_empty() {
+        return old.cloned();
+    }
+    for c in mine {
+        // the same claim (by id, or by its words) is put back as it stands now
+        let at = out.iter().position(|o| {
+            (id(o).is_some() && id(o) == id(&c)) || (text(o).is_some() && text(o) == text(&c))
+        });
+        match at {
+            Some(i) => out[i] = c,
+            None => out.push(c),
+        }
+    }
+    Some(Value::Array(out))
+}
+
 /// The `update` that makes the article read as it did at version `to`.
 pub fn rollback_update(it: &ItemState, to: u32, expected: &str) -> Option<Value> {
-    let old = fields_at(it, to)?;
+    let mut old = fields_at(it, to)?;
+    match claims_on_rollback(old.get("claims"), it.fields.get("claims")) {
+        Some(c) => {
+            old.insert("claims".into(), c);
+        }
+        None => {
+            old.remove("claims");
+        }
+    }
     let mut set = FieldMap::new();
     let mut unset = Vec::new();
+    // Flynn's review receipt is not part of what the page says: a rollback
+    // leaves it alone (only he writes it, CDX-015), and the rollback, a new
+    // version, is judged like any other change
+    let kept = |k: &str| KEEP_ON_ROLLBACK.contains(&k);
     for (k, v) in &old {
-        if it.fields.get(k) != Some(v) {
+        if !kept(k) && it.fields.get(k) != Some(v) {
             set.insert(k.clone(), v.clone());
         }
     }
     for k in it.fields.keys() {
-        if !old.contains_key(k) {
+        if !kept(k) && !old.contains_key(k) {
             unset.push(k.clone());
         }
     }

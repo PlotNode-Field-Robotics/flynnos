@@ -342,7 +342,8 @@ where
     }
 
     /// Append the drift footer as the last content block (spec section 9).
-    /// `structured_content` is not touched. A core without a sextant has no
+    /// When it says something to act on, `structured_content` gets it as
+    /// `_footer` too (FT-977). A core without a sextant has no
     /// session or drift to report and adds nothing.
     pub(crate) fn append_footer(
         &self,
@@ -433,6 +434,14 @@ where
             drift_quiet: self.brief_cfg.drift_quiet,
             gate: note.gate.as_ref(),
         });
+        // FT-977: clients show the structured answer when there is one, so
+        // a footer that says something to act on (drift, an ack, the gate,
+        // call brief) goes in it too, as `_footer`
+        if footer_acts(&text)
+            && let Some(Value::Object(m)) = r.structured_content.as_mut()
+        {
+            m.insert("_footer".into(), json!(text));
+        }
         r.content.push(ContentBlock::text(text));
     }
 
@@ -537,4 +546,11 @@ where
 /// brief was on an empty ledger (no cursor, but `last_brief_ms` set).
 fn effective_cursor(s: &flynnos_sextant::Session) -> Option<u64> {
     s.cursor.or_else(|| s.last_brief_ms.map(|_| BEFORE_FIRST))
+}
+
+/// Does a footer say something to act on, beyond the plain counts (FT-977)?
+fn footer_acts(text: &str) -> bool {
+    [" · drift:", " · ack:", " · gate:", "call brief"]
+        .iter()
+        .any(|k| text.contains(k))
 }

@@ -1,10 +1,48 @@
 ---
 id: for_each
 kind: plan-op
-summary: plan/apply op `for_each`
+summary: Repeat one op once for each value in a list
 spec_hash: 34487ddd6b0b41fb
 ---
 
 # for_each
 
-TODO: write: a one-line plain-words explanation, two or three examples, and the why.
+Repeats a template op once for each value. Use it for a batch that differs only in a name or an id. The copies count as ordinary ops in the plan.
+
+## What it needs
+
+- `values`: a non-empty list of strings or numbers. A string may be at most 200 characters.
+- `template`: one op, written like any other. In its strings, `{value}` becomes the value, `{i}` its place counting from 1, and `{prev}` the `as` handle the copy before it made (empty for the first).
+
+No other name in braces is a placeholder: a template string holding one, such as `{valeu}` or `{index}`, is refused at its place, with the likely name to use. For a word in braces as plain text, double the braces: `{{name}}` becomes `{name}`, and `{{value}}` becomes `{value}`. Other braces, as in JSON text, stay as they are.
+
+Handles made with `{i}` start at 1: `"as":"$t{i}"` makes `$t1`, `$t2` and so on, so a later op names `$t1`, not `$t0`. A handle that is not defined says which ones are.
+
+A template cannot hold another `for_each`, and is at most 8 KiB. The plan is at most 200 ops once expanded, and the usual limits on creates and links apply to the copies.
+
+## What comes back
+
+The plan has one row per copy, each pointing at its value in `/ops/n/values/k`. A problem in the template is reported once, at `/ops/n/template`, however many values hit it.
+
+## When it fails
+
+- `invalid_argument`: `values` empty or not a list, a value that is not a string or number or is longer than 200 characters, no `template`, a template that nests or is too large, an unknown placeholder, or too many ops after expanding.
+- Any refusal of the op the template makes (a bad id, a missing version) applies to each copy.
+
+## Example
+
+```
+{"op":"for_each","values":["north","south"],"template":{"op":"create","kind":"task","fields":{"subject":"Check the {value} fence"}}}
+```
+
+Tag several items:
+
+```
+{"op":"for_each","values":["FT-5","FT-6"],"template":{"op":"tag","id":"{value}","tags":["shed"]}}
+```
+
+## See also
+
+- [create](../plan-op/create.md): a common template
+- [tag](../plan-op/tag.md): another
+- [plan](../mcp-tool/plan.md): previews the expanded ops

@@ -86,7 +86,7 @@
 //!   of the write and the text, clipped. A comment is free text, so any id
 //!   token of a hidden kind in it reads `[hidden]` (RL-53).
 
-use crate::portal_find::{HIDDEN_KINDS, Labels, TITLE_FIELDS, clip, plain_str};
+use crate::portal_find::{HIDDEN_KINDS, Labels, TITLE_FIELDS, blockers_of, clip, plain_str};
 use flynnos_items::ids::display;
 use flynnos_items::model::{ATTACHMENT, Event, ItemState, Meta, View, id_of_ref};
 use flynnos_items::plan::parse_id;
@@ -169,6 +169,17 @@ where
         };
         add_code_link(&mut page, self.code_folder.as_deref());
         ItemAnswer::Found(page)
+    }
+
+    fn item_at(&self, id: &str, at: u32) -> ItemAnswer {
+        let schema = self.reader.schema().clone();
+        let Ok(n) = parse_id(&*schema, id) else {
+            return ItemAnswer::NotFound;
+        };
+        match self.reader.read(|v, _| render_at(&*schema, v, n, at)) {
+            Some(page) => ItemAnswer::Found(page),
+            None => ItemAnswer::NotFound,
+        }
     }
 }
 
@@ -380,7 +391,7 @@ pub fn visible_blob(v: &View, hash: &str) -> Option<VisibleBlob> {
 
 /// The attachments of a shown item, as the page lists them: only those
 /// [`visible_blob`] would serve.
-fn attachments_of(v: &View, n: u64) -> Vec<Value> {
+pub(crate) fn attachments_of(v: &View, n: u64) -> Vec<Value> {
     v.attachments_of(n)
         .into_iter()
         .filter(|r| r.live())
@@ -905,7 +916,7 @@ pub fn render(schema: &dyn Schema, v: &View, n: u64, now: i64) -> Option<Value> 
         .filter_map(|c| peer(schema, v, *c))
         .take(MAX_RELATED)
         .collect();
-    let article = (it.kind == ARTICLE).then(|| article_of(schema, spec, v, it));
+    let article = (it.kind == ARTICLE).then(|| article_of(schema, spec, v, it, None));
     let fields = if article.is_some() {
         Vec::new()
     } else {
@@ -955,6 +966,14 @@ pub fn render(schema: &dyn Schema, v: &View, n: u64, now: i64) -> Option<Value> 
             "link_choices".into(),
             json!(link_choices(&table, &s.prefix)),
         );
+        // what blocks it, by the index row's rule (FT-691)
+        let (named, other) = blockers_of(v, s, n, it);
+        let named: Vec<Value> = named
+            .into_iter()
+            .filter_map(|b| peer(schema, v, b))
+            .collect();
+        o.insert("blocked_by".into(), json!(named));
+        o.insert("other_blockers".into(), json!(other));
     }
     if let Some(a) = article {
         if let Some(o) = out.as_object_mut() {
@@ -1063,8 +1082,16 @@ fn scrub_value(v: &mut Value, prefixes: &[String]) {
 }
 
 /// The reader view of a Codex article: only plain fields, only the ones a
-/// reader needs, all text scrubbed of hidden-kind ids and clipped.
-fn article_of(schema: &dyn Schema, spec: Option<&KindSpec>, v: &View, it: &ItemState) -> Value {
+/// reader needs, all text scrubbed of hidden-kind ids and clipped. With
+/// `as_of` (an old version's time, ms) the files are the ones attached then,
+/// each name at the version it had then (an old version pins its files).
+fn article_of(
+    schema: &dyn Schema,
+    spec: Option<&KindSpec>,
+    v: &View,
+    it: &ItemState,
+    as_of: Option<i64>,
+) -> Value {
     let hidden = hidden_prefixes(schema);
     let plain = |name: &str| -> Option<&Value> {
         showable(spec?, name)?;
@@ -1099,8 +1126,11 @@ fn article_of(schema: &dyn Schema, spec: Option<&KindSpec>, v: &View, it: &ItemS
         }
         Value::Object(o)
     };
-    let claims: Vec<Value> = plain("claims")
-        .and_then(Value::as_array)
+    // every claim with its stable id (FT-1031); a claim from before ids
+    // shows the id the next write gives it
+    let numbered = plain("claims").map(|_| flynnos_codex::claim_ids::shown(it));
+    let claims: Vec<Value> = numbered
+        .as_ref()
         .map(|a| {
             a.iter()
                 .take(MAX_CLAIMS)
@@ -1111,6 +1141,8 @@ fn article_of(schema: &dyn Schema, spec: Option<&KindSpec>, v: &View, it: &ItemS
                         .and_then(Value::as_str)
                         .filter(|m| MARKS.contains(m));
                     Some(json!({
+                        "id": c.get("id").and_then(Value::as_str)
+                            .filter(|i| flynnos_codex::claim_ids::number(i).is_some()),
                         "text": scrub(&clip(t, MAX_SHORT * 3), &hidden),
                         "mark": mark,
                         "applies": applies_of(c.get("applies")),
@@ -1129,7 +1161,12 @@ fn article_of(schema: &dyn Schema, spec: Option<&KindSpec>, v: &View, it: &ItemS
         std::collections::BTreeMap::new();
     for l in v.attachments_of(it.id) {
         let Ref::Blob(h) = &l.to else { continue };
-        if !l.live() {
+        let held = match as_of {
+            None => l.live(),
+            // attached by then, and not yet taken off
+            Some(t) => l.at <= t && l.removed.as_ref().is_none_or(|r| r.at > t),
+        };
+        if !held {
             continue;
         }
         let name = l
@@ -1210,6 +1247,70 @@ fn article_of(schema: &dyn Schema, spec: Option<&KindSpec>, v: &View, it: &ItemS
         .take(MAX_HISTORY)
         .collect();
 
+    // the fields the page shows exactly as they are stored, so the edit view
+    // may send them back (Codex C9, FT-1036): one with a hidden-kind id in it
+    // (shown as [hidden]), one clipped, or one the page may not show is left
+    // out, and the page offers no editor for it
+    let as_is = |name: &str, max: usize| -> bool {
+        match it.fields.get(name) {
+            None => spec.is_some_and(|sp| showable(sp, name).is_some()),
+            Some(Value::String(s)) => {
+                plain(name).is_some() && s.chars().count() <= max && scrub(s, &hidden) == *s
+            }
+            Some(_) => false,
+        }
+    };
+    let claim_as_is = |c: &Value| -> bool {
+        let Some(o) = c.as_object() else { return false };
+        // shown as stored: within the clip, no hidden id, and not blank (the
+        // editor drops a blank source or applies value, which would change it)
+        let short = |v: &Value, max: usize| {
+            v.as_str().is_some_and(|t| {
+                !t.is_empty() && t.chars().count() <= max && scrub(t, &hidden) == t
+            })
+        };
+        // a claim from before ids would be sent back with a guessed id; one
+        // with no text is not shown, one with no mark is shown unmarked
+        o.get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|i| flynnos_codex::claim_ids::number(i).is_some())
+            && o.get("text").is_some_and(Value::is_string)
+            && o.get("mark").is_some()
+            && o.iter().all(|(k, v)| match k.as_str() {
+                "id" => true,
+                "at" => v.is_i64(),
+                "text" => short(v, MAX_SHORT * 3),
+                "mark" => v.as_str().is_some_and(|m| MARKS.contains(&m)),
+                "source" => short(v, MAX_SHORT),
+                "applies" => v.as_object().is_some_and(|a| {
+                    a.iter().all(|(k, x)| {
+                        ["model", "hw_rev", "firmware"].contains(&k.as_str()) && short(x, 80)
+                    })
+                }),
+                _ => false,
+            })
+    };
+    let mut exact: Vec<&str> = Vec::new();
+    // the heading the page shows must come from the title field itself
+    if it.fields.get("title").is_some_and(Value::is_string) && as_is("title", MAX_TITLE) {
+        exact.push("title");
+    }
+    for (name, max) in [("why", MAX_SHORT), ("body", MAX_BODY), ("notes", MAX_NOTES)] {
+        if as_is(name, max) {
+            exact.push(name);
+        }
+    }
+    let claims_as_is = match it.fields.get("claims") {
+        None => spec.is_some_and(|sp| showable(sp, "claims").is_some()),
+        Some(Value::Array(a)) => {
+            plain("claims").is_some() && a.len() <= MAX_CLAIMS && a.iter().all(claim_as_is)
+        }
+        Some(_) => false,
+    };
+    if claims_as_is {
+        exact.push("claims");
+    }
+
     json!({
         "type": text("type", 40).unwrap_or_else(|| "note".into()),
         "area": text("area", 81),
@@ -1226,7 +1327,48 @@ fn article_of(schema: &dyn Schema, spec: Option<&KindSpec>, v: &View, it: &ItemS
         "files": files,
         "current": it.version,
         "versions": versions,
+        // the oldest version a rollback may go back to (never past Flynn's own
+        // words); null: none at all (a words article)
+        "rollback_floor": flynnos_codex::versions::rollback_floor(v, it),
+        // Flynn's I've-read-it state, bound to a version (FT-1031)
+        "review": flynnos_codex::review::of(v, it).to_json(),
+        // what the edit view may write back as it is shown (FT-1036)
+        "exact": exact,
     })
+}
+
+/// The reader view of article `n` as it stood at version `at` (C6,
+/// FT-1033): its text then, its files then, who wrote that version and
+/// when. `None`: not an article the page may show, or no such version.
+pub fn render_at(schema: &dyn Schema, v: &View, n: u64, at: u32) -> Option<Value> {
+    let it = v.items.get(&n)?;
+    if !shown(it) || it.kind != ARTICLE {
+        return None;
+    }
+    let h = it.history.iter().find(|h| h.version == at)?;
+    let fields = flynnos_codex::versions::fields_at(it, at)?;
+    let spec = schema.kind(&it.kind);
+    let mut old = it.clone();
+    old.fields = fields;
+    let mut out = json!({
+        "id": display(n),
+        "at": at,
+        "current": it.version,
+        "t": h.meta.t,
+        "by": h.meta.agent,
+        "prov": prov_of(v, &h.meta),
+        "title": title_of(spec, &old),
+        "article": article_of(schema, spec, v, &old, Some(h.meta.t)),
+    });
+    // the old version's own history rows and floor are not its page's
+    if let Some(a) = out["article"].as_object_mut() {
+        a.remove("versions");
+        a.remove("rollback_floor");
+        a.remove("review");
+        a.insert("current".into(), json!(at));
+    }
+    scrub_value(&mut out, &hidden_prefixes(schema));
+    Some(out)
 }
 
 #[cfg(test)]
@@ -2302,6 +2444,64 @@ mod tests {
         assert_eq!(c[1]["mark"], Value::Null);
         assert_eq!(c[2]["mark"], "disputed");
         assert_eq!(c[2]["text"], "Said by [hidden]");
+        // every claim shows a stable id (FT-1031)
+        let ids: Vec<&str> = c.iter().map(|x| x["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["c1", "c2", "c3"]);
+        // and the article its review state; nobody has read it
+        assert_eq!(out["article"]["review"]["state"], "unchecked");
+    }
+
+    #[test]
+    fn only_fields_shown_as_stored_are_offered_for_editing() {
+        let s = article_schema();
+        let (mut v, id) = article_view();
+        let out = render(&s, &v, id, 0).unwrap();
+        // the body names a hidden record and the claims have no ids yet: the
+        // page shows them changed, so they must never be written back
+        // (this test kind has no why field, so none is offered)
+        assert_eq!(out["article"]["exact"], json!(["title", "notes"]));
+        let it = v.items.get_mut(&id).unwrap();
+        it.fields.insert("body".into(), json!("plain words"));
+        it.fields.insert(
+            "claims".into(),
+            json!([
+                {"id": "c1", "text": "Max input is 500 V", "mark": "tested", "source": "manual p. 4", "applies": {"model": "SYN-1"}, "at": 5},
+                {"id": "c2", "text": "Fan runs", "mark": "source-says"}
+            ]),
+        );
+        let out = render(&s, &v, id, 0).unwrap();
+        assert_eq!(
+            out["article"]["exact"],
+            json!(["title", "body", "notes", "claims"])
+        );
+        // one claim with a hidden id in its source takes the whole list out
+        let it = v.items.get_mut(&id).unwrap();
+        it.fields.insert(
+            "claims".into(),
+            json!([{"id": "c1", "text": "x", "mark": "tested", "source": "ask PE-7"}]),
+        );
+        let out = render(&s, &v, id, 0).unwrap();
+        assert!(
+            !out["article"]["exact"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("claims"))
+        );
+        // claims the page shows differently from how they are stored
+        for bad in [
+            json!({"id": "c1", "mark": "tested"}),
+            json!({"id": "c1", "text": "no mark"}),
+            json!({"id": "c1", "text": "x", "mark": "tested", "at": 1.5}),
+            json!({"id": "c1", "text": "x", "mark": "tested", "source": ""}),
+            json!({"id": "c1", "text": "x", "mark": "tested", "applies": {"model": ""}}),
+            json!({"text": "x", "mark": "tested"}),
+        ] {
+            let it = v.items.get_mut(&id).unwrap();
+            it.fields.insert("claims".into(), json!([bad.clone()]));
+            let out = render(&s, &v, id, 0).unwrap();
+            let exact = out["article"]["exact"].as_array().unwrap();
+            assert!(!exact.contains(&json!("claims")), "{bad}");
+        }
     }
 
     #[test]
@@ -2334,6 +2534,44 @@ mod tests {
         assert_eq!(vs[0]["prov"], "flynn");
         assert_eq!(vs[1]["what"], "created");
         assert_eq!(out["article"]["current"], 3);
+    }
+
+    /// C6 (FT-1033): an old version reads as it stood, with the files
+    /// attached then, each at the version it had then.
+    #[test]
+    fn an_old_version_pins_its_text_and_files() {
+        let s = article_schema();
+        let (mut v, id) = article_view();
+        // version 1 was written after the first manual.pdf, before the second
+        v.items.get_mut(&id).unwrap().history[0].meta.t = 1010;
+        let out = render_at(&s, &v, id, 1).unwrap();
+        assert_eq!(out["at"], 1);
+        assert_eq!(out["current"], 3);
+        assert_eq!(out["t"], 1010);
+        assert_eq!(out["article"]["current"], 1);
+        assert!(out["article"].get("versions").is_none());
+        // the body came in version 2: version 1 had none
+        assert_eq!(out["article"]["body"], Value::Null);
+        let files = out["article"]["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert_eq!(files[0]["blob"], format!("blob:sha256:{}", "aa".repeat(32)));
+        assert_eq!(files[0]["versions"], 1);
+        let text = out.to_string();
+        assert!(!text.contains("synthetic-article-secret-3301"), "{text}");
+        assert!(!text.contains("PE-7"), "{text}");
+        // no such version, and a note, have no old version to show
+        assert!(render_at(&s, &v, id, 9).is_none());
+        assert!(render_at(&s, &v, id, 0).is_none());
+        assert!(render_at(&s, &view(), NOTE, 1).is_none());
+    }
+
+    #[test]
+    fn the_rollback_floor_is_flynns_last_edit() {
+        let s = article_schema();
+        let (v, id) = article_view();
+        let out = render(&s, &v, id, 0).unwrap();
+        // version 3 is his (a person on the Portal)
+        assert_eq!(out["article"]["rollback_floor"], 3);
     }
 
     #[test]
@@ -2634,6 +2872,7 @@ mod tests {
             expires_ms: expires,
             released,
             note: Some("synthetic claim note".into()),
+            ended: None,
         }
     }
 

@@ -1,0 +1,160 @@
+{
+  "id": "km003c",
+  "name": "KM003C hookup guide",
+  "instrument": "ChargerLAB POWER-Z KM003C USB-C power meter",
+  "short": "KM003C",
+  "codex": "CDX-101",
+  "intro": "Three USB-C ports, each with one job. Plug them in this order and SAW can read volts and amps.",
+  "live": null,
+  "sides": {
+    "front": {
+      "image": "km003c.svg",
+      "aspect": 1.3636363636363635,
+      "label": "Front",
+      "alt": "Drawing of the KM003C: plug on top, socket at the bottom, HID port on the left side, four buttons on the right",
+      "caption": "A drawing for this guide (not a photo): the KM003C with its screen facing you."
+    }
+  },
+  "spots": {
+    "plug": {
+      "side": "front",
+      "box": [
+        34.0,
+        7.7,
+        12.0,
+        12.7
+      ],
+      "name": "Top: USB-C plug (power IN)",
+      "what": "A standard USB-C plug. It goes into the power source: the PinePower's port C3.",
+      "source": "CDX-101, the three USB-C ports"
+    },
+    "socket": {
+      "side": "front",
+      "box": [
+        34.0,
+        59.1,
+        12.0,
+        11.4
+      ],
+      "name": "Bottom: USB-C socket (power OUT)",
+      "what": "A standard USB-C socket. A USB-C cable from here goes to the load (in SAW 9: the PD trigger board).",
+      "source": "CDX-101"
+    },
+    "hid": {
+      "side": "front",
+      "box": [
+        21.0,
+        32.3,
+        5.3,
+        14.5
+      ],
+      "name": "Left side: HID port (data)",
+      "what": "Powers the tester and carries the data. A cable from here to the SAW hub is how the brain reads it (the Linux powerz driver binds here).",
+      "source": "CDX-101"
+    },
+    "screen": {
+      "side": "front",
+      "box": [
+        27.7,
+        22.7,
+        24.7,
+        33.6
+      ],
+      "name": "Screen",
+      "what": "Shows VBUS volts and current (signed: the sign is the direction).",
+      "source": "CDX-101"
+    },
+    "buttons": {
+      "side": "front",
+      "box": [
+        54.0,
+        24.1,
+        4.3,
+        30.0
+      ],
+      "name": "Four buttons",
+      "what": "Back, Confirm, Left and Right. A long press on Confirm opens Settings. Read the button names on the case before using one.",
+      "source": "CDX-101, Screen, buttons, storage"
+    }
+  },
+  "common": {},
+  "tests": [
+    {
+      "id": "hookup",
+      "name": "Hook up",
+      "tag": "SAW 8 and 9",
+      "safety": "**12 V is the SAW limit this round.** Never use Application > Charging protocol (trigger or simulation): it asks the source for higher voltage. The KM003C has no reverse-polarity protection.",
+      "steps": [
+        {
+          "side": "front",
+          "spots": [
+            "hid"
+          ],
+          "text": "Plug a USB cable from the HID port (left side) into the SAW hub.",
+          "why": "This powers the tester and gives SAW its data link. The tester does not light up from the plug alone."
+        },
+        {
+          "side": "front",
+          "spots": [
+            "socket"
+          ],
+          "text": "Plug the USB-C cable for the load into the bottom socket. Leave its far end unplugged for now.",
+          "why": "The socket is power OUT. In SAW 9 the load is the PD trigger board."
+        },
+        {
+          "side": "front",
+          "spots": [
+            "plug"
+          ],
+          "text": "Push the top plug into the PinePower's USB-C port C3.",
+          "why": "The plug is power IN. Port C3 offers 5, 9, 12, 15 and 20 V; the load decides which it asks for."
+        },
+        {
+          "side": "front",
+          "spots": [
+            "screen"
+          ],
+          "text": "Look at the screen: VBUS should read about 5 V with nothing on the load cable.",
+          "why": "**Stop** if the tester gets hot or VBUS is not about 5 V. Tell Claude: the brain should now show a powerz sensor."
+        }
+      ]
+    },
+    {
+      "id": "noread",
+      "name": "No reading",
+      "tag": "Keep CC pull-down",
+      "safety": "Only for when VBUS shows nothing at all on a USB-C source. Not tried yet on Flynn's unit.",
+      "steps": [
+        {
+          "side": "front",
+          "spots": [
+            "hid"
+          ],
+          "text": "Unplug the HID cable, so the HID port is not powered.",
+          "why": "The manual's fix only works with the HID port unpowered."
+        },
+        {
+          "side": "front",
+          "spots": [
+            "buttons",
+            "plug"
+          ],
+          "text": "Hold the Right button and plug the top plug into the source.",
+          "why": "A USB-C source keeps 0 V on VBUS until a sink asks for power; this setting makes the tester ask."
+        },
+        {
+          "side": "front",
+          "spots": [
+            "screen"
+          ],
+          "text": "On the screen, choose \"Keep CC pull-down resistor\".",
+          "why": "If it does not work, flip the plug over and try again. Then plug the HID cable back in."
+        }
+      ]
+    }
+  ],
+  "sources": [
+    "Ports, buttons and the Keep CC pull-down fix: ChargerLAB's KM003C user manual and the Codex page CDX-101.",
+    "The picture is a drawing made for this guide, not ChargerLAB's photo."
+  ]
+}

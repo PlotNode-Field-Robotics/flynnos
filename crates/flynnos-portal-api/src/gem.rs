@@ -2,9 +2,11 @@
 //!
 //! * `GET /api/v1/gem`: every help page's kind, name, one-line summary.
 //! * `GET /api/v1/gem/{kind}/{name}`: one page's markdown.
+//! * `GET /api/v1/gem/search?q=...`: the pages with every word of `q`, and the
+//!   line where each was found.
 //!
 //! Same gate as every other `/api/v1` read (a signed-in person), `no-store`,
-//! GET only, no query. The pages are compiled into the daemon, so the data
+//! GET only, no query but the search's `q`. The pages are compiled into the daemon, so the data
 //! comes from a [`GemSource`] the daemon supplies and nothing is read from
 //! disk at request time. The client never supplies a path: `kind` and `name`
 //! are only looked up in the compiled list, and anything that is not in it
@@ -22,6 +24,22 @@ pub trait GemSource: Send + Sync + 'static {
     fn list(&self) -> Value;
     /// One page `{kind, slug, id, summary, body, ...}`, or `None`.
     fn page(&self, kind: &str, slug: &str) -> Option<Value>;
+    /// `{count, pages: [{kind, slug, rank, line?}]}`, the best match first.
+    fn search(&self, q: &str) -> Value;
+}
+
+/// The longest search text, in characters.
+const MAX_QUERY: usize = 100;
+
+/// The text of `q=...`, the only parameter there may be.
+fn search_text(query: Option<&str>) -> Option<String> {
+    let v = query?.strip_prefix("q=")?;
+    let text = crate::upload::percent_decode(v)?;
+    let ok = !v.contains(['&', '=', '+'])
+        && !text.trim().is_empty()
+        && text.chars().count() <= MAX_QUERY
+        && !text.chars().any(char::is_control);
+    ok.then_some(text)
 }
 
 /// A page kind or name: letters, digits, `.`, `_`, `-`, at most 100 long.
@@ -98,4 +116,27 @@ pub(crate) async fn page(State(s): State<ApiState>, req: Request) -> Response {
         "/api/v1/gem",
     )
     .await
+}
+
+/// `GET /api/v1/gem/search?q=...`.
+pub(crate) async fn search(State(s): State<ApiState>, req: Request) -> Response {
+    if req.method() != Method::GET {
+        return crate::routes::gated_unknown(State(s), req).await;
+    }
+    let access = match admit(&s, req.headers()).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let r = match (s.gem.clone(), search_text(req.uri().query())) {
+        (None, _) => reply(
+            StatusCode::NOT_IMPLEMENTED,
+            json!({"error": "not_implemented"}),
+        ),
+        (_, None) => reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "bad_query", "message": "send q, the text to find, at most 100 characters"}),
+        ),
+        (Some(src), Some(q)) => reply(StatusCode::OK, src.search(&q)),
+    };
+    crate::gate::with_cookie(r, &access)
 }

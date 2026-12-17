@@ -19,9 +19,12 @@
 //!   live; the owner already said yes, so no owner is needed;
 //! - `count_prevented {id}`: a rule stopped a mistake; bumps `prevented`;
 //! - `accept_handoff {id}`: the session taking a handoff;
-//! - `close_loop {id, note?}`: an open loop is done.
+//! - `close_loop {id, note?}`: an open loop is done;
+//! - `tick {id, line, done?}` (FT-868): the tick box on one line of a
+//!   note's body is ticked (or, with `done: false`, unticked); only that
+//!   box's mark changes, so it is allowed on Flynn's own note (RC-050).
 
-use crate::kinds::{HANDOFF, INSTRUCTION, OPEN_LOOP, PROCEDURE, RULE};
+use crate::kinds::{HANDOFF, INSTRUCTION, NOTE, OPEN_LOOP, PROCEDURE, RULE};
 use crate::procedure::{self, ManifestFile};
 use crate::rules::content_hash;
 use flynnos_items::ids::display;
@@ -645,6 +648,57 @@ fn close_loop(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
     Ok(update(&o, it, set))
 }
 
+/// `tick {id, line, done?}`: one `update` of the note's body with the box
+/// on `line` (counted from 1) set to `done` (default true). A line that is
+/// no tick box, or a box already so, is refused: nothing to change.
+fn tick(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
+    let path = ctx.path;
+    let o = op.as_object().cloned().unwrap_or_default();
+    let mut errs = only_keys(&o, &["op", "id", "expected_version", "line", "done"], path);
+    let line = match o.get("line").and_then(Value::as_u64) {
+        Some(n) if n >= 1 => Some(n as usize),
+        _ => {
+            errs.push(bad(
+                format!("{path}/line"),
+                "line is the line of the body that holds the box, counted from 1",
+            ));
+            None
+        }
+    };
+    let done = match o.get("done") {
+        None => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            errs.push(bad(format!("{path}/done"), "done is true or false"));
+            true
+        }
+    };
+    if !errs.is_empty() {
+        return Err(errs);
+    }
+    let it = target(ctx, &o, &[NOTE])?;
+    let line = line.unwrap_or(1);
+    let body = text(it, "body").unwrap_or("");
+    let new = crate::tick::tick(body, line, done).map_err(|m| {
+        vec![
+            bad(format!("{path}/line"), m)
+                .fix("get the note's body and count its lines from 1; a box is - [ ] or - [x]"),
+        ]
+    })?;
+    if new == body {
+        return Err(vec![Problem::new(
+            format!("{path}/line"),
+            "illegal_state",
+            format!(
+                "the box on line {line} of {} is {} already",
+                display(it.id),
+                if done { "ticked" } else { "not ticked" }
+            ),
+        )]);
+    }
+    Ok(update(&o, it, json!({"body": new})))
+}
+
 /// The ops the records plugin handles.
 pub fn specs() -> Vec<OpSpec> {
     vec![
@@ -683,6 +737,12 @@ pub fn specs() -> Vec<OpSpec> {
             kinds: &[HANDOFF],
             roles: &[Role::Owner, Role::Agent],
             handler: accept_handoff,
+        },
+        OpSpec {
+            op: "tick",
+            kinds: &[NOTE],
+            roles: &[Role::Owner, Role::Agent],
+            handler: tick,
         },
         OpSpec {
             op: "close_loop",

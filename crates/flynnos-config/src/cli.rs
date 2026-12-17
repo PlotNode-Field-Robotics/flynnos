@@ -27,6 +27,7 @@ flynnos: the one environment file (flynnos.toml)
   flynnos migrate [--flynnosd FILE] [--portal FILE] [--out FILE] [--force]
   flynnos config migrate [--flynnosd FILE] [--out FILE] [--why TEXT] [--undo] [--dry-run]
                          [--unrecorded] [--ledger-data DIR]
+  flynnos gem [NAME [PART]] | gem find WORDS | gem list [SECTION]
   flynnos version | help
 
   --config FILE  --machine NAME  --state-dir DIR
@@ -318,6 +319,10 @@ pub fn main(args: &[String]) -> ExitCode {
 type Res = Result<u8, (u8, String)>;
 
 fn run(args: &[String]) -> Res {
+    // the manual takes its own words (`gem find --port` is not a flag of ours)
+    if args.first().map(String::as_str) == Some("gem") {
+        return Ok(crate::gem_term::run(&args[1..]));
+    }
     let a = Args::parse(args).map_err(|e| (2, e))?;
     let cmd: Vec<&str> = a.pos.iter().map(String::as_str).collect();
     match cmd.as_slice() {
