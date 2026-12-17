@@ -11,12 +11,13 @@ The list of tags used on tickets, most used first. Read it before you add a tag,
 
 ## What comes back
 
-`get {"ids":["@tags"]}` gives `count`, `tags` and `merge`. `tags` is a list of pairs `[tag, n]`: the tag and how many tickets carry it, most used first, ties by name. `merge` is a ready op that folds old tags into one.
+`get {"ids":["@tags"]}` gives `count`, `tags` and `merge`. `tags` is a list of pairs `[tag, n]`: the tag and how many tickets carry it, most used first, ties by name. `merge` is a ready op that folds old tags into one. Only the 50 most used come back; then `shown` and `more` say so. `get {"ids":["@tags/<prefix>"]}` lists every tag that starts with the prefix, with its own `count`.
 
 ## Example
 
 ```
 get {"ids": ["@tags"]}
+get {"ids": ["@tags/batch-"]}
 ```
 
 ## See also

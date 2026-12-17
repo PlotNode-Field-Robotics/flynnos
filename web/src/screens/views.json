@@ -16,15 +16,6 @@
       "group": "main",
       "order": 20,
       "query": "kind=task"
-    },
-    {
-      "key": "codex",
-      "label": "Codex",
-      "icon": "codex",
-      "group": "main",
-      "order": 30,
-      "query": "kind=article",
-      "help": "item-kind/article"
     }
   ]
 }

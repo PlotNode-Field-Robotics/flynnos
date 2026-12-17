@@ -19,6 +19,7 @@ One note opens at `/notes?id=NT-12`. Notes is where your loose thinking lives: s
 - **Write one.** New note opens a box. The first line is the title. A line that starts with `- [ ]` is a tick box. Add tags with commas between, then Save.
 - **Open one.** You see the title, who wrote it, its number, when it changed, how many versions it has and its tags. If an agent wrote it, a dashed line says these are not your words.
 - **Tick a box.** Press a tick box to tick or untick it. Only that box changes.
+- **Make a ticket from a line.** Make ticket beside a tick box opens a box with the line as the ticket's subject; change it if you like, then Create ticket. The ticket remembers the note it came from, and the line shows "→ FT-n" from then on, a link to the ticket. Your note's text is not changed at all. Tickets made from lines that are no longer in the note are listed under it.
 - **Edit.** Edit opens the text and the tags. Save keeps them; Cancel leaves the note as it was. If the note changed somewhere else in the meantime, nothing is saved and the note is shown again as it is now.
 - **Link it.** The About strip lists what the note is about. Link to… finds a ticket, Codex page, asset or device on this device and links it. The × beside a link takes it away.
 - **Add a photo.** Add photo takes a picture or a file. Photos show in the note.

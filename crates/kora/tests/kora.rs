@@ -424,6 +424,17 @@ fn a_drive_drop_becomes_one_incident_a_plan_a_ticket_and_one_alert() {
     assert_eq!(i["cause"]["node"], "media_drive");
     assert_eq!(i["urgency"], "urgent");
     assert_eq!(i["kind"], "events");
+    // FT-1002: the same incident opens over MCP, labelled as outside data
+    let top = kora.mcp_view("", T0).unwrap();
+    assert_eq!(top["open_total"], 1, "{top}");
+    assert_eq!(top["open"][0]["id"], i["id"]);
+    assert!(top["provenance"].as_str().unwrap().contains("outside data"));
+    let one = kora.mcp_view(i["id"].as_str().unwrap(), T0).unwrap();
+    assert_eq!(one["cause"]["node"], "media_drive");
+    assert!(one["provenance"].as_str().unwrap().contains("outside data"));
+    assert!(kora.mcp_view("inc-nope", T0).is_none());
+    assert!(kora.mcp_view("xinc-nope", T0).is_none());
+    assert!(kora.mcp_view("secrets", T0).is_none());
     // what Kora would have done: warn mode, exact actions, evidence
     let wh = kora.would_haves_view(&kora::views::WouldHaveQuery::default());
     let row = wh["would_haves"]

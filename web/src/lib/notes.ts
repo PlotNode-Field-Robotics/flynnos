@@ -66,6 +66,19 @@ export interface Note extends NoteRow {
   attachments: NoteFile[];
   versions: number;
   notes_about: NoteRow[];
+  /** Tickets made from its lines (FT-866); missing from an older server. */
+  sparked?: Sparked[];
+}
+
+/** A ticket made from a note line: a `sparked` link, with the line it quotes. */
+export interface Sparked {
+  id: string;
+  kind: string;
+  title: string | null;
+  status: string | null;
+  /** The note line, as it was when the ticket was made; null when the link quotes none. */
+  quote: string | null;
+  link: string;
 }
 
 export interface NoteList {
@@ -135,6 +148,35 @@ export async function updateNote(id: string, v: string, set: Record<string, unkn
   await postJson<unknown>('/command', env);
 }
 
+/**
+ * Make a ticket from one line of a note (FT-866): one plan creates the task
+ * with `origin_note` and links the note to it with `sparked`, the anchor
+ * quoting the line. The note's own text is not touched. Resolves with the
+ * new ticket's id.
+ */
+export async function makeTicket(noteId: string, subject: string, line: string): Promise<string> {
+  const ops = [
+    { op: 'create', kind: 'task', as: '$t', fields: { subject, origin_note: noteId } },
+    { op: 'link', from: noteId, type: 'sparked', to: '$t', anchor: { quote: line } },
+  ];
+  const p = await plan(ops, 'made a ticket from a note line in the Portal');
+  const env: CommandEnvelope = { v: 1, mode: 'apply', plan_id: p.planId, idempotency_key: newKey(), reason: 'made a ticket from a note line in the Portal' };
+  const r = await postJson<{ created?: unknown }>('/command', env);
+  const made = Array.isArray(r.created) ? r.created.find((x): x is string => typeof x === 'string' && x.startsWith('FT-')) : undefined;
+  if (!made) throw new Error('no ticket id came back');
+  return made;
+}
+
+/** The ticket made from this line, if any: the quote matches the line, or the same box whatever its mark. */
+export function sparkedFor(made: Sparked[] | undefined, line: string): Sparked | undefined {
+  const l = line.trim();
+  return (made ?? []).find((s) => {
+    if (!s.quote) return false;
+    const q = s.quote.trim();
+    return q === l || (isTick(q) && isTick(l) && tickText(q).trim() === tickText(l).trim());
+  });
+}
+
 /** Link the note to an item it is about. */
 export async function linkAbout(id: string, to: string): Promise<void> {
   const p = await plan([{ op: 'link', from: id, type: 'about', to }], 'linked a note in the Portal');
@@ -173,7 +215,7 @@ export function flipTick(body: string, line: number): string {
   return lines.join('\n');
 }
 
-export type Piece = { t: 'md'; text: string } | { t: 'tick'; line: number; done: boolean; text: string };
+export type Piece = { t: 'md'; text: string } | { t: 'tick'; line: number; done: boolean; text: string; raw: string };
 
 /** The body cut into runs of Markdown and single tick-box lines, in order. */
 export function pieces(body: string): Piece[] {
@@ -186,7 +228,7 @@ export function pieces(body: string): Piece[] {
   body.split('\n').forEach((l, i) => {
     if (isTick(l)) {
       flush();
-      out.push({ t: 'tick', line: i, done: ticked(l), text: tickText(l) });
+      out.push({ t: 'tick', line: i, done: ticked(l), text: tickText(l), raw: l });
     } else run.push(l);
   });
   flush();
