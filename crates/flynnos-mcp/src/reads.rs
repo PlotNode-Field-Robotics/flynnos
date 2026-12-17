@@ -1608,7 +1608,10 @@ where
                             }
                             // FT-942: version rows say when in the home zone too
                             if r.starts_with("@codex/versions/")
-                                && let Some(rows) = j["fields"]["versions"].as_array_mut()
+                                && let Some(rows) = j
+                                    .get_mut("fields")
+                                    .and_then(|f| f.get_mut("versions"))
+                                    .and_then(Value::as_array_mut)
                             {
                                 for row in rows {
                                     if let Some(t) = row["at"].as_i64() {
