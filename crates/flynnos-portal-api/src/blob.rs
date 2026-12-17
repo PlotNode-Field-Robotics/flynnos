@@ -265,9 +265,13 @@ pub(crate) async fn blob(State(s): State<ApiState>, req: Request) -> Response {
                 json!({"error": "bad_query", "message": "the only query is w=400 or w=1200"}),
             ),
             Some(w) => {
-                // the slot is held while the worker runs
-                let _permit = permit;
-                match tokio::task::spawn_blocking(move || source.variant(&hex, w)).await {
+                // the slot is held while the worker runs, even when the client goes away
+                match tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    source.variant(&hex, w)
+                })
+                .await
+                {
                     Ok(VariantAnswer::Png(png)) => variant_reply(png),
                     Ok(VariantAnswer::NotFound) => {
                         reply(StatusCode::NOT_FOUND, json!({"error": "not_found"}))

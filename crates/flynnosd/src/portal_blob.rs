@@ -25,7 +25,7 @@ use crate::portal_item::{VisibleBlob, visible_blob};
 use flynnos_blobs::{BlobId, BlobStore};
 use flynnos_items::store::ItemReader;
 use flynnos_portal_api::{BlobAnswer, BlobFile, BlobSource, VariantAnswer, served_type};
-use flynnos_preview::pages::{PageRequest, render_page};
+use flynnos_preview::pages::{PageError, PageRequest, render_page};
 use flynnos_preview::viewer::Viewer;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -76,9 +76,7 @@ where
         let Some(vis) = self.reader.read(|v, _| visible_blob(v, hex)) else {
             return VariantAnswer::NotFound;
         };
-        // only a picture the browser may show inline has variants
-        let (ctype, inline) = served_type(&vis.mime);
-        if !inline || !vis.show || !ctype.starts_with("image/") {
+        if !has_variants(&vis) {
             return VariantAnswer::NotFound;
         }
         let Some(viewer) = self.viewer.as_deref() else {
@@ -110,9 +108,20 @@ where
             flynnos_blobs::Origin::Outside,
         ) {
             Ok(page) => VariantAnswer::Png(page.png),
-            Err(_) => VariantAnswer::Unavailable,
+            // the file itself cannot be drawn: asking again will not help
+            Err(PageError::Refused(_) | PageError::NotPaged(_) | PageError::OutOfRange(_)) => {
+                VariantAnswer::NotFound
+            }
+            Err(PageError::BadRequest(_) | PageError::Unavailable(_)) => VariantAnswer::Unavailable,
         }
     }
+}
+
+/// Only a picture the browser may show inline (PNG, JPEG, GIF, WebP, no
+/// markup name) has size variants.
+fn has_variants(vis: &VisibleBlob) -> bool {
+    let (ctype, inline) = served_type(&vis.mime);
+    inline && vis.show && ctype.starts_with("image/")
 }
 
 /// Open the stored file for a blob the ledger says may be served.
@@ -204,6 +213,43 @@ mod tests {
         let p = BlobStore::path_in(root, &format!("sha256:{hex}").parse::<BlobId>().unwrap());
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         p
+    }
+
+    #[test]
+    fn only_pictures_shown_inline_have_variants() {
+        let v = |mime: &str, show: bool| VisibleBlob {
+            mime: mime.into(),
+            size: 1,
+            filename: "x".into(),
+            show,
+        };
+        for m in ["image/png", "image/jpeg", "image/gif", "image/webp"] {
+            assert!(has_variants(&v(m, true)), "{m}");
+            // a picture also attached under a markup name is never drawn
+            assert!(!has_variants(&v(m, false)), "{m}");
+        }
+        for m in [
+            "application/pdf",
+            "image/svg+xml",
+            "text/plain",
+            "image/heic",
+            "",
+        ] {
+            assert!(!has_variants(&v(m, true)), "{m}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_hash_has_no_variant() {
+        let t = tron();
+        let dir = scratch("noviewer");
+        let src = StoreBlob::new(t.reader(), dir.clone());
+        // no viewer here: an unknown hash is still the same 404, never 503
+        assert!(matches!(
+            src.variant(&"ab".repeat(32), 400),
+            VariantAnswer::NotFound
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
