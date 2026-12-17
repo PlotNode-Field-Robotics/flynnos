@@ -995,6 +995,29 @@ fn registry_is_one_schema_for_the_planner_and_routes_hooks_to_the_owner() {
 }
 
 #[test]
+fn a_far_future_date_gets_a_warning_and_a_near_one_does_not() {
+    let s = mem();
+    let a = actor("a");
+    let p = s
+        .plan(
+            &a,
+            None,
+            &json!([
+                {"op":"create","kind":"task","fields":{"subject":"sort the shed","due":"9999-12-31"}},
+                {"op":"create","kind":"task","fields":{"subject":"tidy the garage","due":"2027-01-15"}}
+            ]),
+        )
+        .unwrap();
+    let far: Vec<_> = p
+        .warnings
+        .iter()
+        .filter(|w| w.code == "far_future_date")
+        .collect();
+    assert_eq!(far.len(), 1, "{:?}", p.warnings);
+    assert!(far[0].path.ends_with("/fields/due"));
+}
+
+#[test]
 fn old_e_and_t_ledgers_replay_as_ft_items_and_old_ids_still_parse() {
     // Write a ledger the way the store did before per-prefix numbering:
     // `created` records at payload version 1, no prefix, stream = bare counter.

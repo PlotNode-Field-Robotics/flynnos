@@ -1054,13 +1054,11 @@ pub fn enum_fix(name: &str, bad: &str, values: &[String]) -> String {
     let low = bad.trim().to_lowercase().replace(['-', ' '], "_");
     let blocked = ["blocked", "blocker", "on_hold", "hold", "stuck"].contains(&low.as_str());
     if name == "status" && blocked {
-        let legal = values.join(", ");
+        // the message already lists the legal values: print them once
         return if values.iter().any(|v| v == "waiting") {
-            format!(
-                "use \"waiting\" with waiting_on set, or add a blocks/blocked_by link; legal values: {legal}"
-            )
+            "use \"waiting\" with waiting_on set, or add a blocks/blocked_by link".to_owned()
         } else {
-            format!("add a blocks/blocked_by link; legal values: {legal}")
+            "add a blocks/blocked_by link".to_owned()
         };
     }
     match near_enum(bad, values) {
@@ -1686,7 +1684,7 @@ mod tests {
         let f = enum_fix("status", "blocked", &task);
         assert!(f.contains("\"waiting\"") && f.contains("waiting_on"), "{f}");
         assert!(
-            f.contains("blocked_by") && f.contains("backlog, todo"),
+            f.contains("blocked_by") && !f.contains("backlog, todo"),
             "{f}"
         );
         assert!(!f.contains("use \"backlog\""));

@@ -40,6 +40,8 @@ const MAX_SPLIT: usize = 10;
 /// Largest for_each template (serialized bytes) and longest substituted value.
 pub const MAX_TEMPLATE_BYTES: usize = 8 * 1024;
 pub const MAX_VALUE_CHARS: usize = 200;
+/// A date in this year or later gets a `far_future_date` warning.
+const FAR_YEAR: u32 = 2100;
 pub const DUPLICATE_THRESHOLD: f64 = 0.6;
 
 /// A target: an existing item or one created earlier in the same batch.
@@ -4371,6 +4373,22 @@ impl<'a> Sim<'a> {
         );
         self.warnings
             .extend(date_order_warnings(fields, &format!("{path}/fields")));
+        // a due date far in the future is probably a typo or a placeholder
+        for key in ["due", "planned", "start"] {
+            if let Some(d) = fields.get(key).and_then(Value::as_str)
+                && let Some(y) = d.get(0..4).and_then(|y| y.parse::<u32>().ok())
+                && y >= FAR_YEAR
+            {
+                self.warnings.push(Warning {
+                    path: format!("{path}/fields/{key}"),
+                    code: "far_future_date",
+                    message: format!("{key} {d} is far in the future; check the year"),
+                    score: None,
+                    rule: None,
+                    gem: None,
+                });
+            }
+        }
         self.warnings.extend(self.schema.view_warnings(
             self.view,
             &ks,
