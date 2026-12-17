@@ -5139,17 +5139,20 @@ impl<'a> Sim<'a> {
                 dangling.push(row);
             }
         }
+        let note = if unlink {
+            "hidden, not erased; its links to other items are removed in this write, each one recorded in history; attachments stay"
+        } else {
+            "hidden, not erased; its links stay stored and are listed as dangling until unlinked; void with unlink:true removes them in the same write"
+        };
+        // the note once per plan, on the first void row that needs it (FT-894)
+        let said = self.preview[..at].iter().any(|r| r["note"] == note);
         let row = &mut self.preview[at];
         row["dangling"] = json!(dangling);
         if unlink {
             row["unlinked"] = json!(unlinked);
-            row["note"] = json!(
-                "hidden, not erased; its links to other items are removed in this write, each one recorded in history; attachments stay"
-            );
-        } else {
-            row["note"] = json!(
-                "hidden, not erased; its links stay stored and are listed as dangling until unlinked; void with unlink:true removes them in the same write"
-            );
+        }
+        if !said {
+            row["note"] = json!(note);
         }
     }
 
