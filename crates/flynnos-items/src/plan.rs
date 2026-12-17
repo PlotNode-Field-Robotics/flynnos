@@ -3369,7 +3369,7 @@ impl<'a> Sim<'a> {
                                 "not_permitted",
                                 "the claim token does not match",
                             )
-                            .fix("pass the token exactly as claim returned it (shown once)"),
+                            .fix("pass the token exactly as claim returned it; lost it? the same claim call (same ids, ttl_s and idempotency_key) returns it again while the lease is live"),
                         );
                         false
                     }
