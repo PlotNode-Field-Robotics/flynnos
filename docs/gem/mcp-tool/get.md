@@ -32,7 +32,7 @@ A lookup list comes as an item with `kind: "registry"` and its data under `field
 
 - `invalid_argument`: no id understood at all (one bad id among good ones is listed under `invalid_ids` instead; spaces and a lower-case prefix are fine), `ids` empty or over 50, an argument the tool does not know, or `show` with a list or an `@` name. The message names the argument.
 - `not_found`: none of the ids exist. The error lists them. When they were voided the message says so, `voided` gives the details and `legal_next` points at `history` for the id. Look one up with [find](../mcp-tool/find.md). If only some are missing, the call works and `not_found` lists those.
-- `not_permitted` with `needs_scope`: `@devices`, `@device/...` and `@health` need the `devices:read` scope on top of read. Only the owner can add it.
+- `not_permitted` with `needs_scope`: `@devices`, `@device/...`, `@health` and `@kora` need the `devices:read` scope on top of read. Only the owner can add it.
 - An answer over `max_bytes` is not a failure. `truncated`, `omitted_ids` and `partial_ids` say what to ask for again alone.
 
 ## Example

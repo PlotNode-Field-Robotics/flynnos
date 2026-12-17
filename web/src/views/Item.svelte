@@ -1035,6 +1035,7 @@
         links={item.links}
         attachOrder={(item.attachments ?? []).map((a) => a.filename)}
         tailSections={[...(linkCount ? [{ id: 'h-links', label: 'Connected' }] : []), { id: 'h-history', label: 'History' }]}
+        onreviewed={() => void reload(item.id)}
         onedit={articleEditable ? () => ((articleNote = null), (editingArticle = item.id)) : undefined}
       >
         {#snippet tail()}
