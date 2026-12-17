@@ -1104,6 +1104,14 @@ where
             cut.insert(0, "model".to_owned());
         }
         o.push("cut", json!(cut));
+        // FT-1048: each cut part that has a read of its own says which call
+        let reads: serde_json::Map<String, Value> = cut
+            .iter()
+            .filter_map(|k| cut_read(k).map(|c| (k.clone(), c)))
+            .collect();
+        if !reads.is_empty() {
+            o.push("cut_read", Value::Object(reads));
+        }
         if count_rules {
             let used = tokens_of(&o.to_text());
             if used > budget {
@@ -1902,6 +1910,29 @@ fn cut_status_body(o: &mut Ordered, over: &dyn Fn(&Ordered) -> bool) -> bool {
         o.push("status_updates", s);
     }
     cut
+}
+
+/// The call that reads a part the budget cut in full (FT-1048), for the
+/// parts that have one.
+fn cut_read(part: &str) -> Option<Value> {
+    let find = |q: Value| json!({"tool": "find", "arguments": {"queries": [q]}});
+    Some(match part {
+        "model" => json!({"tool": "get", "arguments": {"ids": ["@kinds"]}}),
+        "rules" => find(json!({"kinds": ["rule"]})),
+        "next" => find(json!({"filter": {"ready": true}, "order": "-urgency"})),
+        "blocked" => find(json!({"filter": {"blocked": true}})),
+        "working_on.items" => find(json!({"filter": {"status": "doing"}})),
+        "projects" => find(json!({"kinds": ["project"]})),
+        "status_updates.recent" => {
+            find(json!({"kinds": ["status_update"], "order": "-created", "limit": 3}))
+        }
+        "devices.list" => json!({"tool": "get", "arguments": {"ids": ["@devices"]}}),
+        "others" => json!({"tool": "get", "arguments": {"ids": ["@sessions"]}}),
+        "dangling" | "kora.top" | "devices.your_jobs" | "you" | "github.open_prs" => {
+            json!({"tool": "brief", "arguments": {"budget": BUDGET_MAX}})
+        }
+        _ => return None,
+    })
 }
 
 /// Trim rows from the bottom of lists until the text fits `budget` tokens,
