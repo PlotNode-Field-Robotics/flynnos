@@ -4,6 +4,8 @@
 //! `id` at one exact version. The write is one ordinary plugin op,
 //! `review_article {id, expected_version}`, run through the same runner as
 //! Capture with the writer made from the session alone (a Portal person).
+//! It is planned, then the plan applied: TRON's apply without a plan takes
+//! only merge-safe ops, and a plugin op is not one (FT-1104).
 //! TRON's rule CDX-015 lets only Flynn (the owner, or a signed-in Portal
 //! person) set the receipt, so an agent token can never write one, here or
 //! through MCP. If the article changed since the version on his screen, the
@@ -22,7 +24,7 @@ use axum::response::Response;
 use flynnos_auth::portal_session::{Principal, Stamp};
 use http::{Method, StatusCode};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::sync::Arc;
 
 /// The largest body this route reads.
@@ -42,14 +44,55 @@ fn bad(message: impl Into<String>, kind: &str) -> Response {
     )
 }
 
-fn envelope(id: &str, key: String, version: u32) -> Result<CommandEnvelope, EnvelopeError> {
+fn envelope(id: &str, key: &str, version: u32) -> Result<CommandEnvelope, EnvelopeError> {
     let env = json!({
         "v": crate::envelope::VERSION,
-        "mode": "apply",
+        "mode": "plan",
         "ops": [{"op": "review_article", "id": id, "expected_version": format!("v:{version}")}],
         "idempotency_key": key,
     });
     CommandEnvelope::parse(env.to_string().as_bytes())
+}
+
+/// The write itself, through `run` (the command runner as the signed-in
+/// person): plan `review_article`, then apply that plan with the same key.
+/// A plan refused (a conflict, a rule) is the answer as it is. Blocking.
+/// Public so the daemon's tests can run it through the real runner and TRON
+/// (FT-1104: a fake runner hid that an inline apply is refused).
+pub fn mark_read(
+    id: &str,
+    key: &str,
+    version: u32,
+    mut run: impl FnMut(CommandEnvelope) -> CommandReply,
+) -> CommandReply {
+    let bad = |m: String| CommandReply {
+        status: StatusCode::BAD_REQUEST,
+        body: json!({"error": "bad_reviewed", "message": m, "kind": "envelope"}),
+    };
+    let plan = match envelope(id, key, version) {
+        Ok(e) => e,
+        Err(e) => return bad(e.to_string()),
+    };
+    let planned = run(plan);
+    if planned.status != StatusCode::OK {
+        return planned;
+    }
+    let Some(pid) = planned.body.get("plan_id").and_then(Value::as_str) else {
+        return CommandReply {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            body: json!({"error": "internal"}),
+        };
+    };
+    let apply = json!({
+        "v": crate::envelope::VERSION,
+        "mode": "apply",
+        "plan_id": pid,
+        "idempotency_key": key,
+    });
+    match CommandEnvelope::parse(apply.to_string().as_bytes()) {
+        Ok(env) => run(env),
+        Err(e) => bad(e.to_string()),
+    }
 }
 
 /// `POST /api/v1/items/{id}/reviewed`.
@@ -93,21 +136,26 @@ async fn run(s: &ApiState, access: &crate::gate::Access, id: String, body: &[u8]
     if b.version == 0 {
         return bad("version is the article version read, 1 or more", "version");
     }
-    let env = match envelope(&id, b.idempotency_key, b.version) {
-        Ok(e) => e,
-        Err(EnvelopeError::Key) => {
-            return bad(
+    // checked here first for the field's own message
+    if let Err(e) = envelope(&id, &b.idempotency_key, b.version) {
+        return match e {
+            EnvelopeError::Key => bad(
                 "idempotency_key must be 8 to 128 visible characters",
                 "idempotency_key",
-            );
-        }
-        Err(e) => return bad(e.to_string(), "envelope"),
-    };
+            ),
+            e => bad(e.to_string(), "envelope"),
+        };
+    }
     // The writer comes from the session alone (M5, FT-254): the body has no
     // field that could name one.
     let stamp = Stamp::new(Principal::Portal(access.principal.clone()), None);
     let commands: Arc<dyn Commands> = Arc::clone(&s.commands);
-    match tokio::task::spawn_blocking(move || -> CommandReply { commands.run(&stamp, env) }).await {
+    let work = move || -> CommandReply {
+        mark_read(&id, &b.idempotency_key, b.version, |env| {
+            commands.run(&stamp, env)
+        })
+    };
+    match tokio::task::spawn_blocking(work).await {
         Ok(done) => reply(done.status, done.body),
         Err(_) => reply(
             StatusCode::INTERNAL_SERVER_ERROR,

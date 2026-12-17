@@ -2,7 +2,7 @@
 
 use crate::codex_review::MAX_REVIEWED_BYTES;
 use crate::test_support::{Rig, phone, post, rq, send};
-use crate::{CommandEnvelope, CommandReply, Commands, StatusCode, router};
+use crate::{CommandEnvelope, CommandReply, Commands, Mode, StatusCode, router};
 use axum::Router;
 use axum::body::Body;
 use flynnos_auth::portal_session::{Role, Stamp};
@@ -19,10 +19,15 @@ impl Commands for Recorder {
         self.seen
             .lock()
             .unwrap()
-            .push((who.writer_name().to_string(), who.role(), env));
+            .push((who.writer_name().to_string(), who.role(), env.clone()));
+        let body = if env.mode == Mode::Plan {
+            json!({"ok": true, "plan_id": "pl-9"})
+        } else {
+            json!({"ok": true, "applied": 1})
+        };
         CommandReply {
             status: StatusCode::OK,
-            body: json!({"ok": true, "applied": 1}),
+            body,
         }
     }
 }
@@ -52,21 +57,31 @@ fn mark(id: &str, body: &Value, cookie: Option<&str>) -> http::Request<Body> {
 }
 
 #[tokio::test]
-async fn a_read_is_one_review_article_op_stamped_from_the_session_alone() {
+async fn a_read_is_one_review_article_op_planned_then_applied_from_the_session_alone() {
     let r = rigged().await;
     let body = json!({"idempotency_key": "review-0001", "version": 7});
     let resp = send(&r.app, mark("CDX-3", &body, Some(&r.cookie))).await;
     assert_eq!(resp.status, StatusCode::OK, "{}", resp.body);
     let seen = r.rec.seen.lock().unwrap();
-    assert_eq!(seen.len(), 1);
+    // planned, then the plan applied: an apply without a plan takes only
+    // merge-safe ops and refuses review_article (FT-1104)
+    assert_eq!(seen.len(), 2);
     let (writer, role, env) = &seen[0];
     assert_eq!(writer, "flynn");
     assert_eq!(*role, Role::Human);
+    assert_eq!(env.mode, Mode::Plan);
     assert_eq!(env.idempotency_key, "review-0001");
     assert_eq!(
         env.ops,
         vec![json!({"op": "review_article", "id": "CDX-3", "expected_version": "v:7"})]
     );
+    let (writer, role, env) = &seen[1];
+    assert_eq!(writer, "flynn");
+    assert_eq!(*role, Role::Human);
+    assert_eq!(env.mode, Mode::Apply);
+    assert_eq!(env.plan_id.as_deref(), Some("pl-9"));
+    assert_eq!(env.idempotency_key, "review-0001");
+    assert!(env.ops.is_empty());
 }
 
 #[tokio::test]

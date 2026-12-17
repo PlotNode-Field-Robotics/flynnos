@@ -148,3 +148,54 @@ fn every_article_has_a_card_and_the_search_finds_one() {
     let l = landing(&c, Some("nothing-matches-this"));
     assert_eq!(l["search"]["hits"], json!([]));
 }
+
+/// FT-1104: "I've read it" as the route sends it, through the real runner and
+/// TRON. The route's own tests use a fake runner, which hid that an apply
+/// without a plan refuses `review_article`: every press failed live.
+#[test]
+fn i_have_read_it_from_the_portal_is_written_and_a_stale_version_is_a_conflict() {
+    let c = rig();
+    agent_run(
+        &c,
+        json!([{"op": "create", "kind": "article", "fields": {
+            "title": "Synthetic pump notes", "type": "reference", "area": "lab",
+            "body": "A synthetic pump."}}]),
+        "k-cdx-0101",
+    );
+    let read = |key: &str, version: u32| {
+        flynnos_portal_api::mark_article_read("CDX-1", key, version, |env| {
+            c.run_as("flynn", SESSION, env)
+        })
+    };
+
+    // the version on another screen than the article's now: 409, nothing written
+    let r = read("k-read-0100", 2);
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+    assert_eq!(landing(&c, None)["cards"][0]["review"], "unchecked");
+
+    // the version he read: written, and the card is checked
+    let r = read("k-read-0101", 1);
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["ok"], true, "{}", r.body);
+    let reviewed = c.core.tron.reader().read(|v, _| {
+        let id = flynnos_items::ids::make_id("CDX", 1)?;
+        v.items
+            .get(&id)
+            .and_then(|i| i.fields.get("reviewed").cloned())
+    });
+    assert_eq!(reviewed, Some(json!(1)));
+    assert_eq!(landing(&c, None)["cards"][0]["review"], "checked");
+
+    // the old inline apply is what TRON refuses: the route must not send it
+    let env = CommandEnvelope::parse(
+        json!({"v": 1, "mode": "apply", "idempotency_key": "k-read-0102",
+            "ops": [{"op": "review_article", "id": "CDX-1", "expected_version": "v:2"}]})
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(
+        c.run_as("flynn", SESSION, env).status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+}
