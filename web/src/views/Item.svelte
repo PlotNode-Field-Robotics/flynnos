@@ -990,7 +990,7 @@
   </ul>
 {/snippet}
 
-<div class="item" class:dropping={dropping && editable} data-testid="item-detail" {@attach dropZone(addFiles, (on) => (dropping = on))}>
+<div class="item" class:article-page={!!item?.article} class:dropping={dropping && editable} data-testid="item-detail" {@attach dropZone(addFiles, (on) => (dropping = on))}>
   <div class="scroll">
     {#if load.phase === 'loading'}
       <h1 class="mono">{route.id ?? 'Item'}</h1>
@@ -1354,6 +1354,12 @@
   :global(main.content) > .item {
     max-width: 56rem;
     min-height: calc(100dvh - var(--safe-t) - var(--top-h) - var(--sp-3) - var(--sp-5) - var(--safe-b));
+  }
+
+  /* a Codex article has a rail and an infobox beside its text: it gets the
+     reader's own width (Article.svelte caps it) */
+  :global(main.content) > .item.article-page {
+    max-width: none;
   }
 
   @media (min-width: 870px) {
