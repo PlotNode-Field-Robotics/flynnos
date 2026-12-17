@@ -1147,7 +1147,7 @@ fn check_type(name: &str, ty: &FieldType, v: &Value, path: &str) -> Vec<Problem>
                     "invalid_argument",
                     format!("{} must be a date or a date-time with an offset", name),
                 )
-                .fix("\"2026-12-08\" or \"2026-12-08T09:00-05:00[America/New_York]\""),
+                .fix("a date, \"2026-12-08\", or a time with its offset, \"2026-12-08T16:00Z\" (a zone name in [ ] is optional)"),
             ),
         }),
         FieldType::Money => {

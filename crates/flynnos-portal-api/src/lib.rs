@@ -58,6 +58,9 @@ mod changes;
 #[cfg(test)]
 mod changes_tests;
 mod codex;
+mod codex_review;
+#[cfg(test)]
+mod codex_review_tests;
 #[cfg(test)]
 mod codex_tests;
 mod commands;

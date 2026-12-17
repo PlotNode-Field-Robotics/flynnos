@@ -526,6 +526,11 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/owner/finish", any(crate::owner::finish))
         // photo to fact (stage 8): mark an item's photo or PDF for Claude
         .route("/api/v1/items/{id}/read-me", any(crate::read_me::read_me))
+        // "I've read it" on a Codex article (FT-1031)
+        .route(
+            "/api/v1/items/{id}/reviewed",
+            any(crate::codex_review::reviewed),
+        )
         // a new device's setup line (FT-730): no sign-in, see setup.rs
         .route("/api/v1/setup", any(crate::setup::setup))
         .route("/api/v1/setup/{step}", any(crate::setup::setup))
