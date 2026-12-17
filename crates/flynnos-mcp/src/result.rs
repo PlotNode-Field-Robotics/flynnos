@@ -245,11 +245,17 @@ pub fn legal_next_for(tool: &str, ids: &[String], err: &Value) -> Vec<Value> {
                     .and_then(|p| p["message"].as_str())
                     .map(named_in)
                     .unwrap_or_default();
-                let voided = problem
+                // a store refusal has no problems: its text is the error's
+                let text = problem
                     .as_ref()
                     .and_then(|p| p["message"].as_str())
-                    .is_some_and(|m| m.contains(" was voided"));
-                if voided && let Some(id) = said.iter().find(|n| !n.starts_with("rc-")) {
+                    .or_else(|| err["message"].as_str())
+                    .unwrap_or("");
+                let voided_id = text
+                    .contains(" was voided")
+                    .then(|| named_in(text).into_iter().find(|n| !n.starts_with("rc-")))
+                    .flatten();
+                if let Some(id) = voided_id {
                     // FT-1061: it is there, voided; no search, no remake
                     vec![call(
                         "get",

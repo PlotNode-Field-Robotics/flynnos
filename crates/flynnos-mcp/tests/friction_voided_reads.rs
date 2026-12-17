@@ -32,7 +32,7 @@ fn comment_and_claim_say_voided() {
         !sc["error"]["legal_next"].to_string().contains("title"),
         "{sc}"
     );
-    let (sc, err) = a.call("claim", json!({"ids":[x]}));
+    let (sc, err) = a.call("claim", json!({"ids":[x],"idempotency_key":"k-vr-0004"}));
     assert!(err, "{sc}");
     let text = sc["error"].to_string();
     assert!(text.contains("was voided"), "{sc}");
