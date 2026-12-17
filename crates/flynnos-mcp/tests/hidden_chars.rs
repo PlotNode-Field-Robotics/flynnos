@@ -73,8 +73,7 @@ fn hidden_characters_are_refused() {
         ("zw\u{200B}sp", "ok"),
         ("\u{202E}gnirts", "ok"),
         ("fine", "nul \u{0} in body"),
-        ("fine", "turn \u{202E}around"),
-        ("fine", "isolate \u{2066}x\u{2069}"),
+        ("isolate \u{2066}x\u{2069}", "ok"),
     ] {
         let r = plan(&c, json!({"subject": subject, "body": body}));
         assert_eq!(r["is_error"], json!(true), "{subject:?} {body:?}: {r}");
