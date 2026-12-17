@@ -46,19 +46,32 @@ pub const MODEL_HEADROOM: usize = 300;
 pub const RETRACTION_ROWS: usize = 20;
 pub const LIST_ROWS: usize = 20;
 /// How a `reconcile.wake` value compares with [`WAKE_VERSION`]: `ok`,
-/// `outdated` (a well-formed older or newer version) or `invalid` (not a
-/// `wake-<number>` at all, which is a typo and does not downgrade health).
+/// `outdated` (a well-formed older version), `unknown` (a well-formed
+/// version this server never gave, such as a newer number: FT-1079) or
+/// `invalid` (not a `wake-<number>` at all). Only `outdated` lowers health.
 fn wake_state_of(w: &str) -> &'static str {
-    if w == WAKE_VERSION {
-        "ok"
-    } else if w
-        .strip_prefix("wake-")
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-    {
-        "outdated"
-    } else {
-        "invalid"
+    let num = |s: &str| {
+        s.strip_prefix("wake-")
+            .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|n| n.parse::<u64>().ok())
+    };
+    match (num(w), num(WAKE_VERSION)) {
+        _ if w == WAKE_VERSION => "ok",
+        (Some(n), Some(cur)) if n == cur => "ok",
+        (Some(n), Some(cur)) if n < cur => "outdated",
+        (Some(_), _) => "unknown",
+        _ => "invalid",
     }
+}
+
+/// Is this shaped like a retraction id, `r:<seq>:<item id>`?
+fn ack_shaped(id: &str) -> bool {
+    let mut parts = id.splitn(3, ':');
+    parts.next() == Some("r")
+        && parts
+            .next()
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        && parts.next().is_some_and(|i| !i.is_empty())
 }
 
 /// A focus older than this is not shown in `others` (FT-436).
@@ -767,10 +780,19 @@ where
             let rows = self.store.read(|v, _| retract::check(v, &req.check));
             let mut stale = Vec::new();
             let mut current = Vec::new();
-            let mut unknown = ack_unknown.clone();
+            // a malformed ack id is listed under ack_invalid, not unknown
+            let mut unknown: Vec<String> = ack_unknown
+                .iter()
+                .filter(|a| ack_shaped(a))
+                .cloned()
+                .collect();
             let mut invalid = Vec::new();
+            let mut ahead = Vec::new();
             for r in rows {
                 match r.state {
+                    CheckState::Ahead { now_v } => {
+                        ahead.push(format!("{} (now v:{now_v})", r.reference));
+                    }
                     CheckState::Current => current.push(r.reference.clone()),
                     CheckState::Stale { .. } => stale.push(format!(
                         "{}{}",
@@ -787,8 +809,22 @@ where
                 out["invalid"] = json!(invalid);
                 out["invalid_expected"] = json!("check items look like \"FT-12@v:3\"");
             }
-            if wake_state == Some("invalid") {
-                out["wake_expected"] = json!(format!("a wake version like {WAKE_VERSION:?}"));
+            // FT-1079: a version the item never reached is not current
+            if !ahead.is_empty() {
+                out["ahead"] = json!(ahead);
+                out["ahead_note"] =
+                    json!("these items have not reached that version; get them again");
+            }
+            let bad_ack: Vec<&String> = req.ack.iter().filter(|a| !ack_shaped(a)).collect();
+            if !bad_ack.is_empty() {
+                out["ack_invalid"] = json!(bad_ack);
+                out["ack_expected"] = json!(
+                    "ack ids are retraction ids from retractions[].id, like \"r:1254:FT-12\""
+                );
+            }
+            if matches!(wake_state, Some("invalid" | "unknown")) {
+                out["wake_expected"] =
+                    json!(format!("the current wake version is {WAKE_VERSION:?}"));
             }
             out
         });
@@ -1631,12 +1667,15 @@ where
 
         // focus: an id, or a name matched case-insensitively
         let focus = req.focus.as_deref().map(|asked| {
-            let hit = parse_id(&*schema, asked)
+            // FT-1079: " ft-12 " names FT-12, as get reads it
+            let trimmed = asked.trim();
+            let hit = parse_id(&*schema, trimmed)
+                .or_else(|_| parse_id(&*schema, &trimmed.to_uppercase()))
                 .ok()
                 .and_then(|id| v.items.get(&id))
                 .filter(|it| !it.voided)
                 .or_else(|| {
-                    let lower = asked.to_lowercase();
+                    let lower = trimmed.to_lowercase();
                     let named = |it: &&ItemState| {
                         title_of(it)
                             .as_str()
