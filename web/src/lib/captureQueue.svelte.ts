@@ -273,7 +273,8 @@ async function remove(n: number) {
 export async function submit(text: string, as?: 'note'): Promise<Outcome> {
   await openQueue();
   // a note and an idea with the same words are two captures, with two keys
-  const keyText = as ? `${as}\n${text}` : text;
+  // (NUL cannot be typed, so no idea's text looks like a note's)
+  const keyText = as ? `${as}\u0000${text}` : text;
   const key = keyFor(keyText);
   // the queue owns the key from here on
   settle(keyText);
