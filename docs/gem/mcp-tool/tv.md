@@ -42,7 +42,7 @@ Pairing opens the TV app's pairing window over ADB with a one-time code, reads i
 
 For `show`, `home` and `rest`: `screen`, `name`, `record` (the number of the recorded show), and from the TV `drawn_ms` (when it was on the screen) and `total_ms`. For a page: `css_width`, the width it was laid out at. For a PDF: `page` and `pages`, how many it has. `woke` says when Home Assistant had to wake it first.
 
-For `status`: `front` (the app is in front), `resting` (its screensaver runs) and `api` (the TV's Android version). For `list`: `screens` (ready, with id and name) and `waiting`. For `pair`: `paired`, `state` `waiting`, `screen_pin` and what comes next; for a TV already on the list, `again` with its id.
+For `status`: `answers` (it answered), `app_in_front` (the FlynnOS app is in front; false means another app or a dark screen), `resting` (its screensaver runs), `app_api_level` (the TV's Android API level), `last_shown` (what FlynnOS last put there and when) and `say`, one line in plain words. For `list`: `screens` (ready, with id and name) and `waiting`. For `pair`: `paired`, `state` `waiting`, `screen_pin` and what comes next; for a TV already on the list, `again` with its id.
 
 ## When it fails
 
