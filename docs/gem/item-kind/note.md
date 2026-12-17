@@ -43,6 +43,17 @@ Read them with `find {"queries":[{"kinds":["note"]}]}` or `get {"ids":["NT-3"]}`
 - Every `get` of an item, in every view, carries `notes`: the id, title (or the first line of the body) and author of each note about it, with `for` and `archived` when set. A note by `flynn` holds Flynn's own words. Past 20 notes, `notes_more` gives the find that lists them all. A note's own read shows its `author`.
 - A quick note in one call, with no plan: `apply {"ops":[{"op":"capture","as":"note","body":"buy hooks","for":"flynn"}]}`. `subject` stands for `body` when no body is sent; `title`, `tags` and `for` may be added. The default capture is still an idea ticket. Links come after, with a `link` op (plan, then apply).
 
+## Make a ticket from a note line
+
+One plan makes the ticket and links it back; the note's text is not touched, byte for byte:
+
+```
+{"op":"create","kind":"task","as":"$t","fields":{"subject":"fix the gate latch","origin_note":"NT-3"}}
+{"op":"link","from":"NT-3","type":"sparked","to":"$t","anchor":{"quote":"- [ ] fix the gate latch"}}
+```
+
+The `sparked` link's anchor quotes the line, so the Portal can draw a "→ FT-n" marker beside it without writing into the note. An agent does this when Flynn asks, or says in its own note when a line looks like a to-do (a suggestion, never silent).
+
 ## Who may change what
 
 Flynn's own words are never edited (RL-18). On a note Flynn wrote, anyone else's change of `title` or `body` is refused with rule RC-050, and so is a kind change or a void, since either would take his words out from under the guard:

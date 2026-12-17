@@ -208,7 +208,7 @@ pub fn check_shape(
                 "invalid_argument",
                 format!("a {ty} link takes no anchor"),
             )
-            .fix("anchors go on references links"),
+            .fix("anchors go on references and sparked links"),
         );
     }
     if extras.has_meta && !rule.meta {

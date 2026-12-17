@@ -14,7 +14,7 @@ Says how two items relate: "FT-1 blocks FT-2". A link is its own record (`LK-n`)
 - `from`: an item id or a `$handle`. Not closed, unless a `close` in the same plan closes it (so a close as `duplicate` may take its `duplicates` link before or after it).
 - `type`: the kind of link. The types a caller writes are `blocks`, `relates`, `duplicates`, `fixes` (ticket to ticket, but `relates` joins any two items), `supersedes`, `sparked`, `references`, `about`, `in_project`, `scheduled_as`, and the roadmap's `needs` and `tracks`. The parent is set with `move`, a file with `attach`, and `instance_of` is the server's.
 - `to`: an item id or `$handle`, or something outside, like `url:https://example.test/manual`, `gh:` or `blob:`.
-- `note`: optional text, 1 to 500 characters. `anchor`: optional, on `references` only, like `{"page":12}`.
+- `note`: optional text, 1 to 500 characters. `anchor`: optional, on `references` and `sparked` only, like `{"page":12}` or `{"quote":"- [ ] fix the gate latch"}` (the line of a note a ticket was made from).
 
 No version is needed: a link commutes with other writers. "FT-1 is blocked by FT-2" is the same type with the ends swapped: `from` FT-2, `to` FT-1. `fixes` is a plain relation: closing the fix does not close the bug.
 
