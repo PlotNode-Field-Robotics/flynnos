@@ -194,7 +194,7 @@ export function pieces(body: string): Piece[] {
 }
 
 const day = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
-const time = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
+const time = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
 
 /** "today 10:42", "yesterday", or "Dec 14". */
 export function whenWords(ms: number, now = Date.now()): string {

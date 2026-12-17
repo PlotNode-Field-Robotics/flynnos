@@ -393,6 +393,10 @@ fn the_brief_says_which_door_this_is() {
         other.starts_with("local:") && other.contains("upload by path"),
         "{other}"
     );
+    // FT-902: both doors say the same thing about upload by path
+    let shared = flynnos_mcp::brief::PATH_UPLOAD;
+    assert!(other.contains(shared), "{other}");
+    assert!(lacks.iter().any(|l| l.starts_with(shared)), "{d}");
     // the door comes right after the actor
     let text = serde_json::to_string(&remote).unwrap();
     assert!(text.find("\"actor\"") < text.find("\"door\""), "{text}");

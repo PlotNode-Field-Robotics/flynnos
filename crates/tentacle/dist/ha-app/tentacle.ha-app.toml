@@ -49,9 +49,28 @@ directory = "/var/log/journal"
 # Container stdout reaches the journal at error level whatever the line
 # says, so a line that names its own level (INFO, WARNING, ERROR...) takes
 # that level (FT-874). A line with no level word keeps the stream's.
-# Chatty Bluetooth line seen at info level or below only; at warning or
-# above it is always kept.
-extra_quiet_lines = [{ identifier = "*", message = "*No matching connection for device*" }]
+# Chatty lines counted into one summary event per window (FT-874), with
+# the count; every other line, and any line that mentions a failure,
+# passes through as it is.
+# - bluetoothd logs a battery monitor's retry as an error twice a minute;
+#   the summary is a warning, so a burst still shows.
+# - the battery monitor says "connected" for every sample, and logs each
+#   sample's cell volts, pack reading and timing at info (about 290 an
+#   hour); a failed read (ERROR or WARNING) is never counted.
+# - Mosquitto logs every local client's connect and clean close.
+rollup_window_s = 300
+rollup_lines = [
+  { name = "bluetooth no matching connection", identifier = "bluetoothd", message = "No matching connection for device*", upto = "error", level = "warning" },
+  { name = "battery monitor connected", identifier = "*batmon*", message = "*INFO [sampling] connected bms *" },
+  { name = "battery monitor cell volts", identifier = "*batmon*", message = "*INFO [sampling] *volt=[*" },
+  { name = "battery monitor sample", identifier = "*batmon*", message = "*INFO [sampling] *BmsSampl(*" },
+  { name = "battery monitor timing", identifier = "*batmon*", message = "*INFO [sampling] *times: connect=*" },
+  { name = "mqtt new connection", identifier = "*mosquitto*", message = "*: New connection from * on port *" },
+  { name = "mqtt client closed", identifier = "*mosquitto*", message = "*: Client * disconnected: connection closed by client." },
+]
+# Python tracebacks printed one line at a time: the body lines are
+# counted; the error line before them and the exception after are kept.
+rollup_tracebacks = true
 
 [collectors.metrics]
 # /proc and /sys in the container show the host's memory, load, PSI and
