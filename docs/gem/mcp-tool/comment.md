@@ -2,7 +2,7 @@
 id: comment
 kind: mcp-tool
 summary: Add comments (append-only, one or many)
-spec_hash: 9942cf38ddc338d6
+spec_hash: c0a56f1aef76ce01
 ---
 
 # comment
@@ -37,8 +37,8 @@ Nothing is written.
 ## Example
 
 ```
-comment {"id": "FT-12", "body": "Blocked on the schema; see FT-1.", "idempotency_key": "k-aa11bb22"}
-comment {"comments": [{"id": "FT-12", "body": "Blocked on the schema."}, {"id": "FT-13", "body": "Done in PR 7."}], "idempotency_key": "k-aa11bb23"}
+comment {"id": "FT-12", "body": "Blocked on the schema; see FT-1.", "idempotency_key":"k-<new key>"}
+comment {"comments": [{"id": "FT-12", "body": "Blocked on the schema."}, {"id": "FT-13", "body": "Done in PR 7."}], "idempotency_key":"k-<new key>"}
 ```
 
 ## See also

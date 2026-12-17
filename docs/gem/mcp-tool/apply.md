@@ -2,8 +2,7 @@
 id: apply
 kind: mcp-tool
 summary: Apply a plan (all or nothing)
-spec_hash: 2bfdeac083f10f7a
-text_unchanged: the page already lists readings, status_update creates and comments beside an update
+spec_hash: 6b1404ed9f92dc9b
 ---
 
 # apply
@@ -53,8 +52,8 @@ Nothing is written. `error.code`, `error.message`, `error.problems` and `error.l
 ## Example
 
 ```
-apply {"plan_id": "pl-7", "idempotency_key": "k-pl7-a1b2c3d4"}
-apply {"ops": [{"op": "capture", "subject": "Shed light"}], "idempotency_key": "k-cap-7a1e0001"}
+apply {"plan_id": "pl-7", "idempotency_key":"k-<new key>"}
+apply {"ops": [{"op": "capture", "subject": "Shed light"}], "idempotency_key":"k-<new key>"}
 ```
 
 ## See also

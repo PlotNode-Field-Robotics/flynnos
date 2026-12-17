@@ -2,7 +2,7 @@
 id: release
 kind: mcp-tool
 summary: Release claims (one or many, all or nothing)
-spec_hash: ce236dbdafc55bbb
+spec_hash: 3a5c98b0b37100c2
 ---
 
 # release
@@ -39,8 +39,8 @@ Nothing is written.
 ## Example
 
 ```
-release {"claim": "cl-3", "token": "...", "reason": "done", "idempotency_key": "k-9d8c7b6a"}
-release {"claims": [{"claim": "cl-3", "token": "..."}, {"claim": "cl-4", "token": "..."}], "idempotency_key": "k-9d8c7b6c"}
+release {"claim": "cl-3", "token": "...", "reason": "done", "idempotency_key":"k-<new key>"}
+release {"claims": [{"claim": "cl-3", "token": "..."}, {"claim": "cl-4", "token": "..."}], "idempotency_key":"k-<new key>"}
 ```
 
 ## See also

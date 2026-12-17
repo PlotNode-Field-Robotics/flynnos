@@ -2,7 +2,7 @@
 id: upload
 kind: mcp-tool
 summary: Upload files (store attachments)
-spec_hash: d30190406f3d31db
+spec_hash: b91807d07fe3a7bb
 ---
 
 # upload
@@ -45,9 +45,9 @@ Nothing is recorded.
 ## Example
 
 ```
-upload {"files": [{"text": "# Design\n\nThe plan.", "filename": "design.md"}], "idempotency_key": "k-up00001"}
-upload {"files": [{"path": "/home/claude/files/DV-7/design-2026-12-15-175213.md", "filename": "design.md"}], "idempotency_key": "k-up00002"}
-upload {"files": [{"base64": "iVBORw0KGgo=", "filename": "panel.png"}], "idempotency_key": "k-up00003"}
+upload {"files": [{"text": "# Design\n\nThe plan.", "filename": "design.md"}], "idempotency_key":"k-<new key>"}
+upload {"files": [{"path": "/home/claude/files/DV-7/design-2026-12-15-175213.md", "filename": "design.md"}], "idempotency_key":"k-<new key>"}
+upload {"files": [{"base64": "iVBORw0KGgo=", "filename": "panel.png"}], "idempotency_key":"k-<new key>"}
 ```
 
 Then attach: `plan {"ops": [{"op": "attach", "id": "FT-12", "blob": "blob:sha256:<hex>"}]}` and `apply`. The attachment takes the name the file was uploaded under; send `filename` to name it otherwise.

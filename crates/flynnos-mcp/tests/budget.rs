@@ -275,3 +275,34 @@ fn no_schema_uses_refs_or_combinators() {
     }
     assert!(bad.is_empty(), "{bad:?}");
 }
+
+/// FT-973: an example pasted as it is must not replay or name a thing that
+/// is not there: no literal idempotency key (a second paste would replay
+/// the first), no made-up device, no field the model does not have.
+#[test]
+fn description_examples_paste_safely() {
+    for t in tools::catalog() {
+        let d = &t.description;
+        let mut rest = d.as_str();
+        while let Some(at) = rest.find("\"idempotency_key\":\"k-") {
+            let after = &rest[at + "\"idempotency_key\":\"k-".len()..];
+            assert!(
+                after.starts_with('<'),
+                "{}: a literal idempotency key in an example: {}",
+                t.name,
+                &after[..after.len().min(20)]
+            );
+            rest = after;
+        }
+        assert!(
+            !d.contains("\"device\":\"bench\""),
+            "{}: device bench",
+            t.name
+        );
+        assert!(
+            !d.contains("\"fields\":[\"title\""),
+            "{}: tickets have subject, not title",
+            t.name
+        );
+    }
+}

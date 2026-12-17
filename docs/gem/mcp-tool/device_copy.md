@@ -2,7 +2,7 @@
 id: device_copy
 kind: mcp-tool
 summary: Copy files between a device and ARCADE
-spec_hash: f37eeab5f5c62e68
+spec_hash: 3ef39497638ae0d6
 ---
 
 # device_copy
@@ -48,9 +48,9 @@ When a file in a folder could not be read, the whole copy fails, so a backup nev
 ## Example
 
 ```
-device_copy {"device": "bench", "to": "arcade", "path": "/home/claude/project", "why": "backup before the wipe"}
+device_copy {"device": "<device>", "to": "arcade", "path": "/home/claude/project", "why": "backup before the wipe"}
 device_copy {"device": "laptop", "to": "arcade", "path": "/Users/me/design.md", "attach": "FT-12", "why": "design doc for the ticket"}
-device_copy {"device": "bench", "to": "device", "path": "/etc/motd", "arcade_path": "/home/claude/files/DV-3/motd", "why": "put it back"}
+device_copy {"device": "<device>", "to": "device", "path": "/etc/motd", "arcade_path": "/home/claude/files/DV-3/motd", "why": "put it back"}
 ```
 
 ## See also

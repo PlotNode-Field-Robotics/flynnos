@@ -38,7 +38,7 @@ Each comment gets an id like `cm-7` and the call a receipt. Read the comments wi
 ## Example
 
 ```
-{"ops":[{"op":"comment","id":"FT-12","body":"Blocked on the schema; see FT-1."}],"idempotency_key":"k-aa11bb22"}
+{"ops":[{"op":"comment","id":"FT-12","body":"Blocked on the schema; see FT-1."}],"idempotency_key":"k-<new key>"}
 ```
 
 ## See also
