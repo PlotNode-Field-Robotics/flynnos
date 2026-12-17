@@ -117,7 +117,9 @@
 
   /** The infobox's heading: the title up to a colon ("OWON XDM1241 bench multimeter"). */
   const boxTitle = $derived(title.split(/:\s/)[0] ?? title);
-  const shownLinks = $derived(links.filter((l) => l.id).slice(0, 8));
+  // the infobox names a few; the Connected section below lists them all
+  const linked = $derived(links.filter((l) => l.id));
+  const shownLinks = $derived(linked.slice(0, 5));
 
   // where the facts come from: a count per mark, in the order of the brief
   const ORDER: ClaimMark[] = ['source-says', 'flynn-saw', 'tested', 'disputed'];
@@ -295,6 +297,11 @@
                   <td><a href={`/i/${l.id}`}>{l.id}</a>{#if l.title}&nbsp;<span class="dim">{l.title}</span>{/if}</td>
                 </tr>
               {/each}
+              {#if linked.length > shownLinks.length}
+                <tr>
+                  <td colspan="2" class="more-links"><button type="button" class="linkish" data-testid="more-links" onclick={() => go('h-links')}>{linked.length - shownLinks.length} more in Connected</button></td>
+                </tr>
+              {/if}
             {/if}
           </tbody>
         </table>
@@ -570,6 +577,8 @@
     margin: var(--sp-4) 0 var(--sp-4);
     border-bottom: 1px solid var(--line);
     overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
   }
 
   .tabs button {
@@ -719,6 +728,11 @@
     font-weight: 600;
     letter-spacing: 0.06em;
     text-transform: uppercase;
+  }
+
+  .more-links {
+    color: var(--text-dim);
+    font-size: var(--fs-xs);
   }
 
   .dim {
