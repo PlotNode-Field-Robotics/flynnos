@@ -3058,6 +3058,9 @@ struct Sim<'a> {
     cur: BTreeMap<u64, ItemState>,
     new: Vec<NewItem>,
     handles: BTreeMap<String, usize>,
+    /// handles whose create was refused: a later op naming one adds no
+    /// "not defined" problem of its own (FT-1013)
+    failed_handles: BTreeSet<String>,
     reads: BTreeMap<u64, u32>,
     /// the version of each existing item after the earlier ops of this plan
     /// (read version plus one per write); a later op may omit its version
@@ -3242,6 +3245,8 @@ impl<'a> Sim<'a> {
             }
             Ref::Handle(h) => match self.handles.get(h) {
                 Some(i) => Some(Tgt::New(*i)),
+                // its create was refused, and says why: no echo here
+                None if self.failed_handles.contains(h) && !self.r.problems.is_empty() => None,
                 None => {
                     let msg = if before == usize::MAX {
                         format!("handle {h} is not defined in this batch")
@@ -4009,6 +4014,10 @@ impl<'a> Sim<'a> {
         resolution: &Option<String>,
     ) {
         self.add_count("create");
+        // failed until the handle is defined below
+        if let Some(h) = handle {
+            self.failed_handles.insert(h.clone());
+        }
         let Some(ks) = self.schema.kind(kind).cloned() else {
             return;
         };
@@ -4177,6 +4186,7 @@ impl<'a> Sim<'a> {
         });
         if let Some(h) = handle {
             self.handles.insert(h.clone(), idx);
+            self.failed_handles.remove(h);
         }
         for (li, (ty, t)) in ltgt.iter().enumerate() {
             self.lchanges.push(Change::Add {
@@ -4328,6 +4338,9 @@ impl<'a> Sim<'a> {
     /// An op on an item this batch creates, named by its handle.
     fn on_new(&mut self, i: usize, path: &str, handle: &str, act: &NewAct) {
         let Some(&idx) = self.handles.get(handle) else {
+            if self.failed_handles.contains(handle) && !self.r.problems.is_empty() {
+                return;
+            }
             self.err(
                 format!("{path}/id"),
                 "invalid_argument",
@@ -6846,6 +6859,7 @@ fn plan_inner(
         cur: overlay.items,
         new: overlay.new,
         handles,
+        failed_handles: BTreeSet::new(),
         reads: BTreeMap::new(),
         inplan: BTreeMap::new(),
         inplan_read: BTreeMap::new(),

@@ -806,6 +806,17 @@ impl Finding {
         step: usize,
         b: &Batch<'_>,
     ) -> Finding {
+        // a field rule on an item this batch creates points at its create
+        // when the last step to touch it is a link: FT-1013
+        let made_at = b
+            .recs
+            .iter()
+            .position(|r| matches!(r, WriteRec::Create { id, .. } if *id == item));
+        let by_link = matches!(b.recs.get(step), Some(WriteRec::Link { .. }));
+        let step = match (by_link, made_at, &witness) {
+            (true, Some(k), Some(w)) if !w.at.is_empty() => k,
+            _ => step,
+        };
         let st = b.steps.get(step);
         let base = st.map(|s| s.at.clone()).unwrap_or_default();
         let at = match (&witness, st.and_then(|s| s.fields)) {
