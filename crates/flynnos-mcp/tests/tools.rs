@@ -544,12 +544,21 @@ fn leases_expire_and_stale_generations_are_refused() {
     assert_eq!(c2["data"]["generations"]["FT-1"], 2);
     let (sc, _, _) = t.call("plan", json!({"ops": [{"op":"update","id":"FT-1","expected_version":"v:2","set":{"priority":3}}], "claim": {"id": "cl-1", "token": token}}), &a);
     assert_eq!(sc["error"]["problems"][0]["code"], "stale_generation");
+    // FT-1074: the holder block as locked gives it, and no plain claim again
+    let p0 = &sc["error"]["problems"][0];
+    assert_eq!(p0["claim"], "cl-2", "{sc}");
+    assert!(p0["session"].is_string(), "{sc}");
+    assert!(p0["seconds_left"].is_number(), "{sc}");
+    assert_eq!(sc["error"]["legal_next"][0]["tool"], "get", "{sc}");
     let (sc, _, _) = t.call(
         "claim",
         json!({"renew": {"id": "cl-1", "token": token}, "idempotency_key": "key-claim-a2"}),
         &a,
     );
     assert_eq!(sc["mws"]["code"], "stale_generation");
+    // the renew's next step names the item, not a placeholder
+    assert!(!sc.to_string().contains("<item id>"), "{sc}");
+    assert!(sc.to_string().contains("\"ids\":[\"FT-1\"]"), "{sc}");
     // a wrong token is not permitted; release with the right one frees the item
     let (sc, _, _) = t.call(
         "release",

@@ -660,6 +660,10 @@ pub fn start(
             .with_notes(Arc::new(crate::portal_notes::StoreNotes::new(
                 rt.tron.reader(),
             )))
+            // the Codex landing: one card per article (FT-1030)
+            .with_codex(Arc::new(crate::portal_codex::StoreCodex::new(
+                rt.tron.reader(),
+            )))
             // the ticket categories with their open counts (FT-685)
             .with_categories(Arc::new(crate::portal_categories::StoreCategories::new(
                 rt.tron.reader(),
@@ -828,6 +832,10 @@ mod marks_tests;
 /// Notes through the real runner and TRON (FT-862).
 #[cfg(test)]
 mod notes_tests;
+
+/// The Codex landing through the real runner and TRON (FT-1030).
+#[cfg(test)]
+mod codex_tests;
 
 /// The Devices answer over a fake device (FT-745).
 #[cfg(test)]

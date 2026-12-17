@@ -2,7 +2,7 @@
 id: history
 kind: mcp-tool
 summary: Change history of one item, or the change feed
-spec_hash: 6f0b686ac10c1fc6
+spec_hash: c13decb90a1a057e
 ---
 
 # history
@@ -19,6 +19,7 @@ All arguments are optional. Use one of the three ways.
 - `ids`: 1 to 50 items in one answer with one shared byte budget. Newest first for each. Do not send it with `id` or `since`.
 - `since`: a marker such as `"m:120"` from `brief` or from the `marker` or `next_since` of an earlier answer. Every change after it comes oldest first, so you can follow the feed. With `id` it limits that item to changes after the marker. With none of the three you get the whole feed from the start. Instead of a marker you can send a date or a time in the home zone, such as `"2026-12-16"` (from the start of that day) or `"2026-12-16T09:00"` (an offset such as `-07:00` is allowed, as `t_local` shows it): it reads as the marker just before the first write at or after that time.
 - `digest`: `true` sums up the feed instead of listing every entry: one row per changed item, with `since` or alone (not with `id`, `ids` or `before`). Good for "what changed since the last status update".
+- `full`: `true` gives every text whole. Without it, an edit to a long text (300 characters or more on either side) comes as a diff: the field leaves `from` and `to` and shows under `text` with `from_chars`, `to_chars`, the `added` and `removed` lines (`cut: true` past 20 lines or 1,500 characters; `order_or_spacing: true` when only the order or spacing changed), and the row's `full` names the call that gives it whole.
 - `before`: with `id` or `ids` (not with `since`), only entries older than this marker. Send the `next_before` of a cut answer to read further back.
 - `limit`: 1 to 100, default 20. With `ids` it applies per item.
 - `max_bytes`: 500 to 200000, default 24000.

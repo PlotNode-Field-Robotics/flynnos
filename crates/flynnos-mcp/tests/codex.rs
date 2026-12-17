@@ -202,6 +202,30 @@ fn the_same_name_again_is_a_new_version_and_prune_keeps_the_last_five_of_a_large
     // nothing left to prune
     let (sc, err, _) = t.call("plan", json!({"ops":[{"op":"prune_files","id":"CDX-1"}]}));
     assert!(err, "{sc}");
+    // FT-1064: said as nothing to do, not as a missing item to search for
+    let text = sc.to_string();
+    assert!(text.contains("nothing to prune"), "{sc}");
+    assert!(!text.contains("title"), "{sc}");
+    // the claim's keys sent flat get one pointer to the claim shape
+    let (sc, err, _) = t.call(
+        "plan",
+        json!({"ops":[{"op":"add_claim","id":"CDX-1","text":"Holds 5 quarts",
+            "mark":"source-says","source":"manual"}]}),
+    );
+    assert!(err, "{sc}");
+    let probs = sc["error"]["problems"].as_array().unwrap();
+    assert_eq!(probs.len(), 1, "{sc}");
+    assert_eq!(probs[0]["path"], "/ops/0/claim", "{sc}");
+    let fix = probs[0]["fix"].as_str().unwrap();
+    assert!(fix.contains("\"claim\":{"), "{sc}");
+    assert!(fix.contains("Holds 5 quarts"), "{sc}");
+    // a flat field on update points inside set
+    let (sc, err, _) = t.call(
+        "plan",
+        json!({"ops":[{"op":"update","id":"CDX-1","expected_version":"v:1","status":"doing"}]}),
+    );
+    assert!(err, "{sc}");
+    assert!(sc.to_string().contains("put it inside set"), "{sc}");
 }
 
 #[test]
@@ -248,4 +272,114 @@ fn a_failing_attach_leaves_no_article_and_extracts_follow_their_file() {
     );
     let s = get(&t, "@codex/search/bootloader", "full");
     assert_eq!(s["fields"]["count"], 1, "{s}");
+}
+
+/// FT-1072: the work view, the read apply offers after writing a page,
+/// carries the article's claims (counted by mark) and why.
+#[test]
+fn the_work_view_of_an_article_shows_its_claims_and_why() {
+    let t = boot("work");
+    let claims: Vec<Value> = (0..12)
+        .map(|i| json!({"text":format!("fact {i}"),"mark":if i % 3 == 0 {"tested"} else {"source-says"},"source":format!("p. {i}")}))
+        .collect();
+    t.apply(
+        json!([{"op":"create","kind":"article","fields":{"title":"Pump notes","why":"how the pump restarts",
+            "claims":claims}}]),
+        "key-apply-001072",
+    );
+    let it = get(&t, "CDX-1", "work");
+    assert_eq!(it["fields"]["why"], "how the pump restarts", "{it}");
+    assert_eq!(
+        it["fields"]["claims"].as_array().map(Vec::len),
+        Some(10),
+        "{it}"
+    );
+    assert_eq!(it["fields"]["claims"][0]["text"], "fact 0", "{it}");
+    assert_eq!(it["claims_count"]["total"], 12, "{it}");
+    assert_eq!(it["claims_count"]["by_mark"]["tested"], 4, "{it}");
+    assert_eq!(
+        it["claims_more"]["arguments"]["fields"],
+        json!(["claims"]),
+        "{it}"
+    );
+}
+
+/// FT-1050: a page with files lists each file once in the work view, and
+/// a byte budget cuts the file rows before the body.
+#[test]
+fn files_are_listed_once_and_cut_before_the_body() {
+    let t = boot("files1050");
+    let mut ops = vec![json!({"op":"create","kind":"article","as":"$a","fields":{
+        "title":"Photos","body":"word ".repeat(300)}})];
+    for i in 0..6u8 {
+        let b64 = b64(&[i + 1; 64]);
+        let up = t.ok(
+            "upload",
+            json!({"files":[{"base64":b64,"filename":format!("photo-{i}.jpg")}],
+                "idempotency_key":format!("key-up-1050-{i}")}),
+        );
+        let blob = up["data"]["blobs"][0]["blob"].clone();
+        ops.push(json!({"op":"attach","id":"$a","blob":blob,"filename":format!("photo-{i}.jpg")}));
+    }
+    t.apply(json!(ops), "key-apply-001050");
+    let it = get(&t, "CDX-1", "work");
+    assert_eq!(it["attachments"].as_array().map(Vec::len), Some(6), "{it}");
+    assert!(it["computed"].get("files").is_none(), "{it}");
+    // full keeps the version list
+    let full = get(&t, "CDX-1", "full");
+    assert_eq!(
+        full["computed"]["files"].as_array().map(Vec::len),
+        Some(6),
+        "{full}"
+    );
+    // a budget: file rows go first, the body stays
+    let r = t.ok(
+        "get",
+        json!({"ids":["CDX-1"],"view":"work","max_bytes":2500}),
+    );
+    let it = &r["items"][0];
+    assert!(
+        r.to_string().len() <= 2_900,
+        "{} bytes: {r}",
+        r.to_string().len()
+    );
+    assert_eq!(it["cut"]["attachments"]["total"], 6, "{r}");
+    // the body is cut only once no file row is left
+    if it["cut"].get("body").is_some() {
+        assert_eq!(it["cut"]["attachments"]["shown"], 0, "{r}");
+    }
+    // with more room the whole body comes, the file rows cut
+    let r = t.ok(
+        "get",
+        json!({"ids":["CDX-1"],"view":"work","max_bytes":4000}),
+    );
+    let it = &r["items"][0];
+    assert_eq!(it["fields"]["body"].as_str().unwrap().len(), 1500, "{r}");
+    assert!(
+        it["cut"]["attachments"]["shown"].as_u64().unwrap() < 6,
+        "{r}"
+    );
+}
+
+/// FT-898: under a byte budget @codex cuts its lists (waiting files) and
+/// keeps the usage examples whole, so they can still be sent.
+#[test]
+fn a_small_codex_landing_keeps_its_examples_whole() {
+    let t = boot("land898");
+    for i in 0..25u8 {
+        t.ok(
+            "upload",
+            json!({"files":[{"base64":b64(&[i + 1; 40]),"filename":format!("loose-{i}.bin")}],
+                "idempotency_key":format!("key-up-898-{i:03}")}),
+        );
+    }
+    let whole = get(&t, "@codex", "summary");
+    let r = t.ok("get", json!({"ids":["@codex"],"max_bytes":3000}));
+    let f = &r["items"][0]["fields"];
+    for k in ["search", "write", "update"] {
+        assert_eq!(f[k], whole["fields"][k], "{k} cut: {r}");
+    }
+    let shown = f["needs"]["waiting_files"].as_array().map_or(0, Vec::len);
+    assert!(shown < 20, "{r}");
+    assert_eq!(f["needs"]["waiting_count"], 25, "{r}");
 }
