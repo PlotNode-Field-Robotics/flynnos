@@ -153,18 +153,25 @@ pub fn diff(it: &ItemState, a: u32, b: u32) -> Option<Value> {
     Some(json!({"id": flynnos_items::ids::display(it.id), "from": a, "to": b, "changes": changes}))
 }
 
+/// Fields a rollback never touches.
+pub const KEEP_ON_ROLLBACK: &[&str] = &["reviewed"];
+
 /// The `update` that makes the article read as it did at version `to`.
 pub fn rollback_update(it: &ItemState, to: u32, expected: &str) -> Option<Value> {
     let old = fields_at(it, to)?;
     let mut set = FieldMap::new();
     let mut unset = Vec::new();
+    // Flynn's review receipt is not part of what the page says: a rollback
+    // leaves it alone (only he writes it, CDX-015), and the rollback, a new
+    // version, is judged like any other change
+    let kept = |k: &str| KEEP_ON_ROLLBACK.contains(&k);
     for (k, v) in &old {
-        if it.fields.get(k) != Some(v) {
+        if !kept(k) && it.fields.get(k) != Some(v) {
             set.insert(k.clone(), v.clone());
         }
     }
     for k in it.fields.keys() {
-        if !old.contains_key(k) {
+        if !kept(k) && !old.contains_key(k) {
             unset.push(k.clone());
         }
     }

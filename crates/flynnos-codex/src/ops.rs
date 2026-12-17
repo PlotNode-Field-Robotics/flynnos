@@ -5,6 +5,8 @@
 //!   erased.
 //! - `prune_files {id}`: a `for_each` of `detach` for the versions of large
 //!   files past the last five.
+//! - `review_article {id, expected_version}`: an `update` that sets
+//!   `reviewed` to the version Flynn read (only Flynn; FT-1031).
 //! - `add_claim {id, claim, expected_version?}`: an `update` that sets
 //!   `claims` to the claims there now plus the new one (FT-939), so adding one
 //!   needs no read-modify-write.
@@ -18,7 +20,7 @@ use crate::kinds::ARTICLE;
 use crate::util::parse_id;
 use crate::versions;
 use flynnos_items::schema::Problem;
-use flynnos_tron::{OpCtx, OpSpec, Role};
+use flynnos_tron::{Channel, OpCtx, OpSpec, Role};
 use serde_json::{Value, json};
 
 fn bad(path: String, msg: impl Into<String>) -> Problem {
@@ -163,6 +165,56 @@ fn add_claim(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
     )
 }
 
+/// `review_article {id, expected_version}`: Flynn's "I've read it" for the
+/// version he read (FT-1031). An `update` that sets `reviewed` to that
+/// version; the expected version makes it fail as a conflict if the article
+/// changed since. Only Flynn (the owner, or a signed-in Portal person) may:
+/// said here first, and held by rule CDX-015 for every other way to write
+/// the field.
+fn review_article(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
+    let path = ctx.path;
+    let it = article(ctx, op, &["op", "kind", "id", "expected_version"])?;
+    let flynn = ctx.who.role() == Role::Owner
+        || (ctx.who.role() == Role::Human && ctx.who.channel() == Channel::Web);
+    if !flynn {
+        return Err(vec![
+            Problem::new(
+                format!("{path}/op"),
+                "not_permitted",
+                "only Flynn marks an article read: the receipt says he read this version himself",
+            )
+            .fix(
+                "leave it; the article shows unchecked until Flynn presses I've read it in PORTAL",
+            ),
+        ]);
+    }
+    let Some(exp) = op.get("expected_version").and_then(Value::as_str) else {
+        return Err(vec![
+            bad(
+                format!("{path}/expected_version"),
+                "expected_version is the version read, like v:5",
+            )
+            .fix("{\"op\":\"review_article\",\"id\":\"CDX-3\",\"expected_version\":\"v:5\"}"),
+        ]);
+    };
+    let read = exp
+        .strip_prefix("v:")
+        .and_then(|n| n.parse::<u32>().ok())
+        .filter(|n| *n >= 1);
+    let Some(read) = read else {
+        return Err(vec![bad(
+            format!("{path}/expected_version"),
+            "expected_version is the version read, like v:5",
+        )]);
+    };
+    // a version that is not the article's now is a conflict, said by the
+    // update's own version check
+    Ok(
+        json!({"op": "update", "id": flynnos_items::ids::display(it.id),
+        "expected_version": exp, "set": {"reviewed": read}}),
+    )
+}
+
 pub fn specs() -> Vec<OpSpec> {
     vec![
         OpSpec {
@@ -182,6 +234,12 @@ pub fn specs() -> Vec<OpSpec> {
             kinds: &[ARTICLE],
             roles: Role::ALL,
             handler: add_claim,
+        },
+        OpSpec {
+            op: "review_article",
+            kinds: &[ARTICLE],
+            roles: Role::ALL,
+            handler: review_article,
         },
     ]
 }

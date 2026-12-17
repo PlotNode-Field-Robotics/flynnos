@@ -3973,6 +3973,7 @@ impl<'a> Sim<'a> {
             }
         }
         crate::schema::canon_refs(&ks, &mut with_defaults);
+        self.schema.fill(&ks, None, &mut with_defaults);
         let fields = &with_defaults;
         let n0 = self.r.problems.len();
         let probs = validate_fields(self.schema, &ks, fields, &format!("{path}/fields"), true);
@@ -4353,6 +4354,7 @@ impl<'a> Sim<'a> {
                 for u in unset {
                     merged.remove(u);
                 }
+                self.schema.fill(&ks, None, &mut merged);
                 self.clear_stale_wait(&ks, &mut merged, set, unset);
                 if self.r.problems.len() == n0 {
                     let probs = self.schema.validate(&ks, &merged, &format!("{path}/set"));
@@ -4595,6 +4597,7 @@ impl<'a> Sim<'a> {
         for u in unset {
             merged.remove(u);
         }
+        self.schema.fill(&ks, Some(&it), &mut merged);
         if kc.is_none() {
             // moving off a waiting status ends the wait
             self.clear_stale_wait(&ks, &mut merged, &set, unset);
