@@ -1,16 +1,37 @@
 ---
 id: assess
 kind: plan-op
-summary: plan/apply op `assess` (assets plugin)
+summary: Record how sure you are that an asset is real and right
 spec_hash: 995bbc568c296d33
 ---
 
 # assess
 
-Records how sure the assessor is that an asset (usually an import) is real and right: a confidence from 0 to 1 and a reason.
+Records a confidence and a reason for an asset, usually an imported one. It stands for an `update` of the asset's `review`. Owner and agents only.
 
-`{"op":"assess","id":"AS-12","confidence":0.95,"reason":"model and serial match the receipt"}`
+## What it needs
 
-The reason is required. It is stored in the asset's `review` with who assessed it and when, and recorded with the change. Assess and confirm can go in the same plan: `[{"op":"assess",...},{"op":"confirm","id":"AS-12"}]`.
+- `id`: the asset, like `AS-12`.
+- `confidence`: a number from 0 to 1.
+- `reason`: why, 1 to 300 characters kept. Required.
+- `expected_version`: optional; the current version is used when left out.
 
-Why (F-008): imports arrive unconfirmed. Claude does a first pass, gives each a confidence with a reason, confirms those it can (0.9 or more, CLU `AS-002`), and leaves the rest for the owner.
+## What comes back
+
+An `update` that sets `review` to `{confidence, reason, by, at}`. Assess and `confirm` may go in one plan. A confidence of 0.9 or more lets an agent confirm it (`AS-002`). An agent cannot assess an asset it created itself (`AS-011`).
+
+## When it fails
+
+- `invalid_argument`: `confidence` not in 0 to 1, no `reason`, or an unknown property.
+- `not_found`: `id` is not a live asset.
+
+## Example
+
+```json
+{"op":"assess","id":"AS-12","confidence":0.95,"reason":"model and serial match the receipt"}
+```
+
+## See also
+
+- [confirm](../plan-op/confirm.md): make it count
+- [import_asset](../plan-op/import_asset.md): where unconfirmed assets come from

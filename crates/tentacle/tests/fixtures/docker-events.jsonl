@@ -1,0 +1,4 @@
+{"status":"die","id":"0123456789ab","from":"example/sonarr:latest","Type":"container","Action":"die","Actor":{"ID":"0123456789ab","Attributes":{"exitCode":"137","image":"example/sonarr:latest","name":"sonarr"}},"scope":"local","time":1800000000,"timeNano":1800000000123456789}
+{"status":"health_status: unhealthy","id":"0123456789ab","Type":"container","Action":"health_status: unhealthy","Actor":{"ID":"0123456789ab","Attributes":{"image":"example/qbittorrent","name":"qbittorrent"}},"scope":"local","time":1800000001,"timeNano":1800000001000000000}
+{"Type":"container","Action":"oom","Actor":{"ID":"aa","Attributes":{"name":"radarr"}},"time":1800000002,"timeNano":1800000002000000000}
+{"Type":"network","Action":"connect","Actor":{"ID":"bb","Attributes":{"name":"bridge"}},"time":1800000003}

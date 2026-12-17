@@ -990,6 +990,7 @@ version = "0.1.0"
 dependencies = [
  "disc-sha256",
  "flynnos-copy",
+ "flynnos-gem-pages",
  "flynnos-mcp",
  "flynnos-platform",
  "flynnos-sextant",
@@ -1038,6 +1039,15 @@ dependencies = [
 [[package]]
 name = "flynnos-gem-pages"
 version = "0.1.0"
+
+[[package]]
+name = "flynnos-ha"
+version = "0.1.0"
+dependencies = [
+ "flynnos-ha-read",
+ "serde_json",
+ "tungstenite",
+]
 
 [[package]]
 name = "flynnos-ha-export"
@@ -1106,6 +1116,7 @@ dependencies = [
  "flynnos-codex",
  "flynnos-devices",
  "flynnos-gem-pages",
+ "flynnos-ha",
  "flynnos-items",
  "flynnos-links",
  "flynnos-periscope",
@@ -1326,6 +1337,7 @@ dependencies = [
  "flynnos-assets",
  "flynnos-auth",
  "flynnos-blobs",
+ "flynnos-codex",
  "flynnos-devices",
  "flynnos-ha-export",
  "flynnos-ha-read",
@@ -1345,6 +1357,7 @@ dependencies = [
  "flynnos-webauthn",
  "flynnosd",
  "iotower",
+ "kora",
  "recognizer",
  "serde_json",
  "tokio",
@@ -1495,6 +1508,7 @@ dependencies = [
  "flynnos-config",
  "flynnos-copy",
  "flynnos-exam",
+ "flynnos-gem-pages",
  "flynnos-items",
  "flynnos-mcp",
  "flynnos-periscope",
@@ -1502,7 +1516,6 @@ dependencies = [
  "flynnos-records",
  "flynnos-resolver",
  "flynnos-tickets",
- "flynnos-ui-core",
  "flynnosd",
  "portal-drift",
  "portal-live",
@@ -1605,8 +1618,10 @@ name = "ha-testbench"
 version = "0.1.0"
 dependencies = [
  "eg4-reader",
+ "kora",
  "libc",
  "rumqttc",
+ "rustls",
  "serde_json",
  "ureq",
 ]
@@ -1713,9 +1728,9 @@ dependencies = [
 
 [[package]]
 name = "hyper"
-version = "1.13.0"
+version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "229c6ff5584df4c6becbfe00567128bac768c8cd32ebc8a8366bd81ed072e8f3"
+checksum = "0b4103e2402359816f712c8d94e2258d6a1af36030e67bdec27448b22526eb0c"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -1732,9 +1747,9 @@ dependencies = [
 
 [[package]]
 name = "hyper-util"
-version = "0.1.21"
+version = "0.1.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ddc03d96684f9226b8a787cdb71488417b53ab5ea8fdb1dac946cb9431cc8bff"
+checksum = "94af64f0498600fb68aac31ebe9a148489f3f12b989fc22072be2b82368e268a"
 dependencies = [
  "bytes",
  "http",
@@ -1991,6 +2006,31 @@ name = "khronos_api"
 version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
+
+[[package]]
+name = "kora"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "kora-core",
+ "libc",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "toml",
+ "ureq",
+]
+
+[[package]]
+name = "kora-core"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "serde",
+ "serde_json",
+ "toml",
+]
 
 [[package]]
 name = "landlock"
@@ -3117,9 +3157,9 @@ dependencies = [
 
 [[package]]
 name = "rmcp"
-version = "3.12.1"
+version = "3.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cd5a841e76c67fd1268613d8117baaf6b021019b07bc152b2dca77865865fc2d"
+checksum = "3649431065fbd379791432dfdf5568c27223f07b1ee12f3f911242c8766f2fe7"
 dependencies = [
  "async-trait",
  "base64",
@@ -3649,6 +3689,35 @@ name = "sync_wrapper"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "38e2e59f9899319b8392d162b49e5c1aa92bea310f46378de43eba6e47f5aebb"
+
+[[package]]
+name = "tentacle"
+version = "0.3.2"
+dependencies = [
+ "kora",
+ "kora-core",
+ "libc",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "signal-hook",
+ "toml",
+ "ureq",
+]
+
+[[package]]
+name = "tentacle-act"
+version = "0.3.2"
+dependencies = [
+ "kora-core",
+ "libc",
+ "regex",
+ "ring",
+ "serde",
+ "serde_json",
+ "toml",
+]
 
 [[package]]
 name = "termcolor"
@@ -4828,13 +4897,6 @@ name = "xml-rs"
 version = "0.8.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
-
-[[package]]
-name = "xtask"
-version = "0.1.0"
-dependencies = [
- "gem-check",
-]
 
 [[package]]
 name = "yazi"

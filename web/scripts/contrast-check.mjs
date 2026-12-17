@@ -83,7 +83,7 @@ export function readThemes(css) {
 }
 
 // text on surfaces: body text needs 4.5, UI parts and large text 3
-const SURFACES = ['--ink', '--ink-2', '--ink-3'];
+const SURFACES = ['--ink', '--ink-2', '--ink-3', '--page', '--page-2'];
 const TEXT = ['--text', '--text-dim', '--text-faint'];
 const MEANING = ['--live', '--needs', '--up', '--down'];
 // ticket status pills (FT-655): drawn as text on the surfaces

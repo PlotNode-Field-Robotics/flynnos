@@ -1,0 +1,13 @@
+# Starter playbook: disk_filling_trend (Storage). Design v2 section 4.
+[playbook.disk_filling_trend]
+match     = { source = "metrics", fields = { detector = "trend", metric = "disk_used_pct" } }
+confirm   = ["disk_used_above:{subject}:80"]
+severity  = "high"
+incident  = "group by subject for 1d"
+explain   = "{subject} is filling up: {message}"
+remedy    = ["record:disk_filling"]
+expect    = "Flynn frees space or adds a disk before it fills"
+cooldown  = "1d"
+max_tries = 1
+escalate  = ["ticket:fingerprint"]
+mode      = "warn"

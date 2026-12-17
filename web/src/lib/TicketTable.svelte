@@ -4,6 +4,7 @@
   // sorts by its column and pressed again turns the order round (aria-sort
   // says which); the header stays put while the rows scroll, and only the
   // table scrolls sideways. A row opens its ticket like a list row does.
+  import BlockedMark from './BlockedMark.svelte';
   import KindIcon from './KindIcon.svelte';
   import type { IndexItem } from './localIndex.svelte';
   import { itemHref, openItem } from './router.svelte';
@@ -57,7 +58,7 @@
           >
           <td class="c-kind"><KindIcon kind={i.kind} /></td>
           <td class="c-title"><a href={itemHref(i.id)} tabindex="-1" onclick={(e) => openItem(e, i.id)}>{i.title || '(untitled)'}</a></td>
-          <td class="c-status">{#if i.status}<span class="st g-{group ?? 'none'}">{statusWord(i.status)}</span>{/if}</td>
+          <td class="c-status">{#if i.status}<span class="st g-{group ?? 'none'}">{statusWord(i.status)}</span>{/if} <BlockedMark by={i.blockedBy} other={i.otherBlockers} /></td>
           <td class="c-priority">{#if i.priority && i.priority !== 'none'}<span class="pr p-{i.priority}">{i.priority}</span>{/if}</td>
           <td class="c-area">{areaOf(i)}</td>
           <td class="c-epic">{i.parent ? epicTitle(i.parent) : ''}</td>

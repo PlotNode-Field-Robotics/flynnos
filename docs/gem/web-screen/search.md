@@ -1,18 +1,39 @@
 ---
 id: search
 kind: web-screen
-summary: Search: find items from the index kept on this device, with answer cards, and capture what you typed
+summary: Find any ticket or record by words or id, from a copy kept on this device, and capture a thought if nothing matches
 spec_hash: 7429a35b7a9099fc
 ---
 
 # search
 
-Search, at `/search`: the magnifying glass at the top right of every signed-in screen (it is no longer in the side menu). It is the same box as the command palette (the Cmd K or Ctrl K shortcut; the palette's Commands button is hidden for now), without the command list.
+Address: `/search`
 
-Type and the box answers at once from a copy of the item index kept on this device (id, kind, title, status, tags, last change, version, and the category, priority, parent id, category and area labels, ticket lane and needs-you flag when an item has them: nothing else). The best match is an answer card with those fields; the other matches are rows, and picking a row makes it the card. A footer says how many items the copy holds and when it was last synced. Every word typed has to match the id, title, tags, kind or status. Prefixes: `t:` tickets only, `n:` notes only; in the palette `>` lists commands only.
+Search finds a ticket or record from a few words or its id. It answers as you type, from a list kept on this device, so it is fast and still works with no connection. Use it when you know roughly what a ticket is called, or have an id.
 
-The copy comes from `GET /api/v1/index`: the first visit reads the whole list, after that only what changed since the marker. The marker is the server's epoch plus its head position; when the epoch is not the one held (the daemon restarted, a backup was restored, or the model changed what a row holds) or the server says reset, the whole copy is dropped and read again. Signing out drops it too. People records are never in it. Offline, the last copy still answers and the footer says so; the server stays the source of truth.
+## What you can do
 
-Typing text that is not a prefix search also shows a Capture this card. One press sends the text to `POST /api/v1/capture` (no kind asked; it lands in the inbox and is filed later). If the network is down it says nothing was sent; it does not queue (the Capture screen does).
+- **Open it.** Press the magnifying glass at the top right of any screen, or use the shortcut `g s`. It opens at `/search`.
+- **Search.** Type words or an id. Every word you type must match somewhere in the id, title, tags, kind or status. An id matches from its start: `ft-2` finds FT-2 and FT-21. A title matches words that begin with what you typed, or any text inside it. Kind and status match whole words, such as `bug` or `waiting`. The best match is first.
+- **Narrow it.** Start with `t:` to look at tickets only, or `n:` for notes only. `t:pump` finds tickets about pumps.
+- **Read the best match.** It is shown as a card with the id, kind, status, last change date, version and tags. Press its id to open the item page. The other matches are rows below it, up to 12 in all. Press a row to move it to the card.
+- **Capture.** If you typed words without a prefix, a Capture this card shows them. Capture it saves them as a new idea, one line of at most 80 characters. If you press it again for the same words, it says "Already captured". It needs a connection: when it cannot send, it says it may not have been sent. Trying again is safe and cannot file the thought twice.
 
-Why: finding something should not wait on the network, and the copy on the device must never outlive the server's history or keep what the server now treats as sensitive. A card shows only rows the server sent, never sample rows (RL-16).
+The line at the bottom says how many items the copy holds and when it was last updated. People records are never in it.
+
+## Example
+
+You type `pump ft-1`. Only tickets with a word starting `pump` and an id starting `ft-1` show. You press the best match, and the item page opens. If nothing matches, the screen says "Nothing matches." and offers Capture it.
+
+## When something goes wrong
+
+- **Offline:** search still answers from the last copy, and the bottom line says "Offline. Searching the copy from" the date. If there is no copy yet, it says so, and nothing can be found until you are online once.
+- **The copy is old:** the bottom line says when it was synced. Changes made elsewhere show up after it syncs again.
+- **A ticket is missing:** it may be new and not synced yet, or it is a person's record, which is never kept here.
+
+## See also
+
+- [Item](../web-screen/item.md): the page a match opens
+- [Home](../web-screen/home.md): what changed
+- [idea](../item-kind/idea.md): what Capture it creates
+- [capture](../plan-op/capture.md): the change behind it

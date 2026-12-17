@@ -118,6 +118,8 @@ pub const MAX_CAPTURE_BYTES: usize = 32 * 1024;
 /// Capture text bounds, in characters.
 pub const MAX_SUBJECT_CHARS: usize = 80;
 pub const MAX_NOTE_CHARS: usize = 20_000;
+/// A quick note's text from the Capture dialog (`"as":"note"`, FT-864).
+pub const MAX_CAPTURE_NOTE_CHARS: usize = 2_000;
 /// A body smaller than this is sent as it is, not gzipped.
 const GZIP_MIN: usize = 1024;
 
@@ -180,6 +182,17 @@ pub struct IndexRow {
     pub start: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub planned: Option<String>,
+    /// The open tickets that block this one, by display id; open tickets only
+    /// (FT-691). Left out when nothing blocks it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub blocked_by: Vec<String>,
+    /// Open blockers that are not named in `blocked_by`: only how many.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub other_blockers: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// What the route asks the source for.
@@ -439,6 +452,10 @@ struct CaptureBody {
     body: Option<String>,
     #[serde(default)]
     tags: Option<Vec<String>>,
+    /// `"note"` makes a quick note of Flynn's instead of an idea (FT-864);
+    /// nothing else is taken, so the default stays the idea ticket.
+    #[serde(default, rename = "as")]
+    as_kind: Option<String>,
 }
 
 fn bad(message: impl Into<String>, kind: &str) -> Response {
@@ -451,14 +468,29 @@ fn bad(message: impl Into<String>, kind: &str) -> Response {
 /// The envelope a capture runs as: one inline `capture` op and the client's
 /// key. Checked by the same shape rules as the command route.
 fn capture_envelope(c: CaptureBody) -> Result<CommandEnvelope, Response> {
+    let note = match c.as_kind.as_deref() {
+        None => false,
+        Some("note") => true,
+        Some(_) => return Err(bad("as is \"note\" or left out", "as")),
+    };
+    // a note's text is its body, so it may be longer than an idea's one line;
+    // it goes as the capture's subject and the capture op makes it the body
     let subject = c.subject.trim();
-    if subject.is_empty() || subject.chars().count() > MAX_SUBJECT_CHARS {
-        return Err(bad(
-            format!("subject is 1 to {MAX_SUBJECT_CHARS} characters"),
-            "subject",
-        ));
+    let max = if note {
+        MAX_CAPTURE_NOTE_CHARS
+    } else {
+        MAX_SUBJECT_CHARS
+    };
+    if subject.is_empty() || subject.chars().count() > max {
+        return Err(bad(format!("subject is 1 to {max} characters"), "subject"));
+    }
+    if note && c.body.is_some() {
+        return Err(bad("a note's text is its subject; send no body", "body"));
     }
     let mut op = json!({"op": "capture", "subject": subject});
+    if note {
+        op["as"] = json!("note");
+    }
     if let Some(b) = c.body.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
         if b.chars().count() > MAX_NOTE_CHARS {
             return Err(bad(

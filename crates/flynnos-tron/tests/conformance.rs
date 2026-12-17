@@ -442,8 +442,27 @@ fn stale_if_version_is_a_conflict_at_plan_time_and_reads_are_reported() {
     );
     let reads = r.plan(&p, 30, std::slice::from_ref(&ok)).unwrap();
     assert_eq!(reads, vec![("FT-2".to_owned(), Version("v:1".into()))]);
-    let stale = at(ok, "v:7");
-    let ps = r.plan(&p, 30, &[stale]).unwrap_err();
+    // a version the item never reached is the caller's mistake (FT-622)
+    let ahead = at(ok.clone(), "v:7");
+    let ps = r.plan(&p, 30, &[ahead]).unwrap_err();
+    assert_eq!(ps[0].code, "invalid_argument");
+    assert_eq!(ps[0].at, "/if_version");
+    // another writer changes the same field: v:1 is now stale
+    r.run(
+        &who("b"),
+        20,
+        "other",
+        &[at(
+            step(
+                "item.update",
+                Some("FT-2"),
+                json!({"set": {"status": "done"}}),
+            ),
+            "v:1",
+        )],
+    )
+    .unwrap();
+    let ps = r.plan(&p, 30, &[ok]).unwrap_err();
     assert_eq!(ps[0].code, "conflict");
     assert_eq!(ps[0].at, "/if_version");
     assert_eq!(ps[0].step, Some(0));

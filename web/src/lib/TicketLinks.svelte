@@ -5,15 +5,14 @@
   // to the page (`save`), which plans and applies it, says how it went and
   // reads the ticket again; nothing is shown as changed before that.
   import type { Attachment } from 'svelte/attachments';
+  import ItemSearch from './ItemSearch.svelte';
   import KindIcon from './KindIcon.svelte';
+  import StatusPill from './StatusPill.svelte';
   import type { ItemLink, ItemResponse } from './item';
   import { choiceKey, choicesFor, linkable, linkOp, linkWords, phrase } from './links';
   import { matchEpics, openEpics } from './epics';
-  import { searchItems } from './find';
   import { allItems, localIndex, openIndex, syncIndex, type IndexItem } from './localIndex.svelte';
   import { itemHref, openItem } from './router.svelte';
-  import { codeWord, TONE } from './ticketEdit';
-  import { statusGroup } from './tickets';
 
   let {
     item,
@@ -30,7 +29,6 @@
   } = $props();
 
   const uid = $props.id();
-  const HITS = 8;
 
   let open = $state<'link' | 'parent' | null>(null);
   // a closed ticket starts no link and does not move (the server refuses both);
@@ -55,10 +53,8 @@
 
   // ---- adding a link ----
 
-  let words = $state('');
   let far = $state<IndexItem | null>(null);
   let relation = $state('');
-  const hits = $derived(open === 'link' ? searchItems(linkable(items, item), { scope: 'all', text: words.trim() }, HITS) : []);
   /** How an item is linked already, in words ('' when it is not). */
   const already = (id: string): string =>
     item.links
@@ -69,7 +65,6 @@
   const choice = $derived(choices.find((c) => choiceKey(c) === relation));
 
   function openLink() {
-    words = '';
     far = null;
     open = 'link';
   }
@@ -83,12 +78,7 @@
 
   async function addLink(e: SubmitEvent) {
     e.preventDefault();
-    if (!far) {
-      // Enter in the search box takes the best match
-      if (hits[0]) pick(hits[0]);
-      return;
-    }
-    if (!choice || busy || !save) return;
+    if (!far || !choice || busy || !save) return;
     if (await save(linkOp(item.id, choice, far.id), 'Adding', 'Link added.')) open = null;
   }
 
@@ -128,14 +118,6 @@
   }
 </script>
 
-<!-- a connected ticket's status as a word pill (FT-673) -->
-{#snippet peerStatus(kind: string | undefined, st: string | null | undefined, closed: boolean | undefined)}
-  {#if st || closed}
-    {@const tone = (st ? (statusGroup(kind ?? '', st) ?? TONE[st]) : null) ?? (closed ? 'done' : 'todo')}
-    <span class="st" data-testid="link-status" data-tone={tone} data-code={st ?? 'closed'}>{st ? codeWord(st) : 'Closed'}</span>
-  {/if}
-{/snippet}
-
 <!-- one connected item as a row of the grid: relation · kind icon · id · title (one line, the whole
      title on hover) · status pill · remove. Every cell is always there, so the columns line up. -->
 {#snippet peerRow(rel: string, relText: string, id: string, kind: string | undefined, title: string | null | undefined, st: string | null | undefined, closed: boolean | undefined, l: ItemLink | null)}
@@ -145,7 +127,7 @@
     <span class="lk" data-testid={kind ? 'link-kind' : undefined} data-kind={kind}>{#if kind}<KindIcon {kind} size={14} />{/if}</span>
     <a class="mono lid" href={itemHref(id)} onclick={(e) => openItem(e, id)}>{id}</a>
     <span class="lt" title={name}>{name}</span>
-    <span class="ls">{@render peerStatus(kind, st, closed)}</span>
+    <span class="ls"><StatusPill {kind} status={st} {closed} /></span>
     {@render remove(l)}
   </li>
 {/snippet}
@@ -174,27 +156,7 @@
 {#if canLink && open === 'link'}
   <form class="box" aria-label="Add link" data-testid="link-form" onsubmit={addLink}>
     {#if !far}
-      <label class="field">
-        <span class="lbl">Ticket or article</span>
-        <input type="search" bind:value={words} placeholder="Find by words or id" autocomplete="off" autocapitalize="none" {@attach focusIn} />
-      </label>
-      {#if hits.length}
-        <ul class="hits" aria-label="Matches">
-          {#each hits as h (h.id)}
-            <li>
-              <button type="button" onclick={() => pick(h)}>
-                <KindIcon kind={h.kind} size={14} />
-                <span class="mono">{h.id}</span>
-                <span class="lt" title={h.title}>{h.title || '(untitled)'}</span>
-                {#if already(h.id)}<span class="hint">{already(h.id)}</span>{/if}
-                {@render peerStatus(h.kind, h.status, undefined)}
-              </button>
-            </li>
-          {/each}
-        </ul>
-      {:else if words.trim()}
-        <span class="hint" role="status">{localIndex.state === 'syncing' && localIndex.count === 0 ? 'Getting the list of items' : 'Nothing on this device matches.'}</span>
-      {/if}
+      <ItemSearch items={linkable(items, item)} label="Ticket or article" focus note={already} onpick={pick} />
     {:else}
       <div class="far" data-testid="link-far">
         <KindIcon kind={far.kind} size={14} />
@@ -320,13 +282,6 @@
     border-radius: var(--radius-s);
   }
 
-  .hits {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-  }
-
-  .hits button,
   .far {
     display: flex;
     align-items: center;
@@ -335,22 +290,6 @@
     min-height: 44px;
   }
 
-  .hits button {
-    padding: 0 var(--sp-2);
-    border: 0;
-    border-top: 1px solid var(--line);
-    background: none;
-    color: inherit;
-    font: inherit;
-    text-align: left;
-    cursor: pointer;
-  }
-
-  .hits button:hover {
-    background: var(--ink-3);
-  }
-
-  .hits .lt,
   .far .lt {
     flex: 1;
   }
@@ -424,36 +363,6 @@
   .x:disabled {
     cursor: not-allowed;
     opacity: 0.55;
-  }
-
-  .st {
-    font-family: var(--font-mono);
-    font-size: var(--fs-xs);
-    font-weight: 500;
-    border: 1px solid var(--line-strong);
-    border-radius: 5px;
-    padding: 1px 6px;
-    white-space: nowrap;
-  }
-
-  .st[data-tone='backlog'],
-  .st[data-tone='canceled'] {
-    color: var(--text-faint);
-  }
-
-  .st[data-tone='active'] {
-    color: var(--live);
-    border-color: color-mix(in srgb, var(--live) 45%, transparent);
-  }
-
-  .st[data-tone='waiting'] {
-    color: var(--needs);
-    border-color: color-mix(in srgb, var(--needs) 45%, transparent);
-  }
-
-  .st[data-tone='done'] {
-    color: var(--up);
-    border-color: color-mix(in srgb, var(--up) 40%, transparent);
   }
 
   /* a narrow box (a phone, a slim pane): the relation goes above its item */

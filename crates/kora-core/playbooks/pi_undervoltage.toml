@@ -1,0 +1,12 @@
+# Starter playbook: pi_undervoltage (Raspberry Pi). Design v2 section 4.
+[playbook.pi_undervoltage]
+match     = { source = "kernel", template = "*Undervoltage detected*" }
+confirm   = ["undervoltage:yes"]
+severity  = "normal"
+explain   = "The Pi's power supply sags: {message}"
+remedy    = ["record:pi_undervoltage"]
+expect    = "Flynn swaps the supply or the cable"
+cooldown  = "1d"
+max_tries = 1
+escalate  = ["ticket:fingerprint"]
+mode      = "warn"

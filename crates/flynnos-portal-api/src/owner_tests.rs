@@ -313,3 +313,52 @@ async fn an_agent_token_cannot_reach_the_step_up() {
     let b = s.runner.0.lock().unwrap();
     assert!(b.plans.is_empty() && b.applied.is_empty());
 }
+
+fn accept_device(id: &str) -> Value {
+    json!({"v": 1, "mode": "plan", "idempotency_key": "k-plan-dev",
+        "ops": [{"op": "accept_device", "id": id, "expected_version": "v:1"}]})
+}
+
+#[tokio::test]
+async fn accepting_a_device_needs_this_sessions_fresh_passkey_and_no_agent_token() {
+    let mut s = setup().await;
+    // signed out, and with an agent token (alone or beside the cookie): refused
+    let bearer = format!("Bearer fos_at_{}", "A".repeat(43));
+    for path in ["/api/v1/owner/begin", "/api/v1/owner/finish"] {
+        let r = send(&s.app, post(path, &accept_device("DV-1"), None)).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{path}");
+        for cookie in [None, Some(s.cookie.as_str())] {
+            let mut b = rq("POST", path)
+                .header("authorization", &bearer)
+                .header("content-type", "application/json");
+            if let Some(c) = cookie {
+                b = b.header("cookie", c);
+            }
+            let r = send(
+                &s.app,
+                b.body(Body::from(accept_device("DV-1").to_string()))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{path}");
+        }
+    }
+    assert!(s.runner.0.lock().unwrap().plans.is_empty());
+    // a session whose passkey check is stale cannot finish it
+    let r = send(
+        &s.app,
+        post(
+            "/api/v1/owner/begin",
+            &accept_device("DV-1"),
+            Some(&s.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let opts = r.json();
+    let body = finish_body("pl-1", &opts, &mut s.phone, &s.rig);
+    s.rig.advance(STEP_UP_TTL_MS + 1);
+    let r = s.finish(&body).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.body);
+    assert_eq!(s.applied(), 0);
+}

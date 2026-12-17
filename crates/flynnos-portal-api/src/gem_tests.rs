@@ -23,6 +23,31 @@ impl GemSource for Fixed {
                    "summary": "A synthetic page", "body": "# hello\n\nText.\n"})
         })
     }
+    fn search(&self, q: &str) -> Value {
+        json!({"count": 1, "pages": [{"kind": "demo", "slug": "hello", "rank": 2, "line": q}]})
+    }
+}
+
+#[tokio::test]
+async fn the_search_takes_one_text_and_nothing_else() {
+    let rig = Rig::new();
+    let app = router(rig.state().with_gem(Arc::new(Fixed)));
+    let cookie = rig.first_session(&app, &phone()).await;
+    let r = send(
+        &app,
+        get("/api/v1/gem/search?q=face%20id%C3%A9", Some(&cookie)),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json()["pages"][0]["line"], "face id\u{e9}");
+    assert_eq!(r.headers["cache-control"], "no-store");
+    let long = format!("?q={}", "a".repeat(101));
+    for q in [
+        "", "?", "?q=", "?q=%20", "?x=a", "?q=a&x=b", "?q=%zz", "?q=%0a", &long,
+    ] {
+        let r = send(&app, get(&format!("/api/v1/gem/search{q}"), Some(&cookie))).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{q}");
+    }
 }
 
 #[tokio::test]
@@ -33,6 +58,8 @@ async fn signed_out_both_routes_are_401_for_every_method() {
         ("GET", "/api/v1/gem"),
         ("GET", "/api/v1/gem/demo/hello"),
         ("GET", "/api/v1/gem/demo/nope"),
+        ("GET", "/api/v1/gem/search?q=synthetic"),
+        ("POST", "/api/v1/gem/search?q=synthetic"),
         ("POST", "/api/v1/gem"),
         ("DELETE", "/api/v1/gem/demo/hello"),
     ] {

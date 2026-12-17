@@ -1,0 +1,5 @@
+vm.loadavg: { 2.25 1.50 0.75 }
+hw.memsize: 17179869184
+vm.swapusage: total = 2048.00M  used = 512.00M  free = 1536.00M  (encrypted)
+kern.boottime: { sec = 1797000000, usec = 123456 } Mon Dec 10 10:00:00 2026
+kern.memorystatus_vm_pressure_level: 2

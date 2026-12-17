@@ -45,7 +45,7 @@ export function pick(file: File): Picked {
 class Unreadable extends Error {}
 
 /** Send the bytes. XMLHttpRequest, because fetch cannot say how much was sent. */
-async function send(p: Picked): Promise<Stored> {
+export async function send(p: Picked): Promise<Stored> {
   const bytes = await p.file.arrayBuffer().catch(() => {
     throw new Unreadable();
   });
@@ -73,7 +73,7 @@ async function send(p: Picked): Promise<Stored> {
 }
 
 /** Why a file was not added, in plain words. */
-function uploadText(e: unknown): string {
+export function uploadText(e: unknown): string {
   if (e instanceof Unreadable) return 'This device could not read it. Is it a folder, or was it moved?';
   if (!(e instanceof ApiFailure)) return 'Could not reach the server.';
   switch (e.code) {

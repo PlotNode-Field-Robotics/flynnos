@@ -121,7 +121,7 @@ export async function insertText(text: string): Promise<string> {
     await copyToClipboard(text);
     return "Not an AI chat site, so nothing was typed. It is on your clipboard; paste it yourself.";
   }
-  let inserted = false;
+  let inserted: boolean;
   try {
     const [res] = await chrome.scripting.executeScript({
       target: { tabId: tab.id! },

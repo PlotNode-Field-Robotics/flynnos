@@ -109,21 +109,23 @@ fn health_lists_every_target_worst_first() {
     let f = &sc["items"][0]["fields"];
     assert_eq!(sc["items"][0]["kind"], "registry");
     assert_eq!(f["worst"], "down");
+    // FT-882: a target switched off is never checked, so it is counted,
+    // not listed as "Off"
     assert_eq!(
-        (f["checked"].as_u64(), f["off"].as_u64()),
+        (f["checked"].as_u64(), f["not_watched"].as_u64()),
         (Some(2), Some(1))
     );
+    assert!(f.get("off").is_none(), "{sc}");
     let ids: Vec<&str> = f["targets"]
         .as_array()
         .unwrap()
         .iter()
         .map(|t| t["id"].as_str().unwrap())
         .collect();
-    assert_eq!(ids, ["nuc", "ha-yellow", "pikvm"]);
+    assert_eq!(ids, ["nuc", "ha-yellow"]);
     assert_eq!(f["targets"][0]["why"], "connection refused");
     assert_eq!(f["targets"][1]["word"], "Up");
     assert_eq!(f["targets"][1]["latency_ms"], 18);
-    assert_eq!(f["targets"][2]["state"], "off");
 }
 
 #[test]

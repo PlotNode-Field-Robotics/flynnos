@@ -10,6 +10,8 @@ export interface GemRow {
   id: string;
   summary: string;
   stub: boolean;
+  /** kind/name of the bigger page this is a part of. */
+  part_of?: string;
 }
 
 export interface GemList {
@@ -19,6 +21,8 @@ export interface GemList {
 
 export interface GemPage extends GemRow {
   body: string;
+  /** The parts of this page that are about a thing of their own, in order. */
+  sections?: { page: string; title: string }[];
   truncated: boolean;
 }
 
@@ -35,6 +39,24 @@ export function fetchGemPage(kind: string, slug: string, signal?: AbortSignal): 
   return getJson<GemPage>(`/gem/${kind}/${slug}`, signal);
 }
 
+/** A page with every word that was asked for. */
+export interface GemHit {
+  kind: string;
+  slug: string;
+  /** How good the match is; 0 is best. */
+  rank: number;
+  /** The text that matched, when it was not the name or the summary. */
+  line?: string;
+}
+
+/** The longest text the server searches for. */
+export const MAX_FIND = 100;
+
+/** Looks inside every page. */
+export async function searchGem(text: string, signal?: AbortSignal): Promise<GemHit[]> {
+  return (await getJson<{ pages: GemHit[] }>(`/gem/search?q=${encodeURIComponent(text)}`, signal)).pages;
+}
+
 /** `kind/slug` from the address, or null when it is not that shape. */
 export function parsePageParam(search: string): { kind: string; slug: string } | null {
   const p = new URLSearchParams(search).get('p');
@@ -42,21 +64,12 @@ export function parsePageParam(search: string): { kind: string; slug: string } |
   return m ? { kind: m[1]!, slug: m[2]! } : null;
 }
 
-/** Rows whose kind, name or summary holds every word of the filter. */
+/** Rows whose name or summary holds every word of the filter: what is known before the server answers. */
 export function filterRows(rows: GemRow[], text: string): GemRow[] {
   const words = text.toLowerCase().split(/\s+/).filter(Boolean);
   if (words.length === 0) return rows;
   return rows.filter((r) => {
-    const hay = `${r.kind} ${r.slug} ${r.summary}`.toLowerCase();
+    const hay = `${r.id} ${r.slug} ${r.summary}`.toLowerCase();
     return words.every((w) => hay.includes(w));
   });
-}
-
-/** Rows grouped by kind, kinds and rows in name order. */
-export function groupByKind(rows: GemRow[]): { kind: string; rows: GemRow[] }[] {
-  const by = new Map<string, GemRow[]>();
-  for (const r of rows) by.set(r.kind, [...(by.get(r.kind) ?? []), r]);
-  return [...by.entries()]
-    .sort((a, b) => a[0].localeCompare(b[0]))
-    .map(([kind, rs]) => ({ kind, rows: rs.sort((a, b) => a.slug.localeCompare(b.slug)) }));
 }

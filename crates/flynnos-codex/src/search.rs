@@ -229,7 +229,7 @@ impl<'v> Index<'v> {
             .map(|(score, d, _)| {
                 let it = &self.view.items[&d.id];
                 let mut j = json!({"id": display(it.id), "title": text(it, "title"),
-                    "v": it.version, "score": (score * 100.0).round() / 100.0});
+                    "v": format!("v:{}", it.version), "score": (score * 100.0).round() / 100.0});
                 if let Some(a) = text(it, "area") {
                     j["area"] = json!(a);
                 }
@@ -260,6 +260,16 @@ impl<'v> Index<'v> {
         if partial {
             o["partial"] = json!("no article has every word; these have some of them");
         }
+        if !q.ignored.is_empty() {
+            o["ignored"] = json!(q.ignored);
+            o["ignored_why"] = json!("a filter value not understood; left out of the search");
+        }
+        if !q.unknown.is_empty() {
+            o["searched_as_words"] = json!(q.unknown);
+        }
+        if !q.ignored.is_empty() || !q.unknown.is_empty() {
+            o["filters"] = json!(FILTERS);
+        }
         o
     }
 }
@@ -275,8 +285,16 @@ struct Query {
     asset: Vec<String>,
     ids: Vec<u64>,
     has_file: bool,
-    pinned: bool,
+    /// `pinned:yes` (only pinned) or `pinned:no` (only unpinned)
+    pinned: Option<bool>,
+    /// filter terms whose value is not understood: left out (FT-607)
+    ignored: Vec<String>,
+    /// `key:value` terms of no known key: searched as words (FT-607)
+    unknown: Vec<String>,
 }
+
+/// The filters a search takes, for the warning on one it did not understand.
+const FILTERS: &str = "tag:<t> area:<a> type:<t> claim:<mark> asset:<AS-n> has:file pinned:yes|no";
 
 impl Query {
     fn parse(q: &str) -> Query {
@@ -290,7 +308,9 @@ impl Query {
             asset: vec![],
             ids: vec![],
             has_file: false,
-            pinned: false,
+            pinned: None,
+            ignored: vec![],
+            unknown: vec![],
         };
         for w in q.split_whitespace() {
             if let Some((k, v)) = w
@@ -302,11 +322,20 @@ impl Query {
                     "tag" => o.tag.push(v),
                     "area" => o.area.push(v),
                     "type" => o.ty.push(v),
-                    "claim" => o.claim.push(v),
+                    "claim" if MARKS.contains(&v.as_str()) => o.claim.push(v),
+                    "claim" => o.ignored.push(w.to_owned()),
                     "asset" | "link" => o.asset.push(v.to_uppercase()),
-                    "has" => o.has_file |= v == "file",
-                    "pinned" => o.pinned = v != "no",
-                    _ => o.words.extend(tokens(w)),
+                    "has" if v == "file" || v == "files" => o.has_file = true,
+                    "pinned" => match v.as_str() {
+                        "yes" | "true" => o.pinned = Some(true),
+                        "no" | "false" => o.pinned = Some(false),
+                        _ => o.ignored.push(w.to_owned()),
+                    },
+                    "has" => o.ignored.push(w.to_owned()),
+                    _ => {
+                        o.unknown.push(w.to_owned());
+                        o.words.extend(tokens(w));
+                    }
                 }
             } else if let Some(id) = crate::util::parse_id(w) {
                 o.ids.push(id);
@@ -336,7 +365,7 @@ impl Query {
                     .iter()
                     .any(|c| c["mark"].as_str() == Some(m) && MARKS.contains(&m.as_str()))
             })
-            && (!self.pinned || flag(it, "pinned"))
+            && self.pinned.is_none_or(|p| p == flag(it, "pinned"))
             && (!self.has_file || !files::files(view, it.id).is_empty())
             && self
                 .asset
@@ -441,7 +470,7 @@ pub fn related(view: &View, id: u64, limit: usize) -> Value {
         }
         out.push((
             score,
-            json!({"id": display(d.id), "title": text(it, "title"), "v": it.version,
+            json!({"id": display(d.id), "title": text(it, "title"), "v": format!("v:{}", it.version),
                 "score": (score * 100.0).round() / 100.0, "why": why}),
         ));
     }

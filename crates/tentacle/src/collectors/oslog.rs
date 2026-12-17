@@ -1,0 +1,605 @@
+//! The macOS unified log (FT-821 M3, M6), read from a file.
+//!
+//! `log stream` refuses users outside the `admin` group, and the Tentacle
+//! runs as the unprivileged `_tentacle`. So a separate root launchd job
+//! (`dist/macos/org.flynnos.tentacle-oslog.plist`) runs only Apple's own
+//! `/usr/bin/log` ([`argv`], with the fixed [`PREDICATE`]) and appends its
+//! stdout to a file in a **root-owned** folder (`/var/db/tentacle-oslog`,
+//! root:wheel 0755; the file root 0644). The Tentacle's user can read the
+//! file but can neither replace it nor put a link in its place, so root
+//! never writes anywhere `_tentacle` chooses. No FlynnOS code runs as root.
+//!
+//! **Rotation is root's, by macOS's own newsyslog** (an
+//! `/etc/newsyslog.d/` entry installed with the job): past its size it
+//! renames the file to `<path>.0`, makes a new empty one and stops the old
+//! `log` through its pid file; launchd starts a new `log`, which appends to
+//! the new file. The job's `SoftResourceLimits.FileSize` ([`DEFAULT_CAP`])
+//! is only a backstop for when newsyslog has not run yet.
+//!
+//! **How the file is read ([`Tailer`]).** The Tentacle never writes,
+//! renames or deletes it. It keeps an offset and the file's inode (saved in
+//! a small cursor file, so a restart neither re-reads nor skips), reads at
+//! most one chunk a pass, and keeps a half-written last line until its end
+//! arrives. It follows rotation **by inode only**: it keeps reading its
+//! open handle; once the path names a different file and has done so for
+//! [`SETTLE`] (so the old `log` has been stopped), it reads its old file to
+//! the end and moves to the new one at offset 0. After a restart, a cursor
+//! whose inode is now `<path>.0` resumes there first.
+//!
+//! Every file is opened with `O_NOFOLLOW | O_NONBLOCK` and checked on the
+//! open descriptor itself (no window between check and use): a regular
+//! file owned by root or by the Tentacle's own user and not writable by
+//! group or others; anything else is refused.
+//!
+//! Each `logEvent` line becomes a [`Source::Journal`] event with
+//! `os=macos`, so the existing playbooks see it and the Mac ones can
+//! tell. [`parse_line`] has no cfg, so it is tested on Linux.
+
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use kora_core::{Event, Severity, Source};
+use serde_json::Value;
+
+use super::{Collector, Sink, cut};
+use crate::util::now_ms;
+
+/// Longest unified-log line kept; a longer one is dropped.
+pub const MAX_LINE: usize = 64 * 1024;
+
+/// Most bytes read in one pass (the rest waits for the next pass, which
+/// comes at once).
+pub const CHUNK: usize = 256 * 1024;
+
+/// Where the root job writes by default (a root-owned folder).
+pub const DEFAULT_PATH: &str = "/var/db/tentacle-oslog/oslog.ndjson";
+
+/// The root job's file size limit, a backstop: newsyslog rotates the file
+/// well before it.
+pub const DEFAULT_CAP: u64 = 64 * 1024 * 1024;
+
+/// What newsyslog renames the file to (`count` 1: one old file).
+pub const ROTATED_SUFFIX: &str = ".0";
+
+/// How long the path must name a new file before the old one is read to
+/// its end and left: newsyslog makes the new file, then stops the old
+/// `log`.
+pub const SETTLE: Duration = Duration::from_secs(2);
+
+/// The fixed predicate: kernel faults and errors and panic reports, APFS
+/// and disk I/O errors, launchd crashes and throttling, power events
+/// (sleep, wake, shutdown cause), software update failures and
+/// authentication failures. Not "all errors", which is thousands a
+/// minute.
+pub const PREDICATE: &str = concat!(
+    "(process == \"kernel\" AND (messageType == fault OR messageType == error",
+    " OR eventMessage CONTAINS[c] \"panic\"))",
+    " OR (subsystem == \"com.apple.apfs\" AND (messageType == error OR messageType == fault))",
+    " OR (eventMessage CONTAINS[c] \"I/O error\")",
+    " OR (process == \"launchd\" AND (eventMessage CONTAINS[c] \"crashed\"",
+    " OR eventMessage CONTAINS[c] \"exited due to\"",
+    " OR eventMessage CONTAINS[c] \"throttl\"))",
+    " OR (process == \"powerd\" AND (eventMessage CONTAINS[c] \"sleep\"",
+    " OR eventMessage CONTAINS[c] \"wake\" OR eventMessage CONTAINS[c] \"shutdown cause\"))",
+    " OR (process == \"softwareupdated\" AND (messageType == error OR messageType == fault))",
+    " OR ((process == \"sudo\" OR process == \"sshd\" OR process == \"loginwindow\")",
+    " AND (eventMessage CONTAINS[c] \"fail\" OR eventMessage CONTAINS[c] \"incorrect\"))",
+);
+
+/// The root job's command line: Apple's `log`, nothing else.
+pub fn argv(predicate: &str) -> Vec<String> {
+    [
+        "/usr/bin/log",
+        "stream",
+        "--style",
+        "ndjson",
+        "--level",
+        "default",
+        "--predicate",
+        predicate,
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect()
+}
+
+/// The severity for a unified-log `messageType`.
+pub fn severity(message_type: &str) -> Severity {
+    match message_type {
+        "Fault" => Severity::Error,
+        "Error" => Severity::Warning,
+        "Info" => Severity::Info,
+        "Debug" => Severity::Debug,
+        _ => Severity::Notice,
+    }
+}
+
+fn digits(s: &str, n: usize) -> Option<i64> {
+    if s.len() != n || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// Days since 1970-01-01 for a civil date (proleptic Gregorian), with
+/// checked arithmetic.
+fn days_from_civil(y: i64, m: i64, d: i64) -> Option<i64> {
+    let y = if m <= 2 { y.checked_sub(1)? } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.checked_sub(era.checked_mul(400)?)?;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era.checked_mul(146_097)?
+        .checked_add(doe)?
+        .checked_sub(719_468)
+}
+
+fn days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        2 if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// Parse `log`'s timestamp, `2026-12-16 03:19:02.976543-0700`, to Unix
+/// milliseconds. Every part has its fixed number of digits (so no sign,
+/// no overflow); anything out of range is None, never a panic.
+pub fn parse_time(s: &str) -> Option<i64> {
+    let s = s.trim();
+    let (date, rest) = s.split_once(' ')?;
+    let mut d = date.split('-');
+    let y = digits(d.next()?, 4)?;
+    let mo = digits(d.next()?, 2)?;
+    let da = digits(d.next()?, 2)?;
+    if d.next().is_some() || !(1..=12).contains(&mo) || da < 1 || da > days_in_month(y, mo) {
+        return None;
+    }
+    // The zone is the last 5 bytes: +hhmm or -hhmm.
+    let split = rest.len().checked_sub(5)?;
+    if !rest.is_char_boundary(split) {
+        return None;
+    }
+    let (clock, zone) = rest.split_at(split);
+    let sign = match zone.as_bytes().first()? {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let zh = digits(zone.get(1..3)?, 2)?;
+    let zm = digits(zone.get(3..5)?, 2)?;
+    if zh > 23 || zm > 59 {
+        return None;
+    }
+    let (hms, frac) = clock.split_once('.').unwrap_or((clock, ""));
+    let mut t = hms.split(':');
+    let h = digits(t.next()?, 2)?;
+    let mi = digits(t.next()?, 2)?;
+    let se = digits(t.next()?, 2)?;
+    if t.next().is_some() || h > 23 || mi > 59 || se > 60 {
+        return None;
+    }
+    if frac.len() > 9 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let ms: i64 = frac
+        .bytes()
+        .chain(std::iter::repeat(b'0'))
+        .take(3)
+        .fold(0, |a, b| a * 10 + i64::from(b - b'0'));
+    let secs = days_from_civil(y, mo, da)?
+        .checked_mul(86_400)?
+        .checked_add(h * 3600 + mi * 60 + se)?
+        .checked_sub(sign * (zh * 3600 + zm * 60))?;
+    secs.checked_mul(1000)?.checked_add(ms)
+}
+
+fn str_field<'a>(o: &'a serde_json::Map<String, Value>, k: &str) -> Option<&'a str> {
+    o.get(k).and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
+/// Parse one line of `log stream --style ndjson`. None for anything that
+/// is not a log event with a message (the "Filtering the log data" header,
+/// activity and signpost events, a cut line).
+pub fn parse_line(device: &str, line: &[u8]) -> Option<Event> {
+    let v: Value = serde_json::from_slice(line).ok()?;
+    let o = v.as_object()?;
+    if str_field(o, "eventType") != Some("logEvent") {
+        return None;
+    }
+    let message = str_field(o, "eventMessage")?.trim();
+    if message.is_empty() {
+        return None;
+    }
+    let time_ms = str_field(o, "timestamp")
+        .and_then(parse_time)
+        .unwrap_or_else(now_ms);
+    let sev = severity(str_field(o, "messageType").unwrap_or("Default"));
+    let mut e = Event::new(
+        device,
+        Source::Journal,
+        time_ms,
+        sev,
+        cut(message, kora_core::wire::MAX_MESSAGE),
+    )
+    .with_field("os", "macos");
+    if let Some(p) = str_field(o, "processImagePath") {
+        let name = p.rsplit('/').next().unwrap_or(p);
+        if !name.is_empty() {
+            e = e.with_field("identifier", cut(name, 128));
+        }
+    }
+    if let Some(pid) = o.get("processID").and_then(Value::as_u64) {
+        e = e.with_field("pid", pid.to_string());
+    }
+    if let Some(s) = str_field(o, "subsystem") {
+        e = e.with_field("subsystem", cut(s, 128));
+    }
+    if let Some(c) = str_field(o, "category") {
+        e = e.with_field("category", cut(c, 128));
+    }
+    if let Some(t) = str_field(o, "messageType") {
+        e = e.with_field("level", cut(t, 16));
+    }
+    Some(e)
+}
+
+/// What one tailer pass found.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Pass {
+    /// Whole lines, without the newline.
+    pub lines: Vec<Vec<u8>>,
+    /// Bytes skipped: a line longer than [`MAX_LINE`], or a cut last line
+    /// of a finished file.
+    pub skipped: u64,
+    /// There is no file yet (the root job has not written).
+    pub missing: bool,
+    /// The pass stopped at [`CHUNK`]: more is waiting, read again now.
+    pub more: bool,
+}
+
+/// The file being read.
+#[derive(Debug)]
+struct Current {
+    file: File,
+    ino: u64,
+    offset: u64,
+    /// When the path was first seen naming another file (rotated).
+    moved_at: Option<std::time::Instant>,
+}
+
+/// Open `p` for reading, refusing a link, anything but a regular file, a
+/// file owned by anyone but root or this user, and a file group or others
+/// may write. None when it is not there.
+pub fn open_checked(p: &Path) -> std::io::Result<Option<(File, u64)>> {
+    let mut o = OpenOptions::new();
+    o.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // No link; and a FIFO put in its place must not block the open.
+        o.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let f = match o.open(p) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let m = f.metadata()?;
+    if !m.file_type().is_file() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if m.uid() != 0 && m.uid() != crate::sys::euid() {
+            return Err(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                "owned by another user",
+            ));
+        }
+        if m.mode() & 0o022 != 0 {
+            return Err(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                "writable by group or others",
+            ));
+        }
+        Ok(Some((f, m.ino())))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(Some((f, 0)))
+    }
+}
+
+/// Reads the file the root job appends to, by offset, following
+/// newsyslog's rotation by inode (see the module doc). Call
+/// [`Tailer::commit`] once the lines of a pass are handed on, to save the
+/// position.
+#[derive(Debug)]
+pub struct Tailer {
+    path: PathBuf,
+    rotated: PathBuf,
+    cursor: Option<PathBuf>,
+    settle: Duration,
+    cur: Option<Current>,
+    /// The start of a line whose end has not arrived yet.
+    carry: Vec<u8>,
+    saved: Option<(u64, u64)>,
+}
+
+/// The inode at `p`, without following a link.
+fn ino_at(p: &Path) -> Option<u64> {
+    let m = p.symlink_metadata().ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(m.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = m;
+        Some(0)
+    }
+}
+
+impl Tailer {
+    /// A tailer for `path` (rotated by root to `<path>.0`). `cursor`, when
+    /// given, is where the position is saved between runs.
+    pub fn new(path: PathBuf, cursor: Option<PathBuf>) -> Tailer {
+        let mut rotated = path.clone().into_os_string();
+        rotated.push(ROTATED_SUFFIX);
+        Tailer {
+            path,
+            rotated: PathBuf::from(rotated),
+            cursor,
+            settle: SETTLE,
+            cur: None,
+            carry: Vec::new(),
+            saved: None,
+        }
+    }
+
+    /// The same with another settle time (tests).
+    pub fn with_settle(mut self, settle: Duration) -> Tailer {
+        self.settle = settle;
+        self
+    }
+
+    fn load_cursor(&self) -> Option<(u64, u64)> {
+        let text = std::fs::read_to_string(self.cursor.as_ref()?).ok()?;
+        let mut w = text.split_whitespace();
+        if w.next()? != "v1" {
+            return None;
+        }
+        Some((w.next()?.parse().ok()?, w.next()?.parse().ok()?))
+    }
+
+    /// Save the position: the start of the line not yet whole (so a
+    /// restart reads that line again from its start). Written to a
+    /// temporary file, synced, then renamed over the cursor. Call it once
+    /// the lines of the last pass were handed on.
+    pub fn commit(&mut self) {
+        let (Some(path), Some(c)) = (&self.cursor, &self.cur) else {
+            return;
+        };
+        let now = (c.ino, c.offset.saturating_sub(self.carry.len() as u64));
+        if self.saved == Some(now) {
+            return;
+        }
+        let mut tmp = path.clone().into_os_string();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+        let write = || -> std::io::Result<()> {
+            use std::io::Write;
+            let mut f = File::create(&tmp)?;
+            f.write_all(format!("v1 {} {}\n", now.0, now.1).as_bytes())?;
+            f.sync_all()?;
+            std::fs::rename(&tmp, path)
+        };
+        if write().is_ok() {
+            self.saved = Some(now);
+        }
+    }
+
+    /// Open the file to read: the rotated `<path>.0` when the saved
+    /// position is in it (we stopped before reaching its end), else the
+    /// file itself, at the saved offset when the saved inode is the same.
+    fn open(&mut self) -> std::io::Result<bool> {
+        let saved = self.load_cursor();
+        let at = |ino: u64, len: u64| match saved {
+            Some((i, off)) if i == ino && off <= len => off,
+            _ => 0,
+        };
+        if let Some((s_ino, _)) = saved
+            && ino_at(&self.path) != Some(s_ino)
+            && ino_at(&self.rotated) == Some(s_ino)
+            && let Some((f, ino)) = open_checked(&self.rotated)?
+            && ino == s_ino
+        {
+            let len = f.metadata()?.len();
+            self.cur = Some(Current {
+                file: f,
+                ino,
+                offset: at(ino, len),
+                moved_at: None,
+            });
+            return Ok(true);
+        }
+        match open_checked(&self.path)? {
+            Some((f, ino)) => {
+                let len = f.metadata()?.len();
+                self.cur = Some(Current {
+                    file: f,
+                    ino,
+                    offset: at(ino, len),
+                    moved_at: None,
+                });
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Read up to `max` bytes at the current offset into `buf`.
+    fn read_at(c: &mut Current, max: usize, buf: &mut Vec<u8>) -> std::io::Result<usize> {
+        c.file.seek(SeekFrom::Start(c.offset))?;
+        let start = buf.len();
+        (&mut c.file).take(max as u64).read_to_end(buf)?;
+        let n = buf.len() - start;
+        c.offset += n as u64;
+        Ok(n)
+    }
+
+    fn split(&mut self, buf: &[u8], out: &mut Pass) {
+        let mut data = std::mem::take(&mut self.carry);
+        data.extend_from_slice(buf);
+        let mut rest: &[u8] = &data;
+        while let Some(i) = rest.iter().position(|&b| b == b'\n') {
+            let line = &rest[..i];
+            rest = &rest[i + 1..];
+            if line.len() > MAX_LINE {
+                out.skipped += line.len() as u64 + 1;
+            } else if !line.is_empty() {
+                out.lines.push(line.to_vec());
+            }
+        }
+        if rest.len() > MAX_LINE {
+            out.skipped += rest.len() as u64;
+        } else {
+            self.carry = rest.to_vec();
+        }
+    }
+
+    /// One pass: read at most [`CHUNK`] new bytes, return the whole lines,
+    /// and move on to a new file once the path has named it for
+    /// [`SETTLE`]. The position is saved by [`Tailer::commit`], not here.
+    pub fn pass(&mut self) -> std::io::Result<Pass> {
+        let mut out = Pass::default();
+        if self.cur.is_none() && !self.open()? {
+            out.missing = true;
+            return Ok(out);
+        }
+        let mut buf = Vec::new();
+        let Some(c) = self.cur.as_mut() else {
+            return Ok(out);
+        };
+        // A file that shrank was cut or replaced in place: start again at
+        // its beginning (the cut line, if any, cannot join up).
+        if c.file.metadata()?.len() < c.offset {
+            c.offset = 0;
+            out.skipped += self.carry.len() as u64;
+            self.carry.clear();
+        }
+        let n = Self::read_at(c, CHUNK, &mut buf)?;
+        out.more = n == CHUNK;
+        if !out.more {
+            // Rotated: the path names another file. Only once it has for
+            // `settle` is the old writer surely stopped; until then keep
+            // reading ours.
+            let here = ino_at(&self.path);
+            if here.is_some_and(|i| i != c.ino) {
+                let now = std::time::Instant::now();
+                let since = *c.moved_at.get_or_insert(now);
+                if now.duration_since(since) >= self.settle {
+                    let m = Self::read_at(c, CHUNK, &mut buf)?;
+                    if m == CHUNK {
+                        out.more = true;
+                    } else {
+                        self.split(&buf, &mut out);
+                        // A cut last line of a finished file never ends.
+                        out.skipped += self.carry.len() as u64;
+                        self.carry.clear();
+                        self.cur = None;
+                        // Open the new file now, so commit() saves it.
+                        if let Some((f, ino)) = open_checked(&self.path)? {
+                            self.cur = Some(Current {
+                                file: f,
+                                ino,
+                                offset: 0,
+                                moved_at: None,
+                            });
+                        }
+                        out.more = true;
+                        return Ok(out);
+                    }
+                }
+            } else {
+                c.moved_at = None;
+            }
+        }
+        self.split(&buf, &mut out);
+        Ok(out)
+    }
+}
+
+/// The collector.
+pub struct Oslog {
+    tailer: Tailer,
+    interval: Duration,
+}
+
+impl Oslog {
+    /// Tail `path` every `interval`; the position is saved in `cursor`.
+    pub fn new(path: PathBuf, interval: Duration, cursor: Option<PathBuf>) -> Oslog {
+        Oslog {
+            tailer: Tailer::new(path, cursor),
+            interval,
+        }
+    }
+}
+
+impl Collector for Oslog {
+    fn name(&self) -> &'static str {
+        "oslog"
+    }
+
+    fn run(&mut self, sink: &mut Sink) -> Result<(), String> {
+        loop {
+            if sink.stopped() {
+                return Ok(());
+            }
+            let p = self
+                .tailer
+                .pass()
+                .map_err(|e| format!("unified log file: {e}"))?;
+            if p.missing {
+                sink.set_idle("no unified log file yet (the oslog launchd job writes it)");
+            }
+            for line in &p.lines {
+                if let Some(e) = parse_line(sink.device(), line) {
+                    sink.emit(e);
+                }
+            }
+            if p.skipped > 0 {
+                let device = sink.device().to_string();
+                sink.emit(
+                    Event::new(
+                        device,
+                        Source::Journal,
+                        now_ms(),
+                        Severity::Warning,
+                        format!(
+                            "unified log: {} bytes skipped (an overlong or cut line)",
+                            p.skipped
+                        ),
+                    )
+                    .with_field("os", "macos")
+                    .with_field("identifier", "tentacle"),
+                );
+            }
+            // The lines are handed on: now save the position.
+            self.tailer.commit();
+            if !p.more && !sink.sleep(self.interval) {
+                return Ok(());
+            }
+        }
+    }
+}

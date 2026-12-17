@@ -113,6 +113,8 @@ export interface ArticleApplies {
 }
 
 export interface ArticleClaim {
+  /** The claim's stable id (`c1`, `c2`, ...; FT-1031), when the server sends one. */
+  id?: string | null;
   text: string;
   /** null: the stored mark was not one of the four, so none is claimed. */
   mark: ClaimMark | null;
@@ -146,6 +148,22 @@ export interface ArticleVersion {
   fields: string[];
 }
 
+/**
+ * Flynn's I've-read-it state (FT-1031): checked when nobody but he has written
+ * since the version he read. `read` is that version; `since` and `agents` say
+ * which later version others first changed and who.
+ */
+export interface ArticleReview {
+  state: 'checked' | 'unchecked';
+  v: number;
+  note: string;
+  read?: number;
+  by?: string;
+  read_at?: number;
+  since?: number;
+  agents?: string[];
+}
+
 /** The reader section of a Codex article (kind article). Text is plain Markdown source, never HTML. */
 export interface ArticleView {
   type: string;
@@ -163,6 +181,36 @@ export interface ArticleView {
   files: ArticleFile[];
   current: number;
   versions: ArticleVersion[];
+  /** Absent from a server older than FT-1031: the page then shows no review bar. */
+  review?: ArticleReview;
+  /**
+   * The fields shown exactly as stored, which the edit view may write back
+   * (FT-1036). A field with a hidden record id in it is not listed. Absent
+   * from an older server: nothing is offered for editing.
+   */
+  exact?: string[];
+  /**
+   * The oldest version a rollback may go back to: never past Flynn's own
+   * words (C6, FT-1033). Null: none at all (a words article). Absent from an
+   * older server: the page offers no rollback.
+   */
+  rollback_floor?: number | null;
+}
+
+/** GET /api/v1/items/{id}?at=N: a Codex article as it stood at version N, its files as they were then. */
+export interface ArticleAt {
+  id: string;
+  at: number;
+  current: number;
+  t: number;
+  by: string;
+  prov: Prov;
+  title: string | null;
+  article: Omit<ArticleView, 'versions' | 'rollback_floor' | 'review'>;
+}
+
+export function getArticleAt(id: string, at: number, signal?: AbortSignal): Promise<ArticleAt> {
+  return getJson<ArticleAt>(`/items/${encodeURIComponent(id)}?at=${at}`, signal);
 }
 
 /** One comment on an item, oldest first. The text is plain, never HTML. */
@@ -190,6 +238,10 @@ export interface ItemResponse {
   links: ItemLink[];
   /** What a ticket may be linked to, in the order offered. Absent for other items and from an older server. */
   link_choices?: LinkChoice[];
+  /** The open tickets that block this one (FT-691). Absent for other items and from an older server. */
+  blocked_by?: ItemPeer[];
+  /** How many more block it that the page may not name. */
+  other_blockers?: number;
   /** Absent from an answer older than photo to fact (FT-292): no files. */
   attachments?: ItemAttachment[];
   history: ItemHistoryEntry[];

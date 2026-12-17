@@ -1,0 +1,266 @@
+---
+id: flynnosd.kora
+kind: settings
+summary: The [kora] part of the service settings: Kora, which takes Tentacle reports, groups problems into incidents and records what it would have done
+spec_hash: ddb87c3576e58932
+---
+
+# flynnosd.kora
+
+The `[kora]` part of the service settings (`flynnosd.toml`) runs Kora, the brain of device watch. Tentacles on your devices send it signed reports. Kora groups problems into incidents, works out which starter playbook fits, and writes down what it would have done. It alerts your phone when something is urgent or when a Tentacle goes quiet, and keeps one ticket per kind of problem.
+
+Everything runs in warn mode. Kora never changes anything on a device; it only records its plan, with the evidence, so you can mark each one Agreed, Missed, Wrong or Noise. Those marks become the scorecard for the review.
+
+A new Tentacle is not trusted until you say so. Its key shows as waiting, and you accept it at the box with `sudo flynnosd owner kora accept <device> <fingerprint>`, after checking the fingerprint matches what the Tentacle prints (`tentacle pubkey` on the device shows it, and the Tentacle logs it when it starts). The device must already be a ready device record. A device waits on one new key at a time: while one key is waiting for it and still knocking, another key for the same device is refused, and one key can wait for only one device.
+
+Some devices can't run a Tentacle, such as TV sticks. One that can, the watcher, may ask to report about them. That is a watcher grant. The watcher's own Tentacle sends a signed request naming the devices and how it looks at them (`probe`: is it answering; `ha_state`: its state in Home Assistant; `adb`: the read-only sweep). It waits until you accept it with `sudo flynnosd owner kora grant accept <watcher> <fingerprint>`, giving the whole fingerprint that `sudo flynnosd owner kora grants` lists. The accept prints the grant back: which devices, and how. A grant only lets the watcher report about those devices, never act on them or speak as them. A watched device can be in only one grant, and leaves it once it gets its own Tentacle key. A grant ends when the watcher's key is replaced or revoked, and `sudo flynnosd owner kora grant revoke <watcher>` ends it at any time. The Portal lists the grants (`/api/v1/kora/grants`), and while a watcher is silent its devices show as unknown rather than each raising an alarm.
+
+Log text from devices is outside data. Kora shows it, but never follows it as instructions.
+
+To change a setting safely, edit `flynnos.toml` (there these keys go under `[service.kora]`), run `flynnos check`, then `flynnos apply`. Settings are read when the service starts, so a change needs a restart: `flynnos apply --restart` does it. A value that is not allowed is refused by the check.
+
+## Example
+
+```toml
+[kora]
+enabled = true
+listen = "127.0.0.1:7841"
+maps_dir = "/etc/flynnos/kora-maps"
+```
+
+## Settings
+
+### kora.enabled
+<!-- gem: config-key/flynnosd.kora.enabled | 93e24b1320ff9b29 -->
+
+Value: true or false, default false; run Kora: the Tentacle ingest listener, incidents, the warn-mode planner, silence alerts and the scorecard
+
+Turns Kora on: the listener that takes Tentacle batches, the incident engine, the warn-mode planner, silence alerts, tickets and the scorecard. Off by default; while it is off nothing listens and nothing is stored.
+
+```toml
+[kora]
+enabled = true
+```
+
+### kora.listen
+<!-- gem: config-key/flynnosd.kora.listen | 0e06fd004f8ceb3f -->
+
+Value: loopback address and port, default 127.0.0.1:7841; where the ingest listener takes signed Tentacle batches (Caddy proxies /kora/v1/ingest here over HTTPS)
+
+Where the ingest listener takes signed batches and watcher grant requests. It must be a loopback address: Caddy serves HTTPS on the Portal host and passes only the paths `/kora/v1/ingest` and `/kora/v1/grant` through to it. Anything else, or a post without a valid signature, gets a bare 404. A signed post Kora will not take (an unknown device, a key that waits or was refused, a key for another device) always gets the same plain refusal, so a stranger cannot learn which devices exist. New keys can only be recorded about 30 times a minute in all, and a flood of them never pushes out a real Tentacle that is still waiting.
+
+```toml
+[kora]
+listen = "127.0.0.1:7841"
+```
+
+### kora.retention_days
+<!-- gem: config-key/flynnosd.kora.retention_days | 09541aa58136ebbc -->
+
+Value: integer 1 to 365, default 30; days raw events and heartbeats are kept (would-haves are kept 90 days; incidents and scores for good)
+
+How long raw events and heartbeats are kept, in days. Pruning runs once a day. What Kora would have done (would-haves) is kept 90 days, and that file also stops growing at 256 MiB. Incidents and your scorecard marks are kept for good; the incident file is tidied once a day to keep only the newest copy of each incident.
+
+```toml
+[kora]
+retention_days = 30
+```
+
+### kora.raw_mb_per_day
+<!-- gem: config-key/flynnosd.kora.raw_mb_per_day | b8355e67d3ea2c69 -->
+
+Value: integer 1 to 65536, default 256; MiB of raw events and heartbeats stored per UTC day (past it events are dropped, counted, and Kora opens one incident about it that day)
+
+The most raw events and heartbeats stored in one day, in MiB, so a chatty or broken device cannot fill the disk. Past it, new raw lines are not stored (Kora still reads them for incidents) and the drops are counted on the Kora health page. The first time it happens in a day, Kora opens one incident about itself, which gets a ticket but no phone alert.
+
+```toml
+[kora]
+raw_mb_per_day = 256
+```
+
+### kora.heartbeat_misses
+<!-- gem: config-key/flynnosd.kora.heartbeat_misses | d0b59e915c5d6df2 -->
+
+Value: integer 1 to 20, default 3; heartbeats a Tentacle may miss before Kora opens a silence incident and alerts
+
+How many heartbeat intervals a Tentacle may stay quiet before Kora opens a silence incident and alerts the phone. With the usual one-minute heartbeat, 3 means about three minutes.
+
+```toml
+[kora]
+heartbeat_misses = 3
+```
+
+### kora.sleepy_devices
+<!-- gem: config-key/flynnosd.kora.sleepy_devices | 10abb9ffb14e1816 -->
+
+Value: list of device ids, default empty; devices that sleep or leave home, such as laptops: their silence shows as asleep with when they were last seen, opens a ticket only after 7 days and never alerts the phone
+
+Devices that are often off for normal reasons, such as a laptop with its lid closed or away from home. When one stops sending heartbeats, Kora does not treat it as an outage: the device health page shows it as asleep, with the time it was last seen. Its Tentacle keeps what happens while it is away and sends it when it is back. Only after 7 days without a heartbeat does Kora open an incident, which gets a ticket but never a phone alert, and no heartbeat playbook is planned for it. A restart of the service does not reset that 7-day clock.
+
+```toml
+[kora]
+sleepy_devices = ["DV-7", "DV-9"]
+```
+
+### kora.batches_per_min
+<!-- gem: config-key/flynnosd.kora.batches_per_min | 5e2fc604336cd934 -->
+
+Value: integer 1 to 600, default 30; signed batches one device may send per minute (more are answered 429)
+
+The most signed batches one device may send in a minute. More are answered 429 with a wait time, so a broken Tentacle cannot flood the box. A device that was held back just before the service restarts stays held back for the rest of that minute.
+
+```toml
+[kora]
+batches_per_min = 30
+```
+
+### kora.events_per_min
+<!-- gem: config-key/flynnosd.kora.events_per_min | e68efb153bc12c64 -->
+
+Value: integer 10 to 100000, default 5000; events one device may send per minute (more are answered 429)
+
+The most events one device may send in a minute, counted across its batches. More are answered 429.
+
+```toml
+[kora]
+events_per_min = 5000
+```
+
+### kora.incident_window_min
+<!-- gem: config-key/flynnosd.kora.incident_window_min | cbf5050b23782274 -->
+
+Value: integer 1 to 1440, default 30; minutes a quiet incident stays open for related events to join it
+
+How long a quiet incident stays open so that related events join it instead of starting a new one.
+
+```toml
+[kora]
+incident_window_min = 30
+```
+
+### kora.cross_min_devices
+<!-- gem: config-key/flynnosd.kora.cross_min_devices | 00e5fcd6846eb825 -->
+
+Value: integer 2 to 64, default 2; devices with the same problem at once that make one cross-device incident
+
+How many devices must show the same problem at once (for example DNS failing) before Kora makes one cross-device incident, such as "router or DNS down", instead of one per device.
+
+```toml
+[kora]
+cross_min_devices = 2
+```
+
+### kora.alerts
+<!-- gem: config-key/flynnosd.kora.alerts | 8408210d0df27bf3 -->
+
+Value: true or false, default true; urgent incidents and silences go to the phone through the Home Assistant alert event
+
+Sends urgent incidents and silent Tentacles to the phone, as the Home Assistant alert event `something_down` (needs `[ha_export]` on). The event carries a count only, never a device name or log text.
+
+```toml
+[kora]
+alerts = true
+```
+
+### kora.alert_cooldown_min
+<!-- gem: config-key/flynnosd.kora.alert_cooldown_min | 07ccf5c5cd0107f0 -->
+
+Value: integer 1 to 10080, default 120; minutes before the same incident fingerprint may alert the phone again
+
+How long before the same incident fingerprint may alert the phone again, so a flapping problem does not buzz all day.
+
+```toml
+[kora]
+alert_cooldown_min = 120
+```
+
+### kora.tickets
+<!-- gem: config-key/flynnosd.kora.tickets | afd9862fe84250c3 -->
+
+Value: true or false, default true; one bug ticket (tag kora) per incident fingerprint, its count updated instead of duplicates
+
+Keeps one bug ticket, tagged `kora`, per incident fingerprint. When the same problem comes back the ticket's count is updated instead of a new ticket being made; a ticket you closed is followed by a new one.
+
+```toml
+[kora]
+tickets = true
+```
+
+### kora.tickets_per_hour
+<!-- gem: config-key/flynnosd.kora.tickets_per_hour | 2ca6285d26889e38 -->
+
+Value: integer 1 to 1000, default 10; most new tickets Kora makes in one hour across all devices (past it one rollup ticket counts the rest)
+
+The most new tickets Kora makes in one hour, across all devices, so a storm of new problems cannot bury the ticket list. Past it, each new kind of problem gets no ticket of its own that hour; one rollup ticket, "Kora: N more incidents this hour", lists them instead, and is updated as more arrive. A problem that already has a ticket always updates it, whatever the count.
+
+```toml
+[kora]
+tickets_per_hour = 10
+```
+
+### kora.maps_dir
+<!-- gem: config-key/flynnosd.kora.maps_dir | 7294654ec4b76971 -->
+
+Value: absolute path, optional; a folder of dependency maps, one <device id>.toml per device (for example DV-13.toml)
+
+A folder of dependency maps, one `<device id>.toml` per device (for example `DV-13.toml`), that tell Kora which drive feeds which mount and which service, so follow-on errors join the cause's incident. Without it each problem stands alone.
+
+```toml
+[kora]
+maps_dir = "/etc/flynnos/kora-maps"
+```
+
+### kora.lab_repo
+<!-- gem: config-key/flynnosd.kora.lab_repo | c609e77dc5f7bb0a -->
+
+Value: owner/name, optional; the public Proving Ground repository whose bundle-* artifacts the lab pull scores (empty: no lab pull)
+
+The public Proving Ground repository. When set, Kora downloads its `bundle-*` artifacts, replays them in a separate lab space and scores them against each bundle's `truth.json`. Lab results never mix with your devices.
+
+```toml
+[kora]
+lab_repo = "owner/kora-proving-ground"
+lab_token_file = "/etc/flynnos/secrets/kora-lab-token"
+```
+
+### kora.lab_token_file
+<!-- gem: config-key/flynnosd.kora.lab_token_file | 579e55aa08632065 -->
+
+Value: absolute path, required with lab_repo; a file holding only a read-only GitHub token (artifact downloads need one), not readable by group or others
+
+The file holding a read-only GitHub token; GitHub needs one even to download a public repository's artifacts. Only the path is written here. The file is read at each pull, must be a plain file owned by the user the service runs as and closed to group and others, and the token is never logged or kept. It is sent only to api.github.com, never to the storage link the download is redirected to, and that link is followed only to GitHub's own artifact hosts (`*.actions.githubusercontent.com` and GitHub's `productionresultssa*.blob.core.windows.net` storage).
+
+```toml
+[kora]
+lab_repo = "owner/kora-proving-ground"
+lab_token_file = "/etc/flynnos/secrets/kora-lab-token"
+```
+
+### kora.lab_every_min
+<!-- gem: config-key/flynnosd.kora.lab_every_min | 1bfa255c81ce8c47 -->
+
+Value: integer 30 to 10080, default 360; minutes between Proving Ground pulls
+
+Minutes between Proving Ground pulls. The first pull is a minute after the service starts.
+
+```toml
+[kora]
+lab_every_min = 360
+```
+
+### kora.lab_max_bundles
+<!-- gem: config-key/flynnosd.kora.lab_max_bundles | 592f8ea5ce69cc3a -->
+
+Value: integer 1 to 200, default 20; most new bundles scored in one pull
+
+The most new bundles scored in one pull, newest first. Bundles already scored are skipped.
+
+```toml
+[kora]
+lab_max_bundles = 20
+```
+
+## See also
+
+- [flynnosd owner](../command/flynnosd_owner.md): `owner kora` accepts a Tentacle's key
+- [ha_export](../settings/flynnosd.ha_export.md): the alert event Kora's urgent alerts go out on

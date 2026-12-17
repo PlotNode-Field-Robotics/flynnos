@@ -1,0 +1,1 @@
+{"smartctl":{"exit_status":4},"device":{"name":"/dev/nvme0","type":"nvme","protocol":"NVMe"},"model_name":"EXAMPLE NVME","smart_status":{"passed":false},"temperature":{"current":51},"power_cycle_count":10,"power_on_time":{"hours":100},"nvme_smart_health_information_log":{"critical_warning":4,"temperature":51,"percentage_used":3,"media_errors":0,"unsafe_shutdowns":2}}

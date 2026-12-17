@@ -1,0 +1,1 @@
+[{"unit":"jellyfin.service","load":"loaded","active":"active","sub":"running","description":"Jellyfin"},{"unit":"sonarr.service","load":"loaded","active":"failed","sub":"failed","description":"Sonarr"},{"unit":"-bad name","load":"loaded","active":"active","sub":"running","description":"x"}]

@@ -117,6 +117,8 @@ export function explain(e: unknown): string {
       case 'sign_in_required':
         return 'You are signed out.';
       default:
+        // a refused plan may lead with another code (`illegal_state`: an item is closed)
+        if (e.status === 422 && e.problems.length > 0) return `The server refused this: ${e.problems.join('; ')}. Nothing was written.`;
         return `The server said no (${e.status}). Nothing was written.`;
     }
   }
