@@ -27,7 +27,7 @@ use std::collections::BTreeSet;
 /// The number in a claim id, `c12` -> 12.
 pub fn number(id: &str) -> Option<u32> {
     let d = id.strip_prefix('c')?;
-    if d.is_empty() || d.len() > 6 || d.starts_with('0') || !d.bytes().all(|b| b.is_ascii_digit()) {
+    if d.is_empty() || d.len() > 9 || d.starts_with('0') || !d.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     d.parse().ok()
@@ -174,7 +174,7 @@ mod tests {
     fn numbers_parse_strictly() {
         assert_eq!(number("c1"), Some(1));
         assert_eq!(number("c120"), Some(120));
-        for bad in ["c", "c0", "c01", "C1", "1", "c1a", "c1234567", "x1"] {
+        for bad in ["c", "c0", "c01", "C1", "1", "c1a", "c1234567890", "x1"] {
             assert_eq!(number(bad), None, "{bad}");
         }
     }
