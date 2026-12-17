@@ -145,8 +145,8 @@ mod work_tests;
 pub use approvals::{ApprovalFail, ApprovalList, DeviceStatus, OpenedApproval};
 pub use auth::{Audit, AuthError, Clock, ExtDenied, ExtFail, PortalAuth, system_clock};
 pub use blob::{
-    BlobAnswer, BlobFile, BlobSource, MAX_BLOB_BYTES, MAX_BLOB_STREAMS, MAX_VARIANT_BYTES,
-    VARIANT_WIDTHS, VariantAnswer, markup_name, served_type,
+    BlobAnswer, BlobFile, BlobSource, MAX_BLOB_BYTES, MAX_BLOB_STREAMS, MAX_QUERY_PAGE,
+    MAX_VARIANT_BYTES, PageAnswer, VARIANT_WIDTHS, VariantAnswer, markup_name, served_type,
 };
 pub use categories::CategorySource;
 pub use changes::MAX_REASON_CHARS as MAX_CHANGE_REASON_CHARS;

@@ -24,8 +24,10 @@
 use crate::portal_item::{VisibleBlob, visible_blob};
 use flynnos_blobs::{BlobId, BlobStore};
 use flynnos_items::store::ItemReader;
-use flynnos_portal_api::{BlobAnswer, BlobFile, BlobSource, VariantAnswer, served_type};
-use flynnos_preview::pages::{PageError, PageRequest, render_page};
+use flynnos_portal_api::{
+    BlobAnswer, BlobFile, BlobSource, PageAnswer, VariantAnswer, served_type,
+};
+use flynnos_preview::pages::{PageError, PageImage, PageRequest, render_page};
 use flynnos_preview::viewer::Viewer;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -73,20 +75,53 @@ where
     }
 
     fn variant(&self, hex: &str, width: u32) -> VariantAnswer {
+        match self.render(hex, 1, width, has_variants) {
+            Drawn::Page(page) => VariantAnswer::Png(page.png),
+            Drawn::NotFound => VariantAnswer::NotFound,
+            Drawn::Unavailable => VariantAnswer::Unavailable,
+        }
+    }
+
+    fn page(&self, hex: &str, page: u32, width: u32) -> PageAnswer {
+        match self.render(hex, page, width, is_pdf) {
+            Drawn::Page(p) => PageAnswer::Png {
+                png: p.png,
+                pages: p.pages,
+            },
+            Drawn::NotFound => PageAnswer::NotFound,
+            Drawn::Unavailable => PageAnswer::Unavailable,
+        }
+    }
+}
+
+/// What the worker drew, or why not.
+enum Drawn {
+    Page(PageImage),
+    NotFound,
+    Unavailable,
+}
+
+impl<S: disc::Store + Send + Sync + 'static> StoreBlob<S>
+where
+    S::Error: std::fmt::Debug,
+{
+    /// Page `page` of a visible blob that passes `may`, drawn `width` wide by
+    /// the jailed preview worker (through its cache).
+    fn render(&self, hex: &str, page: u32, width: u32, may: fn(&VisibleBlob) -> bool) -> Drawn {
         let Some(vis) = self.reader.read(|v, _| visible_blob(v, hex)) else {
-            return VariantAnswer::NotFound;
+            return Drawn::NotFound;
         };
-        if !has_variants(&vis) {
-            return VariantAnswer::NotFound;
+        if !may(&vis) {
+            return Drawn::NotFound;
         }
         let Some(viewer) = self.viewer.as_deref() else {
-            return VariantAnswer::Unavailable;
+            return Drawn::Unavailable;
         };
         let Ok(id) = format!("sha256:{hex}").parse::<BlobId>() else {
-            return VariantAnswer::NotFound;
+            return Drawn::NotFound;
         };
-        let Ok(req) = PageRequest::new(1, width) else {
-            return VariantAnswer::NotFound;
+        let Ok(req) = PageRequest::new(page, width) else {
+            return Drawn::NotFound;
         };
         let mime = vis.mime.clone();
         // the same checked open as a download: no link, a plain file, the recorded size
@@ -107,14 +142,21 @@ where
             req,
             flynnos_blobs::Origin::Outside,
         ) {
-            Ok(page) => VariantAnswer::Png(page.png),
-            // the file itself cannot be drawn: asking again will not help
+            Ok(page) => Drawn::Page(page),
+            // the file itself cannot be drawn, or the page is past the end:
+            // asking again will not help
             Err(PageError::Refused(_) | PageError::NotPaged(_) | PageError::OutOfRange(_)) => {
-                VariantAnswer::NotFound
+                Drawn::NotFound
             }
-            Err(PageError::BadRequest(_) | PageError::Unavailable(_)) => VariantAnswer::Unavailable,
+            Err(PageError::BadRequest(_) | PageError::Unavailable(_)) => Drawn::Unavailable,
         }
     }
+}
+
+/// Only a PDF (by the type sniffed at upload) has pages to show. Drawing a
+/// page makes a PNG, so the file's own name does not matter here.
+fn is_pdf(vis: &VisibleBlob) -> bool {
+    vis.mime == "application/pdf"
 }
 
 /// Only a picture the browser may show inline (PNG, JPEG, GIF, WebP, no
@@ -237,6 +279,34 @@ mod tests {
         ] {
             assert!(!has_variants(&v(m, true)), "{m}");
         }
+    }
+
+    #[test]
+    fn only_a_pdf_has_pages() {
+        let v = |mime: &str, name: &str| VisibleBlob {
+            mime: mime.into(),
+            size: 1,
+            filename: name.into(),
+            show: !name.ends_with(".html"),
+        };
+        assert!(is_pdf(&v("application/pdf", "manual.pdf")));
+        // drawn as a PNG, so a markup name does not matter
+        assert!(is_pdf(&v("application/pdf", "manual.html")));
+        for m in ["image/png", "text/plain", "application/x-pdf", ""] {
+            assert!(!is_pdf(&v(m, "x.pdf")), "{m}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_hash_has_no_page() {
+        let t = tron();
+        let dir = scratch("nopage");
+        let src = StoreBlob::new(t.reader(), dir.clone());
+        assert!(matches!(
+            src.page(&"ab".repeat(32), 1, 400),
+            PageAnswer::NotFound
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
