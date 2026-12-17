@@ -1,8 +1,8 @@
 //! FT-862: notes through the real runner and TRON, below the HTTP layer.
 //! Flynn writes, pins and archives a note from the Portal; an agent writes a
 //! note for him; `GET /api/v1/notes` filters by whose, tag, about and words;
-//! one note carries its whole body and the notes about it; an agent cannot
-//! pin. Synthetic data only.
+//! one note carries its whole body, the notes about it and the tickets made
+//! from its lines (FT-866); an agent cannot pin. Synthetic data only.
 
 use super::*;
 use crate::portal_notes::StoreNotes;
@@ -185,6 +185,28 @@ fn flynn_writes_pins_and_archives_a_note_and_an_agent_writes_one_for_him() {
     );
     assert_eq!(one["versions"], 1);
     assert_eq!(one["notes_about"][0]["id"], "NT-2");
+    assert_eq!(one["sparked"], json!([]));
+
+    // a ticket made from one line (FT-866): one plan, the note's text untouched
+    let r = plan_apply(
+        &c,
+        json!([{"op": "create", "kind": "task", "as": "$t",
+                "fields": {"subject": "measure the wall", "origin_note": "NT-1"}},
+            {"op": "link", "from": "NT-1", "type": "sparked", "to": "$t",
+                "anchor": {"quote": "- [ ] measure the wall"}}]),
+        "k-note-0010",
+    );
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let made = r.body["created"][0].as_str().unwrap().to_owned();
+    let one = src(&c).note("NT-1").unwrap();
+    assert_eq!(
+        one["body"],
+        "Shed list\n- [ ] measure the wall\n- [x] buy hooks"
+    );
+    assert_eq!(one["versions"], 1);
+    assert_eq!(one["sparked"][0]["id"], made);
+    assert_eq!(one["sparked"][0]["title"], "measure the wall");
+    assert_eq!(one["sparked"][0]["quote"], "- [ ] measure the wall");
     assert!(src(&c).note(&ft).is_none());
     assert!(src(&c).note("NT-9").is_none());
 

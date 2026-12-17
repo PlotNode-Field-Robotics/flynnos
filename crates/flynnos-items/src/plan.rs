@@ -119,7 +119,8 @@ pub enum Op {
     },
     /// Soft delete: the item is hidden, nothing is erased. With `unlink`,
     /// its links to and from other items are removed in the same write, each
-    /// one recorded (FT-559); attachments stay.
+    /// one recorded (FT-559); its attachment links go too, the files stay
+    /// stored (FT-1057).
     Void {
         id: u64,
         expected: Option<u32>,
@@ -2510,18 +2511,19 @@ impl<'a> Parser<'a> {
                 }
             }
             "comment" => {
-                // comments are their own append-only write, never locked and
-                // never part of a plan: say exactly how to make one
+                // only a plan of nothing but comments reaches here (beside
+                // other ops a comment rides in their batch, FT-467): there
+                // is nothing to preview, so say how to send them (FT-1040)
                 let id = o.get("id").and_then(Value::as_str).unwrap_or("FT-12");
                 let id = if id.starts_with('$') { "FT-12" } else { id };
                 self.problems.push(
                     Problem::new(
                         format!("{path}/op"),
                         "invalid_argument",
-                        "comment is not a plan op: comments are never locked, so they go in their own call beside the plan",
+                        "comments alone are not a plan op: comments are never locked, so a plan of only comments has nothing to preview; send the same ops straight to apply. Beside other ops, or as note on a close or update, a comment rides in their plan",
                     )
                     .fix(format!(
-                        "call the comment tool: {{\"id\":\"{id}\",\"body\":\"...\",\"idempotency_key\":\"k-...\"}} (or apply with ops [{{\"op\":\"comment\",\"id\":\"{id}\",\"body\":\"...\"}}] alone)"
+                        "apply {{\"ops\":[{{\"op\":\"comment\",\"id\":\"{id}\",\"body\":\"...\"}}],\"idempotency_key\":\"k-<new key>\"}}, or the comment tool: {{\"id\":\"{id}\",\"body\":\"...\",\"idempotency_key\":\"k-<new key>\"}}"
                     )),
                 );
                 return None;
@@ -4862,6 +4864,33 @@ impl<'a> Sim<'a> {
                 });
             }
         }
+        // FT-1073: starting work on a ticket that open work still blocks
+        if let Some(Value::String(st)) = set.get("status")
+            && matches!(st.as_str(), "doing" | "in_progress")
+            && it.fields.get("status") != set.get("status")
+        {
+            let blockers: Vec<String> = self
+                .view
+                .open_blockers(id)
+                .into_iter()
+                .filter(|b| !self.closed(*b))
+                .map(|b| self.id_s(b))
+                .collect();
+            if !blockers.is_empty() {
+                self.warnings.push(Warning {
+                    path: format!("{path}/set/status"),
+                    code: "still_blocked",
+                    message: format!(
+                        "{} goes {st} while {} still blocks it; it will read blocked",
+                        self.id_s(id),
+                        blockers.join(", ")
+                    ),
+                    score: None,
+                    rule: None,
+                    gem: None,
+                });
+            }
+        }
         if let Some(t) = set.get("tags") {
             let had = tag_list(it.fields.get("tags"));
             let added: Vec<String> = tag_list(Some(t))
@@ -5167,29 +5196,22 @@ impl<'a> Sim<'a> {
         self.cur.get_mut(&id).unwrap().voided = true;
         self.effects.push(Effect::Void { id });
         // links stay stored and are listed as dangling until unlinked
-        let live: Vec<(u64, bool, String)> = self
+        let live: Vec<(u64, String)> = self
             .view
             .links_out(id)
             .into_iter()
             .chain(self.view.backlinks(id))
             .filter(|r| !self.unlinked.contains(&r.no))
-            .map(|r| {
-                // only a link between two items is removed by unlink: an
-                // attachment stays with the voided item
-                let items = id_of_ref(&r.from).is_some() && id_of_ref(&r.to).is_some();
-                (
-                    r.no,
-                    items,
-                    format!("LK-{} {} {} {}", r.no, r.from, r.ty, r.to),
-                )
-            })
+            .map(|r| (r.no, format!("LK-{} {} {} {}", r.no, r.from, r.ty, r.to)))
             .collect();
         let at = self.preview.len();
         self.preview.push(json!({"i": i, "op": "void", "at": path, "id": self.id_s(id), "open_children": open_children}));
         let mut unlinked = Vec::new();
         let mut dangling = Vec::new();
-        for (no, items, row) in live {
-            if unlink && items {
+        for (no, row) in live {
+            // an attachment link goes too: left behind it would dangle in
+            // every brief; the file stays stored (FT-1057)
+            if unlink {
                 // the same recorded unlink as {"op":"unlink","link":"LK-n"},
                 // shown as its own preview row (FT-559)
                 self.unlink_lk(i, path, no);
@@ -5199,7 +5221,7 @@ impl<'a> Sim<'a> {
             }
         }
         let note = if unlink {
-            "hidden, not erased; its links to other items are removed in this write, each one recorded in history; attachments stay"
+            "hidden, not erased; its links, attachment links included, are removed in this write, each one recorded in history; the files stay stored"
         } else {
             "hidden, not erased; its links stay stored and are listed as dangling until unlinked; void with unlink:true removes them in the same write"
         };
@@ -5703,13 +5725,26 @@ impl<'a> Sim<'a> {
             ty: ty.to_owned(),
             to: Tgt::Item(dst),
         });
+        // name the record this removes, when it is stored already (FT-971)
+        let lk = ref_of_id(src).and_then(|r| {
+            self.view
+                .links
+                .out_of(&r)
+                .into_iter()
+                .find(|l| l.live() && l.ty == ty && id_of_ref(&l.to) == Some(dst))
+                .map(|l| l.display())
+        });
         self.effects.push(Effect::Unlink {
             id,
             ty: ty.to_owned(),
             to,
             lk: None,
         });
-        self.preview.push(json!({"i": i, "op": "unlink", "at": path, "id": self.id_s(id), "type": ty, "to": self.id_s(to)}));
+        let mut row = json!({"i": i, "op": "unlink", "at": path, "id": self.id_s(id), "type": ty, "to": self.id_s(to)});
+        if let Some(lk) = lk {
+            row["link"] = json!(lk);
+        }
+        self.preview.push(row);
     }
 
     /// Remove a link by its record. Needs no version: links are immutable,
@@ -5828,6 +5863,18 @@ impl<'a> Sim<'a> {
     fn unlink_lk(&mut self, i: usize, path: &str, no: u64) {
         self.add_count("unlink");
         let at = format!("{path}/link");
+        // the same LK twice in one plan is one unlink (FT-971)
+        if self.unlinked.contains(&no) {
+            self.warnings.push(Warning {
+                path: at,
+                code: "duplicate_op",
+                message: format!("LK-{no} is already removed by an earlier op of this plan; this one does nothing"),
+                score: None,
+                rule: None,
+                gem: None,
+            });
+            return;
+        }
         let Some(rec) = self
             .view
             .links
@@ -5849,7 +5896,7 @@ impl<'a> Sim<'a> {
                         format!("link LK-{no} does not exist")
                     },
                 )
-                .fix("read the item with include links to see its LK ids"),
+                .fix("get the item (any view): its links list each LK id, under lk"),
             );
             return;
         };
