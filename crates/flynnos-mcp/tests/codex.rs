@@ -274,6 +274,20 @@ fn a_failing_attach_leaves_no_article_and_extracts_follow_their_file() {
     assert_eq!(s["fields"]["count"], 1, "{s}");
 }
 
+/// FT-942: version rows say when in the home zone too, beside `at`.
+#[test]
+fn version_rows_carry_t_local() {
+    let t = boot("vtl");
+    t.apply(
+        json!([{"op":"create","kind":"article","fields":{"title":"Firmware"}}]),
+        "key-apply-vtl001",
+    );
+    let r = get(&t, "@codex/versions/CDX-1", "summary");
+    let row = &r["fields"]["versions"][0];
+    assert!(row["at"].is_number(), "{r}");
+    assert!(row["t_local"].is_string(), "{r}");
+}
+
 /// FT-1072: the work view, the read apply offers after writing a page,
 /// carries the article's claims (counted by mark) and why.
 #[test]
@@ -359,6 +373,33 @@ fn files_are_listed_once_and_cut_before_the_body() {
         it["cut"]["attachments"]["shown"].as_u64().unwrap() < 6,
         "{r}"
     );
+}
+
+/// FT-963: a file once attached, or named by a record, is not waiting for
+/// an article; a loose upload still is.
+#[test]
+fn only_loose_uploads_wait_for_an_article() {
+    let t = boot("wait963");
+    let up = |byte: u8, key: &str| -> String {
+        let r = t.ok(
+            "upload",
+            json!({"files":[{"base64":b64(&[byte; 32]),"filename":"f.bin"}],"idempotency_key":key}),
+        );
+        r["data"]["blobs"][0]["blob"].as_str().unwrap().to_owned()
+    };
+    let once = up(1, "key-up-963-001");
+    let named = up(2, "key-up-963-002");
+    up(3, "key-up-963-003");
+    t.apply(
+        json!([{"op":"create","kind":"article","as":"$a","fields":{"title":"Notes",
+            "body":format!("the manual is {named}")}},
+            {"op":"attach","id":"$a","blob":once,"filename":"f.bin"}]),
+        "key-apply-963-01",
+    );
+    let lk = get(&t, "CDX-1", "work")["attachments"][0]["lk"].clone();
+    t.apply(json!([{"op":"detach","link":lk}]), "key-apply-963-02");
+    let l = get(&t, "@codex", "full");
+    assert_eq!(l["fields"]["needs"]["waiting_count"], 1, "{l}");
 }
 
 /// FT-898: under a byte budget @codex cuts its lists (waiting files) and

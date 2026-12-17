@@ -21,6 +21,7 @@
   // History) and a comment box pinned to the bottom. It fills whatever box
   // holds it (the full page or the right pane of the desktop split) and
   // scrolls inside it; the width rules are container queries, not the window.
+  import { isCodexArticle, keepArticle, keptGeneration } from '../lib/offlineArticles';
   import { untrack } from 'svelte';
   import type { Attachment } from 'svelte/attachments';
   import { ApiFailure, confirmed, Unconfirmed } from '../lib/api';
@@ -103,11 +104,16 @@
     }
     const mine = ++seq;
     if (shown !== id) load = { phase: 'loading' };
+    const keptGen = keptGeneration();
     getItem(id)
       .then((item) => {
         if (mine !== seq) return;
         shown = id;
         load = { phase: 'ok', item };
+        // offline reading (C8): this device keeps the last 20 Codex articles opened
+        if (item.article && isCodexArticle(item.id, item.kind)) {
+          void keepArticle({ id: item.id, title: item.title ?? item.id, provenance: item.provenance, updated: item.updated, article: item.article }, keptGen);
+        }
       })
       .catch((e: unknown) => {
         if (mine !== seq) return;

@@ -514,3 +514,56 @@ test('a version read before an agent changed it is unchecked again and names who
   await page.getByTestId('mark-read').click();
   await expect(page.getByTestId('review-msg')).toContainText('Not saved');
 });
+
+// Codex C8 (FT-1035): offline reading. An opened Codex article is kept on
+// the device; with the server out of reach the sign-in page lists it and opens
+// it read-only; the server saying signed out wipes the copy.
+/** The ids this device keeps for offline reading (lib/offlineArticles.ts). */
+const keptIds = (page: Parameters<typeof openShell>[0]) =>
+  page.evaluate(
+    () =>
+      new Promise<string[]>((resolve) => {
+        const open = indexedDB.open('flynn-offline-articles', 1);
+        open.onupgradeneeded = () => open.result.createObjectStore('articles', { keyPath: 'id' });
+        open.onerror = () => resolve([]);
+        open.onsuccess = () => {
+          const req = open.result.transaction('articles', 'readonly').objectStore('articles').getAllKeys();
+          req.onsuccess = () => {
+            open.result.close();
+            resolve((req.result as string[]).sort());
+          };
+          req.onerror = () => resolve([]);
+        };
+      }),
+  );
+
+test('a kept article reads offline, read-only, and sign-out forgets it', async ({ page }) => {
+  const state = await open(page);
+  await expect(page.getByRole('heading', { name: 'Synthetic inverter manual notes' }).first()).toBeVisible();
+  await expect.poll(() => keptIds(page)).toEqual(['CDX-1']);
+  // the server goes away (registered last, so it wins over the mock)
+  const away = (route: import('@playwright/test').Route) => route.abort('failed');
+  await page.route('**/api/v1/**', away);
+  await page.reload();
+  await expect(page.getByRole('status')).toContainText('Cannot reach the server');
+  const shelf = page.getByTestId('offline-shelf');
+  await expect(shelf).toBeVisible();
+  await shelf.getByTestId('offline-article').filter({ hasText: 'CDX-1' }).click();
+  const reader = page.getByTestId('offline-reader');
+  await expect(reader).toContainText('Offline copy, read-only');
+  await expect(reader.getByRole('heading', { name: 'Synthetic inverter manual notes' }).first()).toBeVisible();
+  // nothing that writes is offered
+  await expect(reader.getByRole('button', { name: /read it|^Edit$|Photo|Roll back/ })).toHaveCount(0);
+  await reader.getByRole('button', { name: 'Back' }).click();
+
+  // back online, the session has ended: the copy is wiped
+  await page.unroute('**/api/v1/**', away);
+  state.signedIn = false;
+  await page.reload();
+  await expect(page.getByRole('status')).toContainText('Signed out');
+  await expect.poll(() => keptIds(page)).toEqual([]);
+  await page.route('**/api/v1/**', away);
+  await page.reload();
+  await expect(page.getByRole('status')).toContainText('Cannot reach the server');
+  await expect(page.getByTestId('offline-shelf')).toHaveCount(0);
+});
