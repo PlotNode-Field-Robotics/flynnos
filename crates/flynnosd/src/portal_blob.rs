@@ -14,12 +14,21 @@
 //! `fstat`ed on the open descriptor: it must be a plain file whose length is
 //! the size the ledger recorded for the blob. Anything else is `NotFound`. The
 //! route streams the open file in chunks, so nothing here reads a file whole.
+//!
+//! Size variants (`?w=400|1200`, Codex C1, FT-1028) go through the same
+//! visibility rule and the same open, then the viewer's jailed worker and its
+//! cache ([`flynnos_preview::pages::render_page`]). Only a picture the browser
+//! may show inline (PNG, JPEG, GIF, WebP, no markup name) has variants; no
+//! decoder ever runs in this process.
 
 use crate::portal_item::{VisibleBlob, visible_blob};
 use flynnos_blobs::{BlobId, BlobStore};
 use flynnos_items::store::ItemReader;
-use flynnos_portal_api::{BlobAnswer, BlobFile, BlobSource};
+use flynnos_portal_api::{BlobAnswer, BlobFile, BlobSource, VariantAnswer, served_type};
+use flynnos_preview::pages::{PageRequest, render_page};
+use flynnos_preview::viewer::Viewer;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// The blob source over the item store's read model and the blob store's files.
 pub struct StoreBlob<S: disc::Store>
@@ -29,6 +38,8 @@ where
     reader: ItemReader<S>,
     /// The blob store's root (`<data>/blobs`).
     root: PathBuf,
+    /// The preview viewer that makes size variants (`None`: there are none).
+    viewer: Option<Arc<Viewer>>,
 }
 
 impl<S: disc::Store> StoreBlob<S>
@@ -36,7 +47,17 @@ where
     S::Error: std::fmt::Debug,
 {
     pub fn new(reader: ItemReader<S>, root: PathBuf) -> Self {
-        StoreBlob { reader, root }
+        StoreBlob {
+            reader,
+            root,
+            viewer: None,
+        }
+    }
+
+    /// Make size variants with this viewer (the jailed worker and its cache).
+    pub fn with_viewer(mut self, viewer: Option<Arc<Viewer>>) -> Self {
+        self.viewer = viewer;
+        self
     }
 }
 
@@ -49,6 +70,48 @@ where
             return BlobAnswer::NotFound;
         };
         open_visible(&self.root, hex, vis)
+    }
+
+    fn variant(&self, hex: &str, width: u32) -> VariantAnswer {
+        let Some(vis) = self.reader.read(|v, _| visible_blob(v, hex)) else {
+            return VariantAnswer::NotFound;
+        };
+        // only a picture the browser may show inline has variants
+        let (ctype, inline) = served_type(&vis.mime);
+        if !inline || !vis.show || !ctype.starts_with("image/") {
+            return VariantAnswer::NotFound;
+        }
+        let Some(viewer) = self.viewer.as_deref() else {
+            return VariantAnswer::Unavailable;
+        };
+        let Ok(id) = format!("sha256:{hex}").parse::<BlobId>() else {
+            return VariantAnswer::NotFound;
+        };
+        let Ok(req) = PageRequest::new(1, width) else {
+            return VariantAnswer::NotFound;
+        };
+        let mime = vis.mime.clone();
+        // the same checked open as a download: no link, a plain file, the recorded size
+        let root = self.root.clone();
+        let hex = hex.to_string();
+        let open = move || match open_visible(&root, &hex, vis.clone()) {
+            BlobAnswer::Found(f) => Ok(f.file),
+            BlobAnswer::NotFound => Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "blob file missing or changed",
+            )),
+        };
+        match render_page(
+            viewer,
+            &open,
+            &id,
+            &mime,
+            req,
+            flynnos_blobs::Origin::Outside,
+        ) {
+            Ok(page) => VariantAnswer::Png(page.png),
+            Err(_) => VariantAnswer::Unavailable,
+        }
     }
 }
 
