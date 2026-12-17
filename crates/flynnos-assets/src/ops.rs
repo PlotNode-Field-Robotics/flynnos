@@ -6,7 +6,8 @@
 //!   `meter_defs`;
 //! - `record_meter {asset, meter, value, ...}` -> `create` of a reading
 //!   (merge-safe: it may go to `apply` without a plan);
-//! - `locate {asset, place}` -> `create` of a manual location reading;
+//! - `locate {asset, place, confidence?}` -> `create` of a location reading:
+//!   manual from a person or the owner, source `agent` from an agent (FT-958);
 //! - `record_location {asset, place?, gps?, source, confidence?}` ->
 //!   `create` of a location reading from a radio, a photo or a device;
 //! - `assess {id, confidence}` with `reason` -> `update` of `review`;
@@ -257,7 +258,16 @@ fn locate(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
     let o = op.as_object().cloned().unwrap_or_default();
     let mut errs = only_keys(
         &o,
-        &["op", "kind", "asset", "place", "at", "note", "corrects"],
+        &[
+            "op",
+            "kind",
+            "asset",
+            "place",
+            "at",
+            "note",
+            "corrects",
+            "confidence",
+        ],
         path,
     );
     let asset = str_arg(&o, "asset", path, &mut errs);
@@ -277,8 +287,19 @@ fn locate(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
     }
     let mut f = reading_fields(&o, asset, LOCATION_METER);
     f.insert("place".into(), json!(place));
-    f.insert("source".into(), json!({"type": "manual"}));
-    f.insert("confidence".into(), json!(1));
+    // FT-958: a person's locate is manual and sure; an agent's is its own
+    // guess (source agent), shown unconfirmed until a person says so
+    if matches!(ctx.who.role(), Role::Agent | Role::FormAgent) {
+        let c = o
+            .get("confidence")
+            .cloned()
+            .unwrap_or(json!(crate::computed::LOCATION_MIN_CONFIDENCE));
+        f.insert("source".into(), json!({"type": "agent"}));
+        f.insert("confidence".into(), c);
+    } else {
+        f.insert("source".into(), json!({"type": "manual"}));
+        f.insert("confidence".into(), json!(1));
+    }
     inherit_at(ctx, &mut f);
     Ok(create_reading(f))
 }

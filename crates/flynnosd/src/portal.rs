@@ -1450,9 +1450,10 @@ mod tests {
             .cloned()
     }
 
-    /// An agent imports an unconfirmed asset: its id.
+    /// A connector imports an unconfirmed asset (so an agent may assess
+    /// it, AS-011): its id.
     fn import(t: &T, ext: &str, key: &str) -> String {
-        let agent = Principal::mcp("desk-a", "desk-a-s1");
+        let agent = Principal::connector("ha-import", "c1");
         let tron = &t.cmds.core.tron;
         let out = tron
             .plan(
