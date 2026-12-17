@@ -374,3 +374,26 @@ fn files_are_listed_once_and_cut_before_the_body() {
         "{r}"
     );
 }
+
+/// FT-898: under a byte budget @codex cuts its lists (waiting files) and
+/// keeps the usage examples whole, so they can still be sent.
+#[test]
+fn a_small_codex_landing_keeps_its_examples_whole() {
+    let t = boot("land898");
+    for i in 0..25u8 {
+        t.ok(
+            "upload",
+            json!({"files":[{"base64":b64(&[i + 1; 40]),"filename":format!("loose-{i}.bin")}],
+                "idempotency_key":format!("key-up-898-{i:03}")}),
+        );
+    }
+    let whole = get(&t, "@codex", "summary");
+    let r = t.ok("get", json!({"ids":["@codex"],"max_bytes":3000}));
+    let f = &r["items"][0]["fields"];
+    for k in ["search", "write", "update"] {
+        assert_eq!(f[k], whole["fields"][k], "{k} cut: {r}");
+    }
+    let shown = f["needs"]["waiting_files"].as_array().map_or(0, Vec::len);
+    assert!(shown < 20, "{r}");
+    assert_eq!(f["needs"]["waiting_count"], 25, "{r}");
+}
