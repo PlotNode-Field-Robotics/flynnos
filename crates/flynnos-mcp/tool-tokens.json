@@ -1,6 +1,6 @@
 {
   "estimated": true,
-  "hash": "5eaea0987807a5b14b427f5905d4c873afbabea816d78cca68f2542cb25a9410",
+  "hash": "ea6cbde319b638934a68ca1dace08dc499f057f47169b43e4a23c1b20e8362c5",
   "instructions_tokens": 226,
   "method": "estimate: characters / 1.96, rounded up (calibrated on the 2026-12-06 and 2026-12-09 count_tokens refreshes so the estimate is at least the exact count); refresh with `cargo run -p flynnos-mcp --features dev-tools --bin tool-budget -- refresh`",
   "tools": [
@@ -30,7 +30,7 @@
     },
     {
       "name": "apply",
-      "tokens": 644
+      "tokens": 641
     },
     {
       "name": "claim",
