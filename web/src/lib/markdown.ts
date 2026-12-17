@@ -23,12 +23,13 @@ export type Block =
   | { t: 'pre'; text: string }
   | { t: 'table'; align: Align[]; head: Span[][]; rows: Span[][][] };
 
-/** An address a link may point to: http(s), or an item or help page of ours. */
+/** An address a link may point to: http(s), or an item, help or bench-guide page of ours. */
 export function safeHref(href: string): string | null {
   const h = href.trim();
   if (/^https?:\/\/[^\s<>"'\p{Cc}]{1,2000}$/iu.test(h)) return h;
   if (/^\/i\/[A-Z]{1,3}-[0-9]{1,12}$/.test(h)) return h;
   if (/^\/help\?p=[A-Za-z0-9._-]{1,100}\/[A-Za-z0-9._-]{1,100}$/.test(h)) return h;
+  if (/^\/guides(?:\?g=[a-z0-9-]{1,64}(?:&t=[a-z0-9-]{1,32})?)?$/.test(h)) return h;
   return null;
 }
 
