@@ -269,6 +269,12 @@ fn a_device_that_is_off_is_said_in_plain_words_and_retiring_ends_access() {
     let (v, err) = r.call(&desk, "device", run("bench"));
     assert!(err && v["error"]["trouble"] == "device_off", "{v}");
     assert_eq!(r.core.tron.device_job(1).unwrap().state, "not_started");
+    // FT-1052: off is not a server fault; no "send it again"
+    let next = v["error"]["legal_next"].to_string();
+    assert!(next.contains("@device/DV-1"), "{v}");
+    assert!(next.contains("only Flynn can turn it on"), "{v}");
+    assert!(!next.contains("send the same call again"), "{v}");
+    assert!(!next.contains("fix the server"), "{v}");
 
     r.write(
         json!({"op": "update", "id": "DV-1", "expected_version": "v:2", "set": {"state": "retired"}}),

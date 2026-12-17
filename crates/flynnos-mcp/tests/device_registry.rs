@@ -226,6 +226,10 @@ fn without_reach_the_records_still_list_and_health_has_no_device_block() {
     let f = r.fields("@devices");
     assert_eq!(f["count"], 1, "{f}");
     assert_eq!(f["devices"][0]["now"], "unknown", "{f}");
+    // FT-1052: listed devices never come with "not configured"
+    assert!(f.get("configured").is_none(), "{f}");
+    assert!(f.get("why").is_none(), "{f}");
+    assert!(f["source"].as_str().unwrap().contains("device list"), "{f}");
     let h = r.fields("@health");
     assert!(h.get("devices").is_none(), "{h}");
 }
