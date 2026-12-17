@@ -34,6 +34,8 @@ An article (`CDX-n`) is one thing the knowledge store (the Codex) knows: a manua
 
 A claim is `{text, mark, applies, source, at}`. `text` (up to 1000 characters) and `mark` are required. The mark says how sure it is: `source-says`, `flynn-saw`, `tested` or `disputed`. `applies` says which model, hardware revision and firmware it holds for. `source` says where it comes from, such as a page or a ticket. A file is not the knowledge: what it says, what Flynn saw, what was tested and what is in dispute are claims.
 
+Only Flynn marks a claim `flynn-saw` (rule `CDX-014`): an agent that relays what he saw marks it `source-says` and names the source. Add one claim with `add_claim`; `set.claims` replaces the whole list and warns `claims_dropped` when claims go.
+
 Worked out on every read: `files` (versions of each file, up to 100 files and 20 older versions each), `links` and `touches`.
 
 ## Words articles

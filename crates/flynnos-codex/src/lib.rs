@@ -12,7 +12,7 @@
 //!   body, file name and label of an owner-words article from agents;
 //! - **tags** ([`tags`], [`rules`]): a starter list as data, a new tag needs a
 //!   reason (CDX-001), only Flynn pins or unpins (CDX-002), `similar_tag` warnings;
-//! - **ops** ([`ops`]): `rollback_article`, `prune_files`;
+//! - **ops** ([`ops`]): `add_claim`, `rollback_article`, `prune_files`;
 //! - **reads**: registries `@codex` (landing), `@codex/search/<query>`,
 //!   `@codex/related/CDX-n`, `@codex/versions/CDX-n`,
 //!   `@codex/diff/CDX-n/<from>/<to>`, `@codex/tags`; computed `files`,
@@ -436,7 +436,7 @@ impl Schema for CodexSchema {
         m
     }
     fn describe(&self) -> String {
-        "Codex articles CDX-N (kind article): title*, type, area, why, body, notes, tags, need, applies, claims [{text, mark source-says|flynn-saw|tested|disputed, applies {model, hw_rev, firmware}, source}], pinned, favorite. Files are attachments; same filename = new version. Read: get @codex (landing), @codex/search/<words>, @codex/related/CDX-n, @codex/versions/CDX-n, @codex/tags. Ops: rollback_article, prune_files. A new tag needs a reason. Only Flynn pins.".into()
+        "Codex articles CDX-N (kind article): title*, type, area, why, body, notes, tags, need, applies, claims [{text, mark source-says|flynn-saw|tested|disputed, applies {model, hw_rev, firmware}, source}], pinned, favorite. Files are attachments; same filename = new version. Read: get @codex (landing), @codex/search/<words>, @codex/related/CDX-n, @codex/versions/CDX-n, @codex/tags. Ops: add_claim, rollback_article, prune_files. A new tag needs a reason. Only Flynn pins or marks flynn-saw.".into()
     }
 }
 

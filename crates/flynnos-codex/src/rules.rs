@@ -230,9 +230,63 @@ fn file_unique(l: &Look<'_>, id: ItemId) -> Option<Witness> {
     (!others.is_empty()).then(|| Witness::with("file", others))
 }
 
+/// CDX-014: a `flynn-saw` claim says Flynn saw it himself (RL-78), so only
+/// Flynn writes one (FT-938). An agent that relays what he saw marks it
+/// `source-says` with the source; claims already marked stay as they are.
+pub const CDX_014: Rule = Rule {
+    id: "CDX-014",
+    rev: 1,
+    says: "Only Flynn marks a claim flynn-saw: it says he saw it himself",
+    fix: "mark it source-says and name the source (\"Flynn, in chat\"); Flynn marks it flynn-saw from PORTAL",
+    gem: "rules/CDX-014",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: Watch {
+        kinds: &[ARTICLE],
+        fields: &["claims"],
+        links: &[],
+        hop: Hop::None,
+    },
+    check: Check::Change(flynn_saw_is_flynns),
+};
+
+/// The texts of the `flynn-saw` claims in a claims list.
+fn saw_texts(v: Option<&Value>) -> Vec<&str> {
+    v.and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|c| c.get("mark").and_then(Value::as_str) == Some("flynn-saw"))
+        .map(|c| c.get("text").and_then(Value::as_str).unwrap_or("").trim())
+        .collect()
+}
+
+fn flynn_saw_is_flynns(c: &Change<'_>) -> Option<Witness> {
+    if c.field != "claims" || c.role == Role::Owner || c.writer_is_flynn {
+        return None;
+    }
+    let before = c
+        .before
+        .items
+        .get(&c.item)
+        .and_then(|b| b.fields.get("claims"));
+    // each flynn-saw claim already there may stay once; any more is new
+    let mut had = saw_texts(before);
+    for t in saw_texts(c.value) {
+        match had.iter().position(|h| *h == t) {
+            Some(i) => {
+                had.swap_remove(i);
+            }
+            None => return Some(Witness::at("claims")),
+        }
+    }
+    None
+}
+
 pub fn pack() -> RulePack {
     RulePack {
         plugin: "codex",
-        rules: vec![CDX_001, CDX_002, CDX_010, CDX_011, CDX_012, CDX_013],
+        rules: vec![
+            CDX_001, CDX_002, CDX_010, CDX_011, CDX_012, CDX_013, CDX_014,
+        ],
     }
 }

@@ -4589,6 +4589,39 @@ impl<'a> Sim<'a> {
                 });
             }
         }
+        // FT-939: set.claims replaces the whole list; say how many go
+        if let (Some(Value::Array(new)), Some(Value::Array(old))) =
+            (set.get("claims"), it.fields.get("claims"))
+        {
+            fn text(c: &Value) -> Option<&str> {
+                c.get("text").and_then(Value::as_str).map(str::trim)
+            }
+            let mut keep: Vec<_> = new.iter().map(text).collect();
+            let dropped = old
+                .iter()
+                .filter(|c| match keep.iter().position(|k| *k == text(c)) {
+                    Some(i) => {
+                        keep.swap_remove(i);
+                        false
+                    }
+                    None => true,
+                })
+                .count();
+            if dropped > 0 {
+                self.warnings.push(Warning {
+                    path: format!("{path}/set/claims"),
+                    code: "claims_dropped",
+                    message: format!(
+                        "set.claims replaces every claim of {}: {dropped} of {} claims are removed; to add one use add_claim",
+                        self.id_s(id),
+                        old.len()
+                    ),
+                    score: None,
+                    rule: None,
+                    gem: None,
+                });
+            }
+        }
         if let Some(t) = set.get("tags") {
             let had = tag_list(it.fields.get("tags"));
             let added: Vec<String> = tag_list(Some(t))
