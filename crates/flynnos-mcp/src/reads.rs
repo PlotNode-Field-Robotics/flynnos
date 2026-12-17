@@ -1100,12 +1100,17 @@ where
                 // registry kinds (categories) are read through get @categories
                 if kinds.is_none() && !schema.listed(&it.kind) {
                     // a text search says how many records it left out (FT-944)
+                    let closed = it.closed.is_some() || schema.settled(it);
                     let state_ok = match state {
-                        "open" => it.closed.is_none(),
-                        "closed" => it.closed.is_some(),
+                        "open" => !closed,
+                        "closed" => closed,
                         _ => true,
                     };
+                    // only a plain text search: a filter would narrow them
                     if !text.is_empty()
+                        && filter.is_empty()
+                        && links.is_empty()
+                        && touched.is_none()
                         && state_ok
                         && !schema.quiet(&it.kind)
                         && schema.hidden_unless(it).is_none()

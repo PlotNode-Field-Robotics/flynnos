@@ -57,8 +57,6 @@ fn ok(c: &Core<MemStore>, name: &str, args: Value) -> Value {
 }
 
 /// One query's result (it may hold `error`).
-
-/// One query's result (it may hold `error`).
 fn query(c: &Core<MemStore>, q: Value) -> Value {
     ok(c, "find", json!({"queries": [q]}))["results"][0].clone()
 }
@@ -137,6 +135,9 @@ fn text_finds_comments_links_and_says_what_it_left_out() {
             .contains(&json!("task")),
         "{r}"
     );
+    // a filter narrows: no count of records it would not show
+    let r = find(&c, json!({"text": "quasar", "filter": {"status": "todo"}}));
+    assert!(r.get("other_kinds").is_none(), "{r}");
     let r = find(&c, json!({"text": "quasar", "kinds": ["project"]}));
     assert_eq!(ids(&r), ["PJ-1"], "{r}");
 }
