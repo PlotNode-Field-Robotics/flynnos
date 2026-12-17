@@ -256,6 +256,16 @@ fn cut_lists(j: &Value) -> Vec<(Vec<&'static str>, String)> {
                 out.push((vec!["fields"], k.clone()));
             }
         }
+        // a registry's grouped lists, such as @codex's needs (FT-898)
+        for group in ["needs"] {
+            if let Some(g) = f.get(group).and_then(Value::as_object) {
+                for (k, x) in g {
+                    if x.as_array().is_some_and(|a| !a.is_empty()) {
+                        out.push((vec!["fields", group], k.clone()));
+                    }
+                }
+            }
+        }
     }
     // an item's children and links (FT-630)
     for k in ["children", "linked_from", "links"] {
@@ -307,7 +317,9 @@ fn cut_texts(j: &Value) -> Vec<(Vec<&'static str>, String)> {
     let mut out = Vec::new();
     if let Some(f) = j["fields"].as_object() {
         for (k, x) in f {
-            if x.as_str().is_some_and(|t| t.len() > MIN_TEXT) {
+            if x.as_str()
+                .is_some_and(|t| t.len() > MIN_TEXT && !is_call(t))
+            {
                 out.push((vec!["fields"], k.clone()));
             }
         }
@@ -319,6 +331,19 @@ fn cut_texts(j: &Value) -> Vec<(Vec<&'static str>, String)> {
         out.push((vec!["comments", "last"], "body".to_owned()));
     }
     out
+}
+
+/// A usage example (`get {...}`, `apply {...}`): cut, it is broken JSON
+/// that cannot be sent, so it stays whole and lists go first (FT-898).
+fn is_call(text: &str) -> bool {
+    const TOOLS: &[&str] = &[
+        "get", "find", "plan", "apply", "history", "brief", "upload", "claim", "release",
+        "comment", "recall", "device",
+    ];
+    text.starts_with("{\"op\"")
+        || text
+            .split_once(' ')
+            .is_some_and(|(w, rest)| TOOLS.contains(&w) && rest.starts_with('{'))
 }
 
 /// A text is never cut shorter than this many bytes.
