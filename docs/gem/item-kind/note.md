@@ -37,6 +37,12 @@ A note links with the usual link types: `about` (what the note is about, any ite
 
 Read them with `find {"queries":[{"kinds":["note"]}]}` or `get {"ids":["NT-3"]}`.
 
+## Reading and quick notes
+
+- `find` takes two note filters. `about` takes an item id and gives the notes about it: `{"kinds":["note"],"filter":{"about":"FT-201"}}`. `author` takes `mine` (Flynn's own notes), `agents` (every agent's note) or one agent's name. Each row shows its `author`.
+- Every `get` of an item, in every view, carries `notes`: the id, title (or the first line of the body) and author of each note about it, with `for` and `archived` when set. A note by `flynn` holds Flynn's own words. Past 20 notes, `notes_more` gives the find that lists them all. A note's own read shows its `author`.
+- A quick note in one call, with no plan: `apply {"ops":[{"op":"capture","as":"note","body":"buy hooks","for":"flynn"}]}`. `subject` stands for `body` when no body is sent; `title`, `tags` and `for` may be added. The default capture is still an idea ticket. Links come after, with a `link` op (plan, then apply).
+
 ## Who may change what
 
 Flynn's own words are never edited (RL-18). On a note Flynn wrote, anyone else's change of `title` or `body` is refused with rule RC-050, and so is a kind change or a void, since either would take his words out from under the guard:

@@ -2,7 +2,7 @@
 id: article
 kind: item-kind
 summary: One thing the knowledge store knows, such as a manual, a how-to or the owner's own words, with its files and claims
-spec_hash: 34bcc4984c91399b
+spec_hash: 17efee425de83810
 ---
 
 # article

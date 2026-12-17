@@ -61,12 +61,22 @@ fn article<'a>(
 fn rollback_article(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
     let path = ctx.path;
     let it = article(ctx, op, &["op", "kind", "id", "to", "expected_version"])?;
-    let to = op.get("to").and_then(Value::as_u64).filter(|n| *n > 0);
+    // a number, or the v:N a versions row gives (FT-942)
+    let to = op
+        .get("to")
+        .and_then(|v| {
+            v.as_u64().or_else(|| {
+                v.as_str()
+                    .and_then(|s| s.strip_prefix("v:"))
+                    .and_then(|n| n.parse().ok())
+            })
+        })
+        .filter(|n| *n > 0);
     let exp = op.get("expected_version").and_then(Value::as_str);
     let mut errs = Vec::new();
     if to.is_none() {
         errs.push(
-            bad(format!("{path}/to"), "to is the version to go back to (a number)")
+            bad(format!("{path}/to"), "to is the version to go back to (a number, or v:N as a versions row gives it)")
                 .fix("{\"op\":\"rollback_article\",\"id\":\"CDX-3\",\"to\":2,\"expected_version\":\"v:5\"}"),
         );
     }

@@ -2,7 +2,7 @@
 id: review_article
 kind: plan-op
 summary: Flynn's "I've read it" for one version of a Codex article
-spec_hash: 0000000000000000
+spec_hash: bf3bed3492ba1fc3
 ---
 
 # review_article

@@ -215,3 +215,44 @@ fn without_reach_the_records_still_list_and_health_has_no_device_block() {
     let h = r.fields("@health");
     assert!(h.get("devices").is_none(), "{h}");
 }
+
+/// FT-993: a device record read with get or find says whether the machine
+/// answered at the last look, next to its join state.
+#[test]
+fn get_and_find_say_whether_a_ready_device_answers_now() {
+    let r = rig(true);
+    r.device(1, "lab-a", "a.example");
+    r.device(2, "lab-b", "b.example");
+    r.device(3, "lab-c", "c.example");
+    *r.fake.up.lock().unwrap() = vec!["a.example".into()];
+    r.look();
+    let g = r.ok("get", json!({"ids": ["DV-1", "DV-2"]}));
+    let items = g["items"].as_array().unwrap();
+    assert_eq!(items[0]["now"], "up", "{g}");
+    assert_eq!(items[1]["now"], "off", "{g}");
+    // the full view keeps the join state beside it
+    let full = r.ok("get", json!({"ids": ["DV-2"], "view": "full"}));
+    assert_eq!(full["items"][0]["fields"]["state"], "ready", "{full}");
+    assert_eq!(full["items"][0]["now"], "off", "{full}");
+    assert!(g["device_now_note"].is_string(), "{g}");
+
+    let f = r.ok("find", json!({"queries": [{"kinds": ["device"]}]}));
+    let rows = f["results"][0]["rows"].as_array().unwrap();
+    let now = |id: &str| {
+        rows.iter()
+            .find(|x| x["id"] == id)
+            .map(|x| x["now"].clone())
+    };
+    assert_eq!(now("DV-1"), Some(json!("up")), "{f}");
+    assert_eq!(now("DV-2"), Some(json!("off")), "{f}");
+    assert_eq!(now("DV-3"), Some(json!("off")), "{f}");
+}
+
+#[test]
+fn a_box_without_reach_adds_nothing_to_device_records() {
+    let r = rig(false);
+    r.device(1, "lab-a", "a.example");
+    let g = r.ok("get", json!({"ids": ["DV-1"]}));
+    assert!(g["items"][0].get("now").is_none(), "{g}");
+    assert!(g.get("device_now_note").is_none(), "{g}");
+}

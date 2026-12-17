@@ -820,7 +820,7 @@ fn review_receipts_are_flynns_and_bound_to_a_version() {
     assert!(first_problem(&r).contains("conflict"), "{r:?}");
     let r = t
         .run_portal(json!([{"op":"update","id":id,"expected_version":t.v(&id),
-            "set":{"reviewed":1}}]))
+            "set":{"reviewed":7}}]))
         .unwrap_err();
     assert!(first_problem(&r).contains("CDX-015"), "{r:?}");
     // his own edit keeps it checked
@@ -836,7 +836,10 @@ fn review_receipts_are_flynns_and_bound_to_a_version() {
     assert_eq!(c["review_detail"]["since"], v);
     assert_eq!(c["review_detail"]["read"], 1);
     // an agent's rollback leaves the receipt alone (and is allowed)
-    t.run(json!([{"op":"rollback_article","id":id,"to":1,"expected_version":t.v(&id)}]));
+    t.run(
+        json!([{"op":"rollback_article","id":id,"to":1,"expected_version":t.v(&id),
+        "reason":"back to the first text"}]),
+    );
     assert_eq!(t.item(&id).fields["reviewed"], 1);
     // the owner path reads it again; the landing lists what is unchecked
     assert_eq!(t.reg("@codex")["needs"]["unchecked_count"], 1);

@@ -319,6 +319,17 @@ collector_cfg!(
         /// Drop the routine lifecycle lines of per-user systemd managers
         /// (two dozen for every SSH login).
         quiet_user_managers: bool = true,
+        /// Chatty lines counted into one summary event per
+        /// `rollup_window_s` (`collectors::rollup`): `{ name, identifier,
+        /// message, upto, level }`. Lines above `upto` (default notice),
+        /// critical lines and lines that mention a failure are kept.
+        rollup_lines: Vec<crate::collectors::rollup::RollupLine> = Vec::new(),
+        /// Count the body lines of tracebacks a container prints one line
+        /// at a time; the error line before and the exception after are
+        /// kept.
+        rollup_tracebacks: bool = false,
+        /// The roll-up window, seconds.
+        rollup_window_s: u64 = 300,
     }
 );
 collector_cfg!(
