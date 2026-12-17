@@ -1752,6 +1752,24 @@ fn the_ha_app_profile_rolls_up_chatty_lines_and_keeps_new_errors() {
             "13:16:38 INFO [sampling] connected bms JbdBt(<mac>,pack_1)!",
         ),
         line(
+            bms,
+            true,
+            Severity::Info,
+            "13:16:38 INFO [sampling] pack_1 volt=[3300,3301,3302] temp=[20, 21]",
+        ),
+        line(
+            bms,
+            true,
+            Severity::Info,
+            "13:16:38 INFO [sampling] pack_1: BmsSampl(50%,U=52.1V,I=-1.2A,P=-62W,Q=50/100Ah,mos=nan\u{b0}C)",
+        ),
+        line(
+            bms,
+            true,
+            Severity::Info,
+            "13:16:38 INFO [sampling] JbdBt(<mac>,pack_1) times: connect=1.2s fetch=0.8s",
+        ),
+        line(
             mq,
             true,
             Severity::Info,
@@ -1831,6 +1849,26 @@ fn the_ha_app_profile_rolls_up_chatty_lines_and_keeps_new_errors() {
             "13:16:38 WARNING [sampling] connected bms twice",
         ),
         line(bms, true, Severity::Error, "Segmentation fault"),
+        // The same sample lines at warning, or a failed read, are kept.
+        // A WARNING in the text with the stream's info priority is kept too.
+        line(
+            bms,
+            true,
+            Severity::Info,
+            "13:16:38 WARNING [sampling] pack_1 volt=[3300] temp=[20]",
+        ),
+        line(
+            bms,
+            true,
+            Severity::Warning,
+            "13:16:38 WARNING [sampling] pack_1 volt=[3300,3301] temp=[20]",
+        ),
+        line(
+            bms,
+            true,
+            Severity::Error,
+            "13:16:38 ERROR [sampling] JbdBt(<mac>,pack_1) times: connect=1.2s fetch=timeout",
+        ),
         // An MQTT client dropped for a reason, or a failed connect.
         line(
             mq,
@@ -1862,7 +1900,7 @@ fn the_ha_app_profile_rolls_up_chatty_lines_and_keeps_new_errors() {
     // Nothing before the window is over; then one summary per rule and source.
     assert!(r.flush("DV-0", 200_000, false).is_empty());
     let out = r.flush("DV-0", 301_000, false);
-    assert_eq!(out.len(), 5, "{out:?}");
+    assert_eq!(out.len(), 8, "{out:?}");
     let get = |name: &str| out.iter().find(|e| e.fields["rollup"] == name).unwrap();
     let b = get("bluetooth no matching connection");
     assert_eq!(b.severity, Severity::Warning);
@@ -1874,6 +1912,14 @@ fn the_ha_app_profile_rolls_up_chatty_lines_and_keeps_new_errors() {
         "bluetooth no matching connection: 2 lines from bluetoothd in 300s (rolled up)"
     );
     assert_eq!(get("battery monitor connected").severity, Severity::Info);
+    for n in [
+        "battery monitor cell volts",
+        "battery monitor sample",
+        "battery monitor timing",
+    ] {
+        assert_eq!(get(n).severity, Severity::Info);
+        assert_eq!(get(n).fields["rolled"], "1");
+    }
     assert_eq!(get("mqtt new connection").fields["rolled"], "1");
     assert_eq!(get("mqtt client closed").fields["rolled"], "1");
     let t = get("traceback lines");

@@ -458,6 +458,61 @@ async fn a_capture_is_stamped_flynn_from_the_session_alone() {
 }
 
 #[tokio::test]
+async fn a_capture_as_note_makes_a_quick_note_and_nothing_else() {
+    let r = rigged(10, five()).await;
+    // a note may be longer than an idea's one line
+    let long = "two coats on the shed door, ".repeat(10);
+    let resp = send(
+        &r.app,
+        capture(
+            &json!({"subject": long, "idempotency_key": "cap-0000-0101",
+                    "as": "note", "tags": ["shed"]}),
+            &r.cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status, StatusCode::OK, "{}", resp.body);
+    {
+        let seen = r.rec.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let (writer, role, env) = &seen[0];
+        assert_eq!(writer, "flynn");
+        assert_eq!(*role, Role::Human);
+        assert_eq!(
+            env.ops,
+            vec![
+                json!({"op": "capture", "subject": long.trim(), "as": "note",
+                        "tags": ["shed"]})
+            ]
+        );
+    }
+    // the same long text as an idea is refused: an idea is one line
+    let resp = send(
+        &r.app,
+        capture(
+            &json!({"subject": long, "idempotency_key": "cap-0000-0102"}),
+            &r.cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status, StatusCode::BAD_REQUEST);
+    // only "note"; a note takes no separate body; a note has its own limit
+    for b in [
+        json!({"subject": "x", "idempotency_key": "cap-0000-0103", "as": "decision"}),
+        json!({"subject": "x", "idempotency_key": "cap-0000-0104", "as": "idea"}),
+        json!({"subject": "x", "idempotency_key": "cap-0000-0105", "as": ""}),
+        json!({"subject": "x", "idempotency_key": "cap-0000-0106", "as": "note", "body": "y"}),
+        json!({"subject": "x".repeat(2001), "idempotency_key": "cap-0000-0107", "as": "note"}),
+        json!({"subject": "x", "idempotency_key": "cap-0000-0108", "as": "note", "kind": "note"}),
+    ] {
+        let resp = send(&r.app, capture(&b, &r.cookie)).await;
+        assert_eq!(resp.status, StatusCode::BAD_REQUEST, "{b}");
+        assert!(resp.body.contains("bad_capture"));
+    }
+    assert_eq!(r.rec.seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn a_capture_needs_an_idempotency_key() {
     let r = rigged(10, five()).await;
     for b in [
