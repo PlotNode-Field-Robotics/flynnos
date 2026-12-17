@@ -21,7 +21,46 @@ export type Block =
   | { t: 'ol'; items: Span[][] }
   | { t: 'quote'; spans: Span[] }
   | { t: 'pre'; text: string }
-  | { t: 'table'; align: Align[]; head: Span[][]; rows: Span[][][] };
+  | { t: 'table'; align: Align[]; head: Span[][]; rows: Span[][][] }
+  /** One or more pictures on lines of their own (`![caption](file:name.jpg)`), side by side. */
+  | { t: 'figs'; items: Figure[] }
+  /** A `:::gallery` block: a grid of pictures. */
+  | { t: 'gallery'; items: Figure[] };
+
+/** A picture named by an attached file's name; the page finds the file (Codex C1, FT-1028). */
+export interface Figure {
+  /** The attachment's file name, as written after `file:`. */
+  file: string;
+  /** The caption text (plain words: shown as text, never as markup). */
+  caption: string;
+}
+
+/** Options for {@link blocks}. */
+export interface BlockOptions {
+  /**
+   * Read picture lines (`![caption](file:name.jpg)`) and `:::gallery` blocks.
+   * Only the article reader asks for them; every other page reads such lines
+   * as plain text, as before.
+   */
+  figures?: boolean;
+}
+
+/** A whole line that is one picture: `![caption](file:name.jpg)`. Bounded, like every pattern here. */
+const FIGURE = /^\s*!\[([^[\]]{0,300})\]\(file:([^\s()/\\]{1,200})\)\s*$/;
+
+/** The picture a line names, or null when the line is not a picture line. */
+export function figureOf(line: string): Figure | null {
+  const m = FIGURE.exec(line);
+  if (!m) return null;
+  // a space in a file name is written %20, as in any link
+  let file = m[2] ?? '';
+  try {
+    file = decodeURIComponent(file);
+  } catch {
+    // not valid percent text: the name as written
+  }
+  return { file, caption: (m[1] ?? '').trim() };
+}
 
 /** An address a link may point to: http(s), or an item or help page of ours. */
 export function safeHref(href: string): string | null {
@@ -113,8 +152,11 @@ function tableStart(head: string, rule: string): { head: string[]; align: Align[
 /** A line that begins another kind of block, so it ends a table. */
 const OTHER = /^\s*(?:```|>|#{1,3}\s|[-*+]\s|\d+[.)]\s)/;
 
-/** Blocks of a whole body. Headings, lists, quotes, fenced code, tables, paragraphs. */
-export function blocks(src: string): Block[] {
+/** The most pictures one gallery or one row of figures holds; more start a new one. */
+const MAX_FIGS = 60;
+
+/** Blocks of a whole body. Headings, lists, quotes, fenced code, tables, paragraphs (and pictures, when asked). */
+export function blocks(src: string, opts: BlockOptions = {}): Block[] {
   const lines = src.replace(/\r\n?/g, '\n').split('\n');
   const out: Block[] = [];
   let para: string[] = [];
@@ -142,6 +184,35 @@ export function blocks(src: string): Block[] {
     }
     if (line.trim() === '') {
       flush();
+      continue;
+    }
+    if (opts.figures && /^\s*:::\s*gallery\s*$/i.test(line)) {
+      flush();
+      // up to the closing `:::` (or the end): picture lines; any other line is kept as text after it
+      const items: Figure[] = [];
+      const rest: string[] = [];
+      for (i++; i < lines.length && !/^\s*:::\s*$/.test(lines[i] ?? ''); i++) {
+        const l = lines[i] ?? '';
+        const f = figureOf(l);
+        if (f && items.length < MAX_FIGS) items.push(f);
+        else if (l.trim() !== '') rest.push(l.trim());
+      }
+      if (items.length) out.push({ t: 'gallery', items });
+      if (rest.length) out.push({ t: 'p', spans: inline(rest.join(' ')) });
+      continue;
+    }
+    const fig = opts.figures ? figureOf(line) : null;
+    if (fig) {
+      flush();
+      const items: Figure[] = [fig];
+      // the next picture lines join this one: a row of figures side by side
+      while (items.length < MAX_FIGS && i + 1 < lines.length) {
+        const next = figureOf(lines[i + 1] ?? '');
+        if (!next) break;
+        items.push(next);
+        i++;
+      }
+      out.push({ t: 'figs', items });
       continue;
     }
     const h = /^(#{1,3})\s+(.*\S)\s*$/.exec(line);

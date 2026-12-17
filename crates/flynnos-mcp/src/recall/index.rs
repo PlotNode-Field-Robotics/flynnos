@@ -32,16 +32,19 @@ pub enum Class {
     Ticket,
     Comment,
     Status,
+    /// a note (FT-867): Flynn's own words or an agent's, labelled by author
+    Note,
 }
 
 impl Class {
-    pub const ALL: [Class; 6] = [
+    pub const ALL: [Class; 7] = [
         Class::Codex,
         Class::Decision,
         Class::Rule,
         Class::Ticket,
         Class::Comment,
         Class::Status,
+        Class::Note,
     ];
 
     pub fn name(self) -> &'static str {
@@ -52,6 +55,7 @@ impl Class {
             Class::Ticket => "ticket",
             Class::Comment => "comment",
             Class::Status => "status_update",
+            Class::Note => "note",
         }
     }
 
@@ -61,7 +65,7 @@ impl Class {
         match self {
             Class::Codex => 0,
             Class::Decision | Class::Rule => 1,
-            Class::Ticket => 2,
+            Class::Ticket | Class::Note => 2,
             Class::Comment => 3,
             Class::Status => 4,
         }
@@ -73,12 +77,12 @@ impl Class {
         match (self, procedure) {
             (Class::Codex, false) => 1.4,
             (Class::Decision | Class::Rule, false) => 1.2,
-            (Class::Ticket, false) => 1.0,
+            (Class::Ticket | Class::Note, false) => 1.0,
             (Class::Comment, false) => 0.85,
             (Class::Status, false) => 0.6,
             (Class::Codex, true) => 2.0,
             (Class::Decision | Class::Rule, true) => 1.5,
-            (Class::Ticket, true) => 1.0,
+            (Class::Ticket | Class::Note, true) => 1.0,
             (Class::Comment, true) => 0.8,
             (Class::Status, true) => 0.5,
         }
@@ -118,6 +122,8 @@ pub struct ItemInfo {
     /// status update's `items`
     pub linked: BTreeSet<u64>,
     pub tags: Vec<String>,
+    /// a note's author: flynn (his own words) or the agent (FT-867)
+    pub author: Option<String>,
     mentions: BTreeSet<usize>,
     ids: BTreeSet<u64>,
 }
@@ -277,6 +283,7 @@ fn class_of(kind: &str) -> Option<Class> {
         "decision" | "legacy_decision" => Class::Decision,
         "rule" | "instruction" => Class::Rule,
         "status_update" => Class::Status,
+        "note" => Class::Note,
         k if flynnos_tickets::kinds::is_ticket(k) => Class::Ticket,
         _ => return None,
     })
@@ -291,6 +298,10 @@ fn private_kind(kind: &str) -> bool {
 fn state_of(it: &ItemState, class: Class) -> &'static str {
     if class == Class::Status {
         return "historical";
+    }
+    // an archived note is still searched, and marked as such (FT-867)
+    if class == Class::Note && it.fields.get("archived").and_then(Value::as_bool) == Some(true) {
+        return "archived";
     }
     let gone = it.closed.is_some()
         || matches!(s(it, "status"), Some("rejected" | "withdrawn"))
@@ -386,7 +397,7 @@ fn item_raws(it: &ItemState, class: Class) -> Vec<Raw> {
             }
             out.push(one("text", t.trim().to_owned(), it.updated.t));
         }
-        Class::Ticket => {
+        Class::Ticket | Class::Note => {
             let body = s(it, "body").unwrap_or("");
             let mut parts = raw_sections(body, "body", written_at(it, "body"));
             if parts.is_empty() {
@@ -416,8 +427,11 @@ fn item_raws(it: &ItemState, class: Class) -> Vec<Raw> {
     out
 }
 
-/// The title an item shows under.
+/// The title an item shows under (a note with no title: its first line).
 fn title_of(it: &ItemState) -> String {
+    if it.kind == flynnos_records::kinds::NOTE {
+        return flynnos_records::note_title(it, 120);
+    }
     ["title", "subject", "name", "code"]
         .iter()
         .find_map(|f| s(it, f))
@@ -466,6 +480,8 @@ impl Index {
             let mut info = ItemInfo {
                 title: title.clone(),
                 tags: strs(it, "tags"),
+                author: (it.kind == flynnos_records::kinds::NOTE)
+                    .then(|| flynnos_records::note_author(view, it)),
                 ..ItemInfo::default()
             };
             let outs = view.links_out(it.id).into_iter().map(|l| id_of_ref(&l.to));
