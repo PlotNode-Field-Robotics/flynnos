@@ -318,7 +318,10 @@ fn clients_reconnect_when_the_owner_dies_and_a_dead_socket_is_replaced() {
     wait_until("the old owner is gone", || unsafe {
         libc::kill(first[0], 0) != 0
     });
-    assert!(socket(&ledger).exists(), "a crash leaves the socket file");
+    // No check that the socket file is still there: the connected clients
+    // notice the dead owner at once and a new owner replaces the stale file,
+    // so whether it exists at this instant is a race (FT-336). That the
+    // replacement works is what the rest of the test shows.
     // both clients carry on: a new owner is started, the data is all there
     a.settle();
     b.settle();

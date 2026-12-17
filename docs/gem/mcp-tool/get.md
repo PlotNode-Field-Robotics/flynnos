@@ -14,7 +14,7 @@ Reads up to 50 items or lookup lists by id in one call. Items are ids like `FT-1
 ## What it needs
 
 - `ids` (required): 1 to 50 item ids or `@` names. Each `@` name has its own page under [registry](../registry/kinds.md). Several `@view` ids per call are limited to three; the others answer `busy`, ask again.
-- `view`: `summary` (the default: the kind's main `fields` and `tags`, `state`, `parent`, `held_by`), `work` (the same fields plus `links`, `linked_from`, `blocked_by`, `children`, `claim`, `attachments`, `comments` with the count and the last one, and computed fields; at most 20 `children`, open first, with `children_total` and `children_more`, the find that lists them all), `full` (work with every field, and who created and last changed it) or `history` (the last 20 changes; older ones are counted in `history_omitted`).
+- `view`: `summary` (the default: the kind's main `fields` and `tags`, `state`, `parent`, `held_by`), `work` (the same fields, plus `priority`, `category`, `due`, `waiting_on`, `why` and `body` when set (a body over 1,500 characters is cut, with `body_more`), an article's first 10 `claims` with `claims_count` by mark and `claims_more`, and `links`, `linked_from`, `blocked_by`, `children`, `claim`, `attachments`, `comments` with the count and the last one, and computed fields; at most 20 `children`, open first, with `children_total` and `children_more`, the find that lists them all), `full` (work with every field, and who created and last changed it) or `history` (the last 20 changes; older ones are counted in `history_omitted`).
 - `fields`: up to 20 field names to keep. Computed names such as `urgency` or `blocked` come back under `computed` in every view. A name the item's kind does not have is ignored and a `warnings` line says so and names the closest real field. On a lookup list it picks top-level keys.
 - `seen`: true adds your seen marker and what changed since to each item. It needs an identity on the connection.
 - `show`: true with exactly one item id also puts that item's page on Flynn's open Portal screen. The answer adds `show` with `sent` true or false. A false is not an error: it carries a `note` saying why nothing was sent.
@@ -32,7 +32,7 @@ A lookup list comes as an item with `kind: "registry"` and its data under `field
 
 - `invalid_argument`: no id understood at all (one bad id among good ones is listed under `invalid_ids` instead; spaces and a lower-case prefix are fine), `ids` empty or over 50, an argument the tool does not know, or `show` with a list or an `@` name. The message names the argument.
 - `not_found`: none of the ids exist. The error lists them. When they were voided the message says so, `voided` gives the details and `legal_next` points at `history` for the id. Look one up with [find](../mcp-tool/find.md). If only some are missing, the call works and `not_found` lists those.
-- `not_permitted` with `needs_scope`: `@devices`, `@device/...` and `@health` need the `devices:read` scope on top of read. Only the owner can add it.
+- `not_permitted` with `needs_scope`: `@devices`, `@device/...`, `@health` and `@kora` need the `devices:read` scope on top of read. Only the owner can add it.
 - An answer over `max_bytes` is not a failure. `truncated`, `omitted_ids` and `partial_ids` say what to ask for again alone.
 
 ## Example

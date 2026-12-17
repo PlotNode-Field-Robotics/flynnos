@@ -1147,3 +1147,30 @@ fn a_small_view_read_never_cuts_ids_or_names() {
     assert_eq!(f["filename"], name.as_str(), "{g}");
     assert!(f["text"].as_str().unwrap().len() < long.len(), "{g}");
 }
+
+/// FT-1057: void with unlink:true takes the item's attachment links too, so
+/// none is left dangling; the file stays stored.
+#[test]
+fn void_with_unlink_takes_attachment_links_too() {
+    let t = t_with("void-unlink", true);
+    t.seed();
+    let blob = upload_png(&t, "key-vu-000001")["data"]["blobs"][0]["blob"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let hash = blob.trim_start_matches("blob:sha256:").to_owned();
+    t.apply(
+        json!([{"op":"attach","id":"FT-3","blob":blob,"filename":"log.txt"}]),
+        "key-vu-000002",
+    );
+    let v = t.ok("get", json!({"ids": ["FT-3"]}))["items"][0]["v"].clone();
+    t.apply(
+        json!([{"op":"void","id":"FT-3","expected_version":v,"unlink":true,"reason":"test"}]),
+        "key-vu-000003",
+    );
+    let (links, stored) = t
+        .core
+        .store
+        .read(|v, _| (v.blob_attachments(&hash).len(), v.blobs.contains_key(&hash)));
+    assert_eq!((links, stored), (0, true));
+}
