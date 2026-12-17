@@ -608,6 +608,77 @@ where
             .collect()
     }
 
+    /// Does every word of `text` (lower case) appear in the item: its id
+    /// and text fields (never sensitive ones), its comments, its links out
+    /// (a url or pull request) and its attachment file names (FT-944,
+    /// FT-990)? `None` when not; otherwise where, besides the fields, a
+    /// word was found (`comment`, `link`, `file`).
+    fn text_match(&self, v: &View, it: &ItemState, text: &[String]) -> Option<Vec<&'static str>> {
+        let mut hay = id_str(self, v, it.id).to_lowercase();
+        for (name, x) in &it.fields {
+            if self.is_sensitive_name(name) {
+                continue;
+            }
+            match x {
+                Value::String(s) => {
+                    hay.push(' ');
+                    hay.push_str(&s.to_lowercase());
+                }
+                Value::Array(a) => a.iter().filter_map(Value::as_str).for_each(|s| {
+                    hay.push(' ');
+                    hay.push_str(&s.to_lowercase());
+                }),
+                _ => {}
+            }
+        }
+        if text.iter().all(|t| hay.contains(t)) {
+            return Some(Vec::new());
+        }
+        let comments: String = v
+            .comments
+            .get(&it.id)
+            .map(|cs| {
+                cs.iter()
+                    .map(|c| c.body.to_lowercase())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        let mut links = String::new();
+        let mut files = String::new();
+        for r in v.links_out(it.id) {
+            match &r.to {
+                flynnos_links::Ref::Url(_) | flynnos_links::Ref::Gh { .. } => {
+                    links.push(' ');
+                    links.push_str(&r.to.to_string().to_lowercase());
+                }
+                flynnos_links::Ref::Blob(_) => {
+                    if let Some(n) = r
+                        .meta
+                        .as_ref()
+                        .and_then(|m| m.get("filename"))
+                        .and_then(Value::as_str)
+                    {
+                        files.push(' ');
+                        files.push_str(&n.to_lowercase());
+                    }
+                }
+                _ => {}
+            }
+        }
+        let all = format!("{hay} {comments} {links} {files}");
+        if !text.iter().all(|t| all.contains(t)) {
+            return None;
+        }
+        let mut found = Vec::new();
+        for (part, name) in [(&comments, "comment"), (&links, "link"), (&files, "file")] {
+            if text.iter().any(|t| !hay.contains(t) && part.contains(t)) {
+                found.push(name);
+            }
+        }
+        Some(found)
+    }
+
     fn known_filter_keys(&self) -> Vec<String> {
         let mut k: Vec<String> = PSEUDO.iter().map(|s| (*s).to_owned()).collect();
         k.extend(LINK_KEYS.iter().map(|s| (*s).to_owned()));
@@ -1021,9 +1092,32 @@ where
             // items the query would show but hides until it names the
             // field that hides them (an unconfirmed import): FT-576
             let mut hidden: BTreeMap<String, usize> = BTreeMap::new();
+            // FT-990: where a text match was found besides the fields
+            let mut matched_in: BTreeMap<u64, Vec<&'static str>> = BTreeMap::new();
+            // FT-944: text matches in kinds a query without kinds leaves out
+            let mut others: BTreeMap<String, usize> = BTreeMap::new();
             for it in v.items.values().filter(|i| !i.voided) {
                 // registry kinds (categories) are read through get @categories
                 if kinds.is_none() && !schema.listed(&it.kind) {
+                    // a text search says how many records it left out (FT-944)
+                    let closed = it.closed.is_some() || schema.settled(it);
+                    let state_ok = match state {
+                        "open" => !closed,
+                        "closed" => closed,
+                        _ => true,
+                    };
+                    // only a plain text search: a filter would narrow them
+                    if !text.is_empty()
+                        && filter.is_empty()
+                        && links.is_empty()
+                        && touched.is_none()
+                        && state_ok
+                        && !schema.quiet(&it.kind)
+                        && schema.hidden_unless(it).is_none()
+                        && self.text_match(v, it, &text).is_some()
+                    {
+                        *others.entry(it.kind.clone()).or_default() += 1;
+                    }
                     continue;
                 }
                 // hidden until the query filters on the field that hides it
@@ -1072,24 +1166,13 @@ where
                     ok &= Self::cond(have.as_ref(), w, rank, &format!("/filter/{k}"), &mut ferrs);
                 }
                 if ok && !text.is_empty() {
-                    let mut hay = id_str(self, v, it.id).to_lowercase();
-                    for (name, x) in &it.fields {
-                        if self.is_sensitive_name(name) {
-                            continue;
+                    match self.text_match(v, it, &text) {
+                        None => ok = false,
+                        Some(m) if !m.is_empty() => {
+                            matched_in.insert(it.id, m);
                         }
-                        match x {
-                            Value::String(s) => {
-                                hay.push(' ');
-                                hay.push_str(&s.to_lowercase());
-                            }
-                            Value::Array(a) => a.iter().filter_map(Value::as_str).for_each(|s| {
-                                hay.push(' ');
-                                hay.push_str(&s.to_lowercase());
-                            }),
-                            _ => {}
-                        }
+                        Some(_) => {}
                     }
-                    ok = text.iter().all(|t| hay.contains(t));
                 }
                 if ok && let Some(f) = hidden_by {
                     *hidden.entry(f).or_default() += 1;
@@ -1169,6 +1252,20 @@ where
                 o["hidden"] = json!({"count": n, "why": "unconfirmed imports, hidden until the filter names the field",
                     "show": {"filter": show}});
             }
+            if !text.is_empty() && kinds.is_none() {
+                // what a text search looked in, and what it left out (FT-944)
+                let searched: Vec<&str> = schema
+                    .kinds()
+                    .iter()
+                    .filter(|k| schema.listed(&k.name))
+                    .map(|k| k.name.as_str())
+                    .collect();
+                o["searched_kinds"] = json!(searched);
+                if !others.is_empty() {
+                    o["other_kinds"] = json!(others);
+                    o["other_hint"] = json!("name them in kinds to see those rows");
+                }
+            }
             if count_only {
                 return Ok(o);
             }
@@ -1203,6 +1300,9 @@ where
                 }
                 if let Some(a) = acts.as_ref().and_then(|a| a.get(&it.id)) {
                     r.insert("touched".into(), json!(a));
+                }
+                if let Some(m) = matched_in.get(&it.id) {
+                    r.insert("matched_in".into(), json!(m));
                 }
                 if sel.is_none() && v.live_claim(it.id, now).is_some() {
                     r.insert(
