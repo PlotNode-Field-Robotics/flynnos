@@ -309,11 +309,49 @@ pub fn legal_next_for(tool: &str, ids: &[String], err: &Value) -> Vec<Value> {
             ),
             only_owner("only the holder (with its claim token) or the owner can end the claim early; otherwise wait seconds_left and plan again".into()),
         ],
-        "stale_generation" | "claim_expired" => vec![call(
-            "claim",
-            json!({"ids": ids_or("<item id>"), "idempotency_key": key_hint()}),
-            "claim the item again, then plan and apply with the new token".into(),
-        )],
+        // FT-1074: someone holds it now: read, comment or wait, as locked
+        "stale_generation"
+            if problem
+                .as_ref()
+                .is_some_and(|p| p.get("holder").is_some()) =>
+        {
+            vec![
+                call("get", json!({"ids": ids_or("<item id>"), "view": "work"}), "read what the new holder changed before you write anything".into()),
+                call(
+                    "comment",
+                    json!({"id": first_id, "body": "...", "idempotency_key": key_hint()}),
+                    "comments are never locked: tell the holder what you had done".into(),
+                ),
+                call(
+                    "claim",
+                    json!({"ids": ids_or("<item id>"), "idempotency_key": key_hint()}),
+                    "only after the problem's seconds_left: claim it again, then plan from a fresh read".into(),
+                ),
+            ]
+        }
+        "stale_generation" | "claim_expired" => {
+            // a renew names no items: take them from the problem's text
+            // rather than a placeholder (FT-1074)
+            let said: Vec<String> = problem
+                .as_ref()
+                .and_then(|p| p["message"].as_str())
+                .or_else(|| err["message"].as_str())
+                .map(named_in)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|n| !n.starts_with("cl-") && !n.starts_with("rc-"))
+                .collect();
+            let ids = if ids.is_empty() && !said.is_empty() {
+                json!(said)
+            } else {
+                ids_or("<item id>")
+            };
+            vec![call(
+                "claim",
+                json!({"ids": ids, "idempotency_key": key_hint()}),
+                "claim the item again, then plan and apply with the new token".into(),
+            )]
+        }
         // FT-945: a release names a claim, not an item: the brief lists
         // the caller's live claims; a get with no ids is refused
         "claim_not_found" if ids.is_empty() => vec![call(

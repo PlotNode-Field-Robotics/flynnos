@@ -3420,12 +3420,25 @@ impl<'a> Sim<'a> {
                 && let Some(g) = oc.items.get(&id)
                 && v.item_gen.get(&id) != Some(g)
             {
+                // the caller took it again itself: present the new claim
+                if c.holder.agent == oc.holder.agent && c.holder.session == oc.holder.session {
+                    self.errp(Problem::new(
+                        path,
+                        "stale_generation",
+                        format!("claim cl-{} no longer holds {}: your newer claim cl-{} does; present that one", oc.no, self.id_s(id), c.no),
+                    )
+                    .fix(format!("plan again with claim cl-{} and its token", c.no)));
+                    return false;
+                }
+                // FT-1074: the same holder block as locked, so the caller
+                // can tell another chat from its own retry
                 self.errp(Problem::new(
                     path,
                     "stale_generation",
-                    format!("claim cl-{} no longer holds {}: it was claimed again since (generation {} now, yours {}), now held by {}", oc.no, self.id_s(id), v.item_gen.get(&id).copied().unwrap_or(0), g, c.holder.agent),
+                    format!("claim cl-{} no longer holds {}: your lease lapsed and it was claimed again since (generation {} now, yours {}), now held by {} (session {}, cl-{}) until t={} ms", oc.no, self.id_s(id), v.item_gen.get(&id).copied().unwrap_or(0), g, c.holder.agent, c.holder.session, c.no, c.expires_ms),
                 )
-                .fix("read the item again and claim it anew before writing"));
+                .fix("do not write over it: read the item (view work) for what the holder changed, comment to the holder, or wait for that lease to end and claim it again")
+                .extra(serde_json::json!({"holder": c.holder.agent, "session": c.holder.session, "claim": format!("cl-{}", c.no), "expires_ms": c.expires_ms})));
                 return false;
             }
             let mut p = Problem::new(
