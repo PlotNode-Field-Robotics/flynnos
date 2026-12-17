@@ -5926,9 +5926,13 @@ impl<'a> Sim<'a> {
                 }
                 Ok(Some((st, res))) => {
                     // FT-1058: a bare close lands on the kind's first done
-                    // status; when that word claims more than "done" (an
-                    // idea "promoted", a purchase "received"), say so
-                    if status.is_none() && resolution_in.is_none() && st != "done" {
+                    // status; when that word claims something the close
+                    // cannot show (an idea "promoted", a purchase
+                    // "received"), say so
+                    if status.is_none()
+                        && resolution_in.is_none()
+                        && !matches!(st.as_str(), "done" | "fixed" | "answered")
+                    {
                         self.warnings.push(Warning {
                             path: path.to_owned(),
                             code: "close_status_picked",
