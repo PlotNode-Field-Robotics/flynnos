@@ -1072,6 +1072,60 @@ where
 
     // ------------------------------------------------------- INTERIM plan/apply
 
+    /// A plan's `where` filters on `created` or `updated` as find does: a
+    /// date or time becomes ms and a whole day the reader's own `_within`
+    /// (FT-890). `None` when no op filters on either.
+    fn where_times(&self, args: &Value) -> Result<Option<Value>, Vec<crate::validate::ArgError>> {
+        let Some(ops) = args["ops"].as_array() else {
+            return Ok(None);
+        };
+        let mut out = args.clone();
+        let mut changed = false;
+        let mut errs = Vec::new();
+        for (i, o) in ops.iter().enumerate() {
+            let Some(f) = o
+                .get("where")
+                .and_then(|w| w.get("filter"))
+                .and_then(Value::as_object)
+            else {
+                continue;
+            };
+            for (k, w) in f {
+                let at = format!("/ops/{i}/where/filter/{k}");
+                if w.as_object()
+                    .is_some_and(|m| m.keys().any(|op| op.starts_with('_')))
+                {
+                    errs.push(crate::validate::ArgError {
+                        argument: at,
+                        code: "invalid_argument",
+                        message:
+                            "unknown operator; use eq, ne, in, lt, lte, gt, gte, exists, contains"
+                                .into(),
+                    });
+                    continue;
+                }
+                if !matches!(k.as_str(), "created" | "updated") {
+                    continue;
+                }
+                match crate::reads::norm_time(k, w, &self.cfg.time_zone) {
+                    Ok(n) => {
+                        out["ops"][i]["where"]["filter"][k] = n;
+                        changed = true;
+                    }
+                    Err(m) => errs.push(crate::validate::ArgError {
+                        argument: at,
+                        code: "invalid_argument",
+                        message: m,
+                    }),
+                }
+            }
+        }
+        if !errs.is_empty() {
+            return Err(errs);
+        }
+        Ok(changed.then_some(out))
+    }
+
     #[cfg(test)]
     pub(crate) fn plan(&self, args: &Value, who: &Ident) -> CallToolResult {
         self.plan_with(args, who, &mut crate::gate::CallNote::default())
@@ -1114,6 +1168,16 @@ where
         if !bad.is_empty() {
             return arg_refused(self.def(op), &bad);
         }
+        // a where takes created and updated as find does (FT-890)
+        let timed;
+        let args = match self.where_times(args) {
+            Ok(None) => args,
+            Ok(Some(a)) => {
+                timed = a;
+                &timed
+            }
+            Err(e) => return arg_refused(self.def(op), &e),
+        };
         if flynnos_tron::Tron::<S>::is_device_batch(&args["ops"]) {
             let r = self.plan_device_ops(&args["ops"], who, &self.principal(&actor));
             return self.gate_after_plan(who, note, r, Vec::new());
