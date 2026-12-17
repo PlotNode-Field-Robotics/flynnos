@@ -67,6 +67,12 @@ where
         let Some(qs) = out.get_mut("queries").and_then(Value::as_array_mut) else {
             return out;
         };
+        // the reader's own key: never taken from a caller
+        for q in qs.iter_mut() {
+            if let Some(o) = q.as_object_mut() {
+                o.remove("__unseen");
+            }
+        }
         if !qs.iter().any(|q| q.pointer("/filter/unseen").is_some()) {
             return out;
         }
