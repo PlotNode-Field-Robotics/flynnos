@@ -2,7 +2,8 @@
 id: get
 kind: mcp-tool
 summary: Get items by id (several at once)
-spec_hash: 08fc8d7bfb298dcc
+spec_hash: 1e35f60038432e4a
+text_unchanged: the page already named subject; only the description example changed
 ---
 
 # get

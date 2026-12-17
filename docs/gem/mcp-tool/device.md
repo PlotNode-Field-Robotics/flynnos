@@ -2,7 +2,7 @@
 id: device
 kind: mcp-tool
 summary: Work on Flynn's devices over SSH
-spec_hash: 96c50e0f513e45a5
+spec_hash: 27322fdda5fced6f
 ---
 
 # device

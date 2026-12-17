@@ -2,7 +2,7 @@
 id: device_copy
 kind: mcp-tool
 summary: Copy files between a device and ARCADE
-spec_hash: f37eeab5f5c62e68
+spec_hash: 3ef39497638ae0d6
 ---
 
 # device_copy

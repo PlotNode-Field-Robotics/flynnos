@@ -2,7 +2,7 @@
 id: comment
 kind: mcp-tool
 summary: Add comments (append-only, one or many)
-spec_hash: 9942cf38ddc338d6
+spec_hash: c0a56f1aef76ce01
 ---
 
 # comment
