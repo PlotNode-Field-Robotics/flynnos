@@ -1,0 +1,13 @@
+{
+    AutomaticDownload = 1;
+    LastFullSuccessfulDate = "2026-01-02 03:04:05 +0000";
+    LastRecommendedUpdatesAvailable = 1;
+    LastSuccessfulDate = "2026-01-02 03:04:05 +0000";
+    LastUpdatesAvailable = 2;
+    RecommendedUpdates =     (
+                {
+            "Display Name" = "macOS Synthetic 99.1";
+            LastUpdatesAvailable = 99;
+        }
+    );
+}

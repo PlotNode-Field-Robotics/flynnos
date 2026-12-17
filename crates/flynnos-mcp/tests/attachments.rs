@@ -719,13 +719,22 @@ fn a_markdown_attachment_is_viewed_and_revised_through_plan_apply() {
     assert_eq!(f["editable"], true);
     assert_eq!(f["attached"][0]["id"], "FT-1");
     assert_eq!(f["attached"][0]["lk"], lk);
-    // a blob nobody recorded, or a bad id: not found
+    // a blob nobody recorded: not found
     let (g, err, _) = t.call(
         "get",
-        json!({"ids": [format!("@view/sha256:{}", "0".repeat(64)), "@view/x"]}),
+        json!({"ids": [format!("@view/sha256:{}", "0".repeat(64))]}),
     );
     assert!(err);
-    assert_eq!(g["error"]["not_found"].as_array().unwrap().len(), 2, "{g}");
+    assert_eq!(g["error"]["not_found"].as_array().unwrap().len(), 1, "{g}");
+    // a bad id answers with the form of an @view id (FT-650), not not_found
+    let f = view(&t, "@view/x");
+    assert_eq!(f["view"]["kind"], "error");
+    assert!(
+        f["view"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("@view/sha256:")
+    );
     // a text file has no pages
     let f = view(&t, &format!("@view/sha256:{hex}/page/1"));
     assert_eq!(f["view"]["kind"], "error");
@@ -959,14 +968,19 @@ fn upload_asks_for_previews_and_get_shows_them() {
         "pending"
     );
     assert_eq!(fake.asked.lock().unwrap().len(), 2);
-    // ready: the summary, the thumbnail only in view full
+    // ready: the summary, never the base64 thumbnail, not even in view full
+    // (FT-649); the row names the file and its viewer instead
     fake.ready.lock().unwrap().insert(hash);
     let g = t.ok("get", json!({"ids": ["FT-1"], "view": "work"}));
     let p = &g["items"][0]["attachments"][0]["preview"];
     assert_eq!(p["state"], "ready");
     assert!(p.get("png").is_none());
     let g = t.ok("get", json!({"ids": ["FT-1"], "view": "full"}));
-    assert!(g["items"][0]["attachments"][0]["preview"]["png"].is_string());
+    let a = &g["items"][0]["attachments"][0];
+    assert_eq!(a["preview"]["state"], "ready");
+    assert!(a["preview"].get("png").is_none(), "{a}");
+    assert!(!g.to_string().contains("iVBOR"));
+    assert!(a["resource_link"].is_string() && a["view"].is_string());
     // without a source there is no preview field
     let t2 = t_with("nopreviews", true);
     t2.seed();
@@ -977,4 +991,186 @@ fn upload_asks_for_previews_and_get_shows_them() {
     );
     let g = t2.ok("get", json!({"ids": ["FT-1"], "view": "work"}));
     assert!(g["items"][0]["attachments"][0].get("preview").is_none());
+}
+
+/// FT-600: a filename that was sent but is not a plain name is named and
+/// explained, with its last part suggested; only a missing one is "required".
+#[test]
+fn a_bad_base64_filename_is_explained_not_called_missing() {
+    let t = t_with("badname", true);
+    let up = |files: Value, key: &str| {
+        let (sc, err, _) = t.call("upload", json!({"files": files, "idempotency_key": key}));
+        assert!(err, "{sc}");
+        assert_eq!(sc["error"]["code"], "invalid_argument", "{sc}");
+        json!({"path": sc["mws"]["argument"], "message": sc["error"]["message"]})
+    };
+    let p = up(
+        json!([{"base64": PNG_1X1, "filename": "../dir/qa-note.txt"}]),
+        "key-up-000160",
+    );
+    assert_eq!(p["path"], "/files/0/filename");
+    let m = p["message"].as_str().unwrap();
+    assert!(!m.contains("required"), "{m}");
+    assert!(m.contains("\"../dir/qa-note.txt\""), "{m}");
+    assert!(m.contains("send just \"qa-note.txt\""), "{m}");
+    let p = up(json!([{"base64": PNG_1X1}]), "key-up-000161");
+    assert_eq!(p["path"], "/files/0/filename");
+    assert!(p["message"].as_str().unwrap().contains("required"), "{p}");
+    let p = up(
+        json!([{"base64": PNG_1X1, "filename": ".."}]),
+        "key-up-000162",
+    );
+    let m = p["message"].as_str().unwrap();
+    assert!(!m.contains("required") && m.contains("not usable"), "{m}");
+}
+
+/// FT-601: an empty file (base64 "" or a 0-byte file by path) is refused,
+/// and nothing is recorded.
+#[test]
+fn an_empty_file_is_refused_not_stored() {
+    let t = t_with("empty", true);
+    let (sc, err, _) = t.call(
+        "upload",
+        json!({"files": [{"base64": "", "filename": "empty.txt"}], "idempotency_key": "key-up-000170"}),
+    );
+    assert!(err, "{sc}");
+    assert_eq!(sc["error"]["code"], "invalid_argument", "{sc}");
+    assert_eq!(sc["mws"]["argument"], "/files/0/base64", "{sc}");
+    assert!(
+        sc["error"]["message"].as_str().unwrap().contains("empty"),
+        "{sc}"
+    );
+    let zero = t.dir.join("root").join("zero.txt");
+    std::fs::write(&zero, b"").unwrap();
+    let (sc, err) = up_path(&t, &zero, "key-up-000171");
+    assert!(err, "{sc}");
+    assert_eq!(sc["mws"]["argument"], "/files/0/path", "{sc}");
+    assert!(
+        sc["error"]["message"].as_str().unwrap().contains("empty"),
+        "{sc}"
+    );
+    assert_eq!(t.core.store.read(|v, _| v.blobs.len()), 0);
+}
+
+/// FT-650: `@view/` takes the blob id as upload and attachments name it,
+/// every attachment row carries its ready-made `view` id, and a malformed
+/// `@view` id says what the form is instead of pointing at find.
+#[test]
+fn view_takes_the_blob_id_and_rows_carry_their_view_id() {
+    let t = t_with("viewid", true);
+    t.seed();
+    let (blob, _) = attach_text(&t, "FT-1", "notes.md", "# Hello\n", 20);
+    let hex = blob.trim_start_matches("blob:sha256:").to_owned();
+    let g = t.ok("get", json!({"ids": ["FT-1"], "view": "work"}));
+    let row_view = g["items"][0]["attachments"][0]["view"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(row_view, format!("@view/sha256:{hex}"));
+    for id in [
+        row_view.clone(),
+        format!("@view/{blob}"),
+        format!("@view/flynn://blob/sha256:{hex}"),
+        format!("@view/sha256:{}", hex.to_ascii_uppercase()),
+    ] {
+        let f = view(&t, &id);
+        assert_eq!(f["blob"], blob.as_str(), "{id}");
+        assert_eq!(f["text"], "# Hello\n", "{id}");
+    }
+    let g = t.ok(
+        "get",
+        json!({"ids": [format!("@view/sha256:{}", &hex[..12])]}),
+    );
+    let reason = g["items"][0]["fields"]["view"]["reason"].as_str().unwrap();
+    assert!(reason.contains("@view/sha256:<64 hex>"), "{g}");
+}
+
+/// FT-603: attach with no filename takes the name the blob was uploaded
+/// under; a blob no upload named gets one problem at filename, not two.
+#[test]
+fn attach_defaults_the_filename_to_the_upload_name() {
+    let t = t_with("named", true);
+    t.seed();
+    let blob = upload_png(&t, "key-up-000603")["data"]["blobs"][0]["blob"].clone();
+    t.apply(
+        json!([{"op":"attach","id":"FT-1","blob":blob}]),
+        "key-att-000603",
+    );
+    let g = t.ok("get", json!({"ids": ["FT-1"], "view": "work"}));
+    assert_eq!(
+        g["items"][0]["attachments"][0]["filename"], "dot.jpg",
+        "{g}"
+    );
+    // a name given on the attach still wins
+    t.apply(
+        json!([{"op":"attach","id":"FT-2","blob":blob,"filename":"panel.jpg"}]),
+        "key-att-000604",
+    );
+    let g = t.ok("get", json!({"ids": ["FT-2"], "view": "work"}));
+    assert_eq!(
+        g["items"][0]["attachments"][0]["filename"], "panel.jpg",
+        "{g}"
+    );
+    // no upload named this blob: one problem, at filename
+    let (sc, err, _) = t.call(
+        "plan",
+        json!({"ops": [{"op":"attach","id":"FT-1","blob":format!("blob:sha256:{}", "0".repeat(64))}]}),
+    );
+    assert!(err, "{sc}");
+    let at: Vec<&Value> = sc["error"]["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["path"] == "/ops/0/filename")
+        .collect();
+    assert_eq!(at.len(), 1, "{sc}");
+}
+
+/// FT-1051: a small byte budget cuts the text, never the blob id or the
+/// file name (cut short they look real and open nothing).
+#[test]
+fn a_small_view_read_never_cuts_ids_or_names() {
+    let t = t_with("viewids", true);
+    t.seed();
+    let long: String = (0..400)
+        .map(|i| format!("line {i} of the note\n"))
+        .collect();
+    let name = format!("{}.md", "a-rather-long-file-name-for-the-note".repeat(2));
+    let (blob, _) = attach_text(&t, "FT-1", &name, &long, 60);
+    let hex = blob.trim_start_matches("blob:sha256:");
+    let g = t.ok(
+        "get",
+        json!({"ids": [format!("@view/sha256:{hex}")], "max_bytes": 1500}),
+    );
+    let f = &g["items"][0]["fields"];
+    assert_eq!(f["blob"], blob.as_str(), "{g}");
+    assert_eq!(f["filename"], name.as_str(), "{g}");
+    assert!(f["text"].as_str().unwrap().len() < long.len(), "{g}");
+}
+
+/// FT-1057: void with unlink:true takes the item's attachment links too, so
+/// none is left dangling; the file stays stored.
+#[test]
+fn void_with_unlink_takes_attachment_links_too() {
+    let t = t_with("void-unlink", true);
+    t.seed();
+    let blob = upload_png(&t, "key-vu-000001")["data"]["blobs"][0]["blob"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let hash = blob.trim_start_matches("blob:sha256:").to_owned();
+    t.apply(
+        json!([{"op":"attach","id":"FT-3","blob":blob,"filename":"log.txt"}]),
+        "key-vu-000002",
+    );
+    let v = t.ok("get", json!({"ids": ["FT-3"]}))["items"][0]["v"].clone();
+    t.apply(
+        json!([{"op":"void","id":"FT-3","expected_version":v,"unlink":true,"reason":"test"}]),
+        "key-vu-000003",
+    );
+    let (links, stored) = t
+        .core
+        .store
+        .read(|v, _| (v.blob_attachments(&hash).len(), v.blobs.contains_key(&hash)));
+    assert_eq!((links, stored), (0, true));
 }

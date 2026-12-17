@@ -1,0 +1,22 @@
+[package]
+name = "kora-core"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Kora's shared brain library (FT-791): versioned wire types (event, heartbeat, would-have plan, signed order, incident), the secret scrubber, the Drain template miner, detectors, playbooks, the update policy, the planner, incident grouping and the starter playbook pack. Pure logic: no I/O, no networking, no clock."
+license.workspace = true
+
+# Every dependency is pure Rust and already in the workspace lock file.
+[dependencies]
+# Derive (de)serialisation for the wire types, the Drain state and every TOML file.
+serde = { version = "1", features = ["derive"] }
+# The wire format between a Tentacle, Kora and the Proving Ground is JSON, and the
+# canonical bytes an order is signed over are JSON.
+serde_json = "1"
+# Playbooks, the update policy, maintenance flows and dependency maps are TOML
+# (design v2 sections 4 and 6). Parse only: kora-core never writes TOML.
+toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
+# The scrubber and the Drain masks. The regex crate matches in guaranteed linear
+# time (no backtracking), so a hostile log line cannot stall a Tentacle.
+regex = "1"

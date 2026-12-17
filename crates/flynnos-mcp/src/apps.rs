@@ -37,6 +37,30 @@ pub const EXTENSION_ID: &str = "io.modelcontextprotocol/ui";
 pub const MIME: &str = "text/html;profile=mcp-app";
 /// The one view.
 pub const COCKPIT_URI: &str = "ui://flynnos/cockpit";
+
+/// The address handed out for the view: [`COCKPIT_URI`] plus a mark made from
+/// the page itself, without the configured Portal origin. A host may keep a
+/// page it has read; a changed page has a new address, so the old copy is
+/// not shown (FT-738).
+pub fn cockpit_uri() -> &'static str {
+    static URI: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let sum = disc_sha256::sha256(cockpit_html(None).as_bytes());
+        let mark: String = sum[..4].iter().map(|b| format!("{b:02x}")).collect();
+        format!("{COCKPIT_URI}/{mark}")
+    });
+    &URI
+}
+
+/// Is `uri` the view? An address from before the page last changed still
+/// opens it, as it is now.
+pub fn is_cockpit(uri: &str) -> bool {
+    uri.strip_prefix(COCKPIT_URI).is_some_and(|rest| {
+        rest.is_empty()
+            || rest
+                .strip_prefix('/')
+                .is_some_and(|m| m.len() == 8 && m.bytes().all(|b| b.is_ascii_hexdigit()))
+    })
+}
 /// The URI scheme of views.
 pub const UI_SCHEME: &str = "ui://";
 /// The tool the view is linked from.
@@ -58,7 +82,7 @@ pub fn link(tool: Tool) -> Tool {
     let mut m = tool.meta.clone().map(|m| m.0).unwrap_or_default();
     m.insert(
         "ui".into(),
-        json!({"resourceUri": COCKPIT_URI, "visibility": ["model"]}),
+        json!({"resourceUri": cockpit_uri(), "visibility": ["model"]}),
     );
     tool.with_meta(MetaObject(m))
 }
@@ -120,7 +144,7 @@ const STYLE: &str = "\
 body{margin:0;padding:10px 12px}\
 h1{font-size:13px;margin:0 0 8px;font-weight:600}\
 dl{display:grid;grid-template-columns:max-content 1fr;gap:3px 12px;margin:0}\
-dt{opacity:.7}dd{margin:0;overflow-wrap:anywhere}\
+dt{opacity:.7}dd{margin:0;overflow-wrap:anywhere;white-space:pre-line}\
 .bad{font-weight:600}\
 nav{margin-top:8px;display:flex;gap:12px;flex-wrap:wrap}\
 a{color:inherit}\
@@ -152,16 +176,31 @@ const SCRIPT: &str = r#"(function () {
     dl.appendChild(dt);
     dl.appendChild(dd);
   }
-  function checkpoint(sc) {
-    var you = Array.isArray(sc.you) ? sc.you : [];
-    for (var i = 0; i < you.length; i++) {
-      var r = you[i];
-      if (r && r.type === 'checkpoint') {
-        return clip((r.id || '') + (r.summary ? ': ' + r.summary : ''), 160);
-      }
-    }
-    var c = sc.card && sc.card.checkpoint;
-    return typeof c === 'string' ? clip(c, 160) : 'none';
+  // the tickets in doing: how many, and the names of the last touched ones
+  function working(sc) {
+    var w = sc.working_on;
+    if (!w || !w.total) return 'nothing';
+    var names = (Array.isArray(w.items) ? w.items : []).slice(0, 3).map(function (r) {
+      return clip(r && r.id, 12) + ' ' + clip(r && r.title, 60);
+    });
+    var more = w.total - names.length;
+    if (more > 0) names.push('and ' + more + ' more');
+    return [count(w.total)].concat(names).join('\n');
+  }
+  function age(s) {
+    if (typeof s !== 'number' || !isFinite(s)) return '';
+    if (s < 3600) return Math.floor(s / 60) + ' min ago';
+    if (s < 172800) return Math.floor(s / 3600) + ' h ago';
+    return Math.floor(s / 86400) + ' days ago';
+  }
+  // the newest status update, its age, and how many came since the last look
+  function update(sc) {
+    var u = sc.status_updates;
+    var r = u && Array.isArray(u.recent) && u.recent[0];
+    if (!r) return 'none';
+    var facts = [age(u.newest_age_s)];
+    if (u.new > 0) facts.push(u.new + ' new since the last look');
+    return clip(r.title, 100) + '\n' + facts.filter(Boolean).join(', ');
   }
   function openLink(url) {
     parent.postMessage({ jsonrpc: '2.0', id: 'link-' + Date.now(), method: 'ui/open-link', params: { url: url } }, '*');
@@ -183,8 +222,8 @@ const SCRIPT: &str = r#"(function () {
     row(dl, 'Safe', clip(safe, 8) || '?', safe !== 'yes');
     row(dl, 'Health', clip(health.card, 24) || '?');
     row(dl, 'Needs Flynn', count(sc.needs_flynn_total));
-    row(dl, 'In progress', Array.isArray(sc.in_progress) ? String(sc.in_progress.length) : '?');
-    row(dl, 'Checkpoint', checkpoint(sc));
+    row(dl, 'Working on', working(sc));
+    row(dl, 'Last update', update(sc));
     root.appendChild(dl);
     if (origin) {
       var nav = document.createElement('nav');
@@ -289,18 +328,18 @@ fn resource_meta() -> MetaObject {
 
 /// The entry `resources/list` shows to a client that declares the extension.
 pub fn resource() -> Resource {
-    Resource::new(COCKPIT_URI, "cockpit")
+    Resource::new(cockpit_uri(), "cockpit")
         .with_title("FlynnOS cockpit")
         .with_description(
-            "A compact read-only card of the brief: safe, health, what needs Flynn, what is in progress, the newest checkpoint, Portal links. Shows the result of brief; calls no tool.",
+            "A compact read-only card of the brief: safe, health, what needs Flynn, the tickets being worked on, the newest status update, Portal links. Shows the result of brief; calls no tool.",
         )
         .with_mime_type(MIME)
         .with_meta(resource_meta())
 }
 
-/// `resources/read` of [`COCKPIT_URI`].
-pub fn read(portal: Option<&str>) -> ResourceContents {
-    ResourceContents::text(cockpit_html(portal), COCKPIT_URI)
+/// `resources/read` of the view, under the address it was asked for.
+pub fn read(uri: &str, portal: Option<&str>) -> ResourceContents {
+    ResourceContents::text(cockpit_html(portal), uri)
         .with_mime_type(MIME)
         .with_meta(resource_meta())
 }

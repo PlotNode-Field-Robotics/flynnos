@@ -1,0 +1,935 @@
+{
+  "id": "owon-xdm1241",
+  "name": "OWON XDM1241 meter guide",
+  "instrument": "OWON XDM1241 bench multimeter",
+  "short": "meter",
+  "codex": "CDX-100",
+  "intro": "Pick a test, then do one step at a time. The pink outline shows exactly where to look on the meter.",
+  "live": null,
+  "sides": {
+    "front": {
+      "image": "owon-xdm1241-front.jpg",
+      "aspect": 2.2285092491838956,
+      "label": "Front",
+      "alt": "Front panel drawing of the OWON XDM1241 from its manual",
+      "caption": "Front panel, drawing from the OWON manual (its blue numbers are the manual's item numbers)."
+    },
+    "rear": {
+      "image": "owon-xdm1241-rear.jpg",
+      "aspect": 2.2289156626506026,
+      "label": "Back",
+      "alt": "Back panel drawing of the OWON XDM1241 (battery model) from its manual",
+      "caption": "Back panel of the battery model, drawing from the OWON manual (Figure 2-3)."
+    }
+  },
+  "screen_spot": "lcd",
+  "spots": {
+    "lcd": {
+      "side": "front",
+      "box": [
+        6.6,
+        25.6,
+        37.1,
+        55.4
+      ],
+      "name": "LCD (screen)",
+      "what": "Shows the user interface: the big reading in the middle, the unit under it, the Range and Function bar along the bottom and the right-hand menu labels. A green dot and the word Trigger at the top mean it is measuring.",
+      "source": "Manual p.6 item 1, p.8 User Interface"
+    },
+    "soft": {
+      "side": "front",
+      "box": [
+        48.9,
+        28.2,
+        6.1,
+        53.6
+      ],
+      "name": "Menu selection keys (5 grey keys)",
+      "what": "Activate the corresponding menu. Each key presses the word shown right beside it on the screen, for example Range, Speed, Function, Rel, Beeper or Threshold.",
+      "source": "Manual p.6 item 2"
+    },
+    "v": {
+      "side": "front",
+      "box": [
+        60.4,
+        15.6,
+        5.4,
+        8.8
+      ],
+      "name": "≈V key (voltage)",
+      "what": "DC or AC voltage measurements. Press once for DC voltage (DCV); press it again for AC voltage (ACV).",
+      "source": "Manual p.7 item 3, p.12–13"
+    },
+    "a": {
+      "side": "front",
+      "box": [
+        68.7,
+        15.6,
+        5.4,
+        8.8
+      ],
+      "name": "≈A key (current)",
+      "what": "DC or AC current measurements. Press once for DC current (DCI); press it again for AC current (ACI).",
+      "source": "Manual p.7 item 3, p.14–15"
+    },
+    "ohm": {
+      "side": "front",
+      "box": [
+        77,
+        15.6,
+        5.6,
+        8.8
+      ],
+      "name": "Ω / continuity / diode key",
+      "what": "Resistance, continuity, and diode measurements. Press once for resistance; press it again for continuity; press it again for diode test.",
+      "source": "Manual p.7 item 3, p.16–18"
+    },
+    "cap": {
+      "side": "front",
+      "box": [
+        60.4,
+        28.3,
+        5.4,
+        8.6
+      ],
+      "name": "Capacitance key (⊣⊢)",
+      "what": "Capacitance measurements.",
+      "source": "Manual p.7 item 3, p.19"
+    },
+    "freq": {
+      "side": "front",
+      "box": [
+        68.7,
+        28.3,
+        5.4,
+        8.6
+      ],
+      "name": "Freq key",
+      "what": "Frequency/Period measurements. The Mode menu key switches between Freq and Period.",
+      "source": "Manual p.7 item 3, p.20"
+    },
+    "temp": {
+      "side": "front",
+      "box": [
+        77,
+        28.3,
+        5.6,
+        8.6
+      ],
+      "name": "Temp key",
+      "what": "Temperature measurements. Needs a temperature probe (K type or Pt100); none comes in the box.",
+      "source": "Manual p.7 item 3, p.20–21"
+    },
+    "pwr": {
+      "side": "front",
+      "box": [
+        84.8,
+        15,
+        5.6,
+        12.2
+      ],
+      "round": true,
+      "name": "Power button",
+      "what": "Turn on/off the multimeter. After pressing it the screen shows the boot screen.",
+      "source": "Manual p.7 item 4, p.9"
+    },
+    "up": {
+      "side": "front",
+      "box": [
+        85.3,
+        30.8,
+        5.4,
+        7.6
+      ],
+      "name": "▲ key (up)",
+      "what": "Press to switch to manual range and go up one range. When setting a value, it increases the value. In the record table it turns the page.",
+      "source": "Manual p.7 item 5"
+    },
+    "range": {
+      "side": "front",
+      "box": [
+        85.3,
+        43.3,
+        5.4,
+        7.9
+      ],
+      "name": "Range key",
+      "what": "When the Range menu item is on the screen, press to switch between auto and manual range. When setting a value, it moves the cursor.",
+      "source": "Manual p.7 item 5, p.11"
+    },
+    "down": {
+      "side": "front",
+      "box": [
+        85.3,
+        56.1,
+        5.4,
+        7.6
+      ],
+      "name": "▼ key (down)",
+      "what": "Press to switch to manual range and go down one range. When setting a value, it decreases the value. In the record table it turns the page.",
+      "source": "Manual p.7 item 5"
+    },
+    "run": {
+      "side": "front",
+      "box": [
+        61.2,
+        43,
+        5.4,
+        8
+      ],
+      "name": "Run/Stop key",
+      "what": "Start or stop auto trigger. When stopped, the reading on the screen is held (data hold). Press again to carry on.",
+      "source": "Manual p.7 item 6, p.23"
+    },
+    "utility": {
+      "side": "front",
+      "box": [
+        68.7,
+        49.6,
+        5.4,
+        7.8
+      ],
+      "name": "Utility key",
+      "what": "Settings: Language, Backlight, Clock, Default (factory reset), serial port, and APO auto power-off on battery models. Also shows the model, firmware version and serial number.",
+      "source": "Manual p.7 item 6, p.25–26"
+    },
+    "math": {
+      "side": "front",
+      "box": [
+        76.3,
+        43.2,
+        5.4,
+        8
+      ],
+      "name": "Math key",
+      "what": "Math on the readings: Max/Min (also shows the average) and dB/dBm.",
+      "source": "Manual p.7 item 6, p.23"
+    },
+    "record": {
+      "side": "front",
+      "box": [
+        61.2,
+        56.1,
+        5.4,
+        7.8
+      ],
+      "name": "Record key",
+      "what": "Manual record (save one reading at a time) and Auto record (a set number of readings at a set interval). Up to 1000 points, can be exported to a computer.",
+      "source": "Manual p.7 item 6, p.24–25"
+    },
+    "dual": {
+      "side": "front",
+      "box": [
+        76.3,
+        56.1,
+        5.4,
+        7.8
+      ],
+      "name": "Dual key",
+      "what": "Shows a second measurement in the small Vice Display under the main reading, if that pair is supported. Exit turns it off.",
+      "source": "Manual p.7 item 6, p.22"
+    },
+    "j10a": {
+      "side": "front",
+      "box": [
+        59.4,
+        72.6,
+        6,
+        13.4
+      ],
+      "round": true,
+      "name": "10A jack (red)",
+      "what": "Current input for the A setting. Limit 10 A, fused. Above about 7 A, measure 30 seconds on then rest 30 seconds.",
+      "source": "Manual p.3, p.14, p.32 note 5"
+    },
+    "jma": {
+      "side": "front",
+      "box": [
+        68.4,
+        72.6,
+        6,
+        13.4
+      ],
+      "round": true,
+      "name": "µA mA jack (red)",
+      "what": "Current input for the mA setting. Limit 600 mA, fused.",
+      "source": "Front panel marking, manual p.3"
+    },
+    "com": {
+      "side": "front",
+      "box": [
+        77.4,
+        72.6,
+        6,
+        13.4
+      ],
+      "round": true,
+      "name": "COM jack (black)",
+      "what": "The common input. The black lead goes here for every test.",
+      "source": "Manual p.3"
+    },
+    "jin": {
+      "side": "front",
+      "box": [
+        86.4,
+        72.6,
+        6,
+        13.4
+      ],
+      "round": true,
+      "name": "Input jack: Ω V ⊣⊢ ⊳ °C (red)",
+      "what": "For voltage, resistance, continuity, frequency (period), capacitance, diode and temperature. Limit to COM: 1000 V DC or 750 V AC.",
+      "source": "Manual p.3"
+    },
+    "usbb": {
+      "side": "rear",
+      "box": [
+        17.6,
+        62.5,
+        8,
+        16
+      ],
+      "name": "Communication interface (USB)",
+      "what": "Connect the PC through this port. This square USB socket is where the cable to SAW's USB hub goes.",
+      "source": "Manual p.8, Figure 2-3 item 1"
+    },
+    "usbc": {
+      "side": "rear",
+      "box": [
+        69.8,
+        63.6,
+        8.4,
+        9.6
+      ],
+      "name": "USB Type-C port",
+      "what": "Power and charging input: the meter can be powered and charged through USB Type-C. Use a 5 V 2 A charger.",
+      "source": "Manual p.8 item 2, p.9, p.35"
+    },
+    "dc5v": {
+      "side": "rear",
+      "box": [
+        77.6,
+        61.8,
+        7.2,
+        13
+      ],
+      "name": "DC 5V input",
+      "what": "Power and charging input for the USB-to-DC cable that comes in the box.",
+      "source": "Manual p.8 item 3, p.9"
+    },
+    "led": {
+      "side": "rear",
+      "box": [
+        71.4,
+        72.6,
+        4.4,
+        8
+      ],
+      "round": true,
+      "name": "Charge indicator light",
+      "what": "Green: fully charged. Red: charging. Blinking: charging fault.",
+      "source": "Manual p.8 item 4"
+    }
+  },
+  "common": {
+    "charger": {
+      "side": "rear",
+      "spots": [
+        "usbc",
+        "dc5v"
+      ],
+      "text": "On the back, make sure nothing is plugged into the USB-C socket or the DC 5V socket.",
+      "why": "The meter then runs on its own battery, so there is no wall power in the setup. We have no USB isolator yet, so the meter must not be tied to the wall and to SAW at the same time."
+    },
+    "usbcheck": {
+      "side": "rear",
+      "spots": [
+        "usbb"
+      ],
+      "text": "If the square USB socket on the back is cabled to SAW, unplug it before this test.",
+      "why": "No USB isolator yet: while the meter's USB cable is plugged into SAW, never measure mains, solar, the EG4s or anything powered from the wall. Unplugging it is the simple way to be sure."
+    },
+    "black": {
+      "side": "front",
+      "spots": [
+        "com"
+      ],
+      "text": "Push the black test lead into the black COM jack.",
+      "why": "COM is the common input; the black lead goes here for every test (manual p.3)."
+    },
+    "redIn": {
+      "side": "front",
+      "spots": [
+        "jin"
+      ],
+      "text": "Push the red test lead into the red Input jack on the far right (marked Ω V ⊣⊢ ⊳ °C).",
+      "why": "The manual's connection drawing for this test uses the Input and COM jacks (Quick Guide p.10–11)."
+    },
+    "power": {
+      "side": "front",
+      "spots": [
+        "pwr"
+      ],
+      "text": "Press the round power button. Wait for the boot screen to finish.",
+      "why": "If it will not turn on, the battery may be flat. Charging means plugging in power, so stop and tell Claude first (manual p.35)."
+    },
+    "auto": {
+      "side": "front",
+      "spots": [
+        "range"
+      ],
+      "text": "Look at the bottom of the screen: it should say Range Auto. If it doesn't, press this Range key until it does.",
+      "why": "Auto range picks the right range by itself. It is the default when the meter turns on (manual p.11)."
+    },
+    "apo": {
+      "side": "front",
+      "spots": [
+        "pwr",
+        "utility"
+      ],
+      "text": "Keep an eye on the screen: the meter turns itself off when it is left alone. If the screen has gone dark, press the power button to wake it before you go on.",
+      "why": "This is auto power-off (APO) on the battery model: after 0.5, 1, 1.5 or 2 hours with no key pressed, or never if it is set to off (Utility > APO, manual p.25–26). Set it to off for long logging. After a wake-up, check the mode and Range Auto again; start this test over if they changed."
+    }
+  },
+  "tests": [
+    {
+      "id": "resistance",
+      "name": "Resistance",
+      "tag": "Start here",
+      "safety": "No USB isolator yet: while the meter's USB cable is plugged into SAW, never measure mains, solar, the EG4s or anything powered from the wall. This test is safe: the resistors are loose parts with no power in them.",
+      "steps": [
+        "charger",
+        {
+          "side": "rear",
+          "spots": [
+            "usbb"
+          ],
+          "text": "Plug the USB cable into the square USB socket on the back. Plug the other end into SAW's USB hub.",
+          "why": "This is the meter's computer link (Communication interface, manual p.8). SAW reads the meter through it."
+        },
+        "black",
+        {
+          "side": "front",
+          "spots": [
+            "jin"
+          ],
+          "text": "Push the red test lead into the red Input jack on the far right (marked Ω V ⊣⊢ ⊳ °C).",
+          "why": "Resistance uses the Input and COM jacks (Quick Guide p.11). The other two red jacks are only for current."
+        },
+        "power",
+        "apo",
+        {
+          "side": "front",
+          "spots": [
+            "ohm"
+          ],
+          "text": "Press the Ω key once (top row, right). The meter is now in resistance mode.",
+          "why": "Once is resistance, twice is continuity, three times is diode (manual p.16–18). If you went too far, press the ≈V key, then the Ω key once again."
+        },
+        "auto",
+        {
+          "side": "front",
+          "spots": [
+            "lcd"
+          ],
+          "text": "Hold the probes apart, touching nothing. The reading should show overload.",
+          "why": "With nothing between the probes the resistance is too high to read. The manual says a reading past the top range shows \"overload\" (p.11); it doesn't show the open-lead screen, so the exact word may differ.",
+          "screen": {
+            "reading": "overload",
+            "unit": "",
+            "range": "Auto"
+          }
+        },
+        {
+          "side": "front",
+          "spots": [
+            "lcd"
+          ],
+          "text": "Touch one probe to each leg of the 1 kΩ resistor, either way round. Wait for the number to settle.",
+          "why": "**Don't hold both metal ends with your fingers**: your body adds its own resistance and the reading drops. Pinch just one leg, or lay the resistor on a dry, non-metal surface (manual tip, p.17). Expected about 1.0000 kΩ. Pass: 0.9900 to 1.0100 kΩ (990 to 1010 Ω, within 1%).",
+          "screen": {
+            "reading": "1.0000",
+            "unit": "kΩ",
+            "range": "Auto"
+          },
+          "check": {
+            "id": "r1",
+            "label": "What does the screen say? (number in kΩ)",
+            "lo": 0.99,
+            "hi": 1.01,
+            "unit": "kΩ",
+            "hint": "Check the probes are pressed firmly, fingers off one end, and the unit on screen is kΩ. Then tell Claude."
+          }
+        },
+        {
+          "side": "front",
+          "spots": [
+            "lcd"
+          ],
+          "text": "Now do the same with the 10 kΩ resistor.",
+          "why": "Same rule: fingers off at least one end. Expected about 10.000 kΩ. Pass: 9.900 to 10.100 kΩ (within 1%).",
+          "screen": {
+            "reading": "10.000",
+            "unit": "kΩ",
+            "range": "Auto"
+          },
+          "check": {
+            "id": "r2",
+            "label": "What does the screen say? (number in kΩ)",
+            "lo": 9.9,
+            "hi": 10.1,
+            "unit": "kΩ",
+            "hint": "Check the probes are pressed firmly, fingers off one end, and the unit on screen is kΩ. Then tell Claude."
+          }
+        },
+        {
+          "side": "front",
+          "spots": [
+            "lcd"
+          ],
+          "text": "Done. Leave the meter on, in resistance mode, with the USB cable plugged into SAW. Tell Claude it's ready.",
+          "why": "Copy the line below and paste it into the chat, so Claude can start reading the meter from SAW.",
+          "final": true
+        }
+      ]
+    },
+    {
+      "id": "dcv",
+      "name": "DC voltage",
+      "tag": "Batteries, DC supplies",
+      "safety": "No USB isolator yet: while the meter's USB cable is plugged into SAW, never measure mains, solar, the EG4s or anything powered from the wall. Limit 1000 V DC between Input and COM (manual p.3). Never switch functions while the probes are on a circuit (p.9).",
+      "steps": [
+        "usbcheck",
+        "black",
+        "redIn",
+        "power",
+        "apo",
+        {
+          "side": "front",
+          "spots": [
+            "v"
+          ],
+          "text": "Press the ≈V key once. The meter is now measuring DC voltage (DCV).",
+          "why": "Once is DC voltage, twice is AC voltage (manual p.12–13)."
+        },
+        {
+          "side": "front",
+          "spots": [
+            "soft",
+            "lcd"
+          ],
+          "text": "Optional: press the menu key next to Function on the screen to pick V or mV. Leave it on V if unsure.",
+          "why": "mV is only for very small voltages (under about 0.5 V)."
+        },
+        "auto",
+        {
+          "side": "front",
+          "spots": [
+            "lcd"
+          ],
+          "text": "Touch the red probe to + and the black probe to −. Read the number and the unit.",
+          "why": "A minus sign in front of the number just means the probes are the other way round.",
+          "screen": {
+            "reading": "DCV",
+            "unit": "V",
+            "range": "Auto"
+          }
+        }
+      ]
+    },
+    {
+      "id": "acv",
+      "name": "AC voltage",
+      "tag": "Transformer outputs",
+      "safety": "No USB isolator yet: while the meter's USB cable is plugged into SAW, never measure mains, solar, the EG4s or anything powered from the wall. Mains is not a beginner job: ask Claude before any mains test. Limit 750 V AC between Input and COM (manual p.3); rated CAT II 600 V.",
+      "steps": [
+        "usbcheck",
+        "black",
+        "redIn",
+        "power",
+        "apo",
+        {
+          "side": "front",
+          "spots": [
+            "v"
+          ],
+          "text": "Press the ≈V key twice. The meter is now measuring AC voltage (ACV).",
+          "why": "Once is DC voltage, twice is AC voltage (manual p.13)."
+        },
+        {
+          "side": "front",
+          "spots": [
+            "soft",
+            "lcd"
+          ],
+          "text": "Optional: press the menu key next to Function to pick V or mV. Leave it on V if unsure.",
+          "why": "mV is only for very small AC signals."
+        },
+        "auto",
+        {
+          "side": "front",
+          "spots": [
+            "lcd"
+          ],
+          "text": "Touch the two probes to the two AC points, either way round. Read the number.",
+          "why": "AC has no + or −. The meter shows true RMS; its stated AC bandwidth is 1 kHz (manual p.29).",
+          "screen": {
+            "reading": "ACV",
+            "unit": "VAC",
+            "range": "Auto"
+          }
+        }
+      ]
+    },
+    {
+      "id": "dci",
+      "name": "DC current",
+      "tag": "How many amps flow",
+      "safety": "No USB isolator yet: while the meter's USB cable is plugged into SAW, never measure mains, solar, the EG4s or anything powered from the wall. In current mode the meter is nearly a short circuit: never touch the probes across a battery or supply. Power off, break the circuit, put the meter in the gap, then power on. 10A jack: max 10 A, fused. µA mA jack: max 600 mA, fused. Put the red lead back in the Input jack when finished.",
+      "steps": [
+        "usbcheck",
+        {
+          "side": "front",
+          "spots": [
+            "a"
+          ],
+          "text": "Press the ≈A key once. The meter is now measuring DC current (DCI).",
+          "why": "Once is DC current, twice is AC current (manual p.14). The manual says to pick the function before connecting (p.9)."
+        },
+        {
+          "side": "front",
+          "spots": [
+            "soft",
+            "lcd"
+          ],
+          "text": "Press the menu key next to Function to choose A (big currents) or mA (small currents). If unsure, choose A.",
+          "why": "The jack you use must match this choice (manual p.14)."
+        },
+        "black",
+        {
+          "side": "front",
+          "spots": [
+            "j10a",
+            "jma"
+          ],
+          "text": "Red lead: into the 10A jack if you chose A, or into the µA mA jack if you chose mA.",
+          "why": "10A jack: up to 10 A. µA mA jack: up to 600 mA. Both are fused. Above about 7 A, 30 s on then 30 s off (manual p.32)."
+        },
+        "power",
+        "apo",
+        "auto",
+        {
+          "side": "front",
+          "spots": [
+            "lcd"
+          ],
+          "text": "With the circuit off, put the meter in the gap: red toward +, black toward −. Turn the circuit on and read.",
+          "why": "Current has to flow through the meter, so it goes in series, not across. Afterwards, move the red lead back to the Input jack.",
+          "screen": {
+            "reading": "DCI",
+            "unit": "A",
+            "range": "Auto"
+          }
+        }
+      ]
+    },
+    {
+      "id": "aci",
+      "name": "AC current",
+      "tag": "AC amps",
+      "safety": "No USB isolator yet: while the meter's USB cable is plugged into SAW, never measure mains, solar, the EG4s or anything powered from the wall. Never put the meter in series with mains. In current mode the meter is nearly a short circuit. 10A jack: max 10 A, fused. µA mA jack: max 600 mA, fused. Put the red lead back in the Input jack when finished.",
+      "steps": [
+        "usbcheck",
+        {
+          "side": "front",
+          "spots": [
+            "a"
+          ],
+          "text": "Press the ≈A key twice. The meter is now measuring AC current (ACI).",
+          "why": "Once is DC current, twice is AC current (manual p.15)."
+        },
+        {
+          "side": "front",
+          "spots": [
+            "soft",
+            "lcd"
+          ],
+          "text": "Press the menu key next to Function to choose A or mA. If unsure, choose A.",
+          "why": "The jack you use must match this choice."
+        },
+        "black",
+        {
+          "side": "front",
+          "spots": [
+            "j10a",
+            "jma"
+          ],
+          "text": "Red lead: into the 10A jack for A, or the µA mA jack for mA.",
+          "why": "Both are fused: 10 A and 600 mA limits."
+        },
+        "power",
+        "apo",
+        "auto",
+        {
+          "side": "front",
+          "spots": [
+            "lcd"
+          ],
+          "text": "With the circuit off, put the meter in the gap, either way round. Turn the circuit on and read.",
+          "why": "The meter goes in series. Afterwards, move the red lead back to the Input jack.",
+          "screen": {
+            "reading": "ACI",
+            "unit": "A",
+            "range": "Auto"
+          }
+        }
+      ]
+    },
+    {
+      "id": "cont",
+      "name": "Continuity",
+      "tag": "Is it connected? (beep)",
+      "safety": "No USB isolator yet: while the meter's USB cable is plugged into SAW, never measure mains, solar, the EG4s or anything powered from the wall. Only test wires and parts with the power off.",
+      "steps": [
+        "black",
+        "redIn",
+        "power",
+        "apo",
+        {
+          "side": "front",
+          "spots": [
+            "ohm"
+          ],
+          "text": "Press the Ω key twice. The meter is now in continuity mode.",
+          "why": "Once is resistance, twice is continuity (manual p.17)."
+        },
+        {
+          "side": "front",
+          "spots": [
+            "soft",
+            "lcd"
+          ],
+          "text": "Press the menu key next to Beeper to turn the beep on.",
+          "why": "The beeper is off by default (factory settings, manual p.27)."
+        },
+        {
+          "side": "front",
+          "spots": [
+            "soft",
+            "lcd"
+          ],
+          "text": "Optional: press the menu key next to Threshold to set the beep limit. Range moves the cursor; ▲ and ▼ change the digit.",
+          "why": "It beeps when the resistance is at or below the threshold. Default 50 Ω, settable 1 to 1000 Ω (manual p.18)."
+        },
+        {
+          "side": "front",
+          "spots": [
+            "lcd"
+          ],
+          "text": "Touch the probes to both ends of the wire. A beep and a small number mean connected; Open means not connected.",
+          "why": "Above 1000 Ω the screen shows Open with no beep (manual p.18).",
+          "screen": {
+            "reading": "Open",
+            "unit": "",
+            "range": ""
+          }
+        }
+      ]
+    },
+    {
+      "id": "diode",
+      "name": "Diode",
+      "tag": "Diode and LED check",
+      "safety": "No USB isolator yet: while the meter's USB cable is plugged into SAW, never measure mains, solar, the EG4s or anything powered from the wall. Test diodes with the power off.",
+      "steps": [
+        "black",
+        "redIn",
+        "power",
+        "apo",
+        {
+          "side": "front",
+          "spots": [
+            "ohm"
+          ],
+          "text": "Press the Ω key three times. The meter is now in diode mode.",
+          "why": "Once resistance, twice continuity, three times diode (manual p.18; it words this as \"press it twice\" after the first press)."
+        },
+        {
+          "side": "front",
+          "spots": [
+            "soft",
+            "lcd"
+          ],
+          "text": "Optional: press the menu key next to Beeper to turn the beep on.",
+          "why": "With the beeper on it beeps when the reading is below 0.7 V (manual p.19)."
+        },
+        {
+          "side": "front",
+          "spots": [
+            "lcd"
+          ],
+          "text": "Red probe on the diode's anode, black probe on the cathode (the end with the band). Read the voltage.",
+          "why": "0 to 3 V: shows the forward voltage. Above 3 V, or the diode the wrong way round: shows Open (manual p.19).",
+          "screen": {
+            "reading": "Open",
+            "unit": "",
+            "range": ""
+          }
+        }
+      ]
+    },
+    {
+      "id": "cap",
+      "name": "Capacitance",
+      "tag": "Capacitor value",
+      "safety": "No USB isolator yet: while the meter's USB cable is plugged into SAW, never measure mains, solar, the EG4s or anything powered from the wall. Discharge the capacitor first. Power off the circuit.",
+      "steps": [
+        "black",
+        "redIn",
+        "power",
+        "apo",
+        {
+          "side": "front",
+          "spots": [
+            "cap"
+          ],
+          "text": "Press the ⊣⊢ key (second row, left). The meter is now measuring capacitance.",
+          "why": "Manual p.19."
+        },
+        {
+          "side": "front",
+          "spots": [
+            "jin",
+            "com"
+          ],
+          "text": "For an electrolytic capacitor, first touch its two legs together with a test lead to discharge it.",
+          "why": "The manual asks for this before measuring an electrolytic capacitor (p.19)."
+        },
+        "auto",
+        {
+          "side": "front",
+          "spots": [
+            "lcd"
+          ],
+          "text": "Red probe on the capacitor's + leg, black on the − leg. Wait for the number to settle.",
+          "why": "Big capacitors take a few seconds. Accuracy is stated with Rel turned on first (p.32 note 9).",
+          "screen": {
+            "reading": "CAP",
+            "unit": "",
+            "range": "Auto"
+          }
+        }
+      ]
+    },
+    {
+      "id": "freq",
+      "name": "Frequency",
+      "tag": "Hz of a signal",
+      "safety": "No USB isolator yet: while the meter's USB cable is plugged into SAW, never measure mains, solar, the EG4s or anything powered from the wall. Limit 750 V between Input and COM in this mode (manual p.20).",
+      "steps": [
+        "usbcheck",
+        "black",
+        "redIn",
+        "power",
+        "apo",
+        {
+          "side": "front",
+          "spots": [
+            "freq"
+          ],
+          "text": "Press the Freq key (second row, middle).",
+          "why": "Manual p.20."
+        },
+        {
+          "side": "front",
+          "spots": [
+            "soft",
+            "lcd"
+          ],
+          "text": "Optional: press the menu key next to Mode to switch between Freq and Period.",
+          "why": "Period is the time for one cycle (1 ÷ frequency)."
+        },
+        {
+          "side": "front",
+          "spots": [
+            "lcd"
+          ],
+          "text": "Touch the probes to the signal. Read the frequency.",
+          "why": "Range 20 Hz to 60 MHz on p.20; the spec table on p.31 says from 10 Hz. Signals should be above about 1 V (p.32 note 8).",
+          "screen": {
+            "reading": "Freq",
+            "unit": "Hz",
+            "range": ""
+          }
+        }
+      ]
+    },
+    {
+      "id": "temp",
+      "name": "Temperature",
+      "tag": "Needs a probe",
+      "safety": "No USB isolator yet: while the meter's USB cable is plugged into SAW, never measure mains, solar, the EG4s or anything powered from the wall. Needs a K type thermocouple or Pt100 probe; none comes in the box (Quick Guide p.14).",
+      "steps": [
+        "black",
+        {
+          "side": "front",
+          "spots": [
+            "jin"
+          ],
+          "text": "Plug the probe's red (+) plug into the Input jack and its black (−) plug into COM.",
+          "why": "Same jacks as voltage (Quick Guide p.11)."
+        },
+        "power",
+        "apo",
+        {
+          "side": "front",
+          "spots": [
+            "temp"
+          ],
+          "text": "Press the Temp key (second row, right).",
+          "why": "Manual p.20–21."
+        },
+        {
+          "side": "front",
+          "spots": [
+            "soft",
+            "lcd"
+          ],
+          "text": "Press the menu key next to Load and pick KITS90 (K type) or Pt100 to match your probe.",
+          "why": "The default is KITS90 (factory settings, p.27)."
+        },
+        {
+          "side": "front",
+          "spots": [
+            "soft",
+            "lcd"
+          ],
+          "text": "Optional: press the menu key next to Unit to choose °C, °F or K.",
+          "why": "Default is °C."
+        },
+        {
+          "side": "front",
+          "spots": [
+            "lcd"
+          ],
+          "text": "Touch the probe tip to the thing you want to measure and wait for the number to settle.",
+          "why": "Accuracy ±(1% + 2 °C) (p.31).",
+          "screen": {
+            "reading": "Temp",
+            "unit": "°C",
+            "range": ""
+          }
+        }
+      ]
+    }
+  ],
+  "summary": {
+    "test": "resistance",
+    "text": "Meter ready for FT-848: XDM1241 on battery, USB into SAW's hub, resistance mode, auto range. 1 kΩ read {r1}; 10 kΩ read {r2}."
+  },
+  "sources": [
+    "Every key name, jack name and step is taken from the OWON XDM1000 Series User Manual (Dec. 2025, V1.1.6) and the XDM1241 Quick Guide (V1.1.2). Page numbers are the manual's printed page numbers.",
+    "The screen pictures are sketches drawn from the manual's screen figures, not screenshots. Your screen may look slightly different.",
+    "Where the manual leaves something out or contradicts itself, the step says so."
+  ]
+}

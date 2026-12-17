@@ -257,6 +257,29 @@ pub fn build(config: &Config, data: &Path) -> Result<Option<Arc<Hub>>, String> {
     build_with(config, data, &no_health())
 }
 
+/// How often the service looks at which devices answer, in seconds.
+pub const LOOK_EVERY_S: u64 = 120;
+
+/// The key and the known hosts of the `device` tool, under
+/// `<data>/secrets/ssh`. The key is made here on the first start. Without it
+/// the service runs on and the tool says it can't reach devices.
+pub fn open_reach(data: &Path) -> Option<Arc<flynnos_devices::reach::Reach>> {
+    let paths = secret_paths(data);
+    let made = flynnos_devices::reach::Reach::open(&paths.root.join("ssh")).and_then(|r| {
+        let secrets = SecretStore::open(paths.values).map_err(|e| e.to_string())?;
+        Ok(Arc::new(r.with_secrets(Arc::new(secrets))))
+    });
+    made.inspect_err(|e| crate::logging::warn("devices cannot be reached", &[("reason", e)]))
+        .ok()
+}
+
+/// Home Assistant's key for the `home_assistant` tool (FT-67): a file that
+/// holds only a long-lived token of an administrator there, owned by the
+/// service user and closed to everyone else. It is read at each call.
+pub fn ha_key(data: &Path) -> PathBuf {
+    secret_paths(data).root.join("ha-token")
+}
+
 /// [`build`], with the running service's health for `arcade.deploy.status`.
 pub fn build_with(
     config: &Config,

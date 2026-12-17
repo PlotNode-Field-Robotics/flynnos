@@ -5,7 +5,7 @@
   // its own key, when the server is back (captureQueue.svelte.ts).
   import { onMount } from 'svelte';
   import { registerActions } from '../lib/actions.svelte';
-  import { MAX_SUBJECT } from '../lib/captureKeys.svelte';
+  import { MAX_CAPTURE_NOTE, MAX_SUBJECT } from '../lib/captureKeys.svelte';
   import { discard, edit, flush, openQueue, queue, refused, submit, waiting } from '../lib/captureQueue.svelte';
   import Toolbar from '../lib/Toolbar.svelte';
 
@@ -13,8 +13,11 @@
   let text = $state('');
   let busy = $state(false);
   let say = $state<{ tone: 'ok' | 'bad'; words: string } | null>(null);
+  // set while a kept note is being changed (FT-864): it goes back as a note
+  let as = $state<'note' | undefined>(undefined);
 
-  const tooLong = $derived(text.trim().length > MAX_SUBJECT);
+  const max = $derived(as === 'note' ? MAX_CAPTURE_NOTE : MAX_SUBJECT);
+  const tooLong = $derived(text.trim().length > max);
   const wait = $derived(waiting());
   const kept = $derived(refused());
 
@@ -47,19 +50,23 @@
       input?.focus();
       return;
     }
-    if (t.length > MAX_SUBJECT) return;
+    if (t.length > max) return;
+    const kind = as;
     busy = true;
     say = null;
     // the box is empty from the press, so the next thought can be typed while this one goes
     text = '';
     try {
-      const r = await submit(t);
+      const r = await submit(t, kind);
+      as = undefined;
       if (r.kind === 'sent') {
         say = {
           tone: 'ok',
           words: r.replayed
             ? 'Already captured.'
-            : `Captured${r.id ? ` as ${r.id}` : ''}. It goes to the inbox with no kind.`,
+            : kind === 'note'
+              ? `Saved${r.id ? ` as ${r.id}` : ''}. It is a note on Notes.`
+              : `Captured${r.id ? ` as ${r.id}` : ''}. It is an idea ticket in the inbox.`,
         };
       } else if (r.kind === 'queued') {
         say = {
@@ -76,8 +83,10 @@
   }
 
   async function change(n: number) {
+    const was = queue.items.find((i) => i.n === n)?.as;
     const back = await edit(n);
     if (back === null) return;
+    as = was;
     text = back;
     say = null;
     input?.focus();
@@ -116,8 +125,9 @@
         enterkeyhint="send"
       />
     </label>
-    {#if text.length >= MAX_SUBJECT - 20}<p class="count" class:bad={text.length >= MAX_SUBJECT} data-testid="subject-count" aria-live="polite">{text.length}/{MAX_SUBJECT}</p>{/if}
-    {#if tooLong}<p class="bad">Too long: {MAX_SUBJECT} characters at most.</p>{/if}
+    {#if as === 'note'}<p class="as">Changing a note: it goes back as a note.</p>{/if}
+    {#if text.length >= max - 20}<p class="count" class:bad={text.length >= max} data-testid="subject-count" aria-live="polite">{text.length}/{max}</p>{/if}
+    {#if tooLong}<p class="bad">Too long: {max} characters at most.</p>{/if}
     <Toolbar label="Capture actions" ids={['capture.file', 'capture.send-now']} primary={['capture.file']} {busy} />
   </form>
 
@@ -137,6 +147,7 @@
         {#each wait as e (e.n)}
           <li>
             <span class="text">{e.text}</span>
+            {#if e.as === 'note'}<span class="as">note</span>{/if}
           </li>
         {/each}
       </ol>
@@ -151,6 +162,7 @@
           <li>
             <div class="what">
               <span class="text">{e.text}</span>
+              {#if e.as === 'note'}<span class="as">note</span>{/if}
               <span class="bad">{e.why}</span>
             </div>
             <button class="btn" type="button" aria-label={`Edit: ${e.text}`} onclick={() => void change(e.n)}>Edit</button>
@@ -238,6 +250,11 @@
     display: flex;
     flex-direction: column;
     min-width: 0;
+  }
+
+  .as {
+    color: var(--text-dim);
+    font-size: var(--fs-s);
   }
 
   .text {

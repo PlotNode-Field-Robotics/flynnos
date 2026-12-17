@@ -9,13 +9,15 @@ pub const REGISTRIES: &[(&str, u32)] = &[
     ("@devices", 1),
     ("@device", 1),
     ("@health", 1),
+    // `@kora` and `@kora/{incidents,would-haves,inc-<id>}` (FT-1002)
+    ("@kora", 1),
     (crate::view::REGISTRY, 1),
     (crate::orientation::REGISTRY, 1),
     // `@skill` and `@skill/<name>[@sha256:<hex>]` (2: the list's load counts)
     (crate::skills::REGISTRY, 2),
-    ("@gem", 1),
+    ("@gem", 3),
     // `@gem/<kind>/<slug>`
-    ("@gem/page", 1),
+    ("@gem/page", 3),
 ];
 
 /// Every flag of the binary and its value, for GEM (`gem-check`). A test keeps
@@ -64,6 +66,11 @@ pub const FLAGS: &[(&str, &str, &str)] = &[
         "--hub-idle",
         "SECS",
         "seconds the shared service stays up with no client",
+    ),
+    (
+        "--join",
+        "",
+        "only join a ledger service that is already running; never start one",
     ),
     (
         "--blobs",

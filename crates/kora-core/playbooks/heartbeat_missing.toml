@@ -1,0 +1,11 @@
+# Starter playbook: heartbeat_missing (Tentacle). Design v2 section 4.
+[playbook.heartbeat_missing]
+match     = { source = "app", template = "heartbeat missing*" }
+severity  = "high"
+explain   = "A Tentacle went quiet: {message}"
+remedy    = ["record:heartbeat_missing"]
+expect    = "the device and its Tentacle answer again"
+cooldown  = "30m"
+max_tries = 1
+escalate  = ["alert:phone", "ticket:fingerprint"]
+mode      = "warn"

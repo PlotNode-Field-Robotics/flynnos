@@ -542,19 +542,37 @@ fn problems_of(ps: Vec<ItemProblem>, only: Option<usize>) -> Vec<Problem> {
     ps.into_iter()
         .map(|p| {
             let (step, at) = localize(&p.path, only);
+            // the engine's problem has no rule fields: the rule and its
+            // GEM page go after the fix, not into the message
+            let mut fix: String = match (p.fix, &p.rule, &p.gem) {
+                (fix, Some(r), Some(g)) => {
+                    format!("{} [rule {r}, GEM {g}]", fix.unwrap_or_default())
+                }
+                (fix, _, _) => fix.unwrap_or_default().into(),
+            };
+            // nor an extra map: its machine fields (a limit and what was
+            // sent) follow the fix as `key: value` pairs (FT-403)
+            if let Some(Value::Object(m)) = p.extra.as_deref()
+                && !m.is_empty()
+            {
+                let pairs: Vec<String> = m
+                    .iter()
+                    .map(|(k, v)| match v {
+                        Value::String(s) => format!("{k}: {s}"),
+                        v => format!("{k}: {v}"),
+                    })
+                    .collect();
+                if !fix.is_empty() {
+                    fix.push(' ');
+                }
+                fix.push_str(&format!("({})", pairs.join(", ")));
+            }
             Problem {
                 step,
                 at,
                 code: p.code.to_owned(),
                 message: p.message,
-                // the engine's problem has no rule fields: the rule and its
-                // GEM page go after the fix, not into the message
-                fix: match (p.fix, &p.rule, &p.gem) {
-                    (fix, Some(r), Some(g)) => {
-                        format!("{} [rule {r}, GEM {g}]", fix.unwrap_or_default())
-                    }
-                    (fix, _, _) => fix.unwrap_or_default().into(),
-                },
+                fix,
             }
         })
         .collect()
@@ -779,6 +797,13 @@ where
                         view,
                         flynnos_items::HANDOFF_TAG,
                         "it marks Flynn's own hand-off notes",
+                    ));
+                    tag.extend(crate::rules::portal_only_kind_problems(
+                        &who,
+                        &s.planned,
+                        view,
+                        flynnos_items::MARK_KIND,
+                        "it is Flynn's own highlight or note on a page",
                     ));
                     if !tag.is_empty() {
                         return refused(problems_of(tag, None));
@@ -1448,5 +1473,33 @@ where
             // id the create minted (as `target`).
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// FT-403: a size refusal's limit and what was sent reach the engine's
+    /// problem, which has no extra map, in its fix text.
+    #[test]
+    fn problems_of_keeps_the_extra_fields_in_the_fix() {
+        let p = ItemProblem::new("/ops/0/targets", "too_many", "too many targets")
+            .fix("split the batch")
+            .extra(json!({"limit": 200, "got": 250}));
+        let out = problems_of(vec![p], Some(0));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].code, "too_many");
+        assert_eq!(out[0].message, "too many targets");
+        assert!(
+            out[0].fix.starts_with("split the batch ("),
+            "{}",
+            out[0].fix
+        );
+        assert!(out[0].fix.contains("limit: 200"), "{}", out[0].fix);
+        assert!(out[0].fix.contains("got: 250"), "{}", out[0].fix);
+        // no extra: the fix is unchanged
+        let plain = ItemProblem::new("/ops/0", "invalid_argument", "bad").fix("send x");
+        assert_eq!(problems_of(vec![plain], Some(0))[0].fix, "send x");
     }
 }

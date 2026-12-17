@@ -1,0 +1,12 @@
+# Starter playbook: vpn_down_qbittorrent (Media). Design v2 section 4.
+[playbook.vpn_down_qbittorrent]
+match     = { source = "app", template = "vpn check failed*" }
+confirm   = ["vpn_down:gluetun", "torrents_active:qbittorrent"]
+severity  = "urgent"
+explain   = "The VPN is down while qBittorrent runs: {message}"
+remedy    = ["stop_container:qbittorrent", "verify:container_stopped:qbittorrent"]
+expect    = "qBittorrent is stopped until the VPN is healthy"
+cooldown  = "5m"
+max_tries = 2
+escalate  = ["alert:phone", "ticket:fingerprint"]
+mode      = "warn"

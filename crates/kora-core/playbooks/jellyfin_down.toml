@@ -1,0 +1,12 @@
+# Starter playbook: jellyfin_down (Media). Design v2 section 4.
+[playbook.jellyfin_down]
+match     = { source = "app", template = "jellyfin http check failed*" }
+confirm   = ["http_ok:jellyfin"]
+severity  = "high"
+explain   = "Jellyfin does not answer: {message}"
+remedy    = ["restart_unit:jellyfin.service", "verify:http_ok:jellyfin"]
+expect    = "Jellyfin answers again"
+cooldown  = "10m"
+max_tries = 3
+escalate  = ["alert:phone", "ticket:fingerprint"]
+mode      = "warn"

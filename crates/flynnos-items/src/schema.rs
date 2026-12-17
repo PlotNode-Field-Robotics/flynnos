@@ -306,6 +306,14 @@ pub trait Schema: Send + Sync {
     fn stands_alone(&self, kind: &str) -> bool {
         self.append_only(kind)
     }
+    /// Whether writes to `kind` stay out of every change feed (the brief's
+    /// `changes`, `history` without an id, Recent changes): a record that is
+    /// the owner's own working surface (a mark on a GEM page, FT-715) and
+    /// would only bury the real changes. The item and its history are still
+    /// read by id. Default false.
+    fn quiet(&self, _kind: &str) -> bool {
+        false
+    }
 
     fn kind(&self, name: &str) -> Option<&KindSpec> {
         self.kinds().iter().find(|k| k.name == name)
@@ -382,14 +390,33 @@ pub trait Schema: Send + Sync {
     fn create_defaults(&self, _kind: &KindSpec) -> FieldMap {
         FieldMap::new()
     }
+    /// The server's own part of a write, after the caller's fields are
+    /// merged and before they are checked: the model may fill in what only
+    /// it assigns (a Codex claim's stable id). `before` is the item as it
+    /// stands (with its history), `None` for an item made in this plan.
+    /// Default: nothing.
+    fn fill(&self, _kind: &KindSpec, _before: Option<&ItemState>, _fields: &mut FieldMap) {}
     /// The status a `reopen` puts back, if the kind keeps one (default none).
     fn reopen_status(&self, _kind: &KindSpec, _fields: &FieldMap) -> Option<String> {
         None
     }
-    /// Warnings about tags a batch adds (`similar_tag`), judged against the
-    /// tags already in `view`. `added` are the new tags; `path` points at
-    /// the op.
-    fn tag_warnings(&self, _view: &View, _added: &[String], _path: &str) -> Vec<Warning> {
+    /// The statuses a `reopen` may land on: the one the item had before it
+    /// was closed when it is one of these, or the one the caller names.
+    /// Default none (the kind keeps no status for reopen).
+    fn reopen_statuses(&self, _kind: &KindSpec) -> Vec<String> {
+        Vec::new()
+    }
+    /// Warnings about tags a batch adds to an item of `kind`
+    /// (`similar_tag`), judged against the tags already in `view` that
+    /// items of the same model carry (FT-996). `added` are the new tags;
+    /// `path` points at the op.
+    fn tag_warnings(
+        &self,
+        _view: &View,
+        _kind: &KindSpec,
+        _added: &[String],
+        _path: &str,
+    ) -> Vec<Warning> {
         Vec::new()
     }
     /// Warnings about tags a `tag` op adds to an item of `kind` (`new_tag`:
@@ -410,6 +437,12 @@ pub trait Schema: Send + Sync {
     fn computed_fields(&self) -> Vec<String> {
         Vec::new()
     }
+    /// The type of a computed field's values (a closed list, true or false,
+    /// a number), so a filter on it is checked like a stored field's
+    /// (FT-984). Default `None`: not checked.
+    fn computed_type(&self, _field: &str) -> Option<FieldType> {
+        None
+    }
     /// Whether this schema computes `field` for items of `kind`, so a read
     /// that needs one computed field (the brief's urgency) asks only the
     /// kinds that have it. Default: any of [`Schema::computed_fields`].
@@ -419,6 +452,13 @@ pub trait Schema: Send + Sync {
     /// The computed fields of one item at `now` (ms since 1970 UTC).
     fn computed(&self, _view: &View, _it: &ItemState, _now: i64) -> FieldMap {
         FieldMap::new()
+    }
+    /// Whether an item that is not closed is finished all the same by its
+    /// own status (a stage that is done or deferred), so `state` open or
+    /// closed in `find` sorts it as closed (FT-904); a plan's `where`
+    /// keeps the stored close, as close and reopen check it. Default false.
+    fn settled(&self, _it: &ItemState) -> bool {
+        false
     }
     /// Whether items of `kind` show in reads that name no kind (`find`,
     /// `brief`, a `where` without kinds). Registry kinds (categories) are
@@ -464,6 +504,13 @@ pub trait Schema: Send + Sync {
             FieldType::Enum(v) => v.first().cloned(),
             _ => None,
         }
+    }
+    /// FT-798: the kind's own status for a common status word that is not
+    /// one of its statuses (`doing` on a bug is `fixing`). `None`: the word
+    /// is the kind's own, or has no meaning here (the value is then checked
+    /// as it is). Default: no mapping.
+    fn status_word(&self, _kind: &KindSpec, _word: &str) -> Option<String> {
+        None
     }
     /// Questions to the owner (tickets spec §8.2, ops `ask` and `answer`):
     /// the kind that is a question and its statuses. `None` (the default):
@@ -594,6 +641,39 @@ fn digits(s: &str, n: usize) -> Option<u32> {
     (s.len() == n && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse().ok())?
 }
 
+/// The JSON type of `v`, in words, for a refusal (FT-1078).
+fn json_type(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "true or false",
+        Value::Number(_) => "a number",
+        Value::String(_) => "text",
+        Value::Array(_) => "a list",
+        Value::Object(_) => "an object",
+    }
+}
+
+/// A date of the right shape (`YYYY-MM-DD`, a month 1 to 12) whose day the
+/// month does not have: `2026-02-30`, `2027-02-29` (FT-1078).
+fn no_such_day(s: &str) -> bool {
+    let d = s.get(..10).unwrap_or("");
+    let shaped = d.len() == 10
+        && d.bytes().enumerate().all(|(i, b)| {
+            if i == 4 || i == 7 {
+                b == b'-'
+            } else {
+                b.is_ascii_digit()
+            }
+        })
+        && d.get(5..7)
+            .and_then(|m| m.parse::<u32>().ok())
+            .is_some_and(|m| (1..=12).contains(&m))
+        && d.get(8..10)
+            .and_then(|x| x.parse::<u32>().ok())
+            .is_some_and(|x| (1..=31).contains(&x));
+    shaped && !valid_date(d)
+}
+
 fn valid_date(s: &str) -> bool {
     let (Some(y), Some(m), Some(d)) = (
         s.get(0..4).and_then(|x| digits(x, 4)),
@@ -613,6 +693,20 @@ fn valid_date(s: &str) -> bool {
         _ => 31,
     };
     d <= dim
+}
+
+/// A character a text being written may not hold (FT-982): NUL anywhere.
+/// A one-line name (subject, title) also takes no other control character
+/// (line breaks and tabs are left to the FT-588 check), no direction
+/// override (U+202A..U+202E, U+2066..U+2069) and no zero-width or direction
+/// mark (U+200B, U+200E, U+200F, U+FEFF); the joiners U+200C and U+200D
+/// stay, as emoji use them. Other text (a body, a note, a device's name)
+/// keeps the rest: pasted log lines go in, and readers clean what they show.
+fn hidden_char(c: char, one_line: bool) -> bool {
+    let overrides = matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+    let control = c.is_control() && !matches!(c, '\n' | '\r' | '\t');
+    let marks = matches!(c, '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{FEFF}');
+    c == '\0' || (one_line && (control || overrides || marks))
 }
 
 fn valid_when(s: &str) -> bool {
@@ -913,9 +1007,16 @@ fn edit_distance(a: &str, b: &str) -> usize {
 /// meaning that this enum has, then the nearest by edit distance (a prefix
 /// counts as near), and only then the first value.
 pub fn closest_enum(bad: &str, values: &[String]) -> String {
+    near_enum(bad, values).unwrap_or_else(|| values.first().cloned().unwrap_or_default())
+}
+
+/// [`closest_enum`] without the last resort: `None` when no legal value is
+/// near the refused one (FT-814), so a fix can list the values rather than
+/// suggest the first one as if it fit.
+pub fn near_enum(bad: &str, values: &[String]) -> Option<String> {
     let low = bad.trim().to_lowercase().replace(['-', ' '], "_");
     if let Some(v) = values.iter().find(|v| v.to_lowercase() == low) {
-        return v.clone();
+        return Some(v.clone());
     }
     for g in MEANING_GROUPS {
         if g.contains(&low.as_str())
@@ -923,7 +1024,7 @@ pub fn closest_enum(bad: &str, values: &[String]) -> String {
                 .iter()
                 .find_map(|w| values.iter().find(|v| v.as_str() == *w))
         {
-            return v.clone();
+            return Some(v.clone());
         }
     }
     let n = low.chars().count();
@@ -941,8 +1042,8 @@ pub fn closest_enum(bad: &str, values: &[String]) -> String {
         })
         .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
     match best {
-        Some((d, v)) if d <= (n / 3).max(2) => v.clone(),
-        _ => values.first().cloned().unwrap_or_default(),
+        Some((d, v)) if d <= (n / 3).max(2) => Some(v.clone()),
+        _ => None,
     }
 }
 
@@ -962,7 +1063,29 @@ pub fn enum_fix(name: &str, bad: &str, values: &[String]) -> String {
             format!("add a blocks/blocked_by link; legal values: {legal}")
         };
     }
-    format!("use \"{}\"", closest_enum(bad, values))
+    match near_enum(bad, values) {
+        Some(v) => format!("use \"{v}\""),
+        // nothing near: list them all rather than suggest the first as if
+        // it fit (FT-814: "review" on a task was told "backlog")
+        None => format!(
+            "{bad:?} is not a value of {name}; pick one of: {}",
+            values.join(", ")
+        ),
+    }
+}
+
+/// FT-553: a string over its limit says how long it was and what to do.
+fn too_long(name: &str, s: &str, max: usize, path: &str) -> Problem {
+    let n = s.chars().count();
+    Problem::new(
+        path,
+        "invalid_argument",
+        format!("{name} must be at most {max} characters"),
+    )
+    .fix(format!(
+        "{name} is {n} characters, {} over; shorten it, or move the detail to a longer field such as body",
+        n - max
+    ))
 }
 
 fn check_type(name: &str, ty: &FieldType, v: &Value, path: &str) -> Vec<Problem> {
@@ -971,7 +1094,7 @@ fn check_type(name: &str, ty: &FieldType, v: &Value, path: &str) -> Vec<Problem>
     match ty {
         FieldType::Text { max } => one(match v {
             Value::String(s) if s.chars().count() <= *max => None,
-            Value::String(_) => bad(format!("{} must be at most {max} characters", name)),
+            Value::String(s) => Some(too_long(name, s, *max, path)),
             _ => bad(format!("{} must be a string", name)),
         }),
         FieldType::Int { min, max } => one(match v.as_i64() {
@@ -982,11 +1105,27 @@ fn check_type(name: &str, ty: &FieldType, v: &Value, path: &str) -> Vec<Problem>
         FieldType::Bool => one(if v.is_boolean() {
             None
         } else {
-            bad(format!("{} must be true or false", name))
+            Some(
+                Problem::new(
+                    path,
+                    "invalid_argument",
+                    format!("{} must be true or false", name),
+                )
+                .fix("send the JSON value true or false, not the text \"true\" or \"false\" and not 0 or 1"),
+            )
         }),
         FieldType::Enum(values) => one(match v.as_str() {
             Some(s) if values.iter().any(|x| x == s) => None,
-            _ => Some(
+            // the wrong type is the cause, not an empty text (FT-1078)
+            None => Some(
+                Problem::new(
+                    path,
+                    "invalid_argument",
+                    format!("{} must be text, got {}", name, json_type(v)),
+                )
+                .fix(format!("send one of these as text: {}", values.join(", "))),
+            ),
+            Some(_) => Some(
                 Problem::new(
                     path,
                     "invalid_argument",
@@ -1013,7 +1152,7 @@ fn check_type(name: &str, ty: &FieldType, v: &Value, path: &str) -> Vec<Problem>
         }),
         FieldType::Markdown { max } => one(match v {
             Value::String(s) if s.chars().count() <= *max => None,
-            Value::String(_) => bad(format!("{} must be at most {max} characters", name)),
+            Value::String(s) => Some(too_long(name, s, *max, path)),
             _ => bad(format!("{} must be a string", name)),
         }),
         FieldType::Slug => one(match v.as_str() {
@@ -1028,18 +1167,49 @@ fn check_type(name: &str, ty: &FieldType, v: &Value, path: &str) -> Vec<Problem>
                 bad(format!("{} must have at most {max_items} entries", name))
             }
             Some(a) if a.iter().all(|x| x.as_str().is_some_and(is_slug)) => None,
-            Some(_) => bad(format!("{} must be a list of slugs", name)),
-            None => bad(format!("{} must be a list of slugs", name)),
+            Some(a) => {
+                let badt: Vec<String> = a
+                    .iter()
+                    .filter(|x| !x.as_str().is_some_and(is_slug))
+                    .map(|x| match x.as_str() {
+                        Some(s) => format!("{s:?}"),
+                        None => x.to_string(),
+                    })
+                    .collect();
+                let more = match badt.len().saturating_sub(3) {
+                    0 => String::new(),
+                    n => format!(" and {n} more"),
+                };
+                let badt: Vec<String> = badt.into_iter().take(3).collect();
+                bad(format!(
+                    "{} must be a list of slugs; not a slug: {}{more}. A slug is lower-case letters, digits and hyphens, at most 40, not starting with a hyphen",
+                    name,
+                    badt.join(", ")
+                ))
+            }
+            None => bad(format!(
+                "{} must be a list of slugs, like [\"home\", \"mcp-friction\"]",
+                name
+            )),
         }),
         FieldType::When => one(match v.as_str() {
             Some(s) if valid_when(s) => None,
+            // the right shape, but no such day (FT-1078)
+            Some(s) if no_such_day(s) => Some(
+                Problem::new(
+                    path,
+                    "invalid_argument",
+                    format!("{} {:?} is not a day on the calendar", name, s.get(..10).unwrap_or(s)),
+                )
+                .fix("check the day of the month: February has 28 days, 29 in a leap year; April, June, September and November have 30"),
+            ),
             _ => Some(
                 Problem::new(
                     path,
                     "invalid_argument",
                     format!("{} must be a date or a date-time with an offset", name),
                 )
-                .fix("\"2026-12-08\" or \"2026-12-08T09:00-05:00[America/New_York]\""),
+                .fix("a date, \"2026-12-08\", or a time with its offset, \"2026-12-08T16:00Z\" (a zone name in [ ] is optional)"),
             ),
         }),
         FieldType::Money => {
@@ -1199,6 +1369,22 @@ fn number_problem(v: &Value, min: f64, max: f64) -> Option<String> {
     (x < min || x > max).then(|| format!("must be between {min} and {max}"))
 }
 
+/// FT-551: a name people reach for that this kind spells another way.
+fn field_alias(kind_name: &str, given: &str, kind: &KindSpec) -> Option<String> {
+    let to = match given {
+        "supersedes" | "superseded" | "supersede" | "replaces" => "amends",
+        "name" | "heading" if kind.field("title").is_some() => "title",
+        "title" | "name" if kind.field("subject").is_some() => "subject",
+        "description" | "details" if kind.field("body").is_some() => "body",
+        _ => return None,
+    };
+    let f = kind.field(to)?;
+    Some(format!(
+        "{kind_name} has no {given}; the field is {to} ({})",
+        f.description
+    ))
+}
+
 /// Built-in checks of a whole field map: unknown fields, types, required
 /// fields (only when `require` is set, i.e. on create), then the hook.
 pub fn validate_fields(
@@ -1212,8 +1398,23 @@ pub fn validate_fields(
     for (k, v) in fields {
         let p = format!("{path}/{k}");
         match kind.field(k) {
+            // FT-860: a computed field (a note's author) is the server's
+            None if schema.computes(&kind.name, k) => out.push(
+                Problem::new(
+                    p,
+                    "invalid_argument",
+                    format!(
+                        "{k} is set by the server for kind {}; a caller cannot set it",
+                        kind.name
+                    ),
+                )
+                .fix(format!("leave {k} out; reads show it")),
+            ),
             None => {
                 let known: Vec<&str> = kind.fields.iter().map(|f| f.name.as_str()).collect();
+                let lead = field_alias(&kind.name, k, kind)
+                    .map(|a| format!("{a}; "))
+                    .unwrap_or_default();
                 out.push(
                     Problem::new(
                         p,
@@ -1221,13 +1422,60 @@ pub fn validate_fields(
                         format!("unknown field {k} for kind {}", kind.name),
                     )
                     .fix(format!(
-                        "fields of {}: {}",
+                        "{lead}fields of {}: {}",
                         kind.name,
                         known.join(", ")
                     )),
                 );
             }
-            Some(spec) => out.extend(check_value(spec, v, &p)),
+            Some(spec) => {
+                out.extend(check_value(spec, v, &p));
+                let text_field =
+                    matches!(spec.ty, FieldType::Text { .. } | FieldType::Markdown { .. });
+                // FT-982: no NUL in a text being written; a one-line name
+                // (subject, title) also takes no control, zero-width or
+                // direction character
+                let one_line = ["subject", "title"].contains(&k.as_str())
+                    && matches!(spec.ty, FieldType::Text { .. });
+                if text_field
+                    && let Some(s) = v.as_str()
+                    && let Some(c) = s.chars().find(|c| hidden_char(*c, one_line))
+                {
+                    out.push(
+                        Problem::new(
+                            p.clone(),
+                            "invalid_argument",
+                            format!(
+                                "{k} holds the hidden character U+{:04X}; {}",
+                                c as u32,
+                                if one_line {
+                                    "a one-line field takes no control, zero-width or direction character"
+                                } else {
+                                    "a text takes no NUL character"
+                                }
+                            ),
+                        )
+                        .fix("remove the character and send the text again"),
+                    );
+                    continue;
+                }
+                // FT-588: a one-line field takes no line break or tab. Only
+                // values being written are looked at, never stored ones.
+                if k == "subject"
+                    && matches!(spec.ty, FieldType::Text { .. })
+                    && let Some(s) = v.as_str()
+                    && s.contains(['\n', '\r', '\t'])
+                {
+                    out.push(
+                        Problem::new(
+                            p,
+                            "invalid_argument",
+                            "subject must be one line: no line break or tab",
+                        )
+                        .fix("put the detail in body and keep the subject a short single line"),
+                    );
+                }
+            }
         }
     }
     if require {
@@ -1241,10 +1489,33 @@ pub fn validate_fields(
             }
         }
     }
-    if out.is_empty() {
-        out.extend(schema.validate(kind, fields, path));
+    // FT-798: every problem in one pass; the model's own checks run too,
+    // except on a field that already has a problem
+    for p in schema.validate(kind, fields, path) {
+        if !out.iter().any(|q| q.path == p.path) {
+            out.push(p);
+        }
+    }
+    // the status list names the kind it belongs to
+    for p in &mut out {
+        if p.path == format!("{path}/status") && p.message.starts_with("status must be one of") {
+            p.message = p.message.replacen(
+                "status must",
+                &format!("status of {} {} must", a_or_an(&kind.name), kind.name),
+                1,
+            );
+        }
     }
     out
+}
+
+/// "a" or "an" before a kind name.
+pub fn a_or_an(word: &str) -> &'static str {
+    if word.starts_with(['a', 'e', 'i', 'o', 'u']) {
+        "an"
+    } else {
+        "a"
+    }
 }
 
 /// A tiny schema for tests and for running the server before the ticket
@@ -1424,6 +1695,11 @@ mod tests {
         assert!(f.starts_with("add a blocks/blocked_by link"), "{f}");
         assert_eq!(enum_fix("status", "in progress", &task), "use \"doing\"");
         assert_eq!(enum_fix("priority", "blocked", &task), "use \"waiting\"");
+        // FT-814: nothing near "review" on a task: the values are listed,
+        // never the first one suggested as if it fit
+        let f = enum_fix("status", "review", &task);
+        assert!(!f.contains("use \"backlog\""), "{f}");
+        assert!(f.contains("backlog, todo, doing, waiting, done"), "{f}");
     }
 
     /// FT-353: a refused enum value suggests the closest legal one, by
@@ -1503,6 +1779,14 @@ mod tests {
         assert!(!ok(FieldType::SlugList { max_items: 1 }, json!(["a", "b"])));
         assert!(!ok(FieldType::SlugList { max_items: 2 }, json!(["a", "B"])));
         assert!(!ok(FieldType::SlugList { max_items: 2 }, json!("a")));
+        // FT-624: the message names the bad tag and what a slug is
+        let e = check_type(
+            "tags",
+            &FieldType::SlugList { max_items: 2 },
+            &json!(["a", "Bad Tag"]),
+            "/t",
+        );
+        assert!(e[0].message.contains("\"Bad Tag\"") && e[0].message.contains("lower-case"));
     }
 
     #[test]
@@ -1628,6 +1912,64 @@ mod tests {
             "/c",
         );
         assert_eq!(p[0].path, "/c/1");
+    }
+
+    /// FT-553: a bool wants the JSON value, and says so.
+    #[test]
+    fn a_bool_field_names_the_json_value() {
+        let spec = FieldSpec::new("flag", FieldType::Bool, false, "a flag");
+        let p = check_value(&spec, &json!("true"), "/f/flag");
+        assert_eq!(p.len(), 1);
+        assert!(
+            p[0].fix
+                .as_deref()
+                .unwrap_or("")
+                .contains("JSON value true or false")
+        );
+        assert!(check_value(&spec, &json!(true), "/f/flag").is_empty());
+    }
+
+    /// FT-1078: a refusal names the real cause: the wrong type, a day the
+    /// month does not have, and how many bad tags it did not list.
+    #[test]
+    fn a_refusal_names_the_real_cause() {
+        let pri = FieldSpec::new(
+            "priority",
+            FieldType::Enum(vec!["low".into(), "normal".into()]),
+            false,
+            "how urgent",
+        );
+        let p = check_value(&pri, &json!(3), "/f/priority");
+        assert!(p[0].message.contains("must be text, got a number"), "{p:?}");
+        assert!(!format!("{p:?}").contains("\"\""), "{p:?}");
+        let p = check_value(&pri, &json!(true), "/f/priority");
+        assert!(p[0].message.contains("got true or false"), "{p:?}");
+        // a text that is no value still gets the old fix
+        let p = check_value(&pri, &json!("nromal"), "/f/priority");
+        assert_eq!(p[0].fix.as_deref(), Some("use \"normal\""));
+
+        let due = FieldSpec::new("due", FieldType::When, false, "when");
+        for d in ["2026-02-30", "2027-02-29", "2026-04-31T10:00Z"] {
+            let p = check_value(&due, &json!(d), "/f/due");
+            assert!(
+                p[0].message.contains("not a day on the calendar"),
+                "{d}: {p:?}"
+            );
+        }
+        assert!(check_value(&due, &json!("2028-02-29"), "/f/due").is_empty());
+        let p = check_value(&due, &json!("next week"), "/f/due");
+        assert!(p[0].message.contains("must be a date"), "{p:?}");
+
+        let tags = FieldSpec::new(
+            "tags",
+            FieldType::SlugList { max_items: 20 },
+            false,
+            "labels",
+        );
+        let p = check_value(&tags, &json!(["A", "B", "C", "D", "E"]), "/f/tags");
+        assert!(p[0].message.contains("and 2 more"), "{p:?}");
+        let p = check_value(&tags, &json!(["A"]), "/f/tags");
+        assert!(!p[0].message.contains("more"), "{p:?}");
     }
 
     #[test]

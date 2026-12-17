@@ -1,0 +1,13 @@
+# Starter playbook: smart_worsening (Storage). Design v2 section 4.
+[playbook.smart_worsening]
+match     = { source = "smart", template = "*SMART Prefailure Attribute:*changed from*" }
+confirm   = ["smart_worse:{device_path}"]
+severity  = "high"
+incident  = "group by device_path for 1d"
+explain   = "A drive's SMART health is getting worse: {message}"
+remedy    = ["record:smart_worsening"]
+expect    = "Flynn plans a replacement and checks the backups"
+cooldown  = "1d"
+max_tries = 1
+escalate  = ["ticket:fingerprint"]
+mode      = "warn"

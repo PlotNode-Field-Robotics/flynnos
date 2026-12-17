@@ -1,0 +1,9 @@
+Id=jellyfin.service
+ActiveState=active
+Result=success
+NRestarts=0
+
+Id=sonarr.service
+ActiveState=failed
+Result=exit-code
+NRestarts=5

@@ -1,0 +1,15 @@
+# Playbook: msd_filling (PiKVM). FT-821 P5: the MSD partition (the images
+# the PiKVM offers as a USB drive) crossed the metrics collector's disk
+# warning. The notice when it drops back does not match. Record only:
+# nothing on the MSD is changed or deleted.
+[playbook.msd_filling]
+match     = { source = "metrics", template = "disk * is *% full", min_severity = "warning", fields = { mount = "/var/lib/kvmd/msd" }, device_role = "pikvm" }
+confirm   = ["disk_used_above:{mount}:90"]
+severity  = "normal"
+explain   = "The PiKVM's image storage is filling up: {message}"
+remedy    = ["record:msd_filling"]
+expect    = "Flynn removes old images in the PiKVM's web UI"
+cooldown  = "1d"
+max_tries = 1
+escalate  = ["ticket:fingerprint"]
+mode      = "warn"

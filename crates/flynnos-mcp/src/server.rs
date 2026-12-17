@@ -410,9 +410,12 @@ where
                 if let Err(e) = core.door_read(crate::gate::CARD_URI, &who) {
                     return Err(ErrorData::invalid_request(e, None));
                 }
-                return if uri == crate::apps::COCKPIT_URI {
+                return if crate::apps::is_cockpit(&uri) {
                     let portal = core.brief_cfg.portal_origin.clone();
-                    Ok(ReadResourceResult::new(vec![crate::apps::read(portal.as_deref())]).into())
+                    Ok(
+                        ReadResourceResult::new(vec![crate::apps::read(&uri, portal.as_deref())])
+                            .into(),
+                    )
                 } else {
                     Err(ErrorData::resource_not_found(
                         "no such resource",

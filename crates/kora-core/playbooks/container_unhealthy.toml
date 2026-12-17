@@ -1,0 +1,12 @@
+# Starter playbook: container_unhealthy (Services). Design v2 section 4.
+[playbook.container_unhealthy]
+match     = { source = "docker", template = "container health_status: unhealthy*" }
+confirm   = ["container_unhealthy:{container}"]
+severity  = "normal"
+explain   = "Container {container} is unhealthy."
+remedy    = ["restart_container:{container}", "verify:container_healthy:{container}"]
+expect    = "{container} is healthy again"
+cooldown  = "15m"
+max_tries = 3
+escalate  = ["alert:portal", "ticket:fingerprint"]
+mode      = "warn"

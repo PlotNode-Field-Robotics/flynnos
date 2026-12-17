@@ -1,7 +1,8 @@
 <script lang="ts">
   // The Tickets board (FT-668): one column per status group (Backlog, To do,
   // Active, Waiting, and Done when the Status filter lets done tickets in), a
-  // small card per ticket (id, kind icon, title, priority dot). The columns
+  // small card per ticket (id, kind icon, title, priority dot, and Blocked when
+  // an open ticket blocks it, FT-691). The columns
   // grow with their cards and scroll with the page (no fixed-height boxes);
   // when they do not fit side by side, the board scrolls sideways.
   //
@@ -9,11 +10,12 @@
   // (keyboard and thumb). The screen's `onmove` plans and applies the status
   // change through the command route; the status is the kind's own first
   // status in that group, and a kind with none there is refused, not guessed.
+  import BlockedMark from './BlockedMark.svelte';
   import KindIcon from './KindIcon.svelte';
   import type { IndexItem } from './localIndex.svelte';
   import { itemHref, openItem } from './router.svelte';
   import { statusFor } from './ticketLayouts';
-  import { STATUS_GROUP_WORDS, statusGroup, statusWord, type StatusGroup } from './tickets';
+  import { STATUS_GROUP_WORDS, isBlocked, statusGroup, statusWord, type StatusGroup } from './tickets';
 
   interface Props {
     columns: StatusGroup[];
@@ -102,6 +104,7 @@
             </select>
           </div>
           <a class="ct" href={itemHref(i.id)} tabindex="-1" onclick={(e) => openItem(e, i.id)}>{i.title || '(untitled)'}</a>
+          {#if isBlocked(i)}<div class="flag"><BlockedMark by={i.blockedBy} other={i.otherBlockers} /></div>{/if}
         </article>
       {/each}
       {#if lane.rows.length === 0}<p class="none">None</p>{/if}
@@ -214,6 +217,10 @@
     line-height: 1.3;
     text-decoration: none;
     overflow-wrap: anywhere;
+  }
+
+  .flag {
+    display: flex;
   }
 
   .dot {

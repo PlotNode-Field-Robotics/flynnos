@@ -268,17 +268,9 @@
    "expect": [
     {
      "ptr": "/rules",
-     "len": 12
+     "len": 0
     }
-   ],
-   "never_in": {
-    "ptrs": [
-     "/cut"
-    ],
-    "strings": [
-     "rules"
-    ]
-   }
+   ]
   }
  ]
 }

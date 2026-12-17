@@ -1,20 +1,43 @@
 ---
 id: record_meter
 kind: plan-op
-summary: plan/apply op `record_meter` (assets plugin)
+summary: Record one meter reading of an asset
 spec_hash: 460aaec8bdf5f2f2
 ---
 
 # record_meter
 
-Records one meter reading of an asset.
+Records one reading of one of an asset's meters. It stands for a `create` of a reading, and a reading is never changed: a wrong one is fixed by a new reading that `corrects` it.
 
-`apply {"ops":[{"op":"record_meter","asset":"AS-7","meter":"odometer","value":104230}],"idempotency_key":"k-..."}`
+## What it needs
 
-Optional: `unit` (defaults to the meter's), `at`, `source` (default manual), `note`, `blob` (a photo of the dial), `confidence`, `reset` (a counter started again), `corrects` (the reading this one fixes; it takes that reading's `at` unless it gives its own).
+- `asset`: the asset, like `AS-7`.
+- `meter`: a meter the asset has (see `add_meter`). Not `@location`.
+- `value`: the reading. It must fit the meter.
+- `unit`: optional, the meter's unit by default.
+- `at`: optional time of the reading, at most 5 minutes ahead of now.
+- `source`: optional, like `{"type":"manual"}`. The default is `manual`, or `device` for a connector. A connector can never send `manual` (`AS-004`).
+- `note`, `blob` (a photo of the dial), `confidence`: optional.
+- `reset`: optional, true when a counter started again.
+- `corrects`: optional, the reading this one fixes. It takes that reading's `at` unless it gives its own.
 
-The default source is `manual` for the owner, a person or an agent, and `device` for a connector; a connector can never send `manual` (CLU `AS-004`). `at` may not be more than 5 minutes ahead of now. Correcting a reading the owner made needs a `reason` (CLU `AS-008`).
+## What comes back
 
-It is merge-safe: up to 200 readings go to `apply` in one call with no plan. A counter going down warns `meter_went_backwards`. The meter must exist (`add_meter` first) and the value must fit it (CLU `AS-004`).
+A created reading. It only adds a record, so it cannot conflict with another writer, and `apply` takes it in `ops` with no plan.
 
-Why (F-012 #1): readings only append and cannot conflict, so recording them must be one cheap call.
+## When it fails
+
+- `invalid_argument`: `asset`, `meter` or `value` missing, the meter `@location` (use `locate` or `record_location`), or an unknown property.
+- `not_found`: the asset is not live, or it has no such meter. The reply names the meters it has and shows the `add_meter` to send first.
+- A rule refusal (`AS-004`, `AS-008`) when the value does not fit the meter, or when a correction of the owner's own reading has no `reason`.
+
+## Example
+
+```json
+{"op":"record_meter","asset":"AS-7","meter":"odometer","value":104230}
+```
+
+## See also
+
+- [add_meter](../plan-op/add_meter.md): declare a meter first
+- [locate](../plan-op/locate.md): where an asset is

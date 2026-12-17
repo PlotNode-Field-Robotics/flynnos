@@ -7,6 +7,10 @@
 # keep pull requests quick (FT-479) the macOS leg runs on pushes to main and by
 # hand, not on pull requests, and a pull request that changes only
 # documentation skips the test legs (`rust-changes`). No test is removed.
+# `tentacle-macos` (the Tentacle and kora-core on a real Mac, plus the live
+# install) also runs only after merge (FT-835): GitHub's hosted Mac queue kept
+# cancelling it unstarted and blocking pull requests. A failure on main files
+# an issue labelled `nightly`.
 #
 # A push to main is a commit the merge queue already tested (x86_64 tests,
 # clippy, checks, Chromium and WebKit), so it runs only what the queue does not:
@@ -60,12 +64,15 @@ jobs:
   # as a pass). Not skipped: docs/gem (compiled into flynnos-mcp and checked by
   # the GEM check), the design seed read by a test, anything under crates/,
   # plugins/ or tools/, and every non-text file. Pushes and manual runs always
-  # test.
+  # test. `tentacle` says whether the Tentacle, kora-core, this workflow, the
+  # lockfile, the root Cargo.toml or the toolchain changed, which gates the
+  # macOS Tentacle job (`tentacle-macos`); on a push it is always true.
   rust-changes:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       rust: ${{ steps.diff.outputs.rust }}
+      tentacle: ${{ steps.diff.outputs.tentacle }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -77,11 +84,16 @@ jobs:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || '' }}
         run: |
           rust=true
+          tentacle=true
           if [ -n "$BASE" ]; then
             git fetch --no-tags --depth=1 origin "$BASE"
             # any changed path that is not plain documentation text means tests run
             changed=$(git diff --no-renames --name-only "$BASE" HEAD)
             rust=false
+            tentacle=false
+            if grep -qE '^(crates/(tentacle|kora-core)/|\.github/workflows/ci\.yml$|\.github/scripts/tentacle-macos-install\.sh$|Cargo\.(lock|toml)$|rust-toolchain(\.toml)?$)' <<< "$changed"; then
+              tentacle=true
+            fi
             [ -n "$changed" ] || rust=true
             while IFS= read -r f; do
               case "$f" in
@@ -95,7 +107,9 @@ jobs:
             done <<< "$changed"
           fi
           echo "rust changed: $rust"
+          echo "tentacle or kora-core changed: $tentacle"
           echo "rust=$rust" >> "$GITHUB_OUTPUT"
+          echo "tentacle=$tentacle" >> "$GITHUB_OUTPUT"
 
   test:
     name: test (${{ matrix.os }})
@@ -190,6 +204,8 @@ jobs:
     name: test (macos-15)
     needs: rust-changes
     if: ${{ !contains(fromJSON('["pull_request","merge_group"]'), github.event_name) && needs.rust-changes.outputs.rust == 'true' }}
+    permissions:
+      contents: read
     runs-on: macos-15
     timeout-minutes: 30
     env:
@@ -225,11 +241,94 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  # The Tentacle on macOS (FT-821 M1): clippy and the tests of the Tentacle and
+  # kora-core on a real arm64 Mac, then the live install. It ran on pull
+  # requests until FT-835: GitHub's hosted Mac queue cancelled it unstarted
+  # after 15 minutes again and again, blocking merges. Now, like `test-macos`,
+  # it runs on pushes to main and by hand; a failure on main files an issue
+  # (`macos-issue`). It restores the macOS cache main saves and never saves
+  # one. `ci` counts it as skipped-and-fine on a pull request or in the merge
+  # queue.
+  tentacle-macos:
+    name: tentacle (macos-15)
+    needs: rust-changes
+    if: ${{ !contains(fromJSON('["pull_request","merge_group"]'), github.event_name) && needs.rust-changes.outputs.tentacle == 'true' }}
+    permissions:
+      contents: read
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-test-macos
+          save-if: false
+      - name: Clippy (tentacle, kora-core)
+        run: cargo clippy -p tentacle -p kora-core --all-targets --locked -- -D warnings
+      - name: Tests (tentacle, kora-core)
+        run: cargo test -p tentacle -p kora-core --locked --no-fail-fast
+      # The live run (FT-821 M3): the real binary on this real Mac for 30
+      # seconds. Apple's `log` appends to a file as the root launchd job
+      # will (here as the runner user, an admin, with a test predicate),
+      # `logger` writes probe lines, and the Tentacle's --out file must
+      # hold a heartbeat, a probe parsed from the unified log and a Mac
+      # metrics sample (M4).
+      - name: Live run (tentacle --out, 30 s)
+        run: |
+          set -euo pipefail
+          cargo build -p tentacle --locked
+          d="$RUNNER_TEMP/live"
+          mkdir -p "$d"
+          printf '%s\n' 'device = "DV-0"' 'platform = "macos"' \
+            '[collectors.oslog]' 'interval_s = 1' "path = \"$d/oslog.ndjson\"" > "$d/tentacle.toml"
+          /usr/bin/log stream --style ndjson --level default \
+            --predicate 'process == "logger" AND eventMessage BEGINSWITH "tentacle-ci probe"' \
+            >> "$d/oslog.ndjson" 2> "$d/log.err" &
+          log_pid=$!
+          ./target/debug/tentacle --config "$d/tentacle.toml" --out "$d/out.jsonl" 2> "$d/tentacle.err" &
+          t_pid=$!
+          for i in $(seq 1 10); do
+            sleep 3
+            logger -p user.error "tentacle-ci probe $i"
+          done
+          kill -TERM "$t_pid"
+          wait "$t_pid" || { echo "tentacle exited badly"; cat "$d/tentacle.err"; exit 1; }
+          kill "$log_pid" || true
+          cat "$d/tentacle.err"
+          echo "--- out.jsonl (first lines)"
+          head -n 20 "$d/out.jsonl"
+          jq -e -s 'any(.[]; .kind == "heartbeat")' "$d/out.jsonl" > /dev/null \
+            || { echo "::error::no heartbeat"; exit 1; }
+          jq -e -s 'any(.[]; .kind == "event" and .event.fields.os == "macos"
+              and (.event.message | startswith("tentacle-ci probe")))' "$d/out.jsonl" > /dev/null \
+            || { echo "::error::no unified-log line parsed"; cat "$d/log.err"; exit 1; }
+          jq -e -s 'any(.[]; .kind == "event" and .event.fields.os == "macos"
+              and .event.fields.sample == "metrics" and (.event.fields.load1 | type) == "string")' \
+              "$d/out.jsonl" > /dev/null \
+            || { echo "::error::no Mac metrics sample"; exit 1; }
+          jq -e -s 'any(.[]; .kind == "event" and .event.fields.os == "macos"
+              and .event.fields.sample == "posture" and (.event.fields.sip | type) == "string")' \
+              "$d/out.jsonl" > /dev/null \
+            || { echo "::error::no Mac posture sample (mac_system)"; exit 1; }
+          echo "heartbeat, a parsed unified-log line, a metrics sample and a posture sample: ok"
+      # The install on this real Mac (FT-821 M6): dist/macos/install.sh with
+      # the binary just built, on the real launchd as root (the runner has
+      # passwordless sudo; Flynn's Macs are never used). It checks that root
+      # writes only in root-owned folders, append across a log restart, line
+      # latency, newsyslog's rotation followed by inode, the file size
+      # backstop (SIGXFSZ), an upgrade and uninstall --purge.
+      - name: Live install (launchd, install.sh and uninstall.sh)
+        run: bash .github/scripts/tentacle-macos-install.sh target/debug/tentacle
+
   # A red macOS test on main is a finding (the pull request never ran it): open
   # or update one issue labelled `nightly`. The only job here with issues: write.
   macos-issue:
-    needs: test-macos
-    if: ${{ always() && github.event_name == 'push' && needs.test-macos.result == 'failure' }}
+    needs: [test-macos, tentacle-macos]
+    if: ${{ always() && github.event_name == 'push' && (needs.test-macos.result == 'failure' || needs.tentacle-macos.result == 'failure') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -244,7 +343,7 @@ jobs:
           run_url="$GITHUB_SERVER_URL/$repo/actions/runs/$GITHUB_RUN_ID"
           title="ci: macOS tests failing on main"
           gh label create nightly --repo "$repo" --color D93F0B --description "Findings from non-blocking nightly jobs" 2>/dev/null || true
-          body=$(printf 'The macOS arm64 test leg failed on a push to main (pull requests do not run it).\n\n- run: %s\n- ref: %s\n- commit: %s\n' "$run_url" "$GITHUB_REF_NAME" "$GITHUB_SHA")
+          body=$(printf 'A macOS arm64 job (test-macos or tentacle-macos) failed on a push to main (pull requests do not run them).\n\n- run: %s\n- ref: %s\n- commit: %s\n' "$run_url" "$GITHUB_REF_NAME" "$GITHUB_SHA")
           num=$(gh issue list --repo "$repo" --label nightly --state open --limit 100 --json number,title --jq "[.[] | select(.title == \"$title\")][0].number // empty")
           if [ -n "$num" ]; then
             gh issue comment "$num" --repo "$repo" --body "$body"
@@ -500,6 +599,40 @@ jobs:
           echo "web changed: $web"
           echo "web=$web" >> "$GITHUB_OUTPUT"
 
+  # Did the TV app or its build change? Then `firetv` builds it with its API 25
+  # check. Pushes and manual runs say yes (a push to main skips the job: the
+  # firetv workflow's own push trigger builds main).
+  firetv-changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      firetv: ${{ steps.diff.outputs.firetv }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Which paths changed
+        id: diff
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || '' }}
+        run: |
+          firetv=true
+          if [ -n "$BASE" ]; then
+            git fetch --no-tags --depth=1 origin "$BASE"
+            changed=$(git diff --no-renames --name-only "$BASE" HEAD)
+            if ! grep -qE '^(apps/firetv/|\.github/workflows/(firetv|ci)\.yml$)' <<< "$changed"; then
+              firetv=false
+            fi
+          fi
+          echo "firetv changed: $firetv"
+          echo "firetv=$firetv" >> "$GITHUB_OUTPUT"
+
+  firetv:
+    needs: firetv-changes
+    if: ${{ needs.firetv-changes.outputs.firetv == 'true' && github.event_name != 'push' }}
+    uses: ./.github/workflows/firetv.yml
+
   # Pull requests run chromium-1440 and chromium-390 (no webkit); the merge queue
   # and manual runs run all four Playwright projects. Not on a push to main: the
   # merge queue ran all four on that commit. issues: write is the most the
@@ -522,13 +655,16 @@ jobs:
   # (same reason), the Linux test legs when rust-changes says only
   # documentation changed, the macOS test leg on a pull request or in the merge
   # queue (it runs on main, FT-479) or when rust-changes says only documentation
-  # changed, and warm-cache on anything but a push to main.
+  # changed, tentacle-macos on a pull request or in the merge queue (it runs
+  # on main, FT-835), warm-cache on anything but a push to main, and
+  # firetv when firetv-changes says the TV app did not change or on a push to
+  # main.
   # A job cancelled with nothing failed (macOS runner queue timeout, FT-410, or
   # a job timeout-minutes) is reported as "rerun needed" (a notice and a step
   # summary line); the check stays red because that job's tests did not run.
   ci:
     if: always()
-    needs: [clippy, checks, test, test-macos, warm-cache, rust-changes, web-changes, web]
+    needs: [clippy, checks, test, test-macos, tentacle-macos, warm-cache, rust-changes, web-changes, web, firetv-changes, firetv]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -541,28 +677,34 @@ jobs:
           # a skipped job is fine only where its gate says so (jq text, single quotes on purpose)
           # shellcheck disable=SC2016
           ok_skip='
-            def ok_skip($k; $web; $rust; $ev):
+            def ok_skip($k; $web; $rust; $tentacle; $firetv; $ev):
               ($k == "web" and ($web == "false" or $ev == "push"))
+              or ($k == "firetv" and ($firetv == "false" or $ev == "push"))
               or (($k == "clippy" or $k == "checks") and $ev == "push")
               or ($k == "test" and $rust == "false")
               or ($k == "test-macos" and ($rust == "false" or $ev == "pull_request" or $ev == "merge_group"))
+              or ($k == "tentacle-macos" and ($tentacle != "true" or $ev == "pull_request" or $ev == "merge_group"))
               or ($k == "warm-cache" and $ev != "push");
           '
           if echo "$NEEDS" | jq -e --arg ev "$EVENT" "$ok_skip"'
               .["web-changes"].outputs.web as $web
               | .["rust-changes"].outputs.rust as $rust
+              | .["rust-changes"].outputs.tentacle as $tentacle
+              | .["firetv-changes"].outputs.firetv as $firetv
               | all(to_entries[];
                   .value.result == "success"
-                  or (.value.result == "skipped" and ok_skip(.key; $web; $rust; $ev)))
+                  or (.value.result == "skipped" and ok_skip(.key; $web; $rust; $tentacle; $firetv; $ev)))
             ' > /dev/null; then
             exit 0
           fi
           if echo "$NEEDS" | jq -e --arg ev "$EVENT" "$ok_skip"'
               .["web-changes"].outputs.web as $web
               | .["rust-changes"].outputs.rust as $rust
+              | .["rust-changes"].outputs.tentacle as $tentacle
+              | .["firetv-changes"].outputs.firetv as $firetv
               | any(to_entries[];
                   .value.result == "failure"
-                  or (.value.result == "skipped" and (ok_skip(.key; $web; $rust; $ev) | not)))
+                  or (.value.result == "skipped" and (ok_skip(.key; $web; $rust; $tentacle; $firetv; $ev) | not)))
             ' > /dev/null; then
             echo "::error::a job failed or was skipped"
             exit 1

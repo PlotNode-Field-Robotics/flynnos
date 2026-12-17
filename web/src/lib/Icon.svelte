@@ -13,6 +13,9 @@
     search: 'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zm9 16-4-4',
     capture: 'M12 5v14M5 12h14',
     assets: 'M4 8l8-4 8 4v8l-8 4-8-4zm0 0 8 4m0 0 8-4m-8 4v8',
+    devices: 'M4 6h16v9H4zM9 19h6M12 15v4',
+    // a bench meter: the case, its screen and two jacks
+    meter: 'M4 5h16v14H4zM7 8h7v5H7zM16.5 9h.01M9 16.5h.01M15 16.5h.01',
     views: 'M4 5h16v14H4zM4 10h16M10 10v9',
     github: 'M7 4v10m0 0a3 3 0 1 0 0 6 3 3 0 0 0 0-6zm10-6a3 3 0 1 0 0-6 3 3 0 0 0 0 6zm0 0c0 4-10 3-10 8',
     changes: 'M4 12a8 8 0 1 0 2.4-5.7M4 4v4h4M12 8v4l3 2',
@@ -32,6 +35,12 @@
     forward: 'M5 12h14m-6-6 6 6-6 6',
     // a pointer: Claude has put a page on this tab ("Show me")
     follow: 'M5 3l13 7.5-5.5 1.5L10 18zM12.5 12l5 5',
+    chevron: 'M9 6l6 6-6 6',
+    panel: 'M4 5h16v14H4zM15 5v14',
+    help: 'M8.5 9a3.5 3.5 0 1 1 5.2 3.1c-1.1.6-1.7 1.3-1.7 2.9M12 19h.01',
+    star: 'm12 4 2.5 5.1 5.6.8-4 4 .9 5.6-5-2.7-5 2.7.9-5.6-4-4 5.6-.8z',
+    note: 'M5 5h14v10l-4 4H5zM15 19v-4h4M8 9h8M8 12h5',
+    trash: 'M5 7h14M9 7V4h6v3M7 7l1 13h8l1-13M10 11v6M14 11v6',
     dot: 'M12 12h.01',
   };
 </script>

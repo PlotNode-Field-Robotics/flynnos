@@ -1,16 +1,38 @@
 ---
 id: track
 kind: plan-op
-summary: plan/apply op `track` (projects plugin)
+summary: Tie a roadmap step to the ticket, epic, article or asset that does its work
 spec_hash: 35447fc2b67232ed
 ---
 
 # track
 
-Says which ticket, epic, article or asset does a step's work.
+Says which item does a step's work. It stands for a `link` of type `tracks` from the step.
 
-`{"op":"track","step":"SP-3","item":"FT-87"}` (optional `note`; `$handles` work)
+## What it needs
 
-It becomes `link` of type `tracks`. When every tracked ticket or epic is closed the step is finished. Any item with an id may be tracked, so a Codex article (`CDX-n`) works as soon as Codex exists.
+- `step`: the step, like `SP-3`, or a `$handle`.
+- `item`: what does the work: a ticket, an epic, a Codex article or an asset, by id or `$handle`.
+- `note`: optional, passed to the link.
 
-Why: the roadmap's progress follows Sea, so closing a ticket moves the chart.
+## What comes back
+
+A `link` of type `tracks`. When every tracked ticket or epic is closed the step counts as done.
+
+## When it fails
+
+- `not_found`: `step` is not a live step.
+- `invalid_argument`: `step` and `item` are the same, a field is missing, or an unknown property.
+- `illegal_state` (`PJ-003`): the link was refused: only a step tracks, and never itself.
+
+## Example
+
+```json
+{"op":"track","step":"SP-3","item":"FT-87","note":"the wiring job"}
+```
+
+## See also
+
+- [untrack](../plan-op/untrack.md): remove it
+- [depend](../plan-op/depend.md): order stages
+- [link](../plan-op/link.md): the core op it becomes

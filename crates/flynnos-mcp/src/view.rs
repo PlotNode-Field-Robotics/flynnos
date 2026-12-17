@@ -35,17 +35,23 @@ pub enum Ask {
     Text,
 }
 
-/// Parse `@view/sha256:<hex>[/page/N | /text]`.
+/// The form of an `@view` id, for an answer to one that does not parse.
+pub const FORM: &str = "an @view id is @view/sha256:<64 hex>, then nothing, /text or /page/N (N from 1); blob:sha256:<hex> and flynn://blob/sha256:<hex> work after @view/ too";
+
+/// Parse `@view/sha256:<hex>[/page/N | /text]`. The blob id as other
+/// answers name it (`blob:sha256:<hex>`, `flynn://blob/sha256:<hex>`) or the
+/// bare hex work after `@view/` too, in either case (FT-650).
 pub fn parse_id(id: &str) -> Option<(String, Ask)> {
-    let rest = id.strip_prefix("@view/sha256:")?;
+    let rest = id.strip_prefix("@view/")?;
+    let rest = ["flynn://blob/sha256:", "blob:sha256:", "sha256:"]
+        .iter()
+        .find_map(|p| rest.strip_prefix(p))
+        .unwrap_or(rest);
     let (hex, tail) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-    if hex.len() != 64
-        || !hex
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
+    let hex = hex.to_ascii_lowercase();
     let ask = match tail {
         "" => Ask::Info,
         "/text" => Ask::Text,
@@ -57,7 +63,7 @@ pub fn parse_id(id: &str) -> Option<(String, Ask)> {
             Ask::Page(n)
         }
     };
-    Some((hex.to_owned(), ask))
+    Some((hex, ask))
 }
 
 /// Parse `flynn://view/sha256:<hex>/page/N[?width=W]`.
@@ -196,7 +202,11 @@ where
     /// `get @view/...`: the registry item, or None for an id that is not a
     /// blob this ledger recorded.
     pub(crate) fn view_registry(&self, id: &str, max_bytes: usize) -> Option<Value> {
-        let (hex, ask) = parse_id(id)?;
+        let Some((hex, ask)) = parse_id(id) else {
+            // say what the form is, instead of a not_found that points at find
+            return Some(json!({"id": id, "kind": "registry",
+                "fields": {"view": {"kind": "error", "reason": FORM}}}));
+        };
         let (size, media, on) = self.view_record(&hex)?;
         let filename = on.iter().find_map(|a| a.filename.clone());
         let format = format_of(&media, filename.as_deref());
@@ -232,6 +242,22 @@ where
                 let r = outcome_json(&o);
                 f["pages"] = r["pages"].clone();
                 put_text(&mut f, &r, budget);
+                // the text here is the preview of the first pages, never the
+                // whole file (FT-1051)
+                if f.get("text").is_some() {
+                    f["text_is"] = json!("a preview of the first pages, not the whole text");
+                    let budget_cut = f["text_more"]
+                        .as_str()
+                        .is_some_and(|m| m.contains("max_bytes"));
+                    f["text_more"] = json!(format!(
+                        "all the text: get @view/sha256:{hex}/text; one page: get @view/sha256:{hex}/page/N{}",
+                        if budget_cut {
+                            "; more of the preview: a larger max_bytes"
+                        } else {
+                            ""
+                        }
+                    ));
+                }
                 f["page"] = json!(page_uri(&hex, 1, 1024));
                 if r["kind"] != "pdf" {
                     f["view"] = r;
@@ -262,19 +288,50 @@ where
                 let o = self.view_outcome(&hex, |vw, open, id| vw.text(open, id, &media, format));
                 let mut r = outcome_json(&o);
                 // page by page, cut to the budget
+                // pages past the budget are left out and counted, never sent
+                // as empty strings that read as blank pages (FT-1051)
+                let mut last_cut = false;
                 if let Some(list) = r["texts"].as_array_mut() {
+                    let total = list.len();
                     let mut left = budget;
-                    let mut cut = false;
+                    let mut keep = 0;
                     for t in list.iter_mut() {
                         let s = t.as_str().unwrap_or("").to_owned();
-                        let (s2, c) = cut_to(&s, left);
-                        left -= s2.len();
-                        cut |= c;
-                        *t = json!(s2);
+                        // as sent: quotes and escapes count
+                        let sent = json!(s).to_string().len() + 1;
+                        if sent <= left {
+                            left -= sent;
+                            keep += 1;
+                            continue;
+                        }
+                        // the first page that does not fit: its start, if
+                        // there is room for some of it
+                        if left > 64 {
+                            // shrink until it fits as sent (escapes grow)
+                            let mut room = left - 64;
+                            let mut s2 = cut_to(&s, room).0;
+                            while json!(s2).to_string().len() > left - 64 && room > 0 {
+                                room = room.saturating_sub((room / 4).max(1));
+                                s2 = cut_to(&s, room).0;
+                            }
+                            *t = json!(s2);
+                            keep += 1;
+                            last_cut = true;
+                        }
+                        break;
                     }
-                    if cut {
+                    list.truncate(keep);
+                    if keep < total || last_cut {
                         r["truncated"] = json!(true);
+                        r["pages_shown"] = json!(keep);
+                        r["pages_total"] = json!(total);
+                        r["more"] = json!(format!(
+                            "page N whole: get @view/sha256:{hex}/page/N; or a larger max_bytes"
+                        ));
                     }
+                }
+                if last_cut {
+                    r["last_page_cut"] = json!(true);
                 }
                 f["view"] = r;
             }
@@ -354,7 +411,7 @@ fn put_text(f: &mut Value, r: &Value, budget: usize) {
     if cut || was {
         f["text_truncated"] = json!(true);
         f["text_more"] = json!(if cut {
-            "the whole file: resources/read the bytes URI, or get with a larger max_bytes"
+            "the rest: get with a larger max_bytes, or the /text or /page/N view of this file"
         } else {
             "the viewer shows at most the first 1 MiB (for a PDF here, its first pages; /text has all)"
         });
@@ -380,10 +437,24 @@ mod tests {
             parse_id(&format!("@view/sha256:{h}/text")),
             Some((h.clone(), Ask::Text))
         );
+        // FT-650: the blob id as other answers name it, bare or upper-case
+        for same in [
+            format!("@view/blob:sha256:{h}"),
+            format!("@view/flynn://blob/sha256:{h}"),
+            format!("@view/{h}"),
+            format!("@view/sha256:{}", "A".repeat(64)),
+        ] {
+            assert_eq!(parse_id(&same), Some((h.clone(), Ask::Info)), "{same}");
+        }
+        assert_eq!(
+            parse_id(&format!("@view/blob:sha256:{h}/page/2")),
+            Some((h.clone(), Ask::Page(2)))
+        );
         for bad in [
             format!("@view/sha256:{h}/page/0"),
             format!("@view/sha256:{h}/page/x"),
-            format!("@view/sha256:{}", "A".repeat(64)),
+            format!("@view/sha256:{}", "g".repeat(64)),
+            format!("@view/sha256:{}", &h[..12]),
             format!("@view/sha256:{h}/other"),
             "@view".into(),
         ] {

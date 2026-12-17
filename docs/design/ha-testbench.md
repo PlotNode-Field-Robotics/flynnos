@@ -46,6 +46,42 @@ changes between releases.
 The Mosquitto password, the owner password and the fake eero session token are
 random per run and masked in the log.
 
+## The Tentacle app job (FT-821 H4)
+
+The `tentacle-app` job builds `addons/tentacle/Dockerfile` (the image the HA
+Yellow pulls) and runs it the way the Supervisor does: the options in
+`/data/options.json`, the app's token in `SUPERVISOR_TOKEN`, the host journal
+read-only at `/var/log/journal`, `supervisor` and Kora's host name pointing at
+the Docker bridge. Around it:
+
+- **A fake Supervisor** (`fake-supervisor`, `src/supervisor.rs`) answers like
+  the real one does for `hassio_role: default`: `GET` of an `info` endpoint with
+  the right token gets synthetic data, and so does the app's own options
+  (`/addons/self/options/config`, open to every role, which run.sh reads with
+  `bashio::config`); any other path or method gets 403, a wrong token 401.
+  Every request is logged with its user agent, the token never is.
+- **The real Kora ingest** (`fake-kora`, `src/kora_tls.rs`): `kora::Kora` with
+  its signature check, `Batch::check` and enrolment, behind TLS with a per-run
+  test CA (given to the app as `kora_ca_cert`), as Caddy fronts it on ARCADE.
+  It does Flynn's one accept itself: the first waiting key, once.
+- **A synthetic journal**: export-format fixtures in `ci/ha-testbench/tentacle/`
+  turned into `.journal` files with `systemd-journal-remote`, one before the
+  app starts (must not be sent) and one after (must be).
+
+`tb tentacle` then asserts: run.sh logs the key fingerprint and that key is the
+only one Kora enrolled; every request to Kora is a TLS POST to the ingest path
+and the real ingest took the batches; the Supervisor collector read all seven
+allowlisted endpoints, `GET` only, with the token, nothing outside them (run.sh
+only its options) and no 401 or 403; every expected Supervisor event and journal line reached Kora; a
+heartbeat shows the journal and Supervisor collectors ok. `tb canary` then
+scans the container logs, the app's `/data` (spool, state, log), Kora's store
+and the fakes' logs: the random token must be in none of them. A second run
+with a bad `kora_ca_cert` must stop in run.sh with a clear reason.
+
+What it does not prove: the Supervisor's own install step and its real role
+checks (the Proving Ground's HA OS VM scenario covers those later), and HA OS's
+own journal files (the fixtures are written by the runner's systemd).
+
 ## What it cannot prove
 
 - **The Supervisor install step.** Add-on config validation (`config.yaml`

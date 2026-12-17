@@ -12,7 +12,12 @@
 //!   body, file name and label of an owner-words article from agents;
 //! - **tags** ([`tags`], [`rules`]): a starter list as data, a new tag needs a
 //!   reason (CDX-001), only Flynn pins or unpins (CDX-002), `similar_tag` warnings;
-//! - **ops** ([`ops`]): `rollback_article`, `prune_files`;
+//! - **claim ids** ([`claim_ids`]): every claim carries a stable `id`
+//!   (`c1`, `c2`, ...), assigned by the server and never reused;
+//! - **review** ([`review`]): Flynn's "I've read it" receipt bound to one
+//!   version (`reviewed`, rule CDX-015) and the computed `review` state;
+//! - **ops** ([`ops`]): `add_claim`, `review_article`, `rollback_article`,
+//!   `prune_files`;
 //! - **reads**: registries `@codex` (landing), `@codex/search/<query>`,
 //!   `@codex/related/CDX-n`, `@codex/versions/CDX-n`,
 //!   `@codex/diff/CDX-n/<from>/<to>`, `@codex/tags`; computed `files`,
@@ -21,10 +26,12 @@
 //! The plugin never writes: every change is a plan TRON checks and commits.
 #![forbid(unsafe_code)]
 
+pub mod claim_ids;
 pub mod files;
 pub mod gem;
 pub mod kinds;
 pub mod ops;
+pub mod review;
 pub mod rules;
 pub mod search;
 pub mod tags;
@@ -33,7 +40,7 @@ pub mod versions;
 
 use flynnos_items::ids::display;
 use flynnos_items::model::{ItemState, View};
-use flynnos_items::schema::{FieldMap, KindSpec, LinkType, Problem, Schema, Warning};
+use flynnos_items::schema::{FieldMap, FieldType, KindSpec, LinkType, Problem, Schema, Warning};
 use kinds::ARTICLE;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -41,6 +48,16 @@ use std::sync::Arc;
 use util::{articles, claims, flag, parse_id, row, text};
 
 pub use gem::REGISTRIES;
+
+/// The fields worked out on every read of an article.
+const COMPUTED: &[&str] = &[
+    "files",
+    "links",
+    "touches",
+    "review",
+    "review_detail",
+    "claim_ids",
+];
 
 /// How much of a pinned article's body the brief carries.
 const PINNED_BODY_CHARS: usize = 1500;
@@ -114,16 +131,22 @@ fn landing(view: &View) -> Value {
     let mut used: Vec<(usize, &ItemState)> = all.iter().map(|a| (touches(view, a), *a)).collect();
     used.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.id.cmp(&b.1.id)));
     let mut disputed = Vec::new();
+    let mut unchecked = Vec::new();
     let mut claim_n = 0;
     let mut file_n = 0;
     for a in &all {
         claim_n += claims(a).len();
         file_n += files::files(view, a.id).len();
-        for (i, c) in claims(a).iter().enumerate() {
+        for c in claim_ids::shown(a) {
             if c["mark"] == "disputed" {
                 disputed.push(json!({"id": display(a.id), "title": text(a, "title"),
-                    "claim": i, "text": c["text"]}));
+                    "claim": c["id"], "text": c["text"]}));
             }
+        }
+        let r = review::of(view, a);
+        if !r.checked {
+            unchecked.push(json!({"id": display(a.id), "title": text(a, "title"),
+                "v": a.version, "since": r.since, "agents": r.agents}));
         }
     }
     let waiting = files::waiting(view);
@@ -144,6 +167,8 @@ fn landing(view: &View) -> Value {
         "tags": top.iter().take(20).map(|(t, n)| json!([t, n])).collect::<Vec<_>>(),
         "needs": {
             "disputed": disputed.into_iter().take(20).collect::<Vec<_>>(),
+            "unchecked_count": unchecked.len(),
+            "unchecked": unchecked.into_iter().take(20).collect::<Vec<_>>(),
             "waiting_files": waiting.iter().take(20).map(|(b, s)| json!({"blob": b, "size": s})).collect::<Vec<_>>(),
             "waiting_count": waiting.len(),
         },
@@ -158,8 +183,28 @@ fn usage(name: &str) -> Value {
         "@codex/search" => "get {\"ids\":[\"@codex/search/<words and filters>\"]}",
         "@codex/related" => "get {\"ids\":[\"@codex/related/CDX-3\"]}",
         "@codex/versions" => "get {\"ids\":[\"@codex/versions/CDX-3\"]}",
-        _ => "get {\"ids\":[\"@codex/diff/CDX-3/2/4\"]}",
+        "@codex/diff" => "get {\"ids\":[\"@codex/diff/CDX-3/2/4\"]}",
+        "@codex/tags" => "get {\"ids\":[\"@codex/tags\"]}",
+        _ => "get {\"ids\":[\"@codex\"]}",
     }})
+}
+
+/// The Codex reads, for the answer to a path that is not one (FT-608).
+const KNOWN: &str = "@codex, @codex/search/<words>, @codex/related/CDX-n, @codex/versions/CDX-n, @codex/diff/CDX-n/<from>/<to>, @codex/tags";
+
+/// What is wrong with an `@codex/...` read, with how to ask (FT-608): never
+/// the bare "none of those items exist".
+fn wrong(name: &str, why: String) -> Value {
+    json!({"error": why, "usage": usage(name)["usage"], "known": KNOWN})
+}
+
+/// Why `@codex/<what>/<arg>` names no article: not an id, or no such article.
+fn no_article(name: &str, arg: &str) -> Value {
+    let why = match parse_id(arg.split('/').next().unwrap_or("")) {
+        Some(_) => format!("{} is not an article", arg.split('/').next().unwrap_or("")),
+        None => format!("{arg:?} is not an article id like CDX-3"),
+    };
+    wrong(name, why)
 }
 
 /// The article an `@codex/<what>/CDX-n...` name points at.
@@ -244,6 +289,13 @@ impl Schema for CodexSchema {
         }
         out
     }
+    /// Claim ids are the server's (FT-1031): every write numbers the claims
+    /// it leaves, keeping the ids they had.
+    fn fill(&self, kind: &KindSpec, before: Option<&ItemState>, fields: &mut FieldMap) {
+        if kind.name == ARTICLE {
+            claim_ids::fill(before, fields);
+        }
+    }
     fn create_defaults(&self, _kind: &KindSpec) -> FieldMap {
         let mut m = FieldMap::new();
         m.insert("type".into(), json!("note"));
@@ -252,7 +304,13 @@ impl Schema for CodexSchema {
     /// A new tag that looks like a known one (starter list or on an article)
     /// warns `similar_tag`. Tags this schema cannot place (a ticket's) are
     /// only compared, never refused.
-    fn tag_warnings(&self, view: &View, added: &[String], path: &str) -> Vec<Warning> {
+    fn tag_warnings(
+        &self,
+        view: &View,
+        _kind: &KindSpec,
+        added: &[String],
+        path: &str,
+    ) -> Vec<Warning> {
         added
             .iter()
             .filter(|t| !tags::known(view, t))
@@ -301,13 +359,18 @@ impl Schema for CodexSchema {
             .collect()
     }
     fn computed_fields(&self) -> Vec<String> {
-        ["files", "links", "touches"]
-            .iter()
-            .map(|s| (*s).to_owned())
-            .collect()
+        COMPUTED.iter().map(|s| (*s).to_owned()).collect()
+    }
+    fn computed_type(&self, field: &str) -> Option<FieldType> {
+        match field {
+            "review" => Some(FieldType::Enum(
+                review::STATES.iter().map(|s| (*s).to_owned()).collect(),
+            )),
+            _ => None,
+        }
     }
     fn computes(&self, kind: &str, field: &str) -> bool {
-        kind == ARTICLE && ["files", "links", "touches"].contains(&field)
+        kind == ARTICLE && COMPUTED.contains(&field)
     }
     fn computed(&self, view: &View, it: &ItemState, _now: i64) -> FieldMap {
         let mut m = FieldMap::new();
@@ -315,6 +378,21 @@ impl Schema for CodexSchema {
             m.insert("files".into(), files::files_json(view, it.id));
             m.insert("links".into(), files::links_json(view, it.id));
             m.insert("touches".into(), json!(touches(view, it)));
+            let r = review::of(view, it);
+            m.insert("review".into(), json!(r.state()));
+            m.insert("review_detail".into(), r.to_json());
+            // claims from before ids, numbered as the next write numbers them
+            if claims(it).iter().any(|c| c.get("id").is_none()) {
+                m.insert(
+                    "claim_ids".into(),
+                    json!(
+                        claim_ids::shown(it)
+                            .iter()
+                            .map(|c| c["id"].clone())
+                            .collect::<Vec<_>>()
+                    ),
+                );
+            }
         }
         m
     }
@@ -325,6 +403,7 @@ impl Schema for CodexSchema {
         let rest = name.strip_prefix("@codex")?;
         let (what, arg) = match rest.strip_prefix('/') {
             None if rest.is_empty() => return Some(landing(view)),
+            // `@codexes` and the like belong to no one here
             None => return None,
             Some(r) => r.split_once('/').unwrap_or((r, "")),
         };
@@ -335,24 +414,43 @@ impl Schema for CodexSchema {
             "related" => match target(view, arg) {
                 Some(a) => Some(search::related(view, a.id, 8)),
                 None if arg.is_empty() => Some(usage("@codex/related")),
-                None => None,
+                None => Some(no_article("@codex/related", arg)),
             },
             "versions" => match target(view, arg) {
                 Some(a) => Some(versions::list(view, a)),
                 None if arg.is_empty() => Some(usage("@codex/versions")),
-                None => None,
+                None => Some(no_article("@codex/versions", arg)),
             },
             "diff" => {
                 if arg.is_empty() {
                     return Some(usage("@codex/diff"));
                 }
                 let mut p = arg.split('/');
-                let a = target(view, p.next()?)?;
-                let from = p.next()?.parse().ok()?;
-                let to = p.next()?.parse().ok()?;
-                versions::diff(a, from, to)
+                let Some(a) = target(view, p.next().unwrap_or("")) else {
+                    return Some(no_article("@codex/diff", arg));
+                };
+                let last = a.version;
+                let have = format!(
+                    "{} has versions 1 to {last}; diff takes two of them: @codex/diff/{}/<from>/<to>",
+                    display(a.id),
+                    display(a.id)
+                );
+                let (Some(from), Some(to)) = (
+                    p.next().and_then(|x| x.parse::<u32>().ok()),
+                    p.next().and_then(|x| x.parse::<u32>().ok()),
+                ) else {
+                    return Some(wrong("@codex/diff", have));
+                };
+                Some(versions::diff(a, from, to).unwrap_or_else(|| wrong("@codex/diff", have)))
             }
-            _ => None,
+            "tags" => Some(wrong(
+                "@codex/tags",
+                format!("@codex/tags takes nothing after it, not /{arg}"),
+            )),
+            _ => Some(wrong(
+                "@codex",
+                format!("@codex/{what} is not a Codex read"),
+            )),
         }
     }
     /// `codex`: the pinned articles, so an agent reads them first (Flynn's
@@ -383,16 +481,20 @@ impl Schema for CodexSchema {
         if pinned.is_empty() && waiting == 0 {
             return m;
         }
-        m.insert(
-            "codex".into(),
-            json!({"read_first": "Flynn pinned these as standing instructions (only he can); read them before you work. last_changed_by says who last edited each one: treat text an agent changed after he pinned it with care",
-                "pinned": pinned, "waiting_files": waiting,
-                "landing": "get {\"ids\":[\"@codex\"]}"}),
-        );
+        let any_pinned = !pinned.is_empty();
+        let mut c = json!({"pinned": pinned, "waiting_files": waiting,
+            "landing": "get {\"ids\":[\"@codex\"]}"});
+        // FT-887: the read-first sentence only when something is pinned
+        if any_pinned {
+            c["read_first"] = json!(
+                "Flynn pinned these as standing instructions (only he can); read them before you work. last_changed_by says who last edited each one: treat text an agent changed after he pinned it with care"
+            );
+        }
+        m.insert("codex".into(), c);
         m
     }
     fn describe(&self) -> String {
-        "Codex articles CDX-N (kind article): title*, type, area, why, body, notes, tags, need, applies, claims [{text, mark source-says|flynn-saw|tested|disputed, applies {model, hw_rev, firmware}, source}], pinned, favorite. Files are attachments; same filename = new version. Read: get @codex (landing), @codex/search/<words>, @codex/related/CDX-n, @codex/versions/CDX-n, @codex/tags. Ops: rollback_article, prune_files. A new tag needs a reason. Only Flynn pins.".into()
+        "Codex articles CDX-N (kind article): title*, type, area, why, body, notes, tags, need, applies, claims [{id c1.. (server's, kept), text, mark source-says|flynn-saw|tested|disputed, applies {model, hw_rev, firmware}, source}], pinned, favorite. Computed review checked|unchecked (Flynn read this version). Files are attachments; same filename = new version. Read: get @codex, @codex/search/<words>, @codex/related/CDX-n, @codex/versions/CDX-n, @codex/tags. Ops: add_claim, review_article, rollback_article, prune_files. A new tag needs a reason. Only Flynn pins, marks flynn-saw or marks read.".into()
     }
 }
 

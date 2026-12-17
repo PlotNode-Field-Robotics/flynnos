@@ -66,6 +66,14 @@ pub enum Role {
     /// every op table treats it as an [`Role::Agent`] ([`Role::gate`]); the
     /// only thing it adds is that RC-015 lets it write the form label.
     FormAgent,
+    /// An agent relaying Flynn's yes to a waiting device in a chat
+    /// (FT-1075): the one write the `device` tool's `accept` makes. Built only
+    /// by TRON's [`Principal::mcp_accept`] for the MCP server's own accept
+    /// handler, never from a request, an op, the Portal or an import. It has
+    /// no owner power and every op table treats it as an [`Role::Agent`]
+    /// ([`Role::gate`]); the only thing it adds is that RC-042 lets it write
+    /// the accept's two shapes.
+    AcceptAgent,
 }
 
 impl Role {
@@ -79,6 +87,7 @@ impl Role {
             Role::Connector => "connector",
             Role::Human => "human",
             Role::FormAgent => "agent_form",
+            Role::AcceptAgent => "agent_accept",
         }
     }
 
@@ -86,7 +95,7 @@ impl Role {
     /// the owner may do what an agent may, and nothing more.
     pub fn gate(self) -> Role {
         match self {
-            Role::Human | Role::FormAgent => Role::Agent,
+            Role::Human | Role::FormAgent | Role::AcceptAgent => Role::Agent,
             other => other,
         }
     }
@@ -806,6 +815,17 @@ impl Finding {
         step: usize,
         b: &Batch<'_>,
     ) -> Finding {
+        // a field rule on an item this batch creates points at its create
+        // when the last step to touch it is a link: FT-1013
+        let made_at = b
+            .recs
+            .iter()
+            .position(|r| matches!(r, WriteRec::Create { id, .. } if *id == item));
+        let by_link = matches!(b.recs.get(step), Some(WriteRec::Link { .. }));
+        let step = match (by_link, made_at, &witness) {
+            (true, Some(k), Some(w)) if !w.at.is_empty() => k,
+            _ => step,
+        };
         let st = b.steps.get(step);
         let base = st.map(|s| s.at.clone()).unwrap_or_default();
         let at = match (&witness, st.and_then(|s| s.fields)) {
@@ -825,13 +845,27 @@ impl Finding {
                 format!(" ({})", ids.join(", "))
             })
             .unwrap_or_default();
-        let message = if panicked {
-            format!(
-                "{}: the rule could not be judged (its check failed); refused to be safe.",
-                flynnos_items::ids::display(item)
-            )
+        // FT-586: an item the batch creates has no id yet (the number is
+        // only a guess another writer may take): name its create op instead
+        let name = if b.before.items.contains_key(&item) {
+            flynnos_items::ids::display(item)
         } else {
-            format!("{}: {says}{others}.", flynnos_items::ids::display(item))
+            b.recs
+                .iter()
+                .enumerate()
+                .find_map(|(k, r)| match r {
+                    WriteRec::Create { id, kind, .. } if *id == item => {
+                        let at = b.steps.get(k).map(|s| s.at.as_str()).unwrap_or("");
+                        Some(format!("the new {kind} at {at}"))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| flynnos_items::ids::display(item))
+        };
+        let message = if panicked {
+            format!("{name}: the rule could not be judged (its check failed); refused to be safe.")
+        } else {
+            format!("{name}: {says}{others}.")
         };
         Finding {
             rule: rule.id,

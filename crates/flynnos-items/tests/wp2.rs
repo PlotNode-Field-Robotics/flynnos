@@ -1038,3 +1038,29 @@ fn a_ticket_already_in_two_projects_can_be_edited_and_linked_through_plan_and_lo
         assert_eq!(c.limits.len(), 1, "{c:?}");
     });
 }
+
+#[test]
+fn ft610_an_unlink_checks_the_version_it_is_sent() {
+    let s = mem();
+    world(&s);
+    run(
+        &s,
+        json!([{"op":"link","from":"FT-2","type":"relates","to":"FT-3"}]),
+    );
+    let v = version(&s, "FT-2");
+    // a version the item never had is refused, not silently ignored (a
+    // caller mistake, not a conflict: FT-622)
+    let r = refused(
+        &s,
+        json!([{"op":"unlink","id":"FT-2","expected_version":format!("v:{}", v + 6),"type":"relates","to":"FT-3"}]),
+    );
+    assert_eq!(r.problems[0].code, "invalid_argument", "{:?}", r.problems);
+    assert!(r.conflicts.is_empty(), "{:?}", r.conflicts);
+    s.read(|v, _| assert_eq!(v.links.live().count(), 1));
+    // the right one, or none, still unlinks
+    run(
+        &s,
+        json!([{"op":"unlink","id":"FT-2","expected_version":format!("v:{v}"),"type":"relates","to":"FT-3"}]),
+    );
+    s.read(|v, _| assert_eq!(v.links.live().count(), 0));
+}

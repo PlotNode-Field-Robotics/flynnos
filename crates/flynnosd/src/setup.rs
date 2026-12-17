@@ -1,0 +1,352 @@
+//! The setup line of a new device (HydraP0id, FT-730, FT-731): the script it
+//! runs, the SD card file for a fresh Raspberry Pi, and the row it gets on
+//! the device list. The routes are `flynnos_portal_api`'s; this is the desk
+//! behind them.
+
+use flynnos_devices::reach::{Reach, valid_address, valid_login};
+use flynnos_items::model::ItemState;
+use flynnos_records::kinds::DEVICE;
+use flynnos_tron::{Principal, Tron};
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
+
+const SCRIPT: &str = include_str!("setup.sh");
+
+/// How many devices may wait for a yes at once: anybody on the home network
+/// can ask, so the list must not fill up.
+const WAITING_MAX: usize = 10;
+/// Anybody on the home network can fill these in, and agents read them:
+/// room for a name and a job, not for a story.
+const NAME_MAX: usize = 40;
+const JOB_MAX: usize = 60;
+
+pub struct Desk<S: disc::Store> {
+    pub tron: Arc<Tron<S>>,
+    pub reach: Arc<Reach>,
+    /// One join at a time, so the count below is true.
+    pub joining: Mutex<()>,
+}
+
+/// A name or a job: letters, digits, spaces and a few signs, so it is safe
+/// inside the script's line and the card file.
+fn plain(s: &str, max: usize) -> bool {
+    s.chars().count() <= max
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || " ._-,()+/".contains(c))
+}
+
+fn get<'a>(form: &'a [(String, String)], k: &str) -> &'a str {
+    form.iter()
+        .find(|(n, _)| n == k)
+        .map_or("", |(_, v)| v.trim())
+}
+
+/// The name as a network name: `Shop Pi 5` is `shop-pi-5`.
+fn host_name(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.to_ascii_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.truncate(40);
+    out.trim_end_matches('-').to_owned()
+}
+
+fn field<'a>(it: &'a ItemState, f: &str) -> &'a str {
+    it.fields.get(f).and_then(Value::as_str).unwrap_or("")
+}
+
+impl<S: disc::Store + Send + 'static> flynnos_portal_api::SetupDesk for Desk<S>
+where
+    S::Error: std::fmt::Debug,
+    Tron<S>: Send + Sync,
+{
+    fn script(&self, origin: &str) -> Result<String, String> {
+        let key = self.reach.public_key()?;
+        if origin.contains('\'') || key.contains('\'') {
+            return Err("this host cannot be named in the script".into());
+        }
+        Ok(SCRIPT.replace("@ORIGIN@", origin).replace("@KEY@", &key))
+    }
+
+    fn card(&self, origin: &str, form: &[(String, String)]) -> Result<String, String> {
+        let (name, job) = (get(form, "name"), get(form, "job"));
+        let host = host_name(name);
+        if host.is_empty() || !plain(name, NAME_MAX) || !plain(job, JOB_MAX) {
+            return Err("give the device a plain name: /api/v1/setup/card?name=bench".into());
+        }
+        let key = self.reach.public_key()?;
+        // A Pi has no clock of its own: until it has asked for the time, every
+        // certificate looks wrong. So the line is tried for ten minutes.
+        Ok(format!(
+            "#cloud-config\n\
+             # HydraP0id: the first start of a fresh Raspberry Pi. Put this file on the\n\
+             # card's boot partition as `user-data`. It holds no password or secret.\n\
+             hostname: \"{host}\"\n\
+             manage_etc_hosts: true\n\
+             ssh_pwauth: false\n\
+             # Raspberry Pi OS's own switch for SSH\n\
+             enable_ssh: true\n\
+             users:\n\
+             \x20 - name: claude\n\
+             \x20   shell: /bin/bash\n\
+             \x20   lock_passwd: true\n\
+             \x20   sudo: \"ALL=(ALL) NOPASSWD:ALL\"\n\
+             \x20   ssh_authorized_keys:\n\
+             \x20     - \"{key}\"\n\
+             runcmd:\n\
+             \x20 - systemctl enable --now ssh\n\
+             \x20 - |\n\
+             \x20   for n in $(seq 1 60); do\n\
+             \x20     if curl -fsSL --connect-timeout 10 --max-time 60 '{origin}/api/v1/setup' -o /run/flynnos-setup.sh; then\n\
+             \x20       sh /run/flynnos-setup.sh '{name}' '{job}' >> /var/log/flynnos-setup.log 2>&1 && break\n\
+             \x20     fi\n\
+             \x20     sleep 10\n\
+             \x20   done\n"
+        ))
+    }
+
+    fn join(&self, form: &[(String, String)]) -> Result<String, String> {
+        let (name, job, system) = (get(form, "name"), get(form, "job"), get(form, "system"));
+        let (login, host_key) = (get(form, "login"), get(form, "host_key"));
+        if name.is_empty() || !plain(name, NAME_MAX) || !plain(job, JOB_MAX) || !plain(system, 80) {
+            return Err(format!(
+                "plain letters and digits only, the name up to {NAME_MAX} and what it is for up to {JOB_MAX}"
+            ));
+        }
+        if name.to_ascii_uppercase().starts_with("DV-") {
+            return Err("a name cannot look like a device number".into());
+        }
+        if !valid_login(login) {
+            return Err("the login name is not usable".into());
+        }
+        let mut addresses: Vec<&str> = form
+            .iter()
+            .filter(|(k, _)| k == "address")
+            .map(|(_, v)| v.trim())
+            .filter(|a| valid_address(a))
+            .collect();
+        addresses.dedup();
+        addresses.truncate(8);
+        if addresses.is_empty() || host_key.is_empty() {
+            return Err("no address or no identity came along".into());
+        }
+        let _one = self.joining.lock().unwrap_or_else(|e| e.into_inner());
+        let (same, twin, waiting) = self.tron.reader().read(|v, _| {
+            let list: Vec<&ItemState> = v
+                .items
+                .values()
+                .filter(|it| {
+                    it.kind == DEVICE
+                        && !it.voided
+                        && it.closed.is_none()
+                        && field(it, "state") != "retired"
+                })
+                .collect();
+            let id = |it: &ItemState| flynnos_items::ids::display(it.id);
+            let same = list
+                .iter()
+                .find(|it| {
+                    it.fields
+                        .get("host_keys")
+                        .and_then(Value::as_array)
+                        .is_some_and(|k| k.iter().any(|k| k.as_str() == Some(host_key)))
+                })
+                .map(|it| (id(it), field(it, "state").to_owned()));
+            let twin = list
+                .iter()
+                .find(|it| field(it, "name").eq_ignore_ascii_case(name))
+                .map(|it| id(it));
+            let waiting = list
+                .iter()
+                .filter(|it| field(it, "state") == "waiting")
+                .count();
+            (same, twin, waiting)
+        });
+        match same {
+            Some((id, s)) if s == "ready" => {
+                return Ok(format!(
+                    "{name} is on FlynnOS's list already ({id}) and ready.\n"
+                ));
+            }
+            Some((id, _)) => return Ok(waits(name, &id)),
+            None => {}
+        }
+        if waiting >= WAITING_MAX {
+            return Err(format!(
+                "{waiting} devices are waiting for Flynn's yes already; answer those first"
+            ));
+        }
+        let mut fields = json!({"name": name, "login": login, "addresses": addresses,
+            "host_keys": [host_key], "state": "waiting"});
+        for (k, v) in [("job", job), ("system", system)] {
+            if !v.is_empty() {
+                fields[k] = json!(v);
+            }
+        }
+        if let Some(t) = twin {
+            fields["notes"] = json!(format!(
+                "{t} has the same name. Is this the same device, set up again?"
+            ));
+        }
+        let who = Principal::connector("device-setup", "setup-line");
+        let plan = self
+            .tron
+            .plan(
+                &who,
+                &json!([{"op": "create", "kind": DEVICE, "fields": fields}]),
+                None,
+            )
+            .map_err(|r| match r.problems.first() {
+                Some(p) => format!("FlynnOS refused the device: {}", p.message),
+                None => "FlynnOS refused the device".into(),
+            })?;
+        let key = format!("setup-{}-{}", crate::up::now_ms(), plan.n);
+        self.tron
+            .apply(&who, plan.n, &key)
+            .map_err(|_| "FlynnOS could not write the device down".to_owned())?;
+        let id = self.tron.reader().read(|v, _| {
+            v.items
+                .values()
+                .filter(|it| it.kind == DEVICE && field(it, "name") == name)
+                .map(|it| it.id)
+                .max()
+                .map(flynnos_items::ids::display)
+        });
+        Ok(waits(name, id.as_deref().unwrap_or("new")))
+    }
+}
+
+fn waits(name: &str, id: &str) -> String {
+    format!(
+        "{name} is on FlynnOS's list ({id}) and waits for Flynn's yes.\n\
+         Say it to Claude in any chat: \"yes, use {name}\".\n"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use disc_store_file::MemStore;
+    use flynnos_items::store::{CounterRng, ManualClock};
+    use flynnos_portal_api::SetupDesk;
+    use flynnos_tron::TronConfig;
+
+    fn desk(name: &str) -> Desk<MemStore> {
+        let dir = std::env::temp_dir().join(format!("setup-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("id.pub"), "ssh-ed25519 AAAAsynthetic flynnos\n").unwrap();
+        let zone = flynnos_platform::HomeZone::default();
+        let tron = Tron::boot(
+            MemStore::new(),
+            flynnos_mcp::default_plugins(&zone).unwrap(),
+            TronConfig::default(),
+            Arc::new(ManualClock::new(1_796_472_000_000)),
+            Arc::new(CounterRng::default()),
+        )
+        .unwrap();
+        Desk {
+            tron: Arc::new(tron),
+            reach: Arc::new(Reach::with_carry(
+                &dir,
+                Arc::new(flynnos_devices::reach::SystemCarry),
+            )),
+            joining: Mutex::new(()),
+        }
+    }
+
+    fn form(name: &str, key: &str) -> Vec<(String, String)> {
+        [
+            ("name", name),
+            ("job", "test bench"),
+            ("system", "Synthetic Linux 1 (one)"),
+            ("login", "claude"),
+            ("address", "bench.local"),
+            ("address", ""),
+            ("host_key", key),
+        ]
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .into()
+    }
+
+    #[test]
+    fn the_script_names_this_host_and_only_the_public_key() {
+        let s = desk("script").script("https://portal.example").unwrap();
+        assert!(s.contains("ORIGIN='https://portal.example'"));
+        assert!(s.contains("KEY='ssh-ed25519 AAAAsynthetic flynnos'"));
+        assert!(!s.contains("@ORIGIN@") && !s.contains("@KEY@") && !s.contains("PRIVATE"));
+    }
+
+    #[test]
+    fn a_device_joins_once_and_waits() {
+        let d = desk("join");
+        let says = d.join(&form("bench", "ssh-ed25519 AAAA1")).unwrap();
+        assert!(says.contains("(DV-1) and waits"), "{says}");
+        // run again: the same row
+        let says = d.join(&form("bench", "ssh-ed25519 AAAA1")).unwrap();
+        assert!(says.contains("DV-1"), "{says}");
+        // wiped: a new identity is a new row that says so
+        let says = d.join(&form("bench", "ssh-ed25519 AAAA2")).unwrap();
+        assert!(says.contains("DV-2"), "{says}");
+        d.tron.reader().read(|v, _| {
+            let l: Vec<&ItemState> = v.items.values().filter(|i| i.kind == DEVICE).collect();
+            assert_eq!(l.len(), 2);
+            assert!(l.iter().all(|i| field(i, "state") == "waiting"));
+            assert!(field(l[1], "notes").contains("DV-1 has the same name"));
+            assert_eq!(l[0].fields["addresses"], json!(["bench.local"]));
+        });
+        // the list cannot be filled up
+        for n in 3..=10 {
+            d.join(&form(
+                &format!("bench {n}"),
+                &format!("ssh-ed25519 AAAA{n}"),
+            ))
+            .unwrap();
+        }
+        assert!(d.join(&form("more", "ssh-ed25519 AAAA99")).is_err());
+    }
+
+    #[test]
+    fn what_the_setup_line_sends_is_all_the_page_can_show() {
+        // the shapes the script makes: two words from the host key file, a
+        // name up to its limit, the longest job, eight addresses
+        let d = desk("shown");
+        let key =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEes/YKi+hfQyEN1HK0vQtAc8a8kroYoi40mxRvsWM1s";
+        let mut f = form(&"b".repeat(NAME_MAX), key);
+        f.retain(|(k, _)| k != "address");
+        for n in 1..=9 {
+            f.push(("address".into(), format!("192.0.2.{n}")));
+        }
+        f.push(("address".into(), "bench.local".into()));
+        d.join(&f).unwrap();
+        d.tron.reader().read(|v, _| {
+            let it = v.items.values().find(|i| i.kind == DEVICE).unwrap();
+            assert_eq!(it.fields["addresses"].as_array().unwrap().len(), 8);
+            flynnos_tron::device_accept::fully_shown(it).unwrap();
+        });
+    }
+
+    #[test]
+    fn strange_signs_are_refused() {
+        let d = desk("strange");
+        assert!(d.join(&form("a'; reboot; '", "ssh-ed25519 AAAA1")).is_err());
+        assert!(d.join(&form("bench", "ssh-ed25519 AAAA1\nx")).is_err());
+        assert!(d.join(&form("DV-3", "ssh-ed25519 AAAA1")).is_err());
+        assert!(
+            d.join(&form(&"a ".repeat(30), "ssh-ed25519 AAAA1"))
+                .is_err()
+        );
+        let q = |n: &str| vec![("name".to_owned(), n.to_owned())];
+        assert!(d.card("https://portal.example", &q("a'b")).is_err());
+        let c = d.card("https://portal.example", &q("Shop Pi 5")).unwrap();
+        assert!(c.starts_with("#cloud-config\n") && c.contains("\nhostname: \"shop-pi-5\"\n"));
+        assert!(
+            c.contains("\n  - name: claude\n    shell: /bin/bash\n"),
+            "{c}"
+        );
+    }
+}
