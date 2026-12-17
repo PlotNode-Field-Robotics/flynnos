@@ -28,7 +28,12 @@
 //! carries plain MCP JSON-RPC, one message per line, exactly as on stdio.
 //! Identity stays per client: each connection gets its own [`Config`] over the
 //! hub's one kernel. Every connection is an MCP principal (role `Agent`); the
-//! hello has no way to ask for more, and owner proof is never over MCP.
+//! hello has no way to ask for more, and owner proof is never over MCP. A
+//! hello may ask for *less*: a narrow door's `allow` list ([`allow`]), which
+//! the hub enforces on that connection and acknowledges (`"allow": true`);
+//! a client that sent one refuses a hub that does not acknowledge it.
+
+pub mod allow;
 
 use crate::cli::ok_name;
 use crate::core::{Config, Core, Door};
@@ -42,7 +47,8 @@ use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -292,6 +298,9 @@ pub struct Hello {
     /// `SHA256:…`. Read only on the SSH door; anything not shaped like a
     /// fingerprint is dropped.
     pub key_fp: Option<String>,
+    /// A narrow door's allowlist (`--allow-tools`, `--allow-ops`): only
+    /// these tools and plan/apply ops for this connection.
+    pub allow: Option<allow::AllowSpec>,
 }
 
 /// The door of this process: `ssh` when `SSH_CONNECTION` is set and not empty.
@@ -313,6 +322,7 @@ impl Hello {
             "time_zone": self.time_zone.name(),
             "door": self.door.as_str(),
             "key_fp": self.key_fp,
+            "allow": self.allow.as_ref().map(allow::AllowSpec::to_json),
         })
         .to_string();
         s.push('\n');
@@ -373,6 +383,10 @@ impl Hello {
                 .map(str::to_string),
             _ => None,
         };
+        let allow = match v.get("allow") {
+            None | Some(Value::Null) => None,
+            Some(a) => Some(allow::AllowSpec::from_json(a)?),
+        };
         Ok(Hello {
             agent,
             human,
@@ -381,6 +395,7 @@ impl Hello {
             time_zone,
             door,
             key_fp,
+            allow,
         })
     }
 
@@ -566,11 +581,13 @@ where
     let mine = Arc::new(
         base.for_client(hello.config(opts.read_only))
             .with_door(hello.door)
-            .with_key(key),
+            .with_key(key)
+            .with_door_allow(hello.allow.clone()),
     );
     send_line(
         &mut stream,
-        json!({"ok": true, "pid": std::process::id(), "read_only": mine.cfg.read_only}),
+        json!({"ok": true, "pid": std::process::id(), "read_only": mine.cfg.read_only,
+               "allow": mine.door_allow.is_some()}),
     )
     .await?;
     let server = FlynnServer { core: mine };
@@ -602,6 +619,9 @@ pub const DRAIN_CAP: Duration = Duration::from_secs(10);
 // ---------------------------------------------------------------------------
 // The client: a stdio MCP server that forwards to the hub.
 
+/// How long a joining client (`--join`) waits for a running service to greet it.
+const JOIN_REPLY: Duration = Duration::from_secs(1);
+
 /// How a client finds or starts its hub.
 #[derive(Debug, Clone)]
 pub struct ClientOptions {
@@ -612,6 +632,9 @@ pub struct ClientOptions {
     pub start: Option<(PathBuf, Vec<String>)>,
     /// How long to keep trying to reach a hub before giving up.
     pub patience: Duration,
+    /// Only join a service that runs (`--join`): the greeting is waited for
+    /// at most [`JOIN_REPLY`], and nothing is ever created.
+    pub join_only: bool,
 }
 
 /// The hub's last words, for a clear error when it would not start.
@@ -701,6 +724,8 @@ fn start_hub(opts: &ClientOptions) -> io::Result<Option<Started>> {
     // FLYNNOS_* settings (read-only, agent, session, zone) may leak into the
     // one service every client shares.
     for (k, _) in std::env::vars_os() {
+        // That includes the Portal origin (FT-477): the cockpit's links come
+        // from `[sextant].portal_origin` in brief.json, never this env.
         if k.to_string_lossy().starts_with("FLYNNOS_") {
             cmd.env_remove(k);
         }
@@ -774,7 +799,12 @@ pub async fn connect(opts: &ClientOptions) -> Result<Connected, String> {
                 }
             }
         }
-        match try_connect(&sock, &opts.hello).await? {
+        let reply = if opts.join_only {
+            JOIN_REPLY
+        } else {
+            REPLY_TIMEOUT
+        };
+        match try_connect(&sock, &opts.hello, reply).await? {
             Attempt::Ready(c) => return Ok(c),
             // a hub was there and went away: progress, not a stuck lock
             Attempt::Lost => busy = None,
@@ -848,7 +878,7 @@ enum Attempt {
     Lost,
 }
 
-async fn try_connect(sock: &Path, hello: &Hello) -> Result<Attempt, String> {
+async fn try_connect(sock: &Path, hello: &Hello, reply: Duration) -> Result<Attempt, String> {
     let dir = sock.parent().unwrap_or(Path::new("."));
     match std::fs::symlink_metadata(dir) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Attempt::Nobody),
@@ -901,14 +931,14 @@ async fn try_connect(sock: &Path, hello: &Hello) -> Result<Attempt, String> {
     }
     // The hub answers once its kernel is up; replaying a big ledger takes a
     // while, but not forever.
-    let line = match tokio::time::timeout(REPLY_TIMEOUT, read_hello_line(&mut stream)).await {
+    let line = match tokio::time::timeout(reply, read_hello_line(&mut stream)).await {
         Ok(Ok(l)) => l,
         Ok(Err(_)) => return Ok(Attempt::Lost),
         Err(_) => {
             return Err(format!(
-                "the ledger service on {} did not answer within {} s",
+                "the ledger service on {} did not answer in time ({:?})",
                 sock.display(),
-                REPLY_TIMEOUT.as_secs()
+                reply
             ));
         }
     };
@@ -916,14 +946,33 @@ async fn try_connect(sock: &Path, hello: &Hello) -> Result<Attempt, String> {
     if v.get("ok") == Some(&Value::Bool(true)) {
         let hub_pid = v.get("pid").and_then(Value::as_u64).unwrap_or(0);
         let read_only = v.get("read_only") == Some(&Value::Bool(true));
-        eprintln!(
-            "flynnos-mcp: connected to the ledger service (pid {hub_pid}, read_only={read_only})"
-        );
+        // a narrow door never runs wide: a hub that does not say it enforces
+        // the allowlist (one older than this program) is refused
+        if hello.allow.is_some() && v.get("allow") != Some(&Value::Bool(true)) {
+            return Err(
+                "the ledger service does not enforce this door's --allow-tools (it is older than this program); restart it and try again"
+                    .into(),
+            );
+        }
+        if !QUIET.load(Ordering::Relaxed) {
+            eprintln!(
+                "flynnos-mcp: connected to the ledger service (pid {hub_pid}, read_only={read_only})"
+            );
+        }
         Ok(Attempt::Ready(Connected { stream, hub_pid }))
     } else {
         let e = v.get("error").and_then(Value::as_str).unwrap_or("refused");
         Err(format!("the ledger service refused this client: {e}"))
     }
+}
+
+/// Set by an iPhone Shortcut door (FT-208), whose stderr is shown to Flynn
+/// only when something goes wrong: the "connected" line stays off.
+static QUIET: AtomicBool = AtomicBool::new(false);
+
+/// Stop the "connected to the ledger service" line on stderr.
+pub fn quiet() {
+    QUIET.store(true, Ordering::Relaxed);
 }
 
 /// The JSON-RPC id of a request (a message with a method and an id).
@@ -1102,8 +1151,21 @@ mod tests {
             time_zone: HomeZone::parse("Europe/Berlin").unwrap(),
             door: Door::Ssh,
             key_fp: Some("SHA256:ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0".into()),
+            allow: None,
         };
         assert_eq!(Hello::parse(h.to_line().trim_end()).unwrap(), h);
+        // a narrow door's list travels too, and is checked again
+        let narrow = Hello {
+            allow: Some(allow::AllowSpec::parse("get,comment,plan,apply", Some("link")).unwrap()),
+            ..h.clone()
+        };
+        assert_eq!(Hello::parse(narrow.to_line().trim_end()).unwrap(), narrow);
+        let bad =
+            r#"{"flynnos_hub":1,"agent":"a","session":"s","allow":{"tools":["plan"],"ops":[]}}"#;
+        assert!(Hello::parse(bad).unwrap_err().contains("allow"));
+        let bad =
+            r#"{"flynnos_hub":1,"agent":"a","session":"s","allow":{"tools":["sudo"],"ops":[]}}"#;
+        assert!(Hello::parse(bad).is_err());
         // a key is read only on the SSH door, and only a fingerprint's shape
         let local = r#"{"flynnos_hub":1,"agent":"a","session":"s","key_fp":"SHA256:ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0"}"#;
         assert_eq!(Hello::parse(local).unwrap().key_fp, None);

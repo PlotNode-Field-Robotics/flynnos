@@ -86,21 +86,33 @@ fn plan_apply(c: &Core<MemStore>, ops: Value, key: &str) -> Value {
     )
 }
 
+/// An import by a connector straight through TRON: the agent that later
+/// assesses and confirms it did not suggest it (AS-011, FT-958).
+fn connector_import(c: &Core<MemStore>, ops: Value, key: &str) {
+    let p = flynnos_tron::Principal::connector("ha-import", "c1");
+    let plan = c.tron.plan(&p, &ops, None).expect("plan");
+    c.tron.apply(&p, plan.n, key).expect("apply");
+}
+
 const SERIAL: &str = "SN-TEST-0000-SYNTH";
 
 #[test]
 fn assets_work_through_the_five_tools() {
     let c = core();
     // an import (unconfirmed) with a serial and an external id
-    plan_apply(
+    connector_import(
         &c,
         json!([
             {"op":"import_asset","source":"ha","external_id":"dev-0001",
              "fields":{"name":"Test freezer","type":"appliance","serial":SERIAL,
-                       "external_ids":{"ha_device":"dev-0001"}}},
-            {"op":"create","kind":"place","fields":{"name":"Test kitchen","type":"room"}}
+                       "external_ids":{"ha_device":"dev-0001"}}}
         ]),
         "k-as-0001",
+    );
+    plan_apply(
+        &c,
+        json!([{"op":"create","kind":"place","fields":{"name":"Test kitchen","type":"room"}}]),
+        "k-as-0001p",
     );
     // hidden from a plain find; shown when the query asks for confirm
     let f = find(&c, json!({"kinds":["asset"]}));

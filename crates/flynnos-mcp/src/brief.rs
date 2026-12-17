@@ -11,8 +11,7 @@
 //! appears only in the rows of the other sections, as data.
 
 use crate::core::{
-    BEFORE_FIRST, Core, Ident, first_unseen, head_marker, id_str, marker_text, parse_marker,
-    title_of, vtok,
+    BEFORE_FIRST, Core, Ident, first_unseen, head_marker, id_str, marker_text, title_of, vtok,
 };
 use crate::result::error;
 use crate::sessions::READ_LOG_CAP;
@@ -24,7 +23,9 @@ use flynnos_sextant::card::{Card, CardInput, CardKey, CardSafe};
 use flynnos_sextant::footer::Safe;
 use flynnos_sextant::gate::GateMode;
 use flynnos_sextant::retract::{self, CheckState};
-use flynnos_sextant::rules::{NoRules, RuleRow, RuleSource, gather, rules_json, rules_v};
+use flynnos_sextant::rules::{
+    NoRules, RuleRow, RuleSource, RuleStrength, gather, rules_json, rules_v,
+};
 use flynnos_sextant::{AckResult, Ordered, RClass, Resolved, Retraction};
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::{Map, Value, json};
@@ -44,14 +45,75 @@ pub const MODEL_HEADROOM: usize = 300;
 /// Retraction rows in one brief, and rows of any other new list.
 pub const RETRACTION_ROWS: usize = 20;
 pub const LIST_ROWS: usize = 20;
+/// How a `reconcile.wake` value compares with [`WAKE_VERSION`]: `ok`,
+/// `outdated` (a well-formed older version), `unknown` (a well-formed
+/// version this server never gave, such as a newer number: FT-1079) or
+/// `invalid` (not a `wake-<number>` at all). Only `outdated` lowers health.
+fn wake_state_of(w: &str) -> &'static str {
+    let num = |s: &str| {
+        s.strip_prefix("wake-")
+            .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|n| n.parse::<u64>().ok())
+    };
+    match (num(w), num(WAKE_VERSION)) {
+        _ if w == WAKE_VERSION => "ok",
+        (Some(n), Some(cur)) if n == cur => "ok",
+        (Some(n), Some(cur)) if n < cur => "outdated",
+        (Some(_), _) => "unknown",
+        _ => "invalid",
+    }
+}
+
+/// Is this shaped like a retraction id, `r:<seq>:<item id>`?
+fn ack_shaped(id: &str) -> bool {
+    let mut parts = id.splitn(3, ':');
+    parts.next() == Some("r")
+        && parts
+            .next()
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        && parts.next().is_some_and(|i| !i.is_empty())
+}
+
 /// A focus older than this is not shown in `others` (FT-436).
 const FOCUS_STALE_MS: i64 = 2 * 3600 * 1000;
+/// Peer rows (`others`) in one brief: the most recently heard, capped so the
+/// line stays small in every brief.
+pub const PEERS_ROWS: usize = 8;
+/// Default window, in minutes, in which another session counts as awake
+/// (`[sextant].peers_window_min`). A session is never awake past the sextant's
+/// own live limit (30 minutes), so the setting only narrows it.
+pub const PEERS_WINDOW_MIN: u32 = 30;
+/// How many tickets in `doing` the brief names.
+const WORKING_ROWS: usize = 5;
+/// How many of them a tight budget leaves: the three the card names.
+const WORKING_FLOOR: usize = 3;
+/// The `focus_items` rows the budget cutter keeps (FT-886).
+const FOCUS_FLOOR: usize = 5;
+/// Status updates in one brief (FT-677).
+pub const STATUS_ROWS: usize = 3;
+/// Characters of body an older status update keeps, and the fewest the newest
+/// one keeps under a tight budget.
+pub const STATUS_CLIP: usize = 200;
 /// The needs-Flynn list is never trimmed below this many rows.
 pub const NEEDS_FLOOR: usize = 5;
+/// What upload by path means, the same on both doors (FT-902).
+pub const PATH_UPLOAD: &str = "upload by path (files on the box, not yours)";
+
 /// Characters per token the budget estimator assumes (same as tool-tokens.json).
 const CHARS_PER_TOKEN: f64 = 2.19;
 /// At most this many `ack` / `check` references are read from one call.
 const RECONCILE_CAP: usize = 50;
+/// FT-800: the rule text a compact brief keeps, in characters.
+pub const RULE_SHORT_CHARS: usize = 60;
+/// FT-800: the items a changes digest names.
+pub const DIGEST_TOP: usize = 10;
+
+/// Where `brief`'s `kora` block comes from: the daemon's Kora, given now (ms).
+pub type KoraBlock = Arc<dyn Fn(i64) -> Value + Send + Sync>;
+
+/// What `get @kora/<path>` reads (FT-1002): the path after `@kora` (empty for
+/// the top) and the time now (ms). `None`: nothing there.
+pub type KoraRead = Arc<dyn Fn(&str, i64) -> Option<Value> + Send + Sync>;
 
 /// What the owner's configuration gives `brief` (the `[sextant]` section and
 /// the card key). The defaults make an absent section behave as specified.
@@ -78,6 +140,9 @@ pub struct BriefCfg {
     pub principals: Vec<String>,
     /// Open events by others at which `drift` appears.
     pub drift_quiet: u64,
+    /// A session with no call in this many minutes is not listed in `others`
+    /// (`[sextant].peers_window_min`).
+    pub peers_window_min: u32,
     pub rules: Arc<dyn RuleSource + Send + Sync>,
     /// Which rule scopes each principal gets (`[records].rule_scopes`, C-26):
     /// `(agent, scopes)`. Anyone not listed gets `["all"]`. A rule whose
@@ -94,9 +159,20 @@ pub struct BriefCfg {
     /// PERISCOPE's saved `state.json` (`[sextant].periscope_state`). When
     /// set and readable, `brief` shows its `github` block. `None`: off.
     pub periscope_state: Option<std::path::PathBuf>,
+    /// The Portal origin the MCP Apps cockpit links to
+    /// (`[sextant].portal_origin`, FT-477). `None`: no links.
+    pub portal_origin: Option<String>,
+    /// Kora's short block (FT-793): open incidents, quiet devices, today's
+    /// would-haves, given the time now (ms). `None`: no `kora` block.
+    pub kora: Option<KoraBlock>,
+    /// `get @kora` (FT-1002), read-only. `None`: Kora is off, `@kora` is not found.
+    pub kora_read: Option<KoraRead>,
     /// Session handle to the model hash last sent to it (memory only: after a
     /// restart the model is simply sent again).
     model_sent: Arc<Mutex<HashMap<String, String>>>,
+    /// FT-442: session handle to the `rules_v` last sent in full (memory
+    /// only: after a restart the rules are simply sent again).
+    rules_sent: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl Default for BriefCfg {
@@ -111,13 +187,18 @@ impl Default for BriefCfg {
             prev_keys: Vec::new(),
             principals: Vec::new(),
             drift_quiet: flynnos_sextant::footer::DRIFT_QUIET,
+            peers_window_min: PEERS_WINDOW_MIN,
             rules: Arc::new(NoRules),
             rule_scopes: default_rule_scopes(),
             handoff_expire_h: 72,
             card_key: None,
             keys: crate::keyid::KeyTable::default(),
             periscope_state: None,
+            portal_origin: None,
+            kora: None,
+            kora_read: None,
             model_sent: Arc::default(),
+            rules_sent: Arc::default(),
         }
     }
 }
@@ -179,7 +260,11 @@ pub fn default_rule_scopes() -> Vec<(String, Vec<String>)> {
             })
             .collect()
     };
-    let mut v = set(&["desk-a", "desk-b", "phone"], &["all", "pm"]);
+    // FT-881: the remote connector is where PM work is done too
+    let mut v = set(
+        &["desk-a", "desk-b", "phone", "remote-claude"],
+        &["all", "pm"],
+    );
     v.extend(set(&["code", "hook", "runner"], &["all", "code"]));
     // by name: the settings file is a JSON object, which reads back sorted
     v.sort();
@@ -241,6 +326,12 @@ struct Req {
     handle: Option<String>,
     focus: Option<String>,
     budget: Option<usize>,
+    /// The caller asked for `budget` itself: then the rules count against it
+    /// (FT-567). A default or gate budget leaves them outside (C-27).
+    budget_given: bool,
+    /// The `rules_v` whose full rules the caller says it still holds: when
+    /// it is current only the safety rules are sent (FT-565).
+    rules_v: Option<String>,
     reconcile: bool,
     ack: Vec<String>,
     check: Vec<String>,
@@ -261,6 +352,52 @@ fn strings(v: Option<&Value>) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The safety-strength rules, which every brief carries.
+fn safety_rules(rules: &[RuleRow]) -> Vec<RuleRow> {
+    rules
+        .iter()
+        .filter(|r| r.strength() == RuleStrength::Safety)
+        .cloned()
+        .collect()
+}
+
+/// FT-800: rules as `"<id> <first words>"`, safety first.
+fn short_rules(rows: &[RuleRow]) -> Value {
+    let mut sorted = rows.to_vec();
+    flynnos_sextant::rules::sort_rules(&mut sorted);
+    let line = |r: &RuleRow| {
+        let mut l = r.card_line(RULE_SHORT_CHARS);
+        if r.text().chars().count() > RULE_SHORT_CHARS {
+            l.push('…');
+        }
+        l
+    };
+    Value::Array(sorted.iter().map(|r| json!(line(r))).collect())
+}
+
+/// Put `key` right after `after` (or at the end when `after` is missing).
+fn insert_after(o: &mut Ordered, after: &str, key: &str, value: Value) {
+    let mut n = Ordered::new();
+    let mut put = false;
+    let keys: Vec<String> = o.keys().map(str::to_owned).collect();
+    for k in keys {
+        if k == key {
+            continue;
+        }
+        if let Some(x) = o.get(&k) {
+            n.push(k.clone(), x.clone());
+        }
+        if k == after {
+            n.push(key, value.clone());
+            put = true;
+        }
+    }
+    if !put {
+        n.push(key, value);
+    }
+    *o = n;
 }
 
 fn tokens_of(text: &str) -> usize {
@@ -310,23 +447,37 @@ where
 
 /// Everything the read model contributes, computed under one read.
 struct Gathered {
-    marker: u64,
+    /// `None` on an empty ledger: seq 0 is a real record, so 0 cannot stand
+    /// for "nothing yet" (FT-393)
+    marker: Option<u64>,
     /// the marker as text; `m:none` on an empty ledger (FT-387)
     marker_text: String,
     now: i64,
     now_local: String,
     today: String,
     rules: Vec<RuleRow>,
+    /// Live rules of scopes this principal is not served, counted by scope
+    /// (FT-881), so the brief can say the rules were filtered.
+    rules_other: BTreeMap<String, usize>,
     computed: retract::Computed,
+    /// Procedure loads told of a change by these retractions: (digest
+    /// loaded, digest current now).
+    proc_told: Vec<(String, Option<String>)>,
+    /// The newest status updates; `None` when there are none.
+    status: Option<Value>,
     you: Vec<Value>,
     others: Vec<Value>,
     needs: Vec<(String, Value)>,
     projects: Vec<Value>,
+    projects_total: usize,
     focus: Option<(Value, Vec<Value>, Option<String>)>,
     decisions: Vec<Value>,
     changes: Value,
+    /// FT-800: changes per item id since the basis, most first (top 10)
+    digest: Vec<Value>,
     next: Vec<Value>,
     counts: Value,
+    working_on: Option<Value>,
     in_progress: Vec<Value>,
     blocked: Vec<Value>,
     blocked_total: usize,
@@ -354,22 +505,48 @@ where
     pub(crate) fn brief(&self, args: &Value, who: &Ident, handle: Option<&str>) -> CallToolResult {
         let since = match args.get("since").and_then(Value::as_str) {
             None => None,
-            Some(s) => match parse_marker(s) {
+            Some(s) => match self.since_arg(s) {
                 Some(n) => Some(n),
                 None => {
                     return error(
                         "invalid_argument",
-                        format!("{s:?} is not a marker; markers look like \"m:120\""),
+                        format!("{s:?} is not a marker or a time"),
                         json!({}),
                         &[ArgError {
                             argument: "/since".into(),
                             code: "invalid_argument",
-                            message: "use a marker a brief returned".into(),
+                            message: crate::reads::SINCE_SHAPES.into(),
                         }],
                     );
                 }
             },
         };
+        // a marker past the head is a typo or from another store: "nothing
+        // changed" would hide every change (FT-568)
+        if let Some(n) = since {
+            let head = self.store.read(|v, _| head_marker(v));
+            let ahead = if head == BEFORE_FIRST {
+                n > 0
+            } else {
+                n > head
+            };
+            if n != BEFORE_FIRST && ahead {
+                let head_text = marker_text(head);
+                return error(
+                    "invalid_argument",
+                    format!(
+                        "marker {} is ahead of the head {head_text}; use a marker a brief returned",
+                        marker_text(n)
+                    ),
+                    json!({"head": head_text}),
+                    &[ArgError {
+                        argument: "/since".into(),
+                        code: "invalid_argument",
+                        message: "use a marker a brief returned".into(),
+                    }],
+                );
+            }
+        }
         let rec = args.get("reconcile");
         let req = Req {
             since,
@@ -383,6 +560,11 @@ where
                 .get("budget")
                 .and_then(Value::as_u64)
                 .map(|b| (b as usize).clamp(BUDGET_MIN, BUDGET_MAX)),
+            budget_given: args.get("budget").and_then(Value::as_u64).is_some(),
+            rules_v: args
+                .get("rules_v")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_owned()),
             reconcile: rec.is_some(),
             ack: strings(rec.and_then(|r| r.get("ack"))),
             check: strings(rec.and_then(|r| r.get("check"))),
@@ -414,6 +596,8 @@ where
             handle: session.map(str::to_owned),
             focus: None,
             budget: Some(budget.clamp(BUDGET_MIN, BUDGET_MAX)),
+            budget_given: false,
+            rules_v: None,
             reconcile: false,
             ack: Vec::new(),
             check: Vec::new(),
@@ -446,7 +630,9 @@ where
         {
             match sx.resolve(agent, req.handle.as_deref()) {
                 Resolved::Ok(s) => {
-                    prior_cursor = s.cursor;
+                    // a brief on an empty ledger leaves no cursor but does
+                    // set last_brief_ms: its basis is "from the start"
+                    prior_cursor = s.cursor.or_else(|| s.last_brief_ms.map(|_| BEFORE_FIRST));
                     prior_brief_ms = s.last_brief_ms;
                     sid = Some(s.id);
                 }
@@ -516,7 +702,7 @@ where
 
         // ---- everything the read model gives, under one read
         let limit = req.limit;
-        let g = self.store.read(|v, now| {
+        let mut g = self.store.read(|v, now| {
             self.gather(
                 v,
                 now,
@@ -529,11 +715,23 @@ where
                 &shown,
             )
         });
+        // a session whose last brief was on an empty ledger reads "from the
+        // start", shown as before: m:0 (the count still includes seq 0)
+        if basis_name == "session" && basis == Some(BEFORE_FIRST) {
+            g.changes["since"] = json!("m:0");
+            if let Some(d) = g.drift.as_mut() {
+                d["since"] = json!("m:0");
+            }
+        }
 
         // ---- deliver: retractions, then list what is open
         let mut open: Vec<Retraction> = Vec::new();
         if let (Some(sx), Some(sid)) = (sx, sid.as_deref()) {
-            retract::deliver(sx, sid, &g.computed, g.marker);
+            retract::deliver(sx, sid, &g.computed, g.marker.unwrap_or(0));
+            for (loaded, now) in &g.proc_told {
+                self.procedure_loads
+                    .told(sid, loaded, now.as_deref(), g.now);
+            }
             open = sx.open_retractions(sid);
         }
         let ack_open: Vec<Retraction> = open
@@ -549,13 +747,21 @@ where
             .iter()
             .zip(&item_names)
             .map(|(r, name)| {
-                json!({
+                let mut row = json!({
                     "id": r.id, "class": r.class.as_str(), "item": name,
                     "seen_v": vtok(r.seen_v), "seen_at": format!("m:{}", r.seen_m),
                     "now_v": vtok(r.now_v), "changed": r.changed,
                     "was": r.was, "is": r.is, "by": r.by, "seq": r.seq,
-                    "ack": r.class.ack_required(), "state": r.state.as_str()
-                })
+                    "ack": r.class.ack_required(),
+                    "state": if r.class.ack_required() { r.state.as_str() } else { "shown_once" }
+                });
+                // FT-558: this chat's own writes never retract, but a helper it
+                // started (same agent, other session) still does: say so
+                if agent.as_deref() == Some(r.by.as_str()) {
+                    row["by_helper"] = json!(true);
+                    row["by_note"] = json!("by your helper: the same agent in another session");
+                }
+                row
             })
             .collect();
         // informational rows are told once, then closed
@@ -566,10 +772,7 @@ where
         }
 
         // ---- wake and reconcile
-        let wake_state: Option<&str> = req
-            .wake
-            .as_deref()
-            .map(|w| if w == WAKE_VERSION { "ok" } else { "outdated" });
+        let wake_state: Option<&str> = req.wake.as_deref().map(wake_state_of);
         if wake_state == Some("outdated") {
             why.insert("wake_outdated");
         }
@@ -577,9 +780,19 @@ where
             let rows = self.store.read(|v, _| retract::check(v, &req.check));
             let mut stale = Vec::new();
             let mut current = Vec::new();
-            let mut unknown = ack_unknown.clone();
+            // a malformed ack id is listed under ack_invalid, not unknown
+            let mut unknown: Vec<String> = ack_unknown
+                .iter()
+                .filter(|a| ack_shaped(a))
+                .cloned()
+                .collect();
+            let mut invalid = Vec::new();
+            let mut ahead = Vec::new();
             for r in rows {
                 match r.state {
+                    CheckState::Ahead { now_v } => {
+                        ahead.push(format!("{} (now v:{now_v})", r.reference));
+                    }
                     CheckState::Current => current.push(r.reference.clone()),
                     CheckState::Stale { .. } => stale.push(format!(
                         "{}{}",
@@ -587,10 +800,33 @@ where
                         r.newer_than().unwrap_or_default()
                     )),
                     CheckState::Unknown => unknown.push(r.reference.clone()),
+                    CheckState::Invalid => invalid.push(r.reference.clone()),
                 }
             }
-            json!({"acked": acked, "unknown": unknown, "stale": stale, "current": current,
-                   "wake": wake_state})
+            let mut out = json!({"acked": acked, "unknown": unknown, "stale": stale,
+                   "current": current, "wake": wake_state});
+            if !invalid.is_empty() {
+                out["invalid"] = json!(invalid);
+                out["invalid_expected"] = json!("check items look like \"FT-12@v:3\"");
+            }
+            // FT-1079: a version the item never reached is not current
+            if !ahead.is_empty() {
+                out["ahead"] = json!(ahead);
+                out["ahead_note"] =
+                    json!("these items have not reached that version; get them again");
+            }
+            let bad_ack: Vec<&String> = req.ack.iter().filter(|a| !ack_shaped(a)).collect();
+            if !bad_ack.is_empty() {
+                out["ack_invalid"] = json!(bad_ack);
+                out["ack_expected"] = json!(
+                    "ack ids are retraction ids from retractions[].id, like \"r:1254:FT-12\""
+                );
+            }
+            if matches!(wake_state, Some("invalid" | "unknown")) {
+                out["wake_expected"] =
+                    json!(format!("the current wake version is {WAKE_VERSION:?}"));
+            }
+            out
         });
 
         // ---- health
@@ -652,8 +888,17 @@ where
         // FT-406: the model text is never cut by the list cutter, so a small
         // budget would be blown by it alone. Below its floor, send a pointer.
         let budget = req.budget.unwrap_or(cfg.budget_default.max(BUDGET_MIN));
-        let model_floor = tokens_of(&g.model) + MODEL_HEADROOM;
-        let model_cut = send_model && budget < model_floor;
+        // FT-886: with a focus and a budget the caller set, the focus rows
+        // come before the model text (which `get @kinds` gives anyway)
+        let focus_tokens = match (&g.focus, req.budget_given) {
+            (Some((_, items, _)), true) => tokens_of(&json!(items).to_string()),
+            _ => 0,
+        };
+        let model_floor = tokens_of(&g.model) + MODEL_HEADROOM + focus_tokens;
+        // FT-1047: with a budget the caller set, the work lists are filled
+        // first; the model text comes back below only if it still fits
+        let model_deferred = send_model && req.budget_given;
+        let mut model_cut = send_model && (budget < model_floor || model_deferred);
         let send_model = send_model && !model_cut;
         if let (Some(sid), true) = (&sid, send_model) {
             cfg.model_sent
@@ -672,13 +917,47 @@ where
         } else if model_cut {
             o.push(
                 "model",
-                json!(format!(
-                    "model cut: brief with budget >= {model_floor}, or get @kinds"
-                )),
+                json!("model cut: get @kinds reads it, or send a budget that fits it"),
             );
         }
-        o.push("rules_v", json!(rules_v(&g.rules)));
-        o.push("rules", rules_json(&g.rules));
+        // FT-442: the full rules go once per session while `rules_v` is
+        // unchanged; a later brief (with `since`) lists only the safety-
+        // strength rules, which are never dropped. FT-565: a caller that
+        // names the current `rules_v` it holds gets the same, with or without
+        // `since`; a changed `rules_v` always sends the full rules. The card
+        // is unaffected.
+        let rv = rules_v(&g.rules);
+        let session_has = match (&sid, req.since) {
+            (Some(sid), Some(_)) if !is_new => cfg
+                .rules_sent
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(sid)
+                .is_some_and(|h| *h == rv),
+            _ => false,
+        };
+        let rules_unchanged = session_has || req.rules_v.as_deref() == Some(rv.as_str());
+        o.push("rules_v", json!(rv));
+        if rules_unchanged {
+            o.push("rules", rules_json(&safety_rules(&g.rules)));
+            o.push(
+                "rules_note",
+                json!(format!("rules unchanged, rules_v {rv}; safety rules only")),
+            );
+        } else {
+            o.push("rules", rules_json(&g.rules));
+        }
+        // FT-881: say when rules of other scopes were left out, and how to
+        // read them
+        if !g.rules_other.is_empty() {
+            let shown = cfg.scopes_for(agent.as_deref());
+            let first = g.rules_other.keys().next().cloned().unwrap_or_default();
+            o.push(
+                "rules_scopes",
+                json!({"shown": shown, "other": g.rules_other,
+                       "read": format!("find {{\"queries\":[{{\"kinds\":[\"rule\"],\"filter\":{{\"scope\":\"{first}\"}}}}]}}")}),
+            );
+        }
         o.push("goal", json!(cfg.goal));
         o.push("marker", json!(marker_text));
         o.push("session", json!(sid));
@@ -696,6 +975,7 @@ where
             });
         }
         o.push("actor", actor);
+        o.push("door", self.door_block(who));
         o.push("now_local", json!(g.now_local));
         o.push("today", json!(g.today));
         o.push(
@@ -714,8 +994,28 @@ where
         }
         o.push("retractions", json!(retraction_rows));
         o.push("retractions_total", json!(open.len()));
+        // FT-1046: informational rows close as soon as they are shown, so say
+        // that they will not come back and that only ack:true rows wait
+        if rows.iter().any(|r| !r.class.ack_required()) {
+            o.push(
+                "retractions_note",
+                json!("ack:false rows are shown once and are closed now; read them here. Only ack:true rows stay on every brief and count in the footer until you pass their ids in reconcile.ack."),
+            );
+        }
         if let Some(r) = reconcile {
             o.push("reconcile", r);
+        }
+        if let Some(s) = &g.status {
+            o.push("status_updates", s.clone());
+        }
+        if let Some(d) = self
+            .store
+            .read(|v, _| self.device_lines(v, who, sid.as_deref()))
+        {
+            o.push("devices", d);
+        }
+        if let Some(w) = &g.working_on {
+            o.push("working_on", w.clone());
         }
         o.push("you", json!(g.you));
         o.push("others", json!(g.others));
@@ -731,7 +1031,12 @@ where
         {
             o.push("github", gh);
         }
+        // Kora (FT-793): open incidents, quiet devices, today's would-haves
+        if let Some(k) = &cfg.kora {
+            o.push("kora", k(g.now));
+        }
         o.push("projects", json!(g.projects));
+        o.push("projects_total", json!(g.projects_total));
         if let Some((row, items, _)) = &g.focus {
             o.push("focus", row.clone());
             o.push("focus_items", json!(items));
@@ -753,11 +1058,109 @@ where
         o.push("cut", json!([]));
 
         // ---- the budget cutter
-        let mut cut = cut_to_budget(&mut o, budget, &tail_keys);
+        // FT-567: a budget the caller set caps the rules too. The lists go
+        // first; only if the answer still does not fit are the rules cut to
+        // the safety ones, which are never dropped, and the note says how to
+        // get them all. Rules that were cut are not recorded as sent.
+        let count_rules = req.budget_given;
+        // FT-1047: the whole answer, every list in full, before anything is cut
+        let full_need = tokens_of(&o.to_text());
+        let mut cut = cut_to_budget(&mut o, budget, &tail_keys, count_rules);
+        // FT-800: when rows of changes were cut, a digest (changes per item,
+        // top 10) says where they went
+        if cut.iter().any(|c| c == "changes.recent")
+            && !g.digest.is_empty()
+            && let Some(mut ch) = o.get("changes").cloned()
+        {
+            ch["digest"] = json!(g.digest);
+            o.push("changes", ch);
+        }
+        let mut rules_cut = false;
+        if count_rules && !rules_unchanged && tokens_of(&o.to_text()) > budget {
+            // the answer as it stands, full rules in, is what they need
+            let need = tokens_of(&o.to_text());
+            let safety_rows = safety_rules(&g.rules);
+            if g.rules.len() > safety_rows.len() {
+                // FT-800: no rule disappears: the others stay as id plus
+                // their first words
+                let others: Vec<RuleRow> = g
+                    .rules
+                    .iter()
+                    .filter(|r| r.strength() != RuleStrength::Safety)
+                    .cloned()
+                    .collect();
+                o.push("rules", rules_json(&safety_rows));
+                insert_after(&mut o, "rules", "rules_short", short_rules(&others));
+                insert_after(
+                    &mut o,
+                    "rules_short",
+                    "rules_note",
+                    json!(format!(
+                        "rules cut to fit budget {budget}: safety rules in full, the rest as id and first words in rules_short; brief again with budget >= {need} and no rules_v for all of them in full"
+                    )),
+                );
+                cut.insert(0, "rules".to_owned());
+                rules_cut = true;
+            }
+        }
+        if model_deferred {
+            // FT-1047: the pointer is in; the model replaces it only when
+            // nothing else was cut and the whole answer still fits
+            let pointer = tokens_of(&o.get("model").map(Value::to_string).unwrap_or_default());
+            let model_tokens = tokens_of(&json!(g.model).to_string());
+            let now = tokens_of(&o.to_text());
+            if cut.is_empty() && now.saturating_sub(pointer) + model_tokens <= budget {
+                o.push("model", json!(g.model));
+                model_cut = false;
+                if let Some(sid) = &sid {
+                    cfg.model_sent
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(sid.clone(), model_v.clone());
+                }
+            } else {
+                // a budget that really brings it: every list in full plus
+                // the model text
+                // the answer with every list and every rule in full, as
+                // measured before any cut, plus the model and the cut key
+                let need = full_need.saturating_sub(pointer) + model_tokens + 20;
+                o.push(
+                    "model",
+                    json!(format!(
+                        "model cut: get @kinds reads it; brief with budget >= {need} brings it with every list"
+                    )),
+                );
+            }
+        }
         if model_cut {
             cut.insert(0, "model".to_owned());
         }
         o.push("cut", json!(cut));
+        // FT-1048: each cut part that has a read of its own says which call
+        let reads: serde_json::Map<String, Value> = cut
+            .iter()
+            .filter_map(|k| cut_read(k).map(|c| (k.clone(), c)))
+            .collect();
+        if !reads.is_empty() {
+            o.push("cut_read", Value::Object(reads));
+        }
+        if count_rules {
+            let used = tokens_of(&o.to_text());
+            if used > budget {
+                // what is never cut (the header, the safety rules, the card)
+                // is bigger than the budget: say so instead of hiding it
+                o.push(
+                    "over_budget",
+                    json!({"tokens_est": used, "why": "the parts never cut (header, safety rules, card) need more than the budget"}),
+                );
+            }
+        }
+        if let (Some(sid), false, false) = (&sid, rules_unchanged, rules_cut) {
+            cfg.rules_sent
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(sid.clone(), rv.clone());
+        }
 
         // ---- delivery side effects
         if let (Some(sx), Some(sid)) = (sx, sid.as_deref()) {
@@ -771,12 +1174,9 @@ where
                 .iter()
                 .filter_map(|i| g.versions.get(i).map(|v| (*i, *v)))
                 .collect();
-            sx.record_shown(sid, &items, g.marker);
-            let focus_rec = g
-                .focus
-                .as_ref()
-                .and_then(|f| f.2.clone())
-                .or_else(|| req.focus.clone());
+            sx.record_shown(sid, &items, g.marker.unwrap_or(0));
+            // only a focus that resolved is recorded (FT-578)
+            let focus_rec = g.focus.as_ref().and_then(|f| f.2.clone());
             sx.record_brief_caused(
                 sid,
                 g.marker,
@@ -787,6 +1187,34 @@ where
         }
 
         (Value::Object(o.to_map()), o.to_text())
+    }
+
+    /// FT-799: which door this is (local or remote), what it lacks that the
+    /// server has, and how to reach the other door. The two doors keep
+    /// separate sessions.
+    fn door_block(&self, who: &Ident) -> Value {
+        let remote = who.door == crate::core::Door::Remote;
+        let mut lacks: Vec<String> = self
+            .catalog
+            .iter()
+            .filter(|t| {
+                !who.may_use(t) || self.door_allow.as_ref().is_some_and(|a| !a.lists(t.name))
+            })
+            .map(|t| t.name.to_owned())
+            .collect();
+        let paths = !remote && self.uploads.as_ref().is_some_and(|u| !u.roots.is_empty());
+        if !paths {
+            lacks.push(format!("{PATH_UPLOAD}: send base64"));
+        }
+        // the same words on both doors (FT-902)
+        let other = if remote {
+            format!(
+                "local: the flynnos server Claude Code runs (stdio, over SSH); it has {PATH_UPLOAD}; its own session, so brief there first"
+            )
+        } else {
+            "remote: the FlynnOS connector in the Claude apps; its own session, so brief there first".to_owned()
+        };
+        json!({"this": if remote { "remote" } else { "local" }, "lacks": lacks, "other": other})
     }
 
     /// The rules this principal is served: the confirmed, live rule records,
@@ -802,12 +1230,37 @@ where
         scoped_rules(gather(&*cfg.rules, v), &cfg.scopes_for(agent), focus)
     }
 
+    /// The live rules this principal is not served, counted by scope
+    /// (FT-881): what [`Self::rules_for`] left out.
+    pub(crate) fn rules_left_out(
+        &self,
+        v: &View,
+        agent: Option<&str>,
+        focus: Option<&str>,
+    ) -> BTreeMap<String, usize> {
+        let cfg = &self.brief_cfg;
+        let scopes = cfg.scopes_for(agent);
+        let mut out = BTreeMap::new();
+        for r in gather(&*cfg.rules, v) {
+            if !scopes.iter().any(|s| s == r.scope()) && focus != Some(r.scope()) {
+                *out.entry(r.scope().to_owned()).or_insert(0) += 1;
+            }
+        }
+        out
+    }
+
     /// The `prov` label of an item: who created it, from the role TRON
     /// recorded for that write. An item with no history reads as `outside`.
     pub(crate) fn item_prov(&self, v: &View, it: &ItemState) -> &'static str {
-        let Some(h) = it.history.first() else {
-            return "outside";
-        };
+        match it.history.first() {
+            Some(h) => self.entry_prov(v, h),
+            None => "outside",
+        }
+    }
+
+    /// The `prov` label of one change of an item, by the role TRON recorded
+    /// for it.
+    pub(crate) fn entry_prov(&self, v: &View, h: &flynnos_items::model::HistEntry) -> &'static str {
         let role = v
             .journal
             .get(&h.meta.rc)
@@ -936,6 +1389,72 @@ where
         out
     }
 
+    /// The newest status updates (FT-677): how long ago the newest was
+    /// written, the marker of that write (`history` or `brief` with it as
+    /// `since` gives what changed after it), and up to [`STATUS_ROWS`] rows
+    /// with the newest body whole and the others clipped. Their text is what
+    /// an agent or a person wrote, so every row carries its `prov`.
+    fn status_rows(&self, v: &View, now: i64, basis: Option<u64>) -> Option<Value> {
+        let live: Vec<&ItemState> = flynnos_records::status_updates(v, None).collect();
+        let newest = live.first()?;
+        let rows: Vec<Value> = live
+            .iter()
+            .take(STATUS_ROWS)
+            .enumerate()
+            .map(|(i, it)| {
+                let text = |f: &str| it.fields.get(f).and_then(Value::as_str);
+                let mut r = json!({"id": id_str(self, v, it.id), "title": title_of(it),
+                    "by": it.created.agent, "prov": self.item_prov(v, it),
+                    "at": self.local(it.created.t), "body": text("body").unwrap_or("")});
+                if let Some(h) = text("health") {
+                    r["health"] = json!(h);
+                }
+                if let Some(m) = flynnos_records::corrected(it) {
+                    r["edited_by"] = json!(m.agent);
+                }
+                if i > 0 {
+                    clip_body(&mut r, STATUS_CLIP);
+                }
+                r
+            })
+            .collect();
+        let mut out = json!({
+            "newest_age_s": (now - newest.created.t).max(0) / 1000,
+            "newest_marker": marker_text(newest.history.first().map_or(0, |h| h.seq)),
+            "total": live.len(),
+            "recent": rows,
+        });
+        // how many were written since this caller last looked (FT-738)
+        if let Some(b) = basis {
+            let lo = first_unseen(b);
+            out["new"] = json!(
+                live.iter()
+                    .filter(|it| it.history.first().is_some_and(|h| h.seq >= lo))
+                    .count()
+            );
+        }
+        Some(out)
+    }
+
+    /// The tickets being worked on (status `doing`), the last touched first
+    /// (FT-738). `None` when there are none. Claims are another thing: a
+    /// short lock, listed under `in_progress`.
+    fn working_on(&self, v: &View) -> Option<Value> {
+        let schema = self.store.schema();
+        let mut l: Vec<&ItemState> = v
+            .items
+            .values()
+            .filter(|it| crate::overview::is_open_listed(&**schema, it))
+            .filter(|it| it.fields.get("status").and_then(Value::as_str) == Some("doing"))
+            .collect();
+        l.sort_by_key(|it| std::cmp::Reverse((it.updated.t, it.id)));
+        (!l.is_empty()).then(|| {
+            json!({"total": l.len(), "items": l.iter().take(WORKING_ROWS)
+                .map(|it| json!({"id": id_str(self, v, it.id), "title": title_of(it)}))
+                .collect::<Vec<_>>()})
+        })
+    }
+
     /// The read-model part of a brief (one read, no side effects).
     #[allow(clippy::too_many_arguments)]
     fn gather(
@@ -951,10 +1470,7 @@ where
         shown: &BTreeMap<u64, flynnos_sextant::Shown>,
     ) -> Gathered {
         let schema = self.store.schema().clone();
-        let listed = |it: &ItemState| {
-            !it.voided && schema.listed(&it.kind) && schema.hidden_unless(it).is_none()
-        };
-        let open = |it: &&ItemState| it.closed.is_none() && listed(it);
+        let listed = |it: &ItemState| crate::overview::listed(&*schema, it);
         let mut by_kind: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
         for it in v.items.values().filter(|i| listed(i)) {
             let e = by_kind.entry(it.kind.as_str()).or_default();
@@ -970,73 +1486,81 @@ where
             .collect();
 
         // claims: everyone's (in_progress), mine (you), others' holds
-        let claim_items = |c: &flynnos_items::model::ClaimRec| -> Vec<(u64, Value)> {
-            c.items
-                .keys()
-                .filter(|i| v.live_claim(**i, now).is_some_and(|x| x.no == c.no))
-                .filter_map(|i| v.items.get(i))
-                .map(|it| {
-                    (
-                        it.id,
-                        json!({"id": id_str(self, v, it.id), "title": title_of(it)}),
-                    )
-                })
-                .collect()
+        let item_row = |id: u64| {
+            let it = &v.items[&id];
+            json!({"id": id_str(self, v, it.id), "title": title_of(it)})
         };
         let mut in_progress = Vec::new();
         let mut you = Vec::new();
-        for c in v.claims.values().filter(|c| c.live(now)) {
-            let items = claim_items(c);
-            if items.is_empty() {
-                continue;
-            }
+        for (c, items) in crate::overview::live_claims(v, now) {
             in_progress.push(
                 json!({"claim": format!("cl-{}", c.no), "holder": c.holder.agent,
                 "session": c.holder.session, "expires_in_s": (c.expires_ms - now).max(0) / 1000,
-                "items": items.iter().map(|(_, j)| j.clone()).collect::<Vec<_>>()}),
+                "items": items.iter().map(|i| item_row(*i)).collect::<Vec<_>>()}),
             );
-            if agent == Some(c.holder.agent.as_str()) {
+            // FT-1053: with a session, `you` is what this session holds;
+            // the same agent's other chats show under others (mine:true)
+            let yours = match sid {
+                Some(s) => c.holder.session == s,
+                None => agent == Some(c.holder.agent.as_str()),
+            };
+            if yours {
                 you.push(json!({"type": "claim", "id": format!("cl-{}", c.no),
-                    "items": items.iter().map(|(i, _)| id_str(self, v, *i)).collect::<Vec<_>>(),
+                    "items": items.iter().map(|i| id_str(self, v, *i)).collect::<Vec<_>>(),
                     "expires_in_s": (c.expires_ms - now).max(0) / 1000}));
             }
         }
-        let mut others: Vec<(u64, Value)> = Vec::new();
-        for s in live.iter().filter(|s| Some(s.id.as_str()) != sid) {
+        // peers: the other sessions heard from inside the window, most
+        // recently heard first (ties by session number), capped. A row leaves
+        // out an empty focus and no holds, to keep the line small.
+        let window_ms = i64::from(self.brief_cfg.peers_window_min) * 60_000;
+        let mut others: Vec<((i64, u64), Value)> = Vec::new();
+        for s in live
+            .iter()
+            .filter(|s| Some(s.id.as_str()) != sid && now - s.last_call_ms < window_ms)
+        {
             let holds: Vec<String> = v
                 .claims
                 .values()
                 .filter(|c| c.live(now) && c.holder.session == s.id)
-                .flat_map(|c| claim_items(c).into_iter().map(|(i, _)| id_str(self, v, i)))
-                .collect();
-            others.push((
-                flynnos_sextant::state::parse_handle(&s.id).unwrap_or(u64::MAX),
-                {
-                    // a focus is a session's word at its last focused brief:
-                    // past FOCUS_STALE_MS it is dropped rather than shown as current
-                    let age = s.focus_ms.map(|t| (now - t).max(0));
-                    let fresh = age.is_some_and(|a| a < FOCUS_STALE_MS);
-                    json!({"session": s.id, "agent": s.agent, "mine": Some(s.agent.as_str()) == agent,
-                        "door": s.door.as_str(), "idle_s": (now - s.last_call_ms).max(0) / 1000,
-                        "focus": if fresh { s.focus.clone() } else { None },
-                        "focus_age_s": if fresh { age.map(|a| a / 1000) } else { None },
-                        "holds": holds})
-                },
-            ));
-        }
-        others.sort_by_key(|(n, _)| *n);
-        let others: Vec<Value> = others.into_iter().map(|(_, j)| j).take(LIST_ROWS).collect();
-
-        let blocked: Vec<Value> = v
-            .items
-            .values()
-            .filter(open)
-            .filter_map(|it| {
-                let b = v.open_blockers(it.id);
-                (!b.is_empty()).then(|| {
-                    json!({"id": id_str(self, v, it.id), "title": title_of(it),
-                        "blocked_by": b.iter().map(|x| id_str(self, v, *x)).collect::<Vec<_>>()})
+                .flat_map(|c| {
+                    crate::overview::claim_items(v, c, now)
+                        .into_iter()
+                        .map(|i| id_str(self, v, i))
                 })
+                .collect();
+            // a focus is a session's word at its last focused brief:
+            // past FOCUS_STALE_MS it is dropped rather than shown as current
+            let age = s.focus_ms.map(|t| (now - t).max(0));
+            let fresh = age.is_some_and(|a| a < FOCUS_STALE_MS);
+            let idle_ms = (now - s.last_call_ms).max(0);
+            let mut row = json!({"session": s.id, "agent": s.agent,
+                "door": s.door.as_str(), "idle_s": idle_ms / 1000});
+            if Some(s.agent.as_str()) == agent {
+                row["mine"] = json!(true);
+            }
+            if let (true, Some(f)) = (fresh, &s.focus) {
+                row["focus"] = json!(f);
+                row["focus_age_s"] = json!(age.map_or(0, |a| a / 1000));
+            }
+            if !holds.is_empty() {
+                row["holds"] = json!(holds);
+            }
+            let n = flynnos_sextant::state::parse_handle(&s.id).unwrap_or(u64::MAX);
+            others.push(((idle_ms, n), row));
+        }
+        others.sort_by_key(|(k, _)| *k);
+        let others: Vec<Value> = others
+            .into_iter()
+            .map(|(_, j)| j)
+            .take(PEERS_ROWS)
+            .collect();
+
+        let blocked: Vec<Value> = crate::overview::blocked(&*schema, v)
+            .into_iter()
+            .map(|(id, b)| {
+                json!({"id": id_str(self, v, id), "title": title_of(&v.items[&id]),
+                    "blocked_by": b.iter().map(|x| id_str(self, v, *x)).collect::<Vec<_>>()})
             })
             .collect();
         let dangling: Vec<Value> = v
@@ -1050,41 +1574,18 @@ where
             .collect();
 
         // suggested next: open, unblocked, unclaimed, no open children
-        let by_urgency = schema.computed_fields().iter().any(|f| f == "urgency");
-        let mut cands: Vec<(f64, &ItemState)> = v
-            .items
-            .values()
-            .filter(open)
-            .filter(|it| v.open_blockers(it.id).is_empty() && v.live_claim(it.id, now).is_none())
-            .filter(|it| {
-                !v.children
-                    .get(&it.id)
-                    .is_some_and(|c| c.iter().any(|k| v.is_open(*k)))
-            })
-            .filter_map(|it| {
-                if !by_urgency {
-                    Some((0.0, it))
-                } else if schema.computes(&it.kind, "urgency") {
-                    schema
-                        .computed(v, it, now)
-                        .get("urgency")
-                        .and_then(Value::as_f64)
-                        .map(|u| (u, it))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        if by_urgency {
-            cands.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.id.cmp(&b.1.id)));
-        }
-        let next: Vec<Value> = cands
+        let next: Vec<Value> = crate::overview::next_ready(&*schema, v, now)
             .into_iter()
             .take(limit)
-            .map(|(u, it)| {
+            .map(|(id, u, ready)| {
+                let it = &v.items[&id];
                 let mut j = json!({"id": id_str(self, v, it.id), "v": vtok(it.version), "title": title_of(it)});
-                if by_urgency {
+                if let Some(u) = u {
                     j["urgency"] = json!(u);
+                }
+                // FT-1049: ready rows come first; a row after them says it is not
+                if !ready {
+                    j["ready"] = json!(false);
                 }
                 j
             })
@@ -1104,7 +1605,8 @@ where
         let mut ch: Vec<(u64, Value)> = Vec::new();
         let mut by_others: BTreeSet<String> = BTreeSet::new();
         let mut n_others = 0usize;
-        for it in v.items.values() {
+        // a quiet kind (a mark, FT-715) is never part of a change feed
+        for it in v.items.values().filter(|it| !schema.quiet(&it.kind)) {
             for h in it.history.iter().filter(|h| h.seq >= lo) {
                 ch.push((h.seq, self.hist_json_pub(v, it.id, h)));
                 if !mine(&h.meta) {
@@ -1114,7 +1616,12 @@ where
             }
         }
         for list in v.comments.values() {
-            for c in list.iter().filter(|c| c.seq >= lo) {
+            for c in list.iter().filter(|c| {
+                c.seq >= lo
+                    && v.items
+                        .get(&c.item)
+                        .is_none_or(|it| !schema.quiet(&it.kind))
+            }) {
                 ch.push((
                     c.seq,
                     json!({"seq": c.seq, "op": "comment", "agent": c.meta.agent, "t": c.meta.t,
@@ -1129,6 +1636,20 @@ where
         }
         ch.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
         let total = ch.len();
+        // FT-800: a digest that survives the cutter: changes per item id
+        let mut per: BTreeMap<String, usize> = BTreeMap::new();
+        for (_, j) in &ch {
+            if let Some(id) = j.get("id").and_then(Value::as_str) {
+                *per.entry(id.to_owned()).or_default() += 1;
+            }
+        }
+        let mut per: Vec<(String, usize)> = per.into_iter().collect();
+        per.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let digest: Vec<Value> = per
+            .into_iter()
+            .take(DIGEST_TOP)
+            .map(|(id, n)| json!({"id": id, "n": n}))
+            .collect();
         let recent: Vec<Value> = ch.into_iter().take(limit).map(|(_, j)| j).collect();
         // FT-360: `next_since` is the marker the `history` call in `more` uses
         let next_since = if lo == 0 {
@@ -1136,14 +1657,18 @@ where
         } else {
             format!("m:{floor}")
         };
+        // FT-412: `more` is a bool and `next_since` the marker, as in the log
+        // feeds. `more_call` is the old {tool, arguments} pointer, kept for
+        // one release.
         let mut changes = json!({"since": basis.map(marker_text), "total": total,
-            "shown": recent.len(), "recent": recent,
-            "more": if total > limit {
-                if lo == 0 { json!({"tool": "history", "arguments": {"limit": 50}}) }
-                else { json!({"tool": "history", "arguments": {"since": next_since, "limit": 50}}) }
-            } else { Value::Null }});
+            "shown": recent.len(), "recent": recent, "more": total > limit});
         if total > limit {
             changes["next_since"] = json!(next_since);
+            changes["more_call"] = if lo == 0 {
+                json!({"tool": "history", "arguments": {"limit": 50}})
+            } else {
+                json!({"tool": "history", "arguments": {"since": next_since, "limit": 50}})
+            };
         }
         let drift = (basis.is_some() && n_others as u64 >= self.brief_cfg.drift_quiet).then(|| {
             json!({"changes": n_others, "since": basis.map(marker_text),
@@ -1162,14 +1687,25 @@ where
         }
         needs.sort_by_key(|(k, _)| k != "needs_flynn_total");
 
-        // open projects
+        // open projects (FT-472): the projects plugin lists no kind in the
+        // ticket views, so filtering on `listed` hid every project; read them
+        // by kind. Open = not closed and not done or dropped; an explicitly
+        // unconfirmed project (an agent's suggestion) waits for the owner, and
+        // a project from before the field has none.
         let mut projects = Vec::new();
-        for it in v
-            .items
-            .values()
-            .filter(open)
-            .filter(|i| i.kind == "project")
-        {
+        let mut projects_total = 0usize;
+        for it in flynnos_projects::computed::projects(v).filter(|i| {
+            i.closed.is_none()
+                && !matches!(
+                    i.fields.get("status").and_then(Value::as_str),
+                    Some("done" | "dropped")
+                )
+                && i.fields.get("confirm").and_then(Value::as_str) != Some("unconfirmed")
+        }) {
+            projects_total += 1;
+            if projects.len() >= LIST_ROWS {
+                continue;
+            }
             let progress = if schema.computes(&it.kind, "progress") {
                 schema.computed(v, it, now).get("progress").cloned()
             } else {
@@ -1177,19 +1713,19 @@ where
             };
             projects.push(json!({"id": id_str(self, v, it.id), "name": title_of(it),
                 "status": status_of(it), "progress": progress.unwrap_or(Value::Null)}));
-            if projects.len() >= LIST_ROWS {
-                break;
-            }
         }
 
         // focus: an id, or a name matched case-insensitively
         let focus = req.focus.as_deref().map(|asked| {
-            let hit = parse_id(&*schema, asked)
+            // FT-1079: " ft-12 " names FT-12, as get reads it
+            let trimmed = asked.trim();
+            let hit = parse_id(&*schema, trimmed)
+                .or_else(|_| parse_id(&*schema, &trimmed.to_uppercase()))
                 .ok()
                 .and_then(|id| v.items.get(&id))
                 .filter(|it| !it.voided)
                 .or_else(|| {
-                    let lower = asked.to_lowercase();
+                    let lower = trimmed.to_lowercase();
                     let named = |it: &&ItemState| {
                         title_of(it)
                             .as_str()
@@ -1197,7 +1733,7 @@ where
                     };
                     v.items
                         .values()
-                        .filter(|i| !i.voided && listed(i))
+                        .filter(|i| !i.voided && (listed(i) || i.kind == "project"))
                         .filter(named)
                         .min_by_key(|i| (i.kind != "project", i.id))
                 });
@@ -1232,7 +1768,20 @@ where
                         level = nxt;
                     }
                     kids.truncate(LIST_ROWS);
-                    (row(it), kids, Some(id_str(self, v, it.id)))
+                    let mut r = row(it);
+                    // the procedures the owner confirmed for this work
+                    // (their focus_on names its kind or a tag); none, no key
+                    let procs: Vec<Value> = flynnos_records::procedure::for_focus(v, it)
+                        .into_iter()
+                        .map(|p| {
+                            json!({"name": p.name, "version": p.version, "digest": p.digest,
+                                "get": format!("{}/{}", crate::skills::REGISTRY, p.name)})
+                        })
+                        .collect();
+                    if !procs.is_empty() {
+                        r["procedures"] = json!(procs);
+                    }
+                    (r, kids, Some(id_str(self, v, it.id)))
                 }
             }
         });
@@ -1294,27 +1843,39 @@ where
             }
         }
 
-        let computed = match sid {
+        let mut computed = match sid {
             Some(s) => retract::compute(s, shown, v),
             None => retract::Computed::default(),
         };
+        // a changed procedure is a retraction for whoever loaded it (FT-177)
+        let proc_told = match sid {
+            Some(s) => self.procedure_retractions(s, v, &mut computed),
+            None => Vec::new(),
+        };
         let rules = self.rules_for(v, agent, focus_id.as_deref());
+        let rules_other = self.rules_left_out(v, agent, focus_id.as_deref());
 
         let mut g = Gathered {
-            marker,
+            marker: v.any_entry.then_some(marker),
             marker_text: head_text,
             now,
             now_local: self.local(now),
             today: self.cfg.time_zone.date(now),
             rules,
+            rules_other,
             computed,
+            proc_told,
+            status: self.status_rows(v, now, basis),
+            working_on: self.working_on(v),
             you,
             others,
             needs,
             projects,
+            projects_total,
             focus,
             decisions,
             changes,
+            digest,
             next,
             counts: Value::Object(counts),
             in_progress,
@@ -1331,6 +1892,7 @@ where
         // the version of every item a row names, for the read log
         let mut found = BTreeSet::new();
         for x in [
+            json!(g.status),
             json!(g.you),
             json!(g.others),
             json!(g.projects),
@@ -1355,21 +1917,94 @@ where
     }
 }
 
+/// Cut a status row's `body` to `max` characters and say so (`body_cut`).
+fn clip_body(row: &mut Value, max: usize) {
+    let Some(b) = row.get("body").and_then(Value::as_str) else {
+        return;
+    };
+    if b.chars().count() > max {
+        let b: String = b.chars().take(max).collect();
+        row["body"] = json!(b);
+        row["body_cut"] = json!(true);
+    }
+}
+
+/// Shorten the newest status update's body in steps, to [`STATUS_CLIP`] at the
+/// least, until `over` says the text fits. Whether anything was cut.
+fn cut_status_body(o: &mut Ordered, over: &dyn Fn(&Ordered) -> bool) -> bool {
+    let mut cut = false;
+    for max in [2000, 1000, 500, STATUS_CLIP] {
+        if !over(o) {
+            break;
+        }
+        let Some(mut s) = o.get("status_updates").cloned() else {
+            break;
+        };
+        let Some(row) = s.pointer_mut("/recent/0") else {
+            break;
+        };
+        clip_body(row, max);
+        cut |= row.get("body_cut").is_some();
+        o.push("status_updates", s);
+    }
+    cut
+}
+
+/// The call that reads a part the budget cut in full (FT-1048), for the
+/// parts that have one.
+fn cut_read(part: &str) -> Option<Value> {
+    let find = |q: Value| json!({"tool": "find", "arguments": {"queries": [q]}});
+    Some(match part {
+        "model" => json!({"tool": "get", "arguments": {"ids": ["@kinds"]}}),
+        "rules" => find(json!({"kinds": ["rule"]})),
+        "next" => find(json!({"filter": {"ready": true}, "order": "-urgency"})),
+        "blocked" => find(json!({"filter": {"blocked": true}})),
+        "working_on.items" => find(json!({"filter": {"status": "doing"}})),
+        "projects" => find(json!({"kinds": ["project"]})),
+        "status_updates.recent" => {
+            find(json!({"kinds": ["status_update"], "order": "-created", "limit": 3}))
+        }
+        "devices.list" => json!({"tool": "get", "arguments": {"ids": ["@devices"]}}),
+        "others" => json!({"tool": "get", "arguments": {"ids": ["@sessions"]}}),
+        "dangling" | "kora.top" | "devices.your_jobs" | "you" | "github.open_prs" => {
+            json!({"tool": "brief", "arguments": {"budget": BUDGET_MAX}})
+        }
+        _ => return None,
+    })
+}
+
 /// Trim rows from the bottom of lists until the text fits `budget` tokens,
 /// in the order the spec fixes. The first 14 keys and the card are never cut,
-/// and the `rules` block is not counted (C-27).
+/// and the `rules` block is not counted (C-27) unless `count_rules`.
 /// Returns the names of the lists that lost rows.
-fn cut_to_budget(o: &mut Ordered, budget: usize, tail_keys: &[String]) -> Vec<String> {
+fn cut_to_budget(
+    o: &mut Ordered,
+    budget: usize,
+    tail_keys: &[String],
+    count_rules: bool,
+) -> Vec<String> {
     let mut cut: Vec<String> = Vec::new();
-    // C-27: the `rules` block is part of the cached prefix and never cut, so
-    // it is not counted against the budget either.
-    let rules_tokens = o.get("rules").map_or(0, |r| tokens_of(&r.to_string()));
+    // C-27: under the default budget the `rules` block is part of the cached
+    // prefix and not counted. A budget the caller set counts it (FT-567).
+    let rules_tokens = if count_rules {
+        0
+    } else {
+        o.get("rules").map_or(0, |r| tokens_of(&r.to_string()))
+    };
     let over = |o: &Ordered| tokens_of(&o.to_text()).saturating_sub(rules_tokens) > budget;
     if !over(o) {
         return cut;
     }
-    // legacy tail lists first: blocked, dangling, then the plugin lists
-    let mut order: Vec<(&str, usize)> = vec![("blocked", 0), ("dangling", 0)];
+    // FT-887: the long reference parts go first: old device jobs, the raw
+    // Kora lines and the device lines (their totals stay, and each is one
+    // call away), so a small budget keeps the work rows (overdue first)
+    let mut order: Vec<(&str, usize)> = vec![
+        ("devices.your_jobs", 0),
+        ("kora.top", 0),
+        ("devices.list", 0),
+    ];
+    // then the legacy tail lists: blocked, dangling, then the plugin lists
+    order.extend([("blocked", 0), ("dangling", 0)]);
     for k in tail_keys {
         if k != "needs_flynn" {
             order.push((k.as_str(), 0));
@@ -1377,19 +2012,31 @@ fn cut_to_budget(o: &mut Ordered, budget: usize, tail_keys: &[String]) -> Vec<St
     }
     order.extend([
         ("next", 0),
+        // the names the card shows stay (FT-738)
+        ("working_on.items", WORKING_FLOOR),
         ("changes.recent", 0),
         ("decisions_since", 0),
-        ("focus_items", 0),
+        // FT-886: what the caller asked to focus on keeps its first rows
+        ("focus_items", FOCUS_FLOOR),
         ("projects", 0),
         ("others", 0),
         ("github.open_prs", 0),
         ("github.since", 0),
+        // the older ones go, the newest stays (its body shortened if it must)
+        ("status_updates.recent", 1),
+        ("status_updates.body", 0),
         ("needs_flynn", NEEDS_FLOOR),
         ("you", 0),
     ]);
     for (name, floor) in order {
         if !over(o) {
             break;
+        }
+        if name == "status_updates.body" {
+            if cut_status_body(o, &over) {
+                cut.push(name.to_owned());
+            }
+            continue;
         }
         // `block.list`: a list inside an object (changes.recent, github.since)
         let (key, sub) = match name.split_once('.') {
@@ -1445,6 +2092,60 @@ mod tests {
         )
     }
 
+    /// FT-738: the first brief of a new connection is full, and the card
+    /// still names what is being worked on.
+    #[test]
+    fn a_full_brief_keeps_three_names_being_worked_on() {
+        let mut o = Ordered::new();
+        o.push("next", list(20));
+        o.push("working_on", json!({"total": 9, "items": list(5)}));
+        o.push("others", list(400));
+        let cut = cut_to_budget(&mut o, BUDGET_MIN, &[], false);
+        assert!(cut.iter().any(|c| c == "working_on.items"), "{cut:?}");
+        let w = o.get("working_on").expect("it stays");
+        assert_eq!(w["total"], 9);
+        assert_eq!(w["items"], list(3));
+    }
+
+    /// FT-887: device lines, old jobs and raw Kora lines go before the
+    /// overdue rows; FT-886: the focus rows keep their first five.
+    #[test]
+    fn reference_parts_go_before_work_rows_and_focus_keeps_five() {
+        let line = |i: usize| {
+            json!(format!(
+                "DV-{i} a long synthetic device line {}",
+                "x".repeat(60)
+            ))
+        };
+        let mut o = Ordered::new();
+        o.push(
+            "devices",
+            json!({"total": 30, "list": (0..30).map(line).collect::<Vec<_>>(),
+                   "your_jobs": list(6)}),
+        );
+        o.push(
+            "kora",
+            json!({"top": (0..10).map(line).collect::<Vec<_>>()}),
+        );
+        o.push("focus_items", list(40));
+        o.push("overdue", list(3));
+        o.push("cut", json!([]));
+        let budget = tokens_of(&o.to_text()) - 900;
+        let tail = vec!["overdue".to_owned()];
+        let cut = cut_to_budget(&mut o, budget, &tail, false);
+        assert_eq!(
+            cut,
+            ["devices.your_jobs", "kora.top", "devices.list"],
+            "{cut:?}"
+        );
+        assert_eq!(o.get("overdue"), Some(&list(3)));
+        assert_eq!(o.get("devices").unwrap()["total"], 30);
+        // a tiny budget: the overdue rows go, five focus rows stay
+        let cut = cut_to_budget(&mut o, BUDGET_MIN / 10, &tail, false);
+        assert!(cut.iter().any(|c| c == "focus_items"), "{cut:?}");
+        assert_eq!(o.get("focus_items"), Some(&list(5)));
+    }
+
     /// C-27: a long `rules` block does not make the cutter drop rows, and the
     /// rules themselves are never cut.
     #[test]
@@ -1464,7 +2165,7 @@ mod tests {
         let tokens_all = tokens_of(&o.to_text());
         let budget = BUDGET_MIN;
         assert!(tokens_all > 4 * budget, "the rules alone are over budget");
-        let cut = cut_to_budget(&mut o, budget, &[]);
+        let cut = cut_to_budget(&mut o, budget, &[], false);
         assert!(cut.is_empty(), "nothing is cut for the rules: {cut:?}");
         assert_eq!(o.get("rules"), Some(&big));
         // a list that is itself too long still loses rows
@@ -1472,7 +2173,7 @@ mod tests {
         o.push("rules", big);
         o.push("next", list(400));
         o.push("cut", json!([]));
-        let cut = cut_to_budget(&mut o, budget, &[]);
+        let cut = cut_to_budget(&mut o, budget, &[], false);
         assert_eq!(cut, vec!["next".to_owned()]);
     }
 
@@ -1481,6 +2182,7 @@ mod tests {
         let cfg = BriefCfg::default();
         assert_eq!(cfg.scopes_for(Some("desk-a")), ["all", "pm"]);
         assert_eq!(cfg.scopes_for(Some("phone")), ["all", "pm"]);
+        assert_eq!(cfg.scopes_for(Some("remote-claude")), ["all", "pm"]);
         assert_eq!(cfg.scopes_for(Some("runner")), ["all", "code"]);
         assert_eq!(cfg.scopes_for(Some("someone")), ["all"]);
         assert_eq!(cfg.scopes_for(None), ["all"]);

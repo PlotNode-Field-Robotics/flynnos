@@ -1323,10 +1323,10 @@ impl FakeBackend {
                 let s = text(val).ok_or_else(|| {
                     BackendError::new("invalid_argument", "subject cannot be empty")
                 })?;
-                if s.chars().count() > 200 {
+                if s.chars().count() > 80 {
                     return Err(BackendError::new(
                         "invalid_argument",
-                        "subject is over 200 characters",
+                        "subject is over 80 characters",
                     ));
                 }
                 t.row.subject = s;
@@ -1854,10 +1854,10 @@ impl TicketsBackend for FakeBackend {
         };
         let mut created = Vec::new();
         for subject in subjects {
-            if subject.trim().is_empty() || subject.chars().count() > 200 {
+            if subject.trim().is_empty() || subject.chars().count() > 80 {
                 return Err(BackendError::new(
                     "invalid_argument",
-                    format!("{subject:?} is not a subject (1 to 200 characters)"),
+                    format!("{subject:?} is not a subject (1 to 80 characters)"),
                 ));
             }
         }

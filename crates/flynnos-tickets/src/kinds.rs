@@ -231,7 +231,7 @@ fn base(def: &KindDef, body_max: usize) -> Vec<FieldSpec> {
     vec![
         FieldSpec::new(
             "subject",
-            text(200),
+            text(80),
             true,
             "one line; there is no separate name",
         ),

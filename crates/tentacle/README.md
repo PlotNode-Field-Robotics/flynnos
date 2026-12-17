@@ -1,0 +1,309 @@
+# tentacle
+
+Kora's probe on each Linux device (FT-792). What it collects and how it runs is
+in the crate table of the top-level `README.md`; the units and the example
+config are in `dist/`.
+
+## The device key
+
+The Tentacle signs every batch with an ed25519 key that speaks for this one
+device. Kora lists a new key as waiting until the owner accepts it by its
+fingerprint.
+
+- By default the key is `<state_dir>/device.key` (PKCS#8, mode 0600), made on
+  first use. `tentacle pubkey` prints the public key and its fingerprint.
+- A device whose root is read-only (the PiKVM) writes the key once at install
+  instead, inside its read-write window:
+
+  ```sh
+  tentacle keygen --out /etc/tentacle/device.key
+  ```
+
+  It writes a new key with mode 0600, refuses to replace a file that is already
+  there, and prints the public key and the 16-hex fingerprint (the same one
+  `tentacle pubkey` prints). Make the `tentacle` user its owner
+  (`chown tentacle:tentacle`), keep it 0600 or 0400, then set
+  `key_file = "/etc/tentacle/device.key"` in the config.
+- With `key_file` set the Tentacle only reads that file and never makes a key on
+  its own. It refuses to start, with a clear error, if the file is missing, is
+  a link or not a regular file, is not owned by the Tentacle's user or root, or
+  has any mode other than 0600 or 0400. A re-flashed device therefore stops
+  instead of quietly sending a new key that would sit waiting.
+
+## Releases
+
+Devices install the Tentacle only from a GitHub release, by exact version and
+checksum. Nothing is built on the device.
+
+- The workflow `.github/workflows/tentacle-release.yml` builds static musl
+  binaries of `tentacle` and `tentacle-act` for `x86_64-unknown-linux-musl` and
+  `aarch64-unknown-linux-musl`. One file runs on Debian, Ubuntu, Arch ARM and
+  NixOS alike.
+- Each build is checked: no ELF interpreter and no shared libraries,
+  `tentacle --version` and `tentacle-act --version` match, and `tentacle check-config` passes on every
+  example config in `dist/`.
+- A tag `tentacle-v<version>` (equal to this crate's version, on `main`) makes a
+  release with one tarball per target, `SHA256SUMS` and a build provenance
+  attestation. A release that already exists is never replaced: fix a release
+  by tagging a new version.
+- A manual run, or a pull request that changes the workflow, only builds and
+  keeps the files as a workflow artifact.
+
+To cut a release: bump `version` in `Cargo.toml` through a normal PR, then push
+the tag `tentacle-v<version>` on the merged commit.
+
+Each tarball `tentacle-<version>-<target>.tar.gz` holds `tentacle`,
+`tentacle-act` and the `dist/` folder (units and example config). The installer
+never installs or enables `tentacle-act` on its own.
+
+## Install from a release
+
+Run this as a script (save it, then `bash install-tentacle.sh`), never as pasted
+lines: with `set -euo pipefail` any failed check stops it before anything is
+unpacked or installed. It needs `curl`, `sha256sum`, and `gh` signed in (the
+attestation check is required). Set the version and the target first
+(`x86_64-unknown-linux-musl` or `aarch64-unknown-linux-musl`).
+
+```sh
+#!/usr/bin/env bash
+set -euo pipefail
+v=0.3.2
+t=aarch64-unknown-linux-musl
+repo=PlotNode-Field-Robotics/flynnos
+f="tentacle-$v-$t.tar.gz"
+base="https://github.com/$repo/releases/download/tentacle-v$v"
+
+work=$(mktemp -d)
+cd "$work"
+curl -fsSLO "$base/$f"
+curl -fsSLO "$base/SHA256SUMS"
+
+# 1. Both files were built by this repo's release workflow, from the tag.
+for x in "$f" SHA256SUMS; do
+  gh attestation verify "$x" -R "$repo" \
+    --signer-workflow "$repo/.github/workflows/tentacle-release.yml" \
+    --source-ref "refs/tags/tentacle-v$v"
+done
+
+# 2. The tarball's own line is in SHA256SUMS, and it matches.
+grep -E "^[0-9a-f]{64}  ${f//./\\.}\$" SHA256SUMS > one.sum
+[ "$(wc -l < one.sum)" -eq 1 ]
+sha256sum -c --strict one.sum
+
+# 3. Only now unpack and install.
+tar -xzf "$f"
+cd "tentacle-$v-$t"
+[ "$(./tentacle --version)" = "tentacle $v" ]
+[ "$(./tentacle-act --version)" = "tentacle-act $v" ]
+id tentacle > /dev/null 2>&1 \
+  || sudo useradd --system --no-create-home --shell /usr/sbin/nologin tentacle
+sudo install -m 0755 tentacle /usr/local/bin/tentacle
+sudo install -m 0644 dist/tentacle.service /etc/systemd/system/tentacle.service
+sudo install -d -m 0755 /etc/tentacle
+if [ ! -e /etc/tentacle/tentacle.toml ]; then
+  sudo install -m 0640 -g tentacle dist/tentacle.example.toml /etc/tentacle/tentacle.toml
+fi
+echo "Installed in /usr/local/bin. Edit /etc/tentacle/tentacle.toml, then run:"
+echo "  sudo -u tentacle tentacle check-config --config /etc/tentacle/tentacle.toml"
+```
+
+An existing `/etc/tentacle/tentacle.toml` is kept. Enable the unit as the
+rollout ticket for the device says (the unit's own header lists its groups).
+`tentacle-act` is never installed by this script.
+
+On NixOS, don't run this script: declare the user, the unit and the config in
+a NixOS module in the system config instead, fetching the same release tarball
+pinned by its `SHA256SUMS` hash (after the same attestation check).
+
+The tag and `tentacle --version` must agree, and `tentacle-act --version` must
+too, so bump both crates' `version` together.
+
+## PiKVM
+
+The PiKVM runs the normal Tentacle with a PiKVM profile. Its root file system is
+read-only (`/run`, `/var/log` and `/tmp` are tmpfs), so the profile changes only
+where things live:
+
+- `dist/pikvm/tentacle.service.d/pikvm.conf` is a drop-in for the normal unit.
+  State and the spool move to tmpfs (`RuntimeDirectory=tentacle`, so
+  `/run/tentacle`, kept across a restart and lost on reboot), and `MemoryMax`
+  drops to 48M. The user, the one capability and the hardening are the normal
+  unit's.
+- `dist/pikvm/tentacle.pikvm.toml` is the example config: `state_dir =
+  "/run/tentacle"`, a 4 MB spool, `key_file = "/etc/tentacle/device.key"`,
+  SMART, Docker and packages off (no `smartctl`; the pacman sync list is stale
+  on a read-only root).
+- `dist/pikvm/sysusers.d/tentacle.conf` makes the `tentacle` user at boot if it
+  is ever missing.
+- The key is written once at install, inside the read-write window, and the
+  Tentacle only reads it. A re-flashed PiKVM stops with a clear error instead
+  of sending a new key.
+- `[collectors.pi]` (FT-821 P4) reads the firmware's `get_throttled` word
+  from `/sys` without root: under-voltage, a capped clock, throttling and the
+  soft temperature limit, now and since boot. It reads that one file and
+  nothing else (no kvmd, no power, GPIO or USB). Any Tentacle has it on; a box
+  that is not a Pi finds no file and the collector stays idle. Kora's
+  `pi_throttled` playbook records what it sends.
+
+Install it with `dist/install.sh --pikvm`, run as root from a copy of the
+`dist/` folder on the PiKVM:
+
+```sh
+sudo bash dist/install.sh --pikvm --config tentacle.toml --kora-pub kora.pub
+```
+
+It downloads the pinned release into a temp folder, requires the same checks as
+above (`gh attestation verify --signer-workflow --source-ref
+refs/tags/tentacle-v<version>` on the tarball and `SHA256SUMS`, `sha256sum -c
+--strict` on exactly one line, and `tentacle --version` and `tentacle-act
+--version` equal to the pinned version), and runs the new binary's
+`check-config` on the new config and on an existing `/etc/tentacle/tentacle.toml`
+(an upgrade keeps it). Only then does it run `rw`, install the
+binary, the unit, the drop-in, the sysusers file, the config and Kora's public
+key (an existing config or key file is kept), make the `tentacle` user if it is
+missing, run `tentacle keygen --out /etc/tentacle/device.key` if there is no key
+(then `chown tentacle:tentacle` and `chmod 0600`), and enable the unit. A trap
+runs `ro` on every exit, error or not. It does not start the unit, never
+installs `tentacle-act`, and never touches kvmd.
+
+Accept the fingerprint `keygen` prints in Kora, then
+`systemctl start tentacle`. To change anything in `/etc` later, run `rw` first
+and `ro` after. The kept config is checked again with the installed binary
+before `try-restart`. The script's pinned version equals this crate's version (a test
+checks it), and the release needs `key_file` and `keygen` (FT-825), so install
+from the first release cut after them.
+
+### A device without gh
+
+The PiKVM has no signed-in `gh`, so it cannot check the attestation itself.
+Check it on a trusted machine that has `gh`, copy the checked files over, and
+let the device check the checksum:
+
+```sh
+# On the trusted machine (needs curl, sha256sum and gh signed in):
+bash dist/verify-release.sh --target aarch64-unknown-linux-musl
+# It downloads the pinned release, runs gh attestation verify
+# --signer-workflow --source-ref on both files and sha256sum -c --strict,
+# then prints the scp line, for example:
+scp /tmp/tmp.XXXX/tentacle-0.3.2-aarch64-unknown-linux-musl.tar.gz \
+  /tmp/tmp.XXXX/SHA256SUMS root@DEVICE:/root/
+
+# On the device, from a copy of the dist/ folder:
+sudo bash dist/install.sh --pikvm --config tentacle.toml --kora-pub kora.pub \
+  --tarball /root/tentacle-0.3.2-aarch64-unknown-linux-musl.tar.gz \
+  --sums /root/SHA256SUMS --attested-elsewhere
+```
+
+`--tarball FILE --sums FILE` use those files instead of downloading. Both
+paths must be absolute and the tarball's name must be
+`tentacle-<pinned version>-<this machine's target>.tar.gz`. They skip the
+attestation step, so the script refuses them without `--attested-elsewhere`,
+and with it prints a warning that the caller must already have run
+`gh attestation verify --signer-workflow ... --source-ref ...` on both files.
+Everything else still runs on the device: the one-line `sha256sum -c --strict`
+check, the version checks, `check-config`, `rw`/`ro` and `keygen`.
+`verify-release.sh` pins the same version as `install.sh` (a test checks it).
+
+### Kora playbooks and map
+
+`dist/pikvm/map.toml` (FT-821 P5) is an example dependency map: kvmd-otg
+feeds kvmd, which feeds nginx and janus, plus the MSD mount. Every node gives
+its events the `pikvm` role. Kora reads it from its maps folder as `<device
+id>.toml`. Two starter playbooks need that role:
+
+- `kvmd_down`: a kvmd unit failed or is looping. Record only; Kora never
+  restarts kvmd, since a kvmd-otg restart drops the target's USB devices.
+- `msd_filling`: the MSD partition crossed the disk warning. Record only.
+
+### Other systemd Linux
+
+Without `--pikvm`, the same script installs on any other systemd Linux: no
+`rw`/`ro`, no drop-in, and the key is made in `state_dir` on first use.
+
+## Home Assistant app
+
+Inside a Home Assistant app (add-on) the Tentacle runs with `platform =
+"ha_app"` (FT-821 H2; example: `dist/ha-app/tentacle.ha-app.toml`):
+
+- The collectors that can't work in a container are off whatever their
+  sections say: kmsg, udev, systemd, SMART, packages and Docker. Kernel lines
+  still arrive through the host journal.
+- The journal collector reads the host journal that the app's `journald: true`
+  mounts read-only, through `[collectors.journal] directory =
+  "/var/log/journal"` (`journalctl --directory`). Any Tentacle may set
+  `directory`; unset, it reads its own system's journal.
+- `[collectors.supervisor]` reads seven fixed `info` endpoints at
+  `http://supervisor` with `GET` only and the app's own token, named by
+  `token_env` (checked only when the collector is on). No redirects, no proxy,
+  and one deadline per poll (30 s, or the interval when shorter, never under
+  1 s; `interval_s = 0` is refused when the collector is on).
+
+## macOS
+
+On a Mac the Tentacle runs with `platform = "macos"` (FT-821 M2 and M3).
+Releases carry `tentacle-<version>-aarch64-apple-darwin.tar.gz` (Apple
+Silicon only, ad-hoc signed by the linker, no `tentacle-act`).
+
+- A Mac is an allow-list: only the app checks and the Mac collectors run;
+  every Linux collector is off whatever its section says. `act = "enabled"`
+  is refused (macOS has no `tentacle-act`).
+- The binary refuses a config whose platform is not the system it runs on.
+  With no config (`--out`) it uses the Mac defaults, unified log included.
+- `[collectors.oslog]` reads the unified log from a file that a separate root
+  launchd job fills by running only Apple's `/usr/bin/log stream` with a
+  fixed predicate (`collectors::oslog::PREDICATE`), in a root-owned folder.
+  The Tentacle only reads it, by offset, and follows newsyslog's rotation by
+  inode. The file must be a regular file (no link), owned by root or the
+  Tentacle's user, and not writable by group or others.
+- `[collectors.mac_system]` (no root): launchd jobs from `launchd_labels`
+  every poll (a crash loop or a missing job), macOS updates hourly from the
+  update preferences and daily from `softwareupdate --list` on AC power,
+  security posture daily (SIP, FileVault, firewall, Gatekeeper; each one off
+  is a warning) and the disk's SMART status from `diskutil info /`.
+- Every event from a Mac carries `os = "macos"`: the pipeline stamps it on
+  all of them, the Tentacle's own self-checks and findings included, so
+  kora-core's planner never gives one a Linux act or pause step.
+- Kora's `mac_*` playbooks record, alert and open tickets only: kernel panic,
+  battery needs service, a security setting off, macOS updates waiting, disk
+  SMART failing and a launchd job crash loop.
+
+### Install on a Mac
+
+One admin prompt per Mac, no standing sudo rule. From a copy of
+`dist/macos/`, with a config that names the device and Kora's public key:
+
+```sh
+sudo bash dist/macos/install.sh --config tentacle.toml --kora-pub kora.pub
+```
+
+It checks the release like the Linux installer (`gh attestation verify`, run
+as the user who ran sudo, then the checksum; a Mac without a signed-in gh
+takes `--tarball --sums --attested-elsewhere` after `verify-release.sh
+--target aarch64-apple-darwin` on a trusted machine), makes the hidden user
+`_tentacle`, installs the binary to `/usr/local/libexec/flynnos/` (it checks
+every folder up the path is root's and not writable by others), keeps an
+existing `/etc/tentacle/tentacle.toml`, makes `/var/db/tentacle` (`_tentacle`,
+0700: key, spool, cursors) and loads two LaunchDaemons:
+
+- `org.flynnos.tentacle-oslog`, as root, runs only `/bin/sh -c 'umask 027;
+  echo $$ > /var/db/tentacle-oslog/oslog.pid; exec /usr/bin/log stream
+  … >> /var/db/tentacle-oslog/oslog.ndjson'`. Root writes only in root-owned
+  places: `/var/db/tentacle-oslog` is root:_tentacle 0750 (the file
+  root:_tentacle 0640), its errors go to `/var/log`. `_tentacle` can read the
+  file but never swap it for a link. The `>>` appends, so a restarted `log`
+  never writes over unread lines.
+- macOS's own newsyslog rotates it as root
+  (`/etc/newsyslog.d/org.flynnos.tentacle-oslog.conf`): past 16 MiB it
+  renames it to `oslog.ndjson.0`, makes a new file and stops `log` through
+  the pid file; launchd starts a new one. `SoftResourceLimits.FileSize`
+  (64 MiB) is a backstop until newsyslog runs (every 30 minutes).
+- `org.flynnos.tentacle`, as `_tentacle`, at background priority; its stderr
+  is `/var/log/org.flynnos.tentacle.err`.
+
+It prints the device key's fingerprint to accept in Kora. Running it again
+with a new version upgrades (the key and config are kept; the log job is
+reloaded only if its plist changed). `sudo bash dist/macos/uninstall.sh`
+removes the jobs, the newsyslog entry and the binary and keeps the key;
+`--purge` also removes the config, key, spool, logs and the user. The
+`tentacle-macos` CI job runs the whole install, the append, rotation and
+size checks, and the uninstall on a GitHub macOS runner.

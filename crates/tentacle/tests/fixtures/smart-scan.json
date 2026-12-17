@@ -1,0 +1,1 @@
+{"devices":[{"name":"/dev/sda","info_name":"/dev/sda","type":"sat","protocol":"ATA"},{"name":"/dev/nvme0","type":"nvme","protocol":"NVMe"},{"name":"/dev/../etc/passwd","type":"sat"}]}

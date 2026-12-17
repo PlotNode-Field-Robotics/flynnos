@@ -1,0 +1,18 @@
+[package]
+name = "skill-check"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "SKILL CHECK: validates the repo's runbooks and skill drafts (folders with a SKILL.md) against the Agent Skills format and FlynnOS's flynnos-catalogue opt-in line (R9, F-074). Runs in CI as part of `ci`."
+license.workspace = true
+
+[dependencies]
+# The one reader of SKILL.md front matter, shared with the server that serves
+# procedures, so CI and ARCADE can never disagree about what a valid skill is.
+# No new third-party crate comes with it.
+flynnos-records = { path = "../../crates/flynnos-records" }
+
+[[bin]]
+name = "skill-check"
+path = "src/main.rs"

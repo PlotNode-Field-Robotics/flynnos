@@ -2,7 +2,9 @@
 //! command in tests), two small files, and the numbers flynnosd hands in
 //! through [`Inputs`]. Every read is read-only.
 
+use crate::assets::AssetFacts;
 use crate::model::*;
+use crate::update::{Build, UpdateInfo};
 use recognizer::source::{Runner, StdRunner};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -22,6 +24,17 @@ pub trait Inputs: Send {
     /// health board). Empty by default, as in tests that do not care.
     fn up_list(&self) -> Vec<UpEntry> {
         Vec::new()
+    }
+    /// The assets Flynn switched "show in HA" on (FT-304), already cut down
+    /// to what may leave. Empty by default.
+    fn assets(&self) -> Vec<AssetFacts> {
+        Vec::new()
+    }
+    /// Urgent alerts raised since the last call by another part of FlynnOS
+    /// (Kora's urgent incidents and silent Tentacles, FT-793), each already
+    /// past its own cooldown. Taking them clears them. None by default.
+    fn take_urgent(&self) -> u32 {
+        0
     }
 }
 
@@ -48,6 +61,8 @@ pub struct Collector {
     paths: Paths,
     inputs: Box<dyn Inputs>,
     version: &'static str,
+    /// The newest signed build's stamp (`[ha_export] latest_file`), if any.
+    latest_file: Option<PathBuf>,
 }
 
 const PROPS: &str =
@@ -102,6 +117,31 @@ impl Collector {
             paths,
             inputs,
             version,
+            latest_file: None,
+        }
+    }
+
+    /// Where the newest signed build's stamp is read from.
+    pub fn with_latest_file(mut self, path: Option<PathBuf>) -> Collector {
+        self.latest_file = path;
+        self
+    }
+
+    /// The assets shown in HA, as [`Inputs::assets`] gives them.
+    pub fn assets(&self) -> Vec<AssetFacts> {
+        self.inputs.assets()
+    }
+
+    /// Installed against latest build (FT-310): the installed one from the
+    /// update script's stamp, the latest from `latest_file`; a build that
+    /// cannot be read is unknown.
+    pub fn update_info(&self) -> UpdateInfo {
+        UpdateInfo {
+            installed: Build::read(&self.paths.update_stamp),
+            latest: self
+                .latest_file
+                .as_deref()
+                .map_or_else(Build::default, Build::read),
         }
     }
 
@@ -130,6 +170,11 @@ impl Collector {
     }
 
     /// The 60 s group.
+    /// Urgent alerts waiting to go out (see [`Inputs::take_urgent`]).
+    pub fn take_urgent(&self) -> u32 {
+        self.inputs.take_urgent()
+    }
+
     pub fn status(&self) -> StatusSnapshot {
         let [(_, sea_unit), (_, vw_unit)] = BACKUPS else {
             unreachable!("two backup jobs")

@@ -1,6 +1,6 @@
 //! FlynnOS record types (Stage 3 WP-A; F-061.3).
 //!
-//! The thirteen record types are a closed list ([`types::RECORD_TYPES`]);
+//! The fifteen record types are a closed list ([`types::RECORD_TYPES`]);
 //! a kind inside a type is data. This crate registers the new kinds:
 //!
 //! - `decision` (`F-n`) and the append-only `legacy_decision` (`D-n`): the
@@ -8,8 +8,18 @@
 //!   both keep their old numbers and display padded (`F-058`);
 //! - `rule` (`RL-n`) and `instruction` (`IN-n`): Class 2, proposed until the
 //!   owner confirms;
-//! - `checkpoint` and `handoff` (`CP-n`, one counter) and `open_loop`
+//! - `procedure` (`PRC-n`), an instruction-record subtype: a skill's files as
+//!   blobs, the manifest digest as its content hash, live only on the
+//!   owner's confirm ([`procedure`]);
+//! - `checkpoint` and `handoff` (`CP-n`, one counter), `status_update`
+//!   (`SU-n`, a dated note of what was done, FT-677) and `open_loop`
 //!   (`OL-n`);
+//! - `mark` (`MK-n`, its own type, FT-715): Flynn's highlights, notes and
+//!   favourites on GEM pages, stored apart from the page ([`mark`]);
+//! - `note` (`NT-n`, its own type, FT-860, F-085): Flynn's loose thinking or
+//!   an agent's note for him, linked to any item; `author` is worked out
+//!   from the creating write ([`note_author`]), and an agent never changes
+//!   the title or body of Flynn's note (RC-050, RL-18);
 //! - the minimal `person` (`PE-n`), `service` (`SV-n`) and `device` (`DV-n`).
 //!
 //! Payloads are flat (at most two levels) and every list is closed; the item
@@ -20,16 +30,21 @@
 #![forbid(unsafe_code)]
 
 pub mod kinds;
+pub mod mark;
 pub mod ops;
+pub mod procedure;
 pub mod rules;
 pub mod source;
+pub mod tick;
 pub mod types;
 
-use flynnos_items::model::View;
+use flynnos_items::ids::{MAX_NUM, make_id};
+use flynnos_items::model::{Event, ItemState, Meta, View};
 use flynnos_items::schema::{FieldMap, KindSpec, LinkType, Problem, Schema};
 use kinds::{
-    CHECKPOINT, DECISION, DECISION_STATUSES, DEVICE, GOES_LIVE, HANDOFF, HANDOFF_STATES,
-    INSTRUCTION, LEGACY_DECISION, LOOP_STATES, OPEN_LOOP, PERSON, RULE, RULE_STATES, SERVICE,
+    CHECKPOINT, DECISION, DECISION_STATUSES, DEVICE, DEVICE_STATES, GOES_LIVE, HANDOFF,
+    HANDOFF_STATES, INSTRUCTION, LEGACY_DECISION, LOOP_STATES, MARK, NOTE, OPEN_LOOP, PERSON,
+    PROCEDURE, PROCEDURE_STATES, RULE, RULE_STATES, SERVICE, STATUS_UPDATE, STATUS_UPDATE_PREFIX,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -62,7 +77,7 @@ pub fn plugin() -> flynnos_tron::Plugin {
 
 /// The start-up checks over a ledger's view: no ticket of the removed kind
 /// `decision` may be there (R7: the kind moved to its own series), and no
-/// item may have a kind that is in none of the thirteen types.
+/// item may have a kind that is in none of the fifteen types.
 pub fn check_view(view: &View, schema: &dyn Schema) -> Result<(), String> {
     for it in view.items.values().filter(|i| !i.voided) {
         let (prefix, _) = flynnos_items::ids::split_id(it.id).unwrap_or_default();
@@ -83,9 +98,321 @@ pub fn check_view(view: &View, schema: &dyn Schema) -> Result<(), String> {
     Ok(())
 }
 
+/// The live (not voided) status updates with a number below `before` (all of
+/// them when `None`), newest first: ids are handed out in the order of writing.
+pub fn status_updates(v: &View, before: Option<u64>) -> impl Iterator<Item = &ItemState> {
+    let id = |n: u64| make_id(STATUS_UPDATE_PREFIX, n);
+    let last = before.map_or(MAX_NUM, |b| b.saturating_sub(1).min(MAX_NUM));
+    id(1)
+        .zip(id(last))
+        .into_iter()
+        .flat_map(|(lo, hi)| v.items.range(lo..=hi).rev())
+        .map(|(_, it)| it)
+        .filter(|it| it.kind == STATUS_UPDATE && !it.voided)
+}
+
+/// The live (not voided) marks, newest first: ids are handed out in the order
+/// of writing. `target` keeps only the marks on that target.
+pub fn marks<'a>(v: &'a View, target: Option<&'a str>) -> impl Iterator<Item = &'a ItemState> {
+    let id = |n: u64| make_id(kinds::MARK_PREFIX, n);
+    id(1)
+        .zip(id(MAX_NUM))
+        .into_iter()
+        .flat_map(|(lo, hi)| v.items.range(lo..=hi).rev())
+        .map(|(_, it)| it)
+        .filter(move |it| {
+            it.kind == MARK
+                && !it.voided
+                && target.is_none_or(|t| it.fields.get("target").and_then(Value::as_str) == Some(t))
+        })
+}
+
+/// The author a note shows: `flynn` when Flynn wrote it (the owner, or
+/// Flynn signed in on the Portal, as the creating write's engine record
+/// says), else the name of the agent that wrote it (`agent:flynn` for an
+/// agent whose name is Flynn's). Worked out from the
+/// ledger, never from a field, so no caller can set or spoof it.
+pub fn note_author(v: &View, it: &ItemState) -> String {
+    if note_by_flynn(v, it) {
+        "flynn".to_owned()
+    } else if it.created.agent.eq_ignore_ascii_case("flynn") {
+        // an agent whose door is named like Flynn is still not Flynn
+        format!("agent:{}", it.created.agent)
+    } else {
+        it.created.agent.clone()
+    }
+}
+
+/// Whether Flynn wrote the note: the write that created it came from the
+/// owner or from Flynn on the Portal ([`flynnos_tron::clu::written_by_owner`]).
+pub fn note_by_flynn(v: &View, it: &ItemState) -> bool {
+    v.journal
+        .get(&it.created.rc)
+        .is_some_and(|j| flynnos_tron::clu::written_by_owner(&j.blob))
+}
+
+/// The live notes about item `id` (an `about` link from the note to it), in
+/// id order (FT-861): what every read of an item shows as its notes.
+pub fn notes_about(v: &View, id: u64) -> Vec<&ItemState> {
+    let mut out: Vec<&ItemState> = v
+        .backlinks(id)
+        .into_iter()
+        .filter(|l| l.live() && l.ty == "about")
+        .filter_map(|l| flynnos_items::model::id_of_ref(&l.from))
+        .filter_map(|n| v.items.get(&n))
+        .filter(|n| n.kind == NOTE && !n.voided)
+        .collect();
+    out.sort_by_key(|n| n.id);
+    out.dedup_by_key(|n| n.id);
+    out
+}
+
+/// A note's one-line name: its title, or else the first line of its body
+/// with text in it, at most `max` characters (an ellipsis marks a cut).
+pub fn note_title(it: &ItemState, max: usize) -> String {
+    let title = it
+        .fields
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    let line = title.unwrap_or_else(|| {
+        it.fields
+            .get("body")
+            .and_then(Value::as_str)
+            .and_then(|b| b.lines().map(str::trim).find(|l| !l.is_empty()))
+            .unwrap_or("")
+    });
+    if line.chars().count() > max {
+        let mut s: String = line.chars().take(max.saturating_sub(1)).collect();
+        s.push('…');
+        s
+    } else {
+        line.to_owned()
+    }
+}
+
+/// Who last changed a status update's text after it was written, and when;
+/// `None` when nobody did (a link to it or a comment is not a correction).
+pub fn corrected(it: &ItemState) -> Option<&Meta> {
+    it.history
+        .iter()
+        .rev()
+        .find(|h| matches!(h.ev, Event::Patched { .. }))
+        .map(|h| &h.meta)
+}
+
 fn bad(path: String, msg: impl Into<String>) -> Problem {
     Problem::new(path, "invalid_argument", msg)
 }
+
+/// A procedure's own checks, on whatever of its fields the map holds (a
+/// create, or an update's merged fields): the name, the manifest, the
+/// selectors, and that `digest` is the digest of `name` and `files`.
+fn validate_procedure(fields: &FieldMap, path: &str) -> Vec<Problem> {
+    let mut out = Vec::new();
+    let name = fields.get("name").and_then(Value::as_str);
+    if let Some(n) = name
+        && let Err(m) = procedure::name_ok(n)
+    {
+        out.push(bad(format!("{path}/name"), m));
+    }
+    let files = fields.get("files").map(procedure::files_of);
+    if let Some(Err(m)) = &files {
+        out.push(bad(format!("{path}/files"), m.clone()));
+    }
+    for (i, s) in fields
+        .get("focus_on")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        if !s.as_str().is_some_and(procedure::selector_ok) {
+            out.push(
+                bad(
+                    format!("{path}/focus_on/{i}"),
+                    "a focus is an item kind or tag:<tag>",
+                )
+                .fix("build, project, tag:power"),
+            );
+        }
+    }
+    let digest = fields.get("digest").and_then(Value::as_str);
+    if let Some(d) = digest
+        && !procedure::digest_ok(d)
+    {
+        out.push(bad(
+            format!("{path}/digest"),
+            "digest is sha256: and 64 hex",
+        ));
+    }
+    if let (Some(_), Some(Ok(_)), Some(d), Some(_)) = (name, &files, digest, fields.get("version"))
+        && out.is_empty()
+        && let Some(want) = procedure::digest_of(fields)
+        && d != want
+    {
+        out.push(
+            Problem::new(
+                format!("{path}/digest"),
+                "illegal_state",
+                format!("digest mismatch: the name, version, focus_on and files give {want}"),
+            )
+            .fix("send the digest of the manifest, or use the propose op, which works it out"),
+        );
+    }
+    out
+}
+
+/// A status update's own checks, on whatever of its fields the map holds: a
+/// title of one line, and neither it nor the body blank.
+fn validate_status_update(fields: &FieldMap, path: &str) -> Vec<Problem> {
+    let mut out = Vec::new();
+    for key in ["title", "body"] {
+        let Some(s) = fields.get(key).and_then(Value::as_str) else {
+            continue;
+        };
+        if s.trim().is_empty() {
+            out.push(bad(
+                format!("{path}/{key}"),
+                format!("{key} must not be blank"),
+            ));
+        } else if key == "title" && s.contains(['\n', '\r']) {
+            out.push(bad(format!("{path}/{key}"), "title is one line").fix("put the rest in body"));
+        }
+    }
+    out
+}
+
+/// A note's own checks, on whatever of its fields the map holds: a title of
+/// one line and a body that is not blank. `author` is no field: it is
+/// computed, and a caller who sends it is refused as for any computed field.
+fn validate_note(fields: &FieldMap, path: &str) -> Vec<Problem> {
+    let mut out = Vec::new();
+    if fields
+        .get("title")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.contains(['\n', '\r']))
+    {
+        out.push(bad(format!("{path}/title"), "title is one line").fix("put the rest in body"));
+    }
+    if fields
+        .get("body")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().is_empty())
+    {
+        out.push(bad(format!("{path}/body"), "body must not be blank"));
+    }
+    out
+}
+
+/// A mark's own checks, on whatever of its fields the map holds ([`mark`]).
+fn validate_mark(fields: &FieldMap, path: &str) -> Vec<Problem> {
+    mark::check(fields)
+        .into_iter()
+        .map(|(key, msg)| bad(format!("{path}/{key}"), msg))
+        .collect()
+}
+
+/// The addresses and the login of a device end up in an `ssh` call: only
+/// characters a host name, an IP address or a login name has.
+fn validate_device(fields: &FieldMap, path: &str) -> Vec<Problem> {
+    let mut out = Vec::new();
+    let ok = |s: &str, more: &str| {
+        s.starts_with(|c: char| c.is_ascii_alphanumeric() || c == ':' || c == '_')
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || more.contains(c))
+    };
+    for (i, a) in fields
+        .get("addresses")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        if !a.as_str().is_some_and(|s| ok(s, ".-:_")) {
+            out.push(bad(
+                format!("{path}/addresses/{i}"),
+                "an address is a host name or an IP address, with no port, login or spaces",
+            ));
+        }
+    }
+    for (i, k) in fields
+        .get("host_keys")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        // two words, so it can never be more than one known-hosts entry
+        let good = k
+            .as_str()
+            .and_then(|s| s.split_once(' '))
+            .is_some_and(|(t, v)| {
+                (t.starts_with("ssh-") || t.starts_with("ecdsa-"))
+                    && ok(t, "-@.")
+                    && !v.is_empty()
+                    && v.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "+/=".contains(c))
+            });
+        if !good {
+            out.push(bad(
+                format!("{path}/host_keys/{i}"),
+                "a host key is its type and the key, as in ssh_host_ed25519_key.pub",
+            ));
+        }
+    }
+    if let Some(l) = fields.get("login").and_then(Value::as_str)
+        && !(ok(l, "._-") && l == l.to_ascii_lowercase())
+    {
+        out.push(bad(
+            format!("{path}/login"),
+            "a login is lower-case letters, digits, dots, hyphens and underscores",
+        ));
+    }
+    // what goes with what (a pin only on a screen, ...) is rule RC-041: an
+    // update's own fields come here alone, without the record's
+    if let Some(p) = fields.get("screen_pin").and_then(Value::as_str)
+        && !is_screen_pin(p)
+    {
+        out.push(bad(
+            format!("{path}/screen_pin"),
+            "a screen pin is the certificate's SHA-256: 64 lower-case hex characters",
+        ));
+    }
+    if let Some(e) = fields.get("ha_entity").and_then(Value::as_str)
+        && !is_media_player(e)
+    {
+        out.push(bad(
+            format!("{path}/ha_entity"),
+            "a screen's Home Assistant entity is media_player. and lower-case letters, digits and underscores",
+        ));
+    }
+    out
+}
+
+/// A TLS certificate's SHA-256 as the TV app logs it: 64 lower-case hex.
+pub fn is_screen_pin(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+/// A Home Assistant media player id, the only kind of entity a screen names.
+pub fn is_media_player(s: &str) -> bool {
+    s.strip_prefix("media_player.").is_some_and(|o| {
+        !o.is_empty()
+            && o.len() <= 100
+            && o.bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+    })
+}
+
+/// When to write a status update, as `@kinds` says it.
+const STATUS_UPDATE_USE: &str = "When Flynn says \"update status\", write one covering what was done since the newest (brief: status_updates)";
+
+/// What `@kinds` says about a note.
+const NOTE_USE: &str = "author is set by the server (flynn or the agent); an agent writing for Flynn sets for: flynn; an agent never changes the title or body of Flynn's note (RL-18)";
 
 /// The one field that names an item of each kind in a compact row.
 fn title_field(kind: &str) -> &'static str {
@@ -93,9 +420,10 @@ fn title_field(kind: &str) -> &'static str {
         RULE | OPEN_LOOP => "text",
         CHECKPOINT => "summary",
         HANDOFF => "objective",
+        MARK => "target",
         INSTRUCTION => "code",
         PERSON => "full_name",
-        SERVICE | DEVICE => "name",
+        SERVICE | DEVICE | PROCEDURE => "name",
         _ => "title",
     }
 }
@@ -121,8 +449,12 @@ impl Schema for RecordSchema {
             LEGACY_DECISION => &["title", "decided_at"],
             RULE => &["code", "strength", "scope", "state", "text"],
             INSTRUCTION => &["file", "code", "state"],
+            PROCEDURE => &["name", "version", "state", "digest"],
             CHECKPOINT => &["summary", "project", "by_kind"],
             HANDOFF => &["objective", "receiver", "state"],
+            STATUS_UPDATE => &["title", "health"],
+            MARK => &["target", "style", "quote"],
+            NOTE => &["title", "for", "pinned", "archived"],
             OPEN_LOOP => &["text", "owes", "state"],
             PERSON => &["relation"],
             SERVICE | DEVICE => &["name"],
@@ -131,6 +463,24 @@ impl Schema for RecordSchema {
         f.iter().map(|s| (*s).to_owned()).collect()
     }
     fn validate(&self, kind: &KindSpec, fields: &FieldMap, path: &str) -> Vec<Problem> {
+        if kind.name == PROCEDURE {
+            return validate_procedure(fields, path);
+        }
+        if kind.name == STATUS_UPDATE {
+            return validate_status_update(fields, path);
+        }
+        if kind.name == MARK {
+            return validate_mark(fields, path);
+        }
+        if kind.name == NOTE {
+            return validate_note(fields, path);
+        }
+        if kind.name == DEVICE {
+            let p = validate_device(fields, path);
+            if !p.is_empty() {
+                return p;
+            }
+        }
         let key = title_field(&kind.name);
         let blank = fields
             .get(key)
@@ -167,11 +517,17 @@ impl Schema for RecordSchema {
                 m.insert("state".into(), json!(RULE_STATES[0]));
                 m.insert("goes_live".into(), json!(GOES_LIVE[0]));
             }
+            PROCEDURE => {
+                m.insert("state".into(), json!(PROCEDURE_STATES[0]));
+            }
             HANDOFF => {
                 m.insert("state".into(), json!(HANDOFF_STATES[0]));
             }
             OPEN_LOOP => {
                 m.insert("state".into(), json!(LOOP_STATES[0]));
+            }
+            DEVICE => {
+                m.insert("state".into(), json!(DEVICE_STATES[0]));
             }
             _ => {}
         }
@@ -180,11 +536,48 @@ impl Schema for RecordSchema {
     fn append_only(&self, kind: &str) -> bool {
         kinds::is_append_only(kind)
     }
+    /// A status update can be corrected later, but writing one touches
+    /// nothing else: `apply` takes the create with no plan.
+    fn stands_alone(&self, kind: &str) -> bool {
+        self.append_only(kind) || kind == STATUS_UPDATE || kind == MARK
+    }
+    /// A quick note: `{"op":"capture","as":"note","body":"..."}` (FT-861).
+    /// The default capture stays the tickets' idea.
+    fn capture_kinds(&self) -> Vec<&str> {
+        vec![NOTE]
+    }
+    /// A note's `author`: `flynn` or the writing agent, from the ledger.
+    fn computed_fields(&self) -> Vec<String> {
+        vec!["author".to_owned()]
+    }
+    fn computes(&self, kind: &str, field: &str) -> bool {
+        kind == NOTE && field == "author"
+    }
+    fn computed(&self, view: &View, it: &ItemState, _now: i64) -> FieldMap {
+        let mut m = FieldMap::new();
+        if it.kind == NOTE {
+            m.insert("author".into(), json!(note_author(view, it)));
+        }
+        m
+    }
+    /// A mark never shows in a change feed (FT-715).
+    fn quiet(&self, kind: &str) -> bool {
+        kind == MARK
+    }
     /// Records are read with their kind named (`find {"kinds":["rule"]}`):
     /// the ticket views list tickets only, and the brief serves records
     /// through its own sections (the next work package).
     fn listed(&self, _kind: &str) -> bool {
         false
+    }
+    /// A rejected or withdrawn decision counts as closed in a read's state;
+    /// a decided one is in force and stays open (FT-904).
+    fn settled(&self, it: &ItemState) -> bool {
+        it.kind == DECISION
+            && matches!(
+                it.fields.get("status").and_then(Value::as_str),
+                Some("rejected" | "withdrawn")
+            )
     }
     /// The records' own rows of `@kinds`; the registry joins them to the
     /// ticket rows.
@@ -197,21 +590,29 @@ impl Schema for RecordSchema {
             .iter()
             .map(|k| {
                 let ty = type_of(&k.name).unwrap_or("");
-                json!({
+                let mut row = json!({
                     "kind": k.name,
                     "prefix": k.prefix,
                     "type": ty,
                     "class": class_of(ty),
                     "append_only": kinds::is_append_only(&k.name),
                     "fields": k.fields.iter().map(|f| if f.required { format!("{}*", f.name) } else { f.name.clone() }).collect::<Vec<_>>(),
-                })
+                });
+                if k.name == STATUS_UPDATE {
+                    row["use"] = json!(STATUS_UPDATE_USE);
+                }
+                if k.name == NOTE {
+                    row["computed"] = json!(["author"]);
+                    row["use"] = json!(NOTE_USE);
+                }
+                row
             })
             .collect();
         Some(json!({ "kinds": rows }))
     }
     fn describe(&self) -> String {
         format!(
-            "Model {}. Records, read with find {{kinds:[..]}}: decision F-N (title*, status, words, words_label, reading, body; keeps its number, shown F-058), legacy_decision D-N (append-only), rule RL-N and instruction IN-N (proposed until the owner confirms), checkpoint and handoff CP-N, open_loop OL-N, person PE-N, service SV-N, device DV-N. Flat fields, closed lists; get @kinds shows each kind's type and fields.",
+            "Model {}. Records, read with find {{kinds:[..]}}: decision F-N (title*, status, words, words_label, reading, body; keeps its number, shown F-058), legacy_decision D-N (append-only), rule RL-N and instruction IN-N (proposed until the owner confirms), procedure PRC-N (a skill: name, version, files as blobs, digest; op propose, live on the owner's confirm; read get @skill/<name>), checkpoint and handoff CP-N, mark MK-N (Flynn's own highlights and notes on GEM pages: target*, style*, quote, before, after, section, note; only Flynn writes one, never shown in changes or the brief; read with find {{kinds:[\"mark\"]}}), note NT-N (title, body*, tags, pinned, archived, for, label, source; author is the server's; an agent never edits Flynn's title or body), status_update SU-N (title*, body*, health, items; when Flynn says \"update status\", write one covering what was done since the newest in status_updates, in one call: apply {{\"ops\":[{{\"op\":\"create\",\"kind\":\"status_update\",\"fields\":{{..}}}}]}}), open_loop OL-N, person PE-N, service SV-N, device DV-N. Flat fields, closed lists; get @kinds shows each kind's type and fields.",
             self.name()
         )
     }
@@ -224,7 +625,7 @@ mod tests {
     #[test]
     fn describe_stays_small() {
         let d = RecordSchema::default().describe();
-        assert!(d.len() < 700, "describe is {} bytes", d.len());
+        assert!(d.len() < 1300, "describe is {} bytes", d.len());
     }
 
     #[test]
@@ -241,5 +642,40 @@ mod tests {
         }
         assert!(s.registry(&View::default(), 0, "@tags").is_none());
         assert!(s.registries().is_empty());
+    }
+
+    #[test]
+    fn a_screen_pin_and_entity_are_checked() {
+        let pin = "0123456789abcdef".repeat(4);
+        let fields = |extra: Value| -> FieldMap {
+            let mut m: FieldMap = json!({"name": "TV"})
+                .as_object()
+                .unwrap()
+                .clone()
+                .into_iter()
+                .collect();
+            m.extend(extra.as_object().unwrap().clone());
+            m
+        };
+        let ok = fields(
+            json!({"reach": "screen", "screen_pin": pin, "ha_entity": "media_player.fire_tv_1"}),
+        );
+        assert!(validate_device(&ok, "/f").is_empty());
+        for bad in [
+            json!({"screen_pin": "0123456789ABCDEF".repeat(4)}),
+            json!({"screen_pin": "abc"}),
+            json!({"screen_pin": format!("{pin}0")}),
+            json!({"ha_entity": "light.kitchen"}),
+            json!({"ha_entity": "media_player."}),
+            json!({"ha_entity": "media_player.TV"}),
+            json!({"ha_entity": "media_player.tv;rm"}),
+        ] {
+            let k = bad.as_object().unwrap().keys().next().unwrap().clone();
+            let mut b = bad.clone();
+            b["reach"] = json!("screen");
+            let p = validate_device(&fields(b), "/f");
+            assert_eq!(p.len(), 1, "{bad}");
+            assert_eq!(p[0].path, format!("/f/{k}"), "{bad}");
+        }
     }
 }

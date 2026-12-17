@@ -230,9 +230,107 @@ fn file_unique(l: &Look<'_>, id: ItemId) -> Option<Witness> {
     (!others.is_empty()).then(|| Witness::with("file", others))
 }
 
+/// CDX-014: a `flynn-saw` claim says Flynn saw it himself (RL-78), so only
+/// Flynn writes one (FT-938). An agent that relays what he saw marks it
+/// `source-says` with the source; claims already marked stay as they are.
+pub const CDX_014: Rule = Rule {
+    id: "CDX-014",
+    rev: 1,
+    says: "Only Flynn marks a claim flynn-saw: it says he saw it himself",
+    fix: "mark it source-says and name the source (\"Flynn, in chat\"); Flynn marks it flynn-saw from PORTAL",
+    gem: "rules/CDX-014",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: Watch {
+        kinds: &[ARTICLE],
+        fields: &["claims"],
+        links: &[],
+        hop: Hop::None,
+    },
+    check: Check::Change(flynn_saw_is_flynns),
+};
+
+/// The texts of the `flynn-saw` claims in a claims list.
+fn saw_texts(v: Option<&Value>) -> Vec<&str> {
+    v.and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|c| c.get("mark").and_then(Value::as_str) == Some("flynn-saw"))
+        .map(|c| c.get("text").and_then(Value::as_str).unwrap_or("").trim())
+        .collect()
+}
+
+fn flynn_saw_is_flynns(c: &Change<'_>) -> Option<Witness> {
+    if c.field != "claims" || c.role == Role::Owner || c.writer_is_flynn {
+        return None;
+    }
+    let before = c
+        .before
+        .items
+        .get(&c.item)
+        .and_then(|b| b.fields.get("claims"));
+    // each flynn-saw claim already there may stay once; any more is new
+    let mut had = saw_texts(before);
+    for t in saw_texts(c.value) {
+        match had.iter().position(|h| *h == t) {
+            Some(i) => {
+                had.swap_remove(i);
+            }
+            None => return Some(Witness::at("claims")),
+        }
+    }
+    None
+}
+
+/// CDX-015: the review receipt (`reviewed`, FT-1031) says Flynn read this
+/// exact version himself, so only Flynn writes or clears it, and only with
+/// the version the article stands at as he writes it (what he read). An
+/// agent's rollback or undo that would move it is refused the same way.
+pub const CDX_015: Rule = Rule {
+    id: "CDX-015",
+    rev: 1,
+    says: "Only Flynn marks an article read, and only for the version it stands at: the receipt says he read that version himself",
+    fix: "leave `reviewed` alone; Flynn presses I've read it in PORTAL (review_article)",
+    gem: "rules/CDX-015",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: Watch {
+        kinds: &[ARTICLE],
+        fields: &["reviewed"],
+        links: &[],
+        hop: Hop::None,
+    },
+    check: Check::Change(receipt_is_flynns),
+};
+
+fn receipt_is_flynns(c: &Change<'_>) -> Option<Witness> {
+    if c.field != "reviewed" {
+        return None;
+    }
+    let before = c.before.items.get(&c.item);
+    let was = before.and_then(|b| b.fields.get("reviewed"));
+    if c.value == was {
+        return None;
+    }
+    if c.role != Role::Owner && !c.writer_is_flynn {
+        return Some(Witness::at("reviewed"));
+    }
+    // Flynn may clear it; a value names the version there now, never one
+    // he has not seen (a create has no version to have read)
+    match c.value {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let now = before.map(|b| u64::from(b.version));
+            (v.as_u64() != now || now.is_none()).then(|| Witness::at("reviewed"))
+        }
+    }
+}
+
 pub fn pack() -> RulePack {
     RulePack {
         plugin: "codex",
-        rules: vec![CDX_001, CDX_002, CDX_010, CDX_011, CDX_012, CDX_013],
+        rules: vec![
+            CDX_001, CDX_002, CDX_010, CDX_011, CDX_012, CDX_013, CDX_014, CDX_015,
+        ],
     }
 }

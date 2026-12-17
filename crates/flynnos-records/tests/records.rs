@@ -1,4 +1,4 @@
-//! Stage 3 WP-A acceptance: the closed list of thirteen record types, flat
+//! Stage 3 WP-A acceptance: the closed list of fifteen record types, flat
 //! payloads, closed lists, decision numbers that survive, and the removed
 //! ticket kind. Every value is synthetic.
 
@@ -40,9 +40,9 @@ fn boot() -> Tron<MemStore> {
 }
 
 /// T1: every registered kind belongs to a type and the list of types is the
-/// thirteen, all of them present.
+/// fifteen, all of them present.
 #[test]
-fn every_kind_is_in_one_of_the_thirteen_types() {
+fn every_kind_is_in_one_of_the_fifteen_types() {
     let p = plugins();
     let schema = p.schema().clone();
     check_registry(&*schema).unwrap();
@@ -52,8 +52,8 @@ fn every_kind_is_in_one_of_the_thirteen_types() {
         .map(|k| type_of(&k.name).expect(&k.name))
         .collect();
     let all: BTreeSet<&str> = RECORD_TYPES.into_iter().collect();
-    assert_eq!(RECORD_TYPES.len(), 13);
-    assert_eq!(all.len(), 13);
+    assert_eq!(RECORD_TYPES.len(), 15);
+    assert_eq!(all.len(), 15);
     assert_eq!(seen, all);
     // the removed ticket kind is gone, and a made-up kind is in no type
     assert!(
@@ -212,7 +212,8 @@ fn decision_ids_parse_and_display_padded() {
 #[test]
 fn decisions_keep_their_numbers_through_the_kernel() {
     let t = boot();
-    let who = Principal::mcp("claude", "s1");
+    // the importer: only it writes a legacy decision (FT-970)
+    let who = Principal::mcp("importer", "s1");
     let run = |ops: Value, key: &str| {
         let p = t
             .plan(&who, &ops, None)
@@ -342,4 +343,209 @@ fn addenda_hold_pos_and_heading_and_refs_take_the_padded_form() {
     }
     let m = json!({"group_of": "D-0006"});
     assert!(!validate_fields(&schema, ld, m.as_object().unwrap(), "/f", false).is_empty());
+}
+
+/// FT-677: a status update is a kind of the checkpoint type with its own
+/// counter. It is written in one call with no plan, and can be corrected and
+/// voided with its history kept.
+#[test]
+fn a_status_update_is_one_call_and_can_be_corrected() {
+    assert_eq!(type_of("status_update"), Some("checkpoint"));
+    let t = boot();
+    let who = Principal::mcp("claude", "s1");
+    let create = |fields: Value| json!([{"op":"create","kind":"status_update","fields":fields}]);
+    let ok = create(
+        json!({"title":"Shed wired","body":"- **Panel** in","health":"on_track",
+        "items":["FT-1"]}),
+    );
+    let Ok(Done::Applied(a)) = t.apply_inline(&who, &ok, "k-status-0001") else {
+        panic!("not applied");
+    };
+    let id = a.committed.created[0].0;
+    assert_eq!(display(id), "SU-1");
+    t.reader().read(|v, _| {
+        let it = &v.items[&id];
+        assert_eq!(it.created.agent, "claude");
+        assert!(flynnos_records::corrected(it).is_none());
+    });
+
+    for (i, bad) in [
+        json!({"title":"t"}),
+        json!({"body":"b"}),
+        json!({"title":" ","body":"b"}),
+        json!({"title":"t","body":" \n "}),
+        json!({"title":"two\nlines","body":"b"}),
+        json!({"title":"t","body":"x".repeat(4001)}),
+        json!({"title":"t","body":"b","health":"fine"}),
+        json!({"title":"t","body":"b","items":["PE-1"]}),
+        json!({"title":"t","body":"b","at":"2026-12-12"}),
+        json!({"title":"t","body":"b","author":"flynn"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = t.apply_inline(&who, &create(bad.clone()), &format!("k-status-bad-{i}"));
+        assert!(r.is_err(), "{bad}");
+    }
+    // a create with a link still goes through a plan, like any other
+    let linked = json!([{"op":"create","kind":"status_update","as":"$s",
+        "fields":{"title":"t","body":"b"}}]);
+    assert!(t.apply_inline(&who, &linked, "k-status-0002").is_err());
+
+    let fix = json!([{"op":"update","id":"SU-1","expected_version":"v:1",
+        "set":{"title":"Shed half wired"}}]);
+    assert!(matches!(
+        t.apply_inline(&who, &fix, "k-status-0003"),
+        Ok(Done::Applied(_))
+    ));
+    t.reader().read(|v, _| {
+        assert_eq!(
+            flynnos_records::corrected(&v.items[&id]).unwrap().agent,
+            "claude"
+        );
+        assert_eq!(flynnos_records::status_updates(v, None).count(), 1);
+        assert_eq!(flynnos_records::status_updates(v, Some(1)).count(), 0);
+    });
+    let p = t
+        .plan(
+            &who,
+            &json!([{"op":"void","id":"SU-1","expected_version":"v:2","reason":"wrong"}]),
+            None,
+        )
+        .unwrap();
+    assert!(matches!(
+        t.apply(&who, p.n, "k-status-0004"),
+        Ok(Done::Applied(_))
+    ));
+    t.reader().read(|v, _| {
+        assert_eq!(v.items[&id].history.len(), 3);
+        assert_eq!(flynnos_records::status_updates(v, None).count(), 0);
+    });
+}
+
+/// FT-715: a mark is its own type with its own counter, written in one call
+/// and only by Flynn on the Portal. The shape of one is checked on a create
+/// and on an update's merged fields.
+#[test]
+fn a_mark_is_written_in_one_call_by_flynn_and_checked() {
+    assert_eq!(type_of("mark"), Some("mark"));
+    assert_eq!(flynnos_records::class_of("mark"), Some(1));
+    let t = boot();
+    let flynn = Principal::web_human("flynn", "portal:s1");
+    let create = |fields: Value| json!([{"op":"create","kind":"mark","fields":fields}]);
+    let page = "gem:item-kind/bug";
+    for (i, ok) in [
+        json!({"target":page,"style":"yellow","quote":"synthetic words","before":"a","after":"b","section":"Fields"}),
+        json!({"target":page,"style":"note","quote":"words","note":"why"}),
+        json!({"target":page,"style":"page_note","note":"about the page"}),
+        json!({"target":page,"style":"star"}),
+        json!({"target":"gem:mcp-tool/apply","style":"underline","quote":"x"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = t.apply_inline(&flynn, &create(ok.clone()), &format!("k-mark-ok-{i}"));
+        assert!(matches!(r, Ok(Done::Applied(_))), "{ok}");
+    }
+    t.reader().read(|v, _| {
+        assert_eq!(flynnos_records::marks(v, None).count(), 5);
+        assert_eq!(flynnos_records::marks(v, Some(page)).count(), 4);
+        let newest = flynnos_records::marks(v, None).next().unwrap();
+        assert_eq!(display(newest.id), "MK-5");
+        assert_eq!(newest.created.agent, "flynn");
+    });
+
+    let long = |n: usize| "x".repeat(n);
+    for (i, bad) in [
+        json!({"style":"star"}),
+        json!({"target":page}),
+        json!({"target":"CDX-1","style":"star"}),
+        json!({"target":"gem:item-kind","style":"star"}),
+        json!({"target":"gem:../bug","style":"star"}),
+        json!({"target":"https://example.test/a","style":"star"}),
+        json!({"target":page,"style":"purple","quote":"w"}),
+        json!({"target":page,"style":"yellow"}),
+        json!({"target":page,"style":"yellow","quote":" "}),
+        json!({"target":page,"style":"note","quote":"w"}),
+        json!({"target":page,"style":"page_note"}),
+        json!({"target":page,"style":"page_note","note":"n","quote":"w"}),
+        json!({"target":page,"style":"star","quote":"w"}),
+        json!({"target":page,"style":"yellow","quote":long(1001)}),
+        json!({"target":page,"style":"yellow","quote":"w","before":long(121)}),
+        json!({"target":page,"style":"yellow","quote":"w","after":long(121)}),
+        json!({"target":page,"style":"yellow","quote":"w","section":long(201)}),
+        json!({"target":page,"style":"page_note","note":long(4001)}),
+        json!({"target":format!("gem:a/{}",long(210)),"style":"star"}),
+        json!({"target":page,"style":"star","color":"red"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = t.apply_inline(&flynn, &create(bad.clone()), &format!("k-mark-bad-{i}"));
+        assert!(r.is_err(), "{bad}");
+    }
+
+    // an update is checked as the whole record that results
+    let fix = |id: &str, set: Value, v: u32| json!([{"op":"update","id":id,"expected_version":format!("v:{v}"),"set":set}]);
+    let refused = |ops: Value, key: &str| t.apply_inline(&flynn, &ops, key).is_err();
+    // MK-1 is yellow with a quote; MK-3 is a page note (no quote); MK-4 a star
+    assert!(refused(
+        fix("MK-1", json!({"style":"star"}), 1),
+        "k-mark-upd-0"
+    ));
+    assert!(refused(
+        fix("MK-1", json!({"style":"purple"}), 1),
+        "k-mark-upd-1"
+    ));
+    assert!(refused(
+        fix("MK-3", json!({"style":"yellow"}), 1),
+        "k-mark-upd-2"
+    ));
+    assert!(refused(
+        fix("MK-4", json!({"quote":"w"}), 1),
+        "k-mark-upd-3"
+    ));
+    // taking the quote off a highlight, planned
+    let unset = json!([{"op":"update","id":"MK-1","expected_version":"v:1","unset":["quote"]}]);
+    assert!(t.plan(&flynn, &unset, None).is_err());
+    // a change that keeps the record whole goes through
+    assert!(matches!(
+        t.apply_inline(
+            &flynn,
+            &fix("MK-1", json!({"style":"green"}), 1),
+            "k-mark-upd-4"
+        ),
+        Ok(Done::Applied(_))
+    ));
+    assert!(refused(
+        fix("MK-1", json!({"style":"page_note","note":"n"}), 2),
+        "k-mark-upd-5"
+    ));
+}
+
+/// FT-551: a decision says "supersedes"; the field is `amends`, and the
+/// error says so.
+#[test]
+fn a_decision_supersedes_points_at_amends() {
+    let schema = RecordSchema::default();
+    let d = schema.kind("decision").unwrap();
+    let m = json!({"supersedes": ["F-004"]});
+    let p = validate_fields(&schema, d, m.as_object().unwrap(), "/f", false);
+    assert_eq!(p.len(), 1, "{p:?}");
+    let fix = p[0].fix.clone().unwrap_or_default();
+    assert!(fix.contains("the field is amends"), "{fix}");
+    assert!(fix.contains("fields of decision"), "{fix}");
+}
+
+/// FT-553: a rule's text is at most 300 characters, and the error says how
+/// long it was; a bool field names the JSON value it wants.
+#[test]
+fn a_long_rule_text_says_how_long() {
+    let schema = RecordSchema::default();
+    let r = schema.kind("rule").unwrap();
+    let m = json!({"text": "x".repeat(350)});
+    let p = validate_fields(&schema, r, m.as_object().unwrap(), "/f", false);
+    assert_eq!(p.len(), 1, "{p:?}");
+    let fix = p[0].fix.clone().unwrap_or_default();
+    assert!(fix.contains("350 characters, 50 over"), "{fix}");
 }

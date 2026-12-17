@@ -110,9 +110,16 @@ fn the_registries_are_read_with_get() {
 }
 
 #[test]
-fn a_box_with_no_hub_and_an_unknown_device_say_missing() {
-    let (sc, _) = get(&core(false), json!(["@devices"]), &Ident::default());
-    assert_eq!(sc["error"]["not_found"][0], "@devices");
+fn a_box_with_no_hub_lists_none_and_an_unknown_device_says_missing() {
+    // FT-606: no hub is an empty list that says why, never not_found
+    let (sc, err) = get(&core(false), json!(["@devices"]), &Ident::default());
+    assert!(!err, "{sc}");
+    let f = &sc["items"][0]["fields"];
+    assert_eq!(f["count"], 0, "{sc}");
+    assert_eq!(f["devices"], json!([]), "{sc}");
+    assert_eq!(f["configured"], false, "{sc}");
+    assert!(f["why"].is_string(), "{sc}");
+    assert!(sc.get("not_found").is_none(), "{sc}");
     let (sc, _) = get(&core(true), json!(["@device/zzz"]), &Ident::default());
     assert_eq!(sc["error"]["not_found"][0], "@device/zzz");
 }
@@ -124,6 +131,11 @@ fn a_remote_caller_needs_devices_read_to_read_the_registry() {
     assert!(err);
     assert_eq!(sc["error"]["code"], "not_permitted");
     assert_eq!(sc["error"]["needs_scope"], "devices:read");
+    let next = sc["error"]["legal_next"].to_string();
+    assert!(next.contains("devices:read"), "{next}");
+    assert!(next.contains("grants approve"), "{next}");
+    assert_eq!(sc["error"]["legal_next"][0]["owner_only"], true);
+    assert!(!next.contains("\"brief\""), "{next}");
     let (sc, err) = get(
         &c,
         json!(["@device/lab"]),

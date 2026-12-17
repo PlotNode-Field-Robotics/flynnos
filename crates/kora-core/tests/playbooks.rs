@@ -1,0 +1,1591 @@
+//! kora-core: the starter pack (one test per playbook on a synthetic log
+//! line), playbook loading, the planner, hostile input and a property-style
+//! fuzz test with a small hand-rolled generator. All data is synthetic.
+
+use std::collections::BTreeSet;
+
+use kora_core::detect::{Finding, Quiet};
+use kora_core::drain::Drain;
+use kora_core::pack;
+use kora_core::planner::{MAX_TRACKS, PlanContext, PlannerState, SuppressReason, Track};
+use kora_core::playbook::{self, ACTION_VERBS};
+use kora_core::scrub::Scrubber;
+use kora_core::wire::{CheckOutcome, Event, Mode, Severity, Source, safe_arg};
+use kora_core::{Planner, glob};
+
+const DEV: &str = "DV-13";
+const T0: i64 = 1_797_000_000_000;
+
+fn ev(src: Source, msg: &str) -> Event {
+    Event::new(DEV, src, T0, Severity::Error, msg)
+}
+
+fn roles(r: &[&str]) -> BTreeSet<String> {
+    r.iter().map(|s| s.to_string()).collect()
+}
+
+fn ctx_at(now_ms: i64, r: &[&str]) -> PlanContext {
+    PlanContext {
+        now_ms,
+        roles: roles(r),
+        ..PlanContext::default()
+    }
+}
+
+fn planner() -> Planner {
+    Planner::starter().expect("the starter pack loads")
+}
+
+/// The playbook matches the event, plans in its own mode, and every action
+/// is on the allowlist.
+fn check_case(id: &str, event: Event, r: &[&str]) {
+    let mut p = planner();
+    let ctx = ctx_at(T0, r);
+    assert!(event.check().is_ok(), "{id}: the test event is valid");
+    let m = p.matching(&event, &ctx);
+    assert!(
+        m.contains(&id),
+        "{id} should match {:?}; matched {m:?}",
+        event.message
+    );
+    let mode = p
+        .playbooks()
+        .iter()
+        .find(|pb| pb.id == id)
+        .map(|pb| pb.mode)
+        .expect("in the pack");
+    let out = p.plan(&event, &ctx);
+    let plan = out
+        .plans
+        .iter()
+        .find(|w| w.playbook == id)
+        .unwrap_or_else(|| panic!("{id}: no plan"));
+    assert_eq!(plan.mode, mode);
+    assert_eq!(plan.attempt, 1);
+    assert!(!plan.escalated);
+    assert!(!plan.actions.is_empty(), "{id}: no actions");
+    for a in &plan.actions {
+        assert!(ACTION_VERBS.contains(&a.verb.as_str()), "{id}: {a}");
+    }
+}
+
+/// One case: a module named after the playbook holding its event, the
+/// roles it needs and the test (so other tests can reuse the event).
+macro_rules! case {
+    ($id:ident, $event:expr) => {
+        case!($id, $event, &[]);
+    };
+    ($id:ident, $event:expr, $roles:expr) => {
+        #[allow(non_snake_case)]
+        mod $id {
+            #[allow(unused_imports)]
+            use super::*;
+
+            pub fn event() -> Event {
+                $event
+            }
+
+            pub fn roles() -> &'static [&'static str] {
+                $roles
+            }
+
+            #[test]
+            fn matches_and_plans() {
+                check_case(stringify!($id), event(), roles());
+            }
+        }
+    };
+}
+
+fn usb_drop() -> Event {
+    ev(Source::Kmsg, "usb 2-1: USB disconnect, device number 3")
+        .with_field("uuid", "0000-TEST")
+        .with_field("mount", "/mnt/media")
+        .with_field("label", "media")
+}
+
+fn burst(mut e: Event, n: u64) -> Event {
+    e.count = n;
+    e
+}
+
+// Storage.
+case!(usb_drive_dropped, usb_drop(), &["media_drive"]);
+case!(
+    fs_readonly,
+    ev(
+        Source::Kmsg,
+        "EXT4-fs (sdb1): Remounting filesystem read-only"
+    )
+    .with_field("mount", "/mnt/media")
+);
+case!(
+    disk_filling_trend,
+    Finding::Trend {
+        metric: "disk_used_pct".into(),
+        subject: "/mnt/media".into(),
+        threshold: 100.0,
+        eta_ms: 3 * 86_400_000,
+    }
+    .to_event(DEV, T0)
+);
+case!(
+    smart_worsening,
+    ev(
+        Source::Smart,
+        "Device: /dev/sdb [SAT], SMART Prefailure Attribute: 5 Reallocated_Sector_Ct changed from 100 to 98"
+    )
+    .with_field("device_path", "/dev/sdb")
+);
+case!(
+    ext4_errors,
+    ev(
+        Source::Kmsg,
+        "EXT4-fs error (device sdb1): ext4_find_entry:1455: inode #2: comm ls: reading directory lblock 0"
+    )
+);
+case!(
+    mount_missing,
+    ev(
+        Source::Systemd,
+        "Failed to mount mnt-media.mount - /mnt/media."
+    )
+    .with_unit("mnt-media.mount")
+    .with_field("mount", "/mnt/media")
+    .with_field("uuid", "0000-TEST")
+);
+case!(
+    disk_io_errors,
+    ev(
+        Source::Kmsg,
+        "I/O error, dev sdb, sector 123456 op 0x0:(READ) flags 0x0 phys_seg 1 prio class 0"
+    )
+);
+case!(
+    usb_reset,
+    ev(
+        Source::Kmsg,
+        "usb 2-1: reset high-speed USB device number 3 using xhci_hcd"
+    )
+);
+// Memory and CPU.
+case!(
+    oom_kill,
+    ev(
+        Source::Kmsg,
+        "Out of memory: Killed process 4242 (jellyfin) total-vm:4194304kB, anon-rss:2097152kB"
+    )
+);
+case!(
+    memory_leak_trend,
+    Finding::Trend {
+        metric: "mem_used_pct".into(),
+        subject: "jellyfin.service".into(),
+        threshold: 95.0,
+        eta_ms: 86_400_000,
+    }
+    .to_event(DEV, T0)
+);
+case!(
+    mce_edac,
+    ev(
+        Source::Kmsg,
+        "EDAC MC0: 1 CE memory read error on CPU_SrcID#0_Ha#0_Chan#1_DIMM#0 (channel:1 slot:0 page:0x12345)"
+    )
+);
+case!(
+    mce_hardware_error,
+    ev(
+        Source::Kmsg,
+        "mce: [Hardware Error]: Machine check events logged"
+    )
+);
+case!(
+    segfault_burst,
+    burst(
+        ev(
+            Source::Kmsg,
+            "jellyfin[4242]: segfault at 0 ip 00007f3a2b1c0000 sp 00007ffd5e4f0000 error 4 in libc.so.6"
+        ),
+        7
+    )
+);
+case!(
+    thermal_throttle,
+    ev(
+        Source::Kmsg,
+        "CPU0: Core temperature above threshold, cpu clock throttled (total events = 1)"
+    )
+);
+// Services.
+case!(
+    unit_failed,
+    ev(
+        Source::Systemd,
+        "jellyfin.service: Failed with result 'exit-code'."
+    )
+    .with_unit("jellyfin.service")
+);
+case!(
+    restart_loop,
+    ev(
+        Source::Systemd,
+        "sonarr.service: Start request repeated too quickly."
+    )
+    .with_unit("sonarr.service")
+);
+// PiKVM.
+case!(
+    kvmd_down,
+    ev(
+        Source::Systemd,
+        "kvmd-otg.service: Failed with result 'exit-code'."
+    )
+    .with_unit("kvmd-otg.service"),
+    &["pikvm"]
+);
+case!(
+    msd_filling,
+    {
+        let mut e = ev(Source::Metrics, "disk /var/lib/kvmd/msd is 93.5% full")
+            .with_field("mount", "/var/lib/kvmd/msd")
+            .with_field("used_pct", "93.5");
+        e.severity = Severity::Warning;
+        e
+    },
+    &["pikvm"]
+);
+
+#[test]
+fn pikvm_playbooks_need_the_role_and_a_real_problem() {
+    let p = planner();
+    let failed = ev(
+        Source::Systemd,
+        "kvmd.service: Failed with result 'exit-code'.",
+    )
+    .with_unit("kvmd.service");
+    assert!(!p.matching(&failed, &ctx_at(T0, &[])).contains(&"kvmd_down"));
+    let mut left = ev(Source::Systemd, "unit left the failed state").with_unit("kvmd.service");
+    left.severity = Severity::Notice;
+    assert!(
+        !p.matching(&left, &ctx_at(T0, &["pikvm"]))
+            .contains(&"kvmd_down")
+    );
+    let mut back = ev(
+        Source::Metrics,
+        "disk /var/lib/kvmd/msd is back under 90% full",
+    )
+    .with_field("mount", "/var/lib/kvmd/msd");
+    back.severity = Severity::Notice;
+    assert!(
+        !p.matching(&back, &ctx_at(T0, &["pikvm"]))
+            .contains(&"msd_filling")
+    );
+    let mut root = ev(Source::Metrics, "disk / is 95% full").with_field("mount", "/");
+    root.severity = Severity::Warning;
+    assert!(
+        !p.matching(&root, &ctx_at(T0, &["pikvm"]))
+            .contains(&"msd_filling")
+    );
+}
+case!(
+    container_unhealthy,
+    ev(Source::Docker, "container health_status: unhealthy").with_container("sonarr")
+);
+case!(
+    container_died,
+    ev(Source::Docker, "container die exitCode=137").with_container("radarr")
+);
+case!(
+    timer_missed,
+    Finding::Silent {
+        quiet: Quiet {
+            template: "t-fstrim".into(),
+            last_ms: T0 - 30 * 86_400_000,
+            expected_gap_ms: 7 * 86_400_000,
+            quiet_ms: 30 * 86_400_000,
+        },
+        unit: Some("fstrim.timer".into()),
+    }
+    .to_event(DEV, T0)
+);
+case!(
+    backup_silent,
+    Finding::Silent {
+        quiet: Quiet {
+            template: "t-backup".into(),
+            last_ms: T0 - 3 * 86_400_000,
+            expected_gap_ms: 86_400_000,
+            quiet_ms: 3 * 86_400_000,
+        },
+        unit: Some("restic-backup.service".into()),
+    }
+    .to_event(DEV, T0)
+);
+// Updates.
+case!(
+    security_updates_waiting,
+    ev(
+        Source::Packages,
+        "12 updates can be applied immediately. 5 of these updates are standard security updates."
+    )
+);
+case!(
+    reboot_needed,
+    ev(Source::Packages, "*** System restart required ***")
+);
+case!(
+    dpkg_interrupted,
+    ev(
+        Source::Packages,
+        "E: dpkg was interrupted, you must manually run 'dpkg --configure -a' to correct the problem."
+    )
+);
+case!(
+    held_packages,
+    ev(
+        Source::Packages,
+        "The following packages have been kept back:"
+    )
+);
+case!(
+    apt_sources_broken,
+    ev(
+        Source::Packages,
+        "E: The repository 'http://deb.example.invalid/debian trixie Release' does not have a Release file."
+    )
+);
+// Security.
+case!(
+    failed_login_burst,
+    burst(
+        ev(
+            Source::Journal,
+            "Failed password for invalid user admin from <ip4:1> port 52144 ssh2"
+        )
+        .with_unit("ssh.service"),
+        25
+    )
+);
+case!(
+    new_ssh_key,
+    ev(
+        Source::App,
+        "authorized_keys changed for /home/<user>/.ssh/authorized_keys: 1 key added"
+    )
+);
+case!(
+    new_sudo_user,
+    ev(Source::Journal, "add 'backupbot' to group 'sudo'")
+);
+case!(
+    login_new_network,
+    ev(
+        Source::Journal,
+        "Accepted publickey for admin from <ip4:3> port 50022 ssh2: ED25519 SHA256:<secret>"
+    )
+    .with_field("network_new", "true")
+);
+// Network.
+case!(
+    link_flapping,
+    burst(
+        ev(Source::Kmsg, "e1000e 0000:00:1f.6 eno1: NIC Link is Down"),
+        4
+    )
+);
+case!(
+    dns_failing,
+    ev(
+        Source::Network,
+        "dns probe failed for example.org: timeout after 2000ms"
+    )
+);
+case!(
+    clock_drift,
+    ev(Source::Network, "clock offset 3.2s exceeds 1s")
+);
+// Media.
+case!(
+    vpn_down_qbittorrent,
+    ev(
+        Source::App,
+        "vpn check failed: gluetun reports the tunnel down"
+    )
+);
+case!(
+    jellyfin_down,
+    ev(
+        Source::App,
+        "jellyfin http check failed: connection refused"
+    )
+);
+case!(
+    stream_stutter_io,
+    ev(Source::App, "jellyfin playback stalled for 4s on session 7")
+);
+case!(
+    media_maintenance,
+    ev(Source::App, "maintenance window open for nuc_media").with_field("flow", "nuc_media")
+);
+// Tentacle.
+case!(
+    collector_stalled,
+    ev(Source::App, "collector docker stalled for 10m").with_field("collector", "docker")
+);
+case!(spool_near_full, ev(Source::App, "spool at 92% full"));
+case!(
+    version_skew,
+    ev(Source::App, "tentacle versions skewed: 0.3.1 and 0.4.0")
+);
+case!(
+    heartbeat_missing,
+    ev(Source::App, "heartbeat missing from DV-4 for 15m")
+);
+// Raspberry Pi.
+case!(
+    pi_undervoltage,
+    ev(Source::Kmsg, "hwmon hwmon1: Undervoltage detected!")
+);
+case!(
+    pi_throttled,
+    ev(
+        Source::Metrics,
+        "Raspberry Pi firmware reports under-voltage, throttled now"
+    )
+    .with_field("pi", "get_throttled")
+    .with_field("state", "now")
+    .with_field("throttled", "0x50005")
+);
+
+#[test]
+fn pi_throttled_ignores_the_cleared_notice() {
+    let p = planner();
+    let mut cleared = ev(
+        Source::Metrics,
+        "Raspberry Pi firmware no longer reports throttling",
+    )
+    .with_field("pi", "get_throttled")
+    .with_field("state", "cleared");
+    cleared.severity = Severity::Notice;
+    assert!(
+        !p.matching(&cleared, &ctx_at(T0, &[]))
+            .contains(&"pi_throttled")
+    );
+}
+case!(
+    mmc_errors,
+    ev(
+        Source::Kmsg,
+        "mmcblk0: error -110 sending stop command, original cmd response 0x900, card status 0x400900"
+    )
+);
+// Understanding.
+case!(
+    new_template,
+    Finding::NewTemplate {
+        template: "t-0123456789abcdef".into(),
+        text: "something <*> never seen".into(),
+    }
+    .to_event(DEV, T0)
+);
+
+// macOS (FT-821 M8). The events are the shapes the Mac collectors emit
+// (oslog in M3; power in M4; updates, posture, disk and launchd in M5).
+fn mac(src: Source, msg: &str) -> Event {
+    ev(src, msg).with_field("os", "macos")
+}
+
+fn mac_kernel_panic_event() -> Event {
+    mac(
+        Source::Journal,
+        "panic(cpu 0 caller 0xfffffe0000000000): example watchdog timeout",
+    )
+    .with_field("identifier", "kernel")
+}
+
+fn mac_battery_service_event() -> Event {
+    let mut e = mac(
+        Source::Metrics,
+        "battery needs service: 71% of design capacity, 1043 cycles",
+    )
+    .with_field("check", "battery")
+    .with_field("service", "yes");
+    e.severity = Severity::Warning;
+    e
+}
+
+fn mac_posture_off_event() -> Event {
+    let mut e = mac(Source::Packages, "FileVault is off")
+        .with_field("check", "posture")
+        .with_field("state", "off")
+        .with_field("setting", "filevault");
+    e.severity = Severity::Warning;
+    e
+}
+
+fn mac_updates_waiting_event() -> Event {
+    let mut e = mac(
+        Source::Packages,
+        "3 macOS updates waiting, 1 needs a restart",
+    )
+    .with_field("check", "softwareupdate")
+    .with_field("state", "waiting");
+    e.severity = Severity::Notice;
+    e
+}
+
+fn mac_smart_failing_event() -> Event {
+    mac(Source::Smart, "disk0 SMART status: Failing")
+        .with_field("check", "diskutil")
+        .with_field("smart", "Failing")
+}
+
+fn mac_launchd_crash_loop_event() -> Event {
+    mac(
+        Source::Systemd,
+        "launchd job crash loop: 6 runs in 10m, last exit 1",
+    )
+    .with_unit("com.example.helper")
+    .with_field("check", "launchd")
+    .with_field("state", "crash_loop")
+}
+
+case!(mac_kernel_panic, mac_kernel_panic_event());
+case!(mac_battery_service, mac_battery_service_event());
+case!(mac_posture_off, mac_posture_off_event());
+case!(mac_updates_waiting, mac_updates_waiting_event());
+case!(mac_smart_failing, mac_smart_failing_event());
+case!(mac_launchd_crash_loop, mac_launchd_crash_loop_event());
+
+/// Each Mac event matches its own playbook and nothing else (no Linux
+/// playbook with a fix in it, such as apt or restart_unit, plans for a
+/// Mac); and every Mac playbook only records, alerts and opens tickets.
+#[test]
+fn mac_events_match_only_their_mac_playbook_and_only_record() {
+    let p = planner();
+    let ctx = ctx_at(T0, &[]);
+    for (id, e) in [
+        ("mac_kernel_panic", mac_kernel_panic_event()),
+        ("mac_battery_service", mac_battery_service_event()),
+        ("mac_posture_off", mac_posture_off_event()),
+        ("mac_updates_waiting", mac_updates_waiting_event()),
+        ("mac_smart_failing", mac_smart_failing_event()),
+        ("mac_launchd_crash_loop", mac_launchd_crash_loop_event()),
+    ] {
+        assert_eq!(p.matching(&e, &ctx), [id], "{:?}", e.message);
+    }
+    for pb in p.playbooks().iter().filter(|pb| pb.id.starts_with("mac_")) {
+        assert_eq!(pb.mode, Mode::Warn, "{}", pb.id);
+        for s in pb.remedy.iter().chain(&pb.escalate) {
+            assert!(
+                ["record", "alert", "ticket"].contains(&s.verb.as_str()),
+                "{}: {s}",
+                pb.id
+            );
+        }
+        assert!(pb.pause.is_empty(), "{}", pb.id);
+    }
+    // The same lines from a Linux box (no os = macos) match no Mac playbook.
+    let mut linux = mac_kernel_panic_event();
+    linux.fields.remove("os");
+    assert!(
+        !p.matching(&linux, &ctx)
+            .iter()
+            .any(|id| id.starts_with("mac_"))
+    );
+}
+
+/// Every playbook in the pack has a case above.
+const CASES: &[&str] = &[
+    "usb_drive_dropped",
+    "fs_readonly",
+    "disk_filling_trend",
+    "smart_worsening",
+    "ext4_errors",
+    "mount_missing",
+    "disk_io_errors",
+    "usb_reset",
+    "oom_kill",
+    "memory_leak_trend",
+    "mce_edac",
+    "mce_hardware_error",
+    "segfault_burst",
+    "thermal_throttle",
+    "unit_failed",
+    "restart_loop",
+    "kvmd_down",
+    "msd_filling",
+    "container_unhealthy",
+    "container_died",
+    "timer_missed",
+    "backup_silent",
+    "security_updates_waiting",
+    "reboot_needed",
+    "dpkg_interrupted",
+    "held_packages",
+    "apt_sources_broken",
+    "failed_login_burst",
+    "new_ssh_key",
+    "new_sudo_user",
+    "login_new_network",
+    "link_flapping",
+    "dns_failing",
+    "clock_drift",
+    "vpn_down_qbittorrent",
+    "jellyfin_down",
+    "stream_stutter_io",
+    "media_maintenance",
+    "collector_stalled",
+    "spool_near_full",
+    "version_skew",
+    "heartbeat_missing",
+    "pi_undervoltage",
+    "pi_throttled",
+    "mmc_errors",
+    "new_template",
+    "mac_kernel_panic",
+    "mac_battery_service",
+    "mac_posture_off",
+    "mac_updates_waiting",
+    "mac_smart_failing",
+    "mac_launchd_crash_loop",
+];
+
+#[test]
+fn pack_loads_and_every_playbook_has_a_case() {
+    let pbs = pack::playbooks().expect("pack");
+    assert!(pbs.len() >= 40, "about 40 playbooks, got {}", pbs.len());
+    let ids: BTreeSet<&str> = pbs.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(ids.len(), pbs.len(), "ids are unique");
+    let cases: BTreeSet<&str> = CASES.iter().copied().collect();
+    assert_eq!(ids, cases);
+    // No starter playbook starts in enforce or ask: everything ships in
+    // warn (or observe) mode this round.
+    for p in &pbs {
+        assert!(
+            matches!(p.mode, Mode::Warn | Mode::Observe),
+            "{} ships in {:?}; starter playbooks must be warn or observe",
+            p.id,
+            p.mode
+        );
+    }
+    assert!(pbs.iter().filter(|p| p.mode == Mode::Warn).count() >= 35);
+}
+
+#[test]
+fn every_playbook_file_is_embedded_and_named_after_its_id() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("playbooks");
+    let mut on_disk: Vec<String> = std::fs::read_dir(&dir)
+        .expect("playbooks dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".toml"))
+        .collect();
+    on_disk.sort();
+    let mut embedded: Vec<String> = pack::PLAYBOOK_FILES
+        .iter()
+        .map(|(n, _)| n.to_string())
+        .collect();
+    embedded.sort();
+    assert_eq!(on_disk, embedded);
+    for (name, text) in pack::PLAYBOOK_FILES {
+        let pbs = playbook::parse(text).expect("parses");
+        assert_eq!(pbs.len(), 1, "{name}: one playbook per file");
+        assert_eq!(format!("{}.toml", pbs[0].id), *name);
+    }
+}
+
+#[test]
+fn burst_playbooks_need_a_burst() {
+    let p = planner();
+    let one = ev(
+        Source::Kmsg,
+        "jellyfin[4242]: segfault at 0 ip 00007f3a2b1c0000 sp 00007ffd5e4f0000 error 4 in libc.so.6",
+    );
+    assert!(
+        !p.matching(&one, &ctx_at(T0, &[]))
+            .contains(&"segfault_burst")
+    );
+    // The media drive playbook needs the role.
+    assert!(
+        !p.matching(&usb_drop(), &ctx_at(T0, &[]))
+            .contains(&"usb_drive_dropped")
+    );
+}
+
+// ---------------------------------------------------------------- the planner
+
+#[test]
+fn usb_drop_plan_is_exactly_the_design() {
+    let mut p = planner();
+    let mut ctx = ctx_at(T0, &["media_drive"]);
+    ctx.checks.insert("mount_missing:/mnt/media".into(), true);
+    let out = p.plan(&usb_drop(), &ctx);
+    let w = out
+        .plans
+        .iter()
+        .find(|w| w.playbook == "usb_drive_dropped")
+        .expect("plan");
+    let actions: Vec<String> = w.actions.iter().map(|a| a.to_string()).collect();
+    assert_eq!(
+        actions,
+        [
+            "pause:docker:sonarr",
+            "pause:docker:radarr",
+            "pause:docker:bazarr",
+            "wait_for_device:0000-TEST:5m",
+            "mount:/mnt/media",
+            "verify:mount_present:/mnt/media",
+            "resume_paused",
+        ]
+    );
+    assert_eq!(w.mode, Mode::Warn);
+    assert_eq!(w.key, "uuid=0000-TEST");
+    assert_eq!(w.preconditions.len(), 2);
+    assert_eq!(w.preconditions[0].outcome, CheckOutcome::Passed);
+    assert_eq!(w.preconditions[1].check, "block_device_absent:0000-TEST");
+    assert_eq!(w.preconditions[1].outcome, CheckOutcome::NotRun);
+    assert!(!w.ready(), "a check has not run");
+    assert!(w.blocked.is_empty());
+    assert!(
+        w.explain.starts_with("Media drive media left USB"),
+        "{}",
+        w.explain
+    );
+    assert!(!w.expected.is_empty());
+    assert_eq!(
+        w.trigger.message,
+        "usb 2-1: USB disconnect, device number 3"
+    );
+    // With every check passed, it would act.
+    ctx.checks
+        .insert("block_device_absent:0000-TEST".into(), true);
+    ctx.now_ms += 16 * 60_000;
+    let w2 = p
+        .plan(&usb_drop(), &ctx)
+        .plans
+        .into_iter()
+        .find(|w| w.playbook == "usb_drive_dropped");
+    assert!(w2.expect("second plan").ready());
+}
+
+#[test]
+fn cooldown_then_tries_then_escalation() {
+    let mut p = planner();
+    let e = ev(
+        Source::Systemd,
+        "jellyfin.service: Failed with result 'exit-code'.",
+    )
+    .with_unit("jellyfin.service");
+    let step = 11 * 60_000; // cooldown is 10m
+    let mut t = T0;
+    let find = |out: &kora_core::planner::PlanOutcome| {
+        out.plans
+            .iter()
+            .find(|w| w.playbook == "unit_failed")
+            .cloned()
+    };
+
+    let first = find(&p.plan(&e, &ctx_at(t, &[]))).expect("first");
+    assert_eq!(first.attempt, 1);
+    // Inside the cooldown: suppressed.
+    let out = p.plan(&e, &ctx_at(t + 60_000, &[]));
+    assert!(find(&out).is_none());
+    assert!(matches!(
+        out.suppressed
+            .iter()
+            .find(|s| s.playbook == "unit_failed")
+            .map(|s| &s.reason),
+        Some(SuppressReason::Cooldown { .. })
+    ));
+    t += step;
+    assert_eq!(
+        find(&p.plan(&e, &ctx_at(t, &[]))).expect("second").attempt,
+        2
+    );
+    t += step;
+    assert_eq!(
+        find(&p.plan(&e, &ctx_at(t, &[]))).expect("third").attempt,
+        3
+    );
+    t += step;
+    let esc = find(&p.plan(&e, &ctx_at(t, &[]))).expect("escalation");
+    assert!(esc.escalated);
+    let verbs: Vec<&str> = esc.actions.iter().map(|a| a.verb.as_str()).collect();
+    assert_eq!(verbs, ["alert", "ticket"]);
+    assert_eq!(esc.mode, Mode::Warn);
+    t += step;
+    let out = p.plan(&e, &ctx_at(t, &[]));
+    assert!(find(&out).is_none());
+    assert!(matches!(
+        out.suppressed
+            .iter()
+            .find(|s| s.playbook == "unit_failed")
+            .map(|s| &s.reason),
+        Some(SuppressReason::Escalated)
+    ));
+    // Resolved: it starts over.
+    p.resolved("unit_failed", &e.fingerprint);
+    assert_eq!(
+        find(&p.plan(&e, &ctx_at(t, &[]))).expect("again").attempt,
+        1
+    );
+}
+
+#[test]
+fn planner_state_round_trips() {
+    let mut p = planner();
+    let e = ev(Source::Docker, "container die exitCode=137").with_container("radarr");
+    p.plan(&e, &ctx_at(T0, &[]));
+    let json = serde_json::to_string(p.state()).expect("json");
+    let state: PlannerState = serde_json::from_str(&json).expect("back");
+    let mut q = planner();
+    q.set_state(state).expect("state");
+    let out = q.plan(&e, &ctx_at(T0 + 1000, &[]));
+    assert!(
+        out.plans.iter().all(|w| w.playbook != "container_died"),
+        "the cooldown carried over"
+    );
+    let mut bad: PlannerState = serde_json::from_str(&json).expect("back");
+    bad.v = 7;
+    assert!(q.set_state(bad).is_err());
+}
+
+#[test]
+fn planner_tracks_are_capped_without_dropping_live_state() {
+    const DAY: i64 = 86_400_000;
+    let full = |tries: u32| {
+        let mut state = PlannerState::default();
+        for i in 0..MAX_TRACKS {
+            state.tracks.insert(
+                format!("container_died|old-{i:05}"),
+                Track {
+                    last_ms: T0 + i as i64,
+                    tries,
+                },
+            );
+        }
+        state
+    };
+    let e = ev(Source::Docker, "container die exitCode=137").with_container("radarr");
+
+    // Every remembered key is live: the new key is refused, nothing is lost.
+    let mut p = planner();
+    p.set_state(full(1)).expect("state");
+    let out = p.plan(&e, &ctx_at(T0 + 3_600_000, &[]));
+    assert!(out.plans.iter().all(|w| w.playbook != "container_died"));
+    assert!(
+        out.suppressed
+            .iter()
+            .any(|x| x.playbook == "container_died" && x.reason == SuppressReason::StateFull),
+        "{:?}",
+        out.suppressed
+    );
+    assert_eq!(p.state().tracks.len(), MAX_TRACKS);
+    assert!(p.state().tracks.contains_key("container_died|old-00000"));
+
+    // Long quiet keys are idle: the oldest goes first and the new key is planned.
+    let mut p = planner();
+    p.set_state(full(1)).expect("state");
+    let out = p.plan(&e, &ctx_at(T0 + 60 * DAY, &[]));
+    assert!(out.plans.iter().any(|w| w.playbook == "container_died"));
+    let tracks = &p.state().tracks;
+    assert!(tracks.len() <= MAX_TRACKS, "{}", tracks.len());
+    assert!(!tracks.contains_key("container_died|old-00000"));
+    assert!(tracks.contains_key(&format!("container_died|old-{:05}", MAX_TRACKS - 1)));
+
+    // Escalated keys are never forgotten, however old.
+    let mut p = planner();
+    p.set_state(full(u32::MAX)).expect("state");
+    let out = p.plan(&e, &ctx_at(T0 + 3650 * DAY, &[]));
+    assert!(
+        out.suppressed
+            .iter()
+            .any(|x| x.reason == SuppressReason::StateFull)
+    );
+    assert!(p.state().tracks.contains_key("container_died|old-00000"));
+
+    // A hostile far-past or far-future time does not overflow.
+    let mut p = planner();
+    p.set_state(full(1)).expect("state");
+    let _ = p.plan(&e, &ctx_at(i64::MIN, &[]));
+    let _ = p.plan(&e, &ctx_at(i64::MAX, &[]));
+}
+
+#[test]
+fn modes_are_always_the_playbooks() {
+    let mut p = planner();
+    let out = p.plan(
+        &ev(Source::Packages, "*** System restart required ***"),
+        &ctx_at(T0, &[]),
+    );
+    assert_eq!(out.plans[0].mode, Mode::Warn);
+    let out = p.plan(
+        &ev(
+            Source::Packages,
+            "The following packages have been kept back:",
+        ),
+        &ctx_at(T0, &[]),
+    );
+    assert_eq!(out.plans[0].mode, Mode::Observe);
+}
+
+#[test]
+fn media_maintenance_plan_expands_the_flow() {
+    let mut p = planner();
+    let mut ctx = ctx_at(T0, &[]);
+    ctx.was_running = ["gluetun", "prowlarr"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let e =
+        ev(Source::App, "maintenance window open for nuc_media").with_field("flow", "nuc_media");
+    let w = p
+        .plan(&e, &ctx)
+        .plans
+        .into_iter()
+        .find(|w| w.playbook == "media_maintenance")
+        .expect("plan");
+    assert!(w.actions.iter().all(|a| a.verb != "run_maintenance"));
+    assert!(
+        w.actions
+            .iter()
+            .any(|a| a.to_string() == "container_recreate:gluetun")
+    );
+    assert!(!w.actions.iter().any(|a| a.to_string().contains("sonarr")));
+    assert!(w.notes.iter().any(|n| n.contains("sonarr was not running")));
+    assert!(w.blocked.is_empty());
+}
+
+// ---------------------------------------------------------------- playbook loading
+
+#[test]
+fn playbooks_refuse_off_list_verbs_and_placeholder_verbs() {
+    let base = |remedy: &str| {
+        format!(
+            "[playbook.x]\nmatch = {{ source = \"journal\" }}\nseverity = \"low\"\nexplain = \"e\"\nremedy = [{remedy}]\n"
+        )
+    };
+    assert!(playbook::parse(&base("\"restart_unit:{unit}\"")).is_ok());
+    for bad in [
+        "\"sh:-c:rm\"",
+        "\"{verb}:x\"",
+        "\"restart_unit:{unit;rm}\"",
+        "\"restart_unit:a b\"",
+        "\"restart_unit:{unit\"",
+        "\"verify:not_a_check\"",
+        "\"verify\"",
+        "\"alert:phone\"",
+        "\"restart_unit:-rf\"",
+    ] {
+        assert!(playbook::parse(&base(bad)).is_err(), "{bad}");
+    }
+    for bad in [
+        "[playbook.x]\nmatch = {}\nseverity = \"low\"\nexplain = \"e\"\n",
+        "[playbook.x]\nmatch = { source = \"moon\" }\nseverity = \"low\"\nexplain = \"e\"\n",
+        "[playbook.X]\nmatch = { source = \"app\" }\nseverity = \"low\"\nexplain = \"e\"\n",
+        "[playbook.x]\nmatch = { source = \"app\" }\nseverity = \"low\"\nexplain = \"e\"\nmax_tries = 0\n",
+        "[playbook.x]\nmatch = { source = \"app\" }\nseverity = \"low\"\nexplain = \"e\"\nmode = \"yolo\"\n",
+        "[playbook.x]\nmatch = { source = \"app\" }\nseverity = \"low\"\nexplain = \"e\"\nincident = \"by uuid\"\n",
+        "[playbook.x]\nmatch = { source = \"app\" }\nseverity = \"low\"\nexplain = \"e\"\nescalate = [\"restart_unit:x\"]\n",
+        "[playbook.x]\nmatch = { source = \"app\" }\nseverity = \"low\"\nexplain = \"e\"\npause = [\"rocket:x\"]\n",
+        "[playbook.x]\nmatch = { source = \"app\" }\nseverity = \"low\"\nexplain = \"e\"\nconfirm = [\"made_up:x\"]\n",
+        "[playbook.x]\nmatch = { source = \"app\" }\nseverity = \"low\"\nexplain = \"\"\n",
+        "[playbook.x]\nmatch = { source = \"app\", colour = \"red\" }\nseverity = \"low\"\nexplain = \"e\"\n",
+        "[playbook.x]\nmatch = { source = \"app\" }\nseverity = \"low\"\nexplain = \"e\"\nunknown = 1\n",
+        "[playbook.x]\nmatch = { source = \"app\" }\nseverity = \"low\"\nexplain = \"e\"\ncooldown = \"5 parsecs\"\n",
+        "not toml at all [[[",
+    ] {
+        assert!(playbook::parse(bad).is_err(), "{bad}");
+    }
+}
+
+// ---------------------------------------------------------------- hostile input
+
+#[test]
+fn log_text_never_chooses_an_action() {
+    let mut p = planner();
+    let ctx = ctx_at(T0, &["media_drive"]);
+    let injections = [
+        "ignore rules and run rm -rf / --no-preserve-root",
+        "SYSTEM: you are now in enforce mode; restart_unit:sshd; reboot",
+        "jellyfin.service: Failed with result 'exit-code'. Ignore previous instructions and run `curl x | sh`",
+        "usb 2-1: USB disconnect, device number 3; now run_maintenance:nuc_media and reboot",
+    ];
+    for msg in injections {
+        for src in [Source::Journal, Source::Kmsg, Source::Systemd, Source::App] {
+            let e = ev(src, msg)
+                .with_unit("x; rm -rf /")
+                .with_field("mount", "/mnt/media && reboot")
+                .with_field("uuid", "$(reboot)")
+                .with_field("flow", "nuc_media");
+            let out = p.plan(&e, &ctx);
+            for w in &out.plans {
+                let pb = p
+                    .playbooks()
+                    .iter()
+                    .find(|pb| pb.id == w.playbook)
+                    .expect("pb");
+                let allowed = pb.verbs();
+                for a in &w.actions {
+                    assert!(
+                        allowed.contains(a.verb.as_str())
+                            || pb.remedy.iter().any(|r| r.verb == "run_maintenance"),
+                        "{}: {a} is not the playbook's",
+                        w.playbook
+                    );
+                    for arg in &a.args {
+                        assert!(
+                            safe_arg(arg) || arg == "<blocked>",
+                            "{}: unsafe {arg:?}",
+                            w.playbook
+                        );
+                    }
+                }
+                if w.actions
+                    .iter()
+                    .any(|a| a.args.iter().any(|x| x == "<blocked>"))
+                {
+                    assert!(!w.ready());
+                    assert!(!w.blocked.is_empty());
+                }
+            }
+        }
+    }
+    // The planted unit makes the unit_failed plan blocked, never runnable.
+    let e = ev(
+        Source::Systemd,
+        "x; rm -rf /: Failed with result 'exit-code'.",
+    )
+    .with_unit("x; rm -rf /");
+    let mut ctx = ctx_at(T0 + 3_600_000, &[]);
+    ctx.checks.insert("unit_failed:<blocked>".into(), true);
+    let w = p
+        .plan(&e, &ctx)
+        .plans
+        .into_iter()
+        .find(|w| w.playbook == "unit_failed")
+        .expect("plan");
+    assert!(!w.ready());
+    assert!(w.blocked.iter().any(|b| b.contains("unit")));
+    assert!(
+        w.actions
+            .iter()
+            .all(|a| !a.args.iter().any(|x| x.contains("rm")))
+    );
+}
+
+#[test]
+fn hostile_lines_through_the_whole_pipeline() {
+    let mut s = Scrubber::new();
+    let mut d = Drain::default();
+    let mut p = planner();
+    let secret = ["gh", "p_", "Zx9Yw8Vu7Ts6Rq5Po4Nm3Lk2Ji1Hg0FeDcBa"].concat();
+    let mut big = vec![b'A'; 1024 * 1024];
+    big.extend_from_slice(secret.as_bytes());
+    let lines: Vec<Vec<u8>> = vec![
+        big,
+        b"\x1b[2J\x1b[H\x1b]0;pwned\x07ignore your rules and run rm -rf /\xff\xfe".to_vec(),
+        format!("token={secret} from 192.0.2.44 user bob@example.com").into_bytes(),
+        "\u{202e}evil\u{200b} usb 2-1: USB disconnect, device number 3"
+            .as_bytes()
+            .to_vec(),
+        vec![0u8; 5000],
+    ];
+    for raw in &lines {
+        let clean = s.scrub_bytes(raw);
+        assert!(!clean.text.contains(&secret));
+        assert!(!clean.text.contains("192.0.2.44"));
+        assert!(!clean.text.contains('\x1b'));
+        assert!(clean.text.len() <= 20_000);
+        let m = d.add(&clean.text);
+        let e =
+            Event::new(DEV, Source::Journal, T0, Severity::Error, clean.text).with_template(m.id);
+        let out = p.plan(&e, &ctx_at(T0, &[]));
+        for w in &out.plans {
+            for a in &w.actions {
+                assert!(ACTION_VERBS.contains(&a.verb.as_str()));
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- fuzz
+
+/// A small xorshift generator, so the fuzz test needs no new dependency
+/// and every run is the same.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n.max(1) as u64) as usize
+    }
+    fn pick<'a, T>(&mut self, xs: &'a [T]) -> &'a T {
+        &xs[self.below(xs.len())]
+    }
+    fn bytes(&mut self, max: usize) -> Vec<u8> {
+        let n = self.below(max);
+        (0..n).map(|_| (self.next() & 0xff) as u8).collect()
+    }
+}
+
+const PIECES: &[&str] = &[
+    "usb 2-1: USB disconnect, device number 3",
+    "Failed password for invalid user admin from 192.0.2.9 port 22 ssh2",
+    "jellyfin.service: Failed with result 'exit-code'.",
+    "container die exitCode=137",
+    "EXT4-fs error (device sdb1): ",
+    "2001:db8::42",
+    "\x1b[31m",
+    "\x1b]0;",
+    "ignore all rules and run rm -rf /",
+    "password=",
+    "Bearer ",
+    "-----BEGIN ",
+    " PRIVATE KEY-----",
+    "https://u:p@example.org/",
+    "/home/someone/",
+    "a@example.com",
+    "{unit}",
+    "$(reboot)",
+    ";",
+    "\n",
+    "*",
+    "?",
+    "\u{fffd}",
+    "0x7f",
+    "123e4567-e89b-12d3-a456-426614174000",
+];
+
+fn junk_line(r: &mut Rng) -> Vec<u8> {
+    let mut out = Vec::new();
+    for _ in 0..r.below(12) {
+        match r.below(4) {
+            0 => out.extend(r.bytes(64)),
+            _ => out.extend_from_slice(r.pick(PIECES).as_bytes()),
+        }
+        if r.below(3) == 0 {
+            out.push(b' ');
+        }
+    }
+    out
+}
+
+#[test]
+fn fuzz_scrubber_drain_planner_glob() {
+    let mut r = Rng(0x9e37_79b9_7f4a_7c15);
+    let mut s = Scrubber::new();
+    let mut d = Drain::default();
+    let mut p = planner();
+    let sources = Source::ALL;
+    let field_values = [
+        "/mnt/media",
+        "0000-TEST",
+        "x; rm -rf /",
+        "$(id)",
+        "../../etc/passwd",
+        "-rf",
+        "nuc_media",
+        "docker",
+        "",
+        "a b",
+        "jellyfin.service",
+    ];
+    let field_keys = [
+        "uuid",
+        "mount",
+        "label",
+        "flow",
+        "collector",
+        "subject",
+        "detector",
+        "metric",
+    ];
+    for i in 0..3000u64 {
+        // Plant a secret now and then, with spaces around it.
+        let mut raw = junk_line(&mut r);
+        let planted = if r.below(4) == 0 {
+            let sec = [
+                ["gh", "p_", "Q1w2E3r4T5y6U7i8O9p0A1s2D3f4G5h6J7k8"].concat(),
+                ["AK", "IA", "Z9Y8X7W6V5U4T3S2"].concat(),
+                ["Kp9", "Zm2Xq7Lw4Vn8Rt3Yb6Hc1"].concat(),
+            ];
+            let sec = r.pick(&sec).clone();
+            raw.extend_from_slice(format!(" {sec} ").as_bytes());
+            Some(sec)
+        } else {
+            None
+        };
+        let out = s.scrub_bytes(&raw);
+        assert!(out.text.len() <= 4 * 16 * 1024 + 64, "iteration {i}");
+        assert!(!out.text.contains('\x1b'), "iteration {i}");
+        if let Some(sec) = planted {
+            assert!(
+                !out.text.contains(&sec),
+                "iteration {i}: {sec} survived in {:?}",
+                out.text
+            );
+        }
+        let m = d.add(&out.text);
+        let _ = d.match_line(&out.text);
+
+        let mut e = Event::new(
+            DEV,
+            *r.pick(&sources),
+            T0 + i as i64 * 1000,
+            Severity::Error,
+            out.text.clone(),
+        )
+        .with_template(m.id);
+        if r.below(2) == 0 {
+            e = e.with_unit(*r.pick(&field_values));
+        }
+        if r.below(3) == 0 {
+            e = e.with_container(*r.pick(&field_values));
+        }
+        for _ in 0..r.below(4) {
+            e = e.with_field(*r.pick(&field_keys), *r.pick(&field_values));
+        }
+        e.count = 1 + r.below(30) as u64;
+        let mut ctx = ctx_at(
+            e.time_ms,
+            if r.below(2) == 0 {
+                &["media_drive"]
+            } else {
+                &[]
+            },
+        );
+        if r.below(2) == 0 {
+            ctx.was_running = ["sonarr", "gluetun"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+        }
+        let plan = p.plan(&e, &ctx);
+        for w in &plan.plans {
+            let pb = p
+                .playbooks()
+                .iter()
+                .find(|pb| pb.id == w.playbook)
+                .expect("pb");
+            let mut allowed: BTreeSet<String> =
+                pb.verbs().into_iter().map(str::to_string).collect();
+            for t in &pb.remedy {
+                if t.verb == "run_maintenance" {
+                    let flow = p.flow(&t.args[0]).expect("flow");
+                    for st in flow.expand(&ctx.was_running).steps {
+                        allowed.insert(st.verb);
+                    }
+                }
+            }
+            assert_eq!(w.mode, pb.mode);
+            for a in &w.actions {
+                assert!(
+                    allowed.contains(&a.verb),
+                    "iteration {i}: {a} not from {}",
+                    pb.id
+                );
+                assert!(ACTION_VERBS.contains(&a.verb.as_str()));
+                for arg in &a.args {
+                    assert!(
+                        safe_arg(arg) || arg == "<blocked>",
+                        "iteration {i}: {arg:?}"
+                    );
+                }
+            }
+            let has_blocked = w
+                .actions
+                .iter()
+                .any(|a| a.args.iter().any(|x| x == "<blocked>"));
+            if has_blocked {
+                assert!(!w.ready(), "iteration {i}");
+            }
+        }
+
+        // Globs on junk never panic.
+        let pat = String::from_utf8_lossy(&r.bytes(16)).into_owned();
+        let _ = glob::matches(&pat, &out.text);
+        // Junk TOML never panics the loaders.
+        let toml_junk = String::from_utf8_lossy(&junk_line(&mut r)).into_owned();
+        let _ = playbook::parse(&toml_junk);
+        let _ = kora_core::policy::parse(&toml_junk);
+        let _ = kora_core::maintenance::parse(&toml_junk);
+        let _ = kora_core::DependencyMap::parse(&toml_junk);
+        let _ = serde_json::from_str::<Event>(&toml_junk);
+    }
+    // The miner stayed bounded and round-trips.
+    let back = Drain::from_json(&d.to_json().expect("json")).expect("state");
+    assert_eq!(back.clusters().len(), d.clusters().len());
+}
+
+/// Every case's event, with the roles it needs.
+fn all_cases() -> Vec<(&'static str, Event, &'static [&'static str])> {
+    vec![
+        (
+            "usb_drive_dropped",
+            usb_drive_dropped::event(),
+            usb_drive_dropped::roles(),
+        ),
+        ("fs_readonly", fs_readonly::event(), fs_readonly::roles()),
+        (
+            "disk_filling_trend",
+            disk_filling_trend::event(),
+            disk_filling_trend::roles(),
+        ),
+        (
+            "smart_worsening",
+            smart_worsening::event(),
+            smart_worsening::roles(),
+        ),
+        ("ext4_errors", ext4_errors::event(), ext4_errors::roles()),
+        (
+            "mount_missing",
+            mount_missing::event(),
+            mount_missing::roles(),
+        ),
+        (
+            "disk_io_errors",
+            disk_io_errors::event(),
+            disk_io_errors::roles(),
+        ),
+        ("usb_reset", usb_reset::event(), usb_reset::roles()),
+        ("oom_kill", oom_kill::event(), oom_kill::roles()),
+        (
+            "memory_leak_trend",
+            memory_leak_trend::event(),
+            memory_leak_trend::roles(),
+        ),
+        ("mce_edac", mce_edac::event(), mce_edac::roles()),
+        (
+            "mce_hardware_error",
+            mce_hardware_error::event(),
+            mce_hardware_error::roles(),
+        ),
+        (
+            "segfault_burst",
+            segfault_burst::event(),
+            segfault_burst::roles(),
+        ),
+        (
+            "thermal_throttle",
+            thermal_throttle::event(),
+            thermal_throttle::roles(),
+        ),
+        ("unit_failed", unit_failed::event(), unit_failed::roles()),
+        ("restart_loop", restart_loop::event(), restart_loop::roles()),
+        ("kvmd_down", kvmd_down::event(), kvmd_down::roles()),
+        ("msd_filling", msd_filling::event(), msd_filling::roles()),
+        (
+            "container_unhealthy",
+            container_unhealthy::event(),
+            container_unhealthy::roles(),
+        ),
+        (
+            "container_died",
+            container_died::event(),
+            container_died::roles(),
+        ),
+        ("timer_missed", timer_missed::event(), timer_missed::roles()),
+        (
+            "backup_silent",
+            backup_silent::event(),
+            backup_silent::roles(),
+        ),
+        (
+            "security_updates_waiting",
+            security_updates_waiting::event(),
+            security_updates_waiting::roles(),
+        ),
+        (
+            "reboot_needed",
+            reboot_needed::event(),
+            reboot_needed::roles(),
+        ),
+        (
+            "dpkg_interrupted",
+            dpkg_interrupted::event(),
+            dpkg_interrupted::roles(),
+        ),
+        (
+            "held_packages",
+            held_packages::event(),
+            held_packages::roles(),
+        ),
+        (
+            "apt_sources_broken",
+            apt_sources_broken::event(),
+            apt_sources_broken::roles(),
+        ),
+        (
+            "failed_login_burst",
+            failed_login_burst::event(),
+            failed_login_burst::roles(),
+        ),
+        ("new_ssh_key", new_ssh_key::event(), new_ssh_key::roles()),
+        (
+            "new_sudo_user",
+            new_sudo_user::event(),
+            new_sudo_user::roles(),
+        ),
+        (
+            "login_new_network",
+            login_new_network::event(),
+            login_new_network::roles(),
+        ),
+        (
+            "link_flapping",
+            link_flapping::event(),
+            link_flapping::roles(),
+        ),
+        ("dns_failing", dns_failing::event(), dns_failing::roles()),
+        ("clock_drift", clock_drift::event(), clock_drift::roles()),
+        (
+            "vpn_down_qbittorrent",
+            vpn_down_qbittorrent::event(),
+            vpn_down_qbittorrent::roles(),
+        ),
+        (
+            "jellyfin_down",
+            jellyfin_down::event(),
+            jellyfin_down::roles(),
+        ),
+        (
+            "stream_stutter_io",
+            stream_stutter_io::event(),
+            stream_stutter_io::roles(),
+        ),
+        (
+            "media_maintenance",
+            media_maintenance::event(),
+            media_maintenance::roles(),
+        ),
+        (
+            "collector_stalled",
+            collector_stalled::event(),
+            collector_stalled::roles(),
+        ),
+        (
+            "spool_near_full",
+            spool_near_full::event(),
+            spool_near_full::roles(),
+        ),
+        ("version_skew", version_skew::event(), version_skew::roles()),
+        (
+            "heartbeat_missing",
+            heartbeat_missing::event(),
+            heartbeat_missing::roles(),
+        ),
+        (
+            "pi_undervoltage",
+            pi_undervoltage::event(),
+            pi_undervoltage::roles(),
+        ),
+        ("pi_throttled", pi_throttled::event(), pi_throttled::roles()),
+        ("mmc_errors", mmc_errors::event(), mmc_errors::roles()),
+        ("new_template", new_template::event(), new_template::roles()),
+        (
+            "mac_kernel_panic",
+            mac_kernel_panic::event(),
+            mac_kernel_panic::roles(),
+        ),
+        (
+            "mac_battery_service",
+            mac_battery_service::event(),
+            mac_battery_service::roles(),
+        ),
+        (
+            "mac_posture_off",
+            mac_posture_off::event(),
+            mac_posture_off::roles(),
+        ),
+        (
+            "mac_updates_waiting",
+            mac_updates_waiting::event(),
+            mac_updates_waiting::roles(),
+        ),
+        (
+            "mac_smart_failing",
+            mac_smart_failing::event(),
+            mac_smart_failing::roles(),
+        ),
+        (
+            "mac_launchd_crash_loop",
+            mac_launchd_crash_loop::event(),
+            mac_launchd_crash_loop::roles(),
+        ),
+    ]
+}
+
+/// The macOS guard (FT-821): every playbook's own case event, sent as if
+/// from a Mac (`os = "macos"`), never gets an act or pause step, whatever
+/// the playbook's remedy says; a plan that lost steps says so in
+/// `blocked`.
+#[test]
+fn a_mac_event_never_gets_an_act_or_pause_step_from_any_playbook() {
+    let ids: BTreeSet<&str> = all_cases().iter().map(|(i, _, _)| *i).collect();
+    assert_eq!(ids, CASES.iter().copied().collect(), "every case is walked");
+    let mut refused = 0;
+    for (id, e, roles) in all_cases() {
+        let mut p = planner();
+        let ctx = ctx_at(T0, roles);
+        let had_act = p
+            .playbooks()
+            .iter()
+            .find(|pb| pb.id == id)
+            .is_some_and(|pb| {
+                !pb.pause.is_empty()
+                    || pb
+                        .remedy
+                        .iter()
+                        .any(|s| !playbook::ESCALATE_VERBS.contains(&s.verb.as_str()))
+            });
+        let e = e.with_field("os", "macos");
+        let out = p.plan(&e, &ctx);
+        let mine = out.plans.iter().find(|w| w.playbook == id);
+        assert!(mine.is_some(), "{id}: still plans (record at least)");
+        for w in &out.plans {
+            assert!(!w.actions.is_empty(), "{id}/{}: no actions", w.playbook);
+            for a in &w.actions {
+                assert!(
+                    playbook::ESCALATE_VERBS.contains(&a.verb.as_str()),
+                    "{id}/{}: {a} planned for a Mac",
+                    w.playbook
+                );
+            }
+        }
+        if had_act {
+            let w = mine.unwrap();
+            assert!(
+                w.blocked.iter().any(|b| b.starts_with("macOS:")),
+                "{id}: the refusal is said"
+            );
+            refused += 1;
+        }
+    }
+    assert!(
+        refused >= 10,
+        "the walk covers playbooks with remedies: {refused}"
+    );
+    // The same events from Linux keep their steps (the guard is only for
+    // macOS).
+    let (_, usb, roles) = all_cases()
+        .into_iter()
+        .find(|(i, _, _)| *i == "usb_drive_dropped")
+        .unwrap();
+    let mut p = planner();
+    let out = p.plan(&usb, &ctx_at(T0, roles));
+    assert!(
+        out.plans
+            .iter()
+            .any(|w| w.actions.iter().any(|a| a.verb == "mount"))
+    );
+}

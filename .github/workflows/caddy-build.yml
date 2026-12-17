@@ -1,0 +1,118 @@
+# Builds the one Caddy ARCADE runs: Caddy with the single DNS module the
+# Portal's certificate needs, so a Caddy upgrade never comes from a laptop
+# build. Manual (and when this file or deploy/caddy/ changes, build only);
+# the attested file is a workflow artifact.
+#
+# Pinned: Go 1.26.12, xcaddy v0.4.7, Caddy v2.11.9, caddy-dns/cloudflare
+# v0.2.4. A bump is a change to the values below and nothing else. Static,
+# linux/arm64.
+#
+# The attestation is made only by a manual run on refs/heads/main, in its own
+# job (the only one with id-token and attestations write), so a branch cannot
+# produce a file that verifies. Verify a download with:
+#   gh attestation verify caddy-linux-arm64 --repo PlotNode-Field-Robotics/flynnos \
+#     --signer-workflow PlotNode-Field-Robotics/flynnos/.github/workflows/caddy-build.yml \
+#     --source-ref refs/heads/main
+# Install by hand on ARCADE (see deploy/caddy/README.md); the updater does not
+# touch Caddy.
+name: caddy-build
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/caddy-build.yml"
+      - "deploy/caddy/**"
+
+permissions:
+  contents: read
+
+env:
+  XCADDY_VERSION: v0.4.7
+  CADDY_VERSION: v2.11.9
+  DNS_MODULE: github.com/caddy-dns/cloudflare@v0.2.4
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.26.12"
+          cache: false
+
+      - name: Install xcaddy (pinned)
+        run: go install "github.com/caddyserver/xcaddy/cmd/xcaddy@${XCADDY_VERSION}"
+
+      - name: Build Caddy with the DNS module
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: arm64
+        run: |
+          mkdir -p out
+          "$(go env GOPATH)/bin/xcaddy" build "$CADDY_VERSION" \
+            --with "$DNS_MODULE" \
+            --output out/caddy-linux-arm64
+          file out/caddy-linux-arm64
+          (cd out && sha256sum caddy-linux-arm64 | tee SHA256SUMS)
+
+      - name: The template is valid for the built Caddy (adapt only; no certificates)
+        run: |
+          # an arm64 binary cannot run on this x86 runner, so the check uses a
+          # host build of the same versions
+          CGO_ENABLED=0 "$(go env GOPATH)/bin/xcaddy" build "$CADDY_VERSION" \
+            --with "$DNS_MODULE" --output "$RUNNER_TEMP/caddy-host"
+          PORTAL_HOST=portal.example.invalid FILES_HOST=files.example.invalid \
+          VAULT_HOST=vault.example.invalid VAULT_UPSTREAM=127.0.0.1:1 \
+          PORTAL_UPSTREAM=127.0.0.1:2 CF_API_TOKEN=not-a-token \
+            "$RUNNER_TEMP/caddy-host" adapt --config deploy/caddy/Caddyfile.template --adapter caddyfile > /dev/null
+          "$RUNNER_TEMP/caddy-host" list-modules | grep -x 'dns.providers.cloudflare'
+
+      - name: Run the built Caddy against the template (routes, caching, headers)
+        # the real Caddy, not only the test server: a missing file is a 404, a
+        # client-side route is the app, hashed files are immutable, and error
+        # pages carry the security headers
+        run: bash deploy/caddy/test-routes.sh "$RUNNER_TEMP/caddy-host" deploy/caddy/Caddyfile.template
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: caddy-linux-arm64
+          path: out/*
+          if-no-files-found: error
+          retention-days: 30
+
+  # Only a manual run on main is attested. This job runs no build steps of its
+  # own: it signs the file the build job made.
+  attest:
+    needs: build
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write # sign the attestation
+      attestations: write # store the attestation
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: caddy-linux-arm64
+          path: out
+
+      - name: Check the checksum
+        working-directory: out
+        run: sha256sum -c SHA256SUMS
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            out/caddy-linux-arm64
+            out/SHA256SUMS

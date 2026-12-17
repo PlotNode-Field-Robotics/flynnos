@@ -11,7 +11,7 @@ use std::collections::{BTreeSet, HashMap};
 pub const ALWAYS_WARN: u64 = 5_000;
 pub const ALWAYS_FAIL: u64 = 10_000;
 /// One tool, rendered as Claude sees it.
-pub const TOOL_MAX: u64 = 600;
+pub const TOOL_MAX: u64 = 650;
 /// One tool, when the count is the offline estimate. The estimate is
 /// calibrated to be at least the exact count (see [`CHARS_PER_TOKEN_X100`]),
 /// so an estimate at or under TOOL_MAX cannot fail the exact cap of the refresh

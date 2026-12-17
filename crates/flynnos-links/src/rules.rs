@@ -11,18 +11,37 @@ pub enum End {
     Prefix(String),
     /// the same prefix as the other end (`parent`, `supersedes`)
     SameAsFrom,
+    /// any item, when the link starts at an item of this prefix (a note is
+    /// `about` anything, FT-860)
+    AnyFrom(String),
     Url,
     Gh,
     Blob,
 }
 
 impl End {
+    /// The end in words, for an error that says what fits.
+    pub fn words(&self) -> String {
+        match self {
+            End::Any => "any item".to_owned(),
+            End::Prefix(p) => format!("a {p} item"),
+            End::SameAsFrom => "an item of the same kind as the other end".to_owned(),
+            End::AnyFrom(p) => format!("any item, from a {p} item"),
+            End::Url => "url:https://... (an outside page)".to_owned(),
+            End::Gh => "gh:owner/repo#N (a GitHub issue or PR)".to_owned(),
+            End::Blob => "blob:sha256:<hex> (an uploaded file)".to_owned(),
+        }
+    }
+
     fn accepts(&self, r: &Ref, from: Option<&Ref>) -> bool {
         match (self, r) {
             (End::Any, Ref::Item { .. }) => true,
             (End::Prefix(p), Ref::Item { prefix, .. }) => p == prefix,
             (End::SameAsFrom, Ref::Item { prefix, .. }) => {
                 matches!(from, Some(Ref::Item { prefix: fp, .. }) if fp == prefix)
+            }
+            (End::AnyFrom(p), Ref::Item { .. }) => {
+                matches!(from, Some(Ref::Item { prefix: fp, .. }) if fp == p)
             }
             (End::Url, Ref::Url(_)) | (End::Gh, Ref::Gh { .. }) | (End::Blob, Ref::Blob(_)) => true,
             _ => false,
@@ -67,6 +86,12 @@ pub struct LinkRule {
     /// `about` link). Shown in the rules list; this crate does not check it.
     pub requires: Option<String>,
     pub description: String,
+    /// Where a plugin rule pack lets this type start and end, when that is
+    /// narrower than `from`/`to` (projects: `needs` joins stages, `tracks`
+    /// starts at a step). Empty means the same as `from`/`to`. Only the
+    /// "types that fit" hint reads it (FT-971); the pack's rule enforces it.
+    pub hint_from: Vec<End>,
+    pub hint_to: Vec<End>,
 }
 
 impl LinkRule {
@@ -97,11 +122,26 @@ impl LinkRule {
         }
     }
 
+    /// A type a plugin declared by name only. Its outward words are the name;
+    /// the projects plugin's two read as English from the far end too.
     fn legacy(name: &str, acyclic: bool, description: &str) -> LinkRule {
+        let inward = match name {
+            "needs" => "needed by".to_owned(),
+            "tracks" => "tracked by".to_owned(),
+            _ => format!("{name} (inward)"),
+        };
+        // the projects pack's rules: PJ-002 (stage to stage), PJ-003 (a step
+        // tracks a ticket, epic, article or asset)
+        let pre = |p: &str| End::Prefix(p.to_owned());
+        let (hint_from, hint_to) = match name {
+            "needs" => (vec![pre("ST")], vec![pre("ST")]),
+            "tracks" => (vec![pre("SP")], vec![pre("FT"), pre("CDX"), pre("AS")]),
+            _ => (Vec::new(), Vec::new()),
+        };
         LinkRule {
             name: name.to_owned(),
             outward: name.to_owned(),
-            inward: format!("{name} (inward)"),
+            inward,
             from: vec![End::Any],
             to: vec![End::Any],
             symmetric: false,
@@ -113,7 +153,21 @@ impl LinkRule {
             set_by: SetBy::Link,
             requires: None,
             description: description.to_owned(),
+            hint_from,
+            hint_to,
         }
+    }
+
+    /// Would a link of this type from `from` to `to` pass, as far as the
+    /// table and the pack's narrower ends say (FT-971)?
+    pub fn fits(&self, from: &Ref, to: &Ref) -> bool {
+        let ends = |hint: &[End], all: &[End], r: &Ref, f: Option<&Ref>| {
+            let list = if hint.is_empty() { all } else { hint };
+            list.iter().any(|e| e.accepts(r, f))
+        };
+        self.set_by == SetBy::Link
+            && ends(&self.hint_from, &self.from, from, None)
+            && ends(&self.hint_to, &self.to, to, Some(from))
     }
 }
 
@@ -150,6 +204,8 @@ fn rule(
         set_by: SetBy::Link,
         requires: None,
         description: description.to_owned(),
+        hint_from: Vec::new(),
+        hint_to: Vec::new(),
     }
 }
 
@@ -158,7 +214,7 @@ impl LinkTable {
         LinkTable::default()
     }
 
-    /// The twelve link types of the tickets spec (section 3).
+    /// The thirteen link types of the tickets spec (section 3).
     pub fn standard() -> Self {
         let mut parent = rule(
             "parent",
@@ -201,6 +257,16 @@ impl LinkTable {
             "closing with resolution=duplicate requires one",
         );
 
+        // a plain relation: closing the fix does not close what it fixes
+        let fixes = rule(
+            "fixes",
+            "fixes",
+            "fixed by",
+            vec![p("FT")],
+            vec![p("FT")],
+            "the work that repairs another ticket; closes nothing by itself",
+        );
+
         let supersedes = rule(
             "supersedes",
             "supersedes",
@@ -210,7 +276,7 @@ impl LinkTable {
             "replaces another item of the same family",
         );
 
-        let sparked = rule(
+        let mut sparked = rule(
             "sparked",
             "sparked",
             "sparked by",
@@ -218,6 +284,8 @@ impl LinkTable {
             vec![p("FT")],
             "where an idea or ticket came from",
         );
+        // the line of a note a ticket was made from, as a quote (FT-866)
+        sparked.anchor = true;
 
         let mut references = rule(
             "references",
@@ -233,9 +301,9 @@ impl LinkTable {
             "about",
             "is about",
             "subject of",
-            vec![p("FT"), p("RS")],
-            vec![p("AS"), p("PL")],
-            "what a ticket or series is about",
+            vec![p("FT"), p("RS"), p("NT")],
+            vec![p("AS"), p("PL"), End::AnyFrom("NT".into())],
+            "what a ticket or series is about; a note may be about any item",
         );
         about.requires =
             Some("a maintenance ticket needs at least one about link to an asset".into());
@@ -285,6 +353,7 @@ impl LinkTable {
                 blocks,
                 relates,
                 duplicates,
+                fixes,
                 supersedes,
                 sparked,
                 references,
@@ -347,9 +416,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_standard_table_has_the_twelve_types_with_both_wordings() {
+    fn the_standard_table_has_the_thirteen_types_with_both_wordings() {
         let t = LinkTable::standard();
-        assert_eq!(t.rules().len(), 12);
+        assert_eq!(t.rules().len(), 13);
         let b = t.get("blocks").unwrap();
         assert_eq!((b.phrase(false), b.phrase(true)), ("blocks", "blocked by"));
         assert!(b.acyclic);
@@ -358,6 +427,47 @@ mod tests {
         assert_eq!(r.phrase(true), "relates to");
         assert_eq!(t.get("in_project").unwrap().max_out, Some(1));
         assert_eq!(t.get("parent").unwrap().set_by, SetBy::MoveOnly);
+    }
+
+    /// `fixes` is a plain relation between two tickets, like `duplicates`.
+    #[test]
+    fn fixes_joins_two_tickets_and_limits_nothing() {
+        let t = LinkTable::standard();
+        let f = t.get("fixes").unwrap();
+        assert_eq!((f.phrase(false), f.phrase(true)), ("fixes", "fixed by"));
+        let (a, b) = (Ref::item("FT", 1), Ref::item("FT", 2));
+        assert!(f.accepts_from(&a) && f.accepts_to(&b, &a));
+        assert!(!f.accepts_from(&Ref::item("CDX", 1)));
+        assert!(!f.accepts_to(&Ref::item("CDX", 1), &a));
+        assert!(!f.acyclic && !f.symmetric);
+        assert_eq!((f.max_out, f.max_in), (None, None));
+        assert_eq!((f.set_by, f.requires.is_none()), (SetBy::Link, true));
+    }
+
+    /// FT-860: a note is about any item; a ticket is still about an asset
+    /// or a place only.
+    #[test]
+    fn a_note_is_about_any_item_and_a_ticket_still_is_not() {
+        let t = LinkTable::standard();
+        let a = t.get("about").unwrap();
+        let (nt, ft) = (Ref::item("NT", 1), Ref::item("FT", 2));
+        assert!(a.accepts_from(&nt));
+        for to in ["FT", "CDX", "AS", "NT", "DV"] {
+            assert!(a.accepts_to(&Ref::item(to, 3), &nt), "{to}");
+        }
+        assert!(a.accepts_to(&Ref::item("AS", 3), &ft));
+        assert!(!a.accepts_to(&Ref::item("FT", 3), &ft));
+        assert!(!a.accepts_to(&Ref::item("CDX", 3), &ft));
+        assert!(!a.accepts_from(&Ref::item("CDX", 3)));
+    }
+
+    #[test]
+    fn a_projects_link_reads_as_words_from_the_far_end() {
+        let mut t = LinkTable::standard();
+        t.declare("tracks", false, "x");
+        t.declare("needs", true, "x");
+        assert_eq!(t.get("tracks").unwrap().phrase(true), "tracked by");
+        assert_eq!(t.get("needs").unwrap().phrase(true), "needed by");
     }
 
     #[test]

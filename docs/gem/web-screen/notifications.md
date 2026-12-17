@@ -1,0 +1,35 @@
+---
+id: notifications
+kind: web-screen
+summary: Everything waiting on you in one list: power changes to approve, tickets that need your answer, and machines that need a look
+spec_hash: aaae53518a0df3f8
+---
+
+# notifications
+
+Address: `/notifications`
+
+Notifications is the one place that lists what waits on you. The bell at the bottom of the side menu opens it, with a count beside the word. Open it when the count is above zero.
+
+## What you can do
+
+- **Open the list.** On a phone the bell goes to this page, and Back in the top bar returns to where you were. On a wide screen it opens the same list in a box in the middle of the screen. Escape, the close button or a click outside closes the box.
+- **Read the rows.** The list has one row per waiting thing, in this order. First power changes that wait for your Face ID. Then tickets waiting on you, each as its id and title, with "N more waiting on you" opening Work if there are more than listed. Then "ARCADE needs a look" with the reason. Then each device that is down.
+- **Open a row.** A power change opens the approval page. A ticket opens its page. ARCADE and device rows open Home.
+- **Read the count.** The bubble counts every waiting thing, including tickets the list does not show.
+
+With nothing waiting it says "Nothing waiting." Only real readings make rows.
+
+## Example
+
+The bubble says 3. You press the bell and see "Set Inverter A charge current to 30 A" waiting for your Face ID, "FT-21 Pump hums at night" waiting on you, and "Heat pump: down". You open the ticket first and answer it.
+
+## When something goes wrong
+
+**Offline or the server is down:** the list shows the last readings it has, and a part it never read adds no row. With nothing read it says "Nothing waiting." That is not proof that nothing waits, so check again when you are back online.
+
+## See also
+
+- [Approve](../web-screen/approve.md): say yes or no to a power change
+- [Work](../web-screen/work.md): everything waiting on you, with the rest of the work
+- [Home](../web-screen/home.md): ARCADE and device health

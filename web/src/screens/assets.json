@@ -1,0 +1,15 @@
+{
+  "id": "assets",
+  "path": "/assets",
+  "order": 40,
+  "label": "Assets",
+  "hint": "Your records",
+  "component": "Assets",
+  "show": "allowed",
+  "menu": {
+    "key": "assets",
+    "icon": "assets",
+    "group": "more",
+    "order": 30
+  }
+}

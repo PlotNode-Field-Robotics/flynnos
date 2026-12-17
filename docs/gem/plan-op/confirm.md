@@ -1,26 +1,46 @@
 ---
 id: confirm
 kind: plan-op
-summary: plan/apply op `confirm` (assets plugin)
-spec_hash: 288f9a053e6eccce
+summary: Make an asset, rule, instruction or procedure count (assets and records)
+spec_hash: 70c1245aa3c4ce70
 ---
 
 # confirm
 
-Two plugins use this op name.
+Confirms a thing that was only suggested. Two plugins register this name, so what it does depends on the record: an asset, or a rule, instruction or procedure.
 
-**Assets.** Marks an asset as confirmed: it is real and its details are right. It then shows in plain reads and leaves the brief's `review`.
+## What it needs
 
-`{"op":"confirm","id":"AS-12"}`
+- `id`: the record, like `AS-12`, `RL-12` or `PRC-3`.
+- `expected_version`: optional; the current version is used when left out.
+- `note`: optional, 1 to 500 characters. Only for a rule, instruction or procedure.
+- `digest`: only for a procedure, and then required: the digest you read, from `sudo flynnosd owner show PRC-3`.
 
-Anyone but the owner may confirm only an asset whose own assessment is 0.9 or more (CLU `AS-002`, F-012 #4); below that it waits for the owner. The owner confirms many at once with a core update: `{"op":"update","where":{"kinds":["asset"],"filter":{"confirm":"unconfirmed"}},"all":true,"set":{"confirm":"confirmed"}}`.
+## What comes back
 
-The assessment must have been written by the owner, an agent or a person; a connector can never assess or confirm (CLU `AS-007`).
+An `update`:
 
-**Records (rules and instructions).** Only the owner confirms a proposed rule or instruction. It becomes `live` (or `confirmed` when it goes live at the switch), gets `confirmed_hash` (`c-` and 8 hex of its content) and the label `owner_confirmed`, and may quote the owner's yes in `note`.
+- **Asset:** `confirm` becomes `confirmed`, so it shows in plain reads. Owner or agent. An agent may confirm only an asset whose assessment is 0.9 or more, written by the owner, an agent or a person (`AS-002`); a connector never can (`AS-007`).
+- **Rule or instruction:** owner only. A proposed record becomes `live` (`confirmed` when it goes live at the switch), gets `confirmed_hash` of its content and the label `owner_confirmed` (`owner` if it had that label). `note` is kept as `confirm_note`.
+- **Procedure:** owner only. A proposed version becomes `live` with `confirmed_hash` set to its digest and `confirmed_by` set to who confirmed. The digest covers name, version, focus and files. A live version never changes (`RC-032`): a change is a new version.
 
-`{"op":"confirm","id":"RL-12","note":"chat: \"yes\""}`
+## When it fails
 
-An agent gets `not_permitted`, and so does a plain `update` that sets `state` or `confirmed_hash` (CLU `RC-001`, `RC-003`). Editing a confirmed record puts it back to proposed (`RC-002`); a safety rule changes only by the owner (`RC-007`).
+- `not_permitted`: an agent confirming a rule, instruction or procedure, or an asset below 0.9 (`AS-002`).
+- `illegal_state`: a rule, instruction or procedure that is not `proposed`; an asset that is confirmed already; or a procedure whose files do not match its digest.
+- `invalid_argument`: `digest` sent for a rule or instruction, or a bad `note`, or an unknown property. For a procedure with no `digest`, the reply says to read it first.
+- `conflict`: the `digest` named is not the procedure's digest. Read the record again.
+- `not_found`: `id` is not a live asset, rule, instruction or procedure. An id made in the same plan (`$handle`) is refused for records.
 
-Why: Claude suggests assets and rules but never makes one count quietly (F-008, F-061.1).
+## Example
+
+```json
+{"op":"confirm","id":"PRC-3","digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}
+```
+
+## See also
+
+- [assess](../plan-op/assess.md): give an asset a confidence first
+- [propose](../plan-op/propose.md): suggest a procedure
+- [retire](../plan-op/retire.md): take a confirmed record out of use
+- [switch_live](../plan-op/switch_live.md): the second step for `on_switch` records

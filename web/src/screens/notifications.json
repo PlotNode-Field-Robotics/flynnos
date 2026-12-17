@@ -1,0 +1,9 @@
+{
+  "id": "notifications",
+  "path": "/notifications",
+  "order": 87,
+  "component": "Notifications",
+  "up": "home",
+  "show": "refused",
+  "title": "Notifications"
+}

@@ -59,6 +59,21 @@ pub enum Role {
     /// that asks "may this role run the op" treats it as an [`Role::Agent`]
     /// ([`Role::gate`]).
     Human,
+    /// An agent whose client returned a yes to a form the server put to it
+    /// (FT-207): the one write `confirm_words` makes. Built only by TRON's
+    /// [`Principal::mcp_form`] for the MCP server's own handler, never from a
+    /// request, an op, the Portal or an import. It has no owner power and
+    /// every op table treats it as an [`Role::Agent`] ([`Role::gate`]); the
+    /// only thing it adds is that RC-015 lets it write the form label.
+    FormAgent,
+    /// An agent relaying Flynn's yes to a waiting device in a chat
+    /// (FT-1075): the one write the `device` tool's `accept` makes. Built only
+    /// by TRON's [`Principal::mcp_accept`] for the MCP server's own accept
+    /// handler, never from a request, an op, the Portal or an import. It has
+    /// no owner power and every op table treats it as an [`Role::Agent`]
+    /// ([`Role::gate`]); the only thing it adds is that RC-042 lets it write
+    /// the accept's two shapes.
+    AcceptAgent,
 }
 
 impl Role {
@@ -71,6 +86,8 @@ impl Role {
             Role::Agent => "agent",
             Role::Connector => "connector",
             Role::Human => "human",
+            Role::FormAgent => "agent_form",
+            Role::AcceptAgent => "agent_accept",
         }
     }
 
@@ -78,7 +95,7 @@ impl Role {
     /// the owner may do what an agent may, and nothing more.
     pub fn gate(self) -> Role {
         match self {
-            Role::Human => Role::Agent,
+            Role::Human | Role::FormAgent | Role::AcceptAgent => Role::Agent,
             other => other,
         }
     }
@@ -199,6 +216,9 @@ pub struct Change<'a> {
     /// The link record (`LK-n` number) a removal takes away.
     pub link: Option<u64>,
     pub role: Role,
+    /// The writer is Flynn on the Portal (role `human` on channel `web`): a
+    /// person editing his own words is never asked for a reason (RL-59).
+    pub writer_is_flynn: bool,
     /// The reason the op that made the change gave, if any.
     pub reason: Option<&'a str>,
     /// The item's kind when this batch creates it (it is not in `before`).
@@ -291,7 +311,8 @@ pub const KR_001: Rule = Rule {
 
 fn owner_field_needs_reason(c: &Change<'_>) -> Option<Witness> {
     let blank = c.reason.is_none_or(|r| r.trim().is_empty());
-    (c.role != Role::Owner && blank && c.set_by_owner()).then(|| Witness::at(c.field))
+    (c.role != Role::Owner && !c.writer_is_flynn && blank && c.set_by_owner())
+        .then(|| Witness::at(c.field))
 }
 
 /// The pseudo-fields: an item's own state, which change rules see as
@@ -300,7 +321,7 @@ pub const PSEUDO_FIELDS: &[&str] = &["kind", "parent", "closed", "voided"];
 
 /// Whether the value of `field` on `item` in `view` was last set by the
 /// owner: the newest history entry that set it belongs to a write whose
-/// engine record names the role `owner`.
+/// engine record names the role `owner` (or a Portal person, below).
 ///
 /// Fields are found by their history pointer (`/fields/<name>`); the
 /// pseudo-fields by theirs (`/kind`, `/parent`, `/closed`, `/voided`).
@@ -310,6 +331,9 @@ pub const PSEUDO_FIELDS: &[&str] = &["kind", "parent", "closed", "voided"];
 /// An undo is not the setter of what it puts back: a value it restored
 /// (listed in its engine record's `restored`) counts as set by whoever set it
 /// before the undone write.
+///
+/// "The owner" here is Flynn: the role `owner`, or a person signed in on the
+/// Portal (see [`written_by_owner`]).
 ///
 /// A stand-in until K-3's per-field provenance labels (`label_of(id, field)
 /// == owner`); only TRON writes the engine record, so the role in it is the
@@ -358,9 +382,23 @@ pub fn set_by_owner(view: &View, item: ItemId, field: &str) -> bool {
         match undone {
             Some(u) if u.first_seq < before => before = u.first_seq,
             _ => {
-                return j.blob.get("role").and_then(|r| r.as_str()) == Some(Role::Owner.as_str());
+                return written_by_owner(&j.blob);
             }
         }
+    }
+}
+
+/// Did the write whose engine record is `blob` come from Flynn? The owner
+/// role, or a person signed in on the Portal (role `human` on channel `web`,
+/// the same pair TRON stamps with the owner's provenance label). A record that
+/// names no channel (a write from before the channel was recorded) is not a
+/// Portal person's: it is counted as not Flynn's.
+pub fn written_by_owner(blob: &serde_json::Value) -> bool {
+    let get = |k: &str| blob.get(k).and_then(|x| x.as_str());
+    match get("role") {
+        Some(r) if r == Role::Owner.as_str() => true,
+        Some(r) if r == Role::Human.as_str() => get("channel") == Some("web"),
+        _ => false,
     }
 }
 
@@ -420,7 +458,7 @@ pub fn link_made_by_owner(view: &View, no: u64) -> bool {
         match was {
             Some(older) => no = older,
             None => {
-                return j.blob.get("role").and_then(|x| x.as_str()) == Some(Role::Owner.as_str());
+                return written_by_owner(&j.blob);
             }
         }
     }
@@ -578,6 +616,7 @@ impl RuleSet {
                         field,
                         link,
                         role: b.role,
+                        writer_is_flynn: b.writer_is_flynn,
                         reason: b.steps.get(i).and_then(|s| s.reason.as_deref()),
                         created_kind,
                         value,
@@ -720,6 +759,8 @@ pub struct Batch<'a> {
     /// One per record (missing steps point at the request root).
     pub steps: &'a [Step],
     pub role: Role,
+    /// The writer is Flynn on the Portal (role `human` on channel `web`).
+    pub writer_is_flynn: bool,
     /// The batch time.
     pub now: i64,
     pub table: &'a LinkTable,
@@ -774,6 +815,17 @@ impl Finding {
         step: usize,
         b: &Batch<'_>,
     ) -> Finding {
+        // a field rule on an item this batch creates points at its create
+        // when the last step to touch it is a link: FT-1013
+        let made_at = b
+            .recs
+            .iter()
+            .position(|r| matches!(r, WriteRec::Create { id, .. } if *id == item));
+        let by_link = matches!(b.recs.get(step), Some(WriteRec::Link { .. }));
+        let step = match (by_link, made_at, &witness) {
+            (true, Some(k), Some(w)) if !w.at.is_empty() => k,
+            _ => step,
+        };
         let st = b.steps.get(step);
         let base = st.map(|s| s.at.clone()).unwrap_or_default();
         let at = match (&witness, st.and_then(|s| s.fields)) {
@@ -793,13 +845,27 @@ impl Finding {
                 format!(" ({})", ids.join(", "))
             })
             .unwrap_or_default();
-        let message = if panicked {
-            format!(
-                "{}: the rule could not be judged (its check failed); refused to be safe.",
-                flynnos_items::ids::display(item)
-            )
+        // FT-586: an item the batch creates has no id yet (the number is
+        // only a guess another writer may take): name its create op instead
+        let name = if b.before.items.contains_key(&item) {
+            flynnos_items::ids::display(item)
         } else {
-            format!("{}: {says}{others}.", flynnos_items::ids::display(item))
+            b.recs
+                .iter()
+                .enumerate()
+                .find_map(|(k, r)| match r {
+                    WriteRec::Create { id, kind, .. } if *id == item => {
+                        let at = b.steps.get(k).map(|s| s.at.as_str()).unwrap_or("");
+                        Some(format!("the new {kind} at {at}"))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| flynnos_items::ids::display(item))
+        };
+        let message = if panicked {
+            format!("{name}: the rule could not be judged (its check failed); refused to be safe.")
+        } else {
+            format!("{name}: {says}{others}.")
         };
         Finding {
             rule: rule.id,
@@ -1472,5 +1538,36 @@ mod tests {
         assert_eq!(s.describe()[1].code, "not_permitted");
         assert_ne!(s.fingerprint(), [0; 32]);
         assert_eq!(RuleSet::default().fingerprint(), [0; 32]);
+    }
+}
+
+#[cfg(test)]
+mod written_by_owner_tests {
+    use super::written_by_owner;
+    use serde_json::json;
+
+    #[test]
+    fn flynn_is_the_owner_role_or_a_person_on_the_portal() {
+        // the owner role, on any door
+        assert!(written_by_owner(&json!({"role": "owner"})));
+        assert!(written_by_owner(
+            &json!({"role": "owner", "channel": "cli"})
+        ));
+        // a person signed in on the Portal
+        assert!(written_by_owner(
+            &json!({"role": "human", "channel": "web"})
+        ));
+        // the same role on another door, or with no channel recorded (older
+        // writes), is not Flynn's
+        assert!(!written_by_owner(
+            &json!({"role": "human", "channel": "mcp"})
+        ));
+        assert!(!written_by_owner(&json!({"role": "human"})));
+        // an agent on the web channel is still an agent
+        assert!(!written_by_owner(
+            &json!({"role": "agent", "channel": "web"})
+        ));
+        assert!(!written_by_owner(&json!({"role": "connector"})));
+        assert!(!written_by_owner(&json!({})));
     }
 }

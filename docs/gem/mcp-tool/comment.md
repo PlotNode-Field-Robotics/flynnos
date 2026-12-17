@@ -2,23 +2,47 @@
 id: comment
 kind: mcp-tool
 summary: Add comments (append-only, one or many)
-spec_hash: 9942cf38ddc338d6
+spec_hash: c0a56f1aef76ce01
 ---
 
 # comment
 
-Adds a note to an item (or many) without editing anything.
+Writes: yes
+
+Adds a note to an item, or up to 50 notes to many items in one call. A comment edits nothing, is never locked by a claim and cannot conflict with another writer.
+
+## What it needs
+
+Send `id` with `body`, or `comments`, not both.
+
+- `id`: the item.
+- `body`: 1 to 4000 characters, not blank.
+- `comments`: 1 to 50 objects `{"id":"FT-12","body":"..."}`. All or nothing: one bad id or body refuses all and names each problem. An item may appear more than once.
+- `idempotency_key` (required): 8 to 128 characters, see [apply](../mcp-tool/apply.md).
+- `session`: your session handle, see [brief](../mcp-tool/brief.md). `comment` is gated by the freshness gate.
+
+## What comes back
+
+The write result and `receipt` as in [apply](../mcp-tool/apply.md). One comment returns its `object` (`cm-N`) and the item to read back. A batch returns `comments`, the list of `cm-N` ids.
+
+## When it fails
+
+Nothing is written.
+
+- `not_found`: an item does not exist. In a batch, the problem path says which one (`/comments/1/id`).
+- `invalid_argument`: `body` is blank or too long, `id` is not an id, both forms were sent, or `id` or `body` is missing.
+- `idempotency_key_reused`: the key belongs to another request.
+- `orient_required`: only in `enforce` mode, call `brief` and retry.
+
+## Example
 
 ```
-comment {"id": "T-12", "body": "Blocked on the schema.", "idempotency_key": "k-aa11bb22"}
+comment {"id": "FT-12", "body": "Blocked on the schema; see FT-1.", "idempotency_key":"k-<new key>"}
+comment {"comments": [{"id": "FT-12", "body": "Blocked on the schema."}, {"id": "FT-13", "body": "Done in PR 7."}], "idempotency_key":"k-<new key>"}
 ```
 
-Why: Notes are append-only, so they never conflict with another writer.
+## See also
 
-`session` (optional, every tool): pass the session handle a `brief` gave you on every call. Write calls made with a good handle are stamped with it in the item history; a handle that is not yours, or unknown, is ignored. A caller that sends none is served exactly as before. `get {"ids":["@sessions"]}` lists the live sessions.
-
-Freshness gate: `comment` is gated, on the item(s) commented. Where the server runs the gate in `enforce`, a call without a good `session`, with a session that has not briefed for `stale_after_min` minutes or is `stale_after_events` events behind, or that touches an item with an unacknowledged safety retraction, is refused with `orient_required` and nothing is written; the refusal carries a briefing that counts as your orient, so retry once with the `session` it names (a safety retraction needs `brief` with `reconcile.ack` first). In `warn` (the default) the write goes through and the footer says `gate:warn(<reasons>)`; in `off` nothing is checked. Humans, read-only connections and `exempt_agents` are never gated.
-
-Every result of every tool ends with a separate last text block, the drift footer, for example `DISC:1254 · session:1250 · retractions:0 · safe:yes` (head marker, your session's cursor or `none`, open retractions, health). It grows only when relevant (`drift:`, `ack:`, `gate:`, `call brief`) and is at most 160 characters; `structured_content` is unchanged.
-
-A batch is all or nothing under one key: one bad id or body refuses all of them and names each problem, and the same item may appear more than once. Comments are never locked.
+- [comment](../plan-op/comment.md): the same write as an op in `apply`
+- [claim](../mcp-tool/claim.md): a claimed item can still be commented
+- [get](../mcp-tool/get.md): `view: work` shows the last comment

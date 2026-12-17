@@ -125,6 +125,7 @@ fn build_core<S>(
     o: &Opts,
     sextant: Option<Arc<flynnos_sextant::Sextant>>,
     brief: Option<flynnos_mcp::brief::BriefCfg>,
+    loads: Option<Arc<flynnos_mcp::loads::Loads>>,
 ) -> Result<Arc<Core<S>>, Box<dyn std::error::Error>>
 where
     S: Store + Send + 'static,
@@ -156,7 +157,8 @@ where
             time_zone: o.time_zone.clone(),
         },
     )
-    .with_door(flynnos_mcp::hub::door_from_env());
+    .with_door(flynnos_mcp::hub::door_from_env())
+    .with_door_allow(o.allow.clone());
     // the blob store: --blobs, else `blobs` beside the ledger; none for an
     // in-memory ledger without --blobs
     let dir = o.blobs.as_ref().map(std::path::PathBuf::from).or_else(|| {
@@ -188,8 +190,16 @@ where
         Some(x) => core.with_sextant(x),
         None => core,
     };
+    let core = match loads {
+        Some(l) => core.with_procedure_loads(l),
+        None => core,
+    };
     let core = match brief {
         Some(b) => core.with_brief_cfg(b),
+        None => core,
+    };
+    let core = match &data_dir {
+        Some(d) => core.with_show_dir(d),
         None => core,
     };
     Ok(Arc::new(core))
@@ -200,7 +210,7 @@ where
     S: Store + Send + 'static,
     S::Error: std::fmt::Debug,
 {
-    let core = build_core(store, o, None, None)?;
+    let core = build_core(store, o, None, None, None)?;
     let server = FlynnServer { core };
     match o.http {
         None => {
@@ -283,6 +293,9 @@ async fn main() {
     if o.hub {
         run_hub(&o).await;
     }
+    if let Some(verb) = o.shortcut {
+        run_shortcut(o, verb).await;
+    }
     let r = match &o.data {
         None => serve(MemStore::new(), &o).await,
         Some(p) if o.http.is_none() => {
@@ -307,10 +320,52 @@ async fn main() {
 /// How long a started hub stays up with no client, unless `--hub-idle`.
 const DEFAULT_HUB_IDLE_SECS: u64 = 60;
 
-/// stdio with `--data`: forward to the ledger's shared service, starting it
-/// when none is running. Never returns.
-async fn run_client(o: &Opts, ledger: std::path::PathBuf) -> ! {
-    use flynnos_mcp::hub::{self, ClientOptions, Hello};
+/// The hello this client sends its ledger service.
+fn client_hello(o: &Opts) -> flynnos_mcp::hub::Hello {
+    use flynnos_mcp::hub::Hello;
+    // one window, one session: the same --agent in many windows stays apart
+    let session = if o.session_set {
+        o.session.clone()
+    } else {
+        format!("stdio-{}", std::process::id())
+    };
+    // Stage 6: the key this SSH session signed in with, when sshd exposes it
+    let door = flynnos_mcp::hub::door_from_env();
+    let key_fp = match (door, flynnos_mcp::keyid::key_fp_from_env()) {
+        (flynnos_mcp::core::Door::Ssh, Some(Ok(fp))) => Some(fp),
+        (flynnos_mcp::core::Door::Ssh, Some(Err(e))) => {
+            eprintln!("flynnos-mcp: the SSH key is not known ({e}); sending none");
+            None
+        }
+        _ => None,
+    };
+    Hello {
+        agent: o.agent.clone(),
+        human: o.human,
+        session,
+        read_only: o.read_only,
+        time_zone: o.time_zone.clone(),
+        door,
+        key_fp,
+        allow: o.allow.clone(),
+    }
+}
+
+/// How a client of the ledger's shared service connects: its hello and how to
+/// start the service when none is running.
+fn client_options(o: &Opts, ledger: std::path::PathBuf) -> flynnos_mcp::hub::ClientOptions {
+    use flynnos_mcp::hub::ClientOptions;
+    let hello = client_hello(o);
+    // `--join`: only a running service, never a started one, a short wait
+    if o.join {
+        return ClientOptions {
+            ledger,
+            hello,
+            start: None,
+            patience: std::time::Duration::from_millis(300),
+            join_only: true,
+        };
+    }
     let exe = std::env::current_exe().unwrap_or_else(|e| {
         die(&format!(
             "cannot find this program to start the ledger service: {e}"
@@ -345,37 +400,24 @@ async fn run_client(o: &Opts, ledger: std::path::PathBuf) -> ! {
     if let Some(q) = o.blob_quota {
         args.extend(["--blob-quota".to_string(), q.to_string()]);
     }
-    // one window, one session: the same --agent in many windows stays apart
-    let session = if o.session_set {
-        o.session.clone()
-    } else {
-        format!("stdio-{}", std::process::id())
-    };
-    // Stage 6: the key this SSH session signed in with, when sshd exposes it
-    let door = flynnos_mcp::hub::door_from_env();
-    let key_fp = match (door, flynnos_mcp::keyid::key_fp_from_env()) {
-        (flynnos_mcp::core::Door::Ssh, Some(Ok(fp))) => Some(fp),
-        (flynnos_mcp::core::Door::Ssh, Some(Err(e))) => {
-            eprintln!("flynnos-mcp: the SSH key is not known ({e}); sending none");
-            None
-        }
-        _ => None,
-    };
-    let opts = ClientOptions {
+    ClientOptions {
         ledger,
-        hello: Hello {
-            agent: o.agent.clone(),
-            human: o.human,
-            session,
-            read_only: o.read_only,
-            time_zone: o.time_zone.clone(),
-            door,
-            key_fp,
-        },
+        hello,
         start: Some((exe, args)),
         patience: std::time::Duration::from_secs(30),
-    };
-    if let Err(e) = hub::preflight(&opts.ledger) {
+        join_only: false,
+    }
+}
+
+/// stdio with `--data`: forward to the ledger's shared service, starting it
+/// when none is running. Never returns.
+async fn run_client(o: &Opts, ledger: std::path::PathBuf) -> ! {
+    use flynnos_mcp::hub;
+    let opts = client_options(o, ledger);
+    // a joining client starts nothing, so it has nothing to prepare
+    if !o.join
+        && let Err(e) = hub::preflight(&opts.ledger)
+    {
         die(&e);
     }
     eprintln!(
@@ -388,11 +430,117 @@ async fn run_client(o: &Opts, ledger: std::path::PathBuf) -> ! {
     }
 }
 
+/// `--shortcut card|capture` (FT-208): one fixed verb for an iPhone Shortcut.
+/// Prints the card or the new id on stdout and nothing else; a refusal is one
+/// line on stderr and exit code 2 (bad input or a verb this key does not run)
+/// or 1 (the service could not do it). Never returns.
+async fn run_shortcut(mut o: Opts, verb: flynnos_mcp::shortcut::Verb) -> ! {
+    use flynnos_mcp::{hub, shortcut};
+    use std::time::Duration;
+    // The only thing read from the SSH command is a check that it names this
+    // key's verb (or nothing); it is never an argument.
+    if let Err(e) =
+        shortcut::check_original(verb, std::env::var_os("SSH_ORIGINAL_COMMAND").as_deref())
+    {
+        eprintln!("{e}");
+        std::process::exit(2);
+    }
+    // capture: the one line, checked before anything is connected
+    let line = match verb {
+        shortcut::Verb::Card => None,
+        shortcut::Verb::Capture => {
+            let raw = shortcut::read_bounded(tokio::io::stdin())
+                .await
+                .unwrap_or_else(|e| {
+                    eprintln!("{e}");
+                    std::process::exit(2)
+                });
+            match shortcut::check_line(&raw) {
+                Ok(l) => Some(l),
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(2)
+                }
+            }
+        }
+    };
+    let ledger = match o.data.as_deref().map(std::path::absolute) {
+        Some(Ok(p)) => p,
+        _ => die("--data is not a usable path"),
+    };
+    // the door is the verb's, whatever else was asked
+    o.allow = Some(verb.allow());
+    o.read_only = verb.read_only() || o.read_only;
+    o.human = false;
+    o.session = format!("shortcut-{}-{}", verb.as_str(), std::process::id());
+    o.session_set = true;
+    let opts = client_options(&o, ledger);
+    // stdout is the answer and stderr is shown only on failure: no chatter
+    hub::quiet();
+    if let Err(e) = hub::preflight(&opts.ledger) {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let key = line
+        .as_deref()
+        .map(|l| shortcut::capture_key(l, now))
+        .unwrap_or_default();
+    let run = async {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let conn = hub::connect(&opts).await?;
+        let (rd, mut wr) = conn.stream.into_split();
+        let mut rd = BufReader::new(rd).lines();
+        shortcut::exchange(verb, line.as_deref(), &key, &mut rd, &mut wr).await
+    };
+    match tokio::time::timeout(Duration::from_secs(shortcut::TIMEOUT_SECS), run).await {
+        Ok(Ok(out)) => {
+            use std::io::Write;
+            let mut so = std::io::stdout().lock();
+            let _ = writeln!(so, "{out}");
+            let _ = so.flush();
+            std::process::exit(0)
+        }
+        Ok(Err(e)) => {
+            eprintln!("{e}");
+            std::process::exit(1)
+        }
+        Err(_) => {
+            eprintln!(
+                "the ledger service did not answer in time; nothing is known to have been filed"
+            );
+            std::process::exit(1)
+        }
+    }
+}
+
 /// The data dir of a ledger file: its parent.
 fn data_dir_of(ledger: &std::path::Path) -> std::path::PathBuf {
     match ledger.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => std::path::PathBuf::from("."),
+    }
+}
+
+/// Open the procedure-load record in the sextant directory beside the
+/// ledger (FT-177), the file the service uses. One that cannot open is
+/// reported and the hub keeps the record in memory.
+fn open_loads(ledger: &std::path::Path) -> Option<Arc<flynnos_mcp::loads::Loads>> {
+    let dir = data_dir_of(ledger).join("sextant");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64);
+    match flynnos_mcp::loads::Loads::open(&dir.join(flynnos_mcp::loads::FILE), now) {
+        Ok(l) => Some(Arc::new(l)),
+        Err(e) => {
+            eprintln!(
+                "flynnos-mcp: hub: procedure loads in {} not opened: {e}",
+                dir.display()
+            );
+            None
+        }
     }
 }
 
@@ -522,12 +670,13 @@ async fn run_hub(o: &Opts) -> ! {
     // Orientation: the forked hub (no flynnosd) uses the same day-file store
     // under its data dir.
     let sextant = open_sextant(&path);
+    let loads = open_loads(&path);
     // The service's `[sextant]` settings (its brief.json) and card key.
     let brief = flynnos_mcp::brief_cfg::for_hub(&data_dir_of(&path));
     let booted = tokio::task::spawn_blocking(move || {
         let fs = FileStore::open(&path, SyncPolicy::Always, Recovery::Refuse)
             .map_err(|e| format!("ledger does not open: {e}"))?;
-        build_core(fs, &ho, sextant, Some(brief)).map_err(|e| e.to_string())
+        build_core(fs, &ho, sextant, Some(brief), loads).map_err(|e| e.to_string())
     })
     .await;
     let path = std::path::absolute(p).unwrap_or_default();

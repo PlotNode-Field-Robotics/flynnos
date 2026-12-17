@@ -1,0 +1,6 @@
+Thermal warning level set to 2.
+Note: No performance warning level has been recorded
+CPU Power notify
+	CPU_Scheduler_Limit 	= 100
+	CPU_Available_CPUs 	= 8
+	CPU_Speed_Limit 	= 70

@@ -50,6 +50,7 @@ fn estimate_is_at_least_the_exact_counts() {
 #[test]
 fn limits_are_enforced() {
     // The checker itself: break each limit on a copy and see it fail.
+    assert_eq!(budget::TOOL_MAX, 650, "FT-384: per-tool cap is 650 tokens");
     let catalog = tools::catalog();
     let instr = server_instructions();
     let good = Snapshot::estimate(&catalog, &instr);
@@ -59,7 +60,7 @@ fn limits_are_enforced() {
     stale.hash = "0".repeat(64);
     assert!(budget::check(&catalog, &instr, &stale).errors[0].contains("stale"));
 
-    // Exact counts and estimates both fail above 600: the estimate is
+    // Exact counts and estimates both fail above 650: the estimate is
     // calibrated to be at least the exact count (see the calibration test).
     let mut fat = good.clone();
     fat.estimated = false;
@@ -68,7 +69,7 @@ fn limits_are_enforced() {
         budget::check(&catalog, &instr, &fat)
             .errors
             .iter()
-            .any(|e| e.contains("max 600"))
+            .any(|e| e.contains("max 650"))
     );
     fat.tools[0].1 = budget::TOOL_MAX;
     assert!(budget::check(&catalog, &instr, &fat).errors.is_empty());
@@ -78,7 +79,7 @@ fn limits_are_enforced() {
         budget::check(&catalog, &instr, &est)
             .errors
             .iter()
-            .any(|e| e.contains("max 600"))
+            .any(|e| e.contains("max 650"))
     );
     est.tools[0].1 = budget::TOOL_MAX_ESTIMATED;
     assert!(budget::check(&catalog, &instr, &est).errors.is_empty());
@@ -137,7 +138,18 @@ fn always_load_marks_and_deterministic_list() {
         })
         .map(|d| d.name)
         .collect();
-    assert_eq!(marked, ["brief", "find", "get", "plan", "apply"]);
+    assert_eq!(
+        marked,
+        [
+            "brief",
+            "find",
+            "get",
+            "plan",
+            "apply",
+            "device",
+            "home_assistant"
+        ]
+    );
     assert_eq!(budget::surface_hash(&a, "i"), budget::surface_hash(&b, "i"));
 }
 
@@ -262,4 +274,35 @@ fn no_schema_uses_refs_or_combinators() {
         walk(&d.schema, d.name, &mut bad);
     }
     assert!(bad.is_empty(), "{bad:?}");
+}
+
+/// FT-973: an example pasted as it is must not replay or name a thing that
+/// is not there: no literal idempotency key (a second paste would replay
+/// the first), no made-up device, no field the model does not have.
+#[test]
+fn description_examples_paste_safely() {
+    for t in tools::catalog() {
+        let d = &t.description;
+        let mut rest = d.as_str();
+        while let Some(at) = rest.find("\"idempotency_key\":\"k-") {
+            let after = &rest[at + "\"idempotency_key\":\"k-".len()..];
+            assert!(
+                after.starts_with('<'),
+                "{}: a literal idempotency key in an example: {}",
+                t.name,
+                &after[..after.len().min(20)]
+            );
+            rest = after;
+        }
+        assert!(
+            !d.contains("\"device\":\"bench\""),
+            "{}: device bench",
+            t.name
+        );
+        assert!(
+            !d.contains("\"fields\":[\"title\""),
+            "{}: tickets have subject, not title",
+            t.name
+        );
+    }
 }

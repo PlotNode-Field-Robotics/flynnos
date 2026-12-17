@@ -1,0 +1,15 @@
+{
+  "id": "notes",
+  "path": "/notes",
+  "order": 35,
+  "label": "Notes",
+  "hint": "Your notes and the notes agents wrote for you",
+  "component": "Notes",
+  "show": "refused",
+  "menu": {
+    "key": "notes",
+    "icon": "notes",
+    "group": "main",
+    "order": 50
+  }
+}

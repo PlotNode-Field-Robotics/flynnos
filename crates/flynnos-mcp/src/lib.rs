@@ -12,30 +12,45 @@
 //! the reserved `remote-` agent prefix.
 
 pub mod activity;
+pub mod apps;
 pub mod blobs;
 pub mod brief;
 pub mod brief_cfg;
 pub mod budget;
 pub mod cli;
+mod copy;
 pub mod core;
 pub mod devices;
+pub mod forms;
 pub mod gate;
 pub mod gem;
-mod gem_files;
+pub mod gem_marks;
 pub mod gem_pages;
+pub mod gem_search;
+mod ha;
 pub mod hub;
 pub mod keyid;
+pub mod loads;
 pub mod logs;
 pub mod orientation;
+pub mod overview;
+pub mod reach;
 pub mod reads;
+pub mod recall;
 pub mod remote;
 pub mod result;
+mod screen;
 pub mod seen;
 pub mod server;
 pub mod sessions;
+pub mod shortcut;
+pub mod show;
+pub mod skills;
 pub mod tools;
+mod tv;
 pub mod validate;
 pub mod view;
+pub mod wake;
 pub mod writes;
 
 pub use activity::CallMeta;
@@ -61,14 +76,14 @@ pub fn default_plugins(zone: &flynnos_platform::HomeZone) -> Result<flynnos_tron
     b.add(flynnos_projects::plugin())?;
     b.add(flynnos_records::plugin())?;
     let plugins = b.build();
-    // every registered kind belongs to one of the thirteen record types
+    // every registered kind belongs to one of the fifteen record types
     flynnos_records::check_registry(&**plugins.schema())?;
     Ok(plugins)
 }
 
 /// The start-up check of a ledger that is open (R7): no ticket of the
 /// removed kind `decision` may be in it, and no item of a kind outside the
-/// thirteen types. A service that fails it does not start.
+/// fifteen types. A service that fails it does not start.
 pub fn check_ledger<S>(tron: &flynnos_tron::Tron<S>) -> Result<(), String>
 where
     S: disc::Store + Send + 'static,

@@ -75,18 +75,114 @@ where
         json!({"receipt": format!("rc-{}", c.no), "first_seq": c.first_seq, "records": c.count, "head": crate::result::short_head(&c.head)})
     }
 
+    /// The write receipt block (FT-204) of a fresh write: seqs, full record
+    /// hash, tree size, checkpoint reference.
+    fn receipt(c: &Committed) -> Value {
+        lean_receipt(
+            flynnos_items::receipt::WriteReceipt::new(c.first_seq, c.count, &c.head).to_json(),
+        )
+    }
+
+    /// The same block for a replayed write, rebuilt from the ledger.
+    fn receipt_of(&self, rc: u64) -> Value {
+        self.store
+            .receipt_for(rc)
+            .map_or(Value::Null, |r| lean_receipt(r.to_json()))
+    }
+
     fn key_of(args: &Value) -> String {
         args["idempotency_key"].as_str().unwrap_or("").to_owned()
     }
 
+    /// A plan applied before, sent again under a new key (the first answer
+    /// was lost): what it wrote, and no "plan again" first (FT-1059).
+    fn plan_already_applied(&self, op: &str, pid: &str, rc: Option<u64>) -> CallToolResult {
+        let found = rc
+            .filter(|r| *r != flynnos_tron::NOTHING_RC)
+            .and_then(|rc| {
+                self.store.read(|v, _| {
+                    v.journal.get(&rc).map(|j| {
+                        let ids: Vec<String> =
+                            j.touched.keys().map(|i| id_str(self, v, *i)).collect();
+                        (rc, j.first_seq, j.count, ids)
+                    })
+                })
+            });
+        let mut next = Vec::new();
+        let mut extra = json!({"cause": "applied"});
+        let message = match &found {
+            Some((rc, first, count, ids)) => {
+                extra["first_receipt"] = json!(format!("rc-{rc}"));
+                let since = match first.checked_sub(1) {
+                    Some(m) => json!({"since": format!("m:{m}"), "limit": count}),
+                    None => json!({"limit": count}),
+                };
+                next.push(json!({"tool": "history", "args": since,
+                    "why": format!("see what the first apply (rc-{rc}) wrote")}));
+                if !ids.is_empty() {
+                    next.push(json!({"tool": "get", "args": {"ids": ids.iter().take(50).collect::<Vec<_>>(), "view": "work"},
+                        "why": "read the items it wrote"}));
+                }
+                format!(
+                    "{pid} was already applied (receipt rc-{rc}); a plan is single use. Nothing was written. Its writes stand: do not plan the same ops again unless you want a second copy"
+                )
+            }
+            None => format!(
+                "{pid} was already applied; a plan is single use. Nothing was written. Do not plan the same ops again unless you want a second copy"
+            ),
+        };
+        next.push(json!({"tool": "plan", "args": {"ops": "<the same ops>"},
+            "why": "only if a second copy of everything is wanted"}));
+        extra["legal_next"] = json!(next);
+        write_refused(op, "plan_not_found", message, extra, json!({}))
+    }
+
     pub(crate) fn reused(&self, op: &str, key: &str, rc: u64) -> CallToolResult {
+        // the first use changed nothing, so it has no receipt (FT-597)
+        if rc == flynnos_tron::NOTHING_RC {
+            return write_refused(
+                op,
+                "idempotency_key_reused",
+                format!(
+                    "idempotency_key {key:?} was already used for a different request (one that changed nothing); nothing was written. Use a new key for a new request."
+                ),
+                json!({"legal_next": [{"tool": op, "args": {"idempotency_key": "k-<8 to 128 characters, new for each call>"},
+                    "why": "if this is a new request, send it again with a new idempotency_key"}]}),
+                json!({"repeat": "no"}),
+            );
+        }
+        // what the first use wrote: its ledger rows, and the items (FT-585)
+        let (rows, ids) = self.store.read(|v, _| {
+            let j = v.journal.get(&rc);
+            let rows = j.map(|j| (j.first_seq, j.count));
+            let ids: Vec<String> = j
+                .map(|j| j.touched.keys().map(|i| id_str(self, v, *i)).collect())
+                .unwrap_or_default();
+            (rows, ids)
+        });
+        let mut next = Vec::new();
+        if let Some((first, count)) = rows {
+            // `since` is exclusive: the marker just before the first row
+            let since = match first.checked_sub(1) {
+                Some(m) => json!({"since": format!("m:{m}"), "limit": count}),
+                None => json!({"limit": count}),
+            };
+            next.push(json!({"tool": "history", "args": since,
+                "why": format!("see what the first use of that key (rc-{rc}) did")}));
+        }
+        if !ids.is_empty() {
+            next.push(json!({"tool": "get", "args": {"ids": ids.iter().take(50).collect::<Vec<_>>(), "view": "work"},
+                "why": "read the items the first use of that key wrote"}));
+        }
+        next.push(json!({"tool": op, "args": {"idempotency_key": "k-<8 to 128 characters, new for each call>"},
+            "why": "if this is a new request, send it again with a new idempotency_key"}));
         write_refused(
             op,
             "idempotency_key_reused",
             format!(
                 "idempotency_key {key:?} was already used for a different request (receipt rc-{rc}); nothing was written. Use a new key for a new request."
             ),
-            json!({"first_receipt": format!("rc-{rc}")}),
+            json!({"first_receipt": format!("rc-{rc}"), "legal_next": next}),
             json!({"repeat": "no"}),
         )
     }
@@ -98,10 +194,24 @@ where
         ops: Option<&Value>,
         presented: Option<&Presented>,
     ) -> CallToolResult {
+        self.failure_as(op, f, ops, presented, None)
+    }
+
+    /// [`Core::failure`] for a known caller: a lock the caller holds itself
+    /// gets the "pass your claim" advice (FT-596).
+    fn failure_as(
+        &self,
+        op: &str,
+        f: Failure,
+        ops: Option<&Value>,
+        presented: Option<&Presented>,
+        caller: Option<&Actor>,
+    ) -> CallToolResult {
         let code = code_of(f.code);
         let now = self.store.read(|_, now| now);
         let mut problems: Vec<Value> = f.problems.iter().map(|p| p.to_json()).collect();
         self.humanize_lock_times(&mut problems, now);
+        let own = self.own_lock_next(&mut problems, caller, false);
         if f.unknown {
             let mws = json!({"shape": "write-result/0.2", "outcome": "unknown", "repeat": "same_key", "operation": op, "code": code, "message": f.message,
                 "read_with": {"tool": "history", "arguments": {"limit": 20}}});
@@ -125,6 +235,10 @@ where
         }
         let mut extra = json!({"problems": problems});
         if !f.details.is_null() {
+            // a rule refusal lists its rule ids under `rules`, not `held_by`
+            if let Some(r) = f.details.get("rules") {
+                extra["rules"] = r.clone();
+            }
             let mut held = f.details.clone();
             // a lock says when it ends in the home zone and in seconds, not
             // in epoch milliseconds alone
@@ -134,7 +248,12 @@ where
                 o.insert("t_local".into(), json!(self.local(ms)));
                 o.insert("seconds_left".into(), json!(((ms - now) / 1000).max(0)));
             }
-            extra["held_by"] = held;
+            if f.code == "locked" {
+                extra["held_by"] = held;
+            }
+        }
+        if let Some(next) = own {
+            extra["legal_next"] = next;
         }
         // the problems are in `error.problems` once; `mws` repeats only the
         // argument errors its shape names
@@ -149,7 +268,9 @@ where
         } else {
             json!({"argument_errors": argument_errors})
         };
-        write_refused(op, code, f.message, extra, mws_extra)
+        // the message says a lock's end in the home zone too (FT-945)
+        let message = humanize_until(&f.message, now, |ms| self.local(ms)).unwrap_or(f.message);
+        write_refused(op, code, message, extra, mws_extra)
     }
 
     /// Replace the value of every Sensitive field in the ops' `set` and
@@ -219,6 +340,7 @@ where
     ) -> CallToolResult {
         // current_state once per item, trimmed to what the stale ops wanted
         // plus id, kind, v and status; the whole item is one `get` away
+        let mut hints: Vec<Value> = Vec::new();
         let (list, ids, items) = self.store.read(|v, now| {
             let mut ids: Vec<String> = Vec::new();
             let mut items: Vec<Value> = Vec::new();
@@ -262,10 +384,28 @@ where
                     .collect();
                 let mut row = json!({
                     "id": label, "at": c.path, "expected_version": vtok(c.expected),
-                    "changed_by": c.changed_by, "changed": c.changed, "wanted": c.wanted, "overlap": overlap
+                    "changed_by": c.changed_by, "overlap": overlap
                 });
+                // a where sent no version: it read the item at that one
+                if c.path.contains("/where/")
+                    && let Some(m) = row.as_object_mut()
+                {
+                    m.remove("expected_version");
+                    m.insert("read_at".into(), json!(vtok(c.expected)));
+                }
                 if let Some(st) = state {
                     row["current_state"] = st;
+                }
+                // FT-468: a claim generation sent as expected_version is the
+                // usual mix-up; say so, and name the version to send
+                if c.expected != c.current && v.item_gen.get(&c.id) == Some(&c.expected) {
+                    let msg = format!(
+                        "expected_version {} is out of date: the item is now at {}; send expected_version {}. (The number {} is also this item's claim generation, so if you copied it from data.generations, take the version from get instead.)",
+                        vtok(c.expected), vtok(c.current), vtok(c.current), c.expected
+                    );
+                    row["hint"] = json!(msg);
+                    hints.push(json!({"tool": "plan", "args": {"ops": format!("<the same ops with expected_version {} for {label}>", vtok(c.current))},
+                        "why": format!("{label} is at {}; the {} you sent is out of date (it also equals the claim generation)", vtok(c.current), vtok(c.expected))}));
                 }
                 list.push(row);
                 if first {
@@ -283,8 +423,11 @@ where
             let mut safe = true;
             why = "every stale version belongs to an op whose fields the other writer did not touch; the re-plan keeps both changes".into();
             for c in conflicts {
-                if c.path.starts_with("/reads/") {
-                    continue; // a dependency moved; the same ops plan again against the new state
+                if c.path.starts_with("/reads/") || c.path.contains("/where/") {
+                    // a dependency moved, or a where read the item (no version
+                    // was sent there): the same ops plan again against the
+                    // new state and select it afresh (FT-901)
+                    continue;
                 }
                 let overlap = c.wanted.is_empty() || c.wanted.iter().any(|w| c.changed.contains(w));
                 let direct = c
@@ -297,10 +440,18 @@ where
                             o["expected_version"] = json!(vtok(c.current));
                         }
                     }
-                    _ => {
+                    (true, _) => {
                         safe = false;
                         why = format!(
-                            "{} was changed in the same fields you wanted to change (or sits inside a template); read it, decide, and plan again yourself",
+                            "{} was changed in the same fields you wanted to change; read it, decide, and plan again yourself",
+                            c.path
+                        );
+                        break;
+                    }
+                    (false, None) => {
+                        safe = false;
+                        why = format!(
+                            "{} sits inside a targets list or a template, whose versions are not rebuilt here; plan again yourself with the current versions",
                             c.path
                         );
                         break;
@@ -332,6 +483,41 @@ where
                 }
             }
         }
+        // an undo refused for what changed after its receipt: undo takes no
+        // version, so no version advice and no re-plan (FT-1004)
+        let undo_only = ops.is_some_and(|o| {
+            !conflicts.is_empty()
+                && conflicts.iter().all(|c| {
+                    c.path
+                        .strip_prefix("/ops/")
+                        .and_then(|r| r.split('/').next())
+                        .and_then(|n| n.parse::<usize>().ok())
+                        .is_some_and(|n| o[n]["op"] == "undo")
+                })
+        });
+        if undo_only {
+            let mut list = list;
+            for row in &mut list {
+                if let Some(m) = row.as_object_mut() {
+                    m.remove("expected_version");
+                }
+            }
+            let first = ids.first().cloned().unwrap_or_default();
+            let extra = json!({
+                "conflicts": list, "problems": problems,
+                "replan_note": "undo takes only a receipt and puts back all or nothing; what changed after the receipt is not put back by undo",
+                "legal_next": [
+                    {"tool": "history", "args": {"id": first}, "why": "see what changed after the receipt (changed_by names it)"},
+                    {"tool": "plan", "args": {"ops": "<ordinary ops (update, unlink, move, ...) for the parts still to put back>"},
+                        "why": "put back by hand what can still go back; read each item first for its expected_version"}
+                ]
+            });
+            let mws_extra = json!({
+                "items": items,
+                "read_with": {"tool": "get", "arguments": {"ids": ids, "view": "full"}}
+            });
+            return write_refused(op, "conflict", msg.to_owned(), extra, mws_extra);
+        }
         // write-result/0.2: the stale items and the read that fixes them are
         // in `mws`; the per-op detail and the one current_state per item are
         // in `error.conflicts`
@@ -339,8 +525,47 @@ where
             "items": items,
             "read_with": {"tool": "get", "arguments": {"ids": ids, "view": "full"}}, "version_argument": "expected_version"
         });
-        let extra =
+        let mut extra =
             json!({"conflicts": list, "problems": problems, "replan": replan, "replan_note": why});
+        if !hints.is_empty() {
+            hints.push(json!({"tool": "get", "args": {"ids": ids, "view": "full"}, "why": "read the item; its v is the expected_version to send"}));
+            extra["legal_next"] = json!(hints);
+        } else if replan.get("arguments").is_some() {
+            // FT-901: the re-plan with the current version comes first;
+            // current_state is already in conflicts, so reading again is
+            // only the fallback
+            let mut why = "plan again with the current version: the other writer changed none of the fields you set".to_owned();
+            if problems.iter().any(|p| p["code"] != "conflict") {
+                why.push_str("; fix the other problems in it first");
+            }
+            extra["legal_next"] = json!([
+                {"tool": "plan", "args": replan["arguments"], "why": why},
+                {"tool": "get", "args": {"ids": ids, "view": "full"}, "why": "read the item yourself before deciding"}
+            ]);
+        } else if !ids.is_empty() {
+            // FT-901: their change overlaps yours, and current_state above
+            // already shows it with the item's v: the retry with that v comes
+            // first, the read is the fallback
+            let mut pairs: Vec<String> = Vec::new();
+            for (row, c) in list.iter().zip(conflicts) {
+                let p = format!(
+                    "{} for {}",
+                    vtok(c.current),
+                    row["id"].as_str().unwrap_or("")
+                );
+                if !pairs.contains(&p) {
+                    pairs.push(p);
+                }
+            }
+            let mut why = "current_state in conflicts shows their change and the item's v; decide, then plan again with that v (sending your value overwrites theirs)".to_owned();
+            if problems.iter().any(|p| p["code"] != "conflict") {
+                why.push_str("; fix the other problems first");
+            }
+            extra["legal_next"] = json!([
+                {"tool": "plan", "args": {"ops": format!("<the same ops with expected_version {}>", pairs.join(", "))}, "why": why},
+                {"tool": "get", "args": {"ids": ids, "view": "full"}, "why": "read the whole item before deciding"}
+            ]);
+        }
         write_refused(op, "conflict", msg.to_owned(), extra, mws_extra)
     }
 
@@ -439,7 +664,7 @@ where
                     "read_with": {"tool": "get", "arguments": {"ids": uniq, "view": "work"}}});
                 write_done(
                     mws,
-                    json!({"ledger": Self::ledger(&c), "comments": ids}),
+                    json!({"ledger": Self::ledger(&c), "receipt": Self::receipt(&c), "comments": ids}),
                     &format!(
                         "Applied: {} comment(s) on {} item(s), all in one batch.\nSend the call again only with the same idempotency_key {key:?}.",
                         list.len(),
@@ -470,7 +695,7 @@ where
         }
         write_done(
             mws,
-            json!({"ledger": Self::ledger(c)}),
+            json!({"ledger": Self::ledger(c), "receipt": Self::receipt(c)}),
             &format!(
                 "Applied: commented on {label}.\nSend the call again only with the same idempotency_key {key:?}."
             ),
@@ -548,7 +773,7 @@ where
                     let mws = json!({"shape": "write-result/0.2", "outcome": "applied", "repeat": "same_key", "operation": "claim", "object": {"type": "claim", "id": format!("cl-{n}")}, "changed": ["/expires"]});
                     write_done(
                         mws,
-                        json!({"claim": format!("cl-{n}"), "expires_in_s": (exp - c.t) / 1000, "ledger": Self::ledger(&c)}),
+                        json!({"claim": format!("cl-{n}"), "expires_in_s": (exp - c.t) / 1000, "ledger": Self::ledger(&c), "receipt": Self::receipt(&c)}),
                         &format!(
                             "Applied: renewed cl-{n} for {} s.\nSend the call again only with the same idempotency_key {key:?}.",
                             (exp - c.t) / 1000
@@ -563,21 +788,29 @@ where
             Ok(Done::Replay { rc, token }) => self.replay(op, rc, token),
             Ok(Done::Reused { rc }) => self.reused(op, &key, rc),
             Ok(Done::Applied(g)) => {
-                let gens = self.store.read(|v, _| {
-                    g.items
-                        .iter()
-                        .map(|(i, n)| (id_str(self, v, *i), json!(n)))
-                        .collect::<serde_json::Map<_, _>>()
+                // The claim generation is not the item's version (FT-629):
+                // `version` is the item's own current v, the one a later
+                // write sends as expected_version; `generation` stays apart.
+                let (gens, rows) = self.store.read(|v, _| {
+                    let mut gens = serde_json::Map::new();
+                    let mut rows = Vec::new();
+                    for (i, n) in &g.items {
+                        let label = id_str(self, v, *i);
+                        let ver = v.items.get(i).map(|it| vtok(it.version));
+                        rows.push(json!({"id": label, "version": ver, "generation": n, "outcome": "applied"}));
+                        gens.insert(label, json!(n));
+                    }
+                    (gens, rows)
                 });
                 let labels: Vec<&String> = gens.keys().collect();
                 let mws = json!({"shape": "write-result/0.2", "outcome": "applied", "repeat": "same_key", "operation": "claim",
                     "object": {"type": "claim", "id": format!("cl-{}", g.claim)},
-                    "items": gens.iter().map(|(k, n)| json!({"id": k, "version": n.as_u64().map(|g| vtok(g as u32)), "outcome": "applied"})).collect::<Vec<_>>(),
+                    "items": rows,
                     "read_with": {"tool": "get", "arguments": {"ids": labels, "view": "work"}}});
                 write_done(
                     mws,
-                    json!({"claim": format!("cl-{}", g.claim), "token": g.token, "token_note": "keep it: it is needed to write and renew. The same call with the same idempotency_key returns it again while the lease is live and the server has not restarted; after a restart, release (without token) as the same agent.", "generations": gens,
-                        "ttl_s": ttl_ms / 1000, "expires_in_s": (g.expires_ms - g.committed.t) / 1000, "ledger": Self::ledger(&g.committed)}),
+                    json!({"claim": format!("cl-{}", g.claim), "token": g.token, "token_note": "keep it: it is needed to write and renew. The same call with the same idempotency_key returns it again while the lease is live and the server has not restarted; a lost token cannot release: let the lease run out, or ask the owner to release it.", "generations": gens,
+                        "ttl_s": ttl_ms / 1000, "expires_in_s": (g.expires_ms - g.committed.t) / 1000, "ledger": Self::ledger(&g.committed), "receipt": Self::receipt(&g.committed)}),
                     &format!(
                         "Applied: claimed {} as cl-{} for {} s.\nKeep the token; the same call with the same idempotency_key returns it again while the lease is live.\nSend the call again only with the same idempotency_key {key:?}.",
                         gens.keys().cloned().collect::<Vec<_>>().join(", "),
@@ -636,15 +869,79 @@ where
                 let mws = json!({"shape": "write-result/0.2", "outcome": "applied", "repeat": "same_key", "operation": "release", "object": {"type": "claim", "id": format!("cl-{n}")}, "changed": ["/released"]});
                 write_done(
                     mws,
-                    json!({"ledger": Self::ledger(&c)}),
+                    json!({"ledger": Self::ledger(&c), "receipt": Self::receipt(&c)}),
                     &format!(
                         "Applied: released cl-{n}.\nSend the call again only with the same idempotency_key {key:?}."
                     ),
                     false,
                 )
             }
+            Err(f) if f.code == "not_permitted" => {
+                self.release_refused(f, &[(n, "/token".to_owned())], &actor)
+            }
+            // a release is safe to repeat: the claim is already gone, which
+            // is what the caller asked for (FT-903). Its token was checked
+            // first, so only the holder (or the owner) learns this.
+            Err(f) if f.code == "illegal_state" && f.message.ends_with("is already released") => {
+                let mws = json!({"shape": "write-result/0.2", "outcome": "no_change", "repeat": "same_key", "operation": "release", "object": {"type": "claim", "id": format!("cl-{n}")}, "already_released": true});
+                write_done(
+                    mws,
+                    json!({}),
+                    &format!("No change: cl-{n} was already released; nothing was written."),
+                    false,
+                )
+            }
             Err(f) => self.failure(op, f, None, None),
         }
+    }
+
+    /// A release refused for its token (FT-594). One shape for one claim and
+    /// for many: each refusal is a problem with its path. When the caller
+    /// itself holds a claim named (same agent and session), legal_next is
+    /// what the holder can do: send the token again, get a lost token back
+    /// from the claim call, or let the lease run out; the owner is the last
+    /// resort, not the only one.
+    fn release_refused(&self, f: Failure, at: &[(u64, String)], caller: &Actor) -> CallToolResult {
+        let mut problems: Vec<Value> = f.problems.iter().map(|p| p.to_json()).collect();
+        if problems.is_empty() {
+            problems = at
+                .iter()
+                .map(|(_, path)| json!({"path": path, "code": f.code, "message": f.message}))
+                .collect();
+        }
+        // the claims the caller holds, with their items and seconds left
+        let mine: Vec<(String, Vec<String>, i64)> = self.store.read(|v, now| {
+            at.iter()
+                .filter_map(|(n, _)| v.claims.get(n))
+                .filter(|c| {
+                    !c.released
+                        && c.holder.agent == caller.agent
+                        && c.holder.session == caller.session
+                })
+                .map(|c| {
+                    let ids = c.items.keys().map(|i| id_str(self, v, *i)).collect();
+                    (
+                        format!("cl-{}", c.no),
+                        ids,
+                        ((c.expires_ms - now) / 1000).max(0),
+                    )
+                })
+                .collect()
+        });
+        let mut extra = json!({"problems": problems});
+        if let Some((cl, ids, left)) = mine.first() {
+            let mut held: Vec<&String> = mine.iter().map(|(c, _, _)| c).collect();
+            held.dedup();
+            extra["yours"] = json!(held);
+            extra["legal_next"] = json!([
+                {"tool": "release", "args": {"claim": cl, "token": "<the token claim returned>", "idempotency_key": "k-<8 to 128 characters, new for each call>"},
+                    "why": format!("you hold {cl}: send it again with the token your claim call returned")},
+                {"tool": "claim", "args": {"ids": ids, "idempotency_key": "<the key of your claim call>"},
+                    "why": format!("lost the token? your claim call sent again with the same ids, ttl_s and idempotency_key returns it while the lease is live and the server has not restarted; or let the lease run out ({left} s left)")},
+                {"owner_only": true, "why": "only if neither works: the owner can release it without the token"}
+            ]);
+        }
+        write_refused("release", code_of(f.code), f.message, extra, json!({}))
     }
 
     /// Many claims, one DISC batch, one key: all or nothing.
@@ -696,13 +993,21 @@ where
                     "items": labels.iter().map(|l| json!({"id": l, "outcome": "applied"})).collect::<Vec<_>>()});
                 write_done(
                     mws,
-                    json!({"released": labels, "ledger": Self::ledger(&c)}),
+                    json!({"released": labels, "ledger": Self::ledger(&c), "receipt": Self::receipt(&c)}),
                     &format!(
                         "Applied: released {}, all in one batch.\nSend the call again only with the same idempotency_key {key:?}.",
                         labels.join(", ")
                     ),
                     false,
                 )
+            }
+            Err(f) if f.code == "not_permitted" => {
+                let at: Vec<(u64, String)> = ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| (*n, format!("/claims/{i}")))
+                    .collect();
+                self.release_refused(f, &at, actor)
             }
             Err(f) => self.failure(op, f, None, None),
         }
@@ -713,20 +1018,49 @@ where
     /// The first answer again, rebuilt from the ledger. A claim token is
     /// never stored, so it is not repeated.
     pub(crate) fn replay(&self, op: &str, rc: u64, token: Option<String>) -> CallToolResult {
+        // the first call changed nothing and committed nothing (FT-597)
+        if rc == flynnos_tron::NOTHING_RC {
+            let mws = json!({"shape": "write-result/0.2", "outcome": "no_change", "repeat": "same_key",
+                "operation": op, "replayed": true, "items": []});
+            let data = json!({"note": "this call applied nothing; the first call with this key changed nothing either, so there is no receipt."});
+            return write_done(
+                mws,
+                data,
+                "Replayed: this key was already used for a call that changed nothing; nothing was written.",
+                false,
+            );
+        }
+        // built before the read below: `receipt_of` takes the store lock
+        // itself, and the lock is not re-entrant
+        let receipt = self.receipt_of(rc);
         let (mut mws, data, text) = self.store.read(|v, now| {
             let j = v.journal.get(&rc);
             let ledger = j.map(|j| json!({"receipt": format!("rc-{rc}"), "first_seq": j.first_seq, "records": j.count})).unwrap_or(Value::Null);
             let mut items = Vec::new();
-            let mut created = serde_json::Map::new();
+            // the items this write created, in creation order (ledger order)
+            let mut made: Vec<(u64, String)> = Vec::new();
             if let Some(j) = j {
                 for (id, ver) in &j.touched {
                     let label = id_str(self, v, *id);
                     items.push(json!({"id": label, "version": vtok(*ver), "outcome": "applied"}));
-                    if v.items.get(id).is_some_and(|i| i.history.iter().any(|h| h.meta.rc == rc && matches!(h.ev, Event::Created { .. }))) {
-                        created.insert(label.clone(), json!(vtok(*ver)));
+                    if let Some(h) = v.items.get(id).and_then(|i| i.history.iter().find(|h| h.meta.rc == rc && matches!(h.ev, Event::Created { .. }))) {
+                        made.push((h.seq, label.clone()));
                     }
                 }
             }
+            made.sort();
+            let created_ids: Vec<String> = made.into_iter().map(|(_, l)| l).collect();
+            // handle -> id, as the first call answered it (FT-584): the
+            // journal keeps each handle's creation index
+            let created: serde_json::Map<String, Value> = j
+                .and_then(|j| j.blob.get("handles"))
+                .and_then(Value::as_object)
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(h, i)| Some((h.clone(), json!(created_ids.get(usize::try_from(i.as_u64()?).ok()?)?))))
+                        .collect()
+                })
+                .unwrap_or_default();
             // batch forms: what the first call named is in its journal blob
             let blob = j.map(|j| &j.blob);
             let released: Vec<String> = blob.and_then(|b| b.get("claims")).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(|n| format!("cl-{n}")).collect()).unwrap_or_default();
@@ -734,18 +1068,64 @@ where
             for l in &released {
                 items.push(json!({"id": l, "outcome": "applied"}));
             }
+            let mut read_ids: Vec<String> = Vec::new();
             if !comments.is_empty() {
                 let mut labels: Vec<String> = blob.and_then(|b| b.get("items")).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(|i| id_str(self, v, i)).collect()).unwrap_or_default();
                 labels.sort();
                 labels.dedup();
                 items.extend(labels.iter().map(|l| json!({"id": l, "outcome": "applied"})));
+                read_ids = labels;
             }
+            // one comment: its id and item, as the first answer gave them (FT-593)
+            let one_comment = blob.and_then(|b| b.get("item")).and_then(Value::as_u64).filter(|_| op == "comment").map(|item| {
+                let no = v.comments.get(&item).and_then(|l| l.iter().find(|x| x.meta.rc == rc)).map(|x| format!("cm-{}", x.no));
+                (id_str(self, v, item), no)
+            });
+            if let Some((label, _)) = &one_comment {
+                read_ids = vec![label.clone()];
+            }
+            // an apply: its links and outcome, as the first answer gave them
+            let (linked, nothing) = match j.filter(|_| op == "apply") {
+                Some(j) => {
+                    let linked = links_in(v, j.first_seq, j.count);
+                    let nothing = changed_nothing(j.count, j.touched.is_empty(), linked.is_empty(), created_ids.is_empty());
+                    (linked, nothing)
+                }
+                None => (Vec::new(), false),
+            };
             let live_claim = v.claims.values().any(|c| c.rc == rc && c.live(now));
             let claim = v.claims.values().find(|c| c.rc == rc).map(|c| format!("cl-{}", c.no)).or_else(|| j.and_then(|j| j.blob.get("claim")).and_then(Value::as_u64).map(|n| format!("cl-{n}")));
-            let mws = json!({"shape": "write-result/0.2", "outcome": "applied", "repeat": "same_key", "operation": op, "replayed": true, "items": items,
-                "object": claim.as_ref().map(|c| json!({"type": "claim", "id": c}))});
-            let created_ids: Vec<&String> = created.keys().collect();
-            let data = json!({"created": created, "created_ids": created_ids, "claim": claim, "ledger": ledger, "note": "this call applied nothing; the answer describes the first call with this key. A claim token is repeated only while the lease is live and the server has not restarted."});
+            let object = match (&one_comment, &claim) {
+                (Some((label, no)), _) => json!({"type": "comment", "id": no, "parent": {"type": "item", "id": label}}),
+                (None, Some(c)) => json!({"type": "claim", "id": c}),
+                (None, None) => Value::Null,
+            };
+            let mut mws = json!({"shape": "write-result/0.2", "outcome": if nothing { "no_change" } else { "applied" }, "repeat": "same_key", "operation": op, "replayed": true, "items": items,
+                "object": object});
+            if one_comment.is_some() {
+                mws["changed"] = json!(["/comments"]);
+            }
+            if op == "apply" {
+                read_ids = items.iter().filter_map(|i| i["id"].as_str().map(str::to_owned)).collect();
+            }
+            link_answer(&mut mws, read_ids, &linked);
+            let mut data = json!({"ledger": ledger, "receipt": receipt, "note": "this call applied nothing; the answer describes the first call with this key."});
+            // claim fields only where a claim was written (FT-593)
+            if let Some(c) = &claim {
+                data["claim"] = json!(c);
+            }
+            if op == "claim" {
+                data["note"] = json!("this call applied nothing; the answer describes the first call with this key. A claim token is repeated only while the lease is live and the server has not restarted.");
+            }
+            if !created.is_empty() {
+                data["created"] = json!(created);
+            }
+            if !created_ids.is_empty() {
+                data["created_ids"] = json!(created_ids);
+            }
+            if !linked.is_empty() {
+                data["links"] = json!(linked.iter().map(|l| l.label.as_str()).collect::<Vec<_>>());
+            }
             let data = {
                 let mut d = data;
                 if !released.is_empty() {
@@ -803,6 +1183,7 @@ where
         let mut data = json!({"seen": shown, "moved": o.moved});
         if let Some(rc) = o.receipt {
             data["ledger"] = json!({"receipt": format!("rc-{rc}")});
+            data["receipt"] = self.receipt_of(rc);
         }
         write_done(
             mws,
@@ -821,6 +1202,60 @@ where
     }
 
     // ------------------------------------------------------- INTERIM plan/apply
+
+    /// A plan's `where` filters on `created` or `updated` as find does: a
+    /// date or time becomes ms and a whole day the reader's own `_within`
+    /// (FT-890). `None` when no op filters on either.
+    fn where_times(&self, args: &Value) -> Result<Option<Value>, Vec<crate::validate::ArgError>> {
+        let Some(ops) = args["ops"].as_array() else {
+            return Ok(None);
+        };
+        let mut out = args.clone();
+        let mut changed = false;
+        let mut errs = Vec::new();
+        for (i, o) in ops.iter().enumerate() {
+            let Some(f) = o
+                .get("where")
+                .and_then(|w| w.get("filter"))
+                .and_then(Value::as_object)
+            else {
+                continue;
+            };
+            for (k, w) in f {
+                let at = format!("/ops/{i}/where/filter/{k}");
+                if w.as_object()
+                    .is_some_and(|m| m.keys().any(|op| op.starts_with('_')))
+                {
+                    errs.push(crate::validate::ArgError {
+                        argument: at,
+                        code: "invalid_argument",
+                        message:
+                            "unknown operator; use eq, ne, in, lt, lte, gt, gte, exists, contains"
+                                .into(),
+                    });
+                    continue;
+                }
+                if !matches!(k.as_str(), "created" | "updated") {
+                    continue;
+                }
+                match crate::reads::norm_time(k, w, &self.cfg.time_zone) {
+                    Ok(n) => {
+                        out["ops"][i]["where"]["filter"][k] = n;
+                        changed = true;
+                    }
+                    Err(m) => errs.push(crate::validate::ArgError {
+                        argument: at,
+                        code: "invalid_argument",
+                        message: m,
+                    }),
+                }
+            }
+        }
+        if !errs.is_empty() {
+            return Err(errs);
+        }
+        Ok(changed.then_some(out))
+    }
 
     #[cfg(test)]
     pub(crate) fn plan(&self, args: &Value, who: &Ident) -> CallToolResult {
@@ -859,20 +1294,21 @@ where
             },
         };
         // a masked re-plan must not be applied as-is: it would write the placeholder
-        let masked = placeholder_at(&args["ops"], &|k| self.is_sensitive_name(k));
-        if !masked.is_empty() {
-            let errs: Vec<crate::validate::ArgError> = masked
-                .into_iter()
-                .map(|argument| crate::validate::ArgError {
-                    argument,
-                    code: "invalid_argument",
-                    message:
-                        "supply the real value; this is a placeholder or a read mask, not a value"
-                            .into(),
-                })
-                .collect();
-            return arg_refused(self.def(op), &errs);
+        // and a proposed procedure's SKILL.md: only the server can read the blob
+        let bad = self.check_write_ops(&args["ops"], who);
+        if !bad.is_empty() {
+            return arg_refused(self.def(op), &bad);
         }
+        // a where takes created and updated as find does (FT-890)
+        let timed;
+        let args = match self.where_times(args) {
+            Ok(None) => args,
+            Ok(Some(a)) => {
+                timed = a;
+                &timed
+            }
+            Err(e) => return arg_refused(self.def(op), &e),
+        };
         if flynnos_tron::Tron::<S>::is_device_batch(&args["ops"]) {
             let r = self.plan_device_ops(&args["ops"], who, &self.principal(&actor));
             return self.gate_after_plan(who, note, r, Vec::new());
@@ -881,7 +1317,7 @@ where
             .tron
             .plan(&self.principal(&actor), &args["ops"], presented.clone())
         {
-            Err(r) => self.plan_refused(r, &args["ops"], presented.as_ref()),
+            Err(r) => self.plan_refused(r, &args["ops"], presented.as_ref(), Some(&actor)),
             Ok(out) => {
                 let (n, p) = (out.n, out.planned);
                 let targets = plan_targets(&p);
@@ -892,17 +1328,34 @@ where
                         .collect()
                 });
                 let counts = json!(p.counts);
+                let warnings: Vec<Value> = p.warnings.iter().map(|w| w.to_json()).collect();
                 let mut pv = p.preview;
+                let mut omitted = 0;
                 if args["preview"].as_str() != Some("full") {
                     compact_preview(&mut pv);
+                    (pv, omitted) = slim_preview(pv, &warnings);
                 }
-                let out = json!({
-                    "plan_id": format!("pl-{n}"), "expires_in_s": out.ttl_ms / 1000, "digest": p.digest, "guarantee": "all_or_nothing",
-                    "interim": "plan ids are held in memory and void at restart; replaced when the shared write engine lands",
-                    "counts": counts, "preview": pv, "warnings": p.warnings.iter().map(|w| w.to_json()).collect::<Vec<_>>(), "reads": reads,
-                    "replanned": p.replanned.iter().map(|r| r.to_json()).collect::<Vec<_>>(),
+                // FT-641: no fixed text on every answer (the digest stays on
+                // the server, all-or-nothing is in the tool text, a lost plan
+                // says so when applied) and no empty lists
+                let mut out = json!({
+                    "plan_id": format!("pl-{n}"), "expires_in_s": out.ttl_ms / 1000,
+                    "counts": counts, "preview": pv,
                     "next_call": {"tool": "apply", "arguments": {"plan_id": format!("pl-{n}"), "idempotency_key": format!("k-pl{n}-{}", &p.digest[..8])}}
                 });
+                let replanned: Vec<Value> = p.replanned.iter().map(|r| r.to_json()).collect();
+                for (k, list) in [
+                    ("warnings", warnings),
+                    ("reads", reads),
+                    ("replanned", replanned),
+                ] {
+                    if !list.is_empty() {
+                        out[k] = json!(list);
+                    }
+                }
+                if omitted > 0 {
+                    out["preview_omitted"] = json!({"no_change_rows": omitted, "send": "preview:\"full\" lists every row"});
+                }
                 self.gate_after_plan(who, note, crate::result::read_ok(out), targets)
             }
         }
@@ -913,14 +1366,17 @@ where
         r: Refused,
         ops: &Value,
         presented: Option<&Presented>,
+        caller: Option<&Actor>,
     ) -> CallToolResult {
         let now = self.store.read(|_, now| now);
         let mut problems: Vec<Value> = r.problems.iter().map(|p| p.to_json()).collect();
         self.humanize_lock_times(&mut problems, now);
+        let own = self.own_lock_next(&mut problems, caller, false);
         let msg = format!(
             "{} problem(s); no plan was made, nothing was written",
             problems.len()
         );
+        let mut problems = group_problems(problems);
         if !r.conflicts.is_empty() {
             return self.conflict_result(
                 "plan",
@@ -936,11 +1392,80 @@ where
                 .or_else(|| r.problems.first().map(|p| p.code))
                 .unwrap_or("invalid_argument"),
         );
+        let version_next = self.version_required_next(&mut problems, ops);
         let mut extra = json!({"problems": problems});
         if let Some(next) = comment_hint(&r.problems, ops) {
+            extra["legal_next"] = next;
+        } else if let Some(next) = own {
+            extra["legal_next"] = next;
+        } else if let Some(next) = too_many_hint(&r.problems, ops) {
+            extra["legal_next"] = json!([next]);
+        } else if let Some(next) = version_next {
             extra["legal_next"] = json!([next]);
         }
         error(code, msg, extra, &[])
+    }
+
+    /// FT-621: an op sent without `expected_version` says the item's current
+    /// version (`have`, and `current_state`), and the plan again with those
+    /// versions filled in is the next step. The guard holds: the caller still
+    /// sends the plan again itself, with the version in it.
+    fn version_required_next(&self, problems: &mut [Value], ops: &Value) -> Option<Value> {
+        let mut again = ops.clone();
+        let mut filled = 0;
+        let mut others = false;
+        for p in problems.iter_mut() {
+            if p["code"] != "version_required" {
+                others = true;
+                continue;
+            }
+            let Some(n) = p["path"]
+                .as_str()
+                .and_then(|a| a.strip_prefix("/ops/"))
+                .and_then(|a| a.strip_suffix("/expected_version"))
+                .and_then(|n| n.parse::<usize>().ok())
+            else {
+                others = true;
+                continue;
+            };
+            let Some(id) = ops
+                .get(n)
+                .and_then(|o| o.get("id"))
+                .and_then(|i| self.id_arg(i, "/id").ok())
+            else {
+                others = true;
+                continue;
+            };
+            let found = self.store.read(|v, now| {
+                v.items.get(&id).map(|it| {
+                    let mut st =
+                        self.item_json(v, it, "summary", &Some(vec!["status".to_owned()]), now);
+                    if let Some(o) = st.as_object_mut() {
+                        for k in ["state", "parent", "held_by"] {
+                            o.remove(k);
+                        }
+                    }
+                    (vtok(it.version), st)
+                })
+            });
+            let Some((have, state)) = found else {
+                others = true;
+                continue;
+            };
+            p["have"] = json!(have);
+            p["current_state"] = state;
+            again[n]["expected_version"] = json!(have);
+            filled += 1;
+        }
+        if filled == 0 || others {
+            return None;
+        }
+        let (_, leaky) = self.mask_sensitive_sets(&mut again);
+        if leaky {
+            return None;
+        }
+        Some(json!({"tool": "plan", "args": {"ops": again},
+            "why": "the same ops with each item's current v filled in; look at current_state first, you still send the version yourself"}))
     }
 
     /// The exact `plan` call for ops `apply` refused to take without a plan
@@ -969,6 +1494,10 @@ where
     /// its own ledger write under a key derived from the apply's, so a retry
     /// of the apply with the same key finishes a release that did not land.
     pub(crate) fn apply(&self, args: &Value, who: &Ident) -> CallToolResult {
+        // "is this what you said?": a form to Flynn (FT-207), in its own call
+        if crate::forms::is_confirm_call(args) {
+            return self.confirm_words(args, who);
+        }
         if args.get("release_after") != Some(&json!(true)) {
             return self.apply_inner(args, who);
         }
@@ -1030,6 +1559,18 @@ where
     }
 
     pub(crate) fn apply_inner(&self, args: &Value, who: &Ident) -> CallToolResult {
+        self.apply_core(args, who, false)
+    }
+
+    /// [`Core::apply_inner`]; `form_answered` is true only for the one update
+    /// `confirm_words` makes after the client's yes: it is written as role
+    /// `agent_form`, the only role RC-015 lets set the form label.
+    pub(crate) fn apply_core(
+        &self,
+        args: &Value,
+        who: &Ident,
+        form_answered: bool,
+    ) -> CallToolResult {
         let op = "apply";
         let actor = match self.writer(op, who, true) {
             Ok(a) => a,
@@ -1048,17 +1589,9 @@ where
             );
         }
         if let Some(ops) = inline {
-            let masked = placeholder_at(ops, &|k| self.is_sensitive_name(k));
+            let masked = self.check_placeholders(ops);
             if !masked.is_empty() {
-                let errs: Vec<crate::validate::ArgError> = masked
-                    .into_iter()
-                    .map(|argument| crate::validate::ArgError {
-                        argument,
-                        code: "invalid_argument",
-                        message: "supply the real value; this is a placeholder or a read mask, not a value".into(),
-                    })
-                    .collect();
-                return arg_refused(self.def(op), &errs);
+                return arg_refused(self.def(op), &masked);
             }
             // device ops: only reads apply without a plan
             if flynnos_tron::Tron::<S>::is_device_batch(ops) {
@@ -1101,7 +1634,11 @@ where
             });
         let result = match inline {
             Some(ops) => self.tron.apply_inline_claimed(
-                &self.principal(&actor),
+                &if form_answered {
+                    Principal::mcp_form(actor.agent.clone(), actor.session.clone())
+                } else {
+                    self.principal(&actor)
+                },
                 ops,
                 &key,
                 inline_claim.clone(),
@@ -1110,7 +1647,15 @@ where
         };
         let done = match result {
             Err(ApplyErr::Refused(r)) => {
-                let problems: Vec<Value> = r.problems.iter().map(|p| p.to_json()).collect();
+                let mut problems: Vec<Value> = r.problems.iter().map(|p| p.to_json()).collect();
+                // a lock says when it ends, as plan says it (FT-595)
+                let now = self.store.read(|_, now| now);
+                self.humanize_lock_times(&mut problems, now);
+                let own = self.own_lock_next(
+                    &mut problems,
+                    Some(&actor),
+                    inline.is_some_and(|o| flynnos_tron::Tron::<S>::is_inline_update(o)),
+                );
                 // an inline update planned on a stale version: the same
                 // conflict answer as a stale plan
                 if !r.conflicts.is_empty() {
@@ -1136,6 +1681,8 @@ where
                     && let Some(next) = self.plan_instead(ops)
                 {
                     extra["legal_next"] = json!([next]);
+                } else if let Some(next) = own {
+                    extra["legal_next"] = next;
                 }
                 return write_refused(
                     op,
@@ -1148,16 +1695,50 @@ where
             Ok(Done::Replay { rc, token }) => return self.replay(op, rc, token),
             Ok(Done::Reused { rc }) => return self.reused(op, &key, rc),
             Ok(Done::Applied(a)) => a,
-            Err(ApplyErr::NotFound) => {
+            Err(ApplyErr::NotFound)
+                if inline.is_none() && self.tron.plan_of_same_agent(&self.principal(&actor), n) =>
+            {
+                // FT-628: the plan is alive, made in another session
                 return write_refused(
                     op,
                     "plan_not_found",
                     format!(
-                        "no plan {pid} for you: it was never made, already used, or the server restarted; nothing was written"
+                        "{pid} was made in another session (or on another connection) of yours; a plan is applied only with the session it was planned with. It is still there; nothing was written"
                     ),
-                    json!({}),
+                    json!({"cause": "other_session", "legal_next": [
+                        {"tool": "apply", "args": {"plan_id": pid, "session": "<the session you sent to plan>", "idempotency_key": "k-<8 to 128 characters, new for each call>"},
+                            "why": "send apply again with the session you planned with"},
+                        {"tool": "plan", "args": {"ops": "<the same ops>", "session": "<your session>"},
+                            "why": "or plan again in this session"}
+                    ]}),
                     json!({}),
                 );
+            }
+            Err(ApplyErr::NotFound) => {
+                // say it was spent, when the server still knows (FT-945)
+                let spent_rc = self.tron.plan_spent_rc(&self.principal(&actor), n);
+                let spent = spent_rc.map(|(c, _)| c);
+                // FT-1059: an applied plan is found by its receipt; planning
+                // the same ops again would write everything a second time
+                if let Some(("applied", rc)) = spent_rc {
+                    return self.plan_already_applied(op, pid, rc);
+                }
+                let message = match spent {
+                    Some("applied") => format!(
+                        "{pid} was already applied; a plan is single use. Nothing was written"
+                    ),
+                    Some(code) => format!(
+                        "{pid} was spent by an apply refused with {code}; a refused plan is single use (only a locked one stays). Plan again; nothing was written"
+                    ),
+                    None => format!(
+                        "no plan {pid} for you: it was never made, already used, or the server restarted; nothing was written"
+                    ),
+                };
+                let extra = match spent {
+                    Some(c) => json!({"cause": if c == "applied" { "applied" } else { "spent" }}),
+                    None => json!({}),
+                };
+                return write_refused(op, "plan_not_found", message, extra, json!({}));
             }
             Err(ApplyErr::Expired) => {
                 return write_refused(
@@ -1172,7 +1753,9 @@ where
                 failure,
                 ops,
                 presented,
-            }) => return self.failure(op, failure, Some(&ops), presented.as_ref()),
+            }) => {
+                return self.failure_as(op, failure, Some(&ops), presented.as_ref(), Some(&actor));
+            }
         };
         {
             {
@@ -1186,29 +1769,104 @@ where
                 let ids_created: Vec<String> = self
                     .store
                     .read(|v, _| c.created.iter().map(|(i, _)| id_str(self, v, *i)).collect());
-                // offer undo only where it can work: a receipt that created,
-                // moved, voided or re-kinded an item is refused by undo
-                let undo_hint = self
-                    .store
-                    .read(|v, _| receipt_undoable(v, &c))
-                    .then(|| json!({"op": "undo", "receipt": format!("rc-{}", c.no), "within_s": flynnos_tron::UNDO_WINDOW_MS / 1000}));
-                let mut mws = json!({"shape": "write-result/0.2", "outcome": "applied", "repeat": "same_key", "operation": "apply", "items": items,
-                    "applied_count": done.ops, "read_with": {"tool": "get", "arguments": {"ids": labels, "view": "work"}}, "version_argument": "expected_version"});
+                // comments that rode in the batch (FT-467): their ids, as a
+                // comment batch answers them
+                let comment_ids: Vec<String> = self.store.read(|v, _| {
+                    v.journal
+                        .get(&c.no)
+                        .and_then(|j| j.blob.get("comments"))
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_u64)
+                                .map(|n| format!("cm-{n}"))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                });
+                // the link records it added or removed (a link or attach
+                // moves no item's version, FT-602): `LK-n`, the item ends,
+                // and the words for the answer
+                let linked = self.store.read(|v, _| {
+                    c.links
+                        .iter()
+                        .filter_map(|s| flynnos_items::ids::split_id(*s))
+                        .filter_map(|(_, n)| v.links.get(n))
+                        .map(|r| link_written(r, c.first_seq, c.count))
+                        .collect::<Vec<_>>()
+                });
+                // every op was a no-op (a tag already there): nothing was
+                // committed (count 0), or an older bare batch (FT-597)
+                let nothing = changed_nothing(
+                    c.count,
+                    c.touched.is_empty(),
+                    linked.is_empty(),
+                    ids_created.is_empty(),
+                );
+                // offer undo only where it can work (an undo is planned:
+                // `tool` says so, FT-946): a receipt that voided or
+                // re-kinded an item is refused by undo
+                let undo_hint = (!nothing && self.store.read(|v, _| receipt_undoable(v, &c)))
+                    .then(|| json!({"tool": "plan", "op": "undo", "receipt": format!("rc-{}", c.no), "within_s": flynnos_tron::UNDO_WINDOW_MS / 1000}));
+                // the touched items are `items` only: no `object` repeating
+                // a lone item, no constant keys (FT-640)
+                let mut mws = json!({"shape": "write-result/0.2", "outcome": if nothing { "no_change" } else { "applied" }, "repeat": "same_key", "operation": "apply", "items": items,
+                    "applied_count": done.ops});
+                link_answer(&mut mws, labels, &linked);
+                // every field path the write changed on each item, from
+                // all of that item's history entries in this receipt, not
+                // only the last one (FT-1017)
+                let changed: Vec<Vec<String>> = self.store.read(|v, _| {
+                    c.touched
+                        .keys()
+                        .map(|i| {
+                            let mut paths: Vec<String> = v
+                                .items
+                                .get(i)
+                                .map(|it| {
+                                    it.history
+                                        .iter()
+                                        .filter(|h| h.meta.rc == c.no)
+                                        .flat_map(|h| h.ev.changed())
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            paths.sort();
+                            paths.dedup();
+                            paths
+                        })
+                        .collect()
+                });
                 if items.len() == 1 {
-                    mws["object"] = json!({"type": "item", "id": items[0]["id"], "version": items[0]["version"]});
-                    mws["changed"] = json!(self.store.read(|v, _| {
-                        c.touched
-                            .keys()
-                            .next()
-                            .and_then(|i| v.items.get(i))
-                            .and_then(|it| it.history.iter().rev().find(|h| h.meta.rc == c.no))
-                            .map(|h| h.ev.changed())
-                            .unwrap_or_default()
-                    }));
+                    mws["changed"] = json!(changed[0]);
+                } else if let Some(rows) = mws["items"].as_array_mut() {
+                    // several items: each row says its own
+                    for (row, ch) in rows.iter_mut().zip(&changed) {
+                        if !ch.is_empty() {
+                            row["changed"] = json!(ch);
+                        }
+                    }
                 }
                 // the touched items and their versions are `mws.items` only;
                 // empty lists are left out (write-result/0.2)
-                let mut data = json!({"created": created, "created_ids": ids_created, "ledger": Self::ledger(&c)});
+                // a batch that changed nothing was never committed: no
+                // ledger rows, no receipt (FT-597)
+                let mut data = if c.count == 0 {
+                    json!({})
+                } else {
+                    json!({"ledger": Self::ledger(&c), "receipt": Self::receipt(&c)})
+                };
+                // empty on an update: omitted rather than sent as {} and []
+                // handle -> id only when the plan named handles (FT-584)
+                if !created.is_empty() {
+                    data["created"] = json!(created);
+                }
+                if !ids_created.is_empty() {
+                    data["created_ids"] = json!(ids_created);
+                }
+                if !comment_ids.is_empty() {
+                    data["comments"] = json!(comment_ids);
+                }
                 if !done.warnings.is_empty() {
                     data["warnings"] = json!(done.warnings);
                 }
@@ -1218,6 +1876,10 @@ where
                 }
                 if let Some(h) = undo_hint {
                     data["undo"] = h;
+                }
+                if !linked.is_empty() {
+                    data["links"] =
+                        json!(linked.iter().map(|l| l.label.as_str()).collect::<Vec<_>>());
                 }
                 // the plan's would_assign ids were advisory: say which moved
                 let moved: Vec<Value> = done
@@ -1233,16 +1895,32 @@ where
                 write_done(
                     mws,
                     data,
-                    &format!(
-                        "Applied: {} operation(s), {} item(s) written{}.\nSend the call again only with the same idempotency_key {key:?}.",
-                        done.ops,
-                        items.len(),
-                        if ids_created.is_empty() {
-                            String::new()
-                        } else {
-                            format!(", created {}", ids_created.join(", "))
-                        }
-                    ),
+                    &if nothing {
+                        format!(
+                            "No change: {} operation(s), each already true; nothing was committed, so there is no receipt and nothing to undo.\nSend the call again only with the same idempotency_key {key:?}.",
+                            done.ops
+                        )
+                    } else {
+                        format!(
+                            "Applied: {} operation(s), {} item(s) written{}{}{}.\nSend the call again only with the same idempotency_key {key:?}.",
+                            done.ops,
+                            items.len(),
+                            if ids_created.is_empty() {
+                                String::new()
+                            } else {
+                                format!(", created {}", ids_created.join(", "))
+                            },
+                            if comment_ids.is_empty() {
+                                String::new()
+                            } else {
+                                format!(", {} comment(s) added", comment_ids.len())
+                            },
+                            linked
+                                .iter()
+                                .map(|l| format!(", {}", l.words))
+                                .collect::<String>()
+                        )
+                    },
                     false,
                 )
             }
@@ -1254,12 +1932,66 @@ where
     /// milliseconds.
     fn humanize_lock_times(&self, problems: &mut [Value], now: i64) {
         for p in problems {
+            // a locked problem carries its holder and expiry as fields
+            if let Some(ms) = p.get("expires_ms").and_then(Value::as_i64) {
+                p["t_local"] = json!(self.local(ms));
+                p["seconds_left"] = json!(((ms - now) / 1000).max(0));
+            }
             if let Some(m) = p["message"].as_str()
                 && let Some(n) = humanize_until(m, now, |ms| self.local(ms))
             {
                 p["message"] = json!(n);
             }
         }
+    }
+
+    /// A lock the caller itself holds (same agent and session, FT-596):
+    /// rewrite each such problem's fix to "pass your claim", and return the
+    /// `legal_next` that says how, the call first. `apply_inline` is true for
+    /// one guarded inline update, which takes the claim on apply itself;
+    /// anything else passes it to plan. `None` when no lock is the caller's.
+    fn own_lock_next(
+        &self,
+        problems: &mut [Value],
+        caller: Option<&Actor>,
+        apply_inline: bool,
+    ) -> Option<Value> {
+        let a = caller?;
+        let mut claims: Vec<String> = Vec::new();
+        for p in problems.iter_mut() {
+            if p["code"] != "locked"
+                || p["holder"].as_str() != Some(a.agent.as_str())
+                || p["session"].as_str() != Some(a.session.as_str())
+            {
+                continue;
+            }
+            let Some(cl) = p["claim"].as_str().map(str::to_owned) else {
+                continue;
+            };
+            p["fix"] = json!(format!(
+                "you hold {cl} (this session): send the same call with claim {{\"id\":\"{cl}\",\"token\":\"<the token claim returned>\"}}; lost the token? send your claim call again with the same idempotency_key"
+            ));
+            p["yours"] = json!(true);
+            if !claims.contains(&cl) {
+                claims.push(cl);
+            }
+        }
+        let cl = claims.first()?;
+        let claim_arg = json!({"id": cl, "token": "<the token claim returned>"});
+        let first = if apply_inline {
+            json!({"tool": "apply", "args": {"ops": "<the same ops>", "claim": claim_arg, "idempotency_key": "k-<8 to 128 characters, new for each call>"},
+                "why": format!("you hold {cl}: send the same update with your claim")})
+        } else {
+            json!({"tool": "plan", "args": {"ops": "<the same ops>", "claim": claim_arg},
+                "why": format!("you hold {cl}: plan the same ops with your claim, then apply")})
+        };
+        Some(json!([
+            first,
+            {"tool": "claim", "args": {"ids": "<the ids of your claim call>", "idempotency_key": "<the key of your claim call>"},
+                "why": "lost the token? your claim call sent again with its idempotency_key returns it while the lease is live and the server has not restarted"},
+            {"tool": "release", "args": {"claim": cl, "token": "<the token claim returned>", "idempotency_key": "k-<8 to 128 characters, new for each call>"},
+                "why": "or release the claim when you no longer need it"}
+        ]))
     }
 
     pub(crate) fn def(&self, name: &str) -> &crate::tools::ToolDef {
@@ -1270,28 +2002,68 @@ where
     }
 }
 
-/// A `comment` op sent to plan is not a plan op (comments are never locked
-/// and are their own write): the legal next step is the comment tool, with
-/// the call the op asked for as far as the op says it (its item and body).
+/// FT-615: a `where` that picks too many items is counted with that same
+/// `where` (it reads as a find query), not with an empty query.
+fn too_many_hint(problems: &[flynnos_items::schema::Problem], ops: &Value) -> Option<Value> {
+    let p = problems.iter().find(|p| p.code == "too_many")?;
+    let at = p.path.strip_prefix("/ops/")?;
+    let n: usize = at.split('/').next()?.parse().ok()?;
+    let w = ops.get(n)?.get("where")?.as_object()?;
+    let mut q = serde_json::Map::new();
+    for k in ["kinds", "state", "filter", "text"] {
+        if let Some(v) = w.get(k) {
+            q.insert(k.to_owned(), v.clone());
+        }
+    }
+    q.insert("count_only".to_owned(), json!(true));
+    Some(json!({
+        "tool": "find",
+        "args": {"queries": [Value::Object(q)]},
+        "why": "count what this where picks, then narrow it (add a filter) or split it into several plans of at most 200"
+    }))
+}
+
+/// The receipt block (FT-204) without a `checkpoint` that is null: no
+/// checkpoint index exists yet, so the key says nothing (FT-640).
+fn lean_receipt(mut r: Value) -> Value {
+    if r.get("checkpoint").is_some_and(Value::is_null)
+        && let Some(o) = r.as_object_mut()
+    {
+        o.remove("checkpoint");
+    }
+    r
+}
+
+/// A plan of only `comment` ops has nothing to preview (comments are never
+/// locked; beside other ops they ride in the plan, FT-467): the legal next
+/// step is apply with the same ops, then the comment tool for one (FT-1040).
 fn comment_hint(problems: &[flynnos_items::schema::Problem], ops: &Value) -> Option<Value> {
     let p = problems
         .iter()
-        .find(|p| p.message.starts_with("comment is not a plan op"))?;
+        .find(|p| p.message.starts_with("comments alone are not a plan op"))?;
     let op = ops.pointer(p.path.strip_suffix("/op")?.strip_prefix("/ops")?);
     let text = |k: &str| {
         op.and_then(|o| o.get(k))
             .and_then(Value::as_str)
             .filter(|s| !s.starts_with('$'))
     };
-    Some(json!({
-        "tool": "comment",
-        "why": "comments are never locked and are not plan ops; make this one with its own call",
-        "args": {
-            "id": text("id").unwrap_or("FT-12"),
-            "body": text("body").unwrap_or("..."),
-            "idempotency_key": "k-<8 to 128 characters, new for each call>"
+    let key = "k-<8 to 128 characters, new for each call>";
+    Some(json!([
+        {
+            "tool": "apply",
+            "why": "comments need no plan: apply takes the same ops as they are",
+            "args": {"ops": ops, "idempotency_key": key}
+        },
+        {
+            "tool": "comment",
+            "why": "or make one comment with its own call",
+            "args": {
+                "id": text("id").unwrap_or("FT-12"),
+                "body": text("body").unwrap_or("..."),
+                "idempotency_key": key
+            }
         }
-    }))
+    ]))
 }
 
 /// What a masked re-plan carries where a Sensitive value was.
@@ -1315,6 +2087,194 @@ fn compact_preview(rows: &mut [Value]) {
             }
         }
     }
+}
+
+/// A plan with more rows than this shows only the rows that change or warn
+/// (FT-441); `counts` still has every op. Smaller plans show every row.
+const COMPACT_ROWS: usize = 12;
+
+/// The compact preview of a bulk plan: drops the `no_change` rows that carry
+/// no warning, and the per-item map of a bulk row (its `count` stays; the
+/// item rows follow it). Returns the rows kept and how many were dropped.
+/// `preview:"full"` skips this.
+fn slim_preview(rows: Vec<Value>, warnings: &[Value]) -> (Vec<Value>, usize) {
+    if rows.len() <= COMPACT_ROWS {
+        return (rows, 0);
+    }
+    let warned = |at: &str| {
+        !at.is_empty()
+            && warnings.iter().any(|w| {
+                w["path"]
+                    .as_str()
+                    .is_some_and(|p| p == at || p.starts_with(&format!("{at}/")))
+            })
+    };
+    let mut dropped = 0;
+    let mut kept = Vec::with_capacity(rows.len());
+    for mut row in rows {
+        let idle = row["no_change"] == json!(true);
+        if idle && !warned(row["at"].as_str().unwrap_or("")) {
+            dropped += 1;
+            continue;
+        }
+        if row["op"] == json!("bulk")
+            && let Some(o) = row.as_object_mut()
+        {
+            o.remove("targets");
+        }
+        kept.push(row);
+    }
+    (collapse_bulk(kept, &warned), dropped)
+}
+
+/// The first item id (`FT-12`, `CP-3`) in a text.
+fn first_id(s: &str) -> Option<&str> {
+    let b = s.as_bytes();
+    let mut k = 0;
+    while k < b.len() {
+        let start = k;
+        while k < b.len() && b[k].is_ascii_uppercase() {
+            k += 1;
+        }
+        let letters = k - start;
+        if (1..=4).contains(&letters)
+            && (start == 0 || !b[start - 1].is_ascii_alphanumeric())
+            && k + 1 < b.len()
+            && b[k] == b'-'
+            && b[k + 1].is_ascii_digit()
+        {
+            let mut e = k + 1;
+            while e < b.len() && b[e].is_ascii_digit() {
+                e += 1;
+            }
+            if e == b.len() || !b[e].is_ascii_alphanumeric() {
+                return Some(&s[start..e]);
+            }
+            k = e;
+            continue;
+        }
+        k = start + 1;
+    }
+    None
+}
+
+/// FT-549: one problem a bulk op hits on every item (the same code, words
+/// and fix but for the item's id) is reported once, with the other ids
+/// under `same_for`, not once per item.
+fn group_problems(problems: Vec<Value>) -> Vec<Value> {
+    if problems.len() < 3 {
+        return problems;
+    }
+    let key = |p: &Value| -> Option<(String, String)> {
+        let path = p["path"].as_str()?;
+        // only the rows a bulk op made (targets or where) are grouped
+        let (op, _) = path
+            .split_once("/where/")
+            .or_else(|| path.split_once("/targets/"))?;
+        let msg = p["message"].as_str()?;
+        let id = first_id(msg)?;
+        let mut q = p.clone();
+        let o = q.as_object_mut()?;
+        o.remove("path");
+        o.insert("message".into(), json!(msg.replace(id, "\u{0}")));
+        if let Some(f) = p["fix"].as_str() {
+            o.insert("fix".into(), json!(f.replace(id, "\u{0}")));
+        }
+        Some((op.to_owned(), q.to_string()))
+    };
+    let mut out: Vec<Value> = Vec::with_capacity(problems.len());
+    let mut groups: Vec<(String, String, usize)> = Vec::new();
+    for p in problems {
+        if let Some((op, k)) = key(&p)
+            && let Some(g) = groups.iter().find(|g| g.0 == op && g.1 == k)
+        {
+            let id = first_id(p["message"].as_str().unwrap_or(""))
+                .unwrap_or("")
+                .to_owned();
+            let first = &mut out[g.2];
+            match first.get_mut("same_for").and_then(Value::as_array_mut) {
+                Some(a) => a.push(json!(id)),
+                None => first["same_for"] = json!([id]),
+            }
+            continue;
+        }
+        if let Some((op, k)) = key(&p) {
+            groups.push((op, k, out.len()));
+        }
+        out.push(p);
+    }
+    for p in &mut out {
+        if let Some(n) = p.get("same_for").and_then(Value::as_array).map(Vec::len) {
+            p["count"] = json!(n + 1);
+        }
+    }
+    out
+}
+
+/// FT-614: the rows a bulk op made that differ only by item (`id`, `at`,
+/// `i`) are one row on the bulk header (`each`) and the list of their ids
+/// (`ids`); a row that warns or differs stays as it is.
+fn collapse_bulk(rows: Vec<Value>, warned: &dyn Fn(&str) -> bool) -> Vec<Value> {
+    let headers: Vec<String> = rows
+        .iter()
+        .filter(|r| r["op"] == json!("bulk"))
+        .filter_map(|r| r["at"].as_str().map(str::to_owned))
+        .collect();
+    let mut rows = rows;
+    for at in headers {
+        let pre = [format!("{at}/where/"), format!("{at}/targets/")];
+        let of_bulk = |r: &Value| {
+            r["at"]
+                .as_str()
+                .is_some_and(|a| pre.iter().any(|p| a.starts_with(p.as_str())))
+        };
+        let bare = |r: &Value| {
+            let mut b = r.clone();
+            if let Some(o) = b.as_object_mut() {
+                for k in ["id", "at", "i"] {
+                    o.remove(k);
+                }
+            }
+            b
+        };
+        // the most common shape among the bulk's rows that do not warn
+        let mut shapes: Vec<(Value, usize)> = Vec::new();
+        for r in rows.iter().filter(|r| of_bulk(r)) {
+            if warned(r["at"].as_str().unwrap_or("")) {
+                continue;
+            }
+            let b = bare(r);
+            match shapes.iter_mut().find(|(s, _)| *s == b) {
+                Some(s) => s.1 += 1,
+                None => shapes.push((b, 1)),
+            }
+        }
+        let Some((each, n)) = shapes.into_iter().max_by_key(|s| s.1) else {
+            continue;
+        };
+        if n < 2 {
+            continue;
+        }
+        let mut ids = Vec::with_capacity(n);
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            if of_bulk(&r) && !warned(r["at"].as_str().unwrap_or("")) && bare(&r) == each {
+                ids.push(r["id"].clone());
+            } else {
+                out.push(r);
+            }
+        }
+        rows = out;
+        if let Some(h) = rows
+            .iter_mut()
+            .find(|r| r["op"] == json!("bulk") && r["at"] == json!(at))
+            && let Some(o) = h.as_object_mut()
+        {
+            o.insert("each".into(), each);
+            o.insert("ids".into(), Value::Array(ids));
+        }
+    }
+    rows
 }
 
 /// One `{field, from, to}` change as `{field, from_len, to_len, ...}` when
@@ -1358,6 +2318,90 @@ fn compact_change(c: &Value) -> Option<Value> {
         o["after"] = json!(txt(&to[a..bt]));
     }
     Some(o)
+}
+
+/// A link record one write added or removed.
+struct LinkWritten {
+    /// `LK-n`
+    label: String,
+    /// the item ends, as ids (`FT-7`); a blob or outside end is left out
+    ends: Vec<String>,
+    /// "linked FT-1 -> FT-2 (LK-3)" or "unlinked ..."
+    words: String,
+}
+
+/// Records in a batch that wrote nothing but itself: its journal record and
+/// its seal (`Store::commit` counts `drafts + 2`).
+const BARE_BATCH: u32 = 2;
+
+/// True only when a batch provably changed nothing (FT-597): no record past
+/// its journal record and seal, so a plugin op, a comment or any other write
+/// that adds a record can never read as `no_change`.
+fn changed_nothing(count: u32, no_items: bool, no_links: bool, no_created: bool) -> bool {
+    count <= BARE_BATCH && no_items && no_links && no_created
+}
+
+/// The answer's read and link fields: a read of the items and the links'
+/// item ends (never a read of no ids), and for a write that moved no item
+/// but links, `changed: /links` and the link as the object (FT-602).
+fn link_answer(mws: &mut Value, mut read_ids: Vec<String>, linked: &[LinkWritten]) {
+    let items_empty = mws["items"].as_array().is_none_or(Vec::is_empty);
+    for l in linked {
+        for e in &l.ends {
+            if !read_ids.contains(e) {
+                read_ids.push(e.clone());
+            }
+        }
+    }
+    if !read_ids.is_empty() {
+        mws["read_with"] = json!({"tool": "get", "arguments": {"ids": read_ids, "view": "work"}});
+    }
+    if items_empty && !linked.is_empty() {
+        mws["changed"] = json!(["/links"]);
+        if let [one] = linked {
+            mws["object"] = json!({"type": "link", "id": one.label});
+        }
+    }
+}
+
+/// One link record as a batch that starts at `first` and holds `count`
+/// records wrote it: added, or removed when its removal is in the batch.
+fn link_written(r: &flynnos_links::LinkRecord, first: u64, count: u32) -> LinkWritten {
+    let label = format!("LK-{}", r.no);
+    let inside = |seq: u64| seq >= first && seq < first + u64::from(count);
+    let gone = r.removed.as_ref().is_some_and(|x| inside(x.seq));
+    let ends = [&r.from, &r.to]
+        .into_iter()
+        .filter(|e| matches!(e, flynnos_links::Ref::Item { .. }))
+        .map(ToString::to_string)
+        .collect();
+    let words = format!(
+        "{} {} -> {} ({label})",
+        if gone { "unlinked" } else { "linked" },
+        r.from,
+        r.to
+    );
+    LinkWritten { label, ends, words }
+}
+
+/// The link records a batch added or removed, in ledger order: a replay
+/// has no `Committed`, so they are found by the batch's seq range.
+fn links_in(v: &flynnos_items::model::View, first: u64, count: u32) -> Vec<LinkWritten> {
+    let end = first + u64::from(count);
+    let mut hit: Vec<(u64, &flynnos_links::LinkRecord)> = v
+        .links
+        .records()
+        .filter_map(|r| {
+            let seqs = std::iter::once(r.seq).chain(r.removed.as_ref().map(|x| x.seq));
+            seqs.filter(|s| *s >= first && *s < end)
+                .min()
+                .map(|s| (s, r))
+        })
+        .collect();
+    hit.sort_by_key(|(s, _)| *s);
+    hit.into_iter()
+        .map(|(_, r)| link_written(r, first, count))
+        .collect()
 }
 
 fn plan_targets(p: &flynnos_items::plan::Planned) -> Vec<u64> {
@@ -1431,6 +2475,40 @@ fn pointer(parts: &[String]) -> String {
         .iter()
         .map(|p| format!("/{}", p.replace('~', "~0").replace('/', "~1")))
         .collect()
+}
+
+impl<S: disc::Store> Core<S>
+where
+    S::Error: std::fmt::Debug,
+{
+    /// Refusals for any `set`/`fields` value (or for_each value) in `ops`
+    /// that is the `<sensitive>` placeholder or the read mask: a re-plan of
+    /// a masked read must not be applied as it is, it would write the
+    /// placeholder. One check for every front end (MCP and the Portal).
+    pub fn check_placeholders(&self, ops: &Value) -> Vec<crate::validate::ArgError> {
+        placeholder_at(ops, &|k| self.is_sensitive_name(k))
+            .into_iter()
+            .map(|argument| crate::validate::ArgError {
+                argument,
+                code: "invalid_argument",
+                message: "supply the real value; this is a placeholder or a read mask, not a value"
+                    .into(),
+            })
+            .collect()
+    }
+
+    /// Everything a front end checks on a batch of ops before TRON sees it
+    /// because only the server can: masked placeholders first, then the
+    /// `SKILL.md` and hidden-character check of every proposed procedure
+    /// file. The MCP `plan` and the Portal command route both call this, so
+    /// the two doors cannot drift apart.
+    pub fn check_write_ops(&self, ops: &Value, who: &Ident) -> Vec<crate::validate::ArgError> {
+        let masked = self.check_placeholders(ops);
+        if !masked.is_empty() {
+            return masked;
+        }
+        self.check_proposals(ops, who)
+    }
 }
 
 /// JSON pointers to every `set`/`fields` value (also in a for_each template)
@@ -1629,6 +2707,69 @@ mod compact_tests {
     }
 
     #[test]
+    fn bulk_preview_keeps_only_rows_that_change_or_warn() {
+        let mut rows: Vec<Value> = (0..20)
+            .map(|i| json!({"i": i, "op": "update", "at": format!("/ops/0/targets/FT-{i}"), "no_change": true}))
+            .collect();
+        rows.push(
+            json!({"i": 20, "op": "update", "at": "/ops/1", "changes": [{"field": "status"}]}),
+        );
+        rows.insert(
+            0,
+            json!({"op": "bulk", "at": "/ops/0", "count": 20, "targets": {"FT-1": "v:1"}}),
+        );
+        let warns =
+            vec![json!({"path": "/ops/0/targets/FT-3/fields/x", "code": "w", "message": "m"})];
+        let (kept, dropped) = slim_preview(rows.clone(), &warns);
+        assert_eq!(dropped, 19);
+        assert_eq!(kept.len(), 3, "{kept:?}");
+        assert!(kept[0].get("targets").is_none() && kept[0]["count"] == 20);
+        assert!(kept.iter().any(|r| r["at"] == "/ops/0/targets/FT-3"));
+        assert!(kept.iter().any(|r| r["changes"].is_array()));
+        // a small plan is shown whole
+        let (small, d) = slim_preview(rows[..5].to_vec(), &[]);
+        assert_eq!((small.len(), d), (5, 0));
+    }
+
+    #[test]
+    fn bulk_rows_that_differ_only_by_item_are_one_row() {
+        let mut rows: Vec<Value> = (0..30)
+            .map(|i| json!({"i": i, "op": "tag", "at": format!("/ops/0/where/{i}"), "id": format!("FT-{i}"), "add": ["x"], "remove": []}))
+            .collect();
+        rows[7]["add"] = json!(["x", "y"]);
+        rows.insert(
+            0,
+            json!({"op": "bulk", "at": "/ops/0", "via": "where", "count": 30, "targets": {"FT-1": ""}}),
+        );
+        let warns = vec![json!({"path": "/ops/0/where/3", "code": "w", "message": "m"})];
+        let (kept, dropped) = slim_preview(rows, &warns);
+        assert_eq!(dropped, 0);
+        // the header, the row that differs and the row that warns
+        assert_eq!(kept.len(), 3, "{kept:?}");
+        let h = &kept[0];
+        assert_eq!(h["each"], json!({"op": "tag", "add": ["x"], "remove": []}));
+        assert_eq!(h["ids"].as_array().unwrap().len(), 28);
+        assert!(h.get("targets").is_none());
+        assert!(kept.iter().any(|r| r["at"] == "/ops/0/where/7"));
+        assert!(kept.iter().any(|r| r["at"] == "/ops/0/where/3"));
+    }
+
+    #[test]
+    fn one_problem_on_every_bulk_item_is_reported_once() {
+        let mut ps: Vec<Value> = (1..=40)
+            .map(|i| json!({"path": format!("/ops/0/where/{i}"), "code": "illegal_state", "message": format!("CP-{i} is append-only and cannot be voided"), "fix": "leave it"}))
+            .collect();
+        ps.push(json!({"path": "/ops/1", "code": "invalid_argument", "message": "other"}));
+        let g = group_problems(ps);
+        assert_eq!(g.len(), 2, "{g:?}");
+        assert_eq!(g[0]["count"], 40);
+        assert_eq!(g[0]["same_for"].as_array().unwrap().len(), 39);
+        assert_eq!(g[0]["same_for"][0], "CP-2");
+        assert_eq!(first_id("x FT-12, y"), Some("FT-12"));
+        assert_eq!(first_id("no ids, v:3 or ABCDE-1"), None);
+    }
+
+    #[test]
     fn rows_compact_in_place() {
         let old = "z".repeat(500);
         let mut rows =
@@ -1643,9 +2784,8 @@ mod compact_tests {
 /// an item, or changed a claim, is refused by it, so no hint is offered.
 fn receipt_undoable(v: &flynnos_items::model::View, c: &flynnos_items::store::Committed) -> bool {
     use flynnos_items::model::Event;
-    if !c.created.is_empty() {
-        return false;
-    }
+    // FT-1063: undo voids what a receipt created and moves back what it
+    // moved, so those offer it too; void, a kind change and claims do not
     c.touched.keys().all(|id| {
         v.items.get(id).is_none_or(|it| {
             it.history.iter().filter(|h| h.meta.rc == c.no).all(|h| {
@@ -1657,6 +2797,8 @@ fn receipt_undoable(v: &flynnos_items::model::View, c: &flynnos_items::store::Co
                         | Event::Tagged { .. }
                         | Event::LinkAdded { .. }
                         | Event::LinkRemoved { .. }
+                        | Event::Created { .. }
+                        | Event::Moved { .. }
                 )
             })
         })

@@ -702,6 +702,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "data-encoding"
+version = "2.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
+
+[[package]]
 name = "digest"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -909,6 +915,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "flynnos-anchor"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "flynnos-assets"
 version = "0.1.0"
 dependencies = [
@@ -926,6 +939,9 @@ version = "0.1.0"
 dependencies = [
  "argon2",
  "disc-sha256",
+ "flynnos-items",
+ "flynnos-webauthn",
+ "serde",
  "serde_json",
 ]
 
@@ -943,6 +959,14 @@ dependencies = [
 name = "flynnos-bridge"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "flynnos-channel"
+version = "0.1.0"
+dependencies = [
+ "flynnos-copy",
  "serde_json",
 ]
 
@@ -966,6 +990,7 @@ version = "0.1.0"
 dependencies = [
  "disc-sha256",
  "flynnos-copy",
+ "flynnos-gem-pages",
  "flynnos-mcp",
  "flynnos-platform",
  "flynnos-sextant",
@@ -990,6 +1015,7 @@ dependencies = [
  "flynnos-sextant",
  "flynnos-tron",
  "serde_json",
+ "skill-check",
  "toml",
 ]
 
@@ -1011,6 +1037,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "flynnos-gem-pages"
+version = "0.1.0"
+
+[[package]]
+name = "flynnos-ha"
+version = "0.1.0"
+dependencies = [
+ "flynnos-ha-read",
+ "serde_json",
+ "tungstenite",
+]
+
+[[package]]
 name = "flynnos-ha-export"
 version = "0.1.0"
 dependencies = [
@@ -1020,6 +1059,16 @@ dependencies = [
  "rumqttc",
  "serde_json",
  "toml",
+]
+
+[[package]]
+name = "flynnos-ha-read"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde_json",
+ "toml",
+ "tungstenite",
 ]
 
 [[package]]
@@ -1066,10 +1115,13 @@ dependencies = [
  "flynnos-blobs",
  "flynnos-codex",
  "flynnos-devices",
+ "flynnos-gem-pages",
+ "flynnos-ha",
  "flynnos-items",
  "flynnos-links",
  "flynnos-periscope",
  "flynnos-platform",
+ "flynnos-portal-api",
  "flynnos-preview",
  "flynnos-projects",
  "flynnos-records",
@@ -1098,10 +1150,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "flynnos-notify"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "flynnos-periscope"
 version = "0.1.0"
 dependencies = [
+ "flynnos-copy",
  "libc",
+ "ring",
  "rustls",
  "serde_json",
  "toml",
@@ -1116,6 +1178,27 @@ dependencies = [
  "jiff",
  "libc",
  "signal-hook",
+]
+
+[[package]]
+name = "flynnos-portal-api"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "flate2",
+ "flynnos-auth",
+ "flynnos-items",
+ "flynnos-webauthn",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tower",
 ]
 
 [[package]]
@@ -1172,6 +1255,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "flynnos-resolver"
+version = "0.1.0"
+dependencies = [
+ "toml",
+]
+
+[[package]]
 name = "flynnos-sextant"
 version = "0.1.0"
 dependencies = [
@@ -1179,6 +1269,10 @@ dependencies = [
  "ring",
  "serde_json",
 ]
+
+[[package]]
+name = "flynnos-supervisor"
+version = "0.1.0"
 
 [[package]]
 name = "flynnos-tickets"
@@ -1225,26 +1319,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "flynnos-webauthn"
+version = "0.1.0"
+dependencies = [
+ "ring",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "flynnosd"
 version = "0.1.0"
 dependencies = [
  "disc",
  "disc-sha256",
  "disc-store-file",
+ "flynnos-assets",
  "flynnos-auth",
  "flynnos-blobs",
+ "flynnos-codex",
  "flynnos-devices",
  "flynnos-ha-export",
+ "flynnos-ha-read",
  "flynnos-items",
+ "flynnos-links",
  "flynnos-mcp",
+ "flynnos-notify",
+ "flynnos-periscope",
  "flynnos-platform",
+ "flynnos-portal-api",
  "flynnos-preview",
  "flynnos-records",
+ "flynnos-recur",
  "flynnos-sextant",
  "flynnos-tickets",
  "flynnos-tron",
+ "flynnos-webauthn",
  "flynnosd",
  "iotower",
+ "kora",
  "recognizer",
  "serde_json",
  "tokio",
@@ -1387,20 +1500,26 @@ name = "gem-check"
 version = "0.1.0"
 dependencies = [
  "disc-sha256",
+ "flynnos-anchor",
  "flynnos-assets",
  "flynnos-bridge",
+ "flynnos-channel",
  "flynnos-codex",
  "flynnos-config",
+ "flynnos-copy",
  "flynnos-exam",
+ "flynnos-gem-pages",
  "flynnos-items",
  "flynnos-mcp",
  "flynnos-periscope",
  "flynnos-projects",
  "flynnos-records",
+ "flynnos-resolver",
  "flynnos-tickets",
- "flynnos-ui-core",
  "flynnosd",
+ "portal-drift",
  "portal-live",
+ "skill-check",
 ]
 
 [[package]]
@@ -1499,8 +1618,10 @@ name = "ha-testbench"
 version = "0.1.0"
 dependencies = [
  "eg4-reader",
+ "kora",
  "libc",
  "rumqttc",
+ "rustls",
  "serde_json",
  "ureq",
 ]
@@ -1607,9 +1728,9 @@ dependencies = [
 
 [[package]]
 name = "hyper"
-version = "1.13.0"
+version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "229c6ff5584df4c6becbfe00567128bac768c8cd32ebc8a8366bd81ed072e8f3"
+checksum = "0b4103e2402359816f712c8d94e2258d6a1af36030e67bdec27448b22526eb0c"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -1626,9 +1747,9 @@ dependencies = [
 
 [[package]]
 name = "hyper-util"
-version = "0.1.21"
+version = "0.1.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ddc03d96684f9226b8a787cdb71488417b53ab5ea8fdb1dac946cb9431cc8bff"
+checksum = "94af64f0498600fb68aac31ebe9a148489f3f12b989fc22072be2b82368e268a"
 dependencies = [
  "bytes",
  "http",
@@ -1885,6 +2006,31 @@ name = "khronos_api"
 version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
+
+[[package]]
+name = "kora"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "kora-core",
+ "libc",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "toml",
+ "ureq",
+]
+
+[[package]]
+name = "kora-core"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "serde",
+ "serde_json",
+ "toml",
+]
 
 [[package]]
 name = "landlock"
@@ -2698,6 +2844,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "portal-drift"
+version = "0.1.0"
+dependencies = [
+ "flynnosd",
+ "serde_json",
+]
+
+[[package]]
 name = "portal-live"
 version = "0.1.0"
 dependencies = [
@@ -3267,6 +3421,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha1"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
+dependencies = [
+ "cfg-if",
+ "cpufeatures",
+ "digest",
+]
+
+[[package]]
 name = "sha2"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3324,6 +3489,13 @@ name = "simdutf8"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
+
+[[package]]
+name = "skill-check"
+version = "0.1.0"
+dependencies = [
+ "flynnos-records",
+]
 
 [[package]]
 name = "skrifa"
@@ -3517,6 +3689,35 @@ name = "sync_wrapper"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "38e2e59f9899319b8392d162b49e5c1aa92bea310f46378de43eba6e47f5aebb"
+
+[[package]]
+name = "tentacle"
+version = "0.3.2"
+dependencies = [
+ "kora",
+ "kora-core",
+ "libc",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "signal-hook",
+ "toml",
+ "ureq",
+]
+
+[[package]]
+name = "tentacle-act"
+version = "0.3.2"
+dependencies = [
+ "kora-core",
+ "libc",
+ "regex",
+ "ring",
+ "serde",
+ "serde_json",
+ "toml",
+]
 
 [[package]]
 name = "termcolor"
@@ -3747,6 +3948,22 @@ dependencies = [
 [[package]]
 name = "trail"
 version = "0.1.0"
+
+[[package]]
+name = "tungstenite"
+version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e48ac77174b19c110a50ab2128b24215ac9cb40e0e12e093fb602d175c569d22"
+dependencies = [
+ "bytes",
+ "data-encoding",
+ "http",
+ "httparse",
+ "log",
+ "rand",
+ "sha1",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "typenum"
@@ -4680,13 +4897,6 @@ name = "xml-rs"
 version = "0.8.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
-
-[[package]]
-name = "xtask"
-version = "0.1.0"
-dependencies = [
- "gem-check",
-]
 
 [[package]]
 name = "yazi"

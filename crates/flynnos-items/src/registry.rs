@@ -13,7 +13,7 @@
 
 use crate::ids::valid_prefix;
 use crate::model::{ItemState, View};
-use crate::schema::{FieldMap, KindSpec, LinkType, Problem, Schema, Warning};
+use crate::schema::{FieldMap, FieldType, KindSpec, LinkType, Problem, Schema, Warning};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -193,6 +193,16 @@ impl Schema for Registry {
             .get(kind)
             .is_some_and(|i| self.plugins[*i].append_only(kind))
     }
+    fn quiet(&self, kind: &str) -> bool {
+        self.owner
+            .get(kind)
+            .is_some_and(|i| self.plugins[*i].quiet(kind))
+    }
+    fn stands_alone(&self, kind: &str) -> bool {
+        self.owner
+            .get(kind)
+            .is_some_and(|i| self.plugins[*i].stands_alone(kind))
+    }
     /// Every plugin's prefixes, each under its own plugin's name.
     fn namespaces(&self) -> flynnos_links::Namespaces {
         let mut n = flynnos_links::Namespaces::new();
@@ -230,6 +240,9 @@ impl Schema for Registry {
     fn todo_status(&self, kind: &KindSpec) -> Option<String> {
         self.plugin_of(kind)?.todo_status(kind)
     }
+    fn status_word(&self, kind: &KindSpec, word: &str) -> Option<String> {
+        self.plugin_of(kind)?.status_word(kind, word)
+    }
     fn map_status(&self, from: &KindSpec, to: &KindSpec, status: &str) -> Option<String> {
         match self.plugin_of(to) {
             Some(p) => p.map_status(from, to, status),
@@ -253,14 +266,32 @@ impl Schema for Registry {
             .map(|p| p.create_defaults(kind))
             .unwrap_or_default()
     }
+    fn fill(&self, kind: &KindSpec, before: Option<&ItemState>, fields: &mut FieldMap) {
+        if let Some(p) = self.plugin_of(kind) {
+            p.fill(kind, before, fields);
+        }
+    }
     fn reopen_status(&self, kind: &KindSpec, fields: &FieldMap) -> Option<String> {
         self.plugin_of(kind)?.reopen_status(kind, fields)
     }
-    fn tag_warnings(&self, view: &View, added: &[String], path: &str) -> Vec<Warning> {
-        self.plugins
-            .iter()
-            .flat_map(|p| p.tag_warnings(view, added, path))
-            .collect()
+    fn reopen_statuses(&self, kind: &KindSpec) -> Vec<String> {
+        self.plugin_of(kind)
+            .map(|p| p.reopen_statuses(kind))
+            .unwrap_or_default()
+    }
+    fn tag_warnings(
+        &self,
+        view: &View,
+        kind: &KindSpec,
+        added: &[String],
+        path: &str,
+    ) -> Vec<Warning> {
+        // the model that owns the kind judges its tags (FT-996): an
+        // article's tag is not compared with ticket tags
+        match self.plugin_of(kind) {
+            Some(p) => p.tag_warnings(view, kind, added, path),
+            None => Vec::new(),
+        }
     }
     fn new_tag_warnings(
         &self,
@@ -283,6 +314,9 @@ impl Schema for Registry {
         }
         out
     }
+    fn computed_type(&self, field: &str) -> Option<FieldType> {
+        self.plugins.iter().find_map(|p| p.computed_type(field))
+    }
     fn computes(&self, kind: &str, field: &str) -> bool {
         self.owner
             .get(kind)
@@ -293,6 +327,11 @@ impl Schema for Registry {
             Some(i) => self.plugins[*i].computed(view, it, now),
             None => FieldMap::new(),
         }
+    }
+    fn settled(&self, it: &ItemState) -> bool {
+        self.owner
+            .get(&it.kind)
+            .is_some_and(|i| self.plugins[*i].settled(it))
     }
     fn listed(&self, kind: &str) -> bool {
         match self.owner.get(kind) {
@@ -308,13 +347,33 @@ impl Schema for Registry {
                 .plugins
                 .iter()
                 .filter_map(|p| p.registry(view, now, name));
-            let mut base = answers.next()?;
+            let mut base = answers
+                .next()
+                .unwrap_or_else(|| serde_json::json!({"kinds": []}));
             for more in answers {
                 let rows = more.get("kinds").and_then(|k| k.as_array()).cloned();
                 if let (Some(rows), Some(mine)) =
                     (rows, base.get_mut("kinds").and_then(|k| k.as_array_mut()))
                 {
                     mine.extend(rows);
+                }
+            }
+            // a kind no plugin wrote a row for (an asset, a stage, an
+            // article) gets one from its spec, so every kind find takes is
+            // here (FT-627)
+            if let Some(mine) = base.get_mut("kinds").and_then(|k| k.as_array_mut()) {
+                let mut have: Vec<String> = mine
+                    .iter()
+                    .filter_map(|r| r.get("kind").and_then(|k| k.as_str()))
+                    .map(str::to_owned)
+                    .collect();
+                for p in &self.plugins {
+                    for k in p.kinds() {
+                        if !have.contains(&k.name) {
+                            have.push(k.name.clone());
+                            mine.push(spec_row(p.name(), k));
+                        }
+                    }
                 }
             }
             return Some(base);
@@ -350,4 +409,23 @@ impl Schema for Registry {
             .collect::<Vec<_>>()
             .join(" ")
     }
+}
+
+/// The `@kinds` row of a kind from its spec alone: its model, id prefix,
+/// fields (`*` = required), statuses and the kinds it may sit under.
+fn spec_row(model: &str, k: &KindSpec) -> serde_json::Value {
+    use crate::schema::FieldType;
+    let mut row = serde_json::json!({
+        "kind": k.name,
+        "prefix": k.prefix,
+        "model": model,
+        "fields": k.fields.iter().map(|f| if f.required { format!("{}*", f.name) } else { f.name.clone() }).collect::<Vec<_>>(),
+    });
+    if let Some(FieldType::Enum(v)) = k.field("status").map(|f| &f.ty) {
+        row["statuses"] = serde_json::json!(v);
+    }
+    if !k.parent_kinds.is_empty() {
+        row["parents"] = serde_json::json!(k.parent_kinds);
+    }
+    row
 }

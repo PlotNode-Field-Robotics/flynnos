@@ -22,6 +22,11 @@ flynnos-records = { path = "../flynnos-records" }
 # sha256 for import_hash and the batch idempotency keys (std only).
 disc-sha256 = { path = "../disc-sha256" }
 serde_json = "1"
+# The repo's own skill rules (Agent Skills format, hidden characters, links,
+# secret shapes) run over every procedure before it is rendered into the
+# plugin: one rule set for CI and for the plugin repo. A workspace crate that
+# depends only on flynnos-records: no new third-party crate.
+skill-check = { path = "../../tools/skill-check" }
 # `[copy]` in flynnos.toml: parsed into a generic table, no derive (as in flynnosd).
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
 

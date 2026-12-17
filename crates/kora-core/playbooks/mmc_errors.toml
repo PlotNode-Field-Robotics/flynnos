@@ -1,0 +1,12 @@
+# Starter playbook: mmc_errors (Raspberry Pi). Design v2 section 4.
+[playbook.mmc_errors]
+match     = { source = "kernel", template = "mmc*: *error*" }
+confirm   = ["mmc_errors:1"]
+severity  = "high"
+explain   = "The SD card reports errors: {message}"
+remedy    = ["record:mmc_errors"]
+expect    = "Flynn replaces the SD card before it fails"
+cooldown  = "1d"
+max_tries = 1
+escalate  = ["ticket:fingerprint"]
+mode      = "warn"

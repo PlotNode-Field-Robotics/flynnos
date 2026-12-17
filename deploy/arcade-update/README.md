@@ -1,0 +1,73 @@
+# ARCADE updates itself
+
+`flynnos-update.timer` runs `flynnos-update.service` every minute (up to 15 seconds late, so the download is not on the minute). The service runs `scripts/arcade-update.sh` in its unattended mode (`AUTO=1`): when `main` has a new signed build in the `arcade-latest` release, ARCADE installs it, checks it, and rolls back by itself if it does not work.
+
+## What one run does
+
+1. Takes the update lock, so a run by hand and the timer never overlap.
+2. Downloads only `SHA256SUMS` (a few bytes). If that build is the one installed, or one on the failed list, it stops there and writes nothing.
+3. Checks that what runs now is healthy: `flynnosd` is active, `flynnosd status` answers (the local `/health`), the running process is the installed file, and the Portal answers through Caddy at `PORTAL_URL` with the web build `current` names. If not, it changes nothing and writes one `skip` line, so a problem that was already there is never blamed on the new build.
+4. Downloads the tarball and checks the checksum **and** the build attestation (signed by `arcade-build.yml` on `main`). The attestation is always required in this mode.
+5. Runs the usual install, with every guard the script has: tarball path checks, the pinned libpdfium, the new binaries run before anything is replaced, no downgrade, `.prev` copies, the web build in its own folder with the `current` and `previous` links.
+6. Restarts `flynnosd` and checks it locally (systemd, `flynnosd status`, the running file) and then through Caddy: `PORTAL_URL/api/v1/health`, `PORTAL_URL/api/v1/build` (the daemon's version and the web build it serves) and `PORTAL_URL/build.json` (the web build Caddy serves). Any failure puts the previous binaries and web build back.
+   After the new build is proven healthy, a last cosmetic step makes `/usr/local/bin/gem`, a link to `flynnos`, so `gem bug` is `flynnos gem bug` (the manual in the terminal, FT-710). It never hides another `gem` (RubyGems in `/usr/bin` or anywhere on the PATH), never replaces another program, takes its own link away again if a real `gem` appears later, and a failure in it only prints a note: the update goes on and nothing is rolled back for it.
+7. Writes one line to the journal: `installed`, `skip`, `refused` or `rolled back`.
+
+A build that was refused or rolled back goes on the failed list (`/usr/local/share/flynnos/arcade-failed`) and is never tried again by itself; the next build from `main` is. The timer stays off from 03:00 to 04:00 (sea-backup stops `flynnosd` at 03:17; the custody check runs from 03:30), and the script skips 03:10-04:00 and any time `sea-backup.service` is running.
+
+Why it runs as root: the update writes `/usr/local/bin` and restarts `flynnosd`, so a sudo rule that allows that is root anyway, and a password-less one would hand it to everything that runs as `flynn`. As root the script uses no sudo, and systemd keeps it in a box: the system is read-only except the four folders an update writes, with no new privileges and only the capabilities a file install needs. A run by hand still goes as `flynn` with sudo, as before; the script refuses to run as root without `AUTO=1`.
+
+## Install (once)
+
+### Flynn: the GitHub token
+
+`gh attestation verify` needs a GitHub token even for this public repository. Claude never sees it.
+
+1. On GitHub: Settings, Developer settings, Personal access tokens, **Fine-grained tokens**, Generate new token.
+2. Name it for ARCADE's updates, give it an expiry, Resource owner: your account, Repository access: **Public repositories (read-only)**. Add **no permissions** at all.
+3. On ARCADE, put it in a root-only file (paste the token at the prompt, then Enter, then Ctrl-D):
+
+   ```sh
+   sudo install -d -m 0700 -o root -g root /etc/flynnos/secrets
+   sudo sh -c 'umask 077; cat > /etc/flynnos/secrets/gh-token'
+   sudo chmod 0600 /etc/flynnos/secrets/gh-token
+   ```
+
+   When the token expires, a run that finds a new build fails with a `failed:` line in the journal (the build is not listed, so it installs once the token works again); make a new one the same way.
+
+### The rest (Claude or Flynn, on ARCADE, from a checkout of `main`)
+
+```sh
+# needs gh and flock (util-linux); gh is in Raspberry Pi OS trixie
+sudo apt install gh
+# the script, root-owned (it is not in the release tarball: copy it again when it changes)
+sudo install -m 0755 -o root -g root scripts/arcade-update.sh /usr/local/sbin/flynnos-arcade-update
+# the four folders the unit may write must exist
+sudo install -d -m 0755 -o root -g root /usr/local/lib/flynnos /usr/local/share/flynnos /srv/flynnos-portal
+# where the Portal is, through Caddy (the first name in [portal] hosts)
+echo 'PORTAL_URL=https://<portal host>' | sudo tee /etc/flynnos/arcade-update.env > /dev/null
+sudo chmod 0644 /etc/flynnos/arcade-update.env
+# the units
+sudo install -m 0644 deploy/arcade-update/flynnos-update.service deploy/arcade-update/flynnos-update.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+# one run now, outside 03:10-04:00, and read what it did
+sudo systemctl start flynnos-update.service
+sudo journalctl --namespace=flynnos -u flynnos-update -n 5 --no-pager
+sudo cat /usr/local/share/flynnos/arcade-update.log
+# then turn the timer on
+sudo systemctl enable --now flynnos-update.timer
+systemctl list-timers flynnos-update.timer
+```
+
+If the build on `arcade-latest` is the one installed, the first run writes nothing (that is a pass). To see a full run, wait for the next merge to `main` and its `arcade-build` run.
+
+## Day to day
+
+- What it did: `sudo journalctl --namespace=flynnos -u flynnos-update`. The full output of the last run that wrote a line is in `/usr/local/share/flynnos/arcade-update.log`.
+- Stop it: `sudo systemctl disable --now flynnos-update.timer`.
+- Try a listed build again: delete its line from `/usr/local/share/flynnos/arcade-failed`, or run `FORCE=1 scripts/arcade-update.sh` by hand as `flynn`.
+- A run by hand (`scripts/arcade-update.sh` as `flynn`) waits for nobody: if the timer's run holds the lock it says so and stops.
+
+## Network errors
+
+A download retries inside the run (3 tries with backoff, 60 seconds at most). If the network is still down (DNS, connect, TLS, timeout, HTTP 5xx or 429), an unattended run writes `network unreachable ..., will try next timer run` and exits 0, so the unit does not fail. The count of runs in a row is kept in `/usr/local/share/flynnos/arcade-netfail`; at 30 in a row (`NET_FAIL_MAX`, about half an hour at one run a minute) the run fails, so you hear about a network that stays down. The count resets when a run gets its tarball, or finds nothing new to install. Install, checksum, attestation and rollback failures still fail the unit at once.

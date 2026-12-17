@@ -5,9 +5,12 @@ use flynnos_items::model::Actor;
 use rmcp::{
     ServerHandler,
     model::{
-        CallToolRequestParams, CallToolResponse, ErrorData, ListResourceTemplatesResult,
-        ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse,
-        ReadResourceResult, ResourceContents, ResourceTemplate, ServerCapabilities, ServerConfig,
+        CallToolRequestParams, CallToolResponse, ErrorData, GetPromptRequestParams,
+        GetPromptResponse, GetPromptResult, GetSkillRequestParams, GetSkillResult,
+        ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult, ListSkillsResult,
+        ListToolsResult, MetaObject, PaginatedRequestParams, ReadResourceRequestParams,
+        ReadResourceResponse, ReadResourceResult, ResourceContents, ResourceTemplate,
+        ServerCapabilities, ServerConfig, Skill, SkillFrontmatter, SkillResource, SkillResources,
     },
     service::{MaybeSendFuture, RequestContext, RoleServer},
 };
@@ -84,6 +87,35 @@ pub fn ident_in(default: &Option<Actor>, door: Door, ext: &rmcp::model::Extensio
     }
 }
 
+/// A served procedure as the skills extension's entry: `SKILL.md`'s URI,
+/// its front matter, and every file with its `sha256:` digest and size.
+/// `_meta` carries the FlynnOS digest, version and record, so a client can
+/// pin the version with `get @skill/<name>@<digest>`.
+fn to_skill(e: &crate::skills::SkillEntry) -> Skill {
+    use crate::skills::skill_uri;
+    let files = e
+        .files
+        .iter()
+        .map(|f| {
+            SkillResource::new(
+                skill_uri(&e.name, &f.path),
+                format!("sha256:{}", f.sha256),
+                f.size,
+            )
+        })
+        .collect();
+    let mut meta = serde_json::Map::new();
+    meta.insert("io.flynnos/digest".into(), e.digest.clone().into());
+    meta.insert("io.flynnos/version".into(), e.version.into());
+    meta.insert("io.flynnos/record".into(), e.record.clone().into());
+    Skill::new(
+        skill_uri(&e.name, crate::skills::SKILL_FILE_NAME),
+        SkillFrontmatter::new(e.name.clone(), e.description.clone()),
+        SkillResources::Files(files),
+    )
+    .with_meta(MetaObject(meta))
+}
+
 impl<S> ServerHandler for FlynnServer<S>
 where
     S: disc::Store + Send + 'static,
@@ -94,6 +126,10 @@ where
             ServerCapabilities::builder()
                 .enable_tools()
                 .enable_resources()
+                // FT-178: the orient prompt (read-only, nothing written)
+                .enable_prompts()
+                // SEP-2640 (FT-171): skills/list per key, skills/get by URI
+                .enable_skills()
                 .build(),
         );
         info.server_info.name = "flynnos-mcp".into();
@@ -114,12 +150,29 @@ where
             self.core.door,
             &context.extensions,
         );
+        // MCP Apps (FT-209): the cockpit's link rides on `brief` only for a
+        // client that declares the extension
+        let apps = crate::apps::declares_apps(context.client_capabilities().as_ref());
         let tools = self
             .core
             .catalog
             .iter()
             .filter(|t| who.may_use(t))
-            .map(|t| t.to_tool())
+            // a narrow door lists only what it lets through
+            .filter(|t| {
+                self.core
+                    .door_allow
+                    .as_ref()
+                    .is_none_or(|a| a.lists(t.name))
+            })
+            .map(|t| {
+                let tool = t.to_tool();
+                if apps && t.name == crate::apps::LINKED_TOOL {
+                    crate::apps::link(tool)
+                } else {
+                    tool
+                }
+            })
             .collect();
         std::future::ready(Ok(ListToolsResult {
             tools,
@@ -129,7 +182,7 @@ where
 
     fn call_tool(
         &self,
-        request: CallToolRequestParams,
+        mut request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<CallToolResponse, ErrorData>> + MaybeSendFuture + '_ {
         let who = ident_in(
@@ -150,16 +203,162 @@ where
             }
             // counted until the call itself is done, even if this future is dropped
             let flight = crate::core::InFlight::new(&core.calls_in_flight);
-            let r = tokio::task::spawn_blocking(move || {
+            // a handler that has a small question for Flynn (FT-207) reaches
+            // the client through this, by whichever way the revision allows
+            let form = crate::forms::ctx_for(
+                &context,
+                request.input_responses.take(),
+                tokio::runtime::Handle::current(),
+            );
+            let (r, pending) = tokio::task::spawn_blocking(move || {
                 let _flight = flight;
-                core.call_with(&request.name, request.arguments, &who, &meta)
+                crate::forms::run_with(form, || {
+                    core.call_with(&request.name, request.arguments, &who, &meta)
+                })
             })
             .await
             .map_err(|_| {
                 ErrorData::internal_error("the tool call failed inside the server", None)
             })?;
+            // 2026-07-28: the form travels in the result; the retry brings the answer
+            if let Some(ask) = pending.as_ref().and_then(crate::forms::input_required) {
+                return Ok(CallToolResponse::InputRequired(ask));
+            }
             Ok(CallToolResponse::Complete(r))
         }
+    }
+
+    /// `skills/list` (FT-171): the listed procedures (the same for every
+    /// key, F-074), each with its manifest (sha256 and size per
+    /// file, which the client checks).
+    fn list_skills(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<ListSkillsResult, ErrorData>> + MaybeSendFuture + '_ {
+        let who = ident_in(
+            &self.core.cfg.default_actor,
+            self.core.door,
+            &context.extensions,
+        );
+        let core = self.core.clone();
+        async move {
+            let list = tokio::task::spawn_blocking(move || core.skills_list(&who))
+                .await
+                .map_err(|_| {
+                    ErrorData::internal_error("the list failed inside the server", None)
+                })?;
+            Ok(ListSkillsResult::with_all_items(
+                list.iter().map(to_skill).collect(),
+            ))
+        }
+    }
+
+    /// `skills/get`: any current procedure by the URI of its `SKILL.md`,
+    /// listed or not (runbooks load here).
+    fn get_skill(
+        &self,
+        request: GetSkillRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<GetSkillResult, ErrorData>> + MaybeSendFuture + '_ {
+        let who = ident_in(
+            &self.core.cfg.default_actor,
+            self.core.door,
+            &context.extensions,
+        );
+        let core = self.core.clone();
+        async move {
+            let uri = request.uri;
+            let name = match crate::skills::parse_skill_uri(&uri) {
+                Some((n, crate::skills::SKILL_FILE_NAME)) => n.to_owned(),
+                _ => {
+                    return Err(ErrorData::invalid_params(
+                        "not a skill URI: skill://<name>/SKILL.md",
+                        Some(serde_json::json!({"uri": uri})),
+                    ));
+                }
+            };
+            let r = tokio::task::spawn_blocking(move || core.skills_get(&name, &who))
+                .await
+                .map_err(|_| {
+                    ErrorData::internal_error("the read failed inside the server", None)
+                })?;
+            match r {
+                Ok(e) => Ok(GetSkillResult::new(to_skill(&e))),
+                Err(crate::skills::SkillMiss::NotPermitted) => Err(ErrorData::invalid_request(
+                    "this connection's grant does not include read",
+                    None,
+                )),
+                Err(crate::skills::SkillMiss::NotServed(why)) => Err(ErrorData::invalid_params(
+                    format!("no skill is served at {uri}: {why}"),
+                    Some(serde_json::json!({"uri": uri})),
+                )),
+            }
+        }
+    }
+
+    /// `prompts/list` (FT-178): the one prompt, `orient`.
+    fn list_prompts(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<ListPromptsResult, ErrorData>> + MaybeSendFuture + '_ {
+        std::future::ready(Ok(ListPromptsResult {
+            prompts: crate::wake::prompts(),
+            ..Default::default()
+        }))
+    }
+
+    /// `prompts/get orient`: the text that tells the model to call `brief`
+    /// and reconcile retractions. It reads nothing and writes nothing.
+    fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<GetPromptResponse, ErrorData>> + MaybeSendFuture + '_ {
+        std::future::ready(if request.name != crate::wake::ORIENT_PROMPT {
+            Err(ErrorData::invalid_params(
+                format!("no prompt named {}", request.name),
+                Some(serde_json::json!({"prompts": [crate::wake::ORIENT_PROMPT]})),
+            ))
+        } else {
+            let focus = request
+                .arguments
+                .as_ref()
+                .and_then(|a| a.get("focus"))
+                .and_then(|v| v.as_str());
+            match crate::wake::orient_prompt(focus) {
+                Some(m) => Ok(GetPromptResult::new(m)
+                    .with_description("Orient against FlynnOS")
+                    .into()),
+                None => Err(ErrorData::internal_error("no prompt text", None)),
+            }
+        })
+    }
+
+    /// `resources/list` (FT-178): the card, the current rules and the syntax
+    /// guide, plus the cockpit view (FT-209) for a client that declares MCP
+    /// Apps and whose door lets `brief` through. Stored files stay a
+    /// template, never listed one by one.
+    fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<ListResourcesResult, ErrorData>> + MaybeSendFuture + '_ {
+        let shown = crate::apps::declares_apps(context.client_capabilities().as_ref())
+            && self
+                .core
+                .door_allow
+                .as_ref()
+                .is_none_or(|a| a.lists(crate::apps::LINKED_TOOL));
+        let mut resources = crate::wake::resources();
+        if shown {
+            resources.push(crate::apps::resource());
+        }
+        std::future::ready(Ok(ListResourcesResult {
+            resources,
+            ..Default::default()
+        }))
     }
 
     /// One template: the stored files (`flynn://blob/sha256:<hex>`, the
@@ -205,10 +404,43 @@ where
         let core = self.core.clone();
         async move {
             let uri = request.uri.clone();
+            // the cockpit view: static text, no ledger data; it needs `brief`
+            // on a narrow door, like the card
+            if uri.starts_with(crate::apps::UI_SCHEME) {
+                if let Err(e) = core.door_read(crate::gate::CARD_URI, &who) {
+                    return Err(ErrorData::invalid_request(e, None));
+                }
+                return if crate::apps::is_cockpit(&uri) {
+                    let portal = core.brief_cfg.portal_origin.clone();
+                    Ok(
+                        ReadResourceResult::new(vec![crate::apps::read(&uri, portal.as_deref())])
+                            .into(),
+                    )
+                } else {
+                    Err(ErrorData::resource_not_found(
+                        "no such resource",
+                        Some(serde_json::json!({"uri": uri})),
+                    ))
+                };
+            }
+            // a narrow door reads what its tools read (FT-452)
+            if let Err(e) = core.door_read(&uri, &who) {
+                return Err(ErrorData::invalid_request(e, None));
+            }
             let r = tokio::task::spawn_blocking(move || {
                 if request.uri.starts_with(crate::gate::CARD_URI) {
                     core.read_card(&request.uri, &who)
                         .map(|t| ("application/json".to_owned(), t.into_bytes()))
+                } else if request.uri == crate::wake::RULES_URI {
+                    core.read_rules(&who)
+                        .map(|t| ("application/json".to_owned(), t.into_bytes()))
+                } else if request.uri == crate::wake::GUIDE_URI {
+                    Ok((
+                        "text/plain".to_owned(),
+                        crate::wake::SYNTAX_GUIDE.as_bytes().to_vec(),
+                    ))
+                } else if request.uri.starts_with(crate::skills::SKILL_SCHEME) {
+                    core.read_skill_file(&request.uri, &who)
                 } else if request.uri.starts_with("flynn://view/") {
                     core.read_view_page(&request.uri, &who)
                 } else {
@@ -218,8 +450,17 @@ where
             .await
             .map_err(|_| ErrorData::internal_error("the read failed inside the server", None))?;
             match r {
-                Ok((mime, bytes)) if uri.starts_with(crate::gate::CARD_URI) => {
+                Ok((mime, bytes)) if crate::wake::is_wake_uri(&uri) => {
                     let text = String::from_utf8(bytes).unwrap_or_default();
+                    Ok(ReadResourceResult::new(vec![
+                        ResourceContents::text(text, uri).with_mime_type(mime),
+                    ])
+                    .into())
+                }
+                Ok((mime, bytes)) if uri.starts_with(crate::skills::SKILL_SCHEME) => {
+                    // checked UTF-8 text when it was served
+                    let text = String::from_utf8(bytes)
+                        .map_err(|_| ErrorData::internal_error("a skill file is not text", None))?;
                     Ok(ReadResourceResult::new(vec![
                         ResourceContents::text(text, uri).with_mime_type(mime),
                     ])

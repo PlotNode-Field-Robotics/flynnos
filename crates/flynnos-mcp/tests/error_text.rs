@@ -101,7 +101,7 @@ fn enum_fixes_name_the_closest_value() {
     let (r, err) = call(
         &c,
         "plan",
-        json!({"ops":[{"op":"create","kind":"bug","fields":{"subject":"x","status":"doing","priority":"extreme"}}]}),
+        json!({"ops":[{"op":"create","kind":"bug","fields":{"subject":"x","status":"fixin","priority":"extreme"}}]}),
     );
     assert!(err, "{r}");
     let problems = r["error"]["problems"].as_array().unwrap();
@@ -142,7 +142,8 @@ fn a_bad_filter_operator_is_reported_once() {
 }
 
 /// FT-353: the unknown-key error lists the fields of the queried kinds, or
-/// the ticket fields without a kind, not every model's.
+/// the ticket fields without a kind, not every model's (a key near none:
+/// a near one is named alone, FT-573).
 #[test]
 fn unknown_filter_key_lists_only_the_queried_fields() {
     let c = core();
@@ -153,7 +154,7 @@ fn unknown_filter_key_lists_only_the_queried_fields() {
             .as_str()
             .unwrap()
             .to_owned();
-        assert!(m.contains("unknown filter key nope"), "{sc}");
+        assert!(m.contains("unknown filter key qqqqqqq"), "{sc}");
         m.split("keys: ")
             .nth(1)
             .unwrap()
@@ -161,11 +162,11 @@ fn unknown_filter_key_lists_only_the_queried_fields() {
             .map(str::to_owned)
             .collect()
     };
-    let bug = keys_of(json!({"kinds":["bug"],"filter":{"nope":1}}));
+    let bug = keys_of(json!({"kinds":["bug"],"filter":{"qqqqqqq":1}}));
     assert!(bug.contains(&"severity".to_owned()), "{bug:?}");
     assert!(bug.contains(&"status".to_owned()), "{bug:?}");
     assert!(!bug.contains(&"vendor".to_owned()), "{bug:?}");
-    let any = keys_of(json!({"filter":{"nope":1}}));
+    let any = keys_of(json!({"filter":{"qqqqqqq":1}}));
     assert!(any.contains(&"vendor".to_owned()), "{any:?}");
     assert!(!any.contains(&"label".to_owned()), "{any:?}");
     assert!(any.len() > bug.len(), "{} vs {}", any.len(), bug.len());
@@ -227,7 +228,8 @@ fn undo_is_offered_only_where_it_works() {
         json!([{"op":"capture","subject":"a thing"}]),
         "k-undo-0001",
     );
-    assert!(made["data"].get("undo").is_none(), "{made}");
+    // FT-1063: undo voids what a receipt created, so a create offers it
+    assert_eq!(made["data"]["undo"]["op"], json!("undo"), "{made}");
     let upd = plan_apply(
         &c,
         json!([{"op":"update","id":"FT-1","expected_version":"v:1","set":{"priority":"high"}}]),
@@ -240,6 +242,25 @@ fn undo_is_offered_only_where_it_works() {
     let h = ok(&c, "history", json!({"id":"FT-1"}));
     let text = h.to_string();
     assert!(text.contains(&format!("\"undoes\":\"{rc}\"")), "{h}");
+    // the create's own undo works: it voids the item
+    let second = plan_apply(
+        &c,
+        json!([{"op":"capture","subject":"another thing"}]),
+        "k-undo-0005",
+    );
+    let made_rc = second["data"]["undo"]["receipt"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    plan_apply(&c, json!([{"op":"undo","receipt":made_rc}]), "k-undo-0006");
+    // a void is never offered undo
+    let v = ok(&c, "get", json!({"ids":["FT-1"]}))["items"][0]["v"].clone();
+    let gone = plan_apply(
+        &c,
+        json!([{"op":"void","id":"FT-1","expected_version":v,"reason":"test"}]),
+        "k-undo-0004",
+    );
+    assert!(gone["data"].get("undo").is_none(), "{gone}");
 }
 
 /// FT-355: a refusal's `legal_next` names a tool and does not send a
@@ -303,6 +324,9 @@ fn output_nits_are_fixed() {
     let left = held["seconds_left"].as_i64().unwrap();
     assert!(left > 0 && left <= 900, "{r}");
     assert!(held["expires_ms"].is_i64(), "{r}");
+    let p0 = &r["error"]["problems"][0];
+    assert_eq!(p0["holder"], json!("claude"), "{r}");
+    assert!(p0["seconds_left"].is_i64(), "{r}");
     let (r, err) = call_as(
         &c,
         &other,

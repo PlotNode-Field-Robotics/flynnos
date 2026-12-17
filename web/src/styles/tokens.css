@@ -1,0 +1,59 @@
+/* Shape tokens: type, space, layout, motion (the font and the corner radii
+   are per theme, so they live in themes.css). Components use these
+   names only; no colour, size or font is written anywhere else. Colours live
+   in themes.css (one block per theme). Sizes are in rem so the text-size
+   setting (appearance.ts, data-size on <html>) scales the whole layout. No web
+   fonts: the system stack, so nothing loads from another host and nothing
+   waits on a font (F-066). */
+:root {
+  /* type: 13.5 to 17 px at the default size */
+  --font-mono: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  --fs-s: 0.84375rem;
+  --fs-m: 0.9375rem;
+  --fs-l: 1.0625rem;
+  --fs-xs: 0.75rem;
+  --lh: 1.45;
+
+  /* space, radius */
+  --sp-1: 0.25rem;
+  --sp-2: 0.5rem;
+  --sp-3: 0.75rem;
+  --sp-4: 1rem;
+  --sp-5: 1.5rem;
+  --sp-6: 2rem;
+
+  /* glass: used on a few fixed surfaces only (side menu, top bar, sheet) */
+  --glass-blur: blur(18px) saturate(1.2);
+
+  /* layout */
+  /* the side menu (FT-541): open, as wide as its longest entry between
+     --side-min and --side-max (Sidebar.svelte measures it into --side-open;
+     16rem until then); a 56 px icon rail; the top bar is 56 px */
+  --side-open: 16rem;
+  --side-min: 10rem;
+  --side-max: 20rem;
+  --side-rail: 3.5rem;
+  --top-h: 3.5rem;
+  --safe-b: env(safe-area-inset-bottom, 0px);
+  --safe-t: env(safe-area-inset-top, 0px);
+
+  /* motion */
+  --t-fast: 120ms;
+  --t-med: 220ms;
+  --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+}
+
+/* Text size (Settings, Appearance): the root size is the one knob. Four steps
+   above and below the browser default of 16 px. */
+html[data-size='small'] {
+  font-size: 90%;
+}
+html[data-size='large'] {
+  font-size: 115%;
+}
+html[data-size='larger'] {
+  font-size: 130%;
+}
+html[data-size='largest'] {
+  font-size: 150%;
+}

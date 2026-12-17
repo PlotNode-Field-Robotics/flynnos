@@ -105,7 +105,7 @@ fn capture_in_one_apply_call_returns_the_new_ids() {
     let (r, err) = call(
         &c,
         "apply",
-        json!({"ops":[{"op":"close","id":"FT-1","expected_version":"v:1"}],"idempotency_key":"k-paste-0002"}),
+        json!({"ops":[{"op":"void","id":"FT-1","expected_version":"v:1"}],"idempotency_key":"k-paste-0002"}),
     );
     assert!(err);
     assert_eq!(r["error"]["code"], json!("not_supported"));
@@ -133,7 +133,9 @@ fn plan_ergonomics_through_the_tools() {
         json!({"ops":[{"op":"comment","id":"FT-4","body":"seen it"}]}),
     );
     assert!(err);
-    let next = &r["error"]["legal_next"][0];
+    // apply with the same ops first (FT-1040), then the comment call
+    assert_eq!(r["error"]["legal_next"][0]["tool"], json!("apply"), "{r}");
+    let next = &r["error"]["legal_next"][1];
     assert_eq!(next["tool"], json!("comment"), "{r}");
     assert_eq!(next["args"]["id"], json!("FT-4"));
     assert_eq!(next["args"]["body"], json!("seen it"));
@@ -174,7 +176,13 @@ fn registries_computed_fields_and_brief() {
     let g = ok(&c, "get", json!({"ids":["@kinds","@categories","@tags"]}));
     let items = g["items"].as_array().unwrap();
     assert_eq!(items.len(), 3, "{g}");
-    assert_eq!(items[0]["fields"]["kinds"].as_array().unwrap().len(), 10);
+    // the ten ticket kinds, and the category kind from its spec (FT-627)
+    let rows = items[0]["fields"]["kinds"].as_array().unwrap();
+    assert_eq!(
+        rows.iter().filter(|r| r["type"] == json!("ticket")).count(),
+        10
+    );
+    assert!(rows.iter().any(|r| r["kind"] == json!("category")), "{g}");
     assert_eq!(items[1]["fields"]["default"], json!("unsorted"));
     assert_eq!(items[2]["fields"]["tags"][0], json!(["solar", 1]));
     // computed fields filter, show and order
@@ -203,6 +211,55 @@ fn registries_computed_fields_and_brief() {
     assert_eq!(b["unsorted"], json!(3));
     assert_eq!(b["next"][0]["id"], json!("FT-3"));
     assert!(b["model"].as_str().unwrap().contains("tickets/1"));
+}
+
+/// FT-981: next offers only work someone could start: not a ticket already
+/// under way, waiting, or waiting on Flynn.
+#[test]
+fn next_leaves_out_work_under_way_or_waiting() {
+    let c = core();
+    plan_apply(
+        &c,
+        json!([
+            {"op":"create","kind":"task","fields":{"subject":"doing it","status":"doing","priority":"urgent"}},
+            {"op":"create","kind":"task","fields":{"subject":"on a part","status":"waiting","waiting_on":"part","priority":"urgent"}},
+            {"op":"create","kind":"task","fields":{"subject":"his pick","status":"waiting","waiting_on":"owner","priority":"urgent"}},
+            {"op":"create","kind":"task","fields":{"subject":"start me","status":"todo"}},
+            {"op":"create","kind":"task","fields":{"subject":"later"}}
+        ]),
+        "k-next-0981",
+    );
+    let b = ok(&c, "brief", json!({}));
+    let ids: Vec<&str> = b["next"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["id"].as_str())
+        .collect();
+    assert_eq!(ids, ["FT-4", "FT-5"], "{b}");
+}
+
+/// FT-1049: next agrees with `find ready:true`: a ready ticket comes before
+/// a more urgent one that is not ready, and that one says `ready: false`.
+#[test]
+fn next_puts_ready_work_first_and_marks_the_rest() {
+    let c = core();
+    plan_apply(
+        &c,
+        json!([
+            {"op":"create","kind":"bug","fields":{"subject":"urgent but new","status":"new","priority":"urgent"}},
+            {"op":"create","kind":"task","fields":{"subject":"plain todo","status":"todo"}}
+        ]),
+        "k-next-1049",
+    );
+    let f = find(&c, json!({"filter":{"ready":true},"order":"-urgency"}));
+    assert_eq!(f["rows"][0]["id"], json!("FT-2"), "{f}");
+    let b = ok(&c, "brief", json!({}));
+    let next = b["next"].as_array().unwrap();
+    assert_eq!(next[0]["id"], json!("FT-2"), "{b}");
+    assert!(next[0].get("ready").is_none(), "{b}");
+    assert_eq!(next[1]["id"], json!("FT-1"), "{b}");
+    assert_eq!(next[1]["ready"], json!(false), "{b}");
 }
 
 #[test]
@@ -263,5 +320,15 @@ fn plan_preview_is_compact_for_long_text_and_full_on_request() {
         .unwrap();
     assert_eq!(b["from"].as_str().unwrap().len(), 900);
     assert_eq!(b["to"].as_str().unwrap().len(), 918);
-    assert_eq!(compact["digest"], full["digest"]);
+    // the same plan either way: the suggested key carries its digest
+    let key = |p: &Value| {
+        p["next_call"]["arguments"]["idempotency_key"]
+            .as_str()
+            .unwrap()
+            .rsplit('-')
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(key(&compact), key(&full));
 }

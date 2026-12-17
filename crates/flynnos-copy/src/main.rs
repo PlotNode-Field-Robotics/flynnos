@@ -11,6 +11,15 @@
 //! Prints a counts-only JSON summary. Exit codes: 0 done, 2 usage, 3 blockers
 //! (nothing applied), 1 any other failure.
 //!
+//! `flynnos-copy pin DIR [--name NAME]... -- <door command...>` and
+//! `flynnos-copy pin-verify DIR`: the workers' pinned procedures (FT-174,
+//! [`flynnos_copy::pin`]).
+//!
+//! `flynnos-copy plugin-render --out DIR [--config FILE] [--machine NAME] [--name NAME]...
+//! [--timeout-s N] -- <door command...>`: the confirmed procedures as a Claude Code
+//! plugin folder (FT-173, [`flynnos_copy::plugin`]). Render only: the push to the
+//! private repo waits on FT-215.
+//!
 //! `flynnos-copy check-config [--config FILE] [--machine NAME] [--parse-only]`:
 //! checks the `[copy]` settings and (unless `--parse-only`) the key, the pinned
 //! known_hosts, the state dir and git they point to. Reads no key bytes, opens
@@ -28,7 +37,10 @@ use std::time::Duration;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: flynnos-copy check-config|copy|verify|import ...\n\
+        "usage: flynnos-copy check-config|copy|verify|import|pin|pin-verify|plugin-render ...\n\
+         usage: flynnos-copy plugin-render --out DIR [--config FILE] [--machine NAME] [--name NAME]... [--timeout-s N] -- <door command...>\n\
+         usage: flynnos-copy pin DIR [--name NAME]... [--timeout-s N] -- <door command...>\n\
+         usage: flynnos-copy pin-verify DIR [--expect NAME=DIGEST]... [--timeout-s N] [-- <door command...>]\n\
          usage: flynnos-copy import --design DIR [--path OWNED_PATH] [--config FILE] [--machine NAME] [--public DIR] [--dry-run] [--state FILE] \
          [--report-dir DIR] [--date YYYY-MM-DD] [--zone-offset -07:00] [--zone-name NAME] \
          [--timeout-s N] -- <door command...>"
@@ -43,7 +55,248 @@ fn main() -> ExitCode {
         Some("copy") => copy_main(&args, false),
         Some("verify") => copy_main(&args, true),
         Some("check-config") => check_main(&args),
+        Some("pin") => pin_main(&args),
+        Some("pin-verify") => pin_verify_main(&args),
+        Some("plugin-render") => plugin_render_main(&args),
         _ => usage(),
+    }
+}
+
+/// `pin DIR [--name N]... [--timeout-s N] -- <door...>`: the workers'
+/// pinned procedures (FT-174). Prints `{"pinned":[{name,version,digest}]}`;
+/// exit 0 done, 1 refused (nothing written), 2 usage.
+fn pin_main(args: &[String]) -> ExitCode {
+    let (mut dir, mut names, mut timeout, mut door) = (None, Vec::new(), 120u64, Vec::new());
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--name" if i + 1 < args.len() => {
+                names.push(args[i + 1].clone());
+                i += 1;
+            }
+            "--timeout-s" if i + 1 < args.len() => match args[i + 1].parse() {
+                Ok(n) => {
+                    timeout = n;
+                    i += 1;
+                }
+                Err(_) => return usage(),
+            },
+            "--" => {
+                door = args[i + 1..].to_vec();
+                break;
+            }
+            a if dir.is_none() && !a.starts_with('-') => dir = Some(PathBuf::from(a)),
+            _ => return usage(),
+        }
+        i += 1;
+    }
+    let (Some(dir), false) = (dir, door.is_empty()) else {
+        return usage();
+    };
+    let mut rpc = match LineRpc::spawn(&door, Duration::from_secs(timeout)) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("flynnos-copy pin: the door does not open: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let pins = match flynnos_copy::pin::fetch(&mut rpc, &names) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("flynnos-copy pin: refused, nothing written: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let now = format!("{}", now_secs());
+    if let Err(e) = flynnos_copy::pin::write(&dir, &pins, &now, names.is_empty()) {
+        eprintln!("flynnos-copy pin: {e}");
+        return ExitCode::from(1);
+    }
+    if let Err(errs) = flynnos_copy::pin::verify(&dir, None, Some(&mut rpc)) {
+        for e in errs {
+            eprintln!("flynnos-copy pin: written but does not verify: {e}");
+        }
+        return ExitCode::from(1);
+    }
+    let list: Vec<serde_json::Value> = pins
+        .iter()
+        .map(|(p, _)| serde_json::json!({"name": p.name, "version": p.version, "digest": p.digest}))
+        .collect();
+    println!("{}", serde_json::json!({"pinned": list}));
+    ExitCode::SUCCESS
+}
+
+/// `plugin-render --out DIR [--config FILE] [--machine NAME] [--name N]...
+/// [--timeout-s N] -- <door...>`: render the confirmed desk procedures as a
+/// Claude Code plugin folder. The connector URL is `[copy] plugin_connector_url`
+/// from the config file. Prints `{"rendered":[...],"skipped":[...],"tree_digest":..}`;
+/// exit 0 done, 1 refused (nothing new is written), 2 usage.
+fn plugin_render_main(args: &[String]) -> ExitCode {
+    let (mut out, mut config, mut machine) = (None, None, None);
+    let (mut names, mut timeout, mut door) = (Vec::new(), 120u64, Vec::new());
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" | "--config" | "--machine" | "--name" if i + 1 < args.len() => {
+                let v = args[i + 1].clone();
+                match args[i].as_str() {
+                    "--out" => out = Some(PathBuf::from(v)),
+                    "--config" => config = Some(PathBuf::from(v)),
+                    "--machine" => machine = Some(v),
+                    _ => names.push(v),
+                }
+                i += 1;
+            }
+            "--timeout-s" if i + 1 < args.len() => match args[i + 1].parse() {
+                Ok(n) => {
+                    timeout = n;
+                    i += 1;
+                }
+                Err(_) => return usage(),
+            },
+            "--" => {
+                door = args[i + 1..].to_vec();
+                break;
+            }
+            _ => return usage(),
+        }
+        i += 1;
+    }
+    let (Some(out), Some(config), false) = (out, config, door.is_empty()) else {
+        return usage();
+    };
+    let cfg = match std::fs::read_to_string(&config)
+        .map_err(|_| "cannot read the config file".to_string())
+        .and_then(|t| copy::config_from_text(&t, machine.as_deref()))
+    {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("flynnos-copy plugin-render: {e}");
+            return ExitCode::from(copy::exit::USAGE);
+        }
+    };
+    let mut rpc = match LineRpc::spawn(&door, Duration::from_secs(timeout)) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("flynnos-copy plugin-render: the door does not open: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let got = match flynnos_copy::plugin::fetch(&mut rpc, &names) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("flynnos-copy plugin-render: refused, nothing written: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let tree = match flynnos_copy::plugin::render(&got.procs, &cfg.plugin_connector_url) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("flynnos-copy plugin-render: refused, nothing written: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Err(e) = flynnos_copy::plugin::write(&out, &tree) {
+        eprintln!("flynnos-copy plugin-render: {e}");
+        return ExitCode::from(1);
+    }
+    let rendered: Vec<serde_json::Value> = got
+        .procs
+        .iter()
+        .map(|(p, _)| serde_json::json!({"name": p.name, "version": p.version, "digest": p.digest}))
+        .collect();
+    let skipped: Vec<serde_json::Value> = got
+        .skipped
+        .iter()
+        .map(|(n, why)| serde_json::json!({"name": n, "reason": why}))
+        .collect();
+    println!(
+        "{}",
+        serde_json::json!({"rendered": rendered, "skipped": skipped,
+            "tree_digest": tree.digest, "version": tree.version})
+    );
+    ExitCode::SUCCESS
+}
+
+/// `pin-verify DIR [--expect NAME=DIGEST]... [--timeout-s N] [-- <door...>]`:
+/// exit 0 when the pinned copy is whole and matches what is expected
+/// (`--expect`, else `FLYNNOS_PIN_EXPECT`) and/or what the server confirmed
+/// (the door); 1 with every problem on stderr; 2 usage.
+fn pin_verify_main(args: &[String]) -> ExitCode {
+    let (mut dir, mut expect, mut timeout, mut door) = (None, Vec::new(), 120u64, Vec::new());
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--expect" if i + 1 < args.len() => {
+                expect.push(args[i + 1].clone());
+                i += 1;
+            }
+            "--timeout-s" if i + 1 < args.len() => match args[i + 1].parse() {
+                Ok(n) => {
+                    timeout = n;
+                    i += 1;
+                }
+                Err(_) => return usage(),
+            },
+            "--" => {
+                door = args[i + 1..].to_vec();
+                break;
+            }
+            a if dir.is_none() && !a.starts_with('-') => dir = Some(PathBuf::from(a)),
+            _ => return usage(),
+        }
+        i += 1;
+    }
+    let Some(dir) = dir else {
+        return usage();
+    };
+    if expect.is_empty()
+        && let Ok(e) = std::env::var(flynnos_copy::pin::EXPECT_ENV)
+    {
+        expect.push(e);
+    }
+    let expect = if expect.is_empty() {
+        None
+    } else {
+        match flynnos_copy::pin::parse_expect(&expect) {
+            Ok(e) => Some(e),
+            Err(e) => {
+                eprintln!("flynnos-copy pin-verify: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    };
+    let mut rpc = if door.is_empty() {
+        None
+    } else {
+        match LineRpc::spawn(&door, Duration::from_secs(timeout)) {
+            Ok(d) => Some(d),
+            Err(e) => {
+                eprintln!("flynnos-copy pin-verify: the door does not open: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    };
+    let r = flynnos_copy::pin::verify(
+        &dir,
+        expect.as_deref(),
+        rpc.as_mut().map(|d| d as &mut dyn flynnos_copy::door::Door),
+    );
+    match r {
+        Ok(pins) => {
+            let list: Vec<serde_json::Value> = pins
+                .iter()
+                .map(|p| serde_json::json!({"name": p.name, "version": p.version, "digest": p.digest}))
+                .collect();
+            println!("{}", serde_json::json!({"verified": list}));
+            ExitCode::SUCCESS
+        }
+        Err(errs) => {
+            for e in errs {
+                eprintln!("flynnos-copy pin-verify: {e}");
+            }
+            ExitCode::from(1)
+        }
     }
 }
 

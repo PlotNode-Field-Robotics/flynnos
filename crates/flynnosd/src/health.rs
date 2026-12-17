@@ -28,6 +28,23 @@ pub struct Status {
     system: OnceLock<Arc<SystemStatus>>,
     /// 0 off, 1 unsigned, 2 signed (the sextant anchor card).
     card: AtomicU8,
+    /// Where Caddy keeps the Portal certificate, the host names to look for
+    /// and the warning threshold in days. Absent: `/health` has no `portal_cert`.
+    cert: OnceLock<CertWatch>,
+    /// The last certificate check and when (Unix seconds): `/health` is hit
+    /// often and the check reads files, so it is reused for a minute.
+    cert_last: std::sync::Mutex<Option<(i64, crate::cert::CertHealth)>>,
+}
+
+/// How long a certificate check is reused, in seconds.
+const CERT_CACHE_S: i64 = 60;
+
+/// What `/health` needs to report the Portal certificate's days left.
+#[derive(Clone, Debug)]
+pub struct CertWatch {
+    pub dir: std::path::PathBuf,
+    pub hosts: Vec<String>,
+    pub warn_days: u32,
 }
 
 impl Status {
@@ -39,6 +56,8 @@ impl Status {
             head_seq: AtomicU64::new(NONE),
             system: OnceLock::new(),
             card: AtomicU8::new(0),
+            cert: OnceLock::new(),
+            cert_last: std::sync::Mutex::new(None),
         })
     }
 
@@ -73,6 +92,29 @@ impl Status {
         self.card.store(n, Ordering::SeqCst);
     }
 
+    /// Report the Portal certificate's days left in `/health`. First call wins.
+    pub fn watch_cert(&self, w: CertWatch) {
+        let _ = self.cert.set(w);
+    }
+
+    /// The certificate check now, or None when no check is set up.
+    pub fn cert_health(&self) -> Option<crate::cert::CertHealth> {
+        self.cert_health_at(crate::up::now_ms() / 1000)
+    }
+
+    fn cert_health_at(&self, now_s: i64) -> Option<crate::cert::CertHealth> {
+        let w = self.cert.get()?;
+        let mut last = self.cert_last.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, c)) = *last
+            && (0..CERT_CACHE_S).contains(&(now_s - at))
+        {
+            return Some(c);
+        }
+        let c = crate::cert::check(&w.dir, &w.hosts, w.warn_days, now_s);
+        *last = Some((now_s, c));
+        Some(c)
+    }
+
     pub fn set_ready(&self, ready: bool) {
         self.ready.store(ready, Ordering::SeqCst);
     }
@@ -83,8 +125,12 @@ impl Status {
             NONE => "null".to_string(),
             n => n.to_string(),
         };
+        let cert = match self.cert_health() {
+            Some(c) => format!(",\"portal_cert\":{}", c.json()),
+            None => String::new(),
+        };
         format!(
-            "{{\"status\":\"{}\",\"version\":\"{}\",\"uptime_s\":{},\"records\":{},\"head_seq\":{head},\"card\":\"{card}\"}}",
+            "{{\"status\":\"{}\",\"version\":\"{}\",\"uptime_s\":{},\"records\":{},\"head_seq\":{head},\"card\":\"{card}\"{cert}}}",
             if self.ready.load(Ordering::SeqCst) {
                 "ok"
             } else {
@@ -250,6 +296,55 @@ mod tests {
                 && j.contains("\"records\":10")
                 && j.contains("\"head_seq\":9")
         );
+    }
+
+    #[test]
+    fn json_carries_the_portal_cert_only_when_watched() {
+        let s = Status::new();
+        assert!(!s.json().contains("portal_cert"));
+        let dir = std::env::temp_dir().join(format!("flynnosd-health-cert-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        s.watch_cert(CertWatch {
+            dir: dir.clone(),
+            hosts: vec!["portal.example".into()],
+            warn_days: 14,
+        });
+        // Nothing stored under the folder: reported as missing, not hidden.
+        assert!(
+            s.json()
+                .contains("\"portal_cert\":{\"state\":\"missing\",\"days_left\":null}"),
+            "{}",
+            s.json()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_cert_check_is_reused_for_a_minute() {
+        use crate::cert::CertState;
+        let s = Status::new();
+        let dir =
+            std::env::temp_dir().join(format!("flynnosd-health-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        s.watch_cert(CertWatch {
+            dir: dir.clone(),
+            hosts: vec!["portal.example".into()],
+            warn_days: 14,
+        });
+        assert_eq!(s.cert_health_at(1_000).unwrap().state, CertState::Missing);
+        let p = dir.join("i/portal.example");
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(p.join("portal.example.crt"), "garbage").unwrap();
+        // Within the minute: the old answer. After it: the new one.
+        assert_eq!(s.cert_health_at(1_059).unwrap().state, CertState::Missing);
+        assert_eq!(
+            s.cert_health_at(1_060).unwrap().state,
+            CertState::Unreadable
+        );
+        // A clock that went backwards is not served from the cache.
+        assert_eq!(s.cert_health_at(500).unwrap().state, CertState::Unreadable);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

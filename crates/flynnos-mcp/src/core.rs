@@ -17,6 +17,15 @@ use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
 pub const DEFAULT_MAX_BYTES: usize = 24_000;
+
+/// The fields the `get` work view adds to the summary's (FT-889).
+const WORK_FIELDS: &[&str] = &["priority", "category", "due", "waiting_on", "why", "body"];
+
+/// At most this many claims of an article in the work view (FT-1072).
+pub const WORK_CLAIMS: usize = 10;
+
+/// How much of a body the `get` work view shows before it cuts (FT-889).
+pub const WORK_BODY_CHARS: usize = 1_500;
 pub use flynnos_tron::PLAN_TTL_MS;
 
 #[derive(Clone, Debug)]
@@ -138,6 +147,15 @@ pub struct Core<S: disc::Store> {
     /// The "Up" results (docs/design/plugins.md): `get @health`, and the
     /// `up` field of `@system`. `None`: no checker runs here.
     pub up: Option<flynnos_devices::health::Board>,
+    /// Reaches devices over SSH for the `device` tool (HydraP0id, F-084).
+    /// `None` where no service holds the key.
+    pub reach: Option<Arc<flynnos_devices::reach::Reach>>,
+    /// The file with Home Assistant's key, for the `home_assistant` tool
+    /// (FT-67). `None` where no service holds it.
+    pub ha_key: Option<Arc<std::path::Path>>,
+    /// The ports the `tv` tool tries Home Assistant on; `None`: its own two.
+    /// Tests set one, for a made-up Home Assistant.
+    pub ha_ports: Option<Arc<[u16]>>,
     /// The blob store and upload roots (`upload`, WP-8a). `None`: this
     /// server has no blob store and `upload` is `not_supported`.
     pub uploads: Option<Arc<crate::blobs::Uploads>>,
@@ -159,6 +177,23 @@ pub struct Core<S: disc::Store> {
     pub key: Option<(Option<String>, crate::keyid::KeyCheck)>,
     /// Owner configuration for `brief` (goal, budget, rules, card key).
     pub brief_cfg: crate::brief::BriefCfg,
+    /// The Portal origin to build record links from (FT-284). `None` reads
+    /// the owner's `[sextant].portal_origin` (FT-477, from brief.json); `Some(None)`
+    /// is fixed as "no origin" (an invalid one was given), never the config.
+    pub portal: Option<Option<String>>,
+    /// A narrow door's allowlist (FT-452): when set, only these tools and
+    /// plan/apply ops pass dispatch on this connection.
+    pub door_allow: Option<Arc<crate::hub::allow::DoorAllow>>,
+    /// Which procedure digests were loaded, by whom and by which session
+    /// (FT-177). In memory unless a file is given
+    /// ([`Core::with_procedure_loads`]).
+    pub procedure_loads: Arc<crate::loads::Loads>,
+    /// "Show me" (FT-283): where `get`'s `show` option leaves its request.
+    /// `None`: this server has no Portal beside it and `show` is a no-op.
+    pub show: Option<Arc<crate::show::ShowDrop>>,
+    /// `recall`'s index (FT-854), rebuilt when the ledger moves; shared by
+    /// every client of this kernel.
+    pub(crate) recall: crate::recall::Cache,
 }
 
 /// Counts one call in flight until dropped.
@@ -177,6 +212,18 @@ impl Drop for InFlight {
     }
 }
 
+/// An item id as an agent may type it, made regular (FT-579): surrounding
+/// spaces dropped and a letters-only prefix upper-cased (` ft-1` is `FT-1`).
+pub(crate) fn norm_id(s: &str) -> String {
+    let t = s.trim();
+    match t.split_once('-') {
+        Some((p, n)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_alphabetic()) => {
+            format!("{}-{n}", p.to_ascii_uppercase())
+        }
+        _ => t.to_owned(),
+    }
+}
+
 pub(crate) fn id_str<S: disc::Store>(core: &Core<S>, v: &View, id: u64) -> String
 where
     S::Error: std::fmt::Debug,
@@ -187,6 +234,9 @@ where
 pub(crate) fn vtok(n: u32) -> String {
     flynnos_items::engine::version_token(n)
 }
+
+/// The most notes a read of an item lists by name (FT-861).
+pub(crate) const NOTES_SHOWN: usize = 20;
 
 /// An item's one-line name: `title`, or a ticket's `subject`.
 pub(crate) fn title_of(it: &ItemState) -> Value {
@@ -264,6 +314,9 @@ where
             calls_in_flight: Default::default(),
             devices: None,
             up: None,
+            reach: None,
+            ha_key: None,
+            ha_ports: None,
             uploads: None,
             viewer: None,
             previews: None,
@@ -271,6 +324,11 @@ where
             door: Door::Local,
             key: None,
             brief_cfg: Default::default(),
+            portal: None,
+            door_allow: None,
+            procedure_loads: Arc::new(crate::loads::Loads::memory()),
+            show: None,
+            recall: Default::default(),
         }
     }
 
@@ -291,6 +349,9 @@ where
             calls_in_flight: Arc::clone(&self.calls_in_flight),
             devices: self.devices.clone(),
             up: self.up.clone(),
+            reach: self.reach.clone(),
+            ha_key: self.ha_key.clone(),
+            ha_ports: self.ha_ports.clone(),
             uploads: self.uploads.clone(),
             viewer: self.viewer.clone(),
             previews: self.previews.clone(),
@@ -298,7 +359,59 @@ where
             door: self.door,
             key: self.key.clone(),
             brief_cfg: self.brief_cfg.clone(),
+            portal: self.portal.clone(),
+            // a client's own door narrows that client; a fresh client of a
+            // narrowed core stays as narrow (its own plan list)
+            door_allow: self.door_allow.as_ref().map(|a| Arc::new(a.renewed())),
+            procedure_loads: Arc::clone(&self.procedure_loads),
+            show: self.show.clone(),
+            recall: Arc::clone(&self.recall),
         }
+    }
+
+    /// Let `get` with `show: true` leave "Show me" requests in the service's
+    /// data folder `data` (`<data>/show/requests.jsonl`).
+    pub fn with_show_dir(mut self, data: &std::path::Path) -> Self {
+        self.show = Some(Arc::new(crate::show::ShowDrop::new(data)));
+        self
+    }
+
+    /// Fix the Portal origin used for record links. One that is not valid
+    /// fixes "no origin": it does not fall back to the owner config.
+    pub fn with_portal_origin(mut self, origin: &str) -> Self {
+        self.portal = Some(
+            Some(origin.trim_end_matches('/').to_owned()).filter(|o| crate::apps::valid_origin(o)),
+        );
+        self
+    }
+
+    /// The permanent Portal address of a record, `<origin>/i/<ID>`, or `None`
+    /// when no valid Portal origin is configured. Never carries a token.
+    pub(crate) fn portal_url(&self, id: &str) -> Option<String> {
+        let origin = match &self.portal {
+            Some(fixed) => fixed.clone(),
+            None => crate::apps::origin_from(self.brief_cfg.portal_origin.as_deref()),
+        }?;
+        Some(format!("{origin}/i/{id}"))
+    }
+
+    /// Narrow this core to a door's allowlist (`None` leaves it as it is).
+    pub fn with_door_allow(mut self, spec: Option<crate::hub::allow::AllowSpec>) -> Self {
+        if let Some(s) = spec {
+            self.door_allow = Some(Arc::new(crate::hub::allow::DoorAllow::new(s)));
+        }
+        self
+    }
+
+    /// The scoped profile of the remote door (FT-138, F-061.2): reads,
+    /// `comment` and `apply` with capture ops only; everything else answers
+    /// `not_on_this_door` and points at the SSH door. `false` leaves the
+    /// door as it is.
+    pub fn with_remote_scoped(mut self, scoped: bool) -> Self {
+        if scoped {
+            self.door_allow = Some(Arc::new(crate::hub::allow::DoorAllow::remote_scoped()));
+        }
+        self
     }
 
     /// Read (and report refused calls to) a shared log bus.
@@ -349,6 +462,25 @@ where
     pub fn with_up(mut self, board: flynnos_devices::health::Board) -> Self {
         self.up = Some(board);
         self
+    }
+
+    /// Let the `device` tool reach devices.
+    pub fn with_reach(mut self, reach: Option<Arc<flynnos_devices::reach::Reach>>) -> Self {
+        self.reach = reach;
+        self
+    }
+
+    /// Let the `home_assistant` tool reach Home Assistant with the key in
+    /// this file.
+    pub fn with_ha_key(mut self, file: std::path::PathBuf) -> Self {
+        self.ha_key = Some(file.into());
+        self
+    }
+
+    /// Home Assistant's key, and the ports the `tv` tool tries it on.
+    pub fn with_ha_on(mut self, file: std::path::PathBuf, ports: &[u16]) -> Self {
+        self.ha_ports = Some(ports.into());
+        self.with_ha_key(file)
     }
 
     pub fn instructions(&self) -> String {
@@ -417,6 +549,35 @@ where
                 &[],
             );
         };
+        // a narrow door (FT-452): refused here, before any handler or TRON;
+        // `dispatch` logs the refusal like any other
+        if let Some(a) = &self.door_allow
+            && let Err(m) = a.check(name, args.as_ref())
+        {
+            if a.ssh_elsewhere() {
+                // the scoped remote profile: say it is not on this door and
+                // point at the SSH door, where the full tool set lives
+                return error(
+                    "not_on_this_door",
+                    m,
+                    json!({
+                        "door": "remote",
+                        "door_allow": a.spec().to_json(),
+                        "legal_next": [{
+                            "door": "ssh",
+                            "why": "this is on the SSH door (flynnos-mcp over ssh): do it there, or ask the owner; on this door use brief, find, get, history, comment, or apply with capture ops only"
+                        }],
+                    }),
+                    &[],
+                );
+            }
+            return error(
+                "not_permitted",
+                m,
+                json!({"door_allow": a.spec().to_json()}),
+                &[],
+            );
+        }
         if let Some(need) = who.missing_scope(def.write) {
             return error(
                 "not_permitted",
@@ -434,6 +595,19 @@ where
         let mut errs = Vec::new();
         validate::coerce_integers(&def.schema, &mut args);
         validate::check(&def.schema, &args, "", &mut errs);
+        // a key of spaces or hidden characters cannot be told from another
+        // one (FT-1080)
+        if args
+            .get("idempotency_key")
+            .and_then(Value::as_str)
+            .is_some_and(|k| !flynnos_items::store::has_visible(k))
+        {
+            errs.push(validate::ArgError {
+                argument: "/idempotency_key".into(),
+                code: "invalid_argument",
+                message: "idempotency_key needs visible characters, not only spaces or hidden ones: use a new key such as k-<8 to 128 characters>".into(),
+            });
+        }
         if !errs.is_empty() {
             return arg_refused(def, &errs);
         }
@@ -444,11 +618,13 @@ where
         if name == "get"
             && !who.devices_grant().read
             && args["ids"].as_array().is_some_and(|l| {
-                l.iter().filter_map(Value::as_str).any(|i| {
+                l.iter().filter_map(Value::as_str).map(str::trim).any(|i| {
                     i == "@devices"
                         || i.starts_with("@device/")
                         || i == "@health"
                         || i.starts_with("@health/")
+                        || i == "@kora"
+                        || i.starts_with("@kora/")
                 })
             })
         {
@@ -470,18 +646,56 @@ where
         }
         let r = match name {
             "brief" => self.brief(&args, who, handle.as_deref()),
-            "find" => self.with_seen(self.find(&args), &args, who, false),
-            "get" => self.with_seen(self.get(&args, who), &args, who, true),
+            "find" => self.with_seen(
+                self.with_device_now(
+                    self.find(&self.resolve_unseen(
+                        crate::reads::resolve_me(&args, who, note.session.as_deref()),
+                        who,
+                    )),
+                    who,
+                ),
+                &args,
+                who,
+                false,
+            ),
+            "get" => self.with_seen(
+                self.with_device_now(self.get(&args, who), who),
+                &args,
+                who,
+                true,
+            ),
             "history" => self.history(&args),
+            "recall" => self.recall(&args),
             "plan" => self.plan_with(&args, who, note),
             "apply" => self.apply(&args, who),
             "claim" => self.claim(&args, who),
             "release" => self.release(&args, who),
             "comment" => self.comment(&args, who),
             "upload" => self.upload(&args, who),
+            "device" => self.device(&args, who),
+            "device_copy" => self.device_copy(&args, who),
+            "home_assistant" => self.home_assistant(&args, who),
+            "screen" => self.screen(&args, who, ctx.session.as_deref()),
+            "tv" => self.tv(&args, who),
             _ => error("internal_error", "tool has no handler", json!({}), &[]),
         };
+        if let Some(a) = &self.door_allow {
+            a.note(
+                name,
+                r.is_error == Some(true),
+                r.structured_content.as_ref(),
+            );
+        }
         self.log_reads(name, &ctx, &r);
+        // FT-994: a handle that is not the caller's is said, not swallowed;
+        // a brief replaces it with a new session and says so itself
+        let mut r = r;
+        if let (Some(code), Some(h)) = (ctx.bad_handle, handle.as_deref())
+            && name != "brief"
+        {
+            let recorded = ctx.who.actor.as_ref().map(|a| a.session.as_str());
+            crate::sessions::warn_bad_handle(&mut r, code, h, recorded);
+        }
         r
     }
 
@@ -498,6 +712,17 @@ where
             .and_then(Value::as_str)
             .unwrap_or("unknown");
         self.note_refused(name, who, code);
+    }
+
+    /// May this connection read the resource `uri`? Without a narrow door
+    /// always; with one, stored files and page views need `get` and the
+    /// card needs `brief` (FT-452). A refusal is logged like a refused call.
+    pub fn door_read(&self, uri: &str, who: &Ident) -> Result<(), String> {
+        let Some(a) = &self.door_allow else {
+            return Ok(());
+        };
+        a.check_read(crate::wake::is_wake_uri(uri))
+            .inspect_err(|_| self.note_refused("resources/read", who, "not_permitted"))
     }
 
     /// Record a refused call on the log feed: tool, agent and code only.
@@ -517,6 +742,34 @@ where
             "tool call refused",
             &[("tool", name), ("agent", agent), ("code", code)],
         );
+    }
+
+    /// `get @health` (and `@system`'s `up`): the watched targets, and every
+    /// ready device of the list with what the last look said (FT-882). A
+    /// target switched off in flynnos.toml is never checked, so it is not
+    /// listed as "Off" (RL-16: no fake data); only counted.
+    pub(crate) fn health_fields(&self) -> Value {
+        let mut f = self
+            .up
+            .as_ref()
+            .and_then(|b| b.read("@health", now_ms()))
+            .unwrap_or_else(|| json!({"targets": [], "worst": null, "checked": 0, "off": 0}));
+        let off = f["off"].as_u64().unwrap_or(0);
+        if let Some(m) = f.as_object_mut() {
+            m.remove("off");
+            if let Some(Value::Array(t)) = m.get_mut("targets") {
+                t.retain(|t| t["state"] != "off");
+            }
+            m.insert("not_watched".into(), json!(off));
+        }
+        if self.reach.is_some() {
+            let now = self.tron.reader().now_ms();
+            f["devices"] = json!(self.store.read(|v, _| self.device_health(v, now)));
+            f["devices_note"] = json!(
+                "devices: the device list's ready devices; Off means the last look found no answer (off or not on the network); device {\"do\":\"list\"} looks again"
+            );
+        }
+        f
     }
 
     /// The registry `id` (`@system`, ...) as a `get` item, or None when
@@ -553,17 +806,21 @@ where
                 // the device hub's head count (configured devices only: the
                 // hub reads configuration and never contacts a device); null
                 // when this connection may not read devices
+                // `listed`: the device records (FT-884), the ones `device` reaches
                 snap["devices"] = if who.devices_grant().read {
-                    json!({"configured": self.devices.as_ref().map_or(0, |h| h.device_ids().count())})
+                    json!({"configured": self.devices.as_ref().map_or(0, |h| h.device_ids().count()),
+                        "listed": self.device_records().len()})
                 } else {
                     Value::Null
                 };
                 // the Up list (the same as `get @health`); null when this
-                // connection may not read devices or no checker runs
-                snap["up"] = match (&self.up, who.devices_grant().read) {
-                    (Some(b), true) => b.read("@health", now_ms()).unwrap_or(Value::Null),
-                    _ => Value::Null,
-                };
+                // connection may not read devices, or nothing is watched
+                snap["up"] =
+                    if who.devices_grant().read && (self.up.is_some() || self.reach.is_some()) {
+                        self.health_fields()
+                    } else {
+                        Value::Null
+                    };
                 if let (Some(l), Some(m)) = (sel, snap.as_object_mut()) {
                     m.retain(|k, _| l.iter().any(|f| f == k));
                 }
@@ -599,9 +856,47 @@ where
                 }
                 Some(json!({"id": id, "kind": "registry", "fields": f}))
             }
+            // the query syntax guide, for a client without resources (FT-988)
+            crate::wake::GUIDE_ID => {
+                let mut f =
+                    json!({"text": crate::wake::SYNTAX_GUIDE, "resource": crate::wake::GUIDE_URI});
+                if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
+                    m.retain(|k, _| l.iter().any(|x| x == k));
+                }
+                Some(json!({"id": id, "kind": "registry", "fields": f}))
+            }
             // GEM pages, embedded in this binary (read-only, no store)
             crate::gem_pages::INDEX => {
                 let mut f = crate::gem_pages::index();
+                if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
+                    m.retain(|k, _| l.iter().any(|x| x == k));
+                }
+                Some(json!({"id": id, "kind": "registry", "fields": f}))
+            }
+            // a rule a refusal names (its `gem` is rules/<id>): the rule
+            // itself, and the pages that mention it (FT-976)
+            _ if id.starts_with("@rule/") || id.starts_with("@gem/rules/") => {
+                let want = id.rsplit('/').next().unwrap_or("");
+                let r = self
+                    .tron
+                    .rules()
+                    .rules()
+                    .iter()
+                    .find(|r| r.id.eq_ignore_ascii_case(want))?;
+                let pages: Vec<String> = crate::gem_pages::all()
+                    .iter()
+                    .filter(|p| p.part_of.is_none() && p.body.contains(r.id))
+                    .map(|p| format!("{}{}/{}", crate::gem_pages::PAGE_PREFIX, p.kind, p.slug))
+                    .collect();
+                let mut f = json!({
+                    "rule": r.id, "says": r.says, "fix": r.fix, "rev": r.rev,
+                    "code": r.code.as_str(),
+                    "mode": if r.mode == flynnos_tron::clu::Mode::Enforce { "enforce" } else { "shadow" },
+                    "kinds": r.watch.kinds, "fields": r.watch.fields,
+                });
+                if !pages.is_empty() {
+                    f["pages"] = json!(pages);
+                }
                 if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
                     m.retain(|k, _| l.iter().any(|x| x == k));
                 }
@@ -616,7 +911,43 @@ where
             }
             // the device hub's registries (devices.md §5.1)
             _ if id == "@devices" || id.starts_with("@device/") => {
-                let mut f = self.devices.as_ref()?.read(id)?;
+                let mut f = match (&self.devices, id.strip_prefix("@device/")) {
+                    (Some(h), None) => {
+                        let mut f = h.read(id)?;
+                        // the plugin devices, and the list's devices beside them
+                        let rows = self.device_records();
+                        if !rows.is_empty() {
+                            f["listed"] = json!(rows);
+                        }
+                        f
+                    }
+                    // a plugin device first, then the list's (FT-884)
+                    (h, Some(rest)) => match h.as_ref().and_then(|h| h.read(id)) {
+                        Some(f) => f,
+                        None => self.device_record(rest)?,
+                    },
+                    // no device hub on this box: the device list's devices
+                    // (FT-884), and why there are no plugin devices; never
+                    // "not found" (FT-606)
+                    (None, None) => {
+                        let rows = self.device_records();
+                        // configured/why only when the list is empty too: next
+                        // to 13 devices it read as "no devices" (FT-1052)
+                        let mut f = if rows.is_empty() {
+                            json!({"count": 0, "devices": rows, "configured": false,
+                                "why": "this box has no [[device]] section in flynnos.toml, so it has no plugin devices"})
+                        } else {
+                            json!({"count": rows.len(), "devices": rows,
+                                "source": "the device list (DV-n records), not flynnos.toml"})
+                        };
+                        if self.reach.is_some() {
+                            f["next"] = json!(
+                                "get @device/DV-n for one; device {\"do\":\"list\"} also looks which answer now; device {\"do\":\"run\",...} works on one"
+                            );
+                        }
+                        f
+                    }
+                };
                 if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
                     m.retain(|k, _| l.iter().any(|x| x == k));
                 }
@@ -624,13 +955,37 @@ where
             }
             // "Up": the health of every target (docs/design/plugins.md)
             _ if id == "@health" || id.starts_with("@health/") => {
-                let mut f = match &self.up {
-                    Some(b) => b.read(id, now_ms())?,
-                    None if id == "@health" => {
-                        json!({"targets": [], "worst": null, "checked": 0, "off": 0})
-                    }
-                    None => return None,
+                let dev_now = self.tron.reader().now_ms();
+                let mut f = match id.strip_prefix("@health/") {
+                    None => self.health_fields(),
+                    // a target by its id, else a device of the list (FT-882)
+                    Some(name) => match self.up.as_ref().and_then(|b| b.read(id, now_ms())) {
+                        Some(t) if t["state"] != "off" => t,
+                        // devices only where the service looks at them
+                        _ if self.reach.is_none() => return None,
+                        _ => self
+                            .store
+                            .read(|v, _| self.device_health(v, dev_now))
+                            .into_iter()
+                            .find(|d| {
+                                d["id"]
+                                    .as_str()
+                                    .is_some_and(|x| x.eq_ignore_ascii_case(name))
+                                    || d["name"]
+                                        .as_str()
+                                        .is_some_and(|x| x.eq_ignore_ascii_case(name))
+                            })?,
+                    },
                 };
+                if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
+                    m.retain(|k, _| l.iter().any(|x| x == k));
+                }
+                Some(json!({"id": id, "kind": "registry", "fields": f}))
+            }
+            // Kora's incidents (FT-1002): `@kora`, `@kora/<path>`; devices:read
+            _ if id == "@kora" || id.starts_with("@kora/") => {
+                let read = self.brief_cfg.kora_read.as_ref()?;
+                let mut f = read(id.strip_prefix("@kora/").unwrap_or(""), now_ms())?;
                 if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
                     m.retain(|k, _| l.iter().any(|x| x == k));
                 }
@@ -638,6 +993,14 @@ where
             }
             // the shared viewer (F-024): `@view/sha256:<hex>[/page/N|/text]`
             _ if id.starts_with("@view/") => self.view_registry(id, max_bytes),
+            // procedures (Stage 4): `@skill`, `@skill/<name>[@sha256:<hex>]`
+            _ if id == crate::skills::REGISTRY || id.starts_with("@skill/") => {
+                let mut f = self.skill_registry(id, who, max_bytes)?;
+                if let (Some(l), Some(m)) = (sel, f["fields"].as_object_mut()) {
+                    m.retain(|k, _| l.iter().any(|x| x == k));
+                }
+                Some(f)
+            }
             // the plugins' registries (`@kinds`, `@categories`, `@tags`)
             _ => self
                 .store
@@ -653,11 +1016,24 @@ where
 
     /// Parse an id argument, reporting its pointer.
     pub(crate) fn id_arg(&self, v: &Value, path: &str) -> Result<u64, ArgError> {
-        let s = v.as_str().unwrap_or("");
-        parse_id(&**self.store.schema(), s).map_err(|m| ArgError {
-            argument: path.into(),
-            code: "invalid_argument",
-            message: m,
+        let s = norm_id(v.as_str().unwrap_or(""));
+        parse_id(&**self.store.schema(), &s).map_err(|m| {
+            // a rule id a refusal named reads as @rule/<id> (FT-976)
+            let rule = self
+                .tron
+                .rules()
+                .rules()
+                .iter()
+                .any(|r| r.id.eq_ignore_ascii_case(&s));
+            ArgError {
+                argument: path.into(),
+                code: "invalid_argument",
+                message: if rule {
+                    format!("{s} is a rule, not an item: get {{\"ids\":[\"@rule/{s}\"]}} reads it")
+                } else {
+                    m
+                },
+            }
         })
     }
 
@@ -767,16 +1143,15 @@ where
         }
         if view == "history" {
             let n = 20;
-            let h: Vec<Value> = it
-                .history
-                .iter()
-                .rev()
-                .take(n)
-                .map(|h| self.hist_json_pub(v, it.id, h))
-                .collect();
+            // the same entries as the history tool: comments, claims and
+            // releases too (FT-896), newest first
+            let mut all = self.item_entries(v, it);
+            all.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
+            let total = all.len();
+            let h: Vec<Value> = all.into_iter().take(n).map(|(_, j)| j).collect();
             o.insert("history".into(), json!(h));
-            if it.history.len() > n {
-                o.insert("history_omitted".into(), json!(it.history.len() - n));
+            if total > n {
+                o.insert("history_omitted".into(), json!(total - n));
                 o.insert(
                     "history_more".into(),
                     json!({"tool": "history", "arguments": {"id": id}}),
@@ -785,6 +1160,9 @@ where
             return Value::Object(o);
         }
         o.insert("fields".into(), self.field_obj(it, sel, view == "full"));
+        if view == "work" && sel.is_none() {
+            self.work_fields(it, &id, &mut o);
+        }
         if view == "summary" {
             if Self::want(sel, "state") || sel.is_none() {
                 o.insert(
@@ -802,6 +1180,7 @@ where
             if let Some(c) = v.live_claim(it.id, now) {
                 o.insert("held_by".into(), json!(c.holder.agent));
             }
+            self.notes_part(v, it, sel, &mut o);
             return Value::Object(o);
         }
         // work and full: the model's computed fields (never stored)
@@ -892,6 +1271,29 @@ where
             .collect();
         o.insert("linked_from".into(), json!(inbound));
         let att = crate::blobs::attachment_rows(v, it.id, self.previews.as_deref(), view == "full");
+        // FT-1050: a file with one version is all in its attachment row;
+        // the work view lists it once (full keeps both)
+        if view == "work"
+            && !att.is_empty()
+            && let Some(Value::Array(files)) =
+                o.get_mut("computed").and_then(|c| c.get_mut("files"))
+        {
+            // only a file an attachment row names (by file name)
+            let named: Vec<&Value> = att.iter().map(|a| &a["filename"]).collect();
+            files.retain(|f| {
+                f["versions"].as_u64().unwrap_or(2) > 1
+                    || f.get("prunable").is_some()
+                    || !named.contains(&&f["filename"])
+            });
+            if files.is_empty()
+                && let Some(Value::Object(c)) = o.get_mut("computed")
+            {
+                c.remove("files");
+                if c.is_empty() {
+                    o.remove("computed");
+                }
+            }
+        }
         if !att.is_empty() || view == "full" {
             o.insert("attachments".into(), json!(att));
         }
@@ -909,6 +1311,7 @@ where
         let cs = v.comments.get(&it.id);
         o.insert("comments".into(), json!({"count": cs.map(Vec::len).unwrap_or(0),
             "last": cs.and_then(|c| c.last()).map(|c| json!({"no": c.no, "by": c.meta.agent, "t": c.meta.t, "t_local": self.local(c.meta.t), "body": c.body}))}));
+        self.notes_part(v, it, sel, &mut o);
         if view == "full" {
             o.insert("created".into(), self.who_json(&it.created));
             o.insert("updated".into(), self.who_json(&it.updated));
@@ -916,7 +1319,120 @@ where
         Value::Object(o)
     }
 
+    /// FT-861: every read of an item carries the notes about it: each one's
+    /// id, title (or first line) and author, `flynn` for Flynn's own words.
+    /// A note itself shows its author too. At most [`NOTES_SHOWN`], then the
+    /// find that lists them all.
+    fn notes_part(
+        &self,
+        v: &View,
+        it: &ItemState,
+        sel: &Option<Vec<String>>,
+        o: &mut Map<String, Value>,
+    ) {
+        if it.kind == flynnos_records::kinds::NOTE && Self::want(sel, "author") {
+            o.insert("author".into(), json!(flynnos_records::note_author(v, it)));
+        }
+        if !Self::want(sel, "notes") {
+            return;
+        }
+        let notes = flynnos_records::notes_about(v, it.id);
+        if notes.is_empty() {
+            return;
+        }
+        let rows: Vec<Value> = notes
+            .iter()
+            .take(NOTES_SHOWN)
+            .map(|n| {
+                let mut r = json!({"id": id_str(self, v, n.id), "title": flynnos_records::note_title(n, 80),
+                    "author": flynnos_records::note_author(v, n)});
+                for k in ["for", "archived"] {
+                    if let Some(x) = n.fields.get(k).filter(|x| !x.is_null() && **x != json!(false)) {
+                        r[k] = x.clone();
+                    }
+                }
+                r
+            })
+            .collect();
+        o.insert("notes".into(), json!(rows));
+        if notes.len() > NOTES_SHOWN {
+            let id = id_str(self, v, it.id);
+            o.insert(
+                "notes_more".into(),
+                json!({"count": notes.len(), "tool": "find", "arguments": {"queries": [{"kinds": ["note"], "filter": {"about": id}, "state": "any"}]}}),
+            );
+        }
+    }
+
+    /// The work view's extra fields (FT-889): what acting on an item needs
+    /// besides the summary (priority, category, due, waiting_on and the
+    /// body), so one read is enough. A long body is cut to
+    /// [`WORK_BODY_CHARS`] with `body_cut` and the call that reads it whole.
+    fn work_fields(&self, it: &ItemState, id: &str, o: &mut Map<String, Value>) {
+        let mut cut = false;
+        if let Some(Value::Object(f)) = o.get_mut("fields") {
+            for name in WORK_FIELDS {
+                if f.contains_key(*name) {
+                    continue;
+                }
+                let Some(v) = it.fields.get(*name) else {
+                    continue;
+                };
+                let mut v = self.shown(name, v.clone());
+                if *name == "body"
+                    && let Some(s) = v.as_str()
+                    && s.chars().count() > WORK_BODY_CHARS
+                {
+                    v = json!(s.chars().take(WORK_BODY_CHARS).collect::<String>());
+                    cut = true;
+                }
+                f.insert((*name).into(), v);
+            }
+            // an article's claims: what an agent edits with add_claim (FT-1072)
+            if !f.contains_key("claims")
+                && let Some(Value::Array(all)) = it.fields.get("claims")
+                && !all.is_empty()
+            {
+                let mut by_mark = Map::new();
+                for c in all {
+                    let m = c["mark"].as_str().unwrap_or("none").to_owned();
+                    let n = by_mark.get(&m).and_then(Value::as_u64).unwrap_or(0);
+                    by_mark.insert(m, json!(n + 1));
+                }
+                let shown: Vec<Value> = all.iter().take(WORK_CLAIMS).cloned().collect();
+                f.insert("claims".into(), self.shown("claims", json!(shown)));
+                o.insert(
+                    "claims_count".into(),
+                    json!({"total": all.len(), "by_mark": by_mark}),
+                );
+                if all.len() > WORK_CLAIMS {
+                    o.insert(
+                        "claims_more".into(),
+                        json!({"tool": "get", "arguments": {"ids": [id], "fields": ["claims"]}}),
+                    );
+                }
+            }
+        }
+        if cut {
+            o.insert("body_cut".into(), json!(true));
+            o.insert(
+                "body_more".into(),
+                json!({"tool": "get", "arguments": {"ids": [id], "fields": ["body"]}}),
+            );
+        }
+    }
+
+    /// A history row as it is shown (FT-989): an edit to a long text gives
+    /// what changed (lines added and removed, both lengths), not the whole
+    /// text twice. [`Core::hist_json_raw`] is the row with the whole text.
     pub(crate) fn hist_json_pub(&self, v: &View, id: u64, h: &HistEntry) -> Value {
+        let mut o = self.hist_json_raw(v, id, h);
+        compact_long_text(&mut o);
+        o
+    }
+
+    /// A history row with every text whole (`history {full:true}`).
+    pub(crate) fn hist_json_raw(&self, v: &View, id: u64, h: &HistEntry) -> Value {
         let mut o = json!({"seq": h.seq, "v": vtok(h.version), "t": h.meta.t, "t_local": self.local(h.meta.t), "agent": h.meta.agent, "session": h.meta.session,
             "op": h.ev.name(), "changed": h.ev.changed(), "receipt": format!("rc-{}", h.meta.rc), "id": id_str(self, v, id)});
         // a row an undo wrote names the receipt it undid
@@ -979,7 +1495,7 @@ where
                     o["holder"] = json!({"agent": c.holder.agent, "session": c.holder.session});
                 }
                 if let Some(r) = reason {
-                    o["reason"] = json!(r);
+                    o["reasons"] = json!([r]);
                 }
             }
             LinkAdded { link } | LinkRemoved { link } => {
@@ -1000,7 +1516,10 @@ where
             if let Some(r) = j.blob.get("role").and_then(Value::as_str) {
                 o["role"] = json!(r);
             }
-            let mut reasons: Vec<&str> = Vec::new();
+            let mut reasons: Vec<&str> = o["reasons"]
+                .as_array()
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
             // only the reasons of the ops that touched this item (FT-347)
             let mine = flynnos_items::store::reasons_of(&j.blob, id);
             reasons.extend(mine.iter().map(String::as_str));
@@ -1011,10 +1530,9 @@ where
                 );
             }
             reasons.dedup();
-            match reasons.as_slice() {
-                [] => {}
-                [one] => o["reason"] = json!(one),
-                many => o["reasons"] = json!(many),
+            // one shape everywhere: `reasons`, a list, left out when empty
+            if !reasons.is_empty() {
+                o["reasons"] = json!(reasons);
             }
         }
         o
@@ -1048,6 +1566,110 @@ pub(crate) fn arg_refused(def: &ToolDef, errs: &[ArgError]) -> CallToolResult {
     }
 }
 
+/// A text this long or longer is shown as a diff in history rows (FT-989).
+pub const LONG_TEXT_CHARS: usize = 300;
+
+/// At most this many added and removed lines, and characters of them, in
+/// one field's diff (FT-989).
+const DIFF_LINES: usize = 20;
+const DIFF_CHARS: usize = 1_500;
+
+/// Turn a long text's `from` and `to` in a history row into a line diff
+/// under `text` (FT-989): `from_chars`, `to_chars`, `added` and `removed`
+/// lines (cut with `cut: true`), and `full` names the call with every text.
+pub(crate) fn compact_long_text(o: &mut Value) {
+    let long = |x: Option<&Value>| {
+        x.and_then(Value::as_str)
+            .is_some_and(|s| s.chars().count() >= LONG_TEXT_CHARS)
+    };
+    let keys: Vec<String> = ["from", "to"]
+        .iter()
+        .filter_map(|side| o.get(*side).and_then(Value::as_object))
+        .flat_map(|m| m.keys().cloned())
+        .collect();
+    let mut text = Map::new();
+    for k in keys {
+        if text.contains_key(&k) || !(long(o["from"].get(&k)) || long(o["to"].get(&k))) {
+            continue;
+        }
+        let take = |side: &str, o: &mut Value| {
+            o.get_mut(side)
+                .and_then(Value::as_object_mut)
+                .and_then(|m| m.remove(&k))
+        };
+        let from = take("from", o);
+        let to = take("to", o);
+        let lines = |x: &Option<Value>| -> Vec<String> {
+            x.as_ref()
+                .and_then(Value::as_str)
+                .map(|s| s.lines().map(str::to_owned).collect())
+                .unwrap_or_default()
+        };
+        let (a, b) = (lines(&from), lines(&to));
+        // lines in one side and not the other, counted (a multiset diff)
+        let only = |x: &[String], y: &[String]| -> Vec<String> {
+            let mut left: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+            for l in y {
+                *left.entry(l.as_str()).or_default() += 1;
+            }
+            x.iter()
+                .filter(|l| match left.get_mut(l.as_str()) {
+                    Some(n) if *n > 0 => {
+                        *n -= 1;
+                        false
+                    }
+                    _ => true,
+                })
+                .cloned()
+                .collect()
+        };
+        let mut cut = false;
+        let mut capped = |v: Vec<String>| -> Vec<String> {
+            let mut out = Vec::new();
+            let mut used = 0;
+            for l in v {
+                let n = l.chars().count();
+                if out.len() >= DIFF_LINES || used + n > DIFF_CHARS {
+                    cut = true;
+                    // one long line (a paragraph) still shows, cut short
+                    if out.is_empty() {
+                        out.push(l.chars().take(DIFF_CHARS).collect());
+                    }
+                    break;
+                }
+                used += n;
+                out.push(l);
+            }
+            out
+        };
+        let added = capped(only(&b, &a));
+        let removed = capped(only(&a, &b));
+        let chars = |x: &Option<Value>| {
+            x.as_ref()
+                .and_then(Value::as_str)
+                .map(|s| s.chars().count())
+        };
+        let mut d = json!({"from_chars": chars(&from), "to_chars": chars(&to),
+            "added": added, "removed": removed});
+        if cut {
+            d["cut"] = json!(true);
+        }
+        // the same lines in another order or spacing: say so, not "no change"
+        if d["added"].as_array().is_some_and(Vec::is_empty)
+            && d["removed"].as_array().is_some_and(Vec::is_empty)
+            && from != to
+        {
+            d["order_or_spacing"] = json!(true);
+        }
+        text.insert(k, d);
+    }
+    if !text.is_empty() {
+        let id = o["id"].clone();
+        o["text"] = Value::Object(text);
+        o["full"] = json!({"tool": "history", "arguments": {"id": id, "full": true}});
+    }
+}
+
 pub(crate) fn qhash(args: &Value, skip: &[&str]) -> String {
     let mut m = args.as_object().cloned().unwrap_or_default();
     for k in skip {
@@ -1060,9 +1682,10 @@ pub(crate) fn size_of(v: &Value) -> usize {
     bytes(v)
 }
 
-/// The server instructions (sent at initialize; counted in the token budget).
+/// The server instructions: the fixed wake contract (sent at initialize;
+/// counted in the token budget). See [`crate::wake`].
 pub fn server_instructions() -> String {
-    "FlynnOS items. Loop: brief, find/get, plan, apply, wait. Every read returns v; send it back as expected_version. Claim before long work. Every write needs idempotency_key. plan and apply are INTERIM until the shared write engine lands. find: queries is a list of 1-10 (one is fine); text needs all words; count_only returns counts. filters: {field: value} or {field: {op: value}}; fields are item fields plus lane, ready, urgency, kind, parent, closed, claimed, blocked, has_children; ops eq ne in lt lte gt gte exists contains; updated takes ms or a home-zone date. plan: where {...} selects items (\"all\":true selects all; over 200 is too_many); for_each {values, template} repeats a template per value ({i}, {value}, {prev}); undo takes a receipt (\"rc-12\", within 15 min); max_bytes (default 24000) caps a read response. Errors carry legal_next. Call brief first; pass its session on every call. get warns on unknown fields.".into()
+    crate::wake::WAKE_CONTRACT.into()
 }
 
 fn now_ms() -> i64 {

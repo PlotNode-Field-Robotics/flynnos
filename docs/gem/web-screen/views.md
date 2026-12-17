@@ -1,0 +1,41 @@
+---
+id: views
+kind: web-screen
+summary: The Tickets list, in four layouts, with filters, a split view beside the open ticket, and the form for a new ticket
+spec_hash: 8a34c09ab6b0316f
+---
+
+# views
+
+Address: `/views`
+
+Tickets is where you see all your tickets at once. Codex in the menu has its own landing ([Codex](../web-screen/codex.md)); Kind here still lists articles. Use the list to find a ticket, see what needs you, or start a new one.
+
+## What you can do
+
+- **Find tickets.** Type in Search (press `/` to jump there). Every word must match the id, title, status or tags. The number beside the title is how many tickets are shown.
+- **Pick a lane.** The pills under the title are quick filters with counts: All, Needs you, Blocked or waiting, In progress, Ready and Backlog. Press one to keep only those tickets, and press it again to clear it. Needs you stays grey until the server says which tickets need you.
+- **Filter.** Status (open tickets by default), Priority, Kind and Area narrow the list. More holds the layouts and any smart filters. Hide FlynnOS leaves out the tickets about FlynnOS itself, and this device remembers the choice. On a phone these fold into one Filters button that opens a sheet, with Clear and a button that shows the count.
+- **Change the layout.** More, then Layout: List groups tickets under their epic, with "No epic" last, and a group folds when you press its heading. Table has sortable columns. Timeline places tickets on a calendar by due date, or by last change. Board has a column for each status group, and dragging a ticket to another column changes its status. Each card also has a Move to list.
+- **Open a ticket.** On a window at least 1100 pixels wide the list stays on the left and the ticket opens on the right, so the list keeps its place. Drag the line between them to resize it, and double-click it to reset. On a narrow window a ticket opens as its own page.
+- **Make a ticket.** Press New (the round plus on a phone). The form asks for a Subject (at most 80 characters) and optionally Kind, Status, Priority, Category, Due date, Parent epic, Blocked by, Tags, Waiting on, Description and Files. Create makes it and shows it in the list. Cancel asks first if you typed something.
+
+The list reads the copy of the tickets kept on this device.
+
+## Example
+
+You press the Needs you lane and see two tickets. You open the first, answer it, and the list stays where it was. Then you press New, type "Order gate hinges", and press Create.
+
+## When something goes wrong
+
+- **Offline:** the list still shows the last copy, and nothing new appears until you are online. A move or a new ticket needs the server and says if it could not be saved.
+- **Nothing shows:** "Nothing matches" means the words and filters leave nothing; press Clear the filters. "No tickets here" means this device has no copy yet.
+- **A save is refused:** the ticket stays where it was, and the page says why.
+
+## See also
+
+- [Item](../web-screen/item.md): the ticket page
+- [Work](../web-screen/work.md): who holds what and what is next
+- [Search](../web-screen/search.md): find any record
+- [task](../item-kind/task.md): the fields and statuses
+- [epic](../item-kind/epic.md): the groups in the list

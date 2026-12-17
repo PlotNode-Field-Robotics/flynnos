@@ -1,14 +1,28 @@
 ---
 id: @roadmap
 kind: registry
-summary: `get` registry @roadmap
+summary: Every project's whole flow chart: stages, steps and what each needs
 spec_hash: 791837d77ad4f1de
 ---
 
 # @roadmap
 
-`get @roadmap` returns every project with its whole flow chart in one call: stages in flow order, each with type, stored and shown status, goal, exit requirements, effort, progress, steps done and total, what it needs and what needs it, and its steps with the tickets they track.
+Every project with its whole flow chart in one read: its stages in flow order, what each stage needs and what needs it, and its steps with the tickets they track. Read it instead of one `find` per stage.
 
-`get {"ids":["@roadmap"]}` gives `{count, projects:[{id, name, status, progress, steps_done, steps_total, stages:[{id, name, type, status, effective, goal, exit, blocked_note, effort, progress, steps_done, steps_total, version, needs, needed_by, steps:[{id, text, effort, finished, dropped, tracks:[{id, closed, title}]}]}]}], stage_types, stage_statuses, add, depend, track}`.
+## What comes back
 
-Why: the PORTAL roadmap and Claude both need the whole chart at once; a find per stage and per step would be slow and could disagree.
+`get {"ids":["@roadmap"]}` gives `count`, `projects`, `stage_types`, `stage_statuses`, `shown_statuses` (how the shown status differs from the stored one) and the ready-made ops `add`, `depend` and `track`.
+
+A project has `id`, `name`, `status`, `body`, `version`, `progress`, `steps_done`, `steps_total` and `stages`. A stage has `id`, `name`, `type`, `status` (stored) and `effective` (shown), `goal`, `exit`, `blocked_note`, `effort`, `progress`, `steps_done`, `steps_total`, `version`, `needs`, `needed_by` and `steps`. A step has `id`, `text`, `effort`, `finished`, `dropped` and `tracks`, each with the tracked item's `id`, `closed` and `title`. A step is finished when every ticket it tracks is closed, or, if it tracks none, when its `done` flag is set. `effective` is `waiting` for a stage that is `ready` but needs a stage that is not done.
+
+## Example
+
+```
+get {"ids": ["@roadmap"]}
+```
+
+## See also
+
+- [depend](../plan-op/depend.md): make a stage need an earlier one
+- [track](../plan-op/track.md): tie a step to a ticket
+- [get](../mcp-tool/get.md): how a lookup list is read

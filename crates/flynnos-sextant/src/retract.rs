@@ -88,7 +88,7 @@ pub fn classify(item: &ItemState) -> RClass {
         RClass::Safety
     } else if matches!(
         item.kind.as_str(),
-        "decision" | "legacy_decision" | "rule" | "instruction" | "question"
+        "decision" | "legacy_decision" | "rule" | "instruction" | "procedure" | "question"
     ) {
         RClass::Behavioural
     } else {
@@ -378,6 +378,13 @@ pub enum CheckState {
         now_v: u32,
     },
     Unknown,
+    /// The reference does not have the `FT-12@v:3` shape (FT-643).
+    Invalid,
+    /// The item has not reached the version named; it is at `now_v`
+    /// (FT-1079). Not current: the belief is about a version that never was.
+    Ahead {
+        now_v: u32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -393,6 +400,8 @@ impl CheckRow {
             CheckState::Current => "current",
             CheckState::Stale { .. } => "stale",
             CheckState::Unknown => "unknown",
+            CheckState::Invalid => "invalid",
+            CheckState::Ahead { .. } => "ahead",
         }
     }
 
@@ -414,15 +423,21 @@ fn parse_ref(s: &str) -> Option<(u64, u32)> {
 }
 
 /// `reconcile.check`: `FT-12@v:3` is `stale` when the item is past v:3,
-/// `current` otherwise, and `unknown` for an id the view does not hold or a
-/// reference that does not parse. No read log is involved.
+/// `current` at exactly v:3, `ahead` when the item has not reached v:3
+/// (FT-1079), `unknown` for an id the view does not hold, and
+/// `invalid` for a reference that does not parse (FT-643). No read log is
+/// involved.
 pub fn check(view: &View, refs: &[String]) -> Vec<CheckRow> {
     refs.iter()
         .map(|r| {
-            let state = match parse_ref(r).and_then(|(id, v)| view.items.get(&id).map(|i| (i, v))) {
-                None => CheckState::Unknown,
-                Some((i, v)) if i.version > v => CheckState::Stale { now_v: i.version },
-                Some(_) => CheckState::Current,
+            let state = match parse_ref(r) {
+                None => CheckState::Invalid,
+                Some((id, v)) => match view.items.get(&id) {
+                    None => CheckState::Unknown,
+                    Some(i) if i.version > v => CheckState::Stale { now_v: i.version },
+                    Some(i) if i.version < v => CheckState::Ahead { now_v: i.version },
+                    Some(_) => CheckState::Current,
+                },
             };
             CheckRow {
                 reference: r.clone(),
@@ -599,7 +614,13 @@ mod tests {
             classify(&item("rule", json!({"strength":"safety"}), vec![])),
             RClass::Safety
         );
-        for k in ["rule", "instruction", "decision", "legacy_decision"] {
+        for k in [
+            "rule",
+            "instruction",
+            "procedure",
+            "decision",
+            "legacy_decision",
+        ] {
             assert_eq!(
                 classify(&item(k, json!({"strength":"must"}), vec![])),
                 RClass::Behavioural,
@@ -1033,9 +1054,7 @@ mod tests {
         let names: Vec<&str> = rows.iter().map(CheckRow::as_str).collect();
         assert_eq!(
             names,
-            vec![
-                "stale", "current", "current", "unknown", "unknown", "unknown"
-            ]
+            vec!["stale", "current", "ahead", "unknown", "invalid", "invalid"]
         );
         assert_eq!(rows[0].newer_than().as_deref(), Some(">v:2"));
         assert_eq!(rows[1].newer_than(), None);

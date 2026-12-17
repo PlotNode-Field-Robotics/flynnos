@@ -1,0 +1,11 @@
+# Starter playbook: backup_silent (Services). Design v2 section 4.
+[playbook.backup_silent]
+match     = { source = "metrics", unit = "*backup*", fields = { detector = "silence" } }
+severity  = "high"
+explain   = "The backup ({unit}) has gone quiet: {message}"
+remedy    = ["record:backup_silent"]
+expect    = "Flynn checks the backup"
+cooldown  = "1d"
+max_tries = 1
+escalate  = ["alert:portal", "ticket:fingerprint"]
+mode      = "warn"

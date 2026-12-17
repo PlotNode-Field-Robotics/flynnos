@@ -131,7 +131,21 @@ pub fn check(schema: &Value, v: &Value, path: &str, out: &mut Vec<ArgError>) {
         if let Some(m) = schema.get("maxItems").and_then(Value::as_u64)
             && a.len() as u64 > m
         {
-            out.push(e(shown, format!("{shown} must have at most {m} entries")));
+            // FT-1077: the write limits in one place, so 201 ops and 200
+            // creates are told the same three numbers
+            let more = if shown == "/ops" && m == flynnos_items::plan::MAX_OPS as u64 {
+                format!(
+                    "; at most {} of them creates and {} links; split into several calls",
+                    flynnos_items::plan::MAX_CREATES,
+                    flynnos_items::plan::MAX_LINKS
+                )
+            } else {
+                String::new()
+            };
+            out.push(e(
+                shown,
+                format!("{shown} must have at most {m} entries{more}"),
+            ));
         }
         if let Some(m) = schema.get("minItems").and_then(Value::as_u64)
             && (a.len() as u64) < m

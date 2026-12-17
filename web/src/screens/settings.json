@@ -1,0 +1,15 @@
+{
+  "id": "settings",
+  "path": "/settings",
+  "order": 85,
+  "label": "Settings",
+  "hint": "Start page, Home tiles, Show me, the side menu, Profile and Security",
+  "component": "Settings",
+  "show": "refused",
+  "menu": {
+    "key": "settings",
+    "icon": "settings",
+    "group": "foot",
+    "order": 10
+  }
+}

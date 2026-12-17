@@ -833,15 +833,10 @@ fn question_recs(c: &mut Converted, path: &str, text: &str, archive_key: &str) {
             continue;
         }
         let mut f = Map::new();
-        let first = item.title.lines().next().unwrap_or("").trim();
-        let subject = if first.is_empty() {
-            "question".to_string()
-        } else {
-            clip(first, 200)
-        };
+        let (subject, body) = question_subject_and_body(&item.title, &item.text);
         f.insert("subject".into(), json!(subject));
-        if c.fit(&at, "body", &item.text, 64 * 1024) {
-            f.insert("body".into(), json!(item.text));
+        if c.fit(&at, "body", &body, 64 * 1024) {
+            f.insert("body".into(), json!(body));
         }
         f.insert("status".into(), json!("open"));
         let hash = sha_hex(item.text.as_bytes());
@@ -1197,6 +1192,26 @@ pub fn instr_from_fields(file: InstrFile, f: &Map<String, Value>) -> Instruction
     }
 }
 
+/// The most characters in a ticket subject (the tickets plugin's cap).
+const SUBJECT_MAX: usize = 80;
+
+/// An imported question's subject (the first line of its title, cut to 80
+/// characters) and body (the whole title leads it when it was cut).
+fn question_subject_and_body(title: &str, text: &str) -> (String, String) {
+    let first = title.lines().next().unwrap_or("").trim();
+    let subject = if first.is_empty() {
+        "question".to_string()
+    } else {
+        clip(first, SUBJECT_MAX)
+    };
+    let body = if chars(first) > SUBJECT_MAX && !text.contains(first) {
+        format!("{first}\n\n{text}")
+    } else {
+        text.to_owned()
+    };
+    (subject, body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1328,5 +1343,18 @@ mod tests {
         assert!(parts.iter().all(|p| p.ends_with('\n')));
         assert_eq!(parts.concat(), text);
         assert!(split_parts("").is_empty());
+    }
+
+    #[test]
+    fn a_long_question_title_is_cut_to_80_with_the_whole_title_in_the_body() {
+        let title = "q".repeat(150);
+        let (subject, body) = question_subject_and_body(&title, "details");
+        assert_eq!(subject.chars().count(), 80);
+        assert!(body.starts_with(&title) && body.ends_with("details"));
+        let (subject, body) = question_subject_and_body("short?", "short? and more");
+        assert_eq!(
+            (subject.as_str(), body.as_str()),
+            ("short?", "short? and more")
+        );
     }
 }

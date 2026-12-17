@@ -509,6 +509,21 @@ fn where_rules_all_count_cap_and_alone_parsing() {
         .unwrap_err();
     assert_eq!(e.problems[0].code, "too_many");
     assert_eq!(e.problems[0].path, "/ops/0/where");
+    // FT-972: the answer carries the split as ready where clauses
+    let split = e.problems[0].extra.as_ref().unwrap()["split"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(split.len(), 2, "{split:?}");
+    assert_eq!(split[0]["ids"].as_array().unwrap().len(), 200);
+    assert_eq!(split[0]["kinds"], json!(["task"]));
+    // each one plans as it is
+    s.plan(
+        &a,
+        None,
+        &json!([{"op":"tag","where":split[1].clone(),"tags":["x"]}]),
+    )
+    .unwrap();
     // a where that selects 200 or fewer is fine
     s.plan(
         &a,
@@ -586,6 +601,10 @@ fn merge_safe_changes_still_conflict_when_they_touch_what_the_op_wants() {
         )
         .unwrap_err();
     assert_eq!(e.problems[0].code, "conflict");
+    // FT-401: have and expected are numbers beside the message
+    let x = e.problems[0].to_json();
+    assert_eq!(x["expected"], json!(1), "{x}");
+    assert!(x["have"].as_u64().unwrap() > 1, "{x}");
     // an unrelated change after a merge-safe one is not tolerated: v:2 is stale once a status moved
     run(
         &s,
@@ -647,6 +666,19 @@ fn tag_and_untag_are_idempotent_checked_and_part_of_one_batch() {
         .unwrap();
     assert!(p.effects.is_empty());
     assert!(p.warnings.iter().any(|w| w.code == "no_change"));
+    // FT-625: an untag of a tag the item lacks says so
+    let p = s
+        .plan(
+            &a,
+            None,
+            &json!([{"op":"untag","id":"FT-1","tags":["zzz"]}]),
+        )
+        .unwrap();
+    assert!(
+        p.warnings
+            .iter()
+            .any(|w| w.message.contains("does not carry"))
+    );
     run(
         &s,
         "a",
@@ -1671,4 +1703,90 @@ fn an_op_that_inherits_a_stale_read_still_conflicts_on_fields_changed_since() {
     );
     assert!(s.commit(&a, &Stamp::AI_GUESS, None, &p, json!({})).is_err());
     assert_eq!(fields(&s, "FT-1")["subject"], json!("b again"));
+}
+
+/// FT-564: a closed item takes an append_body note and stays closed; any
+/// other change still asks for a reopen.
+#[test]
+fn a_closed_item_takes_an_append_body_note_and_stays_closed() {
+    let s = mem();
+    run(
+        &s,
+        "a",
+        json!([{"op":"create","kind":"task","fields":{"subject":"x","body":"first"}}]),
+    );
+    run(
+        &s,
+        "a",
+        json!([{"op":"close","id":"FT-1","expected_version":"v:1"}]),
+    );
+    let v = format!("v:{}", version(&s, "FT-1"));
+    run(
+        &s,
+        "a",
+        json!([{"op":"update","id":"FT-1","expected_version":v,"append_body":"later finding"}]),
+    );
+    assert_eq!(fields(&s, "FT-1")["body"], json!("first\nlater finding"));
+    assert!(s.read(|v, _| v.items.values().all(|i| i.closed.is_some())));
+    let v = format!("v:{}", version(&s, "FT-1"));
+    let e = s
+        .plan(
+            &actor("a"),
+            None,
+            &json!([{"op":"update","id":"FT-1","expected_version":v,"set":{"subject":"y"},"append_body":"z"}]),
+        )
+        .unwrap_err();
+    assert_eq!(e.problems[0].code, "illegal_state", "{:?}", e.problems);
+}
+
+#[test]
+fn update_append_body_adds_text_and_set_body_that_drops_most_warns() {
+    let s = mem();
+    let long = "line one of a long synthetic body. ".repeat(4);
+    run(
+        &s,
+        "a",
+        json!([{"op":"create","kind":"task","fields":{"subject":"x","body":long}}]),
+    );
+    let a = actor("a");
+    // append_body keeps the old text and adds the new after a newline, no warning
+    let p = s
+        .plan(
+            &a,
+            None,
+            &json!([{"op":"update","id":"FT-1","expected_version":"v:1","append_body":"extra"}]),
+        )
+        .unwrap_or_else(|e| panic!("plan refused: {:?}", e.problems));
+    assert!(!p.warnings.iter().any(|w| w.code == "body_shrinks"));
+    s.commit(&a, &Stamp::AI_GUESS, None, &p, json!({})).unwrap();
+    assert_eq!(fields(&s, "FT-1")["body"], json!(format!("{long}\nextra")));
+    // set.body much shorter than the old body warns, and still plans
+    let v = format!("v:{}", version(&s, "FT-1"));
+    let p = s
+        .plan(
+            &a,
+            None,
+            &json!([{"op":"update","id":"FT-1","expected_version":v,"set":{"body":"tiny"}}]),
+        )
+        .unwrap();
+    assert!(p.warnings.iter().any(|w| w.code == "body_shrinks"));
+    // a modest edit does not warn
+    let keep = "line one of a long synthetic body. ".repeat(3);
+    let p = s
+        .plan(
+            &a,
+            None,
+            &json!([{"op":"update","id":"FT-1","expected_version":v,"set":{"body":keep}}]),
+        )
+        .unwrap();
+    assert!(!p.warnings.iter().any(|w| w.code == "body_shrinks"));
+    // append_body together with set.body is refused
+    let e = s
+        .plan(
+            &a,
+            None,
+            &json!([{"op":"update","id":"FT-1","expected_version":v,"set":{"body":"a"},"append_body":"b"}]),
+        )
+        .unwrap_err();
+    assert_eq!(e.problems[0].code, "invalid_argument");
 }

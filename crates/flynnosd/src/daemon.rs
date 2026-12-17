@@ -33,11 +33,21 @@ pub struct Runtime {
     pub devices: Option<Arc<flynnos_devices::Hub>>,
     /// The latest "Up" results (`get @health`, PORTAL's System panel).
     pub up: flynnos_devices::health::Board,
+    /// Reaches devices over SSH (the `device` tool, HydraP0id).
+    pub reach: Option<Arc<flynnos_devices::reach::Reach>>,
     /// The interim owner proof: local root on the owner socket.
     pub local_root: Arc<crate::owner::LocalRoot>,
     /// Orientation: the operational store and the anchor card, if the store
     /// opened (the service runs on without it).
     pub sextant: Option<Arc<crate::sextant::Service>>,
+    /// Portal sign-in, when `[portal] hosts` names a sign-in host. Shared by
+    /// the Portal listener and the owner socket (which mints enrol links).
+    pub portal_auth: Option<Arc<flynnos_portal_api::PortalAuth>>,
+    /// The Home tiles: the latest allowlisted Home Assistant values (empty
+    /// and "not configured" unless `[ha_read]` lists entities).
+    pub tiles: Arc<flynnos_ha_read::Tiles>,
+    /// Kora, the device-watch brain (FT-793), when `[kora] enabled`.
+    pub kora: Option<Arc<kora::Kora>>,
 }
 
 /// How often the remote listener checks the config file for client changes.
@@ -62,19 +72,48 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
         Ok(h) => handles.extend(h),
         Err(e) => logging::error("home assistant export off", &[("error", &e)]),
     }
+    // Live CI to Home Assistant (FT-184): off unless `[ci_mqtt] enabled = true`.
+    match crate::ci_mqtt::start(rt) {
+        Ok(h) => handles.extend(h),
+        Err(e) => logging::error("ci mqtt off", &[("error", &e)]),
+    }
+    // Home Assistant read path for the Portal tiles: off unless `[ha_read]`
+    // is enabled with entities listed. The service runs on without it.
+    match crate::ha_read::start(rt) {
+        Ok(h) => handles.extend(h),
+        Err(e) => logging::error("home assistant read off", &[("error", &e)]),
+    }
+    // Home Assistant registries: asset suggestions and the one-time places
+    // import. Off unless `[ha_registry] enabled = true`.
+    match crate::ha_registry::start(rt) {
+        Ok(h) => handles.extend(h),
+        Err(e) => logging::error("home assistant registry off", &[("error", &e)]),
+    }
     match serve_mcp_socket(rt, Arc::clone(&system)) {
         Ok(h) => handles.push(h),
         // the service runs on without it; stdio clients then say why
         Err(e) => logging::warn("mcp socket off", &[("error", &e)]),
     }
+    // Kora (FT-793): off unless `[kora] enabled = true`; warn mode only
+    match crate::kora_svc::start(rt) {
+        Ok(h) => handles.extend(h),
+        Err(e) => logging::error("kora listener off", &[("error", &e)]),
+    }
     match crate::owner::serve(
         Arc::clone(&rt.tron),
         Arc::clone(&rt.local_root),
+        rt.portal_auth.clone(),
+        rt.kora.clone(),
         &rt.dirs.data,
         rt.shutdown.clone(),
     ) {
         Ok(h) => handles.push(h),
         Err(e) => logging::warn("owner socket off", &[("error", &e)]),
+    }
+    // the Portal API listener: off unless `[portal]` is set; loopback only
+    match crate::portal::start(rt, Arc::clone(&system)) {
+        Ok(h) => handles.extend(h),
+        Err(e) => logging::error("portal api off", &[("error", &e)]),
     }
     if let Some(remote) = rt.config.remote.as_ref().filter(|r| r.enabled) {
         match serve_remote(rt, remote, system) {
@@ -105,6 +144,25 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
         ));
         logging::info("up checker", &[("enabled_targets", &enabled.to_string())]);
     }
+    // which devices of the list answer, for every new chat's brief
+    if let Some(reach) = rt.reach.clone() {
+        let (tron, stop) = (Arc::clone(&rt.tron), rt.shutdown.clone());
+        let h = std::thread::Builder::new()
+            .name("device-look".into())
+            .spawn(move || {
+                loop {
+                    let list = tron
+                        .reader()
+                        .read(|v, _| flynnos_mcp::reach::ready_machines(v));
+                    reach.look(&list, crate::up::now_ms());
+                    if stop.sleep(Duration::from_secs(crate::devices::LOOK_EVERY_S)) {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| format!("cannot start the device look: {e}"))?;
+        handles.push(h);
+    }
     if rt.config.health_enabled {
         let addr = rt.config.health_listen;
         let listener = health::bind(addr).map_err(|e| format!("cannot listen on {addr}: {e}"))?;
@@ -114,7 +172,10 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
                 &[("listen", &addr.to_string())],
             );
         }
-        logging::info("health endpoint up", &[("listen", &addr.to_string())]);
+        // the address really bound: with port 0 in the config the system
+        // picks one, and this line is how a caller (the tests) learns it
+        let bound = listener.local_addr().unwrap_or(addr);
+        logging::info("health endpoint up", &[("listen", &bound.to_string())]);
         handles.push(health::serve(
             listener,
             Arc::clone(&rt.status),
@@ -132,6 +193,7 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
                 &[("error", &e.to_string())],
             ),
         }
+        start_custody(rt, svc, &mut handles);
         match crate::checkpoint::spawn(
             Arc::clone(&rt.tron),
             Arc::clone(&svc.sextant),
@@ -146,6 +208,28 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
         }
     }
     Ok(handles)
+}
+
+/// The signed custody checkpoints (FT-201), signed with the card key. Off,
+/// with a warning, when there is no card key; the service runs on.
+fn start_custody(rt: &Runtime, svc: &crate::sextant::Service, handles: &mut Vec<JoinHandle<()>>) {
+    let Some(key) = svc.key() else {
+        logging::warn(
+            "custody checkpoints off: no card key; run `flynnosd sextant keygen`",
+            &[],
+        );
+        return;
+    };
+    let c = &rt.config.custody;
+    let started = crate::custody::Writer::open(&rt.dirs.data, &c.origin, c.checkpoint_every, key)
+        .and_then(|w| {
+            crate::custody::spawn(rt.tron.reader(), w, rt.shutdown.clone())
+                .map_err(|e| e.to_string())
+        });
+    match started {
+        Ok(h) => handles.push(h),
+        Err(e) => logging::warn("custody checkpoints did not start", &[("error", &e)]),
+    }
 }
 
 /// MCP for local clients: the ledger's Unix socket (`flynnos_mcp::hub`),
@@ -183,33 +267,16 @@ fn serve_mcp_socket(
         },
     )
     .with_logs(Arc::clone(&rt.logs))
+    .with_show_dir(&rt.dirs.data)
     .with_system(system, true);
     let core = match &rt.sextant {
         Some(x) => core
             .with_sextant(Arc::clone(&x.sextant))
-            .with_brief_cfg(x.brief_cfg()),
+            .with_procedure_loads(Arc::clone(&x.loads))
+            .with_brief_cfg(crate::kora_svc::brief_cfg(x.brief_cfg(), rt.kora.as_ref())),
         None => core,
     };
-    // the blob store beside the ledger; base64 uploads only (no path roots
-    // are configured on the service yet)
-    let core = match ledger.parent() {
-        Some(d) => match flynnos_mcp::blobs::Uploads::new(
-            d.join("blobs"),
-            &[],
-            Some(d),
-            flynnos_mcp::blobs::DEFAULT_QUOTA,
-        ) {
-            Ok(u) => core.with_uploads(u),
-            Err(e) => {
-                crate::logging::warn(
-                    "uploads are off: the blob store cannot be opened",
-                    &[("reason", &e)],
-                );
-                core
-            }
-        },
-        None => core,
-    };
+    let core = with_blob_store(core, &ledger);
     // previews come from the preview service, when this box runs one
     let core = match ledger.parent() {
         Some(d) if std::path::Path::new(flynnos_preview::client::DEFAULT_SOCKET).exists() => {
@@ -226,10 +293,14 @@ fn serve_mcp_socket(
         }
         _ => core,
     };
-    let core = Arc::new(match &rt.devices {
-        Some(h) => core.with_devices(Arc::clone(h)).with_up(rt.up.clone()),
-        None => core.with_up(rt.up.clone()),
-    });
+    let core = Arc::new(
+        match &rt.devices {
+            Some(h) => core.with_devices(Arc::clone(h)).with_up(rt.up.clone()),
+            None => core.with_up(rt.up.clone()),
+        }
+        .with_reach(rt.reach.clone())
+        .with_ha_key(crate::devices::ha_key(&rt.dirs.data)),
+    );
 
     logging::info(
         "mcp socket up",
@@ -265,6 +336,34 @@ fn serve_mcp_socket(
             runtime.shutdown_timeout(Duration::from_secs(2));
         })
         .map_err(|e| format!("cannot start the MCP socket thread: {e}"))
+}
+
+/// The blob store beside the ledger, for `upload` and every reader of
+/// stored files (`resources/read`, `get @view`, `tv` with a file); base64
+/// uploads only (no path roots are configured on the service yet). The
+/// local socket and the remote connector share it (FT-756).
+fn with_blob_store(
+    core: flynnos_mcp::Core<FileStore>,
+    ledger: &std::path::Path,
+) -> flynnos_mcp::Core<FileStore> {
+    let Some(d) = ledger.parent() else {
+        return core;
+    };
+    match flynnos_mcp::blobs::Uploads::new(
+        d.join("blobs"),
+        &[],
+        Some(d),
+        flynnos_mcp::blobs::DEFAULT_QUOTA,
+    ) {
+        Ok(u) => core.with_uploads(u),
+        Err(e) => {
+            logging::warn(
+                "uploads are off: the blob store cannot be opened",
+                &[("reason", &e)],
+            );
+            core
+        }
+    }
 }
 
 /// Remote MCP with OAuth (`[remote]`, docs/design/remote-mcp.md): the
@@ -308,17 +407,27 @@ fn serve_remote(
         },
     )
     .with_logs(Arc::clone(&rt.logs))
+    .with_remote_scoped(cfg.profile == crate::config::RemoteProfile::Scoped)
+    .with_show_dir(&rt.dirs.data)
     .with_system(system, true);
     let core = match &rt.sextant {
         Some(x) => core
             .with_sextant(Arc::clone(&x.sextant))
-            .with_brief_cfg(x.brief_cfg()),
+            .with_procedure_loads(Arc::clone(&x.loads))
+            .with_brief_cfg(crate::kora_svc::brief_cfg(x.brief_cfg(), rt.kora.as_ref())),
         None => core,
     };
-    let core = Arc::new(match &rt.devices {
-        Some(h) => core.with_devices(Arc::clone(h)).with_up(rt.up.clone()),
-        None => core.with_up(rt.up.clone()),
-    });
+    // the same blob store as the local socket: upload and the readers of
+    // stored files (tv with a file, resources/read) work here too (FT-756)
+    let core = with_blob_store(core, &rt.dirs.data.join(crate::store::STORE_FILE));
+    let core = Arc::new(
+        match &rt.devices {
+            Some(h) => core.with_devices(Arc::clone(h)).with_up(rt.up.clone()),
+            None => core.with_up(rt.up.clone()),
+        }
+        .with_reach(rt.reach.clone())
+        .with_ha_key(crate::devices::ha_key(&rt.dirs.data)),
+    );
 
     let state = Arc::new(remote::Remote::new(
         engine,
@@ -335,6 +444,7 @@ fn serve_remote(
         let path = rt.config_file.clone();
         let stop = rt.shutdown.clone();
         let mut seen = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let started_profile = cfg.profile;
         move || {
             while !stop.sleep(CONFIG_POLL) {
                 let now = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
@@ -348,7 +458,13 @@ fn serve_remote(
                         c.remote
                             .ok_or_else(|| "[remote] is gone; restart to turn it off".to_string())
                     })
-                    .and_then(|r| r.engine());
+                    .and_then(|r| {
+                        // the profile is fixed at start; say so when it moved
+                        if r.profile != started_profile {
+                            logging::warn("remote.profile changed; restart to apply", &[]);
+                        }
+                        r.engine()
+                    });
                 match fresh.and_then(|e| state.set_engine(e)) {
                     Ok(()) => logging::info("remote clients reloaded", &[]),
                     Err(e) => logging::error("remote clients not reloaded", &[("error", &e)]),
@@ -386,13 +502,38 @@ fn serve_remote(
                 })
             };
             let reload = runtime.spawn_blocking(reloader);
-            if let Err(e) = runtime.block_on(remote::serve(listener, app, stop.clone())) {
-                logging::error("remote mcp stopped", &[("error", &e.to_string())]);
-            }
-            stop.cancel();
-            if !runtime.block_on(flynnos_mcp::hub::drain(&core, flynnos_mcp::hub::DRAIN_CAP)) {
-                logging::warn("remote mcp calls still running after the drain time", &[]);
-            }
+            // stopping keeps the port open while the calls in flight drain:
+            // new requests get a retryable "restarting" answer instead of the
+            // tunnel's 502 for a closed port (FT-774); the port closes after
+            let closed = tokio_util::sync::CancellationToken::new();
+            let drained = {
+                let (stop, closed, core) = (stop.clone(), closed.clone(), Arc::clone(&core));
+                async move {
+                    stop.cancelled().await;
+                    if !flynnos_mcp::hub::drain(&core, flynnos_mcp::hub::DRAIN_CAP).await {
+                        logging::warn("remote mcp calls still running after the drain time", &[]);
+                    }
+                    closed.cancel();
+                }
+            };
+            // the server ending for any reason (an error included) cancels
+            // `stop` too, so the drain above always starts, stays bounded by
+            // DRAIN_CAP and the join below cannot wait forever (FT-775)
+            let serving = {
+                let stop = stop.clone();
+                let closed = closed.clone();
+                async move {
+                    let served = remote::serve(listener, app, stop.clone(), closed).await;
+                    if let Err(e) = &served {
+                        logging::error("remote mcp stopped", &[("error", &e.to_string())]);
+                    }
+                    stop.cancel();
+                    served
+                }
+            };
+            runtime.block_on(async {
+                let (_served, ()) = tokio::join!(serving, drained);
+            });
             drop(watcher);
             drop(reload);
             runtime.shutdown_timeout(Duration::from_secs(2));
@@ -604,8 +745,20 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
             .map_or(crate::sextant::CardState::Off, |s| s.card_state()),
     );
     status.set_store(opened.summary.records, opened.summary.head_seq);
+    if let Some(p) = ctx.config.portal.as_ref()
+        && let Some(dir) = p.cert_dir.clone()
+    {
+        status.watch_cert(health::CertWatch {
+            dir,
+            hosts: p.hosts.clone(),
+            warn_days: p.cert_warn_days,
+        });
+    }
+    let portal_auth = crate::portal::open_auth(&ctx.config, data);
+    let tron = Arc::new(tron);
+    let kora = crate::kora_svc::open(&ctx.config.kora, &ctx.config.time_zone, data, &tron);
     let rt = Runtime {
-        tron: Arc::new(tron),
+        tron,
         status,
         shutdown: shutdown.clone(),
         config: Arc::new(ctx.config.clone()),
@@ -614,15 +767,22 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
         config_file: ctx.config_file.clone(),
         devices,
         up: flynnos_devices::health::Board::new(),
+        reach: crate::devices::open_reach(data),
         local_root,
         sextant,
+        portal_auth,
+        tiles: Arc::new(flynnos_ha_read::Tiles::new(&ctx.config.ha_read)),
+        kora,
     };
     let handles = start_components(&rt)?;
     rt.status.set_ready(true);
     signals::notify_ready();
     logging::info("ready", &[]);
 
-    while !shutdown.sleep(Duration::from_secs(3600)) {}
+    log_cert(&rt.status);
+    while !shutdown.sleep(Duration::from_secs(3600)) {
+        log_cert(&rt.status);
+    }
 
     signals::notify_stopping();
     logging::info("stopping", &[]);
@@ -667,5 +827,19 @@ impl Exporter for DirExporter {
         crate::archive::export_to(&self.0, out)
             .map(|s| crate::archive::summary_json(&s))
             .map_err(|e| e.to_string())
+    }
+}
+
+/// Put the Portal certificate's state in the service log when it is not fine
+/// (at start and then hourly), so a failing renewal is seen before it bites.
+fn log_cert(status: &Status) {
+    if let Some(c) = status.cert_health()
+        && c.state.is_bad()
+    {
+        let days = c.days_left.map_or("unknown".to_string(), |d| d.to_string());
+        logging::warn(
+            "the Portal certificate needs attention",
+            &[("state", c.state.as_str()), ("days_left", &days)],
+        );
     }
 }

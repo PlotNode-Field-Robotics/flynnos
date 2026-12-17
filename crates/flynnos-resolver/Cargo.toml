@@ -1,0 +1,23 @@
+[package]
+name = "flynnos-resolver"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "The Portal's offline resolver (FT-242, P8): a tiny DNS server for ARCADE that answers only the configured Portal host names (A, and AAAA when set) so the Portal keeps working at home when the internet is down. Not recursive, never forwards; every other name is REFUSED. The core is std only; the `service` feature adds the config file and the `flynnos-resolver` binary."
+license.workspace = true
+
+[features]
+# The config file (TOML) and the `flynnos-resolver` binary. Off by default, so
+# the DNS core stays std only.
+service = ["dep:toml"]
+
+[[bin]]
+name = "flynnos-resolver"
+path = "src/main.rs"
+required-features = ["service"]
+
+[dependencies]
+# The service's config file. Same parser, same features, as flynnosd and
+# flynnos-periscope (already in the tree); service feature only.
+toml = { version = "1", default-features = false, features = ["std", "parse", "serde"], optional = true }

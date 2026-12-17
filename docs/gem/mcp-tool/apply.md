@@ -2,33 +2,63 @@
 id: apply
 kind: mcp-tool
 summary: Apply a plan (all or nothing)
-spec_hash: 4e81cd3ef58b246d
+spec_hash: 6b1404ed9f92dc9b
 ---
 
 # apply
 
-Runs a plan made by `plan`, once, under an idempotency key.
+Writes: yes
+
+Commits a plan from `plan`, or a short list of changes that need no plan. All of it is written or none of it, in one step, under one idempotency key.
+
+## What it needs
+
+- `idempotency_key` (required): 8 to 128 characters, new for each different request. Send the same key and the same request again to retry safely: you get the first answer back with `replayed: true` and nothing is written twice. The same key with a different request is refused.
+- `plan_id`: the id `plan` returned, like `pl-7`. Send exactly one of `plan_id` or `ops`.
+- `ops`: 1 to 200 operations that need no plan, because they cannot conflict with another writer:
+  - `capture`, or a `create` of the capture kind or of a kind that stands alone (a reading, a `status_update`) with only its own fields: no parent, links or handle;
+  - a plugin op that touches only append-only records, such as [record_meter](../plan-op/record_meter.md);
+  - `tag` and `untag` by `id`, with no version;
+  - one `update` of one item with `id`, `expected_version`, an object `set` and at most a `reason` and a `note`;
+  - one `close` (optionally `resolution`, `status`) or `reopen` (optionally `status`) of one item with `id` and `expected_version`, and at most a `reason` and a `note`. An `undo` is always planned;
+  - `comment` ops, alone or beside the ops above, in the same batch, see [comment](../plan-op/comment.md);
+  - `mark_seen`, alone, see [mark_seen](../plan-op/mark_seen.md);
+  - `confirm_words`, alone, see [confirm_words](../plan-op/confirm_words.md);
+  - read-only `device` ops, see [device](../plan-op/device.md).
+- `claim`: `{"id":"cl-3","token":"..."}`, the claim you hold. A plan already carries it. Give it here only for an inline `update`, `close` or `reopen`.
+- `release_after`: true releases that claim after the write went through. It needs `claim`; without it nothing is written. The result says `data.released`, or `data.released.failed` with the `release` call to make, and the edit stands either way. Retrying with the same key finishes the release.
+- `session`: your session handle, see [brief](../mcp-tool/brief.md). `apply` is gated by the freshness gate, except for `mark_seen` and read-only device ops.
+
+## What comes back
+
+Result shape `write-result/0.2`. `mws` is the write result: `outcome` (`applied`, `replayed`, `no_change` or `unknown`), `operation`, `applied_count`, `items` (each item written with its new `version`), `changed` (every field path the write changed on the item; with several items each `items` row carries its own `changed`) and `read_with`, the `get` that reads it back. `data` adds only what `mws` does not: `created` and `created_ids`, `comments` (the `cm-N` ids of comments in the batch), `ledger` (`receipt`, `first_seq`, `records`, `head`), `receipt`, `warnings`, `replanned` and `undo`, the `undo` op you may send to `plan` (its `tool`) within 15 minutes when that write can be undone. When every op was already true (`no_change`), nothing is committed: there is no `ledger`, `receipt` or `undo`, and a retry with the same key answers `no_change` again.
+
+`data.receipt` says where the write sits on the chain: `seq_first`, `seq_last`, `record_hash` (full), `tree_size` and `checkpoint` (left out until a signed checkpoint covers it). Every write tool returns one.
+
+If an id the plan showed in `would_assign` was taken first, `data.would_assign_moved` lists `{was, now}`. Use `now`.
+
+## When it fails
+
+Nothing is written. `error.code`, `error.message`, `error.problems` and `error.legal_next` say what to do.
+
+- `plan_not_found` or `plan_expired`: the plan was never made, was used already, ran out (10 minutes) or the server restarted. Plan again. `cause: "applied"` or `"spent"` says the plan was used (applied, or refused); a plan refused only because an item is `locked` stays usable until it expires. With `cause: "other_session"` the plan is still there but was made in another session of yours: send apply again with the session you planned with.
+- `conflict`: a version is stale. `error.conflicts` has one row per item with who changed what, `current_state` and a `replan` when it is safe. Read, then plan again.
+- `not_supported`: `ops` held something that is not merge-safe. `legal_next` holds the exact `plan` call with the same ops.
+- `locked`, `stale_generation`, `claim_expired`: a claim is in the way, see [claim](../mcp-tool/claim.md).
+- `idempotency_key_reused`: the key belongs to another request. Use a new one.
+- `invalid_argument`: both or neither of `plan_id` and `ops`, or `release_after` without `claim`.
+- `orient_required`, `read_only`, `not_permitted`: see [brief](../mcp-tool/brief.md) and your grants.
+
+## Example
 
 ```
-apply {"plan_id": "pl-7", "key": "restart-ssh-1"}
+apply {"plan_id": "pl-7", "idempotency_key":"k-<new key>"}
+apply {"ops": [{"op": "capture", "subject": "Shed light"}], "idempotency_key":"k-<new key>"}
 ```
 
-Device ops run one at a time in order and stop at the first failure. Each write takes the device's hold, records an intent and an outcome in the ledger (arguments masked, secrets never stored), saves a snapshot first, and respects the op's rate limit. Reads leave no record. If an op times out the device stays held until the hold's time is up, since the job may still be running. Scopes are checked again at apply.
+## See also
 
-`claim` and `release_after` (optional): `release_after: true` with `claim {"id":"cl-3","token":"..."}` releases that claim once the apply has gone through, so a claimed edit is claim, `plan` (with the claim), then one `apply` with `release_after`. The result says `data.released`, or `data.released.failed` with a `release` call to make if the release did not land (the edit is committed either way); retrying the apply with the same key finishes the release. `release_after` without `claim` is refused before anything is written. `claim` alone does nothing: the plan already carries the claim.
-
-An `apply` with ops that are not merge-safe (for example a `create`) is refused as `not_supported`; its `legal_next` holds the exact `plan` call with the same ops, so send that, then `apply` the `plan_id`.
-
-One guarded update in one call (FT-343): `apply {"ops":[{"op":"update","id":"FT-5","expected_version":"v:2","set":{"status":"doing"}}],"idempotency_key":"k-..."}` is planned and committed together. It qualifies only as exactly one `update` op with a string `id`, `expected_version` and an object `set`, and at most a `reason`. Every guard of plan then apply still runs, at planning and again under the writer lock: the version and per-field conflict check, claims and locks, the rules, and the sensitive-field checks. A stale version is the usual `conflict` result (with `replan` when it is safe). To update an item you hold a claim on, add `claim {"id":"cl-3","token":"..."}` (and `release_after`). Anything else (`unset`, `kind` in `set`, `where`, `targets`, a template, more than one op, no `expected_version`) is refused `not_supported`, and its `legal_next` holds the exact `plan` call.
-
-Result shape `write-result/0.2` (FT-349), one copy of each fact. `mws` is the canonical write result: `shape`, `outcome`, `repeat`, `operation`, `applied_count`, `items` (each touched item with its new `version`), `changed`, `object` (one item), `read_with`. `data` holds only what `mws` does not: `created` (handle to id), `created_ids`, `ledger` (`receipt`, `first_seq`, `records`, and `head`, the first 12 hex characters of the chain hash; the full hash is `get {"ids":["@system"]}` field `ledger.head`), `warnings`, `replanned` and `undo` (the last two only when there is something to say). `data.touched` is gone (it was `mws.items` again). A refusal puts its sentence in `error.message` once (`mws` has `code`, not the message); the problems are in `error.problems` once. A `conflict` refusal carries `error.conflicts[]`, one row per stale op (`id`, `at`, `expected_version`, `changed_by`, `changed`, `wanted`, `overlap` as `{field, by}`), and the item's `current_state` once per item, trimmed to the fields the ops wanted plus `id`, `kind`, `v` and `status` (an overlapping field's current value is there, not again in `overlap`); `mws.items` has each item's current `version`, and `mws.read_with` is the `get` of the full items. `error.legal_next`, `error.replan` and `error.replan_note` are as before. Replaced by 0.2: `mws.message` (use `error.message`), `mws.conflict` and its `current_state`, `mws.items` rows of a refusal's problems (use `error.problems`), `conflicts[].current_version` (use `mws.items[].version` or `current_state.v`), and `data.steps` of a device apply (use `mws.steps`).
-
-Integer arguments sent as a string of plain digits (`"1500"`) are read as numbers, on every tool; anything else is refused naming the argument and saying "a number".
-
-If an id the plan showed in a create row's `would_assign` was taken by another writer first, the result lists it in `data.would_assign_moved` as `{was, now}`; use `now` and `created_ids`, not the preview id.
-
-`session` (optional, every tool): pass the session handle a `brief` gave you on every call. Write calls made with a good handle are stamped with it in the item history; a handle that is not yours, or unknown, is ignored. A caller that sends none is served exactly as before. `get {"ids":["@sessions"]}` lists the live sessions.
-
-Freshness gate: `apply` is gated, on the plan's items (or the ids named in inline ops). An `apply` of only `mark_seen` or read-only device ops is not a write to items and is never gated. Where the server runs the gate in `enforce`, a call without a good `session`, with a session that has not briefed for `stale_after_min` minutes or is `stale_after_events` events behind, or that touches an item with an unacknowledged safety retraction, is refused with `orient_required` and nothing is written (the message starts "Call brief first (session missing or stale); the briefing is embedded below."); the refusal carries a briefing that counts as your orient, so retry once with the `session` it names (a safety retraction needs `brief` with `reconcile.ack` first). In `warn` (the default) the write goes through and the footer says `gate:warn(<reasons>)`; in `off` nothing is checked. Humans, read-only connections and `exempt_agents` are never gated.
-
-Every result of every tool ends with a separate last text block, the drift footer, for example `DISC:1254 · session:1250 · retractions:0 · safe:yes` (head marker, your session's cursor or `none`, open retractions, health). It grows only when relevant (`drift:`, `ack:`, `gate:`, `call brief`) and is at most 160 characters; `structured_content` is unchanged.
+- [plan](../mcp-tool/plan.md): make the plan first
+- [claim](../mcp-tool/claim.md): hold items while you work
+- [undo](../plan-op/undo.md): take a write back
+- [history](../mcp-tool/history.md): see what was written

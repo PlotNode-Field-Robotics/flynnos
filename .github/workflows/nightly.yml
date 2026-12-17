@@ -14,6 +14,10 @@
 #            orphan page, and the stub count. Findings open or update the issue
 #            "nightly: GEM audit".
 #   report   the only job with issues: write. Files the issues above.
+#
+# The macOS, Linux aarch64 and Playwright runs are not here: every push to main
+# runs the aarch64 and macOS legs (ci.yml) and the merge queue runs all four
+# Playwright projects, on the same commits this would test again.
 name: nightly
 
 on:
@@ -43,7 +47,7 @@ env:
 
 jobs:
   mutants:
-    name: mutants (shard ${{ matrix.k }}/4)
+    name: mutants (shard ${{ matrix.k }}/8)
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     permissions:
@@ -51,7 +55,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        k: [0, 1, 2, 3]
+        # 8 shards: with 4, shards hit the 100 minute cap
+        k: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -75,9 +80,14 @@ jobs:
           # Build it once here and hand its path to the tests.
           cargo build --locked -p flynnos-mcp
           export FLYNNOS_MCP_BIN="$PWD/target/debug/flynnos-mcp"
-          timeout 6000 cargo mutants --workspace --shard "$SHARD/4" --jobs 2 \
+          # portal-live's codex_real test finds flynnos-mcp next to its own test
+          # binary (not through FLYNNOS_MCP_BIN), which a scratch tree does not
+          # have, so it panics there: it is skipped (after the second --, an
+          # argument to the test binaries). The normal test runs still run it.
+          timeout 6000 cargo mutants --workspace --shard "$SHARD/8" --jobs 2 \
             --minimum-test-timeout 30 --exclude '**/examples/**' --exclude 'crates/flynnos-junk/**' \
-            --cargo-arg=--locked --colors never --no-shuffle
+            --cargo-arg=--locked --colors never --no-shuffle \
+            -- -- --skip a_human_session_saves_edits_stars_and_rolls_back
           rc=$?
           set -e
           # 0 all caught, 2 survivors, 3 timeouts: findings, not failures.
@@ -96,7 +106,7 @@ jobs:
           SHARD: ${{ matrix.k }}
         run: |
           {
-            echo "### mutants shard $SHARD/4"
+            echo "### mutants shard $SHARD/8"
             for f in caught missed timeout unviable; do
               printf -- '- %s: %s\n' "$f" "$(wc -l < "mutants.out/$f.txt" 2>/dev/null || echo 0)"
             done

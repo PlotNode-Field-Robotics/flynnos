@@ -199,7 +199,7 @@ fn apply_line(st: &mut State, line: Line) {
                 if !gate && x.briefs >= 1 {
                     st.events.push(t, EvKind::Rebrief);
                 }
-                x.cursor = Some(m);
+                x.cursor = m;
                 x.last_brief_ms = Some(t);
                 x.last_call_ms = x.last_call_ms.max(t);
                 x.briefs += 1;
@@ -658,7 +658,7 @@ impl Sextant {
         focus: Option<&str>,
         wake: Option<&str>,
     ) -> bool {
-        self.record_brief_caused(handle, marker, focus, wake, Cause::Brief)
+        self.record_brief_caused(handle, Some(marker), focus, wake, Cause::Brief)
     }
 
     /// [`Sextant::record_brief`], saying whether the agent asked for it or a
@@ -666,7 +666,7 @@ impl Sextant {
     pub fn record_brief_caused(
         &self,
         handle: &str,
-        marker: Seq,
+        marker: Option<Seq>,
         focus: Option<&str>,
         wake: Option<&str>,
         cause: Cause,

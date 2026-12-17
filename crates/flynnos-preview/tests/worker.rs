@@ -88,6 +88,41 @@ fn jpeg_gps_is_reported_not_kept_in_the_thumbnail() {
     assert!(!png.windows(4).any(|w| w == b"Exif"));
 }
 
+/// The first-page thumbnail job turns a photo marked "turn 90 degrees"
+/// upright too (FT-450), as the image page job does: a synthetic 40x20 JPEG
+/// with orientation 6 comes back 20 wide and 40 tall.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_thumbnail_job_turns_an_exif_rotated_photo_upright() {
+    let mut raw = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(40, 20, image::Rgb([9, 99, 9])))
+        .write_to(&mut raw, image::ImageFormat::Jpeg)
+        .unwrap();
+    let raw = raw.into_inner();
+    // big-endian TIFF with one SHORT entry: orientation 6
+    let mut seg =
+        b"Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0".to_vec();
+    let mut jpg = raw[..2].to_vec();
+    jpg.extend_from_slice(&[0xff, 0xe1]);
+    jpg.extend_from_slice(&((seg.len() + 2) as u16).to_be_bytes());
+    jpg.append(&mut seg);
+    jpg.extend_from_slice(&raw[2..]);
+    let (o, _) = run("turned.jpg", &jpg, "image/jpeg");
+    let r = result(&o);
+    assert_eq!(r["kind"], "image", "{r}");
+    assert_eq!(
+        (r["width"].as_u64(), r["height"].as_u64()),
+        (Some(20), Some(40)),
+        "{r}"
+    );
+    // the original's size is the stored image's own
+    assert_eq!(
+        (r["orig_width"].as_u64(), r["orig_height"].as_u64()),
+        (Some(40), Some(20))
+    );
+    assert!(o.thumbnail_png().unwrap().starts_with(b"\x89PNG"));
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn zip_and_tar_are_listed() {
@@ -463,7 +498,7 @@ fn final_results_are_cached_failures_are_not() {
     );
     assert!(cache.get(&other, "image/png", None).is_none());
     // a stored answer whose jail report falls short is ignored
-    for e in walk_files(&d.path().join("cache").join("flynnos-preview-v2")) {
+    for e in walk_files(&d.path().join("cache").join("flynnos-preview-v3")) {
         let t = std::fs::read_to_string(&e)
             .unwrap()
             .replace("\"allowlist\"", "\"none\"");
@@ -492,7 +527,7 @@ fn final_results_are_cached_failures_are_not() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let m = std::fs::metadata(d.path().join("cache").join("flynnos-preview-v2"))
+        let m = std::fs::metadata(d.path().join("cache").join("flynnos-preview-v3"))
             .unwrap()
             .permissions()
             .mode();

@@ -371,7 +371,8 @@ pub enum Line {
     /// `b`: brief delivered.
     Brief {
         s: String,
-        m: Seq,
+        /// `None`: the ledger was empty (no seq to point at; seq 0 is real).
+        m: Option<Seq>,
         t: i64,
         f: Option<String>,
         w: Option<String>,
@@ -474,7 +475,9 @@ impl Line {
             } => {
                 put(&mut m, "k", "b");
                 put(&mut m, "s", s.as_str());
-                put(&mut m, "m", *mk);
+                if let Some(mk) = mk {
+                    put(&mut m, "m", *mk);
+                }
                 put(&mut m, "t", *t);
                 if let Some(f) = f {
                     put(&mut m, "f", f.as_str());
@@ -612,7 +615,7 @@ impl Line {
             }),
             "b" => Some(Line::Brief {
                 s: st("s")?,
-                m: u("m")?,
+                m: u("m"),
                 t: t?,
                 f: st("f"),
                 w: st("w"),

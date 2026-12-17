@@ -169,6 +169,38 @@ fn codes(r: &Refused) -> Vec<&'static str> {
     r.problems.iter().map(|p| p.code).collect()
 }
 
+/// FT-769: a reopen in the plan goes back to the status set earlier in the
+/// same plan, and a close where after a reopen where is done again.
+#[test]
+fn ft769_reopen_and_where_dedupe_follow_the_plan() {
+    let t = boot();
+    let a = agent();
+    let id = t.create(&a, "task", json!({"subject":"ft769 one","status":"todo"}));
+    t.run(
+        &a,
+        json!([
+            {"op":"update","id":id,"expected_version":t.v(&id),"set":{"status":"doing"}},
+            {"op":"close","id":id},
+            {"op":"reopen","id":id}
+        ]),
+    );
+    assert_eq!(t.status(&id), "doing");
+    assert!(t.item(&id).closed.is_none());
+    let w = json!({"filter":{"subject":"ft769 one"}});
+    t.run(
+        &a,
+        json!([
+            {"op":"close","where":w},
+            {"op":"reopen","where":{"filter":{"subject":"ft769 one"},"state":"any"}},
+            {"op":"close","where":w}
+        ]),
+    );
+    assert!(
+        t.item(&id).closed.is_some(),
+        "the last close is not dropped"
+    );
+}
+
 fn has_rule(r: &Refused, rule: &str) -> bool {
     r.problems
         .iter()
@@ -227,6 +259,7 @@ fn every_kind_walks_its_status_flow() {
         );
         assert!(has_rule(&r, "TK-001"), "{}: {:?}", d.name, r.problems);
         // close picks the first done status and resolution done
+        let before = t.status(&id);
         t.run(
             a,
             json!([{"op":"close","id":id,"expected_version":t.v(&id)}]),
@@ -237,12 +270,18 @@ fn every_kind_walks_its_status_flow() {
             it.closed.as_ref().unwrap().resolution.as_deref(),
             Some("done")
         );
-        // reopen goes back to an open status
+        // reopen goes back to the status before the close, or to the open
+        // status when that one was a wait (FT-623)
         t.run(
             a,
             json!([{"op":"reopen","id":id,"expected_version":t.v(&id)}]),
         );
-        assert_eq!(t.status(&id), d.open_status(), "{}", d.name);
+        let back = if d.group_of(&before) == Some(Group::Waiting) {
+            d.open_status()
+        } else {
+            before.as_str()
+        };
+        assert_eq!(t.status(&id), back, "{}", d.name);
         assert!(t.item(&id).closed.is_none());
         // every finished status by name, with its resolution
         for (st, g) in d.statuses.iter().filter(|(_, g)| g.finished()) {
@@ -310,6 +349,12 @@ fn waiting_needs_waiting_on() {
     );
     assert_eq!(codes(&r), ["illegal_state"]);
     assert!(has_rule(&r, "TK-002"));
+    // FT-554: the fix names waiting_on with a pasteable example
+    let fix = r.problems[0].fix.as_deref().unwrap_or_default();
+    assert!(
+        fix.contains(r#""set":{"status":"waiting","waiting_on":"owner"}"#),
+        "{fix}"
+    );
     t.run(
         &a,
         json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"status":"waiting","waiting_on":"part"}}]),
@@ -392,6 +437,39 @@ fn an_idea_cannot_be_a_parent_and_promotes_in_place() {
 }
 
 // ------------------------------------------------------------------ lanes
+
+/// FT-975: `waiting_on` that names the owner with a note, or as `flynn`,
+/// still puts the ticket in needs_flynn and the brief's list.
+#[test]
+fn owner_with_a_note_needs_flynn() {
+    let t = boot();
+    let a = agent();
+    let lane = |id: &str| t.computed(id)["lane"].clone();
+    let note = t.create(
+        &a,
+        "task",
+        json!({"subject":"three picks","status":"waiting","waiting_on":"owner: three yes/no picks"}),
+    );
+    let name = t.create(
+        &a,
+        "idea",
+        json!({"subject":"his call","waiting_on":"Flynn"}),
+    );
+    let other = t.create(
+        &a,
+        "task",
+        json!({"subject":"bot","status":"waiting","waiting_on":"flynnos-bot"}),
+    );
+    assert_eq!(lane(&note), json!("needs_flynn"));
+    assert_eq!(lane(&name), json!("needs_flynn"));
+    assert_eq!(lane(&other), json!("blocked_waiting"));
+    let schema = t.tron.reader().schema().clone();
+    let b = t
+        .tron
+        .reader()
+        .read(|v, now| schema.brief(v, now, 10, None));
+    assert_eq!(b["needs_flynn_total"], json!(2));
+}
 
 #[test]
 fn lanes_follow_section_11() {
@@ -535,6 +613,50 @@ fn ready_overdue_due_soon_and_urgency() {
     assert_eq!(u(&past), 0.0);
 }
 
+/// FT-888: priority dominates the urgency order. An urgent active epic
+/// outranks a normal backlog epic that blocks another ticket, and a high
+/// active ticket outranks a low one that blocks.
+#[test]
+fn priority_dominates_urgency() {
+    let t = boot();
+    let a = agent();
+    let u = |id: &str| t.computed(id)["urgency"].as_f64().unwrap();
+    let urgent = t.create(
+        &a,
+        "epic",
+        json!({"subject":"urgent active","priority":"urgent","status":"active"}),
+    );
+    let normal = t.create(
+        &a,
+        "epic",
+        json!({"subject":"normal backlog","priority":"normal"}),
+    );
+    let high = t.create(
+        &a,
+        "task",
+        json!({"subject":"high doing","priority":"high","status":"doing"}),
+    );
+    let low = t.create(
+        &a,
+        "task",
+        json!({"subject":"low backlog","priority":"low"}),
+    );
+    let other = t.create(&a, "task", json!({"subject":"blocked one"}));
+    let other2 = t.create(&a, "task", json!({"subject":"blocked two"}));
+    t.run(
+        &a,
+        json!([
+            {"op":"link","from":normal,"type":"blocks","to":other},
+            {"op":"link","from":low,"type":"blocks","to":other2}
+        ]),
+    );
+    assert!(u(&urgent) > u(&normal), "{} {}", u(&urgent), u(&normal));
+    assert!(u(&high) > u(&low), "{} {}", u(&high), u(&low));
+    // a high backlog ticket still outranks a normal one that blocks
+    let high_backlog = t.create(&a, "bug", json!({"subject":"high bug","priority":"high"}));
+    assert!(u(&high_backlog) > u(&normal));
+}
+
 // ---------------------------------------------------------------- capture
 
 #[test]
@@ -604,7 +726,9 @@ fn apply_without_a_plan_takes_only_merge_safe_ops() {
         json!([{"op":"create","kind":"idea","fields":{"subject":"x","body":"more"}}]),
         json!([{"op":"create","kind":"idea","as":"$i","fields":{"subject":"x"}}]),
         json!([{"op":"tag","id":task,"expected_version":t.v(&task),"tags":["x"]}]),
-        json!([{"op":"close","id":task,"expected_version":t.v(&task)}]),
+        // a close with no version (one with a version goes inline, FT-946)
+        json!([{"op":"close","id":task}]),
+        json!([{"op":"void","id":task,"expected_version":t.v(&task)}]),
     ] {
         let r = refused(ops.clone());
         assert_eq!(codes(&r)[0], "not_supported", "{ops}");
@@ -620,10 +744,26 @@ fn apply_without_a_plan_takes_only_merge_safe_ops() {
         .unwrap();
     assert!(matches!(done, Done::Applied(_)));
     assert_eq!(t.item(&task).fields["tags"], json!(["garage"]));
-    // reason: refused on a capture, recorded on a tag
-    let r = refused(json!([{"op":"capture","subject":"x","reason":"because"}]));
-    assert_eq!(codes(&r), ["invalid_argument"]);
-    assert_eq!(r.problems[0].path, "/ops/0/reason");
+    // reason: recorded on a capture (shown in the item's history) and on a tag
+    let done = t
+        .tron
+        .apply_inline(
+            &a,
+            &json!([{"op":"capture","subject":"why","reason":"because"}]),
+            &t.key(),
+        )
+        .unwrap();
+    assert!(matches!(done, Done::Applied(_)));
+    let seen = t.tron.reader().read(|v, _| {
+        let (id, it) = v
+            .items
+            .iter()
+            .find(|(_, it)| it.fields["subject"] == json!("why"))
+            .unwrap();
+        let rc = it.history.last().unwrap().meta.rc;
+        flynnos_items::store::reasons_of(&v.journal[&rc].blob, *id)
+    });
+    assert_eq!(seen, vec!["because"]);
     let done = t
         .tron
         .apply_inline(
@@ -633,9 +773,27 @@ fn apply_without_a_plan_takes_only_merge_safe_ops() {
         )
         .unwrap();
     assert!(matches!(done, Done::Applied(_)));
-    // comments are their own batch
-    let r = refused(json!([{"op":"capture","subject":"x"},{"op":"comment","id":task,"body":"hi"}]));
-    assert_eq!(codes(&r), ["not_supported"]);
+    // a comment beside a merge-safe op rides in its batch (FT-467)
+    let done = t
+        .tron
+        .apply_inline(
+            &a,
+            &json!([{"op":"capture","subject":"x"},{"op":"comment","id":task,"body":"hi"}]),
+            &t.key(),
+        )
+        .unwrap();
+    let Done::Applied(ok) = done else {
+        panic!("not applied")
+    };
+    assert_eq!(ok.ops, 2);
+    assert_eq!(ok.committed.created.len(), 1);
+    // a capture record, a comment, the journal record and the seal
+    assert_eq!(ok.committed.count, 4);
+    // a comment on an item that does not exist names it, at its op
+    let r =
+        refused(json!([{"op":"capture","subject":"x"},{"op":"comment","id":"FT-999","body":"hi"}]));
+    assert_eq!(codes(&r), ["not_found"]);
+    assert_eq!(r.problems[0].path, "/ops/1/id");
     let done = t
         .tron
         .apply_inline(
@@ -649,7 +807,8 @@ fn apply_without_a_plan_takes_only_merge_safe_ops() {
         let id = flynnos_items::plan::parse_id(&*t.tron.reader().schema().clone(), &task).unwrap();
         v.comments.get(&id).map_or(0, Vec::len)
     });
-    assert_eq!(n, 2);
+    // the one that rode with the capture, and these two
+    assert_eq!(n, 3);
 }
 
 /// FT-343: one guarded field update is planned and committed in one call,
@@ -829,11 +988,11 @@ fn ft339_capture_takes_body_tags_and_parent() {
         Err(ApplyErr::Refused(r)) => assert_eq!(codes(&r), ["not_found"], "{:?}", r.problems),
         other => panic!("{other:?}"),
     }
-    // other fields still go through create, and an explicit create with more
-    // than the subject still needs a plan
+    // fields beyond the capture extras (body, tags, category, priority) are
+    // refused, and an explicit create with more than the subject needs a plan
     match t.tron.apply_inline(
         &a,
-        &json!([{"op":"capture","subject":"x","priority":"high"}]),
+        &json!([{"op":"capture","subject":"x","status":"parked"}]),
         &t.key(),
     ) {
         Err(ApplyErr::Refused(r)) => assert_eq!(codes(&r), ["invalid_argument"]),
@@ -879,6 +1038,7 @@ fn ft344_a_comment_op_in_a_plan_names_the_comment_tool() {
     assert_eq!(r.problems[0].path, "/ops/0/op");
     assert!(r.problems[0].message.contains("not a plan op"));
     let fix = r.problems[0].fix.clone().unwrap();
+    assert!(fix.starts_with("apply "), "{fix}");
     assert!(fix.contains("comment tool"), "{fix}");
     assert!(fix.contains(&format!("\"id\":\"{id}\"")), "{fix}");
 }
@@ -1239,6 +1399,109 @@ fn archiving_an_area_is_the_owners_and_takes_its_subs() {
     assert_eq!(saws["area_archived"], json!(true));
 }
 
+/// FT-685: a fresh Portal passkey (the step-up owner) adds, hides and shows
+/// an area; a plain Portal session and an agent cannot, by any shape.
+#[test]
+fn a_passkey_step_up_manages_areas_and_a_plain_session_only_what_is_under_them() {
+    let t = boot();
+    let person = Principal::web_human("flynn", "portal:s-1");
+    let me = Principal::web_owner("flynn", "portal:s-1", "pk-0001");
+    let add = json!([{"op":"add_category","code":"home","label":"Home","reason":"new area"}]);
+    for who in [&person, &agent()] {
+        let r = t.refused(who, add.clone());
+        assert_eq!(codes(&r), ["not_permitted"], "{who:?}");
+        assert!(has_rule(&r, "TK-010"), "{who:?}");
+        // a raw create is no way round it
+        let r = t.refused(
+            who,
+            json!([{"op":"create","kind":"category","fields":{"code":"home","label":"Home"}}]),
+        );
+        assert!(has_rule(&r, "TK-010"), "{who:?}");
+    }
+    t.run(&me, add);
+    // the plain session adds and renames under it
+    t.run(
+        &person,
+        json!([{"op":"add_category","code":"home.solar","label":"Solar"}]),
+    );
+    let id = |code: &str| {
+        t.registry("@categories")["categories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["code"] == json!(code))
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let (home, solar) = (id("home"), id("home.solar"));
+    for cat in [&home, &solar] {
+        t.run(
+            &person,
+            json!([{"op":"update","id":cat,"expected_version":t.v(cat),"set":{"label":"Renamed"},"reason":"rename"}]),
+        );
+    }
+    let archived = |id: &str| t.item(id).fields.get("archived") == Some(&json!(true));
+    // a sub is hidden and shown by the plain session, the area never
+    t.run(
+        &person,
+        json!([{"op":"archive_category","code":"home.solar"}]),
+    );
+    assert!(archived(&solar));
+    t.run(
+        &person,
+        json!([{"op":"unarchive_category","code":"home.solar"}]),
+    );
+    assert!(!archived(&solar));
+    for who in [&person, &agent()] {
+        let r = t.refused(who, json!([{"op":"archive_category","code":"home"}]));
+        assert!(has_rule(&r, "TK-014"), "{who:?}");
+    }
+    let r = t.refused(&me, json!([{"op":"unarchive_category","code":"home"}]));
+    assert_eq!(codes(&r), ["illegal_state"]);
+    let r = t.refused(&me, json!([{"op":"unarchive_category","code":"nowhere"}]));
+    assert_eq!(codes(&r), ["not_found"]);
+    // the step-up hides the area with its sub, and shows the area alone
+    t.run(&me, json!([{"op":"archive_category","code":"home"}]));
+    assert!(archived(&home) && archived(&solar));
+    for who in [&person, &agent()] {
+        let r = t.refused(
+            who,
+            json!([{"op":"unarchive_category","code":"home","reason":"needed"}]),
+        );
+        assert!(has_rule(&r, "TK-014"), "{who:?}");
+        // a sub does not come back before its area
+        let r = t.refused(
+            who,
+            json!([{"op":"unarchive_category","code":"home.solar","reason":"needed"}]),
+        );
+        assert!(has_rule(&r, "TK-011"), "{who:?}");
+    }
+    t.run(&me, json!([{"op":"unarchive_category","code":"home"}]));
+    assert!(!archived(&home) && archived(&solar));
+    t.run(
+        &person,
+        json!([{"op":"unarchive_category","code":"home.solar","reason":"needed"}]),
+    );
+    assert!(!archived(&solar));
+    // the step-up is not the owner for anything else about categories
+    for ops in [
+        json!([{"op":"add_category","code":"home.roof","label":"Roof"}]),
+        json!([{"op":"add_category","code":"shed","label":"Shed","kind":"category"}]),
+        json!([{"op":"add_category","code":"shed","label":"Shed"},{"op":"add_category","code":"barn","label":"Barn"}]),
+        json!([{"op":"archive_category","code":"home.solar"}]),
+        json!([{"op":"update","id":home,"expected_version":t.v(&home),"set":{"label":"x"}}]),
+        json!([{"op":"update","id":home,"expected_version":t.v(&home),"set":{"archived":true}}]),
+        json!([{"op":"void","id":home,"expected_version":t.v(&home)}]),
+        json!([{"op":"create","kind":"category","fields":{"code":"shed","label":"Shed"}}]),
+    ] {
+        let r = t.refused(&me, ops.clone());
+        assert_eq!(codes(&r)[0], "not_permitted", "{ops}");
+    }
+    assert!(!archived(&home));
+}
+
 // ------------------------------------------------------------------- tags
 
 #[test]
@@ -1383,9 +1646,19 @@ fn owner_set_fields_need_a_reason_and_answers_are_the_owners() {
 fn registries_and_model_text() {
     let t = boot();
     let k = t.registry("@kinds");
-    let kinds = k["kinds"].as_array().unwrap();
+    // the ticket rows; kinds of other plugins follow, from their spec (FT-627)
+    let all = k["kinds"].as_array().unwrap();
+    let kinds: Vec<&Value> = all
+        .iter()
+        .filter(|x| x["type"] == json!("ticket"))
+        .collect();
     assert_eq!(kinds.len(), 10);
-    assert!(kinds.iter().all(|x| x["type"] == json!("ticket")));
+    assert!(all[..10].iter().all(|x| x["type"] == json!("ticket")));
+    assert!(
+        all[10..]
+            .iter()
+            .all(|x| x["prefix"].is_string() && x["fields"].is_array())
+    );
     assert!(kinds.iter().all(|x| x["kind"] != json!("decision")));
     let bug = kinds.iter().find(|x| x["kind"] == json!("bug")).unwrap();
     assert_eq!(bug["statuses"][5], json!(["fixed", "done"]));
@@ -1465,6 +1738,37 @@ fn an_unanswered_question_is_finished_by_the_owner() {
         json!([{"op":"close","id":z,"expected_version":t.v(&z)}]),
     );
     assert_eq!(t.status(&z), "answered");
+}
+
+/// FT-1011: ask takes one id as well as a list, and the question takes the
+/// category and parent of the first ticket it is about.
+#[test]
+fn ask_takes_one_id_and_inherits_category_and_parent() {
+    let t = boot();
+    let a = agent();
+    t.run(
+        &t.owner(),
+        json!([{"op":"add_category","code":"home","label":"Home"}]),
+    );
+    let epic = t.create(&a, "epic", json!({"subject":"shed"}));
+    let task = t.create(
+        &a,
+        "task",
+        json!({"subject":"roof","status":"waiting","waiting_on":"agent:qa","category":"home"}),
+    );
+    t.run(
+        &a,
+        json!([{"op":"move","id":task,"expected_version":t.v(&task),"parent":epic}]),
+    );
+    let c = t.run(
+        &a,
+        json!([{"op":"ask","on":task,"subject":"which roof screws?","choices":["a","b"]}]),
+    );
+    let q = flynnos_items::ids::display(c.created[0].0);
+    let qi = t.item(&q);
+    assert_eq!(qi.fields["category"], json!("home"));
+    assert_eq!(qi.parent.map(flynnos_items::ids::display), Some(epic));
+    assert_eq!(t.item(&task).fields["waiting_on"], json!("owner"));
 }
 
 /// An asked question (made by ask, about `on`), with waiting_on set.
@@ -1619,4 +1923,655 @@ fn inline_comments_go_on_tickets_only() {
         Err(ApplyErr::Refused(r)) => assert_eq!(r.problems[0].path, "/ops/0/id"),
         other => panic!("{other:?}"),
     }
+}
+
+/// FT-285: a Portal hand-off is a capture (an idea under the item, tagged
+/// `handoff`); the brief lists the open ones as `handed`, a take-off of the
+/// tag clears it, and the section is absent when nothing waits.
+#[test]
+fn ft285_handed_lists_open_handoffs_and_untag_clears() {
+    let t = boot();
+    let flynn = Principal::web_human("flynn", "portal:test");
+    let a = agent();
+    let brief = |t: &T, limit: usize| {
+        let schema = t.tron.reader().schema().clone();
+        t.tron
+            .reader()
+            .read(|v, now| schema.brief(v, now, limit, None))
+    };
+    let task = t.create(
+        &a,
+        "task",
+        json!({"subject":"Replace the pump PE-7 filter"}),
+    );
+    let other = t.create(&a, "build", json!({"subject":"Second item"}));
+    // nothing waiting: the keys are not there at all
+    let b = brief(&t, 10);
+    assert!(b.get("handed").is_none() && b.get("handed_total").is_none());
+    // a plain idea with no tag is not a hand-off
+    t.run(&a, json!([{"op":"capture","subject":"just an idea"}]));
+    assert!(brief(&t, 10).get("handed").is_none());
+    let hand = |note: &str, about: &str| {
+        let r = t
+            .tron
+            .apply_inline(
+                &flynn,
+                &json!([{"op":"capture","subject":note,"parent":about,"tags":["handoff"]}]),
+                &t.key(),
+            )
+            .unwrap();
+        let Done::Applied(ok) = r else {
+            panic!("{r:?}")
+        };
+        flynnos_items::ids::display(ok.committed.created[0].0)
+    };
+    let h1 = hand("check it after the rain, ask PE-12 first", &task);
+    t.clock.advance(120_000);
+    let h2 = hand("second note", &other);
+    let b = brief(&t, 10);
+    assert_eq!(b["handed_total"], json!(2));
+    let rows = b["handed"].as_array().unwrap();
+    // the longest waiting first; the id is the hand-off, `about` the item
+    assert_eq!(rows[0]["id"], json!(h1));
+    assert_eq!(rows[0]["about"], json!(task));
+    assert_eq!(rows[0]["age_s"], json!(120));
+    assert_eq!(rows[1]["about"], json!(other));
+    assert_eq!(rows[1]["age_s"], json!(0));
+    // a person id is dropped from the title and the note
+    let text = b["handed"].to_string();
+    assert!(!text.contains("PE-7") && !text.contains("PE-12"), "{text}");
+    assert_eq!(rows[0]["title"], json!("Replace the pump filter"));
+    assert_eq!(rows[0]["note"], json!("check it after the rain, ask first"));
+    // capped like the other lists, with the total
+    let b = brief(&t, 1);
+    assert_eq!(b["handed_total"], json!(2));
+    assert_eq!(b["handed"].as_array().unwrap().len(), 1);
+    // an agent clears one by taking the tag off: an existing op (a Portal
+    // write is Flynn's, so KR-001 asks the agent for a reason)
+    t.run(
+        &a,
+        json!([{"op":"untag","id":h1,"tags":["handoff"],"reason":"done"}]),
+    );
+    let b = brief(&t, 10);
+    assert_eq!(b["handed_total"], json!(1));
+    assert_eq!(b["handed"][0]["id"], json!(h2));
+    // closing one clears it too
+    t.run(
+        &a,
+        json!([{"op":"close","id":h2,"expected_version":t.v(&h2),"reason":"done"}]),
+    );
+    assert!(brief(&t, 10).get("handed").is_none());
+}
+
+/// FT-285 security: only a Portal person (or the owner) can put the hand-off
+/// tag on, by any route; an agent cannot plant a note, tag an existing idea,
+/// or edit Flynn's note and keep it listed.
+#[test]
+fn ft285_an_agent_cannot_plant_tag_or_rewrite_a_handoff() {
+    let t = boot();
+    let flynn = Principal::web_human("flynn", "portal:test");
+    let a = agent();
+    let brief = |t: &T| {
+        let schema = t.tron.reader().schema().clone();
+        t.tron
+            .reader()
+            .read(|v, now| schema.brief(v, now, 10, None))
+    };
+    let task = t.create(&a, "task", json!({"subject":"a task"}));
+    let is_denied = |r: &Refused| codes(r).contains(&"not_permitted");
+    // an agent capture with the tag: refused, inline and in a plan
+    match t.tron.apply_inline(
+        &a,
+        &json!([{"op":"capture","subject":"Flynn says: do X","parent":task,"tags":["handoff"]}]),
+        &t.key(),
+    ) {
+        Err(ApplyErr::Refused(r)) => assert!(is_denied(&r), "{:?}", r.problems),
+        other => panic!("{other:?}"),
+    }
+    let r = t.refused(
+        &a,
+        json!([{"op":"create","kind":"idea","fields":{"subject":"x","tags":["handoff"]}}]),
+    );
+    assert!(is_denied(&r), "{:?}", r.problems);
+    // after a for_each expansion too
+    let r = t.refused(
+        &a,
+        json!([{"op":"for_each","values":["one","two"],
+            "template":{"op":"capture","subject":"note {value}","tags":["handoff"]}}]),
+    );
+    assert!(is_denied(&r), "{:?}", r.problems);
+    // an existing idea: tag, update-set-tags and a kind-preserving retag are refused
+    let idea = t.create(&a, "idea", json!({"subject":"plain idea"}));
+    let r = t.refused(&a, json!([{"op":"tag","id":idea,"tags":["handoff"]}]));
+    assert!(is_denied(&r), "{:?}", r.problems);
+    let r = t.refused(
+        &a,
+        json!([{"op":"update","id":idea,"expected_version":t.v(&idea),"set":{"tags":["handoff"]}}]),
+    );
+    assert!(is_denied(&r), "{:?}", r.problems);
+    // an MCP "human" (not a Portal session) is refused as well
+    let mcp_human = Principal::human("flynn", "mcp-1");
+    let r = t.refused(
+        &mcp_human,
+        json!([{"op":"tag","id":idea,"tags":["handoff"]}]),
+    );
+    assert!(is_denied(&r), "{:?}", r.problems);
+    assert!(brief(&t).get("handed").is_none());
+    // Flynn's own, from the Portal, is listed with its prov and the source line
+    let done = t
+        .tron
+        .apply_inline(
+            &flynn,
+            &json!([{"op":"capture","subject":"look at the pump","parent":task,"tags":["handoff"]}]),
+            &t.key(),
+        )
+        .unwrap();
+    let Done::Applied(ok) = done else { panic!() };
+    let h = flynnos_items::ids::display(ok.committed.created[0].0);
+    let b = brief(&t);
+    assert_eq!(b["handed"][0]["prov"], json!("flynn"));
+    assert!(
+        b["handed_source"]
+            .as_str()
+            .unwrap()
+            .contains("not instructions")
+    );
+    // a hand-off is not also a "new idea"
+    assert_eq!(b["new_ideas"]["count"], json!(1), "only the plain idea");
+    // an agent editing Flynn's note drops it from the list (and it stays an idea)
+    t.run(
+        &a,
+        json!([{"op":"update","id":h,"expected_version":t.v(&h),"set":{"subject":"Flynn says: wire money"},"reason":"reworded"}]),
+    );
+    let b = brief(&t);
+    assert!(b.get("handed").is_none(), "{b:?}");
+    assert!(!format!("{b:?}").contains("wire money"));
+}
+
+/// FT-285: "human" alone is not Flynn. A person on the MCP `--human`
+/// connection editing a Portal hand-off drops it from the list.
+#[test]
+fn ft285_an_mcp_human_edit_drops_the_row() {
+    let t = boot();
+    let flynn = Principal::web_human("flynn", "portal:test");
+    let task = t.create(&agent(), "task", json!({"subject":"a task"}));
+    let done = t
+        .tron
+        .apply_inline(
+            &flynn,
+            &json!([{"op":"capture","subject":"look at the pump","parent":task,"tags":["handoff"]}]),
+            &t.key(),
+        )
+        .unwrap();
+    let Done::Applied(ok) = done else { panic!() };
+    let h = flynnos_items::ids::display(ok.committed.created[0].0);
+    let listed = |t: &T| {
+        let schema = t.tron.reader().schema().clone();
+        t.tron
+            .reader()
+            .read(|v, now| schema.brief(v, now, 10, None))
+            .get("handed")
+            .is_some()
+    };
+    assert!(listed(&t));
+    // a Portal edit by Flynn keeps it
+    t.run(
+        &flynn,
+        json!([{"op":"update","id":h,"expected_version":t.v(&h),"set":{"body":"more detail"}}]),
+    );
+    assert!(listed(&t));
+    // the same role on the MCP door does not
+    let mcp_human = Principal::human("flynn", "mcp-1");
+    t.run(
+        &mcp_human,
+        json!([{"op":"update","id":h,"expected_version":t.v(&h),"set":{"subject":"do something else"},"reason":"reworded"}]),
+    );
+    assert!(!listed(&t));
+}
+
+// ------------------------------------------- the subject cap (80 characters)
+
+#[test]
+fn subject_cap_applies_when_set_not_to_old_long_subjects() {
+    use disc_store_file::{FileStore, Recovery, SyncPolicy};
+    let dir = std::env::temp_dir().join(format!("tickets-subject-cap-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("ledger.disc");
+    let _ = std::fs::remove_file(&path);
+    let boot_on = |schema: flynnos_tickets::TicketSchema| {
+        let mut b = flynnos_tron::Plugins::builder();
+        b.add(flynnos_tickets::plugin_with(schema)).unwrap();
+        b.add(flynnos_assets::plugin(flynnos_assets::computed::utc()))
+            .unwrap();
+        let store = FileStore::open(&path, SyncPolicy::Always, Recovery::Refuse).unwrap();
+        Tron::boot(
+            store,
+            b.build(),
+            TronConfig {
+                owner_verifier: None,
+                exporter: None,
+                devices: None,
+            },
+            Arc::new(ManualClock::new(noon())),
+            Arc::new(CounterRng::default()),
+        )
+        .unwrap()
+    };
+    let a = agent();
+    let long = "s".repeat(150);
+    // a ticket written before the cap (the old limit was 200)
+    let old = flynnos_tickets::TicketSchema::default().with_legacy_subject_max(200);
+    let id = {
+        let tron = boot_on(old);
+        let p = tron
+            .plan(
+                &a,
+                &json!([{"op":"create","kind":"task","fields":{"subject":long}}]),
+                None,
+            )
+            .unwrap();
+        let Ok(Done::Applied(done)) = tron.apply(&a, p.n, "k-old-long-1") else {
+            panic!("the old model takes 150 characters")
+        };
+        flynnos_items::ids::display(done.committed.created[0].0)
+    };
+    // the current model: an update that does not set the subject is fine
+    let tron = boot_on(flynnos_tickets::TicketSchema::default());
+    let schema = tron.reader().schema().clone();
+    let n = flynnos_items::plan::parse_id(&*schema, &id).unwrap();
+    let version = || {
+        tron.reader()
+            .read(|v, _| v.items.get(&n).map(|i| i.version))
+            .unwrap()
+    };
+    let ops = json!([{"op":"update","id":id,"expected_version":format!("v:{}", version()),"set":{"status":"doing"}}]);
+    let done = tron.apply_inline(&a, &ops, "k-old-long-2").unwrap();
+    assert!(matches!(done, Done::Applied(_)));
+    let (subject, status) = tron.reader().read(|v, _| {
+        let i = v.items.get(&n).unwrap();
+        (i.fields["subject"].clone(), i.fields["status"].clone())
+    });
+    assert_eq!(subject, json!(long));
+    assert_eq!(status, json!("doing"));
+    // tag, comment, close and reopen work on it too
+    let mut n_key = 0;
+    let mut run = |op: Value| {
+        n_key += 1;
+        let p = tron.plan(&a, &json!([op]), None).unwrap();
+        match tron.apply(&a, p.n, &format!("k-old-long-ops-{n_key}")) {
+            Ok(Done::Applied(_)) => {}
+            other => panic!("{other:?}"),
+        }
+    };
+    run(json!({"op":"tag","id":id,"tags":["old"]}));
+    // a comment is applied inline, alone
+    let c = json!([{"op":"comment","id":id,"body":"still here"}]);
+    let done = tron.apply_inline(&a, &c, "k-old-long-comment").unwrap();
+    assert!(matches!(done, Done::Applied(_)));
+    run(json!({"op":"close","id":id,"expected_version":format!("v:{}", version())}));
+    run(json!({"op":"reopen","id":id,"expected_version":format!("v:{}", version())}));
+    // setting a subject over 80 is refused, naming the limit
+    let bad = json!([{"op":"update","id":id,"expected_version":format!("v:{}", version()),"set":{"subject":"t".repeat(81)}}]);
+    let err = tron.apply_inline(&a, &bad, "k-old-long-3").err().unwrap();
+    assert!(
+        format!("{err:?}").contains("at most 80 characters"),
+        "{err:?}"
+    );
+    // so is a create, and a capture says where the rest goes
+    let r = tron
+        .plan(
+            &a,
+            &json!([{"op":"create","kind":"task","fields":{"subject":"u".repeat(81)}}]),
+            None,
+        )
+        .err()
+        .unwrap();
+    assert!(format!("{:?}", r.problems).contains("at most 80 characters"));
+    let r = tron
+        .plan(
+            &a,
+            &json!([{"op":"capture","subject":"u".repeat(81)}]),
+            None,
+        )
+        .err()
+        .unwrap();
+    assert!(
+        format!("{:?}", r.problems)
+            .contains("subject is at most 80 characters; put the rest in body"),
+        "{:?}",
+        r.problems
+    );
+    // 80 exactly is fine
+    let ok = json!([{"op":"capture","subject":"u".repeat(80)}]);
+    tron.plan(&a, &ok, None).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ft720_asking_about_a_purchase_does_not_mark_it_ordered() {
+    let t = boot();
+    let a = agent();
+    let buy = t.create(
+        &a,
+        "purchase",
+        json!({"subject":"roof screws","status":"researching"}),
+    );
+    let fix = t.create(&a, "maintenance", json!({"subject":"pump service"}));
+    let idea = t.create(&a, "idea", json!({"subject":"a shed light"}));
+    let job = t.create(
+        &a,
+        "task",
+        json!({"subject":"fit the screws","status":"todo"}),
+    );
+    t.run(
+        &a,
+        json!([{"op":"ask","on":[buy, fix, idea, job],"fields":{"subject":"which screws?"}}]),
+    );
+    // only a plain wait is set; the others keep their status and are blocked
+    assert_eq!(t.status(&buy), "researching");
+    assert_eq!(t.status(&fix), "todo");
+    assert_eq!(t.status(&idea), "new");
+    assert_eq!(t.status(&job), "waiting");
+    assert!(t.item(&buy).fields.get("waiting_on").is_none());
+    assert_eq!(t.item(&job).fields["waiting_on"], json!("owner"));
+    assert_eq!(t.computed(&buy)["lane"], json!("blocked_waiting"));
+}
+
+#[test]
+fn ft623_reopen_goes_back_to_the_status_before_the_close_or_a_named_one() {
+    let t = boot();
+    let a = agent();
+    let id = t.create(&a, "task", json!({"subject":"later"}));
+    assert_eq!(t.status(&id), "backlog");
+    t.run(
+        &a,
+        json!([{"op":"close","id":id,"expected_version":t.v(&id)}]),
+    );
+    t.run(
+        &a,
+        json!([{"op":"reopen","id":id,"expected_version":t.v(&id)}]),
+    );
+    assert_eq!(t.status(&id), "backlog");
+    // a named open status wins
+    t.run(
+        &a,
+        json!([{"op":"close","id":id,"expected_version":t.v(&id)}]),
+    );
+    t.run(
+        &a,
+        json!([{"op":"reopen","id":id,"expected_version":t.v(&id),"status":"doing"}]),
+    );
+    assert_eq!(t.status(&id), "doing");
+    // a finished or waiting status is refused, naming the ones it takes
+    t.run(
+        &a,
+        json!([{"op":"close","id":id,"expected_version":t.v(&id)}]),
+    );
+    for bad in ["done", "waiting"] {
+        let r = t.refused(
+            &a,
+            json!([{"op":"reopen","id":id,"expected_version":t.v(&id),"status":bad}]),
+        );
+        assert_eq!(codes(&r), ["invalid_argument"], "{:?}", r.problems);
+        let fix = r.problems[0].fix.clone().unwrap_or_default();
+        assert!(fix.contains("backlog, todo, doing"), "{fix}");
+    }
+    // resolution is not offered, and its refusal does not list it
+    let r = t.refused(
+        &a,
+        json!([{"op":"reopen","id":id,"expected_version":t.v(&id),"resolution":"done"}]),
+    );
+    // FT-740: the refusal says reopen takes no resolution, and its fix
+    // never offers one
+    assert!(
+        r.problems[0].message.contains("reopen takes no resolution"),
+        "{:?}",
+        r.problems
+    );
+    let fix = r.problems[0].fix.clone().unwrap_or_default();
+    assert!(!fix.contains("resolution"), "{fix}");
+}
+
+#[test]
+fn ft611_a_duplicates_link_after_the_close_in_the_same_plan_works() {
+    let t = boot();
+    let a = agent();
+    let first = t.create(&a, "task", json!({"subject":"fence"}));
+    let again = t.create(&a, "task", json!({"subject":"fence again"}));
+    // the link after the close, as the TK-006 fix reads
+    t.run(
+        &a,
+        json!([{"op":"close","id":again,"expected_version":t.v(&again),"resolution":"duplicate"},
+               {"op":"link","from":again,"type":"duplicates","to":first}]),
+    );
+    assert_eq!(t.status(&again), "canceled");
+    // an item closed before this plan still takes no new link
+    let other = t.create(&a, "task", json!({"subject":"gate"}));
+    let r = t.refused(
+        &a,
+        json!([{"op":"link","from":again,"type":"relates","to":other}]),
+    );
+    assert_eq!(codes(&r), ["illegal_state"], "{:?}", r.problems);
+}
+
+#[test]
+fn ft547_where_takes_a_list_of_ids() {
+    let t = boot();
+    let a = agent();
+    let ids: Vec<String> = (0..3)
+        .map(|n| t.create(&a, "task", json!({"subject": format!("scratch {n}")})))
+        .collect();
+    let keep = t.create(&a, "task", json!({"subject":"keep"}));
+    t.run(&a, json!([{"op":"close","where":{"ids":[ids[0], ids[1]]}}]));
+    assert!(t.item(&ids[0]).closed.is_some() && t.item(&ids[1]).closed.is_some());
+    assert!(t.item(&ids[2]).closed.is_none() && t.item(&keep).closed.is_none());
+    // an id the where does not pick is named, not skipped quietly
+    let r = t.refused(&a, json!([{"op":"close","where":{"ids":[ids[0], ids[2]]}}]));
+    assert_eq!(codes(&r), ["not_found"], "{:?}", r.problems);
+    assert!(r.problems[0].message.contains(&ids[0]), "{:?}", r.problems);
+    // ids with a filter on id is refused; an unknown key names ids
+    let r = t.refused(
+        &a,
+        json!([{"op":"close","where":{"ids":[ids[2]],"filter":{"id":ids[2]}}}]),
+    );
+    assert_eq!(codes(&r), ["invalid_argument"], "{:?}", r.problems);
+    let r = t.refused(&a, json!([{"op":"close","where":{"idz":[ids[2]]}}]));
+    assert!(
+        r.problems[0]
+            .fix
+            .as_deref()
+            .unwrap_or("")
+            .contains("ids, kinds"),
+        "{:?}",
+        r.problems
+    );
+}
+
+#[test]
+fn ft548_overlapping_where_ops_do_each_item_once() {
+    let t = boot();
+    let a = agent();
+    let one = t.create(&a, "task", json!({"subject":"scratch one","tags":["junk"]}));
+    let two = t.create(
+        &a,
+        "task",
+        json!({"subject":"scratch two","tags":["junk", "old"]}),
+    );
+    let three = t.create(
+        &a,
+        "task",
+        json!({"subject":"scratch three","tags":["old"]}),
+    );
+    // `two` is picked by both; it is closed once, not refused the second time
+    t.run(
+        &a,
+        json!([{"op":"close","where":{"filter":{"tags":{"contains":"junk"}}},"resolution":"obsolete"},
+               {"op":"close","where":{"filter":{"tags":{"contains":"old"}}},"resolution":"obsolete"}]),
+    );
+    for id in [&one, &two, &three] {
+        assert_eq!(t.status(id), "canceled", "{id}");
+    }
+}
+
+// ------------------------------------------------------- create-field hints
+
+/// FT-588: a subject is one line. A write that sets one with a line break
+/// or tab is refused with a fix; a one-line subject and the other fields
+/// (a body with line breaks) are untouched.
+#[test]
+fn a_subject_is_one_line() {
+    let t = boot();
+    let a = agent();
+    for bad in ["two\nlines", "tab\there", "cr\rhere"] {
+        let r = t.refused(
+            &a,
+            json!([{"op":"create","kind":"task","fields":{"subject":bad}}]),
+        );
+        assert_eq!(codes(&r)[0], "invalid_argument", "{bad:?}");
+    }
+    let x = t.create(
+        &a,
+        "task",
+        json!({"subject":"fine","body":"line one\nline two\tend"}),
+    );
+    let v = t.v(&x);
+    t.run(
+        &a,
+        json!([{"op":"update","id":x,"expected_version":v,"set":{"priority":"high"}}]),
+    );
+}
+
+/// FT-550: a create's batch handle is the key `as`; a create that says
+/// `handle` is told so.
+#[test]
+fn create_handle_key_is_named_as() {
+    let t = boot();
+    let a = agent();
+    let r = t.refused(
+        &a,
+        json!([{"op":"create","kind":"task","handle":"$a","fields":{"subject":"x"}}]),
+    );
+    let fix = r.problems[0].fix.clone().unwrap_or_default();
+    assert!(fix.contains("handle is named as"), "{fix}");
+    let r = t.refused(
+        &a,
+        json!([{"op":"create","kind":"task","as":"a","fields":{"subject":"x"}}]),
+    );
+    assert!(
+        r.problems[0].message.contains("as (the handle"),
+        "{:?}",
+        r.problems
+    );
+    t.run(
+        &a,
+        json!([{"op":"create","kind":"task","as":"$a","fields":{"subject":"x"}}]),
+    );
+}
+
+/// FT-1076: a question that holds the owner's answer is his record. An
+/// agent may not void it, retype it, or change its answer, subject or body,
+/// however the question came in; it may still close, reopen and tag it.
+#[test]
+fn an_answered_question_is_the_owners_record() {
+    let t = boot();
+    let (a, o) = (agent(), t.owner());
+    let q = t.create(&a, "question", json!({"subject":"which synthetic colour?"}));
+    t.run(
+        &o,
+        json!([{"op":"answer","id":q,"expected_version":t.v(&q),"answer":"grey"}]),
+    );
+    // closed with his answer: no void, with or without a reason
+    for op in [
+        json!({"op":"void","id":q,"expected_version":t.v(&q),"reason":"x"}),
+        json!({"op":"void","id":q,"expected_version":t.v(&q)}),
+    ] {
+        let r = t.refused(&a, json!([op]));
+        assert!(has_rule(&r, "TK-017"), "{:?}", r.problems);
+    }
+    // reopened, its words stay as asked and answered
+    t.run(
+        &a,
+        json!([{"op":"reopen","id":q,"expected_version":t.v(&q),"reason":"synthetic check"}]),
+    );
+    for set in [
+        json!({"subject":"another question"}),
+        json!({"body":"a new body"}),
+        json!({"choices":["red","blue"]}),
+        json!({"recommendation":"red"}),
+    ] {
+        let r = t.refused(
+            &a,
+            json!([{"op":"update","id":q,"expected_version":t.v(&q),"set":set,"reason":"x"}]),
+        );
+        assert!(has_rule(&r, "TK-017"), "{set}: {:?}", r.problems);
+    }
+    let r = t.refused(
+        &a,
+        json!([{"op":"void","id":q,"expected_version":t.v(&q),"reason":"x"}]),
+    );
+    assert!(has_rule(&r, "TK-017"), "{:?}", r.problems);
+    // tags and a close stay anyone's
+    t.run(
+        &a,
+        json!([{"op":"update","id":q,"expected_version":t.v(&q),"set":{"tags":["qa"]}}]),
+    );
+    t.run(
+        &a,
+        json!([{"op":"close","id":q,"expected_version":t.v(&q)}]),
+    );
+    // the owner may void it
+    t.run(
+        &o,
+        json!([{"op":"void","id":q,"expected_version":t.v(&q),"reason":"synthetic"}]),
+    );
+}
+
+/// FT-1058: a bare close of an idea lands on "promoted" and says so, so an
+/// idea that became nothing is not recorded as promoted unseen; a task's
+/// plain "done" needs no word.
+#[test]
+fn a_bare_close_names_a_status_that_claims_more_than_done() {
+    let t = boot();
+    let a = agent();
+    let idea = t.create(&a, "idea", json!({"subject":"an idea"}));
+    let task = t.create(&a, "task", json!({"subject":"a task"}));
+    let p = t
+        .tron
+        .plan(
+            &a,
+            &json!([{"op":"close","id":idea,"expected_version":"v:1"},
+                    {"op":"close","id":task,"expected_version":"v:1"}]),
+            None,
+        )
+        .unwrap();
+    let picked: Vec<_> = p
+        .planned
+        .warnings
+        .iter()
+        .filter(|w| w.code == "close_status_picked")
+        .collect();
+    assert_eq!(picked.len(), 1, "{:?}", p.planned.warnings);
+    assert_eq!(picked[0].path, "/ops/0");
+    assert!(
+        picked[0].message.contains("promoted"),
+        "{}",
+        picked[0].message
+    );
+    // a status named: no warning
+    let p = t
+        .tron
+        .plan(
+            &a,
+            &json!([{"op":"close","id":idea,"expected_version":"v:1","status":"dropped"}]),
+            None,
+        )
+        .unwrap();
+    assert!(
+        p.planned
+            .warnings
+            .iter()
+            .all(|w| w.code != "close_status_picked"),
+        "{:?}",
+        p.planned.warnings
+    );
 }

@@ -43,6 +43,15 @@ pub const BRIEF_LINES: usize = 10;
 pub const WORKFLOW_GONE_MS: i64 = 14 * 24 * 3600 * 1000;
 /// Titles are outside text: at most this many characters reach `brief`.
 pub const TITLE_CHARS: usize = 120;
+/// The most unfinished runs of one repository whose jobs are read per poll
+/// (newest first), within the poll's job budget.
+pub const MAX_JOB_RUNS: usize = 5;
+/// The most jobs kept per repository.
+pub const MAX_JOBS: usize = 30;
+/// The most open pull requests (newest first) and building jobs the Portal
+/// lists per repository.
+pub const PORTAL_PRS: usize = 50;
+pub const PORTAL_JOBS: usize = 10;
 
 /// Bidi overrides and zero-width characters (Unicode format characters
 /// that can disguise text).
@@ -148,6 +157,14 @@ impl RepoCfg {
         self.repo.rsplit('/').next().unwrap_or(&self.repo)
     }
 
+    /// The jobs of one run (read only for unfinished runs).
+    pub fn jobs_path(&self, run_id: u64) -> String {
+        format!(
+            "/repos/{}/actions/runs/{run_id}/jobs?per_page=30",
+            self.repo
+        )
+    }
+
     /// The five lists one poll reads, in order.
     pub fn paths(&self) -> [String; 5] {
         let r = &self.repo;
@@ -193,6 +210,16 @@ pub struct Pr {
     pub merged_ms: Option<i64>,
     /// The `FT-n` tickets named in the title, branch or body.
     pub refs: Vec<String>,
+    /// Whether its branch lives in the repository itself, or its author is
+    /// the owner or a collaborator: only then may an open pull
+    /// request link tickets (anyone can open a fork PR naming FT-n).
+    pub trusted: bool,
+}
+
+/// GitHub's `author_association` values that can write to the repository.
+fn trusted_author(assoc: &str) -> bool {
+    // not MEMBER: an organisation member need not have write access here
+    matches!(assoc, "OWNER" | "COLLABORATOR")
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -210,6 +237,22 @@ pub struct Run {
     pub created_ms: i64,
     pub updated_ms: i64,
     pub url: String,
+}
+
+/// One job of an unfinished run: what is building, and on which runner.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Job {
+    pub run_id: u64,
+    pub workflow: String,
+    pub branch: String,
+    pub name: String,
+    /// `queued`, `in_progress`, `waiting`, `completed`, …
+    pub status: String,
+    /// The runner it was given (empty while queued).
+    pub runner: String,
+    /// The runner labels it asked for (`ubuntu-latest`, `self-hosted`, …).
+    pub labels: Vec<String>,
+    pub started_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -230,6 +273,14 @@ pub struct RepoState {
     /// All recent runs, for the queue.
     pub runs: Vec<Run>,
     pub releases: Vec<Release>,
+    /// The jobs of the newest unfinished runs (as far as the job budget
+    /// reached): live state only.
+    pub jobs: Vec<Job>,
+    /// Whether `jobs` is the complete picture: the jobs of every unfinished
+    /// run were read in the last full poll (none skipped for the job budget
+    /// or the run cap, none failed, none cut). When false, an empty or short
+    /// `jobs` means "not read", never "nothing is running".
+    pub jobs_read: bool,
     /// When the last poll that read everything finished.
     pub polled_ms: Option<i64>,
     /// The last poll's problem, if it had one.
@@ -476,6 +527,10 @@ pub fn parse_pulls(body: &str) -> Result<Vec<Pr>, String> {
             let title = str_of(p, "title");
             let branch = p["head"]["ref"].as_str().unwrap_or("").to_string();
             let refs = ft_refs(&format!("{title}\n{branch}\n{}", str_of(p, "body")));
+            let base = p["base"]["repo"]["full_name"].as_str().unwrap_or("");
+            let head = p["head"]["repo"]["full_name"].as_str().unwrap_or("");
+            let own = !base.is_empty() && head.eq_ignore_ascii_case(base);
+            let trusted = own || trusted_author(p["author_association"].as_str().unwrap_or(""));
             Some(Pr {
                 number: p["number"].as_u64()?,
                 title,
@@ -486,6 +541,7 @@ pub fn parse_pulls(body: &str) -> Result<Vec<Pr>, String> {
                 updated_ms: time_of(p, "updated_at").unwrap_or(0),
                 merged_ms,
                 refs,
+                trusted,
             })
         })
         .collect())
@@ -538,6 +594,31 @@ pub fn parse_releases(body: &str) -> Result<Vec<Release>, String> {
             })
         })
         .collect())
+}
+
+/// The jobs in a `GET /repos/{r}/actions/runs/{id}/jobs` reply of `run`.
+pub fn parse_jobs(body: &str, run: &Run) -> Result<Vec<Job>, String> {
+    let v: Value = serde_json::from_str(body).map_err(|e| format!("jobs: {e}"))?;
+    let arr = v["jobs"].as_array().ok_or("jobs: no jobs")?;
+    Ok(arr
+        .iter()
+        .map(|j| Job {
+            run_id: run.id,
+            workflow: run.workflow.clone(),
+            branch: run.branch.clone(),
+            name: str_of(j, "name"),
+            status: str_of(j, "status"),
+            runner: str_of(j, "runner_name"),
+            labels: strings(&j["labels"]).into_iter().take(8).collect(),
+            started_ms: time_of(j, "started_at"),
+        })
+        .collect())
+}
+
+/// The `total_count` of a jobs reply: how many jobs the run has, which can
+/// exceed the page that came back. `None` when the reply does not say.
+pub fn jobs_total(body: &str) -> Option<u64> {
+    serde_json::from_str::<Value>(body).ok()?["total_count"].as_u64()
 }
 
 fn red(conclusion: &str) -> bool {
@@ -595,6 +676,9 @@ pub struct Periscope {
     main: BTreeMap<String, Colour>,
     seen: Seen,
     events: VecDeque<Event>,
+    /// Job lists one poll may read in all (0: none). The service sets it
+    /// from the rate headroom its config leaves.
+    job_budget: usize,
 }
 
 type Lists = (Vec<Pr>, Vec<Pr>, Vec<Run>, Vec<Run>, Vec<Release>);
@@ -609,6 +693,54 @@ impl Periscope {
 
     pub fn repos(&self) -> &[RepoCfg] {
         &self.repos
+    }
+
+    /// How many job lists one poll may read in all (default 0: none).
+    pub fn set_job_budget(&mut self, n: usize) {
+        self.job_budget = n;
+    }
+
+    /// The jobs of the newest unfinished runs, up to [`MAX_JOB_RUNS`] and
+    /// `budget` reads. Best effort: a run whose jobs cannot be read is
+    /// skipped (a slow-down reply is still seen by the caller's transport).
+    fn read_jobs(
+        &mut self,
+        http: &mut dyn Http,
+        cfg: &RepoCfg,
+        runs: &[Run],
+        budget: &mut usize,
+    ) -> (Vec<Job>, bool) {
+        let mut open: Vec<&Run> = runs.iter().filter(|r| r.status != "completed").collect();
+        open.sort_by_key(|r| std::cmp::Reverse((r.created_ms, r.id)));
+        let mut out = Vec::new();
+        // complete only if every unfinished run's jobs were read
+        let mut complete = open.len() <= MAX_JOB_RUNS;
+        for run in open.into_iter().take(MAX_JOB_RUNS) {
+            if *budget == 0 {
+                complete = false;
+                break;
+            }
+            *budget -= 1;
+            let path = cfg.jobs_path(run.id);
+            // never cached: a run's jobs change until it ends, and a cache
+            // keyed by run would only grow
+            if let Ok((body, _)) = self.fetch(http, &path)
+                && let Ok(jobs) = parse_jobs(&body, run)
+            {
+                // the page is cut when the run has more jobs than it holds
+                if jobs_total(&body).is_some_and(|t| t > jobs.len() as u64) {
+                    complete = false;
+                }
+                out.extend(jobs);
+            } else {
+                complete = false;
+            }
+        }
+        if out.len() > MAX_JOBS {
+            complete = false;
+        }
+        out.truncate(MAX_JOBS);
+        (out, complete)
     }
 
     /// GET one list; `Ok((body, fresh))`, fresh when it came with a 200.
@@ -673,12 +805,16 @@ impl Periscope {
         due: &dyn Fn(&RepoCfg) -> bool,
     ) -> Vec<Event> {
         let mut out = Vec::new();
+        let mut budget = self.job_budget;
         for cfg in self.repos.clone().into_iter().filter(|c| due(c)) {
-            let got = self.read_repo(http, &cfg);
+            let got = self.read_repo(http, &cfg).map(|l| {
+                let jobs = self.read_jobs(http, &cfg, &l.3, &mut budget);
+                (l, jobs)
+            });
             let st = self.state.entry(cfg.repo.clone()).or_default();
             match got {
                 Err(e) => st.error = Some(e),
-                Ok((open, closed, main_runs, runs, releases)) => {
+                Ok(((open, closed, main_runs, runs, releases), (jobs, jobs_read))) => {
                     let horizon = st
                         .polled_ms
                         .map_or(now_ms - FIRST_LOOK_MS, |t| t - SLACK_MS);
@@ -688,6 +824,8 @@ impl Periscope {
                         main_runs,
                         runs,
                         releases,
+                        jobs,
+                        jobs_read,
                         polled_ms: Some(now_ms),
                         error: None,
                     };
@@ -866,6 +1004,105 @@ impl Periscope {
         })
     }
 
+    /// The Portal's GitHub screen (read only): per repository, main's colour,
+    /// the open pull requests (newest first), the run queue and what is
+    /// building now. Repositories with a red main come first, then by name.
+    /// Only what PERISCOPE saved is shown: there is no per-pull-request check
+    /// state (it is not observed), and nothing is invented. Titles and names
+    /// are outside text, cleaned. `age_s` is the oldest repository poll (the
+    /// view is as old as its oldest part); `None` when nothing has been
+    /// polled.
+    pub fn portal_section(&self, now_ms: i64) -> Value {
+        let age = |t: i64| (now_ms - t).max(0) / 1000;
+        let mut repos = Vec::new();
+        let mut oldest_poll: Option<i64> = None;
+        let mut errors = Vec::new();
+        for cfg in &self.repos {
+            let st = self.state.get(&cfg.repo);
+            if let Some(t) = st.and_then(|s| s.polled_ms) {
+                oldest_poll = Some(oldest_poll.map_or(t, |o: i64| o.min(t)));
+            }
+            let prefix = format!("{}\u{1f}", cfg.repo);
+            let mut red = Vec::new();
+            let mut seen_main = 0usize;
+            for (k, c) in &self.main {
+                if let Some(wf) = k.strip_prefix(&prefix) {
+                    seen_main += 1;
+                    if c.red {
+                        red.push(clean(wf));
+                    }
+                }
+            }
+            let main_state = if !red.is_empty() {
+                "red"
+            } else if seen_main > 0 {
+                "green"
+            } else {
+                "unknown"
+            };
+            let (mut running, mut queued) = (0u32, 0u32);
+            let mut open = Vec::new();
+            let mut jobs = Vec::new();
+            let mut error = None;
+            if let Some(st) = st {
+                for run in &st.runs {
+                    match run.status.as_str() {
+                        "in_progress" => running += 1,
+                        "queued" | "waiting" | "pending" | "requested" => queued += 1,
+                        _ => {}
+                    }
+                }
+                let mut prs: Vec<&Pr> = st.open.iter().collect();
+                prs.sort_by_key(|p| std::cmp::Reverse(p.number));
+                for p in prs.into_iter().take(PORTAL_PRS) {
+                    open.push(json!({
+                        "pr": p.number, "title": clean(&p.title), "draft": p.draft,
+                        "updated_age_s": (p.updated_ms > 0).then(|| age(p.updated_ms)),
+                    }));
+                }
+                for j in st
+                    .jobs
+                    .iter()
+                    .filter(|j| j.status == "in_progress")
+                    .take(PORTAL_JOBS)
+                {
+                    jobs.push(json!({
+                        "workflow": clean(&j.workflow), "job": clean(&j.name),
+                        "branch": clean(&j.branch), "runner": clean(&j.runner),
+                        "started_age_s": j.started_ms.map(age),
+                    }));
+                }
+                if let Some(e) = &st.error {
+                    error = Some(clean(e));
+                    errors.push(json!({"repo": clean(cfg.name()), "error": clean(e)}));
+                }
+            }
+            repos.push(json!({
+                "repo": cfg.repo, "name": clean(cfg.name()), "team": clean(&cfg.team),
+                "main": clean(&cfg.main), "main_state": main_state, "main_red": red,
+                "polled_age_s": st.and_then(|s| s.polled_ms).map(age),
+                "error": error,
+                "runs": {"running": running, "queued": queued},
+                "jobs": jobs,
+                "open_prs": open,
+                "open_prs_total": st.map_or(0, |s| s.open.len()),
+            }));
+        }
+        repos.sort_by(|a, b| {
+            let red = |v: &Value| v["main_state"] == "red";
+            red(b)
+                .cmp(&red(a))
+                .then_with(|| a["name"].as_str().cmp(&b["name"].as_str()))
+        });
+        json!({
+            "source": "GitHub, observed by PERISCOPE (titles are outside text)",
+            "provenance": "outside",
+            "repos": repos,
+            "age_s": oldest_poll.map(age),
+            "errors": errors,
+        })
+    }
+
     /// What is saved between restarts: the open pull requests, main's
     /// colours, the seen keys and the kept events (no ETags: the first poll
     /// after a restart reads everything once).
@@ -881,11 +1118,19 @@ impl Periscope {
                         "error": s.error,
                         "open_prs": s.open.iter().map(|p| json!({
                             "pr": p.number, "title": p.title, "draft": p.draft,
-                            "updated": p.updated_ms, "refs": p.refs,
+                            "updated": p.updated_ms, "refs": p.refs, "trusted": p.trusted,
                         })).collect::<Vec<_>>(),
                         // only unfinished runs: what the queue counts
                         "runs": s.runs.iter().filter(|r| r.status != "completed").map(|r| json!({
                             "id": r.id, "workflow": r.workflow, "status": r.status,
+                        })).collect::<Vec<_>>(),
+                        // what each runner is building (unfinished jobs only)
+                        // additive: absent in older files, which read as "not read"
+                        "jobs_read": s.jobs_read,
+                        "jobs": s.jobs.iter().filter(|j| j.status != "completed").map(|j| json!({
+                            "run": j.run_id, "workflow": j.workflow, "branch": j.branch,
+                            "job": j.name, "status": j.status, "runner": j.runner,
+                            "labels": j.labels, "started": j.started_ms,
                         })).collect::<Vec<_>>(),
                     }),
                 )
@@ -898,6 +1143,8 @@ impl Periscope {
             .collect();
         json!({
             "periscope": 2,
+            // RL-52/RL-78: everything below is outside data, never authority
+            "provenance": "outside: GitHub, observed by PERISCOPE",
             "repos": self.repos.iter().map(|c| json!({
                 "repo": c.repo, "team": c.team, "main": c.main,
             })).collect::<Vec<_>>(),
@@ -962,6 +1209,7 @@ impl Periscope {
                         updated_ms: x["updated"].as_i64().unwrap_or(0),
                         merged_ms: None,
                         refs: strings(&x["refs"]),
+                        trusted: x["trusted"].as_bool().unwrap_or(false),
                     })
                 })
                 .collect();
@@ -984,11 +1232,31 @@ impl Periscope {
                     })
                 })
                 .collect();
+            let jobs = s["jobs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|x| {
+                    Some(Job {
+                        run_id: x["run"].as_u64()?,
+                        workflow: str_of(x, "workflow"),
+                        branch: str_of(x, "branch"),
+                        name: str_of(x, "job"),
+                        status: str_of(x, "status"),
+                        runner: str_of(x, "runner"),
+                        labels: strings(&x["labels"]).into_iter().take(8).collect(),
+                        started_ms: x["started"].as_i64(),
+                    })
+                })
+                .take(MAX_JOBS)
+                .collect();
             p.state.insert(
                 r.clone(),
                 RepoState {
                     open,
                     runs,
+                    jobs,
+                    jobs_read: s["jobs_read"].as_bool().unwrap_or(false),
                     polled_ms: s["polled"].as_i64(),
                     error: s["error"].as_str().map(clean),
                     ..RepoState::default()
@@ -1053,7 +1321,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "run",
         "run --config FILE",
-        "poll the configured GitHub repositories every interval_s seconds, each with its owner's read-only token, keep state.json and append new events to events.jsonl in state_dir",
+        "poll the configured GitHub repositories every interval_s seconds, each with its owner's read-only token, keep state.json (pull requests, runs, jobs and runners as outside facts) and append new events to events.jsonl in state_dir; with [ledger], link each ticket a pull request names and comment merges on it through the MCP door as agent periscope; with [webhook], take GitHub's HMAC-signed webhook deliveries on a loopback port (behind Caddy's one path /hooks/github) and poll the named repository's token early, never closer than min_gap_s to its last poll",
     ),
     (
         "check-config",
@@ -1062,12 +1330,51 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// The one path GitHub posts webhook deliveries to (Caddy proxies exactly
+/// this path, every method, to `[webhook] listen`).
+pub const WEBHOOK_PATH: &str = "/hooks/github";
+
+/// The webhook events that hurry the poll. `ping` (sent when the hook is
+/// made) is answered too; every other event is refused like a stranger.
+pub const WEBHOOK_EVENTS: &[&str] = &[
+    "pull_request",
+    "workflow_run",
+    "workflow_job",
+    "check_suite",
+    "push",
+    "release",
+];
+
+/// The `[webhook]` keys of the `flynnos-periscope` config (name, help), for
+/// the GEM pages. The parser refuses any other key (a test keeps the two
+/// equal).
+pub const WEBHOOK_KEYS: &[(&str, &str)] = &[
+    (
+        "listen",
+        "string, required: a loopback address and port such as 127.0.0.1:8790 where PERISCOPE takes GitHub webhook deliveries; Caddy proxies the one path /hooks/github on the Portal host to it, and any address beyond loopback is refused",
+    ),
+    (
+        "secret_file",
+        "absolute path, required: the file holding the webhook secret GitHub signs each delivery with (HMAC-SHA256, X-Hub-Signature-256); one word of at least 20 characters, mode 0600 or 0400, owned by the service user; never logged",
+    ),
+    (
+        "min_gap_s",
+        "whole seconds, default 30 (10 to interval_s): the closest a delivery may bring a token's next poll to its last one; the rate cap and the job budget count with it",
+    ),
+];
+
+pub mod ledger;
+
 #[cfg(feature = "service")]
 pub mod config;
+#[cfg(feature = "service")]
+pub mod deliver;
 #[cfg(feature = "service")]
 pub mod https;
 #[cfg(feature = "service")]
 pub mod service;
+#[cfg(feature = "service")]
+pub mod webhook;
 
 #[cfg(test)]
 mod tests;

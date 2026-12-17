@@ -15,6 +15,7 @@
 
 use crate::config::{
     Config, Secret, TokenId, open_nofollow, read_limited, read_token, read_tokens,
+    read_webhook_secret,
 };
 use crate::https::{Authed, Transport, https};
 use crate::{Event, Http, Periscope, Resp};
@@ -24,6 +25,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The longest wait after trouble, in seconds.
@@ -231,6 +233,9 @@ pub fn poll_once(
         .iter()
         .filter(|c| cfg.token_id(&c.repo).is_some_and(|id| due.contains(&id)))
         .count();
+    // the job reads of this poll: its share of the hourly headroom, so
+    // tokens on their own schedules never add up past the cap
+    p.set_job_budget(cfg.job_budget_for(polled));
     let before: BTreeMap<String, Option<String>> = p
         .state
         .iter()
@@ -264,6 +269,10 @@ pub fn poll_once(
     for e in &events {
         println!("periscope: event {}", e.line());
     }
+    // the writes this poll calls for, queued before the state that marks
+    // these events seen is saved: a stop in between re-derives them, and
+    // the outbox skips what it already holds
+    crate::deliver::queue(cfg, p, &events, now_ms);
     if let Err(e) = append_events(cfg, &events) {
         eprintln!("periscope: cannot append events.jsonl ({:?})", e.kind());
     }
@@ -295,6 +304,23 @@ pub struct Slot {
     pub delay_s: u64,
     /// Seconds on the loop's clock.
     pub due_s: u64,
+    /// When its repositories were last polled (seconds on the loop's
+    /// clock), for the webhook's gap; `None` before the first poll.
+    pub last_s: Option<u64>,
+    /// The last poll met trouble (an error, or a rate limit): a webhook
+    /// does not hurry it, even when the interval is so long that its wait
+    /// did not grow past the interval.
+    pub trouble: bool,
+}
+
+impl Slot {
+    /// Polled at `now_s`; the next poll waits `delay_s`.
+    pub fn polled(&mut self, now_s: u64, delay_s: u64) {
+        self.last_s = Some(now_s);
+        self.trouble = false;
+        self.delay_s = delay_s;
+        self.due_s = now_s + delay_s;
+    }
 }
 
 /// One slot per token of `cfg`, all due at once.
@@ -305,6 +331,8 @@ pub fn slots(cfg: &Config) -> Vec<Slot> {
             id,
             delay_s: cfg.interval_s,
             due_s: 0,
+            last_s: None,
+            trouble: false,
         })
         .collect()
 }
@@ -351,6 +379,7 @@ pub fn turn<T: Transport>(
         for s in slots.iter_mut().filter(|s| !due.contains(&s.id)) {
             if let Some(g) = &limited {
                 s.delay_s = delay_after(cfg.interval_s, s.delay_s, g);
+                s.trouble = true;
                 s.due_s = s.due_s.max(now_s + s.delay_s);
             }
         }
@@ -370,8 +399,8 @@ pub fn turn<T: Transport>(
                     Err(e) => eprintln!("periscope: HTTP 401 for {who} and {e}"),
                 }
             }
-            s.delay_s = delay_after(cfg.interval_s, s.delay_s, &t);
-            s.due_s = now_s + s.delay_s;
+            s.polled(now_s, delay_after(cfg.interval_s, s.delay_s, &t));
+            s.trouble = t.any;
             if t.any {
                 println!(
                     "periscope: trouble for {who}, its repositories next in {}s",
@@ -387,21 +416,98 @@ pub fn turn<T: Transport>(
         .unwrap_or(now_s + cfg.interval_s)
 }
 
+/// A webhook delivery asked to look at the repositories of the tokens in
+/// `ids`: bring each one's next poll forward to now, but never closer than
+/// `gap_s` after its last poll, and not at all while it is backing off
+/// (its last poll met trouble, or its wait was longer than the interval). Returns the earliest
+/// `due_s`. The poll itself is unchanged, so a delivery adds no facts.
+pub fn hurry(
+    slots: &mut [Slot],
+    ids: &BTreeSet<TokenId>,
+    now_s: u64,
+    interval_s: u64,
+    gap_s: u64,
+) -> u64 {
+    for s in slots.iter_mut().filter(|s| ids.contains(&s.id)) {
+        if s.trouble || s.delay_s > interval_s {
+            continue;
+        }
+        let earliest = s.last_s.map_or(now_s, |last| (last + gap_s).max(now_s));
+        s.due_s = s.due_s.min(earliest);
+    }
+    slots
+        .iter()
+        .map(|s| s.due_s)
+        .min()
+        .unwrap_or(now_s + interval_s)
+}
+
+/// Wait until `next` (seconds on the loop's clock since `start`), or less
+/// when a webhook delivery brings a poll forward. With no webhook (the
+/// sender gone) this is a plain sleep.
+fn wait(cfg: &Config, start: Instant, mut next: u64, rx: &Receiver<String>, slots: &mut [Slot]) {
+    let gap = cfg.poll_spacing_s();
+    loop {
+        let target = Duration::from_secs(next);
+        let now = start.elapsed();
+        if now >= target {
+            return;
+        }
+        match rx.recv_timeout(target - now) {
+            Ok(first) => {
+                let mut ids = BTreeSet::new();
+                for repo in std::iter::once(first).chain(rx.try_iter()) {
+                    let watched = cfg.repos.iter().any(|c| c.repo.eq_ignore_ascii_case(&repo));
+                    match cfg.token_id(&repo).filter(|_| watched) {
+                        Some(id) => {
+                            ids.insert(id);
+                        }
+                        None => println!("periscope: webhook for {repo}, which is not watched"),
+                    }
+                }
+                next = hurry(slots, &ids, start.elapsed().as_secs(), cfg.interval_s, gap);
+            }
+            Err(RecvTimeoutError::Timeout) => return,
+            Err(RecvTimeoutError::Disconnected) => {
+                sleep_s(next.saturating_sub(start.elapsed().as_secs()));
+                return;
+            }
+        }
+    }
+}
+
 /// `flynnos-periscope run`: never returns unless the start fails.
 pub fn run(cfg: &Config) -> Result<(), String> {
     cfg.check_tokens()?;
     cfg.check_rate()?;
     make_state_dir(&cfg.state_dir)
         .map_err(|e| format!("cannot make the state directory ({:?})", e.kind()))?;
+    let (tx, rx) = mpsc::channel::<String>();
+    // the webhook intake, when configured: a failure here stops the start
+    // (a bad secret file or a taken port should be seen, not skipped)
+    let hooks = match &cfg.webhook {
+        Some(w) => {
+            let secret = read_webhook_secret(&w.secret_file)?;
+            let at = crate::webhook::serve(w.listen, &secret, tx)?;
+            format!("on {at}, min_gap_s={}", cfg.poll_spacing_s())
+        }
+        None => {
+            drop(tx);
+            "off".to_string()
+        }
+    };
     let mut http = https(read_tokens(cfg)?);
     let mut p = load_state(cfg);
+    let mut session: Option<String> = None;
     let mut slots = slots(cfg);
     println!(
-        "periscope: start repos={} tokens={} interval_s={} saved_events={}",
+        "periscope: start repos={} tokens={} interval_s={} saved_events={} job_reads={} ledger={} webhook={hooks}",
         cfg.repos.len(),
         slots.len(),
         cfg.interval_s,
-        p.events().count()
+        p.events().count(),
+        cfg.job_budget(),
+        if cfg.ledger.is_some() { "on" } else { "off" }
     );
     let mut reload = |id: &TokenId| match cfg.token_path(id) {
         Some(path) => read_token(path),
@@ -419,7 +525,9 @@ pub fn run(cfg: &Config) -> Result<(), String> {
             now_ms(),
             &mut reload,
         );
-        sleep_s(next.saturating_sub(start.elapsed().as_secs()));
+        // the ledger writes waiting (none unless `[ledger]` is set)
+        crate::deliver::turn(cfg, &mut session, now_ms());
+        wait(cfg, start, next, &rx, &mut slots);
     }
 }
 
@@ -469,6 +577,8 @@ mod tests {
             token_file: Some(dir.join("token")),
             tokens: vec![],
             repos: vec![RepoCfg::new("example/app", "core")],
+            ledger: None,
+            webhook: None,
         }
     }
 
@@ -977,5 +1087,215 @@ mod tests {
         assert_eq!(token_of_path(&cfg, "/repos/example-other/x"), None);
         assert_eq!(token_of_path(&cfg, "/user"), None);
         let _ = fs::remove_dir_all(&cfg.state_dir);
+    }
+
+    /// Every repository always has unfinished runs, so every poll would
+    /// read job lists if its budget let it; counts every request.
+    struct Busy {
+        sent: usize,
+        jobs: usize,
+    }
+    impl Transport for Busy {
+        fn send(&mut self, path: &str, _: Option<&str>, _: &Secret) -> Result<Resp, String> {
+            self.sent += 1;
+            let body = if path.contains("/jobs") {
+                self.jobs += 1;
+                "{\"jobs\": []}".to_string()
+            } else if path.contains("/actions/runs") {
+                let runs: Vec<serde_json::Value> = (1..=5)
+                    .map(|i| {
+                        json!({"id": i, "name": "ci", "head_branch": "f", "event": "push",
+                                   "status": "in_progress", "conclusion": null,
+                                   "created_at": "2026-01-10T12:00:00Z",
+                                   "updated_at": "2026-01-10T12:00:00Z", "html_url": ""})
+                    })
+                    .collect();
+                json!({"workflow_runs": runs}).to_string()
+            } else {
+                "[]".to_string()
+            };
+            Ok(Resp {
+                status: 200,
+                etag: None,
+                body,
+                retry_after_s: None,
+            })
+        }
+    }
+
+    /// Three owners' tokens on drifted schedules: the job reads of each
+    /// poll are its share of the headroom, so an hour stays within the cap.
+    fn drifted(repos: usize, interval_s: u64, name: &str) -> (usize, usize) {
+        let owners = ["example-a", "example-b", "example-c"];
+        let mut cfg = tmp_cfg(name);
+        cfg.token_file = None;
+        cfg.interval_s = interval_s;
+        cfg.tokens = owners
+            .iter()
+            .map(|o| crate::config::OwnerToken {
+                owner: (*o).into(),
+                token_file: cfg.state_dir.join(o),
+            })
+            .collect();
+        cfg.repos = (0..repos)
+            .map(|i| RepoCfg::new(&format!("{}/r{i}", owners[i % 3]), "core"))
+            .collect();
+        cfg.check_tokens().unwrap();
+        cfg.check_rate().unwrap();
+        let mut tokens =
+            crate::config::Tokens::new(owners.iter().map(|o| TokenId::Owner((*o).into())));
+        for o in owners {
+            tokens.set(TokenId::Owner(o.into()), Secret::new("tok-SYNTHETIC"));
+        }
+        let mut p = Periscope::new(cfg.repos.clone());
+        let mut http = Authed::new(tokens, Busy { sent: 0, jobs: 0 });
+        let mut slots = slots(&cfg);
+        for (k, s) in slots.iter_mut().enumerate() {
+            s.due_s = k as u64 * 23; // drifted apart
+        }
+        for now_s in 0..3600 {
+            if slots.iter().any(|s| s.due_s <= now_s) {
+                turn(
+                    &cfg,
+                    &mut p,
+                    &mut http,
+                    &mut slots,
+                    now_s,
+                    1_000,
+                    &mut no_reload,
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(&cfg.state_dir);
+        (http.inner().sent, http.inner().jobs)
+    }
+
+    #[test]
+    fn drifted_tokens_stay_within_the_hourly_cap() {
+        // 15 repositories, 3 owners, every 70 s: the lists alone are near
+        // the cap; a whole job budget per poll per token would pass it
+        let (sent, _) = drifted(15, 70, "drift-tight");
+        assert!(
+            sent as u64 <= crate::config::MAX_REQUESTS_PER_HOUR,
+            "{sent}"
+        );
+        // with room to spare the jobs are read, and the cap still holds
+        let (sent, jobs) = drifted(15, 300, "drift-room");
+        assert!(jobs > 0);
+        assert!(
+            sent as u64 <= crate::config::MAX_REQUESTS_PER_HOUR,
+            "{sent}"
+        );
+    }
+
+    #[test]
+    fn a_webhook_only_brings_a_poll_forward_within_the_gap() {
+        let a = TokenId::Owner("example-org".into());
+        let b = TokenId::Default;
+        // both polled at 100 with a 60 s interval: due at 160
+        let mut slots = vec![
+            Slot {
+                id: a.clone(),
+                delay_s: 60,
+                due_s: 160,
+                last_s: Some(100),
+                trouble: false,
+            },
+            Slot {
+                id: b.clone(),
+                delay_s: 60,
+                due_s: 160,
+                last_s: Some(100),
+                trouble: false,
+            },
+        ];
+        let ids = BTreeSet::from([a.clone()]);
+        // a delivery at 105: not before 100 + 30
+        assert_eq!(hurry(&mut slots, &ids, 105, 60, 30), 130);
+        assert_eq!(slots[0].due_s, 130);
+        assert_eq!(slots[1].due_s, 160, "the other token is untouched");
+        // a delivery at 140: now
+        let mut s2 = vec![Slot {
+            id: a.clone(),
+            delay_s: 60,
+            due_s: 160,
+            last_s: Some(100),
+            trouble: false,
+        }];
+        assert_eq!(hurry(&mut s2, &ids, 140, 60, 30), 140);
+        // never later than it already was
+        let mut s3 = vec![Slot {
+            id: a.clone(),
+            delay_s: 60,
+            due_s: 120,
+            last_s: Some(60),
+            trouble: false,
+        }];
+        assert_eq!(hurry(&mut s3, &ids, 61, 60, 30), 90);
+        // a token backing off is not hurried
+        let mut s4 = vec![Slot {
+            id: a.clone(),
+            delay_s: 240,
+            due_s: 340,
+            last_s: Some(100),
+            trouble: false,
+        }];
+        assert_eq!(hurry(&mut s4, &ids, 150, 60, 30), 340);
+        // no token named: nothing moves
+        let mut s5 = slots.clone();
+        assert_eq!(hurry(&mut s5, &BTreeSet::new(), 150, 60, 30), 130);
+        assert_eq!(s5, slots);
+        // never polled yet: now
+        let mut s6 = vec![Slot {
+            id: a.clone(),
+            delay_s: 60,
+            due_s: 50,
+            last_s: None,
+            trouble: false,
+        }];
+        assert_eq!(hurry(&mut s6, &ids, 20, 60, 30), 20);
+    }
+
+    #[test]
+    fn a_token_in_trouble_is_not_hurried_even_with_a_long_interval() {
+        let a = TokenId::Default;
+        let ids = BTreeSet::from([a.clone()]);
+        // interval 900: the backoff cap equals the interval, so the wait
+        // alone cannot tell; the flag does
+        let mut slots = vec![Slot {
+            id: a,
+            delay_s: 900,
+            due_s: 1000,
+            last_s: Some(100),
+            trouble: true,
+        }];
+        assert_eq!(hurry(&mut slots, &ids, 500, 900, 30), 1000);
+        slots[0].polled(1000, 900);
+        assert!(!slots[0].trouble);
+        assert_eq!(hurry(&mut slots, &ids, 1100, 900, 30), 1100);
+    }
+
+    #[test]
+    fn a_burst_of_webhooks_never_polls_faster_than_the_gap() {
+        let a = TokenId::Default;
+        let ids = BTreeSet::from([a.clone()]);
+        let mut slots = vec![Slot {
+            id: a,
+            delay_s: 60,
+            due_s: 0,
+            last_s: None,
+            trouble: false,
+        }];
+        let mut polls = Vec::new();
+        // a delivery every second for ten minutes; poll whenever due
+        for now in 0..600u64 {
+            hurry(&mut slots, &ids, now, 60, 30);
+            if slots[0].due_s <= now {
+                polls.push(now);
+                slots[0].polled(now, 60);
+            }
+        }
+        assert!(polls.windows(2).all(|w| w[1] - w[0] >= 30), "{polls:?}");
+        assert_eq!(polls.len(), 20);
     }
 }

@@ -1,6 +1,6 @@
 # FlynnOS backups
 
-Status: **decided (F-039), the first stage is the arrangement below.** The nightly job and the Mac pull are small scripts on ARCADE and on the Mac; they are not code in this repository, so this page is the description they follow, and `docs/runbooks/restore-sea.md` is how to use a backup. Later stages (Cloudflare, USB sticks) are not built. Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-06 16:43 and 17:19).
+Status: **decided (F-039), the first stage is the arrangement below.** The nightly job and the Mac pull are small scripts on ARCADE and on the Mac; they are not code in this repository, so this page is the description they follow, and `docs/runbooks/restore-sea/SKILL.md` is how to use a backup. Later stages (Cloudflare, USB sticks) are not built. Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-06 16:43 and 17:19).
 
 ## What is backed up
 
@@ -22,8 +22,8 @@ The ledger: the Sea of Possibilities tickets, assets, links, comments, attachmen
 
 ## Restore drill
 
-A backup nobody has restored is a guess. Once a quarter, and after any change to the export format, Claude runs the drill in `docs/runbooks/restore-sea.md` on a scratch data dir (never the live one): import the newest Mac copy with its `--sha256`, start a throwaway service on it, compare the ledger head and the ticket count with the live box, then delete the scratch dir. The result goes in a Sea ticket.
+A backup nobody has restored is a guess. Once a quarter, and after any change to the export format, Claude runs the drill in `docs/runbooks/restore-sea/SKILL.md` on a scratch data dir (never the live one): import the newest Mac copy with its `--sha256`, start a throwaway service on it, compare the ledger head and the ticket count with the live box, then delete the scratch dir. The result goes in a Sea ticket.
 
 ## Related
 
-`docs/runbooks/restore-sea.md` (the restore steps), `docs/design/config.md` (config is restored from generations, not from this), F-028 and `docs/proofs/chain-tamper.md` (why a changed ledger has a different head).
+`docs/runbooks/restore-sea/SKILL.md` (the restore steps), `docs/design/config.md` (config is restored from generations, not from this), F-028 and `docs/proofs/chain-tamper.md` (why a changed ledger has a different head).

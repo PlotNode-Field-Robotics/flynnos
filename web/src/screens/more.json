@@ -1,0 +1,15 @@
+{
+  "id": "more",
+  "path": "/more",
+  "order": 50,
+  "label": "All screens",
+  "hint": "Every place in FlynnOS, this build, and install",
+  "component": "More",
+  "show": "refused",
+  "menu": {
+    "key": "more",
+    "icon": "more",
+    "group": "more",
+    "order": 90
+  }
+}

@@ -1,0 +1,276 @@
+# CI for the Portal web app (web/). All of it runs on GitHub (SO-4).
+#
+# - `check`: install from the lockfile with install scripts off, svelte-check
+#   (warnings fail), ESLint, build, bundle-size report (a report, not a gate:
+#   D-009 #8), and the privacy gate over dist/.
+# - `e2e`: Playwright, one job per project (Chromium and WebKit, each at
+#   1440 px and 390 px). Pull requests run chromium-1440 and chromium-390 and
+#   skip webkit; the merge queue and runs by hand run all four (`full`). The
+#   jobs run in the Playwright container image pinned by digest (browsers and
+#   their system libraries inside). One retry in CI; a test that only
+#   passed on retry is listed by `flaky` in the nightly issue. Against the built shell served by a local static server that sends the
+#   same security headers as Caddy (read from deploy/caddy/Caddyfile.template).
+#   Any securitypolicyviolation fails the run (F-065.6, crash-class). Axe and
+#   screenshots are report-only (F-040).
+# - `audit`: npm audit and OSV over the lockfile, report only.
+#
+# This workflow is called by ci.yml when web/** or deploy/caddy/** changes, so
+# `check` and `e2e` are part of the required `ci` check (RL-44: a CSP violation
+# blocks). It can also be run by hand.
+name: web
+
+on:
+  workflow_call:
+    inputs:
+      # false: the pull-request subset (chromium-1440 and chromium-390, no webkit);
+      # true: all four projects (merge queue, runs by hand)
+      full:
+        type: boolean
+        default: false
+  workflow_dispatch:
+    inputs:
+      full:
+        description: "Run all four Playwright projects (off: only chromium-1440 and chromium-390, no webkit)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+    working-directory: web
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install from the lockfile, scripts off
+        run: npm ci --ignore-scripts
+
+      - name: svelte-check (warnings fail)
+        run: npm run check
+
+      - name: ESLint (includes the anti-skip rule for e2e/)
+        run: npm run lint
+
+      - name: Build
+        run: npm run build
+
+      - name: Bundle size (report)
+        run: |
+          {
+            echo "### Bundle size"
+            echo
+            npm run --silent size
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Privacy gate over dist/
+        run: npm run --silent privacy
+
+      - name: Contrast check (every theme's text and UI colour pairs, WCAG)
+        run: npm run contrast
+
+      - name: The build id is the commit
+        run: |
+          id=$(node -p "require('./dist/build.json').build_id")
+          echo "build id: $id"
+          test "$id" = "${GITHUB_SHA::12}"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-dist
+          path: web/dist
+          if-no-files-found: error
+          retention-days: 7
+
+  # One job per Playwright project, so they run side by side. Pull requests run
+  # chromium-1440 and chromium-390; `full` (the merge queue, nightly and runs by
+  # hand) adds webkit-1440 and webkit-390.
+  #
+  # The jobs run in the Playwright image pinned by digest: the browsers and
+  # their system libraries are already in it, so there is no browser download,
+  # no browser cache and no apt step. Its tag must equal the @playwright/test
+  # version in web/package-lock.json; a step below checks that.
+  e2e:
+    name: e2e (${{ matrix.project }})
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    container:
+      # mcr.microsoft.com/playwright v1.65.2-noble (the multi-arch index)
+      image: mcr.microsoft.com/playwright:v1.65.2-noble@sha256:d25b33f3d4d72b7cdc149823ebe8ced8df5d9cd2ceb543cfc92e1bfac071d2e5
+      options: --ipc=host
+    env:
+      # the version in the image tag above; change both together
+      PLAYWRIGHT_IMAGE_VERSION: 1.65.2
+    strategy:
+      fail-fast: false
+      matrix:
+        project: ${{ fromJSON(inputs.full && '["chromium-1440","chromium-390","webkit-1440","webkit-390"]' || '["chromium-1440","chromium-390"]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install from the lockfile, scripts off
+        run: npm ci --ignore-scripts
+
+      - name: The image matches the locked Playwright
+        run: |
+          v=$(node -p "require('@playwright/test/package.json').version")
+          if [ "$v" != "$PLAYWRIGHT_IMAGE_VERSION" ]; then
+            echo "::error::web/package-lock.json has @playwright/test $v but the e2e image is $PLAYWRIGHT_IMAGE_VERSION: bump the container image (tag and digest) and PLAYWRIGHT_IMAGE_VERSION in web.yml"
+            exit 1
+          fi
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-dist
+          path: web/dist
+
+      - name: Run the shell tests (${{ matrix.project }})
+        # a CSP violation, a failed check or a skipped test fails this step; a
+        # test that fails and then passes on its one retry passes here and is
+        # listed by the flaky step below
+        env:
+          PROJECT: ${{ matrix.project }}
+        run: npx playwright test --project="$PROJECT"
+
+      - name: List tests that passed only on retry
+        if: always()
+        env:
+          PROJECT: ${{ matrix.project }}
+        run: node scripts/flaky-report.mjs e2e-results.json "flaky-$PROJECT.txt"
+
+      - name: Report
+        if: always()
+        env:
+          PROJECT: ${{ matrix.project }}
+        run: |
+          {
+            echo "### Playwright ($PROJECT)"
+            echo
+            echo "Axe findings are attached to each run in the report (report only)."
+            echo "Screenshots are in the \`web-e2e-report-$PROJECT\` artifact under screens/."
+            if [ -s "flaky-$PROJECT.txt" ]; then
+              echo
+              echo "Flaky (passed only on retry):"
+              sed 's/^/- /' "flaky-$PROJECT.txt"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: web-e2e-report-${{ matrix.project }}
+          path: |
+            web/e2e-report
+            web/test-results
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: flaky-${{ matrix.project }}
+          path: web/flaky-${{ matrix.project }}.txt
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # A test that failed and then passed on its retry is reported, never hidden:
+  # one issue labelled `nightly` ("ci: flaky e2e tests") gets a comment per run.
+  # It never blocks (continue-on-error, not a required check). It is the only
+  # job here with issues: write; it needs no checkout.
+  flaky:
+    needs: [e2e]
+    if: ${{ always() && !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      issues: write
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: flaky-*
+          merge-multiple: true
+          path: flaky
+        continue-on-error: true
+
+      - name: Comment on or open the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -uo pipefail
+          shopt -s nullglob
+          files=(flaky/*.txt)
+          [ ${#files[@]} -gt 0 ] || { echo "no flaky report"; exit 0; }
+          list=$(cat "${files[@]}" | sort -u)
+          [ -n "$list" ] || { echo "no flaky tests"; exit 0; }
+          repo="$GITHUB_REPOSITORY"
+          run_url="$GITHUB_SERVER_URL/$repo/actions/runs/$GITHUB_RUN_ID"
+          title="ci: flaky e2e tests"
+          gh label create nightly --repo "$repo" --color D93F0B --description "Findings from non-blocking nightly jobs" 2>/dev/null || true
+          bullets=$(while IFS= read -r l; do printf -- '- %s\n' "$l"; done <<< "$list")
+          body=$(printf 'These e2e tests failed and then passed on their one retry (the run still passed).\n\n%s\n\n- run: %s\n- ref: %s (%s)\n- commit: %s\n' "$bullets" "$run_url" "$GITHUB_REF_NAME" "$EVENT" "$GITHUB_SHA")
+          echo "$body" >> "$GITHUB_STEP_SUMMARY"
+          num=$(gh issue list --repo "$repo" --label nightly --state open --limit 100 --json number,title --jq "[.[] | select(.title == \"$title\")][0].number // empty")
+          if [ -n "$num" ]; then
+            gh issue comment "$num" --repo "$repo" --body "$body"
+          else
+            gh issue create --repo "$repo" --title "$title" --label nightly --body "$body"
+          fi
+
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    continue-on-error: true # report only, never blocks (RL-37)
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: npm audit (report)
+        run: |
+          {
+            echo "### npm audit"
+            echo
+            echo '```'
+            npm audit --package-lock-only 2>&1 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: OSV (report)
+        run: |
+          {
+            echo "### OSV"
+            echo
+            node scripts/osv-report.mjs
+          } >> "$GITHUB_STEP_SUMMARY"

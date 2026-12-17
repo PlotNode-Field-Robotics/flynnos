@@ -89,12 +89,36 @@ fn scan(repo: &Path, blob: Option<&str>, extra: &[&str]) -> (Output, String, Str
     (o, report, status)
 }
 
+/// The report names git objects by their 12-digit hex ids, which differ on
+/// every run; a short numeric entry can appear inside one by chance. Blank
+/// those ids out, then look for the entries in the rest of the text.
+fn without_object_ids(s: &str) -> String {
+    let mut out = String::new();
+    let mut word = String::new();
+    let flush = |word: &mut String, out: &mut String| {
+        if word.len() == 12 && word.bytes().all(|b| b.is_ascii_hexdigit()) {
+            out.push_str("<id>");
+        } else {
+            out.push_str(word);
+        }
+        word.clear();
+    };
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() {
+            word.push(c);
+        } else {
+            flush(&mut word, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut word, &mut out);
+    out
+}
+
 fn assert_no_secrets(s: &str) {
+    let text = without_object_ids(s).to_lowercase();
     for secret in SECRETS {
-        assert!(
-            !s.to_lowercase().contains(secret),
-            "{secret} leaked into: {s}"
-        );
+        assert!(!text.contains(secret), "{secret} leaked into: {s}");
     }
 }
 

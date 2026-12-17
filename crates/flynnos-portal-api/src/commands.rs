@@ -1,0 +1,79 @@
+//! What runs a signed-in person's command envelope.
+//!
+//! The route checks the session, reads and shape-checks the envelope, makes a
+//! [`Stamp`] from the checked principal and hands both here. The runner is the
+//! daemon's (`flynnosd` calls TRON's plan and apply); this crate has no
+//! ledger. The runner gets no request, no header and no body field that could
+//! name a writer: the stamp's [`Stamp::writer_name`] is the only identity, and
+//! for a Portal session it is `flynn`.
+
+use crate::envelope::CommandEnvelope;
+use flynnos_auth::portal_session::{Stamp, StepUp};
+use http::StatusCode;
+use serde_json::{Value, json};
+
+/// The answer to send.
+pub struct CommandReply {
+    pub status: StatusCode,
+    pub body: Value,
+}
+
+/// A plan made for a passkey step-up (FT-466): the action digest the
+/// passkey challenge is bound to, and the plan answer to show.
+pub struct OwnerPlanned {
+    pub action: String,
+    pub reply: CommandReply,
+}
+
+pub trait Commands: Send + Sync + 'static {
+    /// Run the envelope as `who`. Blocking (it may write to disk).
+    fn run(&self, who: &Stamp, envelope: CommandEnvelope) -> CommandReply;
+
+    /// Step-up, part 1 (FT-466): plan `envelope` (mode `plan`) as the owner
+    /// on the web for the session's passkey `passkey` (its short id). A dry run: nothing
+    /// is written until [`Commands::owner_apply`] gets a verified step-up.
+    /// Only the ops a step-up may run plan at all (TRON refuses the rest).
+    /// `Err` is the refusal to send.
+    fn owner_plan(
+        &self,
+        _who: &Stamp,
+        _passkey: &str,
+        _envelope: CommandEnvelope,
+    ) -> Result<OwnerPlanned, CommandReply> {
+        Err(not_implemented())
+    }
+
+    /// The action digest of plan `plan_id`, when this session made it for
+    /// `passkey` and it is still held.
+    fn owner_action(&self, _who: &Stamp, _passkey: &str, _plan_id: &str) -> Option<String> {
+        None
+    }
+
+    /// Step-up, part 2: apply plan `plan_id` as the owner on the web, with
+    /// the step-up `proof` that approved exactly its action.
+    fn owner_apply(
+        &self,
+        _who: &Stamp,
+        _proof: StepUp,
+        _plan_id: &str,
+        _key: &str,
+    ) -> CommandReply {
+        not_implemented()
+    }
+}
+
+fn not_implemented() -> CommandReply {
+    CommandReply {
+        status: StatusCode::NOT_IMPLEMENTED,
+        body: json!({"error": "not_implemented"}),
+    }
+}
+
+/// No runner: the gate and the shape check still run, then 501.
+pub struct NoCommands;
+
+impl Commands for NoCommands {
+    fn run(&self, _who: &Stamp, _envelope: CommandEnvelope) -> CommandReply {
+        not_implemented()
+    }
+}

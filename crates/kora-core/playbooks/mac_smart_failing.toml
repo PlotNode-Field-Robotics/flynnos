@@ -1,0 +1,14 @@
+# Playbook: mac_smart_failing (macOS). FT-821 M8. The Mac system collector
+# (M5) reads `diskutil info /` (no root) and reports a smart event with
+# os = "macos", check = "diskutil" and smart = "Failing" when the internal
+# disk's SMART status is no longer Verified. Record, alert and ticket only.
+[playbook.mac_smart_failing]
+match     = { source = "smart", fields = { os = "macos", check = "diskutil", smart = "Failing" } }
+severity  = "urgent"
+explain   = "The Mac's disk reports SMART failing: {message}"
+remedy    = ["record:mac_smart_failing"]
+expect    = "Flynn checks the backups at once and plans a repair"
+cooldown  = "1d"
+max_tries = 1
+escalate  = ["alert:portal", "ticket:fingerprint"]
+mode      = "warn"

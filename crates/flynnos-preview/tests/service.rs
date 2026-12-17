@@ -515,7 +515,7 @@ fn fake_service(sock: &Path) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
             let n = c.read(&mut b).unwrap_or(0);
             let a = if String::from_utf8_lossy(&b[..n]).contains("hello") {
                 let k = h.fetch_add(1, SeqCst);
-                format!(r#"{{"v":1,"pdfium_id":"pdfium-{k}","deriver_version":2}}"#)
+                format!(r#"{{"v":1,"pdfium_id":"pdfium-{k}","deriver_version":3}}"#)
             } else {
                 format!(
                     r#"{{"v":1,"jail":{{"rlimits":true,"landlock":"none","seccomp":"allowlist"}},"result":{{"kind":"page","page":1,"pages":1,"width":40,"height":20,"png":"{b64}"}}}}"#

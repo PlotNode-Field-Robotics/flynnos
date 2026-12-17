@@ -1,0 +1,22 @@
+{
+  "format": 1,
+  "name": "synthetic assertion (eddsa)",
+  "device": "synthetic (software authenticator, not a real device)",
+  "rp_id": "portal.example.test",
+  "origin": "https://portal.example.test",
+  "kind": "assertion",
+  "challenge": "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI",
+  "binding": "",
+  "now_ms": 1000,
+  "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiSWlJaUlpSWlJaUlpSWlJaUlpSWlJaUlpSWlJaUlpSWlJaUlpSWlJaUlpSSIsIm9yaWdpbiI6Imh0dHBzOi8vcG9ydGFsLmV4YW1wbGUudGVzdCIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+  "attestation_object": null,
+  "credential_id": "c3ludGhldGljLWVkZHNhLWNyZWRlbnRpYWw",
+  "authenticator_data": "qtUW--2nbjd5M6BZmOfMkkRVq_Gq-vezrhKwkiE011gFAAAAAQ",
+  "signature": "Hp7vPA_f0u5httbzjV8RE1T7ulmqFghSlOzb52tv_hEzcHscO9gmM5UxP7ylFpwO3vxsBeT-YDshy_ygVGBoAA",
+  "public_key": {
+    "alg": "eddsa",
+    "key": "bnoc3Smwt4_ROvTFWY_v9O8qlxZuPKby5Pv8zYBQW_E"
+  },
+  "stored_counter": 0,
+  "expect": "ok"
+}

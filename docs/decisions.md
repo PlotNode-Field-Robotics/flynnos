@@ -223,7 +223,7 @@ Flynn's words: everything-app `docs/source/2026-12-05-ui-3.md` (16:34, 17:08). R
 2. **Always loaded:** `brief`, `find`, `get`, `plan`, `apply`, marked `anthropic/alwaysLoad`. Claude's own tool search loads the rest. No home-made deferral marker and no tools/list paging tricks.
 3. **The budget is measured in tokens, checked in CI:**
    - Always-loaded tools: 5,000 tokens or less (CI fails above 10,000).
-   - Each tool: 600 tokens or less, with its search words in the first sentence.
+   - Each tool: 650 tokens or less (raised from 600, FT-384, 2026-12-09), with its search words in the first sentence.
    - Server instructions: under 4,096 characters.
    - The whole catalogue: a warning at 15,000 tokens, a failure at 25,000.
    - The counts come from a committed snapshot made with Anthropic's `count_tokens`, so CI runs offline and free. This replaces the arbitrary 16,000-byte test.
@@ -361,7 +361,7 @@ Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-0
 3. **Later:** an encrypted copy goes to Flynn's Cloudflare account (the one that serves the external MCP).
 4. **Later:** the Knowledge Store goes onto two USB sticks, one that stays plugged into ARCADE and one that is swapped in for each backup and kept disconnected in a drawer.
 5. **Never in a backup:** the `auth/` folder (remote grants and PIN hash, #162) and the secrets store (`<data>/secrets/`).
-6. Design and restore steps: `docs/design/backups.md`, `docs/runbooks/restore-sea.md`.
+6. Design and restore steps: `docs/design/backups.md`, `docs/runbooks/restore-sea/SKILL.md`.
 
 ## F-040 (2026-12-06): the UI checks gate
 Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-06 17:49, 17:51).
@@ -601,6 +601,7 @@ Round 2 is held until the reviewers' replies on Skills over MCP are in.
 1. **Svelte 5, plain Vite single-page app (no SvelteKit)**, in runes mode, with `svelte-check`, eslint-plugin-svelte and a pinned style guide/skill for agents. Measured on the same screen (docs/research/portal/9-frontend-measured.md): about 18 KB first load vs 67 KB for React; clean under strict CSP; fewest lines of code.
 2. **Gate:** the first Portal stage's iPhone trial (bottom sheet, drag and drop, accessibility pieces, strict CSP). If it fails, switch to React 19 + Vite before other work.
 3. **Why light matters (Flynn):** the Portal must also run well on low-powered devices: Raspberry Pis, and his Chromebook Slate (8 GB RAM total; modded to run Fedora Workstation / GNOME, dual-booted with ChromeOS via MrChromebox's scripts). "A light fast website that looks amazing."
+4. **R4 reason (proposed wording, an agent suggestion until Flynn confirms; FT-250):** "Rust stays the authority for data, rules, search and file parsing. The browser uses Svelte because it is the lightest way to a polished interface that runs well on low-powered devices (F-066)." The same text is in `web/README.md` under "Why Svelte (R4, F-066)".
 
 ## F-067 (2026-12-08 21:56): Portal build doc, final points
 1. **HA's Install button** reaches ARCADE as one narrow MQTT command: one topic, one fixed payload. The updater re-verifies the signed build anyway. This is the only inbound MQTT command and refines F-065.7's "MQTT out".

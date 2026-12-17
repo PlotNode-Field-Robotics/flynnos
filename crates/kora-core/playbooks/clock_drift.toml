@@ -1,0 +1,12 @@
+# Starter playbook: clock_drift (Network). Design v2 section 4.
+[playbook.clock_drift]
+match     = { source = "network", template = "clock offset * exceeds *" }
+confirm   = ["clock_offset_above:1s"]
+severity  = "normal"
+explain   = "The clock has drifted: {message}"
+remedy    = ["time_sync", "verify:clock_synced"]
+expect    = "the clock is within a second"
+cooldown  = "1h"
+max_tries = 3
+escalate  = ["ticket:fingerprint"]
+mode      = "warn"

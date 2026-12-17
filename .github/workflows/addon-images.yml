@@ -2,27 +2,33 @@
 # them to GitHub's container registry, so the Home Assistant Yellow pulls a
 # prebuilt image instead of compiling on its CM4.
 #
-# - Pull request: builds every app for aarch64 (native arm64 runner) and amd64,
-#   no push, no packages permission. The amd64 image is kept as a workflow
-#   artifact (a `docker save` tarball, 7 days) so other workflows can reuse it.
+# - Pull request: runs only when addons/** or this workflow changes (crate and
+#   Cargo.* changes build on the push to main); builds only the apps whose inputs changed (the `changes` job:
+#   the app's addons/<app> folder, its crate and any path dependencies of that
+#   crate; a change to the root Cargo.toml, Cargo.lock, rust-toolchain.toml,
+#   .dockerignore or this workflow builds every app), for aarch64 (native arm64
+#   runner) and amd64, no push, no packages permission. The amd64 image is kept
+#   as a workflow artifact (a `docker save` tarball, 7 days) so other workflows
+#   can reuse it. Manual runs off main, and every push to main, build all apps.
 # - Push to main: builds and pushes ghcr.io/plotnode-field-robotics/<arch>-addon-<app>
 #   tagged with `version` from addons/<app>/config.yaml and with sha-<commit>.
 #   An existing version tag is never overwritten (bump `version` to release).
+#   The build layer cache (GitHub's cache, per app and arch) is written here
+#   and read by both jobs, so an image whose build context (the repository
+#   minus .dockerignore) and Dockerfile did not change is not compiled again.
 #
-# Add an app: add its folder name to `app` in BOTH matrices below (one line each);
-# see addons/README.md. The Dockerfile is addons/<app>/Dockerfile, built with the
+# Add an app: add its folder name to the `apps` list in the `changes` job and to
+# `app` in the publish matrix below (one line each); see addons/README.md. The Dockerfile is addons/<app>/Dockerfile, built with the
 # repository root as context.
 name: addon-images
 
 on:
+  # Pull requests: only a change under addons/ (or this file) builds images;
+  # a change to a crate, Cargo.*, the toolchain or .dockerignore is built on
+  # the push to main below, so nothing is dropped.
   pull_request:
     paths:
       - "addons/**"
-      - "crates/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "rust-toolchain.toml"
-      - ".dockerignore"
       - ".github/workflows/addon-images.yml"
   push:
     branches: [main]
@@ -50,17 +56,77 @@ env:
   NAMESPACE: ghcr.io/plotnode-field-robotics
 
 jobs:
+  # Which apps does a pull request touch (FT-479)? Everything else (manual runs
+  # off main) builds every app. Plain git diff against the PR base, no action.
+  changes:
+    if: github.event_name == 'pull_request' || github.ref != 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      apps: ${{ steps.diff.outputs.apps }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Which apps changed
+        id: diff
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
+        run: |
+          # shellcheck disable=SC2086
+          set -euo pipefail
+          # app and path names have no spaces: word splitting is intended below
+          # ADD AN APP: its folder name here.
+          apps="eg4-reader eero-reader ecoflow-reader flynnos-dashboards tentacle"
+          # every directory the app's image is built from: its add-on folder,
+          # its crate, and (transitively) the crates it names with `path =`
+          inputs() {
+            local app=$1 seen=" " todo d p
+            echo "addons/$app"
+            [ -f "crates/$app/Cargo.toml" ] && todo="crates/$app" || todo=""
+            while [ -n "$todo" ]; do
+              d=${todo%% *}
+              if [ "$d" = "$todo" ]; then todo=""; else todo=${todo#* }; fi
+              case "$seen" in *" $d "*) continue ;; esac
+              seen="$seen$d "
+              echo "$d"
+              while IFS= read -r p; do
+                p=$(realpath -m --relative-to=. "$d/$p")
+                if [ -f "$p/Cargo.toml" ]; then todo="$todo $p"; fi
+              done < <(grep -oE '^[^#]*path *= *"[^"]+"' "$d/Cargo.toml" | sed -E 's/.*"([^"]+)"$/\1/' || true)
+              todo=${todo# }
+            done
+          }
+          pick="$apps"
+          if [ -n "$BASE" ]; then
+            # if the base can't be read, fall back to building every app;
+            # a change to a shared input (the grep) also builds every app
+            if git fetch --no-tags --depth=1 origin "$BASE" && changed=$(git diff --no-renames --name-only "$BASE" HEAD) && \
+              ! grep -qE '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|\.dockerignore|\.github/workflows/addon-images\.yml)$' <<< "$changed"; then
+              pick=""
+              for app in $apps; do
+                for d in $(inputs "$app"); do
+                  if grep -q "^$d/" <<< "$changed"; then pick="$pick $app"; break; fi
+                done
+              done
+            fi
+          fi
+          json=$(jq -nc --arg p "$pick" '$p | split(" ") | map(select(length > 0))')
+          echo "apps to build: $json"
+          echo "apps=$json" >> "$GITHUB_OUTPUT"
+
   # Pull requests (and manual runs off main): build only, nothing is pushed.
   build:
-    if: github.event_name == 'pull_request' || github.ref != 'refs/heads/main'
+    needs: changes
+    if: ${{ (github.event_name == 'pull_request' || github.ref != 'refs/heads/main') && needs.changes.outputs.apps != '[]' }}
     name: build ${{ matrix.app }} (${{ matrix.arch }})
     runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        # ADD AN APP: one entry here and one in the publish job.
-        app: [eg4-reader, eero-reader, ecoflow-reader, flynnos-dashboards]
+        # The apps the `changes` job picked (all of them off a pull request).
+        app: ${{ fromJSON(needs.changes.outputs.apps) }}
         arch: [aarch64, amd64]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -87,6 +153,9 @@ jobs:
           tags: ${{ env.NAMESPACE }}/${{ matrix.arch }}-addon-${{ matrix.app }}:${{ steps.app.outputs.version }}
           outputs: type=docker,dest=${{ runner.temp }}/image.tar
           provenance: false
+          # reads the layer cache the push to main saves (see publish); a pull
+          # request never writes it
+          cache-from: type=gha,scope=${{ matrix.app }}-${{ matrix.arch }}
       - name: Keep the amd64 image for other workflows
         if: matrix.arch == 'amd64'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -110,8 +179,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # ADD AN APP: one entry here and one in the build job.
-        app: [eg4-reader, eero-reader, ecoflow-reader, flynnos-dashboards]
+        # ADD AN APP: one entry here and one in the `changes` job.
+        app: [eg4-reader, eero-reader, ecoflow-reader, flynnos-dashboards, tentacle]
         arch: [aarch64, amd64]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -176,6 +245,13 @@ jobs:
           push: true
           provenance: false # a plain image manifest; the attestation below is the provenance
           tags: ${{ steps.tags.outputs.tags }}
+          # Layer cache per app and arch: an image whose build context and
+          # Dockerfile did not change since the last push to main is not
+          # compiled again. mode=min keeps only the final image's layers
+          # (small; the Rust build stage is not stored), which is enough to
+          # skip an unchanged build.
+          cache-from: type=gha,scope=${{ matrix.app }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=min,scope=${{ matrix.app }}-${{ matrix.arch }}
           # The link to the public repo (also set as a LABEL in the Dockerfiles).
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}

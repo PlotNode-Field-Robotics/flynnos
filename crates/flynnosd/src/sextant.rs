@@ -98,7 +98,71 @@ pub fn load_key(creds: &dyn Credentials, name: &str) -> KeyLoad {
     }
 }
 
+/// The secret that holds the public halves of the card keys `keygen
+/// --rotate` retired, one `<kid> <public key base64>` per line. It lives in
+/// the secrets store (0700 directory, 0600 file, the service user's), not in
+/// the data dir, so only that user or root can add a key `verify` trusts.
+pub fn retired_name(card_key: &str) -> Result<String, String> {
+    let n = format!("{card_key}-retired");
+    if flynnos_devices::secrets::valid_name(&n) {
+        Ok(n)
+    } else {
+        Err(format!(
+            "the card key name {card_key} is too long to keep its retired keys beside it"
+        ))
+    }
+}
+
+/// The retired card keys `(kid, public key base64)`, oldest first, read
+/// from the secrets store. The store directory and the file must be plain (no
+/// link), private (0700, 0600) and owned by this user (or read by root,
+/// for `sudo flynnosd verify`); a missing file is an
+/// empty list.
+pub fn retired_keys(data: &Path, card_key: &str) -> Result<Vec<(String, String)>, String> {
+    use std::os::unix::fs::MetadataExt;
+    let name = retired_name(card_key)?;
+    let values = secret_paths(data).values;
+    let me = flynnos_mcp::hub::euid();
+    let private = |p: &Path, dir: bool| -> Result<bool, String> {
+        let m = match fs::symlink_metadata(p) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(format!("cannot read {}: {e}", p.display())),
+        };
+        let kind_ok = if dir { m.is_dir() } else { m.is_file() };
+        // owned by this user; root (`sudo flynnosd verify`) may read the
+        // service user's store, since root could rewrite it anyway
+        let owner_ok = m.uid() == me || me == 0;
+        if !kind_ok || m.mode() & 0o077 != 0 || !owner_ok {
+            return Err(format!(
+                "{} must be a private {} owned by this user (no link); run as the service user or root",
+                p.display(),
+                if dir { "directory" } else { "file" }
+            ));
+        }
+        Ok(true)
+    };
+    if !private(&values, true)? {
+        return Ok(Vec::new());
+    }
+    let file = values.join(format!("{name}.secret.json"));
+    if !private(&file, false)? {
+        return Ok(Vec::new());
+    }
+    let store = SecretStore::open(&values).map_err(|e| e.to_string())?;
+    let text = store
+        .get(&name)
+        .ok_or_else(|| format!("the secret {name} cannot be read"))?;
+    Ok(text
+        .expose()
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .map(|(k, p)| (k.to_string(), p.to_string()))
+        .collect())
+}
+
 /// Replaced keys' public halves, oldest first: `(kid, public key base64)`.
+/// Shown in `brief`; never trusted by `verify` (see [`retired_keys`]).
 pub fn prev_keys(sextant_dir: &Path) -> Vec<(String, String)> {
     let Ok(text) = fs::read_to_string(sextant_dir.join(PREV_FILE)) else {
         return Vec::new();
@@ -121,7 +185,7 @@ pub fn prev_keys(sextant_dir: &Path) -> Vec<(String, String)> {
 
 /// Write `bytes` to `path` through a temporary file in the same directory,
 /// then rename, so a reader never sees half a file.
-fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let name = path
         .file_name()
@@ -153,6 +217,7 @@ pub fn brief_file(
         gate: c.gate,
         principals: c.principals.clone(),
         drift_quiet: u64::from(c.drift_quiet),
+        peers_window_min: c.peers_window_min,
         card_key: c.card_key.clone(),
         stale_after_min: c.stale_after_min,
         stale_after_events: u64::from(c.stale_after_events),
@@ -163,6 +228,7 @@ pub fn brief_file(
         key_identity: c.key_identity,
         keys: c.keys.clone(),
         periscope_state: c.periscope_state.clone(),
+        portal_origin: c.portal_origin.clone(),
     }
 }
 
@@ -178,6 +244,9 @@ pub fn card_due(last: Option<(i64, u64)>, now_ms: i64, head: u64) -> bool {
 /// The service's orientation parts: the store and the card.
 pub struct Service {
     pub sextant: Arc<Sextant>,
+    /// Which procedure digests were loaded and by which session (FT-177),
+    /// beside the sextant store.
+    pub loads: Arc<flynnos_mcp::loads::Loads>,
     dir: PathBuf,
     key: Option<Arc<CardKey>>,
     goal: String,
@@ -287,8 +356,23 @@ impl Service {
                 &[("error", &e.to_string())],
             );
         }
+        let loads_file = d.join(flynnos_mcp::loads::FILE);
+        let loads = match flynnos_mcp::loads::Loads::open(&loads_file, clock.now_ms()) {
+            Ok(l) => l,
+            Err(e) => {
+                logging::warn(
+                    "procedure loads not opened: kept in memory",
+                    &[
+                        ("file", &loads_file.display().to_string()),
+                        ("error", &e.to_string()),
+                    ],
+                );
+                flynnos_mcp::loads::Loads::memory()
+            }
+        };
         Ok(Service {
             sextant: Arc::new(sextant),
+            loads: Arc::new(loads),
             dir: d,
             key,
             brief,
@@ -310,6 +394,11 @@ impl Service {
     /// card key. Rules stay empty until the rule source exists.
     pub fn brief_cfg(&self) -> flynnos_mcp::brief::BriefCfg {
         self.brief.clone()
+    }
+
+    /// The loaded card key, if any (the custody checkpoints sign with it).
+    pub fn key(&self) -> Option<Arc<CardKey>> {
+        self.key.clone()
     }
 
     /// The loaded key's id, if any.
@@ -480,6 +569,23 @@ pub fn keygen(ctx: &Ctx, rotate: bool, io: &mut Io<'_>, now: i64) -> Result<u8, 
         ));
     }
 
+    // The old key's public half goes into the secrets store first (the list
+    // `verify` trusts), so a rotation that fails part way never loses it.
+    if let Some(o) = &old {
+        let rname = retired_name(&name)?;
+        let mut retired = retired_keys(data, &name)?;
+        if !retired.iter().any(|(k, _)| k == o.kid()) {
+            retired.push((o.kid().to_string(), o.public_key_b64()));
+            let body: String = retired.iter().map(|(k, p)| format!("{k} {p}\n")).collect();
+            if store.has(&rname) {
+                store.edit(&rname, &body)
+            } else {
+                store.add(&rname, KEY_KIND, &body)
+            }
+            .map_err(|e| format!("cannot keep the old public key: {e}"))?;
+        }
+    }
+
     let mut bytes = [0u8; 32];
     OsRng.fill(&mut bytes);
     let seed = Seed::from_bytes(bytes);
@@ -518,6 +624,22 @@ pub fn keygen(ctx: &Ctx, rotate: bool, io: &mut Io<'_>, now: i64) -> Result<u8, 
     w(io, format!("public key: {}", key.public_key_b64()));
     for (k, p) in &prev {
         w(io, format!("prev: {k} {p}"));
+    }
+    // card-keys.json is only shown (brief); `verify` trusts the list in the
+    // secrets store. Older entries made before that list existed are not
+    // carried over: say so rather than trust a data-dir file.
+    let trusted = retired_keys(data, &name).unwrap_or_default();
+    let untrusted = prev
+        .iter()
+        .filter(|(k, _)| !trusted.iter().any(|(t, _)| t == k))
+        .count();
+    if untrusted > 0 {
+        w(
+            io,
+            format!(
+                "note: {untrusted} older key(s) in {PREV_FILE} are not in the secrets store; `flynnosd verify` does not trust checkpoints signed by them"
+            ),
+        );
     }
     w(
         io,
@@ -626,9 +748,22 @@ mod tests {
             prev_keys(&dir(&c.dirs.data)),
             vec![(key1.kid().to_string(), key1.public_key_b64())]
         );
+        // the trusted list in the secrets store has it too, privately
+        assert_eq!(
+            retired_keys(&c.dirs.data, "sextant-card-key").unwrap(),
+            vec![(key1.kid().to_string(), key1.public_key_b64())]
+        );
         // a second rotation keeps both
         run_keygen(&c, true, 3_000).0.unwrap();
         assert_eq!(prev_keys(&dir(&c.dirs.data)).len(), 2);
+        assert_eq!(
+            retired_keys(&c.dirs.data, "sextant-card-key")
+                .unwrap()
+                .iter()
+                .map(|(k, _)| k.clone())
+                .collect::<Vec<_>>(),
+            vec![key1.kid().to_string(), key2.kid().to_string()]
+        );
         // --rotate with no key yet just makes one
         let c2 = ctx("sx-rotate-fresh");
         assert_eq!(run_keygen(&c2, true, 1).0, Ok(0));
@@ -707,6 +842,7 @@ mod tests {
         c.config.sextant.goal = "keep the lights on".into();
         c.config.sextant.budget_default = 4321;
         c.config.sextant.drift_quiet = 9;
+        c.config.sextant.peers_window_min = 12;
         c.config.sextant.principals = vec!["desk-a".into()];
         c.config.sextant.gate = flynnos_sextant::gate::GateMode::Off;
         c.config.sextant.stale_after_min = 33;
@@ -716,12 +852,15 @@ mod tests {
         c.config.records.rule_scopes = vec![("desk-a".into(), vec!["all".into(), "PJ-2".into()])];
         let state = std::path::PathBuf::from("/var/lib/flynnos-periscope/state.json");
         c.config.sextant.periscope_state = Some(state.clone());
+        c.config.sextant.portal_origin = Some("https://portal.example".into());
         let svc = service(&c, None);
         let b = svc.brief_cfg();
         assert_eq!(b.periscope_state.as_ref(), Some(&state));
+        assert_eq!(b.portal_origin.as_deref(), Some("https://portal.example"));
         assert_eq!(b.goal, "keep the lights on");
         assert_eq!(b.budget_default, 4321);
         assert_eq!(b.drift_quiet, 9);
+        assert_eq!(b.peers_window_min, 12);
         assert_eq!(b.principals, vec!["desk-a".to_string()]);
         assert_eq!(b.gate, flynnos_sextant::gate::GateMode::Off);
         assert!(b.card_key.is_none());
@@ -749,6 +888,7 @@ mod tests {
         assert_eq!(f.handoff_expire_h, 12);
         assert_eq!(f.rule_scopes, c.config.records.rule_scopes);
         assert_eq!(f.periscope_state, Some(state));
+        assert_eq!(f.portal_origin.as_deref(), Some("https://portal.example"));
     }
 
     #[test]

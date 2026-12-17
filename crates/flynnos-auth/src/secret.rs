@@ -11,6 +11,10 @@ pub const ACCESS: &str = "fos_at_";
 pub const REFRESH: &str = "fos_rt_";
 pub const CODE: &str = "fos_ac_";
 pub const COOKIE: &str = "fos_ck_";
+/// The browser extension's scoped token (F-064.5).
+pub const EXT_TOKEN: &str = "fos_xt_";
+/// The extension's one-time authorize code.
+pub const EXT_CODE: &str = "fos_xc_";
 
 const B64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 

@@ -1,16 +1,38 @@
 ---
 id: retire
 kind: plan-op
-summary: plan/apply op `retire` (records plugin)
-spec_hash: 43328e4f9ffc3dbe
+summary: Retire a rule, instruction or procedure version (owner only)
+spec_hash: 0f068a537658b477
 ---
 
 # retire
 
-Retire a rule or an instruction: it stops being served and the decision that retired it is recorded. Only the owner can.
+Retires a record: it stops being served and the decision that retired it is kept. Only the owner can. It stands for an `update` setting `state` to `retired` and `retired_by`.
 
-`{"op":"retire","id":"RL-4","by":"F-069.3"}`
+## What it needs
 
-An agent that tries gets `not_permitted`, and so does a plain `update` that sets `state` to `retired` (CLU `RC-001`). A retired record needs `retired_by` (CLU `RC-005`); an agent cannot void, close or retype it either (CLU `RC-008`).
+- `id`: a rule, instruction or procedure, like `RL-4`.
+- `by`: the decision that retires it, like `F-069` or `F-069.3`. A procedure may instead name the newer version that replaces it, like `PRC-5`. At most 40 characters.
+- `expected_version`: optional.
 
-Why: a rule leaves the brief only by a decision Flynn made, never because an agent tidied up (F-061.1).
+## What comes back
+
+An `update` of the record. A retired procedure version can still be loaded by its digest (`get @skill/<name>@sha256:<hex>`) by whoever pinned it, and never comes back: a new version does.
+
+## When it fails
+
+- `not_permitted`: the caller is not the owner. Propose a retirement in a comment.
+- `invalid_argument`: `by` is not a decision or procedure id, or an unknown property.
+- `not_found`: `id` is not a live rule, instruction or procedure; or, for a procedure, `by` does not exist, is not a decision, or is not a newer version of the same procedure.
+- `illegal_state`: it is retired already, or a procedure is not `live` (void a proposal instead).
+
+## Example
+
+```json
+{"op":"retire","id":"RL-4","by":"F-069.3"}
+```
+
+## See also
+
+- [confirm](../plan-op/confirm.md): the opposite step
+- [propose](../plan-op/propose.md): a new procedure version

@@ -1,0 +1,16 @@
+{
+  "id": "github",
+  "path": "/github",
+  "order": 140,
+  "label": "GitHub",
+  "hint": "Pull requests, runs and red branches",
+  "component": "Github",
+  "under": "more",
+  "show": "allowed",
+  "menu": {
+    "key": "github",
+    "icon": "github",
+    "group": "more",
+    "order": 50
+  }
+}

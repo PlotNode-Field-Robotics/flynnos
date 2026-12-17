@@ -1,0 +1,22 @@
+{
+  "format": 1,
+  "name": "synthetic assertion (es256)",
+  "device": "synthetic (software authenticator, not a real device)",
+  "rp_id": "portal.example.test",
+  "origin": "https://portal.example.test",
+  "kind": "assertion",
+  "challenge": "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI",
+  "binding": "",
+  "now_ms": 1000,
+  "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiSWlJaUlpSWlJaUlpSWlJaUlpSWlJaUlpSWlJaUlpSWlJaUlpSWlJaUlpSSIsIm9yaWdpbiI6Imh0dHBzOi8vcG9ydGFsLmV4YW1wbGUudGVzdCIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+  "attestation_object": null,
+  "credential_id": "c3ludGhldGljLWVzMjU2LWNyZWRlbnRpYWw",
+  "authenticator_data": "qtUW--2nbjd5M6BZmOfMkkRVq_Gq-vezrhKwkiE011gFAAAAAQ",
+  "signature": "MEUCIGchJAyqVOA-pF6tedH3EFNWrN_ANhNYT8tEFg5X0WRTAiEAzoebYoAA89XdrCBrLKjcwfccRlmMQ-Eg1EuiOJwuI4Y",
+  "public_key": {
+    "alg": "es256",
+    "key": "BAOMh2A8uGMpkfnQEhzGzJymF1ThX43wkG6s06LwnfMaQkRqcxQzw8gWfN-csNMSuu_VBH9cgXPXT5LHm_48rRo"
+  },
+  "stored_counter": 0,
+  "expect": "ok"
+}

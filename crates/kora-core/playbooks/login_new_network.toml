@@ -1,0 +1,12 @@
+# Starter playbook: login_new_network (Security). Design v2 section 4.
+[playbook.login_new_network]
+match     = { source = "journal", template = "Accepted * for * from *", fields = { network_new = "true" } }
+confirm   = ["login_network_new:yes"]
+severity  = "high"
+explain   = "A login came from a network never seen before: {message}"
+remedy    = ["record:login_new_network"]
+expect    = "Flynn confirms it was him"
+cooldown  = "1h"
+max_tries = 1
+escalate  = ["alert:phone", "ticket:fingerprint"]
+mode      = "warn"

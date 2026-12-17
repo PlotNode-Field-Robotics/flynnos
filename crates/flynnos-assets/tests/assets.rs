@@ -375,7 +375,7 @@ fn manual_location_holds_against_a_weak_radio_reading() {
     let a = t.kia();
     let (garage, shed) = (t.place("Garage"), t.place("Shed"));
     t.run(
-        &agent(),
+        &t.owner(),
         json!([{"op":"locate","asset":a,"place":garage,"at":"2026-12-06T10:00:00Z"}]),
     );
     let l = &t.computed(&a)["location"];
@@ -413,7 +413,7 @@ fn three_weak_readings_in_thirty_minutes_move_it_and_three_spread_out_do_not() {
     let a = t.kia();
     let (garage, shed) = (t.place("Garage"), t.place("Shed"));
     t.run(
-        &agent(),
+        &t.owner(),
         json!([{"op":"locate","asset":a,"place":garage,"at":"2026-12-06T08:00:00Z"}]),
     );
     // spread over 50 minutes: no move
@@ -428,7 +428,7 @@ fn three_weak_readings_in_thirty_minutes_move_it_and_three_spread_out_do_not() {
     assert_eq!(t.computed(&a)["location"]["place"], json!(garage));
     // a reading that agrees ends the run
     t.run(
-        &agent(),
+        &t.owner(),
         json!([
             {"op":"locate","asset":a,"place":garage,"at":"2026-12-06T09:30:00Z"},
             radio(&a, &shed, "2026-12-06T09:40:00Z", 0.3),
@@ -446,7 +446,7 @@ fn three_weak_readings_in_thirty_minutes_move_it_and_three_spread_out_do_not() {
     assert_eq!(t.computed(&a)["location"]["place"], json!(shed));
     // a manual locate always wins again
     t.run(
-        &agent(),
+        &t.owner(),
         json!([{"op":"locate","asset":a,"place":garage,"at":"2026-12-06T10:30:00Z"}]),
     );
     assert_eq!(t.computed(&a)["location"]["confirmed"], json!(true));
@@ -491,8 +491,9 @@ fn imports_arrive_unconfirmed_and_reimports_do_not_duplicate() {
 #[test]
 fn a_non_owner_confirms_only_at_confidence_090_or_more() {
     let t = boot();
+    // a connector's import: the agent did not suggest it (AS-011)
     let c = t.run(
-        &agent(),
+        &connector(),
         json!([{"op":"import_asset","source":"eero","external_id":"cl-1","fields":{"name":"Test phone","type":"phone"}}]),
     );
     let a = t.created(&c);
@@ -623,6 +624,44 @@ fn tickets_link_to_assets_and_the_asset_log_lists_them() {
 }
 
 // ------------------------------------------------------- review fixes
+
+#[test]
+fn only_the_owner_switches_show_in_ha_on() {
+    let t = boot();
+    let a = t.create(&t.owner(), "asset", json!({"name":"Test generator"}));
+    // an agent cannot switch it on, on an update or at create
+    let r = t.refused(
+        &agent(),
+        json!([{"op":"update","id":a,"expected_version":t.v(&a),"set":{"show_in_ha":true}}]),
+    );
+    assert_eq!(codes(&r), vec!["not_permitted"]);
+    assert!(mentions(&r, "AS-010"), "{:?}", r.problems);
+    let r = t.refused(
+        &agent(),
+        json!([{"op":"create","kind":"asset","fields":{"name":"x","show_in_ha":true}}]),
+    );
+    assert!(mentions(&r, "AS-010"), "{:?}", r.problems);
+    assert_ne!(t.item(&a).fields.get("show_in_ha"), Some(&json!(true)));
+    // ... nor can a connector
+    let r = t
+        .try_run(
+            &connector(),
+            json!([{"op":"update","id":a,"expected_version":t.v(&a),"set":{"show_in_ha":true}}]),
+        )
+        .expect_err("a connector is refused");
+    assert!(mentions(&r, "AS-010"), "{:?}", r.problems);
+    // the owner can, and an agent may still switch it off
+    t.run(
+        &t.owner(),
+        json!([{"op":"update","id":a,"expected_version":t.v(&a),"set":{"show_in_ha":true}}]),
+    );
+    assert_eq!(t.item(&a).fields["show_in_ha"], json!(true));
+    t.run(
+        &agent(),
+        json!([{"op":"update","id":a,"expected_version":t.v(&a),"set":{"show_in_ha":false},"reason":"no longer wanted in HA"}]),
+    );
+    assert_eq!(t.item(&a).fields["show_in_ha"], json!(false));
+}
 
 #[test]
 fn ignoring_by_any_op_needs_a_reason_from_a_non_owner() {
@@ -884,4 +923,91 @@ fn bare_dates_are_read_in_the_home_zone() {
         ]),
     );
     assert_eq!(t.computed(&a)["meters"]["odometer"]["value"], json!(200));
+}
+
+/// FT-958: an agent does not vouch for an asset it suggested (AS-011):
+/// it cannot assess or confirm one it created; another agent or the owner
+/// can. An agent's locate is its own guess (source agent), shown
+/// unconfirmed; a person's is manual and confirmed. An agent cannot write a
+/// manual location reading by hand either.
+#[test]
+fn an_agent_does_not_vouch_for_its_own_asset_or_location() {
+    let t = boot();
+    let a = t.create(
+        &agent(),
+        "asset",
+        json!({"name":"Test drill","type":"tool"}),
+    );
+    let r = t.refused(
+        &agent(),
+        json!([
+            {"op":"assess","id":a,"confidence":0.95,"reason":"I made it up"},
+            {"op":"confirm","id":a}
+        ]),
+    );
+    assert!(mentions(&r, "AS-011"), "{:?}", r.problems);
+    let r = t.refused(
+        &agent(),
+        json!([{"op":"assess","id":a,"confidence":0.5,"reason":"a guess"}]),
+    );
+    assert!(mentions(&r, "AS-011"), "{:?}", r.problems);
+    // another agent may assess and confirm it
+    let other = Principal::mcp("helper", "s2");
+    t.run(
+        &other,
+        json!([
+            {"op":"assess","id":a,"confidence":0.95,"reason":"box label matches"},
+            {"op":"confirm","id":a}
+        ]),
+    );
+    assert_eq!(t.item(&a).fields["confirm"], json!("confirmed"));
+    // the creator may confirm on a review the owner wrote
+    let b = t.create(&agent(), "asset", json!({"name":"Test saw","type":"tool"}));
+    t.run(
+        &t.owner(),
+        json!([{"op":"update","id":b,"expected_version":t.v(&b),"set":{"review":{"confidence":0.95,"reason":"seen it"}}}]),
+    );
+    t.run(&agent(), json!([{"op":"confirm","id":b}]));
+    // an agent's locate: source agent, confidence 0.8, not confirmed
+    let pl = t.create(
+        &t.owner(),
+        "place",
+        json!({"name":"Test shed","type":"building"}),
+    );
+    t.run(&agent(), json!([{"op":"locate","asset":a,"place":pl}]));
+    let loc = t.computed(&a)["location"].clone();
+    assert_eq!(loc["source"], json!("agent"), "{loc}");
+    assert_eq!(loc["confirmed"], json!(false), "{loc}");
+    // the owner's is manual and confirmed
+    t.run(&t.owner(), json!([{"op":"locate","asset":a,"place":pl}]));
+    let loc = t.computed(&a)["location"].clone();
+    assert_eq!(loc["source"], json!("manual"), "{loc}");
+    assert_eq!(loc["confirmed"], json!(true), "{loc}");
+    // nor can an agent write a manual location reading by hand
+    let r = t.refused(
+        &agent(),
+        json!([{"op":"create","kind":"reading","fields":{"asset":a,"meter":"@location",
+            "place":pl,"source":{"type":"manual"}}}]),
+    );
+    assert!(mentions(&r, "AS-004"), "{:?}", r.problems);
+}
+
+/// FT-958 review: an agent's own import is its own suggestion too, and
+/// setting `import` by hand does not make it someone else's.
+#[test]
+fn an_agents_own_import_is_still_its_own() {
+    let t = boot();
+    let c = t.run(
+        &agent(),
+        json!([{"op":"import_asset","source":"ha","external_id":"x-2","fields":{"name":"Fake"}}]),
+    );
+    let a = t.created(&c);
+    let r = t.refused(
+        &agent(),
+        json!([
+            {"op":"assess","id":a,"confidence":0.95,"reason":"r"},
+            {"op":"confirm","id":a}
+        ]),
+    );
+    assert!(mentions(&r, "AS-011"), "{:?}", r.problems);
 }

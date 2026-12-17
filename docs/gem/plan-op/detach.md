@@ -1,18 +1,38 @@
 ---
 id: detach
 kind: plan-op
-summary: plan/apply op `detach`
+summary: Remove an attachment from an item, by its link number
 spec_hash: fbf1af37de498991
 ---
 
 # detach
 
-Remove an attachment from an item, by its link id.
+Removes an attachment from an item. The file itself stays.
 
-Examples:
+## What it needs
 
-- `{"op":"detach","link":"LK-41"}` (the `lk` of the row in `get {"ids":["FT-12"],"view":"work"}` under `attachments`)
+- `link`: the attachment's record, like `LK-41`. It is the `lk` of the row under `attachments` in `get {"ids":["FT-12"],"view":"work"}`.
 
-Rules: only `attachment` links; any other link is refused with a fix that says to use `unlink`. A link already removed is a `conflict`. The file itself stays: when no item has it attached any more, its cleanup clock starts (removed after 30 days unattached, tickets-spec §6). Undo puts the attachment back as a new link.
+## What comes back
 
-Why: detach is the safe narrow form of `unlink` for files, so a typo in a link id cannot remove a `blocks` or `parent` link.
+A plan row for the link removed. When no item has the file attached any more, its cleanup clock starts: it is removed after 30 days unattached. Undo puts the attachment back as a new link.
+
+## When it fails
+
+- `invalid_argument`: the link is not an `attachment`. The fix says to use `unlink`.
+- `conflict`: the link was already removed.
+- `not_found`: no such link.
+- `locked`: someone else claimed the item.
+
+## Example
+
+```
+{"op":"detach","link":"LK-41"}
+```
+
+A typo in a link id cannot remove a `blocks` or `parent` link this way.
+
+## See also
+
+- [attach](../plan-op/attach.md): add a file
+- [unlink](../plan-op/unlink.md): remove any other link

@@ -234,6 +234,15 @@ pub fn path_of<'a>(targets: &'a crate::apply::Targets, component: &str) -> &'a P
 /// The lines that turn `old` into `new`.
 pub fn diff(component: &'static str, old: &Table, new: &Table) -> Vec<Line> {
     let (a, b) = (flatten(old), flatten(new));
+    // a value that looks like a secret is never shown, old (a hand edit may
+    // hold one) or new
+    let hide = |k: &str, v: &String| -> String {
+        if crate::model::secret_key(k) || crate::model::secret_string(v.trim_matches('"')) {
+            "(hidden)".to_string()
+        } else {
+            v.clone()
+        }
+    };
     let mut lines = Vec::new();
     for (k, nv) in &b {
         match a.get(k) {
@@ -242,15 +251,15 @@ pub fn diff(component: &'static str, old: &Table, new: &Table) -> Vec<Line> {
                 key: k.clone(),
                 change: Change::Added,
                 old: None,
-                new: Some(nv.clone()),
+                new: Some(hide(k, nv)),
                 impact: impact(component, k),
             }),
             Some(ov) if ov != nv => lines.push(Line {
                 component,
                 key: k.clone(),
                 change: Change::Changed,
-                old: Some(ov.clone()),
-                new: Some(nv.clone()),
+                old: Some(hide(k, ov)),
+                new: Some(hide(k, nv)),
                 impact: impact(component, k),
             }),
             _ => {}
@@ -262,7 +271,7 @@ pub fn diff(component: &'static str, old: &Table, new: &Table) -> Vec<Line> {
                 component,
                 key: k.clone(),
                 change: Change::Removed,
-                old: Some(ov.clone()),
+                old: Some(hide(k, ov)),
                 new: None,
                 impact: impact(component, k),
             });

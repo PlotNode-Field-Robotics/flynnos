@@ -416,6 +416,9 @@ where
                 // the writer's role, so a later batch can tell a field the
                 // owner set (CLU's KR-001)
                 "role": caller_of(&batch.expect.principal).role().as_str(),
+                // where it came from: the hand-off list needs to tell a
+                // Portal person from the same role on another door
+                "channel": caller_of(&batch.expect.principal).channel().as_str(),
                 "seq": no,
                 "intent": batch.intent,
                 "outcome": outcome,

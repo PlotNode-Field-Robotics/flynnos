@@ -1,0 +1,10 @@
+{
+  "id": "categories",
+  "path": "/categories",
+  "order": 185,
+  "label": "Categories",
+  "hint": "Areas and sub-categories for tickets: add, rename, hide",
+  "component": "Categories",
+  "up": "views",
+  "show": "refused"
+}

@@ -23,6 +23,7 @@
 //! listen = "127.0.0.1:8790"         # loopback only
 //! public_url = "https://mcp.example"
 //! grant_max_days = 365              # absolute grant lifetime; 0 = none
+//! profile = "full"                  # full | scoped (reads, comment, capture only)
 //!
 //! [[remote.client]]                 # one per client app
 //! client_id = "https://…"           # the exact CIMD URL
@@ -33,11 +34,22 @@
 //! preselect = ["flynnos:read"]      # default: scopes
 //! enabled = true
 //!
+//! [portal]                          # the Portal's API listener (Stage 1); absent = off
+//! listen = "127.0.0.1:8791"         # loopback only; the reverse proxy connects here
+//! web_dir = "/srv/flynnos-portal/current"  # optional: the web build in use (its build.json)
+//! hosts = ["portal.example"]        # Host names answered besides localhost (the proxy passes the public name)
+//! code_folder = "/work/repo"        # optional: the folder a ticket's Claude Code link opens in
+//! show = true                       # "Show me": Claude may put a look-only page on the open tab
+//! extension_ids = []                # Chrome extension ids that may ask for a scoped token (F-064.5)
+//! cert_dir = "/var/lib/caddy/.local/share/caddy/certificates"  # optional: Caddy's certificate store, for the days-left health check
+//! cert_warn_days = 14               # warn when fewer days are left (default 14)
+//!
 //! [sextant]                         # orientation: sessions, the freshness gate, the signed card
 //! gate = "warn"                     # off | warn | enforce (needs a restart)
 //! stale_after_min = 240
 //! stale_after_events = 200
 //! drift_quiet = 20
+//! peers_window_min = 30
 //! retention_days = 90
 //! budget_default = 8000
 //! goal = ""                         # owner text on the card, up to 200 characters
@@ -45,6 +57,7 @@
 //! exempt_agents = []
 //! card_key = "sextant-card-key"     # the secret's NAME; the value is never in this file
 //! periscope_state = "/var/lib/flynnos-periscope/state.json"  # absent = no `github` block in brief
+//! portal_origin = "https://portal.example"  # the Portal's origin for the MCP cockpit's links; absent = no links
 //!
 //! [records]                         # the record types (checkpoints, rules, imports)
 //! quiet_min = 30                    # a session that wrote and went quiet this long gets a checkpoint
@@ -53,6 +66,10 @@
 //! [records.rule_scopes]             # principal -> rule scopes (others get ["all"])
 //! desk-a = ["all", "pm"]
 //! code = ["all", "code"]
+//!
+//! [custody]                         # signed C2SP checkpoints of the chain (needs the card key)
+//! origin = "flynnos/disc"           # the log's name on every checkpoint and its key
+//! checkpoint_every = 1000           # records between checkpoints (and one a day regardless)
 //! ```
 
 use crate::logging::{Format, Level};
@@ -85,6 +102,8 @@ pub struct Sextant {
     pub stale_after_events: u32,
     /// The drift count the footer stays quiet below.
     pub drift_quiet: u32,
+    /// Another session is listed in the brief's `others` only if heard from within this many minutes.
+    pub peers_window_min: u32,
     /// Day files older than this are pruned.
     pub retention_days: u32,
     /// The token budget `brief` uses when it is not given one.
@@ -102,9 +121,16 @@ pub struct Sextant {
     /// Stage 6: `[sextant.ssh_keys]`, agent name to the SHA256 fingerprint of
     /// its one SSH key (`ssh-keygen -lf key.pub`). Public, never a key.
     pub keys: Vec<(String, String)>,
+    /// FT-191: `[sextant.ssh_expires]`, agent name to the `YYYY-MM-DD` a
+    /// worker key stops being accepted (written into its `expiry-time`).
+    pub key_expires: Vec<(String, String)>,
     /// PERISCOPE's saved `state.json` (absolute); `brief` shows its
     /// `github` block. `None`: no block.
     pub periscope_state: Option<PathBuf>,
+    /// FT-477: the Portal's origin (`https://host`), which the MCP Apps
+    /// cockpit links to. Owner config, so one client's environment cannot
+    /// set the links every client of the shared hub sees. `None`: no links.
+    pub portal_origin: Option<String>,
 }
 
 impl Default for Sextant {
@@ -114,6 +140,7 @@ impl Default for Sextant {
             stale_after_min: 240,
             stale_after_events: 200,
             drift_quiet: 20,
+            peers_window_min: 30,
             retention_days: 90,
             budget_default: 8000,
             goal: String::new(),
@@ -125,7 +152,9 @@ impl Default for Sextant {
             card_key: DEFAULT_CARD_KEY.to_string(),
             key_identity: flynnos_mcp::keyid::KeyMode::Warn,
             keys: Vec::new(),
+            key_expires: Vec::new(),
             periscope_state: None,
+            portal_origin: None,
         }
     }
 }
@@ -167,6 +196,7 @@ impl Default for Records {
                 ("desk-a".into(), scopes(&["all", "pm"])),
                 ("desk-b".into(), scopes(&["all", "pm"])),
                 ("phone".into(), scopes(&["all", "pm"])),
+                ("remote-claude".into(), scopes(&["all", "pm"])),
                 ("code".into(), scopes(&["all", "code"])),
                 ("hook".into(), scopes(&["all", "code"])),
                 ("runner".into(), scopes(&["all", "code"])),
@@ -183,6 +213,24 @@ impl Records {
     }
 }
 
+/// `[custody]`: the signed checkpoints (FT-201). Every field has a default.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Custody {
+    /// The checkpoint origin, also the signed-note key name.
+    pub origin: String,
+    /// Records between two checkpoints (one a day is written regardless).
+    pub checkpoint_every: u32,
+}
+
+impl Default for Custody {
+    fn default() -> Custody {
+        Custody {
+            origin: crate::custody::DEFAULT_ORIGIN.to_string(),
+            checkpoint_every: crate::custody::DEFAULT_EVERY,
+        }
+    }
+}
+
 /// `[remote]`: the remote MCP endpoints (off unless the section is present
 /// and `enabled`). Checked as a whole when parsed: a bad client, a
 /// non-loopback listen address or a bad public URL refuses the config.
@@ -192,7 +240,21 @@ pub struct Remote {
     pub listen: SocketAddr,
     pub public_url: String,
     pub grant_max_days: u32,
+    /// What tools the remote door offers (`remote.profile`, FT-138).
+    pub profile: RemoteProfile,
     pub clients: Vec<ClientConfig>,
+}
+
+/// `remote.profile`: the tool set behind the remote door.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RemoteProfile {
+    /// Every tool the grant's scopes allow (the behaviour before the key
+    /// existed, and the default).
+    #[default]
+    Full,
+    /// Reads, `comment` and `apply` with capture ops only; the rest is on
+    /// the SSH door.
+    Scoped,
 }
 
 impl Remote {
@@ -200,6 +262,34 @@ impl Remote {
     pub fn engine(&self) -> Result<flynnos_auth::Engine, String> {
         flynnos_auth::Engine::new(self.clients.clone(), &self.public_url, self.grant_max_days)
     }
+}
+
+/// `[portal]`: the Portal's API listener (`flynnos-portal-api`), off unless
+/// the section is present. Loopback only, checked when parsed (RL-57).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Portal {
+    pub listen: SocketAddr,
+    /// The web build in use (the updater's `current` link): its `build.json`
+    /// names the build id `GET /api/v1/build` reports.
+    pub web_dir: Option<PathBuf>,
+    /// The public host names the listener answers to besides the loopback
+    /// names (lowercase, no port). Any other `Host` header is refused (421).
+    pub hosts: Vec<String>,
+    /// The folder a ticket's "open in Claude Code" link starts the session in
+    /// (FT-196). Absent: the item answer carries no `code_link`.
+    pub code_folder: Option<String>,
+    /// "Show me" (FT-283): whether show requests in `<data>/show/requests.jsonl`
+    /// go out to the open Portal tabs. Default on; `false` reads nothing.
+    pub show: bool,
+    /// The browser extension ids that may connect (F-064.5): each may open
+    /// the authorize page and get a short-lived scoped token after a
+    /// passkey tap. Empty: no extension can connect.
+    pub extension_ids: Vec<String>,
+    /// Caddy's `certificates` storage folder. Set: `/health` reports the
+    /// Portal certificate's days left (reads only the public `.crt` files).
+    pub cert_dir: Option<PathBuf>,
+    /// Warn when fewer days than this are left.
+    pub cert_warn_days: u32,
 }
 
 pub use crate::gem::KEYS;
@@ -236,6 +326,7 @@ verify_on_start = true     # replay the whole hash chain at start
 # listen = \"127.0.0.1:8790\"          # loopback only; the tunnel connects here
 # public_url = \"https://mcp.example\"
 # grant_max_days = 365
+# profile = \"full\"                    # full | scoped: scoped offers reads, comment and capture only
 #
 # [up]                               # the Up checker (docs/design/plugins.md)
 # interval_s = 30                    # 30..60
@@ -252,6 +343,7 @@ verify_on_start = true     # replay the whole hash chain at start
 # stale_after_min = 240
 # stale_after_events = 200
 # drift_quiet = 20
+# peers_window_min = 30
 # retention_days = 90
 # budget_default = 8000
 # goal = \"\"                         # owner text on the card, up to 200 characters
@@ -260,8 +352,24 @@ verify_on_start = true     # replay the whole hash chain at start
 # card_key = \"sextant-card-key\"     # the secret's NAME, never the key
 # ssh_identity = \"warn\"           # off | warn | enforce: the SSH key check
 # periscope_state = \"/var/lib/flynnos-periscope/state.json\"  # GitHub in brief; absent = off
+# portal_origin = \"https://portal.example\"  # the MCP cockpit's Portal links; absent = none
 # [sextant.ssh_keys]                 # agent = fingerprint (ssh-keygen -lf key.pub)
 # code = \"SHA256:...\"
+# [sextant.ssh_expires]              # agent = YYYY-MM-DD a worker key stops working
+# runner = \"2027-01-31\"
+#
+# The Portal's API listener (off while this section is absent). Loopback only:
+# the reverse proxy (deploy/caddy) is the only door. Until sign-in lands every
+# route but health and build answers 401.
+# [portal]
+# listen = \"127.0.0.1:8791\"
+# web_dir = \"/srv/flynnos-portal/current\"   # optional: names the web build in use
+# hosts = [\"portal.example\"]               # Host names answered besides localhost
+# code_folder = \"/work/repo\"               # optional: where a ticket's Claude Code link opens
+# show = true                              # \"Show me\": Claude may put a look-only page on the open tab
+# extension_ids = []                        # Chrome extension ids that may connect (F-064.5)
+# cert_dir = \"/var/lib/caddy/.local/share/caddy/certificates\"  # optional: days-left check
+# cert_warn_days = 14                       # warn under this many days left
 #
 # Records: the mechanical checkpoint and who may update imported decisions
 # (defaults shown). A session that wrote and was quiet this long gets one.
@@ -271,6 +379,13 @@ verify_on_start = true     # replay the whole hash chain at start
 # import_agents = [\"copy\", \"importer\"]
 # [records.rule_scopes]               # principal -> scopes; others get [\"all\"]
 # desk-a = [\"all\", \"pm\"]
+#
+# Custody: signed C2SP checkpoints of the chain under <data dir>/checkpoints,
+# signed with the card key (defaults shown). One every checkpoint_every
+# records and one a day regardless; `flynnosd verify` checks them all.
+# [custody]
+# origin = \"flynnos/disc\"            # the log's name; changing it starts a new key name
+# checkpoint_every = 1000
 #
 # [[remote.client]]
 # client_id = \"https://...\"          # the app's exact client id URL
@@ -291,6 +406,115 @@ verify_on_start = true     # replay the whole hash chain at start
 # password_file = \"/etc/flynnos/mqtt-password\"   # chown flynnos, chmod 600
 # topic_prefix = \"flynnos/arcade\"
 # discovery_prefix = \"homeassistant\"
+# portal_url = \"https://portal.example.test/\"   # optional: the device page links here
+# install_unit = \"flynnos-update.service\"   # optional: turns on HA's Install button (the one inbound command)
+# latest_file = \"/var/lib/flynnos/arcade-latest\"   # optional: \"<sha> <epoch>\" of the newest signed build
+
+# Publish live CI to Home Assistant over MQTT: per watched repository the queue
+# depth, the running jobs (name and runner label), and each workflow's colour
+# on main, from PERISCOPE's saved state (off while enabled is false). Only
+# measured values, retained, with an availability topic that goes offline when
+# the data is stale. Read-only. The password is never written here:
+# password_file names a file that holds it, owned by the service user
+# (flynnos) and mode 0600.
+# [ci_mqtt]
+# enabled = false
+# host = \"mqtt.example\"             # the broker (plain MQTT, LAN only)
+# port = 1883
+# username = \"flynnos-ci\"
+# password_file = \"/etc/flynnos/mqtt-ci-password\"   # chown flynnos, chmod 600
+# topic_prefix = \"flynnos/ci\"
+# discovery_prefix = \"homeassistant\"
+# interval_s = 60                   # 15..=3600
+# stale_after_s = 600               # 60..=86400
+# state_file = \"/var/lib/flynnos-periscope/state.json\"  # default: [sextant].periscope_state
+
+# Publish live CI to Home Assistant over MQTT: per watched repository the queue
+# depth, the running jobs (name and runner label), and each workflow's colour
+# on main, from PERISCOPE's saved state (off while enabled is false). Only
+# measured values, retained, with an availability topic that goes offline when
+# the data is stale. Read-only. The password is never written here:
+# password_file names a file that holds it, owned by the service user
+# (flynnos) and mode 0600.
+# [ci_mqtt]
+# enabled = false
+# host = \"mqtt.example\"             # the broker (plain MQTT, LAN only)
+# port = 1883
+# username = \"flynnos-ci\"
+# password_file = \"/etc/flynnos/mqtt-ci-password\"   # chown flynnos, chmod 600
+# topic_prefix = \"flynnos/ci\"
+# discovery_prefix = \"homeassistant\"
+# interval_s = 60                   # 15..=3600
+# stale_after_s = 600               # 60..=86400
+# state_file = \"/var/lib/flynnos-periscope/state.json\"  # default: [sextant].periscope_state
+
+# Notifications (F-063.5). The iPhone is told through Home Assistant's
+# Companion app: FlynnOS fires its HA alert event and one HA automation calls
+# this notify service. The service name is whatever Home Assistant calls the
+# phone (notify.mobile_app_<device name>); leave it unset and the HA path is
+# off. Generic text only: a count, never a name.
+# [notify]
+# ha_service = \"notify.mobile_app_example_phone\"
+# ha_event_entity = \"event.arcade_flynnos_alert\"
+
+# The Portal's Home tiles read these Home Assistant entities, and only these
+# (off while enabled is false; nothing shows until entities are listed).
+# Read-only: one WebSocket, subscribe only. The token is never written here:
+# token_file names a file that holds a long-lived token of a non-admin Home
+# Assistant user, owned by the service user (flynnos) and mode 0600. The port
+# has no default (the Yellow serves on 80).
+# [ha_read]
+# enabled = false
+# host = \"ha.example\"
+# port = 80
+# token_file = \"/etc/flynnos/ha-read-token\"   # chown flynnos, chmod 600
+#
+# [[ha_read.tile]]
+# id = \"power\"
+# label = \"Power\"
+# entities = [\"sensor.battery_percent\", { id = \"sensor.solar_power\", label = \"Solar\" }]
+#
+# A run-time counter can become maintenance meter readings (\"hours nobody
+# typed\"): at most one reading per every_min, only a rise of at least step,
+# never a stale, unknown or lower value (a reset is for a person to record).
+# The asset and its meter must already exist. The entity joins the allowlist.
+# [[ha_read.meter]]
+# entity = \"sensor.example_runtime\"
+# asset = \"AS-1\"
+# meter = \"runtime\"
+# unit = \"h\"              # optional; must match the meter's unit
+# step = 1                  # smallest rise worth recording
+# every_min = 60            # 15 or more
+# scale = 1                 # Home Assistant's value times this is the meter's unit
+
+# Home Assistant's device, area and floor registries, read once in a while:
+# each device with no asset yet is suggested as an unconfirmed asset (Flynn
+# confirms by swipe), and floors and areas are imported as places once. Read
+# only. The registry lists need an administrator's token in Home Assistant, so
+# token_file is its own file (owner flynnos, mode 0600), not the tiles' one.
+# [ha_registry]
+# enabled = false
+# host = \"ha.example\"
+# port = 80
+# token_file = \"/etc/flynnos/ha-registry-token\"
+# places = true
+# every_min = 360
+
+# Kora (FT-793): Tentacles post signed batches to /kora/v1/ingest (Caddy
+# proxies that one path here); a new Tentacle key waits until
+# `sudo flynnosd owner kora accept <device> <fingerprint>`. Warn mode only:
+# Kora records what it would have done and never acts. The lab pull scores
+# Proving Ground bundles; only the token file's path is written here.
+# [kora]
+# enabled = false
+# listen = \"127.0.0.1:7841\"
+# retention_days = 30
+# heartbeat_misses = 3
+# sleepy_devices = [\"DV-7\"]
+# alert_cooldown_min = 120
+# maps_dir = \"/etc/flynnos/kora-maps\"
+# lab_repo = \"owner/kora-proving-ground\"
+# lab_token_file = \"/etc/flynnos/secrets/kora-lab-token\"
 ";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -306,6 +530,8 @@ pub struct Config {
     pub recovery: Recovery,
     pub verify_on_start: bool,
     pub remote: Option<Remote>,
+    /// `[portal]`: the Portal API listener. Off when absent.
+    pub portal: Option<Portal>,
     /// `[[device]]`: the devices the hub serves (docs/design/devices.md).
     pub devices: Vec<flynnos_devices::DeviceConfig>,
     /// `[up]`: how often targets are checked (docs/design/plugins.md).
@@ -316,10 +542,25 @@ pub struct Config {
     pub ssh: SshSettings,
     /// `[ha_export]`: the Home Assistant status publisher. Off by default.
     pub ha_export: flynnos_ha_export::HaExport,
+    /// `[ci_mqtt]`: live CI (from PERISCOPE) to Home Assistant over MQTT.
+    /// Off by default.
+    pub ci_mqtt: flynnos_ha_export::CiMqtt,
+    /// `[ha_read]`: the Home Assistant read path for the Portal tiles. Off
+    /// by default, and nothing shows until entities are allowlisted.
+    pub ha_read: flynnos_ha_read::HaRead,
+    /// `[notify]`: where the iPhone's notifications go (the HA notify service).
+    pub notify: flynnos_notify::Config,
+    /// `[ha_registry]`: Home Assistant's device, area and floor registries
+    /// read for asset suggestions and the places import. Off by default.
+    pub ha_registry: flynnos_ha_read::HaRegistry,
+    /// `[kora]`: Kora, the device-watch brain (FT-793). Off by default.
+    pub kora: kora::KoraConfig,
     /// `[sextant]`: orientation (docs/design: sessions, gate, signed card).
     pub sextant: Sextant,
     /// `[records]`: checkpoints, rule scopes, who may update imports.
     pub records: Records,
+    /// `[custody]`: the signed C2SP checkpoints.
+    pub custody: Custody,
 }
 
 /// `[ssh]`. Paths default under `<data dir>/secrets/`.
@@ -338,6 +579,10 @@ pub struct SshSettings {
     /// for devices named by host name. IP-literal hosts are added by
     /// themselves.
     pub allow_addresses: Vec<String>,
+    /// FT-191: where an SSH key may be used from: addresses, CIDR blocks or
+    /// host-name patterns. Every FlynnOS-managed `authorized_keys` line
+    /// should carry a `from=` inside this list (`flynnos bridge doctor`).
+    pub allowed_from: Vec<String>,
 }
 
 impl Default for Config {
@@ -353,13 +598,20 @@ impl Default for Config {
             recovery: Recovery::TruncateTornTail,
             verify_on_start: true,
             remote: None,
+            portal: None,
             devices: Vec::new(),
             up: flynnos_devices::health::UpConfig::default(),
             targets: flynnos_devices::health::seed_targets(),
             ssh: SshSettings::default(),
             ha_export: flynnos_ha_export::HaExport::default(),
+            ci_mqtt: flynnos_ha_export::CiMqtt::default(),
+            ha_read: flynnos_ha_read::HaRead::default(),
+            notify: flynnos_notify::Config::default(),
+            ha_registry: flynnos_ha_read::HaRegistry::default(),
+            kora: kora::KoraConfig::default(),
             sextant: Sextant::default(),
             records: Records::default(),
+            custody: Custody::default(),
         }
     }
 }
@@ -468,6 +720,98 @@ fn client(mut t: toml::Table, i: usize) -> Result<ClientConfig, ConfigError> {
     })
 }
 
+fn portal(mut t: toml::Table) -> Result<Portal, ConfigError> {
+    let listen: SocketAddr = string(&mut t, "listen", "portal.listen")?
+        .ok_or_else(|| invalid("portal.listen", "set, like 127.0.0.1:8791"))?
+        .parse()
+        .map_err(|_| invalid("portal.listen", "an address like 127.0.0.1:8791"))?;
+    if !listen.ip().is_loopback() {
+        return Err(invalid(
+            "portal.listen",
+            "a loopback address (no listener beyond loopback without sign-in, RL-57)",
+        ));
+    }
+    let web_dir = match string(&mut t, "web_dir", "portal.web_dir")? {
+        None => None,
+        Some(d) => {
+            let p = PathBuf::from(d);
+            if !p.is_absolute() {
+                return Err(invalid("portal.web_dir", "an absolute path"));
+            }
+            Some(p)
+        }
+    };
+    let hosts = strings(&mut t, "hosts", "portal.hosts")?.unwrap_or_default();
+    let want =
+        "a list of up to 8 host names (letters, digits, dots, dashes; no port, scheme or path)";
+    if hosts.len() > 8
+        || !hosts.iter().all(|h| {
+            !h.is_empty()
+                && h.len() <= 253
+                && !h.starts_with(['.', '-'])
+                && !h.ends_with(['.', '-'])
+                && h.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        })
+    {
+        return Err(invalid("portal.hosts", want));
+    }
+    let hosts = hosts.into_iter().map(|h| h.to_ascii_lowercase()).collect();
+    let code_folder = string(&mut t, "code_folder", "portal.code_folder")?;
+    if let Some(f) = &code_folder
+        && flynnos_items::code_link::code_link("FT-1", None, f).is_none()
+    {
+        return Err(invalid(
+            "portal.code_folder",
+            "an absolute folder path (no `..`, no hidden characters)",
+        ));
+    }
+    let show = boolean(&mut t, "show", "portal.show")?.unwrap_or(true);
+    let extension_ids =
+        strings(&mut t, "extension_ids", "portal.extension_ids")?.unwrap_or_default();
+    if extension_ids.len() > flynnos_auth::portal_session::ext::MAX_EXTENSIONS
+        || !extension_ids
+            .iter()
+            .all(|id| flynnos_auth::portal_session::ext::extension_id_ok(id))
+    {
+        return Err(invalid(
+            "portal.extension_ids",
+            "a list of up to 4 Chrome extension ids (32 letters a to p each)",
+        ));
+    }
+    let cert_dir = match string(&mut t, "cert_dir", "portal.cert_dir")? {
+        None => None,
+        Some(d) => {
+            let p = PathBuf::from(d);
+            if !p.is_absolute() {
+                return Err(invalid("portal.cert_dir", "an absolute path"));
+            }
+            Some(p)
+        }
+    };
+    let cert_warn_days = match int(&mut t, "cert_warn_days", "portal.cert_warn_days")? {
+        None => 14,
+        Some(n) if (1..=60).contains(&n) => n as u32,
+        Some(_) => {
+            return Err(invalid(
+                "portal.cert_warn_days",
+                "a whole number from 1 to 60",
+            ));
+        }
+    };
+    no_leftovers(&t, "portal.")?;
+    Ok(Portal {
+        listen,
+        web_dir,
+        hosts,
+        code_folder,
+        show,
+        extension_ids,
+        cert_dir,
+        cert_warn_days,
+    })
+}
+
 fn remote(mut t: toml::Table) -> Result<Remote, ConfigError> {
     let enabled = boolean(&mut t, "enabled", "remote.enabled")?.unwrap_or(true);
     let listen: SocketAddr = string(&mut t, "listen", "remote.listen")?
@@ -492,6 +836,11 @@ fn remote(mut t: toml::Table) -> Result<Remote, ConfigError> {
             ));
         }
     };
+    let profile = match string(&mut t, "profile", "remote.profile")?.as_deref() {
+        None | Some("full") => RemoteProfile::Full,
+        Some("scoped") => RemoteProfile::Scoped,
+        Some(_) => return Err(invalid("remote.profile", "full or scoped")),
+    };
     let clients = match t.remove("client") {
         None => vec![],
         Some(toml::Value::Array(a)) => a
@@ -510,6 +859,7 @@ fn remote(mut t: toml::Table) -> Result<Remote, ConfigError> {
         listen,
         public_url,
         grant_max_days,
+        profile,
         clients,
     };
     r.engine()
@@ -580,6 +930,31 @@ fn key_table(v: toml::Value) -> Result<Vec<(String, String)>, ConfigError> {
     Ok(out)
 }
 
+/// `[sextant.ssh_expires]`: `agent = "YYYY-MM-DD"`, only for an agent that
+/// has a key in `[sextant.ssh_keys]`.
+fn expires_table(
+    v: toml::Value,
+    keys: &[(String, String)],
+) -> Result<Vec<(String, String)>, ConfigError> {
+    let want = "a table of agent = \"YYYY-MM-DD\" for agents listed in sextant.ssh_keys";
+    let toml::Value::Table(t) = v else {
+        return Err(invalid("sextant.ssh_expires", want));
+    };
+    let mut out = Vec::new();
+    for (agent, d) in t {
+        let at = format!("sextant.ssh_expires.{agent}");
+        let date = d
+            .as_str()
+            .filter(|d| crate::sshpolicy::parse_date(d).is_some())
+            .ok_or_else(|| invalid(&at, want))?;
+        if !keys.iter().any(|(a, _)| *a == agent) {
+            return Err(invalid(&at, want));
+        }
+        out.push((agent, date.to_string()));
+    }
+    Ok(out)
+}
+
 fn sextant(mut t: toml::Table) -> Result<Sextant, ConfigError> {
     let mut c = Sextant::default();
     if let Some(s) = string(&mut t, "gate", "sextant.gate")? {
@@ -609,6 +984,14 @@ fn sextant(mut t: toml::Table) -> Result<Sextant, ConfigError> {
         1,
         1_000_000,
         c.drift_quiet,
+    )?;
+    c.peers_window_min = ranged(
+        &mut t,
+        "peers_window_min",
+        "sextant.peers_window_min",
+        1,
+        30,
+        c.peers_window_min,
     )?;
     c.retention_days = ranged(
         &mut t,
@@ -657,6 +1040,9 @@ fn sextant(mut t: toml::Table) -> Result<Sextant, ConfigError> {
     if let Some(v) = t.remove("ssh_keys") {
         c.keys = key_table(v)?;
     }
+    if let Some(v) = t.remove("ssh_expires") {
+        c.key_expires = expires_table(v, &c.keys)?;
+    }
     if let Some(p) = string(&mut t, "periscope_state", "sextant.periscope_state")? {
         let p = PathBuf::from(p);
         if !p.is_absolute() || p.as_os_str().len() > 1024 {
@@ -666,6 +1052,16 @@ fn sextant(mut t: toml::Table) -> Result<Sextant, ConfigError> {
             ));
         }
         c.periscope_state = Some(p);
+    }
+    if let Some(o) = string(&mut t, "portal_origin", "sextant.portal_origin")? {
+        let o = o.trim().trim_end_matches('/').to_owned();
+        if !flynnos_mcp::apps::valid_origin(&o) {
+            return Err(invalid(
+                "sextant.portal_origin",
+                "an origin like https://portal.example (https, or http on loopback; no path)",
+            ));
+        }
+        c.portal_origin = Some(o);
     }
     no_leftovers(&t, "sextant.")?;
     Ok(c)
@@ -732,6 +1128,37 @@ fn records(mut t: toml::Table) -> Result<Records, ConfigError> {
     }
     no_leftovers(&t, "records.")?;
     Ok(c)
+}
+
+fn custody(mut t: toml::Table) -> Result<Custody, ConfigError> {
+    let mut c = Custody::default();
+    if let Some(o) = string(&mut t, "origin", "custody.origin")? {
+        if !crate::custody::valid_origin(&o) {
+            return Err(invalid(
+                "custody.origin",
+                "a log name like example.org/log: up to 200 characters, no spaces, no +, not starting with flynnos-card",
+            ));
+        }
+        c.origin = o;
+    }
+    c.checkpoint_every = ranged(
+        &mut t,
+        "checkpoint_every",
+        "custody.checkpoint_every",
+        1,
+        10_000_000,
+        c.checkpoint_every,
+    )?;
+    no_leftovers(&t, "custody.")?;
+    Ok(c)
+}
+
+fn int(t: &mut toml::Table, key: &str, full: &str) -> Result<Option<i64>, ConfigError> {
+    match t.remove(key) {
+        None => Ok(None),
+        Some(toml::Value::Integer(n)) => Ok(Some(n)),
+        Some(_) => Err(invalid(full, "a whole number")),
+    }
 }
 
 fn boolean(t: &mut toml::Table, key: &str, full: &str) -> Result<Option<bool>, ConfigError> {
@@ -808,6 +1235,9 @@ impl Config {
         if root.contains_key("remote") {
             c.remote = Some(remote(section(&mut root, "remote")?)?);
         }
+        if root.contains_key("portal") {
+            c.portal = Some(portal(section(&mut root, "portal")?)?);
+        }
 
         let mut ssh = section(&mut root, "ssh")?;
         for (key, slot) in [
@@ -844,6 +1274,15 @@ impl Config {
             }
             c.ssh.allow_addresses = list;
         }
+        if let Some(list) = strings(&mut ssh, "allowed_from", "ssh.allowed_from")? {
+            if list.len() > 32 || !list.iter().all(|a| crate::sshpolicy::valid_allowed_from(a)) {
+                return Err(invalid(
+                    "ssh.allowed_from",
+                    "up to 32 addresses, CIDR blocks or host-name patterns (no !)",
+                ));
+            }
+            c.ssh.allowed_from = list;
+        }
         no_leftovers(&ssh, "ssh.")?;
 
         if root.contains_key("ha_export") {
@@ -854,8 +1293,55 @@ impl Config {
                     E::Invalid { key, want } => ConfigError::Invalid { key, want },
                 })?;
         }
+        if root.contains_key("ci_mqtt") {
+            use flynnos_ha_export::config::ConfigError as E;
+            c.ci_mqtt = flynnos_ha_export::ci::parse(section(&mut root, "ci_mqtt")?).map_err(
+                |e| match e {
+                    E::Unknown(k) => ConfigError::Unknown(k),
+                    E::Invalid { key, want } => ConfigError::Invalid { key, want },
+                },
+            )?;
+        }
+        if root.contains_key("ha_read") {
+            use flynnos_ha_read::config::ConfigError as E;
+            c.ha_read = flynnos_ha_read::config::parse(section(&mut root, "ha_read")?).map_err(
+                |e| match e {
+                    E::Unknown(k) => ConfigError::Unknown(k),
+                    E::Invalid { key, want } => ConfigError::Invalid { key, want },
+                },
+            )?;
+        }
+        if root.contains_key("notify") {
+            let mut t = section(&mut root, "notify")?;
+            let svc = string(&mut t, "ha_service", "notify.ha_service")?;
+            let ent = string(&mut t, "ha_event_entity", "notify.ha_event_entity")?;
+            no_leftovers(&t, "notify.")?;
+            c.notify = flynnos_notify::Config::from_values(svc, ent).map_err(|e| {
+                ConfigError::Invalid {
+                    key: e.key.into(),
+                    want: e.want.into(),
+                }
+            })?;
+        }
+        if root.contains_key("ha_registry") {
+            use flynnos_ha_read::config::ConfigError as E;
+            c.ha_registry =
+                flynnos_ha_read::registry_config::parse(section(&mut root, "ha_registry")?)
+                    .map_err(|e| match e {
+                        E::Unknown(k) => ConfigError::Unknown(k),
+                        E::Invalid { key, want } => ConfigError::Invalid { key, want },
+                    })?;
+        }
+        if root.contains_key("kora") {
+            use kora::config::ConfigError as E;
+            c.kora = kora::config::parse(section(&mut root, "kora")?).map_err(|e| match e {
+                E::Unknown(k) => ConfigError::Unknown(k),
+                E::Invalid { key, want } => ConfigError::Invalid { key, want },
+            })?;
+        }
         c.sextant = sextant(section(&mut root, "sextant")?)?;
         c.records = records(section(&mut root, "records")?)?;
+        c.custody = custody(section(&mut root, "custody")?)?;
 
         // [[device]] is the device hub's own section; it checks its own keys
         if root.remove("device").is_some() {
@@ -919,6 +1405,25 @@ mod tests {
             } else if let Some(key) = k.strip_prefix("target[].") {
                 // checked by flynnos-devices (names the place, never `Unknown`)
                 format!("[[target]]\n{key} = 0.5")
+            } else if let Some(key) = k.strip_prefix("ha_read.tile[].") {
+                // everything else valid, so an unread key reaches the leftovers check
+                if key == "id" {
+                    "[[ha_read.tile]]\nid = 0.5".to_string()
+                } else {
+                    format!("[[ha_read.tile]]\nid = \"a\"\n{key} = 0.5")
+                }
+            } else if let Some(key) = k.strip_prefix("ha_read.meter[].") {
+                // everything else valid, so an unread key reaches the leftovers check
+                let rest = [
+                    ("entity", "\"sensor.x\""),
+                    ("asset", "\"AS-1\""),
+                    ("meter", "\"runtime\""),
+                ]
+                .iter()
+                .filter(|(n, _)| *n != key)
+                .map(|(n, v)| format!("{n} = {v}\n"))
+                .collect::<String>();
+                format!("[[ha_read.meter]]\n{rest}{key} = 0.5")
             } else if let Some(key) = k.strip_prefix("remote.") {
                 format!("[remote]\npublic_url = \"https://m.example\"\n{key} = 0.5")
             } else {
@@ -952,6 +1457,159 @@ mod tests {
         assert!(unknown("[log]\nno_such_key = 1"));
         assert!(unknown(
             "[remote]\npublic_url = \"https://m.example\"\nno_such_key = 1"
+        ));
+    }
+
+    #[test]
+    fn custody_defaults_and_limits() {
+        let c = Config::parse("").unwrap().custody;
+        assert_eq!(c, Custody::default());
+        assert_eq!(c.origin, "flynnos/disc");
+        assert_eq!(c.checkpoint_every, 1000);
+        let c = Config::parse("[custody]\norigin = \"log.example/a\"\ncheckpoint_every = 5\n")
+            .unwrap()
+            .custody;
+        assert_eq!(
+            (c.origin.as_str(), c.checkpoint_every),
+            ("log.example/a", 5)
+        );
+        for bad in [
+            "[custody]\norigin = \"\"",
+            "[custody]\norigin = \"a b\"",
+            "[custody]\norigin = \"a+b\"",
+            "[custody]\norigin = \"flynnos-card/1\"",
+            "[custody]\ncheckpoint_every = 0",
+        ] {
+            assert!(
+                matches!(Config::parse(bad), Err(ConfigError::Invalid { .. })),
+                "{bad}"
+            );
+        }
+        assert!(matches!(
+            Config::parse("[custody]\nevery = 3"),
+            Err(ConfigError::Unknown(_))
+        ));
+    }
+
+    #[test]
+    fn portal_code_folder_is_optional_and_must_be_a_safe_absolute_path() {
+        let c = Config::parse("[portal]\nlisten = \"127.0.0.1:8791\"").unwrap();
+        assert_eq!(c.portal.unwrap().code_folder, None);
+        let c =
+            Config::parse("[portal]\nlisten = \"127.0.0.1:8791\"\ncode_folder = \"/work/repo\"")
+                .unwrap();
+        assert_eq!(c.portal.unwrap().code_folder.as_deref(), Some("/work/repo"));
+        for bad in ["\"rel/dir\"", "\"/a/../b\"", "\"\"", "3"] {
+            let text = format!("[portal]\nlisten = \"127.0.0.1:8791\"\ncode_folder = {bad}");
+            assert!(Config::parse(&text).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn portal_show_is_on_unless_turned_off() {
+        let base = "[portal]\nlisten = \"127.0.0.1:8791\"";
+        assert!(Config::parse(base).unwrap().portal.unwrap().show);
+        let off = format!("{base}\nshow = false");
+        assert!(!Config::parse(&off).unwrap().portal.unwrap().show);
+        let bad = format!("{base}\nshow = \"no\"");
+        assert!(matches!(
+            Config::parse(&bad),
+            Err(ConfigError::Invalid { .. })
+        ));
+    }
+
+    #[test]
+    fn portal_extension_ids_are_optional_and_checked() {
+        let c = Config::parse("[portal]\nlisten = \"127.0.0.1:8791\"").unwrap();
+        assert!(c.portal.unwrap().extension_ids.is_empty());
+        let id = "abcdefghijklmnopabcdefghijklmnop";
+        let c = Config::parse(&format!(
+            "[portal]\nlisten = \"127.0.0.1:8791\"\nextension_ids = [\"{id}\"]"
+        ))
+        .unwrap();
+        assert_eq!(c.portal.unwrap().extension_ids, vec![id.to_string()]);
+        for bad in [
+            "[\"abc\"]".to_string(),
+            "[\"ABCDEFGHIJKLMNOPABCDEFGHIJKLMNOP\"]".to_string(),
+            "[\"abcdefghijklmnopabcdefghijklmnoz\"]".to_string(),
+            format!("\"{id}\""),
+            format!("[{}]", vec![format!("\"{id}\""); 5].join(", ")),
+        ] {
+            let text = format!("[portal]\nlisten = \"127.0.0.1:8791\"\nextension_ids = {bad}");
+            assert!(
+                matches!(Config::parse(&text), Err(ConfigError::Invalid { .. })),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn portal_cert_check_keys() {
+        let c = Config::parse("[portal]\nlisten = \"127.0.0.1:8791\"").unwrap();
+        let p = c.portal.unwrap();
+        assert_eq!((p.cert_dir, p.cert_warn_days), (None, 14));
+        let c = Config::parse(
+            "[portal]\nlisten = \"127.0.0.1:8791\"\ncert_dir = \"/certs\"\ncert_warn_days = 21",
+        )
+        .unwrap();
+        let p = c.portal.unwrap();
+        assert_eq!(p.cert_dir.as_deref(), Some(std::path::Path::new("/certs")));
+        assert_eq!(p.cert_warn_days, 21);
+        for bad in [
+            "cert_dir = \"certs\"",
+            "cert_warn_days = 0",
+            "cert_warn_days = 99",
+            "cert_warn_days = \"14\"",
+        ] {
+            let text = format!("[portal]\nlisten = \"127.0.0.1:8791\"\n{bad}");
+            assert!(Config::parse(&text).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn portal_is_off_when_absent_and_loopback_only() {
+        assert_eq!(Config::parse("").unwrap().portal, None);
+        let c = Config::parse("[portal]\nlisten = \"127.0.0.1:8791\"\nweb_dir = \"/w/current\"")
+            .unwrap();
+        let p = c.portal.unwrap();
+        assert_eq!(p.listen, "127.0.0.1:8791".parse().unwrap());
+        assert_eq!(p.web_dir, Some(PathBuf::from("/w/current")));
+        assert!(p.hosts.is_empty());
+        let c = Config::parse(
+            "[portal]\nlisten = \"127.0.0.1:8791\"\nhosts = [\"Portal.Example\", \"b.example\"]",
+        )
+        .unwrap();
+        assert_eq!(c.portal.unwrap().hosts, vec!["portal.example", "b.example"]);
+        for bad in [
+            "hosts = [\"a.example:443\"]",
+            "hosts = [\"https://a.example\"]",
+            "hosts = [\"a.example/x\"]",
+            "hosts = [\"\"]",
+            "hosts = [\".a\"]",
+            "hosts = \"a.example\"",
+        ] {
+            let text = format!("[portal]\nlisten = \"127.0.0.1:8791\"\n{bad}");
+            assert!(
+                matches!(Config::parse(&text), Err(ConfigError::Invalid { .. })),
+                "{bad}"
+            );
+        }
+        for bad in [
+            "[portal]",
+            "[portal]\nlisten = \"0.0.0.0:8791\"",
+            "[portal]\nlisten = \"192.0.2.1:8791\"",
+            "[portal]\nlisten = \"nope\"",
+            "[portal]\nlisten = \"127.0.0.1:8791\"\nweb_dir = \"rel\"",
+            "portal = 1",
+        ] {
+            assert!(
+                matches!(Config::parse(bad), Err(ConfigError::Invalid { .. })),
+                "{bad}"
+            );
+        }
+        assert!(matches!(
+            Config::parse("[portal]\nlisten = \"127.0.0.1:8791\"\nx = 1"),
+            Err(ConfigError::Unknown(_))
         ));
     }
 
@@ -1001,6 +1659,39 @@ mod tests {
     }
 
     #[test]
+    fn ha_export_portal_url_is_optional_and_https_only() {
+        assert_eq!(Config::parse("").unwrap().ha_export.portal_url, None);
+        let c =
+            Config::parse("[ha_export]\nportal_url = \"https://portal.example.test/\"\n").unwrap();
+        assert_eq!(
+            c.ha_export.portal_url.as_deref(),
+            Some("https://portal.example.test/")
+        );
+        assert!(matches!(
+            Config::parse("[ha_export]\nportal_url = \"http://portal.example.test/\"\n"),
+            Err(ConfigError::Invalid { key, .. }) if key == "ha_export.portal_url"
+        ));
+    }
+
+    #[test]
+    fn ha_export_install_button_is_off_by_default_and_needs_a_valid_unit() {
+        let c = Config::parse("").unwrap();
+        assert_eq!(c.ha_export.install_unit, None);
+        let c = Config::parse(
+            "[ha_export]\ninstall_unit = \"flynnos-update.service\"\nlatest_file = \"/var/lib/x/latest\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            c.ha_export.install_unit.as_deref(),
+            Some("flynnos-update.service")
+        );
+        assert!(matches!(
+            Config::parse("[ha_export]\ninstall_unit = \"a b\"\n"),
+            Err(ConfigError::Invalid { key, .. }) if key == "ha_export.install_unit"
+        ));
+    }
+
+    #[test]
     fn ha_export_keys_are_listed_for_gem() {
         for (k, help) in flynnos_ha_export::config::KEYS {
             assert!(
@@ -1011,8 +1702,189 @@ mod tests {
     }
 
     #[test]
+    fn ci_mqtt_is_off_by_default_and_parsed_when_present() {
+        let c = Config::parse("").unwrap();
+        assert!(!c.ci_mqtt.enabled);
+        let c = Config::parse(
+            "[ci_mqtt]\nenabled = true\nhost = \"mqtt.example\"\nusername = \"u\"\npassword_file = \"/etc/p\"\ninterval_s = 30\n",
+        )
+        .unwrap();
+        assert!(c.ci_mqtt.enabled);
+        assert_eq!(c.ci_mqtt.host, "mqtt.example");
+        assert_eq!(c.ci_mqtt.interval_s, 30);
+        assert_eq!(c.ci_mqtt.topic_prefix, "flynnos/ci");
+        assert_eq!(
+            Config::parse("[ci_mqtt]\nnope = 1"),
+            Err(ConfigError::Unknown("ci_mqtt.nope".into()))
+        );
+        assert!(matches!(
+            Config::parse("[ci_mqtt]\ninterval_s = 1"),
+            Err(ConfigError::Invalid { key, .. }) if key == "ci_mqtt.interval_s"
+        ));
+        assert!(Config::parse("ci_mqtt = 1").is_err());
+        // the password itself has no key here (RL-51)
+        assert!(matches!(
+            Config::parse("[ci_mqtt]\npassword = \"x\""),
+            Err(ConfigError::Unknown(_))
+        ));
+    }
+
+    #[test]
+    fn ci_mqtt_keys_are_listed_for_gem() {
+        for (k, help) in flynnos_ha_export::ci::KEYS {
+            assert!(
+                KEYS.iter().any(|(kk, h)| kk == k && h == help),
+                "{k} is not in gem.rs KEYS with the same text"
+            );
+        }
+    }
+
+    #[test]
+    fn ha_read_is_off_by_default_and_parsed_when_present() {
+        let c = Config::parse("").unwrap();
+        assert!(!c.ha_read.enabled && c.ha_read.tiles.is_empty());
+        let c = Config::parse(
+            "[ha_read]\nenabled = true\nhost = \"ha.example\"\nport = 80\ntoken_file = \"/etc/t\"\n[[ha_read.tile]]\nid = \"power\"\nentities = [\"sensor.battery\"]\n",
+        )
+        .unwrap();
+        assert_eq!(c.ha_read.port, Some(80));
+        assert_eq!(c.ha_read.entity_ids(), vec!["sensor.battery"]);
+        assert_eq!(
+            Config::parse("[ha_read]\nnope = 1"),
+            Err(ConfigError::Unknown("ha_read.nope".into()))
+        );
+        // a token has no key here; only a file that holds it
+        assert!(matches!(
+            Config::parse("[ha_read]\ntoken = \"x\""),
+            Err(ConfigError::Unknown(_))
+        ));
+        assert!(Config::parse("ha_read = 1").is_err());
+    }
+
+    #[test]
+    fn ha_read_keys_are_listed_for_gem() {
+        for (k, help) in flynnos_ha_read::config::KEYS {
+            assert!(
+                KEYS.iter().any(|(kk, h)| kk == k && h == help),
+                "{k} is not in gem.rs KEYS with the same text"
+            );
+        }
+    }
+
+    #[test]
+    fn notify_is_unset_by_default_and_checked() {
+        let c = Config::parse("").unwrap();
+        assert_eq!(c.notify.ha_service, None);
+        let c = Config::parse(
+            "[notify]\nha_service = \"notify.mobile_app_example_phone\"\nha_event_entity = \"event.my_alert\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            c.notify.ha_service.as_deref(),
+            Some("notify.mobile_app_example_phone")
+        );
+        assert_eq!(c.notify.ha_event_entity, "event.my_alert");
+        assert_eq!(
+            Config::parse("[notify]\nnope = 1"),
+            Err(ConfigError::Unknown("notify.nope".into()))
+        );
+        assert!(matches!(
+            Config::parse("[notify]\nha_service = \"notify.other\""),
+            Err(ConfigError::Invalid { key, .. }) if key == "notify.ha_service"
+        ));
+        assert!(matches!(
+            Config::parse("[notify]\nha_service = 5"),
+            Err(ConfigError::Invalid { key, .. }) if key == "notify.ha_service"
+        ));
+        assert!(Config::parse("notify = 1").is_err());
+    }
+
+    #[test]
+    fn notify_keys_are_listed_for_gem() {
+        for (k, help) in flynnos_notify::config::KEYS {
+            assert!(
+                KEYS.iter().any(|(kk, h)| kk == k && h == help),
+                "{k} is not in gem.rs KEYS with the same text"
+            );
+        }
+    }
+
+    #[test]
+    fn kora_is_off_by_default_and_keys_are_listed_for_gem() {
+        assert!(!Config::parse("").unwrap().kora.enabled);
+        let c = Config::parse("[kora]\nenabled = true\nretention_days = 14\n").unwrap();
+        assert!(c.kora.enabled);
+        assert_eq!(c.kora.retention_days, 14);
+        assert_eq!(
+            Config::parse("[kora]\nnope = 1"),
+            Err(ConfigError::Unknown("kora.nope".into()))
+        );
+        assert!(Config::parse("[kora]\nlisten = \"0.0.0.0:7841\"").is_err());
+        for (k, help) in kora::config::KEYS {
+            assert!(
+                KEYS.iter().any(|(kk, h)| kk == k && h == help),
+                "{k} is not in gem.rs KEYS with the same text"
+            );
+        }
+    }
+
+    #[test]
+    fn ha_registry_is_off_by_default_and_keys_are_listed_for_gem() {
+        assert!(!Config::parse("").unwrap().ha_registry.enabled);
+        let c = Config::parse(
+            "[ha_registry]\nenabled = true\nhost = \"ha.example\"\nport = 80\ntoken_file = \"/etc/t\"\n",
+        )
+        .unwrap();
+        assert!(c.ha_registry.enabled && c.ha_registry.places);
+        assert_eq!(
+            Config::parse("[ha_registry]\nnope = 1"),
+            Err(ConfigError::Unknown("ha_registry.nope".into()))
+        );
+        for (k, help) in flynnos_ha_read::registry_config::KEYS {
+            assert!(
+                KEYS.iter().any(|(kk, h)| kk == k && h == help),
+                "{k} is not in gem.rs KEYS with the same text"
+            );
+        }
+    }
+
+    #[test]
     fn empty_is_defaults() {
         assert_eq!(Config::parse("").unwrap(), Config::default());
+    }
+
+    #[test]
+    fn portal_origin_is_off_by_default_and_a_valid_origin() {
+        assert_eq!(Config::parse("").unwrap().sextant.portal_origin, None);
+        let c = Config::parse("[sextant]\nportal_origin = \"https://portal.example/\"\n").unwrap();
+        assert_eq!(
+            c.sextant.portal_origin.as_deref(),
+            Some("https://portal.example")
+        );
+        // a valid origin with a port survives the settings file
+        let c =
+            Config::parse("[sextant]\nportal_origin = \"https://portal.example:8443\"\n").unwrap();
+        assert_eq!(
+            c.sextant.portal_origin.as_deref(),
+            Some("https://portal.example:8443")
+        );
+        for bad in [
+            "\"http://portal.example\"",
+            "\"https://portal.example/x\"",
+            "\"https://\"",
+            "\"https://a:b\"",
+            "\"https://example.com:\"",
+            "\"https://a\\\"><script>\"",
+            "5",
+        ] {
+            assert!(
+                matches!(
+                    Config::parse(&format!("[sextant]\nportal_origin = {bad}\n")),
+                    Err(ConfigError::Invalid { key, .. }) if key == "sextant.portal_origin"
+                ),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
@@ -1209,6 +2081,23 @@ enabled = false
     }
 
     #[test]
+    fn remote_profile_defaults_to_full_and_takes_scoped() {
+        let with = |extra: &str| {
+            Config::parse(&REMOTE.replace("[remote]\n", &format!("[remote]\n{extra}\n")))
+        };
+        let profile = |extra: &str| with(extra).unwrap().remote.unwrap().profile;
+        assert_eq!(profile(""), RemoteProfile::Full);
+        assert_eq!(profile("profile = \"full\""), RemoteProfile::Full);
+        assert_eq!(profile("profile = \"scoped\""), RemoteProfile::Scoped);
+        for bad in ["profile = \"narrow\"", "profile = true", "profile = \"\""] {
+            assert!(
+                matches!(with(bad), Err(ConfigError::Invalid { .. })),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
     fn remote_section_is_checked() {
         let err = |extra: &str| {
             Config::parse(&REMOTE.replace("[remote]\n", &format!("[remote]\n{extra}\n")))
@@ -1292,5 +2181,34 @@ enabled = false
         assert!(bad(&format!(
             "[sextant.ssh_keys]\ncode = \"{fp_a}\"\nhook = \"{fp_a}\""
         )));
+    }
+
+    #[test]
+    fn ssh_limits_parse_and_refuse() {
+        let fp_a = "SHA256:ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0";
+        let c = Config::parse(&format!(
+            "[ssh]\nallowed_from = [\"192.0.2.0/24\", \"203.0.113.0/24\", \"*.lan.example\"]\n[sextant.ssh_keys]\nrunner = \"{fp_a}\"\n[sextant.ssh_expires]\nrunner = \"2027-01-31\"\n"
+        ))
+        .unwrap();
+        assert_eq!(c.ssh.allowed_from.len(), 3);
+        assert_eq!(
+            c.sextant.key_expires,
+            vec![("runner".to_string(), "2027-01-31".to_string())]
+        );
+        assert!(Config::default().ssh.allowed_from.is_empty());
+        let bad = |text: &str| matches!(Config::parse(text), Err(ConfigError::Invalid { .. }));
+        assert!(bad("[ssh]\nallowed_from = [\"192.0.2.0/33\"]"));
+        assert!(bad("[ssh]\nallowed_from = [\"!192.0.2.0/24\"]"));
+        assert!(bad("[ssh]\nallowed_from = \"192.0.2.1\""));
+        let keyed = format!("[sextant.ssh_keys]\nrunner = \"{fp_a}\"\n");
+        for e in [
+            "runner = \"2027-02-30\"",
+            "runner = \"20270131\"",
+            "runner = 5",
+            "other = \"2027-01-31\"",
+        ] {
+            assert!(bad(&format!("{keyed}[sextant.ssh_expires]\n{e}")), "{e}");
+        }
+        assert!(bad("[sextant]\nssh_expires = 1"));
     }
 }

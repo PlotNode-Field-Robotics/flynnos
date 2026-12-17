@@ -189,8 +189,10 @@ where
             refused(
                 path.to_owned(),
                 "not_supported",
-                "this box has no devices configured",
-                Some("add a [[device]] section to flynnos.toml"),
+                "plan's device op is for plugin devices, and this box has none: the device list's machines (DV-n) are worked on with the device tool",
+                Some(
+                    "use the device tool: {\"do\":\"run\",\"device\":\"DV-1\",\"command\":\"uptime\",\"why\":\"...\"}; get @devices lists them",
+                ),
             )
         })
     }

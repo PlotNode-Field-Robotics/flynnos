@@ -221,6 +221,71 @@ fn foreign_and_unknown_sessions_are_treated_as_missing() {
     assert_eq!(t.lines("f"), 2);
 }
 
+/// FT-994: a handle that is not the caller's is said on the answer, reads
+/// and writes alike, with the session the write was recorded under; a good
+/// handle and no handle add nothing.
+#[test]
+fn a_bad_handle_is_said_on_the_answer() {
+    let t = t(true);
+    t.seed(1);
+    let a = who("desk-a");
+    let sb = t.sx.mint("desk-b", Door::Local, "x");
+    let w = t.ok(
+        "comment",
+        json!({"id":"FT-1","body":"x","idempotency_key":"key-bad-1","session":"s-9999-zzzz"}),
+        &a,
+    );
+    assert_eq!(
+        w["session_warning"]["code"],
+        json!("session_unknown"),
+        "{w}"
+    );
+    assert_eq!(w["session_warning"]["sent"], json!("s-9999-zzzz"));
+    assert_eq!(
+        w["session_warning"]["recorded_session"],
+        json!("desk-a-conn")
+    );
+    let r = t.ok(
+        "find",
+        json!({"queries":[{"limit":1}],"session": sb.id}),
+        &a,
+    );
+    assert_eq!(
+        r["session_warning"]["code"],
+        json!("session_foreign"),
+        "{r}"
+    );
+    let r = t.ok("find", json!({"queries":[{"limit":1}]}), &a);
+    assert!(r.get("session_warning").is_none(), "{r}");
+    let sa = t.sx.mint("desk-a", Door::Local, "desk-a-conn");
+    let r = t.ok(
+        "find",
+        json!({"queries":[{"limit":1}],"session": sa.id}),
+        &a,
+    );
+    assert!(r.get("session_warning").is_none(), "{r}");
+}
+
+/// FT-977: a footer that says something to act on is in the structured
+/// answer too (clients show that one); a plain footer is not.
+#[test]
+fn a_footer_to_act_on_is_in_the_structured_answer() {
+    let t = t(true);
+    t.seed(1);
+    let a = who("desk-a");
+    let w = t.ok(
+        "comment",
+        json!({"id":"FT-1","body":"x","idempotency_key":"key-footer-1"}),
+        &a,
+    );
+    let f = w["_footer"].as_str().unwrap_or_default();
+    assert!(f.contains("call brief"), "{w}");
+    let s = t.sx.mint("desk-a", Door::Local, "desk-a-conn");
+    t.ok("brief", json!({"session": s.id}), &a);
+    let r = t.ok("find", json!({"queries":[{"limit":1}],"session": s.id}), &a);
+    assert!(r.get("_footer").is_none(), "{r}");
+}
+
 #[test]
 fn a_gated_write_without_a_session_writes_an_f_line_and_a_tower_line() {
     let t = t(true);
@@ -299,4 +364,65 @@ fn get_sessions_lists_live_and_idle_sessions() {
     // no sextant: the registry is there and says so
     let sc = self::t(false).ok("get", json!({"ids":["@sessions"]}), &a);
     assert_eq!(sc["items"][0]["fields"]["enabled"], false);
+}
+
+// FT-440 (owner decision FT-458): a release always needs its token. No
+// session, not even the holder's own handle, releases without it, and the
+// token is never shown.
+#[test]
+fn release_without_the_token_is_refused_even_for_the_holding_session() {
+    let t = t(true);
+    let a = who("desk-a");
+    let b = who("desk-b");
+    let s1 = t.sx.mint("desk-a", Door::Local, "c1");
+    let s2 = t.sx.mint("desk-a", Door::Local, "c2");
+    let sb = t.sx.mint("desk-b", Door::Local, "c3");
+    t.create("held", "key-ft440-0001", Some(&s1.id), &a);
+    let r = t.ok(
+        "claim",
+        json!({"ids":["FT-1"],"ttl_s":60,"idempotency_key":"key-ft440-0002","session":s1.id}),
+        &a,
+    );
+    let token = r["data"]["token"].as_str().unwrap().to_owned();
+    let code = |sc: &Value| sc["mws"]["code"].clone();
+    let try_release = |who: &Ident, session: Option<&str>, key: &str| {
+        let mut args = json!({"claim":"cl-1","idempotency_key":key});
+        if let Some(s) = session {
+            args["session"] = json!(s);
+        }
+        t.call("release", args, who).0
+    };
+    // no session, another session of the same agent, another agent
+    assert_eq!(
+        code(&try_release(&a, None, "key-ft440-0003")),
+        "not_permitted"
+    );
+    assert_eq!(
+        code(&try_release(&a, Some(&s2.id), "key-ft440-0004")),
+        "not_permitted"
+    );
+    assert_eq!(
+        code(&try_release(&b, Some(&sb.id), "key-ft440-0005")),
+        "not_permitted"
+    );
+    // another agent passing the holder's handle is treated as no session
+    assert_eq!(
+        code(&try_release(&b, Some(&s1.id), "key-ft440-0006")),
+        "not_permitted"
+    );
+    // the claim is still held, and get does not show the token
+    let got = t.ok(
+        "get",
+        json!({"ids":["FT-1"],"view":"work","session":s1.id}),
+        &a,
+    );
+    assert!(got["items"][0]["claim"].is_object(), "{got}");
+    assert!(!got.to_string().contains(&token));
+    // the holding session's own handle is refused too: handles are visible
+    assert_eq!(
+        code(&try_release(&a, Some(&s1.id), "key-ft440-0007")),
+        "not_permitted"
+    );
+    let got = t.ok("get", json!({"ids":["FT-1"],"view":"work"}), &a);
+    assert!(got["items"][0]["claim"].is_object(), "{got}");
 }

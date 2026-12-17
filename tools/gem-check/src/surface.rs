@@ -2,24 +2,25 @@
 //! from grepping source). One [`Item`] per thing that needs a GEM page.
 
 use flynnos_items::schema::Schema;
-use flynnos_ui_core::Model;
 
 /// One registered thing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
     /// The page folder: `mcp-tool`, `plan-op`, `registry`, `item-kind`,
-    /// `status`, `link-type`, `cli`, `ui-action`, `ui-screen`, `ui-lens`,
-    /// `config-key`.
+    /// `status`, `link-type`, `cli`,
+    /// `config-key`, `web-screen`, `mcp-prompt`, `mcp-resource`.
     pub kind: &'static str,
     pub id: String,
     /// One line for the page's `summary`.
     pub summary: String,
     /// The machine-readable spec the page's `spec_hash` covers.
     pub spec: String,
+    /// The names its page must explain: a kind's fields, a tool's arguments.
+    pub mentions: Vec<String>,
 }
 
 impl Item {
-    fn new(
+    pub(crate) fn new(
         kind: &'static str,
         id: impl Into<String>,
         summary: impl Into<String>,
@@ -30,7 +31,13 @@ impl Item {
             id: id.into(),
             summary: one_line(&summary.into()),
             spec,
+            mentions: Vec::new(),
         }
+    }
+
+    fn mentioning(mut self, names: impl IntoIterator<Item = String>) -> Item {
+        self.mentions = names.into_iter().collect();
+        self
     }
 
     /// `kind/id`, how the tool names an item.
@@ -55,23 +62,7 @@ fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// A file-name-safe form of an id: `@system` is `system`, `[]` is dropped,
-/// anything else outside `A-Za-z0-9._-` becomes `_`.
-pub fn slug(id: &str) -> String {
-    let s: String = id
-        .replace("[]", "")
-        .chars()
-        .filter(|c| *c != '@')
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    s.trim_start_matches('_').to_string()
-}
+pub use flynnos_gem_pages::section::slug;
 
 /// Every registered thing, sorted by key. Panics on a clash of two items on
 /// one page path, compared case-insensitively (an id scheme bug, found the
@@ -79,6 +70,7 @@ pub fn slug(id: &str) -> String {
 pub fn collect() -> Vec<Item> {
     let mut v = Vec::new();
     mcp_tools(&mut v);
+    mcp_wake(&mut v);
     plan_ops(&mut v);
     let schema = flynnos_items::Registry::new()
         .with(std::sync::Arc::new(flynnos_tickets::TicketSchema::default()))
@@ -94,8 +86,9 @@ pub fn collect() -> Vec<Item> {
     registries(&mut v, &schema);
     kinds(&mut v, &schema);
     cli(&mut v);
-    ui(&mut v);
     config(&mut v);
+    web_screens(&mut v);
+    guides(&mut v);
     v.sort_by_key(Item::key);
     let mut seen = std::collections::BTreeSet::new();
     for i in &v {
@@ -122,7 +115,51 @@ fn mcp_tools(v: &mut Vec<Item>) {
             t.write,
             t.always_load
         );
-        v.push(Item::new("mcp-tool", t.name, t.title, spec));
+        // `session` is on every tool and means the same everywhere
+        let args = t.schema["properties"]
+            .as_object()
+            .into_iter()
+            .flat_map(|p| p.keys().cloned())
+            .filter(|k| k != "session");
+        let args: Vec<String> = args.collect();
+        v.push(Item::new("mcp-tool", t.name, t.title, spec).mentioning(args));
+    }
+}
+
+/// The MCP prompt and the read-only resources of the wake contract (FT-178).
+fn mcp_wake(v: &mut Vec<Item>) {
+    for p in flynnos_mcp::wake::prompts() {
+        let args: Vec<String> = p
+            .arguments
+            .iter()
+            .flatten()
+            .map(|a| format!("{}:required={:?}", a.name, a.required))
+            .collect();
+        let spec = format!(
+            "prompt {} title={:?} description={:?} arguments={}",
+            p.name,
+            p.title,
+            p.description,
+            args.join(",")
+        );
+        v.push(Item::new(
+            "mcp-prompt",
+            p.name.clone(),
+            p.title.clone().unwrap_or_else(|| p.name.clone()),
+            spec,
+        ));
+    }
+    for r in flynnos_mcp::wake::resources() {
+        let spec = format!(
+            "resource {} uri={} mime={:?} title={:?} description={:?}",
+            r.name, r.uri, r.mime_type, r.title, r.description
+        );
+        v.push(Item::new(
+            "mcp-resource",
+            r.name.clone(),
+            r.title.clone().unwrap_or_else(|| r.name.clone()),
+            spec,
+        ));
     }
 }
 
@@ -229,12 +266,15 @@ fn kinds(v: &mut Vec<Item>, schema: &dyn Schema) {
                 f.description
             );
         }
-        v.push(Item::new(
-            "item-kind",
-            k.name.clone(),
-            format!("item kind `{}`", k.name),
-            spec,
-        ));
+        v.push(
+            Item::new(
+                "item-kind",
+                k.name.clone(),
+                format!("item kind `{}`", k.name),
+                spec,
+            )
+            .mentioning(k.fields.iter().map(|f| f.name.clone())),
+        );
     }
     for k in flynnos_tickets::kinds::KINDS {
         for (status, group) in k.statuses {
@@ -320,12 +360,64 @@ fn cli(v: &mut Vec<Item>) {
             format!("flynnos-periscope command: {synopsis} | {help}"),
         ));
     }
+    for (name, synopsis, help) in flynnos_resolver::COMMANDS {
+        v.push(Item::new(
+            "cli",
+            format!("flynnos-resolver {name}"),
+            format!("flynnos-resolver {synopsis}"),
+            format!("flynnos-resolver command: {synopsis} | {help}"),
+        ));
+    }
+    for (name, synopsis, help) in flynnos_anchor::COMMANDS {
+        v.push(Item::new(
+            "cli",
+            (*name).to_string(),
+            (*synopsis).to_string(),
+            format!("flynnos-anchor command: {synopsis} | {help}"),
+        ));
+    }
     for (name, synopsis, help) in flynnos_exam::COMMANDS {
         v.push(Item::new(
             "cli",
             (*name).to_string(),
             (*synopsis).to_string(),
             format!("flynnos-exam command: {synopsis} | {help}"),
+        ));
+    }
+    for (name, synopsis, help) in flynnos_channel::COMMANDS {
+        v.push(Item::new(
+            "cli",
+            (*name).to_string(),
+            (*synopsis).to_string(),
+            format!("flynnos-channel command: {synopsis} | {help}"),
+        ));
+    }
+    for (name, synopsis, help) in flynnos_copy::COMMANDS
+        .iter()
+        .chain(flynnos_copy::pin::COMMANDS)
+        .chain(flynnos_copy::plugin::COMMANDS)
+    {
+        v.push(Item::new(
+            "cli",
+            (*name).to_string(),
+            (*synopsis).to_string(),
+            format!("flynnos-copy command: {synopsis} | {help}"),
+        ));
+    }
+    for (name, synopsis, help) in portal_drift::COMMANDS {
+        v.push(Item::new(
+            "cli",
+            (*name).to_string(),
+            (*synopsis).to_string(),
+            format!("portal-drift command: {synopsis} | {help}"),
+        ));
+    }
+    for (name, synopsis, help) in skill_check::COMMANDS {
+        v.push(Item::new(
+            "cli",
+            (*name).to_string(),
+            (*synopsis).to_string(),
+            format!("skill-check command: {synopsis} | {help}"),
         ));
     }
     for (f, value, help) in flynnos_mcp::cli::FLAGS {
@@ -338,94 +430,177 @@ fn cli(v: &mut Vec<Item>) {
     }
 }
 
-/// One UI action as the registry has it, for the combined pages.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UiAction {
-    pub id: String,
-    pub title: String,
-    /// `global`, `screen:x`, `panel:x` or `overlay:x`.
-    pub scope: String,
-    /// Default keys in display order.
-    pub keys: Vec<String>,
-}
+/// The Portal web app's screens (`web/src/lib/router.svelte.ts`, `PATHS`):
+/// id, address, one line. A test (`tests/web_screens.rs`) keeps this list true
+/// to the router, so a new screen cannot ship without a line here and a page.
+pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
+    (
+        "home",
+        "/",
+        "Home: greeting, what changed since you last looked, and the health strip",
+    ),
+    (
+        "search",
+        "/search",
+        "Search: find items from the index kept on this device, with answer cards, and capture what you typed",
+    ),
+    (
+        "capture",
+        "/capture",
+        "Capture: one box, one press, with an offline queue that sends in order when the server is back",
+    ),
+    (
+        "assets",
+        "/assets",
+        "Assets: a shell until the data routes exist",
+    ),
+    (
+        "more",
+        "/more",
+        "All screens: one list of every screen, built from the screen files (Tickets and Codex for Views), then this build and install; no settings",
+    ),
+    (
+        "review",
+        "/review",
+        "Review: one stack of unconfirmed guesses and proposals, swipe or tap to confirm, reject or ask",
+    ),
+    (
+        "signin",
+        "/signin",
+        "Sign in with a passkey (Face ID or Touch ID), no name typed",
+    ),
+    (
+        "enrol",
+        "/enrol",
+        "Make a passkey from a one-time link in the address",
+    ),
+    (
+        "security",
+        "/security",
+        "Passkeys, signed-in devices, agent tokens and the Chrome extension's tokens; revoke; sign out",
+    ),
+    (
+        "ext-authorize",
+        "/ext/authorize",
+        "Connect the Chrome extension: one passkey tap approves its listed scopes for 30 minutes",
+    ),
+    (
+        "work",
+        "/work",
+        "Work: who is working on what, what waits on Flynn, blocked, next, due and overdue, per project (read only)",
+    ),
+    (
+        "devices",
+        "/devices",
+        "Devices: your own devices, up or off, how to reach them, notes and the last commands run on them; Approve a waiting device with a fresh passkey check",
+    ),
+    (
+        "guides",
+        "/guides",
+        "Guides: step-by-step setups for a bench instrument (the OWON meter first), the key or jack lit on its panel picture",
+    ),
+    (
+        "loops",
+        "/loops",
+        "Checkpoints and open loops per project: the latest checkpoint and the open loops with their ages, read only",
+    ),
+    (
+        "categories",
+        "/categories",
+        "Areas and sub-categories for tickets: add, rename, hide",
+    ),
+    (
+        "decisions",
+        "/decisions",
+        "Decisions: the register, read only, with Flynn's words kept apart from Claude's reading",
+    ),
+    (
+        "changes",
+        "/changes",
+        "Recent changes: who, when and why, with undo by change set inside the window",
+    ),
+    (
+        "github",
+        "/github",
+        "GitHub status from PERISCOPE: open pull requests, runs and red main branches, read only",
+    ),
+    (
+        "help",
+        "/help",
+        "GEM: the manual pages in a list that folds by section, the open page beside it, and its headings to jump to, read only",
+    ),
+    (
+        "item",
+        "/i/<id>",
+        "Item page: one item at a permanent address, with who made it, its connections and its history",
+    ),
+    (
+        "views",
+        "/views",
+        "Views: the items of one kind as a list or a table, drawn from the registry and the index kept on this device",
+    ),
+    (
+        "approve",
+        "/approve/<id>",
+        "Approve a power change: the exact change from the plan, the agent's words beside it, approve or deny with Face ID on the iPhone set up for approvals",
+    ),
+    (
+        "notes",
+        "/notes",
+        "Notes: a placeholder in the side menu that says notes come in stage 4, with nothing made up on it",
+    ),
+    (
+        "codex",
+        "/codex",
+        "Codex: the landing, with a big search, the area tree, facets, a needs-a-look strip and every page as a picture card",
+    ),
+    (
+        "settings",
+        "/settings",
+        "Settings: every setting but Profile's: the list to Profile, menu editing, the Show me switch, Security and All screens, then the start page and Home tiles",
+    ),
+    (
+        "profile",
+        "/profile",
+        "Profile: Flynn's appearance (theme, text size, motion), how the side menu sits (docked, auto or hidden), and the way to Security, kept on this device",
+    ),
+    (
+        "notifications",
+        "/notifications",
+        "Notifications: one row per waiting thing; the bell's page on a phone, a centred box on a big screen",
+    ),
+    (
+        "index",
+        "/index",
+        "The old All screens address: it sends to the one All screens page at /more, adding no history step",
+    ),
+];
 
-/// Every UI action of the installed lenses, sorted by id.
-pub fn ui_actions() -> Vec<UiAction> {
-    let mut m = Model::new();
-    for l in portal_live::registry_lenses() {
-        let id = l.id();
-        m.install(l).unwrap_or_else(|e| panic!("lens {id}: {e}"));
-    }
-    let mut v: Vec<UiAction> = m
-        .registry()
-        .iter()
-        .map(|a| UiAction {
-            id: a.id.to_string(),
-            title: a.title.clone(),
-            scope: a.scope.to_string(),
-            keys: a.keys.iter().map(ToString::to_string).collect(),
-        })
-        .collect();
-    v.sort_by(|a, b| a.id.cmp(&b.id));
-    v
-}
-
-fn ui(v: &mut Vec<Item>) {
-    let mut m = Model::new();
-    let mut lenses: Vec<String> = Vec::new();
-    for l in portal_live::registry_lenses() {
-        let id = l.id();
-        lenses.push(id.to_string());
-        m.install(l).unwrap_or_else(|e| panic!("lens {id}: {e}"));
-    }
-    for a in m.registry().iter() {
-        let keys: Vec<String> = a.keys.iter().map(ToString::to_string).collect();
-        let over: Vec<String> = a.overrides.iter().map(ToString::to_string).collect();
-        let spec = format!(
-            "action {} title={} scope={} keys={} overrides={} gem={}",
-            a.id,
-            a.title,
-            a.scope,
-            keys.join(","),
-            over.join(","),
-            a.gem
-        );
+fn web_screens(v: &mut Vec<Item>) {
+    for (id, path, what) in WEB_SCREENS {
         v.push(Item::new(
-            "ui-action",
-            a.id.as_str(),
-            format!("{} (action {})", a.title, a.id),
-            spec,
+            "web-screen",
+            *id,
+            *what,
+            format!("web-screen {id} path={path} what={what}"),
         ));
     }
-    for s in m.screens() {
+}
+
+/// Guides that stand alone, each one a page of its own (the owner's yes for
+/// each row is given with its page).
+const GUIDES: &[(&str, &str)] = &[(
+    "add a device",
+    "Adding a device: the setup line, saying yes in the Portal or a chat, setting up again, taking one off",
+)];
+
+fn guides(v: &mut Vec<Item>) {
+    for (id, what) in GUIDES {
         v.push(Item::new(
-            "ui-screen",
-            s.id.clone(),
-            format!("{} (screen {})", s.title, s.id),
-            format!("screen {} title={} lens={}", s.id, s.title, s.lens),
-        ));
-    }
-    // a lens: its id with the ids of everything it registers
-    lenses.sort();
-    for id in lenses {
-        let mut parts: Vec<String> = m
-            .registry()
-            .iter()
-            .filter(|a| a.id.owner() == id)
-            .map(|a| format!("action:{}", a.id))
-            .collect();
-        parts.extend(
-            m.screens()
-                .iter()
-                .filter(|s| s.lens == id)
-                .map(|s| format!("screen:{}", s.id)),
-        );
-        parts.sort();
-        v.push(Item::new(
-            "ui-lens",
-            id.clone(),
-            format!("UI lens `{id}`"),
-            format!("lens {id} registers {}", parts.join(",")),
+            "guide",
+            *id,
+            *what,
+            format!("guide {id}: {what}"),
         ));
     }
 }
@@ -450,5 +625,13 @@ fn config(v: &mut Vec<Item>) {
     }
     for (k, what) in portal_live::config::TERMINAL_KEYS {
         add("flynnos", format!("portal.terminal.{k}"), what);
+    }
+    // the flynnos-periscope service's own config file (`[webhook]`, FT-181)
+    for (k, what) in flynnos_periscope::WEBHOOK_KEYS {
+        add("periscope", format!("webhook.{k}"), what);
+    }
+    // the flynnos-resolver service's own config file (`[resolver]`, FT-242)
+    for (k, what) in flynnos_resolver::KEYS {
+        add("resolver", (*k).to_string(), what);
     }
 }

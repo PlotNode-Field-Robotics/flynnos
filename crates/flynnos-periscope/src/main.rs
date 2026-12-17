@@ -6,7 +6,7 @@
 //! ```
 
 use flynnos_periscope::COMMANDS;
-use flynnos_periscope::config::{Config, TokenId, read_tokens};
+use flynnos_periscope::config::{Config, TokenId, read_tokens, read_webhook_secret};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -51,8 +51,18 @@ fn main() -> ExitCode {
                         TokenId::Default => "default".into(),
                     })
                     .collect();
+                let hook = match &c.webhook {
+                    Some(w) => {
+                        read_webhook_secret(&w.secret_file)?;
+                        format!(
+                            "; webhook on {} (min_gap_s {}), its secret file private",
+                            w.listen, w.min_gap_s
+                        )
+                    }
+                    None => String::new(),
+                };
                 println!(
-                    "ok: {} repositories, every {}s, state in {}; {} token files ({}), each private",
+                    "ok: {} repositories, every {}s, state in {}; {} token files ({}), each private{hook}",
                     c.repos.len(),
                     c.interval_s,
                     c.state_dir.display(),

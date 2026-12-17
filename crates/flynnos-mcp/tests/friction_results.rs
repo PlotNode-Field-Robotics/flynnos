@@ -139,6 +139,12 @@ fn an_apply_result_has_no_second_copy_and_a_short_head() {
     // nothing empty is sent
     assert!(r["data"].get("warnings").is_none(), "{r}");
     assert!(r["data"].get("replanned").is_none(), "{r}");
+    // FT-640: no second copy of the lone item, no constant keys, no null
+    // checkpoint
+    assert!(r["mws"].get("object").is_none(), "{r}");
+    assert!(r["mws"].get("version_argument").is_none(), "{r}");
+    assert!(r["data"]["receipt"].get("checkpoint").is_none(), "{r}");
+    assert!(r["data"]["receipt"]["record_hash"].is_string(), "{r}");
     let short = r["data"]["ledger"]["head"].as_str().unwrap();
     assert_eq!(short.len(), 12, "{r}");
     assert!(short.chars().all(|c| c.is_ascii_hexdigit()));
@@ -172,7 +178,7 @@ fn one_guarded_update_is_one_call_with_every_guard() {
     let r = a.ok("apply", json!({"ops":[op],"idempotency_key":"k-fr-0041"}));
     assert_eq!(a.tools()[before..], ["apply"], "one call, no plan");
     assert_eq!(r["mws"]["outcome"], "applied");
-    assert_eq!(r["mws"]["object"]["version"], "v:2");
+    assert_eq!(r["mws"]["items"][0]["version"], "v:2");
     assert_eq!(
         a.ok("get", json!({"ids":[id]}))["items"][0]["fields"]["status"],
         "doing"
@@ -246,7 +252,8 @@ fn an_update_that_does_not_qualify_goes_to_plan() {
         json!([{"op":"update","id":id,"set":{"priority":1}}]),
         json!([{"op":"update","targets":{(id.clone()):v},"set":{"priority":1}}]),
         json!([{"op":"update","where":{"filter":{"status":"todo"}},"set":{"priority":1}}]),
-        json!([{"op":"close","id":id,"expected_version":v}]),
+        // a close with no version (one with a version goes inline, FT-946)
+        json!([{"op":"close","id":id}]),
         // a kind change keeps its preview
         json!([{"op":"update","id":id,"expected_version":v,"set":{"kind":"idea"}}]),
     ];
@@ -345,20 +352,39 @@ fn an_in_plan_conflict_does_not_blame_another_writer() {
     let c = &sc["error"]["conflicts"][0];
     assert_eq!(c["changed_by"]["agent"], "a");
     assert_eq!(c["changed_by"]["versions"], "v:2..v:3");
-    // and a version from the future gets no range at all
+    // and a version from the future is the caller's mistake, not a
+    // conflict: no changed_by, no re-plan, the current v named (FT-622)
     let (sc, err) = b.call(
         "plan",
         json!({"ops":[{"op":"update","id":id,"expected_version":"v:9","set":{"status":"todo"}}]}),
     );
     assert!(err, "{sc}");
-    assert!(
-        sc["error"]["conflicts"][0]["changed_by"]
-            .get("versions")
-            .is_none(),
+    assert_eq!(sc["error"]["code"], "invalid_argument", "{sc}");
+    assert!(sc["error"].get("conflicts").is_none(), "{sc}");
+    assert!(sc["error"]["replan"].is_null(), "{sc}");
+    assert_eq!(
+        sc["error"]["problems"][0]["path"], "/ops/0/expected_version",
         "{sc}"
     );
+    assert!(sc.to_string().contains("v:3"), "{sc}");
     assert!(
         sc.to_string().contains("a version it has not reached"),
         "{sc}"
     );
+}
+
+/// FT-409: an update sends no empty `created` / `created_ids`.
+#[test]
+fn an_update_apply_omits_empty_created() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    let id = long_item(&a, "k-fr-0901");
+    let v = v_of(&a, &id);
+    let r = a.ok(
+        "apply",
+        json!({"ops":[{"op":"update","id":id,"expected_version":v,"set":{"status":"done"}}],
+            "idempotency_key":"k-fr-0902"}),
+    );
+    assert!(r["data"].get("created").is_none(), "{r}");
+    assert!(r["data"].get("created_ids").is_none(), "{r}");
 }

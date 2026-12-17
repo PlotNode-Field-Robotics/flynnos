@@ -19,6 +19,13 @@
 //! owner key) with the configured [`OwnerVerifier`]. MCP callers can never be
 //! the owner. The key and the verifier land with K-6 (#70); until one is
 //! configured, every owner proof is refused.
+//!
+//! One narrow exception (FT-466, RL-55): [`Principal::web_owner`] is the
+//! owner on the web channel, made by the Portal's step-up route only after a
+//! fresh passkey assertion for that very action verified. It carries the
+//! passkey's short id, and TRON lets it run only the ops in
+//! [`crate::step_up`] (confirm an asset, undo an agent's change, add, hide
+//! or show a top-level category).
 
 use flynnos_items::Actor;
 
@@ -74,12 +81,33 @@ pub struct Principal {
     session: String,
     role: Role,
     channel: Channel,
+    /// The passkey's short id (the Portal's `Passkey.id`) of a step-up owner
+    /// ([`Principal::web_owner`]); `None` for every other principal.
+    passkey: Option<String>,
 }
 
 impl Principal {
     /// A caller on the MCP server: always an agent.
     pub fn mcp(agent: impl Into<String>, session: impl Into<String>) -> Self {
         Self::make(agent, session, Role::Agent, Channel::Mcp)
+    }
+
+    /// The MCP server's own handler, writing the one update that follows a
+    /// form its client answered yes (FT-207): role `agent_form`, an agent in
+    /// every gate, never the owner, and the only caller RC-015 lets write the
+    /// form label. Only the server's confirm handler calls this; no request,
+    /// op, Portal route or import can reach it.
+    pub fn mcp_form(agent: impl Into<String>, session: impl Into<String>) -> Self {
+        Self::make(agent, session, Role::FormAgent, Channel::Mcp)
+    }
+
+    /// The MCP server's own `device` accept handler, writing the accept's ops
+    /// after the agent relays Flynn's yes (FT-1075): role `agent_accept`, an
+    /// agent in every gate, never the owner, and the only non-owner caller
+    /// RC-042 lets make an SSH device ready. Only that handler calls this; no
+    /// request, op, Portal route or import can reach it.
+    pub fn mcp_accept(agent: impl Into<String>, session: impl Into<String>) -> Self {
+        Self::make(agent, session, Role::AcceptAgent, Channel::Mcp)
     }
 
     /// A person writing through a trusted app on the MCP server (the Mac
@@ -108,6 +136,34 @@ impl Principal {
         Self::make(agent, session, Role::Agent, Channel::Web)
     }
 
+    /// A person signed in to the Portal with a passkey: role `human`, channel
+    /// `web` (never `mcp`), never the owner (every op and rule gate treats it
+    /// as an agent, [`Role::gate`]). The caller is the Portal's own checked
+    /// session, so the ledger stamps its writes with the person's own
+    /// provenance (`stamp_for`), not an agent's.
+    pub fn web_human(agent: impl Into<String>, session: impl Into<String>) -> Self {
+        Self::make(agent, session, Role::Human, Channel::Web)
+    }
+
+    /// Flynn as the owner on the Portal, for one action approved by a fresh
+    /// passkey check (FT-466, RL-55): role `owner`, channel `web`, and the
+    /// short id of the passkey that signed. Only the Portal's step-up
+    /// route makes one, after the assertion for that action verified; no MCP
+    /// or agent path does. TRON refuses every op outside
+    /// [`crate::step_up::STEP_UP_OPS`] for it, so it is the owner for
+    /// confirming an asset, undoing an agent's change, and adding, hiding or
+    /// showing a top-level category, and nothing else.
+    pub fn web_owner(
+        agent: impl Into<String>,
+        session: impl Into<String>,
+        passkey_id: impl Into<String>,
+    ) -> Self {
+        Principal {
+            passkey: Some(passkey_id.into()),
+            ..Self::make(agent, session, Role::Owner, Channel::Web)
+        }
+    }
+
     /// TRON's own writes (spawned copies, rights records).
     #[allow(dead_code)]
     pub(crate) fn kernel(session: impl Into<String>) -> Self {
@@ -129,6 +185,7 @@ impl Principal {
             session: session.into(),
             role,
             channel: ch,
+            passkey: None,
         }
     }
 
@@ -145,6 +202,17 @@ impl Principal {
         self.channel
     }
 
+    /// The passkey's short id of a step-up owner
+    /// ([`Principal::web_owner`]), else `None`.
+    pub fn passkey(&self) -> Option<&str> {
+        self.passkey.as_deref()
+    }
+
+    /// Whether this is a step-up owner, limited to the step-up ops.
+    pub fn is_step_up(&self) -> bool {
+        self.passkey.is_some()
+    }
+
     /// The ledger's actor for this principal (agent and session).
     pub fn actor(&self) -> Actor {
         Actor {
@@ -159,15 +227,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_person_on_the_portal_is_stamped_with_their_own_provenance() {
+        let label = |p: &Principal| {
+            let s = crate::stamp_for(p, [0; 32]);
+            assert_eq!(s.label, s.ceiling, "the label is the ceiling");
+            s.label
+        };
+        // a passkey session: the top label, as a label only
+        assert_eq!(
+            label(&Principal::web_human("flynn", "s")),
+            disc::LABEL_OWNER
+        );
+        // everything else keeps the label of its role
+        assert_eq!(
+            label(&Principal::human("flynn", "s")),
+            disc::LABEL_AI_GUESS,
+            "a person through the MCP server is not a signed-in Portal session"
+        );
+        assert_eq!(label(&Principal::mcp("a", "s")), disc::LABEL_AI_GUESS);
+        assert_eq!(label(&Principal::web("a", "s")), disc::LABEL_AI_GUESS);
+        assert_eq!(label(&Principal::cli("a", "s")), disc::LABEL_AI_GUESS);
+        assert_eq!(
+            label(&Principal::connector("conn:x", "s")),
+            disc::LABEL_OUTSIDE
+        );
+        assert_eq!(
+            label(&Principal::cli("a", "s").as_owner()),
+            disc::LABEL_OWNER
+        );
+    }
+
+    #[test]
     fn roles_come_from_the_channel() {
         assert_eq!(Principal::mcp("owner", "s").role(), Role::Agent);
         assert_eq!(Principal::web("owner", "s").role(), Role::Agent);
         assert_eq!(Principal::human("flynn", "s").role(), Role::Human);
         assert_eq!(Principal::human("flynn", "s").role().gate(), Role::Agent);
+        let w = Principal::web_human("flynn", "s");
+        assert_eq!((w.role(), w.channel()), (Role::Human, Channel::Web));
+        assert_eq!(w.role().gate(), Role::Agent);
+        assert_eq!(Principal::human("flynn", "s").channel(), Channel::Mcp);
         assert_eq!(Principal::cli("x", "s").role(), Role::Agent);
         assert_eq!(Principal::cli("x", "s").as_owner().role(), Role::Owner);
         assert_eq!(Principal::connector("conn:x", "s").role(), Role::Connector);
         assert_eq!(Principal::kernel("k").channel(), Channel::Kernel);
         assert_eq!(Principal::mcp("a", "b").actor().session, "b");
+        // the step-up owner: owner on the web, with its passkey, and no
+        // other constructor carries a passkey
+        let o = Principal::web_owner("flynn", "portal:s", "cred");
+        assert_eq!((o.role(), o.channel()), (Role::Owner, Channel::Web));
+        assert_eq!(o.passkey(), Some("cred"));
+        assert!(o.is_step_up());
+        for p in [
+            Principal::mcp("a", "s"),
+            Principal::human("flynn", "s"),
+            Principal::web_human("flynn", "s"),
+            Principal::web("a", "s"),
+            Principal::cli("a", "s"),
+            Principal::cli("a", "s").as_owner(),
+            Principal::connector("conn:x", "s"),
+        ] {
+            assert!(!p.is_step_up(), "{p:?}");
+        }
+        assert_ne!(
+            o,
+            Principal::web_owner("flynn", "portal:s", "other"),
+            "another passkey is another principal"
+        );
     }
 }

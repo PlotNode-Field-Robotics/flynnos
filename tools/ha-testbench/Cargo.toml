@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "Home Assistant testbench (F-053.2): fake EG4 Modbus RTU slave on a pty, fake eero cloud API, and the checker that drives a real Home Assistant Core plus Mosquitto in CI. Test tooling only; nothing here ships."
+description = "Home Assistant testbench (F-053.2): fake EG4 Modbus RTU slave on a pty, fake eero cloud API, a fake Supervisor and a TLS-fronted real Kora for the Tentacle app (FT-821 H4), and the checker that drives a real Home Assistant Core plus Mosquitto in CI. Test tooling only; nothing here ships."
 license.workspace = true
 
 [dependencies]
@@ -19,6 +19,14 @@ ureq = { version = "3", default-features = false }
 # The checker reads the retained topology topic from Mosquitto. Plain TCP, no
 # TLS (same setting as eg4-reader and eero-reader).
 rumqttc = { version = "0.25", default-features = false }
+# The Tentacle app check (FT-821 H4): the real Kora ingest (signature check,
+# Batch::check, enrolment) is what takes the app's batches, and its HTTP
+# request reader parses the fake Supervisor's requests. A workspace crate.
+kora = { path = "../../crates/kora" }
+# TLS in front of that Kora, as Caddy is on ARCADE, so the app's real HTTPS
+# client and its `kora_ca_cert` are what is tested. Already in the tree (the
+# Tentacle, eero-reader): ring provider, no openssl, no aws-lc.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 [dev-dependencies]
 # Unit tests cross-check the fake's CRC and register map against the real

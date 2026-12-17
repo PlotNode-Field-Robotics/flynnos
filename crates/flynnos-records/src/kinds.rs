@@ -14,10 +14,36 @@ pub const RULE: &str = "rule";
 pub const RULE_PREFIX: &str = "RL";
 pub const INSTRUCTION: &str = "instruction";
 pub const INSTRUCTION_PREFIX: &str = "IN";
+/// A procedure (a skill): an instruction-record subtype, one record per
+/// version (Stage 4, F-061.1).
+pub const PROCEDURE: &str = "procedure";
+pub const PROCEDURE_PREFIX: &str = "PRC";
 pub const CHECKPOINT: &str = "checkpoint";
 pub const HANDOFF: &str = "handoff";
 /// Checkpoints and handoffs share one counter.
 pub const CHECKPOINT_PREFIX: &str = "CP";
+/// A status update (FT-677, F-079): a short dated note of what was done since
+/// the last one. A kind inside the `checkpoint` type with its own counter.
+pub const STATUS_UPDATE: &str = "status_update";
+pub const STATUS_UPDATE_PREFIX: &str = "SU";
+/// A mark (FT-715, F-082): one highlight, note or favourite Flynn made on a
+/// GEM page. The page is never changed; the mark is stored apart and drawn on
+/// top. Its own record type, so nothing that lists work ever shows it.
+pub const MARK: &str = flynnos_items::MARK_KIND;
+pub const MARK_PREFIX: &str = "MK";
+/// A note (FT-860, F-085): Flynn's own loose thinking, or an agent's note
+/// for him, that any item can link to. Tags, no folders. Its own record type.
+pub const NOTE: &str = "note";
+pub const NOTE_PREFIX: &str = "NT";
+/// The longest body of a note, in characters (a Codex article's).
+pub const NOTE_BODY_MAX: usize = 64 * 1024;
+/// Whom an agent's note is for: only Flynn, so it shows in his own list.
+pub const NOTE_FOR: &[&str] = &["flynn"];
+/// How the words got here: Flynn typed them, or an agent wrote down what he
+/// said (relayed). Only Flynn writes `owner` (RC-052).
+pub const NOTE_LABELS: &[&str] = &["owner", "relayed"];
+/// Where a note was written.
+pub const NOTE_SOURCES: &[&str] = &["portal", "capture", "mcp"];
 pub const OPEN_LOOP: &str = "open_loop";
 pub const OPEN_LOOP_PREFIX: &str = "OL";
 pub const PERSON: &str = "person";
@@ -26,6 +52,11 @@ pub const SERVICE: &str = "service";
 pub const SERVICE_PREFIX: &str = "SV";
 pub const DEVICE: &str = "device";
 pub const DEVICE_PREFIX: &str = "DV";
+/// A device is reached only while `ready` (HydraP0id, F-084).
+pub const DEVICE_STATES: &[&str] = &["waiting", "ready", "retired"];
+/// How FlynnOS reaches a device: over SSH (the default), or as a screen
+/// running the FlynnOS TV app, which only shows things and has no shell (FT-756).
+pub const DEVICE_REACH: &[&str] = &["ssh", "screen"];
 
 /// The id prefixes whose numbers display padded to three digits, so every
 /// doc, commit and chat that cites `F-058` still finds it.
@@ -38,12 +69,23 @@ pub const DECISION_STATUSES: &[&str] =
 /// Who said the words: typed under owner proof, written by an agent and
 /// confirmed under owner proof, or an agent's record not yet confirmed.
 pub const LABELS: &[&str] = &["owner", "owner_confirmed", "relayed"];
+/// The label of words whose agent's client returned yes to the form "is
+/// this what you said?" (FT-207). Not signed and not owner proof: it sits
+/// below `owner_confirmed` (a passkey signature), is not an owner label, and
+/// nothing that needs the owner (RL-55, RL-56, RL-60) accepts it. RC-015
+/// refuses any write of it except the MCP server's own form write.
+pub const FORM_LABEL: &str = "relayed_form_yes";
+/// A decision's word labels: [`LABELS`] plus [`FORM_LABEL`].
+pub const DECISION_LABELS: &[&str] = &["owner", "owner_confirmed", "relayed", FORM_LABEL];
 /// The groups of the canonical rules.
 pub const RULE_GROUPS: &[&str] = &["W", "D", "C", "S", "H", "A", "T"];
 /// How hard a rule binds.
 pub const STRENGTHS: &[&str] = &["safety", "must", "should"];
 /// The state of a rule or an instruction; the first is the default.
 pub const RULE_STATES: &[&str] = &["proposed", "confirmed", "live", "retired"];
+/// The state of a procedure; the first is the default. No `confirmed`: a
+/// procedure goes live on the owner's confirm.
+pub const PROCEDURE_STATES: &[&str] = &["proposed", "live", "retired"];
 /// When a confirmed rule goes live; the first is the default.
 pub const GOES_LIVE: &[&str] = &["on_confirm", "on_switch"];
 /// The instruction files that are chained into FlynnOS.
@@ -51,6 +93,34 @@ pub const INSTRUCTION_FILES: &[&str] =
     &["RULES.md", "STANDING-ORDERS.md", "AGENTS.md", "CLAUDE.md"];
 /// Who wrote a checkpoint.
 pub const CHECKPOINT_BY: &[&str] = &["written", "mechanical"];
+/// How the work stands, as a status update may say it; none is the default.
+pub const HEALTHS: &[&str] = &["on_track", "at_risk", "off_track", "complete"];
+/// The longest body of a status update, in characters.
+pub const STATUS_BODY_MAX: usize = 4000;
+/// The id prefixes a status update's `items` may name: every record but a
+/// person, who is never named in one.
+pub const STATUS_ITEMS: &[&str] = &[
+    "FT", "AS", "PL", "CDX", "PJ", "ST", "SP", "F", "D", "RL", "IN", "PRC", "CP", "OL", "SV", "DV",
+];
+/// The kinds of mark: three highlight colours, bold, underline, a note on a
+/// piece of text, a note on the whole page, and a favourite (star).
+pub const MARK_STYLES: &[&str] = &[
+    "yellow",
+    "green",
+    "blue",
+    "bold",
+    "underline",
+    "note",
+    "page_note",
+    "star",
+];
+/// The longest `target`, `quote`, `before`/`after`, `section` and `note` of a
+/// mark, in characters.
+pub const MARK_TARGET_MAX: usize = 210;
+pub const MARK_QUOTE_MAX: usize = 1000;
+pub const MARK_AROUND_MAX: usize = 120;
+pub const MARK_SECTION_MAX: usize = 200;
+pub const MARK_NOTE_MAX: usize = 4000;
 /// The state of a handoff; the first is the default.
 pub const HANDOFF_STATES: &[&str] = &["open", "accepted", "expired"];
 /// The state of an open loop; the first is the default.
@@ -60,8 +130,8 @@ pub const PLANS: &[&str] = &["free", "paid", "none"];
 
 /// Every id prefix a loop's `item` may point at.
 pub const ANY_ITEM: &[&str] = &[
-    "FT", "CAT", "AS", "PL", "RD", "CDX", "PJ", "ST", "SP", "F", "D", "RL", "IN", "CP", "OL", "PE",
-    "SV", "DV",
+    "FT", "CAT", "AS", "PL", "RD", "CDX", "PJ", "ST", "SP", "F", "D", "RL", "IN", "PRC", "CP",
+    "OL", "PE", "SV", "DV",
 ];
 
 fn text(max: usize) -> FieldType {
@@ -170,7 +240,7 @@ fn decision() -> KindSpec {
         ),
         f(
             "words_label",
-            one_of(LABELS),
+            one_of(DECISION_LABELS),
             false,
             "who said the words; needed when words is set",
         ),
@@ -381,6 +451,95 @@ fn instruction() -> KindSpec {
     }
 }
 
+/// A procedure version: the manifest of its blobs and its digest, and the
+/// confirm path. `confirmed_hash` holds the full digest the owner confirmed.
+fn procedure() -> KindSpec {
+    use crate::procedure::{MAX_FILE_SIZE, MAX_FILES, MAX_NAME, MAX_PATH};
+    KindSpec {
+        name: PROCEDURE.into(),
+        prefix: PROCEDURE_PREFIX.into(),
+        parent_kinds: Vec::new(),
+        fields: vec![
+            f(
+                "name",
+                text(MAX_NAME),
+                true,
+                "the skill name: lowercase letters, digits, hyphens",
+            ),
+            f(
+                "version",
+                int(1, 1_000_000),
+                true,
+                "1, 2, ...: one record per version",
+            ),
+            f(
+                "files",
+                FieldType::List {
+                    item: Box::new(FieldType::Object {
+                        fields: vec![
+                            f("path", text(MAX_PATH), true, "SKILL.md or references/x.md"),
+                            f("sha256", text(64), true, "the blob's sha256, 64 hex"),
+                            f("size", int(0, MAX_FILE_SIZE), true, "bytes"),
+                        ],
+                    }),
+                    max_items: MAX_FILES,
+                },
+                true,
+                "the manifest: every file as a blob",
+            ),
+            f(
+                "digest",
+                text(71),
+                true,
+                "sha256: and the manifest's digest, the content hash",
+            ),
+            f(
+                "focus_on",
+                list(10, 54),
+                false,
+                "kinds or tag:<tag> a brief focus names it for",
+            ),
+            f(
+                "state",
+                one_of(PROCEDURE_STATES),
+                false,
+                "default proposed; only the owner confirms",
+            ),
+            f(
+                "confirmed_hash",
+                text(71),
+                false,
+                "the digest the owner confirmed; written only by the owner",
+            ),
+            f(
+                "confirm_note",
+                text(500),
+                false,
+                "the owner's words of the yes, quoted",
+            ),
+            f(
+                "confirmed_by",
+                text(80),
+                false,
+                "who confirmed, and the proof's session; the owner's",
+            ),
+            f(
+                "proposed_by",
+                text(80),
+                false,
+                "the agent that proposed it; set at create",
+            ),
+            f(
+                "retired_by",
+                text(40),
+                false,
+                "the decision or newer version that retired it",
+            ),
+            tags(),
+        ],
+    }
+}
+
 fn checkpoint() -> KindSpec {
     KindSpec {
         name: CHECKPOINT.into(),
@@ -455,6 +614,127 @@ fn handoff() -> KindSpec {
             ),
             f("state", one_of(HANDOFF_STATES), false, "default open"),
             f("accepted_by", text(48), false, "the session that took it"),
+        ],
+    }
+}
+
+/// When and by whom are the write's own time and writer, so neither is a field.
+fn status_update() -> KindSpec {
+    KindSpec {
+        name: STATUS_UPDATE.into(),
+        prefix: STATUS_UPDATE_PREFIX.into(),
+        parent_kinds: Vec::new(),
+        fields: vec![
+            f("title", text(200), true, "one line: what happened"),
+            f(
+                "body",
+                md(STATUS_BODY_MAX),
+                true,
+                "what was done since the last one, short and high level",
+            ),
+            f("health", one_of(HEALTHS), false, "how the work stands"),
+            f(
+                "items",
+                FieldType::List {
+                    item: Box::new(refs(STATUS_ITEMS)),
+                    max_items: 30,
+                },
+                false,
+                "the ids it is about",
+            ),
+        ],
+    }
+}
+
+/// Who and when are the write's own, so neither is a field.
+fn mark() -> KindSpec {
+    KindSpec {
+        name: MARK.into(),
+        prefix: MARK_PREFIX.into(),
+        parent_kinds: Vec::new(),
+        fields: vec![
+            f(
+                "target",
+                text(MARK_TARGET_MAX),
+                true,
+                "what it is on: gem:<kind>/<name>",
+            ),
+            f("style", one_of(MARK_STYLES), true, "which kind of mark"),
+            f("quote", text(MARK_QUOTE_MAX), false, "the marked words"),
+            f(
+                "before",
+                text(MARK_AROUND_MAX),
+                false,
+                "the words just before the quote",
+            ),
+            f(
+                "after",
+                text(MARK_AROUND_MAX),
+                false,
+                "the words just after the quote",
+            ),
+            f(
+                "section",
+                text(MARK_SECTION_MAX),
+                false,
+                "the heading it is under",
+            ),
+            f("note", text(MARK_NOTE_MAX), false, "Flynn's note"),
+        ],
+    }
+}
+
+/// Who wrote it is the creating write's own writer, worked out by the server
+/// (the computed `author`), so it is not a field a caller can send.
+fn note() -> KindSpec {
+    KindSpec {
+        name: NOTE.into(),
+        prefix: NOTE_PREFIX.into(),
+        parent_kinds: Vec::new(),
+        fields: vec![
+            f(
+                "title",
+                text(200),
+                false,
+                "one line; when empty the first line of the body stands for it",
+            ),
+            f(
+                "body",
+                md(NOTE_BODY_MAX),
+                true,
+                "the note, Markdown; - [ ] and - [x] are tick boxes",
+            ),
+            tags(),
+            f(
+                "pinned",
+                FieldType::Bool,
+                false,
+                "kept at the top of the list; only Flynn pins",
+            ),
+            f(
+                "archived",
+                FieldType::Bool,
+                false,
+                "true hides it from the list; nothing is deleted",
+            ),
+            f(
+                "for",
+                one_of(NOTE_FOR),
+                false,
+                "an agent's note written for Flynn: flynn",
+            ),
+            f(
+                "label",
+                one_of(NOTE_LABELS),
+                false,
+                "owner (Flynn typed it) or relayed (an agent wrote down what he said)",
+            ),
+            f(
+                "source",
+                one_of(NOTE_SOURCES),
+                false,
+                "where it was written: portal, capture or mcp",
+            ),
         ],
     }
 }
@@ -546,6 +826,52 @@ fn device() -> KindSpec {
                 false,
                 "its id in the config file",
             ),
+            f("job", text(200), false, "what it is for right now"),
+            f("system", text(80), false, "what it runs"),
+            f(
+                "state",
+                one_of(DEVICE_STATES),
+                false,
+                "waiting for the owner's yes, ready to use, or retired; default waiting",
+            ),
+            f(
+                "addresses",
+                list(8, 253),
+                false,
+                "names and addresses it answers at, tried in order",
+            ),
+            f(
+                "reach",
+                one_of(DEVICE_REACH),
+                false,
+                "ssh (default), or screen: a TV with the FlynnOS app, shown things with the tv tool, no shell",
+            ),
+            f(
+                "port",
+                int(1, 65535),
+                false,
+                "its SSH port, default 22; for a screen, the TV app's port",
+            ),
+            f("login", text(32), false, "the login FlynnOS uses on it"),
+            f(
+                "host_keys",
+                list(4, 1000),
+                false,
+                "its public SSH identity, from the setup line",
+            ),
+            f(
+                "screen_pin",
+                text(64),
+                false,
+                "a screen's TLS certificate SHA-256 (64 hex), read from it over ADB",
+            ),
+            f(
+                "ha_entity",
+                text(120),
+                false,
+                "a screen's Home Assistant media player, to wake it and reach it over ADB",
+            ),
+            f("notes", md(4 * 1024), false, "anything odd about it"),
             tags(),
         ],
     }
@@ -558,8 +884,12 @@ pub fn kind_specs() -> Vec<KindSpec> {
         legacy_decision(),
         rule(),
         instruction(),
+        procedure(),
         checkpoint(),
         handoff(),
+        status_update(),
+        mark(),
+        note(),
         open_loop(),
         person(),
         service(),

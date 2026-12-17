@@ -1,0 +1,39 @@
+---
+id: status_update
+kind: item-kind
+summary: A short, high-level note of what was done since the last one, written for Flynn to read
+spec_hash: f560688015aef2c3
+---
+
+# status_update
+
+A status update (`SU-n`) is a short, high-level note of what was done since the last one, like the status updates of a GitHub project. When Flynn says "update status", Claude writes one that covers what happened since the newest. Use a `checkpoint` for a note that lets a session pick up work, not for Flynn to read. A status update has its own counter and is not a ticket, so it is in no ticket list.
+
+## Fields
+
+| Field | What goes in it |
+|---|---|
+| `title` | Required. One line, up to 200 characters. It may not contain a line break. |
+| `body` | Required. What was done since the last one, in Markdown, up to 4000 characters. It may not be blank. |
+| `health` | How the work stands: `on_track`, `at_risk`, `off_track` or `complete` |
+| `items` | The ids it is about, up to 30: tickets, assets, places, articles, projects, stages, steps, decisions, rules, instructions, procedures, checkpoints, open loops, services and devices. Never a person. |
+
+There is no date or author field. The time is the write's own time and the author is the writer.
+
+## Writing and reading
+
+Writing one takes one call, with no plan, because it stands alone and cannot clash with another writer. Read them newest first with `find {"queries":[{"kinds":["status_update"],"order":"-id"}]}`. The brief's `status_updates` gives the newest ones, with the text of the newest in full and its `newest_marker`. `history`, or `brief` with that marker as `since`, lists what changed after it. Flynn reads them first on the Portal's Recent changes screen.
+
+A wrong one is corrected with a normal `update`, or taken away with `void`. The time and author stay those of the first write, the brief shows who edited it, and the history keeps every version.
+
+## Example
+
+```
+{"op":"create","kind":"status_update","fields":{"title":"Shed wired","body":"- Panel in\n- Pump next","health":"on_track","items":["FT-1"]}}
+```
+
+## See also
+
+- [checkpoint](../item-kind/checkpoint.md): a note for the next session
+- [changes](../web-screen/changes.md): where Flynn reads them
+- [create](../plan-op/create.md): how to write one

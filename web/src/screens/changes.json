@@ -1,0 +1,16 @@
+{
+  "id": "changes",
+  "path": "/changes",
+  "order": 100,
+  "label": "Recent changes",
+  "hint": "What got done, and undo a change",
+  "component": "Changes",
+  "under": "more",
+  "show": "refused",
+  "menu": {
+    "key": "changes",
+    "icon": "changes",
+    "group": "more",
+    "order": 60
+  }
+}

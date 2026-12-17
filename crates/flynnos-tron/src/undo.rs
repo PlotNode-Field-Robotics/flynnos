@@ -15,6 +15,8 @@
 //! | `tag` / `untag` | `untag` / `tag` of the tags it really changed | that tag was changed again since |
 //! | `link` | `unlink` of the very `LK-n` it made | the link is gone already |
 //! | `unlink` | a new link with the same type, ends, note, anchor and meta (a new `LK-n`) | the same link is live again, or re-adding it breaks a link rule |
+//! | `move` | `move` back to the parent before | the item's parent changed since |
+//! | `create` | `void` of each item it made (its links unlinked first) | the item changed since |
 //! | `comment` | none: kept, and listed in the preview under `kept` | — |
 //! | anything else | — | `not_supported`, naming the op |
 //!
@@ -71,7 +73,7 @@ pub(crate) struct Expansion {
 }
 
 /// A receipt id `rc-N`.
-fn parse_receipt(v: Option<&Value>) -> Option<u64> {
+pub(crate) fn parse_receipt(v: Option<&Value>) -> Option<u64> {
     v?.as_str()?
         .strip_prefix("rc-")?
         .parse::<u64>()
@@ -113,6 +115,10 @@ struct Net {
     closed: Option<(ClosedState, ClosedState)>,
     tags_added: BTreeSet<String>,
     tags_removed: BTreeSet<String>,
+    /// parent: (before the receipt, after it)
+    moved: Option<(Option<u64>, Option<u64>)>,
+    /// the receipt created the item
+    created: bool,
 }
 
 /// The conflicts an undo found, collected so every one is reported at once.
@@ -191,6 +197,119 @@ fn closed_text(c: &ClosedState) -> String {
     }
 }
 
+/// The checks that decide whether `who` may undo receipt `rc` now: it exists,
+/// `who` is its writer or the owner, it is inside the window, and it is a
+/// kind of write undo covers. Shared by the planner and by readers that only
+/// need to say "yes" or "no, and why" (the Portal's change list), so the
+/// answer is never a second copy of the rules. `at` is the problem path.
+fn may_undo<'a>(
+    view: &'a View,
+    now: i64,
+    who: &Principal,
+    rc: u64,
+    at: &str,
+) -> Result<&'a flynnos_items::model::JournalRec, Refused> {
+    let Some(j) = view.journal.get(&rc) else {
+        return Err(refused(Problem::new(
+            at,
+            "not_found",
+            format!("rc-{rc} is not a write in this store"),
+        )));
+    };
+    // Only the owner, or the write's own writer: the same agent name *and*
+    // the same role TRON stamped on the write. Agent names are
+    // self-asserted, so a name alone never reaches a write TRON stamped as
+    // the owner's.
+    let wrote_as = j.blob.get("role").and_then(Value::as_str);
+    // (the fused writers, comment and claim, stamp no role; nothing they
+    // write is undoable, and the checks below say so)
+    let own = who.agent() == j.meta.agent && wrote_as.is_none_or(|r| r == who.role().as_str());
+    if who.role() != Role::Owner && !own {
+        return Err(refused(
+            Problem::new(
+                at,
+                "not_permitted",
+                format!(
+                    "rc-{rc} was written by {} ({}); only its writer or the owner may undo it",
+                    j.meta.agent,
+                    wrote_as.unwrap_or("unknown role")
+                ),
+            )
+            .fix("ask its writer or the owner to undo it, or plan the change by hand"),
+        ));
+    }
+    let age = now - j.meta.t;
+    if age > UNDO_WINDOW_MS {
+        return Err(refused(
+            Problem::new(
+                at,
+                "illegal_state",
+                format!(
+                    "rc-{rc} is {} minutes old; undo works for {} minutes after a write",
+                    age / 60_000,
+                    UNDO_WINDOW_MS / 60_000
+                ),
+            )
+            .fix("plan the change back by hand"),
+        ));
+    }
+    let wrote = j.blob.get("op").and_then(Value::as_str).unwrap_or("");
+    if NOT_UNDOABLE_WRITES.contains(&wrote) || j.blob.get("settings").is_some() {
+        let what = if j.blob.get("settings").is_some() {
+            "a settings write"
+        } else {
+            wrote
+        };
+        return Err(refused(Problem::new(
+            at,
+            "not_supported",
+            format!(
+                "rc-{rc} is {what}; undo covers create, update, move, close, reopen, tag, untag, link and unlink"
+            ),
+        )));
+    }
+
+    Ok(j)
+}
+
+/// Why `who` cannot undo receipt `rc` at `now`, or `None` when the checks
+/// pass (the planner still judges the inverse ops: a field that moved is a
+/// `conflict`). The answer is `(code, plain message)`.
+pub fn undo_refusal(view: &View, now: i64, who: &Principal, rc: u64) -> Option<(String, String)> {
+    if let Err(r) = may_undo(view, now, who, rc, "/receipt") {
+        return r
+            .problems
+            .into_iter()
+            .next()
+            .map(|p| (p.code.to_string(), p.message));
+    }
+    undone_by(view, rc).map(|(by, agent)| {
+        (
+            "illegal_state".to_owned(),
+            format!("rc-{rc} was already undone by rc-{by} ({agent}); nothing to do"),
+        )
+    })
+}
+
+/// The later write that undid receipt `rc` and still stands (no write after
+/// it undid that undo), as `(receipt, its agent)` (FT-612).
+fn undone_by(view: &View, rc: u64) -> Option<(u64, String)> {
+    let undoes = |j: &JournalRec, n: u64| {
+        j.blob
+            .get("undoes")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(&format!("rc-{n}"))))
+    };
+    let (u, j) = view
+        .journal
+        .range(rc + 1..)
+        .rev()
+        .find(|(_, j)| undoes(j, rc))?;
+    // an undo of that undo put the change back: it may be undone again
+    let redone = view.journal.range(u + 1..).any(|(_, j)| undoes(j, *u));
+    (!redone).then(|| (*u, j.meta.agent.clone()))
+}
+
 /// Build the inverse ops of `op` (`{"op":"undo","receipt":"rc-N"}`, its
 /// `reason` already taken off) at `path`, over `view` at `now`, for `who`.
 pub(crate) fn expand(
@@ -229,65 +348,20 @@ pub(crate) fn expand(
             .fix("the receipt id is in the write's result (ledger.receipt) and in history"),
         ));
     };
-    let Some(j) = view.journal.get(&rc) else {
-        return Err(refused(Problem::new(
-            &at,
-            "not_found",
-            format!("rc-{rc} is not a write in this store"),
-        )));
-    };
-    // Only the owner, or the write's own writer: the same agent name *and*
-    // the same role TRON stamped on the write. Agent names are
-    // self-asserted, so a name alone never reaches a write TRON stamped as
-    // the owner's.
-    let wrote_as = j.blob.get("role").and_then(Value::as_str);
-    // (the fused writers, comment and claim, stamp no role; nothing they
-    // write is undoable, and the checks below say so)
-    let own = who.agent() == j.meta.agent && wrote_as.is_none_or(|r| r == who.role().as_str());
-    if who.role() != Role::Owner && !own {
-        return Err(refused(
-            Problem::new(
-                &at,
-                "not_permitted",
-                format!(
-                    "rc-{rc} was written by {} ({}); only its writer or the owner may undo it",
-                    j.meta.agent,
-                    wrote_as.unwrap_or("unknown role")
-                ),
-            )
-            .fix("ask its writer or the owner to undo it, or plan the change by hand"),
-        ));
-    }
-    let age = now - j.meta.t;
-    if age > UNDO_WINDOW_MS {
+    let j = may_undo(view, now, who, rc, &at)?;
+    if let Some((by, agent)) = undone_by(view, rc) {
         return Err(refused(
             Problem::new(
                 &at,
                 "illegal_state",
-                format!(
-                    "rc-{rc} is {} minutes old; undo works for {} minutes after a write",
-                    age / 60_000,
-                    UNDO_WINDOW_MS / 60_000
-                ),
+                format!("rc-{rc} was already undone by rc-{by} ({agent}); nothing to do"),
             )
-            .fix("plan the change back by hand"),
+            .fix(format!(
+                "to bring the change back, undo rc-{by}: {{\"op\":\"undo\",\"receipt\":\"rc-{by}\"}}"
+            )),
         ));
     }
-    let wrote = j.blob.get("op").and_then(Value::as_str).unwrap_or("");
-    if NOT_UNDOABLE_WRITES.contains(&wrote) || j.blob.get("settings").is_some() {
-        let what = if j.blob.get("settings").is_some() {
-            "a settings write"
-        } else {
-            wrote
-        };
-        return Err(refused(Problem::new(
-            &at,
-            "not_supported",
-            format!(
-                "rc-{rc} is {what}; undo covers update, close, reopen, tag, untag, link and unlink"
-            ),
-        )));
-    }
+    let age = now - j.meta.t;
 
     let first = j.first_seq;
     let end = j.first_seq + u64::from(j.count);
@@ -334,10 +408,11 @@ pub(crate) fn expand(
                     unsupported.insert("update that set kind");
                 }
                 Event::Created { .. } => {
-                    unsupported.insert("create");
+                    net.created = true;
                 }
-                Event::Moved { .. } => {
-                    unsupported.insert("move");
+                Event::Moved { from, to } => {
+                    let m = net.moved.get_or_insert((*from, *to));
+                    m.1 = *to;
                 }
                 Event::Voided {} => {
                     unsupported.insert("void");
@@ -374,7 +449,7 @@ pub(crate) fn expand(
                 &at,
                 "not_supported",
                 format!(
-                    "rc-{rc} has {}, which cannot be undone yet; undo covers update, close, reopen, tag, untag, link and unlink, and nothing was undone",
+                    "rc-{rc} has {}, which undo cannot reverse; undo covers create, update, move, close, reopen, tag, untag, link and unlink, and nothing was undone",
                     list.join(", ")
                 ),
             )
@@ -391,6 +466,7 @@ pub(crate) fn expand(
     };
     let (mut reopen, mut update, mut tags, mut links, mut close) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut moves, mut voids) = (Vec::new(), Vec::new());
     let mut restored: Vec<(u64, String)> = Vec::new();
     let mut relinked: Vec<(String, String, String)> = Vec::new();
     for (id, net) in &nets {
@@ -410,6 +486,103 @@ pub(crate) fn expand(
         }
         let ver = format!("v:{}", it.version);
         let name = display(*id);
+        // an item the receipt made is voided whole, if nobody changed it
+        // since (its other changes in the receipt go with it)
+        if net.created {
+            // FT-769: a child made under it since, or a comment on it since,
+            // would sit under (or on) a hidden item
+            let child = view
+                .items
+                .values()
+                .find(|c| {
+                    c.parent == Some(*id)
+                        && !c.voided
+                        && !nets.get(&c.id).is_some_and(|n| n.created)
+                })
+                .map(|c| c.id);
+            let said = view
+                .comments
+                .get(id)
+                .and_then(|cs| cs.iter().find(|c| c.seq > last_seq))
+                .map(|c| (c.no, c.meta.agent.clone()));
+            if child.is_some() || said.is_some() {
+                let (what, by) = match (child, &said) {
+                    (Some(c), _) => (
+                        format!("{} sits under it now", display(c)),
+                        view.items[&c].created.agent.clone(),
+                    ),
+                    (None, Some((no, agent))) => {
+                        (format!("cm-{no} was added on it"), agent.clone())
+                    }
+                    (None, None) => unreachable!(),
+                };
+                moved.problems.push(
+                    Problem::new(
+                        &moved.path,
+                        "conflict",
+                        format!(
+                            "{name} changed after rc-{rc} made it: {what} (by {by}); undo would void it, so nothing was undone"
+                        ),
+                    )
+                    .fix(format!("read {name} again and void or move what depends on it by hand")),
+                );
+                moved.conflicts.push(Conflict {
+                    id: *id,
+                    path: moved.path.clone(),
+                    expected: j.touched.get(id).copied().unwrap_or(it.version),
+                    current: it.version,
+                    changed_by: json!({"agent": by}),
+                    changed: vec![if child.is_some() {
+                        "/children".into()
+                    } else {
+                        "/comments".into()
+                    }],
+                    wanted: vec!["/voided".into()],
+                    overlap: vec![],
+                });
+                continue;
+            }
+            match it.history.iter().rev().find(|h| h.seq > last_seq) {
+                Some(h) => {
+                    let ptr = h.ev.changed().first().cloned().unwrap_or_default();
+                    moved.add(
+                        view,
+                        *id,
+                        j,
+                        &ptr,
+                        last_seq,
+                        format!("{name} changed after rc-{rc} made it"),
+                    );
+                }
+                None => {
+                    voids.push(json!({"op": "void", "id": name, "expected_version": ver}));
+                }
+            }
+            continue;
+        }
+        // parent
+        if let Some((before, after)) = net.moved
+            && before != after
+        {
+            if it.parent != after {
+                moved.add(
+                    view,
+                    *id,
+                    j,
+                    "/parent",
+                    last_seq,
+                    format!(
+                        "{name} is under {} now, not {} as rc-{rc} left it",
+                        it.parent.map_or("no parent".into(), display),
+                        after.map_or("no parent".into(), display)
+                    ),
+                );
+            } else {
+                restored.push((*id, "/parent".to_owned()));
+                moves.push(json!({"op": "move", "id": name, "expected_version": ver,
+                    "parent": before.map(display)}));
+            }
+        }
         // open / closed
         if let Some((before, after)) = &net.closed
             && before != after
@@ -637,12 +810,17 @@ pub(crate) fn expand(
             lead: Some("conflict"),
         });
     }
-    // reopen first (fields of a closed item cannot change), close last
+    // reopen first (fields of a closed item cannot change), close and void
+    // last (a created item's links go before it does)
     let mut ops = reopen;
     ops.extend(update);
+    ops.extend(moves);
     ops.extend(tags);
     ops.extend(links);
     ops.extend(close);
+    // newest first: a child made with its parent goes before the parent
+    voids.reverse();
+    ops.extend(voids);
     if ops.is_empty() {
         let p = if kept.is_empty() {
             Problem::new(

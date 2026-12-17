@@ -6,6 +6,9 @@
 
 pub mod eero;
 pub mod ha;
+pub mod kora_tls;
 pub mod pty;
 pub mod report;
 pub mod rtu;
+pub mod supervisor;
+pub mod tentacle;

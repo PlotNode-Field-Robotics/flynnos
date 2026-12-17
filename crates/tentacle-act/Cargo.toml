@@ -1,0 +1,35 @@
+[package]
+name = "tentacle-act"
+version = "0.3.2"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "The Tentacle's small root helper (FT-792): reads one signed Kora order on stdin, checks the ed25519 signature against Kora's pinned key, the device, the expiry, a one-time nonce and a compiled-in allowlist with per-verb argument checks, then runs each action with a fixed argv (never a shell) and prints a JSON result. Off by default: nothing calls it unless the config says act = \"enabled\"."
+license.workspace = true
+
+[[bin]]
+name = "tentacle-act"
+path = "src/main.rs"
+
+[dependencies]
+# The shared wire types: `Order`, `Order::check`, `Order::signed_payload`,
+# `safe_arg`, the scrubber for command output, and `Dur` for wait times.
+kora-core = { path = "../kora-core" }
+# The result JSON and the nonce store.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Reads the `[act]` part of /etc/tentacle/tentacle.toml (parse only). Already in
+# the lock file; same features as the other crates.
+toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
+# Ed25519 signature checks on orders. ring is already vetted in this workspace
+# (flynnos-webauthn, F-051.4: it carries some C and assembly, written reason
+# there); no second crypto stack is added. Verification only, no alloc feature.
+ring = { version = "0.17", default-features = false }
+# Unit and container name checks. regex is already in the tree through
+# kora-core and matches in linear time.
+regex = "1"
+# O_NOFOLLOW and O_CLOEXEC when the root helper opens its config, Kora's key
+# and the nonce files (no symlink clobbering), and kill(2) on a timed-out
+# action's whole process group (one small unsafe call in run.rs). Already
+# in the tree (flynnos-platform, tentacle).
+libc = "0.2"

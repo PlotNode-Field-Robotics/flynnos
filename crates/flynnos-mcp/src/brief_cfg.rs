@@ -49,6 +49,8 @@ pub struct BriefFile {
     pub gate: GateMode,
     pub principals: Vec<String>,
     pub drift_quiet: u64,
+    /// Minutes of quiet after which another session is not listed in `others`.
+    pub peers_window_min: u32,
     /// The NAME of the card key secret (never the key).
     pub card_key: String,
     /// Gate: minutes since the last brief before a write is stale.
@@ -72,6 +74,9 @@ pub struct BriefFile {
     /// `[sextant].periscope_state`: PERISCOPE's saved `state.json` (an
     /// absolute path). `None`: no `github` block.
     pub periscope_state: Option<PathBuf>,
+    /// `[sextant].portal_origin` (FT-477): the origin the cockpit links to.
+    /// Only a [`valid_origin`](crate::apps::valid_origin) is kept.
+    pub portal_origin: Option<String>,
 }
 
 impl Default for BriefFile {
@@ -83,6 +88,7 @@ impl Default for BriefFile {
             gate: d.gate,
             principals: Vec::new(),
             drift_quiet: d.drift_quiet,
+            peers_window_min: d.peers_window_min,
             card_key: DEFAULT_CARD_KEY.to_string(),
             stale_after_min: d.stale_after_min,
             stale_after_events: d.stale_after_events,
@@ -93,6 +99,7 @@ impl Default for BriefFile {
             key_identity: d.keys.mode,
             keys: Vec::new(),
             periscope_state: None,
+            portal_origin: None,
         }
     }
 }
@@ -106,6 +113,7 @@ impl BriefFile {
             "gate": self.gate.as_str(),
             "principals": self.principals,
             "drift_quiet": self.drift_quiet,
+            "peers_window_min": self.peers_window_min,
             "card_key": self.card_key,
             "stale_after_min": self.stale_after_min,
             "stale_after_events": self.stale_after_events,
@@ -128,6 +136,9 @@ impl BriefFile {
         // written only when set, so a file without it reads exactly as before
         if let Some(p) = &self.periscope_state {
             v["periscope_state"] = json!(p.to_string_lossy());
+        }
+        if let Some(o) = &self.portal_origin {
+            v["portal_origin"] = json!(o);
         }
         v.to_string() + "\n"
     }
@@ -157,6 +168,12 @@ impl BriefFile {
         }
         if let Some(d) = v["drift_quiet"].as_u64() {
             f.drift_quiet = d;
+        }
+        if let Some(m) = v["peers_window_min"]
+            .as_u64()
+            .and_then(|m| u32::try_from(m).ok())
+        {
+            f.peers_window_min = m;
         }
         if let Some(k) = v["card_key"].as_str().filter(|k| !k.is_empty()) {
             f.card_key = k.to_string();
@@ -222,6 +239,12 @@ impl BriefFile {
         {
             f.periscope_state = Some(p);
         }
+        if let Some(o) = v["portal_origin"]
+            .as_str()
+            .filter(|o| crate::apps::valid_origin(o))
+        {
+            f.portal_origin = Some(o.to_string());
+        }
         if let Some(p) = v["prev"].as_array() {
             f.prev_keys = p
                 .iter()
@@ -257,6 +280,7 @@ pub fn build(f: &BriefFile, key: Option<Arc<CardKey>>) -> BriefCfg {
     c.gate = f.gate;
     c.principals = f.principals.clone();
     c.drift_quiet = f.drift_quiet;
+    c.peers_window_min = f.peers_window_min;
     c.card_key = key;
     c.stale_after_min = f.stale_after_min;
     c.stale_after_events = f.stale_after_events;
@@ -270,6 +294,7 @@ pub fn build(f: &BriefFile, key: Option<Arc<CardKey>>) -> BriefCfg {
         keys: f.keys.clone(),
     };
     c.periscope_state = f.periscope_state.clone();
+    c.portal_origin = f.portal_origin.clone();
     c
 }
 

@@ -280,6 +280,28 @@ impl FileStore {
         }
     }
 
+    /// Open an existing file for reading only: no create, no header write, no
+    /// truncation, no sync, so it works on a read-only file or file system
+    /// (a verifier, a backup check). The whole file is scanned as in
+    /// [`FileStore::open`] with [`Recovery::Refuse`]; a missing file is an
+    /// I/O error and a zero-length one is [`StoreError::TornTail`] (never
+    /// "empty, fine"). The returned store only reads: appends fail.
+    pub fn open_read_only(path: &Path) -> Result<FileStore, StoreError> {
+        let file = OpenOptions::new().read(true).open(path)?;
+        let file_len = file.metadata()?.len();
+        let mut store = FileStore {
+            file,
+            policy: SyncPolicy::Manual,
+            index: Vec::new(),
+            end: 0,
+            poisoned: true,
+            pending: 0,
+            pending_since: None,
+        };
+        store.scan(file_len)?;
+        Ok(store)
+    }
+
     /// The sync policy in force.
     pub fn policy(&self) -> SyncPolicy {
         self.policy

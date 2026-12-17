@@ -71,6 +71,10 @@ pub struct CopyConfig {
     pub known_hosts_path: Option<PathBuf>,
     /// The standing Sea ticket that gets a comment when a run fails (`FT-n`).
     pub sea_ticket: String,
+    /// The remote MCP URL the rendered plugin's connector entry points at
+    /// (`flynnos-copy plugin-render`, FT-173). Empty until set: nothing is
+    /// hard-coded, and a render without it is refused.
+    pub plugin_connector_url: String,
 }
 
 impl Default for CopyConfig {
@@ -90,6 +94,7 @@ impl Default for CopyConfig {
             deploy_key_path: None,
             known_hosts_path: None,
             sea_ticket: String::new(),
+            plugin_connector_url: String::new(),
         }
     }
 }
@@ -142,6 +147,10 @@ pub const KEYS: &[(&str, &str)] = &[
     (
         "sea_ticket",
         "FT-<number> of the standing ticket that gets a comment when a run fails",
+    ),
+    (
+        "plugin_connector_url",
+        "https URL of the remote MCP endpoint the rendered plugin's connector points at, default empty (plugin-render refuses until it is set)",
     ),
 ];
 
@@ -247,6 +256,41 @@ fn ticket_ok(s: &str) -> bool {
         })
 }
 
+/// An `https://` URL for a connector entry: a plain host (letters, digits,
+/// `.` and `-`), an optional port, an optional path of plain characters; no
+/// user info, query or fragment.
+pub fn connector_url_ok(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("https://") else {
+        return false;
+    };
+    if s.len() > 300 {
+        return false;
+    }
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    let host_ok = !host.is_empty()
+        && host.split('.').all(|l| {
+            !l.is_empty()
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+    let port_ok =
+        port.is_none_or(|p| !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()));
+    let path_ok = path
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
+        && !path.contains("..")
+        && !path.contains("//");
+    host_ok && port_ok && path_ok
+}
+
 /// Check and read a `[copy]` table.
 pub fn parse(t: &Table) -> Result<CopyConfig, ConfigError> {
     let mut c = CopyConfig::default();
@@ -316,6 +360,16 @@ pub fn parse(t: &Table) -> Result<CopyConfig, ConfigError> {
                     return Err(bad(k, "empty or FT-<number>"));
                 }
                 c.sea_ticket = tk.into();
+            }
+            "plugin_connector_url" => {
+                let u = s()?;
+                if !u.is_empty() && !connector_url_ok(u) {
+                    return Err(bad(
+                        k,
+                        "empty or an https URL (plain host, optional port and path, no query)",
+                    ));
+                }
+                c.plugin_connector_url = u.into();
             }
             _ => return Err(ConfigError::Unknown(k.clone())),
         }
@@ -404,6 +458,36 @@ mod tests {
             ))
             .is_ok()
         );
+    }
+
+    #[test]
+    fn the_plugin_connector_url_is_checked_and_never_defaulted() {
+        assert_eq!(parse(&Table::new()).unwrap().plugin_connector_url, "");
+        for ok in [
+            "https://mcp.example.test",
+            "https://mcp.example.test/",
+            "https://mcp.example.test:8443/mcp",
+        ] {
+            let c = parse(&t(&format!("plugin_connector_url = \"{ok}\""))).unwrap();
+            assert_eq!(c.plugin_connector_url, ok);
+        }
+        for bad in [
+            "http://mcp.example.test",
+            "https://",
+            "https://user@mcp.example.test",
+            "https://mcp.example.test/?a=b",
+            "https://mcp.example.test/#x",
+            "https://mcp.example.test/../x",
+            "https://mcp.example.test:port",
+            "https://-a.example.test",
+            "https://a b.example.test",
+            "mcp.example.test",
+        ] {
+            assert!(
+                parse(&t(&format!("plugin_connector_url = \"{bad}\""))).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

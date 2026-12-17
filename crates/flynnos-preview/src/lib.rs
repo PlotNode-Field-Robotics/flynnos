@@ -67,7 +67,8 @@ pub const BUSY: &str = "busy: too many previews are being made right now; ask ag
 
 /// The deriver id and version that key the cache.
 pub const DERIVER: &str = "flynnos-preview";
-pub const DERIVER_VERSION: u32 = 2;
+/// Version 3: a JPEG thumbnail is turned upright from its EXIF orientation.
+pub const DERIVER_VERSION: u32 = 3;
 /// The viewer's jobs (pages, text) key their cache entries with this.
 pub const VIEW_DERIVER: &str = "flynnos-view";
 /// Version 2: HTML escaped to inert Markdown, page numbers checked first.

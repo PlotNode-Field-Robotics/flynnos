@@ -51,7 +51,7 @@ pub const UNITS: &[&str] = &["mi", "km", "h", "cycles", "°C", "%", "V", "kWh", 
 pub const METER_KINDS: &[&str] = &["counter", "gauge", "text"];
 /// Where a reading came from (§5.1, F-010).
 pub const SOURCES: &[&str] = &[
-    "manual", "ha", "saw", "victron", "photo", "radio", "import", "device",
+    "manual", "ha", "saw", "victron", "photo", "radio", "import", "device", "agent",
 ];
 /// The keys of an asset's `external_ids` (§5.1).
 pub const EXTERNAL_IDS: &[&str] = &[
@@ -199,6 +199,12 @@ fn asset() -> KindSpec {
                 false,
                 "its meters; add with add_meter",
             ),
+            FieldSpec::new(
+                "show_in_ha",
+                FieldType::Bool,
+                false,
+                "show it as a device in Home Assistant (default off; only a confirmed asset is shown)",
+            ),
             FieldSpec::new("plate", sensitive(text(20)), false, "vehicle only"),
             FieldSpec::new("tire_size", text(40), false, "vehicle only"),
             FieldSpec::new("fuel", text(40), false, "vehicle only"),
@@ -226,6 +232,12 @@ fn place() -> KindSpec {
                 }),
                 false,
                 "where it is on a map",
+            ),
+            FieldSpec::new(
+                "ha_id",
+                text(80),
+                false,
+                "floor:<id> or area:<id> in Home Assistant, set by the places import",
             ),
         ],
     }

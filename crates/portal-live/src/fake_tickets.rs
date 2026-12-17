@@ -223,7 +223,7 @@ impl Fake {
                         return (
                             true,
                             json!({"error": {"code": "conflict", "message": "changed since you read it",
-                                "conflicts": [{"at": format!("/ops/{i}"), "changed": ["/fields/priority"],
+                                "conflicts": [{"at": format!("/ops/{i}"), "overlap": [{"field": "priority", "by": "claude"}],
                                     "changed_by": {"agent": "claude", "t_local": "2026-12-06T15:40:00.000-07:00"},
                                     "current_state": {"fields": {"priority": "urgent"}}}]}}),
                         );

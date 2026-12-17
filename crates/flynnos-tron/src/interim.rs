@@ -17,6 +17,8 @@
 //! keys used before this change still replay.
 
 mod devices;
+pub mod reach;
+pub mod sent;
 pub use devices::{DeviceApplyErr, DeviceApplyOk, DevicePlanOut, StepResult};
 
 use crate::Tron;
@@ -28,7 +30,7 @@ use flynnos_items::plan::{Planned, Presented, Refused};
 use flynnos_items::schema::Problem;
 use flynnos_items::store::{BlobIn, ClaimGrant, Committed, Failure, ItemReader, ReleaseAs};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Text per op index (reasons, plugin op names).
 type ByOp = BTreeMap<usize, String>;
@@ -41,6 +43,10 @@ pub const MAX_REASON_CHARS: usize = 500;
 /// How many random draws [`Tron::plan`] makes for a fresh plan number before
 /// it refuses with `unavailable`.
 pub const PLAN_NUMBER_TRIES: usize = 64;
+
+/// How many refused-and-spent plans are remembered for the plan_not_found
+/// answer (FT-945).
+const SPENT_KEPT: usize = 256;
 
 pub(crate) struct PlanRec {
     /// The whole principal the plan was made for; apply needs the same one.
@@ -62,6 +68,9 @@ pub(crate) struct PlanRec {
     restored: Vec<(u64, String, u64)>,
     /// the links the undos make again (from, type, to, receipt undone)
     relinked: Vec<(String, String, String, u64)>,
+    /// comments written in the same batch (FT-467), and where each sat
+    comments: Vec<(u64, String)>,
+    comment_paths: Vec<String>,
     expires_ms: i64,
 }
 
@@ -75,6 +84,12 @@ struct Expanded {
     /// in the request
     paths: Option<Vec<String>>,
     undos: Vec<crate::undo::Expansion>,
+    /// comments that ride in the batch (FT-467): `comment` ops beside other
+    /// ops, and the `note` of a close or update (FT-561); never planned,
+    /// never locked, appended in the same ledger batch
+    comments: Vec<(u64, String)>,
+    /// where each comment sat in the request (its op, or its op's `note`)
+    comment_paths: Vec<String>,
 }
 
 pub(crate) enum KeyState {
@@ -141,6 +156,41 @@ pub const MAX_INLINE_OPS: usize = flynnos_items::plan::MAX_OPS;
 /// The longest comment body in an inline batch.
 pub const MAX_INLINE_COMMENT_CHARS: usize = 4000;
 
+/// The receipt number a key is bound to when its call changed nothing
+/// (FT-597): no batch was committed, so there is no real receipt (journal
+/// numbers start at 1). Kept in memory only, so a retry with the same key
+/// answers `no_change` again until the server restarts.
+pub const NOTHING_RC: u64 = 0;
+
+/// Does a planned batch write nothing at all (FT-597): every op was already
+/// true (a tag already there, an untag of a tag that is not), with no
+/// comment, plugin op or undo riding in it.
+fn writes_nothing(planned: &Planned, comments: usize, plugin_ops: usize, undoes: usize) -> bool {
+    planned.effects.is_empty() && comments == 0 && plugin_ops == 0 && undoes == 0
+}
+
+/// The answer for a batch that was not committed because it changed
+/// nothing: no receipt, no records.
+fn nothing_committed(planned: &Planned, comments: usize, t: i64) -> ApplyOk {
+    ApplyOk {
+        committed: Committed {
+            no: NOTHING_RC,
+            created: Vec::new(),
+            handles: BTreeMap::new(),
+            touched: BTreeMap::new(),
+            links: Vec::new(),
+            first_seq: 0,
+            count: 0,
+            head: String::new(),
+            t,
+            replanned: Vec::new(),
+        },
+        ops: planned.ops.len() + comments,
+        warnings: planned.warnings.iter().map(|w| w.to_json()).collect(),
+        would_assign: Vec::new(),
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Interim {
     plans: BTreeMap<u64, PlanRec>,
@@ -149,6 +199,11 @@ pub(crate) struct Interim {
     /// plan number -> digest of every plan applied (from the ledger), so a
     /// replay can be checked against the plan it was made for
     applied: BTreeMap<u64, String>,
+    /// plans spent by an apply (plan number, agent, `applied` or the
+    /// refusal code),
+    /// newest last and at most [`SPENT_KEPT`]: plan_not_found says why
+    /// (FT-945)
+    spent: std::collections::VecDeque<(u64, String, &'static str, Option<u64>)>,
     /// claim receipt -> token, in memory only: never in the ledger or a log
     tokens: BTreeMap<u64, String>,
     keys: BTreeMap<(String, String), (String, u64)>,
@@ -201,6 +256,18 @@ impl Interim {
 
     fn note_applied(&mut self, n: u64, digest: &str) {
         self.applied.insert(n, digest.to_owned());
+    }
+
+    fn note_spent(&mut self, n: u64, agent: &str, code: &'static str) {
+        self.note_spent_rc(n, agent, code, None);
+    }
+
+    /// As `note_spent`, with the receipt an applied plan wrote (FT-1059).
+    fn note_spent_rc(&mut self, n: u64, agent: &str, code: &'static str, rc: Option<u64>) {
+        if self.spent.len() >= SPENT_KEPT {
+            self.spent.pop_front();
+        }
+        self.spent.push_back((n, agent.to_owned(), code, rc));
     }
 
     fn check(&self, agent: &str, key: &str, hash: &str) -> KeyState {
@@ -320,6 +387,23 @@ where
         )))
     }
 
+    /// Refuse a claim or comment that names a mark when the caller is not
+    /// Flynn (FT-715); the whole call is refused, nothing is written.
+    fn refuse_marks(&self, who: &Principal, ids: &[u64]) -> Result<(), Failure> {
+        let problems = self.reader.read(|v, _| {
+            crate::rules::portal_only_item_problems(who, v, ids, flynnos_items::MARK_KIND, "/ids")
+        });
+        if problems.is_empty() {
+            return Ok(());
+        }
+        Err(Failure {
+            code: "not_permitted",
+            message: problems[0].message.clone(),
+            problems,
+            ..Default::default()
+        })
+    }
+
     /// One comment, one batch. Comments are append-only: never locked, never
     /// versioned.
     pub fn comment(
@@ -329,13 +413,16 @@ where
         body: &str,
         key: &str,
     ) -> Result<Done<Committed>, Failure> {
+        self.refuse_marks(who, &[item])?;
         let actor = who.actor();
         let hash = hash_value(&json!({"op": "comment", "id": item, "body": body}));
         let mut im = self.im();
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
             return Ok(d);
         }
-        let blob = json!({"interim": 1, "op": "comment", "key": key, "hash": hash, "item": item});
+        // role and channel as an apply records them: the Portal reads who wrote
+        // a comment (Flynn, agent, outside) from these, never from the writer
+        let blob = json!({"interim": 1, "op": "comment", "key": key, "hash": hash, "item": item, "role": who.role().as_str(), "channel": who.channel().as_str()});
         let c = self
             .writer
             .comment(&actor, &self.stamp(who), item, body, blob)?;
@@ -350,13 +437,15 @@ where
         list: &[(u64, String)],
         key: &str,
     ) -> Result<Done<Committed>, Failure> {
+        let ids: Vec<u64> = list.iter().map(|(i, _)| *i).collect();
+        self.refuse_marks(who, &ids)?;
         let actor = who.actor();
         let hash = hash_value(&json!({"op": "comment", "comments": list}));
         let mut im = self.im();
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
             return Ok(d);
         }
-        let blob = json!({"interim": 1, "op": "comment", "key": key, "hash": hash, "items": list.iter().map(|(i, _)| *i).collect::<Vec<_>>()});
+        let blob = json!({"interim": 1, "op": "comment", "key": key, "hash": hash, "items": list.iter().map(|(i, _)| *i).collect::<Vec<_>>(), "role": who.role().as_str(), "channel": who.channel().as_str()});
         let c = self
             .writer
             .comment_many(&actor, &self.stamp(who), list, blob)?;
@@ -388,6 +477,19 @@ where
         blobs: &[BlobIn],
         key: &str,
     ) -> Result<Done<(Vec<bool>, Committed)>, Failure> {
+        self.record_blobs_named(who, blobs, &[], key)
+    }
+
+    /// [`Tron::record_blobs`], keeping the file name each blob was uploaded
+    /// under (`names`, by blob index) in the batch's engine record, so an
+    /// `attach` with no `filename` can default to it (FT-603).
+    pub fn record_blobs_named(
+        &self,
+        who: &Principal,
+        blobs: &[BlobIn],
+        names: &[String],
+        key: &str,
+    ) -> Result<Done<(Vec<bool>, Committed)>, Failure> {
         if !self.plugins.schema().blobs() {
             return Err(Failure {
                 code: "not_supported",
@@ -401,8 +503,17 @@ where
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
             return Ok(d);
         }
-        let blob = json!({"interim": 1, "op": "upload", "key": key, "hash": hash,
+        let mut blob = json!({"interim": 1, "op": "upload", "key": key, "hash": hash,
             "blobs": blobs.iter().map(|b| format!("blob:sha256:{}", b.hash)).collect::<Vec<_>>()});
+        let named: Map<String, Value> = blobs
+            .iter()
+            .zip(names)
+            .filter(|(_, n)| !n.is_empty())
+            .map(|(b, n)| (format!("blob:sha256:{}", b.hash), json!(n)))
+            .collect();
+        if !named.is_empty() {
+            blob["names"] = Value::Object(named);
+        }
         let (existed, c) = self
             .writer
             .record_blobs(&actor, &self.stamp(who), blobs, blob)?;
@@ -420,6 +531,7 @@ where
         note: Option<&Value>,
         key: &str,
     ) -> Result<Done<ClaimGrant>, Failure> {
+        self.refuse_marks(who, ids)?;
         let actor = who.actor();
         // the token is a secret: it is not part of the request hash; the note
         // is hashed as sent and stored only when it is a string
@@ -571,7 +683,8 @@ where
     /// owner; nothing in the request can say so.
     fn release_as(who: &Principal, reason: Option<String>) -> ReleaseAs {
         ReleaseAs {
-            owner: who.role() == Role::Owner,
+            // a passkey step-up is the owner for its few ops only (FT-466)
+            owner: who.role() == Role::Owner && !who.is_step_up(),
             reason,
         }
     }
@@ -807,7 +920,14 @@ where
             plugin_ops,
             paths,
             undos,
+            comments,
+            comment_paths,
         } = self.expand(who, ops)?;
+        self.refuse_comment_marks(who, &comments, &comment_paths)
+            .map_err(|f| Refused {
+                problems: f.problems,
+                ..Default::default()
+            })?;
         let mut planned = self
             .reader
             .plan_as(
@@ -824,6 +944,24 @@ where
             crate::undo::remap_planned(&mut planned, m, &undos);
         }
         self.judge_plan(who, &mut planned, &reasons)?;
+        voided_comments(&planned, &comments, &comment_paths)?;
+        comment_preview(&mut planned, &comments, &comment_paths);
+        // an undo that voids what it made is the way back, not a void to
+        // warn about (FT-1003)
+        planned.warnings.retain(|w| {
+            !(w.code == "void_is_final"
+                && w.path
+                    .strip_prefix("/ops/")
+                    .and_then(|r| r.split('/').next())
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| ops[n]["op"] == "undo"))
+        });
+        let mut said = false;
+        planned.warnings.retain(|w| {
+            let again = w.code == "void_is_final" && said;
+            said |= w.code == "void_is_final";
+            !again
+        });
         // a `new_tag` warning asks for a reason: an op that gave one has answered it
         planned.warnings.retain(|w| {
             !(w.code == "new_tag"
@@ -860,6 +998,8 @@ where
                             .map(|(f, t, to)| (f.clone(), t.clone(), to.clone(), u.rc))
                     })
                     .collect(),
+                comments,
+                comment_paths,
                 expires_ms: now + PLAN_TTL_MS,
             },
         );
@@ -868,6 +1008,39 @@ where
             planned,
             ttl_ms: PLAN_TTL_MS,
         })
+    }
+
+    /// Does a live plan `n` exist that the same agent made as another
+    /// principal (another session, channel or role)? Asked after `apply`
+    /// answered NotFound, so the refusal can name the session mismatch
+    /// (FT-628). Another agent learns nothing: plan ids stay unguessable
+    /// and their existence is told only to the agent that made them.
+    pub fn plan_of_same_agent(&self, who: &Principal, n: u64) -> bool {
+        let agent = who.actor().agent;
+        let now = self.reader.now_ms();
+        self.im()
+            .plans
+            .get(&n)
+            .is_some_and(|p| p.who != *who && p.who.actor().agent == agent && p.expires_ms > now)
+    }
+
+    /// Why plan `n` is gone for `who`'s agent, when this server still knows:
+    /// `applied`, or the code of the refusal that spent it (FT-945). Another
+    /// agent's plan numbers are never answered.
+    pub fn plan_spent(&self, who: &Principal, n: u64) -> Option<&'static str> {
+        self.plan_spent_rc(who, n).map(|(code, _)| code)
+    }
+
+    /// As [`Self::plan_spent`], with the receipt an applied plan wrote
+    /// (none when it wrote nothing): what a lost answer is found by (FT-1059).
+    pub fn plan_spent_rc(&self, who: &Principal, n: u64) -> Option<(&'static str, Option<u64>)> {
+        let im = self.im();
+        let agent = who.actor().agent;
+        im.spent
+            .iter()
+            .rev()
+            .find(|(m, a, _, _)| *m == n && *a == agent)
+            .map(|(_, _, code, rc)| (*code, *rc))
     }
 
     /// Apply plan `n` once, under `key`: one DISC batch or nothing.
@@ -886,9 +1059,11 @@ where
         if im.plans.get(&n).is_none_or(|p| p.who != *who) {
             return Err(ApplyErr::NotFound);
         }
-        // single use: gone after this call, whatever happens
+        // single use: gone after this call, unless it is refused only
+        // because an item is locked (FT-945)
         let rec = im.plans.remove(&n).expect("checked just above");
         if rec.expires_ms <= now {
+            im.note_spent(n, &actor.agent, "plan_expired");
             return Err(ApplyErr::Expired);
         }
         // the undo window is checked again here, on the same clock
@@ -913,9 +1088,32 @@ where
                 presented: rec.presented,
             });
         }
+        // every op already true: commit nothing, so there is no receipt and
+        // nothing to undo; the key is held in memory (FT-597)
+        if writes_nothing(
+            &rec.planned,
+            rec.comments.len(),
+            rec.plugin_ops.len(),
+            rec.undoes.len(),
+        ) {
+            im.bind(&actor.agent, key, &hash, NOTHING_RC);
+            im.note_applied(n, &rec.planned.digest);
+            im.note_spent(n, &actor.agent, "applied");
+            return Ok(Done::Applied(nothing_committed(
+                &rec.planned,
+                rec.comments.len(),
+                now,
+            )));
+        }
         // the role is part of the record: a later batch reads it to tell a
         // field the owner set (CLU's KR-001)
-        let mut blob = json!({"interim": 1, "op": "apply", "key": key, "hash": hash, "plan": format!("pl-{n}"), "digest": rec.planned.digest, "role": who.role().as_str()});
+        let mut blob = json!({"interim": 1, "op": "apply", "key": key, "hash": hash, "plan": format!("pl-{n}"), "digest": rec.planned.digest, "role": who.role().as_str(), "channel": who.channel().as_str()});
+        crate::step_up::marks(&mut blob, who);
+        // handle -> index of the created item: a same-key replay answers the
+        // handle map the first call answered (FT-584)
+        if !rec.planned.handles.is_empty() {
+            blob["handles"] = json!(rec.planned.handles);
+        }
         if !rec.plugin_ops.is_empty() {
             blob["plugin_ops"] = Value::Object(
                 rec.plugin_ops
@@ -956,32 +1154,73 @@ where
         let rules = self.plugins.rules();
         let schema = &**self.plugins.schema();
         let reasons = &rec.reasons;
-        match self.writer.commit_with(
+        match self.writer.commit_with_comments(
             &actor,
             &self.stamp(who),
             rec.presented.as_ref(),
             &rec.planned,
+            &rec.comments,
             blob,
             |view, live, recs| {
                 crate::rules::under_lock(rules, schema, view, live, recs, reasons, who, now)
             },
         ) {
-            Err(failure) => Err(ApplyErr::Failed {
-                failure,
-                ops: rec.ops,
-                presented: rec.presented,
-            }),
+            // a lock is someone else's claim, not a fault of the plan: the
+            // plan stays usable until it expires, so the same apply works
+            // once the claim ends (FT-945)
+            Err(failure)
+                if failure.conflicts.is_empty()
+                    && !failure.problems.is_empty()
+                    && failure.problems.iter().all(|p| p.code == "locked") =>
+            {
+                let (ops, presented) = (rec.ops.clone(), rec.presented.clone());
+                im.plans.insert(n, rec);
+                Err(ApplyErr::Failed {
+                    failure,
+                    ops,
+                    presented,
+                })
+            }
+            Err(failure) => {
+                im.note_spent(n, &actor.agent, failure.code);
+                Err(ApplyErr::Failed {
+                    failure: comment_failure_at(failure, &rec.comment_paths),
+                    ops: rec.ops,
+                    presented: rec.presented,
+                })
+            }
             Ok(c) => {
                 im.bind(&actor.agent, key, &hash, c.no);
                 im.note_applied(n, &rec.planned.digest);
+                im.note_spent_rc(n, &actor.agent, "applied", Some(c.no));
                 Ok(Done::Applied(ApplyOk {
                     committed: c,
-                    ops: rec.planned.ops.len(),
+                    ops: rec.planned.ops.len() + rec.comments.len(),
                     warnings: rec.planned.warnings.iter().map(|w| w.to_json()).collect(),
                     would_assign: rec.planned.would_assign.clone(),
                 }))
             }
         }
+    }
+
+    /// The action digest ([`crate::step_up::action_digest`]) of plan `n`,
+    /// when `who` made it, it is still held and unexpired: what the Portal
+    /// binds a step-up passkey challenge to (FT-466).
+    pub fn step_up_action(&self, who: &Principal, n: u64) -> Option<String> {
+        let now = self.reader.now_ms();
+        let im = self.im();
+        let p = im.plans.get(&n).filter(|p| p.who == *who)?;
+        (p.expires_ms > now)
+            .then(|| crate::step_up::action_digest(who.session(), n, &p.ops, &p.planned.digest))
+    }
+
+    /// The ops of plan `n`, when `who` made it and it is still held and
+    /// unexpired (FT-747: the Portal re-checks an accept's versions at apply).
+    pub fn step_up_ops(&self, who: &Principal, n: u64) -> Option<Value> {
+        let now = self.reader.now_ms();
+        let im = self.im();
+        let p = im.plans.get(&n).filter(|p| p.who == *who)?;
+        (p.expires_ms > now).then(|| p.ops.clone())
     }
 
     /// Apply a batch in one call, with no plan first (F-012 #1, F-023: no
@@ -991,14 +1230,15 @@ where
     ///   optionally body, tags and an existing parent) or a `create` of the
     ///   schema's capture kind setting only its required fields, with no
     ///   parent, links or handle;
+    /// - such a `create` of a kind that stands alone
+    ///   ([`flynnos_items::Schema::stands_alone`]: a reading, a status update);
     /// - `tag` / `untag` of one item by `id`, with no version;
-    /// - `comment` (`{"op":"comment","id":"FT-3","body":"..."}`); comments
-    ///   are their own append-only batch, so a list of comments may not mix
-    ///   with other ops.
+    /// - `comment` (`{"op":"comment","id":"FT-3","body":"..."}`); a list of
+    ///   only comments is their own append-only batch, and comments beside
+    ///   other ops are appended in those ops' batch (FT-467).
     ///
-    /// `reason` is taken on `tag`/`untag` (recorded, as KR-001 asks when the
-    /// owner set the tags) and refused on a capture, which changes nothing
-    /// that exists. Anything else is refused `not_supported` at its op, with the fix
+    /// `reason` is taken on any op (recorded, as plan does; KR-001 asks for
+    /// one on a tag of an owner-set list). Anything else is refused `not_supported` at its op, with the fix
     /// "plan, then apply". Inside it is the same engine call as plan then
     /// apply: caps and plugin ops, the planner, CLU at plan and again under
     /// the writer lock, one DISC batch, the same idempotency and journal.
@@ -1013,27 +1253,48 @@ where
 
     /// Is `ops` one `update` of one item that apply may plan and commit in
     /// one call (FT-343): `id`, `expected_version` and `set`, and at most a
-    /// `reason`. No `unset`, `where`, `targets` or template, and no `kind` in
+    /// `reason` and a `note`, with any comment ops beside it. One `close`
+    /// (with `resolution`, `status`) or `reopen` (with `status`) of one item
+    /// by `id` and `expected_version` is taken the same way (FT-946). No `unset`, `where`, `targets` or template, and no `kind` in
     /// `set`: a kind change moves fields and cannot be undone, so it keeps
     /// its preview (plan, then apply).
     pub fn is_inline_update(ops: &Value) -> bool {
-        let Some([o]) = ops.as_array().map(Vec::as_slice) else {
+        // comments beside it ride in its batch (FT-467)
+        let Some(list) = ops.as_array() else {
             return false;
         };
-        o.get("op").and_then(Value::as_str) == Some("update")
-            && o.get("id").is_some_and(Value::is_string)
-            && o.get("expected_version").is_some()
-            && o.get("set")
-                .and_then(Value::as_object)
-                .is_some_and(|s| !s.contains_key("kind"))
-            && o.as_object().is_some_and(|m| {
+        let mut core = list
+            .iter()
+            .filter(|o| o.get("op").and_then(Value::as_str) != Some("comment"));
+        let (Some(o), None) = (core.next(), core.next()) else {
+            return false;
+        };
+        let guarded =
+            o.get("id").is_some_and(Value::is_string) && o.get("expected_version").is_some();
+        let keys = |extra: &[&str]| {
+            o.as_object().is_some_and(|m| {
                 m.keys().all(|k| {
                     matches!(
                         k.as_str(),
-                        "op" | "id" | "expected_version" | "set" | "reason"
-                    )
+                        "op" | "id" | "expected_version" | "reason" | "note"
+                    ) || extra.contains(&k.as_str())
                 })
             })
+        };
+        match o.get("op").and_then(Value::as_str) {
+            Some("update") => {
+                guarded
+                    && o.get("set")
+                        .and_then(Value::as_object)
+                        .is_some_and(|s| !s.contains_key("kind"))
+                    && keys(&["set"])
+            }
+            // one guarded close or reopen of one item (FT-946): the same
+            // version check as an update, and as easy to take back
+            Some("close") => guarded && keys(&["resolution", "status"]),
+            Some("reopen") => guarded && keys(&["status"]),
+            _ => false,
+        }
     }
 
     /// [`Tron::apply_inline`], with the claim the caller holds on the item
@@ -1080,7 +1341,9 @@ where
             ));
         }
         let is_comment = |o: &Value| o.get("op").and_then(Value::as_str) == Some("comment");
-        if list.iter().any(is_comment) {
+        // only comments: their own append-only batch, as before; comments
+        // beside merge-safe ops ride in the ops' batch (FT-467)
+        if list.iter().all(is_comment) {
             return self.inline_comments(who, list, key);
         }
         let schema = &**self.plugins.schema();
@@ -1096,26 +1359,33 @@ where
             let name = o.get("op").and_then(Value::as_str).unwrap_or("");
             let has = |k: &str| o.get(k).is_some();
             let ok = match name {
-                "capture" | "create" => true,
+                "capture" | "create" | "comment" => true,
                 "tag" | "untag" => !has("expected_version") && !has("targets") && !has("where"),
-                // one guarded field update (FT-343)
-                "update" => Self::is_inline_update(ops),
+                // one guarded field update (FT-343), close or reopen (FT-946)
+                "update" | "close" | "reopen" => Self::is_inline_update(ops),
                 // a plugin op on append-only kinds only (record_meter):
                 // what it stands for is checked again once parsed below
                 n => self.append_only_op(n),
             };
-            // a reason belongs to a change of something that exists (a tag
-            // on an owner-set list needs one, KR-001); a capture makes a new
-            // item, so a reason on it is refused rather than dropped
-            if ok && matches!(name, "capture" | "create") && has("reason") {
+            // a kind's name sent as the op (FT-987): the one path is a
+            // create of that kind, inline when the kind stands alone
+            if !ok && let Some(k) = schema.kind(name) {
+                let inline = if schema.stands_alone(&k.name) {
+                    "; apply takes it without a plan"
+                } else {
+                    "; plan it, then apply"
+                };
                 problems.push(
                     Problem::new(
-                        format!("/ops/{i}/reason"),
+                        format!("/ops/{i}/op"),
                         "invalid_argument",
-                        "a capture makes a new item and takes no reason; reason goes on tag or untag",
+                        format!("{name:?} is a kind, not an op: an item of it is made with op create{inline}"),
                     )
-                    .fix("drop reason from this op"),
+                    .fix(format!(
+                        "send {{\"op\":\"create\",\"kind\":\"{name}\",\"fields\":{{...}}}}"
+                    )),
                 );
+                continue;
             }
             if !ok {
                 problems.push(
@@ -1123,7 +1393,7 @@ where
                         format!("/ops/{i}/op"),
                         "not_supported",
                         format!(
-                            "apply without a plan takes only merge-safe ops (capture, a create of the capture kind with only its required fields, a reading, tag and untag by id with no version, comment) or one update of one item (id, expected_version, set, optional reason); {name:?} needs plan, then apply"
+                            "apply without a plan takes only merge-safe ops (capture, a create of the capture kind with only its required fields, a reading, a status_update, tag and untag by id with no version, comment) or one update, close or reopen of one item (id, expected_version, and set for an update; optional reason); {name:?} needs plan, then apply"
                         ),
                     )
                     .fix("send this batch to plan, then apply the plan_id"),
@@ -1140,18 +1410,33 @@ where
         }
         // inline ops are capture, create, tag, untag and plugin ops on
         // append-only kinds, each one create (checked above and again once
-        // parsed), so nothing expands into several ops and paths stay as sent
+        // parsed), so nothing expands into several ops; comments are taken
+        // out, and `paths` points what is left back into the request
         let Expanded {
             ops: expanded,
             reasons,
             plugin_ops,
+            paths,
+            comments,
+            comment_paths,
             ..
         } = self.expand(who, ops).map_err(ApplyErr::Refused)?;
+        self.refuse_comment_marks(who, &comments, &comment_paths)
+            .map_err(|f| {
+                ApplyErr::Refused(Refused {
+                    problems: f.problems,
+                    ..Default::default()
+                })
+            })?;
+        let back = |r: Refused| match &paths {
+            Some(m) => crate::undo::remap_refused(r, m),
+            None => r,
+        };
         let parsed = flynnos_items::plan::parse_ops(schema, &expanded).map_err(|problems| {
-            ApplyErr::Refused(Refused {
+            ApplyErr::Refused(back(Refused {
                 problems,
                 ..Default::default()
-            })
+            }))
         })?;
         for so in &parsed {
             let safe = match &so.op {
@@ -1172,15 +1457,19 @@ where
                 // the one guarded update the request check let through: the
                 // planner below still refuses a stale version, a held item,
                 // a rule break or a sensitive field exactly as plan does
-                flynnos_items::plan::Op::Update { expected, .. } => *expected != 0,
+                flynnos_items::plan::Op::Update { expected, .. }
+                | flynnos_items::plan::Op::Close { expected, .. }
+                | flynnos_items::plan::Op::Reopen { expected, .. } => expected.is_some(),
                 _ => false,
             };
             if !safe {
                 problems.push(
                     Problem::new(
-                        so.src.clone(),
+                        paths
+                            .as_ref()
+                            .map_or(so.src.clone(), |m| crate::undo::remap(&so.src, m)),
                         "not_supported",
-                        "apply without a plan takes a create only as a quick capture (op capture: the capture kind, its required fields, and optionally body, tags and parent) or of an append-only kind (a reading), with no parent, links or handle",
+                        "apply without a plan takes a create only as a quick capture (op capture: the capture kind, its required fields, and optionally body, tags and parent) or of a kind that stands alone (a reading, a status_update), with no parent, links or handle",
                     )
                     .fix("send this batch to plan, then apply the plan_id"),
                 );
@@ -1205,11 +1494,27 @@ where
                 presented.as_ref(),
                 &expanded,
             )
-            .map_err(ApplyErr::Refused)?;
+            .map_err(|r| ApplyErr::Refused(back(r)))?;
+        if let Some(m) = &paths {
+            crate::undo::remap_planned(&mut planned, m, &[]);
+        }
         self.judge_plan(who, &mut planned, &reasons)
             .map_err(ApplyErr::Refused)?;
         let now = self.reader.now_ms();
-        let mut blob = json!({"interim": 1, "op": "apply", "key": key, "hash": hash, "inline": true, "digest": planned.digest, "role": who.role().as_str()});
+        // every op already true: commit nothing (FT-597)
+        if writes_nothing(&planned, comments.len(), plugin_ops.len(), 0) {
+            im.bind(&actor.agent, key, &hash, NOTHING_RC);
+            return Ok(Done::Applied(nothing_committed(
+                &planned,
+                comments.len(),
+                now,
+            )));
+        }
+        let mut blob = json!({"interim": 1, "op": "apply", "key": key, "hash": hash, "inline": true, "digest": planned.digest, "role": who.role().as_str(), "channel": who.channel().as_str()});
+        crate::step_up::marks(&mut blob, who);
+        if !planned.handles.is_empty() {
+            blob["handles"] = json!(planned.handles);
+        }
         if !plugin_ops.is_empty() {
             blob["plugin_ops"] = Value::Object(
                 plugin_ops
@@ -1227,18 +1532,19 @@ where
             );
         }
         let rules = self.plugins.rules();
-        match self.writer.commit_with(
+        match self.writer.commit_with_comments(
             &actor,
             &self.stamp(who),
             presented.as_ref(),
             &planned,
+            &comments,
             blob,
             |view, live, recs| {
                 crate::rules::under_lock(rules, schema, view, live, recs, &reasons, who, now)
             },
         ) {
             Err(failure) => Err(ApplyErr::Failed {
-                failure,
+                failure: comment_failure_at(failure, &comment_paths),
                 ops: ops.clone(),
                 presented,
             }),
@@ -1246,7 +1552,7 @@ where
                 im.bind(&actor.agent, key, &hash, c.no);
                 Ok(Done::Applied(ApplyOk {
                     committed: c,
-                    ops: planned.ops.len(),
+                    ops: planned.ops.len() + comments.len(),
                     warnings: planned.warnings.iter().map(|w| w.to_json()).collect(),
                     would_assign: Vec::new(),
                 }))
@@ -1262,71 +1568,12 @@ where
         list: &[Value],
         key: &str,
     ) -> Result<Done<ApplyOk>, ApplyErr> {
-        let schema = &**self.plugins.schema();
         let mut problems = Vec::new();
         let mut out: Vec<(u64, String)> = Vec::new();
         for (i, o) in list.iter().enumerate() {
-            let path = format!("/ops/{i}");
-            if o.get("op").and_then(Value::as_str) != Some("comment") {
-                problems.push(
-                    Problem::new(
-                        format!("{path}/op"),
-                        "not_supported",
-                        "comments are their own append-only batch; send them without other ops",
-                    )
-                    .fix("send the comments in one apply and the other ops in another"),
-                );
-                continue;
-            }
-            if let Some(k) = o.as_object().and_then(|m| {
-                m.keys()
-                    .find(|k| !["op", "id", "body"].contains(&k.as_str()))
-            }) {
-                problems.push(Problem::new(
-                    format!("{path}/{k}"),
-                    "invalid_argument",
-                    format!("unknown property {k}; a comment is {{op, id, body}}"),
-                ));
-                continue;
-            }
-            let id = o.get("id").and_then(Value::as_str).unwrap_or("");
-            let id = match flynnos_items::plan::parse_id(schema, id) {
-                Ok(n) => n,
-                Err(m) => {
-                    problems.push(Problem::new(format!("{path}/id"), "invalid_argument", m));
-                    continue;
-                }
-            };
-            // comments go on listed items (tickets), not on registry
-            // records such as categories; a missing id is the writer's
-            // not_found
-            let kind = self
-                .reader
-                .read(|v, _| v.items.get(&id).map(|i| i.kind.clone()));
-            if let Some(k) = kind
-                && !schema.listed(&k)
-            {
-                problems.push(
-                    Problem::new(
-                        format!("{path}/id"),
-                        "invalid_argument",
-                        format!("a {k} is a registry record and takes no comments"),
-                    )
-                    .fix("comment on a ticket"),
-                );
-                continue;
-            }
-            match o.get("body").and_then(Value::as_str) {
-                Some(b)
-                    if !b.trim().is_empty() && b.chars().count() <= MAX_INLINE_COMMENT_CHARS =>
-                {
-                    out.push((id, b.to_owned()))
-                }
-                _ => problems.push(Problem::new(
-                    format!("{path}/body"),
-                    "invalid_argument",
-                    format!("body must be 1 to {MAX_INLINE_COMMENT_CHARS} characters"),
-                )),
+            match self.comment_op(o, &format!("/ops/{i}")) {
+                Ok(c) => out.push(c),
+                Err(p) => problems.push(p),
             }
         }
         if !problems.is_empty() {
@@ -1352,6 +1599,112 @@ where
         }
     }
 
+    /// One `comment` op (`{op, id, body}`) at `path`: the item it names and
+    /// its body, or the first thing wrong with it. The writer checks the
+    /// item again under its lock.
+    fn comment_op(&self, o: &Value, path: &str) -> Result<(u64, String), Problem> {
+        let schema = &**self.plugins.schema();
+        if let Some(k) = o.as_object().and_then(|m| {
+            m.keys()
+                .find(|k| !["op", "id", "body"].contains(&k.as_str()))
+        }) {
+            return Err(Problem::new(
+                format!("{path}/{k}"),
+                "invalid_argument",
+                format!("unknown property {k}; a comment is {{op, id, body}}"),
+            ));
+        }
+        let id = o.get("id").and_then(Value::as_str).unwrap_or("");
+        if id.starts_with('$') {
+            return Err(Problem::new(
+                format!("{path}/id"),
+                "invalid_argument",
+                "a comment goes on an item that exists; a handle made in this batch has no id yet",
+            )
+            .fix("set the new item's body instead, or comment after the apply"));
+        }
+        let id = flynnos_items::plan::parse_id(schema, id)
+            .map_err(|m| Problem::new(format!("{path}/id"), "invalid_argument", m))?;
+        // comments go on listed items (tickets), not on registry records
+        // such as categories
+        // a voided item says so, as get does, never "does not exist" (FT-1061)
+        let voided = self.reader.read(|v, _| {
+            v.items
+                .get(&id)
+                .filter(|i| i.voided)
+                .map(|i| i.voided_text())
+        });
+        if let Some(text) = voided {
+            return Err(Problem::new(
+                format!("{path}/id"),
+                "not_found",
+                format!("{text}; it takes no comments"),
+            )
+            .fix("get it to see why it was voided; comment on a live item instead"));
+        }
+        let kind = self.reader.read(|v, _| {
+            v.items
+                .get(&id)
+                .filter(|i| !i.voided)
+                .map(|i| i.kind.clone())
+        });
+        let Some(k) = kind else {
+            return Err(Problem::new(
+                format!("{path}/id"),
+                "not_found",
+                format!("item {} does not exist", flynnos_items::ids::display(id)),
+            ));
+        };
+        if !schema.listed(&k) {
+            return Err(Problem::new(
+                format!("{path}/id"),
+                "invalid_argument",
+                format!("a {k} is a registry record and takes no comments"),
+            )
+            .fix("comment on a ticket"));
+        }
+        match o.get("body").and_then(Value::as_str) {
+            Some(b)
+                if flynnos_items::store::has_visible(b)
+                    && b.chars().count() <= MAX_INLINE_COMMENT_CHARS =>
+            {
+                Ok((id, b.to_owned()))
+            }
+            _ => Err(Problem::new(
+                format!("{path}/body"),
+                "invalid_argument",
+                format!("body must be 1 to {MAX_INLINE_COMMENT_CHARS} characters"),
+            )),
+        }
+    }
+
+    /// [`Self::refuse_marks`] for the comments that ride in a batch, each
+    /// problem at its comment's place in the request.
+    fn refuse_comment_marks(
+        &self,
+        who: &Principal,
+        comments: &[(u64, String)],
+        at: &[String],
+    ) -> Result<(), Failure> {
+        if comments.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<u64> = comments.iter().map(|(i, _)| *i).collect();
+        self.refuse_marks(who, &ids).map_err(|mut f| {
+            for p in &mut f.problems {
+                if let Some(n) = p
+                    .path
+                    .strip_prefix("/ids/")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    && let Some(a) = at.get(n)
+                {
+                    p.path = a.clone();
+                }
+            }
+            f
+        })
+    }
+
     /// Judge a fresh plan with CLU over the live state: new violations of
     /// `Enforce` rules refuse it (all of them, each at its step); `Shadow`
     /// rules add warnings.
@@ -1361,6 +1714,37 @@ where
         planned: &mut Planned,
         reasons: &ByOp,
     ) -> Result<(), Refused> {
+        let tag_problems = self.reader.read(|v, _| {
+            let mut out = crate::rules::portal_only_tag_problems(
+                who,
+                planned,
+                v,
+                flynnos_items::READ_ME_TAG,
+                "it is Flynn's request to read a file",
+            );
+            out.extend(crate::rules::portal_only_tag_problems(
+                who,
+                planned,
+                v,
+                flynnos_items::HANDOFF_TAG,
+                "it marks Flynn's own hand-off notes",
+            ));
+            out.extend(crate::rules::portal_only_kind_problems(
+                who,
+                planned,
+                v,
+                flynnos_items::MARK_KIND,
+                "it is Flynn's own highlight or note on a page",
+            ));
+            out
+        });
+        if !tag_problems.is_empty() {
+            return Err(Refused {
+                problems: tag_problems,
+                lead: Some("not_permitted"),
+                ..Default::default()
+            });
+        }
         let rules = self.plugins.rules();
         let schema = &**self.plugins.schema();
         let steps = crate::rules::steps_of(planned, reasons);
@@ -1387,6 +1771,12 @@ where
     /// Returns the batch with plugin ops replaced by their core ops and
     /// `reason`s taken off.
     fn expand(&self, who: &Principal, ops: &Value) -> Result<Expanded, Refused> {
+        // a passkey step-up owner runs its few ops and nothing else (FT-466)
+        if who.is_step_up() {
+            let schema = &**self.plugins.schema();
+            self.reader
+                .read(|v, _| crate::step_up::check(schema, v, who, ops))?;
+        }
         let mut reasons = BTreeMap::new();
         let mut plugin_ops = BTreeMap::new();
         let Some(list) = ops.as_array() else {
@@ -1397,8 +1787,18 @@ where
                 plugin_ops,
                 paths: None,
                 undos: Vec::new(),
+                comments: Vec::new(),
+                comment_paths: Vec::new(),
             });
         };
+        // a batch of only comments is not taken apart: apply sends it to the
+        // comment writer, and plan says where it goes
+        let only_comments = list
+            .iter()
+            .all(|o| o.get("op").and_then(Value::as_str) == Some("comment"));
+        let mut comments = Vec::new();
+        let mut comment_paths = Vec::new();
+        let mut taken_out = false;
         let schema = &**self.plugins.schema();
         let mut problems = Vec::new();
         let mut conflicts = Vec::new();
@@ -1406,6 +1806,11 @@ where
         // where each op of `out` sat in the request
         let mut paths: Vec<String> = Vec::with_capacity(list.len());
         let mut undos = Vec::new();
+        // the fields each item has had set or unset by earlier ops of this
+        // batch: a plugin op builds its update from the state before the
+        // batch, so one that sets such a field again would drop the earlier
+        // write (two add_claim on one article, FT-939 review)
+        let mut written: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for (i, op) in list.iter().enumerate() {
             let path = format!("/ops/{i}");
             let mut op = op.clone();
@@ -1439,6 +1844,75 @@ where
                 );
                 continue;
             }
+            if name == "comment" && !only_comments {
+                taken_out = true;
+                if reasons.remove(&i).is_some() {
+                    problems.push(
+                        Problem::new(
+                            format!("{path}/reason"),
+                            "invalid_argument",
+                            "a comment takes no reason: its body says it",
+                        )
+                        .fix("drop reason, or put it in the body"),
+                    );
+                    continue;
+                }
+                match self.comment_op(&op, &path) {
+                    Ok(c) => {
+                        comments.push(c);
+                        comment_paths.push(path.clone());
+                    }
+                    Err(p) => problems.push(p),
+                }
+                continue;
+            }
+            // a close, reopen or update may carry a note: a comment on its item in
+            // the same batch (FT-561)
+            if matches!(name.as_str(), "close" | "reopen" | "update")
+                && let Some(note) = op.as_object_mut().and_then(|o| o.remove("note"))
+            {
+                match op.get("id").filter(|v| v.is_string()) {
+                    None => problems.push(
+                        Problem::new(
+                            format!("{path}/note"),
+                            "invalid_argument",
+                            "note goes on a close or update of one item by id",
+                        )
+                        .fix("send one comment op per item beside the ops instead"),
+                    ),
+                    // FT-1073: a note on an item this plan creates is the
+                    // note's problem, not the id's
+                    Some(id) if id.as_str().is_some_and(|s| s.starts_with('$')) => problems.push(
+                        Problem::new(
+                            format!("{path}/note"),
+                            "invalid_argument",
+                            format!(
+                                "note on {name} of {}: the item is made in this plan and has no id to comment on until the apply",
+                                id.as_str().unwrap_or_default()
+                            ),
+                        )
+                        .fix(format!(
+                            "drop the note here and put its words in the create's body, or send the {name} with its note in a second plan after the apply"
+                        )),
+                    ),
+                    Some(id) => {
+                        let c = json!({"op": "comment", "id": id, "body": note});
+                        match self.comment_op(&c, &path) {
+                            Ok(c) => {
+                                comments.push(c);
+                                comment_paths.push(format!("{path}/note"));
+                            }
+                            Err(mut p) => {
+                                if p.path.ends_with("/body") {
+                                    p.path = format!("{path}/note");
+                                    p.message = p.message.replacen("body", "note", 1);
+                                }
+                                problems.push(p);
+                            }
+                        }
+                    }
+                }
+            }
             if name == "undo" {
                 // the receipt's inverse ops, read under the store's lock
                 let x = self
@@ -1454,6 +1928,7 @@ where
                     }
                     Ok(x) => {
                         for (k, o) in x.ops.iter().enumerate() {
+                            note_written(&mut written, o);
                             out.push(o.clone());
                             paths.push(format!("{path}/undo/{k}"));
                         }
@@ -1485,12 +1960,35 @@ where
                         .fix("only the owner answers a question; comment on it instead"),
                     );
                 }
+                // an attach with no filename takes the name the blob was
+                // uploaded under (FT-603)
+                if name == "attach" {
+                    self.default_filename(&mut op);
+                }
+                note_written(&mut written, &op);
                 out.push(op);
                 continue;
             }
             let reason = reasons.get(&i).map(String::as_str);
             match self.plugin_op(who, &name, &op, list, &path, reason) {
                 Ok(core) => {
+                    if let Some((id, fields)) = update_fields(&core)
+                        && let Some(f) = fields
+                            .iter()
+                            .find(|f| written.get(&id).is_some_and(|w| w.contains(*f)))
+                    {
+                        problems.push(
+                            Problem::new(
+                                path.clone(),
+                                "illegal_state",
+                                format!(
+                                    "op {name} rewrites {f} of {id}, which an earlier op of this call already changed; the earlier change would be lost"
+                                ),
+                            )
+                            .fix(format!("send {name} for {id} in its own call, after this one")),
+                        );
+                    }
+                    note_written(&mut written, &core);
                     plugin_ops.insert(i, name);
                     out.push(core);
                 }
@@ -1505,8 +2003,10 @@ where
                 ops: Value::Array(out),
                 reasons,
                 plugin_ops,
-                paths: (!undos.is_empty()).then_some(paths),
+                paths: (!undos.is_empty() || taken_out).then_some(paths),
                 undos,
+                comments,
+                comment_paths,
             })
         } else {
             let lead = (!conflicts.is_empty() && problems.iter().all(|p| p.code == "conflict"))
@@ -1516,6 +2016,30 @@ where
                 conflicts,
                 lead,
             })
+        }
+    }
+
+    /// Fill an `attach` op's missing `filename` with the newest name its
+    /// blob was uploaded under (the upload batch's engine record keeps it);
+    /// left as it is when the op names one or no upload named the blob.
+    fn default_filename(&self, op: &mut Value) {
+        if op.get("filename").is_some_and(|f| !f.is_null()) {
+            return;
+        }
+        let Some(blob) = op.get("blob").and_then(Value::as_str).map(str::to_owned) else {
+            return;
+        };
+        let found = self.reader.read(|v, _| {
+            v.journal.values().rev().find_map(|j| {
+                j.blob
+                    .get("names")
+                    .and_then(|m| m.get(&blob))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+        });
+        if let (Some(n), Some(o)) = (found, op.as_object_mut()) {
+            o.insert("filename".into(), json!(n));
         }
     }
 
@@ -1650,6 +2174,37 @@ where
     }
 }
 
+/// The item and the fields an `update` op sets or unsets.
+fn update_fields(op: &Value) -> Option<(String, Vec<String>)> {
+    if op.get("op").and_then(Value::as_str) != Some("update") {
+        return None;
+    }
+    let id = op.get("id").and_then(Value::as_str)?.to_ascii_uppercase();
+    let mut f: Vec<String> = op
+        .get("set")
+        .and_then(Value::as_object)
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+    f.extend(
+        op.get("unset")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned),
+    );
+    if op.get("append_body").is_some() {
+        f.push("body".to_owned());
+    }
+    Some((id, f))
+}
+
+fn note_written(w: &mut BTreeMap<String, BTreeSet<String>>, op: &Value) {
+    if let Some((id, f)) = update_fields(op) {
+        w.entry(id).or_default().extend(f);
+    }
+}
+
 /// A reason without control or format characters (C0/C1 controls including
 /// ESC, so no terminal escapes; bidi overrides and isolates; zero-width and
 /// other invisible format characters).
@@ -1683,6 +2238,80 @@ fn is_format(c: char) -> bool {
         | 0x1D173..=0x1D17A
         | 0xE0001
         | 0xE0020..=0xE007F)
+}
+
+/// A failure of a batch with comments: the writer locates a comment problem
+/// at `/comments/<i>/...`; point it at that comment's place in the request.
+fn comment_failure_at(mut f: Failure, at: &[String]) -> Failure {
+    for p in &mut f.problems {
+        let Some(rest) = p.path.strip_prefix("/comments/") else {
+            continue;
+        };
+        let (n, tail) = rest.split_once('/').unwrap_or((rest, ""));
+        if let Some(a) = n.parse::<usize>().ok().and_then(|n| at.get(n)) {
+            p.path = if a.ends_with("/note") || tail.is_empty() {
+                a.clone()
+            } else {
+                format!("{a}/{tail}")
+            };
+        }
+    }
+    f
+}
+
+/// One preview row per comment that rides in the plan.
+/// FT-779: a comment on an item the same plan voids would sit on a hidden
+/// item; it is refused where it sits, naming the op that voids it.
+fn voided_comments(p: &Planned, comments: &[(u64, String)], at: &[String]) -> Result<(), Refused> {
+    let mut problems = Vec::new();
+    for ((id, _), a) in comments.iter().zip(at) {
+        let Some(k) = p
+            .effects
+            .iter()
+            .position(|e| matches!(e, flynnos_items::plan::Effect::Void { id: v } if v == id))
+        else {
+            continue;
+        };
+        let by = p
+            .effect_op
+            .get(k)
+            .and_then(|o| p.ops.get(*o))
+            .map_or_else(|| "this plan".to_owned(), |o| o.src.clone());
+        let name = flynnos_items::ids::display(*id);
+        problems.push(
+            Problem::new(
+                a.clone(),
+                "illegal_state",
+                format!("{name} is voided by {by} in this plan; a comment on it would sit on a hidden item"),
+            )
+            .fix(format!(
+                "drop the comment; to record why {name} goes, give the void op a reason (\"reason\":\"...\")"
+            )),
+        );
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(Refused {
+            problems,
+            lead: Some("illegal_state"),
+            ..Default::default()
+        })
+    }
+}
+
+fn comment_preview(p: &mut Planned, comments: &[(u64, String)], at: &[String]) {
+    if !comments.is_empty() {
+        *p.counts.entry("comment").or_default() += comments.len();
+    }
+    for ((id, body), a) in comments.iter().zip(at) {
+        p.preview.push(json!({
+            "at": a,
+            "op": "comment",
+            "id": flynnos_items::ids::display(*id),
+            "body_chars": body.chars().count(),
+        }));
+    }
 }
 
 #[cfg(test)]

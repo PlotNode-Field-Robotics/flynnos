@@ -18,6 +18,13 @@
 //! version and no idempotency key, and a mark that moves nothing writes
 //! nothing.
 //!
+//! **The Portal's "caught up" mark** (`ns:"portal_seen"`, Portal stage 3) is
+//! the same kind of setting: `{"settings":1,"ns":"portal_seen","user":"flynn",
+//! "head":N,"at_ms":T,"why":"..."}`. `head` is a ledger position (last seq
+//! plus one, 0 for an empty ledger), it merges by maximum per user, and it is
+//! rebuilt from the ledger on open, so a restored ledger brings back the mark
+//! it had and no side file can point into a history that is gone.
+//!
 //! Saved views (`VW-n`, spec §8.5) are meant to live in the same namespace
 //! (`ns:"views"`) when they are built.
 
@@ -32,6 +39,9 @@ use std::collections::BTreeMap;
 /// The namespace of the seen markers.
 pub const SEEN_NS: &str = "seen";
 
+/// The namespace of the Portal's "caught up" marks.
+pub const PORTAL_SEEN_NS: &str = "portal_seen";
+
 /// The most items one `mark_seen` call may name.
 pub const MAX_SEEN_MARKS: usize = 1000;
 
@@ -45,6 +55,8 @@ pub const MAX_SEEN_BATCH: usize = 100_000;
 pub(crate) struct Settings {
     /// user (agent name) -> item -> the last version that user saw
     seen: BTreeMap<String, BTreeMap<u64, u32>>,
+    /// user -> (ledger position, when it was marked) of the Portal's mark
+    portal_seen: BTreeMap<String, (u64, i64)>,
 }
 
 impl Settings {
@@ -64,14 +76,24 @@ impl Settings {
 
     fn absorb(&mut self, schema: &dyn flynnos_items::Schema, j: &JournalRec) {
         let b = &j.blob;
-        if b.get("settings").and_then(Value::as_u64) != Some(1)
-            || b.get("ns").and_then(Value::as_str) != Some(SEEN_NS)
-        {
+        if b.get("settings").and_then(Value::as_u64) != Some(1) {
             return;
         }
         let Some(user) = b.get("user").and_then(Value::as_str) else {
             return;
         };
+        if b.get("ns").and_then(Value::as_str) == Some(PORTAL_SEEN_NS) {
+            if let (Some(head), Some(at)) = (
+                b.get("head").and_then(Value::as_u64),
+                b.get("at_ms").and_then(Value::as_i64),
+            ) {
+                self.merge_portal(user, head, at);
+            }
+            return;
+        }
+        if b.get("ns").and_then(Value::as_str) != Some(SEEN_NS) {
+            return;
+        }
         let mut marks = Vec::new();
         for m in b
             .get("marks")
@@ -92,6 +114,17 @@ impl Settings {
             marks.push((id, ver));
         }
         self.merge(user, &marks);
+    }
+
+    /// Forward only: the larger position wins (the earlier mark on a tie).
+    fn merge_portal(&mut self, user: &str, head: u64, at_ms: i64) {
+        let e = self
+            .portal_seen
+            .entry(user.to_owned())
+            .or_insert((head, at_ms));
+        if head > e.0 {
+            *e = (head, at_ms);
+        }
     }
 
     fn merge(&mut self, user: &str, marks: &[(u64, u32)]) {
@@ -322,6 +355,53 @@ where
             moved: moving.len(),
             receipt,
         })
+    }
+
+    /// The Portal's "caught up" mark of `user`: `(ledger position, when)`.
+    pub fn portal_seen(&self, user: &str) -> Option<(u64, i64)> {
+        self.settings().portal_seen.get(user).copied()
+    }
+
+    /// Move `who`'s Portal "caught up" mark to `head` (a ledger position: last
+    /// seq plus one, 0 for an empty ledger) and say why. Forward only: a
+    /// position at or before the mark writes nothing. A position ahead of the
+    /// ledger is refused (`ahead_of_ledger`). One journal-only batch, written
+    /// by TRON under the store's one lock, with who and when in the stamp.
+    /// Returns the mark after the call.
+    pub fn mark_portal_seen(
+        &self,
+        who: &Principal,
+        head: u64,
+        why: &str,
+    ) -> Result<(u64, i64), Failure> {
+        let user = who.agent().to_owned();
+        let mut st = self.settings();
+        let ledger = self
+            .reader
+            .read(|v, _| if v.any_entry { v.last_seq + 1 } else { 0 });
+        if head > ledger {
+            return Err(Failure {
+                code: "ahead_of_ledger",
+                message: format!("position {head} is ahead of the ledger ({ledger})"),
+                ..Default::default()
+            });
+        }
+        if let Some(cur) = st.portal_seen.get(&user).filter(|c| c.0 >= head) {
+            return Ok(*cur);
+        }
+        let at = self.reader.now_ms();
+        let blob = json!({
+            "settings": 1,
+            "ns": PORTAL_SEEN_NS,
+            "user": user,
+            "head": head,
+            "at_ms": at,
+            "why": why,
+        });
+        self.writer
+            .journal_only(&who.actor(), &self.stamp(who), blob)?;
+        st.merge_portal(&user, head, at);
+        Ok((head, at))
     }
 
     /// Every item that is not voided, unmarked (at its current version).

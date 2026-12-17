@@ -85,6 +85,13 @@ pub struct SeaCounts {
     pub active: u32,
     /// Questions with no answer yet that are not closed.
     pub unanswered_questions: u32,
+    /// Open tickets due today (home zone) that are not yet overdue.
+    pub due_today: u32,
+    /// Open tickets FlynnOS itself computes as overdue.
+    pub overdue: u32,
+    /// The earliest `due` day among open, not-overdue tickets, as days since
+    /// 1970-01-01 (home zone). `None` when there is none: never a made-up date.
+    pub next_due: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -248,6 +255,21 @@ pub fn clean_up(entries: &[UpEntry]) -> (Vec<UpEntry>, Vec<UpProblem>) {
         kept.push(UpEntry { id, ..e.clone() });
     }
     (kept, problems)
+}
+
+/// Whether an Up-list state is a problem for an alarm: the target is down,
+/// its key failed, or it has gone quiet. `updating`, `unknown` and `off` are
+/// not (a switched-off target is not an alarm; an unknown one is greyed out,
+/// not guessed at).
+pub fn is_problem(s: State) -> bool {
+    matches!(s, State::Down | State::KeyFailed | State::Stale)
+}
+
+/// How many Up-list targets are a problem; `None` (unknown, never 0) when
+/// the list is empty, because then nothing has been judged.
+pub fn up_problems(entries: &[UpEntry]) -> Option<u32> {
+    let kept = clean_up(entries).0;
+    (!kept.is_empty()).then(|| kept.iter().filter(|e| is_problem(e.state)).count() as u32)
 }
 
 /// An entity id fragment from any text: lower case letters and digits, other
@@ -420,6 +442,28 @@ mod tests {
             last_success: None,
         };
         assert_eq!(unknown.stale(now), None);
+    }
+
+    #[test]
+    fn problems_are_down_key_failed_and_stale_only() {
+        let at = |id: &str, state| UpEntry {
+            id: id.into(),
+            name: id.into(),
+            state,
+            last_seen: None,
+        };
+        assert_eq!(up_problems(&[]), None, "an empty list judges nothing");
+        let list = [
+            at("a", State::Down),
+            at("b", State::KeyFailed),
+            at("c", State::Stale),
+            at("d", State::Updating),
+            at("e", State::Unknown),
+            at("f", State::Up),
+            at("g", State::Off),
+        ];
+        assert_eq!(up_problems(&list), Some(3));
+        assert_eq!(up_problems(&list[3..]), Some(0));
     }
 
     #[test]

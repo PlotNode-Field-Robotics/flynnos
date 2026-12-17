@@ -1,0 +1,37 @@
+---
+id: home
+kind: web-screen
+summary: The first screen: how things are, what changed while you were away, open loops and the health of your machines
+spec_hash: fdb74a212137d29e
+---
+
+# home
+
+Address: `/`
+
+Home answers three questions in one look: is everything fine, what changed since I last looked, and what is still open. Open it when you sit down to work, or after being away.
+
+## What you can do
+
+- **Read the Line.** The sentence at the top is made from fixed phrases and real readings, never written by a model. "All quiet." means the machines look healthy. "Readings are old." and "No readings yet." say why it cannot tell. It can also say "ARCADE needs a look.", how many devices are down, and how many changes there are since you looked. Each phrase is a link that jumps to its part of the page. A phrase appears only when its value is known.
+- **See what changed.** Under Since you last looked, changes are grouped by workstream: the ticket's category code, else its kind. Each line says what happened to how many items, such as Shipped 3 or Stuck 1, and names up to three; open one to read it. Changes you made yourself are left out. Up to 12 workstreams show, then "And N more".
+- **Choose the window.** Mark caught up moves one marker up to what you have just read. The marker is kept on the server, so what you saw on the phone is not news on the Mac. Until you set it, Home lists nothing, and says so. Look back a day and Look back a week list changes from that long ago instead. Back to since last caught up returns to the marker.
+- **Check open loops.** Open loops lists what is owed and not finished, such as a reply to wait for or a thing to check. It shows the newest 20 and then "And N more". What needs your answer is under Notifications, not here.
+- **Check health.** Health shows ARCADE, the machine FlynnOS runs on (CPU, memory, disk, temperature, updates waiting, last backup), the Portal, and every device being watched. A reading nobody took is left out, not guessed.
+- **Show tiles.** Settings, Home tiles, turns on small tiles such as power, ARCADE and Portal health. All are off at first, and the choice is kept on this device.
+
+## Example
+
+You open Home on the phone at 7 in the morning. It greets you with "Good morning, Flynn". The Line says "All quiet. 4 changes since you looked." Since you last looked says Shipped 2 under home.solar. You read them, then press Mark caught up. The next time you open Home it starts from there.
+
+## When something goes wrong
+
+- **Offline or the server is down:** a part that cannot load says so, "Cannot load what changed" or "Cannot read health right now", and tries again by itself every 30 seconds. If it had an answer, the last one stays and says it could not be refreshed. Tiles go grey and say when they were last heard.
+- **Mark caught up fails:** the page shows the reason and the marker stays where it was.
+
+## See also
+
+- [Work](../web-screen/work.md): who holds what, and what is next
+- [Search](../web-screen/search.md): find any ticket
+- [Settings](../web-screen/settings.md): choose the tiles
+- [Notifications](../web-screen/notifications.md): what needs you

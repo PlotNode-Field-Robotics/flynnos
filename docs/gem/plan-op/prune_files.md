@@ -1,18 +1,36 @@
 ---
 id: prune_files
 kind: plan-op
-summary: plan/apply op `prune_files` (codex plugin)
+summary: Detach old versions of large files on a Codex article
 spec_hash: d2c31ea12c2e62b9
 ---
 
 # prune_files
 
-Detach the old versions of large files: a file of 1 MiB or more keeps its newest 5 versions (the same filename attached again is a new version); smaller files keep every version. The blob store then frees the bytes after its grace period.
+Detaches the old versions of an article's large files. A file of 1 MiB or more keeps its newest 5 versions (the same filename attached again is a new version); smaller files keep every version. It stands for a `for_each` of `detach`.
 
-`{"op":"prune_files","id":"CDX-3"}`
+## What it needs
 
-`get CDX-3` shows each file's `prunable` links in `computed.files`. Refused when there is nothing to prune.
+- `id`: the article, like `CDX-3`.
 
-Why: F-041 keeps the last 5 versions of each large file so the disk does not fill. Nothing prunes by itself yet; run this op.
+## What comes back
 
-The parts of a words article (Flynn's own words, stored in pieces) are never pruned, and only the owner can detach one (CLU `CDX-010`).
+A `for_each` with one `detach` per prunable link. `get CDX-3` shows them as `prunable` in `computed.files`. Once nothing refers to the bytes, the blob store frees them after its grace period. Nothing prunes by itself.
+
+## When it fails
+
+- `invalid_argument`: `id` is not a live article, or an unknown property.
+- `illegal_state`: nothing to prune, no file has versions past the last 5; drop the op.
+- `not_permitted`: a `words` article is Flynn's own words and only the owner may detach from it (`CDX-010`).
+
+## Example
+
+```json
+{"op":"prune_files","id":"CDX-3"}
+```
+
+## See also
+
+- [detach](../plan-op/detach.md): detach one file version
+- [attach](../plan-op/attach.md): a file attached again is a new version
+- [for_each](../plan-op/for_each.md): what this turns into

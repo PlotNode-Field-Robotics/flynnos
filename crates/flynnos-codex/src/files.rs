@@ -111,20 +111,46 @@ pub fn files_json(view: &View, id: u64) -> Value {
     )
 }
 
-/// Blobs stored with no live attachment anywhere: files waiting for an
-/// article (F-034: a file always comes with an article).
+/// Blobs stored and never used: files waiting for an article (F-034: a
+/// file always comes with an article). Not waiting (FT-963): an empty
+/// blob, one that was ever attached (a voided ticket's log stays its
+/// own), and one a record names in its fields (a procedure's SKILL.md).
 pub fn waiting(view: &View) -> Vec<(String, u64)> {
     let mut used = std::collections::BTreeSet::new();
-    for l in view.links.live() {
+    for l in view.links.records() {
         if let Ref::Blob(h) = &l.to {
             used.insert(h.clone());
         }
     }
+    for it in view.items.values() {
+        for v in it.fields.values() {
+            named_hashes(v, &mut used);
+        }
+    }
     view.blobs
         .values()
-        .filter(|b| !used.contains(&b.hash))
+        .filter(|b| b.size > 0 && !used.contains(&b.hash))
         .map(|b| (format!("blob:sha256:{}", b.hash), b.size))
         .collect()
+}
+
+/// Every `sha256:<64 hex>` named anywhere in a field value.
+fn named_hashes(v: &Value, out: &mut std::collections::BTreeSet<String>) {
+    match v {
+        Value::String(s) => {
+            let mut rest = s.as_str();
+            while let Some(i) = rest.find("sha256:") {
+                rest = &rest[i + 7..];
+                let hex: String = rest.chars().take(64).collect();
+                if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    out.insert(hex.to_ascii_lowercase());
+                }
+            }
+        }
+        Value::Array(a) => a.iter().for_each(|x| named_hashes(x, out)),
+        Value::Object(m) => m.values().for_each(|x| named_hashes(x, out)),
+        _ => {}
+    }
 }
 
 /// The links of an article other than files, both ways: `{type, to}` for one

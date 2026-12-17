@@ -1,0 +1,10 @@
+{
+  "id": "work",
+  "path": "/work",
+  "order": 110,
+  "label": "Work",
+  "hint": "Who is working on what, what waits on you",
+  "component": "Work",
+  "under": "more",
+  "show": "refused"
+}

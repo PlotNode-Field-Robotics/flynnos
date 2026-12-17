@@ -2,12 +2,20 @@
 #
 # - Push to main (or run it by hand on main): builds `flynnosd`, `flynnos-mcp`,
 #   the preview worker `flynnos-preview`, the preview service
-#   `flynnos-previewd`, the nightly copy `flynnos-copy` and the GitHub watcher `flynnos-periscope` for aarch64-unknown-linux-gnu, adds the pinned libpdfium
+#   `flynnos-previewd`, the nightly copy `flynnos-copy` and the GitHub watcher `flynnos-periscope` and the config CLI `flynnos` (apply, rollback) for aarch64-unknown-linux-gnu, adds the pinned libpdfium
 #   (F-041, sha256-checked, ELF-checked), attests them, and publishes them to the rolling
 #   prerelease `arcade-latest` (assets replaced) plus the per-commit file name
 #   `flynnos-aarch64-linux-<shortsha>.tar.gz`.
 # - Pull requests, and manual runs on any other branch: build and check only; the
-#   tarball is kept as a workflow artifact and nothing is published.
+#   tarball is kept as a workflow artifact and nothing is published. A pull
+#   request runs this only when it changes this workflow or one of the listed
+#   scripts (FT-479): a web-only pull request does not (web.yml tests it, and the
+#   shipping build with its browser suite runs on every push to main).
+#
+# The Portal web app (web/) is built here too and goes into the same tarball,
+# under web/, so the UI and the API are one signed release and switch together
+# (Portal Stage 1). scripts/arcade-update.sh installs it to a versioned folder
+# and flips a `current` link.
 #
 # The build runs inside Debian 12, so the binaries need only glibc 2.36 and run on
 # Raspberry Pi OS trixie (glibc 2.41). The `trixie-check` job runs them in a trixie
@@ -32,14 +40,18 @@ on:
       - "scripts/flynnos-copy*"
       - "scripts/tests/flynnos-copy*"
       - "scripts/flynnos-periscope*"
+      - "scripts/flynnos-resolver*"
+      - "scripts/tests/arcade-update*"
+      - "deploy/arcade-update/**"
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: arcade-build-${{ github.ref }}
-  cancel-in-progress: false
+# No workflow-wide concurrency: that would cancel a run's publish job half
+# way. A newer push cancels a superseded build or trixie-check (job-level groups,
+# one each, below), so a superseded run never reaches publish; publish has its own group
+# that never cancels a running publish.
 
 env:
   CARGO_TERM_COLOR: always
@@ -57,6 +69,9 @@ jobs:
     name: build (aarch64-unknown-linux-gnu)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
+    concurrency:
+      group: arcade-build-${{ github.ref }}
+      cancel-in-progress: true
     outputs:
       shortsha: ${{ steps.meta.outputs.shortsha }}
     steps:
@@ -70,31 +85,69 @@ jobs:
           SHA: ${{ github.sha }}
         run: echo "shortsha=${SHA::7}" >> "$GITHUB_OUTPUT"
 
+      # The cargo registry, git checkouts and target/ are cached, keyed on
+      # Cargo.lock, the toolchain file and the rustup-init version (the one in
+      # the build step below). Only a push to main saves it; every run restores
+      # it. Cargo rebuilds what changed (the workspace crates, by their new
+      # file times), so a stale cache can only cost time, never ship old code.
+      - name: Restore the cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/cargo/registry
+            ${{ runner.temp }}/cargo/git
+            target
+          key: arcade-build-cargo-rustup-1.29.3-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          # an older Cargo.lock on the same toolchain still saves most of the work
+          restore-keys: arcade-build-cargo-rustup-1.29.3-${{ hashFiles('rust-toolchain.toml') }}-
+
       - name: Build in Debian 12
         run: |
+          mkdir -p "$RUNNER_TEMP/cargo/registry" "$RUNNER_TEMP/cargo/git"
+          # registry and git are mounted into the container's CARGO_HOME
+          # (/tmp/cargo); target/ is in /src already
           docker run --rm -v "$PWD:/src" -w /src -e CARGO_TERM_COLOR \
+            -v "$RUNNER_TEMP/cargo/registry:/tmp/cargo/registry" \
+            -v "$RUNNER_TEMP/cargo/git:/tmp/cargo/git" \
             debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e \
             bash -euo pipefail -c '
               apt-get update -qq
               apt-get install -y -qq --no-install-recommends curl ca-certificates gcc libc6-dev >/dev/null
               export CARGO_HOME=/tmp/cargo RUSTUP_HOME=/tmp/rustup PATH=/tmp/cargo/bin:$PATH
               # rustup-init 1.29.3 (aarch64), checked against a pinned hash.
+              # (The cargo cache key names this version: change both.)
               sum=9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282
               curl --proto "=https" --tlsv1.2 -sSfo /tmp/rustup-init \
                 "https://static.rust-lang.org/rustup/archive/1.29.3/aarch64-unknown-linux-gnu/rustup-init"
               echo "$sum  /tmp/rustup-init" | sha256sum -c -
               chmod +x /tmp/rustup-init
               /tmp/rustup-init -y --profile minimal --default-toolchain none >/dev/null
-              cargo build --release --locked -p flynnosd -p flynnos-mcp -p flynnos-preview -p flynnos-copy -p flynnos-periscope \
-                --features flynnos-periscope/service \
-                --bin flynnosd --bin flynnos-mcp --bin flynnos-preview --bin flynnos-previewd --bin flynnos-copy --bin flynnos-periscope \
+              cargo build --release --locked -p flynnosd -p flynnos-mcp -p flynnos-preview -p flynnos-copy -p flynnos-periscope -p flynnos-resolver -p flynnos-config \
+                --features flynnos-periscope/service,flynnos-resolver/service \
+                --bin flynnosd --bin flynnos-mcp --bin flynnos-preview --bin flynnos-previewd --bin flynnos-copy --bin flynnos-periscope --bin flynnos-resolver --bin flynnos \
                 --target aarch64-unknown-linux-gnu
             '
+          # the container wrote as root: hand it back to the runner user so the
+          # cache save can read every file
+          sudo chown -R "$(id -u):$(id -g)" target "$RUNNER_TEMP/cargo"
+
+      # Saved right after the build, before the checks: a build that compiled
+      # is worth keeping even when a later step fails.
+      - name: Save the cargo cache (push to main only)
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/cargo/registry
+            ${{ runner.temp }}/cargo/git
+            target
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
       - name: Check the binaries
         run: |
           out=target/aarch64-unknown-linux-gnu/release
-          for b in flynnosd flynnos-mcp flynnos-preview flynnos-previewd flynnos-copy flynnos-periscope; do
+          for b in flynnosd flynnos-mcp flynnos-preview flynnos-previewd flynnos-copy flynnos-periscope flynnos-resolver flynnos; do
             file "$out/$b"
             # The glibc floor must stay at Debian 12's 2.36 (trixie has 2.41).
             newest=$(objdump -T "$out/$b" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
@@ -142,7 +195,69 @@ jobs:
             n=$(grep -cxF -- "$d" "$u" || true)
             if [ "$n" != 1 ]; then echo "$u must have exactly one '$d' line (has $n)" >&2; exit 1; fi
           done
+          # the offline resolver: its own user, the one capability and nothing else
+          u=scripts/flynnos-resolver.service
+          for d in User=flynnos-resolver Group=flynnos-resolver ProtectSystem=strict ProtectHome=yes \
+                   PrivateDevices=yes PrivateTmp=yes NoNewPrivileges=yes \
+                   AmbientCapabilities=CAP_NET_BIND_SERVICE CapabilityBoundingSet=CAP_NET_BIND_SERVICE \
+                   RestrictSUIDSGID=yes MemoryDenyWriteExecute=yes \
+                   SystemCallFilter=@system-service \
+                   'RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6' \
+                   InaccessiblePaths=/var/lib/flynnos; do
+            n=$(grep -cxF -- "$d" "$u" || true)
+            if [ "$n" != 1 ]; then echo "$u must have exactly one '$d' line (has $n)" >&2; exit 1; fi
+          done
+          # no second capability line (systemd adds them up) and no Exec line that
+          # drops privilege checks with a leading + or !
+          if [ "$(grep -cE '^(AmbientCapabilities|CapabilityBoundingSet)=' "$u")" != 2 ]; then
+            echo "$u must have exactly one AmbientCapabilities and one CapabilityBoundingSet line" >&2; exit 1
+          fi
+          if grep -qE '^Exec[A-Za-z]*=[+!]' "$u"; then
+            echo "$u: an Exec line must not start with + or !" >&2; exit 1
+          fi
+          # CAP_NET_BIND_SERVICE is named only in this unit: no other unit file grants it
+          if grep -l 'CAP_NET_BIND_SERVICE' scripts/*.service | grep -qv 'flynnos-resolver.service'; then
+            echo "only flynnos-resolver.service may hold CAP_NET_BIND_SERVICE" >&2; exit 1
+          fi
           bash scripts/tests/flynnos-copy-egress-test.sh
+
+      - name: The self-update units keep their guards
+        run: |
+          # deploy/arcade-update: a unit that loses (or doubles) one of these lines must fail CI, not ship.
+          u=deploy/arcade-update/flynnos-update.service
+          for d in Type=oneshot User=root Environment=AUTO=1 \
+                   LoadCredential=gh-token:/etc/flynnos/secrets/gh-token \
+                   EnvironmentFile=/etc/flynnos/arcade-update.env \
+                   ExecStart=/usr/local/sbin/flynnos-arcade-update \
+                   ProtectSystem=strict ProtectHome=yes PrivateTmp=yes PrivateDevices=yes NoNewPrivileges=yes \
+                   'ReadWritePaths=/usr/local/bin /usr/local/lib/flynnos /usr/local/share/flynnos /srv/flynnos-portal' \
+                   'CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_SYS_PTRACE' \
+                   RestrictSUIDSGID=yes SystemCallFilter=@system-service \
+                   'RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6' TimeoutStartSec=10min; do
+            n=$(grep -cxF -- "$d" "$u" || true)
+            if [ "$n" != 1 ]; then echo "$u must have exactly one '$d' line (has $n)" >&2; exit 1; fi
+          done
+          # the attestation is never optional, and only the timer starts the service
+          if grep -v '^#' "$u" | grep -E 'REQUIRE_ATTESTATION|FORCE=' > /dev/null; then
+            echo "$u must not set REQUIRE_ATTESTATION or FORCE" >&2; exit 1
+          fi
+          if grep -q '^WantedBy=' "$u"; then echo "$u must not enable itself" >&2; exit 1; fi
+          t=deploy/arcade-update/flynnos-update.timer
+          for d in 'OnCalendar=*-*-* 00..02:*:00' 'OnCalendar=*-*-* 03:00:00' \
+                   'OnCalendar=*-*-* 04..23:*:00' RandomizedDelaySec=15 Persistent=false; do
+            n=$(grep -cxF -- "$d" "$t" || true)
+            if [ "$n" != 1 ]; then echo "$t must have exactly one '$d' line (has $n)" >&2; exit 1; fi
+          done
+          [ "$(grep -c '^OnCalendar=' "$t")" = 3 ] || { echo "$t must have exactly three OnCalendar lines" >&2; exit 1; }
+          # every schedule parses, and none starts from 03:01 to 03:59
+          # (sea-backup stops flynnosd at 03:17; the custody check runs from 03:30)
+          grep '^OnCalendar=' "$t" | cut -d= -f2- | while IFS= read -r c; do
+            out=$(TZ=UTC systemd-analyze calendar --iterations=300 "$c")
+            if printf '%s\n' "$out" | grep -E '(Next elapse|Iter\.)' | grep -E ' 03:(0[1-9]|[1-5][0-9]):' > /dev/null; then
+              echo "$t: '$c' runs inside the 03:00-04:00 quiet window" >&2; exit 1
+            fi
+          done
+          bash scripts/tests/arcade-update-test.sh
 
       - name: Fetch and check the pinned libpdfium
         run: |
@@ -178,6 +293,35 @@ jobs:
             exit 1
           fi
 
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build the Portal web app (lockfile, install scripts off)
+        working-directory: web
+        run: |
+          npm ci --ignore-scripts
+          npm run check
+          npm run build
+          npm run --silent privacy
+          # the build id is the commit, and the updater's folder name
+          id=$(node -p "require('./dist/build.json').build_id")
+          echo "web build id: $id"
+          test "$id" = "${GITHUB_SHA::12}"
+          test -f dist/index.html
+
+      # The full browser suite (Chromium and WebKit, desktop and phone) already
+      # passed in the merge queue on this exact commit; nothing reaches main
+      # without it. Here only a smoke run proves the build that ships loads
+      # with the real security headers (a CSP violation fails any test).
+      - name: Shell smoke on the build that ships (a CSP violation stops the release)
+        working-directory: web
+        run: |
+          npx playwright install --with-deps chromium
+          npx playwright test e2e/shell.spec.ts --project=chromium-1440
+
       - name: Package
         env:
           SHORT: ${{ steps.meta.outputs.shortsha }}
@@ -185,12 +329,14 @@ jobs:
           out=target/aarch64-unknown-linux-gnu/release
           name="flynnos-aarch64-linux-$SHORT"
           mkdir -p dist "stage/$name/pdfium-licenses"
-          cp "$out/flynnosd" "$out/flynnos-mcp" "$out/flynnos-preview" "$out/flynnos-previewd" "$out/flynnos-copy" "$out/flynnos-periscope" "stage/$name/"
+          cp "$out/flynnosd" "$out/flynnos-mcp" "$out/flynnos-preview" "$out/flynnos-previewd" "$out/flynnos-copy" "$out/flynnos-periscope" "$out/flynnos-resolver" "$out/flynnos" "stage/$name/"
           # libpdfium (BSD-3/Apache-2.0) with its licence texts, 0644
           install -m 0644 pdfium/lib/libpdfium.so "stage/$name/libpdfium.so"
           cp pdfium/LICENSE "stage/$name/pdfium-licenses/LICENSE"
           cp pdfium/licenses/* "stage/$name/pdfium-licenses/"
           echo "$PDFIUM_SO_SHA256  libpdfium.so" > "stage/$name/PDFIUM.sha256"
+          # the Portal web app: the whole dist/, precompressed files included
+          cp -R web/dist "stage/$name/web"
           # "<shortsha> <commit time>": the updater refuses to go back in time.
           echo "$SHORT $(git log -1 --format=%ct)" > "stage/$name/VERSION"
           tar -C stage -czf "dist/$name.tar.gz" "$name"
@@ -208,6 +354,12 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
+    # its own group: a newer push's trixie-check cancels this one, so a
+    # superseded run never reaches publish. Sharing the build's group would let
+    # this job, queued as an older build finishes, cancel the newer push's build.
+    concurrency:
+      group: arcade-trixie-${{ github.ref }}
+      cancel-in-progress: true
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -231,7 +383,11 @@ jobs:
             ldd --version | head -1
             d=$(echo /x/flynnos-aarch64-linux-*)
             "$d/flynnosd" version
+            # the Portal web app rides in the same tarball
+            test -f "$d/web/index.html" && test -f "$d/web/build.json"
             "$d/flynnos-mcp" --help | head -3
+            # the config CLI (flynnos apply) rides in the tarball too
+            "$d/flynnos" version
             printf "[copy]\nmode = \"verify\"\n" > /tmp/copy.toml
             "$d/flynnos-copy" check-config --parse-only --config /tmp/copy.toml
             # the preview service and worker, with the shipped libpdfium
@@ -248,6 +404,11 @@ jobs:
     if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    # Never cancelled once it runs, so a release is never left half published.
+    # A newer run's publish waits for it; a waiting one is replaced by a newer.
+    concurrency:
+      group: arcade-publish-${{ github.ref }}
+      cancel-in-progress: false
     permissions:
       contents: write # replace the assets of the rolling release
       id-token: write # sign the attestation
@@ -278,23 +439,62 @@ jobs:
           REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
           SHORT: ${{ needs.build.outputs.shortsha }}
+        # Safe to re-run ("Re-run failed jobs" uses this run's tarball, no
+        # rebuild): every call below gives the same end state when repeated, and
+        # a re-run of an older run never puts an older build back.
         run: |
+          set -euo pipefail
           tag=arcade-latest
           notes="Rolling ARCADE build of commit $SHA. Replaced on every push to main. Install with scripts/arcade-update.sh."
+          say() { echo "publish: $*"; }
+
+          # The build the release holds now (from its tarball name), if any.
+          held=$( (gh release view "$tag" --repo "$REPO" --json assets --jq '.assets[].name' 2>/dev/null || true) \
+            | sed -n 's/^flynnos-aarch64-linux-\([0-9a-f]*\)\.tar\.gz$/\1/p' | sed -n 1p)
+          if [ -n "$held" ] && [ "$held" != "$SHORT" ]; then
+            # "ahead": the held build comes after this commit on main, so this
+            # is an old run being re-run. Leave the newer build in place.
+            if [ "$(gh api "repos/$REPO/compare/$SHA...$held" --jq .status)" = ahead ]; then
+              echo "::notice::arcade-latest already holds $held, newer than $SHORT: nothing to publish"
+              exit 0
+            fi
+          fi
+
           # Order matters: the new files go up first, so the release never sits
-          # empty; stale files go next; the tag and title move last.
+          # empty; stale files go next; the title, then the tag, last.
           if ! gh release view "$tag" --repo "$REPO" > /dev/null 2>&1; then
-            # First run: the tag must exist before the release is created.
-            gh api -X POST "repos/$REPO/git/refs" -f ref="refs/tags/$tag" -f sha="$SHA" > /dev/null
+            # First run: the tag must exist before the release is created (it
+            # may already, if an earlier attempt stopped in between).
+            if ! gh api "repos/$REPO/git/ref/tags/$tag" > /dev/null 2>&1; then
+              say "creating the tag"
+              gh api -X POST "repos/$REPO/git/refs" -f ref="refs/tags/$tag" -f sha="$SHA" > /dev/null
+            fi
+            say "creating the release"
             gh release create "$tag" --repo "$REPO" --verify-tag --prerelease \
               --title "ARCADE latest ($SHORT)" --notes "$notes"
           fi
+          say "uploading"
           gh release upload "$tag" dist/*.tar.gz dist/SHA256SUMS --repo "$REPO" --clobber
           keep=$(cd dist && ls)
-          gh release view "$tag" --repo "$REPO" --json assets --jq '.assets[].name' \
-            | while read -r a; do
-                printf '%s\n' "$keep" | grep -qxF -- "$a" || gh release delete-asset "$tag" "$a" --repo "$REPO" --yes
-              done
-          gh api -X PATCH "repos/$REPO/git/refs/tags/$tag" -f sha="$SHA" -F force=true > /dev/null
+          for a in $(gh release view "$tag" --repo "$REPO" --json assets --jq '.assets[].name'); do
+            if ! grep -qxF -- "$a" <<< "$keep"; then
+              say "removing the stale $a"
+              gh release delete-asset "$tag" "$a" --repo "$REPO" --yes
+            fi
+          done
+          say "naming the release"
           gh release edit "$tag" --repo "$REPO" --prerelease --latest=false \
             --title "ARCADE latest ($SHORT)" --notes "$notes"
+
+          # Moving the tag is a label only: scripts/arcade-update.sh reads the
+          # assets and their attestation, never the tag. GitHub refuses (403
+          # "Resource not accessible by integration") a GITHUB_TOKEN ref update
+          # that it counts as changing workflow files, and no `permissions:`
+          # key grants that (GITHUB_TOKEN has no `workflows` permission). The
+          # three refusals on 2026-12-11 each came while main already held a
+          # newer commit that changed .github/workflows. So a refused move is a
+          # warning, not a failed release: the next push to main moves it again.
+          say "moving the tag"
+          if ! gh api -X PATCH "repos/$REPO/git/refs/tags/$tag" -f sha="$SHA" -F force=true > /dev/null; then
+            echo "::warning::the $tag tag was not moved to $SHORT (the release files are published); the next push to main moves it"
+          fi

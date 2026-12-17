@@ -447,6 +447,7 @@ fn judge(set: &RuleSet, v: &View, p: &flynnos_items::Planned) -> clu::Judgement 
         recs: &recs,
         steps: &[],
         role: Role::Agent,
+        writer_is_flynn: false,
         now: 2_000,
         table: &table,
         meta: &m,

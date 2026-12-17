@@ -1,0 +1,19 @@
+[package]
+name = "portal-drift"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "PORTAL DRIFT: CI drift checks for the Portal's data-driven views (stage 5): the registry data against a generated JSON Schema, views naming real columns, the web page and the daemon agreeing on layouts and columns, design tokens defined, field types having cell, display and editor renderers, and overrides registered."
+license.workspace = true
+
+[dependencies]
+# Layouts and accents come from the daemon's own constants, so the schema this
+# tool generates can never disagree with the code that builds the registry.
+flynnosd = { path = "../../crates/flynnosd" }
+# Already in the workspace; reads the data files and writes the schema.
+serde_json = "1"
+
+[[bin]]
+name = "portal-drift"
+path = "src/main.rs"

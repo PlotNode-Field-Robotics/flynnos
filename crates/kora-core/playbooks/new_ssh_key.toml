@@ -1,0 +1,12 @@
+# Starter playbook: new_ssh_key (Security). Design v2 section 4.
+[playbook.new_ssh_key]
+match     = { source = "app", template = "authorized_keys changed*" }
+confirm   = ["ssh_key_new:yes"]
+severity  = "urgent"
+explain   = "An SSH key was added: {message}"
+remedy    = ["record:new_ssh_key"]
+expect    = "Flynn confirms he added it"
+cooldown  = "1m"
+max_tries = 1
+escalate  = ["alert:phone", "ticket:fingerprint"]
+mode      = "warn"
