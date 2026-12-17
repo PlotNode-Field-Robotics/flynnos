@@ -142,7 +142,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "history",
             title: "Change history of one item, or the change feed",
-            description: "Change history (timeline, edits, changelog, audit trail): who changed what and when. id: one item, newest first (cut: send next_before as before). ids (up to 50): each item's, one shared byte budget (omitted_ids: did not fit). since: the feed after a marker or time, oldest first (cut: send next_since). Claims, releases and comments show. Examples: {\"id\":\"FT-12\"}; {\"since\":\"2026-12-16T09:00\",\"digest\":true}. Read-only.".into(),
+            description: "Change history (timeline, edits, changelog, audit trail): who changed what and when. id: one item, newest first (cut: send next_before as before). ids (up to 50): each item's, one shared byte budget (omitted_ids: did not fit). since: the feed after a marker or time, oldest first (cut: send next_since). Claims and releases show with their notes and reasons. Examples: {\"id\":\"FT-12\"}; {\"ids\":[\"FT-12\",\"FT-1\"],\"limit\":5}. Read-only.".into(),
             schema: obj(json!({
                 "id":{"type":"string"},
                 "ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":50,"description":"Many items; not with id or since."},
