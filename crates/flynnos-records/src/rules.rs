@@ -40,6 +40,7 @@
 //! | RC-036 | a live or retired procedure changes only by the owner, and he only retires a live one |
 //! | RC-040 | only the owner makes a screen `ready`; a non-owner never changes a ready screen's identity while it stays `ready` (open, closed or voided), and never flips a ready device into or out of being a screen |
 //! | RC-041 | a device's fields fit its reach: pin and player only on a screen, no login or host keys on one, a ready screen has both |
+//! | RC-042 | only Flynn makes an SSH device ready (the owner, or the device tool's accept writing its two shapes); nobody else changes a ready one's addresses, login, host keys or port, or voids it |
 //! | RC-050 | Flynn's note keeps his words: nobody else changes its title or body (a tick box's mark aside, FT-868), retypes or voids it (RL-18) |
 //! | RC-051 | only Flynn pins or unpins a note |
 //! | RC-052 | only Flynn writes a note's `owner` label, or changes one |
@@ -1205,6 +1206,117 @@ fn device_fields_fit(l: &Look<'_>, id: ItemId) -> Option<Witness> {
     bad.map(Witness::at)
 }
 
+/// How FlynnOS reaches an SSH device, and whom it trusts there: what Flynn
+/// approved when he said yes to it (FT-1075). `device run` sends commands
+/// with sudo and `device_copy` sends files to whatever these name.
+const SSH_IDENTITY: &[&str] = &["addresses", "login", "host_keys", "port"];
+
+/// RC-042 (FT-1075): an SSH device (any reach but `screen`, which is
+/// RC-040's) is made `ready` only by Flynn's yes: the owner (the Portal
+/// behind his passkey), or the `device` tool's `do accept` after he says yes
+/// in the chat, which writes as [`Role::AcceptAgent`] (no request, plan or
+/// apply can). That accept may write only its two shapes
+/// ([`flynnos_tron`]'s `device_accept`): a `waiting` device whose `state`
+/// alone goes to `ready`, or a ready device that takes over the identity of
+/// a `waiting` device voided in the same batch (the same device set up
+/// again). The same ops planned by an agent are refused. Anything else that
+/// leaves an SSH device `ready` when it was not (a create, a kind change, a
+/// state flip with other changes), that changes a ready device's
+/// addresses, login, host keys or port while it stays ready, or that voids
+/// a ready device, is refused. Name, job, system, notes, tags, closing and
+/// retiring stay anyone's; taking a device out of `ready` (to `waiting`)
+/// with new identity fields is allowed, and it then waits for Flynn again.
+pub const RC_042: Rule = Rule {
+    id: "RC-042",
+    rev: 1,
+    says: "Only Flynn makes a device ready (his yes through the device join, accepted with the device tool's accept): no plan makes a device ready, nobody else creates a ready device, changes a ready device's addresses, login, host keys or port, or voids a ready device",
+    fix: "propose a device join instead: run the setup line on the device (device tool, do list), or set state waiting with the new details; Flynn says yes and it is accepted with the device tool's do accept (with replaces for the same device set up again)",
+    gem: "item-kind/device",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    // any change at all, the item's own state too (closed, voided, kind)
+    watch: watch(&[DEVICE], &[], &[]),
+    check: Check::State(ssh_device_ready_is_flynns),
+};
+
+fn ssh_device_ready_is_flynns(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    if l.role() == Role::Owner {
+        return None;
+    }
+    let a = l.item(id)?;
+    let ssh = |it: &ItemState| text(it, "reach") != Some("screen");
+    let ready = |it: &ItemState| text(it, "state") == Some("ready");
+    let b = l.before(id).filter(|b| b.kind == DEVICE);
+    if let Some(b) = b
+        && ready(b)
+        && ssh(b)
+        && !b.voided
+        && a.voided
+    {
+        return Some(Witness::at("voided"));
+    }
+    if a.kind != DEVICE || !ready(a) || !ssh(a) {
+        return None;
+    }
+    let Some(b) = b else {
+        // made in this batch, or turned into a device
+        return Some(Witness::at("state"));
+    };
+    // the accept's shapes are written only by the accept itself (the owner's
+    // was let through above); anything else that leaves it ready is refused
+    let accept = l.role() == Role::AcceptAgent;
+    if !ready(b) {
+        // the accept: a waiting device's state alone goes to ready (or it
+        // takes over another waiting device's identity, with replaces)
+        let waiting =
+            matches!(text(b, "state"), None | Some("waiting")) && !b.voided && b.closed.is_none();
+        let other = b
+            .fields
+            .keys()
+            .chain(a.fields.keys())
+            .find(|k| k.as_str() != "state" && b.fields.get(*k) != a.fields.get(*k));
+        if accept
+            && waiting
+            && !a.voided
+            && (other.is_none() || takes_over_a_waiting_device(l, b, a))
+        {
+            return None;
+        }
+        return Some(Witness::at(other.map_or("state", String::as_str)));
+    }
+    let changed = SSH_IDENTITY
+        .iter()
+        .copied()
+        .find(|f| b.fields.get(*f) != a.fields.get(*f))?;
+    (!(accept && takes_over_a_waiting_device(l, b, a))).then(|| Witness::at(changed))
+}
+
+/// The accept's `replaces` shape: a waiting device of the list before the
+/// batch is voided in it, and every identity field the ready device changed
+/// now holds that waiting device's value.
+fn takes_over_a_waiting_device(l: &Look<'_>, b: &ItemState, a: &ItemState) -> bool {
+    let Some(prefix) = prefix_of(a.id) else {
+        return false;
+    };
+    l.items_with_prefix(&prefix).into_iter().any(|w| {
+        w.id != a.id
+            && w.kind == DEVICE
+            && w.voided
+            && l.before(w.id).is_some_and(|wb| {
+                wb.kind == DEVICE
+                    && !wb.voided
+                    && wb.closed.is_none()
+                    && matches!(text(wb, "state"), None | Some("waiting"))
+                    && text(wb, "reach").unwrap_or("ssh") == text(b, "reach").unwrap_or("ssh")
+                    && SSH_IDENTITY.iter().all(|f| {
+                        b.fields.get(*f) == a.fields.get(*f)
+                            || (wb.fields.get(*f).is_some()
+                                && wb.fields.get(*f) == a.fields.get(*f))
+                    })
+            })
+    })
+}
+
 // ---------------------------------------------------------------- notes
 
 const NOTES: &[&str] = &[NOTE];
@@ -1359,7 +1471,8 @@ pub fn pack() -> RulePack {
         rules: vec![
             RC_001, RC_002, RC_003, RC_004, RC_005, RC_006, RC_007, RC_008, RC_009, RC_010, RC_011,
             RC_012, RC_013, RC_014, RC_015, RC_016, RC_020, RC_021, RC_022, RC_023, RC_030, RC_031,
-            RC_032, RC_033, RC_034, RC_035, RC_036, RC_040, RC_041, RC_050, RC_051, RC_052, RC_053,
+            RC_032, RC_033, RC_034, RC_035, RC_036, RC_040, RC_041, RC_042, RC_050, RC_051, RC_052,
+            RC_053,
         ],
     }
 }

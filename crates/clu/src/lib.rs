@@ -66,6 +66,14 @@ pub enum Role {
     /// every op table treats it as an [`Role::Agent`] ([`Role::gate`]); the
     /// only thing it adds is that RC-015 lets it write the form label.
     FormAgent,
+    /// An agent relaying Flynn's yes to a waiting device in a chat
+    /// (FT-1075): the one write the `device` tool's `accept` makes. Built only
+    /// by TRON's [`Principal::mcp_accept`] for the MCP server's own accept
+    /// handler, never from a request, an op, the Portal or an import. It has
+    /// no owner power and every op table treats it as an [`Role::Agent`]
+    /// ([`Role::gate`]); the only thing it adds is that RC-042 lets it write
+    /// the accept's two shapes.
+    AcceptAgent,
 }
 
 impl Role {
@@ -79,6 +87,7 @@ impl Role {
             Role::Connector => "connector",
             Role::Human => "human",
             Role::FormAgent => "agent_form",
+            Role::AcceptAgent => "agent_accept",
         }
     }
 
@@ -86,7 +95,7 @@ impl Role {
     /// the owner may do what an agent may, and nothing more.
     pub fn gate(self) -> Role {
         match self {
-            Role::Human | Role::FormAgent => Role::Agent,
+            Role::Human | Role::FormAgent | Role::AcceptAgent => Role::Agent,
             other => other,
         }
     }

@@ -179,10 +179,12 @@ fn a_connector_that_cannot_start_fails_fast_and_is_reported() {
             args: vec![],
         },
     }));
+    // The other checks stop waiting too; their event can follow the link's,
+    // so wait for both.
     let ev = wait(&live, |e| {
         matches!(check_state(e, "link"), Some((CheckState::Failed, _)))
+            && matches!(check_state(e, "recognizer"), Some((CheckState::Skipped, _)))
     });
-    // The other checks stop waiting too.
     assert!(matches!(
         check_state(&ev, "recognizer"),
         Some((CheckState::Skipped, _))

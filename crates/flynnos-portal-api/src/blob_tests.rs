@@ -4,7 +4,9 @@
 //! and the streamed bytes.
 
 use crate::test_support::{Rig, phone, rq, send};
-use crate::{BlobAnswer, BlobFile, BlobSource, StatusCode, VariantAnswer, markup_name, router};
+use crate::{
+    BlobAnswer, BlobFile, BlobSource, PageAnswer, StatusCode, VariantAnswer, markup_name, router,
+};
 use axum::Router;
 use axum::body::Body;
 use std::collections::HashMap;
@@ -103,6 +105,27 @@ impl BlobSource for Fixed {
             ODD_HASH => VariantAnswer::Png(b"<svg onload=alert(1)>".to_vec()),
             BIG_HASH => VariantAnswer::Unavailable,
             _ => VariantAnswer::NotFound,
+        }
+    }
+
+    fn page(&self, hex: &str, page: u32, width: u32) -> PageAnswer {
+        self.asked
+            .lock()
+            .unwrap()
+            .push(format!("{hex}?page={page}&w={width}"));
+        match hex {
+            // a synthetic three-page PDF: the page and width as text
+            PDF_HASH if page <= 3 => {
+                let mut b = b"\x89PNG\r\n\x1a\n".to_vec();
+                b.extend_from_slice(format!("p{page}w{width}").as_bytes());
+                PageAnswer::Png { png: b, pages: 3 }
+            }
+            ODD_HASH => PageAnswer::Png {
+                png: b"%PDF-1.7 not a picture".to_vec(),
+                pages: 1,
+            },
+            BIG_HASH => PageAnswer::Unavailable,
+            _ => PageAnswer::NotFound,
         }
     }
 }
@@ -406,4 +429,72 @@ async fn variants_take_only_the_listed_widths_and_keep_the_404_and_503_rules() {
     // signed out reads nothing
     let resp = send(&r.app, get(&format!("/api/v1/blob/{PNG_HASH}?w=400"), None)).await;
     assert_eq!(resp.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_pdf_page_is_a_png_with_its_page_count() {
+    let r = rigged().await;
+    let resp = send(
+        &r.app,
+        get(
+            &format!("/api/v1/blob/{PDF_HASH}?page=2&w=1200"),
+            Some(&r.cookie),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status, StatusCode::OK);
+    assert_eq!(h(&resp, "content-type"), "image/png");
+    assert_eq!(h(&resp, "x-content-type-options"), "nosniff");
+    assert_eq!(
+        h(&resp, "content-security-policy"),
+        "default-src 'none'; sandbox"
+    );
+    assert_eq!(h(&resp, "x-page-count"), "3");
+    assert!(resp.body.ends_with("p2w1200"), "{}", resp.body);
+    // past the last page, or a file with no pages: the same 404
+    for (hash, page) in [(PDF_HASH, 4), (PNG_HASH, 1), (HIDDEN_HASH, 1)] {
+        let resp = send(
+            &r.app,
+            get(
+                &format!("/api/v1/blob/{hash}?page={page}&w=400"),
+                Some(&r.cookie),
+            ),
+        )
+        .await;
+        assert_eq!(resp.status, StatusCode::NOT_FOUND, "{hash} {page}");
+    }
+    // no worker, or an answer that is no PNG: 503 and no page count
+    for hash in [BIG_HASH, ODD_HASH] {
+        let resp = send(
+            &r.app,
+            get(
+                &format!("/api/v1/blob/{hash}?page=1&w=400"),
+                Some(&r.cookie),
+            ),
+        )
+        .await;
+        assert_eq!(resp.status, StatusCode::SERVICE_UNAVAILABLE, "{hash}");
+        assert!(resp.headers.get("x-page-count").is_none(), "{hash}");
+    }
+}
+
+#[tokio::test]
+async fn a_page_query_with_another_spelling_is_refused_before_the_worker() {
+    let r = rigged().await;
+    for q in [
+        "page=0&w=400",
+        "page=01&w=400",
+        "page=20001&w=400",
+        "page=1&w=401",
+        "w=400&page=1",
+        "page=1",
+    ] {
+        let resp = send(
+            &r.app,
+            get(&format!("/api/v1/blob/{PDF_HASH}?{q}"), Some(&r.cookie)),
+        )
+        .await;
+        assert_eq!(resp.status, StatusCode::BAD_REQUEST, "{q}");
+    }
+    assert!(r.src.asked.lock().unwrap().is_empty());
 }
