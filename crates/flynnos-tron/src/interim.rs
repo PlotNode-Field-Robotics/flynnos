@@ -1855,6 +1855,21 @@ where
                         )
                         .fix("send one comment op per item beside the ops instead"),
                     ),
+                    // FT-1073: a note on an item this plan creates is the
+                    // note's problem, not the id's
+                    Some(id) if id.as_str().is_some_and(|s| s.starts_with('$')) => problems.push(
+                        Problem::new(
+                            format!("{path}/note"),
+                            "invalid_argument",
+                            format!(
+                                "note on {name} of {}: the item is made in this plan and has no id to comment on until the apply",
+                                id.as_str().unwrap_or_default()
+                            ),
+                        )
+                        .fix(format!(
+                            "drop the note here and put its words in the create's body, or send the {name} with its note in a second plan after the apply"
+                        )),
+                    ),
                     Some(id) => {
                         let c = json!({"op": "comment", "id": id, "body": note});
                         match self.comment_op(&c, &path) {
