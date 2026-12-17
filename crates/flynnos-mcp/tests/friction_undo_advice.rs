@@ -19,7 +19,10 @@ fn an_undo_conflict_gives_undo_advice() {
         json!({"plan_id":plan["plan_id"],"idempotency_key":"k-ua-0001"}),
     );
     let id = first_created(&made);
-    let rc = made["data"]["undo"]["receipt"].as_str().unwrap().to_owned();
+    let rc = made["data"]["ledger"]["receipt"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     // someone changes it after
     let b = RecordingDoor::new(&core, agent("b"));
     b.ok(
