@@ -386,7 +386,7 @@ fn only_a_step_tracks() {
     let r = t.refused(&o, json!([{"op":"track","step":"SP-1","item":"SP-1"}]));
     assert!(mentions(&r, "itself"), "{:?}", r.problems);
     // FT-948: never a stage, step, project or device
-    for bad in ["ST-1", "SP-2", "PJ-1", "DV-13"] {
+    for bad in ["ST-1", "SP-2", "PJ-1", "DV-13", "st-1"] {
         let r = t.refused(&o, json!([{"op":"track","step":"SP-1","item":bad}]));
         assert!(mentions(&r, "tracks a ticket"), "{bad}: {:?}", r.problems);
     }
