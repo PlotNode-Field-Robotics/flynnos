@@ -2030,6 +2030,28 @@ where
                 }
             },
         };
+        // a marker past the head was never handed out: refused as brief
+        // refuses it, not answered with an empty feed (FT-885)
+        if let Some(n) = since {
+            let head = self.store.read(|v, _| head_marker(v));
+            let ahead = if head == BEFORE_FIRST {
+                n > 0
+            } else {
+                n > head
+            };
+            if n != BEFORE_FIRST && ahead {
+                let head_text = marker_text(head);
+                return error(
+                    "invalid_argument",
+                    format!(
+                        "marker {} is ahead of the head {head_text}; use a marker a brief or history returned",
+                        marker_text(n)
+                    ),
+                    json!({"head": head_text}),
+                    &[aerr("/since", "use a marker a brief or history returned")],
+                );
+            }
+        }
         let digest = args.get("digest").and_then(Value::as_bool).unwrap_or(false);
         if digest {
             return self.history_digest(since, limit, max_bytes);
