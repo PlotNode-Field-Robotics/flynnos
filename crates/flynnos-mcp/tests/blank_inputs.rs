@@ -16,28 +16,33 @@ fn a_comment_with_nothing_to_see_is_refused() {
         json!({"title":"alpha","status":"todo"}),
         "k-blank-0001",
     );
-    for body in [
+    for (n, body) in [
         "\u{200B} \u{200B}",
         "\u{FEFF}",
         "  \n\t ",
         "\u{2060}\u{00AD}",
-    ] {
+        "\u{E0041}\u{E0042}",
+        "\u{2800}",
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let (sc, err) = a.call(
             "comment",
-            json!({"id": id, "body": body, "idempotency_key": format!("k-blank-c-{}", body.len())}),
+            json!({"id": id, "body": body, "idempotency_key": format!("k-blank-c-{}", n)}),
         );
         assert!(err, "{body:?}: {sc}");
         // nor beside a plan
         let (sc, err) = a.call(
             "apply",
             json!({"ops":[{"op":"comment","id":id,"body":body}],
-                "idempotency_key": format!("k-blank-i-{}", body.len())}),
+                "idempotency_key": format!("k-blank-i-{}", n)}),
         );
         assert!(err, "{body:?} inline: {sc}");
         let (sc, err) = a.call(
             "comment",
             json!({"comments":[{"id": id, "body": body}],
-                "idempotency_key": format!("k-blank-m-{}", body.len())}),
+                "idempotency_key": format!("k-blank-m-{}", n)}),
         );
         assert!(err, "{body:?} batch: {sc}");
     }
