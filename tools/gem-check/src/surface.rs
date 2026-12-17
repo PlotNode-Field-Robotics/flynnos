@@ -495,6 +495,11 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
         "Devices: your own devices, up or off, how to reach them, notes and the last commands run on them; Approve a waiting device with a fresh passkey check",
     ),
     (
+        "guides",
+        "/guides",
+        "Guides: step-by-step setups for a bench instrument (the OWON meter first), the key or jack lit on its panel picture",
+    ),
+    (
         "loops",
         "/loops",
         "Checkpoints and open loops per project: the latest checkpoint and the open loops with their ages, read only",
