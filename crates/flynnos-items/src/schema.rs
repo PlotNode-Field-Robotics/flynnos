@@ -390,6 +390,12 @@ pub trait Schema: Send + Sync {
     fn create_defaults(&self, _kind: &KindSpec) -> FieldMap {
         FieldMap::new()
     }
+    /// The server's own part of a write, after the caller's fields are
+    /// merged and before they are checked: the model may fill in what only
+    /// it assigns (a Codex claim's stable id). `before` is the item as it
+    /// stands (with its history), `None` for an item made in this plan.
+    /// Default: nothing.
+    fn fill(&self, _kind: &KindSpec, _before: Option<&ItemState>, _fields: &mut FieldMap) {}
     /// The status a `reopen` puts back, if the kind keeps one (default none).
     fn reopen_status(&self, _kind: &KindSpec, _fields: &FieldMap) -> Option<String> {
         None

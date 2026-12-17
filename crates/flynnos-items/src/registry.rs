@@ -266,6 +266,11 @@ impl Schema for Registry {
             .map(|p| p.create_defaults(kind))
             .unwrap_or_default()
     }
+    fn fill(&self, kind: &KindSpec, before: Option<&ItemState>, fields: &mut FieldMap) {
+        if let Some(p) = self.plugin_of(kind) {
+            p.fill(kind, before, fields);
+        }
+    }
     fn reopen_status(&self, kind: &KindSpec, fields: &FieldMap) -> Option<String> {
         self.plugin_of(kind)?.reopen_status(kind, fields)
     }

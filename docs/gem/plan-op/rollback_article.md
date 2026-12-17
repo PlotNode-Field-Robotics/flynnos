@@ -17,7 +17,7 @@ Makes an article read as it did at version `to`. It is a new version on top; the
 
 ## What comes back
 
-One `update` that sets back every field that differs and removes fields the old version did not have. Files are not touched: they have their own versions.
+One `update` that sets back every field that differs and removes fields the old version did not have. Files are not touched: they have their own versions. Flynn's review receipt (`reviewed`) is not touched either, and the claims come back with the ids they had.
 
 ## When it fails
 

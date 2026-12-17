@@ -708,3 +708,142 @@ fn set_claims_warns_when_claims_go_and_add_claim_appends() {
     );
     assert_eq!(t.item(&id).fields["claims"].as_array().unwrap().len(), 3);
 }
+
+impl T {
+    /// A write by Flynn signed in on the Portal (a person on the web door).
+    fn run_portal(&self, ops: Value) -> Result<Committed, Refused> {
+        let who = Principal::web_human("flynn", "portal-1");
+        let p = self.tron.plan(&who, &ops, None)?;
+        match self.tron.apply(&who, p.n, &self.key()) {
+            Ok(Done::Applied(a)) => Ok(a.committed),
+            Ok(other) => panic!("{other:?}"),
+            Err(ApplyErr::Failed { failure, .. }) => Err(Refused {
+                problems: failure.problems,
+                lead: Some(failure.code),
+                ..Default::default()
+            }),
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+    fn claim_ids(&self, id: &str) -> Vec<String> {
+        self.item(id).fields["claims"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["id"].as_str().unwrap_or("").to_owned())
+            .collect()
+    }
+    fn computed(&self, id: &str) -> Value {
+        let schema = self.tron.reader().schema().clone();
+        let it = self.item(id);
+        Value::Object(
+            self.tron
+                .reader()
+                .read(|v, now| schema.computed(v, &it, now)),
+        )
+    }
+}
+
+/// FT-1031: the server numbers claims c1, c2, ...; ids survive a reorder, a
+/// list sent back without them and a rollback, and are never reused.
+#[test]
+fn claims_get_stable_ids_that_are_never_reused() {
+    let t = boot();
+    let id = t.article(json!({"title":"a","claims":[
+        {"text":"one","mark":"tested"},{"text":"two","mark":"source-says"}]}));
+    assert_eq!(t.claim_ids(&id), ["c1", "c2"]);
+    // reordered with their ids: the ids follow the claims
+    let it = t.item(&id);
+    let (c1, c2) = (
+        it.fields["claims"][0].clone(),
+        it.fields["claims"][1].clone(),
+    );
+    t.run(json!([{"op":"update","id":id,"expected_version":t.v(&id),
+        "set":{"claims":[c2, c1]}}]));
+    assert_eq!(t.claim_ids(&id), ["c2", "c1"]);
+    // sent back without ids: matched by their words
+    t.run(json!([{"op":"update","id":id,"expected_version":t.v(&id),
+        "set":{"claims":[{"text":"one","mark":"tested"},{"text":"two","mark":"tested"}]}}]));
+    assert_eq!(t.claim_ids(&id), ["c1", "c2"]);
+    // drop c2, add one: the new claim is c3, never c2 again
+    t.run(json!([{"op":"update","id":id,"expected_version":t.v(&id),
+        "set":{"claims":[{"id":"c1","text":"one","mark":"tested"}]}}]));
+    t.run(json!([{"op":"add_claim","id":id,"claim":{"text":"three","mark":"tested"}}]));
+    assert_eq!(t.claim_ids(&id), ["c1", "c3"]);
+    // an id the article never had is replaced; a repeat is split
+    t.run(json!([{"op":"update","id":id,"expected_version":t.v(&id),
+        "set":{"claims":[{"id":"c1","text":"one","mark":"tested"},
+                         {"id":"c1","text":"copy","mark":"tested"},
+                         {"id":"c77","text":"made up","mark":"tested"}]}}]));
+    assert_eq!(t.claim_ids(&id), ["c1", "c4", "c5"]);
+    // a rollback brings the old claims back with their old ids
+    t.run(json!([{"op":"rollback_article","id":id,"to":1,"expected_version":t.v(&id)}]));
+    assert_eq!(t.claim_ids(&id), ["c1", "c2"]);
+    // a write that does not touch claims leaves them as they are
+    t.run(json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"why":"w"}}]));
+    assert_eq!(t.claim_ids(&id), ["c1", "c2"]);
+    assert!(t.computed(&id).get("claim_ids").is_none());
+}
+
+/// FT-1031: "I've read it" is Flynn's receipt for one version; only he
+/// writes it (CDX-015), any later agent write shows the page unchecked,
+/// his own edits do not.
+#[test]
+fn review_receipts_are_flynns_and_bound_to_a_version() {
+    let t = boot();
+    let id = t.article(json!({"title":"Test meter","body":"x"}));
+    let c = t.computed(&id);
+    assert_eq!(c["review"], "unchecked");
+    assert_eq!(c["review_detail"]["since"], 1);
+    assert_eq!(c["review_detail"]["agents"], json!(["claude"]));
+    // an agent cannot mark it read, by the op or by the field
+    let r = t.refused(json!([{"op":"review_article","id":id,"expected_version":"v:1"}]));
+    assert!(first_problem(&r).contains("only Flynn"), "{r:?}");
+    let r = t.refused(json!([{"op":"update","id":id,"expected_version":"v:1",
+        "set":{"reviewed":1}}]));
+    assert!(first_problem(&r).contains("CDX-015"), "{r:?}");
+    // nor on a create
+    let r = t.refused(json!([{"op":"create","kind":"article",
+        "fields":{"title":"b","reviewed":1}}]));
+    assert!(first_problem(&r).contains("CDX-015"), "{r:?}");
+    // Flynn reads v:1 on the Portal
+    t.run_portal(json!([{"op":"review_article","id":id,"expected_version":"v:1"}]))
+        .unwrap();
+    let c = t.computed(&id);
+    assert_eq!(c["review"], "checked", "{c}");
+    assert_eq!(c["review_detail"]["read"], 1);
+    assert!(c["review_detail"]["read_at"].is_i64());
+    // a stale version is a conflict, and even Flynn cannot name another one
+    let r = t
+        .run_portal(json!([{"op":"review_article","id":id,"expected_version":"v:1"}]))
+        .unwrap_err();
+    assert!(first_problem(&r).contains("conflict"), "{r:?}");
+    let r = t
+        .run_portal(json!([{"op":"update","id":id,"expected_version":t.v(&id),
+            "set":{"reviewed":7}}]))
+        .unwrap_err();
+    assert!(first_problem(&r).contains("CDX-015"), "{r:?}");
+    // his own edit keeps it checked
+    t.run_portal(json!([{"op":"update","id":id,"expected_version":t.v(&id),
+        "set":{"why":"mine"}}]))
+        .unwrap();
+    assert_eq!(t.computed(&id)["review"], "checked");
+    // an agent's edit makes it unchecked since that version
+    t.run(json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"body":"y"}}]));
+    let v = t.item(&id).version;
+    let c = t.computed(&id);
+    assert_eq!(c["review"], "unchecked");
+    assert_eq!(c["review_detail"]["since"], v);
+    assert_eq!(c["review_detail"]["read"], 1);
+    // an agent's rollback leaves the receipt alone (and is allowed)
+    t.run(
+        json!([{"op":"rollback_article","id":id,"to":1,"expected_version":t.v(&id),
+        "reason":"back to the first text"}]),
+    );
+    assert_eq!(t.item(&id).fields["reviewed"], 1);
+    // the owner path reads it again; the landing lists what is unchecked
+    assert_eq!(t.reg("@codex")["needs"]["unchecked_count"], 1);
+    t.run_owner(json!([{"op":"review_article","id":id,"expected_version":t.v(&id)}]));
+    assert_eq!(t.computed(&id)["review"], "checked");
+    assert_eq!(t.reg("@codex")["needs"]["unchecked_count"], 0);
+}

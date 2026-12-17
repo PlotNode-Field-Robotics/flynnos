@@ -17,7 +17,7 @@ Adds one claim to the end of an article's claims. One `add_claim` per article pe
 
 ## What comes back
 
-One `update` that sets `claims` to the claims there now plus the new one.
+One `update` that sets `claims` to the claims there now plus the new one. The new claim gets the next claim id (`c4` after `c3`); the others keep theirs.
 
 ## When it fails
 
