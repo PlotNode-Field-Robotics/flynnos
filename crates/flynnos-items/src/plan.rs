@@ -4855,6 +4855,33 @@ impl<'a> Sim<'a> {
                 });
             }
         }
+        // FT-1073: starting work on a ticket that open work still blocks
+        if let Some(Value::String(st)) = set.get("status")
+            && matches!(st.as_str(), "doing" | "in_progress")
+            && it.fields.get("status") != set.get("status")
+        {
+            let blockers: Vec<String> = self
+                .view
+                .open_blockers(id)
+                .into_iter()
+                .filter(|b| !self.closed(*b))
+                .map(|b| self.id_s(b))
+                .collect();
+            if !blockers.is_empty() {
+                self.warnings.push(Warning {
+                    path: format!("{path}/set/status"),
+                    code: "still_blocked",
+                    message: format!(
+                        "{} goes {st} while {} still blocks it; it will read blocked",
+                        self.id_s(id),
+                        blockers.join(", ")
+                    ),
+                    score: None,
+                    rule: None,
+                    gem: None,
+                });
+            }
+        }
         if let Some(t) = set.get("tags") {
             let had = tag_list(it.fields.get("tags"));
             let added: Vec<String> = tag_list(Some(t))
