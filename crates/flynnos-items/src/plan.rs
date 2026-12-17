@@ -31,6 +31,9 @@ pub const MAX_LINKS: usize = 100;
 const NEW_BASE: u64 = 1_000_000_000_000;
 /// The most items one `targets` or `where` may name.
 pub const MAX_TARGETS: usize = 200;
+/// A create preview shows a text field up to this many characters; a
+/// longer one is left out and counted under `chars` (FT-894).
+const PREVIEW_TEXT_CHARS: usize = 200;
 /// Largest for_each template (serialized bytes) and longest substituted value.
 pub const MAX_TEMPLATE_BYTES: usize = 8 * 1024;
 pub const MAX_VALUE_CHARS: usize = 200;
@@ -4255,12 +4258,28 @@ impl<'a> Sim<'a> {
             _ => None,
         };
         let closed_as = closing.and_then(|(res, st)| self.close_new(path, idx, &res, &st));
+        // FT-894: a long text (a body) is the caller's own words; echoing
+        // it back in every create row doubles the answer, so say how long
+        let mut shown = crate::schema::mask_fields(&ks, &self.new[idx].fields, false);
+        let long: serde_json::Map<String, Value> = shown
+            .iter()
+            .filter_map(|(k, v)| {
+                let n = v.as_str()?.chars().count();
+                (n > PREVIEW_TEXT_CHARS).then(|| (k.clone(), json!(n)))
+            })
+            .collect();
+        for k in long.keys() {
+            shown.remove(k);
+        }
         let mut row = json!({
             "i": i, "op": "create", "at": path, "kind": kind, "handle": handle,
             "parent": ptgt.map(|t| self.name_t(t)),
-            "fields": Value::Object(crate::schema::mask_fields(&ks, &self.new[idx].fields, false)),
+            "fields": Value::Object(shown),
             "id": "assigned at apply"
         });
+        if !long.is_empty() {
+            row["chars"] = Value::Object(long);
+        }
         if let Some(id) = self.would_assign(idx) {
             row["would_assign"] = json!(crate::ids::display(id));
             row["advisory"] = json!(true);
