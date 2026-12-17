@@ -406,10 +406,17 @@ pub trait Schema: Send + Sync {
     fn reopen_statuses(&self, _kind: &KindSpec) -> Vec<String> {
         Vec::new()
     }
-    /// Warnings about tags a batch adds (`similar_tag`), judged against the
-    /// tags already in `view`. `added` are the new tags; `path` points at
-    /// the op.
-    fn tag_warnings(&self, _view: &View, _added: &[String], _path: &str) -> Vec<Warning> {
+    /// Warnings about tags a batch adds to an item of `kind`
+    /// (`similar_tag`), judged against the tags already in `view` that
+    /// items of the same model carry (FT-996). `added` are the new tags;
+    /// `path` points at the op.
+    fn tag_warnings(
+        &self,
+        _view: &View,
+        _kind: &KindSpec,
+        _added: &[String],
+        _path: &str,
+    ) -> Vec<Warning> {
         Vec::new()
     }
     /// Warnings about tags a `tag` op adds to an item of `kind` (`new_tag`:
