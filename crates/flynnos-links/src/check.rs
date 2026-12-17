@@ -113,7 +113,19 @@ fn ends_fix(
     to: &Ref,
     from_end: bool,
 ) -> String {
-    let ends = if from_end { &rule.from } else { &rule.to };
+    // the pack's narrower ends, when it has them, are what passes
+    let pick = |hint: &[End], all: &[End]| {
+        if hint.is_empty() {
+            all.to_vec()
+        } else {
+            hint.to_vec()
+        }
+    };
+    let ends = if from_end {
+        pick(&rule.hint_from, &rule.from)
+    } else {
+        pick(&rule.hint_to, &rule.to)
+    };
     // an end that only opens from another start ("any item, from a NT
     // item") says nothing to this start: leave it out (FT-971)
     let words: Vec<String> = ends
