@@ -94,12 +94,14 @@ fn write(core: &Core<MemStore>, op: Value, key: &str) {
 }
 
 /// DV-1 says yes (Flynn's word in a real chat; here the test is that chat).
+/// Written as the device tool's accept writes it (RC-042: no agent plan
+/// makes a device ready); straight to TRON, so a record the accept would
+/// not show in full can still be tested.
 fn ready(core: &Core<MemStore>, key: &str) {
-    write(
-        core,
-        json!({"op": "update", "id": "DV-1", "expected_version": "v:1", "set": {"state": "ready"}}),
-        key,
-    );
+    let who = flynnos_tron::principal::Principal::mcp_accept("desk-a", "desk-a-conn");
+    let ops = json!([{"op": "update", "id": "DV-1", "expected_version": "v:1", "set": {"state": "ready"}}]);
+    let p = core.tron.plan(&who, &ops, None).expect("the accept's plan");
+    core.tron.apply(&who, p.n, key).expect("the accept");
 }
 
 #[test]

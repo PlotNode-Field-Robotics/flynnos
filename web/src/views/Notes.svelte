@@ -23,7 +23,9 @@
     getNotes,
     heading,
     linkAbout,
+    makeTicket,
     pieces,
+    sparkedFor,
     unlinkAbout,
     updateNote,
     whenWords,
@@ -57,6 +59,8 @@
   let said = $state('');
   let problem = $state('');
   let linking = $state(false);
+  /** The tick line being made into a ticket (FT-866), with the subject being typed. */
+  let making = $state<{ note: string; line: number; raw: string; subject: string } | null>(null);
 
   // the list: asked again a moment after the last keystroke
   $effect(() => {
@@ -228,6 +232,31 @@
 
   function tick(n: Note, line: number) {
     void act(() => updateNote(n.id, n.v, { body: flipTick(n.body, line) }), '');
+  }
+
+  function startTicket(note: string, line: number, raw: string, text: string) {
+    making = { note, line, raw, subject: text.trim().slice(0, 200) };
+    said = '';
+    problem = '';
+  }
+
+  async function saveTicket(n: Note) {
+    // a half-made ticket belongs to the note it was started on
+    if (!making || making.note !== n.id) return;
+    const subject = making.subject.trim();
+    if (!subject) {
+      problem = 'A ticket needs a subject.';
+      return;
+    }
+    const raw = making.raw;
+    let made = '';
+    const ok = await act(async () => {
+      made = await makeTicket(n.id, subject, raw);
+    }, '');
+    if (ok) {
+      making = null;
+      said = `Made ${made}. Your note is unchanged.`;
+    }
   }
 
   function setFlag(n: Note, name: 'pinned' | 'archived', on: boolean) {
@@ -423,13 +452,48 @@
               {#if p.t === 'md'}
                 <Markdown source={p.text} />
               {:else}
-                <label class="tick" class:done={p.done}>
-                  <input type="checkbox" checked={p.done} disabled={busy} onchange={() => tick(n, p.line)} />
-                  <span>{p.text}</span>
-                </label>
+                {@const made = sparkedFor(n.sparked, p.raw)}
+                <div class="tickline">
+                  <label class="tick" class:done={p.done}>
+                    <input type="checkbox" checked={p.done} disabled={busy} onchange={() => tick(n, p.line)} />
+                    <span>{p.text}</span>
+                  </label>
+                  {#if made}
+                    <a class="made" href={itemHref(made.id)} onclick={(e) => openItem(e, made.id)} title={made.title ?? undefined} data-testid="made">→ {made.id}</a>
+                  {:else if !(making?.note === n.id && making.line === p.line)}
+                    <button class="btn btn-quiet mk" type="button" disabled={busy} onclick={() => startTicket(n.id, p.line, p.raw, p.text)} aria-label={`Make a ticket from: ${p.text}`}>Make ticket</button>
+                  {/if}
+                </div>
+                {#if making?.note === n.id && making.line === p.line}
+                  <div class="maker" data-testid="maker">
+                    <label class="field">
+                      <span>New ticket from this line</span>
+                      <input type="text" bind:value={making.subject} maxlength="200" autocomplete="off" />
+                    </label>
+                    <div class="actions">
+                      <button class="btn btn-primary" type="button" disabled={busy} onclick={() => saveTicket(n)}>Create ticket</button>
+                      <button class="btn btn-quiet" type="button" disabled={busy} onclick={() => (making = null)}>Cancel</button>
+                    </div>
+                  </div>
+                {/if}
               {/if}
             {/each}
           </div>
+        {/if}
+
+        {@const loose = (n.sparked ?? []).filter((s) => !pieces(n.body).some((p) => p.t === 'tick' && sparkedFor([s], p.raw)))}
+        {#if loose.length > 0}
+          <section class="sparked" aria-labelledby="sparked-h">
+            <h3 id="sparked-h">Tickets made from this note</h3>
+            <ul>
+              {#each loose as s (s.link)}
+                <li>
+                  <a href={itemHref(s.id)} onclick={(e) => openItem(e, s.id)}>{s.id}{s.title ? ` ${s.title}` : ''}</a>
+                  {#if s.quote}<span class="dim">from “{s.quote.trim()}”</span>{/if}
+                </li>
+              {/each}
+            </ul>
+          </section>
         {/if}
 
         {#if n.attachments.length > 0}
@@ -815,6 +879,46 @@
     width: 22px;
     height: 22px;
     accent-color: var(--up);
+  }
+
+  .tickline {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    flex-wrap: wrap;
+  }
+
+  .tickline .tick {
+    flex: 1 1 12rem;
+  }
+
+  .mk {
+    min-height: 44px;
+    font-size: var(--fs-s);
+  }
+
+  .made {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    padding-inline: var(--sp-2);
+    font-family: var(--font-mono);
+    font-size: var(--fs-s);
+    color: var(--live);
+  }
+
+  .maker {
+    display: grid;
+    gap: var(--sp-2);
+    padding: var(--sp-3);
+    margin-block: var(--sp-2);
+    border: 1px dashed var(--line);
+    border-radius: var(--radius, 8px);
+  }
+
+  .sparked ul {
+    margin: 0;
+    padding-inline-start: var(--sp-4);
   }
 
   .tick.done span {

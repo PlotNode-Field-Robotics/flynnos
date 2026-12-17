@@ -113,16 +113,39 @@ fn ends_fix(
     to: &Ref,
     from_end: bool,
 ) -> String {
-    let ends = if from_end { &rule.from } else { &rule.to };
-    let words: Vec<String> = ends.iter().map(End::words).collect();
+    // the pack's narrower ends, when it has them, are what passes
+    let pick = |hint: &[End], all: &[End]| {
+        if hint.is_empty() {
+            all.to_vec()
+        } else {
+            hint.to_vec()
+        }
+    };
+    let ends = if from_end {
+        pick(&rule.hint_from, &rule.from)
+    } else {
+        pick(&rule.hint_to, &rule.to)
+    };
+    // an end that only opens from another start ("any item, from a NT
+    // item") says nothing to this start: leave it out (FT-971)
+    let words: Vec<String> = ends
+        .iter()
+        .filter(|e| !matches!(e, End::AnyFrom(p) if !matches!(from, Ref::Item { prefix, .. } if prefix == p)))
+        .map(End::words)
+        .collect();
+    let a = if ty.starts_with(['a', 'e', 'i', 'o', 'u']) {
+        "an"
+    } else {
+        "a"
+    };
     let fits: Vec<&str> = table
         .rules()
         .iter()
-        .filter(|r| r.set_by == SetBy::Link && r.accepts_from(from) && r.accepts_to(to, from))
+        .filter(|r| r.fits(from, to))
         .map(|r| r.name.as_str())
         .collect();
     let side = if from_end { "starts at" } else { "ends at" };
-    let mut s = format!("a {ty} link {side}: {}", words.join(", "));
+    let mut s = format!("{a} {ty} link {side}: {}", words.join(", "));
     if fits.is_empty() {
         s.push_str("; no link type fits these two ends");
     } else {
@@ -691,6 +714,43 @@ mod tests {
             p.iter().map(|p| p.at.as_str()).collect::<Vec<_>>(),
             ["/ops/1"]
         );
+    }
+
+    /// FT-971: the "types that fit" hint leaves out what the projects
+    /// pack refuses (needs joins stages, tracks starts at a step), and an
+    /// end that opens only from another start is not listed.
+    #[test]
+    fn the_fit_hint_offers_only_types_that_would_pass() {
+        let mut t = LinkTable::standard();
+        t.declare("needs", true, "x");
+        t.declare("tracks", false, "x");
+        let mut ns = Namespaces::new();
+        for p in ["FT", "AS", "ST", "SP", "NT"] {
+            ns.register(p, "x").unwrap();
+        }
+        let ft1 = Ref::item("FT", 1);
+        let ex = Extras::default();
+        let p = check_shape(&t, &ns, "/ops/0", "sparked", &ft1, &Ref::item("AS", 1), ex);
+        let fix = p[0].fix.clone().unwrap();
+        assert!(fix.contains("types that fit"), "{fix}");
+        assert!(!fix.contains("needs") && !fix.contains("tracks"), "{fix}");
+        // a step may track an asset: offered there
+        let p = check_shape(
+            &t,
+            &ns,
+            "/ops/0",
+            "sparked",
+            &Ref::item("SP", 1),
+            &Ref::item("AS", 1),
+            ex,
+        );
+        assert!(p[0].fix.clone().unwrap().contains("tracks"), "{p:?}");
+        // about from a ticket: "any item, from a NT item" is not offered
+        let p = check_shape(&t, &ns, "/ops/0", "about", &ft1, &Ref::item("FT", 2), ex);
+        if let Some(f) = p.first().and_then(|p| p.fix.clone()) {
+            assert!(!f.contains("from a NT item"), "{f}");
+            assert!(f.starts_with("an about link"), "{f}");
+        }
     }
 
     #[test]

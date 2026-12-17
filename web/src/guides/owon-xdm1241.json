@@ -2,6 +2,7 @@
   "id": "owon-xdm1241",
   "name": "OWON XDM1241 meter guide",
   "instrument": "OWON XDM1241 bench multimeter",
+  "short": "meter",
   "codex": "CDX-100",
   "intro": "Pick a test, then do one step at a time. The pink outline shows exactly where to look on the meter.",
   "live": null,
@@ -456,7 +457,8 @@
             "label": "What does the screen say? (number in kΩ)",
             "lo": 0.99,
             "hi": 1.01,
-            "unit": "kΩ"
+            "unit": "kΩ",
+            "hint": "Check the probes are pressed firmly, fingers off one end, and the unit on screen is kΩ. Then tell Claude."
           }
         },
         {
@@ -476,7 +478,8 @@
             "label": "What does the screen say? (number in kΩ)",
             "lo": 9.9,
             "hi": 10.1,
-            "unit": "kΩ"
+            "unit": "kΩ",
+            "hint": "Check the probes are pressed firmly, fingers off one end, and the unit on screen is kΩ. Then tell Claude."
           }
         },
         {

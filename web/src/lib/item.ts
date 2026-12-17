@@ -183,6 +183,12 @@ export interface ArticleView {
   versions: ArticleVersion[];
   /** Absent from a server older than FT-1031: the page then shows no review bar. */
   review?: ArticleReview;
+  /**
+   * The fields shown exactly as stored, which the edit view may write back
+   * (FT-1036). A field with a hidden record id in it is not listed. Absent
+   * from an older server: nothing is offered for editing.
+   */
+  exact?: string[];
 }
 
 /** One comment on an item, oldest first. The text is plain, never HTML. */

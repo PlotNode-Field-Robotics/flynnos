@@ -315,7 +315,7 @@ impl Kora {
     /// `get @kora` over MCP (FT-1002): read-only, from the same data as the
     /// Portal API. `""` the counts and the open incidents, most urgent first
     /// (at most 50) with a count per device; `incidents` the Portal's open
-    /// list; `would-haves` the Portal's would-have list; `inc-<id>` one
+    /// list; `would-haves` the Portal's would-have list; `inc-<id>` (also `xinc-` across devices, `sinc-` silent device) one
     /// incident. `None` for anything else, or an incident not kept in memory.
     pub fn mcp_view(&self, path: &str, now_ms: i64) -> Option<Value> {
         match path {
@@ -360,7 +360,7 @@ impl Kora {
                 limit: Some(50),
                 ..WouldHaveQuery::default()
             })),
-            id if id.starts_with("inc-") => {
+            id if ["inc-", "xinc-", "sinc-"].iter().any(|p| id.starts_with(p)) => {
                 let g = lock(&self.inner);
                 let r = g.real.incident(id)?;
                 let mut v = incident_json(r, now_ms);

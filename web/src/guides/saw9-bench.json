@@ -1,0 +1,328 @@
+{
+  "id": "saw9-bench",
+  "name": "SAW 9 bench setup",
+  "instrument": "SAW 9: PinePower C3 to KM003C to PD trigger (9 V) to barrel plug to HW-131",
+  "short": "bench",
+  "codex": "CDX-102",
+  "intro": "The whole SAW 9 chain (FT-850), left to right, with a meter check before anything powers the breadboard module.",
+  "live": null,
+  "sides": {
+    "front": {
+      "image": "saw9-bench.svg",
+      "aspect": 2.3076923076923075,
+      "label": "Chain",
+      "alt": "Drawing of the SAW 9 chain: PinePower, KM003C with a data cable to the SAW hub, PD trigger, red and black wires, barrel plug, HW-131 module, and the meter on the barrel plug",
+      "caption": "A drawing for this guide, not to scale. Power flows left to right."
+    }
+  },
+  "spots": {
+    "pine": {
+      "side": "front",
+      "box": [
+        1.7,
+        26.9,
+        15.0,
+        32.7
+      ],
+      "name": "PinePower Desktop",
+      "what": "The wall-powered USB supply. Only port C3 is used.",
+      "source": "CDX-102, How S.A.W. uses it"
+    },
+    "c3": {
+      "side": "front",
+      "box": [
+        13.0,
+        39.2,
+        4.0,
+        8.1
+      ],
+      "name": "Port C3",
+      "what": "USB-C, 65 W, offers 5, 9, 12, 15 and 20 V.",
+      "source": "CDX-102"
+    },
+    "km": {
+      "side": "front",
+      "box": [
+        21.7,
+        30.8,
+        10.0,
+        25.0
+      ],
+      "name": "KM003C",
+      "what": "Measures the volts and amps going into the trigger. Top plug in, bottom socket out. See the KM003C hookup guide.",
+      "source": "CDX-101"
+    },
+    "hub": {
+      "side": "front",
+      "box": [
+        19.2,
+        55.8,
+        15.0,
+        36.5
+      ],
+      "name": "HID cable to the SAW hub",
+      "what": "Data and power for the KM003C, so the brain can read it.",
+      "source": "CDX-101"
+    },
+    "trig": {
+      "side": "front",
+      "box": [
+        39.2,
+        28.8,
+        14.2,
+        28.8
+      ],
+      "name": "PD trigger board",
+      "what": "Asks the PinePower for 9 V (switch 1 ON). See the PD trigger board guide.",
+      "source": "CDX-102"
+    },
+    "term": {
+      "side": "front",
+      "box": [
+        50.3,
+        36.9,
+        3.5,
+        12.7
+      ],
+      "name": "Trigger screw terminal",
+      "what": "The trigger's output. Find the + screw with the meter before wiring.",
+      "source": "CDX-102"
+    },
+    "wires": {
+      "side": "front",
+      "box": [
+        53.8,
+        35.8,
+        9.3,
+        16.5
+      ],
+      "name": "Red and black wires",
+      "what": "Red from the trigger's + screw to the barrel plug's + screw; black from the other screw to its − screw.",
+      "source": "CDX-102"
+    },
+    "barrel": {
+      "side": "front",
+      "box": [
+        63.0,
+        35.8,
+        11.8,
+        14.6
+      ],
+      "name": "Barrel plug (screw terminals)",
+      "what": "Its centre pin must be +, its outer sleeve −, for the HW-131.",
+      "source": "CDX-102"
+    },
+    "hw": {
+      "side": "front",
+      "box": [
+        75.0,
+        25.0,
+        23.3,
+        36.5
+      ],
+      "name": "HW-131 breadboard power module",
+      "what": "Takes 6.5 to 12 V on its barrel jack, centre positive, and feeds the breadboard rails.",
+      "source": "CDX-102"
+    },
+    "meter": {
+      "side": "front",
+      "box": [
+        57.5,
+        45.4,
+        19.2,
+        48.8
+      ],
+      "name": "OWON meter on the barrel plug",
+      "what": "DC volts. Red probe inside on the centre pin, black on the outer sleeve. About +9 V means the polarity is right.",
+      "source": "CDX-100, CDX-102"
+    }
+  },
+  "common": {},
+  "tests": [
+    {
+      "id": "setup",
+      "name": "Bench setup",
+      "tag": "SAW 9, FT-850",
+      "safety": "**Stop if** anything reads above 12 V, the polarity is reversed (a minus reading at the barrel), or a rail reads above 5.5 V. Unplug the C3 cable first whenever you stop. Never use the KM003C's charging-protocol features.",
+      "steps": [
+        {
+          "side": "front",
+          "spots": [
+            "pine"
+          ],
+          "text": "Start with everything unplugged from the PinePower, and unplug the OWON meter's USB cable from SAW.",
+          "why": "The OWON meter has no USB isolator yet: unplug its USB cable from SAW before you measure anything here, because the PinePower is wall-powered."
+        },
+        {
+          "side": "front",
+          "spots": [
+            "trig"
+          ],
+          "text": "Set the trigger to 9 V with it unplugged: switch 1 ON, switches 2, 3 and 4 off.",
+          "why": "The PD trigger board guide shows each switch. 15 V and 20 V are not allowed this round."
+        },
+        {
+          "side": "front",
+          "spots": [
+            "km",
+            "hub"
+          ],
+          "text": "Plug the KM003C's HID port (left side) into the SAW hub.",
+          "why": "The brain reads the KM003C through it."
+        },
+        {
+          "side": "front",
+          "spots": [
+            "km",
+            "trig"
+          ],
+          "text": "USB-C cable from the KM003C's bottom socket to the trigger's USB-C IN. Nothing on the trigger's screw terminal yet.",
+          "why": "The socket is power OUT; the trigger is the load."
+        },
+        {
+          "side": "front",
+          "spots": [
+            "c3",
+            "km"
+          ],
+          "text": "Push the KM003C's top plug into the PinePower's port C3. The trigger display should show about 9.0.",
+          "why": "**Above 12: unplug C3 at once and stop.** The KM003C should read about 9 V too."
+        },
+        {
+          "side": "front",
+          "spots": [
+            "term"
+          ],
+          "check": {
+            "id": "tv",
+            "label": "Meter on the screws, red on the left one (V, with its sign)",
+            "lo": 8.5,
+            "hi": 9.5,
+            "unit": "V",
+            "hint": "A minus sign means the right screw is +: mark it. Above 12 V: unplug C3 and stop."
+          },
+          "text": "Meter on DC volts: red probe on the left screw of the trigger's terminal, black on the right. Find which screw is +.",
+          "why": "About +9 V: the left screw is +. About −9 V: the right screw is +. Mark the + side."
+        },
+        {
+          "side": "front",
+          "spots": [
+            "c3"
+          ],
+          "text": "Unplug the KM003C from port C3 before wiring.",
+          "why": "Wire only with the power off."
+        },
+        {
+          "side": "front",
+          "spots": [
+            "wires",
+            "barrel"
+          ],
+          "text": "Wire red from the trigger's + screw to the barrel plug's + screw, and black from the other screw to its − screw. Tighten both ends.",
+          "why": "Tug each wire gently: none may pull out. No bare copper should touch the other screw."
+        },
+        {
+          "side": "front",
+          "spots": [
+            "c3",
+            "barrel"
+          ],
+          "text": "Leave the barrel plug out of the HW-131. Plug the KM003C back into C3.",
+          "why": "The polarity is checked before anything is connected to the module."
+        },
+        {
+          "side": "front",
+          "spots": [
+            "meter",
+            "barrel"
+          ],
+          "check": {
+            "id": "vb",
+            "label": "Meter at the barrel plug (V, with its sign)",
+            "lo": 8.5,
+            "hi": 9.5,
+            "unit": "V",
+            "hint": "A minus sign means the wires are swapped: unplug C3, swap them at the barrel plug and check again. Do not plug it into the HW-131."
+          },
+          "text": "Polarity check: red probe on the barrel plug's centre pin (inside), black on its outer sleeve. It must read about +9 V.",
+          "why": "**Only a plus reading is safe for the HW-131** (centre positive). A minus reading: stop, unplug C3, swap the wires."
+        },
+        {
+          "side": "front",
+          "spots": [
+            "c3"
+          ],
+          "text": "Unplug the KM003C from C3 again.",
+          "why": "The barrel goes into the module with the power off."
+        },
+        {
+          "side": "front",
+          "spots": [
+            "hw",
+            "barrel"
+          ],
+          "text": "Push the barrel plug into the HW-131's barrel jack. Nothing on the breadboard yet.",
+          "why": "The module takes 6.5 to 12 V in; 9 V is in the middle."
+        },
+        {
+          "side": "front",
+          "spots": [
+            "c3",
+            "hw"
+          ],
+          "text": "Plug the KM003C into C3. If the module has a power button, press it on.",
+          "why": "Watch for heat or smell; unplug C3 if anything seems wrong."
+        },
+        {
+          "side": "front",
+          "spots": [
+            "hw"
+          ],
+          "check": {
+            "id": "rail1",
+            "label": "First rail (V)",
+            "lo": 3.0,
+            "hi": 5.5,
+            "unit": "V",
+            "hint": "Above 5.5 V: unplug C3 at once and stop."
+          },
+          "text": "Meter on the first breadboard rail: red on the + row, black on the − row. Type the reading.",
+          "why": "**Above 5.5 V: stop.** Each rail should be about 5 V or 3.3 V, as its jumper is set."
+        },
+        {
+          "side": "front",
+          "spots": [
+            "hw"
+          ],
+          "check": {
+            "id": "rail2",
+            "label": "Second rail (V)",
+            "lo": 3.0,
+            "hi": 5.5,
+            "unit": "V",
+            "hint": "Above 5.5 V: unplug C3 at once and stop."
+          },
+          "text": "Now the second rail the same way.",
+          "why": "**Above 5.5 V: stop.**"
+        },
+        {
+          "side": "front",
+          "spots": [
+            "km"
+          ],
+          "final": true,
+          "text": "Done. Read the KM003C's volts and amps with nothing on the breadboard (the no-load current), then copy the line below to Claude.",
+          "why": "Claude records the readings on FT-850 from the line below and from the KM003C on the brain."
+        }
+      ]
+    }
+  ],
+  "summary": {
+    "test": "setup",
+    "text": "SAW 9 bench ready (FT-850): trigger at 9 V; trigger terminal read {tv}; barrel centre read {vb}; rails read {rail1} and {rail2}; nothing on the breadboard."
+  },
+  "sources": [
+    "The chain, limits and stop rules: Codex CDX-102 (How S.A.W. uses it, Safety), CDX-101 and the SAW 9 runbook step on FT-850.",
+    "The picture is a drawing made for this guide."
+  ]
+}
