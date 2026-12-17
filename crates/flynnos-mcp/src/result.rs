@@ -245,7 +245,18 @@ pub fn legal_next_for(tool: &str, ids: &[String], err: &Value) -> Vec<Value> {
                     .and_then(|p| p["message"].as_str())
                     .map(named_in)
                     .unwrap_or_default();
-                if let Some(rc) = said.iter().find(|n| n.starts_with("rc-")) {
+                let voided = problem
+                    .as_ref()
+                    .and_then(|p| p["message"].as_str())
+                    .is_some_and(|m| m.contains(" was voided"));
+                if voided && let Some(id) = said.iter().find(|n| !n.starts_with("rc-")) {
+                    // FT-1061: it is there, voided; no search, no remake
+                    vec![call(
+                        "get",
+                        json!({"ids": [id]}),
+                        format!("{id} is voided; get shows when, by whom and why"),
+                    )]
+                } else if let Some(rc) = said.iter().find(|n| n.starts_with("rc-")) {
                     vec![call(
                         "history",
                         json!({"since": "m:<recent marker>", "limit": 20}),

@@ -1241,11 +1241,9 @@ where
                     "not_found",
                     format!("item {} does not exist", crate::ids::display(*id)),
                 )),
-                Some(it) if it.voided => problems.push(Problem::new(
-                    p,
-                    "not_found",
-                    format!("item {} was undone", crate::ids::display(*id)),
-                )),
+                Some(it) if it.voided => {
+                    problems.push(Problem::new(p, "not_found", it.voided_text()))
+                }
                 Some(it) if it.closed.is_some() => problems.push(Problem::new(
                     p,
                     "illegal_state",
