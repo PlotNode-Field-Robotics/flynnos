@@ -2539,9 +2539,6 @@ impl<'a> Parser<'a> {
 /// The names a for_each template may use in braces.
 const PLACEHOLDERS: [&str; 3] = ["i", "value", "prev"];
 
-/// Every `{name}` in the template's strings that is not a placeholder, with
-/// the pointer of the string it sits in. A name is a letter or `_` and then
-/// letters, digits or `_`, so JSON or other braces in a text stay allowed.
 /// Where a template uses `{prev}` (FT-903): it is the previous copy's
 /// handle, so it needs `as`.
 fn prev_uses(v: &Value, path: &str, out: &mut Vec<String>) {
@@ -2566,6 +2563,9 @@ fn prev_uses(v: &Value, path: &str, out: &mut Vec<String>) {
     }
 }
 
+/// Every `{name}` in the template's strings that is not a placeholder, with
+/// the pointer of the string it sits in. A name is a letter or `_` and then
+/// letters, digits or `_`, so JSON or other braces in a text stay allowed.
 fn unknown_placeholders(v: &Value, path: &str, out: &mut Vec<(String, String)>) {
     match v {
         Value::String(s) => {
@@ -3371,6 +3371,12 @@ impl<'a> Sim<'a> {
                         .collect()
                 })
                 .unwrap_or_default();
+            // the preview row says the same
+            for row in self.preview.iter_mut() {
+                if row["at"] == path.as_str() && row.get("open_children").is_some() {
+                    row["open_children"] = json!(open);
+                }
+            }
             let Some(n) = self
                 .warnings
                 .iter()

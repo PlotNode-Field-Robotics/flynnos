@@ -51,10 +51,11 @@ fn later_ops_on_children_and_blockers_count() {
         json!({"ops":[
             {"op":"close","id":p,"expected_version":pv},
             {"op":"close","id":child,"expected_version":cv}
-        ]}),
+        ],"preview":"full"}),
     );
     let warns = r.to_string();
     assert!(!warns.contains(&format!("({child})")), "{r}");
+    assert!(!warns.contains("open_children\":[\""), "{r}");
     // a blocker closed after the item it blocks unblocks nothing
     let x = a.make_item(
         "task",
@@ -66,15 +67,21 @@ fn later_ops_on_children_and_blockers_count() {
         json!({"title":"blocked","status":"todo"}),
         "k-wo-0006",
     );
+    let lp = a.ok(
+        "plan",
+        json!({"ops":[{"op":"link","from":x,"type":"blocks","to":y}]}),
+    );
     a.ok(
         "apply",
-        json!({"ops":[{"op":"link","from":x,"type":"blocks","to":y}],"idempotency_key":"k-wo-0007"}),
+        json!({"plan_id":lp["plan_id"],"idempotency_key":"k-wo-0007"}),
     );
+    let xv = a.ok("get", json!({"ids":[x]}))["items"][0]["v"].clone();
+    let yv = a.ok("get", json!({"ids":[y]}))["items"][0]["v"].clone();
     let r = a.ok(
         "plan",
         json!({"ops":[
-            {"op":"close","id":y,"expected_version":"v:1"},
-            {"op":"close","id":x,"expected_version":"v:1"}
+            {"op":"close","id":y,"expected_version":yv},
+            {"op":"close","id":x,"expected_version":xv}
         ],"preview":"full"}),
     );
     for row in r["preview"].as_array().unwrap() {
