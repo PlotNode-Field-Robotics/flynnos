@@ -23,12 +23,17 @@ const EVENTS_MAX: usize = 100;
 pub struct Failed {
     pub message: String,
     pub sent: bool,
+    /// Home Assistant answered, and said no to this request itself (FT-941):
+    /// `not_found`, `invalid_argument` or `not_permitted`. `None`: it could
+    /// not be reached or broke, which sending again may fix.
+    pub refused: Option<&'static str>,
 }
 
 fn early(m: impl Into<String>) -> Failed {
     Failed {
         message: m.into(),
         sent: false,
+        refused: None,
     }
 }
 
@@ -36,6 +41,29 @@ fn late(m: impl Into<String>) -> Failed {
     Failed {
         message: m.into(),
         sent: true,
+        refused: None,
+    }
+}
+
+/// What an HTTP status says about the request itself (FT-941).
+pub fn refused_by_status(status: u16) -> Option<&'static str> {
+    match status {
+        404 => Some("not_found"),
+        401 | 403 => Some("not_permitted"),
+        400 | 405 | 409 | 422 => Some("invalid_argument"),
+        _ => None,
+    }
+}
+
+/// What a WebSocket error code says about the request itself (FT-941).
+pub fn refused_by_ws_code(code: &str) -> Option<&'static str> {
+    match code {
+        "not_found" => Some("not_found"),
+        "unauthorized" => Some("not_permitted"),
+        "invalid_format" | "unknown_command" | "not_supported" | "invalid_info" => {
+            Some("invalid_argument")
+        }
+        _ => None,
     }
 }
 
@@ -201,6 +229,7 @@ impl Ha {
                     ),
                     // it broke while it was at it, not before
                     sent: matches!(code, "home_assistant_error" | "unknown_error" | "timeout"),
+                    refused: refused_by_ws_code(code),
                 });
             }
         };
@@ -250,6 +279,7 @@ fn refused(status: u16, text: &str) -> Failed {
     Failed {
         message: m,
         sent: status >= 500,
+        refused: refused_by_status(status),
     }
 }
 
@@ -276,6 +306,8 @@ fn rpc(a: &http::Answer, id: u64) -> Result<Value, Failed> {
             ),
             // no such method, or wrong arguments: it did not start
             sent: !matches!(e["code"].as_i64(), Some(-32602..=-32600)),
+            refused: matches!(e["code"].as_i64(), Some(-32602..=-32600))
+                .then_some("invalid_argument"),
         });
     }
     Ok(m["result"].clone())
@@ -377,7 +409,12 @@ pub fn is_read_ws(kind: &str, args: &Map<String, Value>) -> bool {
     }
     matches!(
         kind,
-        "ping"
+        // FT-786: reads whose last word is not a reading word
+        "network/url"
+            | "network"
+            | "auth/current_user"
+            | "config/core/detect"
+            | "ping"
             | "validate_config"
             | "extract_from_target"
             | "search/related"
@@ -667,6 +704,25 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_says_whose_it_is() {
+        // FT-941: Home Assistant's no is not "unavailable"
+        let f = refused(404, r#"{"message":"Entity not found."}"#);
+        assert_eq!(f.refused, Some("not_found"));
+        assert!(f.message.contains("Entity not found"), "{}", f.message);
+        assert!(!f.sent);
+        assert_eq!(refused(400, "bad").refused, Some("invalid_argument"));
+        assert_eq!(refused(403, "no").refused, Some("not_permitted"));
+        assert_eq!(refused(502, "gateway").refused, None);
+        assert_eq!(refused_by_ws_code("not_found"), Some("not_found"));
+        assert_eq!(
+            refused_by_ws_code("unknown_command"),
+            Some("invalid_argument")
+        );
+        assert_eq!(refused_by_ws_code("home_assistant_error"), None);
+        assert_eq!(early("x").refused, None);
+    }
+
+    #[test]
     fn reads_and_changes_are_told_apart() {
         let none = Map::new();
         for k in [
@@ -675,6 +731,8 @@ mod tests {
             "lovelace/config",
             "backup/info",
             "search/related",
+            "network/url",
+            "auth/current_user",
         ] {
             assert!(is_read_ws(k, &none), "{k}");
         }

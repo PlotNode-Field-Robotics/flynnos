@@ -122,6 +122,8 @@ impl Where {
                 Map::new()
             }
         };
+        let mut filter = filter;
+        normalize_filter(schema, &mut filter);
         let mut known: Vec<String> = PSEUDO.iter().map(|s| (*s).to_owned()).collect();
         known.extend(LINK_KEYS.iter().map(|s| (*s).to_owned()));
         let computed_all = schema.computed_fields();
@@ -301,6 +303,7 @@ impl Where {
                 it.fields.get(k).cloned()
             };
             let rank = schema.and_then(|s| rank_of(s, &it.kind, k));
+            let have = absent_as_none(have, rank, w);
             if !cond(have.as_ref(), w, rank) {
                 return false;
             }
@@ -449,7 +452,11 @@ pub fn op_holds(
         "in" => w
             .as_array()
             .is_some_and(|l| l.iter().any(|x| value_eq(have, x))),
-        "exists" => have.is_some_and(|x| !x.is_null()) == w.as_bool().unwrap_or(true),
+        // an empty list is no value: files [] has no files (FT-943)
+        "exists" => {
+            have.is_some_and(|x| !x.is_null() && x.as_array().is_none_or(|a| !a.is_empty()))
+                == w.as_bool().unwrap_or(true)
+        }
         // text: a substring in any case; a list: holds the element in any
         // case, or every element of a list (FT-572)
         "contains" => match (have, w) {
@@ -485,6 +492,69 @@ pub fn op_holds(
         "_outside" => !within(have),
         _ => return None,
     })
+}
+
+/// A closed list with a `none` value (priority) reads an unset field as
+/// `none`, so `{priority:"none"}` finds the items that have no priority
+/// (FT-950). `exists` still asks whether it was set.
+pub fn absent_as_none(have: Option<Value>, rank: Option<&[String]>, want: &Value) -> Option<Value> {
+    // exists, or a null asked for (unset), still sees the field as unset
+    let asks_exists = want.is_null()
+        || want.as_object().is_some_and(|o| {
+            o.contains_key("exists")
+                || o.values().any(|w| {
+                    w.is_null() || w.as_array().is_some_and(|l| l.iter().any(Value::is_null))
+                })
+        });
+    match have {
+        None if !asks_exists && rank.is_some_and(|r| r.iter().any(|v| v == "none")) => {
+            Some(json!("none"))
+        }
+        h => h,
+    }
+}
+
+/// Make filter values typed in any case match as `get` reads them (FT-940):
+/// `id` and `parent` (` ft-3`, `F-58`) become the item id as shown (`FT-3`,
+/// `F-058`); `category` codes are lower case.
+pub fn normalize_filter(schema: &dyn Schema, filter: &mut Map<String, Value>) {
+    fn each(v: &mut Value, f: &dyn Fn(&str) -> String) {
+        match v {
+            Value::String(s) => *s = f(s),
+            Value::Array(a) => a.iter_mut().for_each(|x| each(x, f)),
+            Value::Object(o) => {
+                for (op, x) in o.iter_mut() {
+                    // exists and the length operators take no text;
+                    // contains is a part of an id, in any case already
+                    if !["exists", "len_gt", "len_lt", "contains"].contains(&op.as_str()) {
+                        each(x, f);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let id = |s: &str| -> String {
+        let t = s.trim();
+        let t = match t.split_once('-') {
+            Some((p, n)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_alphabetic()) => {
+                format!("{}-{n}", p.to_ascii_uppercase())
+            }
+            _ => t.to_owned(),
+        };
+        match crate::plan::parse_id(schema, &t) {
+            Ok(n) => crate::ids::display(n),
+            Err(_) => t,
+        }
+    };
+    for k in ["id", "parent"] {
+        if let Some(v) = filter.get_mut(k) {
+            each(v, &id);
+        }
+    }
+    if let Some(v) = filter.get_mut("category") {
+        each(v, &|s: &str| s.trim().to_lowercase());
+    }
 }
 
 /// The values of a closed list field (an enum) of `kind`, in their order.

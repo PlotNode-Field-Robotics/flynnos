@@ -237,15 +237,19 @@ function read() {
     view,
     // an item page: the id in the path (null: not a valid id, the page says not found).
     // the approval page: the record id in the path (null: not valid, not found).
-    // the decision register: F-58, D-90 in the query
+    // the decision register: F-58, D-90 in the query; Notes: NT-12 (FT-863)
     id:
       view === 'item'
         ? itemIdOf(location.pathname)
         : view === 'approve'
           ? approvalIdOf(location.pathname)
-          : qid && /^[FD]-\d{1,6}$/.test(qid)
-            ? qid
-            : null,
+          : view === 'notes'
+            ? qid && /^NT-\d{1,12}$/.test(qid)
+              ? qid
+              : null
+            : qid && /^[FD]-\d{1,6}$/.test(qid)
+              ? qid
+              : null,
     sheet: sheet && /^[a-z-]{1,24}$/.test(sheet) ? sheet : null,
     /** The query this history step arrived with (Back and Forward included); a screen may rewrite the address since. */
     search: step.at ?? location.search,

@@ -1,8 +1,8 @@
 //! find, get, history.
 
 use crate::core::{
-    Core, DEFAULT_MAX_BYTES, Ident, first_unseen, head_marker, id_str, marker_text, parse_marker,
-    qhash, size_of, vtok,
+    BEFORE_FIRST, Core, DEFAULT_MAX_BYTES, Ident, first_unseen, head_marker, id_str, marker_text,
+    parse_marker, qhash, size_of, title_of, vtok,
 };
 use crate::result::{error, read_ok};
 use crate::validate::ArgError;
@@ -226,6 +226,12 @@ const FIND_HINT_ONE_LAST: &str = "raise max_bytes, select fewer fields or lower 
 /// How much of a comment's body the whole feed (`history` with `since` or
 /// nothing) shows; `history {id}` shows it in full (FT-580).
 const FEED_COMMENT_CHARS: usize = 300;
+
+/// What a `since` argument takes (FT-962).
+pub(crate) const SINCE_SHAPES: &str = "a marker like \"m:120\", a date like 2026-12-16 or a time like 2026-12-16T09:00 (home zone; an offset like -07:00 is allowed)";
+
+/// Kinds a history digest leaves out: mechanical records (FT-947, RL-93).
+const DIGEST_SKIP: &[&str] = &["checkpoint"];
 const HISTORY_HINT: &str =
     "ask for omitted or truncated ids again alone, lower limit, or raise max_bytes";
 
@@ -656,6 +662,77 @@ where
             .collect()
     }
 
+    /// Does every word of `text` (lower case) appear in the item: its id
+    /// and text fields (never sensitive ones), its comments, its links out
+    /// (a url or pull request) and its attachment file names (FT-944,
+    /// FT-990)? `None` when not; otherwise where, besides the fields, a
+    /// word was found (`comment`, `link`, `file`).
+    fn text_match(&self, v: &View, it: &ItemState, text: &[String]) -> Option<Vec<&'static str>> {
+        let mut hay = id_str(self, v, it.id).to_lowercase();
+        for (name, x) in &it.fields {
+            if self.is_sensitive_name(name) {
+                continue;
+            }
+            match x {
+                Value::String(s) => {
+                    hay.push(' ');
+                    hay.push_str(&s.to_lowercase());
+                }
+                Value::Array(a) => a.iter().filter_map(Value::as_str).for_each(|s| {
+                    hay.push(' ');
+                    hay.push_str(&s.to_lowercase());
+                }),
+                _ => {}
+            }
+        }
+        if text.iter().all(|t| hay.contains(t)) {
+            return Some(Vec::new());
+        }
+        let comments: String = v
+            .comments
+            .get(&it.id)
+            .map(|cs| {
+                cs.iter()
+                    .map(|c| c.body.to_lowercase())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        let mut links = String::new();
+        let mut files = String::new();
+        for r in v.links_out(it.id) {
+            match &r.to {
+                flynnos_links::Ref::Url(_) | flynnos_links::Ref::Gh { .. } => {
+                    links.push(' ');
+                    links.push_str(&r.to.to_string().to_lowercase());
+                }
+                flynnos_links::Ref::Blob(_) => {
+                    if let Some(n) = r
+                        .meta
+                        .as_ref()
+                        .and_then(|m| m.get("filename"))
+                        .and_then(Value::as_str)
+                    {
+                        files.push(' ');
+                        files.push_str(&n.to_lowercase());
+                    }
+                }
+                _ => {}
+            }
+        }
+        let all = format!("{hay} {comments} {links} {files}");
+        if !text.iter().all(|t| all.contains(t)) {
+            return None;
+        }
+        let mut found = Vec::new();
+        for (part, name) in [(&comments, "comment"), (&links, "link"), (&files, "file")] {
+            if text.iter().any(|t| !hay.contains(t) && part.contains(t)) {
+                found.push(name);
+            }
+        }
+        Some(found)
+    }
+
     fn known_filter_keys(&self) -> Vec<String> {
         let mut k: Vec<String> = PSEUDO.iter().map(|s| (*s).to_owned()).collect();
         k.extend(LINK_KEYS.iter().map(|s| (*s).to_owned()));
@@ -900,6 +977,8 @@ where
             .cloned()
             .unwrap_or_default();
         let mut filter = filter;
+        // ids and codes in any case, as get takes them (FT-940)
+        flynnos_items::query::normalize_filter(&**self.store.schema(), &mut filter);
         // FT-803: touched is the reader's own key, read from the history
         let touched = match filter.remove("touched") {
             None => None,
@@ -1087,9 +1166,32 @@ where
             // items the query would show but hides until it names the
             // field that hides them (an unconfirmed import): FT-576
             let mut hidden: BTreeMap<String, usize> = BTreeMap::new();
+            // FT-990: where a text match was found besides the fields
+            let mut matched_in: BTreeMap<u64, Vec<&'static str>> = BTreeMap::new();
+            // FT-944: text matches in kinds a query without kinds leaves out
+            let mut others: BTreeMap<String, usize> = BTreeMap::new();
             for it in v.items.values().filter(|i| !i.voided) {
                 // registry kinds (categories) are read through get @categories
                 if kinds.is_none() && !schema.listed(&it.kind) {
+                    // a text search says how many records it left out (FT-944)
+                    let closed = it.closed.is_some() || schema.settled(it);
+                    let state_ok = match state {
+                        "open" => !closed,
+                        "closed" => closed,
+                        _ => true,
+                    };
+                    // only a plain text search: a filter would narrow them
+                    if !text.is_empty()
+                        && filter.is_empty()
+                        && links.is_empty()
+                        && touched.is_none()
+                        && state_ok
+                        && !schema.quiet(&it.kind)
+                        && schema.hidden_unless(it).is_none()
+                        && self.text_match(v, it, &text).is_some()
+                    {
+                        *others.entry(it.kind.clone()).or_default() += 1;
+                    }
                     continue;
                 }
                 // hidden until the query filters on the field that hides it
@@ -1138,27 +1240,17 @@ where
                         it.fields.get(k).cloned()
                     };
                     let rank = flynnos_items::query::rank_of(&*schema, &it.kind, k);
+                    let have = flynnos_items::query::absent_as_none(have, rank, w);
                     ok &= Self::cond(have.as_ref(), w, rank, &format!("/filter/{k}"), &mut ferrs);
                 }
                 if ok && !text.is_empty() {
-                    let mut hay = id_str(self, v, it.id).to_lowercase();
-                    for (name, x) in &it.fields {
-                        if self.is_sensitive_name(name) {
-                            continue;
+                    match self.text_match(v, it, &text) {
+                        None => ok = false,
+                        Some(m) if !m.is_empty() => {
+                            matched_in.insert(it.id, m);
                         }
-                        match x {
-                            Value::String(s) => {
-                                hay.push(' ');
-                                hay.push_str(&s.to_lowercase());
-                            }
-                            Value::Array(a) => a.iter().filter_map(Value::as_str).for_each(|s| {
-                                hay.push(' ');
-                                hay.push_str(&s.to_lowercase());
-                            }),
-                            _ => {}
-                        }
+                        Some(_) => {}
                     }
-                    ok = text.iter().all(|t| hay.contains(t));
                 }
                 if ok && let Some(f) = hidden_by {
                     *hidden.entry(f).or_default() += 1;
@@ -1238,6 +1330,20 @@ where
                 o["hidden"] = json!({"count": n, "why": "unconfirmed imports, hidden until the filter names the field",
                     "show": {"filter": show}});
             }
+            if !text.is_empty() && kinds.is_none() {
+                // what a text search looked in, and what it left out (FT-944)
+                let searched: Vec<&str> = schema
+                    .kinds()
+                    .iter()
+                    .filter(|k| schema.listed(&k.name))
+                    .map(|k| k.name.as_str())
+                    .collect();
+                o["searched_kinds"] = json!(searched);
+                if !others.is_empty() {
+                    o["other_kinds"] = json!(others);
+                    o["other_hint"] = json!("name them in kinds to see those rows");
+                }
+            }
             if count_only {
                 return Ok(o);
             }
@@ -1272,6 +1378,9 @@ where
                 }
                 if let Some(a) = acts.as_ref().and_then(|a| a.get(&it.id)) {
                     r.insert("touched".into(), json!(a));
+                }
+                if let Some(m) = matched_in.get(&it.id) {
+                    r.insert("matched_in".into(), json!(m));
                 }
                 if sel.is_none() && v.live_claim(it.id, now).is_some() {
                     r.insert(
@@ -1886,6 +1995,21 @@ where
     }
 
     pub(crate) fn history(&self, args: &Value) -> CallToolResult {
+        if args.get("digest").and_then(Value::as_bool) == Some(true)
+            && ["id", "ids", "before"]
+                .iter()
+                .any(|k| args.get(*k).is_some())
+        {
+            return error(
+                "invalid_argument",
+                "digest sums up the feed; it does not take id, ids or before",
+                json!({}),
+                &[aerr(
+                    "/digest",
+                    "send digest with since (or alone), without id, ids or before",
+                )],
+            );
+        }
         if args.get("ids").is_some() {
             return self.history_many(args);
         }
@@ -1904,18 +2028,22 @@ where
         };
         let since = match args.get("since").and_then(Value::as_str) {
             None => None,
-            Some(s) => match parse_marker(s) {
+            Some(s) => match self.since_arg(s) {
                 Some(n) => Some(n),
                 None => {
                     return error(
                         "invalid_argument",
-                        format!("{s:?} is not a marker"),
+                        format!("{s:?} is not a marker or a time"),
                         json!({}),
-                        &[aerr("/since", "markers look like \"m:120\"")],
+                        &[aerr("/since", SINCE_SHAPES)],
                     );
                 }
             },
         };
+        let digest = args.get("digest").and_then(Value::as_bool).unwrap_or(false);
+        if digest {
+            return self.history_digest(since, limit, max_bytes);
+        }
         let before = match Self::before_arg(args) {
             Ok(b) => b,
             Err(e) => return e,
@@ -1952,6 +2080,14 @@ where
                     .values()
                     .filter(|it| !schema.quiet(&it.kind))
                     .for_each(&mut consider),
+            }
+            // links others made to it are its history too (FT-897)
+            if let Some(i) = id {
+                all.extend(
+                    self.inbound_link_rows(v, i)
+                        .into_iter()
+                        .filter(|(s, _)| in_range(*s)),
+                );
             }
             // comments are entries too, as brief shows them (FT-580): in full
             // for one item, cut short in the whole feed
@@ -2031,6 +2167,148 @@ impl<S: disc::Store> Core<S>
 where
     S::Error: std::fmt::Debug,
 {
+    /// `history {digest:true}` (FT-947): what changed since a marker,
+    /// one row per item (subject, how many entries, which ops, status from
+    /// and to, closed or created), newest change last. Checkpoints and
+    /// quiet kinds are left out.
+    fn history_digest(&self, since: Option<u64>, limit: usize, max_bytes: usize) -> CallToolResult {
+        use flynnos_items::model::Event;
+        let schema = self.store.schema().clone();
+        let in_range = |s: u64| since.is_none_or(|m| s >= first_unseen(m));
+        let o = self.store.read(|v, _| {
+            // item -> (last seq, row)
+            let mut rows: BTreeMap<u64, (u64, Map<String, Value>)> = BTreeMap::new();
+            let skip = |it: &ItemState| schema.quiet(&it.kind) || DIGEST_SKIP.contains(&it.kind.as_str());
+            fn bump<'a>(
+                rows: &'a mut BTreeMap<u64, (u64, Map<String, Value>)>,
+                id: u64,
+                seq: u64,
+                op: &str,
+                init: impl FnOnce() -> Map<String, Value>,
+            ) -> &'a mut Map<String, Value> {
+                let (last, r) = rows.entry(id).or_insert_with(|| (seq, init()));
+                *last = (*last).max(seq);
+                r["n"] = json!(r.get("n").and_then(Value::as_u64).unwrap_or(0) + 1);
+                let c = r["ops"][op].as_u64().unwrap_or(0) + 1;
+                r["ops"][op] = json!(c);
+                r
+            }
+            let init = |it: &ItemState| {
+                let mut m = Map::new();
+                m.insert("id".into(), json!(id_str(self, v, it.id)));
+                m.insert("kind".into(), json!(it.kind));
+                m.insert("subject".into(), title_of(it));
+                m.insert("n".into(), json!(0));
+                m.insert("ops".into(), json!({}));
+                m
+            };
+            for it in v.items.values().filter(|it| !skip(it)) {
+                for h in it.history.iter().filter(|h| in_range(h.seq)) {
+                    let r = bump(&mut rows, it.id, h.seq, h.ev.name(), || init(it));
+                    match &h.ev {
+                        Event::Created { fields, .. } => {
+                            r.insert("created".into(), json!(true));
+                            if let Some(st) = fields.get("status") {
+                                r.insert("status".into(), json!({"to": st}));
+                            }
+                        }
+                        Event::Patched { set, before, .. } => {
+                            if let Some(to) = set.get("status") {
+                                // an item made in the window had no status
+                                // before it: only `to`
+                                let from = if r.contains_key("created") {
+                                    None
+                                } else {
+                                    Some(
+                                        r.get("status")
+                                            .and_then(|x| x.get("from").cloned())
+                                            .or_else(|| before.get("status").cloned())
+                                            .unwrap_or(Value::Null),
+                                    )
+                                };
+                                let st = match from {
+                                    Some(f) => json!({"from": f, "to": to}),
+                                    None => json!({"to": to}),
+                                };
+                                r.insert("status".into(), st);
+                            }
+                        }
+                        Event::Closed { resolution } => {
+                            r.remove("reopened");
+                            r.insert(
+                                "closed".into(),
+                                json!(resolution.clone().unwrap_or_else(|| "closed".into())),
+                            );
+                        }
+                        Event::Voided {} => {
+                            r.insert("voided".into(), json!(true));
+                        }
+                        Event::Reopened { .. } => {
+                            r.remove("closed");
+                            r.insert("reopened".into(), json!(true));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for c in v.comments.values().flatten().filter(|c| in_range(c.seq)) {
+                if let Some(it) = v.items.get(&c.item).filter(|it| !skip(it)) {
+                    bump(&mut rows, it.id, c.seq, "comment", || init(it));
+                }
+            }
+            let mut all: Vec<(u64, Map<String, Value>)> = rows.into_values().collect();
+            all.sort_by_key(|(s, _)| *s);
+            let total = all.len();
+            let mut out = Vec::new();
+            let mut used = 300;
+            let mut cut = false;
+            for (_, r) in all.into_iter().take(limit) {
+                let j = Value::Object(r);
+                let n = size_of(&j) + 1;
+                if used + n > max_bytes && !out.is_empty() {
+                    cut = true;
+                    break;
+                }
+                used += n;
+                out.push(j);
+            }
+            let mut o = json!({"digest": true, "total": total, "shown": out.len(), "items": out,
+                "marker": marker_text(head_marker(v))});
+            if let Some(m) = since {
+                o["since"] = json!(marker_text(m));
+            }
+            if cut || total > out.len() {
+                // a later since would leave out the earlier entries of the
+                // items not shown, so the way on is a bigger answer
+                o["truncated"] = json!(true);
+                o["narrow"] = json!({"argument": "limit", "hint": "rows are oldest change first; raise limit or max_bytes for the rest, or send a later since"});
+            }
+            o
+        });
+        read_ok(o)
+    }
+
+    /// A `since` argument as a marker (FT-962): a marker (`m:120`), or a
+    /// home-zone date (`2026-12-16`, from its start) or time
+    /// (`2026-12-16T09:00`, an offset allowed), read as the marker just
+    /// before the first write at or after it.
+    pub(crate) fn since_arg(&self, s: &str) -> Option<u64> {
+        if let Some(m) = parse_marker(s) {
+            return Some(m);
+        }
+        let ms = time_ms("since", &json!(s), &self.cfg.time_zone, false)
+            .ok()?
+            .as_i64()?;
+        Some(
+            self.store
+                .read(|v, _| match v.journal.values().find(|j| j.meta.t >= ms) {
+                    Some(j) if j.first_seq == 0 => BEFORE_FIRST,
+                    Some(j) => j.first_seq - 1,
+                    None => head_marker(v),
+                }),
+        )
+    }
+
     /// One item's whole timeline, unsorted: its own events, its comments
     /// (FT-580) and its claims and releases (FT-767). `history` by id or
     /// ids and `get` view history read the same entries (FT-896).
@@ -2052,7 +2330,50 @@ where
                 .into_iter()
                 .map(|(s, _, j)| (s, j)),
         );
+        all.extend(self.inbound_link_rows(v, it.id));
         all
+    }
+
+    /// Links made or removed on another item that point at `id` (FT-897):
+    /// the source's entry, told from this end (`id` is this item, `from`
+    /// the item the link starts at). A link from an item to itself is in
+    /// its own history already.
+    pub(crate) fn inbound_link_rows(&self, v: &View, id: u64) -> Vec<(u64, Value)> {
+        use flynnos_items::model::id_of_ref;
+        let mut out = Vec::new();
+        for r in v.links.records() {
+            if id_of_ref(&r.to) != Some(id) {
+                continue;
+            }
+            let Some(from) = id_of_ref(&r.from).filter(|f| *f != id) else {
+                continue;
+            };
+            let Some(src) = v.items.get(&from) else {
+                continue;
+            };
+            let seqs = [Some(r.seq), r.removed.as_ref().map(|x| x.seq)];
+            // each ledger record has its own seq; the event kind is checked
+            // too, so no other entry of the source is ever relabelled
+            for h in src.history.iter().filter(|h| {
+                seqs.contains(&Some(h.seq))
+                    && matches!(
+                        h.ev,
+                        flynnos_items::model::Event::LinkAdded { .. }
+                            | flynnos_items::model::Event::LinkRemoved { .. }
+                    )
+            }) {
+                let mut j = self.hist_json_pub(v, from, h);
+                j["id"] = json!(id_str(self, v, id));
+                j["from"] = json!(id_str(self, v, from));
+                j["inbound"] = json!(true);
+                if let Some(o) = j.as_object_mut() {
+                    // the version is the source item's, not this one's
+                    o.remove("v");
+                }
+                out.push((h.seq, j));
+            }
+        }
+        out
     }
 
     /// A comment as a history entry (FT-580): the same shape brief's
@@ -2177,7 +2498,7 @@ fn zoned_ms(
 /// (`2026-12-01`, the whole day), a home-zone `2026-12-01T09:30[:00]`, or a
 /// time with its offset as find rows give it (`2026-12-01T09:30:00.250-07:00`).
 /// `end` makes a bare date mean the last ms of that day (for lte and gt).
-fn time_ms(
+pub(crate) fn time_ms(
     key: &str,
     w: &Value,
     zone: &flynnos_platform::HomeZone,

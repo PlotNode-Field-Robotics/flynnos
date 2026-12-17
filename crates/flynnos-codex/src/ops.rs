@@ -5,6 +5,9 @@
 //!   erased.
 //! - `prune_files {id}`: a `for_each` of `detach` for the versions of large
 //!   files past the last five.
+//! - `add_claim {id, claim, expected_version?}`: an `update` that sets
+//!   `claims` to the claims there now plus the new one (FT-939), so adding one
+//!   needs no read-modify-write.
 //!
 //! A whole article in one atomic call needs no op of its own: `apply` takes a
 //! batch, all or nothing, and `"as":"$a"` names the new article for the
@@ -56,12 +59,22 @@ fn article<'a>(
 fn rollback_article(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
     let path = ctx.path;
     let it = article(ctx, op, &["op", "kind", "id", "to", "expected_version"])?;
-    let to = op.get("to").and_then(Value::as_u64).filter(|n| *n > 0);
+    // a number, or the v:N a versions row gives (FT-942)
+    let to = op
+        .get("to")
+        .and_then(|v| {
+            v.as_u64().or_else(|| {
+                v.as_str()
+                    .and_then(|s| s.strip_prefix("v:"))
+                    .and_then(|n| n.parse().ok())
+            })
+        })
+        .filter(|n| *n > 0);
     let exp = op.get("expected_version").and_then(Value::as_str);
     let mut errs = Vec::new();
     if to.is_none() {
         errs.push(
-            bad(format!("{path}/to"), "to is the version to go back to (a number)")
+            bad(format!("{path}/to"), "to is the version to go back to (a number, or v:N as a versions row gives it)")
                 .fix("{\"op\":\"rollback_article\",\"id\":\"CDX-3\",\"to\":2,\"expected_version\":\"v:5\"}"),
         );
     }
@@ -130,6 +143,36 @@ fn prune_files(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
         "template": {"op": "detach", "link": "{value}"}}))
 }
 
+fn add_claim(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
+    let path = ctx.path;
+    // a `reason` (KR-001 asks one to change a list Flynn wrote) is taken off
+    // every op by TRON before this runs, and goes with the update
+    let it = article(ctx, op, &["op", "kind", "id", "claim", "expected_version"])?;
+    let Some(claim) = op.get("claim").filter(|c| c.is_object()) else {
+        return Err(vec![
+            bad(format!("{path}/claim"), "claim is {text, mark, applies, source}")
+                .fix("{\"op\":\"add_claim\",\"id\":\"CDX-3\",\"claim\":{\"text\":\"Holds 5 quarts\",\"mark\":\"source-says\",\"source\":\"manual p. 42\"}}"),
+        ]);
+    };
+    let exp = match op.get("expected_version") {
+        None => format!("v:{}", it.version),
+        Some(Value::String(v)) => v.clone(),
+        Some(_) => {
+            return Err(vec![bad(
+                format!("{path}/expected_version"),
+                "expected_version is a string like v:5, or leave it out",
+            )]);
+        }
+    };
+    let mut all = crate::util::claims(it).to_vec();
+    all.push(claim.clone());
+    // the update checks the claim and the limit of 100 like any write
+    Ok(
+        json!({"op": "update", "id": flynnos_items::ids::display(it.id),
+        "expected_version": exp, "set": {"claims": all}}),
+    )
+}
+
 pub fn specs() -> Vec<OpSpec> {
     vec![
         OpSpec {
@@ -143,6 +186,12 @@ pub fn specs() -> Vec<OpSpec> {
             kinds: &[ARTICLE],
             roles: Role::ALL,
             handler: prune_files,
+        },
+        OpSpec {
+            op: "add_claim",
+            kinds: &[ARTICLE],
+            roles: Role::ALL,
+            handler: add_claim,
         },
     ]
 }
