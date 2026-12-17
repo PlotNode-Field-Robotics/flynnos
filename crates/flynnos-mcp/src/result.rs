@@ -476,7 +476,9 @@ pub fn error(
 /// token every other answer uses (`v:3`), never a bare number (FT-942).
 fn version_tokens(err: &mut Value) {
     for list in ["problems", "conflicts"] {
-        for p in err[list].as_array_mut().into_iter().flatten() {
+        // get_mut: indexing would add the list as null when it is absent
+        let rows = err.get_mut(list).and_then(Value::as_array_mut);
+        for p in rows.into_iter().flatten() {
             for k in ["have", "expected"] {
                 if let Some(n) = p.get(k).and_then(Value::as_u64) {
                     p[k] = json!(format!("v:{n}"));
