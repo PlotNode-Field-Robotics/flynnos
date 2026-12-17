@@ -71,24 +71,35 @@ fn screen_of(it: &ItemState) -> Screen {
 }
 
 /// What FlynnOS last put on screen `id` (`DV-12`), and when (ms): the
-/// newest recorded show, home or rest (FT-997).
+/// newest recorded show, home or rest the screen said it did (FT-997). The
+/// record holds the show's label (its kind and size, a page's host), never
+/// its words.
 fn last_shown(v: &flynnos_items::model::View, id: &str) -> Option<(String, i64)> {
-    v.device_actions.values().rev().find_map(|d| {
-        (d.rec.phase == "intent" && d.rec.device == id && d.rec.action.starts_with("tv.")).then(
-            || {
-                let what = d
-                    .rec
-                    .args
-                    .as_ref()
-                    .and_then(|a| a["command"].as_str())
-                    .unwrap_or(&d.rec.action)
-                    .chars()
-                    .take(120)
-                    .collect();
-                (what, d.meta.t)
-            },
-        )
-    })
+    let done: std::collections::BTreeSet<u64> = v
+        .device_actions
+        .values()
+        .filter(|d| d.rec.phase == "outcome" && d.rec.ok == Some(true))
+        .filter_map(|d| d.rec.intent)
+        .collect();
+    v.device_actions
+        .values()
+        .filter(|d| {
+            d.rec.phase == "intent" && d.rec.device == id && d.rec.action.starts_with("tv.")
+        })
+        .filter(|d| done.contains(&d.no))
+        .max_by_key(|d| (d.meta.t, d.no))
+        .map(|d| {
+            let what = d
+                .rec
+                .args
+                .as_ref()
+                .and_then(|a| a["command"].as_str())
+                .unwrap_or(&d.rec.action)
+                .chars()
+                .take(120)
+                .collect();
+            (what, d.meta.t)
+        })
 }
 
 /// One line for a status answer (FT-997): whether it answers, whether the
@@ -100,7 +111,8 @@ fn status_say(name: &str, a: &Value, woke: bool, shown_before: bool) -> String {
     }
     s.push_str(match (a["front"].as_bool(), a["resting"].as_bool()) {
         (Some(true), Some(true)) => "; the FlynnOS app is in front, resting (nothing of ours is showing)",
-        (Some(true), _) => "; the FlynnOS app is in front, showing what was last sent",
+        (Some(true), _) if shown_before => "; the FlynnOS app is in front, showing what was last sent",
+        (Some(true), _) => "; the FlynnOS app is in front",
         (Some(false), _) => {
             "; the FlynnOS app is not in front: the TV is in another app or its screen is off, so a show would bring the app forward"
         }
