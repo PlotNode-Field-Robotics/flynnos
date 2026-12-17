@@ -1,4 +1,5 @@
 import { expect, openShell, test } from './fixtures';
+import { mockApi, newState, type MockState } from './mockapi';
 
 // Portal stage 8: the Codex article reader at /i/CDX-1 (read only). The API is
 // the mock (synthetic data); the real route, its allowlist and its scrubbing
@@ -100,11 +101,12 @@ test('an article reads like a Wikipedia page: header, infobox, body', async ({ p
   expect(p!.width).toBeLessThanOrEqual(46 * 16 + 1);
 });
 
-test('the rail holds the contents, the mark tally and show for my unit on a wide screen', async ({ page }) => {
-  const vw = page.viewportSize()!.width;
+test('the rail holds the contents, the mark tally and show for my unit when the page is wide', async ({ page }) => {
   await open(page);
-  const rail = page.getByRole('navigation', { name: 'Article' });
-  if (vw < 1000) {
+  const rail = page.getByRole('navigation', { name: 'Contents and facts', exact: true });
+  // the rail follows the article's own box (a container query), not the window
+  const wide = await page.getByTestId('article').evaluate((e) => e.clientWidth >= 860);
+  if (!wide) {
     await expect(rail).toBeHidden();
     return;
   }
@@ -245,6 +247,16 @@ const PHOTO = (name: string, hex: string) => ({
   older: [],
 });
 
+/** A 1x1 PNG for every picture request (the mock API has no files). */
+const PNG_1PX = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=', 'base64');
+/** Open the article with every picture answered (routed after the mock API, so this route wins). */
+async function openWithPictures(page: Parameters<typeof openShell>[0], detail: unknown) {
+  await mockApi(page, newState({ signedIn: true, detail: { 'CDX-1': detail } as MockState['detail'] }));
+  await page.route('**/api/v1/blob/**', (r) => r.fulfill({ status: 200, contentType: 'image/png', body: PNG_1PX }));
+  await page.goto('/i/CDX-1');
+  await expect(page.getByRole('main')).toBeVisible();
+}
+
 test('file: pictures and galleries draw the attached files; a missing one is said plainly', async ({ page }) => {
   const body = [
     '## Front and back',
@@ -262,13 +274,13 @@ test('file: pictures and galleries draw the attached files; a missing one is sai
     '![Not here](file:missing.jpg)',
   ].join('\n');
   const files = [PHOTO('back.jpg', 'b1'.repeat(32)), PHOTO('front.jpg', 'f1'.repeat(32)), PHOTO('leads.jpg', 'c1'.repeat(32)), PHOTO('tips.jpg', 'd1'.repeat(32))];
-  await open(page, { ...article, article: { ...article.article, body, files } });
+  await openWithPictures(page, { ...article, article: { ...article.article, body, files } });
   const main = page.getByTestId('article-body');
   const row = main.getByTestId('figures').first();
   await expect(row.locator('figure')).toHaveCount(2);
   await expect(row.locator('figcaption')).toHaveText(['Front panel', 'Back panel']);
   // each picture asks the server for a size variant first
-  await expect(row.locator('img').first()).toHaveAttribute('src', new RegExp(`/api/v1/blob/${'f1'.repeat(32)}`));
+  await expect(row.locator('img').first()).toHaveAttribute('src', `/api/v1/blob/${'f1'.repeat(32)}?w=1200`);
   await expect(main.getByTestId('gallery').locator('figure')).toHaveCount(2);
   await expect(main).toContainText('No picture named missing.jpg is attached');
   // the contents follow the body's sections
@@ -278,7 +290,7 @@ test('file: pictures and galleries draw the attached files; a missing one is sai
 test('the lightbox walks every picture on the page and closes with Escape', async ({ page }) => {
   const body = ['![Front panel](file:front.jpg)', '', ':::gallery', '![Leads](file:leads.jpg)', ':::'].join('\n');
   const files = [PHOTO('front.jpg', 'f1'.repeat(32)), PHOTO('leads.jpg', 'c1'.repeat(32)), PHOTO('spare.jpg', 'e1'.repeat(32))];
-  await open(page, { ...article, article: { ...article.article, body, files } });
+  await openWithPictures(page, { ...article, article: { ...article.article, body, files } });
   await page.getByTestId('article-body').getByRole('button', { name: 'Open Front panel larger' }).click();
   const lb = page.getByTestId('lightbox');
   await expect(lb).toBeVisible();

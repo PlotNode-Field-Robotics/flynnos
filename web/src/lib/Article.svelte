@@ -179,7 +179,7 @@
 </script>
 
 <div class="art" bind:this={root} data-testid="article">
-  <nav class="rail" aria-label="Article">
+  <nav class="rail" aria-label="Contents and facts">
     <div class="panel toc">
       <h2 class="h-sec">Contents</h2>
       <ol>
@@ -944,18 +944,21 @@
     gap: var(--sp-4);
   }
 
-  /* a middling box (a split pane, a tablet): the rail drops, the infobox narrows */
-  @container (max-width: 1000px) {
+  /* a middling box: the infobox narrows */
+  @container (max-width: 1100px) {
+    .infobox {
+      width: 18rem;
+    }
+  }
+
+  /* a split pane, a tablet: the rail drops */
+  @container (max-width: 859.98px) {
     .art {
       grid-template-columns: minmax(0, 1fr);
     }
 
     .rail {
       display: none;
-    }
-
-    .infobox {
-      width: 18rem;
     }
   }
 
