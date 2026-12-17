@@ -235,7 +235,22 @@
       return f ? { file: f, page: pageOf(c.source ?? '') } : null;
     }),
   );
+  // a thumbnail that fails (often a busy worker, 503) is asked for once more
+  // a few seconds later; a second failure shows the plain PDF button
   let thumbGone = $state<Record<string, boolean>>({});
+  let thumbTry = $state<Record<string, number>>({});
+  function thumbFailed(name: string) {
+    const n = thumbTry[name] ?? 0;
+    if (n >= 1) {
+      thumbGone = { ...thumbGone, [name]: true };
+      return;
+    }
+    thumbGone = { ...thumbGone, [name]: true };
+    setTimeout(() => {
+      thumbTry = { ...thumbTry, [name]: n + 1 };
+      thumbGone = { ...thumbGone, [name]: false };
+    }, 4000);
+  }
 
   function go(sid: string) {
     document.getElementById(sid)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -400,7 +415,7 @@
                 <li class="panel file" data-file={f.name}>
                   {#if hex && isPdf(f) && !thumbGone[f.name]}
                     <button type="button" class="pg thumb" data-testid="pdf-thumb" aria-label={`Read ${f.name}`} onclick={() => openPdf(f)}>
-                      <img src={pageHref(hex, 1, 400)} alt="" loading="lazy" onerror={() => (thumbGone = { ...thumbGone, [f.name]: true })} />
+                      {#key thumbTry[f.name] ?? 0}<img src={pageHref(hex, 1, 400)} alt="" loading="lazy" onerror={() => thumbFailed(f.name)} />{/key}
                     </button>
                   {:else if hex && isPdf(f)}
                     <button type="button" class="pg mono" aria-label={`Read ${f.name}`} onclick={() => openPdf(f)}>PDF</button>
