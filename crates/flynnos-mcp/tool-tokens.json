@@ -1,7 +1,7 @@
 {
   "estimated": true,
-  "hash": "633200794b5997673d116320a2d31634db1a7a72a6b0d8b17633b5be966fe8b6",
-  "instructions_tokens": 232,
+  "hash": "db52a9f21948b34faabcab75431a7e53e8d388370d47494b777637e07cbd842b",
+  "instructions_tokens": 226,
   "method": "estimate: characters / 1.96, rounded up (calibrated on the 2026-12-06 and 2026-12-09 count_tokens refreshes so the estimate is at least the exact count); refresh with `cargo run -p flynnos-mcp --features dev-tools --bin tool-budget -- refresh`",
   "tools": [
     {

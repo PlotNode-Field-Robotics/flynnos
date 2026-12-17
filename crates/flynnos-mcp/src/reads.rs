@@ -1438,6 +1438,10 @@ where
         {
             match x.as_str().map(str::trim) {
                 Some(r) if r.starts_with('@') => targets.push(Target::Registry(r.to_owned())),
+                // the guide's resource address reads as its get id (FT-988)
+                Some(crate::wake::GUIDE_URI) => {
+                    targets.push(Target::Registry(crate::wake::GUIDE_ID.to_owned()))
+                }
                 _ => match self.id_arg(x, &format!("/ids/{i}")) {
                     Ok(n) => targets.push(Target::Item(n)),
                     Err(e) => errs.push((x.clone(), e)),
