@@ -3185,10 +3185,17 @@ impl<'a> Sim<'a> {
             return false;
         };
         if it.voided {
-            self.err(
-                path,
-                "not_found",
-                format!("{} was undone and no longer exists", self.id_s(id)),
+            // voided, not undone: its history still reads (FT-1003)
+            self.errp(
+                Problem::new(
+                    path,
+                    "not_found",
+                    format!(
+                        "{} is voided: hidden, and no op changes it; its history still reads",
+                        self.id_s(id)
+                    ),
+                )
+                .fix("undo does not reverse a void; ask Flynn if it must come back"),
             );
             return false;
         }
@@ -5017,6 +5024,16 @@ impl<'a> Sim<'a> {
         if !self.target(id, expected, path, all_fields(), true) {
             return;
         }
+        // before the apply that cannot be taken back; TRON keeps one per
+        // plan and drops those of an undo's own voids
+        self.warnings.push(Warning {
+            path: path.to_owned(),
+            code: "void_is_final",
+            message: "a void cannot be undone: undo does not reverse it and no op brings a voided item back; check the items in the preview first".into(),
+            score: None,
+            rule: None,
+            gem: None,
+        });
         let open_children: Vec<String> = self
             .view
             .children

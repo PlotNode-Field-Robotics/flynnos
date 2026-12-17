@@ -941,6 +941,22 @@ where
         self.judge_plan(who, &mut planned, &reasons)?;
         voided_comments(&planned, &comments, &comment_paths)?;
         comment_preview(&mut planned, &comments, &comment_paths);
+        // an undo that voids what it made is the way back, not a void to
+        // warn about (FT-1003)
+        planned.warnings.retain(|w| {
+            !(w.code == "void_is_final"
+                && w.path
+                    .strip_prefix("/ops/")
+                    .and_then(|r| r.split('/').next())
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| ops[n]["op"] == "undo"))
+        });
+        let mut said = false;
+        planned.warnings.retain(|w| {
+            let again = w.code == "void_is_final" && said;
+            said |= w.code == "void_is_final";
+            !again
+        });
         // a `new_tag` warning asks for a reason: an op that gave one has answered it
         planned.warnings.retain(|w| {
             !(w.code == "new_tag"
