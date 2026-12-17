@@ -3,9 +3,9 @@ import { expect, openMenu, openShell, test } from './fixtures';
 
 // FT-541 audit: Capture is a + at the top right that opens a dialog in the
 // middle of the screen over a dimmed Portal, like the command palette. A text
-// box, then the choices from the registry (lib/capture.svelte.ts): Note
-// (disabled until stage 4) and Ticket (an idea, through the existing capture
-// path and its offline queue). Capture left the More group; /capture still
+// box, then the choices from the registry (lib/capture.svelte.ts): Note (a
+// quick note, FT-864) and Ticket (an idea, still the default), both through
+// the capture path and its offline queue. Capture left the More group; /capture still
 // works and holds what waits. Runs at 1440 and 390 px; all text is synthetic.
 
 const dialog = (page: Page) => page.locator('dialog[data-capture-dialog]');
@@ -44,20 +44,48 @@ test('the + at the top right opens a centred dialog over a dimmed Portal, with t
   await expect(dlg).toBeHidden();
 });
 
-test('the choices: Note is disabled with its stage 4 hint, Ticket is picked', async ({ page }) => {
+test('the choices: Ticket is picked first, Note can be picked', async ({ page }) => {
   await openShell(page, '/');
   const dlg = await openCapture(page);
   const group = dlg.getByRole('radiogroup', { name: 'Save as' });
   const note = group.getByRole('radio', { name: /Note/ });
   const ticket = group.getByRole('radio', { name: /Ticket/ });
-  await expect(note).toBeDisabled();
-  await expect(note).toContainText('Notes come in stage 4');
+  await expect(note).toBeEnabled();
+  await expect(note).toContainText('A note of your own');
   await expect(note).toHaveAttribute('aria-checked', 'false');
   await expect(ticket).toHaveAttribute('aria-checked', 'true');
   for (const r of [note, ticket]) expect((await r.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(44);
-  // a disabled choice cannot be picked
-  await note.click({ force: true });
-  await expect(ticket).toHaveAttribute('aria-checked', 'true');
+  await note.click();
+  await expect(note).toHaveAttribute('aria-checked', 'true');
+  await expect(ticket).toHaveAttribute('aria-checked', 'false');
+});
+
+test('Note saves a quick note through the capture path, longer than an idea may be', async ({ page }) => {
+  const state = await openShell(page, '/');
+  const dlg = await openCapture(page);
+  await dlg.getByRole('radio', { name: /Note/ }).click();
+  const text = 'synthetic shed list: hooks, two coats of paint, a new hinge for the door, and the long ladder';
+  expect(text.length).toBeGreaterThan(80);
+  await box(page).fill(text);
+  await expect(dlg.getByText('Too long')).toHaveCount(0);
+  await dlg.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(dlg.getByRole('status')).toContainText('Saved as NT-70, a note on Notes.');
+  await expect(box(page)).toHaveValue('');
+  expect(state.captureLog).toEqual([expect.objectContaining({ subject: text, as: 'note' })]);
+});
+
+test('offline, a note waits on this device and goes as a note when the server is back', async ({ page }) => {
+  const state = await openShell(page, '/');
+  await page.route('**/api/v1/capture', (r) => r.abort('internetdisconnected'));
+  const dlg = await openCapture(page);
+  await dlg.getByRole('radio', { name: /Note/ }).click();
+  await box(page).fill('an offline synthetic note');
+  await dlg.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(dlg.getByRole('status')).toContainText('Saved on this device. It is waiting to send');
+  await page.unroute('**/api/v1/capture');
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect.poll(() => state.captureLog.length).toBe(1);
+  expect(state.captureLog[0]).toEqual(expect.objectContaining({ subject: 'an offline synthetic note', as: 'note' }));
 });
 
 test('Ticket files an idea through the capture path; the box empties for the next one', async ({ page }) => {
