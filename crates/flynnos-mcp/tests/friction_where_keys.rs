@@ -14,15 +14,15 @@ fn where_takes_created_and_updated() {
     for k in ["k-wk-0001", "k-wk-0002"] {
         a.make_item("task", json!({"title":"alpha","status":"todo"}), k);
     }
-    // everything was made after 2000, nothing on that one day
+    // the test clock is early in 1970: everything was made before 2000
     let p = a.ok(
         "plan",
-        json!({"ops":[{"op":"tag","where":{"filter":{"created":{"gte":"2000-01-01"}}},"tags":["x-wk"]}]}),
+        json!({"ops":[{"op":"tag","where":{"filter":{"created":{"lt":"2000-01-01"}}},"tags":["x-wk"]}]}),
     );
     assert_eq!(p["counts"]["tag"], 2, "{p}");
     let p = a.ok(
         "plan",
-        json!({"ops":[{"op":"tag","where":{"filter":{"updated":{"gte":"2000-01-01"},"title":"alpha"}},"tags":["x-wk"]}]}),
+        json!({"ops":[{"op":"tag","where":{"filter":{"updated":{"gte":0},"title":"alpha"}},"tags":["x-wk"]}]}),
     );
     assert_eq!(p["counts"]["tag"], 2, "{p}");
     // a bad date is refused where it is
