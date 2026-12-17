@@ -50,6 +50,25 @@ pub fn box_at(line: &str) -> Option<(usize, bool)> {
     }
 }
 
+/// Which lines sit inside a fenced code block (between lines that start,
+/// after any indent, with three backticks or three tildes, fence lines
+/// included): a `- [ ]` there is code, not a box.
+fn fenced(lines: &[&str]) -> Vec<bool> {
+    let mut inside = false;
+    lines
+        .iter()
+        .map(|l| {
+            let t = l.trim_start();
+            if t.starts_with("```") || t.starts_with("~~~") {
+                inside = !inside;
+                true
+            } else {
+                inside
+            }
+        })
+        .collect()
+}
+
 /// `body` with the box on line `line` (1-based, lines split at `\n`) set to
 /// `done`. Every other byte stays as it was. Errors say why in plain words.
 pub fn tick(body: &str, line: usize, done: bool) -> Result<String, String> {
@@ -61,9 +80,18 @@ pub fn tick(body: &str, line: usize, done: bool) -> Result<String, String> {
         ));
     }
     let l = lines[line - 1];
-    let Some((at, _)) = box_at(l) else {
+    let boxed = if fenced(&lines)[line - 1] {
+        None
+    } else {
+        box_at(l)
+    };
+    let Some((at, ticked)) = boxed else {
         return Err(format!("line {line} is not a tick box (- [ ] or - [x])"));
     };
+    if ticked == done {
+        // already so ([x] and [X] are both ticked): nothing changes
+        return Ok(body.to_owned());
+    }
     let mark = if done { "x" } else { " " };
     let mut out = String::with_capacity(body.len());
     for (i, x) in lines.iter().enumerate() {
@@ -86,15 +114,20 @@ pub fn tick(body: &str, line: usize, done: bool) -> Result<String, String> {
 /// the same place, with only its mark changed.
 pub fn only_boxes_differ(old: &str, new: &str) -> bool {
     let (a, b): (Vec<&str>, Vec<&str>) = (old.split('\n').collect(), new.split('\n').collect());
+    let code = fenced(&a);
     a.len() == b.len()
-        && a.iter().zip(&b).all(|(x, y)| {
+        && a.iter().zip(&b).zip(&code).all(|((x, y), in_code)| {
             x == y
-                || match (box_at(x), box_at(y)) {
-                    (Some((i, _)), Some((j, _))) => {
-                        i == j && x.len() == y.len() && x[..i] == y[..j] && x[i + 1..] == y[j + 1..]
+                || !in_code
+                    && match (box_at(x), box_at(y)) {
+                        (Some((i, _)), Some((j, _))) => {
+                            i == j
+                                && x.len() == y.len()
+                                && x[..i] == y[..j]
+                                && x[i + 1..] == y[j + 1..]
+                        }
+                        _ => false,
                     }
-                    _ => false,
-                }
         })
 }
 
@@ -128,6 +161,21 @@ mod tests {
         assert!(tick(body, 1, true).unwrap_err().contains("not a tick box"));
         assert!(tick(body, 9, true).unwrap_err().contains("not in the note"));
         assert!(tick(body, 0, true).is_err());
+    }
+
+    #[test]
+    fn boxes_in_code_and_other_scripts() {
+        let body = "- [ ] café ☕\n```\n- [ ] code\n```";
+        let t = tick(body, 1, true).unwrap();
+        assert_eq!(t, "- [x] café ☕\n```\n- [ ] code\n```");
+        assert!(only_boxes_differ(body, &t));
+        assert!(tick(body, 3, true).unwrap_err().contains("not a tick box"));
+        assert!(!only_boxes_differ(
+            body,
+            "- [ ] café ☕\n```\n- [x] code\n```"
+        ));
+        // already ticked, either case: no change
+        assert_eq!(tick("- [X] a", 1, true).unwrap(), "- [X] a");
     }
 
     #[test]

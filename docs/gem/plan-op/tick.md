@@ -12,7 +12,7 @@ Ticks (or unticks) the tick box on one line of a note's body. It stands for an `
 ## What it needs
 
 - `id`: the note, like `NT-3`.
-- `line`: the line of the body that holds the box, counted from 1. Lines are split at line breaks. A box is a list line such as `- [ ] text`, `* [x] text` or `1. [ ] text`, indented or not.
+- `line`: the line of the body that holds the box, counted from 1. Lines are split at line breaks. A box is a list line such as `- [ ] text`, `* [x] text` or `1. [ ] text`, indented or not. A box inside a fenced code block is code, not a box.
 - `done`: optional. `true` (the default) ticks the box, `false` unticks it.
 - `expected_version`: optional.
 - `reason`: on Flynn's own note, a short reason, as for any change of something he set (KR-001). It is recorded with the tick.
@@ -25,7 +25,7 @@ An `update` of the note's body. The history shows the agent that ticked it.
 
 - `not_found`: `id` is not a live note.
 - `invalid_argument`: `line` is missing, 0, past the last line, or names a line that is not a tick box; a bad `done`; an unknown property.
-- `illegal_state`: the box is already ticked (or already unticked).
+- `illegal_state`: the box is already ticked (`[x]` or `[X]`), or already unticked.
 
 On Flynn's note, rule RC-050 lets an agent's change of the body through only when every difference is a tick box's mark. A body change that flips a box and changes a word too is refused.
 
