@@ -119,7 +119,8 @@ pub enum Op {
     },
     /// Soft delete: the item is hidden, nothing is erased. With `unlink`,
     /// its links to and from other items are removed in the same write, each
-    /// one recorded (FT-559); attachments stay.
+    /// one recorded (FT-559); its attachment links go too, the files stay
+    /// stored (FT-1057).
     Void {
         id: u64,
         expected: Option<u32>,
@@ -5158,29 +5159,22 @@ impl<'a> Sim<'a> {
         self.cur.get_mut(&id).unwrap().voided = true;
         self.effects.push(Effect::Void { id });
         // links stay stored and are listed as dangling until unlinked
-        let live: Vec<(u64, bool, String)> = self
+        let live: Vec<(u64, String)> = self
             .view
             .links_out(id)
             .into_iter()
             .chain(self.view.backlinks(id))
             .filter(|r| !self.unlinked.contains(&r.no))
-            .map(|r| {
-                // only a link between two items is removed by unlink: an
-                // attachment stays with the voided item
-                let items = id_of_ref(&r.from).is_some() && id_of_ref(&r.to).is_some();
-                (
-                    r.no,
-                    items,
-                    format!("LK-{} {} {} {}", r.no, r.from, r.ty, r.to),
-                )
-            })
+            .map(|r| (r.no, format!("LK-{} {} {} {}", r.no, r.from, r.ty, r.to)))
             .collect();
         let at = self.preview.len();
         self.preview.push(json!({"i": i, "op": "void", "at": path, "id": self.id_s(id), "open_children": open_children}));
         let mut unlinked = Vec::new();
         let mut dangling = Vec::new();
-        for (no, items, row) in live {
-            if unlink && items {
+        for (no, row) in live {
+            // an attachment link goes too: left behind it would dangle in
+            // every brief; the file stays stored (FT-1057)
+            if unlink {
                 // the same recorded unlink as {"op":"unlink","link":"LK-n"},
                 // shown as its own preview row (FT-559)
                 self.unlink_lk(i, path, no);
@@ -5190,7 +5184,7 @@ impl<'a> Sim<'a> {
             }
         }
         let note = if unlink {
-            "hidden, not erased; its links to other items are removed in this write, each one recorded in history; attachments stay"
+            "hidden, not erased; its links, attachment links included, are removed in this write, each one recorded in history; the files stay stored"
         } else {
             "hidden, not erased; its links stay stored and are listed as dangling until unlinked; void with unlink:true removes them in the same write"
         };
