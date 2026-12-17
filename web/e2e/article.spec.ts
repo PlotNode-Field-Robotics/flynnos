@@ -440,9 +440,29 @@ test('a version read before an agent changed it is unchecked again and names who
 // Codex C8 (FT-1035): offline reading. An opened Codex article is kept on
 // the device; with the server out of reach the sign-in page lists it and opens
 // it read-only; the server saying signed out wipes the copy.
+/** The ids this device keeps for offline reading (lib/offlineArticles.ts). */
+const keptIds = (page: Parameters<typeof openShell>[0]) =>
+  page.evaluate(
+    () =>
+      new Promise<string[]>((resolve) => {
+        const open = indexedDB.open('flynn-offline-articles', 1);
+        open.onupgradeneeded = () => open.result.createObjectStore('articles', { keyPath: 'id' });
+        open.onerror = () => resolve([]);
+        open.onsuccess = () => {
+          const req = open.result.transaction('articles', 'readonly').objectStore('articles').getAllKeys();
+          req.onsuccess = () => {
+            open.result.close();
+            resolve((req.result as string[]).sort());
+          };
+          req.onerror = () => resolve([]);
+        };
+      }),
+  );
+
 test('a kept article reads offline, read-only, and sign-out forgets it', async ({ page }) => {
   const state = await open(page);
   await expect(page.getByRole('heading', { name: 'Synthetic inverter manual notes' }).first()).toBeVisible();
+  await expect.poll(() => keptIds(page)).toEqual(['CDX-1']);
   // the server goes away (registered last, so it wins over the mock)
   const away = (route: import('@playwright/test').Route) => route.abort('failed');
   await page.route('**/api/v1/**', away);
@@ -463,6 +483,7 @@ test('a kept article reads offline, read-only, and sign-out forgets it', async (
   state.signedIn = false;
   await page.reload();
   await expect(page.getByRole('status')).toContainText('Signed out');
+  await expect.poll(() => keptIds(page)).toEqual([]);
   await page.route('**/api/v1/**', away);
   await page.reload();
   await expect(page.getByRole('status')).toContainText('Cannot reach the server');

@@ -47,9 +47,17 @@ function db(): Promise<IDBDatabase | null> {
         };
         resolve(open.result);
       };
-      open.onerror = () => resolve(null);
-      open.onblocked = () => resolve(null);
+      // no database this time: try again on the next call, not never
+      open.onerror = () => {
+        dbp = null;
+        resolve(null);
+      };
+      open.onblocked = () => {
+        dbp = null;
+        resolve(null);
+      };
     } catch {
+      dbp = null;
       resolve(null);
     }
   });
@@ -67,14 +75,18 @@ function done(tx: IDBTransaction): Promise<boolean> {
 /** Bumped by clearKept: a save that started before a sign-out puts nothing back. */
 let generation = 0;
 
+/** Read before a fetch starts and pass to keepArticle: an answer in flight across a wipe is not kept. */
+export function keptGeneration(): number {
+  return generation;
+}
+
 /** A Codex article: the only kind of item this keeps. */
 export function isCodexArticle(id: string, kind: string): boolean {
   return kind === 'article' && /^CDX-\d+$/.test(id);
 }
 
 /** Keep (or move to the top) one opened article; drop the oldest past KEEP. Best effort. */
-export async function keepArticle(a: Omit<KeptArticle, 'kept'>, now = Date.now()): Promise<void> {
-  const gen = generation;
+export async function keepArticle(a: Omit<KeptArticle, 'kept'>, gen = generation, now = Date.now()): Promise<void> {
   const d = await db();
   if (!d || gen !== generation) return;
   // the read-only copy: no review bar, no rollback
