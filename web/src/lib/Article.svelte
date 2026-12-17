@@ -431,7 +431,7 @@
                     {/if}
                     {#if others.length}<span class="mark" data-mark="differ" data-testid="claim-differ" title="Another source gives a different value for this fact">Sources differ</span>{/if}
                   </span>
-                  <span class="ctext">{c.text}{#if appliesText(c.applies)}<span class="ap mono"><span class="sr-only">Applies to</span>{' '}{appliesText(c.applies)}</span>{/if}</span>
+                  <span class="ctext">{c.text}{#if appliesText(c.applies)}<span class="ap mono"><span class="sr-only">Applies to&nbsp;</span>{appliesText(c.applies)}</span>{/if}</span>
                   {#if c.source}
                     <span class="hint src">Source:
                       {#if link}<a href={link.href} target="_blank" rel="noopener noreferrer">{link.text}</a>{#if link.rest}&nbsp;{link.rest}{/if}{:else}{c.source}{/if}
