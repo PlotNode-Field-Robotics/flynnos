@@ -11,7 +11,7 @@ use flynnos_devices::reach::{
 };
 use flynnos_items::model::{ItemState, View};
 use flynnos_tron::interim::reach::{Command, JobOf, RESTARTING, job_id, jobs_by, parse_job};
-use rmcp::model::CallToolResult;
+use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::{Value, json};
 
 /// How many devices the brief names.
@@ -679,6 +679,68 @@ where
     /// `@health`'s `devices`: every ready SSH device of the list with what
     /// the service's last look said (FT-882). The same state the brief's
     /// device lines and `device list` show; never a guess.
+    /// Add `now` to the device rows of a `get` (`items`) or `find`
+    /// (`rows`, or each result's `rows`) answer. Only where the service
+    /// looks at devices, for a caller with devices:read, and only for
+    /// ready machines reached over SSH.
+    pub(crate) fn with_device_now(&self, mut r: CallToolResult, who: &Ident) -> CallToolResult {
+        let Some(reach) = self.reach.as_deref() else {
+            return r;
+        };
+        // reachability is device data: only for a caller who may read devices
+        if !who.devices_grant().read {
+            return r;
+        }
+        if r.is_error == Some(true) {
+            return r;
+        }
+        let Some(sc) = r.structured_content.as_mut() else {
+            return r;
+        };
+        let ready: Vec<String> = self.store.read(|v, _| {
+            ready_items(v)
+                .map(|it| flynnos_items::ids::display(it.id))
+                .collect()
+        });
+        if ready.is_empty() {
+            return r;
+        }
+        let now = self.tron.reader().now_ms();
+        let mut changed = false;
+        let mut mark = |list: Option<&mut Value>| {
+            for row in list.and_then(Value::as_array_mut).into_iter().flatten() {
+                let Some(id) = row.get("id").and_then(Value::as_str).map(str::to_owned) else {
+                    continue;
+                };
+                if !ready.contains(&id) {
+                    continue;
+                }
+                let (state, ago) = live(Some(reach), &id, now);
+                if let Some(o) = row.as_object_mut() {
+                    o.insert("now".into(), json!(state));
+                    if let Some(a) = ago {
+                        o.insert("checked_s_ago".into(), json!(a));
+                    }
+                    changed = true;
+                }
+            }
+        };
+        mark(sc.get_mut("items"));
+        mark(sc.get_mut("rows"));
+        if let Some(results) = sc.get_mut("results").and_then(Value::as_array_mut) {
+            for res in results {
+                mark(res.get_mut("rows"));
+            }
+        }
+        if changed {
+            sc["device_now_note"] = json!(
+                "a device's state ready means Flynn let it join; now says whether it answered at the service's last look (up, off, unknown)"
+            );
+            r.content = vec![ContentBlock::text(sc.to_string())];
+        }
+        r
+    }
+
     pub(crate) fn device_health(&self, v: &View, now: i64) -> Vec<Value> {
         ready_items(v)
             .map(|it| {

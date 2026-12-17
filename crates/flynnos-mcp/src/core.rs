@@ -626,12 +626,17 @@ where
         let r = match name {
             "brief" => self.brief(&args, who, handle.as_deref()),
             "find" => self.with_seen(
-                self.find(&crate::reads::resolve_me(&args, who)),
+                self.with_device_now(self.find(&crate::reads::resolve_me(&args, who)), who),
                 &args,
                 who,
                 false,
             ),
-            "get" => self.with_seen(self.get(&args, who), &args, who, true),
+            "get" => self.with_seen(
+                self.with_device_now(self.get(&args, who), who),
+                &args,
+                who,
+                true,
+            ),
             "history" => self.history(&args),
             "recall" => self.recall(&args),
             "plan" => self.plan_with(&args, who, note),
