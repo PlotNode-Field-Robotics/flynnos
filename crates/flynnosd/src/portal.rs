@@ -654,6 +654,10 @@ pub fn start(
             )))
             // Flynn's marks on GEM pages (FT-715)
             .with_marks(Arc::new(StoreMarks::new(rt.tron.reader())))
+            // notes, Flynn's and agents' for him (FT-862)
+            .with_notes(Arc::new(crate::portal_notes::StoreNotes::new(
+                rt.tron.reader(),
+            )))
             // the ticket categories with their open counts (FT-685)
             .with_categories(Arc::new(crate::portal_categories::StoreCategories::new(
                 rt.tron.reader(),
@@ -819,6 +823,10 @@ mod owner_tests;
 /// Flynn's marks through the real runner and TRON (FT-715).
 #[cfg(test)]
 mod marks_tests;
+
+/// Notes through the real runner and TRON (FT-862).
+#[cfg(test)]
+mod notes_tests;
 
 /// The Devices answer over a fake device (FT-745).
 #[cfg(test)]

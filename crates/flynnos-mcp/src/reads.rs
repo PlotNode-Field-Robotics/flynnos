@@ -1,8 +1,8 @@
 //! find, get, history.
 
 use crate::core::{
-    Core, DEFAULT_MAX_BYTES, Ident, first_unseen, head_marker, id_str, marker_text, parse_marker,
-    qhash, size_of, vtok,
+    BEFORE_FIRST, Core, DEFAULT_MAX_BYTES, Ident, first_unseen, head_marker, id_str, marker_text,
+    parse_marker, qhash, size_of, title_of, vtok,
 };
 use crate::result::{error, read_ok};
 use crate::validate::ArgError;
@@ -178,6 +178,12 @@ const FIND_HINT_ONE_LAST: &str = "raise max_bytes, select fewer fields or lower 
 /// How much of a comment's body the whole feed (`history` with `since` or
 /// nothing) shows; `history {id}` shows it in full (FT-580).
 const FEED_COMMENT_CHARS: usize = 300;
+
+/// What a `since` argument takes (FT-962).
+pub(crate) const SINCE_SHAPES: &str = "a marker like \"m:120\", a date like 2026-12-16 or a time like 2026-12-16T09:00 (home zone; an offset like -07:00 is allowed)";
+
+/// Kinds a history digest leaves out: mechanical records (FT-947, RL-93).
+const DIGEST_SKIP: &[&str] = &["checkpoint"];
 const HISTORY_HINT: &str =
     "ask for omitted or truncated ids again alone, lower limit, or raise max_bytes";
 
@@ -1918,6 +1924,21 @@ where
     }
 
     pub(crate) fn history(&self, args: &Value) -> CallToolResult {
+        if args.get("digest").and_then(Value::as_bool) == Some(true)
+            && ["id", "ids", "before"]
+                .iter()
+                .any(|k| args.get(*k).is_some())
+        {
+            return error(
+                "invalid_argument",
+                "digest sums up the feed; it does not take id, ids or before",
+                json!({}),
+                &[aerr(
+                    "/digest",
+                    "send digest with since (or alone), without id, ids or before",
+                )],
+            );
+        }
         if args.get("ids").is_some() {
             return self.history_many(args);
         }
@@ -1936,18 +1957,22 @@ where
         };
         let since = match args.get("since").and_then(Value::as_str) {
             None => None,
-            Some(s) => match parse_marker(s) {
+            Some(s) => match self.since_arg(s) {
                 Some(n) => Some(n),
                 None => {
                     return error(
                         "invalid_argument",
-                        format!("{s:?} is not a marker"),
+                        format!("{s:?} is not a marker or a time"),
                         json!({}),
-                        &[aerr("/since", "markers look like \"m:120\"")],
+                        &[aerr("/since", SINCE_SHAPES)],
                     );
                 }
             },
         };
+        let digest = args.get("digest").and_then(Value::as_bool).unwrap_or(false);
+        if digest {
+            return self.history_digest(since, limit, max_bytes);
+        }
         let before = match Self::before_arg(args) {
             Ok(b) => b,
             Err(e) => return e,
@@ -2071,6 +2096,148 @@ impl<S: disc::Store> Core<S>
 where
     S::Error: std::fmt::Debug,
 {
+    /// `history {digest:true}` (FT-947): what changed since a marker,
+    /// one row per item (subject, how many entries, which ops, status from
+    /// and to, closed or created), newest change last. Checkpoints and
+    /// quiet kinds are left out.
+    fn history_digest(&self, since: Option<u64>, limit: usize, max_bytes: usize) -> CallToolResult {
+        use flynnos_items::model::Event;
+        let schema = self.store.schema().clone();
+        let in_range = |s: u64| since.is_none_or(|m| s >= first_unseen(m));
+        let o = self.store.read(|v, _| {
+            // item -> (last seq, row)
+            let mut rows: BTreeMap<u64, (u64, Map<String, Value>)> = BTreeMap::new();
+            let skip = |it: &ItemState| schema.quiet(&it.kind) || DIGEST_SKIP.contains(&it.kind.as_str());
+            fn bump<'a>(
+                rows: &'a mut BTreeMap<u64, (u64, Map<String, Value>)>,
+                id: u64,
+                seq: u64,
+                op: &str,
+                init: impl FnOnce() -> Map<String, Value>,
+            ) -> &'a mut Map<String, Value> {
+                let (last, r) = rows.entry(id).or_insert_with(|| (seq, init()));
+                *last = (*last).max(seq);
+                r["n"] = json!(r.get("n").and_then(Value::as_u64).unwrap_or(0) + 1);
+                let c = r["ops"][op].as_u64().unwrap_or(0) + 1;
+                r["ops"][op] = json!(c);
+                r
+            }
+            let init = |it: &ItemState| {
+                let mut m = Map::new();
+                m.insert("id".into(), json!(id_str(self, v, it.id)));
+                m.insert("kind".into(), json!(it.kind));
+                m.insert("subject".into(), title_of(it));
+                m.insert("n".into(), json!(0));
+                m.insert("ops".into(), json!({}));
+                m
+            };
+            for it in v.items.values().filter(|it| !skip(it)) {
+                for h in it.history.iter().filter(|h| in_range(h.seq)) {
+                    let r = bump(&mut rows, it.id, h.seq, h.ev.name(), || init(it));
+                    match &h.ev {
+                        Event::Created { fields, .. } => {
+                            r.insert("created".into(), json!(true));
+                            if let Some(st) = fields.get("status") {
+                                r.insert("status".into(), json!({"to": st}));
+                            }
+                        }
+                        Event::Patched { set, before, .. } => {
+                            if let Some(to) = set.get("status") {
+                                // an item made in the window had no status
+                                // before it: only `to`
+                                let from = if r.contains_key("created") {
+                                    None
+                                } else {
+                                    Some(
+                                        r.get("status")
+                                            .and_then(|x| x.get("from").cloned())
+                                            .or_else(|| before.get("status").cloned())
+                                            .unwrap_or(Value::Null),
+                                    )
+                                };
+                                let st = match from {
+                                    Some(f) => json!({"from": f, "to": to}),
+                                    None => json!({"to": to}),
+                                };
+                                r.insert("status".into(), st);
+                            }
+                        }
+                        Event::Closed { resolution } => {
+                            r.remove("reopened");
+                            r.insert(
+                                "closed".into(),
+                                json!(resolution.clone().unwrap_or_else(|| "closed".into())),
+                            );
+                        }
+                        Event::Voided {} => {
+                            r.insert("voided".into(), json!(true));
+                        }
+                        Event::Reopened { .. } => {
+                            r.remove("closed");
+                            r.insert("reopened".into(), json!(true));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for c in v.comments.values().flatten().filter(|c| in_range(c.seq)) {
+                if let Some(it) = v.items.get(&c.item).filter(|it| !skip(it)) {
+                    bump(&mut rows, it.id, c.seq, "comment", || init(it));
+                }
+            }
+            let mut all: Vec<(u64, Map<String, Value>)> = rows.into_values().collect();
+            all.sort_by_key(|(s, _)| *s);
+            let total = all.len();
+            let mut out = Vec::new();
+            let mut used = 300;
+            let mut cut = false;
+            for (_, r) in all.into_iter().take(limit) {
+                let j = Value::Object(r);
+                let n = size_of(&j) + 1;
+                if used + n > max_bytes && !out.is_empty() {
+                    cut = true;
+                    break;
+                }
+                used += n;
+                out.push(j);
+            }
+            let mut o = json!({"digest": true, "total": total, "shown": out.len(), "items": out,
+                "marker": marker_text(head_marker(v))});
+            if let Some(m) = since {
+                o["since"] = json!(marker_text(m));
+            }
+            if cut || total > out.len() {
+                // a later since would leave out the earlier entries of the
+                // items not shown, so the way on is a bigger answer
+                o["truncated"] = json!(true);
+                o["narrow"] = json!({"argument": "limit", "hint": "rows are oldest change first; raise limit or max_bytes for the rest, or send a later since"});
+            }
+            o
+        });
+        read_ok(o)
+    }
+
+    /// A `since` argument as a marker (FT-962): a marker (`m:120`), or a
+    /// home-zone date (`2026-12-16`, from its start) or time
+    /// (`2026-12-16T09:00`, an offset allowed), read as the marker just
+    /// before the first write at or after it.
+    pub(crate) fn since_arg(&self, s: &str) -> Option<u64> {
+        if let Some(m) = parse_marker(s) {
+            return Some(m);
+        }
+        let ms = time_ms("since", &json!(s), &self.cfg.time_zone, false)
+            .ok()?
+            .as_i64()?;
+        Some(
+            self.store
+                .read(|v, _| match v.journal.values().find(|j| j.meta.t >= ms) {
+                    Some(j) if j.first_seq == 0 => BEFORE_FIRST,
+                    Some(j) => j.first_seq - 1,
+                    None => head_marker(v),
+                }),
+        )
+    }
+
     /// One item's whole timeline, unsorted: its own events, its comments
     /// (FT-580) and its claims and releases (FT-767). `history` by id or
     /// ids and `get` view history read the same entries (FT-896).
@@ -2260,7 +2427,7 @@ fn zoned_ms(
 /// (`2026-12-01`, the whole day), a home-zone `2026-12-01T09:30[:00]`, or a
 /// time with its offset as find rows give it (`2026-12-01T09:30:00.250-07:00`).
 /// `end` makes a bare date mean the last ms of that day (for lte and gt).
-fn time_ms(
+pub(crate) fn time_ms(
     key: &str,
     w: &Value,
     zone: &flynnos_platform::HomeZone,

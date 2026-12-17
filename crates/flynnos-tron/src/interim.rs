@@ -1344,6 +1344,26 @@ where
                 // what it stands for is checked again once parsed below
                 n => self.append_only_op(n),
             };
+            // a kind's name sent as the op (FT-987): the one path is a
+            // create of that kind, inline when the kind stands alone
+            if !ok && let Some(k) = schema.kind(name) {
+                let inline = if schema.stands_alone(&k.name) {
+                    "; apply takes it without a plan"
+                } else {
+                    "; plan it, then apply"
+                };
+                problems.push(
+                    Problem::new(
+                        format!("/ops/{i}/op"),
+                        "invalid_argument",
+                        format!("{name:?} is a kind, not an op: an item of it is made with op create{inline}"),
+                    )
+                    .fix(format!(
+                        "send {{\"op\":\"create\",\"kind\":\"{name}\",\"fields\":{{...}}}}"
+                    )),
+                );
+                continue;
+            }
             if !ok {
                 problems.push(
                     Problem::new(
