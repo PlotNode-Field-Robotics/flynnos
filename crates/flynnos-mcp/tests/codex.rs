@@ -375,6 +375,33 @@ fn files_are_listed_once_and_cut_before_the_body() {
     );
 }
 
+/// FT-963: a file once attached, or named by a record, is not waiting for
+/// an article; a loose upload still is.
+#[test]
+fn only_loose_uploads_wait_for_an_article() {
+    let t = boot("wait963");
+    let up = |byte: u8, key: &str| -> String {
+        let r = t.ok(
+            "upload",
+            json!({"files":[{"base64":b64(&[byte; 32]),"filename":"f.bin"}],"idempotency_key":key}),
+        );
+        r["data"]["blobs"][0]["blob"].as_str().unwrap().to_owned()
+    };
+    let once = up(1, "key-up-963-001");
+    let named = up(2, "key-up-963-002");
+    up(3, "key-up-963-003");
+    t.apply(
+        json!([{"op":"create","kind":"article","as":"$a","fields":{"title":"Notes",
+            "body":format!("the manual is {named}")}},
+            {"op":"attach","id":"$a","blob":once,"filename":"f.bin"}]),
+        "key-apply-963-01",
+    );
+    let lk = get(&t, "CDX-1", "work")["attachments"][0]["lk"].clone();
+    t.apply(json!([{"op":"detach","link":lk}]), "key-apply-963-02");
+    let l = get(&t, "@codex", "full");
+    assert_eq!(l["fields"]["needs"]["waiting_count"], 1, "{l}");
+}
+
 /// FT-898: under a byte budget @codex cuts its lists (waiting files) and
 /// keeps the usage examples whole, so they can still be sent.
 #[test]
