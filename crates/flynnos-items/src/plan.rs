@@ -2619,6 +2619,30 @@ impl<'a> Parser<'a> {
 /// The names a for_each template may use in braces.
 const PLACEHOLDERS: [&str; 3] = ["i", "value", "prev"];
 
+/// Where a template uses `{prev}` (FT-903): it is the previous copy's
+/// handle, so it needs `as`.
+fn prev_uses(v: &Value, path: &str, out: &mut Vec<String>) {
+    match v {
+        Value::String(s) => {
+            if template_tokens(s).contains(&Tok::Name("prev")) {
+                out.push(path.to_owned());
+            }
+        }
+        Value::Array(a) => {
+            for (k, x) in a.iter().enumerate() {
+                prev_uses(x, &format!("{path}/{k}"), out);
+            }
+        }
+        Value::Object(m) => {
+            for (k, x) in m {
+                let k2 = k.replace('~', "~0").replace('/', "~1");
+                prev_uses(x, &format!("{path}/{k2}"), out);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Every `{name}` in the template's strings that is not a placeholder, with
 /// the pointer of the string it sits in. A name is a letter or `_` and then
 /// letters, digits or `_`, so JSON or other braces in a text stay allowed.
@@ -2922,6 +2946,23 @@ pub fn parse_ops_partial(
                 }
                 continue;
             }
+            // {prev} is the handle of the copy before: with no as it would
+            // be empty in every copy (FT-903)
+            if tmpl.get("as").is_none() {
+                let mut at = Vec::new();
+                prev_uses(tmpl, &format!("{path}/template"), &mut at);
+                if let Some(first) = at.into_iter().next() {
+                    p.problems.push(
+                        Problem::new(
+                            first,
+                            "invalid_argument",
+                            "{prev} is the handle (as) of the copy before; this template has no as, so {prev} would be empty",
+                        )
+                        .fix("give the template \"as\":\"$x{i}\" (then {prev} is $x1, $x2, ...), or write {{prev}} for the literal text"),
+                    );
+                    continue;
+                }
+            }
             let mut prev = String::new();
             for (k, val) in values.iter().enumerate() {
                 let sval = match val {
@@ -3147,6 +3188,9 @@ struct Sim<'a> {
     /// handles whose create was refused: a later op naming one adds no
     /// "not defined" problem of its own (FT-1013)
     failed_handles: BTreeSet<String>,
+    /// open_children warnings (op path, parent): judged again at the end,
+    /// so a child voided or closed later in the plan is not named (FT-903)
+    kid_warnings: Vec<(String, u64)>,
     reads: BTreeMap<u64, u32>,
     /// the version of each existing item after the earlier ops of this plan
     /// (read version plus one per write); a later op may omit its version
@@ -3390,6 +3434,58 @@ impl<'a> Sim<'a> {
                 .and_then(|i| i.parent)
                 .map(Tgt::Item),
             Tgt::New(i) => self.new[i].parent,
+        }
+    }
+
+    /// The open_children warnings again, after every op: a child voided or
+    /// closed later in the plan is left out, and a warning with none left
+    /// goes (FT-903).
+    fn recheck_kid_warnings(&mut self) {
+        for (path, parent) in std::mem::take(&mut self.kid_warnings) {
+            let open: Vec<String> = self
+                .view
+                .children
+                .get(&parent)
+                .map(|s| {
+                    s.iter()
+                        .filter(|c| {
+                            self.view.is_open(**c)
+                                && !self.closed(**c)
+                                && !self.cur.get(c).is_some_and(|x| x.voided)
+                        })
+                        .map(|c| self.id_s(*c))
+                        .collect()
+                })
+                .unwrap_or_default();
+            // the preview row says the same
+            for row in self.preview.iter_mut() {
+                if row["at"] == path.as_str() && row.get("open_children").is_some() {
+                    row["open_children"] = json!(open);
+                }
+            }
+            let Some(n) = self
+                .warnings
+                .iter()
+                .position(|w| w.code == "open_children" && w.path == path)
+            else {
+                continue;
+            };
+            if open.is_empty() {
+                self.warnings.remove(n);
+                continue;
+            }
+            let tail = if self.warnings[n].message.ends_with("hidden parent") {
+                "they stay, hidden parent"
+            } else {
+                "they stay open"
+            };
+            let shown: Vec<String> = open.iter().take(5).cloned().collect();
+            self.warnings[n].message = format!(
+                "{} has {} open children ({}); {tail}",
+                self.id_s(parent),
+                open.len(),
+                shown.join(", ")
+            );
         }
     }
 
@@ -3990,6 +4086,7 @@ impl<'a> Sim<'a> {
             }
         }
         self.finish_links();
+        self.recheck_kid_warnings();
         let last = ops.len().saturating_sub(1);
         self.effect_op.resize(self.effects.len(), last);
         self.answer_is_the_owners(ops);
@@ -5235,6 +5332,7 @@ impl<'a> Sim<'a> {
             })
             .unwrap_or_default();
         if !open_children.is_empty() {
+            self.kid_warnings.push((path.to_owned(), id));
             self.warnings.push(Warning {
                 path: path.to_owned(),
                 code: "open_children",
@@ -6142,6 +6240,7 @@ impl<'a> Sim<'a> {
             })
             .unwrap_or_default();
         if !open_children.is_empty() {
+            self.kid_warnings.push((path.to_owned(), id));
             self.warnings.push(Warning {
                 path: path.to_owned(),
                 code: "open_children",
@@ -6170,7 +6269,7 @@ impl<'a> Sim<'a> {
             .map(|x| x.links.clone())
             .unwrap_or_default()
         {
-            if l.ty == "blocks" && self.view.is_open(l.to) {
+            if l.ty == "blocks" && self.view.is_open(l.to) && !self.closed(l.to) {
                 let others = self
                     .view
                     .open_blockers(l.to)
@@ -7100,6 +7199,7 @@ fn plan_inner(
         new: overlay.new,
         handles,
         failed_handles: BTreeSet::new(),
+        kid_warnings: Vec::new(),
         reads: BTreeMap::new(),
         inplan: BTreeMap::new(),
         inplan_read: BTreeMap::new(),
