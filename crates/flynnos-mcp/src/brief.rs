@@ -1869,10 +1869,6 @@ fn cut_status_body(o: &mut Ordered, over: &dyn Fn(&Ordered) -> bool) -> bool {
     cut
 }
 
-/// Trim rows from the bottom of lists until the text fits `budget` tokens,
-/// in the order the spec fixes. The first 14 keys and the card are never cut,
-/// and the `rules` block is not counted (C-27) unless `count_rules`.
-/// Returns the names of the lists that lost rows.
 /// The call that reads a part the budget cut in full (FT-1048), for the
 /// parts that have one.
 fn cut_read(part: &str) -> Option<Value> {
@@ -1896,6 +1892,10 @@ fn cut_read(part: &str) -> Option<Value> {
     })
 }
 
+/// Trim rows from the bottom of lists until the text fits `budget` tokens,
+/// in the order the spec fixes. The first 14 keys and the card are never cut,
+/// and the `rules` block is not counted (C-27) unless `count_rules`.
+/// Returns the names of the lists that lost rows.
 fn cut_to_budget(
     o: &mut Ordered,
     budget: usize,
