@@ -104,6 +104,14 @@ fn rollback_article(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> 
             .fix("get @codex/versions/CDX-n lists them"),
         ]);
     }
+    // Flynn's own words are never rolled back (RL-18): not a words article,
+    // and never past a version he wrote himself
+    if let Some(why) = versions::rollback_refusal(ctx.view, it, to) {
+        return Err(vec![
+            Problem::new(format!("{path}/to"), "not_permitted", why)
+                .fix("get @codex/versions/CDX-n: pick a version after his last edit"),
+        ]);
+    }
     versions::rollback_update(it, to, exp).ok_or_else(|| {
         vec![Problem::new(
             format!("{path}/to"),

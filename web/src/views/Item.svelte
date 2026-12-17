@@ -21,6 +21,7 @@
   // History) and a comment box pinned to the bottom. It fills whatever box
   // holds it (the full page or the right pane of the desktop split) and
   // scrolls inside it; the width rules are container queries, not the window.
+  import { isCodexArticle, keepArticle, keptGeneration } from '../lib/offlineArticles';
   import { untrack } from 'svelte';
   import type { Attachment } from 'svelte/attachments';
   import { ApiFailure, confirmed, Unconfirmed } from '../lib/api';
@@ -103,11 +104,16 @@
     }
     const mine = ++seq;
     if (shown !== id) load = { phase: 'loading' };
+    const keptGen = keptGeneration();
     getItem(id)
       .then((item) => {
         if (mine !== seq) return;
         shown = id;
         load = { phase: 'ok', item };
+        // offline reading (C8): this device keeps the last 20 Codex articles opened
+        if (item.article && isCodexArticle(item.id, item.kind)) {
+          void keepArticle({ id: item.id, title: item.title ?? item.id, provenance: item.provenance, updated: item.updated, article: item.article }, keptGen);
+        }
       })
       .catch((e: unknown) => {
         if (mine !== seq) return;
@@ -1034,8 +1040,11 @@
         updated={item.updated}
         links={item.links}
         attachOrder={(item.attachments ?? []).map((a) => a.filename)}
-        tailSections={[...(linkCount ? [{ id: 'h-links', label: 'Connected' }] : []), { id: 'h-history', label: 'History' }]}
+        tailSections={[...(linkCount ? [{ id: 'h-links', label: 'Connected' }] : []), { id: 'h-history', label: 'Activity' }]}
+        v={item.v}
+        onchanged={() => void reload(item.id)}
         onreviewed={() => void reload(item.id)}
+        version={item.v}
         onedit={articleEditable ? () => ((articleNote = null), (editingArticle = item.id)) : undefined}
       >
         {#snippet tail()}
@@ -1048,7 +1057,7 @@
             </section>
           {/if}
           <section aria-labelledby="h-history">
-            <h2 id="h-history">History</h2>
+            <h2 id="h-history">Activity</h2>
             {@render historyList()}
           </section>
         {/snippet}

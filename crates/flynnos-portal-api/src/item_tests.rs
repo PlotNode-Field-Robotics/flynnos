@@ -94,6 +94,11 @@ async fn bad_ids_are_400_and_unknown_ids_are_404() {
         "/api/v1/items/ft-1",
         "/api/v1/items/FT-x",
         "/api/v1/items/FT-1?x=1",
+        "/api/v1/items/FT-1?at=0",
+        "/api/v1/items/FT-1?at=",
+        "/api/v1/items/FT-1?at=1&x=2",
+        "/api/v1/items/FT-1?at=-1",
+        "/api/v1/items/FT-1?at=9999999999",
     ] {
         let resp = send(&r.app, get(p, Some(&r.cookie))).await;
         assert_eq!(resp.status, StatusCode::BAD_REQUEST, "{p}");
@@ -124,4 +129,17 @@ async fn without_a_source_it_says_not_implemented_after_the_gate() {
     let cookie = rig.first_session(&app, &phone()).await;
     let resp = send(&app, get("/api/v1/items/FT-1", Some(&cookie))).await;
     assert_eq!(resp.status, StatusCode::NOT_IMPLEMENTED);
+}
+
+/// C6 (FT-1033): `?at=N` reads an old version, and nothing else is taken.
+#[tokio::test]
+async fn at_reads_an_old_version() {
+    let r = rigged().await;
+    let resp = send(&r.app, get("/api/v1/items/FT-1?at=1", Some(&r.cookie))).await;
+    assert_eq!(resp.status, StatusCode::OK, "{}", resp.body);
+    assert_eq!(resp.headers["cache-control"], "no-store");
+    assert_eq!(resp.json()["at"], 1);
+    let resp = send(&r.app, get("/api/v1/items/FT-1?at=7", Some(&r.cookie))).await;
+    assert_eq!(resp.status, StatusCode::NOT_FOUND);
+    assert_eq!(*r.items.asked.lock().unwrap(), ["FT-1@1", "FT-1@7"]);
 }

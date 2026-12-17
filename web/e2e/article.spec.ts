@@ -172,6 +172,84 @@ test('the versions list marks the current one and who wrote each', async ({ page
   await expect(rows.nth(2)).not.toContainText('current');
 });
 
+// C6 (FT-1033): history, word diff and rollback
+const articleNow = article.article;
+const v1 = {
+  id: 'CDX-1',
+  at: 1,
+  current: 3,
+  t: T0,
+  by: 'desk-a',
+  prov: 'agent',
+  title: 'Synthetic inverter notes',
+  article: {
+    ...articleNow,
+    body: '# Wiring\n\nConnect the cable first, then `test` it.',
+    tags: ['solar'],
+    claims: articleNow.claims.slice(0, 2),
+    current: 1,
+    files: [{ ...articleNow.files[0]!, blob: `blob:sha256:${HASH_A}`, size: 1_048_576, versions: 1, older: [] }],
+  },
+};
+const openHistory = (page: Parameters<typeof openShell>[0], floor: number | null = 3) =>
+  openShell(page, '/i/CDX-1', { detail: { 'CDX-1': { ...article, article: { ...article.article, rollback_floor: floor } } }, detailAt: { 'CDX-1@1': v1 } });
+
+test('compare shows a word diff field by field, and an old version reads whole with its files then', async ({ page }) => {
+  await openHistory(page);
+  const hist = page.getByTestId('article-history');
+  await expect(hist.getByRole('heading', { name: 'History' })).toBeVisible();
+  const rows = page.getByTestId('version-row');
+  await rows.nth(2).getByTestId('compare').click();
+  const diff = page.getByTestId('diff');
+  await expect(diff).toContainText('Changes from v1 to v3');
+  const body = diff.locator('[data-field="body"]');
+  await expect(body.locator('ins')).toContainText(['**synthetic**']);
+  await expect(diff.locator('[data-field="title"] ins')).toContainText('manual');
+  await expect(diff.locator('[data-field="tags"] ins')).toContainText('synthetic');
+  await expect(diff.locator('[data-field="files"]')).toContainText(HASH_A.slice(0, 8));
+  // markup in the text is shown as words, never run
+  expect(await page.evaluate(() => (window as unknown as { __pwned?: number }).__pwned)).toBeUndefined();
+  await page.getByTestId('read-old').click();
+  const old = page.getByTestId('old-version');
+  await expect(old).toContainText('Connect the cable first');
+  await expect(old.getByRole('link', { name: 'manual.pdf' })).toHaveAttribute('href', `/api/v1/blob/${HASH_A}`);
+});
+
+test('no rollback past Flynn\'s own edit: the page says why', async ({ page }) => {
+  await openHistory(page, 3);
+  await expect(page.getByTestId('rollback')).toHaveCount(0);
+  await expect(page.getByTestId('rollback-floor')).toContainText('no further than v3');
+});
+
+test('a words article offers no rollback at all', async ({ page }) => {
+  await openHistory(page, null);
+  await expect(page.getByTestId('rollback')).toHaveCount(0);
+  await expect(page.getByTestId('rollback-none')).toBeVisible();
+});
+
+test('roll back asks once, sends the server\'s op pinned to the version read, and reloads', async ({ page }) => {
+  const state = await openHistory(page, 1);
+  const rows = page.getByTestId('version-row');
+  await expect(rows.nth(0).getByTestId('rollback')).toHaveCount(0);
+  await rows.nth(1).getByTestId('rollback').click();
+  await expect(page.getByTestId('rollback-confirm')).toContainText('writes a new version, v4');
+  await page.getByTestId('rollback-yes').click();
+  await expect(page.getByTestId('rollback-done')).toContainText('version 4 reads like version 2');
+  const plan = state.commands.find((c) => c.mode === 'plan') as { ops: Record<string, unknown>[] };
+  expect(plan.ops).toEqual([{ op: 'rollback_article', id: 'CDX-1', to: 2, expected_version: 'v:3' }]);
+  await expect(rows.nth(0)).toContainText('v4');
+  await expect(rows.nth(0)).toContainText('current');
+});
+
+test('the history and its diff fit a phone', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 800 });
+  await openHistory(page, 1);
+  await page.getByTestId('version-row').nth(2).getByTestId('compare').click();
+  await expect(page.getByTestId('diff-field').first()).toBeVisible();
+  const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
+  expect(overflow).toBe(false);
+});
+
 test('an article with nothing but a title says so and invents nothing', async ({ page }) => {
   const bare = {
     ...article,
@@ -435,4 +513,57 @@ test('a version read before an agent changed it is unchecked again and names who
   await expect(page.getByTestId('review-state')).toContainText('you read version 1; desk-a changed it from version 2');
   await page.getByTestId('mark-read').click();
   await expect(page.getByTestId('review-msg')).toContainText('Not saved');
+});
+
+// Codex C8 (FT-1035): offline reading. An opened Codex article is kept on
+// the device; with the server out of reach the sign-in page lists it and opens
+// it read-only; the server saying signed out wipes the copy.
+/** The ids this device keeps for offline reading (lib/offlineArticles.ts). */
+const keptIds = (page: Parameters<typeof openShell>[0]) =>
+  page.evaluate(
+    () =>
+      new Promise<string[]>((resolve) => {
+        const open = indexedDB.open('flynn-offline-articles', 1);
+        open.onupgradeneeded = () => open.result.createObjectStore('articles', { keyPath: 'id' });
+        open.onerror = () => resolve([]);
+        open.onsuccess = () => {
+          const req = open.result.transaction('articles', 'readonly').objectStore('articles').getAllKeys();
+          req.onsuccess = () => {
+            open.result.close();
+            resolve((req.result as string[]).sort());
+          };
+          req.onerror = () => resolve([]);
+        };
+      }),
+  );
+
+test('a kept article reads offline, read-only, and sign-out forgets it', async ({ page }) => {
+  const state = await open(page);
+  await expect(page.getByRole('heading', { name: 'Synthetic inverter manual notes' }).first()).toBeVisible();
+  await expect.poll(() => keptIds(page)).toEqual(['CDX-1']);
+  // the server goes away (registered last, so it wins over the mock)
+  const away = (route: import('@playwright/test').Route) => route.abort('failed');
+  await page.route('**/api/v1/**', away);
+  await page.reload();
+  await expect(page.getByRole('status')).toContainText('Cannot reach the server');
+  const shelf = page.getByTestId('offline-shelf');
+  await expect(shelf).toBeVisible();
+  await shelf.getByTestId('offline-article').filter({ hasText: 'CDX-1' }).click();
+  const reader = page.getByTestId('offline-reader');
+  await expect(reader).toContainText('Offline copy, read-only');
+  await expect(reader.getByRole('heading', { name: 'Synthetic inverter manual notes' }).first()).toBeVisible();
+  // nothing that writes is offered
+  await expect(reader.getByRole('button', { name: /read it|^Edit$|Photo|Roll back/ })).toHaveCount(0);
+  await reader.getByRole('button', { name: 'Back' }).click();
+
+  // back online, the session has ended: the copy is wiped
+  await page.unroute('**/api/v1/**', away);
+  state.signedIn = false;
+  await page.reload();
+  await expect(page.getByRole('status')).toContainText('Signed out');
+  await expect.poll(() => keptIds(page)).toEqual([]);
+  await page.route('**/api/v1/**', away);
+  await page.reload();
+  await expect(page.getByRole('status')).toContainText('Cannot reach the server');
+  await expect(page.getByTestId('offline-shelf')).toHaveCount(0);
 });

@@ -32,26 +32,53 @@ fn strs(v: Option<&Value>) -> Option<Vec<String>> {
 /// FT-803: a `touched` filter names "me": the calling actor. Rewritten to
 /// the caller's agent name before the query runs; with no known caller it
 /// stays "me" and the query says so.
-pub(crate) fn resolve_me(args: &Value, who: &Ident) -> Value {
-    let Some(agent) = who.actor.as_ref().map(|a| a.agent.clone()) else {
-        return args.clone();
-    };
+/// FT-1053: `"session"` is this call's own session, rewritten to its handle.
+pub(crate) fn resolve_me(args: &Value, who: &Ident, session: Option<&str>) -> Value {
+    let agent = who.actor.as_ref().map(|a| a.agent.clone());
     let mut out = args.clone();
+    let swap = |s: &str| -> Option<String> {
+        match s {
+            "me" => agent.clone(),
+            "session" => session.map(str::to_owned),
+            _ => None,
+        }
+    };
     if let Some(qs) = out.get_mut("queries").and_then(Value::as_array_mut) {
         for q in qs {
             let Some(t) = q.pointer_mut("/filter/touched") else {
                 continue;
             };
             match t {
-                Value::String(s) if s == "me" => *t = json!(agent),
-                Value::Object(o) if o.get("by").is_none_or(|b| b == "me") => {
-                    o.insert("by".into(), json!(agent));
+                Value::String(s) => {
+                    if let Some(n) = swap(s) {
+                        *t = json!(n);
+                    }
+                }
+                Value::Object(o) => {
+                    // only an absent or text `by`: anything else is refused later
+                    let by = match o.get("by") {
+                        None => Some("me".to_owned()),
+                        Some(Value::String(s)) => Some(s.clone()),
+                        Some(_) => None,
+                    };
+                    if let Some(n) = by.as_deref().and_then(swap) {
+                        o.insert("by".into(), json!(n));
+                    }
                 }
                 _ => {}
             }
         }
     }
     out
+}
+
+/// Is this shaped like a session handle, `s-<n>-<word>`?
+fn is_session_handle(s: &str) -> bool {
+    let mut p = s.splitn(3, '-');
+    p.next() == Some("s")
+        && p.next()
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        && p.next().is_some_and(|w| !w.is_empty())
 }
 
 impl<S: disc::Store> Core<S>
@@ -144,6 +171,9 @@ impl Touched {
         if by == "me" {
             return Err("touched by me needs a known caller; name the agent in by".into());
         }
+        if by == "session" {
+            return Err("touched by session needs a session: send the one brief gave you".into());
+        }
         let day = |v: &Value| match v.as_str() {
             Some("today") => json!(zone.date(now)),
             Some("yesterday") => json!(zone.date(now - 86_400_000)),
@@ -167,14 +197,31 @@ impl Touched {
         })
     }
 
+    /// Does this history entry belong to `by`? A session handle matches the
+    /// session that wrote it, anything else the agent (FT-1053).
+    fn is_by(&self, agent: &str, session: &str) -> bool {
+        if is_session_handle(&self.by) {
+            session == self.by
+        } else {
+            agent == self.by
+        }
+    }
+
     /// What `by` did to each item in the window: created, updated, moved,
     /// closed, reopened, voided, commented, linked, unlinked, attached,
     /// detached.
     fn acts(&self, v: &View) -> BTreeMap<u64, std::collections::BTreeSet<&'static str>> {
         let mut out: BTreeMap<u64, std::collections::BTreeSet<&'static str>> = BTreeMap::new();
-        let inw = |agent: &str, t: i64| agent == self.by && t >= self.from && t <= self.to;
+        // a link record names no session: a session handle never matches it
+        let inw = |agent: &str, session: &str, t: i64| {
+            self.is_by(agent, session) && t >= self.from && t <= self.to
+        };
         for it in v.items.values() {
-            for h in it.history.iter().filter(|h| inw(&h.meta.agent, h.meta.t)) {
+            for h in it
+                .history
+                .iter()
+                .filter(|h| inw(&h.meta.agent, &h.meta.session, h.meta.t))
+            {
                 let a = match h.ev.name() {
                     "create" => "created",
                     "update" | "tag" | "untag" => "updated",
@@ -191,7 +238,10 @@ impl Touched {
             }
         }
         for (item, list) in &v.comments {
-            if list.iter().any(|c| inw(&c.meta.agent, c.meta.t)) {
+            if list
+                .iter()
+                .any(|c| inw(&c.meta.agent, &c.meta.session, c.meta.t))
+            {
                 out.entry(*item).or_default().insert("commented");
             }
         }
@@ -206,11 +256,11 @@ impl Touched {
                     }
                 }
             };
-            if inw(&r.by, r.at) {
+            if inw(&r.by, "", r.at) {
                 mark(if attach { "attached" } else { "linked" });
             }
             if let Some(rm) = &r.removed
-                && inw(&rm.by, rm.at)
+                && inw(&rm.by, "", rm.at)
             {
                 mark(if attach { "detached" } else { "unlinked" });
             }
@@ -1297,6 +1347,11 @@ where
             let mut matched_in: BTreeMap<u64, Vec<&'static str>> = BTreeMap::new();
             // FT-944: text matches in kinds a query without kinds leaves out
             let mut others: BTreeMap<String, usize> = BTreeMap::new();
+            let id_only = text.is_empty()
+                && filter.len() == 1
+                && filter.contains_key("id")
+                && links.is_empty()
+                && touched.is_none();
             for it in v.items.values().filter(|i| !i.voided) {
                 // registry kinds (categories) are read through get @categories
                 if kinds.is_none() && !schema.listed(&it.kind) {
@@ -1318,6 +1373,18 @@ where
                         && self.text_match(v, it, &text).is_some()
                     {
                         *others.entry(it.kind.clone()).or_default() += 1;
+                    }
+                    // FT-1053: an id filter alone that names ids of these
+                    // kinds (DV-, SU-, RL-) says so too
+                    if id_only && state_ok {
+                        let have = Some(self.pseudo(v, it, "id", now));
+                        let rank = flynnos_items::query::rank_of(&*schema, &it.kind, "id");
+                        let mut sink = Vec::new();
+                        if Self::cond(have.as_ref(), &filter["id"], rank, "/filter/id", &mut sink)
+                            && sink.is_empty()
+                        {
+                            *others.entry(it.kind.clone()).or_default() += 1;
+                        }
                     }
                     continue;
                 }
@@ -1457,7 +1524,7 @@ where
                 o["hidden"] = json!({"count": n, "why": "unconfirmed imports, hidden until the filter names the field",
                     "show": {"filter": show}});
             }
-            if !text.is_empty() && kinds.is_none() {
+            if (!text.is_empty() || id_only) && kinds.is_none() {
                 // what a text search looked in, and what it left out (FT-944)
                 let searched: Vec<&str> = schema
                     .kinds()
@@ -1488,7 +1555,7 @@ where
                 };
                 let known = !ever.acts(v).is_empty();
                 o["touched_note"] = json!(if !known {
-                    format!("no change by {} is recorded; check the name (created_by and prov list writers)", t.by)
+                    format!("no change by {} is recorded; check the name (created_by and prov list writers); by also takes \"me\", \"session\" (this chat) or a session id such as \"s-12-ab3d\"", t.by)
                 } else if !t.since_given {
                     format!("touched looks from today unless since is given; {{\"created_by\":\"{}\"}} finds what they made", t.by)
                 } else {
@@ -1683,6 +1750,14 @@ where
                 },
             }
         }
+        // the same item or registry asked twice (`FT-1`, `ft-1`, ` FT-1 `,
+        // `F-58` and `F-058`) is answered once, where it was first asked (FT-1080)
+        let mut seen_items = std::collections::BTreeSet::new();
+        let mut seen_regs = std::collections::BTreeSet::new();
+        targets.retain(|t| match t {
+            Target::Item(n) => seen_items.insert(*n),
+            Target::Registry(r) => seen_regs.insert(r.clone()),
+        });
         // one id that is not understood no longer refuses the whole batch
         // (FT-579): the others are answered and it is listed under
         // invalid_ids; only a call with nothing understood is refused
@@ -1773,6 +1848,19 @@ where
                             {
                                 let all = scan.get_or_insert_with(|| crate::gem_marks::scan(self, v));
                                 j["fields"]["favourites"] = json!(crate::gem_marks::favourites(all));
+                            }
+                            // FT-942: version rows say when in the home zone too
+                            if r.starts_with("@codex/versions/")
+                                && let Some(rows) = j
+                                    .get_mut("fields")
+                                    .and_then(|f| f.get_mut("versions"))
+                                    .and_then(Value::as_array_mut)
+                            {
+                                for row in rows {
+                                    if let Some(t) = row["at"].as_i64() {
+                                        row["t_local"] = json!(self.local(t));
+                                    }
+                                }
                             }
                             // Flynn's marks on a manual page come after it, in their
                             // own part, within what is left of the budget (FT-717)
