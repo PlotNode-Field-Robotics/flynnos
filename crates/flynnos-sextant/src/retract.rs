@@ -380,6 +380,11 @@ pub enum CheckState {
     Unknown,
     /// The reference does not have the `FT-12@v:3` shape (FT-643).
     Invalid,
+    /// The item has not reached the version named; it is at `now_v`
+    /// (FT-1079). Not current: the belief is about a version that never was.
+    Ahead {
+        now_v: u32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -396,6 +401,7 @@ impl CheckRow {
             CheckState::Stale { .. } => "stale",
             CheckState::Unknown => "unknown",
             CheckState::Invalid => "invalid",
+            CheckState::Ahead { .. } => "ahead",
         }
     }
 
@@ -428,6 +434,7 @@ pub fn check(view: &View, refs: &[String]) -> Vec<CheckRow> {
                 Some((id, v)) => match view.items.get(&id) {
                     None => CheckState::Unknown,
                     Some(i) if i.version > v => CheckState::Stale { now_v: i.version },
+                    Some(i) if i.version < v => CheckState::Ahead { now_v: i.version },
                     Some(_) => CheckState::Current,
                 },
             };
@@ -1046,9 +1053,7 @@ mod tests {
         let names: Vec<&str> = rows.iter().map(CheckRow::as_str).collect();
         assert_eq!(
             names,
-            vec![
-                "stale", "current", "current", "unknown", "invalid", "invalid"
-            ]
+            vec!["stale", "current", "ahead", "unknown", "invalid", "invalid"]
         );
         assert_eq!(rows[0].newer_than().as_deref(), Some(">v:2"));
         assert_eq!(rows[1].newer_than(), None);

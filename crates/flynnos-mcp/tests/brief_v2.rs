@@ -300,6 +300,39 @@ fn a_change_by_someone_else_is_told_once_and_reconcile_works() {
     assert!(third.get("reconcile").is_none());
 }
 
+/// FT-1079: a version the item never reached is `ahead`, not current; a
+/// wake number this server never gave is `unknown` and leaves health alone;
+/// ack ids of the wrong shape get the shape; a focus id is trimmed.
+#[test]
+fn reconcile_says_ahead_unknown_wake_and_ack_shape() {
+    let t = t(true, false);
+    let a = who("desk-a");
+    t.create("one", "key-brief-1079", &a);
+    let first = t.ok("brief", json!({}), &a);
+    let s = first["session"].clone();
+    let b = t.ok(
+        "brief",
+        json!({"session": s, "focus": " ft-1 ", "reconcile": {
+            "check": ["FT-1@v:99", "FT-1@v:1"],
+            "ack": ["garbage", "r:1:FT-1"],
+            "wake": "wake-99"}}),
+        &a,
+    );
+    let rec = &b["reconcile"];
+    assert_eq!(rec["current"], json!(["FT-1@v:1"]), "{rec}");
+    assert_eq!(rec["ahead"], json!(["FT-1@v:99 (now v:1)"]), "{rec}");
+    assert_eq!(rec["wake"], "unknown", "{rec}");
+    assert!(
+        rec["wake_expected"].as_str().unwrap().contains("wake-1"),
+        "{rec}"
+    );
+    assert_eq!(rec["ack_invalid"], json!(["garbage"]), "{rec}");
+    assert!(rec["ack_expected"].is_string(), "{rec}");
+    let why = b["health"]["why"].as_array().unwrap();
+    assert!(!why.contains(&json!("wake_outdated")), "{b}");
+    assert_eq!(b["focus"]["id"], json!("FT-1"), "{b}");
+}
+
 #[test]
 fn the_budget_trims_lists_and_names_them() {
     let t = t(true, false);
