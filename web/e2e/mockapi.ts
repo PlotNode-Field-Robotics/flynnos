@@ -92,7 +92,7 @@ export interface MockState {
   /** How POST /handoff answers: normally, a 422 refusal, or no answer at all (a dropped connection). */
   handoffMode: 'ok' | 'refused' | 'drop';
   /** Every capture request that reached the mock, in order (even replays and refusals). */
-  captureLog: { subject: string; key: string }[];
+  captureLog: { subject: string; key: string; as?: string }[];
   /** Subjects the mock refuses with a 422 (nothing is filed). */
   captureRefuse: string[];
   /** Subjects the mock answers 409 idempotency_key_reused (nothing was written). */
@@ -2059,12 +2059,14 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         if (await deny()) return;
         const key = body.idempotency_key ?? '';
         const subject = body.subject ?? '';
-        state.captureLog.push({ subject, key });
+        const as = typeof body.as === 'string' ? body.as : undefined;
+        state.captureLog.push({ subject, key, ...(as ? { as } : {}) });
         if (state.captureRefuse.includes(subject)) return json(route, 422, { error: 'bad_subject' });
         if (state.captureConflict.includes(subject)) return json(route, 409, { error: 'idempotency_key_reused' });
         const had = state.captured.get(key);
         if (had) return json(route, 200, { ok: true, replayed: true, created: [] });
-        const id = `FT-${900 + state.captured.size}`;
+        // a quick note (FT-864) gets a note's id
+        const id = as === 'note' ? `NT-${70 + state.captured.size}` : `FT-${900 + state.captured.size}`;
         state.captured.set(key, id);
         return json(route, 200, { ok: true, applied: 1, created: [id] });
       }
