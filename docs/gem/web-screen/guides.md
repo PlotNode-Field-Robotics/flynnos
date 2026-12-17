@@ -38,6 +38,7 @@ You open Guides, pick the OWON meter and Resistance. Step 1 lights the two power
 
 ## When something goes wrong
 
+- **Offline or the server is down:** the guide still works once this device has opened the Portal before, because the steps and pictures come with the app, not from the server.
 - **A guide name that does not exist:** the page says so and lists the guides.
 - **Storage is off:** the page works, but forgets your place when you leave.
 
