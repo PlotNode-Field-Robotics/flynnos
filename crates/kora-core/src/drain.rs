@@ -140,14 +140,32 @@ fn masks() -> &'static Masks {
         let r = |s: &str| Regex::new(s).expect("drain mask compiles");
         Masks {
             list: vec![
+                // Quoted strings (file names and arguments in quotes). A
+                // single quote only opens one after a non-word character, so
+                // "don't" is left alone.
+                r(r#""[^"\n]*""#),
+                r(r"\B'[^'\n]{0,200}'\B"),
+                // Paths that end in a file name with an extension, spaces
+                // allowed (Jellyfin and ffmpeg lines).
+                r(r#"(?:/[^/\n"'<>|]+)*/[^/\n"'<>|]+?\.[A-Za-z0-9]{2,5}\b"#),
                 // The scrubber's numbered address placeholders.
                 r(r"<ip[46]:(?:\d+|many)>"),
                 // UUIDs.
                 r(r"\b[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\b"),
                 // 0x hex.
                 r(r"\b0x[0-9A-Fa-f]+\b"),
-                // Long lower-case hex (hashes, container ids).
-                r(r"\b[0-9a-f]{12,}\b"),
+                // Hex ids (hashes, container ids, short ids), 8 or more.
+                r(r"\b[0-9a-f]{8,}\b"),
+                r(r"\b[0-9A-F]{8,}\b"),
+                // IPv4 with an optional port, and plain IPv6.
+                r(r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d{1,5})?\b"),
+                r(r"\b(?:[0-9A-Fa-f]{1,4}:){3,7}[0-9A-Fa-f]{1,4}\b"),
+                // Clock durations such as 00:01:23.45.
+                r(r"\b\d{1,3}:\d{2}:\d{2}(?:[.,]\d+)?\b"),
+                // Durations and sizes with a unit: 250ms, 3s, 12min, 5MB.
+                r(r"\b\d+(?:\.\d+)?(?:ns|us|ms|sec|secs|min|mins|s|h|hr|d|[KkMmGgTt]i?[Bb]|[Bb])\b"),
+                // File names with a media, document or archive extension.
+                r(r"(?i)\b[\w@+\-.]*\w\.(?:mkv|mp4|m4v|avi|mov|webm|srt|ass|nfo|mp3|flac|m4a|aac|ogg|opus|jpe?g|png|gif|webp|iso|zip|tar|gz|xz|zst|7z|rar|pdf|txt|log|json|toml|ya?ml|csv|db|sqlite)\b"),
                 // Paths with two or more parts.
                 r(r"(?:/[A-Za-z0-9._@+\-]+){2,}/?"),
                 // Numbers, with decimals or dotted versions.
@@ -157,9 +175,18 @@ fn masks() -> &'static Masks {
     })
 }
 
+/// The sudo log's command text: everything after `COMMAND=` is the
+/// administrator's own arguments, so it is dropped.
+fn mask_sudo(line: &str) -> String {
+    match line.find("COMMAND=") {
+        Some(i) => format!("{}COMMAND={WILDCARD}", &line[..i]),
+        None => line.to_string(),
+    }
+}
+
 /// Mask the variable parts of a line.
 pub fn mask(line: &str) -> String {
-    let mut s = line.to_string();
+    let mut s = mask_sudo(line);
     for re in &masks().list {
         if re.is_match(&s) {
             s = re.replace_all(&s, WILDCARD).into_owned();

@@ -99,6 +99,20 @@ fn clean(s: &str, max: usize) -> String {
         .collect()
 }
 
+/// Playbook classes that only record (observe mode). The same one showing
+/// on several devices at once is not an outage, so it is low urgency: no
+/// phone alert and no ticket of its own (FT-1083).
+pub const OBSERVE_ONLY_CLASSES: &[&str] = &["new_template"];
+
+/// How urgent the same class on several devices at once is.
+pub fn cross_urgency(class: &str) -> Urgency {
+    if OBSERVE_ONLY_CLASSES.contains(&class) {
+        Urgency::Low
+    } else {
+        Urgency::Urgent
+    }
+}
+
 /// The title of a cross-device incident for a playbook class.
 pub fn cross_title(class: &str, n: usize) -> (String, Option<String>) {
     match class {
@@ -397,7 +411,7 @@ impl Engine {
             kind: IncidentKind::Cross,
             devices: devices.clone(),
             title: title.clone(),
-            urgency: Urgency::Urgent,
+            urgency: cross_urgency(class),
             severity: sev,
             opened_ms: first,
             last_ms: t,

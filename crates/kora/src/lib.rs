@@ -825,7 +825,9 @@ impl Kora {
             return;
         }
         let notable = match rec.kind {
-            IncidentKind::Silence | IncidentKind::Cross => true,
+            IncidentKind::Silence => true,
+            // the same observe-only finding on several devices is not news
+            IncidentKind::Cross => rec.urgency >= Urgency::Normal,
             IncidentKind::Events => {
                 (!rec.would_haves.is_empty() && rec.urgency >= Urgency::Normal)
                     || rec.severity == kora_core::Severity::Critical
@@ -864,7 +866,7 @@ impl Kora {
         // a sleepy device's silence never reaches the phone (its incident
         // is high, not urgent)
         let urgent = rec.urgency == Urgency::Urgent
-            || rec.kind == IncidentKind::Cross
+            || (rec.kind == IncidentKind::Cross && rec.urgency >= Urgency::High)
             || (rec.kind == IncidentKind::Silence
                 && !rec
                     .devices
