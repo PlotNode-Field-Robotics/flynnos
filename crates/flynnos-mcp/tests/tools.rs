@@ -437,9 +437,18 @@ fn concurrent_agents_on_other_fields_both_apply_and_on_the_same_field_conflict()
     // the version the other agent's apply made, read back after it
     let now_v = t.ok("get", json!({"ids": ["FT-1"]}), &a)["items"][0]["v"].clone();
     assert_eq!(c["changed_by"]["versions"], now_v, "{c}");
-    // legal_next names the conflicting item although the call had no ids (FT-407)
+    // legal_next names the conflicting item although the call had no ids
+    // (FT-407); the retry with its current v comes first (FT-901)
+    assert_eq!(sc["error"]["legal_next"][0]["tool"], "plan", "{sc}");
+    assert!(
+        sc["error"]["legal_next"][0]["args"]["ops"]
+            .as_str()
+            .unwrap()
+            .contains("for FT-1"),
+        "{sc}"
+    );
     assert_eq!(
-        sc["error"]["legal_next"][0]["args"]["ids"],
+        sc["error"]["legal_next"][1]["args"]["ids"],
         json!(["FT-1"]),
         "{sc}"
     );

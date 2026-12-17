@@ -2,7 +2,7 @@
 id: plan
 kind: mcp-tool
 summary: Plan a batch of changes (preview, nothing is written)
-spec_hash: c267dd29d105e1fd
+spec_hash: d2600a723b00c159
 ---
 
 # plan
@@ -18,7 +18,7 @@ Checks a batch of changes without making any and shows what they would do. If th
 - `preview`: `"full"` shows every `from` and `to` in full. Without it, a changed text longer than 120 characters is shown as lengths and the changed span.
 - `session`: your session handle, see [brief](../mcp-tool/brief.md). `plan` is gated by the freshness gate once its planner has run.
 
-Versions: `update`, `move`, `close`, `reopen`, `void` and `unlink` need `expected_version`, the `v` from a read. `tag`, `untag` and `link` do not. A later op on an item an earlier op of the same plan wrote may leave it out. A plan holds at most 50 creates and 100 links; `capture` ops count only against the 200.
+Versions: `update`, `move`, `close`, `reopen`, `void` and `unlink` need `expected_version`, the `v` from a read. `tag`, `untag` and `link` do not. A later op on an item an earlier op of the same plan wrote may leave it out. A plan holds at most 200 ops, of which at most 50 creates and 100 links (the description says so too); `capture` ops count only against the 200. Every size refusal names all three limits, so a big import learns its batch size from the first one.
 
 `create` and `capture` take an item's fields at the top level or in a `fields` object; a common status word (`doing`, `done`, `blocked`) maps to the kind's own, and the preview row shows it under `mapped`.
 
