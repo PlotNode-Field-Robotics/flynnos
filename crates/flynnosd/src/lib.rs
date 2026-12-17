@@ -36,6 +36,7 @@ pub mod portal;
 pub mod portal_blob;
 pub mod portal_categories;
 pub mod portal_changes;
+pub mod portal_codex;
 pub mod portal_decisions;
 pub mod portal_devices;
 pub mod portal_find;

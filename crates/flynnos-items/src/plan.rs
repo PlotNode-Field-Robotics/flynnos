@@ -31,6 +31,9 @@ pub const MAX_LINKS: usize = 100;
 const NEW_BASE: u64 = 1_000_000_000_000;
 /// The most items one `targets` or `where` may name.
 pub const MAX_TARGETS: usize = 200;
+/// The most ready where clauses a too_many answer splits a where into
+/// (FT-972); past that the where must be narrowed.
+const MAX_SPLIT: usize = 10;
 /// Largest for_each template (serialized bytes) and longest substituted value.
 pub const MAX_TEMPLATE_BYTES: usize = 8 * 1024;
 pub const MAX_VALUE_CHARS: usize = 200;
@@ -756,6 +759,17 @@ impl<'a> Parser<'a> {
                         "on update use set (fields is for create); allowed here: {}",
                         allowed.join(", ")
                     )
+                } else if allowed.contains(&"set")
+                    && !allowed.contains(&"fields")
+                    && !k.contains("version")
+                {
+                    // FT-1064: capture and create take flat fields, so a
+                    // flat field on update is the natural first guess
+                    // (reason and note are taken too, FT-995)
+                    format!(
+                        "if {k} is a field, put it inside set: \"set\": {{\"{k}\": ...}}; allowed here: {}, reason, note",
+                        allowed.join(", ")
+                    )
                 } else if k == "set" && allowed.contains(&"fields") {
                     format!(
                         "on create use fields (set is for update); allowed here: {}",
@@ -1399,6 +1413,40 @@ impl<'a> Parser<'a> {
             bound_w = Some((w, hits));
         }
         if picked.len() > MAX_TARGETS {
+            // FT-972: a where has no limit or cursor, so hand back the split
+            // itself: the same where with ids, one per op of at most 200
+            let split: Vec<Value> = if has_w && picked.len() <= MAX_TARGETS * MAX_SPLIT {
+                picked
+                    .chunks(MAX_TARGETS)
+                    .map(|c| {
+                        let mut w = o["where"].as_object().cloned().unwrap_or_default();
+                        // the ids are the exact selection: a filter on id
+                        // beside them is refused, so it goes
+                        if let Some(Value::Object(f)) = w.get_mut("filter") {
+                            f.remove("id");
+                        }
+                        w.insert(
+                            "ids".into(),
+                            json!(c.iter().map(|p| p.1.clone()).collect::<Vec<_>>()),
+                        );
+                        Value::Object(w)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let fix = if split.is_empty() {
+                "narrow the where, or split the work into several plans".to_owned()
+            } else {
+                format!(
+                    "send the same {name} once per where in split, one plan each ({} plans): each where names its ids, at most {MAX_TARGETS}",
+                    split.len()
+                )
+            };
+            let mut extra = json!({"limit": MAX_TARGETS, "got": picked.len()});
+            if !split.is_empty() {
+                extra["split"] = Value::Array(split);
+            }
             self.problems.push(
                 Problem::new(
                     format!("{path}/{}", if has_t { "targets" } else { "where" }),
@@ -1408,8 +1456,8 @@ impl<'a> Parser<'a> {
                         picked.len()
                     ),
                 )
-                .fix("narrow the where, or split the work into several plans")
-                .extra(json!({"limit": MAX_TARGETS, "got": picked.len()})),
+                .fix(fix)
+                .extra(extra),
             );
             return None;
         }
@@ -3377,7 +3425,7 @@ impl<'a> Sim<'a> {
                                 "not_permitted",
                                 "the claim token does not match",
                             )
-                            .fix("pass the token exactly as claim returned it (shown once)"),
+                            .fix("pass the token exactly as claim returned it; lost it? the same claim call (same ids, ttl_s and idempotency_key) returns it again while the lease is live"),
                         );
                         false
                     }
@@ -3409,12 +3457,25 @@ impl<'a> Sim<'a> {
                 && let Some(g) = oc.items.get(&id)
                 && v.item_gen.get(&id) != Some(g)
             {
+                // the caller took it again itself: present the new claim
+                if c.holder.agent == oc.holder.agent && c.holder.session == oc.holder.session {
+                    self.errp(Problem::new(
+                        path,
+                        "stale_generation",
+                        format!("claim cl-{} no longer holds {}: your newer claim cl-{} does; present that one", oc.no, self.id_s(id), c.no),
+                    )
+                    .fix(format!("plan again with claim cl-{} and its token", c.no)));
+                    return false;
+                }
+                // FT-1074: the same holder block as locked, so the caller
+                // can tell another chat from its own retry
                 self.errp(Problem::new(
                     path,
                     "stale_generation",
-                    format!("claim cl-{} no longer holds {}: it was claimed again since (generation {} now, yours {}), now held by {}", oc.no, self.id_s(id), v.item_gen.get(&id).copied().unwrap_or(0), g, c.holder.agent),
+                    format!("claim cl-{} no longer holds {}: your lease lapsed and it was claimed again since (generation {} now, yours {}), now held by {} (session {}, cl-{}) until t={} ms", oc.no, self.id_s(id), v.item_gen.get(&id).copied().unwrap_or(0), g, c.holder.agent, c.holder.session, c.no, c.expires_ms),
                 )
-                .fix("read the item again and claim it anew before writing"));
+                .fix("do not write over it: read the item (view work) for what the holder changed, comment to the holder, or wait for that lease to end and claim it again")
+                .extra(serde_json::json!({"holder": c.holder.agent, "session": c.holder.session, "claim": format!("cl-{}", c.no), "expires_ms": c.expires_ms})));
                 return false;
             }
             let mut p = Problem::new(
@@ -4209,9 +4270,9 @@ impl<'a> Sim<'a> {
         ));
         let new_tags = tag_list(fields.get("tags"));
         if !new_tags.is_empty() {
-            let tw = self
-                .schema
-                .tag_warnings(self.view, &new_tags, &format!("{path}/fields/tags"));
+            let tw =
+                self.schema
+                    .tag_warnings(self.view, &ks, &new_tags, &format!("{path}/fields/tags"));
             self.warnings.extend(tw);
         }
         let idx = self.new.len();
@@ -4560,7 +4621,7 @@ impl<'a> Sim<'a> {
                     after.insert("tags".into(), Value::Array(merged));
                 }
                 if self.store_new_fields(path, idx, after).is_some() {
-                    let tw = self.schema.tag_warnings(self.view, &add, path);
+                    let tw = self.schema.tag_warnings(self.view, &ks, &add, path);
                     self.warnings.extend(tw);
                     let nw = self.schema.new_tag_warnings(self.view, &ks, &add, path);
                     self.warnings.extend(nw);
@@ -4889,9 +4950,9 @@ impl<'a> Sim<'a> {
                 .filter(|x| !had.contains(x))
                 .collect();
             if !added.is_empty() {
-                let tw = self
-                    .schema
-                    .tag_warnings(self.view, &added, &format!("{path}/set/tags"));
+                let tw =
+                    self.schema
+                        .tag_warnings(self.view, &ks, &added, &format!("{path}/set/tags"));
                 self.warnings.extend(tw);
             }
         }
@@ -5322,7 +5383,7 @@ impl<'a> Sim<'a> {
         } else {
             c.fields.insert("tags".into(), Value::Array(merged));
         }
-        let tw = self.schema.tag_warnings(self.view, &add, path);
+        let tw = self.schema.tag_warnings(self.view, &ks, &add, path);
         self.warnings.extend(tw);
         let nw = self.schema.new_tag_warnings(self.view, &ks, &add, path);
         self.warnings.extend(nw);

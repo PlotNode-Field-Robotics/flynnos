@@ -1620,6 +1620,21 @@ where
             .map_err(|m| Problem::new(format!("{path}/id"), "invalid_argument", m))?;
         // comments go on listed items (tickets), not on registry records
         // such as categories
+        // a voided item says so, as get does, never "does not exist" (FT-1061)
+        let voided = self.reader.read(|v, _| {
+            v.items
+                .get(&id)
+                .filter(|i| i.voided)
+                .map(|i| i.voided_text())
+        });
+        if let Some(text) = voided {
+            return Err(Problem::new(
+                format!("{path}/id"),
+                "not_found",
+                format!("{text}; it takes no comments"),
+            )
+            .fix("get it to see why it was voided; comment on a live item instead"));
+        }
         let kind = self.reader.read(|v, _| {
             v.items
                 .get(&id)

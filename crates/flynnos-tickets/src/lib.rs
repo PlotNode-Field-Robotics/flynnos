@@ -516,7 +516,13 @@ impl Schema for TicketSchema {
             })
             .unwrap_or_default()
     }
-    fn tag_warnings(&self, view: &View, added: &[String], path: &str) -> Vec<Warning> {
+    fn tag_warnings(
+        &self,
+        view: &View,
+        _kind: &KindSpec,
+        added: &[String],
+        path: &str,
+    ) -> Vec<Warning> {
         let mut have: BTreeMap<String, usize> = BTreeMap::new();
         for it in Self::tickets(view) {
             for t in it

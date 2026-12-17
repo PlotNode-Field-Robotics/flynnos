@@ -469,6 +469,15 @@ fn as_agent(t: &Rig, ops: Value, key: &str) {
     tron.apply(&agent, p.n, key).unwrap();
 }
 
+/// Run `ops` as the device tool's accept writes them, after Flynn's yes in a
+/// chat (RC-042: no agent plan makes a device ready).
+fn as_accept(t: &Rig, ops: Value, key: &str) {
+    let tron = &t.cmds.core.tron;
+    let who = Principal::mcp_accept("desk-a", "desk-a-s1");
+    let p = tron.plan(&who, &ops, None).unwrap();
+    tron.apply(&who, p.n, key).unwrap();
+}
+
 fn new_device(t: &Rig, name: &str, addr: &str, key: &str) {
     as_agent(
         t,
@@ -543,7 +552,7 @@ fn only_a_waiting_device_is_accepted_and_nothing_else_about_a_device_changes() {
     let t = rig();
     new_device(&t, "bench", "192.0.2.10", "k-dev-new-1");
     new_device(&t, "tablet", "192.0.2.20", "k-dev-new-2");
-    as_agent(
+    as_accept(
         &t,
         json!([{"op":"update","id":"DV-2","expected_version":"v:1","set":{"state":"ready"}}]),
         "k-dev-ready-2",
@@ -614,7 +623,7 @@ fn a_device_changed_after_the_plan_is_a_conflict_and_nothing_is_written() {
 fn the_same_device_set_up_again_is_one_approved_action_over_both_records() {
     let mut t = rig();
     new_device(&t, "bench", "192.0.2.10", "k-dev-new-1");
-    as_agent(
+    as_accept(
         &t,
         json!([{"op":"update","id":"DV-1","expected_version":"v:1","set":{"state":"ready"}}]),
         "k-dev-ready-1",
@@ -669,7 +678,7 @@ fn the_same_device_set_up_again_is_one_approved_action_over_both_records() {
 fn a_device_that_changed_since_it_was_shown_is_refused_before_any_plan() {
     let t = rig();
     new_device(&t, "bench", "192.0.2.10", "k-dev-new-1");
-    as_agent(
+    as_accept(
         &t,
         json!([{"op":"update","id":"DV-1","expected_version":"v:1","set":{"state":"ready"}}]),
         "k-dev-ready-1",
@@ -711,7 +720,7 @@ fn a_device_that_changed_since_it_was_shown_is_refused_before_any_plan() {
 fn an_id_is_matched_as_an_id_never_as_a_name_and_the_names_must_agree() {
     let t = rig();
     new_device(&t, "bench", "192.0.2.10", "k-dev-new-1");
-    as_agent(
+    as_accept(
         &t,
         json!([{"op":"update","id":"DV-1","expected_version":"v:1","set":{"state":"ready"}}]),
         "k-dev-ready-1",
@@ -792,7 +801,7 @@ fn a_device_that_is_more_than_the_page_shows_cannot_be_approved() {
 fn a_change_to_a_field_the_plan_does_not_write_is_still_refused_at_apply() {
     let mut t = rig();
     new_device(&t, "bench", "192.0.2.10", "k-dev-new-1");
-    as_agent(
+    as_accept(
         &t,
         json!([{"op":"update","id":"DV-1","expected_version":"v:1","set":{"state":"ready"}}]),
         "k-dev-ready-1",

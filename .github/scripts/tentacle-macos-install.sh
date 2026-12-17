@@ -63,13 +63,14 @@ fail() {
 # probe_until SECONDS TAG: log "TAG <n>" lines (matching the fixed
 # predicate) once a second until one shows up in the file, so a `log` that
 # is still starting (it streams from "now") cannot miss the only probe.
-# On a fresh runner `log stream` can deliver its first lines minutes late
-# (FT-872: probes logged at once arrived just after 90 s), so the waits are
-# long; they end the moment a probe arrives.
 # Sets PROBE (the line found), PROBES (how many were sent) and PROBE_MS
 # (from the first send to the arrival).
 probe_until() {
   local secs=$1 tag=$2 end start k=0 found
+  # `log stream` writes JSON, which escapes the slash ("I\/O error"), so
+  # look for the part of the tag after "I/O error " (FT-872: the old search
+  # for the whole tag never matched, whatever the wait).
+  local key=${tag#tentacle-ci I/O error }
   end=$((SECONDS + secs))
   start=$(perl -MTime::HiRes=time -e 'printf "%.0f", time * 1000')
   while :; do
@@ -77,7 +78,7 @@ probe_until() {
     logger -p user.error "$tag $k"
     for _ in 1 2 3 4; do
       sleep 0.25
-      found=$(sudo grep -o "$tag [0-9]*" "$FILE" 2> /dev/null | head -1 || true)
+      found=$(sudo grep -o "$key [0-9]*" "$FILE" 2> /dev/null | head -1 || true)
       [ -z "$found" ] || break 2
     done
     [ "$SECONDS" -lt "$end" ] || fail "timed out after ${secs}s: no '$tag' line reached $FILE ($k sent; $(sudo grep -c 'tentacle-ci' "$FILE" 2> /dev/null || true) tentacle-ci lines in it)"
@@ -154,7 +155,7 @@ want /var/log/org.flynnos.tentacle.err "_tentacle _tentacle 640"
 want /etc/newsyslog.d/org.flynnos.tentacle-oslog.conf "root wheel 644"
 [ "$(sudo cat /var/db/tentacle-oslog/oslog.pid)" = "$lpid" ] || fail "the pid file does not name the log job"
 # The root log job delivers at all (before any restart).
-probe_until 300 "tentacle-ci I/O error first probe $RANDOM"
+probe_until 120 "tentacle-ci I/O error first probe $RANDOM"
 echo "the root log job's first line arrived after $PROBES probe(s), ${PROBE_MS} ms"
 echo "1. both jobs run (Tentacle as _tentacle, log as root); root writes only in root-owned folders"
 
@@ -164,7 +165,7 @@ echo '{"synthetic":"m6-append-marker"}' | sudo tee -a "$FILE" > /dev/null
 sudo launchctl kickstart -k "system/$OSLOG"
 wait_for 30 "a new log process" bash -c "[ \"\$(sudo launchctl print system/$OSLOG | awk '\$1 == \"pid\" { print \$3; exit }')\" != '$lpid' ]"
 wait_for 15 "the new log job running" running "$OSLOG"
-probe_until 240 "tentacle-ci I/O error append probe $RANDOM"
+probe_until 120 "tentacle-ci I/O error append probe $RANDOM"
 echo "the restarted log's first line arrived after $PROBES probe(s), ${PROBE_MS} ms"
 m=$(sudo grep -n m6-append-marker "$FILE" | cut -d: -f1)
 p=$(sudo grep -n "$PROBE" "$FILE" | head -1 | cut -d: -f1)
@@ -195,7 +196,7 @@ wait_for 30 "the log job running again" running "$OSLOG"
 sudo grep -q m6-append-marker "$FILE.0" || fail "the old lines are not in $FILE.0"
 want "$FILE" "root _tentacle 640"
 if sudo grep -q "turned over" "$FILE"; then fail "newsyslog wrote a line into the JSON file"; fi
-probe_until 240 "tentacle-ci I/O error rotation probe $RANDOM"
+probe_until 120 "tentacle-ci I/O error rotation probe $RANDOM"
 new_ino=$(sudo stat -f %i "$FILE")
 # The Tentacle moves to the new file after SETTLE (2 s) and saves it.
 wait_for 60 "the Tentacle's cursor on the new file" \
