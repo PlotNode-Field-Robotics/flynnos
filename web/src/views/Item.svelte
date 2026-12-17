@@ -1038,6 +1038,7 @@
         v={item.v}
         onchanged={() => void reload(item.id)}
         onreviewed={() => void reload(item.id)}
+        version={item.v}
         onedit={articleEditable ? () => ((articleNote = null), (editingArticle = item.id)) : undefined}
       >
         {#snippet tail()}

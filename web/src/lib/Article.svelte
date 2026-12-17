@@ -29,6 +29,7 @@
   import ArticleHistory from './ArticleHistory.svelte';
   import Lightbox from './Lightbox.svelte';
   import PdfViewer from './PdfViewer.svelte';
+  import PhotoSheet from './PhotoSheet.svelte';
   import { isPdf, pageHref, pageOf, pdfFor } from './pdfs';
   import Markdown from './Markdown.svelte';
   import Picture from './Picture.svelte';
@@ -52,6 +53,7 @@
     v = '',
     onchanged,
     onreviewed,
+    version = '',
     onedit,
   }: {
     article: ArticleView;
@@ -73,6 +75,8 @@
     tailSections?: readonly { id: string; label: string }[];
     /** Read the item again after "I've read it" was saved or refused as out of date. */
     onreviewed?: () => void;
+    /** The item version on screen (`v:N`); with it, the phone bar can add a photo. */
+    version?: string;
     /** Open the edit view (Codex C9); absent, no Edit button is drawn. */
     onedit?: () => void;
   } = $props();
@@ -270,6 +274,11 @@
       thumbGone = { ...thumbGone, [name]: false };
     }, 4000);
   }
+
+  // the phone bar's camera: the picked photo opens the sheet
+  let camera: HTMLInputElement | undefined = $state();
+  let photo = $state<File | null>(null);
+  let barMenu = $state(false);
 
   function go(sid: string) {
     document.getElementById(sid)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -613,6 +622,41 @@
 
 <Lightbox pics={pics.all} bind:at={lightAt} />
 <PdfViewer bind:file={pdfOpen} bind:page={pdfPage} why={pdfWhy} />
+
+<!-- the phone bar (C8): contents, claims, files and the camera, in thumb reach -->
+<nav class="phonebar" aria-label="Article" data-testid="phone-bar">
+  {#if barMenu}
+    <ol class="panel barmenu" data-testid="phone-contents">
+      {#each sections as s (s.id)}
+        <li><button type="button" onclick={() => { barMenu = false; go(s.id); }}>{s.label}</button></li>
+      {/each}
+    </ol>
+  {/if}
+  <button type="button" aria-expanded={barMenu} onclick={() => (barMenu = !barMenu)}>Contents</button>
+  {#if article.claims.length}<button type="button" onclick={() => { barMenu = false; go('a-claims'); }}>Claims</button>{/if}
+  {#if article.files.length}<button type="button" onclick={() => { barMenu = false; go('a-files'); }}>Files</button>{/if}
+  {#if version}
+    <button type="button" class="cam" data-testid="phone-camera" onclick={() => { barMenu = false; camera?.click(); }}>Photo</button>
+    <input
+      bind:this={camera}
+      class="sr-only"
+      type="file"
+      accept="image/*"
+      capture="environment"
+      tabindex="-1"
+      aria-hidden="true"
+      data-testid="phone-camera-input"
+      onchange={(e) => {
+        const input = e.currentTarget as HTMLInputElement;
+        photo = input.files?.[0] ?? null;
+        input.value = '';
+      }}
+    />
+  {/if}
+</nav>
+{#if version}
+  <PhotoSheet {id} {version} body={article.body ?? ''} bind:file={photo} onadded={onreviewed} />
+{/if}
 
 <style>
   .art {
@@ -1054,6 +1098,75 @@
     gap: var(--sp-3);
     padding: var(--sp-2) var(--sp-3);
     max-width: none;
+  }
+
+  /* the phone bar: only on a phone-sized screen, fixed at the bottom */
+  .phonebar {
+    display: none;
+  }
+
+  @media (max-width: 759.98px) {
+    .phonebar {
+      position: fixed;
+      z-index: 15;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      display: flex;
+      gap: var(--sp-1);
+      padding: var(--sp-1) var(--sp-2) calc(var(--safe-b) + var(--sp-1));
+      border-top: 1px solid var(--line-strong);
+      background: var(--glass-solid);
+    }
+
+    .phonebar > button {
+      flex: 1;
+      min-height: 44px;
+      border: 0;
+      border-radius: var(--radius-s);
+      background: none;
+      color: var(--text);
+      font: inherit;
+      font-size: var(--fs-s);
+    }
+
+    .phonebar > button[aria-expanded='true'] {
+      background: var(--ink-3, var(--ink-2));
+    }
+
+    .phonebar > .cam {
+      background: var(--live);
+      color: var(--ink);
+      font-weight: 600;
+    }
+
+    .barmenu {
+      position: absolute;
+      left: var(--sp-2);
+      right: var(--sp-2);
+      bottom: calc(100% + var(--sp-1));
+      max-height: 60dvh;
+      overflow: auto;
+      margin: 0;
+      padding: var(--sp-1);
+      list-style: none;
+    }
+
+    .barmenu button {
+      width: 100%;
+      min-height: 44px;
+      padding: 0 var(--sp-3);
+      border: 0;
+      background: none;
+      color: var(--text);
+      font: inherit;
+      text-align: left;
+    }
+
+    /* the last lines of the article stay above the bar */
+    .art {
+      padding-bottom: calc(var(--safe-b) + 4rem);
+    }
   }
 
   button.pg {
