@@ -26,7 +26,7 @@ A checkpoint (`CP-n`) is a short note of where a piece of work stands: what is d
 
 ## Never changed
 
-A checkpoint is never changed after it is written (rule `RC-014`). Nobody can edit, close or void it. To correct one, write a new checkpoint. Because of this, FlynnOS takes a new checkpoint with `apply` and no plan: nothing can clash with it.
+A checkpoint is never changed after it is written (rule `RC-014`). Nobody can edit or close it. Its own writer may void it within the 15-minute undo window, and the owner may void it any time; a voided checkpoint no longer shows on the card. To correct one, write a new checkpoint. Because of this, FlynnOS takes a new checkpoint with `apply` and no plan: nothing can clash with it.
 
 ## Example
 

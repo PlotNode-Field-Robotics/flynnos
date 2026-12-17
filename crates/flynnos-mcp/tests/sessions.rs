@@ -221,6 +221,71 @@ fn foreign_and_unknown_sessions_are_treated_as_missing() {
     assert_eq!(t.lines("f"), 2);
 }
 
+/// FT-994: a handle that is not the caller's is said on the answer, reads
+/// and writes alike, with the session the write was recorded under; a good
+/// handle and no handle add nothing.
+#[test]
+fn a_bad_handle_is_said_on_the_answer() {
+    let t = t(true);
+    t.seed(1);
+    let a = who("desk-a");
+    let sb = t.sx.mint("desk-b", Door::Local, "x");
+    let w = t.ok(
+        "comment",
+        json!({"id":"FT-1","body":"x","idempotency_key":"key-bad-1","session":"s-9999-zzzz"}),
+        &a,
+    );
+    assert_eq!(
+        w["session_warning"]["code"],
+        json!("session_unknown"),
+        "{w}"
+    );
+    assert_eq!(w["session_warning"]["sent"], json!("s-9999-zzzz"));
+    assert_eq!(
+        w["session_warning"]["recorded_session"],
+        json!("desk-a-conn")
+    );
+    let r = t.ok(
+        "find",
+        json!({"queries":[{"limit":1}],"session": sb.id}),
+        &a,
+    );
+    assert_eq!(
+        r["session_warning"]["code"],
+        json!("session_foreign"),
+        "{r}"
+    );
+    let r = t.ok("find", json!({"queries":[{"limit":1}]}), &a);
+    assert!(r.get("session_warning").is_none(), "{r}");
+    let sa = t.sx.mint("desk-a", Door::Local, "desk-a-conn");
+    let r = t.ok(
+        "find",
+        json!({"queries":[{"limit":1}],"session": sa.id}),
+        &a,
+    );
+    assert!(r.get("session_warning").is_none(), "{r}");
+}
+
+/// FT-977: a footer that says something to act on is in the structured
+/// answer too (clients show that one); a plain footer is not.
+#[test]
+fn a_footer_to_act_on_is_in_the_structured_answer() {
+    let t = t(true);
+    t.seed(1);
+    let a = who("desk-a");
+    let w = t.ok(
+        "comment",
+        json!({"id":"FT-1","body":"x","idempotency_key":"key-footer-1"}),
+        &a,
+    );
+    let f = w["_footer"].as_str().unwrap_or_default();
+    assert!(f.contains("call brief"), "{w}");
+    let s = t.sx.mint("desk-a", Door::Local, "desk-a-conn");
+    t.ok("brief", json!({"session": s.id}), &a);
+    let r = t.ok("find", json!({"queries":[{"limit":1}],"session": s.id}), &a);
+    assert!(r.get("_footer").is_none(), "{r}");
+}
+
 #[test]
 fn a_gated_write_without_a_session_writes_an_f_line_and_a_tower_line() {
     let t = t(true);

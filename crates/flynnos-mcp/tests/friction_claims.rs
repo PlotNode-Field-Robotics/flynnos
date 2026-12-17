@@ -299,10 +299,17 @@ fn a_plan_from_another_session_names_the_mismatch() {
         "apply",
         json!({"plan_id":p["plan_id"],"idempotency_key":"k-fc-0504"}),
     );
-    // used up: the plain answer again, for its own agent too
+    // used up: its own agent is told it was applied (FT-945), never that
+    // it is in another session
     let (sc, _) = a2.call(
         "apply",
         json!({"plan_id":p["plan_id"],"idempotency_key":"k-fc-0505"}),
+    );
+    assert_eq!(sc["error"]["cause"], "applied", "{sc}");
+    // another agent still gets the plain answer
+    let (sc, _) = b.call(
+        "apply",
+        json!({"plan_id":p["plan_id"],"idempotency_key":"k-fc-0506"}),
     );
     assert!(sc["error"].get("cause").is_none(), "{sc}");
 }

@@ -90,7 +90,7 @@ pub fn catalog() -> Vec<ToolDef> {
             title: "Orient: what changed, who holds what, what is blocked",
             description: "Start here: status overview: changes since your last brief, who holds what, blocked work, retractions (ack them in reconcile) and next work. The first call mints your session; send that with every call (writes without one are warned). Example: {} first; then {\"session\":\"s-1-ab12\",\"rules_v\":\"r-1a2b3c4d\"}. rules_v: the full rules you still hold; if current, only safety rules come. budget caps tokens, rules too. Read-only.".into(),
             schema: obj(json!({
-                "since":{"type":"string","description":"A marker like \"m:120\" from an earlier brief, or a date or time like 2026-12-16T09:00; omit for changes since your last one."},
+                "since":{"type":"string","description":"A marker like \"m:120\" from an earlier brief; omit for changes since your last one."},
                 "focus":{"type":"string"},
                 "budget":{"type":"integer","minimum":500,"maximum":50000},
                 "rules_v":{"type":"string"},
@@ -142,12 +142,12 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "history",
             title: "Change history of one item, or the change feed",
-            description: "Change history (timeline, edits, changelog, audit trail): who changed what and when. With id: that item's changes, newest first (cut: send next_before as before). With ids (up to 50): each item's, newest first, one shared byte budget (limit per item; omitted_ids: items that did not fit). With since: the feed after a marker, oldest first (cut: send next_since). Claims and releases show with their notes and reasons. Examples: {\"id\":\"FT-12\"}; {\"ids\":[\"FT-12\",\"FT-1\"],\"limit\":5}; {\"since\":\"m:120\",\"limit\":50}. Read-only.".into(),
+            description: "Change history (timeline, edits, changelog, audit trail): who changed what and when. id: one item, newest first (cut: send next_before as before). ids (up to 50): each item's, one shared byte budget (omitted_ids: did not fit). since: the feed after a marker or time, oldest first (cut: send next_since). Claims, releases and comments show. Examples: {\"id\":\"FT-12\"}; {\"since\":\"2026-12-16T09:00\",\"digest\":true}. Read-only.".into(),
             schema: obj(json!({
                 "id":{"type":"string"},
-                "ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":50,"description":"Many items at once; instead of id and since."},
-                "since":{"type":"string","description":"A marker like \"m:120\", or a date or time (home zone) like 2026-12-16T09:00. With neither id, ids nor since: the whole feed from the start."},
-                "digest":{"type":"boolean","description":"One row per changed item (subject, ops, status from/to, closed) instead of every entry; with since or alone."},
+                "ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":50,"description":"Many items; not with id or since."},
+                "since":{"type":"string","description":"A marker like \"m:120\" or a home-zone time like 2026-12-16T09:00. Without id, ids or since: the whole feed."},
+                "digest":{"type":"boolean","description":"One row per changed item (ops, status from/to, closed)."},
                 "before":{"type":"string","description":"Older entries, from next_before; with id or ids."},
                 "limit":{"type":"integer","minimum":1,"maximum":100,"description":"Entries per item (with ids) or in total."},
                 "max_bytes": max_bytes()

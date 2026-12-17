@@ -13,7 +13,7 @@
 
 use crate::ids::valid_prefix;
 use crate::model::{ItemState, View};
-use crate::schema::{FieldMap, KindSpec, LinkType, Problem, Schema, Warning};
+use crate::schema::{FieldMap, FieldType, KindSpec, LinkType, Problem, Schema, Warning};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -301,6 +301,9 @@ impl Schema for Registry {
         }
         out
     }
+    fn computed_type(&self, field: &str) -> Option<FieldType> {
+        self.plugins.iter().find_map(|p| p.computed_type(field))
+    }
     fn computes(&self, kind: &str, field: &str) -> bool {
         self.owner
             .get(kind)
@@ -311,6 +314,11 @@ impl Schema for Registry {
             Some(i) => self.plugins[*i].computed(view, it, now),
             None => FieldMap::new(),
         }
+    }
+    fn settled(&self, it: &ItemState) -> bool {
+        self.owner
+            .get(&it.kind)
+            .is_some_and(|i| self.plugins[*i].settled(it))
     }
     fn listed(&self, kind: &str) -> bool {
         match self.owner.get(kind) {

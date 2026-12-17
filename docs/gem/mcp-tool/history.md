@@ -2,7 +2,7 @@
 id: history
 kind: mcp-tool
 summary: Change history of one item, or the change feed
-spec_hash: e356876fff9101d3
+spec_hash: 1307042494e1c01b
 ---
 
 # history

@@ -20,7 +20,7 @@ A note (`NT-n`) is a piece of loose thinking: a shop idea, a buy list, a "rememb
 | `archived` | `true` hides it from the list. Nothing is ever deleted from the ledger. |
 | `for` | `flynn` on an agent's note written for him, so it shows in his own list as well as under agents. It is still shown as the agent's. |
 | `label` | How the words got here: `owner` (Flynn typed them; only Flynn writes this) or `relayed` (an agent wrote down what he said in chat). |
-| `source` | Where it was written: `portal`, `capture` or `mcp`. |
+| `source` | Where it was written: `portal`, `capture` or `mcp`. Only Flynn writes `portal` or `capture` (RC-053); an agent's note says `mcp`. |
 
 `author` is not a field anyone sends. The server works it out from the write that made the note: `flynn` when Flynn wrote it (the owner, or Flynn signed in on the Portal), else the name of the agent that wrote it. An agent whose name is spelled like Flynn's shows as `agent:flynn`. A create or update that sends `author` is refused with `author is set by the server`. Reads show it next to the fields, and `get @kinds` lists it under `computed`. The time is the write's own time.
 
@@ -46,7 +46,7 @@ not_permitted: Flynn's own words are never edited (RL-18): only Flynn changes th
 fix: leave his note as it is: write your own note about it (a note with an about link to it), or add tags or links to it
 ```
 
-The refusal's `legal_next` carries that fix. An agent may still add or change tags, set `archived` and `for`, and add links to his note. To say something about it, an agent writes its own note with an `about` link to his. Writing the same words again is not a change. Only Flynn pins a note (RC-051) and only Flynn writes or changes an `owner` label (RC-052).
+The refusal's `legal_next` carries that fix. An agent may still add or change tags, set `archived` and `for`, and add links to his note. To say something about it, an agent writes its own note with an `about` link to his. Writing the same words again is not a change. Only Flynn pins a note (RC-051) and only Flynn writes or changes an `owner` label (RC-052) or a `portal` or `capture` source (RC-053).
 
 An agent's note is anyone's to change: its writer, another agent, or Flynn. Its author stays the agent that wrote it. Every change is a ledger entry, so every note keeps its full history.
 
