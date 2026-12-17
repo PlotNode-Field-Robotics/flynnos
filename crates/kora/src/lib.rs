@@ -267,6 +267,10 @@ pub struct Kora {
     /// Lab chunks replayed (each under one hold of the lock), for tests and
     /// the health view.
     lab_chunks: std::sync::atomic::AtomicU64,
+    /// Act mode: only then may Kora open tickets. Off (warn mode) by
+    /// default and not settable from the config file: in warn mode she only
+    /// records an `open_ticket` would-have (Flynn, 12-17).
+    act_mode: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for Kora {
@@ -485,6 +489,7 @@ impl Kora {
                 ticket_retry: BTreeMap::new(),
             }),
             lab_chunks: std::sync::atomic::AtomicU64::new(0),
+            act_mode: std::sync::atomic::AtomicBool::new(false),
         };
         Ok(kora)
     }
@@ -847,7 +852,12 @@ impl Kora {
                 g.outbox.remove(&fp);
             }
         }
-        if self.cfg.tickets {
+        if self.cfg.tickets && !self.act_mode() && !g.real.acting(&rec) {
+            // warn mode (Flynn, 12-17): no ticket is opened; Kora records
+            // that she WOULD have, in the would-haves view
+            let subject = format!("Kora: {}", enrol_safe(&rec.title, 150));
+            g.real.record_open_ticket(&rec, &subject, now_ms);
+        } else if self.cfg.tickets {
             let t = g.tickets.entry(rec.fingerprint.clone()).or_default();
             t.last_ms = t.last_ms.max(now_ms);
             t.incidents.insert(rec.id.clone(), rec.count);
@@ -891,6 +901,17 @@ impl Kora {
                 );
             }
         }
+    }
+
+    /// Is Kora in act mode (may she open tickets)? Warn mode is the default.
+    pub fn act_mode(&self) -> bool {
+        self.act_mode.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Switch act mode (the owner's promotion, and tests).
+    pub fn set_act_mode(&self, on: bool) {
+        self.act_mode
+            .store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn ticket_job(&self, g: &Inner, rec: &IncidentRecord, n_inc: usize, n_ev: u64) -> TicketJob {
