@@ -907,8 +907,15 @@ where
                     // "not found" (FT-606)
                     (None, None) => {
                         let rows = self.device_records();
-                        let mut f = json!({"count": rows.len(), "devices": rows, "configured": false,
-                            "why": "this box has no [[device]] section in flynnos.toml, so it has no plugin devices"});
+                        // configured/why only when the list is empty too: next
+                        // to 13 devices it read as "no devices" (FT-1052)
+                        let mut f = if rows.is_empty() {
+                            json!({"count": 0, "devices": rows, "configured": false,
+                                "why": "this box has no [[device]] section in flynnos.toml, so it has no plugin devices"})
+                        } else {
+                            json!({"count": rows.len(), "devices": rows,
+                                "source": "the device list (DV-n records), not flynnos.toml"})
+                        };
                         if self.reach.is_some() {
                             f["next"] = json!(
                                 "get @device/DV-n for one; device {\"do\":\"list\"} also looks which answer now; device {\"do\":\"run\",...} works on one"

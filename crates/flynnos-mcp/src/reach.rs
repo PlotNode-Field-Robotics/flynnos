@@ -138,6 +138,17 @@ fn code_for(t: Trouble) -> (&'static str, &'static str) {
     }
 }
 
+/// What to do about a device that is off (FT-1052): not a server fault,
+/// and sending the call again will not help until Flynn turns it on.
+pub(crate) fn off_next(device: &str) -> Value {
+    json!([
+        {"tool": "get", "args": {"ids": [format!("@device/{device}")]},
+            "why": "the device is off; its record and notes say whether off is normal for it"},
+        {"owner_only": true,
+            "why": "only Flynn can turn it on; sending the call again will not help until he does"}
+    ])
+}
+
 pub(crate) fn job_json(device: &str, no: u64, j: &JobReport) -> Value {
     let cut = |all: usize, shown: usize| {
         (all > shown).then(|| format!("{all} bytes in all, only the last {shown} are here"))
@@ -428,6 +439,9 @@ where
     pub(crate) fn trouble(&self, m: &Machine, no: Option<u64>, f: &Failed) -> CallToolResult {
         let (code, what) = code_for(f.trouble);
         let mut extra = json!({"device": m.id, "trouble": what});
+        if f.trouble == Trouble::Off {
+            extra["legal_next"] = off_next(&m.id);
+        }
         let mut msg = f.message.clone();
         if let Some(no) = no {
             extra["job"] = json!(job_id(no));
