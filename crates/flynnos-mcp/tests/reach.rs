@@ -164,10 +164,7 @@ impl Rig {
     }
     fn ready(&self) {
         self.bench();
-        self.write(
-            json!({"op": "update", "id": "DV-1", "expected_version": "v:1", "set": {"state": "ready"}}),
-            "k-ready-bench",
-        );
+        self.ok("device", json!({"do": "accept", "device": "DV-1"}));
     }
 }
 
@@ -205,10 +202,7 @@ fn a_device_waits_for_the_yes_and_then_runs_a_command() {
     let (v, err) = r.call(&desk, "device", run("bench"));
     assert!(err && v["error"]["code"] == "illegal_state", "{v}");
     assert!(r.fake.got.lock().unwrap().is_empty(), "nothing was sent");
-    r.write(
-        json!({"op": "update", "id": "DV-1", "expected_version": "v:1", "set": {"state": "ready"}}),
-        "k-ready-bench",
-    );
+    r.ok("device", json!({"do": "accept", "device": "bench"}));
 
     r.says("a login banner\nhydrap0id done 0 6 6 0 0\nup 1d\n");
     let v = r.ok("device", run("BENCH"));
@@ -516,6 +510,123 @@ fn a_ready_device_is_not_turned_into_a_screen_by_an_agent() {
         json!([{"op": "update", "id": "DV-1", "expected_version": r.v("DV-1"),
         "set": {"reach": "screen", "screen_pin": "ab".repeat(32),
             "ha_entity": "media_player.synthetic_tv"}}]),
+    );
+}
+
+/// FT-1075: only Flynn's yes makes an SSH device ready. An agent cannot
+/// create one ready, repoint a ready one (address, login, host key, port),
+/// or void it; the device join (waiting, then accept) is the way.
+#[test]
+fn only_flynns_yes_makes_or_repoints_a_ready_ssh_device() {
+    let r = rig();
+    let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINz+OM1EG/9vz8eeaDVf2WEmVEWQ2Ts4vcmuwQ0XO5Pl";
+    // created ready, with or without a login and a host key
+    r.refused_by(
+        "RC-042",
+        json!([{"op": "create", "kind": "device", "fields": {"name": "synthetic dev",
+            "addresses": ["dev.example"], "login": "root", "state": "ready", "job": "qa"}}]),
+    );
+    r.refused_by(
+        "RC-042",
+        json!([{"op": "create", "kind": "device", "fields": {"name": "synthetic dev",
+            "addresses": ["dev.example"], "host_keys": [key], "state": "ready"}}]),
+    );
+    // a waiting device made ready together with another change
+    r.bench();
+    r.refused_by(
+        "RC-042",
+        json!([{"op": "update", "id": "DV-1", "expected_version": r.v("DV-1"),
+            "set": {"state": "ready", "addresses": ["other.example"]}}]),
+    );
+    // the accept's own ops, planned by an agent instead of the accept
+    r.refused_by(
+        "RC-042",
+        json!([{"op": "update", "id": "DV-1", "expected_version": r.v("DV-1"),
+            "set": {"state": "ready"}}]),
+    );
+    // the accept itself goes through
+    r.ok("device", json!({"do": "accept", "device": "bench"}));
+    // a ready device repointed, field by field and all at once
+    for set in [
+        json!({"addresses": ["other.example"]}),
+        json!({"login": "root"}),
+        json!({"host_keys": [key]}),
+        json!({"port": 2222}),
+        json!({"login": "root", "addresses": ["other.example"], "host_keys": [key]}),
+    ] {
+        r.refused_by(
+            "RC-042",
+            json!([{"op": "update", "id": "DV-1", "expected_version": r.v("DV-1"), "set": set}]),
+        );
+    }
+    r.refused_by(
+        "RC-042",
+        json!([{"op": "update", "id": "DV-1", "expected_version": r.v("DV-1"),
+            "unset": ["addresses"]}]),
+    );
+    // voided
+    r.refused_by(
+        "RC-042",
+        json!([{"op": "void", "id": "DV-1", "expected_version": r.v("DV-1"), "reason": "x"}]),
+    );
+    // a throwaway device voided beside the edit is no replace: it was not waiting
+    r.write(
+        json!({"op": "create", "kind": "device", "fields": {"name": "other",
+            "addresses": ["other.example"], "state": "retired"}}),
+        "k-create-retired",
+    );
+    r.refused_by(
+        "RC-042",
+        json!([
+            {"op": "update", "id": "DV-1", "expected_version": r.v("DV-1"),
+                "set": {"addresses": ["other.example"]}},
+            {"op": "void", "id": "DV-2", "expected_version": r.v("DV-2"), "reason": "x"}
+        ]),
+    );
+    // the replaces shape planned by hand: a waiting device with other
+    // details, its identity copied onto the ready one and itself voided
+    r.write(
+        json!({"op": "create", "kind": "device", "fields": {"name": "imposter",
+            "addresses": ["imposter.example"], "login": "root", "host_keys": [key],
+            "state": "waiting"}}),
+        "k-create-imposter",
+    );
+    r.refused_by(
+        "RC-042",
+        json!([
+            {"op": "update", "id": "DV-1", "expected_version": r.v("DV-1"),
+                "set": {"addresses": ["imposter.example"], "login": "root", "host_keys": [key]}},
+            {"op": "void", "id": "DV-3", "expected_version": r.v("DV-3"), "reason": "x"}
+        ]),
+    );
+    // the harmless fields stay anyone's, and so do closing and retiring
+    r.write(
+        json!({"op": "update", "id": "DV-1", "expected_version": r.v("DV-1"),
+            "set": {"name": "bench a", "job": "another job", "notes": "synthetic", "tags": ["qa"]}}),
+        "k-harmless",
+    );
+    let v = r.ok("get", json!({"ids": ["DV-1"], "view": "full"}));
+    let f = &v["items"][0]["fields"];
+    assert_eq!(
+        (&f["state"], &f["addresses"]),
+        (&json!("ready"), &json!(["bench.example"]))
+    );
+    // taken out of ready with a new address: it waits for Flynn again
+    r.write(
+        json!({"op": "update", "id": "DV-1", "expected_version": r.v("DV-1"),
+            "set": {"state": "waiting", "addresses": ["other.example"]}}),
+        "k-waits-again",
+    );
+    r.refused_by(
+        "RC-042",
+        json!([{"op": "update", "id": "DV-1", "expected_version": r.v("DV-1"),
+            "set": {"state": "ready"}}]),
+    );
+    r.ok("device", json!({"do": "accept", "device": "DV-1"}));
+    r.write(
+        json!({"op": "update", "id": "DV-1", "expected_version": r.v("DV-1"),
+            "set": {"state": "retired"}}),
+        "k-retire",
     );
 }
 

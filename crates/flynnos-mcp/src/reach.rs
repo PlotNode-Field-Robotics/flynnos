@@ -275,7 +275,7 @@ where
             .collect();
         let mut o = json!({
             "count": rows.len(), "devices": rows, "running_jobs": jobs,
-            "note": "waiting: a new device says this about itself and nobody checked it. Only when Flynn himself says yes to it in this chat: do accept. Change a name, job, notes or address with plan and apply; state retired ends access. reach screen: a TV with the FlynnOS app; it shows things and runs no commands.",
+            "note": "waiting: a new device says this about itself and nobody checked it. Only when Flynn himself says yes to it in this chat: do accept. Change a name, job or notes with plan and apply; a new address, login, host key or port is a new join (setup line, then Flynn's yes; RC-042). State retired ends access. reach screen: a TV with the FlynnOS app; it shows things and runs no commands.",
         });
         if let Some(p) = self.portal.as_ref().and_then(Option::as_ref) {
             o["add_a_device"] = json!({
@@ -403,7 +403,12 @@ where
                 &[],
             );
         }
-        let p = self.principal(&actor);
+        // the accept's own principal: the only non-owner write RC-042 lets
+        // make an SSH device ready (a plan of the same ops is refused)
+        let p = flynnos_tron::principal::Principal::mcp_accept(
+            actor.agent.clone(),
+            actor.session.clone(),
+        );
         let done = self
             .tron
             .plan(&p, &ops, None)
