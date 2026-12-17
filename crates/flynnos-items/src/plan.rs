@@ -4995,17 +4995,16 @@ impl<'a> Sim<'a> {
         if !self.target(id, expected, path, all_fields(), true) {
             return;
         }
-        // said once per plan, before the apply that cannot be taken back
-        if !self.warnings.iter().any(|w| w.code == "void_is_final") {
-            self.warnings.push(Warning {
-                path: path.to_owned(),
-                code: "void_is_final",
-                message: "a void cannot be undone: undo does not reverse it and no op brings a voided item back; check the items in the preview first".into(),
-                score: None,
-                rule: None,
-                gem: None,
-            });
-        }
+        // before the apply that cannot be taken back; TRON keeps one per
+        // plan and drops those of an undo's own voids
+        self.warnings.push(Warning {
+            path: path.to_owned(),
+            code: "void_is_final",
+            message: "a void cannot be undone: undo does not reverse it and no op brings a voided item back; check the items in the preview first".into(),
+            score: None,
+            rule: None,
+            gem: None,
+        });
         let open_children: Vec<String> = self
             .view
             .children
