@@ -2495,7 +2495,16 @@ impl<'a> Parser<'a> {
                     );
                 }
                 let mut on = Vec::new();
-                match o.get("on") {
+                // FT-1011: one id is taken as a list of one
+                let one;
+                let on_arg = match o.get("on") {
+                    Some(Value::String(id)) => {
+                        one = Value::Array(vec![json!(id)]);
+                        Some(&one)
+                    }
+                    other => other,
+                };
+                match on_arg {
                     None => {}
                     Some(Value::Array(a)) if a.len() <= MAX_ASK_ON => {
                         for (k, x) in a.iter().enumerate() {
@@ -2513,7 +2522,7 @@ impl<'a> Parser<'a> {
                     }
                     Some(_) => self.bad(
                         &format!("{path}/on"),
-                        format!("on must be a list of up to {MAX_ASK_ON} item ids"),
+                        format!("on must be an item id or a list of up to {MAX_ASK_ON}"),
                     ),
                 }
                 let handle = match o.get("as") {
@@ -6461,11 +6470,29 @@ impl<'a> Sim<'a> {
         }
         let mut f = fields.clone();
         f.insert("status".into(), json!(q.asked));
+        // FT-1011: the question takes the category and parent of the first
+        // ticket it is about, unless it names its own
+        let first = on.first().and_then(|id| self.state(*id)).cloned();
+        let qks = self.schema.kind(&q.kind).cloned();
+        if let (Some(t), Some(qks)) = (&first, &qks)
+            && qks.field("category").is_some()
+            && !f.contains_key("category")
+            && let Some(c) = t.fields.get("category")
+            && c.as_str().is_some_and(|code| self.live_category(code))
+        {
+            f.insert("category".into(), c.clone());
+        }
+        // a closed parent would refuse the ask: then the question has none
+        let parent = first
+            .as_ref()
+            .and_then(|t| t.parent)
+            .filter(|p| !self.closed(*p))
+            .map(Ref::Id);
         let links: Vec<(String, Ref)> = on
             .iter()
             .map(|id| ("blocks".to_owned(), Ref::Id(*id)))
             .collect();
-        self.create(i, path, &q.kind, &f, &None, &links, handle, &None);
+        self.create(i, path, &q.kind, &f, &parent, &links, handle, &None);
         // a link problem points at the ticket it is about
         let links_at = format!("{path}/links/");
         for p in &mut self.r.problems[n0..] {
@@ -6499,6 +6526,13 @@ impl<'a> Sim<'a> {
             if it.fields.get("status").and_then(Value::as_str) != Some(ws.as_str()) {
                 set.insert("status".into(), json!(ws));
             }
+            // FT-1011: a waiting_on it replaces is named in the preview
+            let replaced = it
+                .fields
+                .get("waiting_on")
+                .and_then(Value::as_str)
+                .filter(|w| *w != WAITING_OWNER)
+                .map(str::to_owned);
             if it.fields.get("waiting_on").and_then(Value::as_str) != Some(WAITING_OWNER) {
                 set.insert("waiting_on".into(), json!(WAITING_OWNER));
             }
@@ -6524,13 +6558,33 @@ impl<'a> Sim<'a> {
                 set: set.clone(),
                 unset: vec![],
             });
-            waits.push(json!({"id": self.id_s(*id), "status": {"from": from, "to": ws}, "waiting_on": WAITING_OWNER,
-                "text": format!("{} {}→{}({WAITING_OWNER})", self.id_s(*id), from.as_str().unwrap_or("-"), ws)}));
+            let mut row = json!({"id": self.id_s(*id), "status": {"from": from, "to": ws}, "waiting_on": WAITING_OWNER,
+                "text": format!("{} {}→{}({WAITING_OWNER})", self.id_s(*id), from.as_str().unwrap_or("-"), ws)});
+            if let Some(old) = replaced {
+                row["waiting_on_was"] = json!(old);
+                row["text"] = json!(format!(
+                    "{}; waiting_on was {old:?} and is replaced",
+                    row["text"].as_str().unwrap_or("")
+                ));
+            }
+            waits.push(row);
         }
         if !waits.is_empty() {
             self.preview
                 .push(json!({"i": i, "op": "ask", "at": path, "waiting": waits}));
         }
+    }
+
+    /// Is `code` a category an item may carry now (FT-1011): `unsorted`, or
+    /// a category record that is neither voided nor archived.
+    fn live_category(&self, code: &str) -> bool {
+        code == "unsorted"
+            || self.view.items.values().any(|c| {
+                c.kind == "category"
+                    && !c.voided
+                    && c.fields.get("code").and_then(Value::as_str) == Some(code)
+                    && c.fields.get("archived").and_then(Value::as_bool) != Some(true)
+            })
     }
 
     /// `answer` (tickets spec §8.2.1): set the answer, close the question

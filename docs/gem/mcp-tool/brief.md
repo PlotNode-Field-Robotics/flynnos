@@ -2,7 +2,7 @@
 id: brief
 kind: mcp-tool
 summary: Orient: what changed, who holds what, what is blocked
-spec_hash: 1a61a88a46941368
+spec_hash: eaafadba3a026fca
 ---
 
 # brief
@@ -29,7 +29,7 @@ One JSON object, always in the same order so the start repeats between calls. Fi
 - `model` and `rules`: sent on a call without `since`, on your first call and when `model_v` or `rules_v` changed. A later call with `since`, or one that sends the current `rules_v`, gets only the safety rules and a `rules_note`. Safety rules are always there.
 - `rules_scopes`: only when live rules of other scopes were left out. `shown` names the scopes you are served (by who you are), `other` counts the rest by scope, and `read` is a `find` call that lists one scope's rules.
 - `door`: which way you came in. `this` is `local` (the flynnos server Claude Code runs) or `remote` (the connector in the Claude apps), `lacks` names the tools and abilities this door does not have (such as `upload by path`), and `other` says how to reach the other door. Both doors use the same words for upload by path: it reads a file on the FlynnOS box itself (its upload folders, where `device_copy` puts files), never a file on the computer you run on; only the local door has it, and only when the box sets those folders. Otherwise send the bytes as base64. The two doors keep separate sessions, so brief on each.
-- `session`: new on a first call. The owner's own app and read-only connections get `null` and need none.
+- `session`: new on a first call. A brief without `session` mints a new session every time, so keep the one you get. The owner's own app and read-only connections get `null` and need none.
 - `retractions`: corrections you must read. A row with `ack: true` (safety or behavioural) stays on every brief and counts in the footer until you pass its id in `reconcile.ack`. A row with `ack: false` (informational) is shown once with `state: shown_once` and closes at once; `retractions_note` then says so. `retractions_total` counts the rows open when this brief was made.
 - `next`: open work nobody holds, not blocked, not under way and not waiting. Ready tickets (the same rule as `find {"filter":{"ready":true}}`) come first, most urgent first; after them come the others, such as a new bug not yet moved to todo, each marked `ready: false`.
 - `changes`: what others did. If cut it says `more: true` and `next_since`; send that as `since`.

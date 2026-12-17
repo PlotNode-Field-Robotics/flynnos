@@ -34,6 +34,21 @@ pub trait ItemSource: Send + Sync + 'static {
     /// The item named by this display id (`FT-21`). The route has checked the
     /// shape of `id`; a prefix the model does not know is `NotFound`.
     fn item(&self, id: &str) -> ItemAnswer;
+
+    /// An item as it stood at an old version (`?at=N`): only a Codex article
+    /// has one (C6, FT-1033); the default is `NotFound`.
+    fn item_at(&self, _id: &str, _at: u32) -> ItemAnswer {
+        ItemAnswer::NotFound
+    }
+}
+
+/// `at=N`, the only query the item route takes: a version, 1 or more.
+fn at_query(q: &str) -> Option<u32> {
+    let n = q.strip_prefix("at=")?;
+    if n.is_empty() || n.len() > 9 || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    n.parse().ok().filter(|n| *n >= 1)
 }
 
 /// One to three capital letters, a dash, one to twelve digits.
@@ -78,15 +93,18 @@ pub(crate) async fn item(State(s): State<ApiState>, req: Request) -> Response {
             StatusCode::BAD_REQUEST,
             json!({"error": "bad_id", "message": "an item id looks like FT-21"}),
         )
-    } else if req.uri().query().is_some() {
+    } else if req.uri().query().is_some_and(|q| at_query(q).is_none()) {
         reply(
             StatusCode::BAD_REQUEST,
-            json!({"error": "bad_query", "message": "this route takes no query"}),
+            json!({"error": "bad_query", "message": "this route takes only at=N, a version"}),
         )
     } else {
-        tokio::task::spawn_blocking(move || match source.item(&id) {
-            ItemAnswer::Found(v) => reply(StatusCode::OK, v),
-            ItemAnswer::NotFound => reply(StatusCode::NOT_FOUND, json!({"error": "not_found"})),
+        let at = req.uri().query().and_then(at_query);
+        tokio::task::spawn_blocking(move || {
+            match at.map_or_else(|| source.item(&id), |n| source.item_at(&id, n)) {
+                ItemAnswer::Found(v) => reply(StatusCode::OK, v),
+                ItemAnswer::NotFound => reply(StatusCode::NOT_FOUND, json!({"error": "not_found"})),
+            }
         })
         .await
         .unwrap_or_else(|_| {
@@ -115,6 +133,15 @@ pub(crate) mod fixed {
             self.asked.lock().unwrap().push(id.to_string());
             if id == "FT-1" {
                 ItemAnswer::Found(json!({"id": "FT-1", "kind": "task", "title": "Synthetic"}))
+            } else {
+                ItemAnswer::NotFound
+            }
+        }
+
+        fn item_at(&self, id: &str, at: u32) -> ItemAnswer {
+            self.asked.lock().unwrap().push(format!("{id}@{at}"));
+            if id == "FT-1" && at == 1 {
+                ItemAnswer::Found(json!({"id": "FT-1", "at": 1}))
             } else {
                 ItemAnswer::NotFound
             }
