@@ -52,8 +52,8 @@ Nothing is written. `error.code`, `error.message`, `error.problems` and `error.l
 ## Example
 
 ```
-apply {"plan_id": "pl-7", "idempotency_key": "k-pl7-a1b2c3d4"}
-apply {"ops": [{"op": "capture", "subject": "Shed light"}], "idempotency_key": "k-cap-7a1e0001"}
+apply {"plan_id": "pl-7", "idempotency_key":"k-<new key>"}
+apply {"ops": [{"op": "capture", "subject": "Shed light"}], "idempotency_key":"k-<new key>"}
 ```
 
 ## See also

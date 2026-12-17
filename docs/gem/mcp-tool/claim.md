@@ -47,8 +47,8 @@ Nothing is written. Each problem names its item.
 ## Example
 
 ```
-claim {"ids": ["FT-12"], "ttl_s": 600, "idempotency_key": "k-1a2b3c4d"}
-claim {"renew": {"id": "cl-3", "token": "..."}, "idempotency_key": "k-5e6f7a8b"}
+claim {"ids": ["FT-12"], "ttl_s": 600, "idempotency_key":"k-<new key>"}
+claim {"renew": {"id": "cl-3", "token": "..."}, "idempotency_key":"k-<new key>"}
 ```
 
 ## See also

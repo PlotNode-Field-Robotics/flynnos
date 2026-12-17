@@ -58,9 +58,9 @@ A device with a name that is already on the list is not accepted until you say w
 
 ```
 device {"do": "list"}
-device {"do": "run", "device": "bench", "command": "sudo apt-get update && sudo apt-get -y upgrade", "why": "monthly updates", "limit_min": 120}
+device {"do": "run", "device": "<device>", "command": "sudo apt-get update && sudo apt-get -y upgrade", "why": "monthly updates", "limit_min": 120}
 device {"do": "check", "job": "J-41", "wait_s": 30}
-device {"do": "accept", "device": "DV-7", "replaces": "bench"}
+device {"do": "accept", "device": "DV-7", "replaces": "<old device name>"}
 ```
 
 ## See also

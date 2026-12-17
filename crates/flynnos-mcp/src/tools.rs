@@ -127,7 +127,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "get",
             title: "Get items by id (several at once)",
-            description: "Get (read, open, load) up to 50 items by id: details, version. views: summary (default), work (to act: links, blockers, children, claim, last comment), full (every field), history (recent changes). Every item returns v. Examples: {\"ids\":[\"FT-12\"]}; {\"ids\":[\"FT-1\",\"FT-2\"],\"view\":\"work\"}; {\"ids\":[\"FT-12\"],\"view\":\"full\",\"fields\":[\"title\",\"status\"]}. @system: this machine's CPU, memory, disk, power, links (full: sparklines). @logs: log counts. @devices: device list; @device/<id>: its ops. @view/sha256:<hex>: a stored file (/page/N, /text). Also @kinds, @categories, @tags, @sessions, @gem. Read-only.".into(),
+            description: "Get (read, open, load) up to 50 items by id: details, version. views: summary (default), work (to act: links, blockers, children, claim, last comment), full (every field), history (recent changes). Every item returns v. Examples: {\"ids\":[\"FT-12\"]}; {\"ids\":[\"FT-1\",\"FT-2\"],\"view\":\"work\"}; {\"ids\":[\"FT-12\"],\"view\":\"full\",\"fields\":[\"subject\",\"status\"]}. @system: this machine's CPU, memory, disk, power, links (full: sparklines). @logs: log counts. @devices: device list; @device/<id>: its ops. @view/sha256:<hex>: a stored file (/page/N, /text). Also @kinds, @categories, @tags, @sessions, @gem. Read-only.".into(),
             schema: obj(json!({
                 "ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":50},
                 "view":{"type":"string","enum":["summary","work","full","history"]},
@@ -186,14 +186,14 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "apply",
             title: "Apply a plan (all or nothing)",
-            description: "Commits a plan_id from plan, every op in it (up to 200) all or nothing, in one ledger batch under one idempotency_key. If anything the plan read changed since, nothing is written and you get a conflict with the current state, who changed it, and a re-plan when safe. Same key retries safely. Example without a plan: ops (merge-safe: capture, tag/untag by id, comments, or only mark_seen; read-only device ops; up to 200) instead of plan_id: {\"ops\":[{\"op\":\"capture\",\"subject\":\"Shed light\"}],\"idempotency_key\":\"k-cap-7a1e\"}. One guarded inline update, close or reopen: id, expected_version (set for update). Relayed words: ops [{\"op\":\"confirm_words\",\"id\":\"F-58\"}] alone in its call asks your client a yes/no form; yes labels them relayed_form_yes (not owner proof).".into(),
+            description: "Commits a plan_id from plan, every op in it (up to 200) all or nothing, in one ledger batch under one idempotency_key. If anything the plan read changed since, nothing is written and you get a conflict with the current state, who changed it, and a re-plan when safe. Same key retries safely. Example without a plan: ops (merge-safe: capture, tag/untag by id, comments, or only mark_seen; read-only device ops; up to 200) instead of plan_id: {\"ops\":[{\"op\":\"capture\",\"subject\":\"Shed light\"}],\"idempotency_key\":\"k-<new key>\"}. One guarded inline update, close or reopen: id, expected_version (set for update). Relayed words: ops [{\"op\":\"confirm_words\",\"id\":\"F-58\"}] alone in its call asks your client a yes/no form; yes labels them relayed_form_yes (not owner proof).".into(),
             schema: obj(json!({"plan_id":{"type":"string"},"ops":{"type":"array","items":{"type":"object"},"minItems":1,"maxItems":200},"claim":{"type":"object"},"release_after":{"type":"boolean"},"idempotency_key": key_prop()}), vec!["idempotency_key"]),
             read_only: false, destructive: true, idempotent: true, write: true, always_load: true,
         },
         ToolDef {
             name: "claim",
             title: "Claim items (a lease) or renew one",
-            description: "Claim (lock, reserve, take, assign, own) items with a lease so others cannot change them until it expires. Returns claim id, a token (keep it) and a generation per item. Same idempotency_key: same token while the lease lives (memory only). Writes to claimed items must present the claim; a lapsed lease someone else took is stale_generation. Example: {\"ids\":[\"FT-12\"],\"idempotency_key\":\"k-1a2b3c4d\"}; renew: {\"renew\":{\"id\":\"cl-3\",\"token\":\"...\"},\"idempotency_key\":\"k-5e6f7a8b\"}.".into(),
+            description: "Claim (lock, reserve, take, assign, own) items with a lease so others cannot change them until it expires. Returns claim id, a token (keep it) and a generation per item. Same idempotency_key: same token while the lease lives (memory only). Writes to claimed items must present the claim; a lapsed lease someone else took is stale_generation. Example: {\"ids\":[\"FT-12\"],\"idempotency_key\":\"k-<new key>\"}; renew: {\"renew\":{\"id\":\"cl-3\",\"token\":\"...\"},\"idempotency_key\":\"k-<new key>\"}.".into(),
             schema: obj(json!({
                 "ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":50},
                 "ttl_s":{"type":"integer","minimum":1,"maximum":3600,"description":"Lease length (default 900)."},
@@ -206,7 +206,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "release",
             title: "Release claims (one or many, all or nothing)",
-            description: "Release (unlock, free, return, hand back, done) a lease you hold: one claim, or up to 50, each with its token. Example: {\"claim\":\"cl-3\",\"token\":\"...\",\"reason\":\"done\",\"idempotency_key\":\"k-9d8c7b6a\"}. Batch, all or nothing under one key (one bad claim refuses all, naming each): {\"claims\":[{\"claim\":\"cl-3\",\"token\":\"...\"},{\"claim\":\"cl-4\",\"token\":\"...\"}],\"idempotency_key\":\"k-9d8c7b6c\"}.".into(),
+            description: "Release (unlock, free, return, hand back, done) a lease you hold: one claim, or up to 50, each with its token. Example: {\"claim\":\"cl-3\",\"token\":\"...\",\"reason\":\"done\",\"idempotency_key\":\"k-<new key>\"}. Batch, all or nothing under one key (one bad claim refuses all, naming each): {\"claims\":[{\"claim\":\"cl-3\",\"token\":\"...\"},{\"claim\":\"cl-4\",\"token\":\"...\"}],\"idempotency_key\":\"k-<new key>\"}.".into(),
             schema: obj(json!({
                 "claim":{"type":"string"},"token":{"type":"string"},
                 "claims":{"type":"array","minItems":1,"maxItems":50,"description":"Many claims at once; instead of claim and token.","items":{"type":"object","additionalProperties":false,"required":["claim"],"properties":{"claim":{"type":"string"},"token":{"type":"string"}}}},
@@ -217,7 +217,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "comment",
             title: "Add comments (append-only, one or many)",
-            description: "Append a note to an item, or up to 50 notes to many items in one call. Never locked, edits nothing, merges with any writer. Example: {\"id\":\"FT-12\",\"body\":\"Blocked on the schema; see FT-1.\",\"idempotency_key\":\"k-aa11bb22\"}. Batch, all or nothing under one key (one bad id or body refuses all, naming each; an item may repeat): {\"comments\":[{\"id\":\"FT-12\",\"body\":\"Blocked on the schema.\"},{\"id\":\"FT-13\",\"body\":\"Done in PR 7.\"}],\"idempotency_key\":\"k-aa11bb23\"}.".into(),
+            description: "Append a note to an item, or up to 50 notes to many items in one call. Never locked, edits nothing, merges with any writer. Example: {\"id\":\"FT-12\",\"body\":\"Blocked on the schema; see FT-1.\",\"idempotency_key\":\"k-<new key>\"}. Batch, all or nothing under one key (one bad id or body refuses all, naming each; an item may repeat): {\"comments\":[{\"id\":\"FT-12\",\"body\":\"Blocked on the schema.\"},{\"id\":\"FT-13\",\"body\":\"Done in PR 7.\"}],\"idempotency_key\":\"k-<new key>\"}.".into(),
             schema: obj(json!({
                 "id":{"type":"string"},"body":{"type":"string","minLength":1,"maxLength":4000},
                 "comments":{"type":"array","minItems":1,"maxItems":50,"description":"Many comments at once; instead of id and body.","items":{"type":"object","additionalProperties":false,"required":["id","body"],"properties":{"id":{"type":"string"},"body":{"type":"string","minLength":1,"maxLength":4000}}}},
@@ -227,7 +227,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "upload",
             title: "Upload files (store attachments)",
-            description: "Upload (store, add) files as blobs to attach to tickets or other items; returns blob id, size, type. Same bytes: stored once. Then attach with plan: {\"op\":\"attach\",\"id\":\"FT-12\",\"blob\":\"blob:sha256:...\"}. Example, a document: {\"files\":[{\"text\":\"# Plan\",\"filename\":\"plan.md\"}],\"idempotency_key\":\"k-up00001\"}. A file in ARCADE's files folder (device_copy puts files there; no bytes pass through you): {\"path\":\"/home/claude/files/DV-7/plan.md\"}. Other bytes: {\"base64\":\"iVBOR...\",\"filename\":\"a.png\"}. Inline: at most 1 MiB.".into(),
+            description: "Upload (store, add) files as blobs to attach to tickets or other items; returns blob id, size, type. Same bytes: stored once. Then attach with plan: {\"op\":\"attach\",\"id\":\"FT-12\",\"blob\":\"blob:sha256:...\"}. Example, a document: {\"files\":[{\"text\":\"# Plan\",\"filename\":\"plan.md\"}],\"idempotency_key\":\"k-<new key>\"}. A file in ARCADE's files folder (device_copy puts files there; no bytes pass through you): {\"path\":\"/home/claude/files/DV-7/plan.md\"}. Other bytes: {\"base64\":\"iVBOR...\",\"filename\":\"a.png\"}. Inline: at most 1 MiB.".into(),
             schema: obj(json!({
                 "files":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"object","additionalProperties":false,"properties":{
                     "path":{"type":"string","maxLength":4096},
@@ -240,7 +240,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "device",
             title: "Work on Flynn's devices over SSH",
-            description: "Run any shell command over SSH: Flynn's own Raspberry Pis, Macs, Linux, Home Assistant, ARCADE. FlynnOS logs in: never ask Flynn for addresses or keys. do list: all devices, up or off, and how new ones get added. do run: device (name or DV-3), command (bash; sudo needs no password), why. Example: {\"do\":\"run\",\"device\":\"bench\",\"command\":\"uptime\",\"why\":\"check load\"}. Prompts can't be answered: pass -y. Slower than wait_s: continues, job J-41; check (waits wait_s) or stop by number, from any chat. do accept: only after Flynn's yes for that waiting device. Ask Flynn first when something gets wiped or can't be undone; never change solar or battery settings.".into(),
+            description: "Run any shell command over SSH: Flynn's own Raspberry Pis, Macs, Linux, Home Assistant, ARCADE. FlynnOS logs in: never ask Flynn for addresses or keys. do list: all devices, up or off, and how new ones get added. do run: device (name or DV-3), command (bash; sudo needs no password), why. Example: {\"do\":\"run\",\"device\":\"<device>\",\"command\":\"uptime\",\"why\":\"check load\"}. Prompts can't be answered: pass -y. Slower than wait_s: continues, job J-41; check (waits wait_s) or stop by number, from any chat. do accept: only after Flynn's yes for that waiting device. Ask Flynn first when something gets wiped or can't be undone; never change solar or battery settings.".into(),
             schema: obj(json!({
                 "do":{"enum":["list","run","check","stop","accept"]},
                 "device":{"type":"string","maxLength":120},
@@ -257,7 +257,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "device_copy",
             title: "Copy files between a device and ARCADE",
-            description: "Back up files or folders from Flynn's devices onto ARCADE, or put files from ARCADE onto devices. Both ends are compared after landing. Folders arrive packed, .tar.gz. No arcade_path: ~/files/<device id>/name-DATE.ext. ARCADE files are never overwritten; replaced device files stay beside new ones. Example: {\"device\":\"bench\",\"to\":\"arcade\",\"path\":\"/etc\",\"why\":\"backup\"}. store_blob, or attach FT-12: also stored as a blob, attach gives the plan call. Big copies continue, job J-41: follow with device check.".into(),
+            description: "Back up files or folders from Flynn's devices onto ARCADE, or put files from ARCADE onto devices. Both ends are compared after landing. Folders arrive packed, .tar.gz. No arcade_path: ~/files/<device id>/name-DATE.ext. ARCADE files are never overwritten; replaced device files stay beside new ones. Example: {\"device\":\"<device>\",\"to\":\"arcade\",\"path\":\"/etc\",\"why\":\"backup\"}. store_blob, or attach FT-12: also stored as a blob, attach gives the plan call. Big copies continue, job J-41: follow with device check.".into(),
             schema: obj(json!({
                 "device":{"type":"string","maxLength":120},
                 "to":{"enum":["arcade","device"]},

@@ -39,8 +39,8 @@ Nothing is written.
 ## Example
 
 ```
-release {"claim": "cl-3", "token": "...", "reason": "done", "idempotency_key": "k-9d8c7b6a"}
-release {"claims": [{"claim": "cl-3", "token": "..."}, {"claim": "cl-4", "token": "..."}], "idempotency_key": "k-9d8c7b6c"}
+release {"claim": "cl-3", "token": "...", "reason": "done", "idempotency_key":"k-<new key>"}
+release {"claims": [{"claim": "cl-3", "token": "..."}, {"claim": "cl-4", "token": "..."}], "idempotency_key":"k-<new key>"}
 ```
 
 ## See also
