@@ -491,8 +491,9 @@ fn imports_arrive_unconfirmed_and_reimports_do_not_duplicate() {
 #[test]
 fn a_non_owner_confirms_only_at_confidence_090_or_more() {
     let t = boot();
+    // a connector's import: the agent did not suggest it (AS-011)
     let c = t.run(
-        &agent(),
+        &connector(),
         json!([{"op":"import_asset","source":"eero","external_id":"cl-1","fields":{"name":"Test phone","type":"phone"}}]),
     );
     let a = t.created(&c);
@@ -989,4 +990,24 @@ fn an_agent_does_not_vouch_for_its_own_asset_or_location() {
             "place":pl,"source":{"type":"manual"}}}]),
     );
     assert!(mentions(&r, "AS-004"), "{:?}", r.problems);
+}
+
+/// FT-958 review: an agent's own import is its own suggestion too, and
+/// setting `import` by hand does not make it someone else's.
+#[test]
+fn an_agents_own_import_is_still_its_own() {
+    let t = boot();
+    let c = t.run(
+        &agent(),
+        json!([{"op":"import_asset","source":"ha","external_id":"x-2","fields":{"name":"Fake"}}]),
+    );
+    let a = t.created(&c);
+    let r = t.refused(
+        &agent(),
+        json!([
+            {"op":"assess","id":a,"confidence":0.95,"reason":"r"},
+            {"op":"confirm","id":a}
+        ]),
+    );
+    assert!(mentions(&r, "AS-011"), "{:?}", r.problems);
 }

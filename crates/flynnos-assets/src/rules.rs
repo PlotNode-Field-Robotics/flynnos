@@ -407,10 +407,11 @@ fn only_owner_shows_in_ha(c: &Change<'_>) -> Option<Witness> {
 }
 
 /// AS-011 (FT-958, RL-71): an agent does not vouch for an asset it suggested
-/// itself. On an asset the same agent created (not an import, which comes
-/// from an outside source), that agent writes no `review` and confirms it
-/// only on a review the owner or a person wrote. Another agent, a person or
-/// the owner may.
+/// itself. On an asset the same agent created (a `create` or its own
+/// `import_asset`; a connector's import is the connector's), that agent
+/// writes no `review` and confirms it only on a review the owner or a person
+/// wrote. Another agent, a person or the owner may. Identity is the agent
+/// name TRON stamps: this stops self-vouching, not an agent with two names.
 pub const AS_011: Rule = Rule {
     id: "AS-011",
     rev: 1,
@@ -428,7 +429,7 @@ fn no_self_vouching(l: &Look<'_>, id: ItemId) -> Option<Witness> {
         return None;
     }
     let it = l.item(id)?;
-    if it.voided || it.kind != ASSET || it.fields.contains_key("import") {
+    if it.voided || it.kind != ASSET {
         return None;
     }
     let b = l.before(id);
