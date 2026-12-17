@@ -2,7 +2,7 @@
 id: find
 kind: mcp-tool
 summary: Find items: filters plus text, compact rows
-spec_hash: 90cea4575ca9ee54
+spec_hash: 88c9014f863eb8f6
 ---
 
 # find
