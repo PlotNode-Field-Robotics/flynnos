@@ -143,12 +143,19 @@ pub fn has_visible(s: &str) -> bool {
 fn comment_problems(view: &View, comments: &[(u64, String)]) -> Vec<Problem> {
     let mut problems = Vec::new();
     for (i, (item, body)) in comments.iter().enumerate() {
-        if !view.items.get(item).is_some_and(|x| !x.voided) {
-            problems.push(Problem::new(
+        match view.items.get(item) {
+            Some(x) if !x.voided => {}
+            // one wording for a voided item (FT-1061)
+            Some(x) => problems.push(Problem::new(
+                format!("/comments/{i}/id"),
+                "not_found",
+                format!("{}; it takes no comments", x.voided_text()),
+            )),
+            None => problems.push(Problem::new(
                 format!("/comments/{i}/id"),
                 "not_found",
                 format!("item {} does not exist", crate::ids::display(*item)),
-            ));
+            )),
         }
         let n = body.chars().count();
         if n == 0 || n > MAX_COMMENT_CHARS || !has_visible(body) {
@@ -1146,7 +1153,14 @@ where
         let now = self.clock.now_ms();
         match g.view.items.get(&item) {
             Some(i) if !i.voided => {}
-            _ => {
+            // one wording for a voided item (FT-1061)
+            Some(i) => {
+                return Err(Failure::new(
+                    "not_found",
+                    format!("{}; it takes no comments", i.voided_text()),
+                ));
+            }
+            None => {
                 return Err(Failure::new(
                     "not_found",
                     format!("item {} does not exist", crate::ids::display(item)),
@@ -1258,11 +1272,9 @@ where
                     "not_found",
                     format!("item {} does not exist", crate::ids::display(*id)),
                 )),
-                Some(it) if it.voided => problems.push(Problem::new(
-                    p,
-                    "not_found",
-                    format!("item {} was undone", crate::ids::display(*id)),
-                )),
+                Some(it) if it.voided => {
+                    problems.push(Problem::new(p, "not_found", it.voided_text()))
+                }
                 Some(it) if it.closed.is_some() => problems.push(Problem::new(
                     p,
                     "illegal_state",

@@ -20,7 +20,7 @@ test('top places have no Back and there is never a Forward, even with steps behi
   await pick(page, 'Tickets');
   await expect(page).toHaveURL(/\/views\?kind=task/);
   await pick(page, 'Codex');
-  await expect(page).toHaveURL(/\/views\?kind=article/);
+  await expect(page).toHaveURL(/\/codex$/);
   // Codex is a top place: no arrow that would lead back to Tickets
   await expect(back(page)).toHaveCount(0);
   await expect(forward(page)).toHaveCount(0);
@@ -50,7 +50,7 @@ test('an item opened from its list: Back returns to that list', async ({ page })
 test('on a sub-page opened from a link, Back goes up to its list or screen', async ({ page }) => {
   for (const [path, up, title] of [
     ['/i/FT-1', /\/views\?kind=task$/, 'Tickets'],
-    ['/i/CDX-1', /\/views\?kind=article$/, 'Codex'],
+    ['/i/CDX-1', /\/codex$/, 'Codex'],
     ['/categories', /\/views\?kind=task$/, 'Tickets'],
     ['/profile', /\/settings$/, 'Settings'],
     ['/notifications', /\/$/, 'Home'],

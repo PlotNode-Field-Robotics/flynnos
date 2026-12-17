@@ -65,12 +65,15 @@ pub fn blocked(schema: &dyn Schema, v: &View) -> Vec<(u64, Vec<u64>)> {
 const NOT_NEXT_LANES: &[&str] = &["in_progress", "blocked_waiting", "needs_flynn"];
 
 /// The suggested next work: open, unblocked, unclaimed, with no open
-/// children, not already under way or waiting (FT-981), most urgent first
-/// when the schema ranks by urgency (then the urgency is `Some`), else in
-/// id order with `None`.
-pub fn next_ready(schema: &dyn Schema, v: &View, now: i64) -> Vec<(u64, Option<f64>)> {
+/// children, not already under way or waiting (FT-981). Ready items (the
+/// computed `ready`, the same rule as `find ready:true`) come first, then
+/// the rest (FT-1049); within each, most urgent first when the schema ranks
+/// by urgency (then the urgency is `Some`), else in id order with `None`.
+/// The third value is that `ready` (true when the schema has no `ready`).
+pub fn next_ready(schema: &dyn Schema, v: &View, now: i64) -> Vec<(u64, Option<f64>, bool)> {
     let by_urgency = schema.computed_fields().iter().any(|f| f == "urgency");
-    let mut cands: Vec<(f64, &ItemState)> = v
+    let has_ready = schema.computed_fields().iter().any(|f| f == "ready");
+    let mut cands: Vec<(bool, f64, &ItemState)> = v
         .items
         .values()
         .filter(|it| is_open_listed(schema, it))
@@ -88,21 +91,32 @@ pub fn next_ready(schema: &dyn Schema, v: &View, now: i64) -> Vec<(u64, Option<f
             {
                 return None;
             }
+            let ready = !has_ready
+                || !schema.computes(&it.kind, "ready")
+                || c.get("ready").and_then(Value::as_bool) == Some(true);
             if !by_urgency {
-                Some((0.0, it))
+                Some((ready, 0.0, it))
             } else if schema.computes(&it.kind, "urgency") {
-                c.get("urgency").and_then(Value::as_f64).map(|u| (u, it))
+                c.get("urgency")
+                    .and_then(Value::as_f64)
+                    .map(|u| (ready, u, it))
             } else {
                 None
             }
         })
         .collect();
-    if by_urgency {
-        cands.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.id.cmp(&b.1.id)));
-    }
+    cands.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then(if by_urgency {
+                b.1.total_cmp(&a.1)
+            } else {
+                std::cmp::Ordering::Equal
+            })
+            .then(a.2.id.cmp(&b.2.id))
+    });
     cands
         .into_iter()
-        .map(|(u, it)| (it.id, by_urgency.then_some(u)))
+        .map(|(r, u, it)| (it.id, by_urgency.then_some(u), r))
         .collect()
 }
 

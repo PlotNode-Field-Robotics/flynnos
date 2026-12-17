@@ -1,0 +1,39 @@
+---
+id: codex
+kind: web-screen
+summary: The Codex landing: search, the area tree, filters, what needs a look, and every page as a picture card
+spec_hash: 9bff5dc6908073d2
+---
+
+# codex
+
+Address: `/codex`
+
+The Codex is where the pages about your devices, manuals, jobs and tools live. The landing shows every page as a card with its main picture, newest change first. A card opens the page.
+
+## What you can do
+
+- **Search.** Type in the big box. Every word must match. Filters work too: `CDX-12` opens that page's card, `area:solar`, `tag:eg4`, `type:how-to`, `claim:disputed`, and `-word` leaves a word out. `has:pdf`, `has:photos`, `has:claims`, `has:differ` and `has:unchecked` turn on the matching filter.
+- **Pick an area.** On a computer the area tree on the left counts the pages in each area; a sub-area counts in its parent too. Press one to keep only those pages, and press it again (or All areas) to clear it. On a phone the areas are a row of chips you can scroll.
+- **Filter.** Has photos, Has a PDF, Has claims, Sources differ and Not checked by you, then Type and Tags. Each count says how many pages the other choices leave. On a phone these fold under Filters.
+- **See what needs a look.** The strip at the top counts the pages an agent changed since you last read them, the pages where two sources give different values for one fact, the pages with a disputed fact, and the uploaded files that wait for a page. Press one to see those pages.
+- **Read a card.** Each card shows the main picture (the first picture attached), the page number and area, the title, the facts' marks as coloured counts (source says grey, Flynn saw green, tested cyan, disputed amber), Sources differ when it applies, how many photos and PDFs, and the day it last changed. Not checked means an agent changed it since you read it. A page with no picture shows a plain tile with its type.
+
+What you picked stays while you read a page and come back.
+
+## Example
+
+You type `inverter` and see three cards. You press Sources differ in the strip, open the one card left, and read the two facts that disagree.
+
+## When something goes wrong
+
+- **Offline or no answer:** the page says "The Codex could not be loaded. Check the connection and try again."
+- **Nothing matches:** the page says so; press Clear.
+- **No pages yet:** the page says so. It never shows sample pages or stand-in pictures.
+- **A picture does not load:** its card says "Picture did not load".
+
+## See also
+
+- [Item](../web-screen/item.md): a Codex page as you read it
+- [article](../item-kind/article.md): the fields of a page
+- [Views](../web-screen/views.md): the Tickets list

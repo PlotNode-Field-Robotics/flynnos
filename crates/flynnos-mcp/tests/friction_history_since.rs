@@ -149,3 +149,74 @@ fn a_digest_sums_up_each_changed_item() {
     assert_eq!(cut["truncated"], true, "{cut}");
     assert_eq!(cut["narrow"]["argument"], "limit", "{cut}");
 }
+
+/// FT-989: an edit to a long text shows what changed (lines added and
+/// removed, both lengths), not the whole text twice; full:true gives it
+/// whole.
+#[test]
+fn an_edit_to_a_long_text_is_a_diff() {
+    let (_clock, c) = two_writes();
+    let d = RecordingDoor::new(&c, agent("desk"));
+    let id = cap(&d, "long page", "k-ld-0001");
+    let page: String = (0..40).map(|i| format!("line {i} of the page\n")).collect();
+    let set = |body: &str, key: &str| {
+        let v = d.ok("get", json!({"ids":[id]}))["items"][0]["v"].clone();
+        let p = d.ok(
+            "plan",
+            json!({"ops":[{"op":"update","id":id,"expected_version":v,"set":{"body":body}}]}),
+        );
+        d.ok(
+            "apply",
+            json!({"plan_id":p["plan_id"],"idempotency_key":key}),
+        );
+    };
+    set(&page, "k-ld-0002");
+    let edited = page.replace("line 7 of the page", "line seven, rewritten");
+    set(&edited, "k-ld-0003");
+
+    let h = d.ok("history", json!({"id":id,"limit":1}));
+    let row = &h["entries"][0];
+    assert_eq!(row["op"], "update", "{row}");
+    assert!(row["to"].get("body").is_none(), "{row}");
+    assert!(row["from"].get("body").is_none(), "{row}");
+    let t = &row["text"]["body"];
+    assert_eq!(t["added"], json!(["line seven, rewritten"]), "{t}");
+    assert_eq!(t["removed"], json!(["line 7 of the page"]), "{t}");
+    assert_eq!(t["from_chars"], page.chars().count());
+    assert_eq!(t["to_chars"], edited.chars().count());
+    assert!(h.to_string().len() < 2_000, "{} bytes", h.to_string().len());
+    // the call that gives it whole
+    let whole = d.ok("history", row["full"]["arguments"].clone());
+    let w = whole["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["seq"] == row["seq"])
+        .unwrap()
+        .clone();
+    assert_eq!(w["to"]["body"], edited.as_str());
+    assert!(w.get("text").is_none());
+    // only the order changed: said so
+    let mut lines: Vec<&str> = edited.lines().collect();
+    lines.reverse();
+    set(&lines.join("\n"), "k-ld-0006");
+    let h = d.ok("history", json!({"id":id,"limit":1}));
+    assert_eq!(
+        h["entries"][0]["text"]["body"]["order_or_spacing"], true,
+        "{h}"
+    );
+    // full leaves a comment row as it is
+    d.ok(
+        "apply",
+        json!({"ops":[{"op":"comment","id":id,"body":"a note"}],"idempotency_key":"k-ld-0007"}),
+    );
+    let whole = d.ok("history", json!({"id":id,"full":true,"limit":1}));
+    assert_eq!(whole["entries"][0]["op"], "comment", "{whole}");
+    assert_eq!(whole["entries"][0]["body"], "a note", "{whole}");
+    // short on both sides: from and to as before
+    set("short", "k-ld-0004");
+    set("tiny", "k-ld-0005");
+    let h = d.ok("history", json!({"id":id,"limit":1}));
+    assert_eq!(h["entries"][0]["from"]["body"], "short", "{h}");
+    assert_eq!(h["entries"][0]["to"]["body"], "tiny", "{h}");
+}

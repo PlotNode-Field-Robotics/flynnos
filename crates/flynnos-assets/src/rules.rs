@@ -184,7 +184,7 @@ fn reading_fits(l: &Look<'_>, id: ItemId) -> Option<Witness> {
     // (source agent), never a manual, confirmed location
     if source == Some("manual")
         && text(r, "meter") == Some(LOCATION_METER)
-        && matches!(l.role(), Role::Agent | Role::FormAgent)
+        && matches!(l.role(), Role::Agent | Role::FormAgent | Role::AcceptAgent)
         && l.before(id).is_none()
     {
         return Some(Witness::at("source/type"));
@@ -425,7 +425,9 @@ pub const AS_011: Rule = Rule {
 };
 
 fn no_self_vouching(l: &Look<'_>, id: ItemId) -> Option<Witness> {
-    if !matches!(l.role(), Role::Agent | Role::FormAgent) || l.agent().is_empty() {
+    if !matches!(l.role(), Role::Agent | Role::FormAgent | Role::AcceptAgent)
+        || l.agent().is_empty()
+    {
         return None;
     }
     let it = l.item(id)?;

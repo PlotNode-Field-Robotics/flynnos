@@ -214,9 +214,13 @@ where
                 None => {
                     // FT-941: with match, say how many are shown of how many
                     let rows = tidy(Value::Array(tools.iter().map(row).collect()), only);
-                    let shown = rows.as_array().map_or(0, Vec::len);
+                    let out = output(&hide.json(&rows), bytes);
+                    // one shown count: the rows really here (FT-1052)
+                    let shown = out["shown"]
+                        .as_u64()
+                        .unwrap_or(rows.as_array().map_or(0, Vec::len) as u64);
                     read_ok(json!({"device": m.id, "total": tools.len(), "shown": shown,
-                        "output": output(&hide.json(&rows), bytes),
+                        "output": out,
                         "note": "do tools with a name gives that tool's arguments; do tool runs it"}))
                 }
             };
@@ -518,7 +522,36 @@ fn output(v: &Value, bytes: usize) -> Value {
             return o;
         }
     };
-    let data = trim(v, bytes);
+    // a list keeps whole rows only: a half row loses keys like its name
+    // (FT-1052); an object is cut inside its first key that does not fit
+    let data = match v {
+        Value::Array(a) => {
+            let mut out = Vec::new();
+            let mut used = 2;
+            for x in a {
+                let n = x.to_string().len() + usize::from(!out.is_empty());
+                if used + n > bytes {
+                    break;
+                }
+                used += n;
+                out.push(x.clone());
+            }
+            // one row bigger than the budget: that row, cut inside
+            if out.is_empty() {
+                trim(v, bytes)
+            } else {
+                Value::Array(out)
+            }
+        }
+        _ => trim(v, bytes),
+    };
+    let whole_rows = matches!((v, &data), (Value::Array(a), Value::Array(d))
+        if d.iter().zip(a).all(|(x, y)| x == y));
+    let inside = if whole_rows {
+        ""
+    } else {
+        ", the last may be cut short inside"
+    };
     let shown = match &data {
         Value::Array(a) => a.len(),
         Value::Object(m) => m.len(),
@@ -528,7 +561,7 @@ fn output(v: &Value, bytes: usize) -> Value {
     o["shown"] = json!(shown);
     o["total"] = json!(total);
     o["cut"] = json!(format!(
-        "{all} bytes in all: {shown} of {total} entries are here, the last may be cut short inside; use match, or a bigger max_bytes (up to {BYTES_MAX})"
+        "{all} bytes in all: {shown} of {total} entries are here{inside}; use match, or a bigger max_bytes (up to {BYTES_MAX})"
     ));
     o
 }
@@ -635,6 +668,23 @@ fn short_states(v: &Value, only: Option<&str>) -> (Vec<Value>, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cut_list_never_sends_half_a_row() {
+        let v = Value::Array(
+            (0..20)
+                .map(|i| json!({"name": format!("tool_{i}"), "description": "d".repeat(90)}))
+                .collect(),
+        );
+        let o = output(&v, 1_000);
+        let d = o["data"].as_array().unwrap();
+        assert!(!d.is_empty() && d.len() < 20, "{o}");
+        assert!(d.iter().all(|r| r["name"].is_string()), "{o}");
+        assert!(
+            !o["cut"].as_str().unwrap().contains("cut short inside"),
+            "{o}"
+        );
+    }
 
     #[test]
     fn a_cut_list_is_whole_entries_with_counts() {

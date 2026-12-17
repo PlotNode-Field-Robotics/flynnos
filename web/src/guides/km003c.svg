@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 440" font-family="Helvetica, Arial, sans-serif">
+  <rect width="600" height="440" fill="#ffffff"/>
+  <!-- a drawing, not a photo: the KM003C seen from the front, screen facing you -->
+  <rect x="210" y="40" width="60" height="44" rx="8" fill="#9aa3ab" stroke="#3b4248" stroke-width="3"/>
+  <rect x="222" y="52" width="36" height="20" rx="4" fill="#3b4248"/>
+  <text x="290" y="58" font-size="17" fill="#1b1f23" font-weight="700">Top: USB-C plug</text>
+  <text x="290" y="80" font-size="15" fill="#4a5258">power IN (into the PinePower)</text>
+  <rect x="150" y="84" width="180" height="180" rx="22" fill="#c9ced3" stroke="#3b4248" stroke-width="4"/>
+  <rect x="172" y="106" width="136" height="136" rx="8" fill="#14181c"/>
+  <text x="240" y="160" font-size="22" fill="#ffc21a" text-anchor="middle" font-weight="700">9.000 V</text>
+  <text x="240" y="190" font-size="18" fill="#3ad66b" text-anchor="middle">0.012 A</text>
+  <text x="240" y="226" font-size="12" fill="#9fb0bf" text-anchor="middle">sketch</text>
+  <rect x="330" y="112" width="12" height="24" rx="3" fill="#7d868e"/>
+  <rect x="330" y="144" width="12" height="24" rx="3" fill="#7d868e"/>
+  <rect x="330" y="176" width="12" height="24" rx="3" fill="#7d868e"/>
+  <rect x="330" y="208" width="12" height="24" rx="3" fill="#7d868e"/>
+  <text x="356" y="166" font-size="17" fill="#1b1f23" font-weight="700">Right side: 4 buttons</text>
+  <text x="356" y="188" font-size="15" fill="#4a5258">Back, Confirm, Left, Right</text>
+  <rect x="134" y="150" width="16" height="48" rx="4" fill="#3b4248"/>
+  <text x="126" y="160" font-size="17" fill="#1b1f23" font-weight="700" text-anchor="end">Left side: HID</text>
+  <text x="126" y="182" font-size="15" fill="#4a5258" text-anchor="end">data + power</text>
+  <text x="126" y="202" font-size="15" fill="#4a5258" text-anchor="end">to the SAW hub</text>
+  <rect x="210" y="264" width="60" height="40" rx="8" fill="#ffffff" stroke="#3b4248" stroke-width="3"/>
+  <rect x="222" y="276" width="36" height="16" rx="6" fill="#3b4248"/>
+  <text x="290" y="290" font-size="17" fill="#1b1f23" font-weight="700">Bottom: USB-C socket</text>
+  <text x="290" y="312" font-size="15" fill="#4a5258">power OUT (cable to the load)</text>
+  <text x="300" y="390" font-size="14" fill="#4a5258" text-anchor="middle">Drawing for this guide, not to scale. In SAW, power flows plug to socket.</text>
+</svg>
