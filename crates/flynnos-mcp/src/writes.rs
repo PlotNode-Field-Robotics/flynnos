@@ -1060,7 +1060,6 @@ where
 
     // ------------------------------------------------------- INTERIM plan/apply
 
-    #[cfg(test)]
     /// A plan's `where` filters on `created` or `updated` as find does: a
     /// date or time becomes ms and a whole day the reader's own `_within`
     /// (FT-890). `None` when no op filters on either.
@@ -1115,6 +1114,7 @@ where
         Ok(changed.then_some(out))
     }
 
+    #[cfg(test)]
     pub(crate) fn plan(&self, args: &Value, who: &Ident) -> CallToolResult {
         self.plan_with(args, who, &mut crate::gate::CallNote::default())
     }
