@@ -60,7 +60,7 @@
   let problem = $state('');
   let linking = $state(false);
   /** The tick line being made into a ticket (FT-866), with the subject being typed. */
-  let making = $state<{ line: number; raw: string; subject: string } | null>(null);
+  let making = $state<{ note: string; line: number; raw: string; subject: string } | null>(null);
 
   // the list: asked again a moment after the last keystroke
   $effect(() => {
@@ -234,14 +234,15 @@
     void act(() => updateNote(n.id, n.v, { body: flipTick(n.body, line) }), '');
   }
 
-  function startTicket(line: number, raw: string, text: string) {
-    making = { line, raw, subject: text.trim().slice(0, 200) };
+  function startTicket(note: string, line: number, raw: string, text: string) {
+    making = { note, line, raw, subject: text.trim().slice(0, 200) };
     said = '';
     problem = '';
   }
 
   async function saveTicket(n: Note) {
-    if (!making) return;
+    // a half-made ticket belongs to the note it was started on
+    if (!making || making.note !== n.id) return;
     const subject = making.subject.trim();
     if (!subject) {
       problem = 'A ticket needs a subject.';
@@ -459,11 +460,11 @@
                   </label>
                   {#if made}
                     <a class="made" href={itemHref(made.id)} onclick={(e) => openItem(e, made.id)} title={made.title ?? undefined} data-testid="made">→ {made.id}</a>
-                  {:else if making?.line !== p.line}
-                    <button class="btn btn-quiet mk" type="button" disabled={busy} onclick={() => startTicket(p.line, p.raw, p.text)} aria-label={`Make a ticket from: ${p.text}`}>Make ticket</button>
+                  {:else if !(making?.note === n.id && making.line === p.line)}
+                    <button class="btn btn-quiet mk" type="button" disabled={busy} onclick={() => startTicket(n.id, p.line, p.raw, p.text)} aria-label={`Make a ticket from: ${p.text}`}>Make ticket</button>
                   {/if}
                 </div>
-                {#if making?.line === p.line}
+                {#if making?.note === n.id && making.line === p.line}
                   <div class="maker" data-testid="maker">
                     <label class="field">
                       <span>New ticket from this line</span>
