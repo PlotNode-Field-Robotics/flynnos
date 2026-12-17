@@ -203,7 +203,7 @@ pub(crate) struct Interim {
     /// refusal code),
     /// newest last and at most [`SPENT_KEPT`]: plan_not_found says why
     /// (FT-945)
-    spent: std::collections::VecDeque<(u64, String, &'static str)>,
+    spent: std::collections::VecDeque<(u64, String, &'static str, Option<u64>)>,
     /// claim receipt -> token, in memory only: never in the ledger or a log
     tokens: BTreeMap<u64, String>,
     keys: BTreeMap<(String, String), (String, u64)>,
@@ -259,10 +259,15 @@ impl Interim {
     }
 
     fn note_spent(&mut self, n: u64, agent: &str, code: &'static str) {
+        self.note_spent_rc(n, agent, code, None);
+    }
+
+    /// As `note_spent`, with the receipt an applied plan wrote (FT-1059).
+    fn note_spent_rc(&mut self, n: u64, agent: &str, code: &'static str, rc: Option<u64>) {
         if self.spent.len() >= SPENT_KEPT {
             self.spent.pop_front();
         }
-        self.spent.push_back((n, agent.to_owned(), code));
+        self.spent.push_back((n, agent.to_owned(), code, rc));
     }
 
     fn check(&self, agent: &str, key: &str, hash: &str) -> KeyState {
@@ -1023,17 +1028,19 @@ where
     /// `applied`, or the code of the refusal that spent it (FT-945). Another
     /// agent's plan numbers are never answered.
     pub fn plan_spent(&self, who: &Principal, n: u64) -> Option<&'static str> {
+        self.plan_spent_rc(who, n).map(|(code, _)| code)
+    }
+
+    /// As [`Self::plan_spent`], with the receipt an applied plan wrote
+    /// (none when it wrote nothing): what a lost answer is found by (FT-1059).
+    pub fn plan_spent_rc(&self, who: &Principal, n: u64) -> Option<(&'static str, Option<u64>)> {
         let im = self.im();
         let agent = who.actor().agent;
-        if let Some((_, _, code)) = im
-            .spent
+        im.spent
             .iter()
             .rev()
-            .find(|(m, a, _)| *m == n && *a == agent)
-        {
-            return Some(code);
-        }
-        None
+            .find(|(m, a, _, _)| *m == n && *a == agent)
+            .map(|(_, _, code, rc)| (*code, *rc))
     }
 
     /// Apply plan `n` once, under `key`: one DISC batch or nothing.
@@ -1185,7 +1192,7 @@ where
             Ok(c) => {
                 im.bind(&actor.agent, key, &hash, c.no);
                 im.note_applied(n, &rec.planned.digest);
-                im.note_spent(n, &actor.agent, "applied");
+                im.note_spent_rc(n, &actor.agent, "applied", Some(c.no));
                 Ok(Done::Applied(ApplyOk {
                     committed: c,
                     ops: rec.planned.ops.len() + rec.comments.len(),

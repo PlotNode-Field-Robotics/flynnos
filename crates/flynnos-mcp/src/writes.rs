@@ -94,6 +94,49 @@ where
         args["idempotency_key"].as_str().unwrap_or("").to_owned()
     }
 
+    /// A plan applied before, sent again under a new key (the first answer
+    /// was lost): what it wrote, and no "plan again" first (FT-1059).
+    fn plan_already_applied(&self, op: &str, pid: &str, rc: Option<u64>) -> CallToolResult {
+        let found = rc
+            .filter(|r| *r != flynnos_tron::NOTHING_RC)
+            .and_then(|rc| {
+                self.store.read(|v, _| {
+                    v.journal.get(&rc).map(|j| {
+                        let ids: Vec<String> =
+                            j.touched.keys().map(|i| id_str(self, v, *i)).collect();
+                        (rc, j.first_seq, j.count, ids)
+                    })
+                })
+            });
+        let mut next = Vec::new();
+        let mut extra = json!({"cause": "applied"});
+        let message = match &found {
+            Some((rc, first, count, ids)) => {
+                extra["first_receipt"] = json!(format!("rc-{rc}"));
+                let since = match first.checked_sub(1) {
+                    Some(m) => json!({"since": format!("m:{m}"), "limit": count}),
+                    None => json!({"limit": count}),
+                };
+                next.push(json!({"tool": "history", "args": since,
+                    "why": format!("see what the first apply (rc-{rc}) wrote")}));
+                if !ids.is_empty() {
+                    next.push(json!({"tool": "get", "args": {"ids": ids.iter().take(50).collect::<Vec<_>>(), "view": "work"},
+                        "why": "read the items it wrote"}));
+                }
+                format!(
+                    "{pid} was already applied (receipt rc-{rc}); a plan is single use. Nothing was written. Its writes stand: do not plan the same ops again unless you want a second copy"
+                )
+            }
+            None => format!(
+                "{pid} was already applied; a plan is single use. Nothing was written. Do not plan the same ops again unless you want a second copy"
+            ),
+        };
+        next.push(json!({"tool": "plan", "args": {"ops": "<the same ops>"},
+            "why": "only if a second copy of everything is wanted"}));
+        extra["legal_next"] = json!(next);
+        write_refused(op, "plan_not_found", message, extra, json!({}))
+    }
+
     pub(crate) fn reused(&self, op: &str, key: &str, rc: u64) -> CallToolResult {
         // the first use changed nothing, so it has no receipt (FT-597)
         if rc == flynnos_tron::NOTHING_RC {
@@ -1620,7 +1663,13 @@ where
             }
             Err(ApplyErr::NotFound) => {
                 // say it was spent, when the server still knows (FT-945)
-                let spent = self.tron.plan_spent(&self.principal(&actor), n);
+                let spent_rc = self.tron.plan_spent_rc(&self.principal(&actor), n);
+                let spent = spent_rc.map(|(c, _)| c);
+                // FT-1059: an applied plan is found by its receipt; planning
+                // the same ops again would write everything a second time
+                if let Some(("applied", rc)) = spent_rc {
+                    return self.plan_already_applied(op, &pid, rc);
+                }
                 let message = match spent {
                     Some("applied") => format!(
                         "{pid} was already applied; a plan is single use. Nothing was written"
