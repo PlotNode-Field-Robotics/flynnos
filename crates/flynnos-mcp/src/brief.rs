@@ -11,8 +11,7 @@
 //! appears only in the rows of the other sections, as data.
 
 use crate::core::{
-    BEFORE_FIRST, Core, Ident, first_unseen, head_marker, id_str, marker_text, parse_marker,
-    title_of, vtok,
+    BEFORE_FIRST, Core, Ident, first_unseen, head_marker, id_str, marker_text, title_of, vtok,
 };
 use crate::result::error;
 use crate::sessions::READ_LOG_CAP;
@@ -483,17 +482,17 @@ where
     pub(crate) fn brief(&self, args: &Value, who: &Ident, handle: Option<&str>) -> CallToolResult {
         let since = match args.get("since").and_then(Value::as_str) {
             None => None,
-            Some(s) => match parse_marker(s) {
+            Some(s) => match self.since_arg(s) {
                 Some(n) => Some(n),
                 None => {
                     return error(
                         "invalid_argument",
-                        format!("{s:?} is not a marker; markers look like \"m:120\""),
+                        format!("{s:?} is not a marker or a time"),
                         json!({}),
                         &[ArgError {
                             argument: "/since".into(),
                             code: "invalid_argument",
-                            message: "use a marker a brief returned".into(),
+                            message: crate::reads::SINCE_SHAPES.into(),
                         }],
                     );
                 }

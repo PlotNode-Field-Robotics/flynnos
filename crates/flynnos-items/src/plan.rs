@@ -2445,6 +2445,23 @@ impl<'a> Parser<'a> {
                 );
                 return None;
             }
+            // a kind's name sent as the op (FT-987): name the create that
+            // makes one
+            other if self.schema.kind(other).is_some() => {
+                self.problems.push(
+                    Problem::new(
+                        format!("{path}/op"),
+                        "invalid_argument",
+                        format!(
+                            "{other:?} is a kind, not an op; an item of it is made with op create"
+                        ),
+                    )
+                    .fix(format!(
+                        "send {{\"op\":\"create\",\"kind\":\"{other}\",\"fields\":{{...}}}}"
+                    )),
+                );
+                return None;
+            }
             other => {
                 self.problems.push(
                     Problem::new(

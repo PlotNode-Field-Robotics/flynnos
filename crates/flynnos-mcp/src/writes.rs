@@ -748,6 +748,18 @@ where
             Err(f) if f.code == "not_permitted" => {
                 self.release_refused(f, &[(n, "/token".to_owned())], &actor)
             }
+            // a release is safe to repeat: the claim is already gone, which
+            // is what the caller asked for (FT-903). Its token was checked
+            // first, so only the holder (or the owner) learns this.
+            Err(f) if f.code == "illegal_state" && f.message.ends_with("is already released") => {
+                let mws = json!({"shape": "write-result/0.2", "outcome": "no_change", "repeat": "same_key", "operation": "release", "object": {"type": "claim", "id": format!("cl-{n}")}, "already_released": true});
+                write_done(
+                    mws,
+                    json!({}),
+                    &format!("No change: cl-{n} was already released; nothing was written."),
+                    false,
+                )
+            }
             Err(f) => self.failure(op, f, None, None),
         }
     }
