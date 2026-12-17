@@ -820,7 +820,7 @@ fn review_receipts_are_flynns_and_bound_to_a_version() {
     assert!(first_problem(&r).contains("conflict"), "{r:?}");
     let r = t
         .run_portal(json!([{"op":"update","id":id,"expected_version":t.v(&id),
-            "set":{"reviewed":1}}]))
+            "set":{"reviewed":7}}]))
         .unwrap_err();
     assert!(first_problem(&r).contains("CDX-015"), "{r:?}");
     // his own edit keeps it checked
