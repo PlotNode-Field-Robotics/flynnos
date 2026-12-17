@@ -1406,7 +1406,17 @@ where
         }
     }
 
+    /// A history row as it is shown (FT-989): an edit to a long text gives
+    /// what changed (lines added and removed, both lengths), not the whole
+    /// text twice. [`Core::hist_json_raw`] is the row with the whole text.
     pub(crate) fn hist_json_pub(&self, v: &View, id: u64, h: &HistEntry) -> Value {
+        let mut o = self.hist_json_raw(v, id, h);
+        compact_long_text(&mut o);
+        o
+    }
+
+    /// A history row with every text whole (`history {full:true}`).
+    pub(crate) fn hist_json_raw(&self, v: &View, id: u64, h: &HistEntry) -> Value {
         let mut o = json!({"seq": h.seq, "v": vtok(h.version), "t": h.meta.t, "t_local": self.local(h.meta.t), "agent": h.meta.agent, "session": h.meta.session,
             "op": h.ev.name(), "changed": h.ev.changed(), "receipt": format!("rc-{}", h.meta.rc), "id": id_str(self, v, id)});
         // a row an undo wrote names the receipt it undid
@@ -1537,6 +1547,110 @@ pub(crate) fn arg_refused(def: &ToolDef, errs: &[ArgError]) -> CallToolResult {
             json!({"example": def.description.split("Example").nth(1).map(|s| format!("Example{}", s.split(". ").next().unwrap_or(""))) }),
             errs,
         )
+    }
+}
+
+/// A text this long or longer is shown as a diff in history rows (FT-989).
+pub const LONG_TEXT_CHARS: usize = 300;
+
+/// At most this many added and removed lines, and characters of them, in
+/// one field's diff (FT-989).
+const DIFF_LINES: usize = 20;
+const DIFF_CHARS: usize = 1_500;
+
+/// Turn a long text's `from` and `to` in a history row into a line diff
+/// under `text` (FT-989): `from_chars`, `to_chars`, `added` and `removed`
+/// lines (cut with `cut: true`), and `full` names the call with every text.
+pub(crate) fn compact_long_text(o: &mut Value) {
+    let long = |x: Option<&Value>| {
+        x.and_then(Value::as_str)
+            .is_some_and(|s| s.chars().count() >= LONG_TEXT_CHARS)
+    };
+    let keys: Vec<String> = ["from", "to"]
+        .iter()
+        .filter_map(|side| o.get(*side).and_then(Value::as_object))
+        .flat_map(|m| m.keys().cloned())
+        .collect();
+    let mut text = Map::new();
+    for k in keys {
+        if text.contains_key(&k) || !(long(o["from"].get(&k)) || long(o["to"].get(&k))) {
+            continue;
+        }
+        let take = |side: &str, o: &mut Value| {
+            o.get_mut(side)
+                .and_then(Value::as_object_mut)
+                .and_then(|m| m.remove(&k))
+        };
+        let from = take("from", o);
+        let to = take("to", o);
+        let lines = |x: &Option<Value>| -> Vec<String> {
+            x.as_ref()
+                .and_then(Value::as_str)
+                .map(|s| s.lines().map(str::to_owned).collect())
+                .unwrap_or_default()
+        };
+        let (a, b) = (lines(&from), lines(&to));
+        // lines in one side and not the other, counted (a multiset diff)
+        let only = |x: &[String], y: &[String]| -> Vec<String> {
+            let mut left: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+            for l in y {
+                *left.entry(l.as_str()).or_default() += 1;
+            }
+            x.iter()
+                .filter(|l| match left.get_mut(l.as_str()) {
+                    Some(n) if *n > 0 => {
+                        *n -= 1;
+                        false
+                    }
+                    _ => true,
+                })
+                .cloned()
+                .collect()
+        };
+        let mut cut = false;
+        let mut capped = |v: Vec<String>| -> Vec<String> {
+            let mut out = Vec::new();
+            let mut used = 0;
+            for l in v {
+                let n = l.chars().count();
+                if out.len() >= DIFF_LINES || used + n > DIFF_CHARS {
+                    cut = true;
+                    // one long line (a paragraph) still shows, cut short
+                    if out.is_empty() {
+                        out.push(l.chars().take(DIFF_CHARS).collect());
+                    }
+                    break;
+                }
+                used += n;
+                out.push(l);
+            }
+            out
+        };
+        let added = capped(only(&b, &a));
+        let removed = capped(only(&a, &b));
+        let chars = |x: &Option<Value>| {
+            x.as_ref()
+                .and_then(Value::as_str)
+                .map(|s| s.chars().count())
+        };
+        let mut d = json!({"from_chars": chars(&from), "to_chars": chars(&to),
+            "added": added, "removed": removed});
+        if cut {
+            d["cut"] = json!(true);
+        }
+        // the same lines in another order or spacing: say so, not "no change"
+        if d["added"].as_array().is_some_and(Vec::is_empty)
+            && d["removed"].as_array().is_some_and(Vec::is_empty)
+            && from != to
+        {
+            d["order_or_spacing"] = json!(true);
+        }
+        text.insert(k, d);
+    }
+    if !text.is_empty() {
+        let id = o["id"].clone();
+        o["text"] = Value::Object(text);
+        o["full"] = json!({"tool": "history", "arguments": {"id": id, "full": true}});
     }
 }
 

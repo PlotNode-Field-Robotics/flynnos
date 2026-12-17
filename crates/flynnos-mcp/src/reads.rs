@@ -2004,6 +2004,8 @@ where
             Err(e) => return e,
         };
         let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+        // every text whole, not the diff of a long one (FT-989)
+        let full = args.get("full").and_then(Value::as_bool).unwrap_or(false);
         let max_bytes = Self::max_bytes(args);
         let mut ids = Vec::new();
         let mut errs = Vec::new();
@@ -2057,6 +2059,9 @@ where
                 // older than a cursor from an earlier answer (FT-581)
                 all.retain(|(s, _)| before.is_none_or(|b| *s < b));
                 all.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
+                if full {
+                    all.iter_mut().for_each(|(_, j)| self.expand_full(v, j));
+                }
                 let total = all.len();
                 // an item with no entries at all, at its largest
                 let base = size_of(&json!({"id": labels[k], "total": 99_999, "shown": 99_999, "entries": [], "truncated": true, "voided": true, "next_before": "m:18446744073709551615"})) + 1;
@@ -2159,6 +2164,8 @@ where
             return self.history_many(args);
         }
         let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+        // every text whole, not the diff of a long one (FT-989)
+        let full = args.get("full").and_then(Value::as_bool).unwrap_or(false);
         let max_bytes = args
             .get("max_bytes")
             .and_then(Value::as_u64)
@@ -2285,6 +2292,9 @@ where
                 all.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
             } else {
                 all.sort_by_key(|(s, _)| *s);
+            }
+            if full {
+                all.iter_mut().for_each(|(_, j)| self.expand_full(v, j));
             }
             let total = all.len();
             let mut rows = Vec::new();
@@ -2474,6 +2484,37 @@ where
                     None => head_marker(v),
                 }),
         )
+    }
+
+    /// A row shown as a diff, with every text whole again (FT-989).
+    fn expand_full(&self, v: &View, row: &mut Value) {
+        // only a row compact_long_text cut: text is an object and full is set
+        // (a comment row's text is a string)
+        if !row["text"].is_object() || row.get("full").is_none() || row["inbound"] == true {
+            return;
+        }
+        let Ok(id) = self.id_arg(&row["id"], "") else {
+            return;
+        };
+        let seq = row["seq"].as_u64();
+        let Some(h) = v
+            .items
+            .get(&id)
+            .and_then(|it| it.history.iter().find(|h| Some(h.seq) == seq))
+        else {
+            return;
+        };
+        // put back only the whole texts; every other key stays as shown
+        let whole = self.hist_json_raw(v, id, h);
+        for side in ["from", "to"] {
+            if let Some(x) = whole.get(side) {
+                row[side] = x.clone();
+            }
+        }
+        if let Some(o) = row.as_object_mut() {
+            o.remove("text");
+            o.remove("full");
+        }
     }
 
     /// One item's whole timeline, unsorted: its own events, its comments
