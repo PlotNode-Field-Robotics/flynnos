@@ -380,7 +380,7 @@ pub fn visible_blob(v: &View, hash: &str) -> Option<VisibleBlob> {
 
 /// The attachments of a shown item, as the page lists them: only those
 /// [`visible_blob`] would serve.
-fn attachments_of(v: &View, n: u64) -> Vec<Value> {
+pub(crate) fn attachments_of(v: &View, n: u64) -> Vec<Value> {
     v.attachments_of(n)
         .into_iter()
         .filter(|r| r.live())
