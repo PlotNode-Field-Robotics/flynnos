@@ -86,6 +86,12 @@ pub struct LinkRule {
     /// `about` link). Shown in the rules list; this crate does not check it.
     pub requires: Option<String>,
     pub description: String,
+    /// Where a plugin rule pack lets this type start and end, when that is
+    /// narrower than `from`/`to` (projects: `needs` joins stages, `tracks`
+    /// starts at a step). Empty means the same as `from`/`to`. Only the
+    /// "types that fit" hint reads it (FT-971); the pack's rule enforces it.
+    pub hint_from: Vec<End>,
+    pub hint_to: Vec<End>,
 }
 
 impl LinkRule {
@@ -124,6 +130,14 @@ impl LinkRule {
             "tracks" => "tracked by".to_owned(),
             _ => format!("{name} (inward)"),
         };
+        // the projects pack's rules: PJ-002 (stage to stage), PJ-003 (a step
+        // tracks a ticket, epic, article or asset)
+        let pre = |p: &str| End::Prefix(p.to_owned());
+        let (hint_from, hint_to) = match name {
+            "needs" => (vec![pre("ST")], vec![pre("ST")]),
+            "tracks" => (vec![pre("SP")], vec![pre("FT"), pre("CDX"), pre("AS")]),
+            _ => (Vec::new(), Vec::new()),
+        };
         LinkRule {
             name: name.to_owned(),
             outward: name.to_owned(),
@@ -139,7 +153,21 @@ impl LinkRule {
             set_by: SetBy::Link,
             requires: None,
             description: description.to_owned(),
+            hint_from,
+            hint_to,
         }
+    }
+
+    /// Would a link of this type from `from` to `to` pass, as far as the
+    /// table and the pack's narrower ends say (FT-971)?
+    pub fn fits(&self, from: &Ref, to: &Ref) -> bool {
+        let ends = |hint: &[End], all: &[End], r: &Ref, f: Option<&Ref>| {
+            let list = if hint.is_empty() { all } else { hint };
+            list.iter().any(|e| e.accepts(r, f))
+        };
+        self.set_by == SetBy::Link
+            && ends(&self.hint_from, &self.from, from, None)
+            && ends(&self.hint_to, &self.to, to, Some(from))
     }
 }
 
@@ -176,6 +204,8 @@ fn rule(
         set_by: SetBy::Link,
         requires: None,
         description: description.to_owned(),
+        hint_from: Vec::new(),
+        hint_to: Vec::new(),
     }
 }
 

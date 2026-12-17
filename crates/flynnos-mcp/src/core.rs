@@ -19,7 +19,10 @@ use std::sync::Arc;
 pub const DEFAULT_MAX_BYTES: usize = 24_000;
 
 /// The fields the `get` work view adds to the summary's (FT-889).
-const WORK_FIELDS: &[&str] = &["priority", "category", "due", "waiting_on", "body"];
+const WORK_FIELDS: &[&str] = &["priority", "category", "due", "waiting_on", "why", "body"];
+
+/// At most this many claims of an article in the work view (FT-1072).
+pub const WORK_CLAIMS: usize = 10;
 
 /// How much of a body the `get` work view shows before it cuts (FT-889).
 pub const WORK_BODY_CHARS: usize = 1_500;
@@ -1358,6 +1361,30 @@ where
                     cut = true;
                 }
                 f.insert((*name).into(), v);
+            }
+            // an article's claims: what an agent edits with add_claim (FT-1072)
+            if !f.contains_key("claims")
+                && let Some(Value::Array(all)) = it.fields.get("claims")
+                && !all.is_empty()
+            {
+                let mut by_mark = Map::new();
+                for c in all {
+                    let m = c["mark"].as_str().unwrap_or("none").to_owned();
+                    let n = by_mark.get(&m).and_then(Value::as_u64).unwrap_or(0);
+                    by_mark.insert(m, json!(n + 1));
+                }
+                let shown: Vec<Value> = all.iter().take(WORK_CLAIMS).cloned().collect();
+                f.insert("claims".into(), self.shown("claims", json!(shown)));
+                o.insert(
+                    "claims_count".into(),
+                    json!({"total": all.len(), "by_mark": by_mark}),
+                );
+                if all.len() > WORK_CLAIMS {
+                    o.insert(
+                        "claims_more".into(),
+                        json!({"tool": "get", "arguments": {"ids": [id], "fields": ["claims"]}}),
+                    );
+                }
             }
         }
         if cut {
