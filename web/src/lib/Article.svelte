@@ -51,6 +51,7 @@
     tailSections = [],
     onreviewed,
     version = '',
+    onedit,
   }: {
     article: ArticleView;
     id: string;
@@ -69,6 +70,8 @@
     onreviewed?: () => void;
     /** The item version on screen (`v:N`); with it, the phone bar can add a photo. */
     version?: string;
+    /** Open the edit view (Codex C9); absent, no Edit button is drawn. */
+    onedit?: () => void;
   } = $props();
 
   const day = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' });
@@ -419,6 +422,7 @@
       {#if article.files.length}<button type="button" onclick={() => go('a-files')}>Files <span class="c">{article.files.length}</span></button>{/if}
       <button type="button" onclick={() => go('a-versions')}>Versions <span class="c">{article.versions.length}</span></button>
       {#each tailSections as t (t.id)}<button type="button" onclick={() => go(t.id)}>{t.label}</button>{/each}
+      {#if onedit}<button type="button" class="edit-tab" data-testid="article-edit-open" onclick={onedit}>Edit</button>{/if}
     </div>
 
     <div class="flow">
@@ -576,6 +580,7 @@
                     {:else}
                       <span class="mark" data-mark="none" title="No mark was recorded" data-testid="claim-mark">Unmarked</span>
                     {/if}
+                    {#if c.id}<span class="cid mono" title="Claim id" data-testid="claim-id">{c.id}</span>{/if}
                     {#if others.length}<span class="mark" data-mark="differ" data-testid="claim-differ" title="Another source gives a different value for this fact">Sources differ</span>{/if}
                   </span>
                   <span class="ctext">{c.text}{#if appliesText(c.applies)}<span class="ap mono"><span class="sr-only">Applies to&nbsp;</span>{appliesText(c.applies)}</span>{/if}</span>
@@ -811,6 +816,15 @@
     margin: 0;
     color: var(--text-dim);
     font-size: var(--fs-s);
+  }
+
+  .edit-tab {
+    margin-left: auto;
+  }
+
+  .cid {
+    color: var(--text-faint);
+    font-size: var(--fs-xs);
   }
 
   /* the review bar (Codex C5): amber while someone else's writing waits for

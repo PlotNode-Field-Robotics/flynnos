@@ -57,9 +57,12 @@ mod categories_tests;
 mod changes;
 #[cfg(test)]
 mod changes_tests;
+mod codex;
 mod codex_review;
 #[cfg(test)]
 mod codex_review_tests;
+#[cfg(test)]
+mod codex_tests;
 mod commands;
 mod decisions;
 #[cfg(test)]
@@ -148,6 +151,7 @@ pub use blob::{
 pub use categories::CategorySource;
 pub use changes::MAX_REASON_CHARS as MAX_CHANGE_REASON_CHARS;
 pub use changes::{ChangeRefusal, ChangeSource, DEFAULT_REASON};
+pub use codex::{CodexSource, MAX_Q_CHARS as MAX_CODEX_Q_CHARS};
 pub use commands::{CommandReply, Commands, NoCommands, OwnerPlanned};
 pub use decisions::{DecisionQuery, DecisionSource};
 pub use devices::DeviceSource;

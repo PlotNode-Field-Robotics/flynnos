@@ -25,6 +25,7 @@
   import type { Attachment } from 'svelte/attachments';
   import { ApiFailure, confirmed, Unconfirmed } from '../lib/api';
   import Article from '../lib/Article.svelte';
+  import ArticleEdit from '../lib/ArticleEdit.svelte';
   import BlockedMark from '../lib/BlockedMark.svelte';
   import Empty from '../lib/Empty.svelte';
   import HandOff from '../lib/HandOff.svelte';
@@ -173,6 +174,21 @@
   let marking = $state<string | null>(null);
   let markNote = $state<{ blob: string; text: string; ok: boolean } | null>(null);
   const marked = $derived(item ? isMarked(item) : false);
+
+  // The Codex edit view (Codex C9, FT-1036): offered only when the server
+  // says some field is shown exactly as stored, and never for an article of
+  // Flynn's own words (type words), which keeps them as recorded.
+  let editingArticle = $state<string | null>(null);
+  let articleNote = $state<{ id: string; text: string } | null>(null);
+  const articleEditable = $derived(!!item?.article && item.article.type !== 'words' && (item.article.exact?.length ?? 0) > 0);
+
+  async function articleSaved(id: string) {
+    editingArticle = null;
+    void syncIndex();
+    const fresh = await reload(id);
+    if (!still(id)) return;
+    articleNote = { id, text: fresh ? `Saved: version ${fresh.v.replace('v:', '')}.` : 'Saved. Reload to see it.' };
+  }
 
   async function readThis(a: ItemAttachment) {
     if (!item || marking) return;
@@ -1004,7 +1020,11 @@
     {:else if load.phase === 'failed'}
       <h1 class="mono">{route.id}</h1>
       <Empty title="Cannot read this item right now" why="The server did not answer. Reload to try again." />
+    {:else if item && item.article && editingArticle === item.id}
+      <!-- the Codex edit view (Codex C9): text with a live preview, claims, conflicts -->
+      <ArticleEdit {item} onclose={() => (editingArticle = null)} onsaved={() => void articleSaved(item.id)} />
     {:else if item && item.article}
+      {#if articleNote?.id === item.id}<p class="hint" role="status" data-testid="article-saved">{articleNote.text}</p>{/if}
       <!-- a Codex article reads like a Wikipedia page (Codex C1): rail, infobox, pictures, claims, versions -->
       <Article
         article={item.article}
@@ -1017,6 +1037,7 @@
         tailSections={[...(linkCount ? [{ id: 'h-links', label: 'Connected' }] : []), { id: 'h-history', label: 'History' }]}
         onreviewed={() => void reload(item.id)}
         version={item.v}
+        onedit={articleEditable ? () => ((articleNote = null), (editingArticle = item.id)) : undefined}
       >
         {#snippet tail()}
           {#if item.closed}<p class="hint" data-testid="closed-chip">Closed.</p>{/if}

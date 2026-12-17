@@ -430,7 +430,7 @@ fn a_small_budget_keeps_every_rule_and_a_changes_digest() {
             );
         }
     }
-    let small = ok(c, &a(), "brief", json!({"budget": 1500}));
+    let small = ok(c, &a(), "brief", json!({"budget": 500}));
     // the safety rule in full, the others as id and first words
     let rules: Vec<&str> = small["rules"]
         .as_array()

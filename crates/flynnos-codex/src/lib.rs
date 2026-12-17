@@ -304,7 +304,13 @@ impl Schema for CodexSchema {
     /// A new tag that looks like a known one (starter list or on an article)
     /// warns `similar_tag`. Tags this schema cannot place (a ticket's) are
     /// only compared, never refused.
-    fn tag_warnings(&self, view: &View, added: &[String], path: &str) -> Vec<Warning> {
+    fn tag_warnings(
+        &self,
+        view: &View,
+        _kind: &KindSpec,
+        added: &[String],
+        path: &str,
+    ) -> Vec<Warning> {
         added
             .iter()
             .filter(|t| !tags::known(view, t))

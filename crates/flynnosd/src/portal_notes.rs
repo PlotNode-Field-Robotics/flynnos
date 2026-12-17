@@ -8,7 +8,8 @@
 //! wrote it for, how many tick boxes are ticked, how many photos it has, and
 //! what it is about. One note adds its whole body, its files, the links that
 //! can be taken away, how many versions it has, and the notes written about
-//! it (an agent's note about Flynn's note is shown under his words).
+//! it (an agent's note about Flynn's note is shown under his words), and the
+//! tickets made from its lines (`sparked` links, with the quoted line).
 //!
 //! The same limits as the item page: an `about` end is listed only when the
 //! Portal may show it (it exists, is not voided, is not a hidden kind), and a
@@ -35,6 +36,10 @@ const MAX_TAGS: usize = 20;
 const MAX_TAG: usize = 60;
 /// The link type a note uses for what it is about.
 const ABOUT: &str = "about";
+/// The link type from a note to a ticket made from one of its lines (FT-866).
+const SPARKED: &str = "sparked";
+/// The longest quoted line a `sparked` link's anchor is shown with.
+const MAX_QUOTE: usize = 2_000;
 
 /// The notes over the store's read model.
 pub struct StoreNotes<S: disc::Store>
@@ -163,6 +168,38 @@ fn about_of(v: &View, schema: &dyn Schema, n: u64) -> Vec<Value> {
                 "id": display(id),
                 "kind": it.kind,
                 "title": title_of(schema, it),
+                "link": r.display(),
+            }))
+        })
+        .take(MAX_ABOUT)
+        .collect()
+}
+
+/// The tickets made from note `n` (live `sparked` links to items the Portal
+/// may show), each with the line it quotes when the link's anchor has one,
+/// so the Notes screen can mark the line "→ FT-n" without touching the note.
+fn sparked_of(v: &View, schema: &dyn Schema, n: u64) -> Vec<Value> {
+    v.links_out(n)
+        .into_iter()
+        .filter(|r| r.live() && r.ty == SPARKED)
+        .filter_map(|r| {
+            let id = flynnos_items::model::id_of_ref(&r.to)?;
+            let it = v.items.get(&id)?;
+            if it.voided || HIDDEN_KINDS.contains(&it.kind.as_str()) {
+                return None;
+            }
+            let quote = r
+                .anchor
+                .as_ref()
+                .and_then(|a| a.get("quote"))
+                .and_then(Value::as_str)
+                .filter(|q| q.chars().count() <= MAX_QUOTE);
+            Some(json!({
+                "id": display(id),
+                "kind": it.kind,
+                "title": title_of(schema, it),
+                "status": text(it, "status"),
+                "quote": quote,
                 "link": r.display(),
             }))
         })
@@ -302,6 +339,7 @@ fn one(v: &View, schema: &dyn Schema, n: u64) -> Option<Value> {
     o.insert("attachments".into(), json!(attachments_of(v, n)));
     o.insert("versions".into(), json!(it.version));
     o.insert("notes_about".into(), json!(about_me));
+    o.insert("sparked".into(), json!(sparked_of(v, schema, n)));
     Some(out)
 }
 
