@@ -202,6 +202,30 @@ fn the_same_name_again_is_a_new_version_and_prune_keeps_the_last_five_of_a_large
     // nothing left to prune
     let (sc, err, _) = t.call("plan", json!({"ops":[{"op":"prune_files","id":"CDX-1"}]}));
     assert!(err, "{sc}");
+    // FT-1064: said as nothing to do, not as a missing item to search for
+    let text = sc.to_string();
+    assert!(text.contains("nothing to prune"), "{sc}");
+    assert!(!text.contains("title"), "{sc}");
+    // the claim's keys sent flat get one pointer to the claim shape
+    let (sc, err, _) = t.call(
+        "plan",
+        json!({"ops":[{"op":"add_claim","id":"CDX-1","text":"Holds 5 quarts",
+            "mark":"source-says","source":"manual"}]}),
+    );
+    assert!(err, "{sc}");
+    let probs = sc["error"]["problems"].as_array().unwrap();
+    assert_eq!(probs.len(), 1, "{sc}");
+    assert_eq!(probs[0]["path"], "/ops/0/claim", "{sc}");
+    let fix = probs[0]["fix"].as_str().unwrap();
+    assert!(fix.contains("\"claim\":{"), "{sc}");
+    assert!(fix.contains("Holds 5 quarts"), "{sc}");
+    // a flat field on update points inside set
+    let (sc, err, _) = t.call(
+        "plan",
+        json!({"ops":[{"op":"update","id":"CDX-1","expected_version":"v:1","status":"doing"}]}),
+    );
+    assert!(err, "{sc}");
+    assert!(sc.to_string().contains("put it inside set"), "{sc}");
 }
 
 #[test]

@@ -135,11 +135,14 @@ fn prune_files(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
         .map(|n| format!("LK-{n}"))
         .collect();
     if links.is_empty() {
-        return Err(vec![Problem::new(
-            format!("{}/id", ctx.path),
-            "not_found",
-            "no file has versions past the last 5",
-        )]);
+        return Err(vec![
+            Problem::new(
+                format!("{}/id", ctx.path),
+                "illegal_state",
+                "nothing to prune: no file has versions past the last 5",
+            )
+            .fix("drop this op; prune_files is only needed once a file has a 6th version"),
+        ]);
     }
     Ok(json!({"op": "for_each", "values": links,
         "template": {"op": "detach", "link": "{value}"}}))
@@ -149,6 +152,34 @@ fn add_claim(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
     let path = ctx.path;
     // a `reason` (KR-001 asks one to change a list Flynn wrote) is taken off
     // every op by TRON before this runs, and goes with the update
+    // FT-1064: the claim's own keys sent flat get one pointer to the shape
+    let flat: Vec<&str> = ["text", "mark", "source", "applies"]
+        .into_iter()
+        .filter(|k| op.get(*k).is_some())
+        .collect();
+    if !flat.is_empty() && op.get("claim").is_none() {
+        let mut inner = serde_json::Map::new();
+        for k in &flat {
+            inner.insert((*k).to_string(), op[*k].clone());
+        }
+        let mut shown = op.clone();
+        if let Some(o) = shown.as_object_mut() {
+            for k in &flat {
+                o.remove(*k);
+            }
+            o.insert("claim".into(), Value::Object(inner));
+        }
+        return Err(vec![
+            bad(
+                format!("{path}/claim"),
+                format!(
+                    "{} go inside claim: claim is {{text, mark, applies, source}}",
+                    flat.join(", ")
+                ),
+            )
+            .fix(shown.to_string()),
+        ]);
+    }
     let it = article(ctx, op, &["op", "kind", "id", "claim", "expected_version"])?;
     let Some(claim) = op.get("claim").filter(|c| c.is_object()) else {
         return Err(vec![

@@ -755,6 +755,13 @@ impl<'a> Parser<'a> {
                         "on update use set (fields is for create); allowed here: {}",
                         allowed.join(", ")
                     )
+                } else if allowed.contains(&"set") && !allowed.contains(&"fields") {
+                    // FT-1064: capture and create take flat fields, so a
+                    // flat field on update is the natural first guess
+                    format!(
+                        "if {k} is a field, put it inside set: \"set\": {{\"{k}\": ...}}; allowed here: {}",
+                        allowed.join(", ")
+                    )
                 } else if k == "set" && allowed.contains(&"fields") {
                     format!(
                         "on create use fields (set is for update); allowed here: {}",
