@@ -54,6 +54,16 @@ fn envelope(id: &str, key: &str, version: u32) -> Result<CommandEnvelope, Envelo
     CommandEnvelope::parse(env.to_string().as_bytes())
 }
 
+/// A refused plan whose every problem is a conflict: the op says so when
+/// the version read is not the article's now.
+fn stale(r: &CommandReply) -> bool {
+    r.status == StatusCode::UNPROCESSABLE_ENTITY
+        && r.body
+            .get("problems")
+            .and_then(Value::as_array)
+            .is_some_and(|ps| !ps.is_empty() && ps.iter().all(|p| p["code"] == "conflict"))
+}
+
 /// The write itself, through `run` (the command runner as the signed-in
 /// person): plan `review_article`, then apply that plan with the same key.
 /// A plan refused (a conflict, a rule) is the answer as it is. Blocking.
@@ -74,6 +84,18 @@ pub fn mark_read(
         Err(e) => return bad(e.to_string()),
     };
     let planned = run(plan);
+    if stale(&planned) {
+        // the article changed since the version on his screen: 409, so the
+        // page asks him to read it again (FT-1104)
+        return CommandReply {
+            status: StatusCode::CONFLICT,
+            body: json!({
+                "error": "conflict",
+                "message": "it changed since you read it; nothing was written",
+                "problems": planned.body.get("problems").cloned().unwrap_or(Value::Null),
+            }),
+        };
+    }
     if planned.status != StatusCode::OK {
         return planned;
     }

@@ -242,20 +242,35 @@ fn review_article(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
         .strip_prefix("v:")
         .and_then(|n| n.parse::<u32>().ok())
         .filter(|n| *n >= 1);
-    if read.is_none() {
+    let Some(read) = read else {
         return Err(vec![bad(
             format!("{path}/expected_version"),
             "expected_version is the version read, like v:5",
         )]);
+    };
+    // a version that is not the article's now is a conflict: he reads it
+    // again. Said here, by name, because the update's own version check is
+    // per field and would let a stale read through when the change since
+    // touched other fields; CDX-015 refuses that too (FT-1104).
+    if read != it.version {
+        let shown = flynnos_items::ids::display(it.id);
+        return Err(vec![
+            Problem::new(
+                format!("{path}/expected_version"),
+                "conflict",
+                format!(
+                    "{shown} is at v:{} but you read v:{read}; nothing was written",
+                    it.version
+                ),
+            )
+            .fix(format!(
+                "read {shown} again; I've read it names the version on the screen"
+            )),
+        ]);
     }
-    // `reviewed` names the version the article is at, and the update only
-    // lands at the version he read, so the two are the same whenever it is
-    // written. A version that is not the article's now is then a conflict
-    // (409, read it again), said by the update's own version check, not a
-    // CDX-015 refusal (FT-1104).
     Ok(
         json!({"op": "update", "id": flynnos_items::ids::display(it.id),
-        "expected_version": exp, "set": {"reviewed": it.version}}),
+        "expected_version": exp, "set": {"reviewed": read}}),
     )
 }
 
