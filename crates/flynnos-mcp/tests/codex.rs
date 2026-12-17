@@ -202,6 +202,30 @@ fn the_same_name_again_is_a_new_version_and_prune_keeps_the_last_five_of_a_large
     // nothing left to prune
     let (sc, err, _) = t.call("plan", json!({"ops":[{"op":"prune_files","id":"CDX-1"}]}));
     assert!(err, "{sc}");
+    // FT-1064: said as nothing to do, not as a missing item to search for
+    let text = sc.to_string();
+    assert!(text.contains("nothing to prune"), "{sc}");
+    assert!(!text.contains("title"), "{sc}");
+    // the claim's keys sent flat get one pointer to the claim shape
+    let (sc, err, _) = t.call(
+        "plan",
+        json!({"ops":[{"op":"add_claim","id":"CDX-1","text":"Holds 5 quarts",
+            "mark":"source-says","source":"manual"}]}),
+    );
+    assert!(err, "{sc}");
+    let probs = sc["error"]["problems"].as_array().unwrap();
+    assert_eq!(probs.len(), 1, "{sc}");
+    assert_eq!(probs[0]["path"], "/ops/0/claim", "{sc}");
+    let fix = probs[0]["fix"].as_str().unwrap();
+    assert!(fix.contains("\"claim\":{"), "{sc}");
+    assert!(fix.contains("Holds 5 quarts"), "{sc}");
+    // a flat field on update points inside set
+    let (sc, err, _) = t.call(
+        "plan",
+        json!({"ops":[{"op":"update","id":"CDX-1","expected_version":"v:1","status":"doing"}]}),
+    );
+    assert!(err, "{sc}");
+    assert!(sc.to_string().contains("put it inside set"), "{sc}");
 }
 
 #[test]
@@ -248,4 +272,34 @@ fn a_failing_attach_leaves_no_article_and_extracts_follow_their_file() {
     );
     let s = get(&t, "@codex/search/bootloader", "full");
     assert_eq!(s["fields"]["count"], 1, "{s}");
+}
+
+/// FT-1072: the work view, the read apply offers after writing a page,
+/// carries the article's claims (counted by mark) and why.
+#[test]
+fn the_work_view_of_an_article_shows_its_claims_and_why() {
+    let t = boot("work");
+    let claims: Vec<Value> = (0..12)
+        .map(|i| json!({"text":format!("fact {i}"),"mark":if i % 3 == 0 {"tested"} else {"source-says"},"source":format!("p. {i}")}))
+        .collect();
+    t.apply(
+        json!([{"op":"create","kind":"article","fields":{"title":"Pump notes","why":"how the pump restarts",
+            "claims":claims}}]),
+        "key-apply-001072",
+    );
+    let it = get(&t, "CDX-1", "work");
+    assert_eq!(it["fields"]["why"], "how the pump restarts", "{it}");
+    assert_eq!(
+        it["fields"]["claims"].as_array().map(Vec::len),
+        Some(10),
+        "{it}"
+    );
+    assert_eq!(it["fields"]["claims"][0]["text"], "fact 0", "{it}");
+    assert_eq!(it["claims_count"]["total"], 12, "{it}");
+    assert_eq!(it["claims_count"]["by_mark"]["tested"], 4, "{it}");
+    assert_eq!(
+        it["claims_more"]["arguments"]["fields"],
+        json!(["claims"]),
+        "{it}"
+    );
 }

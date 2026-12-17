@@ -1,0 +1,15 @@
+{
+  "id": "codex",
+  "path": "/codex",
+  "order": 30,
+  "label": "Codex",
+  "hint": "Every page about a device, manual, job or tool, as picture cards with search and filters",
+  "component": "Codex",
+  "show": "refused",
+  "menu": {
+    "key": "codex",
+    "icon": "codex",
+    "group": "main",
+    "order": 30
+  }
+}

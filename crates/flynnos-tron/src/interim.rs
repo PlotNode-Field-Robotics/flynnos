@@ -1620,6 +1620,21 @@ where
             .map_err(|m| Problem::new(format!("{path}/id"), "invalid_argument", m))?;
         // comments go on listed items (tickets), not on registry records
         // such as categories
+        // a voided item says so, as get does, never "does not exist" (FT-1061)
+        let voided = self.reader.read(|v, _| {
+            v.items
+                .get(&id)
+                .filter(|i| i.voided)
+                .map(|i| i.voided_text())
+        });
+        if let Some(text) = voided {
+            return Err(Problem::new(
+                format!("{path}/id"),
+                "not_found",
+                format!("{text}; it takes no comments"),
+            )
+            .fix("get it to see why it was voided; comment on a live item instead"));
+        }
         let kind = self.reader.read(|v, _| {
             v.items
                 .get(&id)
@@ -1854,6 +1869,21 @@ where
                             "note goes on a close or update of one item by id",
                         )
                         .fix("send one comment op per item beside the ops instead"),
+                    ),
+                    // FT-1073: a note on an item this plan creates is the
+                    // note's problem, not the id's
+                    Some(id) if id.as_str().is_some_and(|s| s.starts_with('$')) => problems.push(
+                        Problem::new(
+                            format!("{path}/note"),
+                            "invalid_argument",
+                            format!(
+                                "note on {name} of {}: the item is made in this plan and has no id to comment on until the apply",
+                                id.as_str().unwrap_or_default()
+                            ),
+                        )
+                        .fix(format!(
+                            "drop the note here and put its words in the create's body, or send the {name} with its note in a second plan after the apply"
+                        )),
                     ),
                     Some(id) => {
                         let c = json!({"op": "comment", "id": id, "body": note});

@@ -392,8 +392,10 @@ pub fn brief_cfg(
     k: Option<&Arc<kora::Kora>>,
 ) -> flynnos_mcp::brief::BriefCfg {
     if let Some(k) = k {
-        let k = Arc::clone(k);
-        cfg.kora = Some(Arc::new(move |now| k.brief_block(now)));
+        let b = Arc::clone(k);
+        cfg.kora = Some(Arc::new(move |now| b.brief_block(now)));
+        let r = Arc::clone(k);
+        cfg.kora_read = Some(Arc::new(move |path, now| r.mcp_view(path, now)));
     }
     cfg
 }

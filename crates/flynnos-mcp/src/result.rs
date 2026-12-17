@@ -245,7 +245,24 @@ pub fn legal_next_for(tool: &str, ids: &[String], err: &Value) -> Vec<Value> {
                     .and_then(|p| p["message"].as_str())
                     .map(named_in)
                     .unwrap_or_default();
-                if let Some(rc) = said.iter().find(|n| n.starts_with("rc-")) {
+                // a store refusal has no problems: its text is the error's
+                let text = problem
+                    .as_ref()
+                    .and_then(|p| p["message"].as_str())
+                    .or_else(|| err["message"].as_str())
+                    .unwrap_or("");
+                let voided_id = text
+                    .contains(" was voided")
+                    .then(|| named_in(text).into_iter().find(|n| !n.starts_with("rc-")))
+                    .flatten();
+                if let Some(id) = voided_id {
+                    // FT-1061: it is there, voided; no search, no remake
+                    vec![call(
+                        "get",
+                        json!({"ids": [id]}),
+                        format!("{id} is voided; get shows when, by whom and why"),
+                    )]
+                } else if let Some(rc) = said.iter().find(|n| n.starts_with("rc-")) {
                     vec![call(
                         "history",
                         json!({"since": "m:<recent marker>", "limit": 20}),
@@ -292,11 +309,49 @@ pub fn legal_next_for(tool: &str, ids: &[String], err: &Value) -> Vec<Value> {
             ),
             only_owner("only the holder (with its claim token) or the owner can end the claim early; otherwise wait seconds_left and plan again".into()),
         ],
-        "stale_generation" | "claim_expired" => vec![call(
-            "claim",
-            json!({"ids": ids_or("<item id>"), "idempotency_key": key_hint()}),
-            "claim the item again, then plan and apply with the new token".into(),
-        )],
+        // FT-1074: someone holds it now: read, comment or wait, as locked
+        "stale_generation"
+            if problem
+                .as_ref()
+                .is_some_and(|p| p.get("holder").is_some()) =>
+        {
+            vec![
+                call("get", json!({"ids": ids_or("<item id>"), "view": "work"}), "read what the new holder changed before you write anything".into()),
+                call(
+                    "comment",
+                    json!({"id": first_id, "body": "...", "idempotency_key": key_hint()}),
+                    "comments are never locked: tell the holder what you had done".into(),
+                ),
+                call(
+                    "claim",
+                    json!({"ids": ids_or("<item id>"), "idempotency_key": key_hint()}),
+                    "only after the problem's seconds_left: claim it again, then plan from a fresh read".into(),
+                ),
+            ]
+        }
+        "stale_generation" | "claim_expired" => {
+            // a renew names no items: take them from the problem's text
+            // rather than a placeholder (FT-1074)
+            let said: Vec<String> = problem
+                .as_ref()
+                .and_then(|p| p["message"].as_str())
+                .or_else(|| err["message"].as_str())
+                .map(named_in)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|n| !n.starts_with("cl-") && !n.starts_with("rc-"))
+                .collect();
+            let ids = if ids.is_empty() && !said.is_empty() {
+                json!(said)
+            } else {
+                ids_or("<item id>")
+            };
+            vec![call(
+                "claim",
+                json!({"ids": ids, "idempotency_key": key_hint()}),
+                "claim the item again, then plan and apply with the new token".into(),
+            )]
+        }
         // FT-945: a release names a claim, not an item: the brief lists
         // the caller's live claims; a get with no ids is refused
         "claim_not_found" if ids.is_empty() => vec![call(
@@ -332,6 +387,18 @@ pub fn legal_next_for(tool: &str, ids: &[String], err: &Value) -> Vec<Value> {
                 return vec![only_owner(format!(
                     "this connection's grant lacks {n}. Only the owner can add it: reconnect the connector so a consent page opens and tick {n}, or on the box run `flynnosd grants pending`, then `flynnosd grants approve <display id> --scopes \"<every scope to keep> {n}\"`. Nothing is granted automatically."
                 ))];
+            }
+            // FT-1062: a wrong claim token is the holder's to fix, as on
+            // release (FT-594): send it again, or replay the claim call
+            if problem
+                .as_ref()
+                .is_some_and(|p| p["path"].as_str() == Some("/claim/token"))
+            {
+                return vec![
+                    call(tool, json!({"claim": {"id": "<cl-N>", "token": "<the token your claim call returned>"}}), "send it again with the token exactly as claim returned it".into()),
+                    call("claim", json!({"ids": ids_or("<the claimed ids>"), "idempotency_key": "<the key of your claim call>"}), "lost the token? your claim call sent again with the same ids, ttl_s and idempotency_key returns it while the lease is live".into()),
+                    only_owner("only if neither works: the owner can release the claim without the token".into()),
+                ];
             }
             let owner_text = fix
                 .as_deref()
