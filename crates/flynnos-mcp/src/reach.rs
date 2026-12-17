@@ -676,9 +676,6 @@ impl<S: disc::Store> Core<S>
 where
     S::Error: std::fmt::Debug,
 {
-    /// `@health`'s `devices`: every ready SSH device of the list with what
-    /// the service's last look said (FT-882). The same state the brief's
-    /// device lines and `device list` show; never a guess.
     /// Add `now` to the device rows of a `get` (`items`) or `find`
     /// (`rows`, or each result's `rows`) answer. Only where the service
     /// looks at devices, for a caller with devices:read, and only for
@@ -741,6 +738,9 @@ where
         r
     }
 
+    /// `@health`'s `devices`: every ready SSH device of the list with what
+    /// the service's last look said (FT-882). The same state the brief's
+    /// device lines and `device list` show; never a guess.
     pub(crate) fn device_health(&self, v: &View, now: i64) -> Vec<Value> {
         ready_items(v)
             .map(|it| {
