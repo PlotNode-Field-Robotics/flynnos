@@ -123,6 +123,12 @@ fn who_wrote_it_filters_and_an_empty_touched_says_why() {
         json!({"filter": {"touched": {"by": "flynn", "since": "2026-12-01"}}}),
     );
     assert_eq!(ids(&r), ["FT-2"], "{r}");
+    // another filter narrowed it: no note blaming the window
+    let r = find(
+        &c,
+        json!({"filter": {"touched": "flynn", "status": "done"}}),
+    );
+    assert!(r.get("touched_note").is_none(), "{r}");
     // a name nobody writes under is named as unknown
     let r = find(&c, json!({"filter": {"touched": "flyn"}}));
     assert!(

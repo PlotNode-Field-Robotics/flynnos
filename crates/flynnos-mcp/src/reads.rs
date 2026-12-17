@@ -1346,11 +1346,19 @@ where
             // touched found nothing: say why, so a typo or a day window does
             // not read as "they wrote nothing" (FT-1071)
             if total == 0
+                && filter.is_empty()
+                && links.is_empty()
+                && text.is_empty()
                 && let Some(t) = &touched
             {
-                let known = v.items.values().any(|it| {
-                    it.created.agent == t.by || it.history.iter().any(|h| h.meta.agent == t.by)
-                });
+                // the same evidence as acts, over all time
+                let ever = Touched {
+                    by: t.by.clone(),
+                    from: i64::MIN,
+                    to: i64::MAX,
+                    since_given: true,
+                };
+                let known = !ever.acts(v).is_empty();
                 o["touched_note"] = json!(if !known {
                     format!("no change by {} is recorded; check the name (created_by and prov list writers)", t.by)
                 } else if !t.since_given {
