@@ -1,0 +1,12 @@
++-o AppleSmartBattery  <class AppleSmartBattery, id 0x100000000, registered, matched, active, busy 0 (0 ms), retain 7>
+    {
+      "BatteryInstalled" = Yes
+      "Serial" = "TESTSERIAL000000"
+      "CycleCount" = 1043
+      "DesignCapacity" = 6000
+      "AppleRawMaxCapacity" = 4260
+      "NominalChargeCapacity" = 4300
+      "PermanentFailureStatus" = 0
+      "BatteryData" = {"CycleCount"=1,"DesignCapacity"=1,"Serial"="TESTSERIAL000000"}
+      "MaxCapacity" = 100
+    }

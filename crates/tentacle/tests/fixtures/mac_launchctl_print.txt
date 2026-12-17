@@ -1,0 +1,20 @@
+system/org.example.synthetic = {
+	active count = 1
+	path = /Library/LaunchDaemons/org.example.synthetic.plist
+	type = LaunchDaemon
+	state = running
+
+	program = /usr/local/libexec/example/synthetic
+	arguments = {
+		/usr/local/libexec/example/synthetic
+		--state = nested
+	}
+
+	runs = 7
+	pid = 4242
+	last exit code = 78: EX_CONFIG
+	last terminating signal = Abort trap: 6
+	event triggers = {
+		runs = 999
+	}
+}

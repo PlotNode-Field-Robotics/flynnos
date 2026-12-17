@@ -1,16 +1,37 @@
 ---
 id: close_loop
 kind: plan-op
-summary: plan/apply op `close_loop` (records plugin)
+summary: Close an open loop (a thing owed)
 spec_hash: 8eb7aa18fc2d201a
 ---
 
 # close_loop
 
-Close an open loop (a thing owed), with an optional note on how it ended.
+Closes an open loop, with an optional note on how it ended. It stands for an `update` setting `state` to `closed`. Owner and agents.
 
-`{"op":"close_loop","id":"OL-3","note":"sent and acknowledged"}`
+## What it needs
 
-Only an `open` loop closes. The note is 1 to 300 characters.
+- `id`: the loop, like `OL-3`.
+- `note`: optional, 1 to 300 characters, kept as `closed_note`.
+- `expected_version`: optional.
 
-Why: loops are closed on purpose, so what is still owed is always what the brief shows.
+## What comes back
+
+An `update` of the loop. What is still owed is whatever the brief still shows.
+
+## When it fails
+
+- `not_found`: `id` is not a live open loop.
+- `illegal_state`: it is not `open`.
+- `invalid_argument`: a bad `note`, or an unknown property.
+
+## Example
+
+```json
+{"op":"close_loop","id":"OL-3","note":"sent and acknowledged"}
+```
+
+## See also
+
+- [accept_handoff](../plan-op/accept_handoff.md): take over a handoff
+- [brief](../mcp-tool/brief.md): shows open loops

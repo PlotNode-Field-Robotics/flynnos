@@ -1,4 +1,4 @@
-//! `skill-check`: see `lib.rs` and `docs/gem/cli/skill-check.md`.
+//! `skill-check`: see `lib.rs` and `docs/gem/command/helpers.md`.
 
 use skill_check::{USAGE, check_tree};
 use std::path::PathBuf;

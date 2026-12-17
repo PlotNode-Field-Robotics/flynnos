@@ -185,3 +185,42 @@ fn the_text_stays_data() {
         );
     }
 }
+
+/// FT-738: what the card shows as "Working on" and "Last update".
+#[test]
+fn tickets_in_doing_are_listed_and_new_updates_counted() {
+    let r = rig();
+    let b = r.call("brief", json!({}));
+    assert!(b.get("working_on").is_none(), "{b}");
+    for n in 1..=7 {
+        let status = if n == 1 { "todo" } else { "doing" };
+        let p = r.call(
+            "plan",
+            json!({"ops": [{"op": "create", "kind": "task",
+                "fields": {"subject": format!("Synthetic job {n}"), "status": status}}]}),
+        );
+        r.call(
+            "apply",
+            json!({"plan_id": p["plan_id"], "idempotency_key": format!("k-doing-{n:04}")}),
+        );
+        r.clock.advance(1_000);
+    }
+    r.update(1, json!({"title": "Synthetic one", "body": "b"}));
+    let b = r.call("brief", json!({}));
+    let w = &b["working_on"];
+    assert_eq!(w["total"], 6, "{w}");
+    let ids: Vec<&str> = w["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["FT-7", "FT-6", "FT-5", "FT-4", "FT-3"]);
+
+    let m = b["marker"].clone();
+    let none = r.call("brief", json!({"since": m}));
+    assert_eq!(none["status_updates"]["new"], 0, "{none}");
+    r.update(2, json!({"title": "Synthetic two", "body": "b"}));
+    let one = r.call("brief", json!({"since": m}));
+    assert_eq!(one["status_updates"]["new"], 1, "{one}");
+}

@@ -143,8 +143,22 @@ fn catalog_is_strict_honest_and_deterministic() {
     assert_eq!(
         names,
         [
-            "brief", "find", "get", "history", "plan", "apply", "claim", "release", "comment",
-            "upload"
+            "brief",
+            "find",
+            "get",
+            "history",
+            "recall",
+            "plan",
+            "apply",
+            "claim",
+            "release",
+            "comment",
+            "upload",
+            "device",
+            "device_copy",
+            "home_assistant",
+            "screen",
+            "tv"
         ]
     );
     for d in &t.core.catalog {
@@ -172,6 +186,14 @@ fn catalog_is_strict_honest_and_deterministic() {
         assert_eq!(a["readOnlyHint"], json!(d.read_only));
         if d.write {
             assert_eq!(a["readOnlyHint"], json!(false));
+            if d.name.starts_with("device") || ["home_assistant", "screen", "tv"].contains(&d.name)
+            {
+                // a command is a new job every time, on purpose: the same
+                // one twice is no retry. The hint says so, and no client
+                // repeats the call by itself.
+                assert_eq!(a["idempotentHint"], json!(false));
+                continue;
+            }
             assert!(
                 d.schema["required"]
                     .as_array()
@@ -219,7 +241,12 @@ fn epic_with_children_is_one_plan_and_one_apply() {
     let p = t.ok("plan", json!({"ops": epic()}), &a);
     assert!(p["plan_id"].as_str().unwrap().starts_with("pl-"));
     assert_eq!(p["next_call"]["tool"], "apply");
-    assert_eq!(p["warnings"].as_array().unwrap().len(), 0);
+    // FT-641: no empty lists and no fixed text
+    assert!(p.get("warnings").is_none(), "{p}");
+    assert!(
+        p.get("digest").is_none() && p.get("interim").is_none(),
+        "{p}"
+    );
     assert_eq!(
         t.ok("find", json!({"count_only": true}), &a)["counts"]["total"],
         0,
@@ -410,9 +437,18 @@ fn concurrent_agents_on_other_fields_both_apply_and_on_the_same_field_conflict()
     // the version the other agent's apply made, read back after it
     let now_v = t.ok("get", json!({"ids": ["FT-1"]}), &a)["items"][0]["v"].clone();
     assert_eq!(c["changed_by"]["versions"], now_v, "{c}");
-    // legal_next names the conflicting item although the call had no ids (FT-407)
+    // legal_next names the conflicting item although the call had no ids
+    // (FT-407); the retry with its current v comes first (FT-901)
+    assert_eq!(sc["error"]["legal_next"][0]["tool"], "plan", "{sc}");
+    assert!(
+        sc["error"]["legal_next"][0]["args"]["ops"]
+            .as_str()
+            .unwrap()
+            .contains("for FT-1"),
+        "{sc}"
+    );
     assert_eq!(
-        sc["error"]["legal_next"][0]["args"]["ids"],
+        sc["error"]["legal_next"][1]["args"]["ids"],
         json!(["FT-1"]),
         "{sc}"
     );
@@ -508,12 +544,21 @@ fn leases_expire_and_stale_generations_are_refused() {
     assert_eq!(c2["data"]["generations"]["FT-1"], 2);
     let (sc, _, _) = t.call("plan", json!({"ops": [{"op":"update","id":"FT-1","expected_version":"v:2","set":{"priority":3}}], "claim": {"id": "cl-1", "token": token}}), &a);
     assert_eq!(sc["error"]["problems"][0]["code"], "stale_generation");
+    // FT-1074: the holder block as locked gives it, and no plain claim again
+    let p0 = &sc["error"]["problems"][0];
+    assert_eq!(p0["claim"], "cl-2", "{sc}");
+    assert!(p0["session"].is_string(), "{sc}");
+    assert!(p0["seconds_left"].is_number(), "{sc}");
+    assert_eq!(sc["error"]["legal_next"][0]["tool"], "get", "{sc}");
     let (sc, _, _) = t.call(
         "claim",
         json!({"renew": {"id": "cl-1", "token": token}, "idempotency_key": "key-claim-a2"}),
         &a,
     );
     assert_eq!(sc["mws"]["code"], "stale_generation");
+    // the renew's next step names the item, not a placeholder
+    assert!(!sc.to_string().contains("<item id>"), "{sc}");
+    assert!(sc.to_string().contains("\"ids\":[\"FT-1\"]"), "{sc}");
     // a wrong token is not permitted; release with the right one frees the item
     let (sc, _, _) = t.call(
         "release",
@@ -665,10 +710,17 @@ fn brief_history_and_the_change_feed() {
     assert!(ops.contains(&"create") && ops.contains(&"link"));
     assert!(h["next_since"].as_str().unwrap().starts_with("m:"));
     let h = t.ok("history", json!({"id": "FT-2"}), &a);
-    assert_eq!(h["entries"][0]["op"], "link");
-    assert_eq!(h["entries"][0]["agent"], "a");
+    // b's claim is the newest entry (FT-767), then a's link
+    assert_eq!(h["entries"][0]["op"], "claim");
+    assert_eq!(h["entries"][0]["agent"], "b");
+    assert_eq!(h["entries"][1]["op"], "link");
+    assert_eq!(h["entries"][1]["agent"], "a");
+    // view history reads the same entries as the history tool, the claim
+    // included (FT-896)
     let g = t.ok("get", json!({"ids": ["FT-2"], "view": "history"}), &a);
-    assert_eq!(g["items"][0]["history"].as_array().unwrap().len(), 2);
+    let n = h["entries"].as_array().unwrap().len();
+    assert_eq!(g["items"][0]["history"].as_array().unwrap().len(), n);
+    assert_eq!(g["items"][0]["history"][0]["op"], "claim");
 }
 
 #[test]
@@ -956,6 +1008,28 @@ fn comment_batch_failing_in_the_middle_writes_nothing() {
         "/comments/1/id"
     );
     assert_eq!(marker(&t), m0);
+}
+
+/// FT-599: a batch with one missing id names that id, with its prefix, and
+/// the next step checks it, not the first (existing) id of the request.
+#[test]
+fn comment_batch_with_a_missing_id_names_that_id() {
+    let (t, a) = seeded();
+    let (sc, err, _) = t.call(
+        "comment",
+        json!({"comments": [{"id": "FT-2", "body": "ok"}, {"id": "FT-99", "body": "x"}],
+            "idempotency_key": "key-cbatch-599"}),
+        &a,
+    );
+    assert!(err);
+    assert_eq!(sc["error"]["code"], "not_found");
+    assert_eq!(
+        sc["error"]["problems"][0]["message"],
+        "item FT-99 does not exist"
+    );
+    let next = sc["error"]["legal_next"].to_string();
+    assert!(next.contains("FT-99"), "{next}");
+    assert!(!next.contains("FT-2\""), "{next}");
 }
 
 #[test]
@@ -1572,6 +1646,8 @@ fn seen_markers_through_get_find_and_mark_seen() {
     let ft1 = flynnos_items::plan::parse_id(&**t.core.store.schema(), "FT-1").unwrap();
     let g = t.ok("get", json!({"ids": ["FT-1"], "seen": true}), &f);
     assert_eq!(g["items"][0]["seen"], Value::Null);
+    // never seen: no `seen` key at all, not a null (FT-647)
+    assert!(g["items"][0].as_object().unwrap().get("seen").is_none());
     assert_eq!(g["items"][0]["unseen"], json!(true));
     // marking is a merge-safe op applied inline: no plan, no new tool
     let m = t.ok(
@@ -1781,4 +1857,15 @@ fn get_warns_on_unknown_fields_and_names_the_near_match() {
     // known names give no warnings
     let r = t.ok("get", json!({"ids": ["FT-1"], "fields": ["title"]}), &a);
     assert!(r.get("warnings").is_none());
+}
+
+#[test]
+fn text_arg_says_how_words_match() {
+    // FT-644: the schema itself says every word matches, as part of a word
+    let def = flynnos_mcp::tools::catalog()
+        .into_iter()
+        .find(|d| d.name == "find")
+        .unwrap();
+    let schema = format!("{:?}", def.schema);
+    assert!(schema.contains("Every word must match, as part of a word."));
 }

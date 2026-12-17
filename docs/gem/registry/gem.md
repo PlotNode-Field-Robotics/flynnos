@@ -1,18 +1,29 @@
 ---
 id: @gem
 kind: registry
-summary: `get` registry @gem
-spec_hash: 0adb1c38449decd6
+summary: The list of every GEM page and section this FlynnOS has
+spec_hash: 86716714525b90cd
 ---
 
 # @gem
 
-`get @gem` lists every GEM page the connected FlynnOS knows: its kind, slug, id, one-line summary, and whether it is still a generated placeholder (`stub`). It also gives the counts per kind. The pages are the files of `docs/gem`, built into the `flynnos-mcp` binary, so what ARCADE serves is always what was written for that exact code.
+The list of every manual page (GEM) this FlynnOS knows, so you can find the one you need. The pages are files built into the program, so what is served always matches this exact code. Nothing is looked up in the ledger.
+
+## What comes back
+
+`get {"ids":["@gem"]}` gives `count`, `sections` (how many rows are sections), `stubs` (placeholders not yet written), `kinds` (a count per kind), `pages` and `next`. Each row has `kind`, `slug`, `id`, `summary` and `stub`. A section is a small part written inside a bigger page, such as one status; its row has `part_of`, the page it sits in.
+
+Ask for `fields: ["favourites"]` and the answer is only `favourites`: the pages Flynn starred, each as `kind/slug`, sorted. It is what the terminal reader uses for its front page, and it needs only `get`.
+
+The list is large. A call with a small `max_bytes` may come back `truncated`: raise it, for example to 200000. It needs only read access.
+
+## Example
 
 ```
 get {"ids": ["@gem"], "max_bytes": 200000}
 ```
 
-A call that asks for fewer bytes may come back with `truncated`; raise `max_bytes` (the list is about 25 KB). Read-only, no scope beyond `flynnos:read`, nothing is looked up in the ledger.
+## See also
 
-Why: Claude and the PORTAL viewer read the same pages through the one tool they already have, with no second protocol. To read a page see `@gem/page`.
+- [gem page](../registry/gem_page.md): read one page
+- [get](../mcp-tool/get.md): `max_bytes`

@@ -1,22 +1,37 @@
 ---
 id: settings
 kind: web-screen
-summary: Settings: every setting but Profile's: the list to Profile, menu editing, the Show me switch, Security and All screens, then the start page and Home tiles
+summary: The one place for the Portal's settings: the start page, the Home tiles, the side menu and the "Show me" switch, plus the way to Profile and Security
 spec_hash: 5b43b85ebbddf4a2
 ---
 
 # settings
 
-Settings, at `/settings` (the side menu, near the bottom, with a cog wheel). Every setting of the Portal lives here, except Profile's own (appearance and how the side menu sits). All of them are kept on this device.
+Address: `/settings`
 
-First a list. Each line opens the place that holds those settings: Profile, editing the side menu, Security and All screens. One line is a switch instead: Follow Claude ("Show me").
+Settings holds every setting of the Portal except how it looks, which is on Profile. All of them are kept on this device only. Each device keeps its own, and nothing is sent to the server.
 
-- **Edit the side menu:** turns on the menu's edit mode, the same as the lock button beside the FlynnOS title (or holding the title). Each entry gets a drag handle (drag it, or press it and use the up and down arrow keys) and an eye that hides it. Reset puts back the first order. The order is kept on this device for now, because the server has no place for per-person settings yet.
+## What you can do
 
-- **Follow Claude ("Show me"):** On or Off, kept on this device. On, Claude may put a page on this tab; a small pointer in the top bar says when and offers Stop following. The pointer shows only while a show is in play, so this switch is where following is turned back on.
+- **Go to Profile.** Appearance (theme, text size, motion), how the side menu sits, and the way to Security.
+- **Edit the side menu.** This turns on the menu's edit mode, the same as the lock button beside the FlynnOS title. Each entry gets a drag handle and an eye that hides it. You can also press the handle and use the up and down arrow keys. Reset puts back the first order, and Done ends editing. On a phone the menu opens so you can see it.
+- **Switch Follow Claude ("Show me") on or off.** The button says "On" or "Off". On, Claude may put a page on this tab, and the pointer at the top right says when and lets you stop it. That pointer only shows while Claude is showing something, so this is where you turn following back on.
+- **Go to Security or All screens.** Two more lines that open those pages.
+- **Choose the Start page.** A menu of the Portal's screens. This device opens on the one you pick. The default is Home. It applies when you sign in or open the bare address, once for that page load. Pressing Home later, or following a link, never sends you elsewhere.
+- **Choose Home tiles.** A switch for each tile at the top of Home: Power, ARCADE, HA, Pi 5, S.A.W., Media server and Portal health, plus any other Home Assistant tile the server has set up. All are off at first. A tile whose source is not set up still switches, but says "Not set up" and shows no value on Home.
 
-**Start page:** a menu of the Portal's screens (the router's own list, less Views, which only Tickets and Codex open); the choice is the screen this device opens on. It is kept on this device only, in the browser's own storage under one key, and is never sent to the server. The default is Home. When you sign in or open the bare address `/` and your start page is not Home, the Portal opens that screen once for that page load, without adding a history entry; tapping Home afterwards, or following a link to any other screen, is never sent elsewhere. A reload of `/` (also an update reload or a new tab) opens the start page again. A stored value that is not one of the listed screens counts as Home.
+## Example
 
-**Home tiles:** a list of switches (each at least 44 px, with its name as the label) for Power, ARCADE, HA, Pi 5, S.A.W., Media server and Portal health, plus any other Home Assistant tile the daemon has set up. All are off at first. A switch for a tile whose source is not set up still works but is marked "Not set up", and its tile on Home shows that instead of a value. The choice is kept on this device only (browser storage, key `flynnos.widgets`) and is never sent to the server; each device keeps its own. Home's **Choose tiles** button opens this page. See `web-screen/home`.
+You use the Portal on your phone mostly for tickets. You open Settings, set the Start page to Work, and switch on the Power tile. Next time you open the app it starts on Work.
 
-Why: Home Assistant keeps settings on a page of their own (FT-541), so the menu stays short and every setting is in one place.
+## When something goes wrong
+
+Every choice is saved on this device, so it works offline. The list of Home Assistant tiles comes from the server: with no connection it cannot tell which tiles are set up, so the "Not set up" notes may be missing until it is back.
+
+## See also
+
+- [Profile](../web-screen/profile.md): theme, text size, motion and the side menu layout
+- [Security](../web-screen/security.md): passkeys and devices
+- [All screens](../web-screen/more.md): every place in the Portal
+- [Home](../web-screen/home.md): where the tiles show
+- [portal settings](../settings/flynnosd.portal.md): the server side of the Portal

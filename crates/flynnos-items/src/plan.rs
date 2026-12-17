@@ -31,6 +31,12 @@ pub const MAX_LINKS: usize = 100;
 const NEW_BASE: u64 = 1_000_000_000_000;
 /// The most items one `targets` or `where` may name.
 pub const MAX_TARGETS: usize = 200;
+/// A create preview shows a text field up to this many characters; a
+/// longer one is left out and counted under `chars` (FT-894).
+const PREVIEW_TEXT_CHARS: usize = 200;
+/// The most ready where clauses a too_many answer splits a where into
+/// (FT-972); past that the where must be narrowed.
+const MAX_SPLIT: usize = 10;
 /// Largest for_each template (serialized bytes) and longest substituted value.
 pub const MAX_TEMPLATE_BYTES: usize = 8 * 1024;
 pub const MAX_VALUE_CHARS: usize = 200;
@@ -57,10 +63,7 @@ pub enum Op {
     },
     /// An op on an item this same batch creates, named by its `$handle`:
     /// it needs no version, because the item has none yet.
-    OnNew {
-        handle: String,
-        act: NewAct,
-    },
+    OnNew { handle: String, act: NewAct },
     Update {
         id: u64,
         expected: Option<u32>,
@@ -92,14 +95,10 @@ pub enum Op {
     },
     /// Remove a link by its record, `LK-n`. No version: links are immutable,
     /// so the id is the version.
-    UnlinkLk {
-        link: u64,
-    },
+    UnlinkLk { link: u64 },
     /// Remove an attachment by its link record, `LK-n`: an unlink that
     /// refuses any link that is not an `attachment`.
-    Detach {
-        link: u64,
-    },
+    Detach { link: u64 },
     /// Replace an attached file with a new version (the viewer's save,
     /// F-024): the `attachment` link `link` must still hold the blob `from`
     /// (else `conflict`: the file changed since it was read); it is removed
@@ -121,11 +120,17 @@ pub enum Op {
     Reopen {
         id: u64,
         expected: Option<u32>,
+        /// The open status to go back to; `None`: the one before the close.
+        status: Option<String>,
     },
-    /// Soft delete: the item is hidden, nothing is erased.
+    /// Soft delete: the item is hidden, nothing is erased. With `unlink`,
+    /// its links to and from other items are removed in the same write, each
+    /// one recorded (FT-559); its attachment links go too, the files stay
+    /// stored (FT-1057).
     Void {
         id: u64,
         expected: Option<u32>,
+        unlink: bool,
     },
     /// Add (or remove) tags. Takes no version unless the caller sends one.
     Tag {
@@ -415,6 +420,101 @@ impl Refused {
     }
 }
 
+/// `https://github.com/owner/repo/pull/12` (or `/issues/12`) as `gh:owner/repo#12`.
+fn github_ref(u: &str) -> Option<String> {
+    let rest = u
+        .strip_prefix("https://github.com/")
+        .or_else(|| u.strip_prefix("http://github.com/"))?;
+    let mut it = rest.split('/');
+    let (owner, repo, kind, n) = (it.next()?, it.next()?, it.next()?, it.next()?);
+    if !matches!(kind, "pull" | "issues") || it.next().is_some_and(|x| !x.is_empty()) {
+        return None;
+    }
+    let n = n.split(['#', '?']).next()?;
+    (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| format!("gh:{owner}/{repo}#{n}"))
+}
+
+/// A `When` value (`2026-12-08` or `2026-12-08T09:00-05:00[zone]`) as its
+/// date and, for a date-time, its instant in ms since 1970 UTC.
+fn when_key(v: &Value) -> Option<(String, Option<i64>)> {
+    let s = v.as_str()?;
+    let date = s.get(0..10)?.to_owned();
+    let Some(rest) = s.get(11..) else {
+        return Some((date, None));
+    };
+    let rest = rest.split('[').next()?;
+    let (time, off) = match rest.strip_suffix(['Z', 'z']) {
+        Some(t) => (t, 0),
+        None => {
+            let i = rest.rfind(['+', '-'])?;
+            let (h, m) = rest[i + 1..].split_once(':')?;
+            let o = h.parse::<i64>().ok()? * 60 + m.parse::<i64>().ok()?;
+            (&rest[..i], if rest[i..].starts_with('-') { -o } else { o })
+        }
+    };
+    let mut tp = time.split('.').next()?.split(':');
+    let h: i64 = tp.next()?.parse().ok()?;
+    let mi: i64 = tp.next()?.parse().ok()?;
+    let sec: i64 = tp.next().map_or(Some(0), |x| x.parse().ok())?;
+    let (y, mo, d): (i64, i64, i64) = (
+        date.get(0..4)?.parse().ok()?,
+        date.get(5..7)?.parse().ok()?,
+        date.get(8..10)?.parse().ok()?,
+    );
+    // days from civil (proleptic Gregorian)
+    let yy = if mo <= 2 { y - 1 } else { y };
+    let era = yy.div_euclid(400);
+    let yoe = yy - era * 400;
+    let doy = (153 * (if mo > 2 { mo - 3 } else { mo + 9 }) + 2) / 5 + d - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    let ms = ((days * 86_400 + h * 3600 + mi * 60 + sec) - off * 60) * 1000;
+    Some((date, Some(ms)))
+}
+
+/// Is `a` after `b`? Two date-times by instant; otherwise by date.
+fn when_after(a: &(String, Option<i64>), b: &(String, Option<i64>)) -> bool {
+    match (a.1, b.1) {
+        (Some(x), Some(y)) => x > y,
+        _ => a.0 > b.0,
+    }
+}
+
+/// Warnings, never refusals, when the dates of one item are out of order:
+/// start after due, or planned before start or after due (FT-964).
+fn date_order_warnings(fields: &FieldMap, path: &str) -> Vec<Warning> {
+    let get = |f: &str| fields.get(f).and_then(when_key);
+    let (start, planned, due) = (get("start"), get("planned"), get("due"));
+    let mut out = Vec::new();
+    let mut warn = |f: &str, msg: String| {
+        out.push(Warning::new(format!("{path}/{f}"), "date_order", msg));
+    };
+    if let (Some(s), Some(d)) = (&start, &due)
+        && when_after(s, d)
+    {
+        warn("start", "start is after due; check the dates".to_owned());
+    }
+    if let Some(p) = &planned {
+        if let Some(s) = &start
+            && when_after(s, p)
+        {
+            warn(
+                "planned",
+                "planned is before start; check the dates".to_owned(),
+            );
+        }
+        if let Some(d) = &due
+            && when_after(p, d)
+        {
+            warn(
+                "planned",
+                "planned is after due; check the dates".to_owned(),
+            );
+        }
+    }
+    out
+}
+
 /// The display id of an item (`FT-21`). The id carries its own prefix, so
 /// neither the schema nor the view is needed; they stay in the signature so
 /// callers do not change.
@@ -529,7 +629,9 @@ pub fn is_capture(schema: &dyn Schema, op: &Op) -> bool {
 
 /// The optional fields a `capture` op takes beside the required ones
 /// (`category` and `priority` so they can be filled at creation, FT-447).
-const CAPTURE_EXTRAS: [&str; 4] = ["body", "tags", "category", "priority"];
+/// A note's `title` and `for` (FT-861) are kept the same way; a kind takes
+/// only the extras it has.
+const CAPTURE_EXTRAS: [&str; 6] = ["body", "tags", "category", "priority", "title", "for"];
 
 /// Is `op` what a `capture` op parses to, optional `body`, `tags` and
 /// `parent` included: a create of the capture kind with no links, handle or
@@ -616,9 +718,23 @@ struct Parser<'a> {
     touched: BTreeSet<u64>,
     /// source paths of the ops sent as `capture` (not a plain `create`)
     captures: BTreeSet<String>,
+    /// items a `where` of a void, close or reopen already picked, keyed by
+    /// the op without its selector: a later, overlapping `where` with the
+    /// same op skips them instead of failing on them (FT-548)
+    bulk_done: BTreeMap<String, BTreeSet<u64>>,
 }
 
 pub use crate::gem::OPS;
+/// Listed in [`OPS`] for GEM, but not parsed by this parser: `comment` is
+/// answered with how to comment, and the others are applied by the server
+/// (`apply` inline ops, `plan` for a device, the owner's words, undo).
+#[cfg(test)]
+const OUTSIDE_THE_PARSER: [&str; 5] = ["comment", "confirm_words", "device", "mark_seen", "undo"];
+/// Ops the plan parser does not take but the tools do (FT-638): named in the
+/// unknown-op hint so the list is whole.
+/// FT-759: a resolution is one of a few words; the reason goes in a comment.
+const RESOLUTION_HINT: &str = "resolution is one word: done, wont_do, duplicate or obsolete (at most 200 characters); put the reason in a comment, not here";
+const OP_NAMES_ELSEWHERE: &str = "comment (its own call), undo, confirm_words and mark_seen (apply, alone), device (plan, alone)";
 const OP_NAMES: &str = "create, capture, update, move, link, unlink, attach, detach, revise, close, reopen, void, tag, untag, ask, answer, for_each, add_category";
 /// Ops that act on one existing item by `id` and so also take `targets` or `where`.
 const BULK_OPS: [&str; 8] = [
@@ -634,13 +750,55 @@ impl<'a> Parser<'a> {
     fn only_keys(&mut self, o: &serde_json::Map<String, Value>, allowed: &[&str], path: &str) {
         for k in o.keys() {
             if !allowed.contains(&k.as_str()) {
+                // FT-550: a create names its batch handle `as`
+                let fix = if k == "handle" && allowed.contains(&"as") {
+                    format!(
+                        "the batch handle is named as, e.g. \"as\": \"$e1\"; allowed here: {}",
+                        allowed.join(", ")
+                    )
+                } else if k == "fields" && allowed.contains(&"set") {
+                    // FT-589: create takes fields, update takes set
+                    format!(
+                        "on update use set (fields is for create); allowed here: {}",
+                        allowed.join(", ")
+                    )
+                } else if allowed.contains(&"set")
+                    && !allowed.contains(&"fields")
+                    && !k.contains("version")
+                {
+                    // FT-1064: capture and create take flat fields, so a
+                    // flat field on update is the natural first guess
+                    // (reason and note are taken too, FT-995)
+                    format!(
+                        "if {k} is a field, put it inside set: \"set\": {{\"{k}\": ...}}; allowed here: {}, reason, note",
+                        allowed.join(", ")
+                    )
+                } else if k == "set" && allowed.contains(&"fields") {
+                    format!(
+                        "on create use fields (set is for update); allowed here: {}",
+                        allowed.join(", ")
+                    )
+                } else {
+                    // FT-995: reason (any op) and note (close, update) are
+                    // taken before the parser sees the op; name them too
+                    let mut shown = allowed.to_vec();
+                    if allowed.contains(&"id") && !shown.contains(&"reason") {
+                        shown.push("reason");
+                    }
+                    let close =
+                        allowed.contains(&"resolution") && allowed.contains(&"expected_version");
+                    if (close || allowed.contains(&"set")) && !shown.contains(&"note") {
+                        shown.push("note");
+                    }
+                    format!("allowed here: {}", shown.join(", "))
+                };
                 self.problems.push(
                     Problem::new(
                         format!("{path}/{k}"),
                         "invalid_argument",
                         format!("unknown property {k}"),
                     )
-                    .fix(format!("allowed here: {}", allowed.join(", "))),
+                    .fix(fix),
                 );
             }
         }
@@ -816,6 +974,20 @@ impl<'a> Parser<'a> {
     /// (`url:`, `gh:`, `blob:`). A namespace no plugin registered is
     /// `not_supported`, not a typo.
     fn link_end_of(&mut self, v: &Value, path: &str) -> Option<LinkEnd> {
+        // FT-639: a bare web address is an outside link; a GitHub issue or PR
+        // address is the gh: form
+        if let Value::String(s) = v
+            && (s.starts_with("https://") || s.starts_with("http://"))
+        {
+            let canon = github_ref(s).unwrap_or_else(|| format!("url:{s}"));
+            return match LRef::parse(&canon) {
+                Ok(r) => Some(LinkEnd::Ext(r.to_string())),
+                Err(m) => {
+                    self.bad(path, m.to_string());
+                    None
+                }
+            };
+        }
         if let Value::String(s) = v
             && !s.starts_with('$')
             && let Ok(r) = LRef::parse(s)
@@ -934,6 +1106,95 @@ impl<'a> Parser<'a> {
         x
     }
 
+    /// FT-797: a capture given a `fields` object reads as if its fields sat
+    /// at the top level. A field given in both places with different values
+    /// is refused; the same value twice is fine.
+    fn fields_down(
+        &mut self,
+        o: &serde_json::Map<String, Value>,
+        path: &str,
+    ) -> serde_json::Map<String, Value> {
+        let mut out = o.clone();
+        let Some(f) = out.remove("fields") else {
+            return out;
+        };
+        let Some(f) = f.as_object() else {
+            self.bad(
+                &format!("{path}/fields"),
+                "fields must be an object of field values (or put them at the top level)",
+            );
+            return out;
+        };
+        for (k, v) in f {
+            match out.get(k) {
+                Some(top) if top != v => self.both_places(path, k),
+                Some(_) => {}
+                None => {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// FT-797: a create's top-level keys that are fields of `kind` (and not
+    /// one of the op's own keys) move into its `fields` object. A field
+    /// given in both places with different values is refused.
+    fn fields_up(
+        &mut self,
+        o: &serde_json::Map<String, Value>,
+        kind: &str,
+        own: &[&str],
+        path: &str,
+    ) -> serde_json::Map<String, Value> {
+        let Some(ks) = self.schema.kind(kind) else {
+            return o.clone();
+        };
+        let top: Vec<String> = o
+            .keys()
+            .filter(|k| !own.contains(&k.as_str()) && ks.field(k).is_some())
+            .cloned()
+            .collect();
+        if top.is_empty() {
+            return o.clone();
+        }
+        let mut out = o.clone();
+        let mut fields = match out.remove("fields") {
+            None => serde_json::Map::new(),
+            Some(Value::Object(m)) => m,
+            // a fields that is not an object is reported by fields_of
+            Some(other) => {
+                out.insert("fields".into(), other);
+                return out;
+            }
+        };
+        for k in top {
+            let v = out.remove(&k).unwrap_or(Value::Null);
+            match fields.get(&k) {
+                Some(inner) if *inner != v => self.both_places(path, &k),
+                Some(_) => {}
+                None => {
+                    fields.insert(k, v);
+                }
+            }
+        }
+        out.insert("fields".into(), Value::Object(fields));
+        out
+    }
+
+    fn both_places(&mut self, path: &str, k: &str) {
+        self.problems.push(
+            Problem::new(
+                format!("{path}/fields/{k}"),
+                "invalid_argument",
+                format!("{k} is given twice with different values: at the top level and in fields"),
+            )
+            .fix(format!(
+                "give {k} once, either at the top level or in fields"
+            )),
+        );
+    }
+
     fn fields_of(&mut self, v: Option<&Value>, path: &str) -> FieldMap {
         match v {
             Some(Value::Object(m)) => m.clone(),
@@ -943,6 +1204,65 @@ impl<'a> Parser<'a> {
             }
             None => FieldMap::new(),
         }
+    }
+
+    /// A `where` with its `ids` list (FT-547) turned into the filter
+    /// `id in [...]` it means, and the ids in their shown form. `ids` and a
+    /// filter on `id` together are refused.
+    fn where_ids(&mut self, w: &Value, path: &str) -> Option<(Value, Vec<String>)> {
+        let Some(list) = w.get("ids") else {
+            return Some((w.clone(), Vec::new()));
+        };
+        let Some(a) = list.as_array().filter(|a| !a.is_empty()) else {
+            self.bad(
+                &format!("{path}/ids"),
+                "ids must be a list of item ids, like [\"FT-12\",\"FT-13\"]",
+            );
+            return None;
+        };
+        let mut ids: Vec<String> = Vec::new();
+        let n0 = self.problems.len();
+        for (k, x) in a.iter().enumerate() {
+            match x.as_str().map(|t| parse_id(self.schema, t)) {
+                Some(Ok(n)) => {
+                    let shown = crate::ids::display(n);
+                    if !ids.contains(&shown) {
+                        ids.push(shown);
+                    }
+                }
+                Some(Err(m)) => self.bad(&format!("{path}/ids/{k}"), m),
+                None => self.bad(&format!("{path}/ids/{k}"), "an id is a string like FT-12"),
+            }
+        }
+        if ids.len() > MAX_TARGETS {
+            self.bad(
+                &format!("{path}/ids"),
+                format!("{} ids; at most {MAX_TARGETS} per op", ids.len()),
+            );
+        }
+        let mut out = w.as_object().cloned().unwrap_or_default();
+        out.remove("ids");
+        let mut filter = match out.remove("filter") {
+            None => serde_json::Map::new(),
+            Some(Value::Object(f)) => f,
+            Some(other) => {
+                // left for the where parse to refuse
+                out.insert("filter".into(), other);
+                return (self.problems.len() == n0).then_some((Value::Object(out), ids));
+            }
+        };
+        if filter.contains_key("id") {
+            self.bad(
+                &format!("{path}/filter/id"),
+                "give ids or a filter on id, not both",
+            );
+        }
+        if self.problems.len() > n0 {
+            return None;
+        }
+        filter.insert("id".into(), json!({"in": ids}));
+        out.insert("filter".into(), Value::Object(filter));
+        Some((Value::Object(out), ids))
     }
 
     /// Expand `targets` or `where` into one op per item, each carrying the
@@ -1021,10 +1341,18 @@ impl<'a> Parser<'a> {
             } else {
                 State::Open
             };
-            let w = match Where::parse(self.schema, &o["where"], &format!("{path}/where"), default)
-            {
+            let (wv, ids) = self.where_ids(&o["where"], &format!("{path}/where"))?;
+            let w = match Where::parse(self.schema, &wv, &format!("{path}/where"), default) {
                 Ok(w) => w,
-                Err(ps) => {
+                Err(mut ps) => {
+                    // `ids` was taken out before the parse: name it too
+                    for p in &mut ps {
+                        if p.fix.as_deref() == Some("allowed in where: kinds, state, filter, text")
+                        {
+                            p.fix =
+                                Some("allowed in where: ids, kinds, state, filter, text".into());
+                        }
+                    }
                     self.problems.extend(ps);
                     return None;
                 }
@@ -1050,6 +1378,26 @@ impl<'a> Parser<'a> {
                 return None;
             }
             let hits = w.select_in(self.schema, view, now);
+            // every id named must be picked: a known list never shrinks quietly
+            let missed: Vec<&String> = ids
+                .iter()
+                .filter(|k| !hits.iter().any(|(h, _)| crate::ids::display(*h) == **k))
+                .collect();
+            if !missed.is_empty() {
+                let list: Vec<&str> = missed.iter().map(|k| k.as_str()).collect();
+                self.problems.push(
+                    Problem::new(
+                        format!("{path}/where/ids"),
+                        "not_found",
+                        format!(
+                            "where does not pick {}: voided, missing, in another state or filtered out",
+                            list.join(", ")
+                        ),
+                    )
+                    .fix("check them with get; add \"state\":\"any\" or drop them from ids"),
+                );
+                return None;
+            }
             if hits.is_empty() {
                 self.problems.push(
                     Problem::new(
@@ -1068,6 +1416,40 @@ impl<'a> Parser<'a> {
             bound_w = Some((w, hits));
         }
         if picked.len() > MAX_TARGETS {
+            // FT-972: a where has no limit or cursor, so hand back the split
+            // itself: the same where with ids, one per op of at most 200
+            let split: Vec<Value> = if has_w && picked.len() <= MAX_TARGETS * MAX_SPLIT {
+                picked
+                    .chunks(MAX_TARGETS)
+                    .map(|c| {
+                        let mut w = o["where"].as_object().cloned().unwrap_or_default();
+                        // the ids are the exact selection: a filter on id
+                        // beside them is refused, so it goes
+                        if let Some(Value::Object(f)) = w.get_mut("filter") {
+                            f.remove("id");
+                        }
+                        w.insert(
+                            "ids".into(),
+                            json!(c.iter().map(|p| p.1.clone()).collect::<Vec<_>>()),
+                        );
+                        Value::Object(w)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let fix = if split.is_empty() {
+                "narrow the where, or split the work into several plans".to_owned()
+            } else {
+                format!(
+                    "send the same {name} once per where in split, one plan each ({} plans): each where names its ids, at most {MAX_TARGETS}",
+                    split.len()
+                )
+            };
+            let mut extra = json!({"limit": MAX_TARGETS, "got": picked.len()});
+            if !split.is_empty() {
+                extra["split"] = Value::Array(split);
+            }
             self.problems.push(
                 Problem::new(
                     format!("{path}/{}", if has_t { "targets" } else { "where" }),
@@ -1077,8 +1459,8 @@ impl<'a> Parser<'a> {
                         picked.len()
                     ),
                 )
-                .fix("narrow the where, or split the work into several plans")
-                .extra(json!({"limit": MAX_TARGETS, "got": picked.len()})),
+                .fix(fix)
+                .extra(extra),
             );
             return None;
         }
@@ -1088,6 +1470,24 @@ impl<'a> Parser<'a> {
         let mut base = o.clone();
         for k in ["targets", "where", "all"] {
             base.remove(k);
+        }
+        // the same void, close or reopen over items an earlier where of this
+        // plan already picked: done once, not refused the second time
+        if has_w && ["void", "close", "reopen"].contains(&name) {
+            let mut key = base.clone();
+            key.remove("reason");
+            let key = Value::Object(key).to_string();
+            let done = self.bulk_done.entry(key.clone()).or_default();
+            picked.retain(|(id, ..)| done.insert(*id));
+            // a reopen undoes an earlier close (and a close an earlier
+            // reopen): a repeat of the other op is new work again (FT-769)
+            for (k, ids) in self.bulk_done.iter_mut() {
+                if *k != key {
+                    for (id, ..) in &picked {
+                        ids.remove(id);
+                    }
+                }
+            }
         }
         let bound = bound_w.map(|(w, hits)| {
             std::sync::Arc::new(Bound {
@@ -1117,12 +1517,24 @@ impl<'a> Parser<'a> {
         };
         let Some(name) = o.get("op").and_then(Value::as_str) else {
             self.problems.push(
-                Problem::new(format!("{path}/op"), "invalid_argument", "op is required")
-                    .fix(format!("one of: {OP_NAMES}")),
+                Problem::new(format!("{path}/op"), "invalid_argument", "op is required").fix(
+                    format!(
+                        "one of: {OP_NAMES}; also, outside the plan parser: {OP_NAMES_ELSEWHERE}"
+                    ),
+                ),
             );
             return None;
         };
         let n0 = self.problems.len();
+        // FT-797: capture and create take their item fields either at the
+        // top level or in a fields object; both read the same merged form
+        let lifted;
+        let o = if name == "capture" {
+            lifted = self.fields_down(o, path);
+            &lifted
+        } else {
+            o
+        };
         let op = match name {
             "capture" => {
                 self.captures.insert(path.to_owned());
@@ -1140,8 +1552,19 @@ impl<'a> Parser<'a> {
                     return None;
                 };
                 // an optional `kind` picks another capturable kind (the
-                // default stays the schema's capture kind)
-                let kind = match o.get("kind") {
+                // default stays the schema's capture kind); `as` says the
+                // same (`"as":"note"`, FT-861)
+                let picked = match (o.get("kind"), o.get("as")) {
+                    (Some(k), Some(a)) if k != a => {
+                        self.bad(
+                            &format!("{path}/as"),
+                            "kind and as name the same thing; send one of them",
+                        );
+                        return None;
+                    }
+                    (k, a) => k.or(a),
+                };
+                let kind = match picked {
                     None => default_kind,
                     Some(Value::String(k)) if self.schema.capture_kinds().contains(&k.as_str()) => {
                         k.clone()
@@ -1184,7 +1607,23 @@ impl<'a> Parser<'a> {
                                 .is_some_and(|k| k.field(e).is_some())
                     })
                     .collect();
-                let mut allowed: Vec<&str> = vec!["op", "kind", "parent"];
+                // a note's text is its body: a capture's one line (subject)
+                // is taken as the body when no body is sent (FT-861)
+                let moved;
+                let o = if !req.iter().any(|r| r == "subject")
+                    && req.iter().any(|r| r == "body")
+                    && !o.contains_key("body")
+                    && let Some(s) = o.get("subject")
+                {
+                    let mut m = o.clone();
+                    m.insert("body".into(), s.clone());
+                    m.remove("subject");
+                    moved = m;
+                    &moved
+                } else {
+                    o
+                };
+                let mut allowed: Vec<&str> = vec!["op", "kind", "as", "parent"];
                 allowed.extend(req.iter().map(String::as_str));
                 allowed.extend(extras.iter().copied());
                 self.only_keys(o, &allowed, path);
@@ -1245,19 +1684,26 @@ impl<'a> Parser<'a> {
                 }
             }
             "create" => {
-                self.only_keys(
-                    o,
-                    &[
-                        "op",
-                        "kind",
-                        "fields",
-                        "parent",
-                        "links",
-                        "as",
-                        "resolution",
-                    ],
-                    path,
-                );
+                const CREATE_KEYS: [&str; 7] = [
+                    "op",
+                    "kind",
+                    "fields",
+                    "parent",
+                    "links",
+                    "as",
+                    "resolution",
+                ];
+                // FT-797: a field of the kind given at the top level goes
+                // into fields (same value in both places is fine)
+                let lifted_up;
+                let o = match o.get("kind").and_then(Value::as_str) {
+                    Some(k) if self.schema.kind(k).is_some() => {
+                        lifted_up = self.fields_up(o, k, &CREATE_KEYS, path);
+                        &lifted_up
+                    }
+                    _ => o,
+                };
+                self.only_keys(o, &CREATE_KEYS, path);
                 let kind = match o.get("kind").and_then(Value::as_str) {
                     Some(k) if self.schema.kind(k).is_some() => k.to_owned(),
                     Some(k) => {
@@ -1313,9 +1759,7 @@ impl<'a> Parser<'a> {
                     Some((Value::String(s), _)) if s.chars().count() <= 200 => {
                         resolution = Some(s);
                     }
-                    Some((_, at)) => {
-                        self.bad(&at, "resolution must be a string of at most 200 characters")
-                    }
+                    Some((_, at)) => self.bad(&at, RESOLUTION_HINT),
                 }
                 let parent = match o.get("parent") {
                     Some(Value::Null) | None => None,
@@ -1352,7 +1796,10 @@ impl<'a> Parser<'a> {
                     None => None,
                     Some(Value::String(h)) if valid_handle(h) => Some(h.clone()),
                     Some(_) => {
-                        self.bad(&format!("{path}/as"), "as must be a handle like \"$e1\"");
+                        self.bad(
+                            &format!("{path}/as"),
+                            "as (the handle of the item this op creates) must be a string like \"$e1\": $ then a letter then letters, digits or _",
+                        );
                         None
                     }
                 };
@@ -1385,6 +1832,28 @@ impl<'a> Parser<'a> {
                     (self.id_of(o, "id", path), self.expected_of(o, path, true))
                 };
                 let mut set = self.fields_of(o.get("set"), &format!("{path}/set"));
+                // FT-660: append_body sits beside set, not inside it
+                if set.remove("append_body").is_some() {
+                    self.problems.push(
+                        Problem::new(
+                            format!("{path}/set/append_body"),
+                            "invalid_argument",
+                            "append_body is not a field: it goes beside set, not inside it",
+                        )
+                        .fix("{\"op\":\"update\",\"id\":\"FT-1\",\"expected_version\":\"v:1\",\"append_body\":\"text to add\"}"),
+                    );
+                }
+                // FT-995: the parent is not a field; op move changes it
+                if set.remove("parent").is_some() {
+                    self.problems.push(
+                        Problem::new(
+                            format!("{path}/set/parent"),
+                            "invalid_argument",
+                            "parent is not a field: op move changes it",
+                        )
+                        .fix("{\"op\":\"move\",\"id\":\"<item id>\",\"expected_version\":\"<its v>\",\"parent\":\"<new parent id, or null for none>\"}"),
+                    );
+                }
                 let mut unset = Vec::new();
                 match o.get("unset") {
                     None => {}
@@ -1471,6 +1940,27 @@ impl<'a> Parser<'a> {
             }
             "move" => {
                 self.only_keys(o, &["op", "id", "expected_version", "parent"], path);
+                // FT-1060: an item made in this plan gets its parent in its
+                // create; one problem that says so, not two that disagree
+                if let Some(h) = o
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| s.starts_with('$'))
+                {
+                    let to = match o.get("parent") {
+                        Some(Value::String(p)) => format!("\"parent\":\"{p}\""),
+                        _ => "\"parent\":\"<parent>\"".to_owned(),
+                    };
+                    self.problems.push(
+                        Problem::new(
+                            format!("{path}/id"),
+                            "invalid_argument",
+                            format!("{h} is made in this plan: move takes an item that exists, and a new item gets its parent in its create"),
+                        )
+                        .fix(format!("drop this move and give the create of {h} {to}; create the parent before it in the plan (a $handle works as parent)")),
+                    );
+                    return None;
+                }
                 let id = self.id_of(o, "id", path);
                 let expected = self.expected_of(o, path, true);
                 let parent = match o.get("parent") {
@@ -1543,7 +2033,14 @@ impl<'a> Parser<'a> {
                     };
                     if name == "link" {
                         if o.contains_key("id") {
-                            self.bad(&format!("{path}/id"), "a link names its source with from");
+                            self.problems.push(
+                                Problem::new(
+                                    format!("{path}/id"),
+                                    "invalid_argument",
+                                    "a link names its source with from, not id (only unlink uses id)",
+                                )
+                                .fix("{\"op\":\"link\",\"from\":\"FT-1\",\"type\":\"blocks\",\"to\":\"FT-2\"}"),
+                            );
                         }
                         if o.contains_key("link") {
                             self.bad(
@@ -1595,9 +2092,13 @@ impl<'a> Parser<'a> {
                         }
                     } else {
                         if o.contains_key("from") {
-                            self.bad(
-                                &format!("{path}/from"),
-                                "an unlink names its source with id",
+                            self.problems.push(
+                                Problem::new(
+                                    format!("{path}/from"),
+                                    "invalid_argument",
+                                    "an unlink names its source with id, not from (only link uses from)",
+                                )
+                                .fix("{\"op\":\"unlink\",\"id\":\"FT-1\",\"expected_version\":\"v:1\",\"type\":\"blocks\",\"to\":\"FT-2\"} or by record {\"op\":\"unlink\",\"link\":\"LK-4\"}"),
                             );
                         }
                         for k in ["note", "anchor", "meta"] {
@@ -1653,13 +2154,21 @@ impl<'a> Parser<'a> {
                     }
                 };
                 let mut meta = serde_json::Map::new();
+                // the server fills a missing filename from the upload
+                // (FT-603); one still missing is one problem, not a second
+                // one about the whole meta
+                let named = matches!(o.get("filename"), Some(Value::String(_)));
                 match o.get("filename") {
                     Some(Value::String(f)) => {
                         meta.insert("filename".into(), json!(f));
                     }
-                    _ => self.bad(
-                        &format!("{path}/filename"),
-                        "filename is required (a string)",
+                    _ => self.problems.push(
+                        Problem::new(
+                            format!("{path}/filename"),
+                            "invalid_argument",
+                            "filename is required (a string): this blob was not uploaded with a name",
+                        )
+                        .fix("add \"filename\":\"wiring.jpg\" (one name, no / or \\)"),
                     ),
                 }
                 match o.get("caption") {
@@ -1674,6 +2183,12 @@ impl<'a> Parser<'a> {
                 let to = blob.map(LinkEnd::Ext);
                 let mut extra = self.link_extra(&m, path, to.as_ref());
                 // name the bad part as the attach op names it
+                if !named {
+                    let at = format!("{path}/meta");
+                    let tail = self.problems.split_off(n_meta);
+                    self.problems
+                        .extend(tail.into_iter().filter(|p| p.path != at));
+                }
                 for p in &mut self.problems[n_meta..] {
                     if p.path == format!("{path}/meta") {
                         p.path = format!("{path}/filename");
@@ -1745,7 +2260,19 @@ impl<'a> Parser<'a> {
                         path,
                     );
                 } else {
-                    self.only_keys(o, &["op", "id", "expected_version", "resolution"], path);
+                    if o.contains_key("resolution") {
+                        self.problems.push(
+                            Problem::new(
+                                format!("{path}/resolution"),
+                                "invalid_argument",
+                                "reopen takes no resolution (that is for close); it clears the old one",
+                            )
+                            .fix("name the open status to go back to with status, or omit it: {\"op\":\"reopen\",\"id\":\"FT-1\",\"expected_version\":\"v:1\"}"),
+                        );
+                    }
+                    let mut o2 = o.clone();
+                    o2.remove("resolution");
+                    self.only_keys(&o2, &["op", "id", "expected_version", "status"], path);
                 }
                 let status = match o.get("status") {
                     None => None,
@@ -1772,16 +2299,10 @@ impl<'a> Parser<'a> {
                     None => None,
                     Some(Value::String(s)) if s.chars().count() <= 200 => Some(s.clone()),
                     Some(_) => {
-                        self.bad(
-                            &format!("{path}/resolution"),
-                            "resolution must be a string of at most 200 characters",
-                        );
+                        self.bad(&format!("{path}/resolution"), RESOLUTION_HINT);
                         None
                     }
                 };
-                if name == "reopen" && o.contains_key("resolution") {
-                    self.bad(&format!("{path}/resolution"), "reopen takes no resolution");
-                }
                 if let Some(handle) = new {
                     return if self.problems.len() > n0 {
                         None
@@ -1799,16 +2320,35 @@ impl<'a> Parser<'a> {
                         resolution,
                         status,
                     },
-                    (Some(id), Some(expected)) => Op::Reopen { id, expected },
+                    (Some(id), Some(expected)) => Op::Reopen {
+                        id,
+                        expected,
+                        status,
+                    },
                     _ => return None,
                 }
             }
             "void" => {
-                self.only_keys(o, &["op", "id", "expected_version"], path);
+                self.only_keys(o, &["op", "id", "expected_version", "unlink"], path);
                 let id = self.id_of(o, "id", path);
                 let expected = self.expected_of(o, path, true);
+                let unlink = match o.get("unlink") {
+                    None => false,
+                    Some(Value::Bool(b)) => *b,
+                    Some(_) => {
+                        self.bad(
+                            &format!("{path}/unlink"),
+                            "unlink is true (also remove the item's links) or false",
+                        );
+                        return None;
+                    }
+                };
                 match (id, expected) {
-                    (Some(id), Some(expected)) => Op::Void { id, expected },
+                    (Some(id), Some(expected)) => Op::Void {
+                        id,
+                        expected,
+                        unlink,
+                    },
                     _ => return None,
                 }
             }
@@ -1958,7 +2498,16 @@ impl<'a> Parser<'a> {
                     );
                 }
                 let mut on = Vec::new();
-                match o.get("on") {
+                // FT-1011: one id is taken as a list of one
+                let one;
+                let on_arg = match o.get("on") {
+                    Some(Value::String(id)) => {
+                        one = Value::Array(vec![json!(id)]);
+                        Some(&one)
+                    }
+                    other => other,
+                };
+                match on_arg {
                     None => {}
                     Some(Value::Array(a)) if a.len() <= MAX_ASK_ON => {
                         for (k, x) in a.iter().enumerate() {
@@ -1976,7 +2525,7 @@ impl<'a> Parser<'a> {
                     }
                     Some(_) => self.bad(
                         &format!("{path}/on"),
-                        format!("on must be a list of up to {MAX_ASK_ON} item ids"),
+                        format!("on must be an item id or a list of up to {MAX_ASK_ON}"),
                     ),
                 }
                 let handle = match o.get("as") {
@@ -2013,18 +2562,36 @@ impl<'a> Parser<'a> {
                 }
             }
             "comment" => {
-                // comments are their own append-only write, never locked and
-                // never part of a plan: say exactly how to make one
+                // only a plan of nothing but comments reaches here (beside
+                // other ops a comment rides in their batch, FT-467): there
+                // is nothing to preview, so say how to send them (FT-1040)
                 let id = o.get("id").and_then(Value::as_str).unwrap_or("FT-12");
                 let id = if id.starts_with('$') { "FT-12" } else { id };
                 self.problems.push(
                     Problem::new(
                         format!("{path}/op"),
                         "invalid_argument",
-                        "comment is not a plan op: comments are never locked, so they go in their own call beside the plan",
+                        "comments alone are not a plan op: comments are never locked, so a plan of only comments has nothing to preview; send the same ops straight to apply. Beside other ops, or as note on a close or update, a comment rides in their plan",
                     )
                     .fix(format!(
-                        "call the comment tool: {{\"id\":\"{id}\",\"body\":\"...\",\"idempotency_key\":\"k-...\"}} (or apply with ops [{{\"op\":\"comment\",\"id\":\"{id}\",\"body\":\"...\"}}] alone)"
+                        "apply {{\"ops\":[{{\"op\":\"comment\",\"id\":\"{id}\",\"body\":\"...\"}}],\"idempotency_key\":\"k-<new key>\"}}, or the comment tool: {{\"id\":\"{id}\",\"body\":\"...\",\"idempotency_key\":\"k-<new key>\"}}"
+                    )),
+                );
+                return None;
+            }
+            // a kind's name sent as the op (FT-987): name the create that
+            // makes one
+            other if self.schema.kind(other).is_some() => {
+                self.problems.push(
+                    Problem::new(
+                        format!("{path}/op"),
+                        "invalid_argument",
+                        format!(
+                            "{other:?} is a kind, not an op; an item of it is made with op create"
+                        ),
+                    )
+                    .fix(format!(
+                        "send {{\"op\":\"create\",\"kind\":\"{other}\",\"fields\":{{...}}}}"
                     )),
                 );
                 return None;
@@ -2036,7 +2603,9 @@ impl<'a> Parser<'a> {
                         "invalid_argument",
                         format!("unknown op {other:?}"),
                     )
-                    .fix(format!("one of: {OP_NAMES}")),
+                    .fix(format!(
+                        "one of: {OP_NAMES}; also, outside the plan parser: {OP_NAMES_ELSEWHERE}"
+                    )),
                 );
                 return None;
             }
@@ -2050,12 +2619,180 @@ impl<'a> Parser<'a> {
 }
 
 /// Replace `{i}`, `{value}`, `{prev}` in every string of `v`.
+/// The names a for_each template may use in braces.
+const PLACEHOLDERS: [&str; 3] = ["i", "value", "prev"];
+
+/// Where a template uses `{prev}` (FT-903): it is the previous copy's
+/// handle, so it needs `as`.
+fn prev_uses(v: &Value, path: &str, out: &mut Vec<String>) {
+    match v {
+        Value::String(s) => {
+            if template_tokens(s).contains(&Tok::Name("prev")) {
+                out.push(path.to_owned());
+            }
+        }
+        Value::Array(a) => {
+            for (k, x) in a.iter().enumerate() {
+                prev_uses(x, &format!("{path}/{k}"), out);
+            }
+        }
+        Value::Object(m) => {
+            for (k, x) in m {
+                let k2 = k.replace('~', "~0").replace('/', "~1");
+                prev_uses(x, &format!("{path}/{k2}"), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Every `{name}` in the template's strings that is not a placeholder, with
+/// the pointer of the string it sits in. A name is a letter or `_` and then
+/// letters, digits or `_`, so JSON or other braces in a text stay allowed.
+fn unknown_placeholders(v: &Value, path: &str, out: &mut Vec<(String, String)>) {
+    match v {
+        Value::String(s) => {
+            for t in template_tokens(s) {
+                if let Tok::Name(name) = t
+                    && !PLACEHOLDERS.contains(&name)
+                {
+                    out.push((path.to_owned(), name.to_owned()));
+                }
+            }
+        }
+        Value::Array(a) => {
+            for (k, x) in a.iter().enumerate() {
+                unknown_placeholders(x, &format!("{path}/{k}"), out);
+            }
+        }
+        Value::Object(m) => {
+            for (k, x) in m {
+                let k2 = k.replace('~', "~0").replace('/', "~1");
+                unknown_placeholders(x, &format!("{path}/{k2}"), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// One piece of a template string.
+#[derive(Debug, PartialEq)]
+enum Tok<'a> {
+    /// plain text, kept as it is
+    Text(&'a str),
+    /// `{{word}}`: the literal text `{word}` (FT-781)
+    Escaped(&'a str),
+    /// `{word}`: a placeholder
+    Name(&'a str),
+}
+
+fn is_ident(name: &str) -> bool {
+    name.chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// A template string as text, escaped words and placeholders, left to
+/// right. Only a word in braces is a placeholder; other braces are text.
+fn template_tokens(s: &str) -> Vec<Tok<'_>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut lit = 0;
+    while let Some(off) = s[i..].find('{') {
+        let a = i + off;
+        if s[a..].starts_with("{{")
+            && let Some(end) = s[a + 2..].find("}}")
+            && is_ident(&s[a + 2..a + 2 + end])
+        {
+            out.push(Tok::Text(&s[lit..a]));
+            out.push(Tok::Escaped(&s[a + 2..a + 2 + end]));
+            i = a + 2 + end + 2;
+            lit = i;
+            continue;
+        }
+        if let Some(end) = s[a + 1..].find('}')
+            && is_ident(&s[a + 1..a + 1 + end])
+        {
+            out.push(Tok::Text(&s[lit..a]));
+            out.push(Tok::Name(&s[a + 1..a + 1 + end]));
+            i = a + 1 + end + 1;
+            lit = i;
+            continue;
+        }
+        i = a + 1;
+    }
+    out.push(Tok::Text(&s[lit..]));
+    out
+}
+
+/// A likely misspelling of `want`: the same letters in another order, one
+/// letter more, less or different, or a common synonym.
+fn near(got: &str, want: &str) -> bool {
+    let g = got.to_ascii_lowercase();
+    if g == want {
+        return true;
+    }
+    if matches!(
+        (g.as_str(), want),
+        ("index" | "n" | "num" | "idx" | "count", "i")
+            | ("val" | "v" | "item" | "name", "value")
+            | ("previous" | "last", "prev")
+    ) {
+        return true;
+    }
+    let (a, b): (Vec<char>, Vec<char>) = (g.chars().collect(), want.chars().collect());
+    let mut sa = a.clone();
+    let mut sb = b.clone();
+    sa.sort_unstable();
+    sb.sort_unstable();
+    if sa == sb {
+        return true;
+    }
+    // edit distance of at most one
+    let (s, l) = if a.len() <= b.len() {
+        (&a, &b)
+    } else {
+        (&b, &a)
+    };
+    if l.len() - s.len() > 1 {
+        return false;
+    }
+    let (mut x, mut y, mut edits) = (0, 0, 0);
+    while x < s.len() && y < l.len() {
+        if s[x] == l[y] {
+            x += 1;
+            y += 1;
+            continue;
+        }
+        edits += 1;
+        if edits > 1 {
+            return false;
+        }
+        if s.len() == l.len() {
+            x += 1;
+        }
+        y += 1;
+    }
+    edits + (l.len() - y) + (s.len() - x) <= 1 && want.len() > 1
+}
+
 fn subst(v: &Value, i: usize, value: &str, prev: &str) -> Value {
     match v {
+        // one pass: a value holding "{prev}" stays as it is, and
+        // `{{word}}` is the literal `{word}` (FT-781)
         Value::String(s) => Value::String(
-            s.replace("{i}", &i.to_string())
-                .replace("{value}", value)
-                .replace("{prev}", prev),
+            template_tokens(s)
+                .into_iter()
+                .map(|t| match t {
+                    Tok::Text(x) => x.to_owned(),
+                    Tok::Escaped(w) => format!("{{{w}}}"),
+                    Tok::Name("i") => i.to_string(),
+                    Tok::Name("value") => value.to_owned(),
+                    Tok::Name("prev") => prev.to_owned(),
+                    Tok::Name(w) => format!("{{{w}}}"),
+                })
+                .collect(),
         ),
         Value::Array(a) => Value::Array(a.iter().map(|x| subst(x, i, value, prev)).collect()),
         Value::Object(m) => Value::Object(
@@ -2110,6 +2847,7 @@ pub fn parse_ops_partial(
         problems: Vec::new(),
         touched: BTreeSet::new(),
         captures: BTreeSet::new(),
+        bulk_done: BTreeMap::new(),
     };
     let Some(arr) = ops.as_array() else {
         return (
@@ -2158,8 +2896,14 @@ pub fn parse_ops_partial(
                 p.bad(
                     &format!("{path}/values"),
                     format!(
-                        "this for_each would expand to {} operations in a batch of at most {MAX_OPS}; split the batch",
-                        out.len() + values.len()
+                        "this for_each would expand to {} operations; a plan takes at most {MAX_OPS} ops, of which at most {MAX_CREATES} creates and {MAX_LINKS} links; split the batch{}",
+                        out.len() + values.len(),
+                        // FT-1077: a template of creates meets the create limit first
+                        if o.get("template").and_then(|t| t.get("op")).and_then(Value::as_str) == Some("create") {
+                            format!(" into plans of at most {MAX_CREATES} creates")
+                        } else {
+                            String::new()
+                        }
                     ),
                 );
                 break;
@@ -2181,6 +2925,46 @@ pub fn parse_ops_partial(
             if tmpl.get("op").and_then(Value::as_str) == Some("for_each") {
                 p.bad(&format!("{path}/template"), "templates do not nest");
                 continue;
+            }
+            // FT-617: a misspelt placeholder would stay as literal text in
+            // every copy; refuse it where it sits
+            let mut unknown = Vec::new();
+            unknown_placeholders(tmpl, &format!("{path}/template"), &mut unknown);
+            if !unknown.is_empty() {
+                for (at, name) in unknown {
+                    let mut pr = Problem::new(
+                        at,
+                        "invalid_argument",
+                        format!(
+                            "unknown placeholder {{{name}}}; the placeholders are {{i}}, {{value}} and {{prev}}"
+                        ),
+                    );
+                    pr = pr.fix(match PLACEHOLDERS.iter().find(|m| near(&name, m)) {
+                        Some(m) => format!(
+                            "did you mean {{{m}}}? For the literal text {{{name}}}, write {{{{{name}}}}}"
+                        ),
+                        None => format!("for the literal text {{{name}}}, write {{{{{name}}}}}"),
+                    });
+                    p.problems.push(pr);
+                }
+                continue;
+            }
+            // {prev} is the handle of the copy before: with no as it would
+            // be empty in every copy (FT-903)
+            if tmpl.get("as").is_none() {
+                let mut at = Vec::new();
+                prev_uses(tmpl, &format!("{path}/template"), &mut at);
+                if let Some(first) = at.into_iter().next() {
+                    p.problems.push(
+                        Problem::new(
+                            first,
+                            "invalid_argument",
+                            "{prev} is the handle (as) of the copy before; this template has no as, so {prev} would be empty",
+                        )
+                        .fix("give the template \"as\":\"$x{i}\" (then {prev} is $x1, $x2, ...), or write {{prev}} for the literal text"),
+                    );
+                    continue;
+                }
             }
             let mut prev = String::new();
             for (k, val) in values.iter().enumerate() {
@@ -2266,7 +3050,7 @@ pub fn parse_ops_partial(
         if out.len() > MAX_OPS {
             p.bad(
                 "/ops",
-                format!("too many operations after expanding templates (limit {MAX_OPS})"),
+                format!("too many operations after expanding templates and where: a plan takes at most {MAX_OPS} ops, of which at most {MAX_CREATES} creates and {MAX_LINKS} links; split the batch"),
             );
             break;
         }
@@ -2404,6 +3188,12 @@ struct Sim<'a> {
     cur: BTreeMap<u64, ItemState>,
     new: Vec<NewItem>,
     handles: BTreeMap<String, usize>,
+    /// handles whose create was refused: a later op naming one adds no
+    /// "not defined" problem of its own (FT-1013)
+    failed_handles: BTreeSet<String>,
+    /// open_children warnings (op path, parent): judged again at the end,
+    /// so a child voided or closed later in the plan is not named (FT-903)
+    kid_warnings: Vec<(String, u64)>,
     reads: BTreeMap<u64, u32>,
     /// the version of each existing item after the earlier ops of this plan
     /// (read version plus one per write); a later op may omit its version
@@ -2439,6 +3229,8 @@ struct Sim<'a> {
     owner: bool,
     /// new items (`Tgt::New` indexes) this batch has closed
     new_closed: BTreeSet<usize>,
+    /// items this batch closed, with the status each had just before
+    closed_from: BTreeMap<u64, Option<String>>,
 }
 
 /// An item created earlier in the batch (not in the view yet).
@@ -2551,10 +3343,17 @@ impl<'a> Sim<'a> {
             return false;
         };
         if it.voided {
-            self.err(
-                path,
-                "not_found",
-                format!("{} was undone and no longer exists", self.id_s(id)),
+            // voided, not undone: its history still reads (FT-1003)
+            self.errp(
+                Problem::new(
+                    path,
+                    "not_found",
+                    format!(
+                        "{} is voided: hidden, and no op changes it; its history still reads",
+                        self.id_s(id)
+                    ),
+                )
+                .fix("undo does not reverse a void; ask Flynn if it must come back"),
             );
             return false;
         }
@@ -2579,12 +3378,15 @@ impl<'a> Sim<'a> {
             }
             Ref::Handle(h) => match self.handles.get(h) {
                 Some(i) => Some(Tgt::New(*i)),
+                // its create was refused, and says why: no echo here
+                None if self.failed_handles.contains(h) && !self.r.problems.is_empty() => None,
                 None => {
                     let msg = if before == usize::MAX {
                         format!("handle {h} is not defined in this batch")
                     } else {
                         format!(
-                            "handle {h} is not defined before this operation; define it with \"as\" in an earlier create"
+                            "handle {h} is not defined before this operation; define it with \"as\" in an earlier create{}",
+                            self.handles_so_far()
                         )
                     };
                     self.err(path, "invalid_argument", msg);
@@ -2592,6 +3394,26 @@ impl<'a> Sim<'a> {
                 }
             },
         }
+    }
+
+    /// The handles defined so far, for a "not defined" message (FT-616):
+    /// a for_each `$t{i}` makes `$t1`, `$t2`, ... as `{i}` counts from 1.
+    fn handles_so_far(&self) -> String {
+        if self.handles.is_empty() {
+            return String::new();
+        }
+        let mut names: Vec<&str> = self.handles.keys().map(String::as_str).collect();
+        let more = names.len().saturating_sub(10);
+        names.truncate(10);
+        format!(
+            "; defined so far: {}{} (a for_each {{i}} counts from 1)",
+            names.join(", "),
+            if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            }
+        )
     }
 
     fn kind_of(&self, t: Tgt) -> String {
@@ -2615,6 +3437,58 @@ impl<'a> Sim<'a> {
                 .and_then(|i| i.parent)
                 .map(Tgt::Item),
             Tgt::New(i) => self.new[i].parent,
+        }
+    }
+
+    /// The open_children warnings again, after every op: a child voided or
+    /// closed later in the plan is left out, and a warning with none left
+    /// goes (FT-903).
+    fn recheck_kid_warnings(&mut self) {
+        for (path, parent) in std::mem::take(&mut self.kid_warnings) {
+            let open: Vec<String> = self
+                .view
+                .children
+                .get(&parent)
+                .map(|s| {
+                    s.iter()
+                        .filter(|c| {
+                            self.view.is_open(**c)
+                                && !self.closed(**c)
+                                && !self.cur.get(c).is_some_and(|x| x.voided)
+                        })
+                        .map(|c| self.id_s(*c))
+                        .collect()
+                })
+                .unwrap_or_default();
+            // the preview row says the same
+            for row in self.preview.iter_mut() {
+                if row["at"] == path.as_str() && row.get("open_children").is_some() {
+                    row["open_children"] = json!(open);
+                }
+            }
+            let Some(n) = self
+                .warnings
+                .iter()
+                .position(|w| w.code == "open_children" && w.path == path)
+            else {
+                continue;
+            };
+            if open.is_empty() {
+                self.warnings.remove(n);
+                continue;
+            }
+            let tail = if self.warnings[n].message.ends_with("hidden parent") {
+                "they stay, hidden parent"
+            } else {
+                "they stay open"
+            };
+            let shown: Vec<String> = open.iter().take(5).cloned().collect();
+            self.warnings[n].message = format!(
+                "{} has {} open children ({}); {tail}",
+                self.id_s(parent),
+                open.len(),
+                shown.join(", ")
+            );
         }
     }
 
@@ -2659,7 +3533,7 @@ impl<'a> Sim<'a> {
                                 "not_permitted",
                                 "the claim token does not match",
                             )
-                            .fix("pass the token exactly as claim returned it (shown once)"),
+                            .fix("pass the token exactly as claim returned it; lost it? the same claim call (same ids, ttl_s and idempotency_key) returns it again while the lease is live"),
                         );
                         false
                     }
@@ -2691,12 +3565,25 @@ impl<'a> Sim<'a> {
                 && let Some(g) = oc.items.get(&id)
                 && v.item_gen.get(&id) != Some(g)
             {
+                // the caller took it again itself: present the new claim
+                if c.holder.agent == oc.holder.agent && c.holder.session == oc.holder.session {
+                    self.errp(Problem::new(
+                        path,
+                        "stale_generation",
+                        format!("claim cl-{} no longer holds {}: your newer claim cl-{} does; present that one", oc.no, self.id_s(id), c.no),
+                    )
+                    .fix(format!("plan again with claim cl-{} and its token", c.no)));
+                    return false;
+                }
+                // FT-1074: the same holder block as locked, so the caller
+                // can tell another chat from its own retry
                 self.errp(Problem::new(
                     path,
                     "stale_generation",
-                    format!("claim cl-{} no longer holds {}: it was claimed again since (generation {} now, yours {}), now held by {}", oc.no, self.id_s(id), v.item_gen.get(&id).copied().unwrap_or(0), g, c.holder.agent),
+                    format!("claim cl-{} no longer holds {}: your lease lapsed and it was claimed again since (generation {} now, yours {}), now held by {} (session {}, cl-{}) until t={} ms", oc.no, self.id_s(id), v.item_gen.get(&id).copied().unwrap_or(0), g, c.holder.agent, c.holder.session, c.no, c.expires_ms),
                 )
-                .fix("read the item again and claim it anew before writing"));
+                .fix("do not write over it: read the item (view work) for what the holder changed, comment to the holder, or wait for that lease to end and claim it again")
+                .extra(serde_json::json!({"holder": c.holder.agent, "session": c.holder.session, "claim": format!("cl-{}", c.no), "expires_ms": c.expires_ms})));
                 return false;
             }
             let mut p = Problem::new(
@@ -2874,6 +3761,36 @@ impl<'a> Sim<'a> {
             self.r.lead = Some("conflict");
             return false;
         }
+        // FT-622: a version the item never reached is the caller's mistake
+        // (a typo, or a claim generation sent as the version), not another
+        // writer: no conflict, no changed_by, no re-plan that hides it
+        if expected > it.version {
+            let gen_hint = if self.view.item_gen.get(&id) == Some(&expected) {
+                format!(
+                    "; v:{expected} is its claim generation, not its version (claim generations are under data.generations)"
+                )
+            } else {
+                String::new()
+            };
+            self.r.problems.push(
+                Problem::new(
+                    format!("{path}/expected_version"),
+                    "invalid_argument",
+                    format!(
+                        "{} is at v:{} but you sent v:{expected}, a version it has not reached{gen_hint}; nothing was written",
+                        self.id_s(id),
+                        it.version
+                    ),
+                )
+                .fix(format!(
+                    "read {} again (get) and send expected_version v:{}",
+                    self.id_s(id),
+                    it.version
+                ))
+                .extra(json!({"have": it.version, "expected": expected})),
+            );
+            return false;
+        }
         let newer: Vec<_> = it
             .history
             .iter()
@@ -2888,8 +3805,8 @@ impl<'a> Sim<'a> {
         }
         changed.sort();
         changed.dedup();
-        // a version from the future, or one we cannot see the changes since
-        let readable = expected < it.version && !newer.is_empty();
+        // one we cannot see the changes since
+        let readable = !newer.is_empty();
         if !self.strict && readable && !overlaps(&changed, &wanted) {
             self.reads.insert(id, it.version);
             if inherited {
@@ -2908,25 +3825,25 @@ impl<'a> Sim<'a> {
         let mut changed_by = json!({
             "agent": last.agent, "session": last.session, "t": last.t, "receipt": format!("rc-{}", last.rc)
         });
-        // a range only when the item is ahead of the version sent; a version
-        // from the future has no changes since (never a backwards range)
-        if expected < it.version {
-            changed_by["versions"] = json!(if expected + 1 == it.version {
-                format!("v:{}", it.version)
-            } else {
-                format!("v:{}..v:{}", expected + 1, it.version)
-            });
-        }
+        // the item is ahead of the version sent (a version from the future
+        // was refused above): the range of changes since
+        changed_by["versions"] = json!(if expected + 1 == it.version {
+            format!("v:{}", it.version)
+        } else {
+            format!("v:{}..v:{}", expected + 1, it.version)
+        });
         let overlap = self.overlap_of(it, &newer, &changed, &wanted);
         let both: Vec<String> = overlap
             .iter()
             .filter_map(|o| o["field"].as_str().map(str::to_owned))
             .collect();
-        let msg = if expected > it.version {
+        let msg = if path.contains("/where/") {
+            // no version was sent here: the where read the item (FT-901)
             format!(
-                "{} is at v:{} but you sent v:{expected}, a version it has not reached; nothing was written",
+                "{} is at v:{} but the where read it at v:{expected}; it changed since (by {}); plan the same ops again to select it afresh; nothing was written",
                 self.id_s(id),
-                it.version
+                it.version,
+                last.agent
             )
         } else if both.is_empty() || self.strict {
             format!(
@@ -3129,8 +4046,16 @@ impl<'a> Sim<'a> {
                     resolution,
                     status,
                 } => self.close(i, path, *id, *expected, resolution, status),
-                Op::Reopen { id, expected } => self.reopen(i, path, *id, *expected),
-                Op::Void { id, expected } => self.void(i, path, *id, *expected),
+                Op::Reopen {
+                    id,
+                    expected,
+                    status,
+                } => self.reopen(i, path, *id, *expected, status),
+                Op::Void {
+                    id,
+                    expected,
+                    unlink,
+                } => self.void(i, path, *id, *expected, *unlink),
                 Op::Tag {
                     id,
                     expected,
@@ -3164,6 +4089,7 @@ impl<'a> Sim<'a> {
             }
         }
         self.finish_links();
+        self.recheck_kid_warnings();
         let last = ops.len().saturating_sub(1);
         self.effect_op.resize(self.effects.len(), last);
         self.answer_is_the_owners(ops);
@@ -3295,9 +4221,17 @@ impl<'a> Sim<'a> {
         resolution: &Option<String>,
     ) {
         self.add_count("create");
+        // failed until the handle is defined below
+        if let Some(h) = handle {
+            self.failed_handles.insert(h.clone());
+        }
         let Some(ks) = self.schema.kind(kind).cloned() else {
             return;
         };
+        // FT-798: a common status word becomes the kind's own
+        let mut fields_in = fields.clone();
+        let mapped = self.status_word(&ks, &mut fields_in);
+        let fields = &fields_in;
         // the status the caller named, before the kind's defaults fill in
         let given_status = fields
             .get("status")
@@ -3313,6 +4247,7 @@ impl<'a> Sim<'a> {
             }
         }
         crate::schema::canon_refs(&ks, &mut with_defaults);
+        self.schema.fill(&ks, None, &mut with_defaults);
         let fields = &with_defaults;
         let n0 = self.r.problems.len();
         let probs = validate_fields(self.schema, &ks, fields, &format!("{path}/fields"), true);
@@ -3434,6 +4369,8 @@ impl<'a> Sim<'a> {
             self.schema
                 .create_warnings(&ks, fields, &format!("{path}/fields")),
         );
+        self.warnings
+            .extend(date_order_warnings(fields, &format!("{path}/fields")));
         self.warnings.extend(self.schema.view_warnings(
             self.view,
             &ks,
@@ -3442,9 +4379,9 @@ impl<'a> Sim<'a> {
         ));
         let new_tags = tag_list(fields.get("tags"));
         if !new_tags.is_empty() {
-            let tw = self
-                .schema
-                .tag_warnings(self.view, &new_tags, &format!("{path}/fields/tags"));
+            let tw =
+                self.schema
+                    .tag_warnings(self.view, &ks, &new_tags, &format!("{path}/fields/tags"));
             self.warnings.extend(tw);
         }
         let idx = self.new.len();
@@ -3457,6 +4394,7 @@ impl<'a> Sim<'a> {
         });
         if let Some(h) = handle {
             self.handles.insert(h.clone(), idx);
+            self.failed_handles.remove(h);
         }
         for (li, (ty, t)) in ltgt.iter().enumerate() {
             self.lchanges.push(Change::Add {
@@ -3488,18 +4426,37 @@ impl<'a> Sim<'a> {
             _ => None,
         };
         let closed_as = closing.and_then(|(res, st)| self.close_new(path, idx, &res, &st));
+        // FT-894: a long text (a body) is the caller's own words; echoing
+        // it back in every create row doubles the answer, so say how long
+        let mut shown = crate::schema::mask_fields(&ks, &self.new[idx].fields, false);
+        let long: serde_json::Map<String, Value> = shown
+            .iter()
+            .filter_map(|(k, v)| {
+                let n = v.as_str()?.chars().count();
+                (n > PREVIEW_TEXT_CHARS).then(|| (k.clone(), json!(n)))
+            })
+            .collect();
+        for k in long.keys() {
+            shown.remove(k);
+        }
         let mut row = json!({
             "i": i, "op": "create", "at": path, "kind": kind, "handle": handle,
             "parent": ptgt.map(|t| self.name_t(t)),
-            "fields": Value::Object(crate::schema::mask_fields(&ks, &self.new[idx].fields, false)),
+            "fields": Value::Object(shown),
             "id": "assigned at apply"
         });
+        if !long.is_empty() {
+            row["chars"] = Value::Object(long);
+        }
         if let Some(id) = self.would_assign(idx) {
             row["would_assign"] = json!(crate::ids::display(id));
             row["advisory"] = json!(true);
         }
         if let Some(res) = closed_as {
             row["closed"] = json!(res);
+        }
+        if let Some(m) = mapped {
+            row["mapped"] = json!([m]);
         }
         self.preview.push(row);
     }
@@ -3605,11 +4562,15 @@ impl<'a> Sim<'a> {
     /// An op on an item this batch creates, named by its handle.
     fn on_new(&mut self, i: usize, path: &str, handle: &str, act: &NewAct) {
         let Some(&idx) = self.handles.get(handle) else {
+            if self.failed_handles.contains(handle) && !self.r.problems.is_empty() {
+                return;
+            }
             self.err(
                 format!("{path}/id"),
                 "invalid_argument",
                 format!(
-                    "handle {handle} is not defined before this operation; define it with \"as\" in an earlier create"
+                    "handle {handle} is not defined before this operation; define it with \"as\" in an earlier create{}",
+                    self.handles_so_far()
                 ),
             );
             return;
@@ -3687,6 +4648,7 @@ impl<'a> Sim<'a> {
                 for u in unset {
                     merged.remove(u);
                 }
+                self.schema.fill(&ks, None, &mut merged);
                 self.clear_stale_wait(&ks, &mut merged, set, unset);
                 if self.r.problems.len() == n0 {
                     let probs = self.schema.validate(&ks, &merged, &format!("{path}/set"));
@@ -3784,7 +4746,7 @@ impl<'a> Sim<'a> {
                     after.insert("tags".into(), Value::Array(merged));
                 }
                 if self.store_new_fields(path, idx, after).is_some() {
-                    let tw = self.schema.tag_warnings(self.view, &add, path);
+                    let tw = self.schema.tag_warnings(self.view, &ks, &add, path);
                     self.warnings.extend(tw);
                     let nw = self.schema.new_tag_warnings(self.view, &ks, &add, path);
                     self.warnings.extend(nw);
@@ -3859,7 +4821,25 @@ impl<'a> Sim<'a> {
             // setting kind wants every field
             wanted.extend(all_fields());
         }
-        if !self.target(id, expected, path, wanted, false) {
+        // a note added to a closed item (append_body alone) leaves it closed
+        // and changes nothing else, so it needs no reopen (FT-564)
+        let note_only = append_body.is_some() && set_in.is_empty() && unset.is_empty();
+        if !self.target(id, expected, path, wanted, note_only) {
+            // a stale version: the values are still checked, so a bad one
+            // comes back with the conflict, not one call later (FT-901)
+            if self.r.conflicts.iter().any(|c| c.id == id)
+                && let Some(ks) = self
+                    .view
+                    .items
+                    .get(&id)
+                    .and_then(|it| self.schema.kind(&it.kind))
+                    .cloned()
+            {
+                let mut set = set.clone();
+                self.status_word(&ks, &mut set);
+                let probs = validate_fields(self.schema, &ks, &set, &format!("{path}/set"), false);
+                self.r.problems.extend(probs);
+            }
             return;
         }
         let it = self.state(id).cloned().unwrap();
@@ -3898,6 +4878,7 @@ impl<'a> Sim<'a> {
                 return;
             }
         }
+        let mapped = self.status_word(&ks, &mut set);
         let n0 = self.r.problems.len();
         // type-check only what is being set; required fields may not be unset
         let probs = validate_fields(self.schema, &ks, &set, &format!("{path}/set"), false);
@@ -3925,6 +4906,7 @@ impl<'a> Sim<'a> {
         for u in unset {
             merged.remove(u);
         }
+        self.schema.fill(&ks, Some(&it), &mut merged);
         if kc.is_none() {
             // moving off a waiting status ends the wait
             self.clear_stale_wait(&ks, &mut merged, &set, unset);
@@ -3946,12 +4928,22 @@ impl<'a> Sim<'a> {
                 }
             }
         }
-        if self.r.problems.len() == n0 {
-            let probs = self.schema.validate(&ks, &merged, &format!("{path}/set"));
-            self.r.problems.extend(probs);
+        // FT-798: one pass; a path already reported is not reported twice
+        for p in self.schema.validate(&ks, &merged, &format!("{path}/set")) {
+            if !self.r.problems[n0..].iter().any(|q| q.path == p.path) {
+                self.r.problems.push(p);
+            }
         }
         if self.r.problems.len() > n0 {
             return;
+        }
+        // start after due, planned outside start..due: a warning (FT-964)
+        if ["start", "planned", "due"]
+            .iter()
+            .any(|f| set.contains_key(*f))
+        {
+            self.warnings
+                .extend(date_order_warnings(&merged, &format!("{path}/set")));
         }
         // a sensitive value never shows in a preview, whichever kind has it
         let shown = |k: &str, v: &Value| -> Value {
@@ -4016,6 +5008,66 @@ impl<'a> Sim<'a> {
                 });
             }
         }
+        // FT-939: set.claims replaces the whole list; say how many go
+        if let (Some(Value::Array(new)), Some(Value::Array(old))) =
+            (set.get("claims"), it.fields.get("claims"))
+        {
+            fn text(c: &Value) -> Option<&str> {
+                c.get("text").and_then(Value::as_str).map(str::trim)
+            }
+            let mut keep: Vec<_> = new.iter().map(text).collect();
+            let dropped = old
+                .iter()
+                .filter(|c| match keep.iter().position(|k| *k == text(c)) {
+                    Some(i) => {
+                        keep.swap_remove(i);
+                        false
+                    }
+                    None => true,
+                })
+                .count();
+            if dropped > 0 {
+                self.warnings.push(Warning {
+                    path: format!("{path}/set/claims"),
+                    code: "claims_dropped",
+                    message: format!(
+                        "set.claims replaces every claim of {}: {dropped} of {} claims are removed; to add one use add_claim",
+                        self.id_s(id),
+                        old.len()
+                    ),
+                    score: None,
+                    rule: None,
+                    gem: None,
+                });
+            }
+        }
+        // FT-1073: starting work on a ticket that open work still blocks
+        if let Some(Value::String(st)) = set.get("status")
+            && matches!(st.as_str(), "doing" | "in_progress")
+            && it.fields.get("status") != set.get("status")
+        {
+            let blockers: Vec<String> = self
+                .view
+                .open_blockers(id)
+                .into_iter()
+                .filter(|b| !self.closed(*b))
+                .map(|b| self.id_s(b))
+                .collect();
+            if !blockers.is_empty() {
+                self.warnings.push(Warning {
+                    path: format!("{path}/set/status"),
+                    code: "still_blocked",
+                    message: format!(
+                        "{} goes {st} while {} still blocks it; it will read blocked",
+                        self.id_s(id),
+                        blockers.join(", ")
+                    ),
+                    score: None,
+                    rule: None,
+                    gem: None,
+                });
+            }
+        }
         if let Some(t) = set.get("tags") {
             let had = tag_list(it.fields.get("tags"));
             let added: Vec<String> = tag_list(Some(t))
@@ -4023,9 +5075,9 @@ impl<'a> Sim<'a> {
                 .filter(|x| !had.contains(x))
                 .collect();
             if !added.is_empty() {
-                let tw = self
-                    .schema
-                    .tag_warnings(self.view, &added, &format!("{path}/set/tags"));
+                let tw =
+                    self.schema
+                        .tag_warnings(self.view, &ks, &added, &format!("{path}/set/tags"));
                 self.warnings.extend(tw);
             }
         }
@@ -4047,14 +5099,35 @@ impl<'a> Sim<'a> {
                 "status": p.status.as_ref().map(|(a, b)| json!({"from": a, "to": b})),
                 "changes": changes
             }));
+            if let (Some(m), Some(row)) = (&mapped, self.preview.last_mut()) {
+                row["mapped"] = json!([m]);
+            }
         } else {
             self.effects.push(Effect::Patch {
                 id,
                 set: eff_set,
                 unset: eff_unset,
             });
-            self.preview.push(json!({"i": i, "op": "update", "at": path, "id": self.id_s(id), "from_version": format!("v:{}", expected.unwrap_or(0)), "changes": changes}));
+            let mut row = json!({"i": i, "op": "update", "at": path, "id": self.id_s(id), "from_version": format!("v:{}", expected.unwrap_or(0)), "changes": changes});
+            if let Some(m) = mapped {
+                row["mapped"] = json!([m]);
+            }
+            self.preview.push(row);
         }
+    }
+
+    /// FT-798: a common status word in `fields` (todo, doing, in_progress,
+    /// done, closed, blocked...) becomes the kind's own word. The note for
+    /// the preview, like "status doing → fixing for a bug".
+    fn status_word(&self, ks: &KindSpec, fields: &mut FieldMap) -> Option<String> {
+        let w = fields.get("status")?.as_str()?.to_owned();
+        let to = self.schema.status_word(ks, &w)?;
+        fields.insert("status".into(), json!(to));
+        Some(format!(
+            "status {w} → {to} for {} {}",
+            a_or_an(&ks.name),
+            ks.name
+        ))
     }
 
     /// Work out a kind change: which fields stay, which move to `extra`,
@@ -4115,6 +5188,13 @@ impl<'a> Sim<'a> {
             .get(&it.id)
             .map(|c| c.iter().copied().collect())
             .unwrap_or_default();
+        // a voided child is hidden everywhere and cannot be moved, so it
+        // never holds a kind change back (FT-642)
+        let kids = kids.into_iter().filter(|c| {
+            !(self.view.items.get(c).is_some_and(|x| x.voided)
+                || self.cur.get(c).is_some_and(|x| x.voided))
+        });
+        let kids: Vec<u64> = kids.collect();
         for c in kids {
             let ck = self.kind_of(Tgt::Item(c));
             let ok = self
@@ -4126,8 +5206,10 @@ impl<'a> Sim<'a> {
                     at.clone(),
                     "invalid_argument",
                     format!(
-                        "child {} is a {ck}, which cannot sit under a {}; move it first",
+                        "child {} is {} {ck}, which cannot sit under {} {}; move it first",
                         self.id_s(c),
+                        a_or_an(&ck),
+                        a_or_an(&new.name),
                         new.name
                     ),
                 );
@@ -4240,11 +5322,21 @@ impl<'a> Sim<'a> {
         })
     }
 
-    fn void(&mut self, i: usize, path: &str, id: u64, expected: Option<u32>) {
+    fn void(&mut self, i: usize, path: &str, id: u64, expected: Option<u32>, unlink: bool) {
         self.add_count("void");
         if !self.target(id, expected, path, all_fields(), true) {
             return;
         }
+        // before the apply that cannot be taken back; TRON keeps one per
+        // plan and drops those of an undo's own voids
+        self.warnings.push(Warning {
+            path: path.to_owned(),
+            code: "void_is_final",
+            message: "a void cannot be undone: undo does not reverse it and no op brings a voided item back; check the items in the preview first".into(),
+            score: None,
+            rule: None,
+            gem: None,
+        });
         let open_children: Vec<String> = self
             .view
             .children
@@ -4259,6 +5351,7 @@ impl<'a> Sim<'a> {
             })
             .unwrap_or_default();
         if !open_children.is_empty() {
+            self.kid_warnings.push((path.to_owned(), id));
             self.warnings.push(Warning {
                 path: path.to_owned(),
                 code: "open_children",
@@ -4281,15 +5374,45 @@ impl<'a> Sim<'a> {
         self.cur.get_mut(&id).unwrap().voided = true;
         self.effects.push(Effect::Void { id });
         // links stay stored and are listed as dangling until unlinked
-        let dangling: Vec<String> = self
+        let live: Vec<(u64, String)> = self
             .view
             .links_out(id)
             .into_iter()
             .chain(self.view.backlinks(id))
             .filter(|r| !self.unlinked.contains(&r.no))
-            .map(|r| format!("LK-{} {} {} {}", r.no, r.from, r.ty, r.to))
+            .map(|r| (r.no, format!("LK-{} {} {} {}", r.no, r.from, r.ty, r.to)))
             .collect();
-        self.preview.push(json!({"i": i, "op": "void", "at": path, "id": self.id_s(id), "open_children": open_children, "dangling": dangling, "note": "hidden, not erased; its links stay stored and are listed as dangling until unlinked"}));
+        let at = self.preview.len();
+        self.preview.push(json!({"i": i, "op": "void", "at": path, "id": self.id_s(id), "open_children": open_children}));
+        let mut unlinked = Vec::new();
+        let mut dangling = Vec::new();
+        for (no, row) in live {
+            // an attachment link goes too: left behind it would dangle in
+            // every brief; the file stays stored (FT-1057)
+            if unlink {
+                // the same recorded unlink as {"op":"unlink","link":"LK-n"},
+                // shown as its own preview row (FT-559)
+                self.unlink_lk(i, path, no);
+                unlinked.push(row);
+            } else {
+                dangling.push(row);
+            }
+        }
+        let note = if unlink {
+            "hidden, not erased; its links, attachment links included, are removed in this write, each one recorded in history; the files stay stored"
+        } else {
+            "hidden, not erased; its links stay stored and are listed as dangling until unlinked; void with unlink:true removes them in the same write"
+        };
+        // the note once per plan, on the first void row that needs it (FT-894)
+        let said = self.preview[..at].iter().any(|r| r["note"] == note);
+        let row = &mut self.preview[at];
+        row["dangling"] = json!(dangling);
+        if unlink {
+            row["unlinked"] = json!(unlinked);
+        }
+        if !said {
+            row["note"] = json!(note);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4351,7 +5474,19 @@ impl<'a> Sim<'a> {
             self.warnings.push(Warning {
                 path: path.to_owned(),
                 code: "no_change",
-                message: format!("{} already has this tag set", self.id_s(id)),
+                message: if remove && untag.is_empty() {
+                    format!(
+                        "{} does not carry {}: nothing to take off",
+                        self.id_s(id),
+                        if tags.len() == 1 {
+                            "that tag"
+                        } else {
+                            "those tags"
+                        }
+                    )
+                } else {
+                    format!("{} already has this tag set", self.id_s(id))
+                },
                 score: None,
                 rule: None,
                 gem: None,
@@ -4374,7 +5509,7 @@ impl<'a> Sim<'a> {
         } else {
             c.fields.insert("tags".into(), Value::Array(merged));
         }
-        let tw = self.schema.tag_warnings(self.view, &add, path);
+        let tw = self.schema.tag_warnings(self.view, &ks, &add, path);
         self.warnings.extend(tw);
         let nw = self.schema.new_tag_warnings(self.view, &ks, &add, path);
         self.warnings.extend(nw);
@@ -4498,8 +5633,21 @@ impl<'a> Sim<'a> {
 
     fn link_problems(&mut self, probs: Vec<flynnos_links::LinkProblem>) {
         for p in probs {
-            let mut pr = Problem::new(p.at, p.code, p.message);
-            if let Some(f) = p.fix {
+            // a new item has a placeholder id: name its handle instead (FT-701)
+            let mut message = p.message;
+            let mut fix = p.fix;
+            for i in 0..self.new.len() {
+                if let Some(k) = self.schema.kind(&self.new[i].kind) {
+                    let ph = format!("{}-{}", k.prefix, NEW_BASE + i as u64);
+                    if message.contains(&ph) || fix.as_deref().is_some_and(|f| f.contains(&ph)) {
+                        let name = self.name_t(Tgt::New(i));
+                        message = message.replace(&ph, &name);
+                        fix = fix.map(|f| f.replace(&ph, &name));
+                    }
+                }
+            }
+            let mut pr = Problem::new(p.at, p.code, message);
+            if let Some(f) = fix {
                 pr = pr.fix(f);
             }
             self.errp(pr);
@@ -4560,15 +5708,19 @@ impl<'a> Sim<'a> {
         let n0 = self.r.problems.len();
         let f = match from {
             Ref::Id(id) => {
+                // an item this same plan closes (open in the store) still
+                // takes links: a plan's order must not matter, and a close
+                // as duplicate wants its duplicates link (FT-611)
+                let open_in_store = self.view.items.get(id).is_some_and(|x| x.closed.is_none());
                 let ok = match expected {
                     Some(e) => self.target(
                         *id,
                         Some(e).filter(|e| *e != 0),
                         path,
                         vec!["/links".into()],
-                        false,
+                        open_in_store,
                     ),
-                    None => self.target_free(*id, path, false),
+                    None => self.target_free(*id, path, open_in_store),
                 };
                 if ok { Some(Tgt::Item(*id)) } else { None }
             }
@@ -4704,10 +5856,15 @@ impl<'a> Sim<'a> {
         self.preview.push(row);
     }
 
-    fn unlink(&mut self, i: usize, path: &str, id: u64, _expected: Option<u32>, ty: &str, to: u64) {
+    fn unlink(&mut self, i: usize, path: &str, id: u64, expected: Option<u32>, ty: &str, to: u64) {
         self.add_count("unlink");
-        // links are immutable records: there is no version to compare
-        if !self.target_free(id, path, false) {
+        // links are records with no version of their own; a version sent for
+        // the source item is checked, as for a link, never ignored (FT-610)
+        let ok = match expected.filter(|e| *e != 0) {
+            Some(e) => self.target(id, Some(e), path, vec!["/links".into()], false),
+            None => self.target_free(id, path, false),
+        };
+        if !ok {
             return;
         }
         let symmetric = self.table.get(ty).is_some_and(|r| r.symmetric);
@@ -4746,13 +5903,26 @@ impl<'a> Sim<'a> {
             ty: ty.to_owned(),
             to: Tgt::Item(dst),
         });
+        // name the record this removes, when it is stored already (FT-971)
+        let lk = ref_of_id(src).and_then(|r| {
+            self.view
+                .links
+                .out_of(&r)
+                .into_iter()
+                .find(|l| l.live() && l.ty == ty && id_of_ref(&l.to) == Some(dst))
+                .map(|l| l.display())
+        });
         self.effects.push(Effect::Unlink {
             id,
             ty: ty.to_owned(),
             to,
             lk: None,
         });
-        self.preview.push(json!({"i": i, "op": "unlink", "at": path, "id": self.id_s(id), "type": ty, "to": self.id_s(to)}));
+        let mut row = json!({"i": i, "op": "unlink", "at": path, "id": self.id_s(id), "type": ty, "to": self.id_s(to)});
+        if let Some(lk) = lk {
+            row["link"] = json!(lk);
+        }
+        self.preview.push(row);
     }
 
     /// Remove a link by its record. Needs no version: links are immutable,
@@ -4871,6 +6041,18 @@ impl<'a> Sim<'a> {
     fn unlink_lk(&mut self, i: usize, path: &str, no: u64) {
         self.add_count("unlink");
         let at = format!("{path}/link");
+        // the same LK twice in one plan is one unlink (FT-971)
+        if self.unlinked.contains(&no) {
+            self.warnings.push(Warning {
+                path: at,
+                code: "duplicate_op",
+                message: format!("LK-{no} is already removed by an earlier op of this plan; this one does nothing"),
+                score: None,
+                rule: None,
+                gem: None,
+            });
+            return;
+        }
         let Some(rec) = self
             .view
             .links
@@ -4892,7 +6074,7 @@ impl<'a> Sim<'a> {
                         format!("link LK-{no} does not exist")
                     },
                 )
-                .fix("read the item with include links to see its LK ids"),
+                .fix("get the item (any view): its links list each LK id, under lk"),
             );
             return;
         };
@@ -5007,6 +6189,10 @@ impl<'a> Sim<'a> {
         if let Some(it) = self.state(id).cloned()
             && let Some(ks) = self.schema.kind(&it.kind).cloned()
         {
+            // FT-798: "done" or "closed" names the kind's own done status
+            let status = status
+                .as_ref()
+                .map(|w| self.schema.status_word(&ks, w).unwrap_or_else(|| w.clone()));
             match self.schema.close_status(
                 &ks,
                 &it.fields,
@@ -5023,6 +6209,28 @@ impl<'a> Sim<'a> {
                     return;
                 }
                 Ok(Some((st, res))) => {
+                    // FT-1058: a bare close lands on the kind's first done
+                    // status; when that word claims something the close
+                    // cannot show (an idea "promoted", a purchase
+                    // "received"), say so
+                    if status.is_none()
+                        && resolution_in.is_none()
+                        && !matches!(st.as_str(), "done" | "fixed" | "answered")
+                    {
+                        self.warnings.push(Warning {
+                            path: path.to_owned(),
+                            code: "close_status_picked",
+                            message: format!(
+                                "{} closes with status {st}, the {} kind's done status, because no status or resolution was sent; if {st} is not what happened, send status (the {} statuses are in get @kinds) or resolution wont_do, duplicate or obsolete",
+                                self.id_s(id),
+                                ks.name,
+                                ks.name
+                            ),
+                            score: None,
+                            rule: None,
+                            gem: None,
+                        });
+                    }
                     resolution = Some(res);
                     if it.fields.get("status").and_then(Value::as_str) != Some(st.as_str()) {
                         status_set = Some((it.fields.get("status").cloned(), st));
@@ -5051,6 +6259,7 @@ impl<'a> Sim<'a> {
             })
             .unwrap_or_default();
         if !open_children.is_empty() {
+            self.kid_warnings.push((path.to_owned(), id));
             self.warnings.push(Warning {
                 path: path.to_owned(),
                 code: "open_children",
@@ -5079,7 +6288,7 @@ impl<'a> Sim<'a> {
             .map(|x| x.links.clone())
             .unwrap_or_default()
         {
-            if l.ty == "blocks" && self.view.is_open(l.to) {
+            if l.ty == "blocks" && self.view.is_open(l.to) && !self.closed(l.to) {
                 let others = self
                     .view
                     .open_blockers(l.to)
@@ -5091,6 +6300,15 @@ impl<'a> Sim<'a> {
                 }
             }
         }
+        // the status it had just before this close, for a reopen later in
+        // the plan (FT-769): a status set earlier in the plan counts
+        let had = self
+            .cur
+            .get(&id)
+            .and_then(|c| c.fields.get("status"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        self.closed_from.insert(id, had);
         if let Some((_, st)) = &status_set {
             let ks = self
                 .cur
@@ -5130,7 +6348,14 @@ impl<'a> Sim<'a> {
         self.preview.push(row);
     }
 
-    fn reopen(&mut self, i: usize, path: &str, id: u64, expected: Option<u32>) {
+    fn reopen(
+        &mut self,
+        i: usize,
+        path: &str,
+        id: u64,
+        expected: Option<u32>,
+        status: &Option<String>,
+    ) {
         self.add_count("reopen");
         if !self.exists(id, &format!("{path}/id"))
             || !self.conflict(id, expected, path, close_wants())
@@ -5145,17 +6370,52 @@ impl<'a> Sim<'a> {
             );
             return;
         }
+        let it = self.state(id).cloned();
+        let ks = it
+            .as_ref()
+            .and_then(|it| self.schema.kind(&it.kind))
+            .cloned();
+        let open = ks
+            .as_ref()
+            .map(|k| self.schema.reopen_statuses(k))
+            .unwrap_or_default();
+        // a status the caller names must be one reopen can land on (FT-623)
+        if let Some(st) = status
+            && !open.contains(st)
+        {
+            let kind = it.as_ref().map(|x| x.kind.as_str()).unwrap_or("item");
+            let p = Problem::new(
+                format!("{path}/status"),
+                "invalid_argument",
+                format!("{st:?} is not a status a {kind} can be reopened into"),
+            );
+            self.errp(if open.is_empty() {
+                p.fix(format!("a {kind} keeps no status: drop status"))
+            } else {
+                p.fix(format!(
+                    "status one of {}; to make it wait, add an update with status and waiting_on",
+                    open.join(", ")
+                ))
+            });
+            return;
+        }
         if !self.gate(id, &format!("{path}/id")) {
             return;
         }
-        let it = self.state(id).cloned();
         self.cur.get_mut(&id).unwrap().closed = None;
         self.effects.push(Effect::Reopen { id });
         let mut row = json!({"i": i, "op": "reopen", "at": path, "id": self.id_s(id)});
-        // the kind may put the item back into an open status
+        // back to the named status, else the open status it had before the
+        // close, else the kind's own reopen status
+        let target = status
+            .clone()
+            .or_else(|| self.status_before_close(id).filter(|s| open.contains(s)))
+            .or_else(|| {
+                let (it, ks) = (it.as_ref()?, ks.as_ref()?);
+                self.schema.reopen_status(ks, &it.fields)
+            });
         if let Some(it) = it
-            && let Some(ks) = self.schema.kind(&it.kind).cloned()
-            && let Some(st) = self.schema.reopen_status(&ks, &it.fields)
+            && let Some(st) = target
             && it.fields.get("status").and_then(Value::as_str) != Some(st.as_str())
         {
             let from = it.fields.get("status").cloned();
@@ -5174,6 +6434,34 @@ impl<'a> Sim<'a> {
             row["status"] = json!({"from": from, "to": st});
         }
         self.preview.push(row);
+    }
+
+    /// The status `id` had just before its last close: the stored status
+    /// when the close is only in this plan, else the `before` of the status
+    /// change written with the close (none when the close kept the status).
+    fn status_before_close(&self, id: u64) -> Option<String> {
+        use crate::model::Event;
+        if let Some(had) = self.closed_from.get(&id) {
+            return had.clone();
+        }
+        let it = self.view.items.get(&id)?;
+        let status = |m: &FieldMap| m.get("status").and_then(Value::as_str).map(str::to_owned);
+        if it.closed.is_none() {
+            return status(&it.fields);
+        }
+        let rc = it
+            .history
+            .iter()
+            .rev()
+            .find(|h| matches!(h.ev, Event::Closed { .. }))?
+            .meta
+            .rc;
+        it.history.iter().rev().find_map(|h| match &h.ev {
+            Event::Patched { set, before, .. } if h.meta.rc == rc && set.contains_key("status") => {
+                status(before)
+            }
+            _ => None,
+        })
     }
 
     /// `ask` (tickets spec §8.2): a question that `blocks` each `on` ticket;
@@ -5201,11 +6489,29 @@ impl<'a> Sim<'a> {
         }
         let mut f = fields.clone();
         f.insert("status".into(), json!(q.asked));
+        // FT-1011: the question takes the category and parent of the first
+        // ticket it is about, unless it names its own
+        let first = on.first().and_then(|id| self.state(*id)).cloned();
+        let qks = self.schema.kind(&q.kind).cloned();
+        if let (Some(t), Some(qks)) = (&first, &qks)
+            && qks.field("category").is_some()
+            && !f.contains_key("category")
+            && let Some(c) = t.fields.get("category")
+            && c.as_str().is_some_and(|code| self.live_category(code))
+        {
+            f.insert("category".into(), c.clone());
+        }
+        // a closed parent would refuse the ask: then the question has none
+        let parent = first
+            .as_ref()
+            .and_then(|t| t.parent)
+            .filter(|p| !self.closed(*p))
+            .map(Ref::Id);
         let links: Vec<(String, Ref)> = on
             .iter()
             .map(|id| ("blocks".to_owned(), Ref::Id(*id)))
             .collect();
-        self.create(i, path, &q.kind, &f, &None, &links, handle, &None);
+        self.create(i, path, &q.kind, &f, &parent, &links, handle, &None);
         // a link problem points at the ticket it is about
         let links_at = format!("{path}/links/");
         for p in &mut self.r.problems[n0..] {
@@ -5239,6 +6545,13 @@ impl<'a> Sim<'a> {
             if it.fields.get("status").and_then(Value::as_str) != Some(ws.as_str()) {
                 set.insert("status".into(), json!(ws));
             }
+            // FT-1011: a waiting_on it replaces is named in the preview
+            let replaced = it
+                .fields
+                .get("waiting_on")
+                .and_then(Value::as_str)
+                .filter(|w| *w != WAITING_OWNER)
+                .map(str::to_owned);
             if it.fields.get("waiting_on").and_then(Value::as_str) != Some(WAITING_OWNER) {
                 set.insert("waiting_on".into(), json!(WAITING_OWNER));
             }
@@ -5264,13 +6577,33 @@ impl<'a> Sim<'a> {
                 set: set.clone(),
                 unset: vec![],
             });
-            waits.push(json!({"id": self.id_s(*id), "status": {"from": from, "to": ws}, "waiting_on": WAITING_OWNER,
-                "text": format!("{} {}→{}({WAITING_OWNER})", self.id_s(*id), from.as_str().unwrap_or("-"), ws)}));
+            let mut row = json!({"id": self.id_s(*id), "status": {"from": from, "to": ws}, "waiting_on": WAITING_OWNER,
+                "text": format!("{} {}→{}({WAITING_OWNER})", self.id_s(*id), from.as_str().unwrap_or("-"), ws)});
+            if let Some(old) = replaced {
+                row["waiting_on_was"] = json!(old);
+                row["text"] = json!(format!(
+                    "{}; waiting_on was {old:?} and is replaced",
+                    row["text"].as_str().unwrap_or("")
+                ));
+            }
+            waits.push(row);
         }
         if !waits.is_empty() {
             self.preview
                 .push(json!({"i": i, "op": "ask", "at": path, "waiting": waits}));
         }
+    }
+
+    /// Is `code` a category an item may carry now (FT-1011): `unsorted`, or
+    /// a category record that is neither voided nor archived.
+    fn live_category(&self, code: &str) -> bool {
+        code == "unsorted"
+            || self.view.items.values().any(|c| {
+                c.kind == "category"
+                    && !c.voided
+                    && c.fields.get("code").and_then(Value::as_str) == Some(code)
+                    && c.fields.get("archived").and_then(Value::as_bool) != Some(true)
+            })
     }
 
     /// `answer` (tickets spec §8.2.1): set the answer, close the question
@@ -5631,8 +6964,28 @@ fn op_json(schema: &dyn Schema, o: &Op) -> Value {
             }
             j
         }
-        Op::Reopen { id, expected } => json!({"op":"reopen","id":id,"v":expected.unwrap_or(0)}),
-        Op::Void { id, expected } => json!({"op":"void","id":id,"v":expected.unwrap_or(0)}),
+        Op::Reopen {
+            id,
+            expected,
+            status,
+        } => {
+            let mut j = json!({"op":"reopen","id":id,"v":expected.unwrap_or(0)});
+            if let Some(st) = status {
+                j["status"] = json!(st);
+            }
+            j
+        }
+        Op::Void {
+            id,
+            expected,
+            unlink,
+        } => {
+            let mut j = json!({"op":"void","id":id,"v":expected.unwrap_or(0)});
+            if *unlink {
+                j["unlink"] = json!(true);
+            }
+            j
+        }
         Op::Tag {
             id,
             expected,
@@ -5678,8 +7031,8 @@ fn bulk_rows(schema: &dyn Schema, ops: &[SrcOp]) -> Vec<Value> {
             | Op::Move { id, expected, .. }
             | Op::Unlink { id, expected, .. }
             | Op::Close { id, expected, .. }
-            | Op::Reopen { id, expected }
-            | Op::Void { id, expected } => (*id, *expected),
+            | Op::Reopen { id, expected, .. }
+            | Op::Void { id, expected, .. } => (*id, *expected),
             Op::Tag { id, expected, .. } => (*id, *expected),
             _ => continue,
         };
@@ -5864,6 +7217,8 @@ fn plan_inner(
         cur: overlay.items,
         new: overlay.new,
         handles,
+        failed_handles: BTreeSet::new(),
+        kid_warnings: Vec::new(),
         reads: BTreeMap::new(),
         inplan: BTreeMap::new(),
         inplan_read: BTreeMap::new(),
@@ -5884,6 +7239,7 @@ fn plan_inner(
         replanned: Vec::new(),
         owner,
         new_closed: BTreeSet::new(),
+        closed_from: BTreeMap::new(),
     };
     s.run(&ops);
     if !s.r.problems.is_empty() {
@@ -5921,26 +7277,41 @@ fn plan_inner(
     })
 }
 
+/// "a" or "an" before a kind name ("an idea", "a task").
+use crate::schema::a_or_an;
+
 #[cfg(test)]
 mod tests {
     #[test]
     fn ops_list_matches_the_fix_text_and_the_parser() {
         let names: Vec<&str> = super::OPS.iter().map(|(n, _)| *n).collect();
+        let parsed: Vec<&str> = names
+            .iter()
+            .copied()
+            .filter(|n| !super::OUTSIDE_THE_PARSER.contains(n))
+            .collect();
         // add_category is a tickets-plugin op the kernel routes before this
         // parser, so it is listed in the fix text but not in OPS (FT-359)
         assert_eq!(
-            format!("{}, add_category", names.join(", ")),
+            format!("{}, add_category", parsed.join(", ")),
             super::OP_NAMES
         );
         let s = TestSchema::default();
-        for n in names {
+        for n in &names {
             let e = parse_ops(&s, &json!([{ "op": n }]))
                 .err()
                 .unwrap_or_default();
-            assert!(
-                !e.iter().any(|p| p.message.contains("unknown op")),
-                "{n} is not an op the parser knows"
+            let unknown = e.iter().any(|p| p.message.contains("unknown op"));
+            // the ops outside the parser are the ones it does not know, and
+            // `comment` says how to comment instead
+            assert_eq!(
+                unknown,
+                super::OUTSIDE_THE_PARSER.contains(n) && *n != "comment",
+                "{n}"
             );
+        }
+        for n in super::OUTSIDE_THE_PARSER {
+            assert!(names.contains(&n), "{n} is not in OPS");
         }
         let e = parse_ops(&s, &json!([{ "op": "no_such_op" }])).unwrap_err();
         assert!(e.iter().any(|p| p.message.contains("unknown op")));
@@ -5956,6 +7327,35 @@ mod tests {
             agent: "a".into(),
             session: "s".into(),
         }
+    }
+
+    #[test]
+    fn friction_batch_9_hints() {
+        let s = TestSchema::default();
+        let one = |op: Value| parse_ops(&s, &json!([op])).unwrap_err().remove(0);
+        // FT-609: say which end each op names
+        let p = one(json!({"op":"link","id":"FT-1","type":"blocks","to":"FT-2"}));
+        assert!(p.message.contains("not id") && p.fix.is_some());
+        let p = one(
+            json!({"op":"unlink","from":"FT-1","expected_version":"v:1","type":"blocks","to":"FT-2"}),
+        );
+        assert!(p.message.contains("not from") && p.fix.is_some());
+        // FT-638: the unknown-op hint names the ops outside the parser too
+        let p = one(json!({"op":"no_such_op"}));
+        let fix = p.fix.unwrap();
+        assert!(fix.contains("undo") && fix.contains("comment") && fix.contains("device"));
+        // FT-660: append_body goes beside set
+        let p = one(
+            json!({"op":"update","id":"FT-1","expected_version":"v:1","set":{"append_body":"x"}}),
+        );
+        assert!(p.message.contains("beside set"));
+        // FT-740: reopen takes no resolution, and says so
+        let p =
+            one(json!({"op":"reopen","id":"FT-1","expected_version":"v:1","resolution":"done"}));
+        assert!(p.message.contains("reopen takes no resolution"));
+        // FT-759: a bad resolution names the words
+        let p = one(json!({"op":"close","id":"FT-1","expected_version":"v:1","resolution":7}));
+        assert!(p.message.contains("wont_do") && p.message.contains("comment"));
     }
 
     #[test]
@@ -6198,6 +7598,86 @@ mod tests {
         assert_eq!(p.effects.len(), 3);
         assert_eq!(p.handles.len(), 3);
         assert!(p.reads.is_empty());
+    }
+
+    #[test]
+    fn an_undefined_handle_lists_the_ones_defined_so_far() {
+        // FT-616: {i} counts from 1, so $t0 is not one of them
+        let s = TestSchema::default();
+        let v = ItemsProjection::empty();
+        let e = plan(&s, &v, 0, &actor(), None, &json!([
+            {"op":"for_each","values":["a","b"],"template":{"op":"create","kind":"epic","as":"$t{i}","fields":{"title":"Do {value}"}}},
+            {"op":"create","kind":"task","parent":"$t0","fields":{"title":"x"}}
+        ]))
+        .unwrap_err();
+        let p = e
+            .problems
+            .iter()
+            .find(|p| p.path == "/ops/1/parent")
+            .unwrap();
+        assert!(
+            p.message.contains("defined so far: $t1, $t2"),
+            "{}",
+            p.message
+        );
+        assert!(p.message.contains("counts from 1"), "{}", p.message);
+    }
+
+    #[test]
+    fn a_misspelt_placeholder_is_refused_where_it_sits() {
+        // FT-617
+        let s = TestSchema::default();
+        let e = parse_ops(&s, &json!([
+            {"op":"for_each","values":["a","b"],"template":{"op":"create","kind":"task","fields":{"title":"fe {valeu} {index}","description":"JSON {\"a\":1} and {} stay"}}}
+        ]))
+        .unwrap_err();
+        assert_eq!(e.len(), 2, "{e:?}");
+        assert!(e.iter().all(|p| p.path == "/ops/0/template/fields/title"));
+        assert!(e[0].message.contains("{valeu}") && e[0].message.contains("{prev}"));
+        assert_eq!(
+            e[0].fix.as_deref(),
+            Some("did you mean {value}? For the literal text {valeu}, write {{valeu}}")
+        );
+        assert!(
+            e[1].fix
+                .as_deref()
+                .unwrap()
+                .starts_with("did you mean {i}?")
+        );
+        assert!(near("vlaue", "value") && near("prv", "prev") && !near("x", "i"));
+    }
+
+    #[test]
+    fn double_braces_keep_a_literal_word_in_for_each_text() {
+        // FT-781: {{word}} is the literal {word}, never a placeholder
+        let s = TestSchema::default();
+        let ops = parse_ops(&s, &json!([
+            {"op":"for_each","values":["a","b{prev}"],"template":{"op":"create","kind":"task","fields":{"title":"{i}: {value} uses {{name}} and {{value}}"}}}
+        ]))
+        .unwrap();
+        let titles: Vec<String> = ops
+            .iter()
+            .map(|o| match &o.op {
+                Op::Create { fields, .. } => fields["title"].as_str().unwrap().to_owned(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            titles,
+            [
+                "1: a uses {name} and {value}",
+                "2: b{prev} uses {name} and {value}"
+            ]
+        );
+        // an unknown word in single braces is still refused, with the escape
+        let e = parse_ops(&s, &json!([
+            {"op":"for_each","values":["a"],"template":{"op":"create","kind":"task","fields":{"title":"{zzz}"}}}
+        ]))
+        .unwrap_err();
+        assert_eq!(
+            e[0].fix.as_deref(),
+            Some("for the literal text {zzz}, write {{zzz}}")
+        );
     }
 
     #[test]

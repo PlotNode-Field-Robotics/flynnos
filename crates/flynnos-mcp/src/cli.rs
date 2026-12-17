@@ -32,6 +32,9 @@ pub struct Opts {
     pub hub: bool,
     /// Seconds the shared ledger service stays up with no client.
     pub hub_idle: Option<u64>,
+    /// Only join a ledger service that is already running: never start one,
+    /// wait only a moment, fail clearly when there is none (`--join`).
+    pub join: bool,
     /// The blob store directory (`upload`); default `blobs` beside `--data`.
     pub blobs: Option<String>,
     /// Directories `upload {path}` may read from (repeatable).
@@ -54,7 +57,7 @@ pub enum Parsed {
 }
 
 /// One-line usage, printed for `--help`.
-pub const USAGE: &str = "flynnos-mcp [--data FILE] [--http ADDR] [--agent NAME | --human flynn] [--session LABEL] [--read-only true|false] [--http-token-env VAR] [--allowed-host HOST]... [--allowed-origin ORIGIN]... [--time-zone IANA_NAME] [--hub] [--hub-idle SECS] [--blobs DIR] [--blob-quota BYTES] [--upload-root DIR]... [--allow-tools LIST [--allow-ops LIST]] [--shortcut card|capture]";
+pub const USAGE: &str = "flynnos-mcp [--data FILE] [--http ADDR] [--agent NAME | --human flynn] [--session LABEL] [--read-only true|false] [--http-token-env VAR] [--allowed-host HOST]... [--allowed-origin ORIGIN]... [--time-zone IANA_NAME] [--hub] [--hub-idle SECS] [--join] [--blobs DIR] [--blob-quota BYTES] [--upload-root DIR]... [--allow-tools LIST [--allow-ops LIST]] [--shortcut card|capture]";
 
 pub use crate::gem::FLAGS;
 pub use flynnos_auth::client::HUMAN_NAME;
@@ -102,6 +105,7 @@ where
         time_zone: HomeZone::default(),
         hub: false,
         hub_idle: None,
+        join: false,
         blobs: None,
         upload_roots: Vec::new(),
         blob_quota: None,
@@ -156,6 +160,7 @@ where
             "--allowed-origin" => o.allowed_origins.push(val("--allowed-origin")?),
             "--time-zone" => o.time_zone = parse_zone("--time-zone", &val("--time-zone")?)?,
             "--hub" => o.hub = true,
+            "--join" => o.join = true,
             "--hub-idle" => {
                 o.hub_idle = Some(
                     val("--hub-idle")?
@@ -215,6 +220,11 @@ where
                 "--shortcut takes only --data, --agent, --session, --time-zone and --read-only true; its door is fixed by the verb".into(),
             );
         }
+    }
+    if o.join && (o.data.is_none() || o.hub || o.http.is_some() || o.shortcut.is_some()) {
+        return Err(
+            "--join needs --data and cannot be used with --hub, --http or --shortcut".into(),
+        );
     }
     if o.hub && o.allow.is_some() {
         return Err("--allow-tools narrows one client's door; it cannot be used with --hub".into());
@@ -750,6 +760,19 @@ mod tests {
         );
         assert!(run(&["--http", "127.0.0.1"]).is_err()); // no port
         assert!(run(&["--read-only", "maybe"]).is_err());
+    }
+
+    #[test]
+    fn join_flag() {
+        assert!(run(&["--data", "l", "--join"]).unwrap().join);
+        assert!(!run(&["--data", "l"]).unwrap().join);
+        for bad in [
+            &["--join"][..],
+            &["--join", "--data", "l", "--hub"][..],
+            &["--join", "--data", "l", "--http", "127.0.0.1:1"][..],
+        ] {
+            assert!(run(bad).unwrap_err().contains("--join"), "{bad:?}");
+        }
     }
 
     #[test]

@@ -1,0 +1,12 @@
+# Starter playbook: new_sudo_user (Security). Design v2 section 4.
+[playbook.new_sudo_user]
+match     = { source = "journal", template = "add * to group 'sudo'*" }
+confirm   = ["sudo_user_new:yes"]
+severity  = "urgent"
+explain   = "A user was given sudo: {message}"
+remedy    = ["record:new_sudo_user"]
+expect    = "Flynn confirms he did it"
+cooldown  = "1m"
+max_tries = 1
+escalate  = ["alert:phone", "ticket:fingerprint"]
+mode      = "warn"

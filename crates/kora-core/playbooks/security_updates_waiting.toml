@@ -1,0 +1,12 @@
+# Starter playbook: security_updates_waiting (Updates). Design v2 section 4.
+[playbook.security_updates_waiting]
+match     = { source = "packages", template = "*security update*" }
+confirm   = ["security_updates_pending:1"]
+severity  = "normal"
+explain   = "Security updates are waiting: {message}"
+remedy    = ["apt_simulate", "verify:simulation_clean", "apt_upgrade", "reboot_if_needed"]
+expect    = "no security updates are pending; the update policy picks the slot"
+cooldown  = "1d"
+max_tries = 3
+escalate  = ["alert:portal", "ticket:fingerprint"]
+mode      = "warn"

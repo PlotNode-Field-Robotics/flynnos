@@ -195,6 +195,8 @@ struct DaemonInputs {
     system: Arc<recognizer::SystemStatus>,
     up: Board,
     off: OffsetFn,
+    /// Kora's urgent alerts go out as `something_down` (FT-793).
+    kora: Option<Arc<kora::Kora>>,
 }
 
 impl Inputs for DaemonInputs {
@@ -221,6 +223,10 @@ impl Inputs for DaemonInputs {
 
     fn up_list(&self) -> Vec<UpEntry> {
         up_entries(&self.up.snapshot())
+    }
+
+    fn take_urgent(&self) -> u32 {
+        self.kora.as_ref().map_or(0, |k| k.take_alerts())
     }
 
     fn assets(&self) -> Vec<AssetFacts> {
@@ -279,6 +285,7 @@ pub fn start(
         status: Arc::clone(&rt.status),
         system,
         up: rt.up.clone(),
+        kora: rt.kora.clone(),
     };
     let version = env!("CARGO_PKG_VERSION");
     let collector = flynnos_ha_export::Collector::new(Box::new(inputs), version)

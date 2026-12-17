@@ -1,0 +1,15 @@
+# Playbook: mac_battery_service (macOS). FT-821 M8. The Mac power collector
+# (M4) reads `ioreg -rn AppleSmartBattery` and reports a metrics event with
+# os = "macos", check = "battery" and service = "yes" when macOS says the
+# battery needs service (or its capacity is far below design). Record and
+# ticket only: nothing on the Mac is changed.
+[playbook.mac_battery_service]
+match     = { source = "metrics", min_severity = "warning", fields = { os = "macos", check = "battery", service = "yes" } }
+severity  = "normal"
+explain   = "The Mac's battery needs service: {message}"
+remedy    = ["record:mac_battery_service"]
+expect    = "Flynn books a battery replacement"
+cooldown  = "7d"
+max_tries = 1
+escalate  = ["ticket:fingerprint"]
+mode      = "warn"

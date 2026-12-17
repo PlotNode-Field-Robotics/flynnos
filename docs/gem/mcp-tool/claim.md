@@ -2,27 +2,57 @@
 id: claim
 kind: mcp-tool
 summary: Claim items (a lease) or renew one
-spec_hash: f6ac42a06f0784a7
+spec_hash: 83da6a872a3ccb05
 ---
 
 # claim
 
-Takes a lease on items so nobody else changes them until it expires.
+Writes: yes
+
+Takes a lease on items so nobody else changes them until it ends. Use it before long work on an item. Comments are never blocked by a lease.
+
+## What it needs
+
+Send exactly one of `ids` or `renew`.
+
+- `ids`: 1 to 50 item ids to claim. They must exist, be open and be free.
+- `renew`: `{"id":"cl-3","token":"..."}`, a lease you hold, to extend.
+- `ttl_s`: lease length in seconds, 1 to 3600, default 900. A renew counts from now.
+- `note`: up to 200 characters, kept with the lease.
+- `idempotency_key` (required): 8 to 128 characters, see [apply](../mcp-tool/apply.md).
+- `session`: your session handle, see [brief](../mcp-tool/brief.md). `claim` is gated by the freshness gate.
+
+## What comes back
+
+For a new lease: `claim` (like `cl-3`), `token`, `generations` (one number per item), `ttl_s` and `expires_in_s`, plus `ledger` and `receipt` as in [apply](../mcp-tool/apply.md). In `mws.items`, `version` is each item's own `v`, the one to send as `expected_version`, and `generation` is the claim generation: never send a generation as a version. Keep the token: you need it to write, renew and release. The same call with the same key returns the same token while the lease is live and the server has not restarted. A lost token cannot release: wait for the lease to end, or ask the owner.
+
+For a renew: `claim` and the new `expires_in_s`.
+
+To change a claimed item, give the claim to `plan` (or to an inline `update` in `apply`), then pass `release_after` to `apply` to let go.
+
+## When it fails
+
+Nothing is written. Each problem names its item.
+
+- `locked`: someone else holds it. The problem carries `holder`, `session`, `claim`, `expires_ms`, `t_local` and `seconds_left`. Wait, or comment meanwhile. If the lock is your own (same session), the problem says `yours: true` and `legal_next` says to send the same call with your `claim`.
+- `not_found`: the item does not exist or was undone.
+- `illegal_state`: the item is closed.
+- `claim_not_found`: no such claim. `get` the item with `view: work` to see its live claim.
+- `not_permitted`: the token does not match.
+- `claim_expired`: the lease was released. Claim again.
+- `stale_generation`: someone claimed an item again since. Claim it again.
+- `invalid_argument`: both or neither of `ids` and `renew`, more than 50 ids, or a bad `ttl_s`.
+- `orient_required`: only in `enforce` mode, call `brief` and retry.
+
+## Example
 
 ```
-claim {"ids": ["T-12"], "idempotency_key": "k-1a2b3c4d"}
+claim {"ids": ["FT-12"], "ttl_s": 600, "idempotency_key":"k-<new key>"}
+claim {"renew": {"id": "cl-3", "token": "..."}, "idempotency_key":"k-<new key>"}
 ```
 
-Why: Two agents on the same item would overwrite each other; a lease says who is working on it.
+## See also
 
-`session` (optional, every tool): pass the session handle a `brief` gave you on every call. Write calls made with a good handle are stamped with it in the item history; a handle that is not yours, or unknown, is ignored. A caller that sends none is served exactly as before. `get {"ids":["@sessions"]}` lists the live sessions.
-
-Freshness gate: `claim` is gated, on the item(s) claimed. Where the server runs the gate in `enforce`, a call without a good `session`, with a session that has not briefed for `stale_after_min` minutes or is `stale_after_events` events behind, or that touches an item with an unacknowledged safety retraction, is refused with `orient_required` and nothing is written; the refusal carries a briefing that counts as your orient, so retry once with the `session` it names (a safety retraction needs `brief` with `reconcile.ack` first). In `warn` (the default) the write goes through and the footer says `gate:warn(<reasons>)`; in `off` nothing is checked. Humans, read-only connections and `exempt_agents` are never gated.
-
-Every result of every tool ends with a separate last text block, the drift footer, for example `DISC:1254 · session:1250 · retractions:0 · safe:yes` (head marker, your session's cursor or `none`, open retractions, health). It grows only when relevant (`drift:`, `ack:`, `gate:`, `call brief`) and is at most 160 characters; humans and read-only callers, who never get sessions, are not told `call brief`; `structured_content` is unchanged.
-
-The same `idempotency_key` returns the same token while the lease lives; that memory is lost when the server restarts. A lapsed lease that someone else took is refused as `stale_generation`.
-
-Lock refusals (FT-386): a `locked` problem in `error.problems` carries `holder`, `session`, `claim` (`cl-N`), `expires_ms`, `t_local` and `seconds_left` as fields; `error.held_by` (the first lock) appears only for `locked`. A refusal by a rule lists the rule ids in `error.rules`, never in `held_by`.
-
-The result carries a write receipt in `data.receipt` (seq range, full record hash, tree size, checkpoint reference); see `apply`.
+- [release](../mcp-tool/release.md): give the lease back
+- [plan](../mcp-tool/plan.md): pass the claim with your changes
+- [get](../mcp-tool/get.md): `view: work` shows who holds an item

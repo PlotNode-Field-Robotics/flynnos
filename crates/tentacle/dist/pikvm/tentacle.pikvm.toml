@@ -1,0 +1,103 @@
+# /etc/tentacle/tentacle.toml on a PiKVM (FT-826). Use it with the PiKVM
+# drop-in (pikvm/tentacle.service.d/pikvm.conf); dist/install.sh --pikvm
+# installs both. The comments in tentacle.example.toml explain each setting;
+# this file only says what differs on a PiKVM.
+#
+# The root file system is read-only. State and the spool live on tmpfs in
+# /run/tentacle (lost on reboot, kept across restarts), the warn log on the
+# /var/log tmpfs, and the key was written once at install.
+
+# This device's FlynnOS id.
+device = "DV-0"
+mode = "warn"
+act = "disabled"
+roles = ["pikvm"]
+
+# Written once at install with `tentacle keygen --out`, owned by the tentacle
+# user, mode 0600. The Tentacle only reads it and never makes a new key: a
+# re-flashed PiKVM stops with a clear error instead.
+key_file = "/etc/tentacle/device.key"
+
+# tmpfs (the drop-in's RuntimeDirectory).
+state_dir = "/run/tentacle"
+log_dir = "/var/log/tentacle"
+
+[kora]
+url = "https://kora.example.test:8443"
+public_key_file = "/etc/tentacle/kora.pub"
+heartbeat_s = 60
+batch_max = 200
+timeout_s = 15
+max_backoff_s = 300
+
+[spool]
+# 4 MB: the spool is in RAM here.
+max_bytes = 4194304
+
+[pipeline]
+dedup_window_s = 30
+new_template_warmup_s = 86400
+trend_threshold_pct = 95.0
+trend_horizon_h = 168
+# UTC-7 (no DST).
+utc_offset_s = -25200
+
+[collectors.journal]
+# The journal is volatile (RAM, 100 MB cap): the cursor resets on reboot.
+enabled = true
+max_events_per_min = 1200
+
+[collectors.kmsg]
+# SD card trouble shows here (the mmc_errors playbook).
+enabled = true
+max_events_per_min = 600
+
+[collectors.udev]
+enabled = true
+subsystems = ["block", "usb", "net", "mmc"]
+
+[collectors.systemd]
+# kvmd, kvmd-otg, kvmd-nginx and janus show up here.
+enabled = true
+interval_s = 30
+restart_threshold = 3
+restart_window_s = 600
+
+[collectors.docker]
+enabled = false
+
+[collectors.smart]
+# No smartctl; the storage is an SD/eMMC card.
+enabled = false
+
+[collectors.metrics]
+enabled = true
+interval_s = 60
+# Disk fill samples every 5 minutes (the fill warning is checked every poll).
+disk_sample_s = 300
+disk_warn_pct = 90.0
+temp_warn_c = 80.0
+
+[collectors.packages]
+# Off: the brief's PiKVM collector list leaves it out. When on, it uses
+# `checkupdates` (a throwaway sync database in /tmp, never the stale one on
+# the read-only root) or, without it, reports the sync database's age
+# instead of a count. Before turning it on, note that pacman itself peaks
+# near 45 MB, above the drop-in's MemoryMax=48M once the Tentacle's own
+# memory is counted.
+enabled = false
+
+[collectors.pi]
+# get_throttled from /sys (no root, no kvmd): under-voltage and throttling,
+# now and since boot. Read-only; the pi_throttled playbook reports it.
+enabled = true
+interval_s = 60
+
+[collectors.network]
+enabled = true
+interval_s = 120
+dns_names = []
+clock_max_offset_ms = 1000
+
+[collectors.apps]
+enabled = false

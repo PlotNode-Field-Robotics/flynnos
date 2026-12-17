@@ -42,13 +42,20 @@
     if (far) onclose();
   }
 
+  /** The dialog was closed. When that was Escape, the page is asked; if it keeps the sheet, the sheet comes back. */
+  function closed() {
+    if (!open) return;
+    onclose();
+    if (open && dlg && !dlg.open) dlg.showModal();
+  }
+
   function backdrop(e: MouseEvent) {
     if (e.target === dlg) onclose();
   }
 </script>
 
 <!-- the dialog element handles Escape itself; the click is only the backdrop -->
-<dialog bind:this={dlg} aria-label={title} onclose={onclose} onclick={backdrop}>
+<dialog bind:this={dlg} aria-label={title} onclose={closed} onclick={backdrop}>
   <div
     class="handle"
     role="presentation"

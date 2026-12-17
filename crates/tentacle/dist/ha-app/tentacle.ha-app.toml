@@ -1,0 +1,99 @@
+# tentacle.toml for a Tentacle running as a Home Assistant app (add-on)
+# (FT-821 H2). The app's run.sh writes it to /data/tentacle.toml from the
+# app's options. The comments in tentacle.example.toml explain each
+# setting; this file only says what differs inside an HA app.
+#
+# The app runs in a container: `platform = "ha_app"` turns off kmsg, udev,
+# systemd, smart, packages and docker whatever their sections say. Kernel
+# lines still arrive through the host journal; the Supervisor collector
+# takes the place of the package check.
+
+# This device's FlynnOS id.
+device = "DV-0"
+platform = "ha_app"
+mode = "warn"
+act = "disabled"
+roles = ["home_assistant"]
+
+# The app's own persistent folder. The key (<state_dir>/device.key) is
+# left out of HA backups by the app's backup_exclude, so a restored app
+# makes a new key that waits for Flynn to accept.
+state_dir = "/data/tentacle"
+log_dir = "/data/log"
+
+[kora]
+url = "https://kora.example.test:8443"
+public_key_file = "/data/kora.pub"
+# Kora's CA certificate (public, not a secret).
+ca_file = "/data/kora-ca.pem"
+heartbeat_s = 60
+batch_max = 200
+timeout_s = 15
+max_backoff_s = 300
+
+[spool]
+max_bytes = 8388608
+
+[pipeline]
+dedup_window_s = 30
+new_template_warmup_s = 86400
+trend_threshold_pct = 95.0
+trend_horizon_h = 168
+
+[collectors.journal]
+# The host journal, mounted read-only into the app by `journald: true`:
+# HA Core, the Supervisor, every app container and the kernel.
+enabled = true
+max_events_per_min = 1200
+directory = "/var/log/journal"
+# Container stdout reaches the journal at error level whatever the line
+# says, so a line that names its own level (INFO, WARNING, ERROR...) takes
+# that level (FT-874). A line with no level word keeps the stream's.
+# Chatty lines counted into one summary event per window (FT-874), with
+# the count; every other line, and any line that mentions a failure,
+# passes through as it is.
+# - bluetoothd logs a battery monitor's retry as an error twice a minute;
+#   the summary is a warning, so a burst still shows.
+# - the battery monitor says "connected" for every sample, and logs each
+#   sample's cell volts, pack reading and timing at info (about 290 an
+#   hour); a failed read (ERROR or WARNING) is never counted.
+# - Mosquitto logs every local client's connect and clean close.
+rollup_window_s = 300
+rollup_lines = [
+  { name = "bluetooth no matching connection", identifier = "bluetoothd", message = "No matching connection for device*", upto = "error", level = "warning" },
+  { name = "battery monitor connected", identifier = "*batmon*", message = "*INFO [sampling] connected bms *" },
+  { name = "battery monitor cell volts", identifier = "*batmon*", message = "*INFO [sampling] *volt=[*" },
+  { name = "battery monitor sample", identifier = "*batmon*", message = "*INFO [sampling] *BmsSampl(*" },
+  { name = "battery monitor timing", identifier = "*batmon*", message = "*INFO [sampling] *times: connect=*" },
+  { name = "mqtt new connection", identifier = "*mosquitto*", message = "*: New connection from * on port *" },
+  { name = "mqtt client closed", identifier = "*mosquitto*", message = "*: Client * disconnected: connection closed by client." },
+]
+# Python tracebacks printed one line at a time: the body lines are
+# counted; the error line before them and the exception after are kept.
+rollup_tracebacks = true
+
+[collectors.metrics]
+# /proc and /sys in the container show the host's memory, load, PSI and
+# temperatures.
+enabled = true
+interval_s = 60
+disk_warn_pct = 90.0
+temp_warn_c = 85.0
+
+[collectors.network]
+enabled = true
+interval_s = 120
+dns_names = []
+clock_max_offset_ms = 1000
+
+[collectors.supervisor]
+# GET only, seven fixed info endpoints at http://supervisor, with the
+# app's own token (hassio_role: default). The token stays in the app's
+# environment and is never written down.
+enabled = true
+interval_s = 300
+token_env = "SUPERVISOR_TOKEN"
+backup_max_age_days = 7
+
+[collectors.apps]
+enabled = false

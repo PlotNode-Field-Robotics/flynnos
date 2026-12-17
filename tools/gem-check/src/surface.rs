@@ -2,13 +2,12 @@
 //! from grepping source). One [`Item`] per thing that needs a GEM page.
 
 use flynnos_items::schema::Schema;
-use flynnos_ui_core::Model;
 
 /// One registered thing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
     /// The page folder: `mcp-tool`, `plan-op`, `registry`, `item-kind`,
-    /// `status`, `link-type`, `cli`, `ui-action`, `ui-screen`, `ui-lens`,
+    /// `status`, `link-type`, `cli`,
     /// `config-key`, `web-screen`, `mcp-prompt`, `mcp-resource`.
     pub kind: &'static str,
     pub id: String,
@@ -16,10 +15,12 @@ pub struct Item {
     pub summary: String,
     /// The machine-readable spec the page's `spec_hash` covers.
     pub spec: String,
+    /// The names its page must explain: a kind's fields, a tool's arguments.
+    pub mentions: Vec<String>,
 }
 
 impl Item {
-    fn new(
+    pub(crate) fn new(
         kind: &'static str,
         id: impl Into<String>,
         summary: impl Into<String>,
@@ -30,7 +31,13 @@ impl Item {
             id: id.into(),
             summary: one_line(&summary.into()),
             spec,
+            mentions: Vec::new(),
         }
+    }
+
+    fn mentioning(mut self, names: impl IntoIterator<Item = String>) -> Item {
+        self.mentions = names.into_iter().collect();
+        self
     }
 
     /// `kind/id`, how the tool names an item.
@@ -55,23 +62,7 @@ fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// A file-name-safe form of an id: `@system` is `system`, `[]` is dropped,
-/// anything else outside `A-Za-z0-9._-` becomes `_`.
-pub fn slug(id: &str) -> String {
-    let s: String = id
-        .replace("[]", "")
-        .chars()
-        .filter(|c| *c != '@')
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    s.trim_start_matches('_').to_string()
-}
+pub use flynnos_gem_pages::section::slug;
 
 /// Every registered thing, sorted by key. Panics on a clash of two items on
 /// one page path, compared case-insensitively (an id scheme bug, found the
@@ -95,9 +86,9 @@ pub fn collect() -> Vec<Item> {
     registries(&mut v, &schema);
     kinds(&mut v, &schema);
     cli(&mut v);
-    ui(&mut v);
     config(&mut v);
     web_screens(&mut v);
+    guides(&mut v);
     v.sort_by_key(Item::key);
     let mut seen = std::collections::BTreeSet::new();
     for i in &v {
@@ -124,7 +115,14 @@ fn mcp_tools(v: &mut Vec<Item>) {
             t.write,
             t.always_load
         );
-        v.push(Item::new("mcp-tool", t.name, t.title, spec));
+        // `session` is on every tool and means the same everywhere
+        let args = t.schema["properties"]
+            .as_object()
+            .into_iter()
+            .flat_map(|p| p.keys().cloned())
+            .filter(|k| k != "session");
+        let args: Vec<String> = args.collect();
+        v.push(Item::new("mcp-tool", t.name, t.title, spec).mentioning(args));
     }
 }
 
@@ -268,12 +266,15 @@ fn kinds(v: &mut Vec<Item>, schema: &dyn Schema) {
                 f.description
             );
         }
-        v.push(Item::new(
-            "item-kind",
-            k.name.clone(),
-            format!("item kind `{}`", k.name),
-            spec,
-        ));
+        v.push(
+            Item::new(
+                "item-kind",
+                k.name.clone(),
+                format!("item kind `{}`", k.name),
+                spec,
+            )
+            .mentioning(k.fields.iter().map(|f| f.name.clone())),
+        );
     }
     for k in flynnos_tickets::kinds::KINDS {
         for (status, group) in k.statuses {
@@ -391,8 +392,9 @@ fn cli(v: &mut Vec<Item>) {
             format!("flynnos-channel command: {synopsis} | {help}"),
         ));
     }
-    for (name, synopsis, help) in flynnos_copy::pin::COMMANDS
+    for (name, synopsis, help) in flynnos_copy::COMMANDS
         .iter()
+        .chain(flynnos_copy::pin::COMMANDS)
         .chain(flynnos_copy::plugin::COMMANDS)
     {
         v.push(Item::new(
@@ -424,98 +426,6 @@ fn cli(v: &mut Vec<Item>) {
             format!("flynnos-mcp {f}"),
             format!("flynnos-mcp flag {f} {value}"),
             format!("flynnos-mcp flag {f} {value} | {help}"),
-        ));
-    }
-}
-
-/// One UI action as the registry has it, for the combined pages.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UiAction {
-    pub id: String,
-    pub title: String,
-    /// `global`, `screen:x`, `panel:x` or `overlay:x`.
-    pub scope: String,
-    /// Default keys in display order.
-    pub keys: Vec<String>,
-}
-
-/// Every UI action of the installed lenses, sorted by id.
-pub fn ui_actions() -> Vec<UiAction> {
-    let mut m = Model::new();
-    for l in portal_live::registry_lenses() {
-        let id = l.id();
-        m.install(l).unwrap_or_else(|e| panic!("lens {id}: {e}"));
-    }
-    let mut v: Vec<UiAction> = m
-        .registry()
-        .iter()
-        .map(|a| UiAction {
-            id: a.id.to_string(),
-            title: a.title.clone(),
-            scope: a.scope.to_string(),
-            keys: a.keys.iter().map(ToString::to_string).collect(),
-        })
-        .collect();
-    v.sort_by(|a, b| a.id.cmp(&b.id));
-    v
-}
-
-fn ui(v: &mut Vec<Item>) {
-    let mut m = Model::new();
-    let mut lenses: Vec<String> = Vec::new();
-    for l in portal_live::registry_lenses() {
-        let id = l.id();
-        lenses.push(id.to_string());
-        m.install(l).unwrap_or_else(|e| panic!("lens {id}: {e}"));
-    }
-    for a in m.registry().iter() {
-        let keys: Vec<String> = a.keys.iter().map(ToString::to_string).collect();
-        let over: Vec<String> = a.overrides.iter().map(ToString::to_string).collect();
-        let spec = format!(
-            "action {} title={} scope={} keys={} overrides={} gem={}",
-            a.id,
-            a.title,
-            a.scope,
-            keys.join(","),
-            over.join(","),
-            a.gem
-        );
-        v.push(Item::new(
-            "ui-action",
-            a.id.as_str(),
-            format!("{} (action {})", a.title, a.id),
-            spec,
-        ));
-    }
-    for s in m.screens() {
-        v.push(Item::new(
-            "ui-screen",
-            s.id.clone(),
-            format!("{} (screen {})", s.title, s.id),
-            format!("screen {} title={} lens={}", s.id, s.title, s.lens),
-        ));
-    }
-    // a lens: its id with the ids of everything it registers
-    lenses.sort();
-    for id in lenses {
-        let mut parts: Vec<String> = m
-            .registry()
-            .iter()
-            .filter(|a| a.id.owner() == id)
-            .map(|a| format!("action:{}", a.id))
-            .collect();
-        parts.extend(
-            m.screens()
-                .iter()
-                .filter(|s| s.lens == id)
-                .map(|s| format!("screen:{}", s.id)),
-        );
-        parts.sort();
-        v.push(Item::new(
-            "ui-lens",
-            id.clone(),
-            format!("UI lens `{id}`"),
-            format!("lens {id} registers {}", parts.join(",")),
         ));
     }
 }
@@ -580,6 +490,16 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
         "Work: who is working on what, what waits on Flynn, blocked, next, due and overdue, per project (read only)",
     ),
     (
+        "devices",
+        "/devices",
+        "Devices: your own devices, up or off, how to reach them, notes and the last commands run on them; Approve a waiting device with a fresh passkey check",
+    ),
+    (
+        "guides",
+        "/guides",
+        "Guides: step-by-step setups for a bench instrument (the OWON meter first), the key or jack lit on its panel picture",
+    ),
+    (
         "loops",
         "/loops",
         "Checkpoints and open loops per project: the latest checkpoint and the open loops with their ages, read only",
@@ -607,7 +527,7 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
     (
         "help",
         "/help",
-        "Help: the GEM help pages in a list grouped by kind with a filter, and one page read as Markdown, read only",
+        "GEM: the manual pages in a list that folds by section, the open page beside it, and its headings to jump to, read only",
     ),
     (
         "item",
@@ -628,6 +548,11 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
         "notes",
         "/notes",
         "Notes: a placeholder in the side menu that says notes come in stage 4, with nothing made up on it",
+    ),
+    (
+        "codex",
+        "/codex",
+        "Codex: the landing, with a big search, the area tree, facets, a needs-a-look strip and every page as a picture card",
     ),
     (
         "settings",
@@ -658,6 +583,24 @@ fn web_screens(v: &mut Vec<Item>) {
             *id,
             *what,
             format!("web-screen {id} path={path} what={what}"),
+        ));
+    }
+}
+
+/// Guides that stand alone, each one a page of its own (the owner's yes for
+/// each row is given with its page).
+const GUIDES: &[(&str, &str)] = &[(
+    "add a device",
+    "Adding a device: the setup line, saying yes in the Portal or a chat, setting up again, taking one off",
+)];
+
+fn guides(v: &mut Vec<Item>) {
+    for (id, what) in GUIDES {
+        v.push(Item::new(
+            "guide",
+            *id,
+            *what,
+            format!("guide {id}: {what}"),
         ));
     }
 }

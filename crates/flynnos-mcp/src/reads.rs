@@ -1,12 +1,13 @@
 //! find, get, history.
 
 use crate::core::{
-    Core, DEFAULT_MAX_BYTES, Ident, first_unseen, head_marker, id_str, marker_text, parse_marker,
-    qhash, size_of, vtok,
+    BEFORE_FIRST, Core, DEFAULT_MAX_BYTES, Ident, first_unseen, head_marker, id_str, marker_text,
+    parse_marker, qhash, size_of, title_of, vtok,
 };
 use crate::result::{error, read_ok};
 use crate::validate::ArgError;
-use flynnos_items::model::{ItemState, View};
+use flynnos_items::model::{Comment, ItemState, View};
+use flynnos_items::query::{LINK_KEYS, LinkWant};
 use rmcp::model::CallToolResult;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -28,6 +29,246 @@ fn strs(v: Option<&Value>) -> Option<Vec<String>> {
     })
 }
 
+/// FT-803: a `touched` filter names "me": the calling actor. Rewritten to
+/// the caller's agent name before the query runs; with no known caller it
+/// stays "me" and the query says so.
+/// FT-1053: `"session"` is this call's own session, rewritten to its handle.
+pub(crate) fn resolve_me(args: &Value, who: &Ident, session: Option<&str>) -> Value {
+    let agent = who.actor.as_ref().map(|a| a.agent.clone());
+    let mut out = args.clone();
+    let swap = |s: &str| -> Option<String> {
+        match s {
+            "me" => agent.clone(),
+            "session" => session.map(str::to_owned),
+            _ => None,
+        }
+    };
+    if let Some(qs) = out.get_mut("queries").and_then(Value::as_array_mut) {
+        for q in qs {
+            let Some(t) = q.pointer_mut("/filter/touched") else {
+                continue;
+            };
+            match t {
+                Value::String(s) => {
+                    if let Some(n) = swap(s) {
+                        *t = json!(n);
+                    }
+                }
+                Value::Object(o) => {
+                    // only an absent or text `by`: anything else is refused later
+                    let by = match o.get("by") {
+                        None => Some("me".to_owned()),
+                        Some(Value::String(s)) => Some(s.clone()),
+                        Some(_) => None,
+                    };
+                    if let Some(n) = by.as_deref().and_then(swap) {
+                        o.insert("by".into(), json!(n));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Is this shaped like a session handle, `s-<n>-<word>`?
+fn is_session_handle(s: &str) -> bool {
+    let mut p = s.splitn(3, '-');
+    p.next() == Some("s")
+        && p.next()
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        && p.next().is_some_and(|w| !w.is_empty())
+}
+
+impl<S: disc::Store> Core<S>
+where
+    S::Error: std::fmt::Debug,
+{
+    /// FT-949: a query whose filter names `unseen` gets the caller's unseen
+    /// item ids (never seen, or changed by someone else since their marker)
+    /// as the reader's own `__unseen`; with no known caller it gets none
+    /// and the query says so.
+    pub(crate) fn resolve_unseen(&self, args: Value, who: &Ident) -> Value {
+        let mut out = args;
+        let Some(qs) = out.get_mut("queries").and_then(Value::as_array_mut) else {
+            return out;
+        };
+        // the reader's own key: never taken from a caller
+        for q in qs.iter_mut() {
+            if let Some(o) = q.as_object_mut() {
+                o.remove("__unseen");
+            }
+        }
+        if !qs.iter().any(|q| q.pointer("/filter/unseen").is_some()) {
+            return out;
+        }
+        let Some(user) = who.actor.as_ref().map(|a| a.agent.clone()) else {
+            return out;
+        };
+        let marks = self.tron.seen(&user);
+        let ids: Vec<u64> = self.store.read(|v, _| {
+            v.items
+                .values()
+                .filter(|it| match marks.get(&it.id) {
+                    None => true,
+                    Some(m) => it
+                        .history
+                        .iter()
+                        .any(|h| h.version > *m && h.meta.agent != user),
+                })
+                .map(|it| it.id)
+                .collect()
+        });
+        for q in qs {
+            if q.pointer("/filter/unseen").is_some() {
+                q["__unseen"] = json!(ids);
+            }
+        }
+        out
+    }
+}
+
+/// FT-803: who a `touched` filter asks about, and the window (ms, both
+/// ends in).
+struct Touched {
+    by: String,
+    from: i64,
+    to: i64,
+    /// a window was named; a bare name looks only at today
+    since_given: bool,
+}
+
+impl Touched {
+    /// `"agent"` (since today) or `{"by", "since", "until"}`; since and
+    /// until take today, yesterday, a home-zone date or time, or ms.
+    fn parse(w: &Value, zone: &flynnos_platform::HomeZone, now: i64) -> Result<Touched, String> {
+        let since_given = w.get("since").is_some() || w.get("until").is_some();
+        let (by, since, until) = match w {
+            Value::String(s) => (s.clone(), json!("today"), None),
+            Value::Object(o) => {
+                if let Some(k) = o
+                    .keys()
+                    .find(|k| !["by", "since", "until"].contains(&k.as_str()))
+                {
+                    return Err(format!("touched takes by, since and until, not {k}"));
+                }
+                let by = match o.get("by") {
+                    None => "me".to_owned(),
+                    Some(Value::String(s)) => s.clone(),
+                    Some(_) => return Err("touched.by is an agent name or \"me\"".into()),
+                };
+                (
+                    by,
+                    o.get("since").cloned().unwrap_or(json!("today")),
+                    o.get("until").cloned(),
+                )
+            }
+            _ => {
+                return Err("touched is \"me\" or {\"by\":\"me\",\"since\":\"today\"}".into());
+            }
+        };
+        if by == "me" {
+            return Err("touched by me needs a known caller; name the agent in by".into());
+        }
+        if by == "session" {
+            return Err("touched by session needs a session: send the one brief gave you".into());
+        }
+        let day = |v: &Value| match v.as_str() {
+            Some("today") => json!(zone.date(now)),
+            Some("yesterday") => json!(zone.date(now - 86_400_000)),
+            _ => v.clone(),
+        };
+        let ms = |key: &str, v: &Value, end: bool| -> Result<i64, String> {
+            time_ms(key, &day(v), zone, end)?
+                .as_i64()
+                .ok_or_else(|| format!("{key} must be a whole number of ms"))
+        };
+        let from = ms("touched.since", &since, false)?;
+        let to = match until {
+            None => i64::MAX,
+            Some(u) => ms("touched.until", &u, true)?,
+        };
+        Ok(Touched {
+            by,
+            from,
+            to,
+            since_given,
+        })
+    }
+
+    /// Does this history entry belong to `by`? A session handle matches the
+    /// session that wrote it, anything else the agent (FT-1053).
+    fn is_by(&self, agent: &str, session: &str) -> bool {
+        if is_session_handle(&self.by) {
+            session == self.by
+        } else {
+            agent == self.by
+        }
+    }
+
+    /// What `by` did to each item in the window: created, updated, moved,
+    /// closed, reopened, voided, commented, linked, unlinked, attached,
+    /// detached.
+    fn acts(&self, v: &View) -> BTreeMap<u64, std::collections::BTreeSet<&'static str>> {
+        let mut out: BTreeMap<u64, std::collections::BTreeSet<&'static str>> = BTreeMap::new();
+        // a link record names no session: a session handle never matches it
+        let inw = |agent: &str, session: &str, t: i64| {
+            self.is_by(agent, session) && t >= self.from && t <= self.to
+        };
+        for it in v.items.values() {
+            for h in it
+                .history
+                .iter()
+                .filter(|h| inw(&h.meta.agent, &h.meta.session, h.meta.t))
+            {
+                let a = match h.ev.name() {
+                    "create" => "created",
+                    "update" | "tag" | "untag" => "updated",
+                    "move" => "moved",
+                    "close" => "closed",
+                    "reopen" => "reopened",
+                    "void" => "voided",
+                    "link" => "linked",
+                    "unlink" => "unlinked",
+                    "comment" => "commented",
+                    _ => continue,
+                };
+                out.entry(it.id).or_default().insert(a);
+            }
+        }
+        for (item, list) in &v.comments {
+            if list
+                .iter()
+                .any(|c| inw(&c.meta.agent, &c.meta.session, c.meta.t))
+            {
+                out.entry(*item).or_default().insert("commented");
+            }
+        }
+        for r in v.links.records() {
+            let attach = r.ty == "attachment";
+            let mut mark = |word: &'static str| {
+                for end in [&r.from, &r.to] {
+                    if let Some(id) = flynnos_items::model::id_of_ref(end)
+                        && v.items.contains_key(&id)
+                    {
+                        out.entry(id).or_default().insert(word);
+                    }
+                }
+            };
+            if inw(&r.by, "", r.at) {
+                mark(if attach { "attached" } else { "linked" });
+            }
+            if let Some(rm) = &r.removed
+                && inw(&rm.by, "", rm.at)
+            {
+                mark(if attach { "detached" } else { "unlinked" });
+            }
+        }
+        out
+    }
+}
+
 /// The smallest share of the byte budget one query of a batch gets.
 const MIN_QUERY_BYTES: usize = 500;
 /// The smallest share of a history budget one item gets.
@@ -36,6 +277,19 @@ const MIN_ITEM_BYTES: usize = 300;
 const MIN_RESULT_BYTES: usize = 150;
 const FIND_HINT: &str =
     "send cut or skipped queries again alone (cut ones with next_cursor), or raise max_bytes";
+const FIND_HINT_ONE: &str =
+    "raise max_bytes, select fewer fields, lower limit, or go on with next_cursor";
+/// [`FIND_HINT_ONE`] for a cut query with no next page (FT-778).
+const FIND_HINT_ONE_LAST: &str = "raise max_bytes, select fewer fields or lower limit";
+/// How much of a comment's body the whole feed (`history` with `since` or
+/// nothing) shows; `history {id}` shows it in full (FT-580).
+const FEED_COMMENT_CHARS: usize = 300;
+
+/// What a `since` argument takes (FT-962).
+pub(crate) const SINCE_SHAPES: &str = "a marker like \"m:120\", a date like 2026-12-16 or a time like 2026-12-16T09:00 (home zone; an offset like -07:00 is allowed)";
+
+/// Kinds a history digest leaves out: mechanical records (FT-947, RL-93).
+const DIGEST_SKIP: &[&str] = &["checkpoint"];
 const HISTORY_HINT: &str =
     "ask for omitted or truncated ids again alone, lower limit, or raise max_bytes";
 
@@ -57,9 +311,27 @@ impl FindErr {
     fn to_value(&self) -> Value {
         let mut err = json!({"code": self.code, "message": self.message,
             "argument_errors": self.errs.iter().map(|a| json!({"argument": a.argument, "code": a.code, "message": a.message})).collect::<Vec<_>>()});
-        err["legal_next"] = json!(crate::result::legal_next_for("find", &[], &err));
+        err["legal_next"] = if self.code == "invalid_argument" {
+            // the argument errors say what to fix: not again here (FT-573)
+            json!([{"tool": "find", "why": "fix what argument_errors names and send the query again"}])
+        } else {
+            json!(crate::result::legal_next_for("find", &[], &err))
+        };
         json!({"error": err})
     }
+}
+
+/// The longest cursor (`cur:<sort key>_<tie key>:<hash>`), for the budget.
+const CURSOR_MAX: &str =
+    "cur:-170141183460469231731687303715884105728_-18446744073709551615:xxxxxxxx";
+
+/// A row's place in a find order: ascending in the order the rows go.
+type SortKey = (i128, i128);
+
+/// An f64 as an integer of the same total order (as `f64::total_cmp`).
+fn f64_key(x: f64) -> i128 {
+    let b = x.to_bits() as i64;
+    i128::from(if b < 0 { b ^ i64::MAX } else { b })
 }
 
 /// The per-query hint when the byte budget cut a page.
@@ -67,10 +339,246 @@ const QUERY_HINT: &str =
     "use next_cursor for the rest, select fewer fields, add a filter or text, or raise max_bytes";
 
 /// The batch cost: what the whole answer cost, and two cheaper ways to ask.
-fn cost_value(bytes: u64, shown_rows: u64) -> Value {
+/// `names` is the name field of the kinds in the answer (FT-574).
+fn cost_value(bytes: u64, shown_rows: u64, names: &[String]) -> Value {
     json!({"bytes": bytes, "approx_tokens": bytes / 4,
-        "cheaper": [{"argument": "fields", "value": ["title"], "approx_tokens": shown_rows * 15},
+        "cheaper": [{"argument": "fields", "value": names, "approx_tokens": shown_rows * 15},
                     {"argument": "count_only", "value": true, "approx_tokens": 40}]})
+}
+
+/// The least room worth cutting an item down to; below it a later item is
+/// omitted instead (the first is always sent).
+const MIN_FIT: usize = 300;
+
+/// The lists of an answer item that may be shortened to fit a budget, as
+/// (path, list): a registry's lists under `fields` (FT-577).
+fn cut_lists(j: &Value) -> Vec<(Vec<&'static str>, String)> {
+    let mut out = Vec::new();
+    if j["kind"] == "registry"
+        && let Some(f) = j["fields"].as_object()
+    {
+        for (k, x) in f {
+            if x.as_array().is_some_and(|a| !a.is_empty()) {
+                out.push((vec!["fields"], k.clone()));
+            }
+        }
+        // a registry's grouped lists, such as @codex's needs (FT-898)
+        for group in ["needs"] {
+            if let Some(g) = f.get(group).and_then(Value::as_object) {
+                for (k, x) in g {
+                    if x.as_array().is_some_and(|a| !a.is_empty()) {
+                        out.push((vec!["fields", group], k.clone()));
+                    }
+                }
+            }
+        }
+    }
+    // an item's children and links (FT-630), its files (FT-1050)
+    for k in ["children", "linked_from", "links", "attachments"] {
+        if j[k].as_array().is_some_and(|a| !a.is_empty()) {
+            out.push((vec![], k.to_owned()));
+        }
+    }
+    // an article's file versions, links and claims (FT-1050): cut and
+    // counted like the other lists, before the body
+    for (path, k) in [
+        (vec!["computed"], "files"),
+        (vec!["computed"], "links"),
+        (vec!["fields"], "claims"),
+    ] {
+        let at = path.iter().fold(j, |a, s| &a[*s]);
+        if j["kind"] != "registry" && at[k].as_array().is_some_and(|a| !a.is_empty()) {
+            out.push((path, k.to_owned()));
+        }
+    }
+    out
+}
+
+/// What only the work and full views show of an item (FT-590).
+const WORK_ONLY: &[&str] = &[
+    "links",
+    "linked_from",
+    "claim",
+    "children",
+    "blocked_by",
+    "comments",
+    "attachments",
+];
+
+/// The most children the work view lists (FT-630): open ones first.
+const WORK_CHILDREN: usize = 20;
+
+/// Cap an item's children in the work view at [`WORK_CHILDREN`], open
+/// ones first, with the total and the find that lists them all (FT-630).
+fn cap_children(j: &mut Value, id: &str, kinds: &[&str]) {
+    let Some(kids) = j["children"].as_array_mut() else {
+        return;
+    };
+    let total = kids.len();
+    if total <= WORK_CHILDREN {
+        return;
+    }
+    // open first, each group in id order as before
+    kids.sort_by_key(|c| c["state"] != "open");
+    kids.truncate(WORK_CHILDREN);
+    j["children_total"] = json!(total);
+    j["children_more"] = json!({"tool": "find",
+        // the children's kinds, so a child of a kind find leaves out by
+        // default is listed too (FT-778)
+        "arguments": {"queries": [{"filter": {"parent": id}, "state": "any", "kinds": kinds}]},
+        "why": format!("the work view lists {WORK_CHILDREN} of {total} children, open first")});
+}
+
+/// The long texts of an answer item that may be shortened to fit a budget,
+/// as (path, key): its fields' strings and the last comment's body (FT-556).
+fn cut_texts(j: &Value) -> Vec<(Vec<&'static str>, String)> {
+    let mut out = Vec::new();
+    if let Some(f) = j["fields"].as_object() {
+        for (k, x) in f {
+            if x.as_str()
+                .is_some_and(|t| t.len() > MIN_TEXT && !is_name(k, t) && !is_call(t))
+            {
+                out.push((vec!["fields"], k.clone()));
+            }
+        }
+    }
+    if j["comments"]["last"]["body"]
+        .as_str()
+        .is_some_and(|t| t.len() > MIN_TEXT)
+    {
+        out.push((vec!["comments", "last"], "body".to_owned()));
+    }
+    out
+}
+
+/// A usage example (`get {...}`, `apply {...}`): cut, it is broken JSON
+/// that cannot be sent, so it stays whole and lists go first (FT-898).
+fn is_call(text: &str) -> bool {
+    const TOOLS: &[&str] = &[
+        "get", "find", "plan", "apply", "history", "brief", "upload", "claim", "release",
+        "comment", "recall", "device",
+    ];
+    text.starts_with("{\"op\"")
+        || text
+            .split_once(' ')
+            .is_some_and(|(w, rest)| TOOLS.contains(&w) && rest.starts_with('{'))
+}
+
+/// An id, address or file name: cut short it still looks real and opens
+/// nothing, so it is never cut (FT-1051).
+fn is_name(key: &str, text: &str) -> bool {
+    const KEYS: &[&str] = &[
+        "blob", "bytes", "filename", "page", "uri", "url", "id", "media",
+    ];
+    // id-shaped only: one word, not a long text that starts with a link
+    let one_word = text.len() <= 300 && !text.contains(char::is_whitespace);
+    one_word
+        && (KEYS.contains(&key)
+            || [
+                "blob:", "sha256:", "flynn://", "http://", "https://", "@view/",
+            ]
+            .iter()
+            .any(|p| text.starts_with(p)))
+}
+
+/// A text is never cut shorter than this many bytes.
+const MIN_TEXT: usize = 40;
+
+/// Cut one answer item down to `room` bytes: a registry's history first,
+/// then whatever list (children, links, a registry's pages) or text (a
+/// body) is longest, lists from their end and texts to a shorter start.
+/// Each cut is named under the item's `cut`, by its key, with what was shown
+/// and the total (FT-577, FT-630, FT-556). Returns whether anything was cut.
+fn fit_item(j: &mut Value, room: usize) -> bool {
+    let mut any = false;
+    if size_of(j) > room
+        && j["kind"] == "registry"
+        && let Some(f) = j["fields"].as_object_mut()
+        && f.remove("history").is_some()
+    {
+        j["cut"]["history"] = json!({"shown": 0});
+        any = true;
+    }
+    // the cut note itself costs bytes: keep some back for it
+    const NOTE: usize = 60;
+    fn at<'a>(j: &'a Value, path: &[&str]) -> &'a Value {
+        path.iter().fold(j, |a, s| &a[*s])
+    }
+    loop {
+        let size = size_of(j);
+        if size <= room {
+            break;
+        }
+        // the longest list or text left
+        let lists = cut_lists(j).into_iter().map(|c| (true, c));
+        let texts = cut_texts(j).into_iter().map(|c| (false, c));
+        let Some((is_list, (path, name))) = lists
+            .chain(texts)
+            .max_by_key(|(_, (p, n))| size_of(&at(j, p)[n]))
+        else {
+            break;
+        };
+        let excess = (size + NOTE).saturating_sub(room);
+        let j_total = j["children_total"].as_u64();
+        let mut node = &mut *j;
+        for s in &path {
+            node = &mut node[*s];
+        }
+        let note = if is_list {
+            let Some(list) = node[&name].as_array_mut() else {
+                break;
+            };
+            let total = list.len();
+            let mut excess = excess as isize;
+            while excess > 0
+                && let Some(x) = list.pop()
+            {
+                excess -= (size_of(&x) + 1) as isize;
+            }
+            // the children list was capped before: its total is the real
+            // count, as children_total says (FT-778)
+            let total = match (path.is_empty() && name == "children", j_total) {
+                (true, Some(t)) => t,
+                _ => total as u64,
+            };
+            json!({"shown": list.len(), "total": total})
+        } else {
+            let Some(t) = node[&name].as_str() else {
+                break;
+            };
+            let total = t.chars().count();
+            let mut keep = t
+                .len()
+                .saturating_sub(excess)
+                .max(MIN_TEXT)
+                .min(t.len() - 1);
+            while !t.is_char_boundary(keep) {
+                keep -= 1;
+            }
+            let short = t[..keep].to_owned();
+            let shown = short.chars().count();
+            node[&name] = json!(short);
+            json!({"shown_chars": shown, "total_chars": total})
+        };
+        // a second cut of the same key keeps the first total
+        let key = if path.first() == Some(&"comments") {
+            "comments.last.body".to_owned()
+        } else if path.first() == Some(&"computed") {
+            // not the item's own links (FT-1050)
+            format!("computed.{name}")
+        } else {
+            name
+        };
+        let mut note = note;
+        for t in ["total", "total_chars"] {
+            if let Some(n) = j["cut"][&key].get(t).cloned() {
+                note[t] = n;
+            }
+        }
+        j["cut"][&key] = note;
+        any = true;
+    }
+    any
 }
 
 const PSEUDO: &[&str] = &[
@@ -82,6 +590,10 @@ const PSEUDO: &[&str] = &[
     "blocked",
     "has_children",
     "updated",
+    "created",
+    "created_by",
+    "updated_by",
+    "prov",
 ];
 
 impl<S: disc::Store> Core<S>
@@ -96,67 +608,56 @@ where
                 .parent
                 .map(|p| json!(id_str(self, v, p)))
                 .unwrap_or(Value::Null),
-            "closed" => json!(it.closed.is_some()),
+            "closed" => json!(it.closed.is_some() || self.store.schema().settled(it)),
             "claimed" => json!(v.live_claim(it.id, now).is_some()),
             "blocked" => json!(!v.open_blockers(it.id).is_empty()),
             "has_children" => json!(v.children.get(&it.id).is_some_and(|c| !c.is_empty())),
             "updated" => json!(it.updated.t),
+            "created" => json!(it.created.t),
+            // who wrote it (FT-1071): the writer of the first and last
+            // change, and the provenance label get and the brief show
+            "created_by" => json!(it.created.agent),
+            "updated_by" => json!(it.updated.agent),
+            "prov" => json!(self.item_prov(v, it)),
             _ => Value::Null,
         }
     }
 
-    fn cond(have: Option<&Value>, want: &Value, path: &str, errs: &mut Vec<ArgError>) -> bool {
-        use std::cmp::Ordering::*;
-        let cmp = |a: &Value, b: &Value| -> Option<std::cmp::Ordering> {
-            match (a, b) {
-                (Value::Number(x), Value::Number(y)) => x.as_f64()?.partial_cmp(&y.as_f64()?),
-                (Value::String(x), Value::String(y)) => Some(x.cmp(y)),
-                _ => None,
-            }
-        };
-        let eq = |h: Option<&Value>, w: &Value| match h {
-            Some(Value::Array(a)) => a.contains(w),
-            Some(x) => x == w,
-            None => w.is_null(),
-        };
+    /// One filter key against one item; the language is shared with a
+    /// plan's `where` ([`flynnos_items::query::op_holds`]).
+    fn cond(
+        have: Option<&Value>,
+        want: &Value,
+        rank: Option<&[String]>,
+        path: &str,
+        errs: &mut Vec<ArgError>,
+    ) -> bool {
+        use flynnos_items::query::{op_holds, value_eq};
         let Some(ops) = want.as_object() else {
-            return eq(have, want);
+            return value_eq(have, want);
         };
         let mut ok = true;
         for (op, w) in ops {
-            let r = match op.as_str() {
-                "eq" => eq(have, w),
-                "ne" => !eq(have, w),
-                "in" => match w.as_array() {
-                    Some(l) => l.iter().any(|x| eq(have, x)),
-                    None => {
-                        errs.push(aerr(path, "in needs a list"));
-                        false
-                    }
-                },
-                "exists" => have.is_some_and(|x| !x.is_null()) == w.as_bool().unwrap_or(true),
-                "contains" => match (have, w) {
-                    (Some(Value::String(h)), Value::String(x)) => {
-                        h.to_lowercase().contains(&x.to_lowercase())
-                    }
-                    (Some(Value::Array(a)), x) => a.contains(x),
-                    _ => false,
-                },
-                "lt" | "lte" | "gt" | "gte" => match have.and_then(|h| cmp(h, w)) {
-                    Some(o) => match op.as_str() {
-                        "lt" => o == Less,
-                        "lte" => o != Greater,
-                        "gt" => o == Greater,
-                        _ => o != Less,
-                    },
-                    None => false,
-                },
-                other => {
-                    errs.push(aerr(&format!("{path}/{other}"), format!("unknown operator {other}; use eq, ne, in, lt, lte, gt, gte, exists, contains")));
-                    false
+            if op == "in" && !w.is_array() {
+                errs.push(aerr(path, "in needs a list"));
+                ok = false;
+                continue;
+            }
+            // the reader's own `in` over date bounds: any one holds (FT-937)
+            if op == "_any" {
+                let alts = w.as_array().map(Vec::as_slice).unwrap_or_default();
+                ok &= alts
+                    .iter()
+                    .any(|a| Self::cond(have, a, rank, path, &mut Vec::new()));
+                continue;
+            }
+            match op_holds(op, have, w, rank) {
+                Some(r) => ok &= r,
+                None => {
+                    errs.push(aerr(&format!("{path}/{op}"), format!("unknown operator {op}; use eq, ne, in, lt, lte, gt, gte, exists, contains")));
+                    ok = false;
                 }
-            };
-            ok &= r;
+            }
         }
         ok
     }
@@ -166,6 +667,7 @@ where
     /// kind when no kind is given. Used for the "keys:" hint of an error.
     fn scoped_filter_keys(&self, kinds: Option<&[String]>) -> Vec<String> {
         let mut k: Vec<String> = PSEUDO.iter().map(|s| (*s).to_owned()).collect();
+        k.extend(LINK_KEYS.iter().map(|s| (*s).to_owned()));
         k.extend(self.store.schema().computed_fields());
         let schema = self.store.schema();
         for kind in schema.kinds() {
@@ -185,8 +687,178 @@ where
         k
     }
 
+    /// The field that names an item of each of `kinds` (title, subject or
+    /// name, whichever the kind has), once each; every listed kind when
+    /// `None` or none (FT-574).
+    fn name_fields(&self, kinds: Option<&[String]>) -> Vec<String> {
+        let schema = self.store.schema();
+        let mut out: Vec<String> = Vec::new();
+        for kind in schema.kinds() {
+            let in_scope = match kinds {
+                Some(ks) if !ks.is_empty() => ks.contains(&kind.name),
+                _ => schema.listed(&kind.name),
+            };
+            if !in_scope {
+                continue;
+            }
+            if let Some(n) = ["title", "subject", "name"]
+                .into_iter()
+                .find(|n| kind.field(n).is_some())
+                && !out.iter().any(|o| o == n)
+            {
+                out.push(n.to_owned());
+            }
+        }
+        if out.is_empty() {
+            out.push("id".to_owned());
+        }
+        out
+    }
+
+    /// A warning for each name in `sel` that no item of `kinds` (every
+    /// listed kind when `None`) can return: the near or usual name when there
+    /// is one, else the names those kinds have. `extra` are names the
+    /// caller also returns (FT-571).
+    fn field_warnings(
+        &self,
+        sel: &[String],
+        kinds: Option<&[String]>,
+        extra: &[&str],
+    ) -> Vec<String> {
+        let mut known = self.scoped_filter_keys(kinds);
+        known.extend(extra.iter().map(|s| (*s).to_owned()));
+        let mut out = Vec::new();
+        for f in sel.iter().filter(|f| !known.contains(f)) {
+            out.push(match near_field(f, &known) {
+                Some(n) => format!("unknown field {f}: ignored; did you mean {n}?"),
+                None => {
+                    let of = match kinds {
+                        Some(k) if !k.is_empty() => format!("fields of {}", k.join(", ")),
+                        _ => "fields".to_owned(),
+                    };
+                    format!("unknown field {f}: ignored; {of}: {}", known.join(", "))
+                }
+            });
+        }
+        out
+    }
+
+    /// The keys of `filter` that are a date field (`due`, `start`,
+    /// `planned`) in every kind in scope that has them (FT-937).
+    fn when_keys(&self, kinds: Option<&[String]>, filter: &Map<String, Value>) -> Vec<String> {
+        use flynnos_items::schema::FieldType;
+        let schema = self.store.schema();
+        let computed = schema.computed_fields();
+        filter
+            .keys()
+            .filter(|k| {
+                !PSEUDO.contains(&k.as_str())
+                    && !LINK_KEYS.contains(&k.as_str())
+                    && !computed.contains(k)
+                    // text operators keep reading the date as text
+                    && !filter[k.as_str()].as_object().is_some_and(|o| {
+                        ["contains", "len_gt", "len_lt"]
+                            .iter()
+                            .any(|t| o.contains_key(*t))
+                    })
+            })
+            .filter(|k| {
+                let mut types = schema
+                    .kinds()
+                    .iter()
+                    .filter(|kd| match kinds {
+                        Some(ks) if !ks.is_empty() => ks.contains(&kd.name),
+                        _ => schema.listed(&kd.name),
+                    })
+                    .filter_map(|kd| kd.field(k))
+                    .map(|f| {
+                        let mut t = &f.ty;
+                        while let FieldType::Sensitive(inner) = t {
+                            t = inner;
+                        }
+                        matches!(t, FieldType::When)
+                    })
+                    .peekable();
+                types.peek().is_some() && types.all(|w| w)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Does every word of `text` (lower case) appear in the item: its id
+    /// and text fields (never sensitive ones), its comments, its links out
+    /// (a url or pull request) and its attachment file names (FT-944,
+    /// FT-990)? `None` when not; otherwise where, besides the fields, a
+    /// word was found (`comment`, `link`, `file`).
+    fn text_match(&self, v: &View, it: &ItemState, text: &[String]) -> Option<Vec<&'static str>> {
+        let mut hay = id_str(self, v, it.id).to_lowercase();
+        for (name, x) in &it.fields {
+            if self.is_sensitive_name(name) {
+                continue;
+            }
+            match x {
+                Value::String(s) => {
+                    hay.push(' ');
+                    hay.push_str(&s.to_lowercase());
+                }
+                Value::Array(a) => a.iter().filter_map(Value::as_str).for_each(|s| {
+                    hay.push(' ');
+                    hay.push_str(&s.to_lowercase());
+                }),
+                _ => {}
+            }
+        }
+        if text.iter().all(|t| hay.contains(t)) {
+            return Some(Vec::new());
+        }
+        let comments: String = v
+            .comments
+            .get(&it.id)
+            .map(|cs| {
+                cs.iter()
+                    .map(|c| c.body.to_lowercase())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        let mut links = String::new();
+        let mut files = String::new();
+        for r in v.links_out(it.id) {
+            match &r.to {
+                flynnos_links::Ref::Url(_) | flynnos_links::Ref::Gh { .. } => {
+                    links.push(' ');
+                    links.push_str(&r.to.to_string().to_lowercase());
+                }
+                flynnos_links::Ref::Blob(_) => {
+                    if let Some(n) = r
+                        .meta
+                        .as_ref()
+                        .and_then(|m| m.get("filename"))
+                        .and_then(Value::as_str)
+                    {
+                        files.push(' ');
+                        files.push_str(&n.to_lowercase());
+                    }
+                }
+                _ => {}
+            }
+        }
+        let all = format!("{hay} {comments} {links} {files}");
+        if !text.iter().all(|t| all.contains(t)) {
+            return None;
+        }
+        let mut found = Vec::new();
+        for (part, name) in [(&comments, "comment"), (&links, "link"), (&files, "file")] {
+            if text.iter().any(|t| !hay.contains(t) && part.contains(t)) {
+                found.push(name);
+            }
+        }
+        Some(found)
+    }
+
     fn known_filter_keys(&self) -> Vec<String> {
         let mut k: Vec<String> = PSEUDO.iter().map(|s| (*s).to_owned()).collect();
+        k.extend(LINK_KEYS.iter().map(|s| (*s).to_owned()));
         k.extend(self.store.schema().computed_fields());
         for kind in self.store.schema().kinds() {
             for f in &kind.fields {
@@ -208,6 +880,22 @@ where
     /// each query gets an equal share of what is left, so a small query
     /// leaves its unused bytes to the ones after it.
     fn find_many(&self, args: &Value) -> CallToolResult {
+        // first as if nothing will be cut: the wrapper at its real size, so
+        // a small answer fits a small budget (FT-575); only if the answer is
+        // over the budget, again with room kept for every note of a cut
+        let total_budget = Self::max_bytes(args);
+        match self.find_pass(args, false) {
+            Ok(o) if size_of(&o) <= total_budget => read_ok(o),
+            _ => match self.find_pass(args, true) {
+                Ok(o) => read_ok(o),
+                Err(e) => e,
+            },
+        }
+    }
+
+    /// One pass of [`Self::find_many`]. `worst` keeps room for the
+    /// wrapper at its largest (every query skipped, the narrow hint).
+    fn find_pass(&self, args: &Value, worst: bool) -> Result<Value, CallToolResult> {
         let queries = args["queries"].as_array().cloned().unwrap_or_default();
         let cost = args
             .get("cost_hint")
@@ -218,16 +906,20 @@ where
         // Everything the wrapper can hold, at its largest: what is left is the
         // budget for the results themselves.
         let skeleton = {
-            let mut o = json!({"results": [], "queries": n, "failed": n,
+            let mut o = if worst {
+                json!({"results": [], "queries": n, "failed": n,
                 "skipped_queries": (0..n).collect::<Vec<_>>(), "truncated": true,
-                "narrow": {"argument": "max_bytes", "hint": FIND_HINT}});
+                "narrow": {"argument": "max_bytes", "hint": FIND_HINT}})
+            } else {
+                json!({"results": [], "queries": n})
+            };
             if cost {
-                o["cost"] = cost_value(99_999_999, 99_999_999);
+                o["cost"] = cost_value(99_999_999, 99_999_999, &self.name_fields(None));
             }
             size_of(&o)
         };
         if skeleton > total_budget {
-            return error(
+            return Err(error(
                 "invalid_argument",
                 format!(
                     "max_bytes {total_budget} is too small for {n} queries; the minimum is {skeleton}"
@@ -237,7 +929,7 @@ where
                     "/max_bytes",
                     format!("use at least {skeleton} for {n} queries, or send fewer queries"),
                 )],
-            );
+            ));
         }
         let mut remaining = total_budget - skeleton;
         let mut results = Vec::new();
@@ -255,8 +947,7 @@ where
                 .max(MIN_QUERY_BYTES.min(remaining))
                 .min(remaining);
             // what the batch adds to this query's result after it is built
-            let mut extra =
-                json!({"next_cursor": "cur:99999999:xxxxxxxx", "truncated": true, "query": 99});
+            let mut extra = json!({"next_cursor": CURSOR_MAX, "truncated": true, "query": 99});
             if let Some(l) = q.get("label") {
                 extra["label"] = l.clone();
             }
@@ -281,6 +972,16 @@ where
                 let code = r["error"]["code"].clone();
                 r = json!({"error": {"code": code}, "query": i});
             }
+            if !failed_here && size_of(&r) + 1 > remaining {
+                // no row fits: still send the counts, so the query says
+                // how much there is (FT-575)
+                let mut c = json!({"counts": r["counts"], "state": r["state"], "rows": [],
+                    "shown": 0, "truncated": true, "query": i});
+                if let Some(l) = q.get("label") {
+                    c["label"] = l.clone();
+                }
+                r = c;
+            }
             if size_of(&r) + 1 > remaining {
                 any_cut = true;
                 skipped.push(json!(i));
@@ -302,14 +1003,28 @@ where
         }
         if any_cut {
             o["truncated"] = json!(true);
-            o["narrow"] = json!({"argument": "max_bytes", "hint": FIND_HINT});
+            // one query cannot be sent again alone: say what helps (FT-575)
+            // ... and never points at a next_cursor there is not (FT-778)
+            let hint = match results.first() {
+                _ if n > 1 => FIND_HINT,
+                Some(r) if r.get("next_cursor").is_some() => FIND_HINT_ONE,
+                _ => FIND_HINT_ONE_LAST,
+            };
+            o["narrow"] = json!({"argument": "max_bytes", "hint": hint});
         }
         if cost {
             let shown: u64 = results.iter().filter_map(|r| r["shown"].as_u64()).sum();
-            let full = size_of(&o) + size_of(&cost_value(99_999_999, 99_999_999));
-            o["cost"] = cost_value(full as u64, shown);
+            // the name field of the kinds these rows are (FT-574)
+            let kinds: Vec<String> = results
+                .iter()
+                .filter_map(|r| r["counts"]["by_kind"].as_object())
+                .flat_map(|m| m.keys().cloned())
+                .collect();
+            let names = self.name_fields(Some(&kinds));
+            let full = size_of(&o) + size_of(&cost_value(99_999_999, 99_999_999, &names));
+            o["cost"] = cost_value(full as u64, shown, &names);
         }
-        read_ok(o)
+        Ok(o)
     }
 
     /// One query of a batch. `max_bytes` is its share of the budget;
@@ -324,7 +1039,12 @@ where
                 .map_err(|(code, msg, errs)| FindErr::new(code, msg, errs));
         }
         let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(25) as usize;
-        let state = args.get("state").and_then(Value::as_str).unwrap_or("open");
+        // FT-803: "what I touched" includes what I closed: any state unless asked
+        let touched_given = args.pointer("/filter/touched").is_some();
+        let state = args
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or(if touched_given { "any" } else { "open" });
         let kinds = strs(args.get("kinds"));
         let sel = strs(args.get("fields"));
         let order = args.get("order").and_then(Value::as_str).unwrap_or("id");
@@ -353,6 +1073,7 @@ where
                 "count_only",
                 "label",
                 "seen",
+                "__unseen",
             ],
         );
         let mut errs = Vec::new();
@@ -379,16 +1100,107 @@ where
             .cloned()
             .unwrap_or_default();
         let mut filter = filter;
-        if let Some(u) = filter.get("updated").cloned() {
-            match norm_updated(&u, &self.cfg.time_zone) {
-                Ok(n) => {
-                    filter.insert("updated".into(), n);
+        // ids and codes in any case, as get takes them (FT-940)
+        flynnos_items::query::normalize_filter(&**self.store.schema(), &mut filter);
+        // FT-861: notes. `about` is an about link out of the item (the notes
+        // about FT-5); `author` takes mine (Flynn's) and agents beside a name
+        let about = filter.remove("about");
+        if let Some(a) = filter.get_mut("author") {
+            match a.as_str() {
+                Some("mine") => *a = json!("flynn"),
+                Some("agents") => *a = json!({"exists": true, "ne": "flynn"}),
+                _ => {}
+            }
+        }
+        // FT-803: touched is the reader's own key, read from the history
+        let touched = match filter.remove("touched") {
+            None => None,
+            Some(t) => {
+                let now = self.store.read(|_, now| now);
+                match Touched::parse(&t, &self.cfg.time_zone, now) {
+                    Ok(t) => Some(t),
+                    Err(m) => {
+                        errs.push(aerr("/filter/touched", m));
+                        None
+                    }
                 }
-                Err(m) => errs.push(aerr("/filter/updated", m)),
+            }
+        };
+        // FT-949: unseen is the reader's own key, from the caller's markers
+        let unseen: Option<(bool, std::collections::BTreeSet<u64>)> = match filter.remove("unseen")
+        {
+            None => None,
+            Some(w) => match (w.as_bool(), args.get("__unseen").and_then(Value::as_array)) {
+                (None, _) => {
+                    errs.push(aerr("/filter/unseen", "unseen takes true or false"));
+                    None
+                }
+                (Some(_), None) => {
+                    errs.push(aerr(
+                        "/filter/unseen",
+                        "unseen needs a known caller: send the session from brief",
+                    ));
+                    None
+                }
+                (Some(b), Some(l)) => Some((b, l.iter().filter_map(Value::as_u64).collect())),
+            },
+        };
+        // `_within` and `_outside` are the reader's own (a whole day)
+        for (k, w) in &filter {
+            for op in w.as_object().into_iter().flat_map(|o| o.keys()) {
+                if op.starts_with('_') {
+                    errs.push(aerr(
+                        &format!("/filter/{k}/{op}"),
+                        format!("unknown operator {op}; use eq, ne, in, lt, lte, gt, gte, exists, contains"),
+                    ));
+                }
+            }
+        }
+        for key in ["updated", "created"] {
+            if let Some(u) = filter.get(key).cloned() {
+                match norm_time(key, &u, &self.cfg.time_zone) {
+                    Ok(n) => {
+                        filter.insert(key.into(), n);
+                    }
+                    Err(m) => errs.push(aerr(&format!("/filter/{key}"), m)),
+                }
             }
         }
         let known = self.known_filter_keys();
         let scoped = self.scoped_filter_keys(kinds.as_deref());
+        let link_table = self.store.schema().link_table();
+        let link_types = link_table.names();
+        let mut links: Vec<LinkWant> = Vec::new();
+        if let Some(a) = about {
+            // an item id in any case, as get takes it (FT-940)
+            let id = |s: &str| {
+                let s = s.trim();
+                if s.contains(':') {
+                    s.to_owned()
+                } else {
+                    s.to_ascii_uppercase()
+                }
+            };
+            let w = match a {
+                Value::String(s) => Ok(json!({"type": "about", "to": id(&s)})),
+                Value::Object(mut o) if !o.contains_key("type") => {
+                    if let Some(Value::String(s)) = o.get_mut("to") {
+                        *s = id(s);
+                    }
+                    o.insert("type".into(), json!("about"));
+                    Ok(Value::Object(o))
+                }
+                _ => Err(()),
+            };
+            match w.map(|w| LinkWant::parse("link", &w, &link_types)) {
+                Ok(Ok(l)) => links.push(l),
+                Ok(Err(m)) => errs.push(aerr("/filter/about", m)),
+                Err(()) => errs.push(aerr(
+                    "/filter/about",
+                    "about takes an id such as \"FT-5\" (the notes about it), or {\"exists\":true}",
+                )),
+            }
+        }
         for k in filter.keys() {
             if self.is_sensitive_name(k) {
                 return Err(FindErr::new(
@@ -400,22 +1212,92 @@ where
                     )],
                 ));
             }
+            if LINK_KEYS.contains(&k.as_str()) {
+                match LinkWant::parse(k, &filter[k], &link_types) {
+                    Ok(l) => links.push(l),
+                    Err(m) => errs.push(aerr(&format!("/filter/{k}"), m)),
+                }
+                continue;
+            }
             if !known.contains(k) {
-                errs.push(aerr(
-                    &format!("/filter/{k}"),
-                    format!("unknown filter key {k}; keys: {}", scoped.join(", ")),
-                ));
+                // a link type is a link filter (FT-646); a near name is
+                // named alone, without the whole key list (FT-573)
+                let msg = if link_types.contains(&k.as_str()) {
+                    format!(
+                        "unknown filter key {k}; {k} is a link type: filter {{\"link\":{{\"type\":\"{k}\"}}}} (links out) or {{\"linked_from\":{{\"type\":\"{k}\"}}}} (links in)"
+                    )
+                } else if let Some(n) = near_field(k, &scoped).or_else(|| near_field(k, &known)) {
+                    format!("unknown filter key {k}; did you mean {n}?")
+                } else if matches!(
+                    k.as_str(),
+                    "seen" | "unseen" | "text" | "state" | "kinds" | "order"
+                ) {
+                    // a query argument put in the filter (FT-890)
+                    let arg = if k == "unseen" { "seen" } else { k.as_str() };
+                    format!(
+                        "unknown filter key {k}; {arg} is an argument of the query, next to filter, not inside it"
+                    )
+                } else if scoped.len() > 60 {
+                    // never hundreds of names (FT-890)
+                    format!(
+                        "unknown filter key {k}; keys are the fields of the kinds asked for (get @kinds), name kinds to narrow them"
+                    )
+                } else {
+                    format!("unknown filter key {k}; keys: {}", scoped.join(", "))
+                };
+                errs.push(aerr(&format!("/filter/{k}"), msg));
             }
         }
-        let offset = match args.get("cursor").and_then(Value::as_str) {
-            None => 0usize,
+        if errs.is_empty() {
+            // a value that cannot match its field's type is refused (FT-645)
+            let fields: Map<String, Value> = filter
+                .iter()
+                .filter(|(k, _)| !LINK_KEYS.contains(&k.as_str()))
+                .map(|(k, w)| (k.clone(), w.clone()))
+                .collect();
+            for p in flynnos_items::query::check_values(
+                &**self.store.schema(),
+                kinds.as_deref(),
+                &fields,
+                "",
+            ) {
+                let msg = match &p.fix {
+                    Some(f) => format!("{}; {f}", p.message),
+                    None => p.message.clone(),
+                };
+                errs.push(aerr(&p.path, msg));
+            }
+        }
+        // date fields (due, start, planned) compare as instants, not as the
+        // text they were written in: a bound and every stored value become ms
+        // (FT-937)
+        let when_keys: Vec<String> = if errs.is_empty() {
+            self.when_keys(kinds.as_deref(), &filter)
+        } else {
+            Vec::new()
+        };
+        for key in &when_keys {
+            if let Some(u) = filter.get(key).cloned() {
+                match norm_when(key, &u, &self.cfg.time_zone) {
+                    Ok(n) => {
+                        filter.insert(key.clone(), n);
+                    }
+                    Err(m) => errs.push(aerr(&format!("/filter/{key}"), m)),
+                }
+            }
+        }
+        // a cursor holds the sort key of the last row sent, so a write
+        // between pages neither repeats nor skips rows (FT-620)
+        let after: Option<SortKey> = match args.get("cursor").and_then(Value::as_str) {
+            None => None,
             Some(c) => match c
                 .strip_prefix("cur:")
                 .and_then(|r| r.split_once(':'))
                 .filter(|(_, h)| *h == qh)
-                .and_then(|(o, _)| o.parse().ok())
+                .and_then(|(k, _)| k.split_once('_'))
+                .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))
             {
-                Some(o) => o,
+                Some(k) => Some(k),
                 None => {
                     return Err(FindErr::new(
                         "cursor_invalid",
@@ -444,65 +1326,129 @@ where
                 .is_some_and(|l| l.iter().any(|f| computed_names.contains(f)))
             || order.ends_with("urgency");
         let out = self.store.read(|v, now| {
+            // a link counts only when find could show its far end (FT-780):
+            // not an item hidden until the query names its field (an
+            // unconfirmed import), nor a quiet kind (a mark) kinds leaves out
+            let seen = |far: u64| {
+                v.items.get(&far).is_none_or(|f| {
+                    schema.hidden_unless(f).is_none_or(|h| filter.contains_key(&h))
+                        && (!schema.quiet(&f.kind)
+                            || kinds.as_ref().is_some_and(|k| k.contains(&f.kind)))
+                })
+            };
+            let acts = touched.as_ref().map(|t| t.acts(v));
             let mut hits: Vec<&ItemState> = Vec::new();
             let mut ferrs = Vec::new();
             let mut comp: BTreeMap<u64, Map<String, Value>> = BTreeMap::new();
+            // items the query would show but hides until it names the
+            // field that hides them (an unconfirmed import): FT-576
+            let mut hidden: BTreeMap<String, usize> = BTreeMap::new();
+            // FT-990: where a text match was found besides the fields
+            let mut matched_in: BTreeMap<u64, Vec<&'static str>> = BTreeMap::new();
+            // FT-944: text matches in kinds a query without kinds leaves out
+            let mut others: BTreeMap<String, usize> = BTreeMap::new();
+            let id_only = text.is_empty()
+                && filter.len() == 1
+                && filter.contains_key("id")
+                && links.is_empty()
+                && touched.is_none();
             for it in v.items.values().filter(|i| !i.voided) {
                 // registry kinds (categories) are read through get @categories
                 if kinds.is_none() && !schema.listed(&it.kind) {
+                    // a text search says how many records it left out (FT-944)
+                    let closed = it.closed.is_some() || schema.settled(it);
+                    let state_ok = match state {
+                        "open" => !closed,
+                        "closed" => closed,
+                        _ => true,
+                    };
+                    // only a plain text search: a filter would narrow them
+                    if !text.is_empty()
+                        && filter.is_empty()
+                        && links.is_empty()
+                        && touched.is_none()
+                        && state_ok
+                        && !schema.quiet(&it.kind)
+                        && schema.hidden_unless(it).is_none()
+                        && self.text_match(v, it, &text).is_some()
+                    {
+                        *others.entry(it.kind.clone()).or_default() += 1;
+                    }
+                    // FT-1053: an id filter alone that names ids of these
+                    // kinds (DV-, SU-, RL-) says so too
+                    if id_only && state_ok {
+                        let have = Some(self.pseudo(v, it, "id", now));
+                        let rank = flynnos_items::query::rank_of(&*schema, &it.kind, "id");
+                        let mut sink = Vec::new();
+                        if Self::cond(have.as_ref(), &filter["id"], rank, "/filter/id", &mut sink)
+                            && sink.is_empty()
+                        {
+                            *others.entry(it.kind.clone()).or_default() += 1;
+                        }
+                    }
                     continue;
                 }
                 // hidden until the query filters on the field that hides it
-                // (an unconfirmed import: filter confirm)
-                if schema
+                // (an unconfirmed import: filter confirm); counted below
+                let hidden_by = schema
                     .hidden_unless(it)
-                    .is_some_and(|f| !filter.contains_key(&f))
-                {
-                    continue;
-                }
+                    .filter(|f| !filter.contains_key(f));
+                // a stage done by its status is closed for state (FT-904)
+                let closed = it.closed.is_some() || schema.settled(it);
                 match state {
-                    "open" if it.closed.is_some() => continue,
-                    "closed" if it.closed.is_none() => continue,
+                    "open" if closed => continue,
+                    "closed" if !closed => continue,
                     _ => {}
                 }
                 if kinds.as_ref().is_some_and(|k| !k.contains(&it.kind)) {
                     continue;
                 }
-                let mut ok = true;
+                if acts.as_ref().is_some_and(|a| !a.contains_key(&it.id)) {
+                    continue;
+                }
+                if unseen.as_ref().is_some_and(|(b, s)| s.contains(&it.id) != *b) {
+                    continue;
+                }
+                // links out, links in, a pull request (FT-646, FT-661)
+                let mut ok = links.iter().all(|l| l.holds_seen(v, it.id, &seen));
                 let c = if needs_computed {
                     schema.computed(v, it, now)
                 } else {
                     Map::new()
                 };
                 for (k, w) in &filter {
+                    if LINK_KEYS.contains(&k.as_str()) {
+                        continue;
+                    }
+                    // a name one plugin computes may be a stored field of
+                    // another kind (a stage's waiting_on, a ticket's): FT-560
                     let have = if PSEUDO.contains(&k.as_str()) {
                         Some(self.pseudo(v, it, k, now))
-                    } else if computed_names.contains(k) {
+                    } else if computed_names.contains(k) && schema.computes(&it.kind, k) {
                         c.get(k).cloned()
+                    } else if when_keys.contains(k) {
+                        it.fields
+                            .get(k)
+                            .and_then(|x| stored_when_ms(x, &self.cfg.time_zone))
                     } else {
                         it.fields.get(k).cloned()
                     };
-                    ok &= Self::cond(have.as_ref(), w, &format!("/filter/{k}"), &mut ferrs);
+                    let rank = flynnos_items::query::rank_of(&*schema, &it.kind, k);
+                    let have = flynnos_items::query::absent_as_none(have, rank, w);
+                    ok &= Self::cond(have.as_ref(), w, rank, &format!("/filter/{k}"), &mut ferrs);
                 }
                 if ok && !text.is_empty() {
-                    let mut hay = id_str(self, v, it.id).to_lowercase();
-                    for (name, x) in &it.fields {
-                        if self.is_sensitive_name(name) {
-                            continue;
+                    match self.text_match(v, it, &text) {
+                        None => ok = false,
+                        Some(m) if !m.is_empty() => {
+                            matched_in.insert(it.id, m);
                         }
-                        match x {
-                            Value::String(s) => {
-                                hay.push(' ');
-                                hay.push_str(&s.to_lowercase());
-                            }
-                            Value::Array(a) => a.iter().filter_map(Value::as_str).for_each(|s| {
-                                hay.push(' ');
-                                hay.push_str(&s.to_lowercase());
-                            }),
-                            _ => {}
-                        }
+                        Some(_) => {}
                     }
-                    ok = text.iter().all(|t| hay.contains(t));
+                }
+                if ok && let Some(f) = hidden_by {
+                    *hidden.entry(f).or_default() += 1;
+                    continue;
                 }
                 if ok {
                     if needs_computed {
@@ -525,6 +1471,8 @@ where
                 "-id" => hits.reverse(),
                 "updated" => hits.sort_by_key(|i| (i.updated.t, i.id)),
                 "-updated" => hits.sort_by_key(|i| std::cmp::Reverse((i.updated.t, i.id))),
+                "created" => hits.sort_by_key(|i| (i.created.t, i.id)),
+                "-created" => hits.sort_by_key(|i| std::cmp::Reverse((i.created.t, i.id))),
                 "urgency" | "-urgency" => {
                     let u = |i: &ItemState| {
                         comp.get(&i.id)
@@ -540,12 +1488,80 @@ where
                 }
                 _ => {}
             }
+            // every row's place in this order, ascending as the rows are
+            let urg = |i: &ItemState| {
+                comp.get(&i.id)
+                    .and_then(|c| c.get("urgency"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0)
+            };
+            let key = |i: &ItemState| -> SortKey {
+                let id = i128::from(i.id);
+                match order {
+                    "-id" => (0, -id),
+                    "updated" => (i128::from(i.updated.t), id),
+                    "-updated" => (-i128::from(i.updated.t), -id),
+                    "created" => (i128::from(i.created.t), id),
+                    "-created" => (-i128::from(i.created.t), -id),
+                    "urgency" => (f64_key(urg(i)), id),
+                    "-urgency" => (-f64_key(urg(i)), id),
+                    _ => (0, id),
+                }
+            };
+            let offset = after.map_or(0, |a| hits.partition_point(|h| key(h) <= a));
             let total = hits.len();
             let mut by_kind: BTreeMap<&str, usize> = BTreeMap::new();
             for h in &hits {
                 *by_kind.entry(h.kind.as_str()).or_default() += 1;
             }
             let mut o = json!({"counts": {"total": total, "by_kind": by_kind}, "state": state});
+            if !hidden.is_empty() {
+                let n: usize = hidden.values().sum();
+                let show: Map<String, Value> = hidden
+                    .keys()
+                    .map(|f| (f.clone(), json!({"exists": true})))
+                    .collect();
+                o["hidden"] = json!({"count": n, "why": "unconfirmed imports, hidden until the filter names the field",
+                    "show": {"filter": show}});
+            }
+            if (!text.is_empty() || id_only) && kinds.is_none() {
+                // what a text search looked in, and what it left out (FT-944)
+                let searched: Vec<&str> = schema
+                    .kinds()
+                    .iter()
+                    .filter(|k| schema.listed(&k.name))
+                    .map(|k| k.name.as_str())
+                    .collect();
+                o["searched_kinds"] = json!(searched);
+                if !others.is_empty() {
+                    o["other_kinds"] = json!(others);
+                    o["other_hint"] = json!("name them in kinds to see those rows");
+                }
+            }
+            // touched found nothing: say why, so a typo or a day window does
+            // not read as "they wrote nothing" (FT-1071)
+            if total == 0
+                && filter.is_empty()
+                && links.is_empty()
+                && text.is_empty()
+                && let Some(t) = &touched
+            {
+                // the same evidence as acts, over all time
+                let ever = Touched {
+                    by: t.by.clone(),
+                    from: i64::MIN,
+                    to: i64::MAX,
+                    since_given: true,
+                };
+                let known = !ever.acts(v).is_empty();
+                o["touched_note"] = json!(if !known {
+                    format!("no change by {} is recorded; check the name (created_by and prov list writers); by also takes \"me\", \"session\" (this chat) or a session id such as \"s-12-ab3d\"", t.by)
+                } else if !t.since_given {
+                    format!("touched looks from today unless since is given; {{\"created_by\":\"{}\"}} finds what they made", t.by)
+                } else {
+                    "nothing in that window".to_owned()
+                });
+            }
             if count_only {
                 return Ok(o);
             }
@@ -559,9 +1575,14 @@ where
                     None => self.store.schema().summary_fields_of(&it.kind),
                 };
                 for f in names {
-                    let val = if PSEUDO.contains(&f.as_str()) {
+                    let val = if f == "updated" || f == "created" {
+                        // a time a reader can read and send back as a filter,
+                        // as every other tool gives it (FT-605)
+                        let t = if f == "updated" { it.updated.t } else { it.created.t };
+                        json!(self.local(t))
+                    } else if PSEUDO.contains(&f.as_str()) {
                         self.pseudo(v, it, &f, now)
-                    } else if computed_names.contains(&f) {
+                    } else if computed_names.contains(&f) && schema.computes(&it.kind, &f) {
                         comp.get(&it.id)
                             .and_then(|c| c.get(&f))
                             .cloned()
@@ -572,6 +1593,19 @@ where
                     if !val.is_null() || PSEUDO.contains(&f.as_str()) {
                         r.insert(f, val);
                     }
+                }
+                // who wrote a note is on every row (FT-861): flynn or the agent
+                if sel.is_none() && it.kind == flynnos_records::kinds::NOTE {
+                    r.insert(
+                        "author".into(),
+                        json!(flynnos_records::note_author(v, it)),
+                    );
+                }
+                if let Some(a) = acts.as_ref().and_then(|a| a.get(&it.id)) {
+                    r.insert("touched".into(), json!(a));
+                }
+                if let Some(m) = matched_in.get(&it.id) {
+                    r.insert("matched_in".into(), json!(m));
                 }
                 if sel.is_none() && v.live_claim(it.id, now).is_some() {
                     r.insert(
@@ -611,8 +1645,11 @@ where
             let end = offset + taken;
             o["rows"] = json!(rows);
             o["shown"] = json!(taken);
-            if end < total {
-                o["next_cursor"] = json!(format!("cur:{end}:{qh}"));
+            if end < total
+                && let Some(last) = end.checked_sub(1).and_then(|i| hits.get(i))
+            {
+                let (a, b) = key(last);
+                o["next_cursor"] = json!(format!("cur:{a}_{b}:{qh}"));
             }
             if cut {
                 o["truncated"] = json!(true);
@@ -623,7 +1660,29 @@ where
             }
             Ok(o)
         });
-        out.map_err(|e| {
+        // names in fields that the rows cannot have are named, as get
+        // names them (FT-571)
+        let warnings = match &sel {
+            Some(l) if !count_only => self.field_warnings(l, kinds.as_deref(), &[]),
+            _ => Vec::new(),
+        };
+        // what open means for a decision, which is never closed (FT-904)
+        let decisions = state != "any"
+            && kinds
+                .as_ref()
+                .is_some_and(|k| k.iter().any(|k| k == "decision"));
+        out.map(|mut o| {
+            if !warnings.is_empty() {
+                o["warnings"] = json!(warnings);
+            }
+            if decisions {
+                o["state_note"] = json!(
+                    "a decision is open until rejected or withdrawn; a decided one is in force and counts as open (filter status to narrow)"
+                );
+            }
+            o
+        })
+        .map_err(|e| {
             FindErr::new(
                 "invalid_argument",
                 format!("{} problem(s) with the filter", e.len()),
@@ -673,15 +1732,37 @@ where
             .iter()
             .enumerate()
         {
-            match x.as_str() {
+            match x.as_str().map(str::trim) {
                 Some(r) if r.starts_with('@') => targets.push(Target::Registry(r.to_owned())),
+                // the guide's resource address reads as its get id (FT-988)
+                Some(crate::wake::GUIDE_URI) => {
+                    targets.push(Target::Registry(crate::wake::GUIDE_ID.to_owned()))
+                }
                 _ => match self.id_arg(x, &format!("/ids/{i}")) {
                     Ok(n) => targets.push(Target::Item(n)),
-                    Err(e) => errs.push(e),
+                    Err(mut e) => {
+                        // an id another tool handed out: say where it is read (FT-998)
+                        if let Some(h) = x.as_str().and_then(other_id_pointer) {
+                            e.message = h.into();
+                        }
+                        errs.push((x.clone(), e))
+                    }
                 },
             }
         }
-        if !errs.is_empty() {
+        // the same item or registry asked twice (`FT-1`, `ft-1`, ` FT-1 `,
+        // `F-58` and `F-058`) is answered once, where it was first asked (FT-1080)
+        let mut seen_items = std::collections::BTreeSet::new();
+        let mut seen_regs = std::collections::BTreeSet::new();
+        targets.retain(|t| match t {
+            Target::Item(n) => seen_items.insert(*n),
+            Target::Registry(r) => seen_regs.insert(r.clone()),
+        });
+        // one id that is not understood no longer refuses the whole batch
+        // (FT-579): the others are answered and it is listed under
+        // invalid_ids; only a call with nothing understood is refused
+        if !errs.is_empty() && targets.is_empty() {
+            let errs: Vec<ArgError> = errs.into_iter().map(|(_, e)| e).collect();
             return error(
                 "invalid_argument",
                 format!("{} id(s) not understood", errs.len()),
@@ -689,6 +1770,10 @@ where
                 &errs,
             );
         }
+        let invalid: Vec<Value> = errs
+            .iter()
+            .map(|(x, e)| json!({"id": x, "argument": e.argument, "message": e.message}))
+            .collect();
         // Registries are read before the store, so a slow collector never
         // holds the store's read side.
         // The viewer's reads can start a worker each: at most
@@ -717,36 +1802,39 @@ where
             .collect();
         let mut warnings: Vec<String> = Vec::new();
         if let Some(l) = &sel
-            && targets.iter().any(|t| matches!(t, Target::Item(_)))
+            && view == "summary"
         {
-            let schema = self.store.schema();
-            let mut known: Vec<String> = schema.computed_fields();
-            for k in schema.kinds() {
-                known.extend(k.fields.iter().map(|f| f.name.clone()));
-            }
-            known.extend([
-                "state".to_owned(),
-                "parent".to_owned(),
-                "held_by".to_owned(),
-            ]);
-            known.sort();
-            known.dedup();
-            for f in l.iter().filter(|f| !known.contains(f)) {
-                warnings.push(match near_field(f, &known) {
-                    Some(n) => format!("unknown field {f}: ignored; did you mean {n}?"),
-                    None => format!("unknown field {f}: ignored; fields: {}", known.join(", ")),
-                });
+            for f in l.iter().filter(|f| WORK_ONLY.contains(&f.as_str())) {
+                warnings.push(format!("{f} comes with view work, not summary"));
             }
         }
         let out = self.store.read(|v, now| {
+            // unknown names, judged by the kinds of the items asked for (FT-571)
+            if let Some(l) = &sel {
+                let mut kinds: Vec<String> = Vec::new();
+                for t in &targets {
+                    if let Target::Item(id) = t
+                        && let Some(it) = v.items.get(id)
+                        && !kinds.contains(&it.kind)
+                    {
+                        kinds.push(it.kind.clone());
+                    }
+                }
+                if !kinds.is_empty() {
+                    let extra: Vec<&str> = ["state", "held_by"].iter().chain(WORK_ONLY).copied().collect();
+                    warnings.extend(self.field_warnings(l, Some(&kinds), &extra));
+                }
+            }
             let mut items = Vec::new();
             let mut missing = Vec::new();
+            let mut voided = Vec::new();
             let mut omitted = Vec::new();
             let mut partial = Vec::new();
             let mut used = 200usize;
             let mut cut = false;
             let mut sizes: BTreeMap<&str, usize> = BTreeMap::new();
-            for t in &targets {
+            let mut scan: Option<Vec<crate::gem_marks::MarkRec>> = None;
+            for (k, t) in targets.iter().enumerate() {
                 let (label, j) = match t {
                     Target::Registry(r) => match registries.get(r.as_str()).cloned().flatten() {
                         None => {
@@ -754,20 +1842,48 @@ where
                             continue;
                         }
                         Some(mut j) => {
-                            // Over budget, a registry drops its history first.
-                            if used + size_of(&j) + 1 > max_bytes
-                                && let Some(f) = j["fields"].as_object_mut()
-                                && f.remove("history").is_some()
+                            // the pages Flynn starred, only when asked for by name
+                            if r == crate::gem_pages::INDEX
+                                && sel.as_ref().is_some_and(|l| l.iter().any(|f| f == "favourites"))
                             {
-                                cut = true;
-                                partial.push(json!(r));
+                                let all = scan.get_or_insert_with(|| crate::gem_marks::scan(self, v));
+                                j["fields"]["favourites"] = json!(crate::gem_marks::favourites(all));
+                            }
+                            // FT-942: version rows say when in the home zone too
+                            if r.starts_with("@codex/versions/")
+                                && let Some(rows) = j
+                                    .get_mut("fields")
+                                    .and_then(|f| f.get_mut("versions"))
+                                    .and_then(Value::as_array_mut)
+                            {
+                                for row in rows {
+                                    if let Some(t) = row["at"].as_i64() {
+                                        row["t_local"] = json!(self.local(t));
+                                    }
+                                }
+                            }
+                            // Flynn's marks on a manual page come after it, in their
+                            // own part, within what is left of the budget (FT-717)
+                            if r.starts_with(crate::gem_pages::PAGE_PREFIX) {
+                                // (the key and its comma take 16 bytes more)
+                                let room = max_bytes.saturating_sub(used + size_of(&j) + 1 + 16);
+                                // one scan of the ledger for the whole call
+                                let all = scan.get_or_insert_with(|| crate::gem_marks::scan(self, v));
+                                if let Some(m) = crate::gem_marks::marks_on(all, r, room) {
+                                    j["flynn_marks"] = m;
+                                }
                             }
                             (r.clone(), j)
                         }
                     },
-                    Target::Item(id) => match v.items.get(id).filter(|i| !i.voided) {
+                    Target::Item(id) => match v.items.get(id) {
                         None => {
-                            missing.push(json!(format!("{}", id_label(self, v, *id))));
+                            missing.push(json!(id_label(self, v, *id)));
+                            continue;
+                        }
+                        // a voided item is not one that never was (FT-631)
+                        Some(it) if it.voided => {
+                            voided.push(self.voided_row(v, it));
                             continue;
                         }
                         Some(it) => {
@@ -780,6 +1896,44 @@ where
                             // who wrote the item's text (FT-168): computed, never stored
                             j["prov"] = json!(self.item_prov(v, it));
                             let label = id_str(self, v, *id);
+                            if view == "work" {
+                                // the kinds its children are, so the find
+                                // that lists them misses none (FT-778)
+                                let kinds: std::collections::BTreeSet<&str> = v
+                                    .children
+                                    .get(&it.id)
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(|c| v.items.get(c))
+                                    .filter(|c| !c.voided)
+                                    .map(|c| c.kind.as_str())
+                                    .collect();
+                                cap_children(&mut j, &label, &kinds.into_iter().collect::<Vec<_>>());
+                            }
+                            // computed names asked for by fields come back in
+                            // the summary view too, as in work (FT-590)
+                            if view == "summary"
+                                && let Some(l) = &sel
+                            {
+                                let schema = self.store.schema();
+                                let mut c = Map::new();
+                                let mut all: Option<Map<String, Value>> = None;
+                                for f in l {
+                                    if schema.computes(&it.kind, f) {
+                                        let m = all.get_or_insert_with(|| schema.computed(v, it, now));
+                                        if let Some(x) = m.get(f) {
+                                            c.insert(f.clone(), x.clone());
+                                        }
+                                    } else if PSEUDO.contains(&f.as_str())
+                                        && !["id", "kind", "parent"].contains(&f.as_str())
+                                    {
+                                        c.insert(f.clone(), self.pseudo(v, it, f, now));
+                                    }
+                                }
+                                if !c.is_empty() {
+                                    j["computed"] = Value::Object(c);
+                                }
+                            }
                             // permanent Portal address (FT-284), only when configured
                             if let Some(u) = self.portal_url(&label) {
                                 j["url"] = json!(u);
@@ -788,13 +1942,40 @@ where
                         }
                     },
                 };
-                let n = size_of(&j) + 1;
-                if used + n > max_bytes && !items.is_empty() {
-                    cut = true;
-                    omitted.push(json!(label));
-                    continue;
+                let mut j = j;
+                if used + size_of(&j) + 1 > max_bytes {
+                    // over budget: an item is cut down to what is left (its
+                    // body shortened, its lists trimmed) rather than left
+                    // out (FT-577, FT-556); the first always, so one call
+                    // makes progress. With too little left, a later one is
+                    // omitted, to be asked for alone.
+                    let room = max_bytes.saturating_sub(used + 1);
+                    // a cut item gets its share of what is left, so the
+                    // ones after it are not starved (as find shares)
+                    let share = room / (targets.len() - k).max(1);
+                    if !items.is_empty() && room < MIN_FIT {
+                        cut = true;
+                        omitted.push(json!(label));
+                        continue;
+                    }
+                    let mut small = j.clone();
+                    if fit_item(&mut small, share.max(MIN_FIT).min(room.max(MIN_FIT))) {
+                        if !items.is_empty() && size_of(&small) + 1 > room {
+                            // nothing more to cut and still too big
+                            cut = true;
+                            omitted.push(json!(label));
+                            continue;
+                        }
+                        j = small;
+                        cut = true;
+                        partial.push(json!(label));
+                    } else if !items.is_empty() {
+                        cut = true;
+                        omitted.push(json!(label));
+                        continue;
+                    }
                 }
-                used += n;
+                used += size_of(&j) + 1;
                 items.push(j);
             }
             cut |= used > max_bytes;
@@ -805,13 +1986,27 @@ where
             if !missing.is_empty() {
                 o["not_found"] = json!(missing);
             }
+            if !voided.is_empty() {
+                o["voided"] = json!(voided);
+            }
+            if !invalid.is_empty() {
+                o["invalid_ids"] = json!(invalid);
+            }
             if cut {
                 o["truncated"] = json!(true);
                 o["omitted_ids"] = json!(omitted);
                 if !partial.is_empty() {
                     o["partial_ids"] = json!(partial);
                 }
-                o["narrow"] = json!({"argument": "ids", "hint": format!("the byte budget ({max_bytes}) was reached; ask for the omitted_ids in a second call, use view summary, select fields, or raise max_bytes")});
+                let mut hint = format!("the byte budget ({max_bytes}) was reached;");
+                if !omitted.is_empty() {
+                    hint.push_str(" ask for the omitted_ids in a second call;");
+                }
+                if !partial.is_empty() {
+                    hint.push_str(" the partial_ids were cut to fit (each item's cut says what was left out): ask for one alone;");
+                }
+                hint.push_str(" select fields, use view summary, or raise max_bytes");
+                o["narrow"] = json!({"argument": if omitted.is_empty() { "max_bytes" } else { "ids" }, "hint": hint});
             }
             if cost {
                 o["cost"] = json!({"view": view, "bytes": size_of(&o), "approx_tokens": size_of(&o) / 4,
@@ -819,13 +2014,41 @@ where
             }
             o
         });
+        if out["items"].as_array().is_some_and(Vec::is_empty)
+            && let Some(gone) = out["voided"].as_array().filter(|l| !l.is_empty())
+        {
+            // every item asked for was voided (or never was): say so, and
+            // point at its history and at what it duplicated (FT-631)
+            let first = &gone[0];
+            let id = first["id"].as_str().unwrap_or_default();
+            let mut why = format!("{id} was voided");
+            if let Some(r) = first["receipt"].as_str() {
+                why.push_str(&format!(" ({r})"));
+            }
+            if let Some(r) = first["reasons"][0].as_str() {
+                why.push_str(&format!(": {r}"));
+            }
+            if gone.len() > 1 {
+                why.push_str(&format!("; {} more voided", gone.len() - 1));
+            }
+            let mut next = vec![json!({"tool": "history", "arguments": {"id": id},
+                "why": "a voided item's history still reads: who voided it, when and why"})];
+            if let Some(d) = first["duplicate_of"].as_str() {
+                next.push(json!({"tool": "get", "arguments": {"ids": [d]},
+                    "why": format!("{id} was marked a duplicate of {d}")}));
+            }
+            let mut extra = json!({"voided": out["voided"], "legal_next": next});
+            if let Some(nf) = out.get("not_found") {
+                extra["not_found"] = nf.clone();
+            }
+            return error("not_found", why, extra, &[]);
+        }
         if out["items"].as_array().is_some_and(Vec::is_empty) && out.get("not_found").is_some() {
-            return error(
-                "not_found",
-                "none of those items exist",
-                json!({"not_found": out["not_found"]}),
-                &[],
-            );
+            let mut extra = json!({"not_found": out["not_found"]});
+            if let Some(inv) = out.get("invalid_ids") {
+                extra["invalid_ids"] = inv.clone();
+            }
+            return error("not_found", "none of those items exist", extra, &[]);
         }
         let mut out = out;
         if show && let Some(it) = out["items"].as_array().and_then(|l| l.first()) {
@@ -857,17 +2080,43 @@ where
         r
     }
 
+    /// `before`: a marker from an earlier answer's `next_before` (FT-581);
+    /// entries older than it are read.
+    fn before_arg(args: &Value) -> Result<Option<u64>, CallToolResult> {
+        match args.get("before") {
+            None => Ok(None),
+            Some(b) => match b.as_str().and_then(parse_marker) {
+                Some(n) => Ok(Some(n)),
+                None => Err(error(
+                    "invalid_argument",
+                    format!("{b} is not a marker"),
+                    json!({}),
+                    &[aerr(
+                        "/before",
+                        "markers look like \"m:120\"; use next_before from the last answer",
+                    )],
+                )),
+            },
+        }
+    }
+
     /// The history of many items in one call and one shared byte budget.
     fn history_many(&self, args: &Value) -> CallToolResult {
         if args.get("id").is_some() || args.get("since").is_some() {
             return error(
                 "invalid_argument",
-                "pass ids (many items), or id, or since; not together",
+                "ids cannot be combined with id or since",
                 json!({}),
-                &[aerr("", "give ids alone")],
+                &[aerr("", "give ids alone, or one id with since")],
             );
         }
+        let before = match Self::before_arg(args) {
+            Ok(b) => b,
+            Err(e) => return e,
+        };
         let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+        // every text whole, not the diff of a long one (FT-989)
+        let full = args.get("full").and_then(Value::as_bool).unwrap_or(false);
         let max_bytes = Self::max_bytes(args);
         let mut ids = Vec::new();
         let mut errs = Vec::new();
@@ -893,9 +2142,9 @@ where
             );
         }
         let out = self.store.read(|v, _| {
-            let (known, missing): (Vec<u64>, Vec<u64>) = ids
-                .iter()
-                .partition(|i| v.items.get(i).is_some_and(|x| !x.voided));
+            // a voided item's history reads here as it does by id (FT-632)
+            let (known, missing): (Vec<u64>, Vec<u64>) =
+                ids.iter().partition(|i| v.items.contains_key(i));
             let missing: Vec<Value> = missing.iter().map(|i| json!(id_label(self, v, *i))).collect();
             if known.is_empty() {
                 return Ok(json!({"items": [], "not_found": missing}));
@@ -917,11 +2166,16 @@ where
             for (k, id) in known.iter().enumerate() {
                 let it = &v.items[id];
                 // newest first, as for one item
-                let mut all: Vec<(u64, Value)> = it.history.iter().map(|h| (h.seq, self.hist_json_pub(v, it.id, h))).collect();
+                let mut all = self.item_entries(v, it);
+                // older than a cursor from an earlier answer (FT-581)
+                all.retain(|(s, _)| before.is_none_or(|b| *s < b));
                 all.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
+                if full {
+                    all.iter_mut().for_each(|(_, j)| self.expand_full(v, j));
+                }
                 let total = all.len();
                 // an item with no entries at all, at its largest
-                let base = size_of(&json!({"id": labels[k], "total": 99_999, "shown": 99_999, "entries": [], "truncated": true})) + 1;
+                let base = size_of(&json!({"id": labels[k], "total": 99_999, "shown": 99_999, "entries": [], "truncated": true, "voided": true, "next_before": "m:18446744073709551615"})) + 1;
                 if remaining < base {
                     // the budget cannot afford this item: name it, ask for it alone
                     cut = true;
@@ -944,9 +2198,17 @@ where
                     rows.push(j);
                 }
                 item_cut |= total > rows.len();
+                let oldest = rows.iter().filter_map(|r| r["seq"].as_u64()).min();
                 let mut o = json!({"id": labels[k], "total": total, "shown": rows.len(), "entries": rows});
+                if it.voided {
+                    o["voided"] = json!(true);
+                }
                 if item_cut {
                     o["truncated"] = json!(true);
+                    // the cursor to the older entries of this item (FT-581)
+                    if let Some(s) = oldest {
+                        o["next_before"] = json!(format!("m:{s}"));
+                    }
                     cut = true;
                 }
                 remaining = remaining.saturating_sub(size_of(&o) + 1);
@@ -994,10 +2256,27 @@ where
     }
 
     pub(crate) fn history(&self, args: &Value) -> CallToolResult {
+        if args.get("digest").and_then(Value::as_bool) == Some(true)
+            && ["id", "ids", "before"]
+                .iter()
+                .any(|k| args.get(*k).is_some())
+        {
+            return error(
+                "invalid_argument",
+                "digest sums up the feed; it does not take id, ids or before",
+                json!({}),
+                &[aerr(
+                    "/digest",
+                    "send digest with since (or alone), without id, ids or before",
+                )],
+            );
+        }
         if args.get("ids").is_some() {
             return self.history_many(args);
         }
         let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+        // every text whole, not the diff of a long one (FT-989)
+        let full = args.get("full").and_then(Value::as_bool).unwrap_or(false);
         let max_bytes = args
             .get("max_bytes")
             .and_then(Value::as_u64)
@@ -1012,23 +2291,64 @@ where
         };
         let since = match args.get("since").and_then(Value::as_str) {
             None => None,
-            Some(s) => match parse_marker(s) {
+            Some(s) => match self.since_arg(s) {
                 Some(n) => Some(n),
                 None => {
                     return error(
                         "invalid_argument",
-                        format!("{s:?} is not a marker"),
+                        format!("{s:?} is not a marker or a time"),
                         json!({}),
-                        &[aerr("/since", "markers look like \"m:120\"")],
+                        &[aerr("/since", SINCE_SHAPES)],
                     );
                 }
             },
         };
+        // a marker past the head was never handed out: refused as brief
+        // refuses it, not answered with an empty feed (FT-885)
+        if let Some(n) = since {
+            let head = self.store.read(|v, _| head_marker(v));
+            let ahead = if head == BEFORE_FIRST {
+                n > 0
+            } else {
+                n > head
+            };
+            if n != BEFORE_FIRST && ahead {
+                let head_text = marker_text(head);
+                return error(
+                    "invalid_argument",
+                    format!(
+                        "marker {} is ahead of the head {head_text}; use a marker a brief or history returned",
+                        marker_text(n)
+                    ),
+                    json!({"head": head_text}),
+                    &[aerr("/since", "use a marker a brief or history returned")],
+                );
+            }
+        }
+        let digest = args.get("digest").and_then(Value::as_bool).unwrap_or(false);
+        if digest {
+            return self.history_digest(since, limit, max_bytes);
+        }
+        let before = match Self::before_arg(args) {
+            Ok(b) => b,
+            Err(e) => return e,
+        };
+        if before.is_some() && (id.is_none() || since.is_some()) {
+            return error(
+                "invalid_argument",
+                "before pages back through one item (id or ids); since walks forward: pass one",
+                json!({}),
+                &[aerr("/before", "send before with id or ids, without since")],
+            );
+        }
+        let in_range =
+            |s: u64| since.is_none_or(|m| s >= first_unseen(m)) && before.is_none_or(|b| s < b);
+        let schema = self.store.schema().clone();
         let out = self.store.read(|v, _| {
             let mut all: Vec<(u64, Value)> = Vec::new();
             let mut consider = |it: &ItemState| {
                 for h in &it.history {
-                    if since.is_none_or(|s| h.seq >= first_unseen(s)) {
+                    if in_range(h.seq) {
                         all.push((h.seq, self.hist_json_pub(v, it.id, h)));
                     }
                 }
@@ -1038,13 +2358,54 @@ where
                     Some(it) => consider(it),
                     None => return Err(()),
                 },
-                None => v.items.values().for_each(&mut consider),
+                // the whole feed leaves out a quiet kind (a mark, FT-715);
+                // its own history is read by id
+                None => v
+                    .items
+                    .values()
+                    .filter(|it| !schema.quiet(&it.kind))
+                    .for_each(&mut consider),
+            }
+            // links others made to it are its history too (FT-897)
+            if let Some(i) = id {
+                all.extend(
+                    self.inbound_link_rows(v, i)
+                        .into_iter()
+                        .filter(|(s, _)| in_range(*s)),
+                );
+            }
+            // comments are entries too, as brief shows them (FT-580): in full
+            // for one item, cut short in the whole feed
+            let comments: Vec<&Comment> = match id {
+                Some(i) => v.comments.get(&i).into_iter().flatten().collect(),
+                None => v
+                    .comments
+                    .values()
+                    .flatten()
+                    .filter(|c| v.items.get(&c.item).is_none_or(|it| !schema.quiet(&it.kind)))
+                    .collect(),
+            };
+            // claims and releases are entries too (FT-767)
+            for (seq, item, j) in self.claim_rows(v, id) {
+                if in_range(seq) && v.items.get(&item).is_some_and(|it| id.is_some() || !schema.quiet(&it.kind)) {
+                    all.push((seq, j));
+                }
+            }
+            let cut_to = id.is_none().then_some(FEED_COMMENT_CHARS);
+            for c in comments {
+                if in_range(c.seq) {
+                    all.push((c.seq, self.comment_row(v, c, cut_to)));
+                }
             }
             // one item without since: newest first; a feed (from the start or since): oldest first
-            if id.is_some() && since.is_none() {
+            let newest_first = id.is_some() && since.is_none();
+            if newest_first {
                 all.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
             } else {
                 all.sort_by_key(|(s, _)| *s);
+            }
+            if full {
+                all.iter_mut().for_each(|(_, j)| self.expand_full(v, j));
             }
             let total = all.len();
             let mut rows = Vec::new();
@@ -1061,14 +2422,25 @@ where
             }
             cut |= used > max_bytes;
             let last = rows.iter().filter_map(|r| r["seq"].as_u64()).max();
+            let first = rows.iter().filter_map(|r| r["seq"].as_u64()).min();
             let mut o = json!({"total": total, "shown": rows.len(), "entries": rows, "marker": marker_text(head_marker(v))});
-            if id.is_none()
-                && let Some(l) = last {
-                    o["next_since"] = json!(format!("m:{l}"));
-                }
+            // the cursor follows the order (FT-581): oldest first walks on
+            // with next_since, one item newest first walks back with next_before
+            if !newest_first && let Some(l) = last {
+                o["next_since"] = json!(format!("m:{l}"));
+            }
             if cut || total > limit {
                 o["truncated"] = json!(true);
-                o["narrow"] = json!({"argument": "limit", "hint": "ask with since set to next_since for the following entries, or pass id for one item"});
+                o["narrow"] = if newest_first {
+                    if let Some(f) = first {
+                        o["next_before"] = json!(format!("m:{f}"));
+                    }
+                    json!({"argument": "before", "hint": "ask with before set to next_before for older entries, or raise limit"})
+                } else if id.is_some() {
+                    json!({"argument": "since", "hint": "ask with since set to next_since for the following entries, or raise limit"})
+                } else {
+                    json!({"argument": "since", "hint": "ask with since set to next_since for the following entries, or pass id for one item"})
+                };
             }
             Ok(o)
         });
@@ -1076,6 +2448,333 @@ where
             Ok(o) => read_ok(o),
             Err(()) => error("not_found", "that item does not exist", json!({}), &[]),
         }
+    }
+}
+
+impl<S: disc::Store> Core<S>
+where
+    S::Error: std::fmt::Debug,
+{
+    /// `history {digest:true}` (FT-947): what changed since a marker,
+    /// one row per item (subject, how many entries, which ops, status from
+    /// and to, closed or created), newest change last. Checkpoints and
+    /// quiet kinds are left out.
+    fn history_digest(&self, since: Option<u64>, limit: usize, max_bytes: usize) -> CallToolResult {
+        use flynnos_items::model::Event;
+        let schema = self.store.schema().clone();
+        let in_range = |s: u64| since.is_none_or(|m| s >= first_unseen(m));
+        let o = self.store.read(|v, _| {
+            // item -> (last seq, row)
+            let mut rows: BTreeMap<u64, (u64, Map<String, Value>)> = BTreeMap::new();
+            let skip = |it: &ItemState| schema.quiet(&it.kind) || DIGEST_SKIP.contains(&it.kind.as_str());
+            fn bump<'a>(
+                rows: &'a mut BTreeMap<u64, (u64, Map<String, Value>)>,
+                id: u64,
+                seq: u64,
+                op: &str,
+                init: impl FnOnce() -> Map<String, Value>,
+            ) -> &'a mut Map<String, Value> {
+                let (last, r) = rows.entry(id).or_insert_with(|| (seq, init()));
+                *last = (*last).max(seq);
+                r["n"] = json!(r.get("n").and_then(Value::as_u64).unwrap_or(0) + 1);
+                let c = r["ops"][op].as_u64().unwrap_or(0) + 1;
+                r["ops"][op] = json!(c);
+                r
+            }
+            let init = |it: &ItemState| {
+                let mut m = Map::new();
+                m.insert("id".into(), json!(id_str(self, v, it.id)));
+                m.insert("kind".into(), json!(it.kind));
+                m.insert("subject".into(), title_of(it));
+                m.insert("n".into(), json!(0));
+                m.insert("ops".into(), json!({}));
+                m
+            };
+            for it in v.items.values().filter(|it| !skip(it)) {
+                for h in it.history.iter().filter(|h| in_range(h.seq)) {
+                    let r = bump(&mut rows, it.id, h.seq, h.ev.name(), || init(it));
+                    match &h.ev {
+                        Event::Created { fields, .. } => {
+                            r.insert("created".into(), json!(true));
+                            if let Some(st) = fields.get("status") {
+                                r.insert("status".into(), json!({"to": st}));
+                            }
+                        }
+                        Event::Patched { set, before, .. } => {
+                            if let Some(to) = set.get("status") {
+                                // an item made in the window had no status
+                                // before it: only `to`
+                                let from = if r.contains_key("created") {
+                                    None
+                                } else {
+                                    Some(
+                                        r.get("status")
+                                            .and_then(|x| x.get("from").cloned())
+                                            .or_else(|| before.get("status").cloned())
+                                            .unwrap_or(Value::Null),
+                                    )
+                                };
+                                let st = match from {
+                                    Some(f) => json!({"from": f, "to": to}),
+                                    None => json!({"to": to}),
+                                };
+                                r.insert("status".into(), st);
+                            }
+                        }
+                        Event::Closed { resolution } => {
+                            r.remove("reopened");
+                            r.insert(
+                                "closed".into(),
+                                json!(resolution.clone().unwrap_or_else(|| "closed".into())),
+                            );
+                        }
+                        Event::Voided {} => {
+                            r.insert("voided".into(), json!(true));
+                        }
+                        Event::Reopened { .. } => {
+                            r.remove("closed");
+                            r.insert("reopened".into(), json!(true));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for c in v.comments.values().flatten().filter(|c| in_range(c.seq)) {
+                if let Some(it) = v.items.get(&c.item).filter(|it| !skip(it)) {
+                    bump(&mut rows, it.id, c.seq, "comment", || init(it));
+                }
+            }
+            let mut all: Vec<(u64, Map<String, Value>)> = rows.into_values().collect();
+            all.sort_by_key(|(s, _)| *s);
+            let total = all.len();
+            let mut out = Vec::new();
+            let mut used = 300;
+            let mut cut = false;
+            for (_, r) in all.into_iter().take(limit) {
+                let j = Value::Object(r);
+                let n = size_of(&j) + 1;
+                if used + n > max_bytes && !out.is_empty() {
+                    cut = true;
+                    break;
+                }
+                used += n;
+                out.push(j);
+            }
+            let mut o = json!({"digest": true, "total": total, "shown": out.len(), "items": out,
+                "marker": marker_text(head_marker(v))});
+            if let Some(m) = since {
+                o["since"] = json!(marker_text(m));
+            }
+            if cut || total > out.len() {
+                // a later since would leave out the earlier entries of the
+                // items not shown, so the way on is a bigger answer
+                o["truncated"] = json!(true);
+                o["narrow"] = json!({"argument": "limit", "hint": "rows are oldest change first; raise limit or max_bytes for the rest, or send a later since"});
+            }
+            o
+        });
+        read_ok(o)
+    }
+
+    /// A `since` argument as a marker (FT-962): a marker (`m:120`), or a
+    /// home-zone date (`2026-12-16`, from its start) or time
+    /// (`2026-12-16T09:00`, an offset allowed), read as the marker just
+    /// before the first write at or after it.
+    pub(crate) fn since_arg(&self, s: &str) -> Option<u64> {
+        if let Some(m) = parse_marker(s) {
+            return Some(m);
+        }
+        let ms = time_ms("since", &json!(s), &self.cfg.time_zone, false)
+            .ok()?
+            .as_i64()?;
+        Some(
+            self.store
+                .read(|v, _| match v.journal.values().find(|j| j.meta.t >= ms) {
+                    Some(j) if j.first_seq == 0 => BEFORE_FIRST,
+                    Some(j) => j.first_seq - 1,
+                    None => head_marker(v),
+                }),
+        )
+    }
+
+    /// A row shown as a diff, with every text whole again (FT-989).
+    fn expand_full(&self, v: &View, row: &mut Value) {
+        // only a row compact_long_text cut: text is an object and full is set
+        // (a comment row's text is a string)
+        if !row["text"].is_object() || row.get("full").is_none() || row["inbound"] == true {
+            return;
+        }
+        let Ok(id) = self.id_arg(&row["id"], "") else {
+            return;
+        };
+        let seq = row["seq"].as_u64();
+        let Some(h) = v
+            .items
+            .get(&id)
+            .and_then(|it| it.history.iter().find(|h| Some(h.seq) == seq))
+        else {
+            return;
+        };
+        // put back only the whole texts; every other key stays as shown
+        let whole = self.hist_json_raw(v, id, h);
+        for side in ["from", "to"] {
+            if let Some(x) = whole.get(side) {
+                row[side] = x.clone();
+            }
+        }
+        if let Some(o) = row.as_object_mut() {
+            o.remove("text");
+            o.remove("full");
+        }
+    }
+
+    /// One item's whole timeline, unsorted: its own events, its comments
+    /// (FT-580) and its claims and releases (FT-767). `history` by id or
+    /// ids and `get` view history read the same entries (FT-896).
+    pub(crate) fn item_entries(&self, v: &View, it: &ItemState) -> Vec<(u64, Value)> {
+        let mut all: Vec<(u64, Value)> = it
+            .history
+            .iter()
+            .map(|h| (h.seq, self.hist_json_pub(v, it.id, h)))
+            .collect();
+        all.extend(
+            v.comments
+                .get(&it.id)
+                .into_iter()
+                .flatten()
+                .map(|c| (c.seq, self.comment_row(v, c, None))),
+        );
+        all.extend(
+            self.claim_rows(v, Some(it.id))
+                .into_iter()
+                .map(|(s, _, j)| (s, j)),
+        );
+        all.extend(self.inbound_link_rows(v, it.id));
+        all
+    }
+
+    /// Links made or removed on another item that point at `id` (FT-897):
+    /// the source's entry, told from this end (`id` is this item, `from`
+    /// the item the link starts at). A link from an item to itself is in
+    /// its own history already.
+    pub(crate) fn inbound_link_rows(&self, v: &View, id: u64) -> Vec<(u64, Value)> {
+        use flynnos_items::model::id_of_ref;
+        let mut out = Vec::new();
+        for r in v.links.records() {
+            if id_of_ref(&r.to) != Some(id) {
+                continue;
+            }
+            let Some(from) = id_of_ref(&r.from).filter(|f| *f != id) else {
+                continue;
+            };
+            let Some(src) = v.items.get(&from) else {
+                continue;
+            };
+            let seqs = [Some(r.seq), r.removed.as_ref().map(|x| x.seq)];
+            // each ledger record has its own seq; the event kind is checked
+            // too, so no other entry of the source is ever relabelled
+            for h in src.history.iter().filter(|h| {
+                seqs.contains(&Some(h.seq))
+                    && matches!(
+                        h.ev,
+                        flynnos_items::model::Event::LinkAdded { .. }
+                            | flynnos_items::model::Event::LinkRemoved { .. }
+                    )
+            }) {
+                let mut j = self.hist_json_pub(v, from, h);
+                j["id"] = json!(id_str(self, v, id));
+                j["from"] = json!(id_str(self, v, from));
+                j["inbound"] = json!(true);
+                if let Some(o) = j.as_object_mut() {
+                    // the version is the source item's, not this one's
+                    o.remove("v");
+                }
+                out.push((h.seq, j));
+            }
+        }
+        out
+    }
+
+    /// A comment as a history entry (FT-580): the same shape brief's
+    /// changes show, with its number and receipt; `cut` shortens the body.
+    fn comment_row(&self, v: &View, c: &Comment, cut: Option<usize>) -> Value {
+        let mut o = json!({"seq": c.seq, "op": "comment", "no": c.no, "t": c.meta.t,
+            "t_local": self.local(c.meta.t), "agent": c.meta.agent, "session": c.meta.session,
+            "receipt": format!("rc-{}", c.meta.rc), "id": id_str(self, v, c.item), "body": c.body});
+        if let Some(n) = cut
+            && c.body.chars().count() > n
+        {
+            o["body"] = json!(c.body.chars().take(n).collect::<String>());
+            o["body_cut"] = json!(true);
+        }
+        o
+    }
+
+    /// Claims and their releases as history entries (FT-767): a row per
+    /// item a claim held, with its note, and one for a holder's release,
+    /// with its reason. Engine holds are internal and left out; the owner
+    /// ending a claim is already in each item's own history.
+    fn claim_rows(&self, v: &View, only: Option<u64>) -> Vec<(u64, u64, Value)> {
+        let mut out = Vec::new();
+        for c in v.claims.values() {
+            if flynnos_items::store::is_engine_hold(c) {
+                continue;
+            }
+            for &item in c.items.keys() {
+                if only.is_some_and(|o| o != item) || !v.items.contains_key(&item) {
+                    continue;
+                }
+                let claim = format!("cl-{}", c.no);
+                let mut o = json!({"seq": c.seq, "op": "claim", "t": c.acquired_ms,
+                    "t_local": self.local(c.acquired_ms), "agent": c.holder.agent,
+                    "session": c.holder.session, "receipt": format!("rc-{}", c.rc),
+                    "id": id_str(self, v, item), "claim": claim});
+                if let Some(n) = &c.note {
+                    o["note"] = json!(n);
+                }
+                out.push((c.seq, item, o));
+                if let Some(e) = &c.ended
+                    && !e.owner
+                {
+                    let mut r = json!({"seq": e.seq, "op": "release", "t": e.meta.t,
+                        "t_local": self.local(e.meta.t), "agent": e.meta.agent,
+                        "session": e.meta.session, "receipt": format!("rc-{}", e.meta.rc),
+                        "id": id_str(self, v, item), "claim": claim, "by": e.meta.agent});
+                    if let Some(x) = &e.reason {
+                        r["reasons"] = json!([x]);
+                    }
+                    out.push((e.seq, item, r));
+                }
+            }
+        }
+        out
+    }
+
+    /// What `get` says about a voided item (FT-631): when, by whom, with
+    /// what receipt and reasons, and what it duplicated if a link says so.
+    fn voided_row(&self, v: &View, it: &ItemState) -> Value {
+        let mut o = json!({"id": id_str(self, v, it.id)});
+        if let Some(h) = it
+            .history
+            .iter()
+            .rev()
+            .find(|h| matches!(h.ev, flynnos_items::model::Event::Voided {}))
+        {
+            let j = self.hist_json_pub(v, it.id, h);
+            for k in ["receipt", "t_local", "agent", "reasons"] {
+                if let Some(x) = j.get(k) {
+                    o[k] = x.clone();
+                }
+            }
+        }
+        if let Some(l) = it
+            .links
+            .iter()
+            .find(|l| l.ty == "duplicates" && v.items.contains_key(&l.to))
+        {
+            o["duplicate_of"] = json!(id_str(self, v, l.to));
+        }
+        o
     }
 }
 
@@ -1088,6 +2787,33 @@ where
     } else {
         format!("{} (no such item)", flynnos_items::ids::display(id))
     }
+}
+
+/// Where an id that the tools hand out, but `get` does not read, is read
+/// (FT-998): a comment, link, receipt, claim or device job.
+pub(crate) fn other_id_pointer(raw: &str) -> Option<&'static str> {
+    let (p, n) = raw.trim().split_once('-')?;
+    if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(match p.to_ascii_lowercase().as_str() {
+        "cm" => {
+            "a cm- id is a comment, not an item: read it in the history of its item (history {\"id\":\"FT-n\"}, op comment, no = the number) or in get view work (comments.last)"
+        }
+        "lk" => {
+            "an LK- id is a link, not an item: it shows in links and linked_from of both ends (get view work) and in their history (op link, link.lk)"
+        }
+        "rc" => {
+            "an rc- id is a write receipt, not an item: history entries carry it as receipt; the write's answer listed the items it touched"
+        }
+        "cl" => {
+            "a cl- id is a claim, not an item: get view work shows it as claim on each item it holds, and history shows op claim"
+        }
+        "j" => {
+            "a J- id is a device job, not an item: read it with device {\"do\":\"check\",\"job\":\"J-n\"}"
+        }
+        _ => return None,
+    })
 }
 
 /// Days since 1970-01-01 for a civil date (proleptic Gregorian).
@@ -1114,13 +2840,19 @@ fn zoned_ms(
     wall - i64::from(zone.offset_seconds(first)) * 1000
 }
 
-/// One `updated` bound as ms: a number (ms since 1970 UTC), a home-zone date
-/// (`2026-12-01`, the whole day) or a home-zone `2026-12-01T09:30[:00]`.
+/// One `updated` or `created` bound as ms: a number (ms since 1970 UTC), a home-zone date
+/// (`2026-12-01`, the whole day), a home-zone `2026-12-01T09:30[:00]`, or a
+/// time with its offset as find rows give it (`2026-12-01T09:30:00.250-07:00`).
 /// `end` makes a bare date mean the last ms of that day (for lte and gt).
-fn updated_ms(w: &Value, zone: &flynnos_platform::HomeZone, end: bool) -> Result<Value, String> {
+pub(crate) fn time_ms(
+    key: &str,
+    w: &Value,
+    zone: &flynnos_platform::HomeZone,
+    end: bool,
+) -> Result<Value, String> {
     let bad = || {
         format!(
-            "updated takes ms since 1970 or a date like 2026-12-01 (home zone {}), got {w}",
+            "{key} takes ms since 1970, a date like 2026-12-01 or a time like 2026-12-01T09:30-07:00 (home zone {}), got {w}",
             zone.name()
         )
     };
@@ -1131,7 +2863,12 @@ fn updated_ms(w: &Value, zone: &flynnos_platform::HomeZone, end: bool) -> Result
             Err(bad())
         };
     };
-    let num = |t: &str| t.parse::<i64>().ok();
+    // digits only: no sign, so `--5:00` or `+2026` is refused (FT-780)
+    let num = |t: &str| {
+        (!t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| t.parse::<i64>().ok())
+            .flatten()
+    };
     let (date, time) = match s.split_once(['T', ' ']) {
         Some((d, t)) => (d, Some(t)),
         None => (s, None),
@@ -1148,6 +2885,19 @@ fn updated_ms(w: &Value, zone: &flynnos_platform::HomeZone, end: bool) -> Result
     if !(1..=12).contains(&m) || !(1..=31).contains(&d) || !(1970..=9999).contains(&y) {
         return Err(bad());
     }
+    // no 31 November or 29 February in a common year (FT-937)
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let month_days = match m {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if d > month_days {
+        return Err(format!(
+            "{key}: {s:?} is not a date: that month has {month_days} days"
+        ));
+    }
     let ms = match time {
         None => {
             let day = zoned_ms(zone, (y, m, d), (0, 0, 0));
@@ -1158,56 +2908,160 @@ fn updated_ms(w: &Value, zone: &flynnos_platform::HomeZone, end: bool) -> Result
             }
         }
         Some(t) => {
+            // an offset (`Z`, `-07:00`) as find rows and t_local give it
+            // (FT-605); without one the time is the home zone's
+            let (t, off) = match t.find(['Z', 'z', '+', '-']) {
+                Some(i) => (&t[..i], Some(&t[i..])),
+                None => (t, None),
+            };
+            let off_min = match off {
+                None => None,
+                Some("Z" | "z") => Some(0),
+                Some(o) => {
+                    let sign = if o.starts_with('-') { -1 } else { 1 };
+                    let (oh, om) = o[1..].split_once(':').unwrap_or((&o[1..], "00"));
+                    match (num(oh), num(om)) {
+                        (Some(h), Some(mi))
+                            if oh.len() <= 2 && om.len() == 2 && h <= 23 && mi <= 59 =>
+                        {
+                            Some(sign * (h * 60 + mi))
+                        }
+                        _ => {
+                            return Err(format!(
+                                "{key}: the offset {o:?} in {s:?} is not one like -07:00, +05:30 or Z"
+                            ));
+                        }
+                    }
+                }
+            };
             let mut tp = t.split(':');
             let (Some(h), Some(mi)) = (tp.next().and_then(num), tp.next().and_then(num)) else {
                 return Err(bad());
             };
-            let sec = tp.next().map_or(Some(0), num).ok_or_else(bad)?;
-            if h > 23 || mi > 59 || sec > 59 {
+            // seconds may carry a fraction: milliseconds
+            let (sec, frac) = match tp.next() {
+                None => (Some(0), 0),
+                Some(x) => match x.split_once('.') {
+                    None => (num(x), 0),
+                    Some((s, f))
+                        if !f.is_empty()
+                            && f.len() <= 9
+                            && f.bytes().all(|b| b.is_ascii_digit()) =>
+                    {
+                        let ms = format!("{f:0<3}")[..3].parse::<i64>().unwrap_or(0);
+                        (num(s), ms)
+                    }
+                    Some(_) => return Err(bad()),
+                },
+            };
+            let sec = sec.ok_or_else(bad)?;
+            if tp.next().is_some() || h > 23 || mi > 59 || sec > 59 {
                 return Err(bad());
             }
-            zoned_ms(zone, (y, m, d), (h, mi, sec))
+            let base = match off_min {
+                Some(o) => {
+                    (days_from_civil(y, m, d) * 86_400 + h * 3600 + mi * 60 + sec - o * 60) * 1000
+                }
+                None => zoned_ms(zone, (y, m, d), (h, mi, sec)),
+            };
+            base + frac
         }
     };
     Ok(json!(ms))
 }
 
-/// Rewrite an `updated` filter so every bound is ms.
-fn norm_updated(f: &Value, zone: &flynnos_platform::HomeZone) -> Result<Value, String> {
+/// Is `w` a bare date (`2026-12-01`, no time): a whole day?
+fn is_day(w: &Value) -> bool {
+    w.as_str().is_some_and(|s| !s.contains(['T', ' ']))
+}
+
+/// Rewrite an `updated` or `created` filter so every bound is ms. A bare
+/// date with eq (or alone) means that whole home-zone day, ne any other day
+/// (FT-570): they become the reader's own `_within` / `_outside`.
+pub(crate) fn norm_time(
+    key: &str,
+    f: &Value,
+    zone: &flynnos_platform::HomeZone,
+) -> Result<Value, String> {
+    let day = |w: &Value| -> Result<Value, String> {
+        Ok(json!([
+            time_ms(key, w, zone, false)?,
+            time_ms(key, w, zone, true)?
+        ]))
+    };
     let Some(ops) = f.as_object() else {
-        return updated_ms(f, zone, false);
+        return if is_day(f) {
+            Ok(json!({"_within": day(f)?}))
+        } else {
+            time_ms(key, f, zone, false)
+        };
     };
     let mut o = Map::new();
     for (op, w) in ops {
-        let v = match op.as_str() {
-            "gt" | "lte" => updated_ms(w, zone, true)?,
-            "gte" | "lt" | "eq" | "ne" => updated_ms(w, zone, false)?,
-            "exists" => w.clone(),
+        let (op, v) = match op.as_str() {
+            "eq" if is_day(w) => ("_within", day(w)?),
+            "ne" if is_day(w) => ("_outside", day(w)?),
+            "gt" | "lte" => (op.as_str(), time_ms(key, w, zone, true)?),
+            "gte" | "lt" | "eq" | "ne" => (op.as_str(), time_ms(key, w, zone, false)?),
+            "exists" => (op.as_str(), w.clone()),
             other => {
                 return Err(format!(
-                    "updated takes gt, gte, lt, lte, eq, ne or exists, not {other}"
+                    "{key} takes gt, gte, lt, lte, eq, ne or exists, not {other}"
                 ));
             }
         };
-        o.insert(op.clone(), v);
+        o.insert(op.to_owned(), v);
     }
     Ok(Value::Object(o))
 }
 
-/// Edit distance, capped use only for short field names.
-fn edit_distance(a: &str, b: &str) -> usize {
-    let b: Vec<char> = b.chars().collect();
-    let mut row: Vec<usize> = (0..=b.len()).collect();
-    for (i, ca) in a.chars().enumerate() {
-        let mut prev = row[0];
-        row[0] = i + 1;
-        for (j, cb) in b.iter().enumerate() {
-            let cur = row[j + 1];
-            row[j + 1] = (prev + usize::from(ca != *cb)).min(row[j] + 1).min(cur + 1);
-            prev = cur;
-        }
+/// A stored date field value (`2026-12-08`, `2026-12-08T09:00-05:00`,
+/// optionally with a `[zone]`) as ms since 1970 UTC: a bare date is the start
+/// of that home-zone day (FT-937).
+fn stored_when_ms(x: &Value, zone: &flynnos_platform::HomeZone) -> Option<Value> {
+    let s = x.as_str()?;
+    let s = s.split('[').next().unwrap_or(s);
+    time_ms("date", &json!(s), zone, false).ok()
+}
+
+/// Rewrite a date-field filter (`due`, `start`, `planned`) so every bound is
+/// ms, as [`norm_time`] does for `updated`; null and exists pass as they are.
+fn norm_when(key: &str, f: &Value, zone: &flynnos_platform::HomeZone) -> Result<Value, String> {
+    if f.is_null() {
+        return Ok(Value::Null);
     }
-    row[b.len()]
+    if let Some(ops) = f.as_object() {
+        let mut keep = Map::new();
+        let mut rest = Map::new();
+        for (op, w) in ops {
+            if w.is_null() && (op == "eq" || op == "ne") {
+                keep.insert(op.clone(), Value::Null);
+            } else if op == "in" {
+                // each listed value as an instant or a whole day
+                let Some(l) = w.as_array() else {
+                    return Err(format!("{key}: in needs a list"));
+                };
+                let mut alts = Vec::new();
+                for x in l {
+                    alts.push(if x.is_null() {
+                        Value::Null
+                    } else {
+                        norm_time(key, x, zone)?
+                    });
+                }
+                keep.insert("_any".into(), json!(alts));
+            } else {
+                rest.insert(op.clone(), w.clone());
+            }
+        }
+        let mut o = match norm_time(key, &Value::Object(rest), zone)? {
+            Value::Object(o) => o,
+            _ => Map::new(),
+        };
+        o.extend(keep);
+        return Ok(Value::Object(o));
+    }
+    norm_time(key, f, zone)
 }
 
 /// The field name closest to an unknown one: a common alias first, then a
@@ -1229,9 +3083,25 @@ fn near_field(bad: &str, known: &[String]) -> Option<String> {
             return Some((*t).to_owned());
         }
     }
+    // a misspelt usual name the kinds do not have (titel on a ticket):
+    // its alias, before a far edit-distance guess (FT-571)
+    for (a, to) in ALIASES {
+        if low.chars().count() >= 4
+            && flynnos_items::query::edit_distance(&low, a) <= 2
+            && !known.iter().any(|k| k == a)
+            && let Some(t) = to.iter().find(|t| known.iter().any(|k| k == *t))
+        {
+            return Some((*t).to_owned());
+        }
+    }
     known
         .iter()
-        .map(|k| (edit_distance(&low, &k.to_lowercase()), k))
+        .map(|k| {
+            (
+                flynnos_items::query::edit_distance(&low, &k.to_lowercase()),
+                k,
+            )
+        })
         .filter(|(d, _)| *d <= 2 && *d < low.chars().count().max(3))
         .min_by_key(|(d, k)| (*d, (*k).clone()))
         .map(|(_, k)| k.clone())

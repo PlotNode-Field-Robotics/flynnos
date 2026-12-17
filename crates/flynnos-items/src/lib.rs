@@ -42,3 +42,8 @@ pub use store::{ItemReader, ItemStore, ItemWriter, ManualClock, Stamp, SystemClo
 /// Agents may take it off when they are done. The one definition: the Portal
 /// route, TRON's check and the GEM pages all use this name.
 pub const READ_ME_TAG: &str = "read-me";
+
+/// The kind of a mark (FT-715): Flynn's own highlight, note or favourite on a
+/// GEM page. Only a Portal person (or the owner) may write one, so TRON's
+/// check and the records plugin share this one name.
+pub const MARK_KIND: &str = "mark";

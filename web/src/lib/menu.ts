@@ -17,6 +17,8 @@ export interface MenuEntry {
   href: string;
   /** The starting query as pairs (empty when there is none). */
   query: [string, string][];
+  /** Its own GEM page, when it has one. */
+  help?: string;
 }
 
 function entriesOf(d: ScreenDef): MenuEntry[] {
@@ -31,6 +33,7 @@ function entriesOf(d: ScreenDef): MenuEntry[] {
     screen: d.id,
     href: d.path + (m.query ? `?${m.query}` : ''),
     query: m.query ? [...new URLSearchParams(m.query).entries()] : [],
+    help: m.help,
   }));
 }
 

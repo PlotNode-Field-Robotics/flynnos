@@ -1,27 +1,70 @@
 ---
 id: procedure
 kind: item-kind
-summary: item kind `procedure`
+summary: One version of a skill that every Claude follows, stored as files and live only when the owner confirms it
 spec_hash: 965f486553826dee
 ---
 
 # procedure
 
-A procedure (`PRC-n`) is one version of a skill every Claude follows: a `SKILL.md` in the Agent Skills format plus any reference files, each stored as a blob. It is a kind of instruction record (the `rule` type, Class 2): proposed until the owner confirms it, and served only when he has.
+A procedure (`PRC-n`) is one version of a skill that every Claude follows: a `SKILL.md` in the Agent Skills format, plus any reference files, each stored as a file blob. A change is a new version, never an edit. Like a rule, a procedure is proposed until the owner confirms it, and agents are served it only when he has. Use a `rule` for one short statement and an `instruction` for a section of a file such as `CLAUDE.md`.
 
-Fields: `name`* (the skill name: lowercase letters, digits, hyphens, at most 64), `version`* (1, 2, ...: one record per version), `files`* (the manifest: each `{path, sha256, size}`, one `SKILL.md` at the top and nowhere else, at most 256 KiB, at most 50 files; paths are compared without case and a file is never also a folder), `digest`* (`sha256:` and the manifest's digest, the content hash), `focus_on` (item kinds or `tag:<tag>` a brief focus names it for), `state` (proposed, live, retired), `confirmed_hash` (the digest the owner confirmed), `confirm_note`, `confirmed_by`, `proposed_by`, `retired_by`, `tags`.
+## Fields
 
-Every file, whatever its name, is UTF-8 text of at most 1 MiB (no binary files: any blob can be read as text) with no hidden characters: every default-ignorable character (zero-width, bidi, tag, variation selectors, Hangul fillers), the rest of the format (Cf) characters, line and paragraph separators, private-use characters, noncharacters, control characters except tab and newline, and a carriage return that is not before a newline are refused (a byte-order mark is allowed as the very first character only), at `plan` and again on every serve. Unassigned code points are not checked. Front-matter keys are plain lowercase letters, digits and `-`. `metadata:` holds plain `key: value` lines (no flow map, no key twice); its direct child `flynnos-catalogue: desk`, `worker` or `desk worker` lists it in the skills menu that every key sees, and without it the procedure is a runbook, never listed (F-074, see `@skill`).
+| Field | What goes in it |
+|---|---|
+| `name` | Required. The skill name: lower-case letters, digits and hyphens, up to 64. |
+| `version` | Required. 1, 2 and so on, up to 1,000,000. One record per version. |
+| `files` | Required. The list of files, each `{path, sha256, size}`. There must be a `SKILL.md` at the top and nowhere else, at most 50 files, each path up to 200 characters. Paths are compared without regard to case, and a file is never also a folder. |
+| `digest` | Required. `sha256:` and the digest of the manifest. It is the content hash. |
+| `focus_on` | Up to 10 item kinds or `tag:<tag>` that a brief focus names it for |
+| `state` | `proposed` (the default), `live` or `retired`. There is no `confirmed`: a procedure goes live on the owner's confirm. |
+| `confirmed_hash` | The digest the owner confirmed. Only the owner writes it. |
+| `confirm_note` | The owner's words of the yes, up to 500 characters |
+| `confirmed_by` | Who confirmed, and the proof's session. The owner's. |
+| `proposed_by` | The agent that proposed it. Set when it is made, and it never changes. |
+| `retired_by` | The decision, or the newer version, that retired it |
+| `tags` | Up to 20 short labels |
 
-The digest is the SHA-256 of the canonical JSON of `{format: "procedure-manifest/2", name, version, focus_on, files}` (selectors sorted, files sorted by path): everything that freezes at confirm. Any changed byte, version or focus gives a new digest.
+The digest is the SHA-256 of the canonical JSON of the format name, the name, the version, the focus selectors and the files. A changed byte, version or focus gives a new digest.
 
-Examples:
+## The files
 
-- Propose (an agent): upload `SKILL.md`, then plan `{"op":"propose","name":"work-ticket","files":[{"path":"SKILL.md","sha256":"<hex>"}],"focus_on":["build"]}`.
-- Read it first (the owner): `sudo flynnosd owner show PRC-3` prints the text, files, front-matter keys and digest.
-- Confirm (the owner only): `sudo flynnosd owner confirm PRC-3 sha256:<digest>`; the digest is required.
-- Read: `get {"ids":["@skill/work-ticket"]}`.
+Every file is UTF-8 text of at most 1 MiB, and `SKILL.md` at most 256 KiB. No binary files. A file with a hidden character is refused, both when it is proposed and every time it is served. Hidden means zero-width and direction-control characters, tag and variation characters, other invisible format characters, line and paragraph separators, private-use characters, control characters other than tab and newline, and a carriage return that is not before a newline. A byte-order mark is allowed as the very first character only.
 
-What holds on every write path (CLU): only the owner confirms, retires or writes `confirmed_hash` (`RC-001`, `RC-003`); the digest matches the files, a mismatch is refused (`RC-030`); every file is a recorded blob at its size (`RC-031`); a live or retired version never changes, by anyone, so a change is a new version (`RC-032`); one record per name and version (`RC-033`); `proposed_by` and `confirmed_by` say what the ledger says (`RC-034`); a version written by anyone but the owner is at most one past the highest of its name (`RC-035`); a live or retired version changes only by the owner, not even its note, tags or state, and he only retires a live one (`RC-036`). No ticket, comment or import changes a live one, and a retired one is never pulled back.
+`SKILL.md` starts with front matter that has a `name` and a `description`. Its `metadata:` may hold `flynnos-catalogue: desk`, `worker` or `desk worker`, which lists the skill in the skills menu every key sees. Without it the procedure is a runbook: listed nowhere, loaded by its address.
 
-Why: one home for every procedure, so every Claude follows the same current one wherever it runs, and none goes live without Flynn's yes (F-061.1).
+## How it goes live
+
+1. An agent uploads the files, then proposes with `propose`. FlynnOS looks up each file's size, works out the digest and takes the next version number. Proposing the same files again while that proposal is still waiting is refused.
+2. The owner reads it: `sudo flynnosd owner show PRC-3` prints the text, the front matter and the digest.
+3. The owner confirms: `sudo flynnosd owner confirm PRC-3 sha256:<digest>`. The digest is required, so he confirms what he read. A digest that does not match is refused.
+4. The owner retires a live version with `retire`, naming a newer version of the same procedure (`PRC-n`) or a decision (`F-n`).
+
+Read the current live version with `get {"ids":["@skill/work-ticket"]}`.
+
+## What is refused
+
+- Anyone but the owner confirming, retiring or writing `confirmed_hash` (rules `RC-001`, `RC-003`).
+- A digest that does not match the files (rule `RC-030`), and a file that is not a recorded blob of the stated size (rule `RC-031`).
+- A change to the content of a live or retired version, by anyone (rule `RC-032`). Any other change to one is the owner's alone, and he may only retire a live version (rule `RC-036`).
+- Two records with the same name and version (rule `RC-033`).
+- A version from a non-owner that is more than one past the highest of its name (rule `RC-035`).
+- A `proposed_by` that is not the writer, or a `confirmed_by` that is not the owner's (rule `RC-034`).
+
+## Example
+
+```
+{"op":"propose","kind":"procedure","name":"work-ticket","files":[{"path":"SKILL.md","sha256":"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}],"focus_on":["build"]}
+```
+
+The `sha256` is the 64 hex digits that the upload gave back.
+
+## See also
+
+- [rule](../item-kind/rule.md): one short standing statement
+- [instruction](../item-kind/instruction.md): a section of an instruction file
+- [propose](../plan-op/propose.md): how an agent proposes a version
+- [confirm](../plan-op/confirm.md): the owner's yes
+- [retire](../plan-op/retire.md): take a version out of use
+- [skill](../registry/skill.md): read a skill

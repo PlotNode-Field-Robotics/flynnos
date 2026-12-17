@@ -46,6 +46,9 @@
   --on-live: #0e1014; /* text on a live-coloured button */
   --live-hover: #6ff0f3;
   --ink-glow: #10161f;
+  /* long text sits on this, with no grid behind it: terminal black, a little green */
+  --page: #060c08;
+  --page-2: #0f1a13;
   --scrim: rgb(5 6 8 / 0.6);
   --grid-line: rgb(255 255 255 / 0.035);
   --glass-bg: rgb(21 25 34 / 0.72);
@@ -86,6 +89,8 @@
   --on-live: #0c0803;
   --live-hover: #fff0b3;
   --ink-glow: #1a1005;
+  --page: #060400;
+  --page-2: #140e05;
   --scrim: rgb(4 2 0 / 0.7);
   --grid-line: rgb(255 176 0 / 0.07);
   --glass-bg: rgb(20 14 5 / 0.9);
@@ -128,6 +133,8 @@
   --on-live: #090912;
   --live-hover: #ff8de9;
   --ink-glow: #14102a;
+  --page: #05050b;
+  --page-2: #10101f;
   --scrim: rgb(3 3 10 / 0.7);
   --grid-line: rgb(130 130 255 / 0.08);
   --glass-bg: rgb(15 15 30 / 0.85);

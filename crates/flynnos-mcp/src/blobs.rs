@@ -3,8 +3,10 @@
 //! - `upload` stores files in the content-addressed blob store
 //!   (`flynnos-blobs`) and records each new hash in the ledger through TRON
 //!   (`BlobRecorded`, one batch, one idempotency key). Sources: a local path
-//!   under a configured root (stdio agents), or base64 up to 1 MiB inline.
-//!   `POST /blobs` on the HTTP transport comes later.
+//!   under a configured root (stdio agents); on the service, a path under
+//!   ARCADE's files folder, read on ARCADE by `files.py` (FT-790); UTF-8
+//!   text or base64, up to 1 MiB inline. `POST /blobs` on the HTTP
+//!   transport comes later.
 //! - `attach` / `detach` are plan ops (an `attachment` link to the blob);
 //!   this module only renders them on `get`.
 //! - Reads: `get` (view work or full) lists each item's attachments with a
@@ -14,6 +16,9 @@
 use crate::core::{Core, Ident, arg_refused};
 use crate::result::{write_done, write_refused};
 use crate::validate::ArgError;
+use flynnos_devices::files;
+use flynnos_devices::plugin::Scope;
+use flynnos_devices::reach::Machine;
 use flynnos_items::model::View;
 use flynnos_items::store::{BlobIn, Committed, Failure};
 use flynnos_tron::{Done, Principal};
@@ -28,6 +33,8 @@ use std::time::{Duration, Instant};
 pub const MAX_INLINE: usize = 1024 * 1024;
 /// Files per `upload` call.
 pub const MAX_FILES: usize = 20;
+/// How long a path upload waits for ARCADE to read the file.
+const ARCADE_WAIT: Duration = Duration::from_secs(60);
 /// How long an upload waits for another process that has the blob store open.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 
@@ -60,7 +67,7 @@ fn overlaps(a: &Path, b: &Path) -> bool {
 /// The one answer for a path that may not be uploaded, whatever the reason
 /// (outside the roots, missing, a link, not a regular file): it says
 /// nothing about what is at the path and does not repeat it.
-const NOT_UPLOADABLE: &str = "that path is not a regular file this server may upload (it must be under an upload root, with no links or .. in the way)";
+const NOT_UPLOADABLE: &str = "that path is not a regular file this server may upload (it must be under an upload root, with no links or .. in the way); or send a document as {\"text\":\"...\",\"filename\":\"notes.md\"}";
 
 impl Uploads {
     /// The blob store at `dir` (created if missing). Each root must exist
@@ -110,6 +117,14 @@ impl Uploads {
         })
     }
 
+    /// Is `p` (as written) under one of the local upload roots?
+    fn covers(&self, p: &str) -> bool {
+        let path = Path::new(p);
+        self.roots
+            .iter()
+            .any(|(given, canon)| path.starts_with(given) || path.starts_with(canon))
+    }
+
     /// Open the file `p` names for upload: checked against the roots as
     /// written (no `.` or `..`), opened without following a final link and
     /// without blocking (a FIFO cannot hang the call), required to be a
@@ -118,13 +133,22 @@ impl Uploads {
     /// the open file and the caller's own file name.
     fn open_path(&self, p: &str) -> Result<(File, String), (&'static str, String)> {
         let path = Path::new(p);
+        // name the real cause: a NUL or other control character (FT-1078)
+        if p.chars().any(char::is_control) {
+            return Err((
+                "invalid_argument",
+                "path holds a control character (such as NUL); send the path as it is on ARCADE, with none".into(),
+            ));
+        }
         if !path.is_absolute() {
             return Err(("invalid_argument", "path must be absolute".into()));
         }
         if self.roots.is_empty() {
             return Err((
                 "not_permitted",
-                "path uploads are off on this server; send the file as base64 instead".into(),
+                format!(
+                    "path uploads are off on this server; send the file as base64, or {BRIDGE_HINT}"
+                ),
             ));
         }
         let deny = || ("not_permitted", NOT_UPLOADABLE.to_owned());
@@ -325,6 +349,28 @@ pub enum StoreErr {
     Changed,
 }
 
+/// Why a given filename cannot be used (FT-600): it names the filename sent,
+/// says the rule it broke and, for a path, suggests its last part.
+fn bad_filename(name: &str, rule: &str) -> String {
+    let shown: String = name.chars().take(80).collect();
+    let last = name
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|l| *l != name && flynnos_links::filename_ok(l).is_ok());
+    match last {
+        Some(l) => format!("filename {shown:?} is not a plain name: {rule} (send just {l:?})"),
+        None => format!("filename {shown:?} is not usable: {rule}"),
+    }
+}
+
+/// How to send a local file without its bytes passing through the model
+/// (FT-485): the app's bridge reads it and sends it as base64 itself.
+pub const BRIDGE_HINT: &str = "to send a local file without passing its bytes through the model, start the app's flynnos-bridge with --upload-root DIR and upload {\"path\":\"/abs/file\"} again";
+
+/// The refusal for a 0-byte file (FT-601).
+const EMPTY: &str =
+    "the file is empty (0 bytes); nothing was stored. Check that it was read before it was sent";
+
 fn err(argument: String, code: &'static str, message: String) -> ArgError {
     ArgError {
         argument,
@@ -339,7 +385,8 @@ fn err(argument: String, code: &'static str, message: String) -> ArgError {
 /// for missing ones in the background.
 pub trait PreviewSource: Send + Sync {
     /// The ready preview of blob `hash` (64 hex) as shown on an attachment
-    /// row, if one is cached; `full` adds the thumbnail. Never waits for a
+    /// row, if one is cached; `full` adds more detail. A thumbnail (`png`)
+    /// in it is dropped from `get` answers (FT-649). Never waits for a
     /// worker.
     fn cached(&self, hash: &str, mime: &str, full: bool) -> Option<Value>;
     /// Ask for a preview to be made in the background (deduplicated by the
@@ -371,15 +418,24 @@ pub fn attachment_rows(
                 "mime": b.map(|b| b.mime.clone()),
                 "size": b.map(|b| b.size),
                 "resource_link": blob_uri(h),
+                // FT-650: the ready-made viewer id, so nobody builds it
+                "view": format!("@view/sha256:{h}"),
             });
             if let Some(c) = meta.and_then(|m| m.get("caption")) {
                 j["caption"] = c.clone();
             }
             if let (Some(p), Some(b)) = (previews, b) {
-                j["preview"] = p.cached(h, &b.mime, full).unwrap_or_else(|| {
+                let mut pv = p.cached(h, &b.mime, full).unwrap_or_else(|| {
                     p.request(h, &b.mime);
                     json!({"state": "pending"})
                 });
+                // FT-649: a base64 thumbnail inside JSON text is no picture
+                // to a model and only fills its context; the row already
+                // names the file (resource_link) and its viewer (view)
+                if let Some(o) = pv.as_object_mut() {
+                    o.remove("png");
+                }
+                j["preview"] = pv;
             }
             Some(j)
         })
@@ -519,11 +575,18 @@ where
                         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             })
             .ok_or(ReadErr::NotFound)?;
+        self.stored_bytes(hex, MAX_READ)
+    }
+
+    /// The stored bytes of blob `hex` (64 lower-case hex) and its sniffed
+    /// type, checked against the hash; at most `cap` bytes. The caller has
+    /// checked the reader's scope.
+    pub(crate) fn stored_bytes(&self, hex: &str, cap: u64) -> Result<(String, Vec<u8>), ReadErr> {
         let rec = self
             .store
             .read(|v, _| v.blobs.get(hex).map(|b| (b.size, b.mime.clone())));
         let (size, mime) = rec.ok_or(ReadErr::NotFound)?;
-        if size > MAX_READ {
+        if size > cap {
             return Err(ReadErr::TooLarge(size));
         }
         let up = self
@@ -543,7 +606,7 @@ where
             return Err(ReadErr::Unavailable("the stored bytes are missing".into()));
         }
         let mut bytes = Vec::with_capacity(size as usize);
-        f.take(MAX_READ + 1)
+        f.take(cap + 1)
             .read_to_end(&mut bytes)
             .map_err(|e| ReadErr::Unavailable(format!("read failed: {e}")))?;
         if bytes.len() as u64 != size || flynnos_blobs::BlobId::of(&bytes) != id {
@@ -572,56 +635,104 @@ where
             );
         };
         let files = args["files"].as_array().cloned().unwrap_or_default();
-        // a remote caller never reads this machine's files
-        let paths_ok = who.scopes.is_none();
+        // a remote caller never reads this machine's files: only ARCADE's
+        // files folder, through files.py (FT-790)
+        let local = who.scopes.is_none() && !up.roots.is_empty();
         let mut srcs = Vec::new();
         let mut errs = Vec::new();
         for (i, f) in files.iter().enumerate() {
             let at = format!("/files/{i}");
-            match (f.get("path"), f.get("base64")) {
-                (Some(Value::String(_)), None) if !paths_ok => errs.push(err(
-                    format!("{at}/path"),
-                    "not_permitted",
-                    "a remote connection cannot upload by path; send the file as base64".into(),
-                )),
-                (Some(Value::String(p)), None) => {
-                    if f.get("filename").is_some() {
-                        errs.push(err(format!("{at}/filename"), "invalid_argument", "filename goes with base64; a path upload is named by its path".into()));
-                        continue;
-                    }
-                    match up.open_path(p) {
-                        Ok((file, name)) => match flynnos_links::filename_ok(&name) {
-                            Ok(()) => srcs.push(Src::File(file, name)),
-                            Err(m) => errs.push(err(format!("{at}/path"), "invalid_argument", format!("the file's name cannot be shown: {m}"))),
-                        },
-                        Err((code, m)) => errs.push(err(format!("{at}/path"), code, m)),
-                    }
-                }
-                (None, Some(Value::String(b))) => {
-                    let name = f["filename"].as_str().unwrap_or("").to_owned();
-                    if let Err(m) = flynnos_links::filename_ok(&name) {
+            // a name given with a path or text, checked once
+            let named = match f.get("filename") {
+                None => None,
+                Some(Value::String(n)) => match flynnos_links::filename_ok(n) {
+                    Ok(()) => Some(n.clone()),
+                    Err(m) => {
                         errs.push(err(
                             format!("{at}/filename"),
                             "invalid_argument",
-                            format!("filename is required with base64: {m}"),
+                            bad_filename(n, &m),
                         ));
                         continue;
                     }
+                },
+                Some(_) => {
+                    errs.push(err(
+                        format!("{at}/filename"),
+                        "invalid_argument",
+                        "filename is a string, like notes.md".into(),
+                    ));
+                    continue;
+                }
+            };
+            match (f.get("path"), f.get("base64"), f.get("text")) {
+                (Some(Value::String(p)), None, None) if local && up.covers(p) => match up.open_path(p) {
+                    Ok((file, _)) if file.metadata().is_ok_and(|m| m.len() == 0) => {
+                        errs.push(err(format!("{at}/path"), "invalid_argument", EMPTY.into()));
+                    }
+                    Ok((file, name)) => match named.map_or_else(|| flynnos_links::filename_ok(&name).map(|()| name), Ok) {
+                        Ok(n) => srcs.push(Src::File(file, n)),
+                        Err(m) => errs.push(err(format!("{at}/path"), "invalid_argument", format!("the file's name cannot be shown: {m}; send filename"))),
+                    },
+                    Err((code, m)) => errs.push(err(format!("{at}/path"), code, m)),
+                },
+                (Some(Value::String(p)), None, None) => {
+                    if !p.starts_with('/') || p.chars().any(char::is_control) {
+                        errs.push(err(format!("{at}/path"), "invalid_argument", "path must be absolute, like /home/claude/files/DV-7/notes.md".into()));
+                        continue;
+                    }
+                    match self.arcade_file(p, who, up.max_file) {
+                        Ok(b) if b.is_empty() => errs.push(err(format!("{at}/path"), "invalid_argument", EMPTY.into())),
+                        Ok(b) => {
+                            let last = p.rsplit('/').next().unwrap_or_default().to_owned();
+                            match named.map_or_else(|| flynnos_links::filename_ok(&last).map(|()| last), Ok) {
+                                Ok(n) => srcs.push(Src::Bytes(b, n)),
+                                Err(m) => errs.push(err(format!("{at}/path"), "invalid_argument", format!("the file's name cannot be shown: {m}; send filename"))),
+                            }
+                        }
+                        Err((code, m)) => errs.push(err(format!("{at}/path"), code, m)),
+                    }
+                }
+                // FT-790: a document as it is, no base64 doubling
+                (None, None, Some(Value::String(t))) => {
+                    let Some(name) = named else {
+                        errs.push(err(format!("{at}/filename"), "invalid_argument", "filename is required with text: the name the file is shown under, like notes.md".into()));
+                        continue;
+                    };
+                    if t.is_empty() {
+                        errs.push(err(format!("{at}/text"), "invalid_argument", EMPTY.into()));
+                    } else if t.len() > MAX_INLINE {
+                        errs.push(err(format!("{at}/text"), "payload_too_large", format!("inline files are at most {MAX_INLINE} bytes (this text is {} bytes in UTF-8); {}", t.len(), self.upload_routes(who))));
+                    } else {
+                        srcs.push(Src::Bytes(t.clone().into_bytes(), name));
+                    }
+                }
+                (None, Some(Value::String(b)), None) => {
+                    let Some(name) = named else {
+                        errs.push(err(
+                            format!("{at}/filename"),
+                            "invalid_argument",
+                            "filename is required with base64 (a string): the name the file is shown under, like notes.md".into(),
+                        ));
+                        continue;
+                    };
                     // 4 characters carry 3 bytes: refuse before decoding
                     if b.len() / 4 * 3 > MAX_INLINE + 3 {
-                        errs.push(err(format!("{at}/base64"), "payload_too_large", format!("inline files are at most {MAX_INLINE} bytes")));
+                        errs.push(err(format!("{at}/base64"), "payload_too_large", format!("inline files are at most {MAX_INLINE} bytes; {}", self.upload_routes(who))));
                         continue;
                     }
                     match base64_decode(b) {
+                        // FT-601: an empty upload is almost always a failed read
+                        Some(d) if d.is_empty() => errs.push(err(format!("{at}/base64"), "invalid_argument", EMPTY.into())),
                         Some(d) if d.len() <= MAX_INLINE => srcs.push(Src::Bytes(d, name)),
-                        Some(_) => errs.push(err(format!("{at}/base64"), "payload_too_large", format!("inline files are at most {MAX_INLINE} bytes"))),
+                        Some(_) => errs.push(err(format!("{at}/base64"), "payload_too_large", format!("inline files are at most {MAX_INLINE} bytes; {}", self.upload_routes(who)))),
                         None => errs.push(err(format!("{at}/base64"), "invalid_argument", "base64 does not decode (standard alphabet, + and /)".into())),
                     }
                 }
                 _ => errs.push(err(
                     at,
                     "invalid_argument",
-                    "each file is {\"path\":\"/abs/file\"} or {\"base64\":\"...\",\"filename\":\"a.png\"}"
+                    "each file is one of {\"path\":\"/abs/file\"}, {\"text\":\"...\",\"filename\":\"notes.md\"} or {\"base64\":\"...\",\"filename\":\"a.png\"}"
                         .into(),
                 )),
             }
@@ -743,6 +854,13 @@ where
         if let Some(d) = self.tron.upload_seen(who, &recs, key) {
             return Ok((recs, Ok(d)));
         }
+        // the name each file came with, kept with its record (FT-603)
+        let names: Vec<String> = srcs
+            .iter()
+            .map(|s| match s {
+                Src::File(_, n) | Src::Bytes(_, n) => n.clone(),
+            })
+            .collect();
         // then the bytes (content-addressed: a retry stores nothing new),
         // then one ledger batch for the hashes not yet recorded
         let store = up.open().map_err(StoreErr::Blob)?;
@@ -756,7 +874,7 @@ where
                 return Err(StoreErr::Changed);
             }
         }
-        let done = self.tron.record_blobs(who, &recs, key);
+        let done = self.tron.record_blobs_named(who, &recs, &names, key);
         // ingest: previews are made in the background, by the host
         if let (Ok(Done::Applied(_)), Some(p)) = (&done, &self.previews) {
             for r in &recs {
@@ -781,6 +899,172 @@ where
         Some(
             self.store_files(up, who, one, key)
                 .map(|(mut recs, done)| (recs.remove(0), done)),
+        )
+    }
+
+    /// ARCADE itself: the ready device with the address `localhost`.
+    pub(crate) fn arcade_home(&self) -> Option<Machine> {
+        self.store.read(|v, _| {
+            crate::reach::ready_machines(v)
+                .into_iter()
+                .find(|m| m.addresses.iter().any(|a| a == "localhost"))
+        })
+    }
+
+    /// The ways a file reaches `upload` on this connection, for refusals
+    /// (FT-790): each names the route that works here.
+    pub(crate) fn upload_routes(&self, who: &Ident) -> String {
+        let text = "a document as {\"text\":\"...\",\"filename\":\"notes.md\"}, other bytes as base64 (both at most 1 MiB)";
+        if self.reach.is_some() {
+            let root = self.arcade_home().map_or_else(
+                || "ARCADE's files folder".to_owned(),
+                |m| files::root_shown(&m.login),
+            );
+            return if who.devices_grant().has(Scope::Shell) {
+                format!(
+                    "send a file on ARCADE as {{\"path\":\"{root}/...\"}}; copy a file from a device with device_copy and store_blob (it is stored in the same call); or send {text}"
+                )
+            } else {
+                format!(
+                    "send {text}. Paths under {root} and device_copy need the devices:shell permission: Flynn disconnects FlynnOS in Claude's connector settings, connects it again and ticks the device permissions"
+                )
+            };
+        }
+        let roots: Vec<String> = self.uploads.as_ref().map_or_else(Vec::new, |u| {
+            u.roots
+                .iter()
+                .map(|(g, _)| g.display().to_string())
+                .collect()
+        });
+        if who.scopes.is_none() && !roots.is_empty() {
+            return format!(
+                "send a path under an upload root ({}), with no links or .. in the way; or send {text}",
+                roots.join(", ")
+            );
+        }
+        if who.scopes.is_none() && self.uploads.is_some() {
+            return format!(
+                "path uploads are off on this server: start flynnos-mcp with --upload-root DIR (a stdio server), or the app's flynnos-bridge with --upload-root DIR; or send {text}"
+            );
+        }
+        format!("send {text}; or {BRIDGE_HINT}")
+    }
+
+    /// The bytes of `path` in ARCADE's files folder, read on ARCADE as root
+    /// by `files.py` (FT-790): only regular files under that one folder,
+    /// with no link, `.` or `..` on the way, at most `cap` bytes. The
+    /// service never reads /home itself. Needs the devices:shell permission,
+    /// as `device run` could read the same file. A local caller's path
+    /// outside its upload roots comes here too; files.py's answer for a path
+    /// outside the files folder never depends on what is there.
+    pub(crate) fn arcade_file(
+        &self,
+        path: &str,
+        who: &Ident,
+        cap: u64,
+    ) -> Result<Vec<u8>, (&'static str, String)> {
+        let no = |m: String| ("not_permitted", m);
+        let Some(reach) = self.reach.as_ref() else {
+            // a local caller with roots gets the one answer it gets for any
+            // path it may not upload, so a refusal never tells what is there
+            if who.scopes.is_none() && self.uploads.as_ref().is_some_and(|u| !u.roots.is_empty()) {
+                return Err(no(NOT_UPLOADABLE.to_owned()));
+            }
+            return Err(no(format!(
+                "this server cannot read a file by path for this connection; {}",
+                self.upload_routes(who)
+            )));
+        };
+        if !who.devices_grant().has(Scope::Shell) {
+            return Err(no(format!(
+                "reading a path on ARCADE needs the devices:shell permission; {}",
+                self.upload_routes(who)
+            )));
+        }
+        let Some(home) = self.arcade_home() else {
+            return Err((
+                "illegal_state",
+                "ARCADE itself is not on the device list (a ready device with the address localhost), and path uploads read there".into(),
+            ));
+        };
+        let cap = cap.min(files::MAX_BYTES);
+        let raw = reach
+            .ask(
+                &home,
+                self.tron.reader().now_ms(),
+                files::PROGRAM,
+                &files::request(&home.login, path, cap),
+                ARCADE_WAIT,
+            )
+            .map_err(|f| {
+                (
+                    "unavailable",
+                    format!("ARCADE did not answer: {}", f.message),
+                )
+            })?;
+        // FT-804: what is wrong with a file in the folder is said as it is;
+        // anything else (outside the folder, a link) is one not_permitted
+        let code = |k: files::Kind| match k {
+            files::Kind::Missing => "not_found",
+            files::Kind::NotFile => "invalid_argument",
+            files::Kind::TooLarge => "payload_too_large",
+            files::Kind::Refused => "not_permitted",
+        };
+        match files::read(&raw) {
+            Some(Ok(b)) => Ok(b),
+            Some(Err(r)) if r.kind == files::Kind::TooLarge => Err((
+                code(r.kind),
+                format!(
+                    "{}. Larger files cannot be uploaded by path yet; split it, or attach a smaller part",
+                    r.why
+                ),
+            )),
+            Some(Err(r)) => Err((
+                code(r.kind),
+                format!("{}. Otherwise {}", r.why, self.upload_routes(who)),
+            )),
+            None => Err((
+                "unavailable",
+                "the reader on ARCADE gave no answer that could be read".into(),
+            )),
+        }
+    }
+
+    /// Store `bytes` as `name` and record it under `who` with `key`: one
+    /// blob row as `upload` shows it, or the refusal's code and message.
+    pub(crate) fn store_one(
+        &self,
+        who: &Principal,
+        bytes: Vec<u8>,
+        name: &str,
+        key: &str,
+    ) -> Result<Value, (&'static str, String)> {
+        let Some(up) = self.uploads.as_ref() else {
+            return Err(("not_supported", "this server has no blob store".into()));
+        };
+        let one = vec![Src::Bytes(bytes, name.to_owned())];
+        let (recs, done) = self.store_files(up, who, one, key).map_err(|e| match e {
+            StoreErr::Blob(e) => ("payload_too_large", format!("the blob store said no: {e}")),
+            StoreErr::Changed => (
+                "conflict",
+                "the bytes changed while they were stored".into(),
+            ),
+        })?;
+        let existed = match done {
+            Ok(Done::Applied((ex, _))) => ex.first().copied().unwrap_or(false),
+            Ok(Done::Replay { .. }) => true,
+            Ok(Done::Reused { rc }) => {
+                return Err((
+                    "idempotency_key_reused",
+                    format!("the key {key:?} was used for something else (receipt rc-{rc})"),
+                ));
+            }
+            Err(f) => return Err(("internal_error", f.message)),
+        };
+        let r = &recs[0];
+        Ok(
+            json!({"blob": format!("blob:sha256:{}", r.hash), "size": r.size, "mime": r.mime,
+            "filename": name, "existed": existed, "resource_link": blob_uri(&r.hash)}),
         )
     }
 

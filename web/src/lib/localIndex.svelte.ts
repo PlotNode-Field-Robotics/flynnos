@@ -51,6 +51,9 @@ export interface IndexItem {
   due: string | null;
   start: string | null;
   planned: string | null;
+  /** The ids of the open tickets that block this one, and how many more the server does not name (FT-691). */
+  blockedBy: string[];
+  otherBlockers: number;
   /** Lower-cased copies for matching, built on load; never stored. */
   lc: { id: string; title: string; tags: string[]; kind: string; status: string };
 }
@@ -74,6 +77,8 @@ interface WireRow {
   due?: string;
   start?: string;
   planned?: string;
+  blocked_by?: string[];
+  other_blockers?: number;
 }
 
 interface WirePage {
@@ -100,8 +105,9 @@ interface Marker {
  * 2: category, priority and parent (FT-542).
  * 3: category and area labels, lane and needs-you (FT-654).
  * 4: due, start and planned dates (FT-674).
+ * 5: what blocks a ticket (FT-691).
  */
-export const FORMAT = 4;
+export const FORMAT = 5;
 
 /** Kinds that never enter the browser copy. */
 const NEVER = new Set(['person']);
@@ -168,6 +174,8 @@ function build(r: WireRow): IndexItem | null {
     due: dateOf(r.due),
     start: dateOf(r.start),
     planned: dateOf(r.planned),
+    blockedBy: Array.isArray(r.blocked_by) ? r.blocked_by.filter((b) => typeof b === 'string') : [],
+    otherBlockers: typeof r.other_blockers === 'number' ? r.other_blockers : 0,
     lc: {
       id: r.id.toLowerCase(),
       title: title.toLowerCase(),
@@ -199,6 +207,8 @@ function stored(i: IndexItem): WireRow {
   if (i.due !== null) o.due = i.due;
   if (i.start !== null) o.start = i.start;
   if (i.planned !== null) o.planned = i.planned;
+  if (i.blockedBy.length > 0) o.blocked_by = i.blockedBy;
+  if (i.otherBlockers > 0) o.other_blockers = i.otherBlockers;
   return o;
 }
 

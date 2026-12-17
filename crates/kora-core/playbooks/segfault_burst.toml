@@ -1,0 +1,11 @@
+# Starter playbook: segfault_burst (Memory and CPU). Design v2 section 4.
+[playbook.segfault_burst]
+match     = { source = "kernel", template = "*segfault at *", min_count = 5 }
+severity  = "high"
+explain   = "{count} segfaults in a short time (a bad RAM sign): {message}"
+remedy    = ["record:segfault_burst"]
+expect    = "Flynn runs a memory test"
+cooldown  = "6h"
+max_tries = 1
+escalate  = ["alert:portal", "ticket:fingerprint"]
+mode      = "warn"

@@ -1,0 +1,341 @@
+//! Docker events over the Engine API on its unix socket, with a minimal
+//! hand-written HTTP/1.1 client (no Docker crate): one `GET /events`
+//! request with a filter for container events, then a streamed, usually
+//! chunked, body of one JSON object per line.
+//!
+//! Messages follow `container <action> <name>`, the shape the starter
+//! playbooks match (`container die *`, `container health_status:
+//! unhealthy*`).
+
+use std::io::{Read, Write};
+use std::time::Duration;
+
+use kora_core::{Event, Severity, Source};
+use serde::Deserialize;
+
+use super::{Collector, Sink, cut};
+
+/// The container actions reported.
+pub const ACTIONS: &[&str] = &[
+    "die",
+    "oom",
+    "restart",
+    "kill",
+    "stop",
+    "start",
+    "health_status",
+];
+
+/// The request line and headers.
+pub fn request() -> String {
+    // filters={"type":["container"],"event":[...]}, URL-encoded.
+    let events: Vec<String> = ACTIONS.iter().map(|a| format!("%22{a}%22")).collect();
+    format!(
+        "GET /events?filters=%7B%22type%22%3A%5B%22container%22%5D%2C%22event%22%3A%5B{}%5D%7D HTTP/1.1\r\nHost: docker\r\nUser-Agent: tentacle/{}\r\nAccept: application/json\r\n\r\n",
+        events.join("%2C"),
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+/// The response head: status code and whether the body is chunked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Head {
+    /// The HTTP status.
+    pub status: u16,
+    /// `Transfer-Encoding: chunked`.
+    pub chunked: bool,
+}
+
+/// Parse the head (everything before the blank line).
+pub fn parse_head(head: &[u8]) -> Result<Head, String> {
+    let text = String::from_utf8_lossy(head);
+    let mut lines = text.split("\r\n");
+    let status_line = lines.next().ok_or("empty reply")?;
+    let mut sp = status_line.split(' ');
+    let proto = sp.next().unwrap_or("");
+    if !proto.starts_with("HTTP/1.") {
+        return Err("not an HTTP reply".into());
+    }
+    let status: u16 = sp
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or("bad status line")?;
+    let chunked = lines.any(|l| {
+        let l = l.to_ascii_lowercase();
+        l.starts_with("transfer-encoding:") && l.contains("chunked")
+    });
+    Ok(Head { status, chunked })
+}
+
+/// Decodes a chunked body incrementally.
+#[derive(Debug, Default)]
+pub struct Chunked {
+    buf: Vec<u8>,
+    left: usize,
+    in_data: bool,
+    /// The last chunk arrived.
+    pub done: bool,
+}
+
+/// Longest chunk accepted.
+pub const MAX_CHUNK: usize = 1024 * 1024;
+
+impl Chunked {
+    /// Feed raw bytes; decoded body bytes are appended to `out`.
+    pub fn feed(&mut self, input: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
+        self.buf.extend_from_slice(input);
+        loop {
+            if self.done {
+                self.buf.clear();
+                return Ok(());
+            }
+            if self.in_data {
+                if self.left > 0 {
+                    let take = self.left.min(self.buf.len());
+                    out.extend_from_slice(&self.buf[..take]);
+                    self.buf.drain(..take);
+                    self.left -= take;
+                    if self.left > 0 {
+                        return Ok(());
+                    }
+                }
+                // The CRLF after the data.
+                if self.buf.len() < 2 {
+                    return Ok(());
+                }
+                if &self.buf[..2] != b"\r\n" {
+                    return Err("bad chunk end".into());
+                }
+                self.buf.drain(..2);
+                self.in_data = false;
+                continue;
+            }
+            let Some(i) = self.buf.windows(2).position(|w| w == b"\r\n") else {
+                if self.buf.len() > 1024 {
+                    return Err("chunk size line too long".into());
+                }
+                return Ok(());
+            };
+            let line = String::from_utf8_lossy(&self.buf[..i]).into_owned();
+            self.buf.drain(..i + 2);
+            let size_hex = line.split(';').next().unwrap_or("").trim();
+            let size =
+                usize::from_str_radix(size_hex, 16).map_err(|_| "bad chunk size".to_string())?;
+            if size > MAX_CHUNK {
+                return Err("chunk too large".into());
+            }
+            if size == 0 {
+                self.done = true;
+                continue;
+            }
+            self.left = size;
+            self.in_data = true;
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct Actor {
+    #[serde(rename = "Attributes", default)]
+    attributes: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct DockerEvent {
+    #[serde(rename = "Type", default)]
+    kind: String,
+    #[serde(rename = "Action", default)]
+    action: String,
+    #[serde(rename = "Actor", default)]
+    actor: Actor,
+    #[serde(rename = "timeNano", default)]
+    time_nano: i64,
+    #[serde(default)]
+    time: i64,
+}
+
+/// Parse one event line from the Docker events stream.
+pub fn parse_event(device: &str, line: &[u8]) -> Option<Event> {
+    let d: DockerEvent = serde_json::from_slice(line).ok()?;
+    if d.kind != "container" {
+        return None;
+    }
+    let name = d.actor.attributes.get("name").cloned().unwrap_or_default();
+    if name.is_empty() {
+        return None;
+    }
+    let action = d.action.trim().to_string();
+    let base = action.split(':').next().unwrap_or("").trim();
+    let exit = d.actor.attributes.get("exitCode").cloned();
+    let sev = match base {
+        "oom" => Severity::Error,
+        "die" if exit.as_deref().is_some_and(|c| c != "0") => Severity::Error,
+        "die" | "kill" | "stop" => Severity::Notice,
+        "restart" => Severity::Warning,
+        "health_status" if action.contains("unhealthy") => Severity::Warning,
+        _ => Severity::Info,
+    };
+    let time_ms = if d.time_nano > 0 {
+        d.time_nano / 1_000_000
+    } else {
+        d.time.checked_mul(1000).unwrap_or(0)
+    };
+    let mut msg = format!("container {action} {name}");
+    if let Some(c) = &exit {
+        msg.push_str(&format!(" (exit {c})"));
+    }
+    let mut e = Event::new(device, Source::Docker, time_ms, sev, cut(&msg, 1024))
+        .with_container(cut(&name, 128))
+        .with_field("action", cut(base, 32));
+    if let Some(c) = exit {
+        e = e.with_field("exit_code", cut(&c, 8));
+    }
+    if let Some(img) = d.actor.attributes.get("image") {
+        e = e.with_field("image", cut(img, 200));
+    }
+    if let Some(h) = action.split_once(':').map(|(_, h)| h.trim()) {
+        e = e.with_field("health", cut(h, 32));
+    }
+    Some(e)
+}
+
+/// Splits a byte stream into lines, keeping at most `max` bytes of each.
+#[derive(Debug, Default)]
+pub struct Lines {
+    cur: Vec<u8>,
+    over: bool,
+}
+
+impl Lines {
+    /// Feed bytes; each complete line goes to `f`.
+    pub fn feed(&mut self, bytes: &[u8], max: usize, mut f: impl FnMut(&[u8])) {
+        for &b in bytes {
+            if b == b'\n' {
+                if !self.cur.is_empty() && !self.over {
+                    f(&self.cur);
+                }
+                self.cur.clear();
+                self.over = false;
+            } else if self.cur.len() < max {
+                self.cur.push(b);
+            } else {
+                self.over = true;
+            }
+        }
+    }
+}
+
+/// The Docker collector.
+pub struct Docker {
+    socket: String,
+}
+
+impl Docker {
+    /// A collector on this socket.
+    pub fn new(socket: String) -> Docker {
+        Docker { socket }
+    }
+}
+
+impl Collector for Docker {
+    fn name(&self) -> &'static str {
+        "docker"
+    }
+
+    #[cfg(unix)]
+    fn run(&mut self, sink: &mut Sink) -> Result<(), String> {
+        use std::os::unix::net::UnixStream;
+        // Docker not installed (yet): idle, not failing; look again now and then.
+        while !std::path::Path::new(&self.socket).exists() {
+            sink.set_idle("no Docker socket");
+            if !sink.sleep(Duration::from_secs(60)) {
+                return Ok(());
+            }
+        }
+        let mut s = UnixStream::connect(&self.socket)
+            .map_err(|e| format!("docker socket: {}", e.kind()))?;
+        s.set_read_timeout(Some(Duration::from_secs(1)))
+            .map_err(|e| format!("docker socket: {}", e.kind()))?;
+        s.write_all(request().as_bytes())
+            .map_err(|e| format!("docker request: {}", e.kind()))?;
+        let mut head = Vec::new();
+        let mut buf = vec![0u8; 16 * 1024];
+        // Read the head.
+        let body_start = loop {
+            if sink.stopped() {
+                return Ok(());
+            }
+            match s.read(&mut buf) {
+                Ok(0) => return Err("docker closed the connection".into()),
+                Ok(n) => {
+                    head.extend_from_slice(&buf[..n]);
+                    if let Some(i) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let rest = head.split_off(i + 4);
+                        head.truncate(i);
+                        break rest;
+                    }
+                    if head.len() > 16 * 1024 {
+                        return Err("docker reply head too long".into());
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(e) => return Err(format!("docker read: {}", e.kind())),
+            }
+        };
+        let h = parse_head(&head)?;
+        if h.status != 200 {
+            return Err(format!("docker events: HTTP {}", h.status));
+        }
+        sink.set_ok();
+        let mut chunked = Chunked::default();
+        let mut lines = Lines::default();
+        let mut decoded = Vec::new();
+        let mut pending = body_start;
+        loop {
+            decoded.clear();
+            if h.chunked {
+                chunked.feed(&pending, &mut decoded)?;
+            } else {
+                decoded.extend_from_slice(&pending);
+            }
+            let dev = sink.device().to_string();
+            let mut events = Vec::new();
+            lines.feed(&decoded, 64 * 1024, |l| {
+                if let Some(e) = parse_event(&dev, l) {
+                    events.push(e);
+                }
+            });
+            for e in events {
+                sink.emit(e);
+            }
+            if chunked.done {
+                return Err("docker ended the event stream".into());
+            }
+            pending.clear();
+            if sink.stopped() {
+                return Ok(());
+            }
+            match s.read(&mut buf) {
+                Ok(0) => return Err("docker closed the connection".into()),
+                Ok(n) => pending.extend_from_slice(&buf[..n]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(e) => return Err(format!("docker read: {}", e.kind())),
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn run(&mut self, sink: &mut Sink) -> Result<(), String> {
+        sink.set_idle("Docker needs a unix socket");
+        while sink.sleep(Duration::from_secs(3600)) {}
+        Ok(())
+    }
+}

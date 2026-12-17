@@ -151,16 +151,28 @@ pub struct ApiState {
     pub(crate) status_updates: Option<Arc<dyn crate::status_updates::StatusSource>>,
     /// The ticket categories behind `GET /api/v1/categories` (`None`: 501 after the gate).
     pub(crate) categories: Option<Arc<dyn crate::categories::CategorySource>>,
+    /// Flynn's marks behind `GET /api/v1/marks` (`None`: 501 after the gate).
+    pub(crate) marks: Option<Arc<dyn crate::marks::MarkSource>>,
+    /// Notes behind `GET /api/v1/notes` (`None`: 501 after the gate).
+    pub(crate) notes: Option<Arc<dyn crate::notes::NoteSource>>,
+    /// The Codex landing behind `GET /api/v1/codex` (`None`: 501 after the gate).
+    pub(crate) codex: Option<Arc<dyn crate::codex::CodexSource>>,
     /// The work overview behind `GET /api/v1/work` (`None`: 501 after the gate).
     pub(crate) work: Option<Arc<dyn crate::work::WorkSource>>,
     /// Checkpoints and open loops behind `GET /api/v1/loops` (`None`: 501 after the gate).
     pub(crate) loops: Option<Arc<dyn crate::loops::LoopsSource>>,
+    /// Flynn's devices behind `GET /api/v1/devices` (`None`: 501 after the gate).
+    pub(crate) devices: Option<Arc<dyn crate::devices::DeviceSource>>,
     /// The decision register behind `GET /api/v1/decisions` (`None`: 501 after the gate).
     pub(crate) decisions: Option<Arc<dyn crate::decisions::DecisionSource>>,
     /// GitHub status from PERISCOPE behind `GET /api/v1/github` (`None`: 501).
     pub(crate) github: Option<Arc<dyn crate::github::GithubSource>>,
+    /// Kora's views and scorecard behind `/api/v1/kora/*` (`None`: 501 after the gate).
+    pub(crate) kora: Option<Arc<dyn crate::kora::KoraSource>>,
     /// The help pages behind `GET /api/v1/gem` (`None`: 501 after the gate).
     pub(crate) gem: Option<Arc<dyn crate::gem::GemSource>>,
+    /// The setup line of a new device (`None`: 404).
+    pub(crate) setup: Option<Arc<dyn crate::setup::SetupDesk>>,
     /// One item for `GET /api/v1/items/{id}` (`None`: 501 after the gate).
     pub(crate) items: Option<Arc<dyn crate::item::ItemSource>>,
     /// Attached files for `GET /api/v1/blob/{hash}` (`None`: 501 after the gate).
@@ -203,12 +215,18 @@ impl ApiState {
             home: None,
             changes: None,
             status_updates: None,
+            marks: None,
+            notes: None,
+            codex: None,
             categories: None,
             work: None,
             loops: None,
+            devices: None,
             decisions: None,
             github: None,
+            kora: None,
             gem: None,
+            setup: None,
             items: None,
             blobs: None,
             blob_slots: Arc::new(Semaphore::new(crate::blob::MAX_BLOB_STREAMS)),
@@ -267,6 +285,12 @@ impl ApiState {
         self
     }
 
+    /// Where the `/api/v1/kora/*` routes read Kora's views and record marks.
+    pub fn with_kora(mut self, kora: Arc<dyn crate::kora::KoraSource>) -> ApiState {
+        self.kora = Some(kora);
+        self
+    }
+
     /// Where `GET /api/v1/github` reads PERISCOPE's GitHub status from.
     pub fn with_github(mut self, github: Arc<dyn crate::github::GithubSource>) -> ApiState {
         self.github = Some(github);
@@ -276,6 +300,12 @@ impl ApiState {
     /// Where `GET /api/v1/gem*` reads the help pages from.
     pub fn with_gem(mut self, gem: Arc<dyn crate::gem::GemSource>) -> ApiState {
         self.gem = Some(gem);
+        self
+    }
+
+    /// Who answers the setup line of a new device.
+    pub fn with_setup(mut self, desk: Arc<dyn crate::setup::SetupDesk>) -> ApiState {
+        self.setup = Some(desk);
         self
     }
 
@@ -306,9 +336,33 @@ impl ApiState {
         self
     }
 
+    /// Where `GET /api/v1/marks` reads Flynn's marks from.
+    pub fn with_marks(mut self, s: Arc<dyn crate::marks::MarkSource>) -> ApiState {
+        self.marks = Some(s);
+        self
+    }
+
+    /// Where `GET /api/v1/notes` reads the notes from.
+    pub fn with_notes(mut self, s: Arc<dyn crate::notes::NoteSource>) -> ApiState {
+        self.notes = Some(s);
+        self
+    }
+
+    /// Where `GET /api/v1/codex` reads the Codex landing from.
+    pub fn with_codex(mut self, s: Arc<dyn crate::codex::CodexSource>) -> ApiState {
+        self.codex = Some(s);
+        self
+    }
+
     /// Where `GET /api/v1/work` reads the work overview from.
     pub fn with_work(mut self, work: Arc<dyn crate::work::WorkSource>) -> ApiState {
         self.work = Some(work);
+        self
+    }
+
+    /// Where `GET /api/v1/devices` reads Flynn's devices from.
+    pub fn with_devices(mut self, d: Arc<dyn crate::devices::DeviceSource>) -> ApiState {
+        self.devices = Some(d);
         self
     }
 
@@ -429,17 +483,30 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/status-updates", any(crate::status_updates::list))
         // the ticket categories (FT-685): same gate, read only
         .route("/api/v1/categories", any(crate::categories::list))
+        // Flynn's marks on GEM pages (FT-715): read only; writes use /command
+        .route("/api/v1/marks", any(crate::marks::list))
+        // notes (FT-862): read only; writes use /command
+        .route("/api/v1/notes", any(crate::notes::list))
+        .route("/api/v1/notes/{id}", any(crate::notes::note))
+        // the Codex landing (FT-1030): read only; writes use /command
+        .route("/api/v1/codex", any(crate::codex::landing))
         // the work overview (stage 6): same gate, read only
         .route("/api/v1/work", any(crate::work::work))
         // checkpoints and open loops per project (stage 6): read only
         .route("/api/v1/loops", any(crate::loops::loops))
+        // Flynn's devices (FT-745): read only
+        .route("/api/v1/devices", any(crate::devices::devices))
         // the decision register (stage 6): read only
         .route("/api/v1/decisions", any(crate::decisions::list))
         .route("/api/v1/decisions/{id}", any(crate::decisions::detail))
         // GitHub status (stage 6): same gate, read only
         .route("/api/v1/github", any(crate::github::github))
+        // Kora (FT-793): device health, incidents, would-haves, scorecard
+        .route("/api/v1/kora/score", any(crate::kora::score))
+        .route("/api/v1/kora/{view}", any(crate::kora::view))
         // the help pages: same gate, read only, compiled in
         .route("/api/v1/gem", any(crate::gem::list))
+        .route("/api/v1/gem/search", any(crate::gem::search))
         .route("/api/v1/gem/{kind}/{name}", any(crate::gem::page))
         // the item page (stage 5): one item, same gate, read only
         .route("/api/v1/items/{id}", any(crate::item::item))
@@ -459,6 +526,14 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/owner/finish", any(crate::owner::finish))
         // photo to fact (stage 8): mark an item's photo or PDF for Claude
         .route("/api/v1/items/{id}/read-me", any(crate::read_me::read_me))
+        // "I've read it" on a Codex article (FT-1031)
+        .route(
+            "/api/v1/items/{id}/reviewed",
+            any(crate::codex_review::reviewed),
+        )
+        // a new device's setup line (FT-730): no sign-in, see setup.rs
+        .route("/api/v1/setup", any(crate::setup::setup))
+        .route("/api/v1/setup/{step}", any(crate::setup::setup))
         .route("/api/v1", any(gated_unknown))
         .route("/api/v1/{*rest}", any(api_rest))
         // the browser extension's door (F-064.5): bearer token only
