@@ -22,7 +22,8 @@
   import Lightbox from './Lightbox.svelte';
   import Markdown from './Markdown.svelte';
   import Picture from './Picture.svelte';
-  import { blocks, type Figure } from './markdown';
+  import { blocks, safeHref, type Figure } from './markdown';
+  import { sourcesDiffer } from './claims';
   import { filesByName, findPicture, hexOf, isPicture, originalHref, pagePictures, type Pictures } from './codex';
   import { MARK, PROV, sizeText, WHAT, type ArticleApplies, type ArticleClaim, type ArticleView, type ClaimMark, type ItemLink, type Prov } from './item';
 
@@ -124,6 +125,44 @@
   const tally = $derived(ORDER.map((m) => ({ m, n: article.claims.filter((c) => c.mark === m).length })));
   const unmarked = $derived(article.claims.filter((c) => !c.mark).length);
 
+  // sources differ (C2): pairs of claims about one fact that give different values
+  const differs = $derived(sourcesDiffer(article.claims));
+  /** For each claim, the other claims it disagrees with. */
+  const differsWith = $derived.by(() => {
+    const m: Record<number, number[]> = {};
+    for (const d of differs) {
+      (m[d.a] ??= []).push(d.b);
+      (m[d.b] ??= []).push(d.a);
+    }
+    return m;
+  });
+
+  // the claims panel's filter: one mark, sources differ, or all
+  type Filter = ClaimMark | 'none' | 'differ' | 'all';
+  let filter = $state<Filter>('all');
+  const shows = (c: ArticleClaim, i: number) =>
+    filter === 'all' || (filter === 'differ' ? i in differsWith : filter === 'none' ? !c.mark : c.mark === filter);
+  const chips = $derived<{ f: Filter; label: string; n: number }[]>([
+    { f: 'all', label: 'All', n: article.claims.length },
+    ...tally.map((t) => ({ f: t.m as Filter, label: MARK[t.m].word, n: t.n })),
+    ...(unmarked ? [{ f: 'none' as Filter, label: 'Unmarked', n: unmarked }] : []),
+    { f: 'differ', label: 'Sources differ', n: Object.keys(differsWith).length },
+  ]);
+
+  /** A claim's source as a link when it is a plain web address (the rest of the words stay text). */
+  function sourceLink(src: string): { href: string; text: string; rest: string } | null {
+    const m = /^(https?:\/\/\S+)(.*)$/.exec(src.trim());
+    const href = m ? safeHref(m[1] ?? '') : null;
+    if (!m || !href) return null;
+    let host = href;
+    try {
+      host = new URL(href).host;
+    } catch {
+      // keep the address as written
+    }
+    return { href, text: host, rest: (m[2] ?? '').trim() };
+  }
+
   // show for my unit: the values the facts name; any other is dimmed
   type Key = 'model' | 'hw_rev' | 'firmware';
   const KEYS: { k: Key; label: string }[] = [
@@ -198,6 +237,7 @@
             <span class="mark" data-mark={t.m} title={MARK[t.m].means}>{MARK[t.m].word}</span><span class="n">{t.n}</span>
           {/each}
           {#if unmarked}<span class="mark" data-mark="none" title="No mark was recorded">Unmarked</span><span class="n">{unmarked}</span>{/if}
+          <span class="mark" data-mark="differ" title="Two sources give different values for the same fact (found automatically)">Sources differ</span><span class="n" data-testid="differ-count">{differs.length}</span>
         </div>
       </div>
     {/if}
@@ -370,19 +410,39 @@
       {#if article.claims.length}
         <section class="body" aria-labelledby="a-claims">
           <h2 id="a-claims">Claims</h2>
+          <div class="chips" role="group" aria-label="Show claims">
+            {#each chips as ch (ch.f)}
+              {#if ch.n || ch.f === 'all'}
+                <button type="button" class="fchip" data-f={ch.f} aria-pressed={filter === ch.f} onclick={() => (filter = ch.f)}>{ch.label} <span class="c">{ch.n}</span></button>
+              {/if}
+            {/each}
+          </div>
           <ul class="claims">
             {#each article.claims as c, i (i)}
-              <li data-testid="claim" data-mark={c.mark ?? 'none'} class:dim={otherUnit(c)}>
-                {#if c.mark}
-                  <span class="mark" data-mark={c.mark} title={MARK[c.mark].means} data-testid="claim-mark">{MARK[c.mark].word}</span>
-                {:else}
-                  <span class="mark" data-mark="none" title="No mark was recorded" data-testid="claim-mark">Unmarked</span>
-                {/if}
-                <span class="ctext">{c.text}</span>
-                {#if appliesText(c.applies)}<span class="hint">Applies to {appliesText(c.applies)}</span>{/if}
-                {#if c.source}<span class="hint">Source: {c.source}</span>{/if}
-                {#if c.at}<span class="hint">{day.format(new Date(c.at))}</span>{/if}
-              </li>
+              {#if shows(c, i)}
+                {@const others = differsWith[i] ?? []}
+                {@const link = c.source ? sourceLink(c.source) : null}
+                <li data-testid="claim" data-mark={c.mark ?? 'none'} class:dim={otherUnit(c)} class:differ={others.length > 0}>
+                  <span class="marks">
+                    {#if c.mark}
+                      <span class="mark" data-mark={c.mark} title={MARK[c.mark].means} data-testid="claim-mark">{MARK[c.mark].word}</span>
+                    {:else}
+                      <span class="mark" data-mark="none" title="No mark was recorded" data-testid="claim-mark">Unmarked</span>
+                    {/if}
+                    {#if others.length}<span class="mark" data-mark="differ" data-testid="claim-differ" title="Another source gives a different value for this fact">Sources differ</span>{/if}
+                  </span>
+                  <span class="ctext">{c.text}{#if appliesText(c.applies)}<span class="ap mono">{appliesText(c.applies)}</span>{/if}</span>
+                  {#if c.source}
+                    <span class="hint src">Source:
+                      {#if link}<a href={link.href} target="_blank" rel="noopener noreferrer">{link.text}</a>{#if link.rest}&nbsp;{link.rest}{/if}{:else}{c.source}{/if}
+                    </span>
+                  {/if}
+                  {#each others as o (o)}
+                    <span class="hint vs">Differs from: “{article.claims[o]?.text}”</span>
+                  {/each}
+                  {#if c.at}<span class="hint">{day.format(new Date(c.at))}</span>{/if}
+                </li>
+              {/if}
             {/each}
           </ul>
         </section>
@@ -870,6 +930,66 @@
     background: var(--ink-2);
   }
 
+  .chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--sp-2);
+    margin: 0 0 var(--sp-3);
+  }
+
+  .fchip {
+    min-height: 32px;
+    padding: 0.15rem 0.7rem;
+    border: 1px solid var(--line-strong);
+    border-radius: 999px;
+    background: none;
+    color: var(--text-dim);
+    font: inherit;
+    font-size: var(--fs-xs);
+    cursor: pointer;
+  }
+
+  .fchip[aria-pressed='true'] {
+    border-color: var(--live);
+    background: var(--live-soft);
+    color: var(--live);
+  }
+
+  .fchip[data-f='differ'] {
+    border-color: var(--needs);
+    color: var(--needs);
+  }
+
+  .fchip .c {
+    color: inherit;
+    opacity: 0.8;
+  }
+
+  .marks {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: var(--sp-1);
+    order: 0;
+  }
+
+  .claims li.differ {
+    border-color: rgb(255 181 71 / 0.45);
+    background: rgb(255 181 71 / 0.05);
+  }
+
+  .ap {
+    margin-left: var(--sp-2);
+    padding: 0 0.3rem;
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    color: var(--text-dim);
+    font-size: var(--fs-xs);
+  }
+
+  .src a {
+    overflow-wrap: anywhere;
+  }
+
   .claims li.dim {
     opacity: 0.45;
   }
@@ -879,9 +999,6 @@
     order: 1;
   }
 
-  .claims .mark {
-    order: 0;
-  }
 
   .claims .hint {
     order: 2;
@@ -898,19 +1015,58 @@
     white-space: nowrap;
   }
 
+  /* the glyph is drawn by CSS, so the words stay the label (colour, glyph and word: never colour alone) */
+  .mark::before {
+    margin-right: 0.25rem;
+  }
+
+  .mark[data-mark='source-says']::before {
+    content: '▤';
+  }
+
+  .mark[data-mark='flynn-saw']::before {
+    content: '◉';
+  }
+
+  .mark[data-mark='tested']::before {
+    content: '✓';
+  }
+
+  .mark[data-mark='disputed']::before {
+    content: '⚠';
+  }
+
+  .mark[data-mark='differ']::before {
+    content: '≠';
+  }
+
+  .mark[data-mark='source-says'] {
+    color: #b7c0cf;
+    border-color: rgb(154 164 181 / 0.35);
+    background: rgb(154 164 181 / 0.14);
+  }
+
   .mark[data-mark='flynn-saw'] {
     color: var(--up);
     border-color: var(--up);
+    background: var(--up-soft);
+  }
+
+  .mark[data-mark='differ'] {
+    color: var(--needs);
+    border: 1px dashed var(--needs);
   }
 
   .mark[data-mark='tested'] {
     color: var(--live);
     border-color: var(--live);
+    background: var(--live-soft);
   }
 
   .mark[data-mark='disputed'] {
     color: var(--needs);
     border-color: var(--needs);
+    background: var(--needs-soft);
   }
 
   .versions li {
