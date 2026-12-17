@@ -602,7 +602,7 @@ where
         if name == "get"
             && !who.devices_grant().read
             && args["ids"].as_array().is_some_and(|l| {
-                l.iter().filter_map(Value::as_str).any(|i| {
+                l.iter().filter_map(Value::as_str).map(str::trim).any(|i| {
                     i == "@devices"
                         || i.starts_with("@device/")
                         || i == "@health"

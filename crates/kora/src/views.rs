@@ -364,6 +364,7 @@ impl Kora {
                 let g = lock(&self.inner);
                 let r = g.real.incident(id)?;
                 let mut v = incident_json(r, now_ms);
+                v["title"] = json!(crate::enrol_safe(&r.title, 200));
                 v["provenance"] = json!(PROVENANCE);
                 Some(v)
             }
