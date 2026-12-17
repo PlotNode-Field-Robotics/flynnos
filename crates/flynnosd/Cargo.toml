@@ -14,6 +14,8 @@ disc-store-file = { path = "../disc-store-file" }
 flynnos-platform = { path = "../flynnos-platform" }
 # The kernel: flynnosd opens the store through it and never writes itself.
 flynnos-items = { path = "../flynnos-items" }
+# the Codex claim ids and review state on the Portal article page (FT-1031)
+flynnos-codex = { path = "../flynnos-codex" }
 # The item page reads attachment links (a workspace crate, no new outside code).
 flynnos-links = { path = "../flynnos-links" }
 flynnos-tron = { path = "../flynnos-tron" }

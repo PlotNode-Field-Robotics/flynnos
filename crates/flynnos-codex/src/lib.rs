@@ -12,7 +12,12 @@
 //!   body, file name and label of an owner-words article from agents;
 //! - **tags** ([`tags`], [`rules`]): a starter list as data, a new tag needs a
 //!   reason (CDX-001), only Flynn pins or unpins (CDX-002), `similar_tag` warnings;
-//! - **ops** ([`ops`]): `add_claim`, `rollback_article`, `prune_files`;
+//! - **claim ids** ([`claim_ids`]): every claim carries a stable `id`
+//!   (`c1`, `c2`, ...), assigned by the server and never reused;
+//! - **review** ([`review`]): Flynn's "I've read it" receipt bound to one
+//!   version (`reviewed`, rule CDX-015) and the computed `review` state;
+//! - **ops** ([`ops`]): `add_claim`, `review_article`, `rollback_article`,
+//!   `prune_files`;
 //! - **reads**: registries `@codex` (landing), `@codex/search/<query>`,
 //!   `@codex/related/CDX-n`, `@codex/versions/CDX-n`,
 //!   `@codex/diff/CDX-n/<from>/<to>`, `@codex/tags`; computed `files`,
@@ -21,10 +26,12 @@
 //! The plugin never writes: every change is a plan TRON checks and commits.
 #![forbid(unsafe_code)]
 
+pub mod claim_ids;
 pub mod files;
 pub mod gem;
 pub mod kinds;
 pub mod ops;
+pub mod review;
 pub mod rules;
 pub mod search;
 pub mod tags;
@@ -33,7 +40,7 @@ pub mod versions;
 
 use flynnos_items::ids::display;
 use flynnos_items::model::{ItemState, View};
-use flynnos_items::schema::{FieldMap, KindSpec, LinkType, Problem, Schema, Warning};
+use flynnos_items::schema::{FieldMap, FieldType, KindSpec, LinkType, Problem, Schema, Warning};
 use kinds::ARTICLE;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -41,6 +48,16 @@ use std::sync::Arc;
 use util::{articles, claims, flag, parse_id, row, text};
 
 pub use gem::REGISTRIES;
+
+/// The fields worked out on every read of an article.
+const COMPUTED: &[&str] = &[
+    "files",
+    "links",
+    "touches",
+    "review",
+    "review_detail",
+    "claim_ids",
+];
 
 /// How much of a pinned article's body the brief carries.
 const PINNED_BODY_CHARS: usize = 1500;
@@ -114,16 +131,22 @@ fn landing(view: &View) -> Value {
     let mut used: Vec<(usize, &ItemState)> = all.iter().map(|a| (touches(view, a), *a)).collect();
     used.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.id.cmp(&b.1.id)));
     let mut disputed = Vec::new();
+    let mut unchecked = Vec::new();
     let mut claim_n = 0;
     let mut file_n = 0;
     for a in &all {
         claim_n += claims(a).len();
         file_n += files::files(view, a.id).len();
-        for (i, c) in claims(a).iter().enumerate() {
+        for c in claim_ids::shown(a) {
             if c["mark"] == "disputed" {
                 disputed.push(json!({"id": display(a.id), "title": text(a, "title"),
-                    "claim": i, "text": c["text"]}));
+                    "claim": c["id"], "text": c["text"]}));
             }
+        }
+        let r = review::of(view, a);
+        if !r.checked {
+            unchecked.push(json!({"id": display(a.id), "title": text(a, "title"),
+                "v": a.version, "since": r.since, "agents": r.agents}));
         }
     }
     let waiting = files::waiting(view);
@@ -144,6 +167,8 @@ fn landing(view: &View) -> Value {
         "tags": top.iter().take(20).map(|(t, n)| json!([t, n])).collect::<Vec<_>>(),
         "needs": {
             "disputed": disputed.into_iter().take(20).collect::<Vec<_>>(),
+            "unchecked_count": unchecked.len(),
+            "unchecked": unchecked.into_iter().take(20).collect::<Vec<_>>(),
             "waiting_files": waiting.iter().take(20).map(|(b, s)| json!({"blob": b, "size": s})).collect::<Vec<_>>(),
             "waiting_count": waiting.len(),
         },
@@ -264,6 +289,13 @@ impl Schema for CodexSchema {
         }
         out
     }
+    /// Claim ids are the server's (FT-1031): every write numbers the claims
+    /// it leaves, keeping the ids they had.
+    fn fill(&self, kind: &KindSpec, before: Option<&ItemState>, fields: &mut FieldMap) {
+        if kind.name == ARTICLE {
+            claim_ids::fill(before, fields);
+        }
+    }
     fn create_defaults(&self, _kind: &KindSpec) -> FieldMap {
         let mut m = FieldMap::new();
         m.insert("type".into(), json!("note"));
@@ -321,13 +353,18 @@ impl Schema for CodexSchema {
             .collect()
     }
     fn computed_fields(&self) -> Vec<String> {
-        ["files", "links", "touches"]
-            .iter()
-            .map(|s| (*s).to_owned())
-            .collect()
+        COMPUTED.iter().map(|s| (*s).to_owned()).collect()
+    }
+    fn computed_type(&self, field: &str) -> Option<FieldType> {
+        match field {
+            "review" => Some(FieldType::Enum(
+                review::STATES.iter().map(|s| (*s).to_owned()).collect(),
+            )),
+            _ => None,
+        }
     }
     fn computes(&self, kind: &str, field: &str) -> bool {
-        kind == ARTICLE && ["files", "links", "touches"].contains(&field)
+        kind == ARTICLE && COMPUTED.contains(&field)
     }
     fn computed(&self, view: &View, it: &ItemState, _now: i64) -> FieldMap {
         let mut m = FieldMap::new();
@@ -335,6 +372,21 @@ impl Schema for CodexSchema {
             m.insert("files".into(), files::files_json(view, it.id));
             m.insert("links".into(), files::links_json(view, it.id));
             m.insert("touches".into(), json!(touches(view, it)));
+            let r = review::of(view, it);
+            m.insert("review".into(), json!(r.state()));
+            m.insert("review_detail".into(), r.to_json());
+            // claims from before ids, numbered as the next write numbers them
+            if claims(it).iter().any(|c| c.get("id").is_none()) {
+                m.insert(
+                    "claim_ids".into(),
+                    json!(
+                        claim_ids::shown(it)
+                            .iter()
+                            .map(|c| c["id"].clone())
+                            .collect::<Vec<_>>()
+                    ),
+                );
+            }
         }
         m
     }
@@ -436,7 +488,7 @@ impl Schema for CodexSchema {
         m
     }
     fn describe(&self) -> String {
-        "Codex articles CDX-N (kind article): title*, type, area, why, body, notes, tags, need, applies, claims [{text, mark source-says|flynn-saw|tested|disputed, applies {model, hw_rev, firmware}, source}], pinned, favorite. Files are attachments; same filename = new version. Read: get @codex (landing), @codex/search/<words>, @codex/related/CDX-n, @codex/versions/CDX-n, @codex/tags. Ops: add_claim, rollback_article, prune_files. A new tag needs a reason. Only Flynn pins or marks flynn-saw.".into()
+        "Codex articles CDX-N (kind article): title*, type, area, why, body, notes, tags, need, applies, claims [{id c1.. (server's, kept), text, mark source-says|flynn-saw|tested|disputed, applies {model, hw_rev, firmware}, source}], pinned, favorite. Computed review checked|unchecked (Flynn read this version). Files are attachments; same filename = new version. Read: get @codex, @codex/search/<words>, @codex/related/CDX-n, @codex/versions/CDX-n, @codex/tags. Ops: add_claim, review_article, rollback_article, prune_files. A new tag needs a reason. Only Flynn pins, marks flynn-saw or marks read.".into()
     }
 }
 

@@ -43,6 +43,17 @@ Read them with `find {"queries":[{"kinds":["note"]}]}` or `get {"ids":["NT-3"]}`
 - Every `get` of an item, in every view, carries `notes`: the id, title (or the first line of the body) and author of each note about it, with `for` and `archived` when set. A note by `flynn` holds Flynn's own words. Past 20 notes, `notes_more` gives the find that lists them all. A note's own read shows its `author`.
 - A quick note in one call, with no plan: `apply {"ops":[{"op":"capture","as":"note","body":"buy hooks","for":"flynn"}]}`. `subject` stands for `body` when no body is sent; `title`, `tags` and `for` may be added. The default capture is still an idea ticket. Links come after, with a `link` op (plan, then apply).
 
+## Make a ticket from a note line
+
+One plan makes the ticket and links it back; the note's text is not touched, byte for byte:
+
+```
+{"op":"create","kind":"task","as":"$t","fields":{"subject":"fix the gate latch","origin_note":"NT-3"}}
+{"op":"link","from":"NT-3","type":"sparked","to":"$t","anchor":{"quote":"- [ ] fix the gate latch"}}
+```
+
+The `sparked` link's anchor quotes the line, so the Portal can draw a "→ FT-n" marker beside it without writing into the note. An agent does this when Flynn asks, or says in its own note when a line looks like a to-do (a suggestion, never silent).
+
 ## Who may change what
 
 Flynn's own words are never edited (RL-18). On a note Flynn wrote, anyone else's change of `title` or `body` is refused with rule RC-050, and so is a kind change or a void, since either would take his words out from under the guard:
@@ -52,7 +63,7 @@ not_permitted: Flynn's own words are never edited (RL-18): only Flynn changes th
 fix: leave his note as it is: write your own note about it (a note with an about link to it), or add tags or links to it
 ```
 
-The refusal's `legal_next` carries that fix. An agent may still add or change tags, set `archived` and `for`, and add links to his note. To say something about it, an agent writes its own note with an `about` link to his. Writing the same words again is not a change. Only Flynn pins a note (RC-051) and only Flynn writes or changes an `owner` label (RC-052) or a `portal` or `capture` source (RC-053).
+The refusal's `legal_next` carries that fix. An agent may still add or change tags, set `archived` and `for`, and add links to his note. It may also tick or untick a box in his note with the [tick](../plan-op/tick.md) op: only the box's mark changes, so no word of his is edited, and RC-050 lets a body change through only when every difference is a box's mark. To say something about it, an agent writes its own note with an `about` link to his. Writing the same words again is not a change. Only Flynn pins a note (RC-051) and only Flynn writes or changes an `owner` label (RC-052) or a `portal` or `capture` source (RC-053).
 
 An agent's note is anyone's to change: its writer, another agent, or Flynn. Its author stays the agent that wrote it. Every change is a ledger entry, so every note keeps its full history.
 
@@ -63,4 +74,5 @@ An agent's note is anyone's to change: its writer, another agent, or Flynn. Its 
 - [create](../plan-op/create.md): how a note is made
 - [update](../plan-op/update.md): how a note is changed
 - [link](../plan-op/link.md): how a note is linked to an item
+- [tick](../plan-op/tick.md): tick a box in a note
 - [find](../mcp-tool/find.md): how notes are read

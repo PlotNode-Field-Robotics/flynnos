@@ -288,7 +288,9 @@ fn an_agent_cannot_edit_the_words_of_flynns_note() {
     assert_eq!(author(&t, &nt), json!("flynn"));
     for who in [agent(), other_agent(), Principal::human("flynn", "h1")] {
         for set in [
-            json!({"body":"- [x] synthetic screws"}),
+            // a word change (a tick alone is allowed, FT-868)
+            json!({"body":"- [ ] synthetic nails"}),
+            json!({"body":"- [x] synthetic nails"}),
             json!({"title":"Shopping"}),
             json!({"title":"Shopping","tags":["shop"]}),
         ] {
@@ -518,4 +520,128 @@ fn only_flynn_writes_a_portal_or_capture_source() {
         &agent(),
         json!([upd(&t, &his, json!({"tags":["shed"]}))]),
     ));
+}
+
+/// FT-868 (Notes N9): an agent ticks a box in Flynn's note with the `tick`
+/// op, and only that box's mark changes; any other change of his words is
+/// still refused, a box flip beside it included.
+#[test]
+fn an_agent_ticks_a_box_in_flynns_note_and_only_the_box_changes() {
+    let t = boot();
+    let body = "Shed\n- [ ] measure the wall\n  * [x] buy hooks\nend";
+    let nt = create_note(&t, &flynn(), json!({"body": body}));
+    // tick line 2: the only byte that changes is its mark
+    ok(run(
+        &t,
+        &agent(),
+        json!([{"op":"tick","id":nt,"line":2,"reason":"measured it"}]),
+    ));
+    let after = field(&t, &nt, "body");
+    assert_eq!(
+        after,
+        json!("Shed\n- [x] measure the wall\n  * [x] buy hooks\nend")
+    );
+    let diff: Vec<usize> = body
+        .bytes()
+        .zip(after.as_str().unwrap().bytes())
+        .enumerate()
+        .filter(|(_, (a, b))| a != b)
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(diff, vec![body.find("[ ]").unwrap() + 1]);
+    assert_eq!(body.len(), after.as_str().unwrap().len());
+    // untick line 3, by another agent
+    ok(run(
+        &t,
+        &other_agent(),
+        json!([{"op":"tick","id":nt,"line":3,"done":false,"reason":"hooks ran out"}]),
+    ));
+    assert_eq!(
+        field(&t, &nt, "body"),
+        json!("Shed\n- [x] measure the wall\n  * [ ] buy hooks\nend")
+    );
+    // nothing to tick: a line with no box, a box already so, no such line
+    refused(
+        run(
+            &t,
+            &agent(),
+            json!([{"op":"tick","id":nt,"line":1,"reason":"r"}]),
+        ),
+        &["not a tick box"],
+    );
+    refused(
+        run(
+            &t,
+            &agent(),
+            json!([{"op":"tick","id":nt,"line":2,"reason":"r"}]),
+        ),
+        &["ticked already"],
+    );
+    refused(
+        run(
+            &t,
+            &agent(),
+            json!([{"op":"tick","id":nt,"line":9,"reason":"r"}]),
+        ),
+        &["not in the note"],
+    );
+    // a box flip with a word change beside it is still an edit of his words
+    let cur = field(&t, &nt, "body");
+    let edited = cur
+        .as_str()
+        .unwrap()
+        .replace("* [ ] buy hooks", "* [x] buy nails");
+    let mut op = upd(&t, &nt, json!({"body": edited}));
+    op["reason"] = json!("r");
+    refused(run(&t, &agent(), json!([op])), &["RC-050"]);
+    // a tick only works on a note
+    let ft = ok(run(
+        &t,
+        &agent(),
+        json!([{"op":"create","kind":"task","fields":{"subject":"Synthetic task"}}]),
+    ));
+    let ft = display(ft.created[0].0);
+    assert!(run(&t, &agent(), json!([{"op":"tick","id":ft,"line":1}])).is_err());
+}
+
+/// FT-866 (Notes N7): an agent makes a ticket from one line of Flynn's
+/// note in one plan: a create, and a sparked link from the note whose
+/// anchor quotes the line. The note's text is byte for byte the same after.
+#[test]
+fn a_line_of_flynns_note_becomes_a_ticket_and_the_note_is_unchanged() {
+    let t = boot();
+    let body = "Shed\n- [ ] fix the gate latch\n- [ ] paint";
+    let nt = create_note(&t, &flynn(), json!({"title": "Shed", "body": body}));
+    let before = (field(&t, &nt, "title"), field(&t, &nt, "body"));
+    let c = ok(run(
+        &t,
+        &agent(),
+        json!([
+            {"op":"create","kind":"task","as":"$t","fields":{"subject":"fix the gate latch","origin_note":nt}},
+            {"op":"link","from":nt,"type":"sparked","to":"$t","anchor":{"quote":"- [ ] fix the gate latch"}}
+        ]),
+    ));
+    let ft = c.created[0].0;
+    assert_eq!((field(&t, &nt, "title"), field(&t, &nt, "body")), before);
+    assert_eq!(field(&t, &nt, "body"), json!(body));
+    let n = id(&t, &nt);
+    t.reader().read(|v, _| {
+        let l = v
+            .links_out(n)
+            .into_iter()
+            .find(|l| l.ty == "sparked")
+            .expect("a sparked link");
+        assert_eq!(l.to.to_string(), display(ft));
+        assert_eq!(l.anchor, Some(json!({"quote": "- [ ] fix the gate latch"})));
+        assert_eq!(v.items[&ft].fields["origin_note"], json!(nt));
+    });
+    // an anchor still goes only on references and sparked links
+    refused(
+        run(
+            &t,
+            &agent(),
+            json!([{"op":"link","from":nt,"type":"relates","to":display(ft),"anchor":{"quote":"x"}}]),
+        ),
+        &["takes no anchor"],
+    );
 }

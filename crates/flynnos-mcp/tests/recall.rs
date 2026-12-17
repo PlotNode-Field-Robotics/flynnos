@@ -330,3 +330,55 @@ fn unconfirmed_assets_and_hidden_links_stay_out() {
         "{out:#}"
     );
 }
+
+/// FT-867 (Notes N8): recall indexes notes. A word that is only in one
+/// note finds that note first, labelled with its author; an archived note
+/// is still found and marked; `kinds: ["note"]` searches notes only.
+#[test]
+fn a_word_only_in_one_note_finds_that_note_first_with_its_author() {
+    let (r, _, _) = world();
+    let nt = r.create(
+        "note",
+        json!({"body": "Shed plan\n- [ ] buy the quillback hinges\n- [ ] paint", "for": "flynn"}),
+    );
+    let ft = r.create("task", json!({"subject": "Synthetic shed door"}));
+    let out = r.ok("recall", json!({"query": "quillback hinges"}));
+    let hit = &out["hits"][0];
+    assert_eq!(hit["ref"], json!(nt), "{out}");
+    assert_eq!(hit["kind"], "note", "{out}");
+    assert_eq!(hit["author"], "desk-a", "{out}");
+    assert_eq!(hit["title"], "Shed plan", "{out}");
+    assert!(
+        out["coverage"]["kinds"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("note")),
+        "{out}"
+    );
+    // a ticket hit carries no author
+    let out = r.ok("recall", json!({"query": "synthetic shed door"}));
+    let t = out["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["ref"] == json!(ft))
+        .cloned()
+        .unwrap_or_default();
+    assert!(t.get("author").is_none(), "{out}");
+    // only notes
+    let out = r.ok("recall", json!({"query": "quillback", "kinds": ["note"]}));
+    assert!(
+        out["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|h| h["kind"] == "note"),
+        "{out}"
+    );
+    // archived: still found, marked
+    let v = r.ok("get", json!({"ids": [nt]}))["items"][0]["v"].clone();
+    r.write(json!({"op": "update", "id": nt, "expected_version": v, "set": {"archived": true}}));
+    let out = r.ok("recall", json!({"query": "quillback hinges"}));
+    assert_eq!(out["hits"][0]["ref"], json!(nt), "{out}");
+    assert_eq!(out["hits"][0]["state"], "archived", "{out}");
+}
