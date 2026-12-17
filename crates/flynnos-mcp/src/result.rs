@@ -350,6 +350,18 @@ pub fn legal_next_for(tool: &str, ids: &[String], err: &Value) -> Vec<Value> {
                     "this connection's grant lacks {n}. Only the owner can add it: reconnect the connector so a consent page opens and tick {n}, or on the box run `flynnosd grants pending`, then `flynnosd grants approve <display id> --scopes \"<every scope to keep> {n}\"`. Nothing is granted automatically."
                 ))];
             }
+            // FT-1062: a wrong claim token is the holder's to fix, as on
+            // release (FT-594): send it again, or replay the claim call
+            if problem
+                .as_ref()
+                .is_some_and(|p| p["path"].as_str() == Some("/claim/token"))
+            {
+                return vec![
+                    call(tool, json!({"claim": {"id": "<cl-N>", "token": "<the token your claim call returned>"}}), "send it again with the token exactly as claim returned it".into()),
+                    call("claim", json!({"ids": ids_or("<the claimed ids>"), "idempotency_key": "<the key of your claim call>"}), "lost the token? your claim call sent again with the same ids, ttl_s and idempotency_key returns it while the lease is live".into()),
+                    only_owner("only if neither works: the owner can release the claim without the token".into()),
+                ];
+            }
             let owner_text = fix
                 .as_deref()
                 .is_some_and(|f| f.contains("Flynn") || f.contains("owner"));
