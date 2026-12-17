@@ -305,10 +305,22 @@ fn cut_lists(j: &Value) -> Vec<(Vec<&'static str>, String)> {
             }
         }
     }
-    // an item's children and links (FT-630)
-    for k in ["children", "linked_from", "links"] {
+    // an item's children and links (FT-630), its files (FT-1050)
+    for k in ["children", "linked_from", "links", "attachments"] {
         if j[k].as_array().is_some_and(|a| !a.is_empty()) {
             out.push((vec![], k.to_owned()));
+        }
+    }
+    // an article's file versions, links and claims (FT-1050): cut and
+    // counted like the other lists, before the body
+    for (path, k) in [
+        (vec!["computed"], "files"),
+        (vec!["computed"], "links"),
+        (vec!["fields"], "claims"),
+    ] {
+        let at = path.iter().fold(j, |a, s| &a[*s]);
+        if j["kind"] != "registry" && at[k].as_array().is_some_and(|a| !a.is_empty()) {
+            out.push((path, k.to_owned()));
         }
     }
     out
@@ -451,6 +463,9 @@ fn fit_item(j: &mut Value, room: usize) -> bool {
         // a second cut of the same key keeps the first total
         let key = if path.first() == Some(&"comments") {
             "comments.last.body".to_owned()
+        } else if path.first() == Some(&"computed") {
+            // not the item's own links (FT-1050)
+            format!("computed.{name}")
         } else {
             name
         };
