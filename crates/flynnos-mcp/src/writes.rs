@@ -422,6 +422,41 @@ where
                 }
             }
         }
+        // an undo refused for what changed after its receipt: undo takes no
+        // version, so no version advice and no re-plan (FT-1004)
+        let undo_only = ops.is_some_and(|o| {
+            !conflicts.is_empty()
+                && conflicts.iter().all(|c| {
+                    c.path
+                        .strip_prefix("/ops/")
+                        .and_then(|r| r.split('/').next())
+                        .and_then(|n| n.parse::<usize>().ok())
+                        .is_some_and(|n| o[n]["op"] == "undo")
+                })
+        });
+        if undo_only {
+            let mut list = list;
+            for row in &mut list {
+                if let Some(m) = row.as_object_mut() {
+                    m.remove("expected_version");
+                }
+            }
+            let first = ids.first().cloned().unwrap_or_default();
+            let extra = json!({
+                "conflicts": list, "problems": problems,
+                "replan_note": "undo takes only a receipt and puts back all or nothing; what changed after the receipt is not put back by undo",
+                "legal_next": [
+                    {"tool": "history", "args": {"id": first}, "why": "see what changed after the receipt (changed_by names it)"},
+                    {"tool": "plan", "args": {"ops": "<ordinary ops (update, unlink, move, ...) for the parts still to put back>"},
+                        "why": "put back by hand what can still go back; read each item first for its expected_version"}
+                ]
+            });
+            let mws_extra = json!({
+                "items": items,
+                "read_with": {"tool": "get", "arguments": {"ids": ids, "view": "full"}}
+            });
+            return write_refused(op, "conflict", msg.to_owned(), extra, mws_extra);
+        }
         // write-result/0.2: the stale items and the read that fixes them are
         // in `mws`; the per-op detail and the one current_state per item are
         // in `error.conflicts`
