@@ -1683,6 +1683,14 @@ where
                 },
             }
         }
+        // the same item or registry asked twice (`FT-1`, `ft-1`, ` FT-1 `,
+        // `F-58` and `F-058`) is answered once, where it was first asked (FT-1080)
+        let mut seen_items = std::collections::BTreeSet::new();
+        let mut seen_regs = std::collections::BTreeSet::new();
+        targets.retain(|t| match t {
+            Target::Item(n) => seen_items.insert(*n),
+            Target::Registry(r) => seen_regs.insert(r.clone()),
+        });
         // one id that is not understood no longer refuses the whole batch
         // (FT-579): the others are answered and it is listed under
         // invalid_ids; only a call with nothing understood is refused
