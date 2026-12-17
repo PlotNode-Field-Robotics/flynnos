@@ -76,8 +76,14 @@ fn field(obj: &serde_json::Map<String, Value>, k: &str) -> Option<String> {
 /// `ERROR: ...`. Container stdout is logged by the runtime at error level
 /// whatever it says, so the word is the better guide (FT-874). Only exact
 /// upper-case words count, so ordinary prose never matches.
+///
+/// Colour codes are skipped first: HA Core and the Supervisor log in
+/// colour (`ESC[32m2026-... INFO ...`), and the scrubber only removes the
+/// codes later, so without this their INFO and WARNING lines stayed at
+/// the stream's error level.
 pub fn level_word(msg: &str) -> Option<Severity> {
-    let mut toks = msg.split_whitespace().peekable();
+    let plain = strip_ansi(msg);
+    let mut toks = plain.split_whitespace().peekable();
     let is_clock = |t: &str| {
         t.len() >= 5
             && t.starts_with(|c: char| c.is_ascii_digit())
@@ -102,6 +108,32 @@ pub fn level_word(msg: &str) -> Option<Severity> {
         "CRITICAL" | "FATAL" => Severity::Critical,
         _ => return None,
     })
+}
+
+/// `s` without terminal escape sequences (CSI such as `ESC[1;32m`, and
+/// two-byte escapes). Borrowed when there are none.
+pub fn strip_ansi(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains('\u{1b}') {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        // CSI: parameters and intermediates, then one final byte. Any
+        // other escape is two bytes (or a lone ESC at the end): dropped.
+        if it.next() == Some('[') {
+            for c in it.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 /// Parse one line of `journalctl -o json`. None when it is not an entry.
@@ -396,6 +428,48 @@ mod level_tests {
         ] {
             assert_eq!(level_word(m), None, "{m}");
         }
+    }
+
+    #[test]
+    fn colour_codes_do_not_hide_the_level_word() {
+        for (m, want) in [
+            (
+                "\u{1b}[32m2026-01-02 03:04:05.678-00:00 INFO (MainThread) [supervisor.api] /host/info access\u{1b}[0m",
+                Severity::Info,
+            ),
+            (
+                "\u{1b}[33m2026-01-02 03:04:05.678-00:00 WARNING (MainThread) [x] slow\u{1b}[0m",
+                Severity::Warning,
+            ),
+            (
+                "\u{1b}[1;31m2026-01-02 03:04:05.678 ERROR (MainThread) [x] failed\u{1b}[0m",
+                Severity::Error,
+            ),
+            ("\u{1b}[0m\u{1b}[36mDEBUG\u{1b}[0m detail", Severity::Debug),
+        ] {
+            assert_eq!(level_word(m), Some(want), "{m:?}");
+        }
+        assert_eq!(
+            level_word("\u{1b}[31mTraceback (most recent call last):"),
+            None
+        );
+        assert_eq!(strip_ansi("plain"), "plain");
+        assert_eq!(strip_ansi("\u{1b}[1;32mok\u{1b}[0m\u{1b}"), "ok");
+    }
+
+    #[test]
+    fn a_coloured_container_line_sent_as_bytes_takes_its_level() {
+        // journalctl -o json sends a message with control characters as
+        // an array of byte values.
+        let msg = "\u{1b}[32m2026-01-02 03:04:05.678-00:00 INFO (MainThread) [x] fine\u{1b}[0m";
+        let bytes: Vec<u8> = msg.bytes().collect();
+        let v = serde_json::json!({
+            "PRIORITY": "3", "_TRANSPORT": "journal",
+            "SYSLOG_IDENTIFIER": "hassio_supervisor",
+            "CONTAINER_NAME": "hassio_supervisor", "MESSAGE": bytes,
+        });
+        let e = parse_line("DV-0", v.to_string().as_bytes()).unwrap();
+        assert_eq!(e.event.severity, Severity::Info);
     }
 
     #[test]
