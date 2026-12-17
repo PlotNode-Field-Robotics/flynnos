@@ -11,6 +11,9 @@
   // - the body, with pictures where the text names them
   //   (`![caption](file:name.jpg)`, `:::gallery`), files, claims, versions;
   // - a lightbox that walks every picture on the page;
+  // - PDFs as page pictures (C7, FT-1034): a file card shows page 1 and opens
+  //   the page viewer; a claim whose source is an attached PDF opens it, at
+  //   the page the source names.
   // - the review bar (Codex C5, FT-1032): whether Flynn has read this version,
   //   and "I've read it", which writes his receipt for exactly the version on
   //   screen (POST /api/v1/items/{id}/reviewed). Any later write by someone
@@ -25,6 +28,8 @@
   import type { Snippet } from 'svelte';
   import ArticleHistory from './ArticleHistory.svelte';
   import Lightbox from './Lightbox.svelte';
+  import PdfViewer from './PdfViewer.svelte';
+  import { isPdf, pageHref, pageOf, pdfFor } from './pdfs';
   import Markdown from './Markdown.svelte';
   import Picture from './Picture.svelte';
   import { blocks, safeHref, type Figure } from './markdown';
@@ -32,7 +37,7 @@
   import { filesByName, findPicture, hexOf, isPicture, originalHref, pagePictures, type Pictures } from './codex';
   import { ApiFailure, postJson } from './api';
   import { newKey } from './bulk';
-  import { MARK, PROV, sizeText, type ArticleApplies, type ArticleClaim, type ArticleView, type ClaimMark, type ItemLink, type Prov } from './item';
+  import { MARK, PROV, sizeText, type ArticleApplies, type ArticleClaim, type ArticleFile, type ArticleView, type ClaimMark, type ItemLink, type Prov } from './item';
 
   let {
     article,
@@ -47,6 +52,7 @@
     v = '',
     onchanged,
     onreviewed,
+    onedit,
   }: {
     article: ArticleView;
     id: string;
@@ -67,6 +73,8 @@
     tailSections?: readonly { id: string; label: string }[];
     /** Read the item again after "I've read it" was saved or refused as out of date. */
     onreviewed?: () => void;
+    /** Open the edit view (Codex C9); absent, no Edit button is drawn. */
+    onedit?: () => void;
   } = $props();
 
   const day = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' });
@@ -230,6 +238,39 @@
     };
   });
 
+  // the PDF viewer: which file, which page, and the claim that opened it
+  let pdfOpen = $state<ArticleFile | null>(null);
+  let pdfPage = $state(1);
+  let pdfWhy = $state('');
+  function openPdf(f: ArticleFile, page = 1, why = '') {
+    pdfPage = page;
+    pdfWhy = why;
+    pdfOpen = f;
+  }
+  // each claim's PDF and page, worked out once per article
+  const claimPdf = $derived(
+    article.claims.map((c) => {
+      const f = c.source ? pdfFor(c.source, article.files) : null;
+      return f ? { file: f, page: pageOf(c.source ?? '') } : null;
+    }),
+  );
+  // a thumbnail that fails (often a busy worker, 503) is asked for once more
+  // a few seconds later; a second failure shows the plain PDF button
+  let thumbGone = $state<Record<string, boolean>>({});
+  let thumbTry = $state<Record<string, number>>({});
+  function thumbFailed(name: string) {
+    const n = thumbTry[name] ?? 0;
+    if (n >= 1) {
+      thumbGone = { ...thumbGone, [name]: true };
+      return;
+    }
+    thumbGone = { ...thumbGone, [name]: true };
+    setTimeout(() => {
+      thumbTry = { ...thumbTry, [name]: n + 1 };
+      thumbGone = { ...thumbGone, [name]: false };
+    }, 4000);
+  }
+
   function go(sid: string) {
     document.getElementById(sid)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
@@ -379,6 +420,7 @@
       {#if article.files.length}<button type="button" onclick={() => go('a-files')}>Files <span class="c">{article.files.length}</span></button>{/if}
       <button type="button" onclick={() => go('a-versions')}>History <span class="c">{article.versions.length}</span></button>
       {#each tailSections as t (t.id)}<button type="button" onclick={() => go(t.id)}>{t.label}</button>{/each}
+      {#if onedit}<button type="button" class="edit-tab" data-testid="article-edit-open" onclick={onedit}>Edit</button>{/if}
     </div>
 
     <div class="flow">
@@ -466,7 +508,15 @@
               {#each otherFiles as f (f.name)}
                 {@const hex = hexOf(f.blob)}
                 <li class="panel file" data-file={f.name}>
-                  <span class="pg mono" aria-hidden="true">{(f.name.split('.').pop() ?? 'file').slice(0, 4).toUpperCase()}</span>
+                  {#if hex && isPdf(f) && !thumbGone[f.name]}
+                    <button type="button" class="pg thumb" data-testid="pdf-thumb" aria-label={`Read ${f.name}`} onclick={() => openPdf(f)}>
+                      {#key thumbTry[f.name] ?? 0}<img src={pageHref(hex, 1, 400)} alt="" loading="lazy" onerror={() => thumbFailed(f.name)} />{/key}
+                    </button>
+                  {:else if hex && isPdf(f)}
+                    <button type="button" class="pg mono" aria-label={`Read ${f.name}`} onclick={() => openPdf(f)}>PDF</button>
+                  {:else}
+                    <span class="pg mono" aria-hidden="true">{(f.name.split('.').pop() ?? 'file').slice(0, 4).toUpperCase()}</span>
+                  {/if}
                   <span class="fmeta">
                     {#if hex}
                       <a class="fname" href={originalHref(hex)} download={f.name}>{f.name}</a>
@@ -474,6 +524,7 @@
                       <span class="fname">{f.name}</span>
                     {/if}
                     {#if f.caption}<span class="cap">{f.caption}</span>{/if}
+                    {#if hex && isPdf(f)}<button type="button" class="linkish read" data-testid="pdf-read" onclick={() => openPdf(f)}>Read it here</button>{/if}
                     <span class="hint">
                       {sizeText(f.size)} ·
                       {#if f.versions > 1}
@@ -527,6 +578,7 @@
                     {:else}
                       <span class="mark" data-mark="none" title="No mark was recorded" data-testid="claim-mark">Unmarked</span>
                     {/if}
+                    {#if c.id}<span class="cid mono" title="Claim id" data-testid="claim-id">{c.id}</span>{/if}
                     {#if others.length}<span class="mark" data-mark="differ" data-testid="claim-differ" title="Another source gives a different value for this fact">Sources differ</span>{/if}
                   </span>
                   <span class="ctext">{c.text}{#if appliesText(c.applies)}<span class="ap mono"><span class="sr-only">Applies to&nbsp;</span>{appliesText(c.applies)}</span>{/if}</span>
@@ -534,6 +586,12 @@
                     <span class="hint src">Source:
                       {#if link}<a href={link.href} target="_blank" rel="noopener noreferrer">{link.text}</a>{#if link.rest}&nbsp;{link.rest}{/if}{:else}{c.source}{/if}
                     </span>
+                  {/if}
+                  {#if claimPdf[i]}
+                    {@const cp = claimPdf[i]}
+                    <button type="button" class="linkish src-open" data-testid="claim-pdf" onclick={() => cp && openPdf(cp.file, cp.page ?? 1, c.text)}
+                      >Open {cp?.file.name}{cp?.page ? ` at page ${cp.page}` : ''}</button
+                    >
                   {/if}
                   {#each others as o (o)}
                     <span class="hint vs">Differs from: “{article.claims[o]?.text}”</span>
@@ -554,6 +612,7 @@
 </div>
 
 <Lightbox pics={pics.all} bind:at={lightAt} />
+<PdfViewer bind:file={pdfOpen} bind:page={pdfPage} why={pdfWhy} />
 
 <style>
   .art {
@@ -703,6 +762,15 @@
     margin: 0;
     color: var(--text-dim);
     font-size: var(--fs-s);
+  }
+
+  .edit-tab {
+    margin-left: auto;
+  }
+
+  .cid {
+    color: var(--text-faint);
+    font-size: var(--fs-xs);
   }
 
   /* the review bar (Codex C5): amber while someone else's writing waits for
@@ -986,6 +1054,37 @@
     gap: var(--sp-3);
     padding: var(--sp-2) var(--sp-3);
     max-width: none;
+  }
+
+  button.pg {
+    padding: 0;
+    color: var(--text-dim);
+    font: inherit;
+    font-size: var(--fs-xs);
+    cursor: zoom-in;
+  }
+
+  .pg.thumb {
+    overflow: hidden;
+    background: #fff;
+  }
+
+  .pg.thumb img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    object-position: top;
+  }
+
+  .read {
+    align-self: flex-start;
+    font-size: var(--fs-s);
+  }
+
+  .src-open {
+    align-self: flex-start;
+    font-size: var(--fs-xs);
   }
 
   .pg {

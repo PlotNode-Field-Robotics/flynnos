@@ -19,7 +19,10 @@ use std::sync::Arc;
 pub const DEFAULT_MAX_BYTES: usize = 24_000;
 
 /// The fields the `get` work view adds to the summary's (FT-889).
-const WORK_FIELDS: &[&str] = &["priority", "category", "due", "waiting_on", "body"];
+const WORK_FIELDS: &[&str] = &["priority", "category", "due", "waiting_on", "why", "body"];
+
+/// At most this many claims of an article in the work view (FT-1072).
+pub const WORK_CLAIMS: usize = 10;
 
 /// How much of a body the `get` work view shows before it cuts (FT-889).
 pub const WORK_BODY_CHARS: usize = 1_500;
@@ -602,11 +605,13 @@ where
         if name == "get"
             && !who.devices_grant().read
             && args["ids"].as_array().is_some_and(|l| {
-                l.iter().filter_map(Value::as_str).any(|i| {
+                l.iter().filter_map(Value::as_str).map(str::trim).any(|i| {
                     i == "@devices"
                         || i.starts_with("@device/")
                         || i == "@health"
                         || i.starts_with("@health/")
+                        || i == "@kora"
+                        || i.starts_with("@kora/")
                 })
             })
         {
@@ -629,7 +634,10 @@ where
         let r = match name {
             "brief" => self.brief(&args, who, handle.as_deref()),
             "find" => self.with_seen(
-                self.with_device_now(self.find(&crate::reads::resolve_me(&args, who)), who),
+                self.with_device_now(
+                    self.find(&self.resolve_unseen(crate::reads::resolve_me(&args, who), who)),
+                    who,
+                ),
                 &args,
                 who,
                 false,
@@ -907,8 +915,15 @@ where
                     // "not found" (FT-606)
                     (None, None) => {
                         let rows = self.device_records();
-                        let mut f = json!({"count": rows.len(), "devices": rows, "configured": false,
-                            "why": "this box has no [[device]] section in flynnos.toml, so it has no plugin devices"});
+                        // configured/why only when the list is empty too: next
+                        // to 13 devices it read as "no devices" (FT-1052)
+                        let mut f = if rows.is_empty() {
+                            json!({"count": 0, "devices": rows, "configured": false,
+                                "why": "this box has no [[device]] section in flynnos.toml, so it has no plugin devices"})
+                        } else {
+                            json!({"count": rows.len(), "devices": rows,
+                                "source": "the device list (DV-n records), not flynnos.toml"})
+                        };
                         if self.reach.is_some() {
                             f["next"] = json!(
                                 "get @device/DV-n for one; device {\"do\":\"list\"} also looks which answer now; device {\"do\":\"run\",...} works on one"
@@ -946,6 +961,15 @@ where
                             })?,
                     },
                 };
+                if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
+                    m.retain(|k, _| l.iter().any(|x| x == k));
+                }
+                Some(json!({"id": id, "kind": "registry", "fields": f}))
+            }
+            // Kora's incidents (FT-1002): `@kora`, `@kora/<path>`; devices:read
+            _ if id == "@kora" || id.starts_with("@kora/") => {
+                let read = self.brief_cfg.kora_read.as_ref()?;
+                let mut f = read(id.strip_prefix("@kora/").unwrap_or(""), now_ms())?;
                 if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
                     m.retain(|k, _| l.iter().any(|x| x == k));
                 }
@@ -1231,6 +1255,29 @@ where
             .collect();
         o.insert("linked_from".into(), json!(inbound));
         let att = crate::blobs::attachment_rows(v, it.id, self.previews.as_deref(), view == "full");
+        // FT-1050: a file with one version is all in its attachment row;
+        // the work view lists it once (full keeps both)
+        if view == "work"
+            && !att.is_empty()
+            && let Some(Value::Array(files)) =
+                o.get_mut("computed").and_then(|c| c.get_mut("files"))
+        {
+            // only a file an attachment row names (by file name)
+            let named: Vec<&Value> = att.iter().map(|a| &a["filename"]).collect();
+            files.retain(|f| {
+                f["versions"].as_u64().unwrap_or(2) > 1
+                    || f.get("prunable").is_some()
+                    || !named.contains(&&f["filename"])
+            });
+            if files.is_empty()
+                && let Some(Value::Object(c)) = o.get_mut("computed")
+            {
+                c.remove("files");
+                if c.is_empty() {
+                    o.remove("computed");
+                }
+            }
+        }
         if !att.is_empty() || view == "full" {
             o.insert("attachments".into(), json!(att));
         }
@@ -1324,6 +1371,30 @@ where
                     cut = true;
                 }
                 f.insert((*name).into(), v);
+            }
+            // an article's claims: what an agent edits with add_claim (FT-1072)
+            if !f.contains_key("claims")
+                && let Some(Value::Array(all)) = it.fields.get("claims")
+                && !all.is_empty()
+            {
+                let mut by_mark = Map::new();
+                for c in all {
+                    let m = c["mark"].as_str().unwrap_or("none").to_owned();
+                    let n = by_mark.get(&m).and_then(Value::as_u64).unwrap_or(0);
+                    by_mark.insert(m, json!(n + 1));
+                }
+                let shown: Vec<Value> = all.iter().take(WORK_CLAIMS).cloned().collect();
+                f.insert("claims".into(), self.shown("claims", json!(shown)));
+                o.insert(
+                    "claims_count".into(),
+                    json!({"total": all.len(), "by_mark": by_mark}),
+                );
+                if all.len() > WORK_CLAIMS {
+                    o.insert(
+                        "claims_more".into(),
+                        json!({"tool": "get", "arguments": {"ids": [id], "fields": ["claims"]}}),
+                    );
+                }
             }
         }
         if cut {

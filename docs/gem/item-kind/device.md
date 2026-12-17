@@ -7,7 +7,7 @@ spec_hash: de613e6ea04aa170
 
 # device
 
-A device (`DV-n`) is one of Flynn's machines: a Raspberry Pi, a Mac, a server, Home Assistant, or a screen (a TV with the FlynnOS TV app). Together these records are the device list that the [device](../mcp-tool/device.md) tool works from. Add, rename or change one like any other item. Nothing has to restart. A new machine gets here by the setup line, which the `device` tool's `list` shows; the whole way is in [add a device](../guide/add_a_device.md). When a machine is wiped for a new job, keep its record and change `job`: its notes and history stay.
+A device (`DV-n`) is one of Flynn's machines: a Raspberry Pi, a Mac, a server, Home Assistant, or a screen (a TV with the FlynnOS TV app). Together these records are the device list that the [device](../mcp-tool/device.md) tool works from. Add, rename or change one like any other item (a ready device's address, login and host keys only by a new join, see below). Nothing has to restart. A new machine gets here by the setup line, which the `device` tool's `list` shows; the whole way is in [add a device](../guide/add_a_device.md). When a machine is wiped for a new job, keep its record and change `job`: its notes and history stay.
 
 ## Fields
 
@@ -32,12 +32,14 @@ A device (`DV-n`) is one of Flynn's machines: a Raspberry Pi, a Mac, a server, H
 
 Only Flynn makes a screen `ready`: on the Portal's Devices page, behind his passkey, for a new screen and for the same screen set up again. Anyone else's write that leaves a screen `ready` (a create, an update, a kind change, a close, a reopen or an undo; closed or voided records count too) is refused, unless it was a ready screen before and its `reach`, `screen_pin`, `ha_entity`, `addresses` and `port` stay as they were while it stays `ready`. Anyone may change those in an update that also takes the screen out of `ready` (`state` `waiting` or `retired`); it then waits for Flynn again. Nobody but Flynn turns a ready device into a screen or a ready screen into anything else, another kind included (rule `RC-040`). Closing, reopening or voiding a ready screen is anyone's, and so is undoing that: it comes back as the same screen. A ready screen always has its `screen_pin` and `ha_entity`; a pin and a player are only on a screen, and a screen has no `login` or `host_keys` (rule `RC-041`, checked on the whole record after each write).
 
+Only Flynn makes an SSH device `ready` too: his yes to a waiting device, in a chat (the `device` tool's `accept`) or on the Portal. No plan makes a device `ready`, not even with the same change the accept makes; nobody else creates a device as `ready`, changes a ready device's `addresses`, `login`, `host_keys` or `port` while it stays `ready`, or voids a ready device (rule `RC-042`). The one other write that keeps a device `ready` with a new identity is the accept with `replaces`: the same device set up again, its waiting record voided in the same step. For a new address or host key, run the setup line on the machine again (or set `state` `waiting` with the new details) and ask Flynn. Name, job, system, notes and tags stay anyone's, and so do closing and retiring.
+
 A device name may not be blank. If you create one whose name is close to an existing one, FlynnOS warns you.
 
 ## Example
 
 ```
-{"op":"create","kind":"device","fields":{"name":"bench","job":"test bench","system":"Raspberry Pi OS","addresses":["bench.local"]}}
+{"op":"create","kind":"device","fields":{"name":"bench","job":"test bench","system":"Raspberry Pi OS","addresses":["bench.local"],"state":"waiting"}}
 {"op":"update","id":"DV-3","expected_version":"v:1","set":{"job":"file server"}}
 {"op":"create","kind":"device","fields":{"name":"hall tv","reach":"screen","addresses":["192.0.2.60"],"port":8765,"screen_pin":"<64 hex>","ha_entity":"media_player.hall_tv"}}
 ```

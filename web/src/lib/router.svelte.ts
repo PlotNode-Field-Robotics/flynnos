@@ -336,8 +336,10 @@ export function upTarget(): { href: string; menu: string | null } | null {
   const up = upOf(route.view);
   if (!up) return null;
   // Categories is reached from Tickets and goes back up to it
+  // a Codex article goes up to the Codex landing (FT-1030)
+  if (route.view === 'item' && route.id?.startsWith('CDX-') && screenOf('codex')) return { href: hrefFor('codex'), menu: 'codex' };
   if (route.view === 'item' || route.view === 'categories') {
-    const key = route.id?.startsWith('CDX-') ? 'codex' : 'tickets';
+    const key = 'tickets';
     const defs = screenOf(up)?.menu;
     const m = (Array.isArray(defs) ? defs : defs ? [defs] : []).find((d) => d.key === key);
     if (m) return { href: hrefFor(up) + (m.query ? `?${m.query}` : ''), menu: key };

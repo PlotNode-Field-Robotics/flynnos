@@ -184,6 +184,12 @@ export interface ArticleView {
   /** Absent from a server older than FT-1031: the page then shows no review bar. */
   review?: ArticleReview;
   /**
+   * The fields shown exactly as stored, which the edit view may write back
+   * (FT-1036). A field with a hidden record id in it is not listed. Absent
+   * from an older server: nothing is offered for editing.
+   */
+  exact?: string[];
+  /**
    * The oldest version a rollback may go back to: never past Flynn's own
    * words (C6, FT-1033). Null: none at all (a words article). Absent from an
    * older server: the page offers no rollback.

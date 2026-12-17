@@ -404,6 +404,61 @@ test('two sources that give different values for one fact are flagged, and the c
   await expect(rows).toHaveCount(4);
 });
 
+// Codex C7 (FT-1034): PDFs as page pictures, and a claim that opens its PDF
+
+async function openWithPdf(page: Parameters<typeof openShell>[0], claims: unknown[]) {
+  const asked: string[] = [];
+  await mockApi(page, newState({ signedIn: true, detail: { 'CDX-1': { ...article, article: { ...article.article, claims } } } as MockState['detail'] }));
+  await page.route('**/api/v1/blob/**', async (r) => {
+    const u = new URL(r.request().url());
+    asked.push(u.pathname.slice(-6) + u.search);
+    const n = Number(u.searchParams.get('page') ?? '0');
+    if (n > 3) return r.fulfill({ status: 404, contentType: 'application/json', body: '{"error":"not_found"}' });
+    await r.fulfill({ status: 200, contentType: 'image/png', headers: { 'x-page-count': '3' }, body: PNG_1PX });
+  });
+  await page.goto('/i/CDX-1');
+  await expect(page.getByRole('main')).toBeVisible();
+  return asked;
+}
+
+test('a PDF card shows its first page and opens the page viewer, which turns pages and stops at the last', async ({ page }) => {
+  const asked = await openWithPdf(page, []);
+  const card = page.locator('[data-file="manual.pdf"]');
+  await expect(card.getByTestId('pdf-thumb').locator('img')).toHaveAttribute('src', `/api/v1/blob/${HASH_B}?page=1&w=400`);
+  await card.getByTestId('pdf-read').click();
+  const viewer = page.getByTestId('pdf-viewer');
+  await expect(viewer).toBeVisible();
+  await expect(viewer.getByTestId('pdf-page')).toHaveAttribute('src', `/api/v1/blob/${HASH_B}?page=1&w=1200`);
+  await expect(viewer.getByTestId('pdf-count')).toHaveText('Page 1 of 3');
+  await page.keyboard.press('ArrowRight');
+  await expect(viewer.getByTestId('pdf-count')).toHaveText('Page 2 of 3');
+  await viewer.getByRole('button', { name: 'Next page' }).click();
+  await expect(viewer.getByTestId('pdf-count')).toHaveText('Page 3 of 3');
+  await expect(viewer.getByRole('button', { name: 'Next page' })).toBeDisabled();
+  await page.keyboard.press('ArrowRight');
+  await expect(viewer.getByTestId('pdf-count')).toHaveText('Page 3 of 3');
+  await page.keyboard.press('Escape');
+  await expect(viewer).toBeHidden();
+  // for the PDF only page pictures were asked for, never the file itself
+  const forPdf = asked.filter((a) => a.startsWith('bbbbbb'));
+  expect(forPdf.length).toBeGreaterThan(0);
+  expect(forPdf.every((a) => a.includes('page='))).toBe(true);
+});
+
+test('a claim whose source names an attached PDF opens it at that page; a vague source opens nothing', async ({ page }) => {
+  await openWithPdf(page, [
+    { text: 'Fuse is 10 A', mark: 'source-says', applies: {}, source: 'manual.pdf p. 2', at: null },
+    { text: 'Fan runs at idle', mark: 'source-says', applies: {}, source: 'manual p. 4', at: null },
+  ]);
+  const claims = page.getByTestId('claim');
+  await expect(claims.nth(0).getByTestId('claim-pdf')).toHaveText('Open manual.pdf at page 2');
+  await expect(claims.nth(1).getByTestId('claim-pdf')).toHaveCount(0);
+  await claims.nth(0).getByTestId('claim-pdf').click();
+  const viewer = page.getByTestId('pdf-viewer');
+  await expect(viewer.getByTestId('pdf-count')).toHaveText('Page 2 of 3');
+  await expect(viewer).toContainText('Fuse is 10 A');
+});
+
 // Codex C5 (FT-1032): the review bar and I've read it
 
 const unread = { state: 'unchecked', v: 3, note: 'unchecked since v:1 (desk-a); flynn has not read it', since: 1, agents: ['desk-a'] };
