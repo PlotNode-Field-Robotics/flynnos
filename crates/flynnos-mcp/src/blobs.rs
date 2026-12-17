@@ -133,6 +133,13 @@ impl Uploads {
     /// the open file and the caller's own file name.
     fn open_path(&self, p: &str) -> Result<(File, String), (&'static str, String)> {
         let path = Path::new(p);
+        // name the real cause: a NUL or other control character (FT-1078)
+        if p.chars().any(char::is_control) {
+            return Err((
+                "invalid_argument",
+                "path holds a control character (such as NUL); send the path as it is on ARCADE, with none".into(),
+            ));
+        }
         if !path.is_absolute() {
             return Err(("invalid_argument", "path must be absolute".into()));
         }

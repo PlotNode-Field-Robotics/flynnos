@@ -9,7 +9,7 @@ spec_hash: 8a34c09ab6b0316f
 
 Address: `/views`
 
-Tickets is where you see all your tickets at once. Codex in the menu opens the same screen for articles. Use the list to find a ticket, see what needs you, or start a new one.
+Tickets is where you see all your tickets at once. Codex in the menu has its own landing ([Codex](../web-screen/codex.md)); Kind here still lists articles. Use the list to find a ticket, see what needs you, or start a new one.
 
 ## What you can do
 

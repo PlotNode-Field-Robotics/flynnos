@@ -21,11 +21,11 @@ Or the ends:
 - `type`: the link type.
 - `to`: the other end.
 
-No version is needed, because a link is never changed, only added or removed. The ends form may still send `expected_version` for `id`: it is checked as for a `link`, and a stale one is a `conflict`, never ignored. The `link` form takes none. The ends form takes `targets` and `where` like [update](../plan-op/update.md).
+No version is needed, because a link is never changed, only added or removed, and adding or removing one leaves both items' `v` as it was. The ends form may still send `expected_version` for `id`: it is checked as for a `link`, and a stale one is a `conflict`, never ignored. The `link` form takes none. The ends form takes `targets` and `where` like [update](../plan-op/update.md).
 
 ## What comes back
 
-A plan row with the `link` (or `id`, `type`, `to`) removed. After `apply`, the link no longer shows in `get`, and undo can put it back as a new `LK-n`.
+A plan row with the `link` (or `id`, `type`, `to`) removed; the ends form names the `link` too when it is stored. The same `LK-n` twice in one plan is removed once, with a `duplicate_op` warning. After `apply`, the link no longer shows in `get`, and undo can put it back as a new `LK-n`.
 
 ## When it fails
 

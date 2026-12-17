@@ -279,11 +279,19 @@ impl Schema for Registry {
             .map(|p| p.reopen_statuses(kind))
             .unwrap_or_default()
     }
-    fn tag_warnings(&self, view: &View, added: &[String], path: &str) -> Vec<Warning> {
-        self.plugins
-            .iter()
-            .flat_map(|p| p.tag_warnings(view, added, path))
-            .collect()
+    fn tag_warnings(
+        &self,
+        view: &View,
+        kind: &KindSpec,
+        added: &[String],
+        path: &str,
+    ) -> Vec<Warning> {
+        // the model that owns the kind judges its tags (FT-996): an
+        // article's tag is not compared with ticket tags
+        match self.plugin_of(kind) {
+            Some(p) => p.tag_warnings(view, kind, added, path),
+            None => Vec::new(),
+        }
     }
     fn new_tag_warnings(
         &self,

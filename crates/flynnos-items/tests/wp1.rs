@@ -509,6 +509,21 @@ fn where_rules_all_count_cap_and_alone_parsing() {
         .unwrap_err();
     assert_eq!(e.problems[0].code, "too_many");
     assert_eq!(e.problems[0].path, "/ops/0/where");
+    // FT-972: the answer carries the split as ready where clauses
+    let split = e.problems[0].extra.as_ref().unwrap()["split"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(split.len(), 2, "{split:?}");
+    assert_eq!(split[0]["ids"].as_array().unwrap().len(), 200);
+    assert_eq!(split[0]["kinds"], json!(["task"]));
+    // each one plans as it is
+    s.plan(
+        &a,
+        None,
+        &json!([{"op":"tag","where":split[1].clone(),"tags":["x"]}]),
+    )
+    .unwrap();
     // a where that selects 200 or fewer is fine
     s.plan(
         &a,

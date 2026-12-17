@@ -453,6 +453,24 @@ pub struct ItemState {
     pub history: Vec<HistEntry>,
 }
 
+impl ItemState {
+    /// What every tool says about a voided item (FT-1061), one wording:
+    /// "FT-3 was voided (rc-12): hidden, and no op changes it".
+    pub fn voided_text(&self) -> String {
+        let rc = self
+            .history
+            .iter()
+            .rev()
+            .find(|h| matches!(h.ev, Event::Voided {}))
+            .map(|h| format!(" (rc-{})", h.meta.rc))
+            .unwrap_or_default();
+        format!(
+            "{} was voided{rc}: hidden, and no op changes it",
+            crate::ids::display(self.id)
+        )
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Comment {
     pub no: u64,
