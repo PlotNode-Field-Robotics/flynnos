@@ -66,7 +66,7 @@ fn find_query_props() -> Value {
         "limit":{"type":"integer","minimum":1,"maximum":200},
         "cursor":{"type":"string"},
         "count_only":{"type":"boolean"},
-        "seen":{"type":"boolean"}
+        "seen":{"type":"boolean","description":"Add your seen marker to each row; filter unseen:true lists only what changed since you looked."}
     })
 }
 
