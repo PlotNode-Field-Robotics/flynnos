@@ -634,6 +634,8 @@ pub fn start(
     // sign-in, when a host names it; otherwise DenyAll stays the gate
     if let Some(auth) = rt.portal_auth.as_ref() {
         let core = guard_core(rt);
+        // the same viewer as the uploads: size variants of pictures (FT-1028)
+        let viewer = core.viewer.clone();
         state = state
             .with_auth(Arc::clone(auth))
             .with_commands(Arc::new(TronCommands {
@@ -675,10 +677,9 @@ pub fn start(
                 StoreItem::new(rt.tron.reader()).with_code_folder(cfg.code_folder.clone()),
             ))
             // attached files (stage 8): only what the item page may show
-            .with_blobs(Arc::new(StoreBlob::new(
-                rt.tron.reader(),
-                rt.dirs.data.join("blobs"),
-            )))
+            .with_blobs(Arc::new(
+                StoreBlob::new(rt.tron.reader(), rt.dirs.data.join("blobs")).with_viewer(viewer),
+            ))
             // the Review stack: unconfirmed things for a yes or a no (stage 5)
             .with_review(Arc::new(crate::portal_review::StoreReview::new(
                 rt.tron.reader(),

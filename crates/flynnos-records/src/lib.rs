@@ -150,6 +150,47 @@ pub fn note_by_flynn(v: &View, it: &ItemState) -> bool {
         .is_some_and(|j| flynnos_tron::clu::written_by_owner(&j.blob))
 }
 
+/// The live notes about item `id` (an `about` link from the note to it), in
+/// id order (FT-861): what every read of an item shows as its notes.
+pub fn notes_about(v: &View, id: u64) -> Vec<&ItemState> {
+    let mut out: Vec<&ItemState> = v
+        .backlinks(id)
+        .into_iter()
+        .filter(|l| l.live() && l.ty == "about")
+        .filter_map(|l| flynnos_items::model::id_of_ref(&l.from))
+        .filter_map(|n| v.items.get(&n))
+        .filter(|n| n.kind == NOTE && !n.voided)
+        .collect();
+    out.sort_by_key(|n| n.id);
+    out.dedup_by_key(|n| n.id);
+    out
+}
+
+/// A note's one-line name: its title, or else the first line of its body
+/// with text in it, at most `max` characters (an ellipsis marks a cut).
+pub fn note_title(it: &ItemState, max: usize) -> String {
+    let title = it
+        .fields
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    let line = title.unwrap_or_else(|| {
+        it.fields
+            .get("body")
+            .and_then(Value::as_str)
+            .and_then(|b| b.lines().map(str::trim).find(|l| !l.is_empty()))
+            .unwrap_or("")
+    });
+    if line.chars().count() > max {
+        let mut s: String = line.chars().take(max.saturating_sub(1)).collect();
+        s.push('…');
+        s
+    } else {
+        line.to_owned()
+    }
+}
+
 /// Who last changed a status update's text after it was written, and when;
 /// `None` when nobody did (a link to it or a comment is not a correction).
 pub fn corrected(it: &ItemState) -> Option<&Meta> {
@@ -498,6 +539,11 @@ impl Schema for RecordSchema {
     /// nothing else: `apply` takes the create with no plan.
     fn stands_alone(&self, kind: &str) -> bool {
         self.append_only(kind) || kind == STATUS_UPDATE || kind == MARK
+    }
+    /// A quick note: `{"op":"capture","as":"note","body":"..."}` (FT-861).
+    /// The default capture stays the tickets' idea.
+    fn capture_kinds(&self) -> Vec<&str> {
+        vec![NOTE]
     }
     /// A note's `author`: `flynn` or the writing agent, from the ledger.
     fn computed_fields(&self) -> Vec<String> {

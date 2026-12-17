@@ -25,6 +25,7 @@ use kora_core::{Event, Severity, Source};
 use serde_json::Value;
 
 use super::quiet::Quiet;
+use super::rollup::Rollup;
 use super::{Collector, Cursor, Sink, cut};
 use crate::util::now_ms;
 
@@ -231,6 +232,8 @@ pub struct Journal {
     kmsg_live: Arc<AtomicBool>,
     /// Routine lines dropped before the pipeline (FT-838).
     quiet: Quiet,
+    /// Chatty lines counted into one summary per window (FT-874).
+    rollup: Rollup,
 }
 
 impl Journal {
@@ -248,6 +251,7 @@ impl Journal {
             cursor,
             kmsg_live,
             quiet: Quiet::default(),
+            rollup: Rollup::default(),
         }
     }
 
@@ -255,6 +259,22 @@ impl Journal {
     pub fn with_quiet(mut self, quiet: Quiet) -> Journal {
         self.quiet = quiet;
         self
+    }
+
+    /// Count the chatty lines `rollup` names into one summary per window.
+    pub fn with_rollup(mut self, rollup: Rollup) -> Journal {
+        self.rollup = rollup;
+        self
+    }
+}
+
+/// Emit the roll-up's summaries when the window is over (or `force`).
+fn flush_rollup(rollup: &mut Rollup, sink: &mut Sink, force: bool) {
+    if !rollup.active() {
+        return;
+    }
+    for e in rollup.flush(sink.device(), now_ms(), force) {
+        sink.emit(e);
     }
 }
 
@@ -290,6 +310,9 @@ impl Collector for Journal {
             if n == 0 {
                 break;
             }
+            // A summary is due once its window is over; journalctl blocks
+            // between lines, so on a quiet box it may come with the next.
+            flush_rollup(&mut self.rollup, sink, false);
             let Some(entry) = parse_line(sink.device(), &line) else {
                 continue;
             };
@@ -302,9 +325,13 @@ impl Collector for Journal {
             if self.quiet.drops(&entry.event) {
                 continue;
             }
+            if self.rollup.add(&entry.event, now_ms()) {
+                continue;
+            }
             sink.emit_raw(entry.event, entry.cursor.map(Cursor::Journal));
         }
         drop(stopper);
+        flush_rollup(&mut self.rollup, sink, true);
         if sink.stopped() {
             Ok(())
         } else {

@@ -31,6 +31,7 @@
   import Markdown from '../lib/Markdown.svelte';
   import TagChips from '../lib/TagChips.svelte';
   import TicketLinks from '../lib/TicketLinks.svelte';
+  import NotesAbout from '../lib/NotesAbout.svelte';
   import {
     categoryName,
     fieldText,
@@ -1017,6 +1018,7 @@
       >
         {#snippet tail()}
           {#if item.closed}<p class="hint" data-testid="closed-chip">Closed.</p>{/if}
+          {#key item.id}<NotesAbout id={item.id} />{/key}
           {#if linkCount}
             <section aria-labelledby="h-links">
               <h2 id="h-links">Connected</h2>
@@ -1248,6 +1250,11 @@
           {/if}
           {@render noteLine('body')}
         </section>
+      {/if}
+
+      <!-- the notes about this item, in their own section (FT-865); a note's own page has none -->
+      {#if item.kind !== 'note'}
+        {#key item.id}<NotesAbout id={item.id} />{/key}
       {/if}
 
       <div class="tabs" role="tablist" aria-label="Ticket sections" tabindex="-1" onkeydown={tabKeys}>
