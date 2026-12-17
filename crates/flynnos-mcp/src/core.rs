@@ -1249,8 +1249,13 @@ where
             && let Some(Value::Array(files)) =
                 o.get_mut("computed").and_then(|c| c.get_mut("files"))
         {
-            files
-                .retain(|f| f["versions"].as_u64().unwrap_or(1) > 1 || f.get("prunable").is_some());
+            // only a file an attachment row names (by file name)
+            let named: Vec<&Value> = att.iter().map(|a| &a["filename"]).collect();
+            files.retain(|f| {
+                f["versions"].as_u64().unwrap_or(2) > 1
+                    || f.get("prunable").is_some()
+                    || !named.contains(&&f["filename"])
+            });
             if files.is_empty()
                 && let Some(Value::Object(c)) = o.get_mut("computed")
             {
