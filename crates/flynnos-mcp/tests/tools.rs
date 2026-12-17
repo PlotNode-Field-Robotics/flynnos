@@ -147,6 +147,7 @@ fn catalog_is_strict_honest_and_deterministic() {
             "find",
             "get",
             "history",
+            "recall",
             "plan",
             "apply",
             "claim",
@@ -696,8 +697,12 @@ fn brief_history_and_the_change_feed() {
     assert_eq!(h["entries"][0]["agent"], "b");
     assert_eq!(h["entries"][1]["op"], "link");
     assert_eq!(h["entries"][1]["agent"], "a");
+    // view history reads the same entries as the history tool, the claim
+    // included (FT-896)
     let g = t.ok("get", json!({"ids": ["FT-2"], "view": "history"}), &a);
-    assert_eq!(g["items"][0]["history"].as_array().unwrap().len(), 2);
+    let n = h["entries"].as_array().unwrap().len();
+    assert_eq!(g["items"][0]["history"].as_array().unwrap().len(), n);
+    assert_eq!(g["items"][0]["history"][0]["op"], "claim");
 }
 
 #[test]

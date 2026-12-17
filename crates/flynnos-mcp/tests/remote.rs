@@ -522,7 +522,7 @@ async fn a_read_only_grant_sees_and_does_only_reads() {
     let at = t["access_token"].as_str().unwrap();
     let sid = h.session(at).await;
     let names = h.tool_names(at, &sid).await;
-    assert_eq!(names, ["brief", "find", "get", "history", "plan"]);
+    assert_eq!(names, ["brief", "find", "get", "history", "recall", "plan"]);
     let r = h
         .call(
             at,

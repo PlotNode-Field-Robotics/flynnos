@@ -44,6 +44,10 @@ pub const MAX_REASON_CHARS: usize = 500;
 /// it refuses with `unavailable`.
 pub const PLAN_NUMBER_TRIES: usize = 64;
 
+/// How many refused-and-spent plans are remembered for the plan_not_found
+/// answer (FT-945).
+const SPENT_KEPT: usize = 256;
+
 pub(crate) struct PlanRec {
     /// The whole principal the plan was made for; apply needs the same one.
     who: Principal,
@@ -195,6 +199,11 @@ pub(crate) struct Interim {
     /// plan number -> digest of every plan applied (from the ledger), so a
     /// replay can be checked against the plan it was made for
     applied: BTreeMap<u64, String>,
+    /// plans spent by an apply (plan number, agent, `applied` or the
+    /// refusal code),
+    /// newest last and at most [`SPENT_KEPT`]: plan_not_found says why
+    /// (FT-945)
+    spent: std::collections::VecDeque<(u64, String, &'static str)>,
     /// claim receipt -> token, in memory only: never in the ledger or a log
     tokens: BTreeMap<u64, String>,
     keys: BTreeMap<(String, String), (String, u64)>,
@@ -247,6 +256,13 @@ impl Interim {
 
     fn note_applied(&mut self, n: u64, digest: &str) {
         self.applied.insert(n, digest.to_owned());
+    }
+
+    fn note_spent(&mut self, n: u64, agent: &str, code: &'static str) {
+        if self.spent.len() >= SPENT_KEPT {
+            self.spent.pop_front();
+        }
+        self.spent.push_back((n, agent.to_owned(), code));
     }
 
     fn check(&self, agent: &str, key: &str, hash: &str) -> KeyState {
@@ -987,6 +1003,23 @@ where
             .is_some_and(|p| p.who != *who && p.who.actor().agent == agent && p.expires_ms > now)
     }
 
+    /// Why plan `n` is gone for `who`'s agent, when this server still knows:
+    /// `applied`, or the code of the refusal that spent it (FT-945). Another
+    /// agent's plan numbers are never answered.
+    pub fn plan_spent(&self, who: &Principal, n: u64) -> Option<&'static str> {
+        let im = self.im();
+        let agent = who.actor().agent;
+        if let Some((_, _, code)) = im
+            .spent
+            .iter()
+            .rev()
+            .find(|(m, a, _)| *m == n && *a == agent)
+        {
+            return Some(code);
+        }
+        None
+    }
+
     /// Apply plan `n` once, under `key`: one DISC batch or nothing.
     pub fn apply(&self, who: &Principal, n: u64, key: &str) -> Result<Done<ApplyOk>, ApplyErr> {
         let actor = who.actor();
@@ -1003,9 +1036,11 @@ where
         if im.plans.get(&n).is_none_or(|p| p.who != *who) {
             return Err(ApplyErr::NotFound);
         }
-        // single use: gone after this call, whatever happens
+        // single use: gone after this call, unless it is refused only
+        // because an item is locked (FT-945)
         let rec = im.plans.remove(&n).expect("checked just above");
         if rec.expires_ms <= now {
+            im.note_spent(n, &actor.agent, "plan_expired");
             return Err(ApplyErr::Expired);
         }
         // the undo window is checked again here, on the same clock
@@ -1040,6 +1075,7 @@ where
         ) {
             im.bind(&actor.agent, key, &hash, NOTHING_RC);
             im.note_applied(n, &rec.planned.digest);
+            im.note_spent(n, &actor.agent, "applied");
             return Ok(Done::Applied(nothing_committed(
                 &rec.planned,
                 rec.comments.len(),
@@ -1106,14 +1142,34 @@ where
                 crate::rules::under_lock(rules, schema, view, live, recs, reasons, who, now)
             },
         ) {
-            Err(failure) => Err(ApplyErr::Failed {
-                failure: comment_failure_at(failure, &rec.comment_paths),
-                ops: rec.ops,
-                presented: rec.presented,
-            }),
+            // a lock is someone else's claim, not a fault of the plan: the
+            // plan stays usable until it expires, so the same apply works
+            // once the claim ends (FT-945)
+            Err(failure)
+                if failure.conflicts.is_empty()
+                    && !failure.problems.is_empty()
+                    && failure.problems.iter().all(|p| p.code == "locked") =>
+            {
+                let (ops, presented) = (rec.ops.clone(), rec.presented.clone());
+                im.plans.insert(n, rec);
+                Err(ApplyErr::Failed {
+                    failure,
+                    ops,
+                    presented,
+                })
+            }
+            Err(failure) => {
+                im.note_spent(n, &actor.agent, failure.code);
+                Err(ApplyErr::Failed {
+                    failure: comment_failure_at(failure, &rec.comment_paths),
+                    ops: rec.ops,
+                    presented: rec.presented,
+                })
+            }
             Ok(c) => {
                 im.bind(&actor.agent, key, &hash, c.no);
                 im.note_applied(n, &rec.planned.digest);
+                im.note_spent(n, &actor.agent, "applied");
                 Ok(Done::Applied(ApplyOk {
                     committed: c,
                     ops: rec.planned.ops.len() + rec.comments.len(),

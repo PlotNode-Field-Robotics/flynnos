@@ -282,3 +282,66 @@ fn a_ready_devices_own_words_are_cleaned_like_a_waiting_ones() {
     assert_eq!(v["devices"][0]["name"], "bench");
     assert_eq!(v["devices"][0]["notes"], "ab");
 }
+
+#[test]
+fn a_ready_device_names_its_linked_codex_articles_either_way_round() {
+    let (core, tron, _) = rig("codex");
+    write(
+        &core,
+        json!({"op": "create", "kind": "device", "fields": {"name": "bench"}}),
+        "k-dev-codex-1",
+    );
+    ready(&core, "k-dev-codex-ready");
+    // CDX-1 points at the device, the device points at CDX-2; CDX-3 is not linked;
+    // FT-1 is linked too, but it is a ticket, not an article
+    for (n, title) in [
+        (1, "Bench: device page"),
+        (2, "Bench fixes"),
+        (3, "Unrelated"),
+    ] {
+        write(
+            &core,
+            json!({"op": "create", "kind": "article", "fields": {"title": title}}),
+            &format!("k-dev-codex-a{n}"),
+        );
+    }
+    write(
+        &core,
+        json!({"op": "link", "from": "CDX-1", "type": "relates", "to": "DV-1"}),
+        "k-dev-codex-l1",
+    );
+    write(
+        &core,
+        json!({"op": "link", "from": "DV-1", "type": "references", "to": "CDX-2"}),
+        "k-dev-codex-l2",
+    );
+    write(
+        &core,
+        json!({"op": "create", "kind": "task", "fields": {"subject": "Fix the bench"}}),
+        "k-dev-codex-t1",
+    );
+    write(
+        &core,
+        json!({"op": "link", "from": "FT-1", "type": "relates", "to": "DV-1"}),
+        "k-dev-codex-l4",
+    );
+    let v = StoreDevices::new(tron, None).view();
+    assert_eq!(
+        v["devices"][0]["codex"],
+        json!([{"id": "CDX-1", "title": "Bench: device page"},
+               {"id": "CDX-2", "title": "Bench fixes"}])
+    );
+}
+
+#[test]
+fn a_device_with_no_linked_article_has_an_empty_codex_list() {
+    let (core, tron, _) = rig("no-codex");
+    write(
+        &core,
+        json!({"op": "create", "kind": "device", "fields": {"name": "bench"}}),
+        "k-dev-nocodex-1",
+    );
+    ready(&core, "k-dev-nocodex-ready");
+    let v = StoreDevices::new(tron, None).view();
+    assert_eq!(v["devices"][0]["codex"], json!([]));
+}

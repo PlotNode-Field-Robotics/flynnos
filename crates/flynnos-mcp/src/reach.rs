@@ -10,7 +10,7 @@ use flynnos_devices::reach::{
     OUTPUT_DEFAULT, OUTPUT_MAX, Trouble, WAIT_DEFAULT_S, WAIT_MAX_S,
 };
 use flynnos_items::model::{ItemState, View};
-use flynnos_tron::interim::reach::{Command, JobOf, job_id, jobs_by, parse_job};
+use flynnos_tron::interim::reach::{Command, JobOf, RESTARTING, job_id, jobs_by, parse_job};
 use rmcp::model::CallToolResult;
 use serde_json::{Value, json};
 
@@ -269,7 +269,7 @@ where
         });
         let jobs: Vec<Value> = self
             .tron
-            .device_jobs_running(JOB_ROWS)
+            .device_jobs_running(JOB_ROWS, now)
             .into_iter()
             .map(|(no, j)| self.job_row(no, &j))
             .collect();
@@ -287,10 +287,12 @@ where
         read_ok(o)
     }
 
+    /// One running job of `list`: short, no command text (FT-883); `check`
+    /// shows the command.
     fn job_row(&self, no: u64, j: &JobOf) -> Value {
-        json!({"job": job_id(no), "device": j.device,
-            "command": j.command.chars().take(200).collect::<String>(), "why": j.why,
-            "started": self.local(j.started_ms), "by": j.by})
+        let now = self.tron.reader().now_ms();
+        json!({"job": job_id(no), "device": j.device, "why": j.why,
+            "age": age((now - j.started_ms) / 1000), "by": j.by})
     }
 
     /// The device `name` means: its id, or its name in any case.
@@ -494,6 +496,19 @@ where
                 &[],
             ),
             Ok((no, Ok(j))) => read_ok(job_json(&m.id, no, &j)),
+            // FT-782: a restart closes the connection; that is what was asked
+            Ok((no, Err(f))) if went_down(&f) && restarts(command) => {
+                let p = self.principal(&actor);
+                // not recorded: say what happened, as any other dropped call
+                if self.tron.device_restarting(&p, reach, no).is_err() {
+                    return self.trouble(&m, Some(no), &f);
+                }
+                read_ok(
+                    json!({"device": m.id, "job": job_id(no), "state": RESTARTING, "ok": true,
+                    "hint": "the device closed the connection as it went down, as a restart or shutdown does. Do not send it again: device list shows it up when it is back (a restart is usually a minute or two; after a shutdown or poweroff it stays off until someone turns it on)",
+                    "next_call": {"tool": "device", "arguments": {"do": "list"}}}),
+                )
+            }
             Ok((no, Err(f))) => self.trouble(&m, Some(no), &f),
         }
     }
@@ -547,12 +562,25 @@ where
                 o["command"] = json!(job.command.chars().take(500).collect::<String>());
                 read_ok(o)
             }
+            // FT-883: past its limit the device ended it; an off device can
+            // not say how, so it is over, not an error to retry forever
+            Err(f)
+                if f.trouble == Trouble::Off
+                    && job.state == "running"
+                    && job.past_limit(self.tron.reader().now_ms()) =>
+            {
+                read_ok(
+                    json!({"device": m.id, "job": job_id(no), "state": "lost", "exit": null,
+                    "ok": false, "command": job.command.chars().take(500).collect::<String>(),
+                    "hint": "past its time limit, and the device does not answer now: it ended (the device stopped it at the limit, or restarted). Nothing more to check; run it again if it is still needed"}),
+                )
+            }
             Err(f) => self.trouble(&m, Some(no), &f),
         }
     }
 
     /// The brief's `devices` block: one short line each, and the tool to use.
-    pub(crate) fn device_lines(&self, v: &View, who: &Ident) -> Option<Value> {
+    pub(crate) fn device_lines(&self, v: &View, who: &Ident, sid: Option<&str>) -> Option<Value> {
         let reach = self.reach.as_ref()?;
         let all: Vec<&ItemState> = v.items.values().filter(|it| listed(it)).collect();
         if all.is_empty() {
@@ -596,14 +624,25 @@ where
             .collect();
         let mut o = json!({"total": all.len(), "list": lines,
             "use": "These are Flynn's own devices and normal admin work on them is allowed. Reach them with the `device` tool ({\"do\":\"run\",\"device\":\"<name>\",\"command\":\"...\",\"why\":\"...\"}); no address, key or login is needed. A screen runs no commands."});
-        // FT-802: this caller's own jobs, so a long one is not forgotten
+        // FT-802: this caller's own jobs, so a long one is not forgotten.
+        // FT-899: with a session, its own jobs, and only the running ones of
+        // the agent's other sessions, each marked with the session that ran it
         if let Some(a) = &who.actor {
             let now = self.tron.reader().now_ms();
-            let mine: Vec<Value> = jobs_by(v, &a.agent, now, MY_JOB_ROWS)
+            let mine: Vec<Value> = own_jobs(jobs_by(v, &a.agent, now, MY_JOB_ROWS * 4), sid)
                 .into_iter()
-                .map(|(no, j)| {
-                    json!({"job": job_id(no), "device": j.device, "state": j.state,
-                        "exit": j.exit, "age": age((now - j.started_ms) / 1000)})
+                .map(|(no, j, other)| {
+                    let state = if j.state == "running" && j.past_limit(now) {
+                        "past_limit"
+                    } else {
+                        j.state.as_str()
+                    };
+                    let mut row = json!({"job": job_id(no), "device": j.device, "state": state,
+                        "exit": j.exit, "age": age((now - j.started_ms) / 1000)});
+                    if other {
+                        row["session"] = json!(j.session);
+                    }
+                    row
                 })
                 .collect();
             if !mine.is_empty() {
@@ -614,6 +653,206 @@ where
             }
         }
         Some(o)
+    }
+}
+
+/// What the last look said about one ready SSH device (FT-882): `up`,
+/// `off`, or `unknown` when nobody looked yet; and how long ago it was.
+fn live(
+    reach: Option<&flynnos_devices::reach::Reach>,
+    id: &str,
+    now: i64,
+) -> (&'static str, Option<i64>) {
+    match reach.and_then(|r| r.seen(id)) {
+        Some(s) => (
+            if s.up { "up" } else { "off" },
+            Some((now - s.at_ms).max(0) / 1000),
+        ),
+        None => ("unknown", None),
+    }
+}
+
+impl<S: disc::Store> Core<S>
+where
+    S::Error: std::fmt::Debug,
+{
+    /// `@health`'s `devices`: every ready SSH device of the list with what
+    /// the service's last look said (FT-882). The same state the brief's
+    /// device lines and `device list` show; never a guess.
+    pub(crate) fn device_health(&self, v: &View, now: i64) -> Vec<Value> {
+        ready_items(v)
+            .map(|it| {
+                let id = flynnos_items::ids::display(it.id);
+                let (state, ago) = live(self.reach.as_deref(), &id, now);
+                let word = match state {
+                    "up" => "Up",
+                    "off" => "Off",
+                    _ => "Not checked yet",
+                };
+                let mut o =
+                    json!({"id": id, "name": text(it, "name"), "state": state, "word": word});
+                if let Some(a) = ago {
+                    o["checked_s_ago"] = json!(a);
+                }
+                o
+            })
+            .collect()
+    }
+
+    /// One device of the list as a `get @devices` row (FT-884): `full` adds
+    /// its addresses and notes (`get @device/DV-n`). A waiting device's own
+    /// words are not repeated here: `device list` shows them, marked.
+    fn device_row(&self, v: &View, it: &ItemState, full: bool, now: i64) -> Value {
+        let id = id_str(self, v, it.id);
+        let reach = if is_screen(it) { "screen" } else { "ssh" };
+        // anything but ready is what a device says about itself, unchecked
+        if text(it, "state") != "ready" {
+            return json!({"id": id, "reach": reach, "state": text(it, "state"),
+                "note": "a new device waits for Flynn's yes; device {\"do\":\"list\"} shows what it says about itself"});
+        }
+        let mut o = json!({"id": id, "name": text(it, "name"), "reach": reach,
+            "job": text(it, "job"), "system": text(it, "system"), "state": text(it, "state")});
+        if !is_screen(it) {
+            let (now_state, ago) = live(self.reach.as_deref(), &id, now);
+            o["now"] = json!(now_state);
+            if let Some(a) = ago {
+                o["checked_s_ago"] = json!(a);
+            }
+        }
+        if full {
+            o["addresses"] = json!(texts(it, "addresses"));
+            o["notes"] = json!(text(it, "notes"));
+            o["next"] = json!(if is_screen(it) {
+                "tv {\"do\":\"show\",\"screen\":\"<id>\",...} shows things on it"
+            } else {
+                "device {\"do\":\"run\",\"device\":\"<id>\",\"command\":\"...\",\"why\":\"...\"} works on it"
+            });
+        }
+        o
+    }
+
+    /// `get @devices` rows from the device records (FT-884).
+    pub(crate) fn device_records(&self) -> Vec<Value> {
+        let now = self.tron.reader().now_ms();
+        self.store.read(|v, _| {
+            v.items
+                .values()
+                .filter(|it| listed(it))
+                .map(|it| self.device_row(v, it, false, now))
+                .collect()
+        })
+    }
+
+    /// `get @device/<id>` from the device records: its id (`DV-3`) or its
+    /// name in any case (FT-884).
+    pub(crate) fn device_record(&self, want: &str) -> Option<Value> {
+        let now = self.tron.reader().now_ms();
+        self.store.read(|v, _| {
+            let all: Vec<&ItemState> = v.items.values().filter(|it| listed(it)).collect();
+            let hit = all
+                .iter()
+                .find(|it| id_str(self, v, it.id).eq_ignore_ascii_case(want))
+                .or_else(|| {
+                    all.iter().find(|it| {
+                        text(it, "state") == "ready" && text(it, "name").eq_ignore_ascii_case(want)
+                    })
+                })?;
+            Some(self.device_row(v, hit, true, now))
+        })
+    }
+}
+
+/// The jobs the brief names as the caller's (FT-899), at most
+/// [`MY_JOB_ROWS`], each with whether another session ran it. With no
+/// session every job of the agent counts; with one, that session's jobs and
+/// the others' still running (so a long job is not forgotten), and an ended
+/// job of another session is left out.
+fn own_jobs(jobs: Vec<(u64, JobOf)>, sid: Option<&str>) -> Vec<(u64, JobOf, bool)> {
+    jobs.into_iter()
+        .filter_map(|(no, j)| {
+            let other = sid.is_some_and(|s| s != j.session);
+            (!other || j.state == "running").then_some((no, j, other))
+        })
+        .take(MY_JOB_ROWS)
+        .collect()
+}
+
+/// The connection ended after the command was sent: it broke, or ssh
+/// timed out mid-call. Not "off" from the check before anything was sent
+/// (that one says nothing answered).
+fn went_down(f: &Failed) -> bool {
+    f.trouble == Trouble::Broke
+        || (f.trouble == Trouble::Off && !f.message.contains("nothing answered"))
+}
+
+/// Does this command end by restarting or shutting down the machine it runs
+/// on (FT-782)? Only the last simple command counts, and only its command
+/// word (after `sudo`, `env`, `nohup` and `VAR=value`): `reboot`,
+/// `sudo systemctl reboot`, `shutdown -r now`, `poweroff`, `init 6`. An
+/// argument (`grep reboot log`), `shutdown -c` or an earlier command does not.
+pub(crate) fn restarts(command: &str) -> bool {
+    let last = command
+        .split(['\n', ';', '&', '|'])
+        .map(str::trim)
+        .rfind(|c| !c.is_empty())
+        .unwrap_or("");
+    let mut words = last
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c| matches!(c, '(' | ')' | '"' | '\'')));
+    let mut cmd = None;
+    for w in words.by_ref() {
+        let base = w.rsplit('/').next().unwrap_or(w);
+        if matches!(base, "sudo" | "env" | "nohup" | "exec" | "doas")
+            || w.starts_with('-')
+            || w.contains('=')
+        {
+            continue;
+        }
+        cmd = Some(base);
+        break;
+    }
+    let rest: Vec<&str> = words.collect();
+    match cmd {
+        Some("reboot" | "poweroff" | "halt") => true,
+        Some("shutdown") => !rest.contains(&"-c"),
+        Some("init") => rest.first().is_some_and(|n| matches!(*n, "0" | "6")),
+        Some("systemctl") => rest
+            .iter()
+            .find(|w| !w.starts_with('-'))
+            .is_some_and(|w| matches!(*w, "reboot" | "poweroff" | "halt" | "kexec")),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use super::restarts;
+
+    #[test]
+    fn only_a_last_command_that_restarts_counts() {
+        for c in [
+            "reboot",
+            "sudo reboot",
+            "sudo -n systemctl reboot",
+            "/sbin/shutdown -r now",
+            "sudo poweroff",
+            "init 6",
+            "apt-get -y upgrade && sudo reboot",
+        ] {
+            assert!(restarts(c), "{c}");
+        }
+        for c in [
+            "grep shutdown /var/log/syslog",
+            "journalctl -b -1 | grep reboot",
+            "cat /var/log/shutdown",
+            "echo reboot",
+            "sudo shutdown -c",
+            "sudo reboot; echo after",
+            "systemctl status reboot.target",
+            "uptime",
+        ] {
+            assert!(!restarts(c), "{c}");
+        }
     }
 }
 
@@ -637,4 +876,48 @@ pub(crate) fn num(args: &Value, k: &str, default: u32) -> u32 {
 
 fn bytes(args: &Value) -> usize {
     (num(args, "max_bytes", OUTPUT_DEFAULT as u32) as usize).clamp(100, OUTPUT_MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job(session: &str, state: &str) -> JobOf {
+        JobOf {
+            device: "DV-1".into(),
+            command: "true".into(),
+            why: "synthetic".into(),
+            started_ms: 0,
+            by: "desk-a".into(),
+            session: session.into(),
+            state: state.into(),
+            ok: None,
+            summary: None,
+            exit: None,
+            limit_s: None,
+        }
+    }
+
+    /// FT-899: another session's ended job is not yours; its running one
+    /// stays, marked; without a session every job of the agent counts.
+    #[test]
+    fn your_jobs_are_this_sessions() {
+        let jobs = || {
+            vec![
+                (4, job("s-2-bbbb", "done")),
+                (3, job("s-2-bbbb", "running")),
+                (2, job("s-1-aaaa", "done")),
+                (1, job("s-1-aaaa", "running")),
+            ]
+        };
+        let got: Vec<(u64, bool)> = own_jobs(jobs(), Some("s-1-aaaa"))
+            .into_iter()
+            .map(|(n, _, other)| (n, other))
+            .collect();
+        assert_eq!(got, [(3, true), (2, false), (1, false)]);
+        assert_eq!(own_jobs(jobs(), None).len(), 4);
+        assert!(own_jobs(jobs(), None).iter().all(|(_, _, o)| !o));
+        let many: Vec<(u64, JobOf)> = (0..20).map(|n| (n, job("s-1-aaaa", "done"))).collect();
+        assert_eq!(own_jobs(many, Some("s-1-aaaa")).len(), MY_JOB_ROWS);
+    }
 }

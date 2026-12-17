@@ -476,3 +476,46 @@ fn a_caller_cannot_set_the_author() {
         json!([upd(&t, &fake, json!({"body":"x"}))]),
     ));
 }
+
+/// FT-957: `source` portal and capture are Flynn's doors (RC-053). An agent's
+/// note says mcp or nothing; it cannot claim portal or capture, nor move
+/// Flynn's note off one. Flynn on the Portal writes portal.
+#[test]
+fn only_flynn_writes_a_portal_or_capture_source() {
+    let t = boot();
+    for s in ["portal", "capture"] {
+        refused(
+            run(
+                &t,
+                &agent(),
+                json!([{"op":"create","kind":"note","fields":{"body":"b","for":"flynn","source":s}}]),
+            ),
+            &["RC-053"],
+        );
+    }
+    let mine = create_note(&t, &agent(), json!({"body":"b","source":"mcp"}));
+    refused(
+        run(
+            &t,
+            &agent(),
+            json!([upd(&t, &mine, json!({"source":"portal"}))]),
+        ),
+        &["RC-053"],
+    );
+    let his = create_note(&t, &flynn(), json!({"body":"his","source":"portal"}));
+    assert_eq!(field(&t, &his, "source"), json!("portal"));
+    refused(
+        run(
+            &t,
+            &agent(),
+            json!([upd(&t, &his, json!({"source":"mcp"}))]),
+        ),
+        &["RC-053"],
+    );
+    // tags on his note stay anyone's
+    ok(run(
+        &t,
+        &agent(),
+        json!([upd(&t, &his, json!({"tags":["shed"]}))]),
+    ));
+}

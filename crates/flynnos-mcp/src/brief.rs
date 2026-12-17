@@ -75,6 +75,8 @@ pub const PEERS_WINDOW_MIN: u32 = 30;
 const WORKING_ROWS: usize = 5;
 /// How many of them a tight budget leaves: the three the card names.
 const WORKING_FLOOR: usize = 3;
+/// The `focus_items` rows the budget cutter keeps (FT-886).
+const FOCUS_FLOOR: usize = 5;
 /// Status updates in one brief (FT-677).
 pub const STATUS_ROWS: usize = 3;
 /// Characters of body an older status update keeps, and the fewest the newest
@@ -236,7 +238,11 @@ pub fn default_rule_scopes() -> Vec<(String, Vec<String>)> {
             })
             .collect()
     };
-    let mut v = set(&["desk-a", "desk-b", "phone"], &["all", "pm"]);
+    // FT-881: the remote connector is where PM work is done too
+    let mut v = set(
+        &["desk-a", "desk-b", "phone", "remote-claude"],
+        &["all", "pm"],
+    );
     v.extend(set(&["code", "hook", "runner"], &["all", "code"]));
     // by name: the settings file is a JSON object, which reads back sorted
     v.sort();
@@ -428,6 +434,9 @@ struct Gathered {
     now_local: String,
     today: String,
     rules: Vec<RuleRow>,
+    /// Live rules of scopes this principal is not served, counted by scope
+    /// (FT-881), so the brief can say the rules were filtered.
+    rules_other: BTreeMap<String, usize>,
     computed: retract::Computed,
     /// Procedure loads told of a change by these retractions: (digest
     /// loaded, digest current now).
@@ -833,7 +842,13 @@ where
         // FT-406: the model text is never cut by the list cutter, so a small
         // budget would be blown by it alone. Below its floor, send a pointer.
         let budget = req.budget.unwrap_or(cfg.budget_default.max(BUDGET_MIN));
-        let model_floor = tokens_of(&g.model) + MODEL_HEADROOM;
+        // FT-886: with a focus and a budget the caller set, the focus rows
+        // come before the model text (which `get @kinds` gives anyway)
+        let focus_tokens = match (&g.focus, req.budget_given) {
+            (Some((_, items, _)), true) => tokens_of(&json!(items).to_string()),
+            _ => 0,
+        };
+        let model_floor = tokens_of(&g.model) + MODEL_HEADROOM + focus_tokens;
         let model_cut = send_model && budget < model_floor;
         let send_model = send_model && !model_cut;
         if let (Some(sid), true) = (&sid, send_model) {
@@ -885,6 +900,17 @@ where
         } else {
             o.push("rules", rules_json(&g.rules));
         }
+        // FT-881: say when rules of other scopes were left out, and how to
+        // read them
+        if !g.rules_other.is_empty() {
+            let shown = cfg.scopes_for(agent.as_deref());
+            let first = g.rules_other.keys().next().cloned().unwrap_or_default();
+            o.push(
+                "rules_scopes",
+                json!({"shown": shown, "other": g.rules_other,
+                       "read": format!("find {{\"queries\":[{{\"kinds\":[\"rule\"],\"filter\":{{\"scope\":\"{first}\"}}}}]}}")}),
+            );
+        }
         o.push("goal", json!(cfg.goal));
         o.push("marker", json!(marker_text));
         o.push("session", json!(sid));
@@ -927,7 +953,10 @@ where
         if let Some(s) = &g.status {
             o.push("status_updates", s.clone());
         }
-        if let Some(d) = self.store.read(|v, _| self.device_lines(v, who)) {
+        if let Some(d) = self
+            .store
+            .read(|v, _| self.device_lines(v, who, sid.as_deref()))
+        {
             o.push("devices", d);
         }
         if let Some(w) = &g.working_on {
@@ -1102,6 +1131,25 @@ where
     ) -> Vec<RuleRow> {
         let cfg = &self.brief_cfg;
         scoped_rules(gather(&*cfg.rules, v), &cfg.scopes_for(agent), focus)
+    }
+
+    /// The live rules this principal is not served, counted by scope
+    /// (FT-881): what [`Self::rules_for`] left out.
+    pub(crate) fn rules_left_out(
+        &self,
+        v: &View,
+        agent: Option<&str>,
+        focus: Option<&str>,
+    ) -> BTreeMap<String, usize> {
+        let cfg = &self.brief_cfg;
+        let scopes = cfg.scopes_for(agent);
+        let mut out = BTreeMap::new();
+        for r in gather(&*cfg.rules, v) {
+            if !scopes.iter().any(|s| s == r.scope()) && focus != Some(r.scope()) {
+                *out.entry(r.scope().to_owned()).or_insert(0) += 1;
+            }
+        }
+        out
     }
 
     /// The `prov` label of an item: who created it, from the role TRON
@@ -1695,6 +1743,7 @@ where
             None => Vec::new(),
         };
         let rules = self.rules_for(v, agent, focus_id.as_deref());
+        let rules_other = self.rules_left_out(v, agent, focus_id.as_deref());
 
         let mut g = Gathered {
             marker: v.any_entry.then_some(marker),
@@ -1703,6 +1752,7 @@ where
             now_local: self.local(now),
             today: self.cfg.time_zone.date(now),
             rules,
+            rules_other,
             computed,
             proc_told,
             status: self.status_rows(v, now, basis),
@@ -1812,8 +1862,16 @@ fn cut_to_budget(
     if !over(o) {
         return cut;
     }
-    // legacy tail lists first: blocked, dangling, then the plugin lists
-    let mut order: Vec<(&str, usize)> = vec![("blocked", 0), ("dangling", 0)];
+    // FT-887: the long reference parts go first: old device jobs, the raw
+    // Kora lines and the device lines (their totals stay, and each is one
+    // call away), so a small budget keeps the work rows (overdue first)
+    let mut order: Vec<(&str, usize)> = vec![
+        ("devices.your_jobs", 0),
+        ("kora.top", 0),
+        ("devices.list", 0),
+    ];
+    // then the legacy tail lists: blocked, dangling, then the plugin lists
+    order.extend([("blocked", 0), ("dangling", 0)]);
     for k in tail_keys {
         if k != "needs_flynn" {
             order.push((k.as_str(), 0));
@@ -1825,7 +1883,8 @@ fn cut_to_budget(
         ("working_on.items", WORKING_FLOOR),
         ("changes.recent", 0),
         ("decisions_since", 0),
-        ("focus_items", 0),
+        // FT-886: what the caller asked to focus on keeps its first rows
+        ("focus_items", FOCUS_FLOOR),
         ("projects", 0),
         ("others", 0),
         ("github.open_prs", 0),
@@ -1915,6 +1974,45 @@ mod tests {
         assert_eq!(w["items"], list(3));
     }
 
+    /// FT-887: device lines, old jobs and raw Kora lines go before the
+    /// overdue rows; FT-886: the focus rows keep their first five.
+    #[test]
+    fn reference_parts_go_before_work_rows_and_focus_keeps_five() {
+        let line = |i: usize| {
+            json!(format!(
+                "DV-{i} a long synthetic device line {}",
+                "x".repeat(60)
+            ))
+        };
+        let mut o = Ordered::new();
+        o.push(
+            "devices",
+            json!({"total": 30, "list": (0..30).map(line).collect::<Vec<_>>(),
+                   "your_jobs": list(6)}),
+        );
+        o.push(
+            "kora",
+            json!({"top": (0..10).map(line).collect::<Vec<_>>()}),
+        );
+        o.push("focus_items", list(40));
+        o.push("overdue", list(3));
+        o.push("cut", json!([]));
+        let budget = tokens_of(&o.to_text()) - 900;
+        let tail = vec!["overdue".to_owned()];
+        let cut = cut_to_budget(&mut o, budget, &tail, false);
+        assert_eq!(
+            cut,
+            ["devices.your_jobs", "kora.top", "devices.list"],
+            "{cut:?}"
+        );
+        assert_eq!(o.get("overdue"), Some(&list(3)));
+        assert_eq!(o.get("devices").unwrap()["total"], 30);
+        // a tiny budget: the overdue rows go, five focus rows stay
+        let cut = cut_to_budget(&mut o, BUDGET_MIN / 10, &tail, false);
+        assert!(cut.iter().any(|c| c == "focus_items"), "{cut:?}");
+        assert_eq!(o.get("focus_items"), Some(&list(5)));
+    }
+
     /// C-27: a long `rules` block does not make the cutter drop rows, and the
     /// rules themselves are never cut.
     #[test]
@@ -1951,6 +2049,7 @@ mod tests {
         let cfg = BriefCfg::default();
         assert_eq!(cfg.scopes_for(Some("desk-a")), ["all", "pm"]);
         assert_eq!(cfg.scopes_for(Some("phone")), ["all", "pm"]);
+        assert_eq!(cfg.scopes_for(Some("remote-claude")), ["all", "pm"]);
         assert_eq!(cfg.scopes_for(Some("runner")), ["all", "code"]);
         assert_eq!(cfg.scopes_for(Some("someone")), ["all"]);
         assert_eq!(cfg.scopes_for(None), ["all"]);

@@ -424,6 +424,12 @@ pub trait Schema: Send + Sync {
     fn computed_fields(&self) -> Vec<String> {
         Vec::new()
     }
+    /// The type of a computed field's values (a closed list, true or false,
+    /// a number), so a filter on it is checked like a stored field's
+    /// (FT-984). Default `None`: not checked.
+    fn computed_type(&self, _field: &str) -> Option<FieldType> {
+        None
+    }
     /// Whether this schema computes `field` for items of `kind`, so a read
     /// that needs one computed field (the brief's urgency) asks only the
     /// kinds that have it. Default: any of [`Schema::computed_fields`].
@@ -433,6 +439,13 @@ pub trait Schema: Send + Sync {
     /// The computed fields of one item at `now` (ms since 1970 UTC).
     fn computed(&self, _view: &View, _it: &ItemState, _now: i64) -> FieldMap {
         FieldMap::new()
+    }
+    /// Whether an item that is not closed is finished all the same by its
+    /// own status (a stage that is done or deferred), so `state` open or
+    /// closed in `find` sorts it as closed (FT-904); a plan's `where`
+    /// keeps the stored close, as close and reopen check it. Default false.
+    fn settled(&self, _it: &ItemState) -> bool {
+        false
     }
     /// Whether items of `kind` show in reads that name no kind (`find`,
     /// `brief`, a `where` without kinds). Registry kinds (categories) are

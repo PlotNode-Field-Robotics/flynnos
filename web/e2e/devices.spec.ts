@@ -20,6 +20,52 @@ test('the list shows up, off, checking and waiting, and off is not an alarm', as
   expect(state.calls.filter((c) => c.includes('/devices'))).toEqual(['GET /devices']);
 });
 
+test('tiles sit in groups with counts, a picture each, and the filter narrows them', async ({ page }) => {
+  await openShell(page, '/devices');
+  await expect(page.getByTestId('counts')).toHaveText('1 up, 1 off, 2 not known yet, 1 screen, 1 waiting.');
+  const list = page.getByTestId('list');
+  await expect(list.getByRole('heading', { level: 2 })).toHaveText(['Waiting for your yes 1', 'Machines 4', 'Screens 1']);
+  // the picture comes from what the device already says about itself
+  await expect(list.locator('[data-device="DV-2"] [data-kind]')).toHaveAttribute('data-kind', 'tablet');
+  await expect(list.locator('[data-device="DV-6"] [data-kind]')).toHaveAttribute('data-kind', 'tv');
+  await expect(list.locator('[data-device="DV-1"] [data-kind]')).toHaveAttribute('data-kind', 'device');
+  // a screen runs no commands; only facts the server sent are shown
+  await expect(list.locator('[data-device="DV-6"]')).toContainText('Commands');
+  await expect(list.locator('[data-device="DV-6"]')).not.toContainText('Last used');
+  await expect(list.locator('[data-device="DV-3"]')).toContainText('Nothing run');
+  await page.getByRole('button', { name: /^Up/ }).click();
+  await expect(list.locator('[data-device]')).toHaveCount(1);
+  await expect(list.locator('[data-device="DV-1"]')).toBeVisible();
+  await page.getByRole('button', { name: /^Off/ }).click();
+  await expect(list.locator('[data-device]')).toHaveCount(1);
+  await expect(list.locator('[data-device="DV-2"]')).toBeVisible();
+  await page.getByRole('button', { name: /^Screens/ }).click();
+  await expect(list.locator('[data-device]')).toHaveCount(1);
+  await expect(list.locator('[data-device="DV-6"]')).toBeVisible();
+  await page.getByRole('button', { name: /^All/ }).click();
+  await expect(list.locator('[data-device]')).toHaveCount(6);
+});
+
+test('Approve on a waiting tile opens the approve step and approves nothing by itself', async ({ page }) => {
+  const state = await openShell(page, '/devices');
+  await page.getByTestId('tile-approve').click();
+  await expect(page).toHaveURL(/\/devices\?d=DV-4$/);
+  await expect(page.getByTestId('approve')).toBeVisible();
+  expect(state.calls.filter((c) => !c.startsWith('GET '))).toEqual([]);
+});
+
+test('a tile opens its device, and the device names its Codex page or says there is none', async ({ page }) => {
+  await openShell(page, '/devices');
+  await page.locator('[data-device="DV-1"] a').click();
+  await expect(page).toHaveURL(/\/devices\?d=DV-1$/);
+  const codex = page.getByTestId('pane').getByTestId('codex');
+  await expect(page.getByTestId('pane')).toContainText('Codex page');
+  await expect(codex).toHaveText('CDX-1 Bench: device page');
+  await expect(codex.getByRole('link')).toHaveAttribute('href', '/i/CDX-1');
+  await page.goto('/devices?d=DV-2');
+  await expect(page.getByTestId('codex')).toHaveText('No Codex page yet');
+});
+
 test('an open device shows its notes as safe markdown, its ways in and its recent commands', async ({ page }) => {
   await openShell(page, '/devices?d=DV-1');
   const pane = page.getByTestId('pane');

@@ -122,6 +122,8 @@ impl Where {
                 Map::new()
             }
         };
+        let mut filter = filter;
+        normalize_filter(schema, &mut filter);
         let mut known: Vec<String> = PSEUDO.iter().map(|s| (*s).to_owned()).collect();
         known.extend(LINK_KEYS.iter().map(|s| (*s).to_owned()));
         let computed_all = schema.computed_fields();
@@ -487,6 +489,49 @@ pub fn op_holds(
     })
 }
 
+/// Make filter values typed in any case match as `get` reads them (FT-940):
+/// `id` and `parent` (` ft-3`, `F-58`) become the item id as shown (`FT-3`,
+/// `F-058`); `category` codes are lower case.
+pub fn normalize_filter(schema: &dyn Schema, filter: &mut Map<String, Value>) {
+    fn each(v: &mut Value, f: &dyn Fn(&str) -> String) {
+        match v {
+            Value::String(s) => *s = f(s),
+            Value::Array(a) => a.iter_mut().for_each(|x| each(x, f)),
+            Value::Object(o) => {
+                for (op, x) in o.iter_mut() {
+                    // exists and the length operators take no text;
+                    // contains is a part of an id, in any case already
+                    if !["exists", "len_gt", "len_lt", "contains"].contains(&op.as_str()) {
+                        each(x, f);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let id = |s: &str| -> String {
+        let t = s.trim();
+        let t = match t.split_once('-') {
+            Some((p, n)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_alphabetic()) => {
+                format!("{}-{n}", p.to_ascii_uppercase())
+            }
+            _ => t.to_owned(),
+        };
+        match crate::plan::parse_id(schema, &t) {
+            Ok(n) => crate::ids::display(n),
+            Err(_) => t,
+        }
+    };
+    for k in ["id", "parent"] {
+        if let Some(v) = filter.get_mut(k) {
+            each(v, &id);
+        }
+    }
+    if let Some(v) = filter.get_mut("category") {
+        each(v, &|s: &str| s.trim().to_lowercase());
+    }
+}
+
 /// The values of a closed list field (an enum) of `kind`, in their order.
 pub fn rank_of<'a>(schema: &'a dyn Schema, kind: &str, field: &str) -> Option<&'a [String]> {
     let f = schema.kind(kind)?.field(field)?;
@@ -556,8 +601,26 @@ pub fn check_values(
             vec![FieldType::Bool]
         } else if ["kind", "id", "parent"].contains(&k.as_str()) {
             vec![FieldType::Text { max: 0 }]
-        } else if computed.contains(k) || PSEUDO.contains(&k.as_str()) {
+        } else if PSEUDO.contains(&k.as_str()) {
             continue;
+        } else if computed.contains(k) {
+            // a computed field's own type (FT-984), and the stored field of
+            // that name in a kind that keeps one (FT-560)
+            let Some(t) = schema.computed_type(k) else {
+                continue;
+            };
+            let mut ts = vec![t];
+            ts.extend(
+                schema
+                    .kinds()
+                    .iter()
+                    .filter(|kd| match kinds {
+                        Some(ks) if !ks.is_empty() => ks.contains(&kd.name),
+                        _ => schema.listed(&kd.name),
+                    })
+                    .filter_map(|kd| kd.field(k).map(|f| f.ty.clone())),
+            );
+            ts
         } else {
             schema
                 .kinds()

@@ -15,6 +15,11 @@
 //! tool's job numbers come from), newest first, the command text and the
 //! reason masked again with the tool's masker. Never sent: `host_keys`, key
 //! paths, or what a command printed (that is never kept).
+//!
+//! A ready device also carries `codex`: the Codex articles linked to it
+//! (FT-869), as `{id, title}` in id order. A link counts when its type is
+//! `relates`, `about` or `references`, in either direction (article to device
+//! or device to article); a voided article is left out.
 
 use crate::devices::LOOK_EVERY_S;
 use flynnos_devices::reach::Reach;
@@ -30,6 +35,46 @@ use std::sync::Arc;
 const JOBS_SHOWN: usize = 8;
 /// The longest command text sent, in characters.
 const COMMAND_SHOWN: usize = 500;
+/// The longest Codex article title sent, in characters.
+const TITLE_SHOWN: usize = 120;
+/// The link types that tie a Codex article to a device, either way round.
+const CODEX_LINKS: [&str; 3] = ["relates", "about", "references"];
+
+/// The Codex articles linked to device `id` (see the module note), as
+/// `{id, title}` in id order.
+fn codex_of(v: &flynnos_items::model::View, id: u64) -> Vec<Value> {
+    let ours = |ty: &str| CODEX_LINKS.contains(&ty);
+    let out = v.items.get(&id).into_iter().flat_map(|it| {
+        it.links
+            .iter()
+            .filter(|l| ours(&l.ty))
+            .map(|l| l.to)
+            .collect::<Vec<_>>()
+    });
+    let inbound = v
+        .inbound
+        .get(&id)
+        .into_iter()
+        .flatten()
+        .filter(|(ty, _)| ours(ty))
+        .map(|(_, from)| *from);
+    let mut ids: Vec<u64> = out
+        .chain(inbound)
+        .filter(|a| {
+            v.items
+                .get(a)
+                .is_some_and(|it| it.kind == "article" && !it.voided)
+        })
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.into_iter()
+        .map(|a| {
+            json!({"id": display(a),
+                "title": v.items.get(&a).map_or_else(String::new, |it| tame(text(it, "title"), TITLE_SHOWN, false))})
+        })
+        .collect()
+}
 
 pub struct StoreDevices<S: disc::Store>
 where
@@ -103,18 +148,22 @@ where
 {
     fn view(&self) -> Value {
         let reader = self.tron.reader();
-        let mut items: Vec<ItemState> = reader.read(|v, _| {
-            v.items
-                .values()
-                .filter(|it| {
-                    it.kind == flynnos_records::kinds::DEVICE
-                        && it.closed.is_none()
-                        && !it.voided
-                        && text(it, "state") != "retired"
-                })
-                .cloned()
-                .collect()
-        });
+        let (mut items, mut codex): (Vec<ItemState>, std::collections::BTreeMap<u64, Vec<Value>>) =
+            reader.read(|v, _| {
+                let items: Vec<ItemState> = v
+                    .items
+                    .values()
+                    .filter(|it| {
+                        it.kind == flynnos_records::kinds::DEVICE
+                            && it.closed.is_none()
+                            && !it.voided
+                            && text(it, "state") != "retired"
+                    })
+                    .cloned()
+                    .collect();
+                let codex = items.iter().map(|it| (it.id, codex_of(v, it.id))).collect();
+                (items, codex)
+            });
         items.sort_by_key(|it| it.id);
         let hide = self.reach.as_ref().map(|r| r.masker());
         let mask = |s: &str| hide.as_ref().map_or_else(|| s.to_owned(), |m| m.text(s));
@@ -182,6 +231,7 @@ where
                     "checked_ms": seen.as_ref().map(|s| s.at_ms),
                     "last_used_ms": jobs.first().map(|j| j["at_ms"].clone()),
                     "jobs": jobs,
+                    "codex": codex.remove(&it.id).unwrap_or_default(),
                 })
             })
             .collect();

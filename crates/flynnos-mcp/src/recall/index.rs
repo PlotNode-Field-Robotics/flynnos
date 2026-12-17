@@ -1,0 +1,823 @@
+//! The `recall` index (FT-854): passages and the entity directory, built in
+//! memory from the ledger view. Pure Rust, `std` and `serde_json` only; at
+//! about a thousand items a build takes milliseconds, so there is no SQLite.
+//!
+//! **Passages** are the searchable units: a ticket's subject and body (cut at
+//! its headings), each comment, each Codex section, each decision or rule,
+//! each status-update item. Each keeps its parent id, kind, anchor and the
+//! time its text was recorded.
+//!
+//! **Entities** are the names a question can use: devices (and the asset a
+//! device is), assets, Codex titles and tags, and aliases (a device's config
+//! id, an asset's handle). An all-capitals name such as `TABLE` matches only
+//! as written, so `table` in prose is not the device. Any item id (`DV-4`,
+//! `FT-12`) is an entity too.
+//!
+//! Ranking is BM25 over the remaining words, plus a bonus per resolved entity
+//! (a link to it, then a mention of it), times a weight for the kind of record
+//! (Codex first, status updates last).
+
+use super::text::{self, Section};
+use flynnos_items::ids::{display, make_id};
+use flynnos_items::model::{Event, ItemState, Meta, View, id_of_ref};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+/// What a passage is, for ranking by authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Class {
+    Codex,
+    Decision,
+    Rule,
+    Ticket,
+    Comment,
+    Status,
+}
+
+impl Class {
+    pub const ALL: [Class; 6] = [
+        Class::Codex,
+        Class::Decision,
+        Class::Rule,
+        Class::Ticket,
+        Class::Comment,
+        Class::Status,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Class::Codex => "codex",
+            Class::Decision => "decision",
+            Class::Rule => "rule",
+            Class::Ticket => "ticket",
+            Class::Comment => "comment",
+            Class::Status => "status_update",
+        }
+    }
+
+    /// Authority order for `procedure`: Codex, then decisions and rules,
+    /// tickets, comments, status updates.
+    pub fn tier(self) -> u8 {
+        match self {
+            Class::Codex => 0,
+            Class::Decision | Class::Rule => 1,
+            Class::Ticket => 2,
+            Class::Comment => 3,
+            Class::Status => 4,
+        }
+    }
+
+    /// The score multiplier of this kind of record. Status updates are
+    /// timeline anchors, not the source of truth, so they weigh least.
+    pub fn weight(self, procedure: bool) -> f64 {
+        match (self, procedure) {
+            (Class::Codex, false) => 1.4,
+            (Class::Decision | Class::Rule, false) => 1.2,
+            (Class::Ticket, false) => 1.0,
+            (Class::Comment, false) => 0.85,
+            (Class::Status, false) => 0.6,
+            (Class::Codex, true) => 2.0,
+            (Class::Decision | Class::Rule, true) => 1.5,
+            (Class::Ticket, true) => 1.0,
+            (Class::Comment, true) => 0.8,
+            (Class::Status, true) => 0.5,
+        }
+    }
+}
+
+/// One searchable unit.
+#[derive(Clone, Debug)]
+pub struct Passage {
+    /// The item it belongs to (a comment's item, too).
+    pub item: u64,
+    /// The item's kind, or `comment`.
+    pub kind: String,
+    pub class: Class,
+    /// Where in the item: a heading slug, `c<no>` for a comment, ...
+    pub anchor: String,
+    pub heading: Option<String>,
+    pub text: String,
+    pub recorded_ms: i64,
+    /// current, closed or historical
+    pub state: &'static str,
+    /// written by an outside source (a connector, a device), RL-52
+    pub outside: bool,
+    terms: HashMap<String, u32>,
+    len: u32,
+    /// entities named in it (by name or alias, case rules applied)
+    mentions: BTreeSet<usize>,
+    /// item ids written in it (`DV-4`)
+    ids: BTreeSet<u64>,
+}
+
+/// What the index knows about one item with passages.
+#[derive(Clone, Debug, Default)]
+pub struct ItemInfo {
+    pub title: String,
+    /// items it links to or that link to it (attachments left out), and a
+    /// status update's `items`
+    pub linked: BTreeSet<u64>,
+    pub tags: Vec<String>,
+    mentions: BTreeSet<usize>,
+    ids: BTreeSet<u64>,
+}
+
+/// A name an entity answers to.
+#[derive(Clone, Debug)]
+pub struct Name {
+    pub text: String,
+    words: Vec<String>,
+    /// all capitals: matches only as written
+    pub exact_case: bool,
+    /// `name` or `alias`
+    pub how: &'static str,
+}
+
+impl Name {
+    fn new(text: &str, how: &'static str) -> Option<Name> {
+        let words: Vec<String> = text::raw_words(text)
+            .into_iter()
+            .map(|(_, w)| w.to_owned())
+            .collect();
+        if words.is_empty() {
+            return None;
+        }
+        let exact_case = text.chars().any(char::is_alphabetic)
+            && !text.chars().any(char::is_lowercase)
+            && words.len() == 1;
+        let words = if exact_case {
+            words
+        } else {
+            words.iter().map(|w| w.to_lowercase()).collect()
+        };
+        Some(Name {
+            text: text.trim().to_owned(),
+            words,
+            exact_case,
+            how,
+        })
+    }
+
+    fn word_eq(&self, i: usize, w: &str) -> bool {
+        if self.exact_case {
+            self.words[i] == w
+        } else {
+            self.words[i].eq_ignore_ascii_case(w) || self.words[i] == w.to_lowercase()
+        }
+    }
+}
+
+/// A thing a question can name.
+#[derive(Clone, Debug)]
+pub struct Entity {
+    /// `DV-4`, or `tag:devices`
+    pub key: String,
+    pub item: Option<u64>,
+    /// device, asset, article or tag
+    pub kind: &'static str,
+    pub names: Vec<Name>,
+    /// other items that are the same thing (a device's asset)
+    pub also: Vec<u64>,
+    pub tag: Option<String>,
+    pub retired: bool,
+}
+
+/// The whole index, as of one ledger position.
+pub struct Index {
+    /// The ledger position it was built at.
+    pub seq: u64,
+    pub passages: Vec<Passage>,
+    pub items: BTreeMap<u64, ItemInfo>,
+    pub entities: Vec<Entity>,
+    df: HashMap<String, u32>,
+    avg_len: f64,
+    /// first lower-case word of a name -> (entity, name)
+    by_word: HashMap<String, Vec<(usize, usize)>>,
+}
+
+fn s<'a>(it: &'a ItemState, f: &str) -> Option<&'a str> {
+    it.fields
+        .get(f)
+        .and_then(Value::as_str)
+        .filter(|x| !x.trim().is_empty())
+}
+
+fn strs(it: &ItemState, f: &str) -> Vec<String> {
+    it.fields
+        .get(f)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `DV-4` (or `F-006`) to its item id.
+pub fn parse_ref(s: &str) -> Option<u64> {
+    let (p, n) = s.trim().rsplit_once('-')?;
+    if p.is_empty() || !p.bytes().all(|b| b.is_ascii_uppercase()) || p.len() > 4 {
+        return None;
+    }
+    let n: u64 = n.parse().ok()?;
+    make_id(p, n)
+}
+
+/// Every item id written in `s` (`DV-4`, `CDX-85`, `F-006`).
+fn ids_in(s: &str) -> BTreeSet<u64> {
+    let b = s.as_bytes();
+    let mut out = BTreeSet::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_uppercase() && (i == 0 || !b[i - 1].is_ascii_alphanumeric()) {
+            let p_end = i + b[i..].iter().take_while(|c| c.is_ascii_uppercase()).count();
+            if p_end < b.len() && b[p_end] == b'-' {
+                let n_end = p_end
+                    + 1
+                    + b[p_end + 1..]
+                        .iter()
+                        .take_while(|c| c.is_ascii_digit())
+                        .count();
+                let boundary = n_end >= b.len() || !b[n_end].is_ascii_alphanumeric();
+                if n_end > p_end + 1
+                    && boundary
+                    && let Some(id) = parse_ref(&s[i..n_end])
+                {
+                    out.insert(id);
+                }
+                i = n_end.max(i + 1);
+                continue;
+            }
+            i = p_end;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The time field `f` of `it` was last written.
+fn written_at(it: &ItemState, f: &str) -> i64 {
+    it.history
+        .iter()
+        .rev()
+        .find_map(|h| match &h.ev {
+            Event::Patched { set, .. } | Event::KindChanged { set, .. } if set.contains_key(f) => {
+                Some(h.meta.t)
+            }
+            _ => None,
+        })
+        .unwrap_or(it.created.t)
+}
+
+/// The class of an item's own passages, or None when it has none.
+fn class_of(kind: &str) -> Option<Class> {
+    Some(match kind {
+        "article" => Class::Codex,
+        "decision" | "legacy_decision" => Class::Decision,
+        "rule" | "instruction" => Class::Rule,
+        "status_update" => Class::Status,
+        k if flynnos_tickets::kinds::is_ticket(k) => Class::Ticket,
+        _ => return None,
+    })
+}
+
+/// Kinds whose comments are never indexed: people (RL-53) and Flynn's
+/// own marks.
+fn private_kind(kind: &str) -> bool {
+    matches!(kind, "person" | "mark")
+}
+
+fn state_of(it: &ItemState, class: Class) -> &'static str {
+    if class == Class::Status {
+        return "historical";
+    }
+    let gone = it.closed.is_some()
+        || matches!(s(it, "status"), Some("rejected" | "withdrawn"))
+        || s(it, "state") == Some("retired");
+    if gone { "closed" } else { "current" }
+}
+
+/// One raw passage before its words are counted.
+struct Raw {
+    anchor: String,
+    heading: Option<String>,
+    text: String,
+    recorded_ms: i64,
+}
+
+fn raw_sections(md: &str, first: &str, at: i64) -> Vec<Raw> {
+    text::sections(md, first)
+        .into_iter()
+        .map(
+            |Section {
+                 heading,
+                 anchor,
+                 text,
+             }| Raw {
+                anchor,
+                heading,
+                text,
+                recorded_ms: at,
+            },
+        )
+        .collect()
+}
+
+/// The passages of one item's own fields.
+fn item_raws(it: &ItemState, class: Class) -> Vec<Raw> {
+    let one = |anchor: &str, text: String, at: i64| Raw {
+        anchor: anchor.into(),
+        heading: None,
+        text,
+        recorded_ms: at,
+    };
+    let mut out = Vec::new();
+    match class {
+        Class::Codex => {
+            if let Some(b) = s(it, "body") {
+                out.extend(raw_sections(b, "top", written_at(it, "body")));
+            }
+            if let Some(n) = s(it, "notes") {
+                out.extend(raw_sections(n, "notes", written_at(it, "notes")));
+            }
+            let mut sum = String::new();
+            for f in ["why", "area"] {
+                if let Some(x) = s(it, f) {
+                    sum.push_str(x);
+                    sum.push('\n');
+                }
+            }
+            for x in strs(it, "need") {
+                sum.push_str(&x);
+                sum.push('\n');
+            }
+            if out.is_empty() || !sum.trim().is_empty() {
+                out.push(one("about", sum.trim().to_owned(), it.updated.t));
+            }
+        }
+        Class::Decision => {
+            let mut sum = String::new();
+            for f in ["question", "outcome"] {
+                if let Some(x) = s(it, f) {
+                    sum.push_str(x);
+                    sum.push('\n');
+                }
+            }
+            out.push(one("summary", sum.trim().to_owned(), it.created.t));
+            for f in ["body", "md"] {
+                if let Some(b) = s(it, f) {
+                    out.extend(raw_sections(b, "body", written_at(it, f)));
+                }
+            }
+            for f in ["reading", "words"] {
+                if let Some(b) = s(it, f) {
+                    out.push(one(f, b.trim().to_owned(), written_at(it, f)));
+                }
+            }
+        }
+        Class::Rule => {
+            let mut t = String::new();
+            for f in ["text", "md", "gotcha"] {
+                if let Some(x) = s(it, f) {
+                    t.push_str(x);
+                    t.push('\n');
+                }
+            }
+            out.push(one("text", t.trim().to_owned(), it.updated.t));
+        }
+        Class::Ticket => {
+            let body = s(it, "body").unwrap_or("");
+            let mut parts = raw_sections(body, "body", written_at(it, "body"));
+            if parts.is_empty() {
+                parts.push(one("body", String::new(), it.created.t));
+            }
+            out.extend(parts);
+        }
+        Class::Status => {
+            let at = written_at(it, "body");
+            for sec in text::sections(s(it, "body").unwrap_or(""), "top") {
+                let base = sec.anchor.clone();
+                for (n, item) in text::items(&sec.text).into_iter().enumerate() {
+                    out.push(Raw {
+                        anchor: format!("{base}-{}", n + 1),
+                        heading: sec.heading.clone(),
+                        text: item,
+                        recorded_ms: at,
+                    });
+                }
+            }
+            if out.is_empty() {
+                out.push(one("top", String::new(), it.created.t));
+            }
+        }
+        Class::Comment => {}
+    }
+    out
+}
+
+/// The title an item shows under.
+fn title_of(it: &ItemState) -> String {
+    ["title", "subject", "name", "code"]
+        .iter()
+        .find_map(|f| s(it, f))
+        .unwrap_or("")
+        .to_owned()
+}
+
+impl Index {
+    /// Build the index from `view` at ledger position `seq`. `outside` says
+    /// whether a write (an item's creation, a comment) came from an outside
+    /// source.
+    pub fn build(view: &View, seq: u64, outside: &dyn Fn(&Meta) -> bool) -> Index {
+        let entities = entities(view);
+        let mut by_word: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+        for (e, ent) in entities.iter().enumerate() {
+            for (n, name) in ent.names.iter().enumerate() {
+                by_word
+                    .entry(name.words[0].to_lowercase())
+                    .or_default()
+                    .push((e, n));
+            }
+        }
+        // longest names first, so `MacBook Pro 2` wins over `MacBook Pro`
+        for v in by_word.values_mut() {
+            v.sort_by_key(|(e, n)| std::cmp::Reverse(entities[*e].names[*n].words.len()));
+        }
+        let mut ix = Index {
+            seq,
+            passages: Vec::new(),
+            items: BTreeMap::new(),
+            entities,
+            df: HashMap::new(),
+            avg_len: 1.0,
+            by_word,
+        };
+        for it in view.items.values() {
+            if it.voided || private_kind(&it.kind) {
+                continue;
+            }
+            let own = class_of(&it.kind);
+            let comments = view.comments.get(&it.id).map_or(&[][..], Vec::as_slice);
+            if own.is_none() && comments.is_empty() {
+                continue;
+            }
+            let title = title_of(it);
+            let mut info = ItemInfo {
+                title: title.clone(),
+                tags: strs(it, "tags"),
+                ..ItemInfo::default()
+            };
+            let outs = view.links_out(it.id).into_iter().map(|l| id_of_ref(&l.to));
+            let ins = view
+                .backlinks(it.id)
+                .into_iter()
+                .map(|l| id_of_ref(&l.from));
+            let named = strs(it, "items").into_iter().map(|x| parse_ref(&x));
+            // only live items that may be shown: no voided ones, no people
+            // (RL-53) and no marks
+            info.linked
+                .extend(outs.chain(ins).chain(named).flatten().filter(|id| {
+                    view.items
+                        .get(id)
+                        .is_some_and(|o| !o.voided && !private_kind(&o.kind))
+                }));
+            let item_outside = it.history.first().is_none_or(|h| outside(&h.meta));
+            if let Some(class) = own {
+                let state = state_of(it, class);
+                for (n, r) in item_raws(it, class).into_iter().enumerate() {
+                    // the title rides on the first passage only, so a long
+                    // ticket's title does not count once per section
+                    let head = if n == 0 { title.as_str() } else { "" };
+                    ix.push(it, &it.kind, class, r, state, item_outside, head, &mut info);
+                }
+            }
+            let state = match own {
+                Some(c) if state_of(it, c) == "closed" => "closed",
+                _ => "current",
+            };
+            for c in comments {
+                let r = Raw {
+                    anchor: format!("c{}", c.no),
+                    heading: None,
+                    text: c.body.clone(),
+                    recorded_ms: c.meta.t,
+                };
+                ix.push(
+                    it,
+                    "comment",
+                    Class::Comment,
+                    r,
+                    state,
+                    outside(&c.meta),
+                    "",
+                    &mut info,
+                );
+            }
+            ix.items.insert(it.id, info);
+        }
+        let total: u64 = ix.passages.iter().map(|p| u64::from(p.len)).sum();
+        ix.avg_len = (total as f64 / ix.passages.len().max(1) as f64).max(1.0);
+        ix
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push(
+        &mut self,
+        it: &ItemState,
+        kind: &str,
+        class: Class,
+        r: Raw,
+        state: &'static str,
+        outside: bool,
+        head: &str,
+        info: &mut ItemInfo,
+    ) {
+        let mut indexed = String::with_capacity(head.len() + r.text.len() + 40);
+        indexed.push_str(head);
+        indexed.push('\n');
+        if let Some(h) = &r.heading {
+            indexed.push_str(h);
+            indexed.push('\n');
+        }
+        indexed.push_str(&r.text);
+        let mut terms: HashMap<String, u32> = HashMap::new();
+        let mut len = 0u32;
+        for t in text::terms(&indexed) {
+            *terms.entry(t).or_default() += 1;
+            len += 1;
+        }
+        for t in terms.keys() {
+            *self.df.entry(t.clone()).or_default() += 1;
+        }
+        let mentions: BTreeSet<usize> = self.names_in(&indexed).into_iter().map(|m| m.0).collect();
+        let mut ids = ids_in(&indexed);
+        ids.remove(&it.id);
+        info.mentions.extend(mentions.iter().copied());
+        info.ids.extend(ids.iter().copied());
+        // a passage with no text of its own (a ticket with no body) shows
+        // its title
+        let shown = if r.text.trim().is_empty() {
+            head.to_owned()
+        } else {
+            r.text
+        };
+        self.passages.push(Passage {
+            item: it.id,
+            kind: kind.to_owned(),
+            class,
+            anchor: r.anchor,
+            heading: r.heading,
+            text: shown,
+            recorded_ms: r.recorded_ms,
+            state,
+            outside,
+            terms,
+            len: len.max(1),
+            mentions,
+            ids,
+        });
+    }
+
+    /// The entity names in `s`: (entity, name, first word, past last word),
+    /// longest first, never overlapping.
+    pub fn names_in(&self, s: &str) -> Vec<(usize, usize, usize, usize)> {
+        let words = text::raw_words(s);
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < words.len() {
+            let key = words[i].1.to_lowercase();
+            let hit = self.by_word.get(&key).and_then(|cands| {
+                cands.iter().find(|(e, n)| {
+                    let name = &self.entities[*e].names[*n];
+                    let k = name.words.len();
+                    i + k <= words.len() && (0..k).all(|j| name.word_eq(j, words[i + j].1))
+                })
+            });
+            match hit {
+                Some(&(e, n)) => {
+                    let k = self.entities[e].names[n].words.len();
+                    out.push((e, n, i, i + k));
+                    i += k;
+                }
+                None => i += 1,
+            }
+        }
+        out
+    }
+
+    /// Case-insensitive name matches that are not exact: `table` for the
+    /// all-capitals `TABLE` (shown as a guess, never used).
+    pub fn guesses_in(&self, s: &str, taken: &BTreeSet<usize>) -> Vec<(String, usize)> {
+        let mut out = Vec::new();
+        for (i, (_, w)) in text::raw_words(s).into_iter().enumerate() {
+            if taken.contains(&i) {
+                continue;
+            }
+            for &(e, n) in self.by_word.get(&w.to_lowercase()).into_iter().flatten() {
+                let name = &self.entities[e].names[n];
+                if name.exact_case && name.words.len() == 1 && name.words[0] != w {
+                    out.push((w.to_owned(), e));
+                }
+            }
+        }
+        out
+    }
+
+    fn idf(&self, df: u32) -> f64 {
+        let n = self.passages.len() as f64;
+        let df = f64::from(df);
+        (1.0 + (n - df + 0.5) / (df + 0.5)).ln()
+    }
+
+    /// BM25 of passage `p` for `terms`, and which terms matched.
+    pub fn bm25(&self, p: &Passage, terms: &[String]) -> (f64, Vec<usize>) {
+        const K1: f64 = 1.2;
+        const B: f64 = 0.75;
+        let mut score = 0.0;
+        let mut matched = Vec::new();
+        for (i, t) in terms.iter().enumerate() {
+            let Some(&tf) = p.terms.get(t) else { continue };
+            let tf = f64::from(tf);
+            let df = self.df.get(t).copied().unwrap_or(1);
+            let norm = K1 * (1.0 - B + B * f64::from(p.len) / self.avg_len);
+            score += self.idf(df) * tf * (K1 + 1.0) / (tf + norm);
+            matched.push(i);
+        }
+        (score, matched)
+    }
+
+    /// The idf of a set of related passages (for an entity's bonus).
+    pub fn idf_of_count(&self, n: usize) -> f64 {
+        self.idf(u32::try_from(n).unwrap_or(u32::MAX))
+    }
+
+    /// How passage `p` relates to a target (an entity or an item id):
+    /// `Some("is")` for the item itself, `links`, `mentions` (in this
+    /// passage) or `item_mentions` (elsewhere in its item).
+    pub fn relation(&self, p: &Passage, t: &Target) -> Option<&'static str> {
+        if t.ids.contains(&p.item) {
+            return Some("is");
+        }
+        let info = self.items.get(&p.item)?;
+        if t.ids.iter().any(|i| info.linked.contains(i))
+            || t.tag.as_ref().is_some_and(|g| info.tags.contains(g))
+        {
+            return Some("links");
+        }
+        if t.entity.is_some_and(|e| p.mentions.contains(&e))
+            || t.ids.iter().any(|i| p.ids.contains(i))
+        {
+            return Some("mentions");
+        }
+        if t.entity.is_some_and(|e| info.mentions.contains(&e))
+            || t.ids.iter().any(|i| info.ids.contains(i))
+        {
+            return Some("item_mentions");
+        }
+        None
+    }
+}
+
+/// A resolved name, as ranking uses it.
+#[derive(Clone, Debug)]
+pub struct Target {
+    pub key: String,
+    pub entity: Option<usize>,
+    pub ids: BTreeSet<u64>,
+    pub tag: Option<String>,
+    /// 1 for a clear name, less when it was one of several
+    pub weight: f64,
+}
+
+/// The entity directory of `view`.
+fn entities(view: &View) -> Vec<Entity> {
+    let mut out = Vec::new();
+    let mut device_assets: BTreeMap<u64, usize> = BTreeMap::new();
+    let mut tags: BTreeSet<String> = BTreeSet::new();
+    for it in view.items.values().filter(|i| !i.voided) {
+        match it.kind.as_str() {
+            "device" => {
+                let Some(name) = s(it, "name").and_then(|n| Name::new(n, "name")) else {
+                    continue;
+                };
+                let mut names = vec![name];
+                if let Some(c) = s(it, "config_id")
+                    && !names.iter().any(|n| n.text.eq_ignore_ascii_case(c))
+                {
+                    names.extend(Name::new(c, "alias"));
+                }
+                let also: Vec<u64> = s(it, "asset").and_then(parse_ref).into_iter().collect();
+                for a in &also {
+                    device_assets.insert(*a, out.len());
+                }
+                out.push(Entity {
+                    key: display(it.id),
+                    item: Some(it.id),
+                    kind: "device",
+                    names,
+                    also,
+                    tag: None,
+                    retired: s(it, "state") == Some("retired"),
+                });
+            }
+            "article" => {
+                tags.extend(strs(it, "tags"));
+                let Some(t) = s(it, "title") else { continue };
+                // a one-word title would match plain prose
+                if let Some(n) = Name::new(t, "name").filter(|n| n.words.len() >= 2 || n.exact_case)
+                {
+                    out.push(Entity {
+                        key: display(it.id),
+                        item: Some(it.id),
+                        kind: "article",
+                        names: vec![n],
+                        also: Vec::new(),
+                        tag: None,
+                        retired: false,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    for it in view
+        .items
+        .values()
+        .filter(|i| !i.voided && i.kind == "asset")
+    {
+        // like find: an asset counts once it is confirmed (absent means
+        // unconfirmed; ignored never counts)
+        if s(it, "confirm") != Some("confirmed") {
+            continue;
+        }
+        let mut names: Vec<Name> = s(it, "name")
+            .and_then(|n| Name::new(n, "name"))
+            .into_iter()
+            .collect();
+        if let Some(h) = s(it, "handle")
+            && !names.iter().any(|n| n.text.eq_ignore_ascii_case(h))
+        {
+            names.extend(Name::new(h, "alias"));
+        }
+        if let Some(&d) = device_assets.get(&it.id) {
+            // the same thing as a device: its names are the device's aliases
+            for mut n in names {
+                if !out[d].names.iter().any(|m| m.text == n.text) {
+                    n.how = "alias";
+                    out[d].names.push(n);
+                }
+            }
+            continue;
+        }
+        if names.is_empty() {
+            continue;
+        }
+        out.push(Entity {
+            key: display(it.id),
+            item: Some(it.id),
+            kind: "asset",
+            names,
+            also: Vec::new(),
+            tag: None,
+            retired: matches!(s(it, "lifecycle"), Some("retired" | "sold" | "disposed")),
+        });
+    }
+    for t in tags.into_iter().filter(|t| t.len() >= 4) {
+        if let Some(n) = Name::new(&t.replace('-', " "), "name") {
+            out.push(Entity {
+                key: format!("tag:{t}"),
+                item: None,
+                kind: "tag",
+                names: vec![n],
+                also: Vec::new(),
+                tag: Some(t),
+                retired: false,
+            });
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_are_found_on_word_bounds() {
+        let got = ids_in("see DV-4, CDX-85 and F-006; not xDV-5 or DV-6a");
+        let want: BTreeSet<u64> = ["DV-4", "CDX-85", "F-6"]
+            .iter()
+            .filter_map(|s| parse_ref(s))
+            .collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn all_caps_names_match_as_written() {
+        let n = Name::new("TABLE", "name").unwrap();
+        assert!(n.exact_case && n.word_eq(0, "TABLE") && !n.word_eq(0, "table"));
+        let m = Name::new("MacBook Pro", "name").unwrap();
+        assert!(!m.exact_case && m.word_eq(0, "macbook"));
+    }
+}

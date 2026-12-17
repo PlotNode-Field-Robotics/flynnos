@@ -215,7 +215,7 @@ fn the_tool_list_follows_the_scopes() {
     };
     assert_eq!(
         names(&remote(ScopeSet::read_only())),
-        ["brief", "find", "get", "history", "plan"]
+        ["brief", "find", "get", "history", "recall", "plan"]
     );
     assert_eq!(
         names(&remote(ScopeSet::full_agent())).len(),
