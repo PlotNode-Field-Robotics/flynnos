@@ -1017,6 +1017,7 @@
         tailSections={[...(linkCount ? [{ id: 'h-links', label: 'Connected' }] : []), { id: 'h-history', label: 'Activity' }]}
         v={item.v}
         onchanged={() => void reload(item.id)}
+        onreviewed={() => void reload(item.id)}
       >
         {#snippet tail()}
           {#if item.closed}<p class="hint" data-testid="closed-chip">Closed.</p>{/if}
