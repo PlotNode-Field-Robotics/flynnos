@@ -31,6 +31,9 @@ pub const MAX_LINKS: usize = 100;
 const NEW_BASE: u64 = 1_000_000_000_000;
 /// The most items one `targets` or `where` may name.
 pub const MAX_TARGETS: usize = 200;
+/// The most ready where clauses a too_many answer splits a where into
+/// (FT-972); past that the where must be narrowed.
+const MAX_SPLIT: usize = 10;
 /// Largest for_each template (serialized bytes) and longest substituted value.
 pub const MAX_TEMPLATE_BYTES: usize = 8 * 1024;
 pub const MAX_VALUE_CHARS: usize = 200;
@@ -1398,6 +1401,35 @@ impl<'a> Parser<'a> {
             bound_w = Some((w, hits));
         }
         if picked.len() > MAX_TARGETS {
+            // FT-972: a where has no limit or cursor, so hand back the split
+            // itself: the same where with ids, one per op of at most 200
+            let split: Vec<Value> = if has_w && picked.len() <= MAX_TARGETS * MAX_SPLIT {
+                picked
+                    .chunks(MAX_TARGETS)
+                    .map(|c| {
+                        let mut w = o["where"].as_object().cloned().unwrap_or_default();
+                        w.insert(
+                            "ids".into(),
+                            json!(c.iter().map(|p| p.1.clone()).collect::<Vec<_>>()),
+                        );
+                        Value::Object(w)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let fix = if split.is_empty() {
+                "narrow the where, or split the work into several plans".to_owned()
+            } else {
+                format!(
+                    "send the same {name} once per where in split, one plan each ({} plans): each where names its ids, at most {MAX_TARGETS}",
+                    split.len()
+                )
+            };
+            let mut extra = json!({"limit": MAX_TARGETS, "got": picked.len()});
+            if !split.is_empty() {
+                extra["split"] = Value::Array(split);
+            }
             self.problems.push(
                 Problem::new(
                     format!("{path}/{}", if has_t { "targets" } else { "where" }),
@@ -1407,8 +1439,8 @@ impl<'a> Parser<'a> {
                         picked.len()
                     ),
                 )
-                .fix("narrow the where, or split the work into several plans")
-                .extra(json!({"limit": MAX_TARGETS, "got": picked.len()})),
+                .fix(fix)
+                .extra(extra),
             );
             return None;
         }
