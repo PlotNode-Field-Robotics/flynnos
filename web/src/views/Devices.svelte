@@ -11,6 +11,7 @@
   import DeviceIcon from '../lib/DeviceIcon.svelte';
   import Icon from '../lib/Icon.svelte';
   import Markdown from '../lib/Markdown.svelte';
+  import NotesAbout from '../lib/NotesAbout.svelte';
   import { ApiFailure, Unconfirmed } from '../lib/api';
   import { PlanDiffers, sayError } from '../lib/auth';
   import { approveDevice, deviceKind, getDevices, type Device, type DeviceJob, type DevicesResponse, type ReadyDevice, type WaitingDevice } from '../lib/devices';
@@ -516,6 +517,9 @@
               {:else}
                 <p class="quiet">No notes.</p>
               {/if}
+
+              <!-- notes (NT-n) about this device, the same section a ticket has (FT-865) -->
+              {#key open.id}<NotesAbout id={open.id} title="Notes about this device" />{/key}
 
               <h3>Recent commands</h3>
               {#if open.jobs.length === 0}
