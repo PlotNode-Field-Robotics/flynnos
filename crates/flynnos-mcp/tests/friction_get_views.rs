@@ -116,3 +116,33 @@ fn the_history_view_shows_comments() {
     let ops = |a: &[Value]| a.iter().map(|r| r["op"].clone()).collect::<Vec<_>>();
     assert_eq!(ops(&rows), ops(h["entries"].as_array().unwrap()));
 }
+
+/// FT-998: ids other tools hand out (cm-, LK-, rc-, cl-, J-) are not items;
+/// get says where each one is read instead of "unknown id prefix".
+#[test]
+fn get_points_other_ids_to_where_they_are_read() {
+    let c = core();
+    let d = RecordingDoor::new(&c, agent("desk"));
+    let id = task(&d, "b", "k-gv-0201");
+    let g = d.ok(
+        "get",
+        json!({"ids":[id,"cm-12","LK-3","rc-5","cl-2","J-9"]}),
+    );
+    assert_eq!(g["items"].as_array().unwrap().len(), 1, "{g}");
+    let inv = g["invalid_ids"].as_array().unwrap();
+    let msg = |raw: &str| {
+        inv.iter()
+            .find(|r| r["id"] == raw)
+            .map(|r| r["message"].as_str().unwrap().to_owned())
+            .unwrap_or_else(|| panic!("{raw} not in invalid_ids: {g}"))
+    };
+    assert!(msg("cm-12").contains("comment"));
+    assert!(msg("LK-3").contains("link"));
+    assert!(msg("rc-5").contains("receipt"));
+    assert!(msg("cl-2").contains("claim"));
+    assert!(msg("J-9").contains("device"));
+    // alone, the refusal says the same
+    let (e, err) = d.call("get", json!({"ids":["cm-12"]}));
+    assert!(err);
+    assert!(e.to_string().contains("comment"), "{e}");
+}
