@@ -152,6 +152,7 @@ pub use categories::CategorySource;
 pub use changes::MAX_REASON_CHARS as MAX_CHANGE_REASON_CHARS;
 pub use changes::{ChangeRefusal, ChangeSource, DEFAULT_REASON};
 pub use codex::{CodexSource, MAX_Q_CHARS as MAX_CODEX_Q_CHARS};
+pub use codex_review::mark_read as mark_article_read;
 pub use commands::{CommandReply, Commands, NoCommands, OwnerPlanned};
 pub use decisions::{DecisionQuery, DecisionSource};
 pub use devices::DeviceSource;
